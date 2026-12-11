@@ -8,11 +8,13 @@ import 'package:provider/provider.dart';
 import '../../bindings/bindings.dart';
 import '../../l10n/app_localizations.dart';
 import '../../main.dart' show cafeMode;
+import '../../providers/library_home.dart';
 import '../../providers/request_capabilities.dart';
 import '../../providers/responsive_providers.dart';
 import '../../providers/router_path.dart';
 import '../../screens/artist/artist_detail.dart';
 import '../../screens/artist/artist_page.dart';
+import '../../screens/library_home/large_screen_library_home_list.dart';
 import '../../screens/query_tracks/query_tracks.dart';
 import '../../screens/query_tracks/query_tracks_list.dart';
 import '../../utils/api/query_mix_tracks.dart';
@@ -603,16 +605,17 @@ void main() {
           of: find.byType(ReleaseTile),
           matching: find.byType(ManagedTurntileScreenItem),
         );
-        double opacity() => tester
-            .widget<AnimatedOpacity>(
-              find
-                  .descendant(
-                    of: items.first,
-                    matching: find.byType(AnimatedOpacity),
-                  )
-                  .first,
-            )
-            .opacity;
+        double opacity() {
+          final fades = find.descendant(
+            of: items.first,
+            matching: find.byType(FadeTransition),
+          );
+          if (tester.any(fades)) {
+            return tester.widget<FadeTransition>(fades.first).opacity.value;
+          }
+          // ManagedTurntileScreenItem unwraps FadeTransition once settled.
+          return 1;
+        }
         expect(items, findsNWidgets(2));
         expect(opacity(), 0);
         for (var i = 0; i < 10; i++) {
@@ -1485,5 +1488,111 @@ void main() {
         expect(fill.resolve(states)!.a, 1.0);
       }
     });
+
+    testWidgets(
+      'a sparse artist aligns vertically with the library home on a tall window',
+      (tester) async {
+        const size = Size(1440, 960);
+        final tracks = [
+          for (var i = 0; i < 3; i++)
+            InternalMediaFile(
+              id: i,
+              path: '',
+              artist: 'Centimillimental',
+              album: '',
+              title: 'track-$i',
+              duration: 0,
+              coverArtPath: '',
+              trackNumber: null,
+            ),
+        ];
+
+        await _pump(
+          tester,
+          _artistPage(
+            fetch: (_, _) async => _page(
+              sections: const [
+                ArtistSection(
+                  kind: ArtistSectionKind.singles,
+                  title: '',
+                  opens: ArtistSectionOpens.songs,
+                  queries: _singles,
+                  covers: [],
+                  count: 1,
+                ),
+              ],
+            ),
+            loadTracks: (queries, cursor, pageSize) async =>
+                cursor == 0 ? tracks : [],
+          ),
+          size: size,
+        );
+        for (var i = 0; i < 5; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
+        final artistReleasesTop = tester
+            .getTopLeft(find.byType(StartGroupStackedLayout).first)
+            .dy;
+        final artistTracksTop = tester
+            .getTopLeft(find.byType(StartGroupStackedLayout).last)
+            .dy;
+
+        final home = LibraryHomeProvider(readStored: () async => null);
+        addTearDown(home.dispose);
+        final layout = StartScreenLayoutManager();
+        addTearDown(layout.dispose);
+
+        await _pump(
+          tester,
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<StartScreenLayoutManager>.value(
+                value: layout,
+              ),
+              ChangeNotifierProvider<LibraryHomeProvider>.value(value: home),
+            ],
+            child: PageContentFrame(
+              left: false,
+              child: LargeScreenLibraryHomeListView(
+                layoutManager: layout,
+                loadSummary: (_) async => ComplexQueryResponse(
+                  result: [
+                    ComplexQueryGroup(
+                      domain: LibraryHomeDomain.artists,
+                      title: 'Artists',
+                      entries: [
+                        for (var i = 0; i < 25; i++)
+                          ComplexQueryEntry(
+                            id: i,
+                            name: 'Artist $i',
+                            queries: const [],
+                            coverArtMap: const {},
+                            collectionType: CollectionType.artist,
+                            readonly: false,
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          size: size,
+        );
+        for (var i = 0; i < 5; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
+        final homeTop = tester
+            .getTopLeft(find.byType(StartGroupStackedLayout).first)
+            .dy;
+
+        // 960 - 104 (top) - 80 (controller) = 776 -> 5 rows (680px) -> 104 + 48 = 152.
+        expect(homeTop, closeTo(152.0, 0.001));
+        expect(artistReleasesTop, closeTo(homeTop, 0.001));
+        expect(artistTracksTop, closeTo(homeTop, 0.001));
+      },
+    );
   });
 }

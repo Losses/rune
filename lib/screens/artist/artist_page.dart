@@ -28,6 +28,7 @@ import '../../widgets/start_screen/constants/default_gap_size.dart';
 import '../../widgets/start_screen/start_group.dart';
 import '../../widgets/start_screen/start_group_implementation.dart';
 import '../../widgets/start_screen/start_group_item.dart' show Dimensions;
+import '../../widgets/tile_group/tile_grid.dart';
 import '../../widgets/tile_group/tile_layout.dart';
 import '../../widgets/track_list/band_screen_track_list.dart';
 import '../../widgets/track_list/large_screen_track_list.dart';
@@ -37,6 +38,7 @@ import '../../widgets/turntile/turntile_group.dart';
 import '../../widgets/turntile/turntile_group_items_tile.dart';
 import '../../widgets/turntile/turntile_normal_layout.dart';
 import '../../widgets/start_screen/stacked_layout.dart';
+import '../../widgets/navigation_bar/constants/navigation_bar_height.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
 import '../query_tracks/query_tracks.dart';
@@ -300,10 +302,20 @@ class _ArtistPageState extends State<ArtistPage> {
                   if (!isMini)
                     // The name flies up into the title of the header when a
                     // page that names the artist opens, and back, as the
-                    // link of a library page does.
-                    QueryTracksTitle(
-                      title: widget.name,
-                      flipKey: 'child:$artistDetailRoute',
+                    // link of a library page does. Reserve at least the full
+                    // navigation bar height so the body aligns with pages
+                    // framed by PageContentFrame(top: true).
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minHeight: fullNavigationBarHeight,
+                      ),
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: QueryTracksTitle(
+                          title: widget.name,
+                          flipKey: 'child:$artistDetailRoute',
+                        ),
+                      ),
                     ),
                   Expanded(
                     child: Builder(
@@ -422,17 +434,23 @@ class _ArtistPageState extends State<ArtistPage> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final height = constraints.maxHeight - padding.top - padding.bottom;
-        final spans = releaseSpans(
-          count,
-          _releaseDimensions(
-            height,
-            defaultCellSize,
-            defaultGapSize,
-            response.sections,
-          ).rows,
-          _firstCovers(response),
+        final height = math.max(
+          0.0,
+          constraints.maxHeight - padding.top - padding.bottom,
         );
+        final maxRows = StartGroupImplementation.startLinkDimensionCalculator(
+          height,
+          defaultCellSize,
+          defaultGapSize,
+          const [],
+        ).rows;
+        final fullGroupHeight = math.min(
+          height,
+          StartGroupStackedLayout.childPadding.top +
+              TileGrid.extent(maxRows, defaultCellSize, defaultGapSize),
+        );
+        final releaseRows = math.min(maxReleaseShortSide, maxRows);
+        final spans = releaseSpans(count, releaseRows, _firstCovers(response));
         final releases = count == 0
             ? null
             : StartGroup<int>(
@@ -488,33 +506,47 @@ class _ArtistPageState extends State<ArtistPage> {
             ),
           if (tracks != null)
             fits
-                ? Expanded(child: tracks)
-                : SizedBox(width: minTracks, height: height, child: tracks),
+                ? Expanded(
+                    child: SizedBox(height: fullGroupHeight, child: tracks),
+                  )
+                : SizedBox(
+                    width: minTracks,
+                    height: fullGroupHeight,
+                    child: tracks,
+                  ),
         ];
 
+        final row = SizedBox(
+          height: fullGroupHeight,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: children,
+          ),
+        );
+
         if (fits) {
-          return Padding(
-            padding: EdgeInsets.only(
-              left: padding.left,
-              bottom: padding.bottom,
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: children,
+          return Container(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: EdgeInsets.only(
+                left: padding.left,
+                bottom: padding.bottom,
+              ),
+              child: row,
             ),
           );
         }
-        return SmoothHorizontalScroll(
-          builder: (context, scrollController) => SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            controller: scrollController,
-            padding: EdgeInsets.only(
-              left: padding.left,
-              bottom: padding.bottom,
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: children,
+        return Container(
+          alignment: Alignment.centerLeft,
+          child: SmoothHorizontalScroll(
+            builder: (context, scrollController) => SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              controller: scrollController,
+              padding: EdgeInsets.only(
+                left: padding.left,
+                bottom: padding.bottom,
+              ),
+              child: row,
             ),
           ),
         );
