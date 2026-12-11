@@ -142,14 +142,11 @@ void main() {
         ),
       ),
     );
-    await tester.tap(find.text('Scenes'));
+    await tester.tap(find.text('Customize'));
     await tester.pumpAndSettle();
     List<String> rows() => [
       for (final checkbox in tester.widgetList<Checkbox>(find.byType(Checkbox)))
-        ((checkbox.content as Text).textSpan! as TextSpan).children!
-            .cast<TextSpan>()
-            .single
-            .text!,
+        (checkbox.content as Text).data!,
     ];
 
     expect(rows(), ['Cover Wall', 'Chart', 'Spectrum']);

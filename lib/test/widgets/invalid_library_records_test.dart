@@ -147,17 +147,22 @@ void main() {
       of: find.text('Broken library'),
       matching: find.byType(ListTile),
     );
+    await tester.ensureVisible(find.text('Broken library'));
+    await tester.pump();
     await tester.tap(find.text('Broken library'));
     await tester.pump();
     expect(
       find.descendant(of: row, matching: find.byType(Button)),
       findsOneWidget,
     );
-    expect(
-      find.descendant(of: row, matching: find.text('Remove')),
-      findsOneWidget,
+    final removeButton = find.descendant(
+      of: row,
+      matching: find.text('Remove'),
     );
-    await tester.tap(find.descendant(of: row, matching: find.text('Remove')));
+    expect(removeButton, findsOneWidget);
+    await tester.ensureVisible(removeButton);
+    await tester.pump();
+    await tester.tap(removeButton);
     await tester.pump();
 
     expect(removed, ['invalid-1']);

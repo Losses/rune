@@ -209,6 +209,8 @@ void main() {
           of: find.text(record.alias),
           matching: find.byType(ListTile),
         );
+        await tester.ensureVisible(find.text(record.alias));
+        await tester.pump();
         await tester.tap(find.text(record.alias));
         await tester.pump();
 
@@ -224,9 +226,13 @@ void main() {
           findsNothing,
         );
 
-        await tester.tap(
-          find.descendant(of: row, matching: find.text('Remove')),
+        final removeButton = find.descendant(
+          of: row,
+          matching: find.text('Remove'),
         );
+        await tester.ensureVisible(removeButton);
+        await tester.pump();
+        await tester.tap(removeButton);
         await tester.pump();
 
         expect(removed, [record.recordId]);

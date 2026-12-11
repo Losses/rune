@@ -277,7 +277,10 @@ void main() {
       expect(find.byType(ProgressRing), findsNothing);
 
       // Far down the list nothing has loaded, and nothing is drawn there.
-      _position(tester).jumpTo(64.0 * 500);
+      final rowStride =
+          tester.getTopLeft(find.text('track-1')).dy -
+          tester.getTopLeft(find.text('track-0')).dy;
+      _position(tester).jumpTo(rowStride * 500);
       await _settle(tester);
       expect(asked, containsAll([500, 600]));
       expect(find.byType(ProgressRing), findsNothing);

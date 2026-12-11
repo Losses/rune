@@ -165,14 +165,20 @@ void main() {
     testWidgets('keeps the list clear of the cover art disk', (tester) async {
       await _open(tester, _zune, const SettingsLaboratory());
 
-      expect(listPadding(tester), const EdgeInsets.only(bottom: 340 / 3));
+      expect(
+        listPadding(tester),
+        const EdgeInsets.only(top: 12, bottom: 340 / 3 + 40),
+      );
       expect(_framePadding(tester).top, fullNavigationBarHeight + _iPhone.top);
     }, variant: iOS);
 
     testWidgets('ends the list above the controller', (tester) async {
       await _open(tester, _phone, const SettingsLaboratory());
 
-      expect(listPadding(tester), EdgeInsets.zero);
+      expect(
+        listPadding(tester),
+        const EdgeInsets.only(top: 16, right: 32, bottom: 48),
+      );
       expect(_framePadding(tester).bottom, playbackControllerHeight);
       expect(_framePadding(tester).top, fullNavigationBarHeight + _iPhone.top);
     }, variant: iOS);
