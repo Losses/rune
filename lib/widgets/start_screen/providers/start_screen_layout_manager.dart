@@ -61,6 +61,12 @@ class StartScreenLayoutManager with ChangeNotifier {
     // Calculate distance from the top-left corner of the group
     final distance = _calculateDistance(groupId, row, column);
 
+    // If the current animation wave has already passed this element's distance,
+    // it has missed the animation and must be marked played so the timer does
+    // not invoke startAnimation() later and flash it back to opacity 0.
+    final skipAnimation =
+        _currentAnimationDistance > distance || _animationFinished;
+
     _items[key] = StartGroupItemData(
         key: key,
         groupId: groupId,
@@ -68,13 +74,12 @@ class StartScreenLayoutManager with ChangeNotifier {
         column: column,
         distance: distance,
         startAnimation: startAnimation,
+        played: skipAnimation,
         columns: columns,
         rows: rows);
 
-    // If the current animation index has already exceeded this element's index, it has missed the animation
     return StartItemRegisterResult(
-        skipAnimation:
-            (_currentAnimationDistance > distance || _animationFinished),
+        skipAnimation: skipAnimation,
         data: _items[key]);
   }
 
@@ -100,33 +105,39 @@ class StartScreenLayoutManager with ChangeNotifier {
     if (_animationFinished) return;
     // This means the animation is already playing
     if (_animationTimer != null) return;
-
-    // Calculate the maximum distance
-    double maxDistance = 0;
-    _items.forEach((key, item) {
-      if (item.distance > maxDistance) {
-        maxDistance = item.distance;
-      }
-    });
+    // Do not mark animations finished before any items have registered.
+    if (_items.isEmpty) return;
 
     // Increase the animation distance by speed every frame
     _animationTimer = Timer.periodic(const Duration(milliseconds: 16), (timer) {
       _currentAnimationDistance += speed;
 
-      // Find elements whose distance is less than or equal to _currentAnimationDistance and have not played their animation
-      _items.forEach((key, item) {
+      // Recompute maxDistance each tick so items registered while the wave is
+      // in flight animate at their own distance instead of snapping in all at
+      // once against a stale bound.
+      double maxDistance = 0;
+      for (final item in _items.values) {
+        if (item.distance > maxDistance) {
+          maxDistance = item.distance;
+        }
+      }
+
+      // Find elements whose distance is less than _currentAnimationDistance
+      // and have not played their animation yet.
+      for (final item in _items.values) {
         if ((item.distance < _currentAnimationDistance ||
                 _currentAnimationDistance > maxDistance) &&
             !item.played) {
           item.startAnimation();
           item.played = true;
         }
-      });
+      }
 
       // Continue playing animations until all elements have played
       if (_currentAnimationDistance > maxDistance) {
         // Set _animationFinished to true
         _animationFinished = true;
+        _animationTimer = null;
         timer.cancel();
       }
     });
@@ -199,6 +210,7 @@ class StartScreenLayoutManager with ChangeNotifier {
 
   void cleanup() {
     _animationTimer?.cancel();
+    _animationTimer = null;
     _items.clear();
     _groupSizes.clear();
   }

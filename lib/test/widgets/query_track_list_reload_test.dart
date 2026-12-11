@@ -226,13 +226,14 @@ void main() {
   testWidgets(
     'a failed refresh keeps the playlist cursors of the pages still to load',
     (tester) async {
-      const page20 = PlaylistOccurrenceCursor(
-        position: 20,
-        occurrenceId: 'old-20',
+      const pageSize = QueryTrackListView.pageSize;
+      const secondPage = PlaylistOccurrenceCursor(
+        position: pageSize,
+        occurrenceId: 'old-next',
       );
       final afters = <String?>[];
       var refreshFails = false;
-      final heldPage20 = Completer<PlaylistOccurrencePage>();
+      final heldSecondPage = Completer<PlaylistOccurrencePage>();
       await pumpList(
         tester,
         const QueryList([('lib::playlist', '7')]),
@@ -240,17 +241,17 @@ void main() {
           afters.add(after?.occurrenceId);
           if (after == null) {
             if (refreshFails) throw TimeoutException('no answer');
-            return PlaylistOccurrencePage(_tracks('old', 0, 20), page20);
+            return PlaylistOccurrencePage(_tracks('old', 0, pageSize), secondPage);
           }
           // The first request for the second page is still out when the
           // library changes.
-          if (afters.where((x) => x == 'old-20').length == 1) {
-            return heldPage20.future;
+          if (afters.where((x) => x == 'old-next').length == 1) {
+            return heldSecondPage.future;
           }
-          return PlaylistOccurrencePage(_tracks('old', 20, 5), null);
+          return PlaylistOccurrencePage(_tracks('old', pageSize, 5), null);
         },
       );
-      expect(afters, [null, 'old-20']);
+      expect(afters, [null, 'old-next']);
       expect(find.text('old-19'), findsOneWidget);
 
       refreshFails = true;
@@ -259,10 +260,22 @@ void main() {
 
       // The refresh failed on its first page. The second page loads again
       // after the old list's own cursor.
-      expect(afters, [null, 'old-20', null, 'old-20']);
+      expect(afters, [null, 'old-next', null, 'old-next']);
       expect(find.text('old-0'), findsOneWidget);
-      expect(find.text('old-24'), findsOneWidget);
       expect(find.byType(ContentDialog), findsOneWidget);
+
+      // Scroll to the end to confirm the second page's items are present.
+      final scrollable = tester.state<ScrollableState>(
+        find
+            .descendant(
+              of: find.byType(QueryTrackListView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      scrollable.position.jumpTo(scrollable.position.maxScrollExtent);
+      await _settle(tester);
+      expect(find.text('old-${pageSize + 4}'), findsOneWidget);
     },
   );
 

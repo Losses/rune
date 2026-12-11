@@ -1,0 +1,83 @@
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
+
+void main() {
+  group('StartScreenLayoutManager', () {
+    testWidgets(
+      'playAnimations with no registered items does not mark animations finished',
+      (tester) async {
+        final manager = StartScreenLayoutManager();
+        addTearDown(manager.dispose);
+
+        // Premature call before any tiles mount must be a no-op.
+        manager.playAnimations(1.0);
+        await tester.pump(const Duration(milliseconds: 50));
+
+        var started = 0;
+        final result = manager.registerItem(0, 0, 0, () => started++);
+        expect(result.skipAnimation, isFalse);
+        expect(result.data, isNotNull);
+
+        manager.playAnimations(1.0);
+        await tester.pump(const Duration(milliseconds: 32));
+        expect(started, 1);
+      },
+    );
+
+    testWidgets(
+      'item registered behind active wave skips animation without double-triggering',
+      (tester) async {
+        final manager = StartScreenLayoutManager();
+        addTearDown(manager.dispose);
+
+        var farStarted = 0;
+        manager.registerItem(0, 0, 10, () => farStarted++);
+
+        // Advance wave 3 ticks (distance = 3.0), well below 10.0.
+        manager.playAnimations(1.0);
+        await tester.pump(const Duration(milliseconds: 48));
+        expect(farStarted, 0);
+
+        // Register an item at distance 0.0 behind the active wave.
+        var lateStarted = 0;
+        final result = manager.registerItem(0, 0, 0, () => lateStarted++);
+        expect(result.skipAnimation, isTrue);
+
+        // Advance past the far item's distance so the wave finishes.
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(farStarted, 1);
+        expect(lateStarted, 0);
+      },
+    );
+
+    testWidgets(
+      'item registered ahead of initial maxDistance animates at its own distance',
+      (tester) async {
+        final manager = StartScreenLayoutManager();
+        addTearDown(manager.dispose);
+
+        var nearStarted = 0;
+        manager.registerItem(0, 0, 1, () => nearStarted++);
+
+        // Start wave with initial maxDistance = 1.0 (speed 0.5 per 16ms tick).
+        manager.playAnimations(0.5);
+
+        // Register a farther item at distance 5.0 while the wave is running.
+        var farStarted = 0;
+        final result = manager.registerItem(0, 0, 5, () => farStarted++);
+        expect(result.skipAnimation, isFalse);
+
+        // After 3 ticks (48ms, distance = 1.5), near item has started,
+        // but far item at distance 5.0 must NOT have snapped in at stale maxDistance 1.0.
+        await tester.pump(const Duration(milliseconds: 48));
+        expect(nearStarted, 1);
+        expect(farStarted, 0);
+
+        // After 8 more ticks (128ms, total distance = 5.5 > 5.0), far item starts.
+        await tester.pump(const Duration(milliseconds: 128));
+        expect(farStarted, 1);
+      },
+    );
+  });
+}

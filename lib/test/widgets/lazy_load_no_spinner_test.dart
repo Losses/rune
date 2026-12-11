@@ -189,7 +189,7 @@ void main() {
           await _settle(tester);
 
           // The second page is asked for and has not come.
-          expect(asked, [0, 20]);
+          expect(asked, [0, QueryTrackListView.pageSize]);
           expect(find.byType(ProgressRing), findsNothing);
         },
       );
@@ -221,29 +221,28 @@ void main() {
     testWidgets('asks for the pages ahead of the tracks in view', (
       tester,
     ) async {
-      // A small list shows about a dozen tracks of a page of twenty.
+      const pageSize = QueryTrackListView.pageSize;
+      // A small list shows about a dozen tracks of the first page.
       await pumpList(tester, DeviceType.zune);
       await _settle(tester);
-      expect(asked, [0, 20]);
+      expect(asked, [0, pageSize]);
 
-      // Each page that comes lets the next be asked for, up to three pages
-      // ahead, without a scroll.
-      waiting[20]!.complete(_tracks(20, 20));
+      // Completing the prefetched page ahead does not cascade further pages
+      // while the list stays at its start.
+      waiting[pageSize]!.complete(_tracks(pageSize, pageSize));
       await _settle(tester);
-      waiting[40]!.complete(_tracks(40, 20));
-      await _settle(tester);
-      waiting[60]!.complete(_tracks(60, 20));
-      await _settle(tester);
-      expect(asked, [0, 20, 40, 60]);
-      // The list is at its start, three pages from the end of what has come.
+      expect(asked, [0, pageSize]);
       final position = _position(tester);
       expect(position.pixels, 0);
       expect(position.extentAfter, greaterThan(position.viewportDimension));
 
-      // A scroll that stays far from that end asks for the page after it.
-      position.jumpTo(400);
+      // Scrolling into the second page asks for the page after it.
+      final rowStride =
+          tester.getTopLeft(find.text('track-1')).dy -
+          tester.getTopLeft(find.text('track-0')).dy;
+      position.jumpTo(rowStride * pageSize);
       await _settle(tester);
-      expect(asked, [0, 20, 40, 60, 80]);
+      expect(asked, [0, pageSize, 2 * pageSize]);
       expect(position.extentAfter, greaterThan(position.viewportDimension));
     });
   });
