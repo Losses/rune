@@ -347,7 +347,6 @@ fn store(folder: &Path, name: &str, item: &Item, thumbnail: &Thumbnail) -> Resul
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -420,15 +419,11 @@ mod tests {
         fs::write(data.join("mime/globs2"), "50:audio/flac:*.flac\n").unwrap();
         // The drawn picture travels as the input's own bytes: the sandbox
         // shows the program its input and nothing else of this folder.
-        let script = root.path().join("thumb");
-        fs::write(&script, "#!/bin/sh\ncp \"$1\" \"$2\"\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // Run `/bin/sh -c` instead of a freshly written temp script so
+        // parallel test threads cannot hit Linux ETXTBSY across fork/exec.
         fs::write(
             data.join("thumbnailers/test.thumbnailer"),
-            format!(
-                "[Thumbnailer Entry]\nTryExec={0}\nExec={0} %i %o %s\nMimeType=audio/flac;\n",
-                script.display()
-            ),
+            "[Thumbnailer Entry]\nTryExec=/bin/sh\nExec=/bin/sh -c \"cp \\\"$1\\\" \\\"$2\\\"\" thumbnailer %i %o %s\nMimeType=audio/flac;\n",
         )
         .unwrap();
         let mut mimes = MimeDatabase::default();

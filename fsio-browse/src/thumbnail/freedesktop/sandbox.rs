@@ -318,44 +318,57 @@ fn restrict_self(ruleset: RawFd) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     use super::*;
 
-    /// A thumbnailer that copies its input to its output, and also tries to
-    /// write outside its output folder.
+    /// A fixture with a sample input file and an escape target outside the
+    /// sandbox's writable output folder.
+    ///
+    /// Tests run `/bin/sh -c ...` (an immutable system binary) rather than
+    /// executing freshly written temp scripts so parallel test threads cannot
+    /// trigger Linux `ETXTBSY` by inheriting a writable script fd across
+    /// `fork()` before `execve()`.
     struct Fixture {
         dir: tempfile::TempDir,
-        script: PathBuf,
         input: PathBuf,
         escape: PathBuf,
     }
 
-    fn fixture(body: &str) -> Fixture {
+    fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("cover.png");
         fs::write(&input, b"pixels").unwrap();
         let escape = dir.path().join("escaped");
-        let script = dir.path().join("thumbnailer");
-        let body = body.replace("{escape}", &escape.to_string_lossy());
-        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        Fixture {
-            dir,
-            script,
-            input,
-            escape,
-        }
+        Fixture { dir, input, escape }
+    }
+
+    fn shell_args(body: &str, positional: &[&Path]) -> Vec<OsString> {
+        let mut args = vec![
+            OsString::from("-c"),
+            OsString::from(body),
+            OsString::from("thumbnailer"),
+        ];
+        args.extend(
+            positional
+                .iter()
+                .map(|path| path.as_os_str().to_os_string()),
+        );
+        args
     }
 
     fn confines_writes_to_the_output(sandbox: Sandbox) {
-        let fixture = fixture("echo out > '{escape}'\ncp \"$1\" \"$2\"");
+        let fixture = fixture();
         let output = tempfile::tempdir().unwrap();
         let produced = output.path().join("thumbnail.png");
-        let args = [fixture.input.clone().into(), produced.clone().into()];
+        let body = format!(
+            "echo out > '{}'\ncp \"$1\" \"$2\"",
+            fixture.escape.display()
+        );
+        let args = shell_args(&body, &[&fixture.input, &produced]);
         let succeeded = sandbox
             .run(
-                &fixture.script,
+                Path::new("/bin/sh"),
                 &args,
                 &fixture.input,
                 output.path(),
@@ -391,12 +404,12 @@ mod tests {
             eprintln!("/var/tmp is not writable here; skipped");
             return;
         };
-        let fixture = fixture("cp \"$1\" \"$2\"");
-        let link = visible.path().join("thumbnailer");
-        symlink(&fixture.script, &link).unwrap();
+        let fixture = fixture();
+        let link = visible.path().join("sh");
+        symlink("/bin/sh", &link).unwrap();
         let output = tempfile::tempdir().unwrap();
         let produced = output.path().join("thumbnail.png");
-        let args = [fixture.input.clone().into(), produced.clone().into()];
+        let args = shell_args("cp \"$1\" \"$2\"", &[&fixture.input, &produced]);
         let succeeded = Sandbox::Bubblewrap(bwrap)
             .run(
                 &link,
@@ -425,13 +438,14 @@ mod tests {
             eprintln!("no sandbox here; skipped");
             return;
         };
-        let fixture = fixture("sleep 30");
+        let fixture = fixture();
         let output = tempfile::tempdir().unwrap();
+        let args = shell_args("sleep 30", &[]);
         let started = Instant::now();
         let succeeded = sandbox
             .run(
-                &fixture.script,
-                &[],
+                Path::new("/bin/sh"),
+                &args,
                 &fixture.input,
                 output.path(),
                 Duration::from_millis(300),
