@@ -1,64 +1,183 @@
 use sea_orm_migration::prelude::*;
-use sea_orm_migration::sea_orm::Statement;
+
+use super::m20230701_000001_create_media_files_table::MediaFiles;
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
-const CREATE_TABLE_SQL: &str = "\
-CREATE TABLE IF NOT EXISTS media_analysis_semantic_tone (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
-    analysis_version INTEGER NOT NULL,
-    source_hash TEXT NOT NULL,
-    source_size BIGINT NOT NULL,
-    source_uuid TEXT NOT NULL DEFAULT 'local',
-    model_sha256 TEXT NOT NULL,
-    bpm REAL NOT NULL,
-    bpm_confidence REAL NOT NULL,
-    feel_hz REAL NOT NULL,
-    key_id INTEGER NOT NULL DEFAULT 0,
-    tones_json TEXT NOT NULL,
-    channels_json TEXT NOT NULL,
-    tags_json TEXT NOT NULL,
-    embedding_dim INTEGER NOT NULL,
-    embedding_blob BLOB NOT NULL,
-    updated_at TEXT NOT NULL
-)";
-
-const CREATE_UNIQUE_INDEX_SQL: &str = "\
-CREATE UNIQUE INDEX IF NOT EXISTS idx_media_analysis_semantic_tone_file_version
-    ON media_analysis_semantic_tone(file_id, analysis_version)";
+const UNIQUE_INDEX_NAME: &str = "idx_media_analysis_semantic_tone_file_version";
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let db = manager.get_connection();
-        let backend = manager.get_database_backend();
-        db.execute_raw(Statement::from_string(backend, CREATE_TABLE_SQL.to_owned()))
+        manager
+            .create_table(
+                Table::create()
+                    .table(MediaAnalysisSemanticTone::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::Id)
+                            .integer()
+                            .not_null()
+                            .auto_increment()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::FileId)
+                            .integer()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::AnalysisVersion)
+                            .integer()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::SourceHash)
+                            .text()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::SourceSize)
+                            .big_integer()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::SourceUuid)
+                            .text()
+                            .not_null()
+                            .default("local"),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::ModelSha256)
+                            .text()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::Bpm)
+                            .double()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::BpmConfidence)
+                            .double()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::FeelHz)
+                            .double()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::KeyId)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::TonesJson)
+                            .text()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::ChannelsJson)
+                            .text()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::TagsJson)
+                            .text()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::EmbeddingDim)
+                            .integer()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::EmbeddingBlob)
+                            .blob()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MediaAnalysisSemanticTone::UpdatedAt)
+                            .text()
+                            .not_null(),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_media_analysis_semantic_tone_file_id")
+                            .from(
+                                MediaAnalysisSemanticTone::Table,
+                                MediaAnalysisSemanticTone::FileId,
+                            )
+                            .to(MediaFiles::Table, MediaFiles::Id)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .to_owned(),
+            )
             .await?;
-        db.execute_raw(Statement::from_string(
-            backend,
-            CREATE_UNIQUE_INDEX_SQL.to_owned(),
-        ))
-        .await?;
+
+        manager
+            .create_index(
+                Index::create()
+                    .if_not_exists()
+                    .name(UNIQUE_INDEX_NAME)
+                    .table(MediaAnalysisSemanticTone::Table)
+                    .col(MediaAnalysisSemanticTone::FileId)
+                    .col(MediaAnalysisSemanticTone::AnalysisVersion)
+                    .unique()
+                    .to_owned(),
+            )
+            .await?;
+
         Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let db = manager.get_connection();
-        let backend = manager.get_database_backend();
-        db.execute_raw(Statement::from_string(
-            backend,
-            "DROP INDEX IF EXISTS idx_media_analysis_semantic_tone_file_version".to_owned(),
-        ))
-        .await?;
-        db.execute_raw(Statement::from_string(
-            backend,
-            "DROP TABLE IF EXISTS media_analysis_semantic_tone".to_owned(),
-        ))
-        .await?;
+        manager
+            .drop_index(
+                Index::drop()
+                    .if_exists()
+                    .name(UNIQUE_INDEX_NAME)
+                    .table(MediaAnalysisSemanticTone::Table)
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .drop_table(
+                Table::drop()
+                    .if_exists()
+                    .table(MediaAnalysisSemanticTone::Table)
+                    .to_owned(),
+            )
+            .await?;
+
         Ok(())
     }
+}
+
+#[derive(DeriveIden)]
+enum MediaAnalysisSemanticTone {
+    Table,
+    Id,
+    FileId,
+    AnalysisVersion,
+    SourceHash,
+    SourceSize,
+    SourceUuid,
+    ModelSha256,
+    Bpm,
+    BpmConfidence,
+    FeelHz,
+    KeyId,
+    TonesJson,
+    ChannelsJson,
+    TagsJson,
+    EmbeddingDim,
+    EmbeddingBlob,
+    UpdatedAt,
 }
 
 #[cfg(test)]

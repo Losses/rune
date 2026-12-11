@@ -13,9 +13,10 @@ use chart_analyzer::{back, decode, front};
 use chrono::Utc;
 use fsio::FsIo;
 use rayon::prelude::*;
-use sea_orm::sqlx::Row;
+use sea_orm::sea_query::{Alias, Condition, Expr, Func, OnConflict, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Statement,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, JoinType,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
     TransactionTrait,
 };
 use semantic_tone::{
@@ -27,9 +28,9 @@ use semantic_tone::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::actions::analysis::AggregatedAnalysisResult;
+use crate::actions::analysis::{AggregatedAnalysisResult, current_analysis_condition};
 use crate::connection::MainDbConnection;
-use crate::entities::{media_analysis, media_files};
+use crate::entities::{media_analysis, media_analysis_semantic_tone, media_files};
 
 const TONE_NAMES: [&str; 6] = [
     "valence",
@@ -350,6 +351,30 @@ pub fn predict_semantic_tone_from_rune_61(
     Ok(prediction_from_student(pred, vocab, 0.0, 0.0, 0.0, key_id))
 }
 
+/// Match Semantic Tone analysis rows that describe the file's current content.
+///
+/// Mirrors `current_analysis_condition` in `actions::analysis`: a row is current
+/// only when its version matches `CURRENT_ANALYSIS_VERSION` and its recorded
+/// provenance `(source_hash, source_size)` still equals `media_files.(content_hash, content_size)`.
+pub(crate) fn current_semantic_tone_condition() -> Condition {
+    Condition::all()
+        .add(media_analysis_semantic_tone::Column::AnalysisVersion.eq(CURRENT_ANALYSIS_VERSION))
+        .add(
+            Expr::col((
+                media_analysis_semantic_tone::Entity,
+                media_analysis_semantic_tone::Column::SourceHash,
+            ))
+            .equals((media_files::Entity, media_files::Column::ContentHash)),
+        )
+        .add(
+            Expr::col((
+                media_analysis_semantic_tone::Entity,
+                media_analysis_semantic_tone::Column::SourceSize,
+            ))
+            .equals((media_files::Entity, media_files::Column::ContentSize)),
+        )
+}
+
 /// Conditionally upsert a Semantic Tone prediction honoring Migration 38 content-identity gating.
 pub async fn upsert_semantic_tone_prediction(
     db: &impl ConnectionTrait,
@@ -360,6 +385,8 @@ pub async fn upsert_semantic_tone_prediction(
     model_sha256: &str,
     prediction: &SemanticToneFilePrediction,
 ) -> Result<bool> {
+    use media_analysis_semantic_tone::Column as C;
+
     let emb_blob =
         pack_f32_blob(&prediction.embedding).map_err(|e| anyhow::anyhow!("blob pack: {e}"))?;
     let tones_json = serde_json::to_string(&prediction.tones)?;
@@ -370,60 +397,81 @@ pub async fn upsert_semantic_tone_prediction(
     // Conditional upsert: only write if `media_files` still holds the exact
     // (content_hash, content_size) verified for this run, preventing a stale run
     // from overwriting a newer scan's analysis row.
-    let sql = "\
-        INSERT INTO media_analysis_semantic_tone (
-            file_id, analysis_version, source_hash, source_size, source_uuid,
-            model_sha256, bpm, bpm_confidence, feel_hz, key_id,
-            tones_json, channels_json, tags_json,
-            embedding_dim, embedding_blob, updated_at
-        )
-        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
-        WHERE EXISTS (
-            SELECT 1 FROM media_files AS mf
-            WHERE mf.id = ?1
-              AND mf.content_hash = ?3
-              AND mf.content_size = ?4
-        )
-        ON CONFLICT(file_id, analysis_version) DO UPDATE SET
-            source_hash = excluded.source_hash,
-            source_size = excluded.source_size,
-            source_uuid = excluded.source_uuid,
-            model_sha256 = excluded.model_sha256,
-            bpm = excluded.bpm,
-            bpm_confidence = excluded.bpm_confidence,
-            feel_hz = excluded.feel_hz,
-            key_id = excluded.key_id,
-            tones_json = excluded.tones_json,
-            channels_json = excluded.channels_json,
-            tags_json = excluded.tags_json,
-            embedding_dim = excluded.embedding_dim,
-            embedding_blob = excluded.embedding_blob,
-            updated_at = excluded.updated_at";
+    let file_matches = Query::select()
+        .expr(Expr::val(1))
+        .from(media_files::Entity)
+        .and_where(media_files::Column::Id.eq(file_id))
+        .and_where(media_files::Column::ContentHash.eq(content_hash))
+        .and_where(media_files::Column::ContentSize.eq(content_size))
+        .to_owned();
 
-    let exec_res = db
-        .execute_raw(Statement::from_sql_and_values(
-            db.get_database_backend(),
-            sql,
-            [
-                file_id.into(),
-                CURRENT_ANALYSIS_VERSION.into(),
-                content_hash.to_owned().into(),
-                content_size.into(),
-                source_uuid.to_owned().into(),
-                model_sha256.to_owned().into(),
-                prediction.bpm.into(),
-                prediction.bpm_confidence.into(),
-                prediction.feel_hz.into(),
-                prediction.key_id.into(),
-                tones_json.into(),
-                channels_json.into(),
-                tags_json.into(),
-                (prediction.embedding.len() as i32).into(),
-                emb_blob.into(),
-                updated_at.into(),
-            ],
-        ))
-        .await?;
+    let source_row = Query::select()
+        .exprs([
+            Expr::val(file_id),
+            Expr::val(CURRENT_ANALYSIS_VERSION),
+            Expr::val(content_hash.to_owned()),
+            Expr::val(content_size),
+            Expr::val(source_uuid.to_owned()),
+            Expr::val(model_sha256.to_owned()),
+            Expr::val(prediction.bpm),
+            Expr::val(prediction.bpm_confidence),
+            Expr::val(prediction.feel_hz),
+            Expr::val(prediction.key_id),
+            Expr::val(tones_json),
+            Expr::val(channels_json),
+            Expr::val(tags_json),
+            Expr::val(prediction.embedding.len() as i32),
+            Expr::val(emb_blob),
+            Expr::val(updated_at),
+        ])
+        .and_where(Expr::exists(file_matches))
+        .to_owned();
+
+    let mut insert = Query::insert();
+    insert
+        .into_table(media_analysis_semantic_tone::Entity)
+        .columns([
+            C::FileId,
+            C::AnalysisVersion,
+            C::SourceHash,
+            C::SourceSize,
+            C::SourceUuid,
+            C::ModelSha256,
+            C::Bpm,
+            C::BpmConfidence,
+            C::FeelHz,
+            C::KeyId,
+            C::TonesJson,
+            C::ChannelsJson,
+            C::TagsJson,
+            C::EmbeddingDim,
+            C::EmbeddingBlob,
+            C::UpdatedAt,
+        ])
+        .select_from(source_row)
+        .map_err(|err| anyhow::anyhow!("Failed to build semantic tone upsert: {err}"))?
+        .on_conflict(
+            OnConflict::columns([C::FileId, C::AnalysisVersion])
+                .update_columns([
+                    C::SourceHash,
+                    C::SourceSize,
+                    C::SourceUuid,
+                    C::ModelSha256,
+                    C::Bpm,
+                    C::BpmConfidence,
+                    C::FeelHz,
+                    C::KeyId,
+                    C::TonesJson,
+                    C::ChannelsJson,
+                    C::TagsJson,
+                    C::EmbeddingDim,
+                    C::EmbeddingBlob,
+                    C::UpdatedAt,
+                ])
+                .to_owned(),
+        );
+
+    let exec_res = db.execute(&insert).await?;
     Ok(exec_res.rows_affected() > 0)
 }
 
@@ -458,6 +506,37 @@ pub async fn persist_semantic_tone_from_normalized(
     .await
 }
 
+fn backfill_pending_files_query() -> sea_orm::Select<media_files::Entity> {
+    let current_semantic_file_ids = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .select_only()
+        .column(media_analysis_semantic_tone::Column::FileId)
+        .into_query();
+
+    media_files::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis::Relation::MediaFiles.def().rev(),
+        )
+        .filter(media_files::Column::LocalAvailable.eq(true))
+        .filter(media_files::Column::ContentHash.is_not_null())
+        .filter(
+            Expr::expr(Func::cust(Alias::new("TRIM")).arg(Expr::col((
+                media_files::Entity,
+                media_files::Column::ContentHash,
+            ))))
+            .ne(""),
+        )
+        .filter(media_files::Column::ContentSize.is_not_null())
+        .filter(media_files::Column::ContentSize.gte(0))
+        .filter(current_analysis_condition())
+        .filter(media_files::Column::Id.not_in_subquery(current_semantic_file_ids))
+}
+
 /// Backfill `media_analysis_semantic_tone` for already-analyzed tracks that have current
 /// `media_analysis` rows but lack current-version `media_analysis_semantic_tone` rows
 /// (Analyze Branch B). Skips audio file decoding completely and runs batched CPU inference
@@ -474,63 +553,13 @@ where
     let Some(model) = resolve_default_model() else {
         return Ok(0);
     };
-    let batch_limit = batch_size.max(1) as i64;
-    let pool = main_db.get_sqlite_connection_pool();
-    let count_sql = "\
-        SELECT COUNT(*)
-        FROM media_files AS mf
-        INNER JOIN media_analysis AS ma ON ma.file_id = mf.id
-        WHERE mf.local_available = 1
-          AND mf.content_hash IS NOT NULL
-          AND TRIM(mf.content_hash) != ''
-          AND mf.content_size IS NOT NULL
-          AND mf.content_size >= 0
-          AND ma.analysis_version = ?1
-          AND ma.source_hash = mf.content_hash
-          AND ma.source_size = mf.content_size
-          AND NOT EXISTS (
-              SELECT 1
-              FROM media_analysis_semantic_tone AS ms
-              WHERE ms.file_id = mf.id
-                AND ms.analysis_version = ?2
-                AND ms.source_hash = mf.content_hash
-                AND ms.source_size = mf.content_size
-          )";
-    let total_i64: i64 = sea_orm::sqlx::query_scalar(count_sql)
-        .bind(analysis::CURRENT_ANALYSIS_VERSION)
-        .bind(CURRENT_ANALYSIS_VERSION)
-        .fetch_one(pool)
-        .await?;
-    let total = total_i64.max(0) as usize;
+    let batch_limit = batch_size.max(1) as u64;
+    let total = backfill_pending_files_query().count(main_db).await? as usize;
     if total == 0 {
         return Ok(0);
     }
 
     let vocab = default_vocab();
-    let batch_ids_sql = "\
-        SELECT mf.id
-        FROM media_files AS mf
-        INNER JOIN media_analysis AS ma ON ma.file_id = mf.id
-        WHERE mf.local_available = 1
-          AND mf.id > ?1
-          AND mf.content_hash IS NOT NULL
-          AND TRIM(mf.content_hash) != ''
-          AND mf.content_size IS NOT NULL
-          AND mf.content_size >= 0
-          AND ma.analysis_version = ?2
-          AND ma.source_hash = mf.content_hash
-          AND ma.source_size = mf.content_size
-          AND NOT EXISTS (
-              SELECT 1
-              FROM media_analysis_semantic_tone AS ms
-              WHERE ms.file_id = mf.id
-                AND ms.analysis_version = ?3
-                AND ms.source_hash = mf.content_hash
-                AND ms.source_size = mf.content_size
-          )
-        ORDER BY mf.id ASC
-        LIMIT ?4";
-
     let mut last_file_id = 0_i32;
     let mut processed = 0_usize;
 
@@ -542,12 +571,14 @@ where
             break;
         }
 
-        let batch_ids: Vec<i32> = sea_orm::sqlx::query_scalar(batch_ids_sql)
-            .bind(last_file_id)
-            .bind(analysis::CURRENT_ANALYSIS_VERSION)
-            .bind(CURRENT_ANALYSIS_VERSION)
-            .bind(batch_limit)
-            .fetch_all(pool)
+        let batch_ids: Vec<i32> = backfill_pending_files_query()
+            .filter(media_files::Column::Id.gt(last_file_id))
+            .order_by_asc(media_files::Column::Id)
+            .limit(batch_limit)
+            .select_only()
+            .column(media_files::Column::Id)
+            .into_tuple::<i32>()
+            .all(main_db)
             .await?;
 
         if batch_ids.is_empty() {
@@ -644,26 +675,21 @@ pub async fn list_files_pending_semantic_tone(
     main_db: &MainDbConnection,
     model_sha256: &str,
 ) -> Result<Vec<media_files::Model>> {
-    let sql = "\
-        SELECT mf.*
-        FROM media_files AS mf
-        WHERE mf.local_available = 1
-          AND NOT EXISTS (
-              SELECT 1
-              FROM media_analysis_semantic_tone AS ms
-              WHERE ms.file_id = mf.id
-                AND ms.analysis_version = ?1
-                AND ms.source_hash = mf.content_hash
-                AND ms.source_size = mf.content_size
-                AND ms.model_sha256 = ?2
-          )
-        ORDER BY mf.id ASC";
+    let current_for_model = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(model_sha256))
+        .select_only()
+        .column(media_analysis_semantic_tone::Column::FileId)
+        .into_query();
+
     let files = media_files::Entity::find()
-        .from_raw_sql(Statement::from_sql_and_values(
-            main_db.get_database_backend(),
-            sql,
-            [CURRENT_ANALYSIS_VERSION.into(), model_sha256.into()],
-        ))
+        .filter(media_files::Column::LocalAvailable.eq(true))
+        .filter(media_files::Column::Id.not_in_subquery(current_for_model))
+        .order_by_asc(media_files::Column::Id)
         .all(main_db)
         .await?;
     Ok(files)
@@ -719,16 +745,7 @@ pub async fn analyze_library_semantic_tone(
         }
 
         match analyze_file_semantic_tone_with_vocab(fsio, &full_path, &model, &vocab) {
-            Ok(SemanticToneFilePrediction {
-                bpm,
-                bpm_confidence: bpm_conf,
-                feel_hz,
-                key_id,
-                tones,
-                channels,
-                tags,
-                embedding,
-            }) => {
+            Ok(prediction) => {
                 // Verify the local file size & modified time did not change during analysis.
                 let Ok(meta_after) = fs::metadata(&full_path) else {
                     skipped += 1;
@@ -741,71 +758,17 @@ pub async fn analyze_library_semantic_tone(
                     continue;
                 }
 
-                let emb_blob =
-                    pack_f32_blob(&embedding).map_err(|e| anyhow::anyhow!("blob pack: {e}"))?;
-                let tones_json = serde_json::to_string(&tones)?;
-                let channels_json = serde_json::to_string(&channels)?;
-                let tags_json = serde_json::to_string(&tags)?;
-                let updated_at = Utc::now().to_rfc3339();
-
-                // Conditional upsert: only write if `media_files` still holds the exact
-                // (content_hash, content_size) verified for this run, preventing a stale run
-                // from overwriting a newer scan's analysis row.
-                let sql = "\
-                    INSERT INTO media_analysis_semantic_tone (
-                        file_id, analysis_version, source_hash, source_size, source_uuid,
-                        model_sha256, bpm, bpm_confidence, feel_hz, key_id,
-                        tones_json, channels_json, tags_json,
-                        embedding_dim, embedding_blob, updated_at
-                    )
-                    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
-                    WHERE EXISTS (
-                        SELECT 1 FROM media_files AS mf
-                        WHERE mf.id = ?1
-                          AND mf.content_hash = ?3
-                          AND mf.content_size = ?4
-                    )
-                    ON CONFLICT(file_id, analysis_version) DO UPDATE SET
-                        source_hash = excluded.source_hash,
-                        source_size = excluded.source_size,
-                        source_uuid = excluded.source_uuid,
-                        model_sha256 = excluded.model_sha256,
-                        bpm = excluded.bpm,
-                        bpm_confidence = excluded.bpm_confidence,
-                        feel_hz = excluded.feel_hz,
-                        key_id = excluded.key_id,
-                        tones_json = excluded.tones_json,
-                        channels_json = excluded.channels_json,
-                        tags_json = excluded.tags_json,
-                        embedding_dim = excluded.embedding_dim,
-                        embedding_blob = excluded.embedding_blob,
-                        updated_at = excluded.updated_at";
-
-                let exec_res = main_db
-                    .execute_raw(Statement::from_sql_and_values(
-                        main_db.get_database_backend(),
-                        sql,
-                        [
-                            file.id.into(),
-                            CURRENT_ANALYSIS_VERSION.into(),
-                            content_hash.clone().into(),
-                            content_size.into(),
-                            file.source_uuid.clone().into(),
-                            model.sha256.clone().into(),
-                            bpm.into(),
-                            bpm_conf.into(),
-                            feel_hz.into(),
-                            key_id.into(),
-                            tones_json.into(),
-                            channels_json.into(),
-                            tags_json.into(),
-                            (embedding.len() as i32).into(),
-                            emb_blob.into(),
-                            updated_at.into(),
-                        ],
-                    ))
-                    .await?;
-                if exec_res.rows_affected() > 0 {
+                if upsert_semantic_tone_prediction(
+                    main_db,
+                    file.id,
+                    content_hash,
+                    content_size,
+                    &file.source_uuid,
+                    &model.sha256,
+                    &prediction,
+                )
+                .await?
+                {
                     analyzed += 1;
                 } else {
                     skipped += 1;
@@ -830,55 +793,37 @@ pub async fn analyze_library_semantic_tone(
 pub async fn load_current_semantic_tone_records(
     main_db: &MainDbConnection,
 ) -> Result<Vec<LoadedSemanticToneRecord>> {
-    let pool = main_db.get_sqlite_connection_pool();
-    let sql = "\
-        SELECT
-            ms.file_id, ms.model_sha256, ms.bpm, ms.bpm_confidence, ms.feel_hz, ms.key_id,
-            ms.tones_json, ms.channels_json, ms.tags_json,
-            ms.embedding_dim, ms.embedding_blob
-        FROM media_analysis_semantic_tone AS ms
-        INNER JOIN media_files AS mf ON mf.id = ms.file_id
-        WHERE ms.analysis_version = ?1
-          AND ms.source_hash IS NOT NULL
-          AND ms.source_size IS NOT NULL
-          AND ms.source_hash = mf.content_hash
-          AND ms.source_size = mf.content_size
-        ORDER BY ms.file_id ASC";
-
-    let rows = sea_orm::sqlx::query(sql)
-        .bind(CURRENT_ANALYSIS_VERSION)
-        .fetch_all(pool)
+    let models = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+        .all(main_db)
         .await?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let file_id: i32 = row.try_get(0)?;
-        let model_sha256: String = row.try_get(1)?;
-        let bpm: f64 = row.try_get(2)?;
-        let bpm_confidence: f64 = row.try_get(3)?;
-        let feel_hz: f64 = row.try_get(4)?;
-        let key_id: i32 = row.try_get(5)?;
-        let tones_json: String = row.try_get(6)?;
-        let channels_json: String = row.try_get(7)?;
-        let tags_json: String = row.try_get(8)?;
-        let emb_dim: i32 = row.try_get(9)?;
-        let emb_blob: Vec<u8> = row.try_get(10)?;
-
-        let Ok(embedding) = unpack_f32_blob(&emb_blob, Some(emb_dim.max(0) as usize)) else {
+    let mut out = Vec::with_capacity(models.len());
+    for model in models {
+        let Ok(embedding) = unpack_f32_blob(
+            &model.embedding_blob,
+            Some(usize::try_from(model.embedding_dim).unwrap_or(0)),
+        ) else {
             continue;
         };
-        let tones: HashMap<String, f64> = serde_json::from_str(&tones_json).unwrap_or_default();
+        let tones: HashMap<String, f64> =
+            serde_json::from_str(&model.tones_json).unwrap_or_default();
         let channels: HashMap<String, f64> =
-            serde_json::from_str(&channels_json).unwrap_or_default();
-        let tags: HashMap<String, f64> = serde_json::from_str(&tags_json).unwrap_or_default();
+            serde_json::from_str(&model.channels_json).unwrap_or_default();
+        let tags: HashMap<String, f64> = serde_json::from_str(&model.tags_json).unwrap_or_default();
 
         out.push(LoadedSemanticToneRecord {
-            file_id,
-            model_sha256,
-            bpm,
-            bpm_confidence,
-            feel_hz,
-            key_id,
+            file_id: model.file_id,
+            model_sha256: model.model_sha256,
+            bpm: model.bpm,
+            bpm_confidence: model.bpm_confidence,
+            feel_hz: model.feel_hz,
+            key_id: model.key_id,
             tones,
             channels,
             tags,
@@ -942,25 +887,20 @@ pub async fn recommend_semantic_tone_knn(
 pub async fn list_semantic_tag_frequencies(
     main_db: &MainDbConnection,
 ) -> Result<Vec<(String, String, u32)>> {
-    let pool = main_db.get_sqlite_connection_pool();
-    let sql = "\
-        SELECT ms.tags_json
-        FROM media_analysis_semantic_tone AS ms
-        INNER JOIN media_files AS mf ON mf.id = ms.file_id
-        WHERE ms.analysis_version = ?1
-          AND ms.source_hash IS NOT NULL
-          AND ms.source_size IS NOT NULL
-          AND ms.source_hash = mf.content_hash
-          AND ms.source_size = mf.content_size";
-
-    let rows = sea_orm::sqlx::query(sql)
-        .bind(CURRENT_ANALYSIS_VERSION)
-        .fetch_all(pool)
+    let tag_jsons: Vec<String> = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .select_only()
+        .column(media_analysis_semantic_tone::Column::TagsJson)
+        .into_tuple::<String>()
+        .all(main_db)
         .await?;
 
     let mut counts: HashMap<(String, String), u32> = HashMap::new();
-    for row in rows {
-        let tags_json: String = row.try_get(0)?;
+    for tags_json in tag_jsons {
         let Ok(tags) = serde_json::from_str::<HashMap<String, f64>>(&tags_json) else {
             continue;
         };

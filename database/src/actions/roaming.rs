@@ -6,15 +6,16 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use sea_orm::sqlx::{self, Row};
 use sea_orm::{ColumnTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
-use semantic_tone::{CURRENT_ANALYSIS_VERSION, CalibratedKnn, l2_normalize};
+use semantic_tone::{CalibratedKnn, l2_normalize};
 
 use crate::actions::analysis::{current_analysis_condition, get_centralized_analysis_result};
 use crate::actions::recommendation::get_recommendation_by_parameter;
-use crate::actions::semantic_tone::load_current_semantic_tone_records;
+use crate::actions::semantic_tone::{
+    current_semantic_tone_condition, load_current_semantic_tone_records,
+};
 use crate::connection::{MainDbConnection, RecommendationDbConnection};
-use crate::entities::media_analysis;
+use crate::entities::{audio_artists, media_analysis, media_analysis_semantic_tone, media_files};
 
 /// Default minimum number of intervening tracks before the same artist may repeat.
 pub const DEFAULT_ROAMING_ARTIST_SPACING: usize = 3;
@@ -80,23 +81,20 @@ pub struct RoamingResult {
 
 /// Returns `true` if `main_db` has at least one current verified Semantic Tone record.
 pub async fn has_current_semantic_tone_analysis(main_db: &MainDbConnection) -> Result<bool> {
-    let pool = main_db.get_sqlite_connection_pool();
-    let exists: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 \
-         FROM media_analysis_semantic_tone AS ms \
-         INNER JOIN media_files AS mf ON mf.id = ms.file_id \
-         WHERE ms.analysis_version = ?1 \
-           AND ms.source_hash IS NOT NULL \
-           AND ms.source_size IS NOT NULL \
-           AND ms.source_hash = mf.content_hash \
-           AND ms.source_size = mf.content_size \
-         LIMIT 1",
-    )
-    .bind(CURRENT_ANALYSIS_VERSION)
-    .fetch_optional(pool)
-    .await
-    .context("Failed to check Semantic Tone analysis availability")?;
-    Ok(exists.is_some())
+    let exists = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .select_only()
+        .column(media_analysis_semantic_tone::Column::FileId)
+        .into_tuple::<i32>()
+        .one(main_db)
+        .await
+        .context("Failed to check Semantic Tone analysis availability")?
+        .is_some();
+    Ok(exists)
 }
 
 /// Compute an anchored Semantic 64-D ranking over all verified tracks matching the
@@ -236,33 +234,25 @@ pub async fn load_track_artist_map(
         return Ok(HashMap::new());
     }
 
-    let pool = main_db.get_sqlite_connection_pool();
     let mut map: HashMap<i32, Vec<String>> = HashMap::new();
     const CHUNK_SIZE: usize = 500;
 
     for chunk in unique_ids.chunks(CHUNK_SIZE) {
-        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT mf.id, aa.artist_uuid \
-             FROM media_files AS mf \
-             INNER JOIN music_metadata_audio_artists AS aa \
-               ON aa.track_uuid = mf.source_uuid \
-             WHERE mf.id IN (",
-        );
-        let mut separated = qb.separated(", ");
-        for &id in chunk {
-            separated.push_bind(id);
-        }
-        qb.push(")");
-
-        let rows = qb
-            .build()
-            .fetch_all(pool)
+        let rows: Vec<(i32, String)> = audio_artists::Entity::find()
+            .join(
+                JoinType::InnerJoin,
+                audio_artists::Relation::MediaFiles.def(),
+            )
+            .filter(media_files::Column::Id.is_in(chunk.iter().copied()))
+            .select_only()
+            .column(media_files::Column::Id)
+            .column(audio_artists::Column::ArtistUuid)
+            .into_tuple::<(i32, String)>()
+            .all(main_db)
             .await
             .context("Failed to load track artists for roaming deduplication")?;
 
-        for row in rows {
-            let file_id: i32 = row.try_get(0)?;
-            let artist_uuid: String = row.try_get(1)?;
+        for (file_id, artist_uuid) in rows {
             if !artist_uuid.trim().is_empty() {
                 let entry = map.entry(file_id).or_default();
                 if !entry.contains(&artist_uuid) {
