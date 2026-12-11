@@ -62,10 +62,98 @@ fn has_transparency(img: &DynamicImage) -> bool {
     img.to_rgba8().pixels().any(|p| p[3] < 255)
 }
 
+fn is_complete_rgb_or_gray_jpeg(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false;
+    }
+
+    let mut pos = 2;
+    let mut saw_valid_sof = false;
+
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return false;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+
+        let marker = bytes[pos];
+        pos += 1;
+
+        match marker {
+            // Standalone markers without a length field.
+            0x01 | 0xD0..=0xD7 => continue,
+            // EOI before any SOS means no image scan data.
+            0xD9 => return false,
+            _ => {}
+        }
+
+        if pos + 2 > bytes.len() {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return false;
+        }
+        let seg_payload = &bytes[pos + 2..pos + seg_len];
+        let seg_end = pos + seg_len;
+
+        match marker {
+            // Start of Frame markers (baseline, extended, progressive, lossless, etc.).
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                if seg_payload.len() < 6 {
+                    return false;
+                }
+                let components = seg_payload[5];
+                if components != 1 && components != 3 {
+                    return false;
+                }
+                saw_valid_sof = true;
+            }
+            // Start of Scan: verify a real EOI marker exists after the scan header.
+            // Literal 0xFF bytes inside entropy-coded scans are stuffed as 0xFF 0x00,
+            // so 0xFF 0xD9 can only appear as a genuine EOI marker.
+            0xDA => {
+                return saw_valid_sof
+                    && bytes[seg_end..]
+                        .windows(2)
+                        .any(|window| window == [0xFF, 0xD9]);
+            }
+            _ => {}
+        }
+
+        pos = seg_end;
+    }
+
+    false
+}
+
+/// Returns whether `bytes` are already in a well-formed, Flutter/Skia-safe
+/// image format that can be preserved without re-encoding.
+///
+/// Forces re-encoding for:
+/// - Formats Skia does not universally decode (for example, BMP, TIFF, TGA, QOI).
+/// - Truncated JPEGs missing the `0xFF 0xD9` End-of-Image marker (such as ID3v2
+///   APIC frames with an off-by-two length), which Rust's lenient JPEG decoder
+///   accepts but Flutter's Skia codec rejects.
+/// - 4-component (CMYK / YCCK) JPEGs.
+fn is_flutter_safe_encoded(bytes: &[u8]) -> bool {
+    match image::guess_format(bytes) {
+        Ok(ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif) => true,
+        Ok(ImageFormat::Jpeg) => is_complete_rgb_or_gray_jpeg(bytes),
+        _ => false,
+    }
+}
+
 fn normalize_decoded_cover(img: &DynamicImage, original: Vec<u8>) -> Result<Vec<u8>> {
     let (width, height) = img.dimensions();
     let needs_resize = width > MAX_COVER_ART_DIMENSION || height > MAX_COVER_ART_DIMENSION;
-    if !needs_resize && original.len() <= COVER_ART_REENCODE_BYTES {
+    let must_reencode = !is_flutter_safe_encoded(&original);
+    if !needs_resize && !must_reencode && original.len() <= COVER_ART_REENCODE_BYTES {
         return Ok(original);
     }
 
@@ -90,17 +178,18 @@ fn normalize_decoded_cover(img: &DynamicImage, original: Vec<u8>) -> Result<Vec<
         encoder.encode_image(&rgb)?;
     }
 
-    if !needs_resize && encoded.len() >= original.len() {
+    if !needs_resize && !must_reencode && encoded.len() >= original.len() {
         return Ok(original);
     }
 
     Ok(encoded)
 }
 
-/// Resize and re-encode oversized cover art bytes for storage and rendering.
+/// Resize and re-encode oversized, non-standard, or malformed cover art bytes
+/// for storage and rendering.
 ///
-/// Images already within [`MAX_COVER_ART_DIMENSION`] and
-/// [`COVER_ART_REENCODE_BYTES`] are returned untouched.
+/// Well-formed Flutter-safe images already within [`MAX_COVER_ART_DIMENSION`]
+/// and [`COVER_ART_REENCODE_BYTES`] are returned untouched.
 pub fn normalize_cover_art_bytes(data: Vec<u8>) -> Result<Vec<u8>> {
     anyhow::ensure!(!data.is_empty(), "empty artwork");
     let img = image::load_from_memory(&data)?;
@@ -337,5 +426,62 @@ mod inspection_tests {
         assert_eq!(decoded.dimensions(), (1024, 1024));
         assert!(cover.data.starts_with(&[0x89, b'P', b'N', b'G']));
         assert!(has_transparency(&decoded));
+    }
+
+    #[test]
+    fn truncated_small_jpeg_missing_eoi_is_reencoded_with_eoi() {
+        let img = RgbImage::from_fn(256, 256, |x, y| Rgb([x as u8, y as u8, 128]));
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 85)
+            .encode_image(&img)
+            .unwrap();
+        assert!(jpeg_bytes.len() < COVER_ART_REENCODE_BYTES);
+        assert!(jpeg_bytes.ends_with(&[0xFF, 0xD9]));
+
+        let mut truncated = jpeg_bytes;
+        truncated.truncate(truncated.len() - 2);
+        assert!(!is_flutter_safe_encoded(&truncated));
+
+        let cover = cover_from_bytes(truncated).unwrap();
+        assert!(cover.data.starts_with(&[0xFF, 0xD8]));
+        assert!(cover.data.ends_with(&[0xFF, 0xD9]));
+        assert!(is_flutter_safe_encoded(&cover.data));
+        let decoded = image::load_from_memory(&cover.data).unwrap();
+        assert_eq!(decoded.dimensions(), (256, 256));
+    }
+
+    #[test]
+    fn non_skia_format_small_cover_is_reencoded_to_jpeg() {
+        let img = RgbImage::from_fn(64, 64, |x, y| Rgb([(x * 4) as u8, (y * 4) as u8, 96]));
+        let mut bmp_bytes = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut bmp_bytes), ImageFormat::Bmp)
+            .unwrap();
+        assert!(bmp_bytes.len() < COVER_ART_REENCODE_BYTES);
+        assert!(!is_flutter_safe_encoded(&bmp_bytes));
+
+        let cover = cover_from_bytes(bmp_bytes).unwrap();
+        assert!(cover.data.starts_with(&[0xFF, 0xD8]));
+        assert!(cover.data.ends_with(&[0xFF, 0xD9]));
+        assert!(is_flutter_safe_encoded(&cover.data));
+    }
+
+    #[test]
+    fn cmyk_jpeg_header_is_rejected_as_not_flutter_safe() {
+        // Minimal synthetic JPEG header with SOF0 claiming 4 components (CMYK).
+        let cmyk_jpeg = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x14, // SOF0, len = 20
+            0x08, // 8-bit precision
+            0x00, 0x01, 0x00, 0x01, // 1x1
+            0x04, // 4 components (CMYK)
+            0x01, 0x11, 0x00, // C
+            0x02, 0x11, 0x00, // M
+            0x03, 0x11, 0x00, // Y
+            0x04, 0x11, 0x00, // K
+            0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, // SOS
+            0xFF, 0xD9, // EOI
+        ];
+        assert!(!is_complete_rgb_or_gray_jpeg(&cmyk_jpeg));
     }
 }

@@ -93,6 +93,13 @@ class _CoverArtState extends State<CoverArt> {
         : null;
   }
 
+  Widget _buildFallback() {
+    final size = widget.size ?? double.infinity;
+    return widget.hint == null
+        ? EmptyCoverArt(size: size, index: widget.hash)
+        : FancyCover(size: size, texts: widget.hint!);
+  }
+
   @override
   Widget build(BuildContext context) {
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
@@ -114,15 +121,7 @@ class _CoverArtState extends State<CoverArt> {
 
     final path = widget.path;
     if (path == null || path.isEmpty) {
-      return widget.hint == null
-          ? EmptyCoverArt(
-              size: widget.size ?? double.infinity,
-              index: widget.hash,
-            )
-          : FancyCover(
-              size: widget.size ?? double.infinity,
-              texts: widget.hint!,
-            );
+      return _buildFallback();
     }
 
     // Local paths need no remote fetch: render Image.file synchronously to
@@ -135,6 +134,7 @@ class _CoverArtState extends State<CoverArt> {
         fit: BoxFit.cover,
         cacheHeight: cachedSize,
         filterQuality: FilterQuality.medium,
+        errorBuilder: (_, _, _) => _buildFallback(),
       );
     }
 
@@ -149,11 +149,7 @@ class _CoverArtState extends State<CoverArt> {
         }
 
         if (snapshot.hasError || !snapshot.hasData) {
-          // If there's an error, show empty cover art
-          return EmptyCoverArt(
-            size: widget.size ?? double.infinity,
-            index: widget.hash,
-          );
+          return _buildFallback();
         }
 
         final processedPath = snapshot.data!;
@@ -166,6 +162,7 @@ class _CoverArtState extends State<CoverArt> {
           fit: BoxFit.cover,
           cacheHeight: cachedSize,
           filterQuality: FilterQuality.medium,
+          errorBuilder: (_, _, _) => _buildFallback(),
         );
       },
     );
