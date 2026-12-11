@@ -102,16 +102,20 @@ If a feature or refactor landed before `<prev_tag>` (for example, check with `gi
 
 Follow the established style in `assets/source/linux/rune.metainfo.xml` (refined in `v2.0.0-alpha.17` and `v2.0.0-alpha.18`+):
 
-1. **Use only `[Features]`, `[Bugs]`, and `[Security]`**
-   - Historically, `rune.metainfo.xml` uses `Features`, `Bugs`, and (when applicable) `Security`.
-   - User-visible performance improvements are placed under `[Features]`; internal-only refactors, CI/test stabilization, or test-only PRs are either omitted or briefly grouped under `[Bugs]` if relevant to contributors/packagers.
+1. **Write for end users, not developers**
+   - Describe user-visible features, improvements, and bug fixes in plain, user-facing language.
+   - Do **not** disclose internal implementation details (such as internal algorithms, data structures, database schemas or migrations, worker threads, shader or rendering internals, SDK/framework version bumps, or compiler/build-only warnings).
 
-2. **Direct, verb-first, single-topic sentences**
+2. **Use only `[Features]`, `[Bugs]`, and `[Security]`**
+   - Historically, `rune.metainfo.xml` uses `Features`, `Bugs`, and (when applicable) `Security`.
+   - User-visible performance improvements are placed under `[Features]`; omit internal-only refactors, CI/test stabilization, and test-only PRs.
+
+3. **Direct, verb-first, single-topic sentences**
    - Start each item with an imperative/base verb (e.g., `Add ...`, `Support ...`, `Fix ...`, `Accelerate ...`, `Replace ...`).
    - Do **not** use `Topic: description` prefixes.
    - Keep each bullet concise and focused on one coherent topic (or tightly related fixes in the same subsystem).
 
-3. **PR and Contributor Attribution**
+4. **PR and Contributor Attribution**
    - **Single PR**: append `by @<github_handle> in https://github.com/Losses/rune/pull/<number>.`
    - **Grouped multi-PR item**: list each contributor with their own PR numbers:
      `by @UserA (#101, #102), @UserB (#103).`
@@ -119,7 +123,7 @@ Follow the established style in `assets/source/linux/rune.metainfo.xml` (refined
    - **Do not** add a separate `New Contributors` section.
    - Verify exact GitHub usernames from `gh pr list` (git author names can differ from GitHub handles).
 
-4. **Example `RELEASE_NOTES.txt`**
+5. **Example `RELEASE_NOTES.txt`**
    ```text
    [Features]
    - Index artist, album, ISRC, catalog number, subtitle, label, and genre metadata in the FTS5 search index.
