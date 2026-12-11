@@ -43,14 +43,14 @@ void main() {
     );
 
     expect(find.text('Offline'), findsOneWidget);
-    expect(find.text('This device has not approved access.'), findsOneWidget);
-    expect(find.text("This device cannot be controlled."), findsOneWidget);
-    expect(find.text("Cannot play My Music."), findsOneWidget);
+    expect(find.text('This device hasn\'t approved access.'), findsOneWidget);
+    expect(find.text("You can't control this device."), findsOneWidget);
+    expect(find.text("Can't play My Music."), findsOneWidget);
     await tester.tap(find.text('offline'));
     await tester.pumpAndSettle();
     final playButton = tester.widget<Button>(
       find
-          .ancestor(of: find.text('Play On'), matching: find.byType(Button))
+          .ancestor(of: find.text('Play on'), matching: find.byType(Button))
           .first,
     );
     expect(playButton.onPressed, isNull);
@@ -127,18 +127,18 @@ void main() {
       ),
     );
     expect(
-      find.text('This is not available right now.: offline'),
+      find.text("This action isn't available.: offline"),
       findsOneWidget,
     );
     await tester.tap(find.text('Retry'));
     await tester.pumpAndSettle();
     expect(loads, 2);
-    await tester.tap(find.text('This Device'));
+    await tester.tap(find.text('This device'));
     await tester.pumpAndSettle();
     await _tapPlayAction(tester);
     await tester.pumpAndSettle();
     expect(handedOffToThisDevice, isTrue);
-    expect(find.text('Play On'), findsNothing);
+    expect(find.text('Play on'), findsNothing);
   });
 
   test(
@@ -190,14 +190,14 @@ void main() {
       },
     );
 
-    expect(find.text('This Device'), findsNothing);
+    expect(find.text('This device'), findsNothing);
     expect(requestedLibraries, ['library-h']);
     await tester.tap(find.text('Bedroom'));
     await tester.pumpAndSettle();
     await _tapPlayAction(tester);
     await tester.pumpAndSettle();
     expect(castTarget, const CastTarget(fingerprint: 'fp-b', attach: true));
-    expect(find.text('Play On'), findsNothing);
+    expect(find.text('Play on'), findsNothing);
   });
 
   testWidgets('partial cast shows the number of tracks left out', (
@@ -215,10 +215,10 @@ void main() {
     await _tapPlayAction(tester);
     await tester.pumpAndSettle();
     expect(
-      find.text('2 tracks are not on Bedroom yet and were not added.'),
+      find.text("2 tracks aren't on Bedroom yet and weren't added."),
       findsOneWidget,
     );
-    expect(find.text('Play On'), findsNWidgets(2));
+    expect(find.text('Play on'), findsNWidgets(2));
   });
 
   testWidgets('typed cast failures name the renderer and blocked library', (
@@ -245,8 +245,8 @@ void main() {
     await tester.pumpAndSettle();
     await _tapPlayAction(tester);
     await tester.pumpAndSettle();
-    expect(find.text("Bedroom cannot play My Music."), findsOneWidget);
-    expect(find.text('Play On'), findsNWidgets(2));
+    expect(find.text("Bedroom can't play My Music."), findsOneWidget);
+    expect(find.text('Play on'), findsNWidgets(2));
   });
 
   testWidgets('cast failures without a cause surface the hub detail', (
@@ -270,7 +270,7 @@ void main() {
     await _tapPlayAction(tester);
     await tester.pumpAndSettle();
     expect(
-      find.text('This device is not allowed to do that.: denied'),
+      find.text("This device isn't allowed to do that.: denied"),
       findsOneWidget,
     );
   });
@@ -285,7 +285,7 @@ void main() {
       await tester.tap(find.text('Bedroom'));
       await tester.pumpAndSettle();
       expect(find.byType(SettingsTileTitle), findsNWidgets(2));
-      expect(find.text('Play On'), findsNWidgets(2));
+      expect(find.text('Play on'), findsNWidgets(2));
       expect(find.text('Close'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
@@ -299,7 +299,7 @@ void main() {
       );
       expect(find.byType(ContentDialog), findsOneWidget);
       expect(
-        find.text('This is not available right now.: offline'),
+        find.text("This action isn't available.: offline"),
         findsOneWidget,
       );
       expect(find.text('Retry'), findsOneWidget);
@@ -332,8 +332,8 @@ void main() {
     await tester.pumpAndSettle();
     await _tapPlayAction(tester);
     await tester.pumpAndSettle();
-    expect(find.text("Bedroom cannot play My Music."), findsOneWidget);
-    expect(find.text('Play On'), findsNWidgets(2));
+    expect(find.text("Bedroom can't play My Music."), findsOneWidget);
+    expect(find.text('Play on'), findsNWidgets(2));
   });
 
   testWidgets('Close cancels the pending handoff once and allows a retry', (
@@ -491,7 +491,7 @@ Future<void> _openQueue(
 Future<void> _tapPlayAction(WidgetTester tester) async {
   await tester.tap(
     find
-        .ancestor(of: find.text('Play On').last, matching: find.byType(Button))
+        .ancestor(of: find.text('Play on').last, matching: find.byType(Button))
         .first,
   );
 }

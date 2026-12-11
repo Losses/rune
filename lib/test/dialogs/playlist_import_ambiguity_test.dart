@@ -41,7 +41,7 @@ void main() {
     );
 
     expect(find.byType(ContentDialog), findsOneWidget);
-    expect(find.text('Partially Successful'), findsOneWidget);
+    expect(find.text('Partially successful'), findsOneWidget);
     expect(
       find.textContaining('some entries matched multiple files'),
       findsOneWidget,

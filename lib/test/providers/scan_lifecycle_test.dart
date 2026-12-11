@@ -238,7 +238,7 @@ void main() {
     );
     await tester.pump();
     expect(
-      find.text('Scanning: This is not available right now.'),
+      find.text("Scanning...: This action isn't available."),
       findsOneWidget,
     );
     expect(find.byType(FilledButton), findsOneWidget);
@@ -400,7 +400,7 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(find.textContaining('reconciling library'), findsOneWidget);
+    expect(find.textContaining('updating library...'), findsOneWidget);
     expect(find.textContaining('tracks found'), findsNothing);
     expect(find.textContaining('album covers collected'), findsNothing);
     await tester.pumpWidget(const SizedBox());

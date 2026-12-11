@@ -25,7 +25,7 @@ void main() {
     PlaylistUnavailableReason.accessRevoked: 'Access was revoked.',
     PlaylistUnavailableReason.libraryUnavailable: 'Library is unavailable.',
     PlaylistUnavailableReason.sourceUnreachable: 'Source is unreachable.',
-    PlaylistUnavailableReason.unreadable: 'Audio cannot be read.',
+    PlaylistUnavailableReason.unreadable: 'Can\'t read audio.',
   };
 
   Future<void> pumpItem(

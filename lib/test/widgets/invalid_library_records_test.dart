@@ -141,7 +141,7 @@ void main() {
     );
     await tester.pump();
     expect(find.text('Broken library'), findsOneWidget);
-    expect(find.text("This library's settings can't be read."), findsOneWidget);
+    expect(find.text("Can't read this library's settings."), findsOneWidget);
 
     final row = find.ancestor(
       of: find.text('Broken library'),

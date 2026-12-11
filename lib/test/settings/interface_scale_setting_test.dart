@@ -101,7 +101,7 @@ void main() {
     );
     setting.onChanged!(125);
     await tester.pumpAndSettle();
-    expect(find.text('Could not save interface scale'), findsOneWidget);
+    expect(find.text('Couldn\'t save interface scale.'), findsOneWidget);
     expect(find.textContaining('storage failed'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());

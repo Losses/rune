@@ -29,7 +29,7 @@ void main() {
         ),
         s,
       ),
-      'My Device',
+      'My device',
     );
     expect(deviceAccessSummary(grants(), s), 'Guest');
     expect(
@@ -112,7 +112,7 @@ void main() {
         isControlling: true,
         strings: s,
       ),
-      'Controlling Now',
+      'Controlling now',
     );
     expect(
       deviceRowSubtitle(

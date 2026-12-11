@@ -558,11 +558,10 @@ void main() {
         find.text(
           '${_strings.appleMusicSyncLocalOnlyIntro}\n'
           '\n'
-          '2 songs you removed from playlists in Rune are still on Apple '
+          '2 tracks you removed from playlists in Rune are still on Apple '
           'Music.\n'
-          '1 playlist you renamed in Rune keeps its old name on Apple Music.\n'
-          '4 items could not be synced and will be tried again at the next '
-          'sync.',
+          '1 playlist you renamed in Rune keeps its previous name on Apple Music.\n'
+          "Rune couldn't sync 4 items and will try again on the next sync.",
         ),
       ),
       findsOneWidget,

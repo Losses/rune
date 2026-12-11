@@ -113,7 +113,7 @@ void main() {
 
       expect(find.text(_strings.onlineLyrics), findsOneWidget);
       expect(find.text(_strings.onlineLyricsSubtitle), findsOneWidget);
-      expect(_strings.onlineLyrics, 'Online Lyrics');
+      expect(_strings.onlineLyrics, 'Online lyrics');
       expect(_strings.onlineLyricsSubtitle, contains('LRCLIB'));
       expect(_strings.onlineLyricsSubtitle.endsWith('.'), isTrue);
       expect(_switchChecked(tester), isFalse);

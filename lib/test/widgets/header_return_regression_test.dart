@@ -413,8 +413,8 @@ void main() {
   );
 
   for (final (label, route) in [
-    ('Go to Album', '/albums/detail'),
-    ('Go to Artist', '/artists/detail'),
+    ('Go to album', '/albums/detail'),
+    ('Go to artist', '/artists/detail'),
   ]) {
     testWidgets(
       'a page opened from a context menu item over search, as $label does, '
@@ -487,7 +487,7 @@ void main() {
       expect(_title(tester).text, 'EGOIST');
       // Latest Release opens one album and so has no link, as the library's
       // row has only its lists.
-      expect(_titles(tester), ['Albums', 'Singles & EPs', 'Appears On']);
+      expect(_titles(tester), ['Albums', 'Singles & EPs', 'Appears on']);
       expect(_selected(tester), [true, false, false]);
 
       // Another section of albums: the page is built again with it, and the
@@ -512,7 +512,7 @@ void main() {
       await tester.tap(find.byWidget(_row(tester)[2]));
       await tester.pumpAndSettle();
       expect($router.path, '/artists/section');
-      expect(getArtistSectionParameter()!.title, 'Appears On');
+      expect(getArtistSectionParameter()!.title, 'Appears on');
       expect(_selected(tester), [false, false, true]);
 
       _title(tester).onPressed();

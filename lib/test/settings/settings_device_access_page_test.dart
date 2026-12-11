@@ -95,19 +95,19 @@ void main() {
 
   for (final (choice, from, connection, sync) in [
     (
-      'Not Shared',
+      'Not shared',
       (DeviceConnectionLevel.view, DeviceSyncLevel.pull),
       DeviceConnectionLevel.none,
       DeviceSyncLevel.none,
     ),
     (
-      'Read Only',
+      'Read only',
       (DeviceConnectionLevel.none, DeviceSyncLevel.none),
       DeviceConnectionLevel.view,
       DeviceSyncLevel.pull,
     ),
     (
-      'Read and Write',
+      'Read and write',
       (DeviceConnectionLevel.view, DeviceSyncLevel.pull),
       DeviceConnectionLevel.viewEdit,
       DeviceSyncLevel.pullPush,
@@ -197,7 +197,7 @@ void main() {
 
     await tester.tap(oneChoice);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Read Only').last);
+    await tester.tap(find.text('Read only').last);
     await tester.pumpAndSettle();
     expect(saved, hasLength(1));
   });
@@ -236,7 +236,7 @@ void main() {
                 ),
                 strings,
               ),
-              'My Device',
+              'My device',
             );
             return const SizedBox();
           },
@@ -293,7 +293,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.pump(const Duration(seconds: 1));
 
-      expect(find.text('Not Shared'), findsOneWidget);
+      expect(find.text('Not shared'), findsOneWidget);
       expect(find.text('Custom'), findsOneWidget);
       expect(saved, isEmpty);
     },

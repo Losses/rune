@@ -149,7 +149,7 @@ Future<void> _openDeviceStep(
   );
   await tester.tap(find.text('Open guide'));
   await tester.pumpAndSettle();
-  await tester.tap(find.text('Rune Device'));
+  await tester.tap(find.text('Rune device'));
   await tester.pumpAndSettle();
   await tester.tap(find.text('Confirm'));
   await tester.pumpAndSettle();
@@ -188,7 +188,7 @@ void main() {
       expect(find.text('Bedroom'), findsOneWidget);
       expect(find.text('Kitchen'), findsNothing);
       expect(find.text('Garage'), findsNothing);
-      expect(find.text('Search Neighbors'), findsOneWidget);
+      expect(find.text('Search neighbors'), findsOneWidget);
       await tester.pump(const Duration(seconds: 1));
     },
   );
@@ -206,7 +206,7 @@ void main() {
       );
       expect(find.text('Bedroom'), findsNothing);
 
-      await tester.tap(find.text('Search Neighbors'));
+      await tester.tap(find.text('Search neighbors'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Confirm'));
       await tester.pumpAndSettle();
@@ -278,13 +278,13 @@ void main() {
     );
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Rune Device'));
+    await tester.tap(find.text('Rune device'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Search Neighbors'), findsOneWidget);
-    expect(find.text('Add Neighbor Manually'), findsOneWidget);
+    expect(find.text('Search neighbors'), findsOneWidget);
+    expect(find.text('Add manually'), findsOneWidget);
     expect(find.text('Bedroom'), findsOneWidget);
     expect(find.text('Cancel'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
@@ -317,16 +317,16 @@ void main() {
       );
       await tester.tap(find.text('Open guide'));
       await tester.pumpAndSettle();
-      expect(find.text('Local Folder'), findsOneWidget);
-      expect(find.text('Rune Device'), findsOneWidget);
+      expect(find.text('Local folder'), findsOneWidget);
+      expect(find.text('Rune device'), findsOneWidget);
       expect(find.text('WebDAV'), findsOneWidget);
       expect(find.text('S3'), findsOneWidget);
       expect(find.text('Subsonic'), findsOneWidget);
       expect(find.byType(ListTile), findsNWidgets(5));
       // Sources added later stay below the original two rows.
       final rows = [
-        'Local Folder',
-        'Rune Device',
+        'Local folder',
+        'Rune device',
         'WebDAV',
         'S3',
         'Subsonic',
@@ -336,21 +336,21 @@ void main() {
       }
       expect(find.text('Confirm'), findsNothing);
 
-      await tester.tap(find.text('Local Folder'));
+      await tester.tap(find.text('Local folder'));
       await tester.pumpAndSettle();
       expect(find.text('Confirm'), findsOneWidget);
       await tester.tap(find.text('Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Library Setup'), findsOneWidget);
+      expect(find.text('Library setup'), findsOneWidget);
 
       await tester.tap(find.text('Back'));
       await tester.pumpAndSettle();
-      expect(find.text('Local Folder'), findsOneWidget);
-      expect(find.text('Rune Device'), findsOneWidget);
+      expect(find.text('Local folder'), findsOneWidget);
+      expect(find.text('Rune device'), findsOneWidget);
       expect(find.text('Back'), findsNothing);
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
-      expect(find.text('Local Folder'), findsNothing);
+      expect(find.text('Local folder'), findsNothing);
     },
   );
 
@@ -426,14 +426,14 @@ void main() {
       );
       await tester.tap(find.text('Open guide'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Local Folder'));
+      await tester.tap(find.text('Local folder'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Library Setup'), findsOneWidget);
+      expect(find.text('Library setup'), findsOneWidget);
       expect(find.text('In the cloud'), findsOneWidget);
       expect(
-        find.text('We will store your index in the configuration directory.'),
+        find.text('Store the library index in Rune\'s local app data folder.'),
         findsOneWidget,
       );
       // One tap chooses, as in the Library Setup dialog.
@@ -488,11 +488,11 @@ void main() {
     );
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Local Folder'));
+    await tester.tap(find.text('Local folder'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    expect(find.text('Library Setup'), findsNothing);
+    expect(find.text('Library setup'), findsNothing);
     expect(modes, [null]);
     expect(steps, ['bookmark /picked/music', 'open record-1']);
     expect(scans, isEmpty);
@@ -529,13 +529,13 @@ void main() {
     );
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Local Folder'));
+    await tester.tap(find.text('Local folder'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    expect(find.text('Unable to Open Library'), findsOneWidget);
+    expect(find.text('Unable to open library'), findsOneWidget);
     expect(
-      find.text('This is not available right now.: library folder unavailable'),
+      find.text("This action isn't available.: library folder unavailable"),
       findsOneWidget,
     );
   });
@@ -570,11 +570,11 @@ void main() {
     );
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Local Folder'));
+    await tester.tap(find.text('Local folder'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    expect(find.text('Unable to Open Library'), findsOneWidget);
+    expect(find.text('Unable to open library'), findsOneWidget);
     expect(find.textContaining('TimeoutException'), findsOneWidget);
   });
 
@@ -616,15 +616,15 @@ void main() {
     );
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Rune Device'));
+    await tester.tap(find.text('Rune device'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Search Neighbors'));
+    await tester.tap(find.text('Search neighbors'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Add Neighbor Manually'));
+    await tester.tap(find.text('Add manually'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
@@ -654,7 +654,7 @@ void main() {
     const libraries = [
       PeerLibrary(
         libraryId: 'read-only',
-        alias: 'Read Only',
+        alias: 'Read only',
         added: false,
         connection: DeviceConnectionLevel.view,
         sync: DeviceSyncLevel.pull,
@@ -670,7 +670,7 @@ void main() {
       ),
       PeerLibrary(
         libraryId: 'hidden',
-        alias: 'Not Shared',
+        alias: 'Not shared',
         added: false,
         connection: DeviceConnectionLevel.none,
         sync: DeviceSyncLevel.none,
@@ -700,7 +700,7 @@ void main() {
     );
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Rune Device'));
+    await tester.tap(find.text('Rune device'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
@@ -709,32 +709,32 @@ void main() {
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Read Only').first);
+    await tester.tap(find.text('Read only').first);
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    expect(find.text('No Playback Control'), findsWidgets);
+    expect(find.text('No playback control'), findsWidgets);
     expect(find.text('How do you want to use it?'), findsOneWidget);
-    await tester.tap(find.text('Sync to This Device'));
+    await tester.tap(find.text('Sync to this device'));
     await tester.pumpAndSettle();
     expect(
       tester.widget<Button>(find.widgetWithText(Button, 'Confirm')).onPressed,
       isNotNull,
     );
-    await tester.tap(find.text('Control Playback'));
+    await tester.tap(find.text('Control playback'));
     await tester.pumpAndSettle();
-    expect(find.text('No Playback Control'), findsWidgets);
+    expect(find.text('No playback control'), findsWidgets);
     expect(
       tester.widget<Button>(find.widgetWithText(Button, 'Confirm')).onPressed,
       isNull,
     );
     await tester.tap(find.text('Back'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Not Shared').first);
+    await tester.tap(find.text('Not shared').first);
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Sync to This Device'));
+    await tester.tap(find.text('Sync to this device'));
     await tester.pumpAndSettle();
     expect(
       tester.widget<Button>(find.widgetWithText(Button, 'Confirm')).onPressed,
@@ -802,7 +802,7 @@ void main() {
     );
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Rune Device'));
+    await tester.tap(find.text('Rune device'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
@@ -814,7 +814,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Sync to This Device'));
+    await tester.tap(find.text('Sync to this device'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
@@ -884,7 +884,7 @@ void main() {
     );
     await tester.tap(find.text('Open guide'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Rune Device'));
+    await tester.tap(find.text('Rune device'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
@@ -896,7 +896,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Control Playback'));
+    await tester.tap(find.text('Control playback'));
     await tester.pumpAndSettle();
     expect(
       tester.widget<Button>(find.widgetWithText(Button, 'Confirm')).onPressed,
@@ -970,7 +970,7 @@ void main() {
       );
       await tester.tap(find.text('Open guide'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Rune Device'));
+      await tester.tap(find.text('Rune device'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Confirm'));
       await tester.pumpAndSettle();
@@ -1148,7 +1148,7 @@ void main() {
       );
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Where should Rune store your index?'), findsOneWidget);
+      expect(find.text('Where do you want Rune to store your index?'), findsOneWidget);
       await tester.tap(find.text('On this device'));
       await tester.pumpAndSettle();
       expect(
@@ -1300,7 +1300,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Where should Rune store your index?'), findsNothing);
+      expect(find.text('Where do you want Rune to store your index?'), findsNothing);
       expect(find.text('In the shared folder'), findsNothing);
       expect(find.text('On this device'), findsNothing);
       expect(choices, [ShareDataChoice.thisDeviceOnly]);
@@ -1359,7 +1359,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Where should Rune store your index?'), findsOneWidget);
+      expect(find.text('Where do you want Rune to store your index?'), findsOneWidget);
       await tester.tap(find.text('In the shared folder'));
       await tester.pumpAndSettle();
       expect(choices, [ShareDataChoice.keepInShare]);
@@ -1425,15 +1425,15 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    expect(find.text('Play on This Device'), findsOneWidget);
+    expect(find.text('Play on this device'), findsOneWidget);
     expect(find.text('How do you want to use it?'), findsOneWidget);
-    expect(find.text("Control the Server's Player"), findsOneWidget);
+    expect(find.text("Control the server's player"), findsOneWidget);
     await tester.tap(find.text('Back'));
     await tester.pumpAndSettle();
     expect(find.text('https://music.example.test'), findsOneWidget);
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text("Control the Server's Player"));
+    await tester.tap(find.text("Control the server's player"));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
@@ -1503,17 +1503,17 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text("Control the Server's Player"));
+    await tester.tap(find.text("Control the server's player"));
     await tester.pumpAndSettle();
     expect(
-      find.text('Your account is not allowed to do this.'),
+      find.text('Your account isn\'t allowed to do this.'),
       findsOneWidget,
     );
     expect(
       tester.widget<Button>(find.widgetWithText(Button, 'Confirm')).onPressed,
       isNull,
     );
-    await tester.tap(find.text('Play on This Device'));
+    await tester.tap(find.text('Play on this device'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
@@ -1659,7 +1659,7 @@ void main() {
                                 opened.add(recordId),
                           ),
                         ),
-                        child: const Text('Add Library'),
+                        child: const Text('Add library'),
                       ),
               );
             },
@@ -1667,7 +1667,7 @@ void main() {
         ),
       );
 
-      await tester.tap(find.text('Add Library'));
+      await tester.tap(find.text('Add library'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Subsonic'));
       await tester.pumpAndSettle();
@@ -1683,14 +1683,14 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Play on This Device'));
+      await tester.tap(find.text('Play on this device'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
 
       expect(opened, ['subsonic-1']);
       expect(find.text('Library Home'), findsOneWidget);
-      expect(find.text('Add Library'), findsNothing);
+      expect(find.text('Add library'), findsNothing);
       expect(rootRoutes, ['/', '/library']);
       expect(rootObserver.replaced, [('/', '/library')]);
       expect(rootNavigatorKey.currentState!.canPop(), isFalse);
@@ -1793,7 +1793,7 @@ void main() {
                                       opened.add(recordId),
                                 ),
                               ),
-                              child: const Text('Add Library'),
+                              child: const Text('Add library'),
                             ),
                     );
                   },
@@ -1804,7 +1804,7 @@ void main() {
         ),
       );
 
-      await tester.tap(find.text('Add Library'));
+      await tester.tap(find.text('Add library'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Subsonic'));
       await tester.pumpAndSettle();
@@ -1820,7 +1820,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Play on This Device'));
+      await tester.tap(find.text('Play on this device'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
@@ -1904,7 +1904,7 @@ void main() {
                                 ),
                           ),
                         ),
-                        child: const Text('Add Library'),
+                        child: const Text('Add library'),
                       ),
               );
             },
@@ -1912,7 +1912,7 @@ void main() {
         ),
       );
 
-      await tester.tap(find.text('Add Library'));
+      await tester.tap(find.text('Add library'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Subsonic'));
       await tester.pumpAndSettle();
@@ -2018,7 +2018,7 @@ void main() {
                             openRecord: (_) => openCompleter.future,
                           ),
                         ),
-                        child: const Text('Add Library'),
+                        child: const Text('Add library'),
                       ),
               );
             },
@@ -2026,7 +2026,7 @@ void main() {
         ),
       );
 
-      await tester.tap(find.text('Add Library'));
+      await tester.tap(find.text('Add library'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Subsonic'));
       await tester.pumpAndSettle();
@@ -2042,7 +2042,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Play on This Device'));
+      await tester.tap(find.text('Play on this device'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pump();
@@ -2053,7 +2053,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Library Home'), findsNothing);
-      expect(find.text('Add Library'), findsOneWidget);
+      expect(find.text('Add library'), findsOneWidget);
       expect(rootRoutes, ['/']);
       expect($router.path, '/');
     },

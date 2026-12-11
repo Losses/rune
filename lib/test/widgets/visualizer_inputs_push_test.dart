@@ -47,7 +47,7 @@ const _scenes = VisualizerScenesChanged(
       inputs: VisualizerSceneInputs.spectrum,
     ),
     VisualizerPresetEntry(
-      name: 'Cover Wall',
+      name: 'Cover wall',
       path: kCoverWallScenePath,
       group: '',
       builtin: false,
@@ -149,19 +149,19 @@ void main() {
         (checkbox.content as Text).data!,
     ];
 
-    expect(rows(), ['Cover Wall', 'Chart', 'Spectrum']);
+    expect(rows(), ['Cover wall', 'Chart', 'Spectrum']);
 
     // A drag moves the scene in the row dragged.
     tester
         .widget<ReorderableList>(find.byType(ReorderableList))
         .onReorderItem!(1, 2);
     await tester.pump();
-    expect(rows(), ['Cover Wall', 'Spectrum', 'Chart']);
+    expect(rows(), ['Cover wall', 'Spectrum', 'Chart']);
 
     // A file plays again, and every scene can run in the new order.
     inputs.add(const VisualizerInputsChanged(inputs: VisualizerInputs.full));
     await tester.pumpAndSettle();
-    expect(rows(), ['Cover Wall', 'Spectrum', 'Chart']);
+    expect(rows(), ['Cover wall', 'Spectrum', 'Chart']);
   });
 
   testWidgets('a pushed source outweighs what the visualizer reported', (

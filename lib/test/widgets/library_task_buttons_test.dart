@@ -244,7 +244,7 @@ void main() {
         firstScan.complete(TaskStatus.failed);
         await tester.pumpAndSettle();
         manager.scanCompletion = null;
-        await tester.tap(find.text('Pick Directory'));
+        await tester.tap(find.text('Select folder'));
         await tester.pumpAndSettle();
         expect(picks, 1);
         expect(persisted, retry ? 1 : 0);
@@ -252,7 +252,7 @@ void main() {
         expect(manager.cleanupConfirmations, isEmpty);
         if (selected != null && !retry) {
           expect(
-            find.textContaining('You selected a different folder'),
+            find.textContaining("That's a different folder"),
             findsOneWidget,
           );
         }
@@ -275,7 +275,7 @@ void main() {
     await tester.tap(find.text('Scan'));
     manager.scanCompletion!.complete(TaskStatus.failed);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Pick Directory'));
+    await tester.tap(find.text('Select folder'));
     await tester.pumpAndSettle();
     context.read<LibraryOpenStateProvider>().registry.onClosed();
     selection.complete(
@@ -320,7 +320,7 @@ void main() {
             EmptyLibraryCleanupResponse(proposal: proposal, removed: false),
           );
           await tester.pumpAndSettle();
-          await tester.tap(find.text('Remove Missing Tracks'));
+          await tester.tap(find.text('Remove missing tracks'));
           await tester.pumpAndSettle();
           expect(manager.cleanupConfirmations, [null, proposal]);
         }
@@ -332,7 +332,7 @@ void main() {
         expect(
           find.text(
             confirmationTimedOut
-                ? 'Rune did not receive the cleanup result in time. Check your library before trying again.'
+                ? 'Rune didn\'t receive the cleanup result in time. Check your library before trying again.'
                 : scanError,
           ),
           findsOneWidget,

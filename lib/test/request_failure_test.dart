@@ -227,11 +227,11 @@ void main() {
     );
     expect(
       message(RequestErrorKind.unavailable),
-      'This is not available right now.: detail',
+      "This action isn't available.: detail",
     );
     expect(
       message(RequestErrorKind.permissionDenied),
-      'This device is not allowed to do that.: detail',
+      "This device isn't allowed to do that.: detail",
     );
     expect(
       message(RequestErrorKind.conflict),
@@ -244,7 +244,7 @@ void main() {
     expect(message(RequestErrorKind.internal), '${s.unknownError}: detail');
     expect(
       message(RequestErrorKind.unavailable, '   '),
-      'This is not available right now.',
+      'This action isn\'t available.',
     );
   });
 
@@ -304,7 +304,7 @@ void main() {
           ),
         ),
       ),
-      'Scanning: This is not available right now.',
+      "Scanning...: This action isn't available.",
     );
   });
 
@@ -342,7 +342,7 @@ void main() {
           ),
         ),
       ),
-      'the other device needs a Rune update to connect.',
+      'The other device needs a Rune update to connect.',
     );
     expect(
       requestFailureMessage(
@@ -400,7 +400,7 @@ void main() {
     );
     expect(
       requestFailureMessage(s, failure),
-      "This device's certificate does not match.",
+      "This device's certificate doesn't match.",
     );
   });
 

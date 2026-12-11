@@ -159,8 +159,12 @@ Future<void> _pump(
       ),
     ),
   );
-  // The size provider saves the size after a second.
+  // The size provider saves the size after a second; pump past the entrance
+  // animation wave and tile transitions so release tiles finish settling.
   await tester.pump(const Duration(seconds: 1));
+  for (var i = 0; i < 3; i++) {
+    await tester.pump(const Duration(milliseconds: 400));
+  }
 }
 
 RequestCapabilitiesProvider _capabilities({required bool artistPage}) {
@@ -304,8 +308,8 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
 
-        expect(find.text('Start Playing'), findsOneWidget);
-        expect(find.text('Add to Queue'), findsOneWidget);
+        expect(find.text('Start playing'), findsOneWidget);
+        expect(find.text('Add to queue'), findsOneWidget);
       },
     );
 
@@ -1416,7 +1420,7 @@ void main() {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 StartGroup<int>(
-                  groupIndex: 0,
+                  groupIndex: 1,
                   groupTitle: releasesTitle,
                   items: const [0, 1],
                   constraints: const BoxConstraints(maxHeight: 600),

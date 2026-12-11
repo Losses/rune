@@ -59,9 +59,9 @@ void main() {
         await tester.tap(find.text('Connect'));
         await tester.pumpAndSettle();
         final loginEntry = $history.current;
-        await tester.tap(find.widgetWithText(FilledButton, 'Login'));
+        await tester.tap(find.widgetWithText(FilledButton, 'Sign in'));
         await tester.pumpAndSettle();
-        expect(find.text('Login Failed'), findsOneWidget);
+        expect(find.text('Sign-in failed'), findsOneWidget);
         expect($history.history, hasLength(3));
 
         if (globalBack) {
@@ -70,7 +70,7 @@ void main() {
           await tester.tap(find.widgetWithText(FilledButton, 'Close'));
         }
         await tester.pumpAndSettle();
-        expect(find.text('Login Failed'), findsNothing);
+        expect(find.text('Sign-in failed'), findsNothing);
         expect(find.byType(ScrobbleLoginDialog), findsOneWidget);
         expect(
           $history.current,

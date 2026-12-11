@@ -149,8 +149,8 @@ void main() {
       String name(ArtistSectionKind kind) =>
           artistSectionName(s, _section(kind: kind));
       expect(name(ArtistSectionKind.singles), 'Singles & EPs');
-      expect(name(ArtistSectionKind.latestRelease), 'Latest Release');
-      expect(name(ArtistSectionKind.essentialAlbums), 'Essential Albums');
+      expect(name(ArtistSectionKind.latestRelease), 'Latest release');
+      expect(name(ArtistSectionKind.essentialAlbums), 'Essential albums');
       expect(name(ArtistSectionKind.albums), 'Albums');
     });
   });
@@ -207,7 +207,7 @@ void main() {
       ], 'Artist');
 
       expect(links.map((x) => x.title), [
-        'Latest Release',
+        'Latest release',
         'Albums',
         'Singles & EPs',
       ]);
@@ -347,7 +347,7 @@ void main() {
       final asked = <(int, int)>[];
       final provider = ArtistSectionAlbumsProvider(
         queries: _queryList,
-        title: 'Essential Albums',
+        title: 'Essential albums',
         contentChanged: const Stream.empty(),
         fetchAlbumGroups: (queries, cursor, size) async {
           asked.add((cursor, size));
@@ -373,13 +373,13 @@ void main() {
         (24, 24),
       });
       expect(provider.items.map((group) => group.groupTitle), [
-        'Essential Albums',
+        'Essential albums',
       ]);
       expect(provider.items.single.items.map((x) => x.id), [
         for (var i = 0; i < 30; i++) 200 - i,
       ]);
       await tester.pump(const Duration(milliseconds: 500));
-      expect(find.text('Essential Albums'), findsOneWidget);
+      expect(find.text('Essential albums'), findsOneWidget);
     });
 
     test('an album the library cannot name is left out of its group', () async {
@@ -439,7 +439,7 @@ void main() {
     test('titles the summary of an untitled group by the section', () async {
       final provider = ArtistSectionAlbumsProvider(
         queries: _queryList,
-        title: 'Essential Albums',
+        title: 'Essential albums',
         contentChanged: const Stream.empty(),
         fetchAlbumGroups: (queries, cursor, size) async => [
           ArtistSectionAlbumGroup(groupTitle: '', albumIds: [1, 2]),
@@ -448,7 +448,7 @@ void main() {
       );
       addTearDown(provider.dispose);
       expect((await provider.summary).map((group) => group.groupTitle), [
-        'Essential Albums',
+        'Essential albums',
       ]);
     });
 
