@@ -12,8 +12,16 @@ import '../../../widgets/settings/settings_block_title.dart';
 /// into the order "next" goes through. The scene stays when the song changes.
 /// The last checked scene cannot be unchecked. Without a GPU for the scenes
 /// (or until it is known) the section is left out, as the visualizer is.
-class VisualizerScenesSetting extends StatelessWidget {
+class VisualizerScenesSetting extends StatefulWidget {
   const VisualizerScenesSetting({super.key});
+
+  @override
+  State<VisualizerScenesSetting> createState() =>
+      _VisualizerScenesSettingState();
+}
+
+class _VisualizerScenesSettingState extends State<VisualizerScenesSetting> {
+  bool _isExpanded = false;
 
   @override
   Widget build(BuildContext context) {
@@ -30,6 +38,10 @@ class VisualizerScenesSetting extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.all(4),
       child: Expander(
+        onStateChanged: (open) {
+          if (!mounted) return;
+          setState(() => _isExpanded = open);
+        },
         header: Padding(
           padding: const EdgeInsets.symmetric(vertical: 11),
           child: SettingsBlockTitle(
@@ -37,61 +49,64 @@ class VisualizerScenesSetting extends StatelessWidget {
             subtitle: s.visualizerScenesSubtitle,
           ),
         ),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              PointerAdaptiveReorderableList(
-                onReorder: provider.reorder,
-                children: [
-                  for (final scene in scenes)
-                    Padding(
-                      key: ValueKey(scene.path),
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: Checkbox(
-                                content: Text.rich(
-                                  TextSpan(
-                                    children: [
-                                      TextSpan(
-                                        text: scene.isCoverWall
-                                            ? s.coverWall
-                                            : scene.name,
+        content: _isExpanded
+            ? SizedBox(
+                width: double.maxFinite,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    PointerAdaptiveReorderableList(
+                      onReorder: provider.reorder,
+                      children: [
+                        for (final scene in scenes)
+                          Padding(
+                            key: ValueKey(scene.path),
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: Checkbox(
+                                      content: Text.rich(
+                                        TextSpan(
+                                          children: [
+                                            TextSpan(
+                                              text: scene.isCoverWall
+                                                  ? s.coverWall
+                                                  : scene.name,
+                                            ),
+                                          ],
+                                        ),
                                       ),
-                                    ],
+                                      checked: scene.enabled,
+                                      onChanged:
+                                          scene.enabled && enabledCount <= 1
+                                          ? null
+                                          : (checked) {
+                                              if (checked != null) {
+                                                provider.setEnabled(
+                                                  scene.path,
+                                                  checked,
+                                                );
+                                              }
+                                            },
+                                    ),
                                   ),
                                 ),
-                                checked: scene.enabled,
-                                onChanged: scene.enabled && enabledCount <= 1
-                                    ? null
-                                    : (checked) {
-                                        if (checked != null) {
-                                          provider.setEnabled(
-                                            scene.path,
-                                            checked,
-                                          );
-                                        }
-                                      },
-                              ),
+                                Icon(
+                                  Symbols.drag_indicator,
+                                  color: theme.resources.textFillColorSecondary,
+                                ),
+                              ],
                             ),
                           ),
-                          Icon(
-                            Symbols.drag_indicator,
-                            color: theme.resources.textFillColorSecondary,
-                          ),
-                        ],
-                      ),
+                      ],
                     ),
-                ],
-              ),
-            ],
-          ),
-        ),
+                  ],
+                ),
+              )
+            : const SizedBox.shrink(),
       ),
     );
   }

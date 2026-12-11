@@ -4,22 +4,26 @@ class FlipTextPositions {
   final BuildContext context;
   final Offset position;
 
-  FlipTextPositions({
+  const FlipTextPositions({
     required this.context,
     required this.position,
   });
 }
 
 class FlipTextStyles {
-  double scale;
-  double? fontWeight;
-  Color? color;
-  double? alpha;
+  final String text;
+  final double scale;
+  final double? fontWeight;
+  final Color? color;
+  final List<Shadow>? shadows;
+  final TextStyle textStyle;
 
-  FlipTextStyles({
+  const FlipTextStyles({
+    this.text = '',
     required this.scale,
     required this.fontWeight,
     required this.color,
-    required this.alpha,
+    this.shadows,
+    required this.textStyle,
   });
 }

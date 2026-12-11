@@ -1315,7 +1315,10 @@ void main() {
       final at = tester.getTopLeft(title);
       final drawn = tester.getRect(name).shift(-at);
       final size = tester.getSize(title);
-      final color = tester.widget<Text>(name).style!.color;
+      final color = DefaultTextStyle.of(tester.element(name))
+          .style
+          .merge(tester.widget<Text>(name).style)
+          .color;
       final inactive = FluentTheme.of(context).inactiveColor;
       await _pump(
         tester,

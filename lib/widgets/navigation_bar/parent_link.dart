@@ -88,8 +88,9 @@ class ParentLinkState extends State<ParentLink> {
         width: _getScaledWidth(MediaQuery.textScalerOf(context)),
       ),
       padding: const EdgeInsets.only(right: 12),
-      child: Listener(
-        onPointerUp: (_) => _onPressed(),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _onPressed,
         child: FocusableActionDetector(
           focusNode: _focusNode,
           onShowFocusHighlight: _handleFocusHighlight,

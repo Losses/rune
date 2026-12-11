@@ -21,6 +21,7 @@ class ThemeColorSetting extends StatefulWidget {
 
 class ThemeColorSettingState extends State<ThemeColorSetting> {
   Color? themeColor;
+  bool _isExpanded = false;
 
   @override
   void initState() {
@@ -30,6 +31,7 @@ class ThemeColorSettingState extends State<ThemeColorSetting> {
 
   Future<void> _loadThemeColor() async {
     final storedTheme = await $settingsManager.getValue<int>(kThemeColorKey);
+    if (!mounted) return;
     setState(() {
       themeColor = storedTheme != null ? Color(storedTheme) : null;
     });
@@ -55,6 +57,10 @@ class ThemeColorSettingState extends State<ThemeColorSetting> {
     return Padding(
       padding: const EdgeInsets.all(4),
       child: Expander(
+        onStateChanged: (open) {
+          if (!mounted) return;
+          setState(() => _isExpanded = open);
+        },
         header: Padding(
           padding: const EdgeInsets.symmetric(vertical: 11),
           child: SettingsBlockTitle(
@@ -62,44 +68,49 @@ class ThemeColorSettingState extends State<ThemeColorSetting> {
             subtitle: s.themeColorSubtitle,
           ),
         ),
-        content: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Checkbox(
-              content: Text(s.followSystemTheme),
-              checked: themeColor == null,
-              onChanged: (isChecked) {
-                _updateThemeColor(null);
-              },
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 2,
-              runSpacing: 2,
-              children: colors.entries.map((x) {
-                return SizedBox(
-                  width: 40,
-                  height: 40,
-                  child: Tooltip(
-                    message: x.key,
-                    child: Tile(
-                      onPressed: () {
-                        _updateThemeColor(x.value);
-                      },
-                      child: Container(
-                        color: x.value,
-                        child: x.value == themeColor
-                            ? Icon(Symbols.check,
-                                color: Colors.white, shadows: axShadow(4))
-                            : null,
-                      ),
-                    ),
+        content: _isExpanded
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Checkbox(
+                    content: Text(s.followSystemTheme),
+                    checked: themeColor == null,
+                    onChanged: (isChecked) {
+                      _updateThemeColor(null);
+                    },
                   ),
-                );
-              }).toList(),
-            )
-          ],
-        ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 2,
+                    runSpacing: 2,
+                    children: colors.entries.map((x) {
+                      return SizedBox(
+                        width: 40,
+                        height: 40,
+                        child: Tooltip(
+                          message: x.key,
+                          child: Tile(
+                            onPressed: () {
+                              _updateThemeColor(x.value);
+                            },
+                            child: Container(
+                              color: x.value,
+                              child: x.value == themeColor
+                                  ? Icon(
+                                      Symbols.check,
+                                      color: Colors.white,
+                                      shadows: axShadow(4),
+                                    )
+                                  : null,
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ],
+              )
+            : const SizedBox.shrink(),
       ),
     );
   }

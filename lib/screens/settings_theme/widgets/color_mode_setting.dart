@@ -25,6 +25,7 @@ class ColorModeSettingState extends State<ColorModeSetting> {
   Future<void> _loadColorMode() async {
     final storedColorMode =
         await $settingsManager.getValue<String>(kColorModeKey);
+    if (!mounted) return;
     setState(() {
       colorMode = storedColorMode ?? "system";
     });

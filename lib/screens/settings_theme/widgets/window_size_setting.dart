@@ -30,6 +30,7 @@ class WindowSizeSettingState extends State<WindowSizeSetting> {
   Future<void> _loadWindowSizeSetting() async {
     final storedWindowSize =
         await $settingsManager.getValue<String>(kWindowSizeKey);
+    if (!mounted) return;
     setState(() {
       windowSize = storedWindowSize ?? "normal";
     });

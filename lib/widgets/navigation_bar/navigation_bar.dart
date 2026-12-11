@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:provider/provider.dart';
@@ -29,6 +30,28 @@ import 'flip_animation_manager.dart';
 
 const List<NavigationItem> emptySlibings = [];
 
+enum _ParentTransitionDirection { none, push, pop }
+
+class _HeaderSnapshot {
+  final String? path;
+  final bool isZune;
+  final NavigationItem? current;
+  final NavigationItem? parent;
+  final RouteEntry? opener;
+  final RouteEntry? page;
+  final List<NavigationItem> validSlibings;
+
+  const _HeaderSnapshot({
+    required this.path,
+    required this.isZune,
+    required this.current,
+    required this.parent,
+    required this.opener,
+    required this.page,
+    required this.validSlibings,
+  });
+}
+
 class NavigationBar extends StatefulWidget {
   final String? path;
 
@@ -39,62 +62,136 @@ class NavigationBar extends StatefulWidget {
 }
 
 class NavigationBarState extends State<NavigationBar> {
-  // The parent the header showed in the last build, the page of history it
-  // named if it named one, and the page shown.
-  String? _shownParentPath;
-  RouteEntry? _shownOpener;
-  RouteEntry? _shownPage;
+  static const Duration _parentEntranceDuration = Duration(milliseconds: 300);
+  static const Duration _parentExitDuration = Duration(milliseconds: 100);
+  static const Curve _fluentDecelerateMax = Cubic(0.1, 0.9, 0.2, 1.0);
+
+  _HeaderSnapshot? _snapshot;
+  _ParentTransitionDirection _lastParentTransition =
+      _ParentTransitionDirection.none;
+  bool _incomingParentWillFly = false;
+  String? _incomingChildFlightPath;
+
+  _HeaderSnapshot _computeSnapshot(String? path, bool isZune) {
+    final row = headerRow(path, $history, isZune);
+    final parent = headerParent(path, $history, isZune);
+    final opener = headerOpener(path, $history, isZune);
+    final page = $history.currentPage;
+    final slibings = row.links?.where((x) => !x.hidden).toList();
+    final baseSlibings = slibings ?? emptySlibings;
+    final validSlibings = isZune
+        ? baseSlibings
+        : baseSlibings.where((x) => !x.zuneOnly).toList();
+
+    return _HeaderSnapshot(
+      path: path,
+      isZune: isZune,
+      current: row.current,
+      parent: parent,
+      opener: opener,
+      page: page,
+      validSlibings: validSlibings,
+    );
+  }
+
+  void _syncHeaderState({required String? path, required bool isZune}) {
+    final previous = _snapshot;
+    final next = _computeSnapshot(path, isZune);
+    if (previous != null) {
+      if (previous.path != next.path) {
+        _onRouteChanged(previous, next);
+      } else if (previous.parent?.path != next.parent?.path) {
+        _lastParentTransition = _ParentTransitionDirection.none;
+        _incomingParentWillFly = false;
+        _incomingChildFlightPath = null;
+      }
+    }
+    _snapshot = next;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final isZune = Provider.of<ResponsiveProvider>(
+      context,
+    ).smallerOrEqualTo(DeviceType.zune);
+    final routerPath = Provider.of<RouterPathProvider>(context).path;
+    _syncHeaderState(path: widget.path ?? routerPath, isZune: isZune);
+  }
 
   @override
   void didUpdateWidget(covariant NavigationBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-
-    if (oldWidget.path != widget.path) {
-      _onRouteChanged(oldWidget.path, widget.path);
-    }
+    final isZune = Provider.of<ResponsiveProvider>(
+      context,
+      listen: false,
+    ).smallerOrEqualTo(DeviceType.zune);
+    final routerPath = Provider.of<RouterPathProvider>(
+      context,
+      listen: false,
+    ).path;
+    _syncHeaderState(path: widget.path ?? routerPath, isZune: isZune);
   }
 
-  void _onRouteChanged(String? previousPath, String? currentPath) {
+  void _onRouteChanged(_HeaderSnapshot previous, _HeaderSnapshot next) {
+    final previousPath = previous.path;
+    final currentPath = next.path;
+    final isZune = next.isZune;
+
     if (previousPath != null && currentPath != previousPath) {
-      final previousItem = navigationQuery.getItem(previousPath, false);
-      final currentItem = navigationQuery.getItem(currentPath, false);
+      final previousItem = navigationQuery.getItem(previousPath, isZune);
+      final currentItem = navigationQuery.getItem(currentPath, isZune);
 
       if (previousItem != null && currentItem != null) {
         // A title that names a page of history names that page and no other
         // with its path: an artist opened over an album titled with another
         // artist is no return to that one, and closing it opens no album.
-        final opener = headerOpener(currentPath, $history, false);
-        if (headerParent(currentPath, $history, false)?.path == previousPath &&
-            (opener == null || identical(opener, _shownPage))) {
+        final opener = next.opener;
+        if (next.parent?.path == previousPath &&
+            (opener == null || identical(opener, previous.page))) {
           // parent to child
+          _lastParentTransition = _ParentTransitionDirection.push;
+          _incomingParentWillFly = true;
+          _incomingChildFlightPath = null;
           playFlipAnimation(
             context,
             'child:$previousPath',
             'title:$previousPath',
           );
-        } else if (_shownParentPath == currentPath &&
-            (_shownOpener == null ||
-                identical($history.currentPage, _shownOpener))) {
+          return;
+        } else if (previous.parent?.path == currentPath &&
+            (previous.opener == null ||
+                identical(next.page, previous.opener))) {
           // child to parent
+          _lastParentTransition = _ParentTransitionDirection.pop;
+          _incomingParentWillFly = false;
+          _incomingChildFlightPath = currentPath;
           playFlipAnimation(
             context,
             'title:$currentPath',
             'child:$currentPath',
           );
-        } else {}
+          return;
+        }
       }
     }
+
+    _lastParentTransition = _ParentTransitionDirection.none;
+    _incomingParentWillFly = false;
+    _incomingChildFlightPath = null;
   }
 
   void _onRouteSelected(NavigationItem route) {
     final currentPath = $router.path;
     if (route.path == currentPath) return;
 
+    final isZune = _snapshot?.isZune ?? false;
+
     // A link the header made for the page shown, such as one to another
     // section of an artist, opens as it says. A link to a page of the
     // navigation replaces this page with it.
     final onTap = route.onTap;
-    if (onTap != null && navigationQuery.getItem(route.path, false) == null) {
+    if (onTap != null && navigationQuery.getItem(route.path, isZune) == null) {
       onTap(context);
       return;
     }
@@ -120,9 +217,7 @@ class NavigationBarState extends State<NavigationBar> {
       case HeaderTapAction.pop:
         $pop();
       case HeaderTapAction.replace:
-        setState(() {
-          $replace(item.path);
-        });
+        $replace(item.path);
     }
   }
 
@@ -133,159 +228,248 @@ class NavigationBarState extends State<NavigationBar> {
 
   @override
   Widget build(BuildContext context) {
-    return SmallerOrEqualTo(
-      deviceType: DeviceType.zune,
-      builder: (context, isZune) {
-        final path = Provider.of<RouterPathProvider>(context).path;
+    final snapshot = _snapshot!;
+    final isZune = snapshot.isZune;
+    final path = snapshot.path;
+    final item = snapshot.current;
+    final parent = snapshot.parent;
+    final validSlibings = snapshot.validSlibings;
 
-        final row = headerRow(path, $history, isZune);
-        final item = row.current;
-        final parent = headerParent(path, $history, isZune);
-        _shownParentPath = parent?.path;
-        _shownOpener = headerOpener(path, $history, isZune);
-        _shownPage = $history.currentPage;
-        final slibings = row.links?.where((x) => !x.hidden).toList();
+    final titleFlipKey = 'title:${parent?.path}';
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final currentParentSlotKey = ValueKey<String>('parent-slot:${parent?.path}');
 
-        final titleFlipKey = 'title:${parent?.path}';
+    final keptClear = context.keptClear;
 
-        final keptClear = context.keptClear;
+    final Widget parentWidget = Align(
+      alignment: AlignmentGeometry.topLeft,
+      child: SmallerOrEqualTo(
+        deviceType: DeviceType.fish,
+        builder: (context, isFish) {
+          if (isFish) {
+            return const NavigationBackParent();
+          }
 
-        late Widget parentWidget = Align(
-          alignment: AlignmentGeometry.topLeft,
-          child: SmallerOrEqualTo(
-            deviceType: DeviceType.fish,
-            builder: (context, isFish) {
-              if (isFish) {
-                return const NavigationBackParent();
+          final Widget slotChild = parent != null
+              ? Padding(
+                  key: currentParentSlotKey,
+                  padding: const EdgeInsets.only(right: 12),
+                  child: SizedBox(
+                    height: 92,
+                    child: ParentLink(
+                      key: ValueKey<String>('parent:${parent.path}'),
+                      titleFlipKey: titleFlipKey,
+                      text: parent.titleBuilder(context),
+                      onPressed: () => _onHeaderTap(context, parent),
+                    ),
+                  ),
+                )
+              : SizedBox.shrink(key: currentParentSlotKey);
+
+          return AnimatedSwitcher(
+            duration: disableAnimations
+                ? Duration.zero
+                : _parentEntranceDuration,
+            reverseDuration: disableAnimations
+                ? Duration.zero
+                : _parentExitDuration,
+            layoutBuilder: (currentChild, previousChildren) {
+              return Stack(
+                alignment: Alignment.topLeft,
+                clipBehavior: Clip.none,
+                children: <Widget>[
+                  ...previousChildren,
+                  if (currentChild != null) currentChild,
+                ],
+              );
+            },
+            transitionBuilder: (child, animation) {
+              if (disableAnimations) {
+                return child;
               }
 
-              return parent != null
-                  ? Padding(
-                      padding: const EdgeInsets.only(right: 12),
-                      child: SizedBox(
-                        height: 92,
-                        child: ParentLink(
-                          titleFlipKey: titleFlipKey,
-                          text: parent.titleBuilder(context),
-                          onPressed: () => _onHeaderTap(context, parent),
-                        ),
-                      ),
-                    )
-                  : Container();
+              final isCurrent = child.key == currentParentSlotKey;
+              final Animation<double> opacity;
+              final Animation<Offset> position;
+
+              if (isCurrent) {
+                if (_lastParentTransition == _ParentTransitionDirection.pop &&
+                    !_incomingParentWillFly) {
+                  final slideCurve = CurveTween(
+                    curve: const Interval(
+                      0.18,
+                      1.0,
+                      curve: _fluentDecelerateMax,
+                    ),
+                  );
+                  final opacityCurve = CurveTween(
+                    curve: const Interval(
+                      0.18,
+                      0.85,
+                      curve: Curves.easeOut,
+                    ),
+                  );
+                  opacity = animation.drive(opacityCurve);
+                  position = animation.drive(
+                    Tween<Offset>(
+                      begin: const Offset(0, -0.14),
+                      end: Offset.zero,
+                    ).chain(slideCurve),
+                  );
+                } else {
+                  opacity = const AlwaysStoppedAnimation<double>(1.0);
+                  position = const AlwaysStoppedAnimation<Offset>(Offset.zero);
+                }
+              } else {
+                // Outgoing animation runs in reverse (1.0 -> 0.0). Use linear
+                // opacity so rapid back-and-forth re-promotion avoids sharp
+                // opacity jumps, while sliding smoothly upward out of the way.
+                final exitSlideCurve = CurveTween(
+                  curve: Curves.easeOutCubic.flipped,
+                );
+                opacity = animation;
+                position = animation.drive(
+                  Tween<Offset>(
+                    begin: const Offset(0, -0.22),
+                    end: Offset.zero,
+                  ).chain(exitSlideCurve),
+                );
+              }
+
+              return IgnorePointer(
+                ignoring: !isCurrent,
+                child: FadeTransition(
+                  opacity: opacity,
+                  child: SlideTransition(
+                    position: position,
+                    child: child,
+                  ),
+                ),
+              );
             },
-          ),
-        );
+            child: slotChild,
+          );
+        },
+      ),
+    );
 
-        final baseSlibings = (slibings ?? emptySlibings);
-        final validSlibings = isZune
-            ? baseSlibings
-            : baseSlibings.where((x) => !x.zuneOnly).toList();
+    final int currentItemIndex = validSlibings.indexWhere(
+      (route) => route == item,
+    );
 
-        final int currentItemIndex = validSlibings.indexWhere(
-          (route) => route == item,
-        );
+    final childrenWidget = SmallerOrEqualTo(
+      deviceType: DeviceType.fish,
+      builder: (context, isFish) {
+        return SmoothHorizontalScroll(
+          key: ValueKey<String>('siblings-scroll:${parent?.path}'),
+          builder: (context, scrollController) =>
+              NotificationListener<ScrollUpdateNotification>(
+                onNotification: (_) {
+                  FlipAnimationManager.of(context)?.invalidateCachedPositions();
+                  return false;
+                },
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  controller: scrollController,
+                  padding: isFish
+                      ? const EdgeInsets.symmetric(horizontal: 20, vertical: 0)
+                      : const EdgeInsets.only(
+                          left: 20,
+                          right: 20,
+                          top: 0,
+                          bottom: 12,
+                        ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.start,
+                    children: validSlibings.toList().asMap().entries.map((
+                      entry,
+                    ) {
+                      final route = entry.value;
+                      final index = entry.key;
 
-        final childrenWidget = SmallerOrEqualTo(
-          deviceType: DeviceType.fish,
-          builder: (context, isFish) {
-            return SmoothHorizontalScroll(
-              builder: (context, scrollController) => SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                controller: scrollController,
-                padding: isFish
-                    ? const EdgeInsets.symmetric(horizontal: 20, vertical: 0)
-                    : const EdgeInsets.only(
-                        left: 20,
-                        right: 20,
-                        top: 0,
-                        bottom: 12,
-                      ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.start,
-                  children: validSlibings.toList().asMap().entries.map((entry) {
-                    final route = entry.value;
+                      final isIncomingFlightTarget =
+                          _lastParentTransition ==
+                              _ParentTransitionDirection.pop &&
+                          _incomingChildFlightPath == route.path;
+                      final distance = currentItemIndex >= 0
+                          ? (index - currentItemIndex).abs()
+                          : index;
+                      final int? delay = isIncomingFlightTarget
+                          ? null
+                          : 60 + math.min(distance * 45, 225);
 
-                    final index = entry.key;
-                    final isCurrent = currentItemIndex == index;
-
-                    final int delay = !isCurrent
-                        ? ((index - currentItemIndex).abs() * 100)
-                        : 0;
-
-                    return SlibingLink(
-                      key: ValueKey(
-                        '${parent?.path}/${route.linkKey ?? route.path}',
-                      ),
-                      route: route,
-                      isSelected: route == item,
-                      delay: delay,
-                      onPressed: () => _onRouteSelected(route),
-                    );
-                  }).toList(),
-                ),
-              ),
-            );
-          },
-        );
-
-        final isSearch = path == '/search';
-        final bool isAndroid =
-            !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
-        final double topOffset = isAndroid
-            ? keptClear.top
-            : -44 + keptClear.top;
-
-        return Stack(
-          children: [
-            if (isZune || !isSearch)
-              // The titles keep their place under the status bar, the links
-              // keep clear of the sides.
-              Transform.translate(
-                offset: Offset(0, topOffset),
-                child: Padding(
-                  padding: EdgeInsets.only(
-                    left:
-                        keptClear.left +
-                        (Platform.isMacOS
-                            ? nativeWindowLogicalToLocal(context, 24)
-                            : 0),
-                    right: keptClear.right,
-                  ),
-                  child: FocusTraversalGroup(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      mainAxisSize: MainAxisSize.max,
-                      children: [parentWidget, childrenWidget],
-                    ),
+                      return SlibingLink(
+                        key: ValueKey(
+                          '${parent?.path}/${route.linkKey ?? route.path}',
+                        ),
+                        route: route,
+                        isSelected: route == item,
+                        delay: delay,
+                        onPressed: () => _onRouteSelected(route),
+                      );
+                    }).toList(),
                   ),
                 ),
               ),
-            if (!isZune &&
-                !Platform.isWindows &&
-                !(Platform.isLinux &&
-                    context.watch<LinuxCustomWindowControlsProvider>().enabled))
-              Positioned(
-                top: 16 + keptClear.top,
-                right: 16 + keptClear.right,
-                child: AxReveal0(
-                  child: RuneClickable(
-                    child: Icon(
-                      isSearch ? Symbols.close : Symbols.search,
-                      size: 24,
-                    ),
-                    onPressed: () {
-                      if (isSearch) {
-                        escapeFromSearch();
-                      } else {
-                        $push('/search');
-                      }
-                    },
-                  ),
-                ),
-              ),
-          ],
         );
       },
+    );
+
+    final isSearch = path == '/search';
+    final bool isAndroid =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    final double topOffset = isAndroid ? keptClear.top : -44 + keptClear.top;
+
+    return Stack(
+      children: [
+        if (isZune || !isSearch)
+          // The titles keep their place under the status bar, the links
+          // keep clear of the sides.
+          Transform.translate(
+            offset: Offset(0, topOffset),
+            child: Padding(
+              padding: EdgeInsets.only(
+                left:
+                    keptClear.left +
+                    (Platform.isMacOS
+                        ? nativeWindowLogicalToLocal(context, 24)
+                        : 0),
+                right: keptClear.right,
+              ),
+              child: FocusTraversalGroup(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.max,
+                  children: [parentWidget, childrenWidget],
+                ),
+              ),
+            ),
+          ),
+        if (!isZune &&
+            !Platform.isWindows &&
+            !(Platform.isLinux &&
+                context.watch<LinuxCustomWindowControlsProvider>().enabled))
+          Positioned(
+            top: 16 + keptClear.top,
+            right: 16 + keptClear.right,
+            child: AxReveal0(
+              child: RuneClickable(
+                child: Icon(
+                  isSearch ? Symbols.close : Symbols.search,
+                  size: 24,
+                ),
+                onPressed: () {
+                  if (isSearch) {
+                    escapeFromSearch();
+                  } else {
+                    $push('/search');
+                  }
+                },
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

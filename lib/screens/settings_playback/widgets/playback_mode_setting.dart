@@ -16,6 +16,7 @@ class PlaybackModeSetting extends StatefulWidget {
 
 class PlaybackModeSettingState extends State<PlaybackModeSetting> {
   List<PlaybackMode> disabledModes = [];
+  bool _isExpanded = false;
 
   @override
   void initState() {
@@ -27,6 +28,7 @@ class PlaybackModeSettingState extends State<PlaybackModeSetting> {
     final storedDisabledModes = await $settingsManager.getValue<List<dynamic>>(
       kDisabledPlaybackModesKey,
     );
+    if (!mounted) return;
     if (storedDisabledModes != null) {
       setState(() {
         disabledModes = storedDisabledModes
@@ -55,6 +57,10 @@ class PlaybackModeSettingState extends State<PlaybackModeSetting> {
     return Padding(
       padding: const EdgeInsets.all(4),
       child: Expander(
+        onStateChanged: (open) {
+          if (!mounted) return;
+          setState(() => _isExpanded = open);
+        },
         header: Padding(
           padding: const EdgeInsets.symmetric(vertical: 11),
           child: SettingsBlockTitle(
@@ -62,23 +68,25 @@ class PlaybackModeSettingState extends State<PlaybackModeSetting> {
             subtitle: s.playbackModeSubtitle,
           ),
         ),
-        content: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: PlaybackMode.values.map((mode) {
-            return Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Checkbox(
-                content: Text(modeToLabel(context, mode)),
-                checked: !disabledModes.contains(mode),
-                onChanged: (isChecked) {
-                  if (isChecked != null) {
-                    _updateDisabledModes(mode, !isChecked);
-                  }
-                },
-              ),
-            );
-          }).toList(),
-        ),
+        content: _isExpanded
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: PlaybackMode.values.map((mode) {
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Checkbox(
+                      content: Text(modeToLabel(context, mode)),
+                      checked: !disabledModes.contains(mode),
+                      onChanged: (isChecked) {
+                        if (isChecked != null) {
+                          _updateDisabledModes(mode, !isChecked);
+                        }
+                      },
+                    ),
+                  );
+                }).toList(),
+              )
+            : const SizedBox.shrink(),
       ),
     );
   }

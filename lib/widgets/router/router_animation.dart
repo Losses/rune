@@ -51,10 +51,13 @@ class _RouterAnimationState extends State<RouterAnimation>
 
   // The transition this page last played, to tell a new one from the same.
   RouterTransitionParameter? _animatedWith;
-  bool _subscribed = false;
+  ModalRoute<void>? _subscribedRoute;
+  bool _hasPlayedInitialAnimation = false;
 
   // The page inside the transition, for [restingPositionInPage].
   final GlobalKey _content = GlobalKey();
+
+  late RouteRelation relation;
 
   @override
   void initState() {
@@ -69,31 +72,52 @@ class _RouterAnimationState extends State<RouterAnimation>
       to = transition.to;
     }
     _animatedWith = transition;
-    _subscribe();
+    relation = $transition.compareRoute(from, to);
+    _syncRouteSubscription(widget.route);
   }
 
   @override
   void didUpdateWidget(covariant RouterAnimation oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _subscribe();
+    if (!identical(oldWidget.route, widget.route)) {
+      _syncRouteSubscription(widget.route ?? ModalRoute.of(context));
+    }
   }
 
-  void _subscribe() {
-    final route = widget.route;
-    if (_subscribed || route == null) return;
-    routerAnimationObserver.subscribe(this, route);
-    _subscribed = true;
+  void _syncRouteSubscription(ModalRoute<void>? route) {
+    if (identical(_subscribedRoute, route)) return;
+    if (_subscribedRoute != null) {
+      routerAnimationObserver.unsubscribe(this);
+    }
+    _subscribedRoute = route;
+    if (route != null) {
+      routerAnimationObserver.subscribe(this, route);
+    }
   }
 
-  late RouteRelation relation;
+  void _playEntranceAnimation() {
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (disableAnimations) {
+      _animationController.value = 1.0;
+    } else {
+      _animationController.reset();
+      _animationController.forward();
+    }
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
 
-    relation = $transition.compareRoute(from, to);
-    _animationController.reset();
-    _animationController.forward();
+    final route = widget.route ?? ModalRoute.of(context);
+    _syncRouteSubscription(route);
+
+    if (!_hasPlayedInitialAnimation) {
+      _hasPlayedInitialAnimation = true;
+      relation = $transition.compareRoute(from, to);
+      _playEntranceAnimation();
+    }
   }
 
   /// A page above this one was popped. When that changed the router's
@@ -109,13 +133,15 @@ class _RouterAnimationState extends State<RouterAnimation>
       to = transition.to;
       relation = $transition.compareRoute(from, to);
     });
-    _animationController.reset();
-    _animationController.forward();
+    _playEntranceAnimation();
   }
 
   @override
   void dispose() {
-    routerAnimationObserver.unsubscribe(this);
+    if (_subscribedRoute != null) {
+      routerAnimationObserver.unsubscribe(this);
+      _subscribedRoute = null;
+    }
     _animationController.dispose();
     super.dispose();
   }
@@ -166,8 +192,6 @@ class _RouterAnimationState extends State<RouterAnimation>
 
   @override
   Widget build(BuildContext context) {
-    FluentLocalizations.of(context);
-
     return _applyAnimation(
       KeyedSubtree(key: _content, child: widget.child),
       relation,

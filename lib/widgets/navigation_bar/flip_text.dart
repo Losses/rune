@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../utils/logger.dart';
 import './flip_animation_manager.dart';
+import './utils/text_style_sheet.dart';
 
 class FlipText extends StatefulWidget {
   final String flipKey;
@@ -34,48 +35,99 @@ class FlipText extends StatefulWidget {
 class FlipTextState extends State<FlipText> {
   final GlobalKey _globalKey = GlobalKey();
   FlipAnimationManagerState? _flipAnimation;
+  bool _hasRegistered = false;
   bool _visible = true;
 
-  registerKey() {
+  void registerKey() {
     if (_flipAnimation == null) {
       logger.w("Flip context not found for ${widget.flipKey}");
       return;
-    } else {
-      _flipAnimation!.registerKey(widget.flipKey, _globalKey);
     }
+    _flipAnimation!.registerKey(widget.flipKey, _globalKey);
   }
 
   void setVisibility(bool visible) {
+    if (!mounted) return;
     setState(() {
       _visible = visible;
     });
   }
 
+  Color? _resolveColor(FluentThemeData theme) {
+    final baseColor = widget.color ?? theme.typography.body?.color;
+    if (baseColor == null) return null;
+    if (widget.alpha == null) return baseColor;
+    return baseColor.withAlpha(widget.alpha!.round().clamp(0, 255));
+  }
+
+  List<Shadow>? _resolveShadows() {
+    if (widget.glowRadius <= 0) return null;
+    return [
+      Shadow(
+        color: widget.glowColor,
+        blurRadius: widget.glowRadius,
+      ),
+    ];
+  }
+
+  TextStyle _resolveTextStyle(BuildContext context, FluentThemeData theme) {
+    final resolvedColor = _resolveColor(theme);
+    final resolvedShadows = _resolveShadows();
+    return DefaultTextStyle.of(context).style.copyWith(
+      fontSize: 17,
+      fontVariations: <FontVariation>[
+        FontVariation('wght', widget.fontWeight ?? 400),
+      ],
+      color: resolvedColor,
+      shadows: resolvedShadows ?? const <Shadow>[],
+    );
+  }
+
   void updateStyle() {
     final theme = FluentTheme.of(context);
-    final defaultTextStyle = theme.typography.body;
+    final resolvedColor = _resolveColor(theme);
+    final resolvedShadows = _resolveShadows();
+    final textStyle = _resolveTextStyle(context, theme);
 
     _flipAnimation?.registerStyle(
       widget.flipKey,
-      widget.scale,
-      widget.fontWeight ?? 400,
-      widget.color ?? defaultTextStyle!.color!,
-      widget.alpha ?? 255,
+      FlipTextStyles(
+        text: widget.text,
+        scale: widget.scale,
+        fontWeight: widget.fontWeight ?? 400,
+        color: resolvedColor,
+        shadows: resolvedShadows,
+        textStyle: textStyle,
+      ),
+      _globalKey,
     );
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _flipAnimation = FlipAnimationManager.of(context);
+    final nextManager = FlipAnimationManager.of(context);
+    if (!_hasRegistered || !identical(nextManager, _flipAnimation)) {
+      if (_hasRegistered) {
+        _flipAnimation?.unregisterKey(widget.flipKey, _globalKey);
+      }
+      _flipAnimation = nextManager;
+      _hasRegistered = true;
+      registerKey();
+    }
 
-    registerKey();
     updateStyle();
   }
 
   @override
   void didUpdateWidget(covariant FlipText oldWidget) {
     super.didUpdateWidget(oldWidget);
+
+    if (oldWidget.flipKey != widget.flipKey) {
+      _flipAnimation?.unregisterKey(oldWidget.flipKey, _globalKey);
+      registerKey();
+      _visible = true;
+    }
 
     updateStyle();
   }
@@ -89,73 +141,25 @@ class FlipTextState extends State<FlipText> {
   @override
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
-    final defaultTextStyle = theme.typography.body;
-    final initialColor = (widget.color ?? defaultTextStyle!.color)
-        ?.withAlpha(widget.alpha?.toInt() ?? 255);
+    final isHiddenByManager =
+        _flipAnimation?.isKeyHidden(widget.flipKey) ?? false;
+    final textStyle = _resolveTextStyle(context, theme);
 
     return Visibility(
       maintainSize: true,
       maintainAnimation: true,
       maintainState: true,
-      visible: _visible && !widget.hidden,
-      child: TweenAnimationBuilder(
-        tween: ColorTween(
-          begin: initialColor,
-          end: initialColor,
-        ),
+      visible: _visible && !widget.hidden && !isHiddenByManager,
+      child: AnimatedDefaultTextStyle(
         duration: theme.fastAnimationDuration,
-        builder: (context, Color? color, child) {
-          return TweenAnimationBuilder(
-            tween: ColorTween(
-              begin: widget.glowColor,
-              end: widget.glowColor,
-            ),
-            duration: theme.fastAnimationDuration,
-            builder: (context, Color? glowColor, child) {
-              return TweenAnimationBuilder(
-                tween: Tween<double>(
-                  begin: widget.glowRadius,
-                  end: widget.glowRadius,
-                ),
-                duration: theme.fastAnimationDuration,
-                builder: (context, double glowRadius, child) {
-                  return TweenAnimationBuilder(
-                    tween: Tween<double>(
-                      begin: widget.alpha?.toDouble() ?? 255.0,
-                      end: widget.alpha?.toDouble() ?? 255.0,
-                    ),
-                    duration: theme.fastAnimationDuration,
-                    builder: (context, double alpha, child) {
-                      return Transform.scale(
-                        key: _globalKey,
-                        scale: widget.scale,
-                        alignment: Alignment.topLeft,
-                        child: Text(
-                          widget.text,
-                          style: TextStyle(
-                            fontSize: 17,
-                            fontVariations: <FontVariation>[
-                              FontVariation('wght', widget.fontWeight ?? 400),
-                            ],
-                            color: color?.withAlpha(alpha.toInt()),
-                            shadows: glowRadius <= 0
-                                ? null
-                                : [
-                                    Shadow(
-                                      color: glowColor ?? Colors.transparent,
-                                      blurRadius: glowRadius,
-                                    )
-                                  ],
-                          ),
-                        ),
-                      );
-                    },
-                  );
-                },
-              );
-            },
-          );
-        },
+        curve: Curves.easeOutCubic,
+        style: textStyle,
+        child: Transform.scale(
+          key: _globalKey,
+          scale: widget.scale,
+          alignment: Alignment.topLeft,
+          child: Text(widget.text),
+        ),
       ),
     );
   }
