@@ -318,7 +318,8 @@ impl PermissionManager {
     /// `Result<(), PermissionError>` - A `Result` indicating success or failure.
     ///
     /// # Errors
-    /// Returns `PermissionError::UserAlreadyExists` if a user with the given fingerprint already exists.
+    /// Returns `PermissionError::FingerprintConflict` if a user with the given fingerprint already
+    /// exists with a different public key.
     /// Returns `PermissionError::Persistence` if there is an issue updating the persistent storage.
     pub async fn add_user(
         &self,
@@ -334,9 +335,14 @@ impl PermissionManager {
         self.storage
             .update(|mut permissions| async move {
                 // Update operation on persistent storage
-                if let Some(existing) = permissions.users.get(&fingerprint) {
+                if let Some(existing) = permissions.users.get_mut(&fingerprint) {
                     if existing.public_key != public_key {
                         return Err(PermissionError::FingerprintConflict);
+                    }
+                    if existing.status == UserStatus::Pending {
+                        existing.alias = alias;
+                        existing.device_model = device_model;
+                        existing.device_type = device_type;
                     }
                     return Ok::<(PermissionList, ()), PermissionError>((permissions, ()));
                 }
@@ -1072,6 +1078,94 @@ mod change_tests {
                 .all(|(fingerprint, status)| fingerprint != "victim" || status.is_some()),
             "evicting a decided request reported a trust removal"
         );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_registration_re_notifies_pending_and_stays_silent_for_decided()
+    -> Result<(), Box<dyn error::Error>> {
+        let dir = env::temp_dir().join(format!("permission-repeat-notify-{}", Uuid::new_v4()));
+        let manager = PermissionManager::new(&dir)?;
+        let mut incoming = manager.subscribe_new_user();
+
+        // First registration inserts Pending and notifies the responder.
+        manager
+            .add_user(
+                "client-key".into(),
+                "client-fp".into(),
+                "Initial Alias".into(),
+                "RuneAudio".into(),
+                DeviceType::Desktop,
+                "127.0.0.1".into(),
+            )
+            .await?;
+        let first = timeout(Duration::from_secs(2), incoming.recv()).await??;
+        assert_eq!(first.fingerprint, "client-fp");
+        assert_eq!(first.alias, "Initial Alias");
+        assert_eq!(first.status, UserStatus::Pending);
+
+        // Retrying while Pending succeeds, refreshes metadata, and notifies again.
+        manager
+            .add_user(
+                "client-key".into(),
+                "client-fp".into(),
+                "Renamed Device".into(),
+                "RuneAudio".into(),
+                DeviceType::Mobile,
+                "127.0.0.1".into(),
+            )
+            .await?;
+        let retry = timeout(Duration::from_secs(2), incoming.recv()).await??;
+        assert_eq!(retry.fingerprint, "client-fp");
+        assert_eq!(retry.alias, "Renamed Device");
+        assert_eq!(retry.status, UserStatus::Pending);
+
+        // Once Approved, repeated registration succeeds cleanly without re-notifying.
+        manager
+            .change_user_status("client-fp", UserStatus::Approved)
+            .await?;
+        manager
+            .add_user(
+                "client-key".into(),
+                "client-fp".into(),
+                "Post-Approve Alias".into(),
+                "RuneAudio".into(),
+                DeviceType::Mobile,
+                "127.0.0.1".into(),
+            )
+            .await?;
+        assert!(incoming.try_recv().is_err());
+        let approved = manager
+            .verify_by_fingerprint("client-fp")
+            .await
+            .expect("approved user should remain stored");
+        assert_eq!(approved.status, UserStatus::Approved);
+        assert_eq!(approved.alias, "Renamed Device");
+
+        // Once Blocked, repeated registration does not emit a new-user notification.
+        manager
+            .change_user_status("client-fp", UserStatus::Blocked)
+            .await?;
+        manager
+            .add_user(
+                "client-key".into(),
+                "client-fp".into(),
+                "Blocked Retry".into(),
+                "RuneAudio".into(),
+                DeviceType::Mobile,
+                "127.0.0.1".into(),
+            )
+            .await?;
+        assert!(incoming.try_recv().is_err());
+        assert_eq!(
+            manager
+                .verify_by_fingerprint("client-fp")
+                .await
+                .map(|user| user.status),
+            Some(UserStatus::Blocked)
+        );
+
         fs::remove_dir_all(dir)?;
         Ok(())
     }

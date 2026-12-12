@@ -4113,4 +4113,163 @@ mod access_policy_tests {
         server.stop().await?;
         Ok(())
     }
+
+    /// Verifies the corrected pairing protocol ordering:
+    /// 1. Initiator fetches the responder's certificate and calls `RegisterDeviceOnServerRequest`
+    ///    BEFORE trusting the responder (`AddTrustedServerRequest`).
+    /// 2. Responder immediately receives the incoming pairing notification (`Pending`) so it can
+    ///    display its fingerprint dialog simultaneously with the initiator's quiz.
+    /// 3. Initiator's `CertValidator` remains untrusted until the user passes the quiz.
+    /// 4. Even if the responder approves BEFORE the initiator completes the quiz, passing the quiz
+    ///    and calling `AddTrustedServerRequest` + idempotent `RegisterDeviceOnServerRequest`
+    ///    completes pairing cleanly with no duplicate notification or error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pairing_notifies_responder_before_initiator_trusts_server() -> Result<()> {
+        let server_dir = tempfile::tempdir()?;
+        let client_dir = tempfile::tempdir()?;
+        let server_library_id = Uuid::new_v4();
+        let server = fixture_with_library(server_dir.path(), server_library_id).await?;
+        let client = fixture_with_library(client_dir.path(), Uuid::new_v4()).await?;
+
+        crate::test_node::describe_running_server(&server.global_params.node, true).await;
+        server
+            .manager
+            .clone()
+            .start(
+                ([127, 0, 0, 1], 0).into(),
+                DiscoveryParams {
+                    device_info: info(&server).await?,
+                },
+                true,
+            )
+            .await?;
+
+        let server_addr = server.get_address().await.context("server listener address")?;
+        let server_host = format!("127.0.0.1:{}", server_addr.port());
+        let server_fp = info(&server).await?.fingerprint;
+        let client_fp = info(&client).await?.fingerprint;
+
+        let mut incoming_notifications = server
+            .global_params
+            .permission_manager
+            .read()
+            .await
+            .subscribe_new_user();
+
+        // Step 1: Initiator fetches the responder's certificate (simulating quiz dialog open).
+        let fetch_cert = FetchServerCertificateRequest {
+            url: format!("https://{server_host}/ping"),
+            call_id: None,
+        };
+        let fetched = fetch_cert
+            .handle((), None, &fetch_cert)
+            .await?
+            .context("fetch server certificate response")?;
+        assert_eq!(fetched.fingerprint, server_fp);
+
+        // Step 2: Initiator notifies responder BEFORE trusting the server locally.
+        let register = RegisterDeviceOnServerRequest {
+            alias: "Quiz Initiator".into(),
+            hosts: vec![server_host.clone()],
+            fingerprint: fetched.fingerprint.clone(),
+            call_id: None,
+        };
+        register
+            .handle(
+                register.extract_params(&client.global_params),
+                None,
+                &register,
+            )
+            .await?;
+
+        // Security invariant: initiator MUST NOT trust the responder before passing the quiz.
+        assert!(
+            !client
+                .global_params
+                .cert_validator
+                .read()
+                .await
+                .list_trusted_fingerprints()
+                .await
+                .contains(&server_fp),
+            "initiator must not trust server before completing the fingerprint quiz"
+        );
+
+        // Responder immediately receives the incoming pairing notification so it can show its
+        // fingerprint dialog while the initiator's quiz is open.
+        let notified = tokio::time::timeout(
+            Duration::from_secs(5),
+            incoming_notifications.recv(),
+        )
+        .await??;
+        assert_eq!(notified.fingerprint, client_fp);
+        assert_eq!(notified.status, discovery::server::UserStatus::Pending);
+
+        // Step 3: Responder approves BEFORE the initiator finishes the quiz.
+        let approve = UpdateClientStatusRequest {
+            fingerprint: client_fp.clone(),
+            status: ClientStatus::Approved,
+            preset: Some(DevicePreset::MyDevice),
+            call_id: None,
+        };
+        approve
+            .handle(server.global_params.node.clone(), None, &approve)
+            .await?;
+
+        // Step 4: Initiator passes the quiz, now trusts the server, and confirms registration.
+        let add_trust = AddTrustedServerRequest {
+            certificate: Some(TrustedServerCertificate {
+                fingerprint: server_fp.clone(),
+                hosts: vec![server_host.clone()],
+            }),
+            call_id: None,
+        };
+        add_trust
+            .handle(
+                Arc::clone(&client.global_params.cert_validator),
+                None,
+                &add_trust,
+            )
+            .await?;
+        assert!(
+            client
+                .global_params
+                .cert_validator
+                .read()
+                .await
+                .list_trusted_fingerprints()
+                .await
+                .contains(&server_fp)
+        );
+
+        // Post-quiz registration is idempotent and does not re-notify an already-approved peer.
+        register
+            .handle(
+                register.extract_params(&client.global_params),
+                None,
+                &register,
+            )
+            .await?;
+        assert!(incoming_notifications.try_recv().is_err());
+
+        // Initiator sees Approved status and can list server libraries.
+        let check = CheckDeviceOnServerRequest {
+            alias: "Quiz Initiator".into(),
+            hosts: vec![server_host.clone()],
+            fingerprint: server_fp.clone(),
+            call_id: None,
+        };
+        let checked = check
+            .handle(
+                check.extract_params(&client.global_params),
+                None,
+                &check,
+            )
+            .await?
+            .context("check device on server response")?;
+        assert!(matches!(checked.status, ClientStatus::Approved));
+
+        server.stop().await?;
+        Ok(())
+    }
 }

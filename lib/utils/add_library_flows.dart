@@ -66,7 +66,12 @@ Future<void> pairRuneDevice(
   Future<void> Function(List<String>, String)? registerDevice,
 }) async {
   final s = S.of(context);
-  final response = await (showSearch ?? showSearchRemoteDeviceDialog)(context);
+  final response =
+      await (showSearch ??
+          (ctx) => showSearchRemoteDeviceDialog(
+            ctx,
+            registerDevice: registerDevice ?? registerDeviceOnServer,
+          ))(context);
   if (response == null) return;
   final (device, correct) = response;
   if (correct == null) return;

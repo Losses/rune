@@ -19,16 +19,24 @@ import 'fingerprint_quiz_dialog.dart';
 typedef FingerprintQuizPresenter =
     Future<FingerprintAnswer?> Function(BuildContext context, String host);
 
+/// Trusts [fingerprint] for [hosts] locally after fingerprint verification.
+typedef TrustedServerRegistrar =
+    Future<void> Function(String fingerprint, List<String> hosts);
+
 class AddRemoteDeviceDialog extends StatefulWidget {
   final bool navigateIfFailed;
   final void Function(bool?) $close;
   final FingerprintQuizPresenter showFingerprintQuiz;
+  final TrustedServerRegistrar trustDevice;
+  final PairingRegistrar registerDevice;
 
   const AddRemoteDeviceDialog({
     super.key,
     required this.navigateIfFailed,
     required this.$close,
     this.showFingerprintQuiz = showFingerprintQuizDialog,
+    this.trustDevice = addTrustedServer,
+    this.registerDevice = registerDeviceOnServer,
   });
 
   @override
@@ -64,8 +72,8 @@ class AddRemoteDeviceDialogState extends State<AddRemoteDeviceDialog> {
       return;
     }
     try {
-      await addTrustedServer(answer.fingerprint, [host]);
-      await registerDeviceOnServer([host], answer.fingerprint);
+      await widget.trustDevice(answer.fingerprint, [host]);
+      await widget.registerDevice([host], answer.fingerprint);
       widget.$close(true);
     } catch (error) {
       if (!mounted) return;
