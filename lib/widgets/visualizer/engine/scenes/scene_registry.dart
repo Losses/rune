@@ -1,7 +1,7 @@
 import '../../../../providers/visualizer_tier.dart';
 import '../scene_spec.dart';
 
-/// Declarative catalogue of all 9 built-in GLSL scenes matching the Rust
+/// Declarative catalogue of all 10 built-in GLSL scenes matching the Rust
 /// `visualizer` crate preset names and `assets/visualizer/` textures.
 class SceneRegistry {
   static const SceneSpec armillary = SceneSpec(
@@ -106,6 +106,25 @@ class SceneRegistry {
           PassInput.asset(1),
           PassInput.noise(),
         ],
+      ),
+    ],
+  );
+
+  static const SceneSpec endlessSubway = SceneSpec(
+    id: 'endless_subway',
+    displayName: 'Endless Subway',
+    bloomScale: 0.0,
+    bypassToneMap: true,
+    pixelArt: true,
+    usesCovers: false,
+    passes: [
+      // The CPU finishes the frame at art resolution; this pass scales it up.
+      // Rust reads cover bytes directly, so no GPU cover atlas is needed.
+      PassSpec(
+        id: 'out',
+        shaderAsset: 'lib/shaders/visualizer/pixel_city_post.frag',
+        scale: 1.0,
+        inputs: [PassInput.cpuSurface()],
       ),
     ],
   );
@@ -256,6 +275,7 @@ class SceneRegistry {
     cityCraft,
     crtWall,
     emojiTunnel,
+    endlessSubway,
     growth,
     neonStreet,
     paperclip,

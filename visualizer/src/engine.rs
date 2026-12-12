@@ -14,7 +14,7 @@ use crate::inspect::{InspectInput, LabEvent, LabLens, LabOverrides, LabPace, Lab
 use crate::lab::LabScene;
 use crate::moments::Chances;
 use crate::rhythm::Rhythm;
-use crate::scene::rv::CpuSurface;
+use crate::scene::rv::{CoverBytes, CpuSurface};
 use crate::scene::{
     Decider, DeciderSettings, DeviceTier, DirectorView, Effects, FrameInput, LensView, LooksView,
     MusicValues, Scene, SongChart, Source, argb_to_linear,
@@ -138,6 +138,7 @@ pub struct Engine {
     quality: f32,
     tier: DeviceTier,
     covers_count: u32,
+    cover_bytes: Option<CoverBytes>,
     lab: LabOverrides,
     transitions: Transitions,
     cover_wall: bool,
@@ -167,6 +168,7 @@ impl Engine {
             quality: 1.0,
             tier: DeviceTier::default(),
             covers_count: 0,
+            cover_bytes: None,
             lab: LabOverrides::default(),
             transitions: Transitions::new(),
             cover_wall: false,
@@ -223,6 +225,10 @@ impl Engine {
 
     pub fn set_cover_count(&mut self, count: u32) {
         self.covers_count = count;
+    }
+
+    pub fn set_cover_bytes(&mut self, bytes: CoverBytes) {
+        self.cover_bytes = Some(bytes);
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
@@ -348,6 +354,7 @@ impl Engine {
                 covers_count: self.covers_count,
                 wall: Instant::now(),
                 local_time: self.local_time,
+                cover_bytes: self.cover_bytes.as_ref(),
             },
             quality,
         );

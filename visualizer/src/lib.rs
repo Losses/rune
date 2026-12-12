@@ -1276,6 +1276,10 @@ fn run(
     let mut planner = Planner::default();
     let mut covers_seen: Option<u64> = None;
     let mut playing_cover_seen: Option<u64> = None;
+    let mut cover_bytes_version: u64 = 0;
+    let mut cached_atlas_current: Option<Arc<Vec<u8>>> = None;
+    let mut cached_playing_cover: Option<Arc<Vec<u8>>> = None;
+    let mut cached_random_covers: Arc<[Arc<Vec<u8>>]> = Arc::from([]);
     let mut hidden = false;
 
     let begin = Location::Builtin(engine.preset_name().to_string());
@@ -1375,6 +1379,7 @@ fn run(
                 request();
             }
         }
+        let mut cover_bytes_dirty = false;
         {
             let state = lock(&shared.covers);
             if covers_seen != Some(state.version) {
@@ -1387,6 +1392,15 @@ fn run(
                 } else {
                     (1 + state.random.len()).min(MAX_ATLAS_COVERS) as u32
                 };
+                cached_atlas_current = state.current.as_ref().map(|b| Arc::new(b.clone()));
+                cached_random_covers = state
+                    .random
+                    .iter()
+                    .take(MAX_ATLAS_COVERS.saturating_sub(1))
+                    .map(|b| Arc::new(b.clone()))
+                    .collect::<Vec<_>>()
+                    .into();
+                cover_bytes_dirty = true;
                 engine.set_covers(has_cover);
                 engine.set_cover_count(count);
             }
@@ -1404,9 +1418,21 @@ fn run(
                 } else {
                     (1 + covers_state.random.len()).min(MAX_ATLAS_COVERS) as u32
                 };
+                cached_playing_cover = state.bytes.as_ref().map(|b| Arc::new(b.clone()));
+                cover_bytes_dirty = true;
                 engine.set_playing_cover(has_cover);
                 engine.set_cover_count(count);
             }
+        }
+        if cover_bytes_dirty {
+            cover_bytes_version = cover_bytes_version.wrapping_add(1);
+            engine.set_cover_bytes(scene::rv::CoverBytes {
+                version: cover_bytes_version,
+                playing: cached_playing_cover
+                    .clone()
+                    .or_else(|| cached_atlas_current.clone()),
+                random: Arc::clone(&cached_random_covers),
+            });
         }
 
         let chart = charts.tick(&lock(&shared.playback), Instant::now());

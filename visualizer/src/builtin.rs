@@ -78,6 +78,7 @@ mod tests {
                 "CRT Wall",
                 "City Craft",
                 "Emoji Tunnel",
+                "Endless Subway",
                 "Growth",
                 "Neon Street",
                 "Paperclip",

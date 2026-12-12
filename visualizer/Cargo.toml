@@ -18,6 +18,7 @@ anyhow = "1.0.98"
 chart_analyzer = { path = "../chart-analyzer" }
 fearless_simd = "1.2.0"
 fsio = { path = "../fsio" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 log = "0.4.22"
 rand = "0.10.3"
 realfft = "3.4.0"

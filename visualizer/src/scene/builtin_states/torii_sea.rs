@@ -1655,6 +1655,7 @@ mod tests {
             post: &mut post,
             chart: None,
             surface: None,
+            cover_bytes: None,
         };
         look_block(&ctx, 0.0)
     }
@@ -1714,6 +1715,7 @@ mod tests {
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time: None,
+                    cover_bytes: None,
                     tier: DeviceTier::T0,
                 },
                 0.15,
@@ -1764,6 +1766,7 @@ mod tests {
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time: None,
+                    cover_bytes: None,
                     tier: DeviceTier::T3,
                 },
                 1.0,

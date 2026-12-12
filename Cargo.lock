@@ -9053,6 +9053,7 @@ dependencies = [
  "chart_analyzer",
  "fearless_simd",
  "fsio",
+ "image",
  "log",
  "playback",
  "rand 0.10.3",

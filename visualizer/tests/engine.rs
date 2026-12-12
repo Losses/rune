@@ -242,6 +242,7 @@ fn every_builtin_scene_steps_cleanly() {
         "CRT Wall",
         "City Craft",
         "Emoji Tunnel",
+        "Endless Subway",
         "Growth",
         "Neon Street",
         "Paperclip",

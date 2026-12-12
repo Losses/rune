@@ -1135,6 +1135,7 @@ mod tests {
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time: None,
+                    cover_bytes: None,
                     tier: DeviceTier::T3,
                 },
                 1.0,

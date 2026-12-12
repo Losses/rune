@@ -216,6 +216,8 @@ pub struct FrameInput<'a> {
     /// The hours since local midnight on the device's clock: the bind source `local_time`. The
     /// frame has them once the app has said how to read them.
     pub local_time: Option<f32>,
+    /// Optional encoded album cover bytes for CPU scenes that decode covers directly.
+    pub cover_bytes: Option<&'a rv::CoverBytes>,
 }
 
 /// Pure-CPU per-frame state exported for the Flutter shader graph renderer.
@@ -799,6 +801,7 @@ impl Scene {
             post: &mut post,
             chart: input.song_chart.map(|sc| sc.chart.as_ref()),
             surface: None,
+            cover_bytes: input.cover_bytes,
         };
         let state = self
             .builtin_state

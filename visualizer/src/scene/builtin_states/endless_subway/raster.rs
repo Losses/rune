@@ -1,0 +1,2114 @@
+//! Multi-threaded software 3D rasterizer for Endless Subway with Sutherland-Hodgman
+//! near-plane clipping, Visibility-Buffer zero-overdraw opaque shading, Early-Z
+//! alpha-cutout pass, half-res visibility-masked mirror floor reflections,
+//! parallel analytical water surface, point-sprite particles, and HDR post.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+use fearless_simd::{Level, dispatch};
+
+use crate::scene::rv::CpuSurface;
+
+use super::atlas::Atlas;
+use super::covers::CoverBank;
+use super::math::{
+    M4, MIRROR_Y, ParticlePacked, PropInstance, SLOT_V, Vertex, look, mat, mul, mul_vec4, persp,
+};
+use super::post::PostBuffers;
+use super::shade::{
+    FragIn, LightCache, LightGrid, SceneCtx, mix3, norm3, shade_particle, shade_scene, shade_sky,
+    shade_water, water_height_and_normal,
+};
+use super::world::World;
+
+const QUAD_FUV: [[f32; 2]; 6] = [
+    [0.0, 1.0],
+    [1.0, 1.0],
+    [1.0, 0.0],
+    [0.0, 1.0],
+    [1.0, 0.0],
+    [0.0, 0.0],
+];
+
+/// Per-frame rendering parameters passed from the Endless Subway state controller.
+#[derive(Clone, Debug)]
+pub struct FrameParams {
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub time: f32,
+    pub wtime: f32,
+    pub quality: u8,
+    pub sign: f32,
+    pub emer: f32,
+    pub poster_glow: f32,
+    pub flash: f32,
+    pub fog: [f32; 3],
+    pub hue: [f32; 3],
+    pub sky: bool,
+    pub bloom_levels: u8,
+    pub water: [f32; 4],
+    pub bore: f32,
+    pub under: f32,
+    pub rain: [f32; 2],
+    pub water_grid: usize,
+    #[allow(dead_code)]
+    pub threads: usize,
+}
+
+// -----------------------------------------------------------------------------
+//  Resident thread pool (zero per-frame allocations)
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct RawTask {
+    run: fn(*const (), usize, usize),
+    ctx: *const (),
+}
+
+unsafe impl Send for RawTask {}
+unsafe impl Sync for RawTask {}
+
+struct BandCtx<'a, F> {
+    f: &'a F,
+}
+
+fn run_band<F: Fn(usize)>(ctx: *const (), k: usize, _tid: usize) {
+    unsafe {
+        let b = &*(ctx as *const BandCtx<'_, F>);
+        (b.f)(k);
+    }
+}
+
+fn run_band_tid<F: Fn(usize, usize)>(ctx: *const (), k: usize, tid: usize) {
+    unsafe {
+        let b = &*(ctx as *const BandCtx<'_, F>);
+        (b.f)(k, tid);
+    }
+}
+
+#[derive(Default)]
+struct PoolInner {
+    epoch: u64,
+    task: Option<RawTask>,
+    count: usize,
+    shutdown: bool,
+}
+
+struct PoolShared {
+    inner: Mutex<PoolInner>,
+    next: AtomicUsize,
+    remaining_threads: AtomicUsize,
+    ready: Condvar,
+    done: Condvar,
+}
+
+pub(crate) struct ThreadPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ThreadPool {
+    pub(crate) fn new(threads: usize) -> Self {
+        let shared = Arc::new(PoolShared {
+            inner: Mutex::new(PoolInner::default()),
+            next: AtomicUsize::new(0),
+            remaining_threads: AtomicUsize::new(0),
+            ready: Condvar::new(),
+            done: Condvar::new(),
+        });
+        let mut workers = Vec::new();
+        for tid in 1..threads.max(1) {
+            let s = Arc::clone(&shared);
+            let h = std::thread::Builder::new()
+                .name("endless-subway".into())
+                .spawn(move || worker_loop(&s, tid))
+                .expect("spawn endless-subway worker");
+            workers.push(h);
+        }
+        Self { shared, workers }
+    }
+
+    #[inline]
+    pub(crate) fn threads(&self) -> usize {
+        self.workers.len() + 1
+    }
+
+    pub(crate) fn par_for<F: Fn(usize) + Sync>(&self, count: usize, f: F) {
+        if self.workers.is_empty() || count <= 1 {
+            for k in 0..count {
+                f(k);
+            }
+            return;
+        }
+        let ctx = BandCtx { f: &f };
+        let task = RawTask {
+            run: run_band::<F>,
+            ctx: &ctx as *const BandCtx<'_, F> as *const (),
+        };
+        self.dispatch(count, task);
+    }
+
+    pub(crate) fn par_for_tid<F: Fn(usize, usize) + Sync>(&self, count: usize, f: F) {
+        if self.workers.is_empty() || count <= 1 {
+            for k in 0..count {
+                f(k, 0);
+            }
+            return;
+        }
+        let ctx = BandCtx { f: &f };
+        let task = RawTask {
+            run: run_band_tid::<F>,
+            ctx: &ctx as *const BandCtx<'_, F> as *const (),
+        };
+        self.dispatch(count, task);
+    }
+
+    fn dispatch(&self, count: usize, task: RawTask) {
+        let total_threads = self.workers.len() + 1;
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            self.shared.next.store(0, Ordering::Relaxed);
+            self.shared
+                .remaining_threads
+                .store(total_threads, Ordering::Release);
+            inner.epoch = inner.epoch.wrapping_add(1);
+            inner.task = Some(task);
+            inner.count = count;
+            self.shared.ready.notify_all();
+        }
+        // Main thread (tid = 0) participates in lock-free atomic work stealing
+        loop {
+            let k = self.shared.next.fetch_add(1, Ordering::Relaxed);
+            if k >= count {
+                break;
+            }
+            (task.run)(task.ctx, k, 0);
+        }
+        if self.shared.remaining_threads.fetch_sub(1, Ordering::AcqRel) != 1 {
+            let mut inner = self.shared.inner.lock().unwrap();
+            while self.shared.remaining_threads.load(Ordering::Acquire) != 0 {
+                inner = self.shared.done.wait(inner).unwrap();
+            }
+            inner.task = None;
+        } else {
+            let mut inner = self.shared.inner.lock().unwrap();
+            inner.task = None;
+        }
+    }
+}
+
+fn worker_loop(shared: &PoolShared, tid: usize) {
+    let mut seen = 0u64;
+    loop {
+        let (task, count) = {
+            let mut inner = shared.inner.lock().unwrap();
+            loop {
+                if inner.shutdown {
+                    return;
+                }
+                if inner.epoch != seen {
+                    break;
+                }
+                inner = shared.ready.wait(inner).unwrap();
+            }
+            seen = inner.epoch;
+            let Some(task) = inner.task else {
+                continue;
+            };
+            (task, inner.count)
+        };
+        loop {
+            let k = shared.next.fetch_add(1, Ordering::Relaxed);
+            if k >= count {
+                break;
+            }
+            (task.run)(task.ctx, k, tid);
+        }
+        if shared.remaining_threads.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = shared.inner.lock().unwrap();
+            shared.done.notify_all();
+        }
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            inner.shutdown = true;
+            self.shared.ready.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+//  Clip-space & screen-space triangle types
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct ClipVert {
+    clip: [f32; 4],
+    pos: [f32; 3],
+    nrm: [f32; 3],
+    nrm_w: f32,
+    uv: [f32; 2],
+    fuv: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct ScreenVert {
+    sx: f32,
+    sy: f32,
+    ndc_z: f32,
+    inv_w: f32,
+    pos_w: [f32; 3],
+    nrm_w3: [f32; 3],
+    skin_w: f32,
+    uv_w: [f32; 2],
+    fuv_w: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct ScreenTri {
+    v: [ScreenVert; 3],
+    mat: [u8; 4],
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    inv_area: f32,
+    is_void: bool,
+    is_cutout: bool,
+    is_flat_nrm: bool,
+    flat_nrm: [f32; 3],
+    flat_skin_id: i8,
+    flat_skin_mix: f32,
+}
+
+#[derive(Clone, Copy)]
+struct WaterVert {
+    clip: [f32; 4],
+    pos: [f32; 3],
+    nrm: [f32; 3],
+    crest: f32,
+}
+
+#[derive(Clone, Copy)]
+struct WaterScreenTri {
+    sx: [f32; 3],
+    sy: [f32; 3],
+    nz: [f32; 3],
+    inv_w: [f32; 3],
+    pos: [[f32; 3]; 3],
+    nrm: [[f32; 3]; 3],
+    crest: [f32; 3],
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    inv_area: f32,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderTimings {
+    pub draw_list_ms: f64,
+    pub mirror_ms: f64,
+    pub main_build_bin_ms: f64,
+    pub main_vis_ms: f64,
+    pub main_shade_ms: f64,
+    pub main_cut_ms: f64,
+    pub sky_ms: f64,
+    pub water_part_ms: f64,
+    pub post_ms: f64,
+}
+
+/// Reusable multi-threaded CPU rasterizer for Endless Subway.
+pub struct Rasterizer {
+    width: usize,
+    height: usize,
+    mirror_w: usize,
+    mirror_h: usize,
+    color: Vec<[f32; 3]>,
+    depth: Vec<f32>,
+    vis_tri: Vec<u32>,
+    mirror_color: Vec<[f32; 3]>,
+    mirror_depth: Vec<f32>,
+    mirror_vis_tri: Vec<u32>,
+    mirror_mask: Vec<u8>,
+    screen_tris: Vec<ScreenTri>,
+    mirror_tris: Vec<ScreenTri>,
+    opaque_bins: Vec<Vec<usize>>,
+    cutout_bins: Vec<Vec<usize>>,
+    water_grid_buf: Vec<WaterVert>,
+    water_tris: Vec<WaterScreenTri>,
+    water_bins: Vec<Vec<usize>>,
+    light_grid: LightGrid,
+    light_caches: Vec<LightCache>,
+    pool: ThreadPool,
+    post: PostBuffers,
+    #[cfg(test)]
+    pub last_timings: RenderTimings,
+}
+
+impl Rasterizer {
+    pub fn new(width: usize, height: usize, threads: usize) -> Self {
+        let t = threads.clamp(1, 8);
+        let n = width * height;
+        let mw = (width / 2).max(1);
+        let mh = (height / 2).max(1);
+        let mn = mw * mh;
+        Self {
+            width,
+            height,
+            mirror_w: mw,
+            mirror_h: mh,
+            color: vec![[0.0; 3]; n],
+            depth: vec![1.0; n],
+            vis_tri: vec![u32::MAX; n],
+            mirror_color: vec![[0.0; 3]; mn],
+            mirror_depth: vec![1.0; mn],
+            mirror_vis_tri: vec![u32::MAX; mn],
+            mirror_mask: vec![0u8; mn],
+            screen_tris: Vec::with_capacity(8192),
+            mirror_tris: Vec::with_capacity(4096),
+            opaque_bins: (0..t).map(|_| Vec::with_capacity(2048)).collect(),
+            cutout_bins: (0..t).map(|_| Vec::with_capacity(512)).collect(),
+            water_grid_buf: Vec::new(),
+            water_tris: Vec::with_capacity(4096),
+            water_bins: (0..t).map(|_| Vec::with_capacity(1024)).collect(),
+            light_grid: LightGrid::new(),
+            light_caches: (0..t).map(|_| LightCache::new()).collect(),
+            pool: ThreadPool::new(t),
+            post: PostBuffers::new(width, height),
+            #[cfg(test)]
+            last_timings: RenderTimings::default(),
+        }
+    }
+
+    pub fn resize(&mut self, width: usize, height: usize) {
+        if self.width == width && self.height == height {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.mirror_w = (width / 2).max(1);
+        self.mirror_h = (height / 2).max(1);
+        let n = width * height;
+        let mn = self.mirror_w * self.mirror_h;
+        self.color.resize(n, [0.0; 3]);
+        self.depth.resize(n, 1.0);
+        self.vis_tri.resize(n, u32::MAX);
+        self.mirror_color.resize(mn, [0.0; 3]);
+        self.mirror_depth.resize(mn, 1.0);
+        self.mirror_vis_tri.resize(mn, u32::MAX);
+        self.mirror_mask.resize(mn, 0);
+        self.post.resize(width, height);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        world: &World,
+        atlas: &Atlas,
+        covers: &CoverBank,
+        dyn_lights: &[[f32; 4]],
+        poster_slots: &[[f32; 4]; 64],
+        props: &[PropInstance],
+        particles: &[ParticlePacked],
+        params: &FrameParams,
+    ) -> CpuSurface {
+        let w = self.width;
+        let h = self.height;
+        let mw = self.mirror_w;
+        let mh = self.mirror_h;
+        let inv_w = 1.0 / w.max(1) as f32;
+        let inv_h = 1.0 / h.max(1) as f32;
+        let asp = w as f32 / h.max(1) as f32;
+        let fovy = 62.0_f32.to_radians();
+        let tan_half_y = (fovy * 0.5).tan();
+        let proj = persp(fovy, asp, 0.12, 85.0);
+        let view = look(params.eye, params.target, [0.0, 1.0, 0.0]);
+        let vp = mul(proj, view);
+
+        // Camera basis for draw_list culling and sky ray reconstruction
+        let fwd = norm3([
+            params.target[0] - params.eye[0],
+            params.target[1] - params.eye[1],
+            params.target[2] - params.eye[2],
+        ]);
+        let right = norm3([
+            fwd[1] * 0.0 - fwd[2] * 1.0,
+            0.0,
+            fwd[0] * 1.0 - fwd[1] * 0.0,
+        ]);
+        let cam_up = norm3([
+            right[1] * fwd[2] - right[2] * fwd[1],
+            right[2] * fwd[0] - right[0] * fwd[2],
+            right[0] * fwd[1] - right[1] * fwd[0],
+        ]);
+
+        // Precompute LightGrid once per frame (< 0.02 ms)
+        #[cfg(test)]
+        let t_dl = std::time::Instant::now();
+        self.light_grid
+            .build(world, dyn_lights, params.emer, params.time);
+        let draw_list = world.draw_list(params.eye, fwd);
+        #[cfg(test)]
+        {
+            self.last_timings.draw_list_ms = t_dl.elapsed().as_secs_f64() * 1000.0;
+        }
+        let do_mirror = params.quality >= 2 && params.under < 0.5;
+
+        // 1. Build & bin main scene triangles, then run Pass A (Opaque Visibility Buffer)
+        #[cfg(test)]
+        let t_mb = std::time::Instant::now();
+        build_screen_tris(
+            world,
+            &draw_list,
+            props,
+            vp,
+            w as f32,
+            h as f32,
+            false,
+            &mut self.screen_tris,
+        );
+        bin_tris(
+            &self.screen_tris,
+            h,
+            self.pool.threads().max(1),
+            &mut self.opaque_bins,
+            &mut self.cutout_bins,
+        );
+        #[cfg(test)]
+        {
+            self.last_timings.main_build_bin_ms = t_mb.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        #[cfg(test)]
+        let t_mr_vis = std::time::Instant::now();
+        raster_vis_parallel(
+            &self.pool,
+            &self.screen_tris,
+            &self.opaque_bins,
+            w,
+            h,
+            &mut self.depth,
+            &mut self.vis_tri,
+        );
+        #[cfg(test)]
+        let vis_ms = t_mr_vis.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. Optional half-res mirror floor reflection pass (visibility-masked!)
+        #[cfg(test)]
+        let t_mir = std::time::Instant::now();
+        if do_mirror {
+            self.mirror_mask.fill(0);
+            let mut any_floor = false;
+            for y in 0..h {
+                let row = y * w;
+                let my_c = (y / 2).min(mh - 1);
+                for x in 0..w {
+                    let tid = self.vis_tri[row + x];
+                    if tid == u32::MAX {
+                        continue;
+                    }
+                    let m = self.screen_tris[tid as usize].mat[0];
+                    if m == mat::FLOOR || m == mat::TACT {
+                        any_floor = true;
+                        let mx_c = (x / 2).min(mw - 1);
+                        // Dilate +/-2 half-res pixels to cover the 0.008 tile jitter
+                        let y0 = my_c.saturating_sub(2);
+                        let y1 = (my_c + 2).min(mh - 1);
+                        let x0 = mx_c.saturating_sub(2);
+                        let x1 = (mx_c + 2).min(mw - 1);
+                        for my in y0..=y1 {
+                            let mrow = my * mw;
+                            for mx in x0..=x1 {
+                                self.mirror_mask[mrow + mx] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.mirror_color.fill(params.fog);
+            if any_floor {
+                let vp_m = mul(vp, MIRROR_Y);
+                build_screen_tris(
+                    world,
+                    &draw_list,
+                    props,
+                    vp_m,
+                    mw as f32,
+                    mh as f32,
+                    true,
+                    &mut self.mirror_tris,
+                );
+                let mut m_opaque_bins = vec![Vec::new(); self.pool.threads().max(1)];
+                let mut m_cutout_bins = vec![Vec::new(); self.pool.threads().max(1)];
+                bin_tris(
+                    &self.mirror_tris,
+                    mh,
+                    self.pool.threads().max(1),
+                    &mut m_opaque_bins,
+                    &mut m_cutout_bins,
+                );
+                raster_vis_parallel(
+                    &self.pool,
+                    &self.mirror_tris,
+                    &m_opaque_bins,
+                    mw,
+                    mh,
+                    &mut self.mirror_depth,
+                    &mut self.mirror_vis_tri,
+                );
+                let m_ctx = SceneCtx {
+                    light_grid: &self.light_grid,
+                    atlas,
+                    covers,
+                    poster_slots,
+                    mirror_buf: None,
+                    mirror_w: mw,
+                    mirror_h: mh,
+                    inv_w: 1.0 / mw.max(1) as f32,
+                    inv_h: 1.0 / mh.max(1) as f32,
+                    eye: [params.eye[0], -params.eye[1], params.eye[2]],
+                    time: params.time,
+                    wtime: params.wtime,
+                    sign: params.sign,
+                    emer: params.emer,
+                    poster_glow: params.poster_glow,
+                    flash: params.flash,
+                    fog: params.fog,
+                    hue: params.hue,
+                    water: params.water,
+                    bore: params.bore,
+                    rain: params.rain,
+                    mirror_pass: true,
+                    refl_on: false,
+                };
+                for c in &mut self.light_caches {
+                    c.next_gen();
+                }
+                shade_vis_parallel(
+                    &self.pool,
+                    &self.mirror_tris,
+                    &self.mirror_vis_tri,
+                    Some(&self.mirror_mask),
+                    &m_ctx,
+                    mw,
+                    mh,
+                    &mut self.mirror_color,
+                    &mut self.light_caches,
+                );
+                raster_cutout_parallel(
+                    &self.pool,
+                    &self.mirror_tris,
+                    &m_cutout_bins,
+                    Some(&self.mirror_mask),
+                    &m_ctx,
+                    mw,
+                    mh,
+                    &mut self.mirror_color,
+                    &mut self.mirror_depth,
+                    &mut self.light_caches,
+                );
+            }
+        }
+        #[cfg(test)]
+        {
+            self.last_timings.mirror_ms = t_mir.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        // 3. Main Pass B (zero-overdraw opaque shading) + Pass C (Early-Z alpha-cutout)
+        #[cfg(test)]
+        let t_mr_shade = std::time::Instant::now();
+        let mirror_ref = if do_mirror {
+            Some(self.mirror_color.as_slice())
+        } else {
+            None
+        };
+        let ctx = SceneCtx {
+            light_grid: &self.light_grid,
+            atlas,
+            covers,
+            poster_slots,
+            mirror_buf: mirror_ref,
+            mirror_w: mw,
+            mirror_h: mh,
+            inv_w,
+            inv_h,
+            eye: params.eye,
+            time: params.time,
+            wtime: params.wtime,
+            sign: params.sign,
+            emer: params.emer,
+            poster_glow: params.poster_glow,
+            flash: params.flash,
+            fog: params.fog,
+            hue: params.hue,
+            water: params.water,
+            bore: params.bore,
+            rain: params.rain,
+            mirror_pass: false,
+            refl_on: do_mirror,
+        };
+
+        for c in &mut self.light_caches {
+            c.next_gen();
+        }
+        shade_vis_parallel(
+            &self.pool,
+            &self.screen_tris,
+            &self.vis_tri,
+            None,
+            &ctx,
+            w,
+            h,
+            &mut self.color,
+            &mut self.light_caches,
+        );
+        #[cfg(test)]
+        let shade_ms = t_mr_shade.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(test)]
+        let t_mr_cut = std::time::Instant::now();
+        raster_cutout_parallel(
+            &self.pool,
+            &self.screen_tris,
+            &self.cutout_bins,
+            None,
+            &ctx,
+            w,
+            h,
+            &mut self.color,
+            &mut self.depth,
+            &mut self.light_caches,
+        );
+        #[cfg(test)]
+        {
+            self.last_timings.main_vis_ms = vis_ms;
+            self.last_timings.main_shade_ms = shade_ms;
+            self.last_timings.main_cut_ms = t_mr_cut.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        // 4. Sky fill on background pixels (`depth >= 1.0`) with fine-grained work stealing
+        #[cfg(test)]
+        let t_sky = std::time::Instant::now();
+        if params.sky {
+            let chunks = if self.pool.threads() > 1 {
+                (h / 8).clamp(self.pool.threads(), 36)
+            } else {
+                1
+            };
+            let rows_per_chunk = h.div_ceil(chunks).max(1);
+            let col_ptr = self.color.as_mut_ptr() as usize;
+            let dep_ptr = self.depth.as_ptr() as usize;
+            let tan_x = tan_half_y * asp;
+            let time = params.time;
+            let hue = params.hue;
+
+            let level = Level::new();
+            self.pool.par_for(chunks, |b| {
+                let y0 = b * rows_per_chunk;
+                let y1 = (y0 + rows_per_chunk).min(h);
+                if y0 >= y1 {
+                    return;
+                }
+                let col_slice =
+                    unsafe { std::slice::from_raw_parts_mut(col_ptr as *mut [f32; 3], w * h) };
+                let dep_slice = unsafe { std::slice::from_raw_parts(dep_ptr as *const f32, w * h) };
+                dispatch!(level, _simd => {
+                    for y in y0..y1 {
+                        let ny = ((y as f32 + 0.5) * inv_h * 2.0 - 1.0) * tan_half_y;
+                        let base_rd = [
+                            fwd[0] + cam_up[0] * ny,
+                            fwd[1] + cam_up[1] * ny,
+                            fwd[2] + cam_up[2] * ny,
+                        ];
+                        let row = y * w;
+                        for x in 0..w {
+                            if dep_slice[row + x] >= 1.0 {
+                                let nx = ((x as f32 + 0.5) * inv_w * 2.0 - 1.0) * tan_x;
+                                let rd = [
+                                    base_rd[0] + right[0] * nx,
+                                    base_rd[1] + right[1] * nx,
+                                    base_rd[2] + right[2] * nx,
+                                ];
+                                col_slice[row + x] = shade_sky(rd, time, hue);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+        #[cfg(test)]
+        {
+            self.last_timings.sky_ms = t_sky.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        // 5. Water surface pass & 6. Point-sprite particle pass
+        #[cfg(test)]
+        let t_wp = std::time::Instant::now();
+        if params.water[3] > 0.0 || !particles.is_empty() {
+            let pass_ctx = SceneCtx {
+                light_grid: &self.light_grid,
+                atlas,
+                covers,
+                poster_slots,
+                mirror_buf: None,
+                mirror_w: mw,
+                mirror_h: mh,
+                inv_w,
+                inv_h,
+                eye: params.eye,
+                time: params.time,
+                wtime: params.wtime,
+                sign: params.sign,
+                emer: params.emer,
+                poster_glow: params.poster_glow,
+                flash: params.flash,
+                fog: params.fog,
+                hue: params.hue,
+                water: params.water,
+                bore: params.bore,
+                rain: params.rain,
+                mirror_pass: false,
+                refl_on: false,
+            };
+            if params.water[3] > 0.0 {
+                render_water(
+                    &pass_ctx,
+                    vp,
+                    params,
+                    w,
+                    h,
+                    &self.pool,
+                    &mut self.water_grid_buf,
+                    &mut self.water_tris,
+                    &mut self.water_bins,
+                    &mut self.color,
+                    &self.depth,
+                );
+            }
+            if !particles.is_empty() {
+                let px_scale = h as f32 / (2.0 * tan_half_y);
+                render_particles(
+                    &pass_ctx,
+                    vp,
+                    particles,
+                    px_scale,
+                    w,
+                    h,
+                    &mut self.color,
+                    &self.depth,
+                );
+            }
+        }
+        #[cfg(test)]
+        {
+            self.last_timings.water_part_ms = t_wp.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        // 7. Parallel HDR Bloom + tonemap + LUT gamma + Bayer dither + vignette -> CpuSurface
+        #[cfg(test)]
+        let t_post = std::time::Instant::now();
+        let surf = self.post.apply(
+            &self.pool,
+            &self.color,
+            w,
+            h,
+            params.bloom_levels,
+            params.under,
+            params.time,
+        );
+        #[cfg(test)]
+        {
+            self.last_timings.post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
+        }
+        surf
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_water(
+    ctx: &SceneCtx,
+    vp: M4,
+    params: &FrameParams,
+    w: usize,
+    h: usize,
+    pool: &ThreadPool,
+    water_grid_buf: &mut Vec<WaterVert>,
+    water_tris: &mut Vec<WaterScreenTri>,
+    water_bins: &mut Vec<Vec<usize>>,
+    color: &mut [[f32; 3]],
+    depth: &[f32],
+) {
+    let g = params.water_grid.max(2);
+    let step = 0.5 * (96.0 / (g - 1) as f32);
+    let ox = (params.eye[0] / step).floor() * step - 24.0;
+    let oz = (params.eye[2] / step).floor() * step - 24.0;
+
+    water_grid_buf.clear();
+    water_grid_buf.reserve(g * g);
+    for iz in 0..g {
+        let z = oz + iz as f32 * step;
+        for ix in 0..g {
+            let x = ox + ix as f32 * step;
+            let (y, nrm, crest) =
+                water_height_and_normal(x, z, params.wtime, params.water, params.bore);
+            let pos = [x, y, z];
+            let clip = mul_vec4(vp, [x, y, z, 1.0]);
+            water_grid_buf.push(WaterVert {
+                clip,
+                pos,
+                nrm,
+                crest,
+            });
+        }
+    }
+
+    let wf = w as f32;
+    let hf = h as f32;
+
+    water_tris.clear();
+    for iz in 0..(g - 1) {
+        let row0 = iz * g;
+        let row1 = row0 + g;
+        for ix in 0..(g - 1) {
+            let v00 = water_grid_buf[row0 + ix];
+            let v10 = water_grid_buf[row0 + ix + 1];
+            let v01 = water_grid_buf[row1 + ix];
+            let v11 = water_grid_buf[row1 + ix + 1];
+            if v00.pos[1] < -9.0 && v10.pos[1] < -9.0 && v01.pos[1] < -9.0 && v11.pos[1] < -9.0 {
+                continue;
+            }
+            emit_water_tri([v00, v10, v11], w, h, wf, hf, water_tris);
+            emit_water_tri([v00, v11, v01], w, h, wf, hf, water_tris);
+        }
+    }
+
+    if water_tris.is_empty() {
+        return;
+    }
+
+    let bands = pool.threads().max(1);
+    if water_bins.len() < bands {
+        water_bins.resize_with(bands, Vec::new);
+    }
+    for bin in &mut water_bins[..bands] {
+        bin.clear();
+    }
+    let rows_per_band = h.div_ceil(bands).max(1) as i32;
+    for (idx, tri) in water_tris.iter().enumerate() {
+        let b0 = (tri.min_y / rows_per_band).clamp(0, bands as i32 - 1) as usize;
+        let b1 = (tri.max_y / rows_per_band).clamp(0, bands as i32 - 1) as usize;
+        for bin in &mut water_bins[b0..=b1] {
+            bin.push(idx);
+        }
+    }
+
+    let rows_per_band_u = h.div_ceil(bands).max(1);
+    let col_ptr = color.as_mut_ptr() as usize;
+    let dep_slice = depth;
+    let wtris = water_tris.as_slice();
+    let wbins = water_bins.as_slice();
+
+    let level = Level::new();
+    pool.par_for(bands, |b| {
+        let y0 = b * rows_per_band_u;
+        let y1 = (y0 + rows_per_band_u).min(h);
+        if y0 >= y1 {
+            return;
+        }
+        let col_slice = unsafe { std::slice::from_raw_parts_mut(col_ptr as *mut [f32; 3], w * h) };
+        let y0_i = y0 as i32;
+        let y1_i = y1 as i32 - 1;
+
+        dispatch!(level, _simd => {
+        for &tidx in &wbins[b] {
+            let tri = &wtris[tidx];
+            let r_y0 = tri.min_y.max(y0_i);
+            let r_y1 = tri.max_y.min(y1_i);
+            if r_y0 > r_y1 {
+                continue;
+            }
+            let sx = tri.sx;
+            let sy = tri.sy;
+            let a01 = sy[0] - sy[1];
+            let b01 = sx[1] - sx[0];
+            let a12 = sy[1] - sy[2];
+            let b12 = sx[2] - sx[1];
+            let a20 = sy[2] - sy[0];
+            let b20 = sx[0] - sx[2];
+
+            let px0 = tri.min_x as f32 + 0.5;
+            let py0 = r_y0 as f32 + 0.5;
+            let mut w0_row = (sx[2] - sx[1]) * (py0 - sy[1]) - (sy[2] - sy[1]) * (px0 - sx[1]);
+            let mut w1_row = (sx[0] - sx[2]) * (py0 - sy[2]) - (sy[0] - sy[2]) * (px0 - sx[2]);
+            let mut w2_row = (sx[1] - sx[0]) * (py0 - sy[0]) - (sy[1] - sy[0]) * (px0 - sx[0]);
+
+            let inv_area = tri.inv_area;
+            let dz_dx = (a12 * tri.nz[0] + a20 * tri.nz[1] + a01 * tri.nz[2]) * inv_area;
+            let dz_dy = (b12 * tri.nz[0] + b20 * tri.nz[1] + b01 * tri.nz[2]) * inv_area;
+            let mut z_row =
+                (w0_row * tri.nz[0] + w1_row * tri.nz[1] + w2_row * tri.nz[2]) * inv_area;
+
+            for py in r_y0..=r_y1 {
+                let mut e0 = w0_row;
+                let mut e1 = w1_row;
+                let mut e2 = w2_row;
+                let mut z = z_row;
+                let row_off = py as usize * w;
+
+                for px in tri.min_x..=tri.max_x {
+                    let idx = row_off + px as usize;
+                    if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 && z < dep_slice[idx] && z >= -1.0 {
+                        let b0 = e0 * inv_area;
+                        let b1 = e1 * inv_area;
+                        let b2 = e2 * inv_area;
+                        let iw0 = b0 * tri.inv_w[0];
+                        let iw1 = b1 * tri.inv_w[1];
+                        let iw2 = b2 * tri.inv_w[2];
+                        let pw = (iw0 + iw1 + iw2).recip();
+                        let py_w =
+                            (tri.pos[0][1] * iw0 + tri.pos[1][1] * iw1 + tri.pos[2][1] * iw2) * pw;
+                        if py_w >= -9.0 {
+                            let pos = [
+                                (tri.pos[0][0] * iw0 + tri.pos[1][0] * iw1 + tri.pos[2][0] * iw2)
+                                    * pw,
+                                py_w,
+                                (tri.pos[0][2] * iw0 + tri.pos[1][2] * iw1 + tri.pos[2][2] * iw2)
+                                    * pw,
+                            ];
+                            let nrm = [
+                                (tri.nrm[0][0] * iw0 + tri.nrm[1][0] * iw1 + tri.nrm[2][0] * iw2)
+                                    * pw,
+                                (tri.nrm[0][1] * iw0 + tri.nrm[1][1] * iw1 + tri.nrm[2][1] * iw2)
+                                    * pw,
+                                (tri.nrm[0][2] * iw0 + tri.nrm[1][2] * iw1 + tri.nrm[2][2] * iw2)
+                                    * pw,
+                            ];
+                            let crest =
+                                (tri.crest[0] * iw0 + tri.crest[1] * iw1 + tri.crest[2] * iw2) * pw;
+                            let rgba = shade_water(ctx, px, py, pos, nrm, crest);
+                            col_slice[idx] =
+                                mix3(col_slice[idx], [rgba[0], rgba[1], rgba[2]], rgba[3]);
+                        }
+                    }
+                    e0 += a12;
+                    e1 += a20;
+                    e2 += a01;
+                    z += dz_dx;
+                }
+
+                w0_row += b12;
+                w1_row += b20;
+                w2_row += b01;
+                z_row += dz_dy;
+            }
+        }
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_particles(
+    ctx: &SceneCtx,
+    vp: M4,
+    particles: &[ParticlePacked],
+    px_scale: f32,
+    width: usize,
+    height: usize,
+    color: &mut [[f32; 3]],
+    depth: &[f32],
+) {
+    let w = width as i32;
+    let h = height as i32;
+    let wf = width as f32;
+    let hf = height as f32;
+
+    let level = Level::new();
+    dispatch!(level, _simd => {
+    for pt in particles {
+        let pos = [pt.pos_size[0], pt.pos_size[1], pt.pos_size[2]];
+        let size = pt.pos_size[3];
+        if size <= 0.0 {
+            continue;
+        }
+        let clip = mul_vec4(vp, [pos[0], pos[1], pos[2], 1.0]);
+        if clip[3] < 0.1 {
+            continue;
+        }
+        let inv_w = clip[3].recip();
+        let ndc_x = clip[0] * inv_w;
+        let ndc_y = clip[1] * inv_w;
+        let ndc_z = clip[2] * inv_w;
+        if !(-1.05..=1.05).contains(&ndc_x)
+            || !(-1.05..=1.05).contains(&ndc_y)
+            || !(-1.0..=1.0).contains(&ndc_z)
+        {
+            continue;
+        }
+        let cx = (ndc_x * 0.5 + 0.5) * wf;
+        let cy = (ndc_y * 0.5 + 0.5) * hf;
+        let pt_size = (size * px_scale * inv_w).clamp(1.0, 24.0);
+        let half = pt_size * 0.5;
+        let x0 = ((cx - half).floor() as i32).max(0);
+        let x1 = ((cx + half).ceil() as i32).min(w - 1);
+        let y0 = ((cy - half).floor() as i32).max(0);
+        let y1 = ((cy + half).ceil() as i32).min(h - 1);
+        if x0 > x1 || y0 > y1 {
+            continue;
+        }
+
+        let base_col = [pt.col_kind[0], pt.col_kind[1], pt.col_kind[2]];
+        let kind = pt.col_kind[3].round() as i32;
+        let inv_half = half.max(0.5).recip();
+
+        for py in y0..=y1 {
+            let qy = ((py as f32 + 0.5) - cy) * inv_half;
+            let row = py as usize * width;
+            for px in x0..=x1 {
+                let idx = row + px as usize;
+                if ndc_z >= depth[idx] {
+                    continue;
+                }
+                let qx = ((px as f32 + 0.5) - cx) * inv_half;
+                if let Some(rgba) = shade_particle(ctx, px, py, pos, base_col, kind, qx, qy) {
+                    color[idx] = mix3(color[idx], [rgba[0], rgba[1], rgba[2]], rgba[3]);
+                }
+            }
+        }
+    }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_screen_tris(
+    world: &World,
+    draw_list: &[(f32, usize, usize)],
+    props: &[PropInstance],
+    vp: M4,
+    wf: f32,
+    hf: f32,
+    mirror_pass: bool,
+    out: &mut Vec<ScreenTri>,
+) {
+    out.clear();
+
+    // World slot geometry (already in world space)
+    for &(_, slot, count) in draw_list {
+        let base = slot * SLOT_V;
+        let end = (base + count).min(world.verts.len());
+        let slice = &world.verts[base..end];
+        let tris = slice.len() / 3;
+        for t in 0..tris {
+            let i0 = t * 3;
+            let v0 = slice[i0];
+            let v1 = slice[i0 + 1];
+            let v2 = slice[i0 + 2];
+            if mirror_pass
+                && v0.pos[1] < 0.02
+                && v1.pos[1] < 0.02
+                && v2.pos[1] < 0.02
+                && v0.nrm[1] > 64
+            {
+                continue;
+            }
+            let cv = [
+                make_clip_vert_world(&v0, QUAD_FUV[i0 % 6], vp),
+                make_clip_vert_world(&v1, QUAD_FUV[(i0 + 1) % 6], vp),
+                make_clip_vert_world(&v2, QUAD_FUV[(i0 + 2) % 6], vp),
+            ];
+            emit_clipped_tri(&cv, v0.mat, wf, hf, mirror_pass, out);
+        }
+    }
+
+    // Dynamic prop instances
+    for prop in props {
+        let Some(&(start, count)) = world.prop_meshes.get(prop.prop_type) else {
+            continue;
+        };
+        let end = (start + count).min(world.prop_verts.len());
+        let slice = &world.prop_verts[start..end];
+        let mvp = mul(vp, prop.model);
+        let tris = slice.len() / 3;
+        for t in 0..tris {
+            let i0 = t * 3;
+            let v0 = slice[i0];
+            let v1 = slice[i0 + 1];
+            let v2 = slice[i0 + 2];
+            let cv = [
+                make_clip_vert_prop(&v0, QUAD_FUV[i0 % 6], prop.model, mvp),
+                make_clip_vert_prop(&v1, QUAD_FUV[(i0 + 1) % 6], prop.model, mvp),
+                make_clip_vert_prop(&v2, QUAD_FUV[(i0 + 2) % 6], prop.model, mvp),
+            ];
+            emit_clipped_tri(&cv, v0.mat, wf, hf, mirror_pass, out);
+        }
+    }
+}
+
+fn bin_tris(
+    tris: &[ScreenTri],
+    height: usize,
+    bands: usize,
+    opaque_bins: &mut Vec<Vec<usize>>,
+    cutout_bins: &mut Vec<Vec<usize>>,
+) {
+    if opaque_bins.len() < bands {
+        opaque_bins.resize_with(bands, Vec::new);
+    }
+    if cutout_bins.len() < bands {
+        cutout_bins.resize_with(bands, Vec::new);
+    }
+    for bin in &mut opaque_bins[..bands] {
+        bin.clear();
+    }
+    for bin in &mut cutout_bins[..bands] {
+        bin.clear();
+    }
+    let rows_per_band = height.div_ceil(bands).max(1) as i32;
+    let max_b = bands as i32 - 1;
+    for (idx, tri) in tris.iter().enumerate() {
+        let b0 = (tri.min_y / rows_per_band).clamp(0, max_b) as usize;
+        let b1 = (tri.max_y / rows_per_band).clamp(0, max_b) as usize;
+        if tri.is_cutout {
+            for bin in &mut cutout_bins[b0..=b1] {
+                bin.push(idx);
+            }
+        } else {
+            for bin in &mut opaque_bins[b0..=b1] {
+                bin.push(idx);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn make_clip_vert_world(v: &Vertex, fuv: [f32; 2], vp: M4) -> ClipVert {
+    const INV127: f32 = 1.0 / 127.0;
+    let clip = mul_vec4(vp, [v.pos[0], v.pos[1], v.pos[2], 1.0]);
+    ClipVert {
+        clip,
+        pos: v.pos,
+        nrm: [
+            v.nrm[0] as f32 * INV127,
+            v.nrm[1] as f32 * INV127,
+            v.nrm[2] as f32 * INV127,
+        ],
+        nrm_w: (v.nrm[3] as f32 * INV127).max(0.0),
+        uv: v.uv,
+        fuv,
+    }
+}
+
+#[inline(always)]
+fn make_clip_vert_prop(v: &Vertex, fuv: [f32; 2], model: M4, mvp: M4) -> ClipVert {
+    const INV127: f32 = 1.0 / 127.0;
+    let wp = mul_vec4(model, [v.pos[0], v.pos[1], v.pos[2], 1.0]);
+    let nx = v.nrm[0] as f32 * INV127;
+    let ny = v.nrm[1] as f32 * INV127;
+    let nz = v.nrm[2] as f32 * INV127;
+    let wn = norm3([
+        model[0] * nx + model[4] * ny + model[8] * nz,
+        model[1] * nx + model[5] * ny + model[9] * nz,
+        model[2] * nx + model[6] * ny + model[10] * nz,
+    ]);
+    let clip = mul_vec4(mvp, [v.pos[0], v.pos[1], v.pos[2], 1.0]);
+    ClipVert {
+        clip,
+        pos: [wp[0], wp[1], wp[2]],
+        nrm: wn,
+        nrm_w: (v.nrm[3] as f32 * INV127).max(0.0),
+        uv: v.uv,
+        fuv,
+    }
+}
+
+#[inline]
+fn lerp_clip_vert(a: &ClipVert, b: &ClipVert, t: f32) -> ClipVert {
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    ClipVert {
+        clip: [
+            l(a.clip[0], b.clip[0]),
+            l(a.clip[1], b.clip[1]),
+            l(a.clip[2], b.clip[2]),
+            l(a.clip[3], b.clip[3]),
+        ],
+        pos: [
+            l(a.pos[0], b.pos[0]),
+            l(a.pos[1], b.pos[1]),
+            l(a.pos[2], b.pos[2]),
+        ],
+        nrm: [
+            l(a.nrm[0], b.nrm[0]),
+            l(a.nrm[1], b.nrm[1]),
+            l(a.nrm[2], b.nrm[2]),
+        ],
+        nrm_w: l(a.nrm_w, b.nrm_w),
+        uv: [l(a.uv[0], b.uv[0]), l(a.uv[1], b.uv[1])],
+        fuv: [l(a.fuv[0], b.fuv[0]), l(a.fuv[1], b.fuv[1])],
+    }
+}
+
+/// Clip a polygon against a single linear half-space `eval(v) >= 0.0`.
+fn clip_poly_plane<F: Fn(&ClipVert) -> f32>(
+    inp: &[ClipVert],
+    out: &mut [ClipVert; 8],
+    eval: F,
+) -> usize {
+    let n = inp.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut cnt = 0usize;
+    let mut prev = inp[n - 1];
+    let mut prev_d = eval(&prev);
+    for &cur in inp {
+        let cur_d = eval(&cur);
+        let prev_in = prev_d >= 0.0;
+        let cur_in = cur_d >= 0.0;
+        if prev_in != cur_in {
+            let t = prev_d / (prev_d - cur_d);
+            if cnt < 8 {
+                out[cnt] = lerp_clip_vert(&prev, &cur, t);
+                cnt += 1;
+            }
+        }
+        if cur_in && cnt < 8 {
+            out[cnt] = cur;
+            cnt += 1;
+        }
+        prev = cur;
+        prev_d = cur_d;
+    }
+    cnt
+}
+
+fn emit_clipped_tri(
+    tri: &[ClipVert; 3],
+    mat_id: [u8; 4],
+    wf: f32,
+    hf: f32,
+    flip_winding: bool,
+    out: &mut Vec<ScreenTri>,
+) {
+    // Fast trivial-reject against near plane and frustum sides
+    let w0 = tri[0].clip[3];
+    let w1 = tri[1].clip[3];
+    let w2 = tri[2].clip[3];
+    if (w0 < 0.1 && w1 < 0.1 && w2 < 0.1)
+        || (tri[0].clip[2] + w0 < 0.0 && tri[1].clip[2] + w1 < 0.0 && tri[2].clip[2] + w2 < 0.0)
+        || (tri[0].clip[0] < -w0 && tri[1].clip[0] < -w1 && tri[2].clip[0] < -w2)
+        || (tri[0].clip[0] > w0 && tri[1].clip[0] > w1 && tri[2].clip[0] > w2)
+        || (tri[0].clip[1] < -w0 && tri[1].clip[1] < -w1 && tri[2].clip[1] < -w2)
+        || (tri[0].clip[1] > w0 && tri[1].clip[1] > w1 && tri[2].clip[1] > w2)
+    {
+        return;
+    }
+
+    let needs_clip = w0 < 0.1
+        || w1 < 0.1
+        || w2 < 0.1
+        || tri[0].clip[2] + w0 < 0.0
+        || tri[1].clip[2] + w1 < 0.0
+        || tri[2].clip[2] + w2 < 0.0;
+
+    let mut poly_a = [tri[0]; 8];
+    let mut poly_b = [tri[0]; 8];
+    let count = if !needs_clip {
+        poly_b[0] = tri[0];
+        poly_b[1] = tri[1];
+        poly_b[2] = tri[2];
+        3
+    } else {
+        let n1 = clip_poly_plane(tri, &mut poly_a, |v| v.clip[3] - 0.1);
+        if n1 < 3 {
+            return;
+        }
+        clip_poly_plane(&poly_a[..n1], &mut poly_b, |v| v.clip[2] + v.clip[3])
+    };
+    if count < 3 {
+        return;
+    }
+
+    let double_sided = mat_id[0] == mat::PLANT || mat_id[0] == mat::ATLAS;
+    let wi = wf as i32;
+    let hi = hf as i32;
+
+    for i in 1..(count - 1) {
+        let c0 = poly_b[0];
+        let (c1, c2) = if flip_winding {
+            (poly_b[i + 1], poly_b[i])
+        } else {
+            (poly_b[i], poly_b[i + 1])
+        };
+
+        let s0 = to_screen_vert(&c0, wf, hf);
+        let s1 = to_screen_vert(&c1, wf, hf);
+        let s2 = to_screen_vert(&c2, wf, hf);
+
+        let mut area = (s1.sx - s0.sx) * (s2.sy - s0.sy) - (s2.sx - s0.sx) * (s1.sy - s0.sy);
+        let (v0, v1, v2) = if area < 0.0 {
+            if !double_sided {
+                continue;
+            }
+            area = -area;
+            (s0, s2, s1)
+        } else if area < 1e-4 {
+            continue;
+        } else {
+            (s0, s1, s2)
+        };
+
+        let min_x = (v0.sx.min(v1.sx).min(v2.sx).floor() as i32).max(0);
+        let max_x = (v0.sx.max(v1.sx).max(v2.sx).ceil() as i32).min(wi - 1);
+        let min_y = (v0.sy.min(v1.sy).min(v2.sy).floor() as i32).max(0);
+        let max_y = (v0.sy.max(v1.sy).max(v2.sy).ceil() as i32).min(hi - 1);
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        // Check if any vertex carries void skin (`id == 4 && amt > 0.01`)
+        let is_void = [c0.nrm_w, c1.nrm_w, c2.nrm_w].iter().any(|&nw| {
+            let sw = (nw * 127.0 + 0.5).floor();
+            (sw / 18.0).floor() as i32 == 4 && (sw % 18.0) > 0.0
+        });
+        // Only PLANT, ATLAS, and void-skin POSTER can discard fragments
+        let is_cutout = mat_id[0] == mat::PLANT
+            || mat_id[0] == mat::ATLAS
+            || (is_void && mat_id[0] == mat::POSTER);
+
+        // Precompute flat normal & flat skin when constant across the triangle (99% of geometry)
+        let is_flat_nrm = (c0.nrm[0] - c1.nrm[0]).abs() < 1e-4
+            && (c0.nrm[1] - c1.nrm[1]).abs() < 1e-4
+            && (c0.nrm[2] - c1.nrm[2]).abs() < 1e-4
+            && (c0.nrm[0] - c2.nrm[0]).abs() < 1e-4
+            && (c0.nrm[1] - c2.nrm[1]).abs() < 1e-4
+            && (c0.nrm[2] - c2.nrm[2]).abs() < 1e-4;
+        let flat_nrm = if is_flat_nrm {
+            norm3(c0.nrm)
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let (flat_skin_id, flat_skin_mix) =
+            if (c0.nrm_w - c1.nrm_w).abs() < 1e-4 && (c0.nrm_w - c2.nrm_w).abs() < 1e-4 {
+                let sw = (c0.nrm_w.clamp(0.0, 1.0) * 127.0 + 0.5).floor();
+                ((sw / 18.0).floor() as i8, (sw % 18.0) / 17.0)
+            } else {
+                (-1, 0.0)
+            };
+
+        out.push(ScreenTri {
+            v: [v0, v1, v2],
+            mat: mat_id,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            inv_area: area.recip(),
+            is_void,
+            is_cutout,
+            is_flat_nrm,
+            flat_nrm,
+            flat_skin_id,
+            flat_skin_mix,
+        });
+    }
+}
+
+#[inline(always)]
+fn to_screen_vert(c: &ClipVert, wf: f32, hf: f32) -> ScreenVert {
+    let inv_w = c.clip[3].recip();
+    ScreenVert {
+        sx: (c.clip[0] * inv_w * 0.5 + 0.5) * wf,
+        sy: (c.clip[1] * inv_w * 0.5 + 0.5) * hf,
+        ndc_z: c.clip[2] * inv_w,
+        inv_w,
+        pos_w: [c.pos[0] * inv_w, c.pos[1] * inv_w, c.pos[2] * inv_w],
+        nrm_w3: [c.nrm[0] * inv_w, c.nrm[1] * inv_w, c.nrm[2] * inv_w],
+        skin_w: c.nrm_w * inv_w,
+        uv_w: [c.uv[0] * inv_w, c.uv[1] * inv_w],
+        fuv_w: [c.fuv[0] * inv_w, c.fuv[1] * inv_w],
+    }
+}
+
+/// Pass A: Ultra-fast depth + visibility-buffer rasterization for all opaque triangles.
+/// Zero shading, zero perspective division, incremental `z` stepping.
+fn raster_vis_parallel(
+    pool: &ThreadPool,
+    tris: &[ScreenTri],
+    bins: &[Vec<usize>],
+    w: usize,
+    h: usize,
+    depth: &mut [f32],
+    vis_tri: &mut [u32],
+) {
+    let bands = pool.threads().max(1);
+    let rows_per_band = h.div_ceil(bands).max(1);
+    let dep_ptr = depth.as_mut_ptr() as usize;
+    let vis_ptr = vis_tri.as_mut_ptr() as usize;
+
+    pool.par_for(bands, |b| {
+        let level = Level::new();
+        dispatch!(level, _simd => {
+        let y0 = b * rows_per_band;
+        let y1 = (y0 + rows_per_band).min(h);
+        if y0 >= y1 {
+            return;
+        }
+        let dep_slice = unsafe { std::slice::from_raw_parts_mut(dep_ptr as *mut f32, w * h) };
+        let vis_slice = unsafe { std::slice::from_raw_parts_mut(vis_ptr as *mut u32, w * h) };
+
+        // Parallel band-local clear (keeps depth & vis_tri warm in L2 cache)
+        dep_slice[y0 * w..y1 * w].fill(1.0);
+        vis_slice[y0 * w..y1 * w].fill(u32::MAX);
+
+        let y0_i = y0 as i32;
+        let y1_i = (y1 as i32) - 1;
+
+        for &tri_idx in &bins[b] {
+            let tri = &tris[tri_idx];
+            let r_y0 = tri.min_y.max(y0_i);
+            let r_y1 = tri.max_y.min(y1_i);
+            if r_y0 > r_y1 {
+                continue;
+            }
+            let v0 = &tri.v[0];
+            let v1 = &tri.v[1];
+            let v2 = &tri.v[2];
+
+            let a01 = v0.sy - v1.sy;
+            let b01 = v1.sx - v0.sx;
+            let a12 = v1.sy - v2.sy;
+            let b12 = v2.sx - v1.sx;
+            let a20 = v2.sy - v0.sy;
+            let b20 = v0.sx - v2.sx;
+
+            let px0 = tri.min_x as f32 + 0.5;
+            let py0 = r_y0 as f32 + 0.5;
+            let mut w0_row = b12 * (py0 - v1.sy) + a12 * (px0 - v1.sx);
+            let mut w1_row = b20 * (py0 - v2.sy) + a20 * (px0 - v2.sx);
+            let mut w2_row = b01 * (py0 - v0.sy) + a01 * (px0 - v0.sx);
+
+            let inv_area = tri.inv_area;
+            let dz_dx = (a12 * v0.ndc_z + a20 * v1.ndc_z + a01 * v2.ndc_z) * inv_area;
+            let dz_dy = (b12 * v0.ndc_z + b20 * v1.ndc_z + b01 * v2.ndc_z) * inv_area;
+            let mut z_row = (w0_row * v0.ndc_z + w1_row * v1.ndc_z + w2_row * v2.ndc_z) * inv_area;
+
+            let tid = tri_idx as u32;
+            let x_start = tri.min_x as usize;
+            let x_count = (tri.max_x - tri.min_x + 1) as usize;
+
+            for py in r_y0..=r_y1 {
+                let mut e0 = w0_row;
+                let mut e1 = w1_row;
+                let mut e2 = w2_row;
+                let mut z = z_row;
+                let row_off = py as usize * w + x_start;
+                let mut inside = false;
+
+                for dx in 0..x_count {
+                    if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                        inside = true;
+                        let idx = row_off + dx;
+                        if z < dep_slice[idx] && z >= -1.0 {
+                            dep_slice[idx] = z;
+                            vis_slice[idx] = tid;
+                        }
+                    } else if inside {
+                        break;
+                    }
+                    e0 += a12;
+                    e1 += a20;
+                    e2 += a01;
+                    z += dz_dx;
+                }
+
+                w0_row += b12;
+                w1_row += b20;
+                w2_row += b01;
+                z_row += dz_dy;
+            }
+        }
+        });
+    });
+}
+
+/// Build `FragIn` from barycentric coordinates `(b0, b1, b2)` on `tri`.
+#[inline(always)]
+fn build_frag(tri: &ScreenTri, px: i32, py: i32, b0: f32, b1: f32, b2: f32) -> FragIn {
+    let v0 = &tri.v[0];
+    let v1 = &tri.v[1];
+    let v2 = &tri.v[2];
+    let inv_w = b0 * v0.inv_w + b1 * v1.inv_w + b2 * v2.inv_w;
+    let pw = inv_w.recip();
+
+    let pos = [
+        (b0 * v0.pos_w[0] + b1 * v1.pos_w[0] + b2 * v2.pos_w[0]) * pw,
+        (b0 * v0.pos_w[1] + b1 * v1.pos_w[1] + b2 * v2.pos_w[1]) * pw,
+        (b0 * v0.pos_w[2] + b1 * v1.pos_w[2] + b2 * v2.pos_w[2]) * pw,
+    ];
+    let nrm = if tri.is_flat_nrm {
+        tri.flat_nrm
+    } else {
+        [
+            (b0 * v0.nrm_w3[0] + b1 * v1.nrm_w3[0] + b2 * v2.nrm_w3[0]) * pw,
+            (b0 * v0.nrm_w3[1] + b1 * v1.nrm_w3[1] + b2 * v2.nrm_w3[1]) * pw,
+            (b0 * v0.nrm_w3[2] + b1 * v1.nrm_w3[2] + b2 * v2.nrm_w3[2]) * pw,
+        ]
+    };
+    let nrm_w = if tri.flat_skin_id >= 0 {
+        0.0
+    } else {
+        (b0 * v0.skin_w + b1 * v1.skin_w + b2 * v2.skin_w) * pw
+    };
+    let uv = [
+        (b0 * v0.uv_w[0] + b1 * v1.uv_w[0] + b2 * v2.uv_w[0]) * pw,
+        (b0 * v0.uv_w[1] + b1 * v1.uv_w[1] + b2 * v2.uv_w[1]) * pw,
+    ];
+    let fuv = if tri.is_void {
+        [
+            (b0 * v0.fuv_w[0] + b1 * v1.fuv_w[0] + b2 * v2.fuv_w[0]) * pw,
+            (b0 * v0.fuv_w[1] + b1 * v1.fuv_w[1] + b2 * v2.fuv_w[1]) * pw,
+        ]
+    } else {
+        [0.0; 2]
+    };
+
+    let (duv_dx, duv_dy, dfu_dx, dfu_dy) = if tri.is_void {
+        let inv_area = tri.inv_area;
+        let dw0_dx = (v1.sy - v2.sy) * inv_area;
+        let dw1_dx = (v2.sy - v0.sy) * inv_area;
+        let dw2_dx = (v0.sy - v1.sy) * inv_area;
+        let dw0_dy = (v2.sx - v1.sx) * inv_area;
+        let dw1_dy = (v0.sx - v2.sx) * inv_area;
+        let dw2_dy = (v1.sx - v0.sx) * inv_area;
+
+        let bx0 = b0 + dw0_dx;
+        let bx1 = b1 + dw1_dx;
+        let bx2 = b2 + dw2_dx;
+        let pwx = (bx0 * v0.inv_w + bx1 * v1.inv_w + bx2 * v2.inv_w).recip();
+        let uvx = [
+            (bx0 * v0.uv_w[0] + bx1 * v1.uv_w[0] + bx2 * v2.uv_w[0]) * pwx,
+            (bx0 * v0.uv_w[1] + bx1 * v1.uv_w[1] + bx2 * v2.uv_w[1]) * pwx,
+        ];
+        let fuvx = [
+            (bx0 * v0.fuv_w[0] + bx1 * v1.fuv_w[0] + bx2 * v2.fuv_w[0]) * pwx,
+            (bx0 * v0.fuv_w[1] + bx1 * v1.fuv_w[1] + bx2 * v2.fuv_w[1]) * pwx,
+        ];
+
+        let by0 = b0 + dw0_dy;
+        let by1 = b1 + dw1_dy;
+        let by2 = b2 + dw2_dy;
+        let pwy = (by0 * v0.inv_w + by1 * v1.inv_w + by2 * v2.inv_w).recip();
+        let uvy = [
+            (by0 * v0.uv_w[0] + by1 * v1.uv_w[0] + by2 * v2.uv_w[0]) * pwy,
+            (by0 * v0.uv_w[1] + by1 * v1.uv_w[1] + by2 * v2.uv_w[1]) * pwy,
+        ];
+        let fuvy = [
+            (by0 * v0.fuv_w[0] + by1 * v1.fuv_w[0] + by2 * v2.fuv_w[0]) * pwy,
+            (by0 * v0.fuv_w[1] + by1 * v1.fuv_w[1] + by2 * v2.fuv_w[1]) * pwy,
+        ];
+        (
+            [uvx[0] - uv[0], uvx[1] - uv[1]],
+            [uvy[0] - uv[0], uvy[1] - uv[1]],
+            [fuvx[0] - fuv[0], fuvx[1] - fuv[1]],
+            [fuvy[0] - fuv[0], fuvy[1] - fuv[1]],
+        )
+    } else {
+        ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2])
+    };
+
+    FragIn {
+        sx: px,
+        sy: py,
+        pos,
+        nrm,
+        nrm_unit: tri.is_flat_nrm,
+        nrm_w,
+        flat_skin_id: tri.flat_skin_id,
+        flat_skin_mix: tri.flat_skin_mix,
+        uv,
+        fuv,
+        mat: tri.mat,
+        duv_dx,
+        duv_dy,
+        dfu_dx,
+        dfu_dy,
+    }
+}
+
+/// Pass B: Shade strictly visible opaque pixels from the Visibility Buffer (1.00x shading,
+/// zero overdraw, incremental scanline attribute stepping, and per-thread L1 LightCache).
+#[allow(clippy::too_many_arguments)]
+fn shade_vis_parallel(
+    pool: &ThreadPool,
+    tris: &[ScreenTri],
+    vis_tri: &[u32],
+    mask: Option<&[u8]>,
+    ctx: &SceneCtx,
+    w: usize,
+    h: usize,
+    color: &mut [[f32; 3]],
+    light_caches: &mut [LightCache],
+) {
+    let chunks = if pool.threads() > 1 {
+        (h / 8).clamp(pool.threads(), 36)
+    } else {
+        1
+    };
+    let rows_per_chunk = h.div_ceil(chunks).max(1);
+    let col_ptr = color.as_mut_ptr() as usize;
+    let cache_ptr = light_caches.as_mut_ptr() as usize;
+    let cache_len = light_caches.len();
+
+    let level = Level::new();
+    pool.par_for_tid(chunks, |b, thread_id| {
+        let y0 = b * rows_per_chunk;
+        let y1 = (y0 + rows_per_chunk).min(h);
+        if y0 >= y1 {
+            return;
+        }
+        let col_slice = unsafe { std::slice::from_raw_parts_mut(col_ptr as *mut [f32; 3], w * h) };
+        let light_cache =
+            unsafe { &mut *(cache_ptr as *mut LightCache).add(thread_id % cache_len) };
+
+        dispatch!(level, _simd => {
+            // Traverse in 32-pixel-wide 2D tiles so row `y+1` hits row `y`'s 24 texel/m
+            // world-snapped lighting entries while they are still hot in the 128-entry L1 cache.
+            const TILE_W: usize = 32;
+            let mut tx = 0usize;
+            while tx < w {
+                let x1 = (tx + TILE_W).min(w);
+                for y in y0..y1 {
+                    let fy = y as f32 + 0.5;
+                    let py = y as i32;
+                    let row = y * w;
+                    let mut prev_tid = u32::MAX;
+                    let mut fast_step = false;
+                    let mut b0 = 0.0_f32;
+                    let mut b1 = 0.0_f32;
+                    let mut db0_dx = 0.0_f32;
+                    let mut db1_dx = 0.0_f32;
+                    let mut inv_w = 0.0_f32;
+                    let mut d_inv_w = 0.0_f32;
+                    let mut pos_w = [0.0_f32; 3];
+                    let mut d_pos_w = [0.0_f32; 3];
+                    let mut uv_w = [0.0_f32; 2];
+                    let mut d_uv_w = [0.0_f32; 2];
+
+                    for x in tx..x1 {
+                        let idx = row + x;
+                        if let Some(m) = mask
+                            && m[idx] == 0
+                        {
+                            prev_tid = u32::MAX;
+                            continue;
+                        }
+                        let tid = vis_tri[idx];
+                        if tid == u32::MAX {
+                            col_slice[idx] = ctx.fog;
+                            prev_tid = u32::MAX;
+                            continue;
+                        }
+                        let tri = &tris[tid as usize];
+                        let frag = if tid == prev_tid {
+                            if fast_step {
+                                inv_w += d_inv_w;
+                                pos_w[0] += d_pos_w[0];
+                                pos_w[1] += d_pos_w[1];
+                                pos_w[2] += d_pos_w[2];
+                                uv_w[0] += d_uv_w[0];
+                                uv_w[1] += d_uv_w[1];
+                                let pw = inv_w.recip();
+                                FragIn {
+                                    sx: x as i32,
+                                    sy: py,
+                                    pos: [pos_w[0] * pw, pos_w[1] * pw, pos_w[2] * pw],
+                                    nrm: tri.flat_nrm,
+                                    nrm_unit: true,
+                                    nrm_w: 0.0,
+                                    flat_skin_id: tri.flat_skin_id,
+                                    flat_skin_mix: tri.flat_skin_mix,
+                                    uv: [uv_w[0] * pw, uv_w[1] * pw],
+                                    fuv: [0.0; 2],
+                                    mat: tri.mat,
+                                    duv_dx: [0.0; 2],
+                                    duv_dy: [0.0; 2],
+                                    dfu_dx: [0.0; 2],
+                                    dfu_dy: [0.0; 2],
+                                }
+                            } else {
+                                b0 += db0_dx;
+                                b1 += db1_dx;
+                                build_frag(tri, x as i32, py, b0, b1, 1.0 - b0 - b1)
+                            }
+                        } else {
+                            prev_tid = tid;
+                            let v0 = &tri.v[0];
+                            let v1 = &tri.v[1];
+                            let v2 = &tri.v[2];
+                            let fx = x as f32 + 0.5;
+                            let inv_area = tri.inv_area;
+                            db0_dx = (v1.sy - v2.sy) * inv_area;
+                            db1_dx = (v2.sy - v0.sy) * inv_area;
+                            b0 = ((v2.sx - v1.sx) * (fy - v1.sy) + (v1.sy - v2.sy) * (fx - v1.sx))
+                                * inv_area;
+                            b1 = ((v0.sx - v2.sx) * (fy - v2.sy) + (v2.sy - v0.sy) * (fx - v2.sx))
+                                * inv_area;
+                            let b2 = 1.0 - b0 - b1;
+                            fast_step = tri.is_flat_nrm && tri.flat_skin_id >= 0 && !tri.is_void;
+                            if fast_step {
+                                let db2_dx = -db0_dx - db1_dx;
+                                inv_w = b0 * v0.inv_w + b1 * v1.inv_w + b2 * v2.inv_w;
+                                d_inv_w = db0_dx * v0.inv_w + db1_dx * v1.inv_w + db2_dx * v2.inv_w;
+                                pos_w = [
+                                    b0 * v0.pos_w[0] + b1 * v1.pos_w[0] + b2 * v2.pos_w[0],
+                                    b0 * v0.pos_w[1] + b1 * v1.pos_w[1] + b2 * v2.pos_w[1],
+                                    b0 * v0.pos_w[2] + b1 * v1.pos_w[2] + b2 * v2.pos_w[2],
+                                ];
+                                d_pos_w = [
+                                    db0_dx * v0.pos_w[0]
+                                        + db1_dx * v1.pos_w[0]
+                                        + db2_dx * v2.pos_w[0],
+                                    db0_dx * v0.pos_w[1]
+                                        + db1_dx * v1.pos_w[1]
+                                        + db2_dx * v2.pos_w[1],
+                                    db0_dx * v0.pos_w[2]
+                                        + db1_dx * v1.pos_w[2]
+                                        + db2_dx * v2.pos_w[2],
+                                ];
+                                uv_w = [
+                                    b0 * v0.uv_w[0] + b1 * v1.uv_w[0] + b2 * v2.uv_w[0],
+                                    b0 * v0.uv_w[1] + b1 * v1.uv_w[1] + b2 * v2.uv_w[1],
+                                ];
+                                d_uv_w = [
+                                    db0_dx * v0.uv_w[0]
+                                        + db1_dx * v1.uv_w[0]
+                                        + db2_dx * v2.uv_w[0],
+                                    db0_dx * v0.uv_w[1]
+                                        + db1_dx * v1.uv_w[1]
+                                        + db2_dx * v2.uv_w[1],
+                                ];
+                                let pw = inv_w.recip();
+                                FragIn {
+                                    sx: x as i32,
+                                    sy: py,
+                                    pos: [pos_w[0] * pw, pos_w[1] * pw, pos_w[2] * pw],
+                                    nrm: tri.flat_nrm,
+                                    nrm_unit: true,
+                                    nrm_w: 0.0,
+                                    flat_skin_id: tri.flat_skin_id,
+                                    flat_skin_mix: tri.flat_skin_mix,
+                                    uv: [uv_w[0] * pw, uv_w[1] * pw],
+                                    fuv: [0.0; 2],
+                                    mat: tri.mat,
+                                    duv_dx: [0.0; 2],
+                                    duv_dy: [0.0; 2],
+                                    dfu_dx: [0.0; 2],
+                                    dfu_dy: [0.0; 2],
+                                }
+                            } else {
+                                build_frag(tri, x as i32, py, b0, b1, b2)
+                            }
+                        };
+                        if let Some(col) = shade_scene(ctx, &frag, Some(light_cache)) {
+                            col_slice[idx] = col;
+                        } else {
+                            col_slice[idx] = ctx.fog;
+                        }
+                    }
+                }
+                tx = x1;
+            }
+        });
+    });
+}
+
+/// Pass C: Rasterize alpha-cutout triangles (`PLANT`, `ATLAS`, Void `POSTER`)
+/// against the populated opaque depth buffer with Early-Z rejection.
+#[allow(clippy::too_many_arguments)]
+fn raster_cutout_parallel(
+    pool: &ThreadPool,
+    tris: &[ScreenTri],
+    bins: &[Vec<usize>],
+    mask: Option<&[u8]>,
+    ctx: &SceneCtx,
+    w: usize,
+    h: usize,
+    color: &mut [[f32; 3]],
+    depth: &mut [f32],
+    light_caches: &mut [LightCache],
+) {
+    let bands = pool.threads().max(1);
+    if bins[..bands].iter().all(|bin| bin.is_empty()) {
+        return;
+    }
+    let rows_per_band = h.div_ceil(bands).max(1);
+    let col_ptr = color.as_mut_ptr() as usize;
+    let dep_ptr = depth.as_mut_ptr() as usize;
+    let cache_ptr = light_caches.as_mut_ptr() as usize;
+    let cache_len = light_caches.len();
+
+    let level = Level::new();
+    pool.par_for_tid(bands, |b, thread_id| {
+        if bins[b].is_empty() {
+            return;
+        }
+        let y0 = b * rows_per_band;
+        let y1 = (y0 + rows_per_band).min(h);
+        if y0 >= y1 {
+            return;
+        }
+        let col_slice = unsafe { std::slice::from_raw_parts_mut(col_ptr as *mut [f32; 3], w * h) };
+        let dep_slice = unsafe { std::slice::from_raw_parts_mut(dep_ptr as *mut f32, w * h) };
+        let light_cache =
+            unsafe { &mut *(cache_ptr as *mut LightCache).add(thread_id % cache_len) };
+
+        let y0_i = y0 as i32;
+        let y1_i = (y1 as i32) - 1;
+
+        dispatch!(level, _simd => {
+        for &tri_idx in &bins[b] {
+            let tri = &tris[tri_idx];
+            let r_y0 = tri.min_y.max(y0_i);
+            let r_y1 = tri.max_y.min(y1_i);
+            if r_y0 > r_y1 {
+                continue;
+            }
+            let v0 = &tri.v[0];
+            let v1 = &tri.v[1];
+            let v2 = &tri.v[2];
+
+            let a01 = v0.sy - v1.sy;
+            let b01 = v1.sx - v0.sx;
+            let a12 = v1.sy - v2.sy;
+            let b12 = v2.sx - v1.sx;
+            let a20 = v2.sy - v0.sy;
+            let b20 = v0.sx - v2.sx;
+
+            let px0 = tri.min_x as f32 + 0.5;
+            let py0 = r_y0 as f32 + 0.5;
+            let mut w0_row = b12 * (py0 - v1.sy) + a12 * (px0 - v1.sx);
+            let mut w1_row = b20 * (py0 - v2.sy) + a20 * (px0 - v2.sx);
+            let mut w2_row = b01 * (py0 - v0.sy) + a01 * (px0 - v0.sx);
+
+            let inv_area = tri.inv_area;
+            let dz_dx = (a12 * v0.ndc_z + a20 * v1.ndc_z + a01 * v2.ndc_z) * inv_area;
+            let dz_dy = (b12 * v0.ndc_z + b20 * v1.ndc_z + b01 * v2.ndc_z) * inv_area;
+            let mut z_row = (w0_row * v0.ndc_z + w1_row * v1.ndc_z + w2_row * v2.ndc_z) * inv_area;
+
+            for py in r_y0..=r_y1 {
+                let mut e0 = w0_row;
+                let mut e1 = w1_row;
+                let mut e2 = w2_row;
+                let mut z = z_row;
+                let row_off = py as usize * w;
+                let mut inside = false;
+
+                for px in tri.min_x..=tri.max_x {
+                    if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                        inside = true;
+                        let idx = row_off + px as usize;
+                        if z < dep_slice[idx] && z >= -1.0 && mask.is_none_or(|m| m[idx] != 0) {
+                            let b0 = e0 * inv_area;
+                            let b1 = e1 * inv_area;
+                            let b2 = e2 * inv_area;
+                            let frag = build_frag(tri, px, py, b0, b1, b2);
+                            if let Some(col) = shade_scene(ctx, &frag, Some(light_cache)) {
+                                dep_slice[idx] = z;
+                                col_slice[idx] = col;
+                            }
+                        }
+                    } else if inside {
+                        break;
+                    }
+                    e0 += a12;
+                    e1 += a20;
+                    e2 += a01;
+                    z += dz_dx;
+                }
+
+                w0_row += b12;
+                w1_row += b20;
+                w2_row += b01;
+                z_row += dz_dy;
+            }
+        }
+        });
+    });
+}
+
+#[inline]
+fn lerp_water_vert(a: &WaterVert, b: &WaterVert, t: f32) -> WaterVert {
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    WaterVert {
+        clip: [
+            l(a.clip[0], b.clip[0]),
+            l(a.clip[1], b.clip[1]),
+            l(a.clip[2], b.clip[2]),
+            l(a.clip[3], b.clip[3]),
+        ],
+        pos: [
+            l(a.pos[0], b.pos[0]),
+            l(a.pos[1], b.pos[1]),
+            l(a.pos[2], b.pos[2]),
+        ],
+        nrm: [
+            l(a.nrm[0], b.nrm[0]),
+            l(a.nrm[1], b.nrm[1]),
+            l(a.nrm[2], b.nrm[2]),
+        ],
+        crest: l(a.crest, b.crest),
+    }
+}
+
+fn clip_water_plane<F: Fn(&WaterVert) -> f32>(
+    inp: &[WaterVert],
+    out: &mut [WaterVert; 8],
+    eval: F,
+) -> usize {
+    let n = inp.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut cnt = 0usize;
+    let mut prev = inp[n - 1];
+    let mut prev_d = eval(&prev);
+    for &cur in inp {
+        let cur_d = eval(&cur);
+        let prev_in = prev_d >= 0.0;
+        let cur_in = cur_d >= 0.0;
+        if prev_in != cur_in {
+            let t = prev_d / (prev_d - cur_d);
+            if cnt < 8 {
+                out[cnt] = lerp_water_vert(&prev, &cur, t);
+                cnt += 1;
+            }
+        }
+        if cur_in && cnt < 8 {
+            out[cnt] = cur;
+            cnt += 1;
+        }
+        prev = cur;
+        prev_d = cur_d;
+    }
+    cnt
+}
+
+fn emit_water_tri(
+    tri: [WaterVert; 3],
+    w: usize,
+    h: usize,
+    wf: f32,
+    hf: f32,
+    out: &mut Vec<WaterScreenTri>,
+) {
+    let w0 = tri[0].clip[3];
+    let w1 = tri[1].clip[3];
+    let w2 = tri[2].clip[3];
+    if (w0 < 0.1 && w1 < 0.1 && w2 < 0.1)
+        || (tri[0].clip[2] + w0 < 0.0 && tri[1].clip[2] + w1 < 0.0 && tri[2].clip[2] + w2 < 0.0)
+    {
+        return;
+    }
+    let needs_clip = w0 < 0.1
+        || w1 < 0.1
+        || w2 < 0.1
+        || tri[0].clip[2] + w0 < 0.0
+        || tri[1].clip[2] + w1 < 0.0
+        || tri[2].clip[2] + w2 < 0.0;
+    let mut poly_a = [tri[0]; 8];
+    let mut poly_b = [tri[0]; 8];
+    let count = if !needs_clip {
+        poly_b[0] = tri[0];
+        poly_b[1] = tri[1];
+        poly_b[2] = tri[2];
+        3
+    } else {
+        let n1 = clip_water_plane(&tri, &mut poly_a, |v| v.clip[3] - 0.1);
+        if n1 < 3 {
+            return;
+        }
+        clip_water_plane(&poly_a[..n1], &mut poly_b, |v| v.clip[2] + v.clip[3])
+    };
+    if count < 3 {
+        return;
+    }
+
+    let wi = w as i32;
+    let hi = h as i32;
+
+    for i in 1..(count - 1) {
+        let mut vs = [poly_b[0], poly_b[i], poly_b[i + 1]];
+        let inv_w0 = vs[0].clip[3].recip();
+        let inv_w1 = vs[1].clip[3].recip();
+        let inv_w2 = vs[2].clip[3].recip();
+        let sx0 = (vs[0].clip[0] * inv_w0 * 0.5 + 0.5) * wf;
+        let sx1 = (vs[1].clip[0] * inv_w1 * 0.5 + 0.5) * wf;
+        let sx2 = (vs[2].clip[0] * inv_w2 * 0.5 + 0.5) * wf;
+        let sy0 = (vs[0].clip[1] * inv_w0 * 0.5 + 0.5) * hf;
+        let sy1 = (vs[1].clip[1] * inv_w1 * 0.5 + 0.5) * hf;
+        let sy2 = (vs[2].clip[1] * inv_w2 * 0.5 + 0.5) * hf;
+
+        let mut area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
+        if area.abs() < 1e-4 {
+            continue;
+        }
+        let (sx, sy, nz, inv_w) = if area < 0.0 {
+            area = -area;
+            vs.swap(1, 2);
+            (
+                [sx0, sx2, sx1],
+                [sy0, sy2, sy1],
+                [
+                    vs[0].clip[2] * inv_w0,
+                    vs[1].clip[2] * inv_w2,
+                    vs[2].clip[2] * inv_w1,
+                ],
+                [inv_w0, inv_w2, inv_w1],
+            )
+        } else {
+            (
+                [sx0, sx1, sx2],
+                [sy0, sy1, sy2],
+                [
+                    vs[0].clip[2] * inv_w0,
+                    vs[1].clip[2] * inv_w1,
+                    vs[2].clip[2] * inv_w2,
+                ],
+                [inv_w0, inv_w1, inv_w2],
+            )
+        };
+
+        let min_x = (sx[0].min(sx[1]).min(sx[2]).floor() as i32).max(0);
+        let max_x = (sx[0].max(sx[1]).max(sx[2]).ceil() as i32).min(wi - 1);
+        let min_y = (sy[0].min(sy[1]).min(sy[2]).floor() as i32).max(0);
+        let max_y = (sy[0].max(sy[1]).max(sy[2]).ceil() as i32).min(hi - 1);
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        out.push(WaterScreenTri {
+            sx,
+            sy,
+            nz,
+            inv_w,
+            pos: [vs[0].pos, vs[1].pos, vs[2].pos],
+            nrm: [vs[0].nrm, vs[1].nrm, vs[2].nrm],
+            crest: [vs[0].crest, vs[1].crest, vs[2].crest],
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            inv_area: area.recip(),
+        });
+    }
+}

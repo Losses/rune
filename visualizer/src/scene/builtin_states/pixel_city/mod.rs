@@ -480,6 +480,7 @@ mod tests {
                 post: &mut post,
                 chart: None,
                 surface: None,
+                cover_bytes: None,
             };
             let floats = st.update(&mut ctx);
             let surf = ctx.surface.expect("City Craft must emit CpuSurface");
