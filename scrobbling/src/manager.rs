@@ -200,6 +200,23 @@ pub trait ScrobblingServiceManager: Send + Sync {
     ///
     /// This is synchronous so a dropped login future can call it from `Drop`.
     fn discard_staged_authentication(&mut self);
+    /// Prepares a detached restore operation that can perform network I/O
+    /// without holding the manager mutex. Returns `None` for mock/test
+    /// implementations that handle restores via [`Self::authenticate_restore`].
+    #[doc(hidden)]
+    fn prepare_detached_restore(&self) -> Option<DetachedRestoreConfig> {
+        None
+    }
+    /// Commits a detached restore result if `login_epoch` still matches `epoch`.
+    #[doc(hidden)]
+    async fn finish_detached_restore(
+        &mut self,
+        _service: ScrobblingService,
+        _outcome: DetachedRestoreOutcome,
+        _epoch: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Reports that `track` started playing on `service`.
     async fn update_now_playing(&mut self, service: &ScrobblingService, track: ScrobblingTrack);
     /// Restores a saved session key for `service`.
@@ -262,6 +279,150 @@ enum StagedAuthentication {
     LastFm(LastFmClient),
     LibreFm(LibreFmClient),
     ListenBrainz(ListenBrainzClient),
+}
+
+#[doc(hidden)]
+pub struct DetachedRestoreConfig {
+    max_retries: u32,
+    retry_delay: Duration,
+}
+
+#[doc(hidden)]
+pub struct DetachedRestoreOutcome {
+    staged: std::result::Result<StagedAuthentication, ScrobblingAuthFailure>,
+}
+
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+fn retry_backoff(base: Duration, attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(16);
+    let multiplier = 1u32 << shift;
+    base.saturating_mul(multiplier).min(MAX_RETRY_BACKOFF)
+}
+
+fn is_permanent_http_status(status: u16) -> bool {
+    (400..500).contains(&status) && status != 408 && status != 429
+}
+
+fn is_permanent_auth_failure(failure: &ScrobblingAuthFailure) -> bool {
+    matches!(
+        failure,
+        ScrobblingAuthFailure::CredentialsRejected { .. }
+            | ScrobblingAuthFailure::LastFmApiCredentialsMissing(_)
+            | ScrobblingAuthFailure::LastFmApiCredentialsInvalid { .. }
+    )
+}
+
+fn is_permanent_scrobbling_error(error: &anyhow::Error) -> bool {
+    if let Some(failure) = error.downcast_ref::<ScrobblingAuthFailure>()
+        && is_permanent_auth_failure(failure)
+    {
+        return true;
+    }
+    if let Some(status) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .and_then(|err| err.status())
+        && is_permanent_http_status(status.as_u16())
+    {
+        return true;
+    }
+    let message = format!("{error:#}");
+    if let Some(rest) = message.split("HTTP ").nth(1) {
+        let code_str: String = rest.chars().take(3).collect();
+        if code_str.len() == 3
+            && let Ok(code) = code_str.parse::<u16>()
+            && is_permanent_http_status(code)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authenticate_client_with_retry(
+    service: &ScrobblingService,
+    username: &str,
+    password: &str,
+    api_key: Option<String>,
+    api_secret: Option<String>,
+    enable_retry: bool,
+    max_retries: u32,
+    retry_delay: Duration,
+) -> std::result::Result<StagedAuthentication, ScrobblingAuthFailure> {
+    let build_client = match service {
+        ScrobblingService::LastFm => {
+            match (
+                api_key.clone().filter(|value| !value.trim().is_empty()),
+                api_secret.clone().filter(|value| !value.trim().is_empty()),
+            ) {
+                (None, _) => Err(ScrobblingAuthFailure::LastFmApiCredentialsMissing(
+                    LastFmApiCredentialField::ApiKey,
+                )
+                .into()),
+                (_, None) => Err(ScrobblingAuthFailure::LastFmApiCredentialsMissing(
+                    LastFmApiCredentialField::ApiSecret,
+                )
+                .into()),
+                (Some(api_key), Some(api_secret)) => {
+                    LastFmClient::new(api_key, api_secret).map(StagedAuthentication::LastFm)
+                }
+            }
+        }
+        ScrobblingService::LibreFm => LibreFmClient::new().map(StagedAuthentication::LibreFm),
+        ScrobblingService::ListenBrainz => {
+            ListenBrainzClient::new().map(StagedAuthentication::ListenBrainz)
+        }
+    };
+
+    let mut client = match build_client {
+        Ok(client) => client,
+        Err(e) => {
+            let failure = classify_authentication_error(
+                e,
+                password,
+                api_key.as_deref(),
+                api_secret.as_deref(),
+            );
+            error!("Failed to authenticate to {service}: {failure}");
+            return Err(failure);
+        }
+    };
+
+    let mut attempts = 0;
+    loop {
+        info!("Authenticating to {service} ({attempts})...");
+        let result = match &mut client {
+            StagedAuthentication::LastFm(c) => c.authenticate(username, password).await,
+            StagedAuthentication::LibreFm(c) => c.authenticate(username, password).await,
+            StagedAuthentication::ListenBrainz(c) => c.authenticate(username, password).await,
+        };
+
+        match result {
+            Ok(_) => {
+                info!("Authenticated to {}", { service });
+                return Ok(client);
+            }
+            Err(e) => {
+                attempts += 1;
+                let permanent_raw = is_permanent_scrobbling_error(&e);
+                let failure = classify_authentication_error(
+                    e,
+                    password,
+                    api_key.as_deref(),
+                    api_secret.as_deref(),
+                );
+                let permanent = permanent_raw || is_permanent_auth_failure(&failure);
+                error!("Failed to authenticate to {service}: {failure}");
+
+                if permanent || attempts >= max_retries || !enable_retry {
+                    return Err(failure);
+                }
+                sleep(retry_backoff(retry_delay, attempts)).await;
+            }
+        }
+    }
 }
 
 fn redact_authentication_secrets(
@@ -411,10 +572,10 @@ impl ScrobblingManager {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     attempts += 1;
-                    if attempts >= max_retries {
+                    if is_permanent_scrobbling_error(&e) || attempts >= max_retries {
                         return Err(e);
                     }
-                    sleep(retry_delay).await;
+                    sleep(retry_backoff(retry_delay, attempts)).await;
                 }
             }
         }
@@ -436,10 +597,10 @@ impl ScrobblingManager {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     attempts += 1;
-                    if attempts >= max_retries {
+                    if is_permanent_scrobbling_error(&e) || attempts >= max_retries {
                         return Err(e);
                     }
-                    sleep(retry_delay).await;
+                    sleep(retry_backoff(retry_delay, attempts)).await;
                 }
             }
         }
@@ -471,22 +632,62 @@ impl ScrobblingManager {
     ) {
         tokio::spawn(async move {
             for credentials in credentials_list {
-                let mut manager = manager.lock().await;
                 let epoch = epochs
                     .get(&credentials.service)
                     .copied()
                     .unwrap_or_default();
-                let result = manager
-                    .authenticate_restore(&credentials, true, epoch)
-                    .await;
+                let detached = {
+                    let guard = manager.lock().await;
+                    if guard.login_epoch(&credentials.service) != epoch {
+                        info!(
+                            "Skipping a superseded {} restore: the login changed before it started",
+                            credentials.service
+                        );
+                        continue;
+                    }
+                    guard.prepare_detached_restore()
+                };
 
-                if let Err(e) = result {
-                    manager.error_sender().send(ScrobblingError {
-                        service: credentials.service,
-                        action: ActionType::Authenticate,
-                        library_id: None,
-                        error: e,
-                    });
+                if let Some(config) = detached {
+                    let staged = authenticate_client_with_retry(
+                        &credentials.service,
+                        &credentials.username,
+                        &credentials.password,
+                        credentials.api_key.clone(),
+                        credentials.api_secret.clone(),
+                        true,
+                        config.max_retries,
+                        config.retry_delay,
+                    )
+                    .await;
+                    let mut guard = manager.lock().await;
+                    let result = guard
+                        .finish_detached_restore(
+                            credentials.service,
+                            DetachedRestoreOutcome { staged },
+                            epoch,
+                        )
+                        .await;
+                    if let Err(e) = result {
+                        guard.error_sender().send(ScrobblingError {
+                            service: credentials.service,
+                            action: ActionType::Authenticate,
+                            library_id: None,
+                            error: e,
+                        });
+                    }
+                } else {
+                    let mut guard = manager.lock().await;
+                    let result = guard.authenticate_restore(&credentials, true, epoch).await;
+
+                    if let Err(e) = result {
+                        guard.error_sender().send(ScrobblingError {
+                            service: credentials.service,
+                            action: ActionType::Authenticate,
+                            library_id: None,
+                            error: e,
+                        });
+                    }
                 }
             }
         });
@@ -532,83 +733,92 @@ impl ScrobblingServiceManager for ScrobblingManager {
     ) -> Result<()> {
         self.staged = None;
         self.is_authenticating = true;
-        let mut attempts = 0;
 
-        loop {
-            info!("Authenticating to {service} ({attempts})...");
-            let result = match service {
-                ScrobblingService::LastFm => {
-                    match (
-                        api_key.clone().filter(|value| !value.trim().is_empty()),
-                        api_secret.clone().filter(|value| !value.trim().is_empty()),
-                    ) {
-                        (None, _) => Err(ScrobblingAuthFailure::LastFmApiCredentialsMissing(
-                            LastFmApiCredentialField::ApiKey,
-                        )
-                        .into()),
-                        (_, None) => Err(ScrobblingAuthFailure::LastFmApiCredentialsMissing(
-                            LastFmApiCredentialField::ApiSecret,
-                        )
-                        .into()),
-                        (Some(api_key), Some(api_secret)) => {
-                            match LastFmClient::new(api_key, api_secret) {
-                                Ok(mut client) => {
-                                    client.authenticate(username, password).await.map(|_| {
-                                        self.staged = Some(StagedAuthentication::LastFm(client));
-                                    })
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
+        match authenticate_client_with_retry(
+            service,
+            username,
+            password,
+            api_key,
+            api_secret,
+            enable_retry,
+            self.max_retries,
+            self.retry_delay,
+        )
+        .await
+        {
+            Ok(client) => {
+                self.staged = Some(client);
+                Ok(())
+            }
+            Err(failure) => {
+                let error_message = failure.to_string();
+                match service {
+                    ScrobblingService::LastFm => self.lastfm_error = Some(error_message),
+                    ScrobblingService::LibreFm => self.librefm_error = Some(error_message),
+                    ScrobblingService::ListenBrainz => {
+                        self.listenbrainz_error = Some(error_message)
                     }
                 }
-                ScrobblingService::LibreFm => {
-                    let mut client = LibreFmClient::new()?;
-                    client.authenticate(username, password).await.map(|_| {
-                        self.staged = Some(StagedAuthentication::LibreFm(client));
-                    })
-                }
-                ScrobblingService::ListenBrainz => {
-                    let mut client = ListenBrainzClient::new()?;
-                    client.authenticate(username, password).await.map(|_| {
-                        self.staged = Some(StagedAuthentication::ListenBrainz(client));
-                    })
-                }
-            };
-
-            match result {
-                Ok(_) => {
-                    info!("Authenticated to {}", { service });
-                    break;
-                }
-                Err(e) => {
-                    attempts += 1;
-                    let failure = classify_authentication_error(
-                        e,
-                        password,
-                        api_key.as_deref(),
-                        api_secret.as_deref(),
-                    );
-                    let error_message = failure.to_string();
-                    error!("Failed to authenticate to {service}: {error_message}");
-                    match service {
-                        ScrobblingService::LastFm => self.lastfm_error = Some(error_message),
-                        ScrobblingService::LibreFm => self.librefm_error = Some(error_message),
-                        ScrobblingService::ListenBrainz => {
-                            self.listenbrainz_error = Some(error_message)
-                        }
-                    }
-
-                    if attempts >= self.max_retries || !enable_retry {
-                        self.is_authenticating = false;
-                        self.send_login_status().await;
-                        return Err(Error::new(failure));
-                    }
-                    sleep(self.retry_delay).await;
-                }
+                self.is_authenticating = false;
+                self.send_login_status().await;
+                Err(Error::new(failure))
             }
         }
-        Ok(())
+    }
+
+    fn prepare_detached_restore(&self) -> Option<DetachedRestoreConfig> {
+        Some(DetachedRestoreConfig {
+            max_retries: self.max_retries,
+            retry_delay: self.retry_delay,
+        })
+    }
+
+    async fn finish_detached_restore(
+        &mut self,
+        service: ScrobblingService,
+        outcome: DetachedRestoreOutcome,
+        epoch: u64,
+    ) -> Result<()> {
+        if self.epoch(&service) != epoch {
+            info!(
+                "Discarding a superseded {service} restore: the login changed while it was in flight"
+            );
+            return Ok(());
+        }
+        match outcome.staged {
+            Ok(staged) => {
+                match staged {
+                    StagedAuthentication::LastFm(client) => {
+                        self.lastfm = Some(client);
+                        self.lastfm_error = None;
+                    }
+                    StagedAuthentication::LibreFm(client) => {
+                        self.librefm = Some(client);
+                        self.librefm_error = None;
+                    }
+                    StagedAuthentication::ListenBrainz(client) => {
+                        self.listenbrainz = Some(client);
+                        self.listenbrainz_error = None;
+                    }
+                }
+                self.advance_epoch(&service);
+                self.process_cache();
+                self.send_login_status().await;
+                Ok(())
+            }
+            Err(failure) => {
+                let error_message = failure.to_string();
+                match service {
+                    ScrobblingService::LastFm => self.lastfm_error = Some(error_message),
+                    ScrobblingService::LibreFm => self.librefm_error = Some(error_message),
+                    ScrobblingService::ListenBrainz => {
+                        self.listenbrainz_error = Some(error_message)
+                    }
+                }
+                self.send_login_status().await;
+                Err(Error::new(failure))
+            }
+        }
     }
 
     async fn commit_staged_authentication(&mut self) {

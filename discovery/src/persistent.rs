@@ -339,10 +339,12 @@ where
             })?;
 
         // Write serialized content to file
-        let written = fs::write(&self.file_path, &content).map_err(|e| PersistenceError::Io {
-            source: e,
-            context: format!("writing to file {}", self.file_path.display()),
-        });
+        let written = tokio_fs::write(&self.file_path, &content)
+            .await
+            .map_err(|e| PersistenceError::Io {
+                source: e,
+                context: format!("writing to file {}", self.file_path.display()),
+            });
 
         // Resume watching even when the write failed, so a later save can pause it again.
         let rewatched = self

@@ -114,6 +114,26 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 }
+#[derive(Default)]
+struct ByteCounter(u64);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn serialized_json_len<T: serde::Serialize>(value: &T) -> serde_json::Result<u64> {
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
 fn now() -> u64 {
     cmp::max(Utc::now().timestamp_millis(), 0) as u64
 }
@@ -795,16 +815,59 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
             page.next = Some(candidate.dot);
             page.values.push(candidate);
         }
-        while serde_json::to_vec(&page)?.len() as u64 > limits.max_bytes {
+        let full_size = serialized_json_len(&page)?;
+        if full_size > limits.max_bytes {
             ensure!(
                 page.values.len() > 1,
                 p::SyncError::LimitTooSmall {
-                    required: serde_json::to_vec(&page)?.len() as u64
+                    required: full_size
                 }
             );
-            page.values.pop();
+            let empty_page = p::CandidatePage::<M> {
+                values: Vec::new(),
+                next: None,
+                done: false,
+            };
+            let base_bytes = serialized_json_len(&empty_page)?;
+            let mut items_bytes = 0u64;
+            let mut keep = page.values.len();
+            for (index, candidate) in page.values.iter().enumerate() {
+                let item_bytes = serialized_json_len(candidate)?;
+                let next_bytes = serialized_json_len(&candidate.dot)?;
+                let added = if index == 0 {
+                    item_bytes
+                } else {
+                    1 + item_bytes
+                };
+                // Replace `"next":null` (4 bytes) with the serialized dot and append the item.
+                let page_bytes = base_bytes - 4 + next_bytes + items_bytes + added;
+                if page_bytes > limits.max_bytes {
+                    keep = index;
+                    break;
+                }
+                items_bytes += added;
+            }
+            if keep == 0 {
+                page.values.truncate(1);
+                page.next = page.values.last().map(|candidate| candidate.dot);
+                page.done = false;
+                let required = serialized_json_len(&page)?;
+                return Err(p::SyncError::LimitTooSmall { required }.into());
+            }
+            page.values.truncate(keep);
             page.next = page.values.last().map(|candidate| candidate.dot);
             page.done = false;
+            while serialized_json_len(&page)? > limits.max_bytes {
+                ensure!(
+                    page.values.len() > 1,
+                    p::SyncError::LimitTooSmall {
+                        required: serialized_json_len(&page)?
+                    }
+                );
+                page.values.pop();
+                page.next = page.values.last().map(|candidate| candidate.dot);
+                page.done = false;
+            }
         }
         tx.commit().await?;
         Ok(page)

@@ -251,10 +251,15 @@ fn found_tracks(
             listed.push((song.id.clone(), Some(AppleSong::Library(song.clone()))));
         }
     }
+    let mut library_songs_by_id: HashMap<&str, &LibrarySong> =
+        HashMap::with_capacity(library.songs.len());
+    for song in &library.songs {
+        library_songs_by_id.entry(song.id.as_str()).or_insert(song);
+    }
     for song in catalog.songs.iter().take(n) {
         let entry = match copies.song(binding, &song.id) {
             Some(copy) => {
-                let found = library.songs.iter().find(|listed| listed.id == copy);
+                let found = library_songs_by_id.get(copy.as_str()).copied();
                 let remembered = found.map(|found| AppleSong::Library(found.clone()));
                 (copy, remembered)
             }
@@ -337,14 +342,19 @@ fn found_artists(
             None => (listed.remote(), None),
         }
     }
+    let mut named_by_credit: HashMap<&str, Vec<&NamedArtist>> = HashMap::new();
+    for listed in named.iter() {
+        for credit in &listed.credits {
+            named_by_credit
+                .entry(credit.as_str())
+                .or_default()
+                .push(listed);
+        }
+    }
     let mut found: Vec<Found> = Vec::new();
     for artist in library.artists.iter().take(n) {
-        let credited = named
-            .iter()
-            .filter(|listed| listed.credits.contains(&artist.id));
-        let before = found.len();
-        found.extend(credited.map(of_list));
-        if found.len() > before {
+        if let Some(credited) = named_by_credit.get(artist.id.as_str()) {
+            found.extend(credited.iter().copied().map(of_list));
             continue;
         }
         let by_name = artist

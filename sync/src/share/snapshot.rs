@@ -569,17 +569,37 @@ impl<M: SyncModel> SnapshotSource<M> for SharePeer<M> {
                     } > *cursor
                 });
             }
+            let empty_page = LeafPage::<M> {
+                snapshot_id: snapshot,
+                range: range.clone(),
+                after: after.clone(),
+                next: None,
+                done: false,
+                candidates: Vec::new(),
+            };
+            let base_bytes = super::peer::serialized_json_len(&empty_page)
+                .map_err(|error| SyncError::Storage(error.to_string()))?;
             let mut selected = Vec::new();
+            let mut items_bytes = 0u64;
             let remaining = candidates.len();
             for candidate in candidates.into_iter().take(limits.max_scanned as usize) {
                 canonical_candidate(&candidate)?;
-                selected.push(candidate);
-                let proposed = leaf_page(snapshot, range.clone(), after.clone(), &selected);
-                let response_bytes = serde_json::to_vec(&proposed)
-                    .map_err(|error| SyncError::Storage(error.to_string()))?
-                    .len() as u64;
+                let item_bytes = super::peer::serialized_json_len(&candidate)
+                    .map_err(|error| SyncError::Storage(error.to_string()))?;
+                let cursor = CandidateCursor {
+                    key: candidate.key.clone(),
+                    dot: candidate.dot,
+                };
+                let next_bytes = super::peer::serialized_json_len(&cursor)
+                    .map_err(|error| SyncError::Storage(error.to_string()))?;
+                let added = if selected.is_empty() {
+                    item_bytes
+                } else {
+                    1 + item_bytes
+                };
+                // Replace `"next":null` (4 bytes) with the serialized cursor and append the item.
+                let response_bytes = base_bytes - 4 + next_bytes + items_bytes + added;
                 if response_bytes > limits.max_bytes {
-                    selected.pop();
                     if selected.is_empty() {
                         return Err(SyncError::LimitTooSmall {
                             required: response_bytes,
@@ -587,20 +607,28 @@ impl<M: SyncModel> SnapshotSource<M> for SharePeer<M> {
                     }
                     break;
                 }
+                items_bytes += added;
+                selected.push(candidate);
             }
             let next = selected.last().map(|candidate| CandidateCursor {
                 key: candidate.key.clone(),
                 dot: candidate.dot,
             });
             let done = selected.len() == remaining;
-            Ok(LeafPage {
+            let page = LeafPage {
                 snapshot_id: snapshot,
                 range,
                 after,
                 next,
                 done,
                 candidates: selected,
-            })
+            };
+            debug_assert!(
+                page.candidates.is_empty()
+                    || super::peer::serialized_json_len(&page)
+                        .is_ok_and(|len| len <= limits.max_bytes)
+            );
+            Ok(page)
         })
     }
 
@@ -948,25 +976,6 @@ fn validate_range<M: SyncModel>(scope: &Scope<M>, range: &KeyRange<M>) -> Protoc
         Err(SyncError::Invalid("invalid base range".into()))
     } else {
         Ok(())
-    }
-}
-
-fn leaf_page<M: SyncModel>(
-    snapshot_id: Uuid,
-    range: KeyRange<M>,
-    after: Option<CandidateCursor<M>>,
-    candidates: &[Candidate<M>],
-) -> LeafPage<M> {
-    LeafPage {
-        snapshot_id,
-        range,
-        after,
-        next: candidates.last().map(|candidate| CandidateCursor {
-            key: candidate.key.clone(),
-            dot: candidate.dot,
-        }),
-        done: false,
-        candidates: candidates.to_vec(),
     }
 }
 

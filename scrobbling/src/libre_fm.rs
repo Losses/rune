@@ -1,5 +1,5 @@
-use std::time::UNIX_EPOCH;
-use std::{collections::HashMap, time::SystemTime};
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -19,7 +19,10 @@ pub struct LibreFmClient {
 
 impl LibreFmClient {
     pub fn new() -> Result<Self> {
-        let client = Client::builder().build()?;
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()?;
         Ok(LibreFmClient {
             session_key: None,
             client,

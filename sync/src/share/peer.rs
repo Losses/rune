@@ -332,7 +332,16 @@ impl<M: SyncModel> SharePeer<M> {
                 }
             }
         }
+        let empty_page = ChangePage {
+            request: request.clone(),
+            next: request.after.clone(),
+            done: false,
+            links: Vec::new(),
+        };
+        let empty_page_bytes = serialized_json_len(&empty_page).map_err(storage_error)?;
+        let empty_next_bytes = serialized_json_len(&request.after).map_err(storage_error)?;
         let mut links = Vec::new();
+        let mut items_bytes = 0u64;
         let mut next = request.after.clone();
         for (link, digest, anchor) in all {
             if links.len() >= request.limits.max_scanned as usize {
@@ -359,17 +368,19 @@ impl<M: SyncModel> SharePeer<M> {
                 sequence: link.seq,
                 anchor,
             };
-            let mut candidate = links.clone();
-            candidate.push(scan.clone());
-            let page = ChangePage {
-                request: request.clone(),
-                next: proposed.clone(),
-                done: proposed.sequence == request.through.sequence,
-                links: candidate,
+            let done = proposed.sequence == request.through.sequence;
+            let item_bytes = serialized_json_len(&scan).map_err(storage_error)?;
+            let next_bytes = serialized_json_len(&proposed).map_err(storage_error)?;
+            let added = if links.is_empty() {
+                item_bytes
+            } else {
+                1 + item_bytes
             };
-            if serde_json::to_vec(&page).map_err(storage_error)?.len() as u64
-                > request.limits.max_bytes
-            {
+            // `done` is 4 bytes (`true`) vs 5 bytes (`false`).
+            let page_bytes = empty_page_bytes - empty_next_bytes + next_bytes - u64::from(done)
+                + items_bytes
+                + added;
+            if page_bytes > request.limits.max_bytes {
                 if links.is_empty() && is_in_scope {
                     let manifest = event_manifest(&link.event, request.limits.max_bytes)?;
                     let limit = request.limits.max_bytes;
@@ -380,7 +391,7 @@ impl<M: SyncModel> SharePeer<M> {
                         event_digest: digest,
                         manifest,
                     };
-                    let size = serde_json::to_vec(&result).map_err(storage_error)?.len() as u64;
+                    let size = serialized_json_len(&result).map_err(storage_error)?;
                     if size > limit {
                         return Err(SyncError::LimitTooSmall { required: size });
                     }
@@ -388,21 +399,27 @@ impl<M: SyncModel> SharePeer<M> {
                 }
                 if links.is_empty() {
                     return Err(SyncError::LimitTooSmall {
-                        required: serde_json::to_vec(&page).map_err(storage_error)?.len() as u64,
+                        required: page_bytes,
                     });
                 }
                 break;
             }
+            items_bytes += added;
             links.push(scan);
             next = proposed;
         }
         let done = next.sequence == request.through.sequence;
-        Ok(PageRead::Page(ChangePage {
+        let page = ChangePage {
             request,
             done,
             next,
             links,
-        }))
+        };
+        debug_assert!(
+            page.links.is_empty()
+                || serialized_json_len(&page).is_ok_and(|len| len <= page.request.limits.max_bytes)
+        );
+        Ok(PageRead::Page(page))
     }
 }
 
@@ -540,6 +557,26 @@ impl<M: SyncModel> SyncPeer<M> for SharePeer<M> {
             Ok(fragment)
         })
     }
+}
+
+#[derive(Default)]
+struct ByteCounter(u64);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn serialized_json_len<T: serde::Serialize>(value: &T) -> serde_json::Result<u64> {
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }
 
 fn validate_limits(limits: PageLimits) -> ProtocolResult<()> {

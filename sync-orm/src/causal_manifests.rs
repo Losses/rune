@@ -185,22 +185,24 @@ pub(crate) async fn publish_locked_on(
         );
         return Ok(false);
     }
-    for child in &children {
+    const CHUNK: usize = 64;
+    let children_vec: Vec<Digest> = children.into_iter().collect();
+    for chunk in children_vec.chunks(CHUNK) {
+        let digests = chunk.iter().map(|child| child.to_vec()).collect::<Vec<_>>();
         let q = Query::select()
             .column(Alias::new("kind"))
             .from(Alias::new("sync_manifests"))
             .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
-            .and_where(Expr::col(Alias::new("digest")).eq(child.to_vec()))
-            .limit(1)
+            .and_where(Expr::col(Alias::new("digest")).is_in(digests))
             .to_owned();
-        let row = tx
-            .query_one(&q)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing manifest dependency"))?;
-        ensure!(
-            (0..=5).contains(&row.try_get_by_index::<i64>(0)?),
-            "manifest dependency is private or being reclaimed"
-        );
+        let rows = tx.query_all(&q).await?;
+        ensure!(rows.len() == chunk.len(), "missing manifest dependency");
+        for row in rows {
+            ensure!(
+                (0..=5).contains(&row.try_get_by_index::<i64>(0)?),
+                "manifest dependency is private or being reclaimed"
+            );
+        }
     }
     let q = Query::insert()
         .into_table(Alias::new("sync_manifests"))
@@ -229,41 +231,42 @@ pub(crate) async fn publish_locked_on(
         ])
         .to_owned();
     tx.execute(&q).await?;
-    for fragment in fragments {
-        let q = Query::insert()
-            .into_table(Alias::new("sync_chunks"))
-            .columns(
-                [
-                    "namespace",
-                    "manifest",
-                    "ordinal",
-                    "offset",
-                    "digest",
-                    "bytes",
-                ]
-                .map(Alias::new),
-            )
-            .values_panic([
+    for chunk in fragments.chunks(CHUNK) {
+        let mut q = Query::insert();
+        q.into_table(Alias::new("sync_chunks")).columns(
+            [
+                "namespace",
+                "manifest",
+                "ordinal",
+                "offset",
+                "digest",
+                "bytes",
+            ]
+            .map(Alias::new),
+        );
+        for fragment in chunk {
+            q.values_panic([
                 ns.clone().into(),
                 digest.clone().into(),
                 i64::from(fragment.ordinal).into(),
                 i64::try_from(fragment.offset)?.into(),
                 fragment.digest.to_vec().into(),
                 fragment.bytes.clone().into(),
-            ])
-            .to_owned();
+            ]);
+        }
         tx.execute(&q).await?;
     }
-    for child in children {
-        let q = Query::insert()
-            .into_table(Alias::new("sync_manifest_edges"))
-            .columns(["namespace", "parent_manifest", "child_manifest"].map(Alias::new))
-            .values_panic([
+    for chunk in children_vec.chunks(CHUNK) {
+        let mut q = Query::insert();
+        q.into_table(Alias::new("sync_manifest_edges"))
+            .columns(["namespace", "parent_manifest", "child_manifest"].map(Alias::new));
+        for child in chunk {
+            q.values_panic([
                 ns.clone().into(),
                 digest.clone().into(),
                 child.to_vec().into(),
-            ])
-            .to_owned();
+            ]);
+        }
         tx.execute(&q).await?;
     }
     Ok(true)

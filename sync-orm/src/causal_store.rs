@@ -1968,50 +1968,120 @@ impl<M: SyncModel> CausalReplica<M> {
         q.order_by(Alias::new("object"), Order::Asc)
             .limit(u64::from(limits.max_scanned) + 1);
         let rows = tx.query_all(&q.to_owned()).await?;
-        let mut records = Vec::new();
-        let mut next = after;
-        let mut used = 0_u64;
-        for (index, row) in rows.iter().enumerate() {
-            if index >= limits.max_scanned as usize {
-                return Ok(ProjectedPage {
-                    records,
-                    next,
-                    done: false,
-                });
-            }
+        let has_more_objects = rows.len() > limits.max_scanned as usize;
+        let mut object_ids = Vec::with_capacity(cmp::min(rows.len(), limits.max_scanned as usize));
+        for row in rows.iter().take(limits.max_scanned as usize) {
             let bytes: Vec<u8> = row.try_get_by_index(0)?;
             let id = Uuid::from_slice(&bytes)?;
             ensure!(!id.is_nil(), "invalid stored key");
-            let key = protocol::ObjectKey {
-                collection: collection.clone(),
-                id,
-            };
-            let record = self
-                .get_on(tx, &key)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("current key has no winner"))?;
-            let size = (serde_json::to_vec(&record)?.len() as u64)
-                .checked_add(64)
-                .ok_or_else(|| anyhow::anyhow!("page size overflow"))?;
-            if used.checked_add(size).is_none_or(|n| n > limits.max_bytes) {
-                ensure!(
-                    !records.is_empty(),
-                    "projected record exceeds page byte limit"
-                );
-                return Ok(ProjectedPage {
-                    records,
-                    next,
-                    done: false,
-                });
+            object_ids.push(id);
+        }
+        let ns = self.namespace.as_bytes().to_vec();
+        let tag_bytes = tag.as_bytes().to_vec();
+        let mut records = Vec::new();
+        let mut next = after;
+        let mut used = 0_u64;
+        for chunk in object_ids.chunks(64) {
+            let object_bytes: Vec<Vec<u8>> =
+                chunk.iter().map(|id| id.as_bytes().to_vec()).collect();
+            let q = Query::select()
+                .columns(
+                    [
+                        "object",
+                        "writer",
+                        "counter",
+                        "author",
+                        "revision",
+                        "body",
+                        "digest",
+                        "live_from",
+                        "live_until",
+                    ]
+                    .map(Alias::new),
+                )
+                .from(Alias::new("sync_candidates"))
+                .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
+                .and_where(Expr::col(Alias::new("collection")).eq(tag_bytes.clone()))
+                .and_where(Expr::col(Alias::new("object")).is_in(object_bytes))
+                .and_where(Expr::col(Alias::new("live_from")).is_not_null())
+                .and_where(Expr::col(Alias::new("live_until")).is_null())
+                .order_by(Alias::new("object"), Order::Asc)
+                .order_by(Alias::new("writer"), Order::Asc)
+                .order_by(Alias::new("counter"), Order::Asc)
+                .to_owned();
+            let candidate_rows =
+                CandidateRow::find_by_statement(tx.get_database_backend().build(&q))
+                    .all(tx)
+                    .await?;
+            let mut grouped: collections::HashMap<Uuid, Vec<CandidateRow>> =
+                collections::HashMap::with_capacity(chunk.len());
+            for row in candidate_rows {
+                let id = Uuid::from_slice(&row.object)?;
+                grouped.entry(id).or_default().push(row);
             }
-            used += size;
-            next = Some(id);
-            records.push(record);
+            for &id in chunk {
+                let key = protocol::ObjectKey {
+                    collection: collection.clone(),
+                    id,
+                };
+                let rows_for_key = grouped.remove(&id).unwrap_or_default();
+                ensure!(rows_for_key.len() <= 1024, protocol::SyncError::WorkLimit);
+                let mut candidates = Vec::with_capacity(rows_for_key.len());
+                let mut bytes = 0_usize;
+                for row in rows_for_key {
+                    let body = crate::body_codec::decode(&row.body)?;
+                    bytes = bytes
+                        .checked_add(body.len())
+                        .ok_or_else(|| anyhow::anyhow!("candidate size overflow"))?;
+                    ensure!(
+                        body.len() <= protocol::MAX_CANDIDATE_BYTES as usize
+                            && bytes <= protocol::MAX_PROJECTION_BYTES as usize,
+                        protocol::SyncError::WorkLimit
+                    );
+                    let candidate = protocol::decode_candidate::<M>(&body)?;
+                    ensure!(
+                        candidate.namespace == self.namespace
+                            && candidate.key == key
+                            && candidate.dot.writer_incarnation.as_bytes() == row.writer.as_slice()
+                            && i64::try_from(candidate.dot.counter)? == row.counter
+                            && candidate.revision.actor.as_bytes() == row.author.as_slice()
+                            && i64::try_from(candidate.revision.counter)? == row.revision
+                            && protocol::candidate_digest(&candidate)?.as_slice()
+                                == row.digest.as_slice(),
+                        "stored candidate identity mismatch"
+                    );
+                    candidates.push(candidate);
+                }
+                let record = winner(&candidates)?
+                    .map(|candidate| protocol::Record {
+                        key,
+                        value: Some(candidate.payload),
+                        revision: candidate.revision,
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("current key has no winner"))?;
+                let size = crate::causal_capabilities::serialized_json_len(&record)?
+                    .checked_add(64)
+                    .ok_or_else(|| anyhow::anyhow!("page size overflow"))?;
+                if used.checked_add(size).is_none_or(|n| n > limits.max_bytes) {
+                    ensure!(
+                        !records.is_empty(),
+                        "projected record exceeds page byte limit"
+                    );
+                    return Ok(ProjectedPage {
+                        records,
+                        next,
+                        done: false,
+                    });
+                }
+                used += size;
+                next = Some(id);
+                records.push(record);
+            }
         }
         Ok(ProjectedPage {
             records,
             next,
-            done: true,
+            done: !has_more_objects,
         })
     }
     async fn anchor_at_on(
@@ -2775,23 +2845,32 @@ impl<M: SyncModel> CausalReplica<M> {
             crate::causal_observed::insert_on(tx, self.namespace, tag, state, &context, budget)
                 .await?;
         let changed = context_changed || !close.is_empty() || !open.is_empty();
-        for (writer, counter) in &close {
-            *budget = budget
-                .checked_sub(1)
-                .ok_or(protocol::SyncError::WorkLimit)?;
-            tx.execute(
-                &Query::update()
+        *budget = budget
+            .checked_sub(close.len() as u64)
+            .ok_or(protocol::SyncError::WorkLimit)?;
+        if !close.is_empty() {
+            let close_dots: Vec<_> = close.iter().collect();
+            let ns = self.namespace.as_bytes().to_vec();
+            for chunk in close_dots.chunks(64) {
+                let keys = chunk
+                    .iter()
+                    .map(|(writer, counter)| (ns.clone(), tag.to_vec(), writer.clone(), *counter))
+                    .collect::<Vec<_>>();
+                let q = Query::update()
                     .table(Alias::new("sync_candidates"))
                     .value(Alias::new("live_until"), state)
                     .and_where(
-                        Expr::col(Alias::new("namespace")).eq(self.namespace.as_bytes().to_vec()),
+                        Expr::tuple([
+                            Expr::col(Alias::new("namespace")),
+                            Expr::col(Alias::new("collection")),
+                            Expr::col(Alias::new("writer")),
+                            Expr::col(Alias::new("counter")),
+                        ])
+                        .in_tuples(keys),
                     )
-                    .and_where(Expr::col(Alias::new("collection")).eq(tag.to_vec()))
-                    .and_where(Expr::col(Alias::new("writer")).eq(writer.clone()))
-                    .and_where(Expr::col(Alias::new("counter")).eq(*counter))
-                    .to_owned(),
-            )
-            .await?;
+                    .to_owned();
+                tx.execute(&q).await?;
+            }
         }
         *budget = budget
             .checked_sub(open.len() as u64)

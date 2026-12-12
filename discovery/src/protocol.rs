@@ -18,7 +18,7 @@
 //! - **Graceful Shutdown:** Provides mechanisms for graceful shutdown of announcement and listening services.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -75,6 +75,11 @@ pub struct DiscoveredDevice {
 const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
 /// Port number used for multicast communication in device discovery.
 pub const MULTICAST_PORT: u16 = 57863;
+/// Pre-built multicast socket address for sending announcements without formatting per tick.
+const MULTICAST_ADDR: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(MULTICAST_GROUP, MULTICAST_PORT));
+/// Minimum interval between disk writes for unchanged device `last_seen` refreshes.
+const LAST_SEEN_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DeviceList {
@@ -98,6 +103,8 @@ pub struct DiscoveryService {
     retry_policy: RetryPolicy,
     /// A map storing detailed information about all discovered devices, indexed by fingerprint.
     device_states: Arc<DashMap<String, DiscoveredDevice>>,
+    /// Monotonic timestamp of the last disk persistence per device fingerprint.
+    last_persisted: Arc<DashMap<String, Instant>>,
 
     announcements: Mutex<Option<AnnouncementTask>>,
     /// Cancellation token for controlling the lifecycle of device listening tasks.
@@ -108,7 +115,7 @@ struct AnnouncementTask {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
     deadline: Option<tokio_time::Instant>,
-    announcement: Arc<tokio::sync::RwLock<serde_json::Value>>,
+    announcement: Arc<tokio::sync::RwLock<Arc<[u8]>>>,
 }
 
 impl AnnouncementTask {
@@ -204,6 +211,7 @@ impl DiscoveryService {
             listeners: Mutex::new(Vec::new()),
             retry_policy: RetryPolicy::default(),
             device_states: Arc::new(DashMap::new()),
+            last_persisted: Arc::new(DashMap::new()),
 
             announcements: Mutex::new(None),
             listening_cancel_token: Mutex::new(None),
@@ -231,6 +239,7 @@ impl DiscoveryService {
             listeners: Mutex::new(Vec::new()),
             retry_policy: RetryPolicy::default(),
             device_states: Arc::new(DashMap::new()),
+            last_persisted: Arc::new(DashMap::new()),
 
             announcements: Mutex::new(None),
             listening_cancel_token: Mutex::new(None),
@@ -384,26 +393,10 @@ impl DiscoveryService {
         Ok(sockets)
     }
 
-    /// Broadcasts a device announcement message to the multicast group.
-    ///
-    /// This function serializes the provided device announcement data into JSON and sends it over all initialized
-    /// multicast sockets to the configured multicast group and port.
-    ///
-    /// # Arguments
-    /// * `sockets` - A slice of `Arc<UdpSocket>` representing the multicast sockets to use for broadcasting.
-    /// * `announcement` - A `serde_json::Value` representing the announcement message to be sent.
-    ///
-    /// # Errors
-    /// Returns an error if message serialization fails or if sending the message over any socket fails.
-    async fn send_announcement(
-        sockets: &[Arc<UdpSocket>],
-        announcement: &serde_json::Value,
-    ) -> Result<()> {
-        let msg = serde_json::to_vec(&announcement)?;
-
+    /// Broadcasts a pre-serialized device announcement payload to the multicast group.
+    async fn send_announcement(sockets: &[Arc<UdpSocket>], payload: &[u8]) -> Result<()> {
         for socket in sockets.iter() {
-            let target = format!("{MULTICAST_GROUP}:{MULTICAST_PORT}");
-            match socket.send_to(&msg, &target).await {
+            match socket.send_to(payload, MULTICAST_ADDR).await {
                 Ok(bytes_sent) => debug!("[{}] Sent {} bytes", socket.local_addr()?, bytes_sent),
                 Err(e) => error!("Send error on {}: {}", socket.local_addr()?, e),
             }
@@ -449,7 +442,9 @@ impl DiscoveryService {
         info!("Starting device announcements");
         info!("The device fingerprint is: {}", device_info.fingerprint);
 
-        let announcement = Arc::new(tokio::sync::RwLock::new(announcement_message(&device_info)));
+        let initial_bytes: Arc<[u8]> =
+            serde_json::to_vec(&announcement_message(&device_info))?.into();
+        let announcement = Arc::new(tokio::sync::RwLock::new(initial_bytes));
         let task_announcement = Arc::clone(&announcement);
 
         let handle = tokio::spawn(async move {
@@ -464,7 +459,7 @@ impl DiscoveryService {
                 interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 loop {
                     interval.tick().await;
-                    let payload = task_announcement.read().await.clone();
+                    let payload = Arc::clone(&*task_announcement.read().await);
                     if let Err(error) = Self::send_announcement(&sockets, &payload).await {
                         error!("Announcement failed: {error}");
                     }
@@ -493,7 +488,14 @@ impl DiscoveryService {
     pub async fn update_announcement_device_info(&self, device_info: &DeviceInfo) {
         let announcements = self.announcements.lock().await;
         if let Some(task) = announcements.as_ref().filter(|task| task.is_active()) {
-            *task.announcement.write().await = announcement_message(device_info);
+            match serde_json::to_vec(&announcement_message(device_info)) {
+                Ok(bytes) => {
+                    *task.announcement.write().await = bytes.into();
+                }
+                Err(error) => {
+                    error!("Failed to serialize updated announcement payload: {error}");
+                }
+            }
         }
     }
 
@@ -539,6 +541,7 @@ impl DiscoveryService {
         }
 
         let devices = self.device_states.clone();
+        let last_persisted = self.last_persisted.clone();
         let store = self.store.clone();
 
         let mut handles = Vec::with_capacity(sockets.len());
@@ -548,6 +551,7 @@ impl DiscoveryService {
             let store = store.clone();
             let cancel_token = cancel_token.clone();
             let devices = devices.clone();
+            let last_persisted = last_persisted.clone();
 
             // Spawn a listener task for each socket to handle incoming datagrams
             let handle = tokio::spawn(async move {
@@ -567,7 +571,8 @@ impl DiscoveryService {
                                         &buf[..len], // Slice buffer to received length
                                         addr,
                                         &store,
-                                        &devices
+                                        &devices,
+                                        &last_persisted,
                                     ).await {
                                         if e.to_string().contains("channel closed") {
                                             debug!("Channel closed, stopping listener on {}",
@@ -612,6 +617,7 @@ impl DiscoveryService {
         addr: SocketAddr,
         store: &Option<Arc<PersistentDataManager<DeviceList>>>,
         devices: &Arc<DashMap<String, DiscoveredDevice>>,
+        last_persisted: &Arc<DashMap<String, Instant>>,
     ) -> Result<()> {
         let announcement: serde_json::Value = serde_json::from_slice(data)?;
 
@@ -648,30 +654,60 @@ impl DiscoveryService {
         };
 
         // Update device state or insert new device if not already known
-        if let Some(mut existing) = devices.get_mut(&fingerprint) {
+        let metadata_changed = if let Some(mut existing) = devices.get_mut(&fingerprint) {
+            let mut changed = false;
+            if existing.alias != device.alias {
+                existing.alias = device.alias;
+                changed = true;
+            }
+            if existing.device_model != device.device_model {
+                existing.device_model = device.device_model;
+                changed = true;
+            }
+            if existing.device_type != device.device_type {
+                existing.device_type = device.device_type;
+                changed = true;
+            }
             if !existing.ips.contains(&addr.ip()) {
                 existing.ips.push(addr.ip()); // Add new IP if not already listed
+                changed = true;
             }
-            existing.last_seen = Utc::now(); // Update last seen timestamp
-            if device.api_port.is_some() {
+            if device.api_port.is_some() && existing.api_port != device.api_port {
                 existing.api_port = device.api_port;
+                changed = true;
             }
+            existing.last_seen = device.last_seen; // Always update last seen timestamp in memory
+            changed
         } else {
-            devices.insert(fingerprint, device); // Insert new device into device states
-        }
+            devices.insert(fingerprint.clone(), device); // Insert new device into device states
+            true
+        };
 
-        // Persist device states if store is configured
+        // Persist device states only when metadata changed or last_seen has not been persisted recently
         if let Some(store) = store {
-            store
-                .update(|_| async move {
-                    let d = devices
-                        .iter()
-                        .map(|entry| entry.value().clone())
-                        .collect::<Vec<_>>(); // Collect all device states to persist
+            let now = Instant::now();
+            let last_seen_stale = last_persisted.get(&fingerprint).is_none_or(|persisted_at| {
+                now.saturating_duration_since(*persisted_at) >= LAST_SEEN_PERSIST_INTERVAL
+            });
+            if metadata_changed || last_seen_stale {
+                let persisted_fingerprints = store
+                    .update(|_| async move {
+                        let d = devices
+                            .iter()
+                            .map(|entry| entry.value().clone())
+                            .collect::<Vec<_>>(); // Collect all device states to persist
+                        let fps = d
+                            .iter()
+                            .map(|entry| entry.fingerprint.clone())
+                            .collect::<Vec<_>>();
 
-                    Ok::<_, anyhow::Error>((DeviceList { devices: d }, ())) // Return collected devices for persistence update
-                })
-                .await?;
+                        Ok::<_, anyhow::Error>((DeviceList { devices: d }, fps))
+                    })
+                    .await?;
+                for fp in persisted_fingerprints {
+                    last_persisted.insert(fp, now);
+                }
+            }
         }
 
         Ok(())
@@ -691,6 +727,7 @@ impl DiscoveryService {
             source,
             &self.store,
             &self.device_states,
+            &self.last_persisted,
         )
         .await
     }
@@ -825,6 +862,7 @@ mod endpoint_tests {
     #[tokio::test]
     async fn announcements_record_and_refresh_advertised_port() {
         let devices = Arc::new(DashMap::new());
+        let last_persisted = Arc::new(DashMap::new());
         let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
         for port in [4567, 7654] {
             let data = serde_json::json!({"fingerprint":"fp","alias":"peer","deviceModel":"x","deviceType":"desktop","api_port":port});
@@ -834,6 +872,7 @@ mod endpoint_tests {
                 addr,
                 &None,
                 &devices,
+                &last_persisted,
             )
             .await
             .unwrap();
@@ -979,7 +1018,8 @@ mod endpoint_tests {
             let guard = service.announcements.lock().await;
             let task = guard.as_ref().expect("announcement task should be active");
             let payload = task.announcement.read().await;
-            assert_eq!(payload["alias"], "Renamed Device");
+            let parsed: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(parsed["alias"], "Renamed Device");
         }
 
         service.stop_announcements().await;
