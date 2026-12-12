@@ -1854,5 +1854,7 @@
   "databaseMaintenanceVacuumSkipped": "VACUUM 無行，部份無咧用的空間可能猶佇咧。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "無行 VACUUM 的時陣附加到維護結果的文字。"
-  }
+  },
+  "visualizerPreparing": "當咧準備視覺化...",
+  "visualizerPreparingProgress": "當咧準備視覺化 ({completed}/{total})..."
 }

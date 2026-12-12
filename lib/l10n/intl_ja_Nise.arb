@@ -2198,5 +2198,7 @@
   "assistantAnnounceSubtitle": "助手、新曲曲名及音楽家吹出内告知。",
   "@assistantAnnounceSubtitle": {
     "description": "Settings toggle subtitle: announce track changes."
-  }
+  },
+  "visualizerPreparing": "視覚化準備中...",
+  "visualizerPreparingProgress": "視覚化準備中 ({completed}/{total})..."
 }

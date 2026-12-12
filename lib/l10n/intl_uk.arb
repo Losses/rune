@@ -757,5 +757,7 @@
   "customize": "Налаштувати",
   "controllerSubtitle": "Змінюйте порядок кнопок на панелі відтворення та в меню дій.",
   "libraryHomeSubtitle": "Виберіть розділи для головної сторінки та перетягніть їх, щоб змінити порядок.",
-  "settingsLayoutGroup": "Макет"
+  "settingsLayoutGroup": "Макет",
+  "visualizerPreparing": "Підготовка візуалізатора…",
+  "visualizerPreparingProgress": "Підготовка візуалізатора ({completed}/{total})…"
 }

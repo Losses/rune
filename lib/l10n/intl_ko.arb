@@ -757,5 +757,7 @@
   "customize": "사용자 지정",
   "controllerSubtitle": "재생 표시줄과 작업 메뉴에 표시되는 버튼의 순서를 변경합니다.",
   "libraryHomeSubtitle": "홈 화면에 표시할 섹션을 선택하고 끌어다 놓아 순서를 변경하세요.",
-  "settingsLayoutGroup": "레이아웃"
+  "settingsLayoutGroup": "레이아웃",
+  "visualizerPreparing": "비주얼라이저 준비 중...",
+  "visualizerPreparingProgress": "비주얼라이저 준비 중 ({completed}/{total})..."
 }

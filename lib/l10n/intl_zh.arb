@@ -2110,5 +2110,7 @@
   "customize": "自訂",
   "controllerSubtitle": "調整播放列與操作選單中顯示的按鈕順序。",
   "libraryHomeSubtitle": "選擇主畫面顯示的區塊，並拖曳調整順序。",
-  "settingsLayoutGroup": "版面配置"
+  "settingsLayoutGroup": "版面配置",
+  "visualizerPreparing": "正在準備視覺化...",
+  "visualizerPreparingProgress": "正在準備視覺化 ({completed}/{total})..."
 }

@@ -757,5 +757,7 @@
   "customize": "Personalizza",
   "controllerSubtitle": "Riordina i pulsanti mostrati nella barra di riproduzione e nel menu azioni.",
   "libraryHomeSubtitle": "Scegli quali sezioni appaiono nella schermata Home e trascina per riordinarle.",
-  "settingsLayoutGroup": "Layout"
+  "settingsLayoutGroup": "Layout",
+  "visualizerPreparing": "Preparazione del visualizzatore...",
+  "visualizerPreparingProgress": "Preparazione del visualizzatore ({completed}/{total})..."
 }

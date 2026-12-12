@@ -12,6 +12,10 @@ import 'scene_spec.dart';
 import 'scenes/scene_registry.dart';
 import 'shader_graph_renderer.dart';
 
+/// Callback notified as individual shaders compile during a warmup pass.
+typedef ShaderWarmupProgressCallback =
+    void Function(int completed, int total, String asset);
+
 /// Compiles the visualizer's shaders ahead of time, while the user is already
 /// waiting on something else: a library scan. Drawing each shader once at 1x1
 /// makes the GPU (ANGLE/FXC/Metal/Vulkan pipeline cache) compile it, so the
@@ -93,6 +97,29 @@ class VisualizerShaderWarmup {
   static String _encodeProgress(String signature, Set<String> assets) =>
       jsonEncode({'signature': signature, 'assets': assets.toList()});
 
+  /// Whether every shader needed for [tier] and [buildSignature] is already
+  /// recorded as warmed in [settings].
+  static Future<bool> isWarmedFor({
+    required VisualizerTier tier,
+    required Set<String> disabledScenePaths,
+    required String buildSignature,
+    SettingsManager? settings,
+  }) async {
+    final store = settings ?? SettingsManager();
+    final signature = signatureFor(buildSignature, tier);
+    final assets = shaderAssetsForTier(
+      tier,
+      disabledScenePaths,
+      lastScenePath: await store.getValue<String>(kVisualizerLastSceneKey),
+    );
+    final progress = _decodeProgress(
+      await store.getValue<String>(kVisualizerShadersWarmedKey),
+    );
+    return progress != null &&
+        progress.signature == signature &&
+        (progress.complete || assets.every(progress.assets.contains));
+  }
+
   /// Starts compiling the shaders [tier] may draw, skipping the ones already
   /// warmed for this build and tier. Safe to call again while a run is in
   /// progress: a run for a different signature replaces it, one for the same
@@ -101,6 +128,7 @@ class VisualizerShaderWarmup {
     required VisualizerTier tier,
     required Set<String> disabledScenePaths,
     required String buildSignature,
+    ShaderWarmupProgressCallback? onProgress,
   }) async {
     final signature = signatureFor(buildSignature, tier);
     final assets = shaderAssetsForTier(
@@ -126,7 +154,12 @@ class VisualizerShaderWarmup {
     _cancelled = false;
     _running = true;
     _activeSignature = signature;
-    final run = _warmUp(tier: tier, assets: assets, signature: signature);
+    final run = _warmUp(
+      tier: tier,
+      assets: assets,
+      signature: signature,
+      onProgress: onProgress,
+    );
     _activeRun = run;
     try {
       await run;
@@ -241,6 +274,7 @@ class VisualizerShaderWarmup {
     required VisualizerTier tier,
     required List<String> assets,
     required String signature,
+    ShaderWarmupProgressCallback? onProgress,
   }) async {
     // Re-read after a replaced run wound down: it may have persisted more
     // shaders since `start` checked.
@@ -257,6 +291,9 @@ class VisualizerShaderWarmup {
         : <String>{};
     final remaining = assets.where((asset) => !warmed.contains(asset)).toList();
     if (remaining.isEmpty) return;
+    final total = assets.length;
+    var completed = total - remaining.length;
+    onProgress?.call(completed, total, remaining.first);
     final ui.Image fallback;
     try {
       fallback = await _createFallbackImage();
@@ -284,6 +321,8 @@ class VisualizerShaderWarmup {
           // Persist each compiled shader at once, so a cancelled or timed-out
           // run loses at most the shader in flight.
           warmed.add(asset);
+          completed += 1;
+          onProgress?.call(completed, total, asset);
           await _settings.setValue<String>(
             kVisualizerShadersWarmedKey,
             _encodeProgress(signature, warmed),

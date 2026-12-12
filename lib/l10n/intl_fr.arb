@@ -757,5 +757,7 @@
   "customize": "Personnaliser",
   "controllerSubtitle": "Réorganisez les boutons affichés dans la barre de lecture et le menu d’action.",
   "libraryHomeSubtitle": "Choisissez les sections affichées sur l’écran d’accueil et faites-les glisser pour les réorganiser.",
-  "settingsLayoutGroup": "Disposition"
+  "settingsLayoutGroup": "Disposition",
+  "visualizerPreparing": "Préparation du visualiseur...",
+  "visualizerPreparingProgress": "Préparation du visualiseur ({completed}/{total})..."
 }

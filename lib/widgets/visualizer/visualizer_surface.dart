@@ -1,8 +1,8 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 import 'package:rinf/rinf.dart';
@@ -17,7 +17,9 @@ import 'engine/scene_spec.dart';
 import 'engine/scenes/scene_registry.dart';
 import 'engine/shader_graph_renderer.dart';
 import 'engine/tier_frame_pace.dart';
+import 'engine/windows_shader_warmup_process.dart';
 import 'visualizer_controller.dart';
+import 'visualizer_loading_indicator.dart';
 import 'visualizer_render_size.dart';
 
 const int _engineTickFps = 60;
@@ -178,6 +180,11 @@ class VisualizerSurface extends StatefulWidget {
   @visibleForTesting
   final void Function(Object request)? debugSendSignal;
 
+  /// Optional test hook overriding the background shader warmup progress stream
+  /// shown by [VisualizerLoadingIndicator] while awaiting the first frame.
+  @visibleForTesting
+  final ValueListenable<ShaderWarmupProgress>? debugWarmupProgress;
+
   /// The surfaces mounted right now. The visualizer engine has one PCM tap: a
   /// surface starts and stops it, and the desktop assistant's groove starts it only
   /// while none is mounted (see `AssistantGroove`).
@@ -190,6 +197,7 @@ class VisualizerSurface extends StatefulWidget {
     @visibleForTesting this.debugFrameStream,
     @visibleForTesting this.debugVisibilityCoordinator,
     @visibleForTesting this.debugSendSignal,
+    @visibleForTesting this.debugWarmupProgress,
   });
 
   @override
@@ -617,29 +625,50 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (_latestFrame?.isCoverWall == true) {
       return const SizedBox.expand();
     }
-    return ValueListenableBuilder<bool>(
-      valueListenable: _hasFrame,
-      builder: (context, ready, _) {
-        if (!ready) {
-          return const SizedBox.expand();
-        }
-        return ColoredBox(
-          color: Colors.black,
-          child: Center(
-            child: ValueListenableBuilder<double>(
-              valueListenable: _controller.textureAspect,
-              builder: (context, aspect, child) {
-                return AspectRatio(
-                  aspectRatio: aspect > 0 ? aspect : 16 / 9,
-                  child: child,
-                );
-              },
-              child: CustomPaint(
-                painter: VisualizerCanvasPainter(controller: _controller),
-                size: Size.infinite,
-              ),
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        _hasFrame,
+        _controller.scenePath,
+        _controller.problem,
+      ]),
+      builder: (context, _) {
+        final showLoading =
+            !_hasFrame.value &&
+            _controller.scenePath.value != kCoverWallScenePath &&
+            _controller.problem.value == null;
+        final Widget content = _hasFrame.value
+            ? ColoredBox(
+                key: const ValueKey('visualizer_frame'),
+                color: Colors.black,
+                child: Center(
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: _controller.textureAspect,
+                    builder: (context, aspect, paintChild) {
+                      return AspectRatio(
+                        aspectRatio: aspect > 0 ? aspect : 16 / 9,
+                        child: paintChild,
+                      );
+                    },
+                    child: CustomPaint(
+                      painter: VisualizerCanvasPainter(controller: _controller),
+                      size: Size.infinite,
+                    ),
+                  ),
+                ),
+              )
+            : const SizedBox.expand(key: ValueKey('visualizer_empty'));
+
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            content,
+            VisualizerLoadingOverlay(
+              visible: showLoading,
+              progress:
+                  widget.debugWarmupProgress ??
+                  WindowsShaderWarmupProcess.instance.progress,
             ),
-          ),
+          ],
         );
       },
     );

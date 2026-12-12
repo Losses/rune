@@ -1852,5 +1852,7 @@
   "databaseMaintenanceVacuumSkipped": "跳過咗 VACUUM，可能仲有啲冇用嘅空間留低。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "冇行 VACUUM 嗰陣加落維護結果嘅文字。"
-  }
+  },
+  "visualizerPreparing": "準備緊視覺化效果...",
+  "visualizerPreparingProgress": "準備緊視覺化效果 ({completed}/{total})..."
 }

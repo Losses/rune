@@ -1852,5 +1852,7 @@
   "databaseMaintenanceVacuumSkipped": "VACUUM 罷未行，閒置之隙或猶存。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "未行 VACUUM 時附於繕治之果之文。"
-  }
+  },
+  "visualizerPreparing": "方備視音...",
+  "visualizerPreparingProgress": "方備視音 ({completed}/{total})..."
 }

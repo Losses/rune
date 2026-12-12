@@ -2201,5 +2201,7 @@
   "assistantAnnounceSubtitle": "アシスタントがニュートラックのタイトルとアーティストをバブルでセイします。",
   "@assistantAnnounceSubtitle": {
     "description": "Settings toggle subtitle: announce track changes."
-  }
+  },
+  "visualizerPreparing": "ビジュアライザーをプリペアリング...",
+  "visualizerPreparingProgress": "ビジュアライザーをプリペアリング ({completed}/{total})..."
 }

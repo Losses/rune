@@ -2151,5 +2151,7 @@
   "customize": "自定义",
   "controllerSubtitle": "调整播放栏和操作菜单中显示的按钮顺序。",
   "libraryHomeSubtitle": "选择主屏幕显示的分区，并拖动调整顺序。",
-  "settingsLayoutGroup": "布局"
+  "settingsLayoutGroup": "布局",
+  "visualizerPreparing": "正在准备可视化...",
+  "visualizerPreparingProgress": "正在准备可视化 ({completed}/{total})..."
 }

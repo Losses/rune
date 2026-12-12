@@ -757,5 +757,7 @@
   "customize": "Persone agordi",
   "controllerSubtitle": "Reordigu la butonojn montratajn en la ludstrio kaj en la agmenuo.",
   "libraryHomeSubtitle": "Elektu, kiuj sekcioj aperas en la ĉefekrano, kaj trenu por reordigi.",
-  "settingsLayoutGroup": "Aranĝo"
+  "settingsLayoutGroup": "Aranĝo",
+  "visualizerPreparing": "Preparado de la vidigilo…",
+  "visualizerPreparingProgress": "Preparado de la vidigilo ({completed}/{total})…"
 }

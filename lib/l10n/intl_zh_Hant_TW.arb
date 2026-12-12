@@ -1588,5 +1588,7 @@
   "databaseMaintenanceVacuumSkipped": "已略過 VACUUM，部分未使用空間可能仍保留。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "未執行 VACUUM 時附加至維護結果的文字。"
-  }
+  },
+  "visualizerPreparing": "正在準備視覺化...",
+  "visualizerPreparingProgress": "正在準備視覺化 ({completed}/{total})..."
 }

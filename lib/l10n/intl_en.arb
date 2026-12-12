@@ -3528,5 +3528,21 @@
   "settingsLayoutGroup": "Layout",
   "@settingsLayoutGroup": {
     "description": "Section title for layout and window settings on the Theme settings page."
+  },
+  "visualizerPreparing": "Preparing visualizer...",
+  "@visualizerPreparing": {
+    "description": "Status caption shown while GPU visualizer shaders are compiling before the first frame renders."
+  },
+  "visualizerPreparingProgress": "Preparing visualizer ({completed}/{total})...",
+  "@visualizerPreparingProgress": {
+    "description": "Status caption shown while GPU visualizer shaders are compiling with known completed and total shader counts.",
+    "placeholders": {
+      "completed": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
   }
 }
