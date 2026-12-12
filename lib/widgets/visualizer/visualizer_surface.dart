@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
 import 'package:fluent_ui/fluent_ui.dart';
@@ -13,9 +14,11 @@ import '../../providers/visualizer_tier.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/color_brightness.dart';
 import '../../utils/rune_log.dart';
+import '../../utils/warmup_shaders_mode.dart';
 import 'engine/scene_spec.dart';
 import 'engine/scenes/scene_registry.dart';
 import 'engine/shader_graph_renderer.dart';
+import 'engine/shader_warmup.dart';
 import 'engine/tier_frame_pace.dart';
 import 'engine/windows_shader_warmup_process.dart';
 import 'visualizer_controller.dart';
@@ -185,6 +188,24 @@ class VisualizerSurface extends StatefulWidget {
   @visibleForTesting
   final ValueListenable<ShaderWarmupProgress>? debugWarmupProgress;
 
+  /// Optional test hook enabling or disabling the Windows scene-ready warmup
+  /// gate deterministically regardless of host OS.
+  @visibleForTesting
+  final bool? debugUseWindowsWarmupGate;
+
+  /// Optional test hook injecting a [WindowsShaderWarmupProcess] coordinator.
+  @visibleForTesting
+  final WindowsShaderWarmupProcess? debugWarmupProcess;
+
+  /// Optional test hook overriding disk warmup state checks for a scene.
+  @visibleForTesting
+  final Future<bool> Function(SceneSpec spec, VisualizerTier tier)?
+  debugAreSceneAssetsWarmed;
+
+  /// Optional test hook overriding [executableBuildSignature].
+  @visibleForTesting
+  final String? debugBuildSignature;
+
   /// The surfaces mounted right now. The visualizer engine has one PCM tap: a
   /// surface starts and stops it, and the desktop assistant's groove starts it only
   /// while none is mounted (see `AssistantGroove`).
@@ -198,6 +219,10 @@ class VisualizerSurface extends StatefulWidget {
     @visibleForTesting this.debugVisibilityCoordinator,
     @visibleForTesting this.debugSendSignal,
     @visibleForTesting this.debugWarmupProgress,
+    @visibleForTesting this.debugUseWindowsWarmupGate,
+    @visibleForTesting this.debugWarmupProcess,
+    @visibleForTesting this.debugAreSceneAssetsWarmed,
+    @visibleForTesting this.debugBuildSignature,
   });
 
   @override
@@ -239,8 +264,15 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   bool _sceneRendered = false;
   Timer? _statusTimer;
   final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
+  final ValueNotifier<bool> _sceneGateWaiting = ValueNotifier(false);
+  String? _gatedSceneId;
+  int _sceneGateGeneration = 0;
 
   VisualizerController get _controller => widget.controller;
+  bool get _useWindowsWarmupGate =>
+      widget.debugUseWindowsWarmupGate ?? Platform.isWindows;
+  WindowsShaderWarmupProcess get _warmupProcess =>
+      widget.debugWarmupProcess ?? WindowsShaderWarmupProcess.instance;
 
   @override
   void initState() {
@@ -305,7 +337,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           tier: _tierProvider.effectiveTier,
         );
         _scenes.markScenePending(scenePath);
-        unawaited(_renderer.prepareScene(spec, tier: _tierProvider.effectiveTier));
+        unawaited(
+          _prepareSceneWhenReady(spec, tier: _tierProvider.effectiveTier),
+        );
         // The viewport resolution depends on the scene (physical for Pixel
         // City, tier-scaled otherwise), so re-send it on a scene switch even
         // when the window size has not changed.
@@ -354,6 +388,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   }
 
   void _clearToCoverWall() {
+    _sceneGateGeneration += 1;
+    _gatedSceneId = null;
+    _sceneGateWaiting.value = false;
     _latestFrame = null;
     _latestSurfaceBytes = null;
     _preparedSceneId = null;
@@ -390,6 +427,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     }
 
     if (_viewportSize.width < 2 || _viewportSize.height < 2) return;
+    if (_sceneGateWaiting.value) return;
     final spec = SceneRegistry.byName(frame.sceneName);
     final profile = _tierProvider.profile;
     _problems.syncActiveScene(_renderer, spec: spec, tier: profile.tier);
@@ -493,7 +531,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _frameSub?.cancel();
     _coversSub?.cancel();
     _controller.detach();
+    _sceneGateGeneration += 1;
     _hasFrame.dispose();
+    _sceneGateWaiting.dispose();
 
     final controller = _controller;
     final renderer = _renderer;
@@ -533,7 +573,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         tier: _tierProvider.effectiveTier,
       );
       unawaited(
-        _renderer.prepareScene(
+        _prepareSceneWhenReady(
           defaultScene,
           tier: _tierProvider.effectiveTier,
         ),
@@ -551,6 +591,83 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       error$('Failed to start the visualizer: $e');
       _problems.setEngineError(e.toString());
     }
+  }
+
+  /// On Windows, avoids calling [ShaderGraphRenderer.prepareScene] on the main
+  /// Raster thread while the target scene's shaders are not yet cached in
+  /// `dxbc_cache`. Instead, prioritizes those shaders in the background worker
+  /// queue and holds [VisualizerLoadingIndicator] until they complete.
+  /// Non-Windows platforms bypass this gate completely.
+  Future<void> _prepareSceneWhenReady(
+    SceneSpec spec, {
+    required VisualizerTier tier,
+  }) async {
+    if (!_useWindowsWarmupGate) {
+      _sceneGateGeneration += 1;
+      _gatedSceneId = null;
+      _sceneGateWaiting.value = false;
+      unawaited(_renderer.prepareScene(spec, tier: tier));
+      return;
+    }
+    if (_gatedSceneId == spec.id && _sceneGateWaiting.value) {
+      return;
+    }
+
+    final generation = ++_sceneGateGeneration;
+    final warmup = _warmupProcess;
+    final requiredAssets = VisualizerShaderWarmup.requiredAssetsForScene(
+      spec,
+      tier: tier,
+    );
+    final buildSignature =
+        widget.debugBuildSignature ?? executableBuildSignature();
+    final expectedSignature = VisualizerShaderWarmup.signatureFor(
+      buildSignature,
+      tier,
+    );
+
+    if (warmup.activeSignature == expectedSignature &&
+        warmup.areAssetsReady(requiredAssets)) {
+      _gatedSceneId = null;
+      _sceneGateWaiting.value = false;
+      unawaited(_renderer.prepareScene(spec, tier: tier));
+      return;
+    }
+
+    _gatedSceneId = spec.id;
+    _sceneGateWaiting.value = true;
+
+    final alreadyWarmedOnDisk = widget.debugAreSceneAssetsWarmed != null
+        ? await widget.debugAreSceneAssetsWarmed!(spec, tier)
+        : await VisualizerShaderWarmup.areAssetsWarmedFor(
+            assets: requiredAssets,
+            tier: tier,
+            buildSignature: buildSignature,
+          );
+    if (_disposed || generation != _sceneGateGeneration) return;
+    if (alreadyWarmedOnDisk) {
+      _gatedSceneId = null;
+      _sceneGateWaiting.value = false;
+      unawaited(_renderer.prepareScene(spec, tier: tier));
+      return;
+    }
+
+    await warmup.start(
+      tier: tier,
+      disabledScenePaths: _scenes.disabledScenePaths,
+      buildSignature: buildSignature,
+    );
+    if (_disposed || generation != _sceneGateGeneration) return;
+
+    if (!warmup.areAssetsReady(requiredAssets)) {
+      warmup.prioritizeAssets(requiredAssets);
+      await warmup.waitForAssets(requiredAssets);
+    }
+    if (_disposed || generation != _sceneGateGeneration) return;
+
+    _gatedSceneId = null;
+    _sceneGateWaiting.value = false;
+    unawaited(_renderer.prepareScene(spec, tier: tier));
   }
 
   void _updateLabel(VisualizerStatusResponse status) {
@@ -628,12 +745,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     return ListenableBuilder(
       listenable: Listenable.merge([
         _hasFrame,
+        _sceneGateWaiting,
         _controller.scenePath,
         _controller.problem,
       ]),
       builder: (context, _) {
         final showLoading =
-            !_hasFrame.value &&
+            (!_hasFrame.value || _sceneGateWaiting.value) &&
             _controller.scenePath.value != kCoverWallScenePath &&
             _controller.problem.value == null;
         final Widget content = _hasFrame.value
@@ -664,9 +782,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
             content,
             VisualizerLoadingOverlay(
               visible: showLoading,
-              progress:
-                  widget.debugWarmupProgress ??
-                  WindowsShaderWarmupProcess.instance.progress,
+              progress: widget.debugWarmupProgress ?? _warmupProcess.progress,
             ),
           ],
         );

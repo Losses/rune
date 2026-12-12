@@ -40,14 +40,15 @@ typedef ShaderWarmupStart =
       required VisualizerTier tier,
       required Set<String> disabledScenePaths,
       required String buildSignature,
+      List<String>? assets,
       ShaderWarmupProgressCallback? onProgress,
     });
 
-/// Runs one silent warmup pass, emitting single-line JSON progress events to
-/// stdout (`{"event":"progress",...}` and `{"event":"done"}`), then exits with
-/// code 0 whatever happened: a failed shader or a stuck step must never fail
-/// an installer or hang it. [exitProcess], [writeLine], and the delays are
-/// injectable for tests.
+/// Runs one silent warmup pass without an artificial compile timeout, emitting
+/// single-line JSON progress events to stdout (`{"event":"progress",...}` and
+/// `{"event":"done"}`), then exits with code 0 whatever happened so a failed
+/// shader never fails an installer. [exitProcess], [writeLine], and
+/// [settleDelay] are injectable for tests.
 Future<void> runShaderWarmupMode({
   required ShaderWarmupStart start,
   required Future<VisualizerTier> Function() resolveTier,
@@ -55,34 +56,32 @@ Future<void> runShaderWarmupMode({
   required void Function(int code) exitProcess,
   List<String> arguments = const [],
   Set<String>? disabledScenePaths,
+  List<String>? assets,
   void Function(String line)? writeLine,
-  // A cold FXC compile of the slowest scenes (CRT Wall, Paperclip) can take
-  // minutes each on a laptop CPU; 15 minutes lets a full pass finish.
-  Duration timeout = const Duration(minutes: 15),
   Duration settleDelay = const Duration(seconds: 1),
 }) async {
   final emit = writeLine ?? _safeWriteStdoutLine;
   final effectiveDisabled =
       disabledScenePaths ?? warmupDisabledScenesAtLaunch(arguments);
+  final effectiveAssets = assets ?? warmupAssetsAtLaunch(arguments);
   try {
-    await Future<void>(() async {
-      final tier = await resolveTier();
-      await start(
-        tier: tier,
-        disabledScenePaths: effectiveDisabled,
-        buildSignature: buildSignature,
-        onProgress: (completed, total, asset) {
-          emit(
-            jsonEncode(<String, Object?>{
-              'event': 'progress',
-              'completed': completed,
-              'total': total,
-              'asset': asset,
-            }),
-          );
-        },
-      );
-    }).timeout(timeout);
+    final tier = await resolveTier();
+    await start(
+      tier: tier,
+      disabledScenePaths: effectiveDisabled,
+      buildSignature: buildSignature,
+      assets: effectiveAssets.isEmpty ? null : effectiveAssets,
+      onProgress: (completed, total, asset) {
+        emit(
+          jsonEncode(<String, Object?>{
+            'event': 'progress',
+            'completed': completed,
+            'total': total,
+            'asset': asset,
+          }),
+        );
+      },
+    );
   } on Object catch (error) {
     warn$('Shader warmup mode did not finish: $error');
   }

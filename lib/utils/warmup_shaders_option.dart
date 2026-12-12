@@ -17,6 +17,10 @@ const warmupTierArgument = '--warmup-tier';
 /// spawned by the main process.
 const warmupDisabledScenesArgument = '--warmup-disabled-scenes';
 
+/// Optional argument specifying comma-separated shader asset paths for targeted
+/// `--warmup-shaders` worker launches spawned by the parent coordinator.
+const warmupAssetsArgument = '--warmup-assets';
+
 /// Whether the app was launched to warm shaders and exit.
 bool warmupShadersAtLaunch(List<String> arguments) =>
     arguments.contains(warmupShadersArgument);
@@ -60,6 +64,35 @@ Set<String> warmupDisabledScenesAtLaunch(List<String> arguments) {
   for (final part in raw.split(',')) {
     final trimmed = part.trim();
     if (trimmed.isNotEmpty) {
+      result.add(trimmed);
+    }
+  }
+  return result;
+}
+
+/// The ordered, deduplicated shader asset paths passed via
+/// `--warmup-assets=<comma-separated>` or `--warmup-assets <comma-separated>`,
+/// or an empty list when absent.
+List<String> warmupAssetsAtLaunch(List<String> arguments) {
+  const prefix = '$warmupAssetsArgument=';
+  String? raw;
+  for (var i = 0; i < arguments.length; i++) {
+    final arg = arguments[i];
+    if (arg == warmupAssetsArgument) {
+      raw = i + 1 < arguments.length ? arguments[i + 1] : null;
+      break;
+    }
+    if (arg.startsWith(prefix)) {
+      raw = arg.substring(prefix.length);
+      break;
+    }
+  }
+  if (raw == null || raw.isEmpty) return const <String>[];
+  final result = <String>[];
+  final seen = <String>{};
+  for (final part in raw.split(',')) {
+    final trimmed = part.trim();
+    if (trimmed.isNotEmpty && seen.add(trimmed)) {
       result.add(trimmed);
     }
   }

@@ -227,6 +227,106 @@ class VisualizerShaderWarmup {
   static String _encodeProgress(String signature, Set<String> assets) =>
       jsonEncode({'signature': signature, 'assets': assets.toList()});
 
+  static Future<void> _markQueue = Future<void>.value();
+
+  /// Returns the persisted warmed assets for [tier] and [buildSignature], plus
+  /// whether a legacy complete marker covers every shader of that signature.
+  static Future<({Set<String> assets, bool complete})> readWarmedAssets({
+    required VisualizerTier tier,
+    required String buildSignature,
+    ShaderWarmupStateStore? stateStore,
+  }) async {
+    final warmupStore = stateStore ?? _defaultStateStore;
+    final signature = signatureFor(buildSignature, tier);
+    final progress = _decodeProgress(await warmupStore.readRaw());
+    if (progress == null || progress.signature != signature) {
+      return (assets: <String>{}, complete: false);
+    }
+    return (assets: Set<String>.from(progress.assets), complete: progress.complete);
+  }
+
+  /// Whether every shader in [assets] is already recorded as warmed for [tier]
+  /// and [buildSignature] in [stateStore].
+  static Future<bool> areAssetsWarmedFor({
+    required Iterable<String> assets,
+    required VisualizerTier tier,
+    required String buildSignature,
+    ShaderWarmupStateStore? stateStore,
+  }) async {
+    final requiredList = assets.toList(growable: false);
+    if (requiredList.isEmpty) return true;
+    final state = await readWarmedAssets(
+      tier: tier,
+      buildSignature: buildSignature,
+      stateStore: stateStore,
+    );
+    return state.complete || requiredList.every(state.assets.contains);
+  }
+
+  /// Merges [assets] into the persisted warmed set for [tier] and
+  /// [buildSignature] in [stateStore]. Serialized so concurrent parent-side
+  /// completions from parallel workers never clobber each other.
+  static Future<void> markAssetsWarmed({
+    required VisualizerTier tier,
+    required String buildSignature,
+    required Iterable<String> assets,
+    ShaderWarmupStateStore? stateStore,
+  }) {
+    final toAdd = assets.where((a) => a.isNotEmpty).toList(growable: false);
+    if (toAdd.isEmpty) return Future<void>.value();
+    final warmupStore = stateStore ?? _defaultStateStore;
+    final signature = signatureFor(buildSignature, tier);
+    final next = _markQueue.then((_) async {
+      final progress = _decodeProgress(await warmupStore.readRaw());
+      if (progress != null &&
+          progress.signature == signature &&
+          progress.complete) {
+        return;
+      }
+      final merged = progress != null && progress.signature == signature
+          ? Set<String>.from(progress.assets)
+          : <String>{};
+      final before = merged.length;
+      merged.addAll(toAdd);
+      if (merged.length == before && progress?.signature == signature) {
+        return;
+      }
+      await warmupStore.writeRaw(_encodeProgress(signature, merged));
+    });
+    _markQueue = next.catchError((Object e) {
+      warn$('Failed to persist warmed shader assets: $e');
+    });
+    return next;
+  }
+
+  /// The deduplicated shader assets required to render [spec] at [tier],
+  /// matching [ShaderGraphRenderer.prepareScene].
+  static List<String> requiredAssetsForScene(
+    SceneSpec spec, {
+    required VisualizerTier tier,
+  }) {
+    final assets = <String>[];
+    final seen = <String>{};
+    void add(String asset) {
+      if (seen.add(asset)) {
+        assets.add(asset);
+      }
+    }
+
+    add(kCompositeShaderAsset);
+    final profile = TierProfile.forTier(tier);
+    if (profile.enableHdrPipeline && profile.bloomLevels > 0) {
+      add(kBloomShaderAsset);
+      add(kBloomUpShaderAsset);
+    }
+    for (final PassSpec pass in spec.passes) {
+      if (pass.minTier.number <= tier.number) {
+        add(pass.shaderAssetForTier(tier));
+      }
+    }
+    return assets;
+  }
+
   /// Whether every shader needed for [tier] and [buildSignature] is already
   /// recorded as warmed in [stateStore].
   static Future<bool> isWarmedFor({
@@ -253,29 +353,46 @@ class VisualizerShaderWarmup {
   }
 
   /// Starts compiling the shaders [tier] may draw, skipping the ones already
-  /// warmed for this build and tier. Safe to call again while a run is in
-  /// progress: a run for a different signature replaces it, one for the same
-  /// signature is left alone.
+  /// warmed for this build and tier. When [assets] is non-empty (targeted
+  /// worker mode), compiles only those requested assets in order and does not
+  /// read or write `shader_warmup_state.json`. Safe to call again while a run
+  /// is in progress: a run for a different signature replaces it, one for the
+  /// same signature is left alone.
   Future<void> start({
     required VisualizerTier tier,
     required Set<String> disabledScenePaths,
     required String buildSignature,
+    List<String>? assets,
     ShaderWarmupProgressCallback? onProgress,
   }) async {
     final signature = signatureFor(buildSignature, tier);
-    final assets = shaderAssetsForTier(
-      tier,
-      disabledScenePaths,
-      lastScenePath: await _settings.getValue<String>(kVisualizerLastSceneKey),
-    );
-    final progress = _decodeProgress(await _stateStore.readRaw());
-    if (progress != null &&
-        progress.signature == signature &&
-        (progress.complete || assets.every(progress.assets.contains))) {
-      return;
+    final targeted = assets != null && assets.isNotEmpty;
+    final List<String> resolvedAssets;
+    if (targeted) {
+      final seen = <String>{};
+      resolvedAssets = <String>[];
+      for (final asset in assets) {
+        final trimmed = asset.trim();
+        if (trimmed.isNotEmpty && seen.add(trimmed)) {
+          resolvedAssets.add(trimmed);
+        }
+      }
+      if (resolvedAssets.isEmpty) return;
+    } else {
+      resolvedAssets = shaderAssetsForTier(
+        tier,
+        disabledScenePaths,
+        lastScenePath: await _settings.getValue<String>(kVisualizerLastSceneKey),
+      );
+      final progress = _decodeProgress(await _stateStore.readRaw());
+      if (progress != null &&
+          progress.signature == signature &&
+          (progress.complete || resolvedAssets.every(progress.assets.contains))) {
+        return;
+      }
     }
     if (_running) {
-      if (_activeSignature == signature) return;
+      if (_activeSignature == signature && !targeted) return;
       // A different warmup is in flight: stop it and let it wind down first.
       _cancelled = true;
       final previous = _activeRun;
@@ -286,8 +403,9 @@ class VisualizerShaderWarmup {
     _activeSignature = signature;
     final run = _warmUp(
       tier: tier,
-      assets: assets,
+      assets: resolvedAssets,
       signature: signature,
+      persistState: !targeted,
       onProgress: onProgress,
     );
     _activeRun = run;
@@ -404,24 +522,34 @@ class VisualizerShaderWarmup {
     required VisualizerTier tier,
     required List<String> assets,
     required String signature,
+    required bool persistState,
     ShaderWarmupProgressCallback? onProgress,
   }) async {
-    // Re-read after a replaced run wound down: it may have persisted more
-    // shaders since `start` checked.
-    final progress = _decodeProgress(await _stateStore.readRaw());
-    if (progress != null &&
-        progress.signature == signature &&
-        progress.complete) {
-      return;
+    final Set<String> warmed;
+    final List<String> remaining;
+    if (persistState) {
+      // Re-read after a replaced run wound down: it may have persisted more
+      // shaders since `start` checked.
+      final progress = _decodeProgress(await _stateStore.readRaw());
+      if (progress != null &&
+          progress.signature == signature &&
+          progress.complete) {
+        return;
+      }
+      warmed = progress != null && progress.signature == signature
+          ? progress.assets
+          : <String>{};
+      remaining = assets.where((asset) => !warmed.contains(asset)).toList();
+    } else {
+      warmed = <String>{};
+      remaining = List<String>.from(assets);
     }
-    final warmed = progress != null && progress.signature == signature
-        ? progress.assets
-        : <String>{};
-    final remaining = assets.where((asset) => !warmed.contains(asset)).toList();
     if (remaining.isEmpty) return;
     final total = assets.length;
     var completed = total - remaining.length;
-    onProgress?.call(completed, total, remaining.first);
+    if (persistState) {
+      onProgress?.call(completed, total, remaining.first);
+    }
     final ui.Image fallback;
     try {
       fallback = await _createFallbackImage();
@@ -446,12 +574,15 @@ class VisualizerShaderWarmup {
             }
             await _drawOnce(shader);
           }
-          // Persist each compiled shader at once, so a cancelled or timed-out
-          // run loses at most the shader in flight.
+          // Persist each compiled shader at once in standalone mode, so an
+          // interrupted run loses at most the shader in flight. Targeted
+          // workers leave state persistence to the parent coordinator.
           warmed.add(asset);
           completed += 1;
           onProgress?.call(completed, total, asset);
-          await _stateStore.writeRaw(_encodeProgress(signature, warmed));
+          if (persistState) {
+            await _stateStore.writeRaw(_encodeProgress(signature, warmed));
+          }
         } catch (e) {
           // One bad shader must not stop the rest of the warmup.
           warn$('Visualizer shader warmup: could not compile $asset: $e');
