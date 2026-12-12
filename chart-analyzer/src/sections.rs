@@ -158,6 +158,13 @@ pub fn novelty(x: &[Feature], k: usize) -> Vec<f64> {
             sign * (g[a] * g[b])
         })
         .collect();
+    let mut sim = vec![0.0; n * m];
+    for p in 0..n {
+        let max_d = m.min(n - p);
+        for d in 0..max_d {
+            sim[p * m + d] = dot(&unit[p], &unit[p + d]);
+        }
+    }
     let mut at = vec![0usize; m];
     let mut window = vec![0.0; m * m];
     let mut nov: Vec<f64> = (0..n)
@@ -166,9 +173,13 @@ pub fn novelty(x: &[Feature], k: usize) -> Vec<f64> {
                 *slot = (i as isize + a as isize - k as isize).clamp(0, n as isize - 1) as usize;
             }
             for a in 0..m {
+                let lo = at[a];
+                let sim_row = lo * m;
+                let win_a = a * m;
                 for b in a..m {
-                    let s = dot(&unit[at[a]], &unit[at[b]]);
-                    window[a * m + b] = s * kernel[a * m + b];
+                    let hi = at[b];
+                    let s = sim[sim_row + (hi - lo)];
+                    window[win_a + b] = s * kernel[win_a + b];
                     window[b * m + a] = s * kernel[b * m + a];
                 }
             }

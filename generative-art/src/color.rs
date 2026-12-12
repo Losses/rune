@@ -1,5 +1,7 @@
 //! OKLab colour, the sRGB encoder and the ordered dither shared by every style.
 
+use std::sync::OnceLock;
+
 use tiny_skia::Color;
 
 use crate::math::FastFloor;
@@ -106,15 +108,17 @@ pub(crate) fn linear_light(c: Lab64) -> [f32; 3] {
     ]
 }
 
+static SRGB_TABLE: OnceLock<[f32; 4097]> = OnceLock::new();
+
 /// Encodes linear light to 8-bit sRGB through a 4097-entry table.
 pub(crate) struct Encoder {
-    table: Vec<f32>,
+    table: &'static [f32; 4097],
 }
 
 impl Encoder {
     pub(crate) fn new() -> Self {
-        let table = (0..=4096)
-            .map(|i| {
+        let table = SRGB_TABLE.get_or_init(|| {
+            std::array::from_fn(|i| {
                 let x = i as f64 / 4096.0;
                 let v = if x <= 0.003_130_8 {
                     12.92 * x
@@ -123,7 +127,7 @@ impl Encoder {
                 };
                 (255.0 * v) as f32
             })
-            .collect();
+        });
         Self { table }
     }
 

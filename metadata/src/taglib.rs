@@ -196,7 +196,8 @@ pub fn read_file(fsio: &FsIo, path: &Path, fields: ReadFields) -> Result<Snapsho
         .file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
-    read(fsio.open(path, OpenMode::Read)?, &name, fields)
+    let reader = io::BufReader::with_capacity(16 * 1024, fsio.open(path, OpenMode::Read)?);
+    read(reader, &name, fields)
         .with_context(|| format!("reading audio metadata from {}", path.display()))
 }
 

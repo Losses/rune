@@ -3,9 +3,11 @@
 //! lag's multiples and a prior; how fast the music sounds; the tempo path through the song
 //! (Viterbi); and the beats by dynamic programming (Ellis 2007).
 
-use realfft::RealFftPlanner;
 use realfft::num_complex::Complex;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use std::collections::HashMap;
 use std::mem;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::front::{EPS, FPS};
 use crate::np::{argmax, argmin, hanning, mean, round_half_even, std};
@@ -60,45 +62,93 @@ pub fn tempo_window() -> usize {
     (TEMPO_WIN * FPS) as usize
 }
 
+type RealFftForward = Arc<dyn RealToComplex<f64>>;
+type RealFftPair = (RealFftForward, Arc<dyn ComplexToReal<f64>>);
+
+fn cached_r2c_plan(n: usize) -> RealFftForward {
+    static PLANS: OnceLock<RwLock<HashMap<usize, RealFftForward>>> = OnceLock::new();
+    let cache = PLANS.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(plan) = cache.read().unwrap().get(&n) {
+        return Arc::clone(plan);
+    }
+    let plan = RealFftPlanner::<f64>::new().plan_fft_forward(n);
+    let mut guard = cache.write().unwrap();
+    Arc::clone(guard.entry(n).or_insert(plan))
+}
+
+fn cached_acf_plans(n: usize) -> RealFftPair {
+    static PLANS: OnceLock<RwLock<HashMap<usize, RealFftPair>>> = OnceLock::new();
+    let cache = PLANS.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some((fwd, inv)) = cache.read().unwrap().get(&n) {
+        return (Arc::clone(fwd), Arc::clone(inv));
+    }
+    let mut planner = RealFftPlanner::<f64>::new();
+    let pair = (planner.plan_fft_forward(n), planner.plan_fft_inverse(n));
+    let mut guard = cache.write().unwrap();
+    let entry = guard.entry(n).or_insert(pair);
+    (Arc::clone(&entry.0), Arc::clone(&entry.1))
+}
+
 /// `window_acfs(odf)`: the autocorrelation of the onset strength over 8 s windows a second
 /// apart, up to four beats of the slowest tempo.
 pub fn window_acfs(odf: &[f64]) -> Windows {
     let (w, step) = (tempo_window(), (TEMPO_STEP * FPS) as usize);
     let max_lag = (4.0 * 60.0 / MIN_BPM * FPS) as usize + 4;
-    let mut planner = RealFftPlanner::<f64>::new();
     let mut out = Windows {
         acfs: vec![],
         centers: vec![],
         act: vec![],
     };
+    let mut cached_n = 0usize;
+    let mut cached_plans: Option<RealFftPair> = None;
+    let mut input = Vec::new();
+    let mut spectrum = Vec::new();
+    let mut power = Vec::new();
+    let mut ac = Vec::new();
+    let mut fwd_scratch = Vec::new();
+    let mut inv_scratch = Vec::new();
     let last_start = odf.len().saturating_sub(w) + 1;
     for s in (0..last_start.max(1)).step_by(step) {
         let seg = &odf[s..(s + w).min(odf.len())];
         let m = mean(seg);
         let n = 2 * seg.len();
-        let (forward, inverse) = (planner.plan_fft_forward(n), planner.plan_fft_inverse(n));
-        let mut input: Vec<f64> = seg.iter().map(|v| v - m).collect();
+        if n != cached_n || cached_plans.is_none() {
+            let (fwd, inv) = cached_acf_plans(n);
+            spectrum.resize(fwd.complex_len(), Complex::new(0.0, 0.0));
+            power.resize(fwd.complex_len(), Complex::new(0.0, 0.0));
+            fwd_scratch.resize(fwd.get_scratch_len(), Complex::new(0.0, 0.0));
+            inv_scratch.resize(inv.get_scratch_len(), Complex::new(0.0, 0.0));
+            cached_plans = Some((fwd, inv));
+            cached_n = n;
+        }
+        let (forward, inverse) = cached_plans.as_ref().unwrap();
+        input.clear();
+        input.extend(seg.iter().map(|v| v - m));
         input.resize(n, 0.0);
         let act = std(&input[..seg.len()]);
-        let mut spectrum = forward.make_output_vec();
         forward
-            .process(&mut input, &mut spectrum)
+            .process_with_scratch(&mut input, &mut spectrum, &mut fwd_scratch)
             .unwrap_or_default();
         // The power spectrum, whose inverse is the autocorrelation.
-        let mut power: Vec<_> = spectrum
-            .iter()
-            .map(|c| Complex::new(c.norm_sqr(), 0.0))
-            .collect();
-        let mut ac = inverse.make_output_vec();
-        inverse.process(&mut power, &mut ac).unwrap_or_default();
-        ac.iter_mut().for_each(|v| *v /= n as f64);
-        ac.resize(max_lag + 1, 0.0);
-        let zero = ac[0];
-        out.acfs.push(if zero > EPS {
-            ac.iter().map(|v| v / (zero + EPS)).collect()
-        } else {
-            vec![0.0; max_lag + 1]
-        });
+        for (dst, c) in power.iter_mut().zip(&spectrum) {
+            *dst = Complex::new(c.norm_sqr(), 0.0);
+        }
+        ac.resize(n, 0.0);
+        inverse
+            .process_with_scratch(&mut power, &mut ac, &mut inv_scratch)
+            .unwrap_or_default();
+        let inv_n = 1.0 / n as f64;
+        ac.iter_mut().for_each(|v| *v *= inv_n);
+        let acf_len = max_lag + 1;
+        let zero = ac.first().copied().unwrap_or(0.0);
+        let mut row = vec![0.0; acf_len];
+        if zero > EPS {
+            let denom = zero + EPS;
+            for (dst, &v) in row.iter_mut().zip(&ac) {
+                *dst = v / denom;
+            }
+        }
+        out.acfs.push(row);
         out.centers.push((s as f64 + seg.len() as f64 / 2.0) / FPS);
         out.act.push(act);
     }
@@ -156,22 +206,27 @@ pub fn feel(flux: &[f64]) -> Feel {
         .filter(|&(_, f)| f >= FEEL_BAND.0 && f <= FEEL_BAND.1)
         .collect();
     let win = hanning(w);
-    let fft = RealFftPlanner::<f64>::new().plan_fft_forward(w);
+    let fft = cached_r2c_plan(w);
+    let mut seg = Vec::with_capacity(w);
+    let mut input = vec![0.0; w];
     let mut spectrum = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
     let mut out = Feel {
         values: vec![],
         centers: vec![],
         act: vec![],
     };
     for s0 in (0..(flux.len().saturating_sub(w) + 1).max(1)).step_by(step) {
-        let mut seg = flux[s0..(s0 + w).min(flux.len())].to_vec();
+        seg.clear();
+        seg.extend_from_slice(&flux[s0..(s0 + w).min(flux.len())]);
         seg.resize(w, 0.0);
         let m = mean(&seg);
         seg.iter_mut()
             .zip(&win)
             .for_each(|(v, h)| *v = (*v - m) * h);
-        let mut input = seg.clone();
-        fft.process(&mut input, &mut spectrum).unwrap_or_default();
+        input.copy_from_slice(&seg);
+        fft.process_with_scratch(&mut input, &mut spectrum, &mut scratch)
+            .unwrap_or_default();
         let (mut weighted, mut total) = (0.0, 0.0);
         for &(k, f) in &freqs {
             let p = spectrum[k].norm_sqr();
@@ -313,6 +368,11 @@ pub fn dp_beats(odf: &[f64], period: &[f64]) -> Vec<usize> {
     let n = odf.len();
     let mut score = odf.to_vec();
     let mut back = vec![usize::MAX; n];
+    let max_off = period
+        .iter()
+        .fold(0usize, |acc, &p| acc.max(round_half_even(2.0 * p) as usize))
+        .min(n.saturating_sub(1));
+    let ln_off: Vec<f64> = (0..=max_off).map(|off| (off as f64).ln()).collect();
     for t in 0..n {
         let p = period[t];
         let lo = round_half_even(p / 2.0) as usize;
@@ -320,10 +380,11 @@ pub fn dp_beats(odf: &[f64], period: &[f64]) -> Vec<usize> {
             continue;
         }
         let hi = (round_half_even(2.0 * p) as usize).min(t);
+        let ln_p = p.ln();
         let (mut best, mut best_cand) = (f64::NEG_INFINITY, 0);
-        for off in lo..=hi {
+        for (off, &ln_o) in ln_off.iter().enumerate().take(hi + 1).skip(lo) {
             let cand = t - off;
-            let v = score[cand] - BEAT_TIGHTNESS * (off as f64 / p).ln().powi(2);
+            let v = score[cand] - BEAT_TIGHTNESS * (ln_o - ln_p).powi(2);
             if v > best {
                 (best, best_cand) = (v, cand);
             }

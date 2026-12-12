@@ -56,10 +56,14 @@ fn decode_image(image_data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn has_transparency(img: &DynamicImage) -> bool {
-    if !img.color().has_alpha() {
-        return false;
+    match img {
+        DynamicImage::ImageRgba8(buf) => buf.pixels().any(|p| p[3] < 255),
+        DynamicImage::ImageLumaA8(buf) => buf.pixels().any(|p| p[1] < 255),
+        DynamicImage::ImageRgba16(buf) => buf.pixels().any(|p| p[3] < u16::MAX),
+        DynamicImage::ImageLumaA16(buf) => buf.pixels().any(|p| p[1] < u16::MAX),
+        _ if !img.color().has_alpha() => false,
+        _ => img.to_rgba8().pixels().any(|p| p[3] < 255),
     }
-    img.to_rgba8().pixels().any(|p| p[3] < 255)
 }
 
 fn is_complete_rgb_or_gray_jpeg(bytes: &[u8]) -> bool {
@@ -118,10 +122,10 @@ fn is_complete_rgb_or_gray_jpeg(bytes: &[u8]) -> bool {
             // Literal 0xFF bytes inside entropy-coded scans are stuffed as 0xFF 0x00,
             // so 0xFF 0xD9 can only appear as a genuine EOI marker.
             0xDA => {
+                let tail = &bytes[seg_end..];
                 return saw_valid_sof
-                    && bytes[seg_end..]
-                        .windows(2)
-                        .any(|window| window == [0xFF, 0xD9]);
+                    && (tail.ends_with(&[0xFF, 0xD9])
+                        || tail.windows(2).rev().any(|window| window == [0xFF, 0xD9]));
             }
             _ => {}
         }
@@ -173,9 +177,13 @@ fn normalize_decoded_cover(img: &DynamicImage, original: Vec<u8>) -> Result<Vec<
     if has_transparency(target) {
         target.write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)?;
     } else {
-        let rgb = target.to_rgb8();
         let mut encoder = JpegEncoder::new_with_quality(&mut encoded, NORMALIZED_JPEG_QUALITY);
-        encoder.encode_image(&rgb)?;
+        if let Some(rgb) = target.as_rgb8() {
+            encoder.encode_image(rgb)?;
+        } else {
+            let rgb = target.to_rgb8();
+            encoder.encode_image(&rgb)?;
+        }
     }
 
     if !needs_resize && !must_reencode && encoded.len() >= original.len() {
@@ -250,16 +258,17 @@ pub async fn extract_cover_art_from_stream(
     hint: &str,
 ) -> Result<CoverArt> {
     let hint = hint.to_owned();
-    let snapshot =
-        tokio::task::spawn_blocking(move || taglib::read(source, &hint, ReadFields::Pictures))
-            .await
-            .context("TagLib stream reader failed")??;
-    let picture = snapshot
-        .pictures
-        .into_iter()
-        .next()
-        .context("No cover art found in stream")?;
-    cover_from_bytes(picture.data)
+    tokio::task::spawn_blocking(move || {
+        let snapshot = taglib::read(source, &hint, ReadFields::Pictures)?;
+        let picture = snapshot
+            .pictures
+            .into_iter()
+            .next()
+            .context("No cover art found in stream")?;
+        cover_from_bytes(picture.data)
+    })
+    .await
+    .context("TagLib stream reader failed")?
 }
 
 /// Validate an image, normalize oversized artwork, and derive cover metadata.

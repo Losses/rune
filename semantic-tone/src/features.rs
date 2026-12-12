@@ -354,12 +354,13 @@ pub fn assemble_semantic_tone_187(
     let flux_norm = op_normalize(&flux_f32, NormalizeMode::Max);
     let flux_logaxis = op_log_axis(&flux_norm, 12);
 
-    let frame_perc_ratio: Vec<f32> = chart
+    let mut frame_perc_ratio_sorted: Vec<f64> = chart
         .energy_p
         .iter()
         .zip(chart.energy_h.iter())
-        .map(|(&ep, &eh)| (ep / (ep + eh + EPS)) as f32)
+        .map(|(&ep, &eh)| ((ep / (ep + eh + EPS)) as f32) as f64)
         .collect();
+    frame_perc_ratio_sorted.sort_by(f64::total_cmp);
 
     let chroma_std_z = op_standardize(rune_chroma);
     let chroma_peakiness = chroma_std_z
@@ -401,9 +402,9 @@ pub fn assemble_semantic_tone_187(
         mean_f32(&flux_logaxis[0..4]),
         mean_f32(&flux_logaxis[4..8]),
         mean_f32(&flux_logaxis[8..12]),
-        op_quantile_order(&frame_perc_ratio, 0.25),
-        op_quantile_order(&frame_perc_ratio, 0.75),
-        op_quantile_order(&frame_perc_ratio, 0.95),
+        quantile_sorted_f64(&frame_perc_ratio_sorted, 0.25) as f32,
+        quantile_sorted_f64(&frame_perc_ratio_sorted, 0.75) as f32,
+        quantile_sorted_f64(&frame_perc_ratio_sorted, 0.95) as f32,
         chroma_peakiness,
         timbre_delta_norm,
     ];
@@ -537,8 +538,9 @@ fn compute_spectral_contrast(coarse_mag: &[&[f32]]) -> [f32; 14] {
             for &v in &frame[lo..hi] {
                 scratch.push(v as f64);
             }
-            scratch.sort_by(|a, b| a.total_cmp(b));
+            scratch.select_nth_unstable_by(k - 1, f64::total_cmp);
             let valley: f64 = scratch[..k].iter().sum::<f64>() / (k as f64);
+            scratch[k..].select_nth_unstable_by(width - 2 * k, f64::total_cmp);
             let peak: f64 = scratch[width - k..].iter().sum::<f64>() / (k as f64);
             let c_db = 20.0 * ((peak + 1e-6) / (valley + 1e-6)).log10();
             frame_vals.push(c_db);
@@ -859,6 +861,111 @@ fn compute_dynamics(pcm_22k: &[f32], loudness_db: &[f64], onset_strength: &[f64]
     ]
 }
 
+/// In-place radix-2 Cooley-Tukey FFT (`buf.len()` must be a power of two).
+fn fft_radix2(buf: &mut [(f64, f64)], inverse: bool) {
+    let n = buf.len();
+    debug_assert!(n.is_power_of_two());
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut twiddles = Vec::with_capacity(n >> 1);
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let step = sign * 2.0 * PI / (len as f64);
+        twiddles.clear();
+        for k in 0..half {
+            let (s, c) = (step * (k as f64)).sin_cos();
+            twiddles.push((c, s));
+        }
+        for chunk in buf.chunks_exact_mut(len) {
+            let (left, right) = chunk.split_at_mut(half);
+            for k in 0..half {
+                let (wr, wi) = twiddles[k];
+                let (ur, ui) = left[k];
+                let (vr, vi) = right[k];
+                let tr = vr * wr - vi * wi;
+                let ti = vr * wi + vi * wr;
+                left[k] = (ur + tr, ui + ti);
+                right[k] = (ur - tr, ui - ti);
+            }
+        }
+        len <<= 1;
+    }
+
+    if inverse {
+        let inv_n = 1.0 / (n as f64);
+        for (re, im) in buf.iter_mut() {
+            *re *= inv_n;
+            *im *= inv_n;
+        }
+    }
+}
+
+/// Exact-length `n` real-input DFT via Bluestein's chirp-z algorithm in `O(n log n)`.
+fn dft_real_exact(input: &[f64]) -> Vec<(f64, f64)> {
+    let n = input.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n.is_power_of_two() {
+        let mut buf: Vec<(f64, f64)> = input.iter().map(|&x| (x, 0.0)).collect();
+        fft_radix2(&mut buf, false);
+        return buf;
+    }
+
+    let m = (2 * n - 1).next_power_of_two();
+    let n2 = 2 * (n as u64);
+    let nf = n as f64;
+    let mut chirp = Vec::with_capacity(n);
+    for t in 0..n {
+        let sq = ((t as u64) * (t as u64)) % n2;
+        let (s, c) = (PI * (sq as f64) / nf).sin_cos();
+        chirp.push((c, -s));
+    }
+
+    let mut a = vec![(0.0f64, 0.0f64); m];
+    let mut b = vec![(0.0f64, 0.0f64); m];
+    for t in 0..n {
+        let (cr, ci) = chirp[t];
+        a[t] = (input[t] * cr, input[t] * ci);
+    }
+    b[0] = (1.0, 0.0);
+    for t in 1..n {
+        let conj = (chirp[t].0, -chirp[t].1);
+        b[t] = conj;
+        b[m - t] = conj;
+    }
+
+    fft_radix2(&mut a, false);
+    fft_radix2(&mut b, false);
+    for (av, bv) in a.iter_mut().zip(&b) {
+        let (ar, ai) = *av;
+        let (br, bi) = *bv;
+        *av = (ar * br - ai * bi, ar * bi + ai * br);
+    }
+    fft_radix2(&mut a, true);
+
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let (cr, ci) = chirp[k];
+        let (ar, ai) = a[k];
+        out.push((ar * cr - ai * ci, ar * ci + ai * cr));
+    }
+    out
+}
+
 fn compute_modulation_envelope(flux: &[f64]) -> [f32; 8] {
     let mut out = [0.0f32; 8];
     let n = flux.len();
@@ -889,21 +996,15 @@ fn compute_modulation_envelope(flux: &[f64]) -> [f32; 8] {
     let k_lo = (0.5 / df).floor().max(1.0) as usize;
     let k_hi = (12.0 / df).ceil().min((n / 2) as f64) as usize;
 
+    // Exact-length n DFT via O(n log n) Bluestein chirp-z FFT — preserves 1:1 numerical parity
+    // with offline 285-D training feature extraction.
+    let spectrum = dft_real_exact(&windowed);
+
     let mut bins = [0.0f64; 8];
-    for k in k_lo..=k_hi {
+    for (k, &(re, im)) in spectrum.iter().enumerate().take(k_hi + 1).skip(k_lo) {
         let freq = (k as f64) * df;
         if freq < 0.5 || freq >= 12.0 {
             continue;
-        }
-        // Exact real DFT over the 0.5..12.0 Hz modulation grid — preserves 1:1 numerical parity
-        // with offline 285-D training feature extraction.
-        let angle_step = two_pi * (k as f64) / nf;
-        let mut re = 0.0f64;
-        let mut im = 0.0f64;
-        for (t, &x) in windowed.iter().enumerate() {
-            let theta = angle_step * (t as f64);
-            re += x * theta.cos();
-            im -= x * theta.sin();
         }
         let power = re * re + im * im;
         for b in 0..8 {
@@ -1072,5 +1173,38 @@ mod tests {
         mixed[5] = f32::INFINITY;
         mixed[9] = f32::NEG_INFINITY;
         assert_eq!(estimate_key_from_chroma(&mixed), (0, "major"));
+    }
+
+    #[test]
+    fn dft_real_exact_matches_naive_dft_for_even_and_odd_lengths() {
+        for n in [64usize, 73, 100, 127, 250, 313] {
+            let input: Vec<f64> = (0..n)
+                .map(|i| {
+                    let x = i as f64;
+                    (0.17 * x).sin() + 0.5 * (0.41 * x + 0.3).cos() - 0.25 * (0.03 * x)
+                })
+                .collect();
+            let got = dft_real_exact(&input);
+            assert_eq!(got.len(), n);
+
+            let nf = n as f64;
+            let two_pi = 2.0 * PI;
+            let mut max_err = 0.0f64;
+            for (k, &(gr, gi)) in got.iter().enumerate().take(n / 2 + 1) {
+                let angle_step = two_pi * (k as f64) / nf;
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                for (t, &x) in input.iter().enumerate() {
+                    let theta = angle_step * (t as f64);
+                    re += x * theta.cos();
+                    im -= x * theta.sin();
+                }
+                max_err = max_err.max((gr - re).abs()).max((gi - im).abs());
+            }
+            assert!(
+                max_err < 1e-11,
+                "n={n}: Bluestein DFT diverged from naive DFT by {max_err:e}"
+            );
+        }
     }
 }

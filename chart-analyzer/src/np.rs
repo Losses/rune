@@ -34,6 +34,14 @@ pub fn round_to(x: f64, digits: usize) -> f64 {
     if !x.is_finite() {
         return x;
     }
+    let mut buf = [0u8; 64];
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    if std::io::Write::write_fmt(&mut cursor, format_args!("{x:.digits$}")).is_ok() {
+        let len = cursor.position() as usize;
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            return s.parse().unwrap_or(x);
+        }
+    }
     format!("{x:.digits$}").parse().unwrap_or(x)
 }
 

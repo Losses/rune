@@ -1,8 +1,5 @@
 use crate::utils::mixing::append_mixed;
-use std::{
-    io::ErrorKind,
-    sync::{Arc, Mutex},
-};
+use std::io::ErrorKind;
 
 use anyhow::{Context, Result, anyhow};
 use log::debug;
@@ -69,7 +66,7 @@ pub struct Analyzer {
     pub actual_data_size: usize,
     pub resampler: Option<FftFixedInOut<f32>>,
     pub resampler_output_buffer: Vec<Vec<f32>>,
-    sub_analyzer: Arc<Mutex<dyn SubAnalyzer>>,
+    sub_analyzer: Option<Box<dyn SubAnalyzer>>,
 }
 
 impl Analyzer {
@@ -108,7 +105,7 @@ impl Analyzer {
             resampler: None,
             resampler_output_buffer: vec![],
 
-            sub_analyzer: Arc::new(Mutex::new(CpuSubAnalyzer::new(window_size))),
+            sub_analyzer: Some(Box::new(CpuSubAnalyzer::new(window_size))),
         }
     }
 
@@ -160,10 +157,9 @@ impl Analyzer {
     }
 
     fn process_audio_chunk(&mut self, chunk: &[f32], force: bool) {
-        Arc::clone(&self.sub_analyzer)
-            .lock()
-            .unwrap()
-            .process_audio_chunk(self, chunk, force);
+        let mut sub_analyzer = self.sub_analyzer.take().expect("sub_analyzer missing");
+        sub_analyzer.process_audio_chunk(self, chunk, force);
+        self.sub_analyzer = Some(sub_analyzer);
     }
 
     fn process_audio_buffer<T>(&mut self, buf: &AudioBuffer<T>)
@@ -178,6 +174,23 @@ impl Analyzer {
 
     fn consume_mixed_samples(&mut self, mut samples: Vec<f32>, frames: usize) {
         self.total_samples += frames;
+
+        if self.resampler.is_none() {
+            self.emitted_samples += samples.len();
+            let mut target = mem::take(&mut self.target_buffer);
+            target.extend_from_slice(&samples);
+            samples.clear();
+            self.sample_buffer = samples;
+            let mut consumed = 0;
+            while target.len() - consumed >= self.window_size {
+                check_cancellation!(self);
+                self.process_audio_chunk(&target[consumed..consumed + self.window_size], false);
+                consumed += self.window_size - self.overlap_size;
+            }
+            target.drain(..consumed);
+            self.target_buffer = target;
+            return;
+        }
 
         let mut consumed = 0;
         while samples.len() - consumed >= self.actual_data_size {
@@ -216,6 +229,14 @@ impl Analyzer {
     }
 
     fn initialize_resampler(&mut self) {
+        if self.sample_rate == crate::ANALYSIS_SAMPLE_RATE {
+            self.resampler = None;
+            self.resampler_output_buffer.clear();
+            self.actual_data_size = self.window_size;
+            self.delay_remaining = 0;
+            return;
+        }
+
         let resample_ratio = crate::ANALYSIS_SAMPLE_RATE as f64 / self.sample_rate as f64;
         self.actual_data_size = ((self.window_size) as f64 / resample_ratio).ceil() as usize;
 
@@ -239,19 +260,21 @@ impl Analyzer {
     }
 
     fn finish_audio_stream(&mut self) {
-        let expected = (self.total_samples as u64 * crate::ANALYSIS_SAMPLE_RATE as u64)
-            .div_ceil(self.sample_rate as u64) as usize;
-        if !self.sample_buffer.is_empty() {
-            self.sample_buffer.resize(self.actual_data_size, 0.0);
-            let input = mem::take(&mut self.sample_buffer);
-            self.resample_source_block(&input, Some(expected));
+        if self.resampler.is_some() {
+            let expected = (self.total_samples as u64 * crate::ANALYSIS_SAMPLE_RATE as u64)
+                .div_ceil(self.sample_rate as u64) as usize;
+            if !self.sample_buffer.is_empty() {
+                self.sample_buffer.resize(self.actual_data_size, 0.0);
+                let input = mem::take(&mut self.sample_buffer);
+                self.resample_source_block(&input, Some(expected));
+            }
+            let padding = vec![0.0; self.actual_data_size];
+            while self.emitted_samples < expected {
+                check_cancellation!(self);
+                self.resample_source_block(&padding, Some(expected));
+            }
+            assert_eq!(self.emitted_samples, expected);
         }
-        let padding = vec![0.0; self.actual_data_size];
-        while self.emitted_samples < expected {
-            check_cancellation!(self);
-            self.resample_source_block(&padding, Some(expected));
-        }
-        assert_eq!(self.emitted_samples, expected);
         if !self.target_buffer.is_empty() {
             // Center an entire short clip so Hann's zero endpoint cannot erase it.
             if self.count == 0 {
@@ -263,7 +286,9 @@ impl Analyzer {
             let chunk = mem::take(&mut self.target_buffer);
             self.process_audio_chunk(&chunk, false);
         }
-        Arc::clone(&self.sub_analyzer).lock().unwrap().flush(self);
+        let mut sub_analyzer = self.sub_analyzer.take().expect("sub_analyzer missing");
+        sub_analyzer.flush(self);
+        self.sub_analyzer = Some(sub_analyzer);
     }
 
     fn process_audio_stream(
