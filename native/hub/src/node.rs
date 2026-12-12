@@ -1800,11 +1800,23 @@ impl NodeContext {
     /// Opens a service library whose binding this device holds in the UI. Like any other
     /// library, it gets UI params of its own and the request listeners, so its requests are
     /// answered even when it is the first library opened since Rune started.
+    #[cfg(test)]
     pub(crate) async fn open_service_catalog(
         self: &Arc<Self>,
         record_id: Option<LibraryRecordId>,
         binding: Arc<dyn ServiceBinding>,
     ) -> Result<u64> {
+        let (generation, _) = self
+            .open_service_catalog_with_token(record_id, binding)
+            .await?;
+        Ok(generation)
+    }
+
+    pub(crate) async fn open_service_catalog_with_token(
+        self: &Arc<Self>,
+        record_id: Option<LibraryRecordId>,
+        binding: Arc<dyn ServiceBinding>,
+    ) -> Result<(u64, Arc<CancellationToken>)> {
         let mut params = self.params_for_ui()?;
         params.library_id = Some(binding.library_id());
         let params = Arc::new(params);
@@ -1814,7 +1826,7 @@ impl NodeContext {
             .await?;
         listen_local_gui(&params, &params.main_token);
         binding.opened();
-        Ok(generation)
+        Ok((generation, Arc::clone(&params.main_token)))
     }
 
     /// The binding of the service library `library_id` when it is the UI's open library.

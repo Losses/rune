@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use crate::macros::listen_local_gui;
 use log::info;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 pub use tokio;
 
@@ -20,7 +21,7 @@ pub async fn local_player_loop(
     library: LibraryHandle,
     node: Arc<NodeContext>,
     _scrobbler: Arc<Mutex<ScrobblingManager>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Arc<CancellationToken>> {
     info!("Media Library Received, initialize other receivers");
 
     info!("Initializing database");
@@ -74,5 +75,5 @@ pub async fn local_player_loop(
         .map_err(|_| anyhow::anyhow!("Library server already initialized"))?;
     node.attach_ui(&global_params).await;
     listen_local_gui(&global_params, &main_cancel_token);
-    Ok(())
+    Ok(Arc::clone(&global_params.main_token))
 }

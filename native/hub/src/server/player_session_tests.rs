@@ -1465,7 +1465,7 @@ async fn a_failed_open_leaves_a_binding_opened_during_its_save_open() -> Result<
     use crate::messages::{OpenLibraryFailureKind, OpenLibraryRequest};
     use database::library_registry::LibraryRegistry;
     use scrobbling::manager::ScrobblingManager;
-    use tokio::sync::Mutex;
+    use tokio::sync::{Mutex, oneshot};
 
     let dir = tempfile::tempdir()?;
     let fixture = super::fixture(dir.path()).await?;
@@ -1531,20 +1531,30 @@ async fn a_failed_open_leaves_a_binding_opened_during_its_save_open() -> Result<
     // lock the first save waits behind it. The test releases it once the second open's
     // binding is installed, turning the directory read-only inside its critical section, so
     // the first save, the first write behind it, fails there.
+    let (lock_acquired_tx, lock_acquired_rx) = oneshot::channel::<()>();
     let (second_binding_tx, second_binding_rx) = std_mpsc::channel();
     let holder_dir = config_dir.clone();
     let holder = tokio::spawn(async move {
         let readonly_dir = holder_dir.clone();
+        let mut lock_acquired_tx = Some(lock_acquired_tx);
         LibraryRegistry::update(&holder_dir, move |_| {
             use std::os::unix::fs::PermissionsExt;
-            second_binding_rx
-                .recv_timeout(Duration::from_secs(30))
-                .map_err(|_| Error::msg("the second open did not install its binding"))?;
+            if let Some(tx) = lock_acquired_tx.take() {
+                let _ = tx.send(());
+            }
+            tokio::task::block_in_place(|| {
+                second_binding_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .map_err(|_| Error::msg("the second open did not install its binding"))
+            })?;
             fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555))
                 .map_err(Error::new)
         })
         .await
     });
+    lock_acquired_rx
+        .await
+        .expect("the holding update acquires the registry write lock");
 
     let scrobbler = || {
         Arc::new(Mutex::new(ScrobblingManager::new(
@@ -1607,7 +1617,11 @@ async fn a_failed_open_leaves_a_binding_opened_during_its_save_open() -> Result<
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755))?;
 
-    assert!(second_result.is_ok(), "the second open must succeed");
+    assert!(
+        second_result.is_ok(),
+        "the second open must succeed: {:?}",
+        second_result.as_ref().err()
+    );
     assert_eq!(
         opened_failure_kind(first_result)?,
         OpenLibraryFailureKind::Storage,

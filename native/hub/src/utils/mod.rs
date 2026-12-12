@@ -2371,7 +2371,7 @@ pub(crate) async fn open_library_by_record_on_node(
                 )
                 .await
                 {
-                    Ok((_, generation)) => Ok(generation),
+                    Ok((params, generation)) => Ok((generation, Arc::clone(&params.main_token))),
                     Err(error) => Err((remote_open_failure(&error), error)),
                 }
             }
@@ -2402,15 +2402,7 @@ pub(crate) async fn open_library_by_record_on_node(
         }
     };
     match result {
-        Ok(generation) => {
-            // The binding this open installed is the current one until another open replaces
-            // it, and its token is what `close_ui` matches, so the rollback below closes only
-            // this open's binding, never the one a later open installed meanwhile.
-            let installed_token = node
-                .current_ui()
-                .await
-                .ok()
-                .map(|params| params.main_token.clone());
+        Ok((generation, installed_token)) => {
             if let Err(error) = LibraryRegistry::update(Path::new(&*node.config_path), |registry| {
                 registry.last_open_record = Some(record_id);
                 Ok(())
@@ -2419,9 +2411,9 @@ pub(crate) async fn open_library_by_record_on_node(
             {
                 // An open that its selection does not survive is not the open it reports, so
                 // the binding this one installed closes with it, matching the reported failure.
-                if let Some(token) = installed_token {
-                    node.close_ui(&token).await;
-                }
+                // `installed_token` is the exact token this open installed, so `close_ui`
+                // closes only this open's binding, never one a later open installed meanwhile.
+                node.close_ui(&installed_token).await;
                 return failed(
                     OpenLibraryFailureKind::Storage,
                     error.context("Could not save the library as the last selection"),
@@ -2444,7 +2436,7 @@ async fn open_subsonic_record(
     endpoint: &str,
     credential_ref: CredentialRef,
     play_on_this_device: bool,
-) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+) -> StdResult<(u64, Arc<CancellationToken>), (OpenLibraryFailureKind, anyhow::Error)> {
     let read_credential = || async {
         node.credentials
             .get(credential_ref)
@@ -2563,7 +2555,7 @@ async fn open_subsonic_record(
     if kept_probe.is_some() {
         check_subsonic_server(node, &binding);
     }
-    Ok(generation)
+    Ok((generation, Arc::clone(&params.main_token)))
 }
 
 /// Checks the server of a Subsonic library opened from what it kept, in the background. The
@@ -2610,7 +2602,7 @@ async fn open_held_service_record(
     node: &Arc<NodeContext>,
     record_id: LibraryRecordId,
     protocol: &ProtocolAdapter,
-) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+) -> StdResult<(u64, Arc<CancellationToken>), (OpenLibraryFailureKind, anyhow::Error)> {
     let binding = protocol
         .service()
         .and_then(|service| node.services.hold(record_id, service));
@@ -2631,7 +2623,7 @@ async fn open_held_service_record(
             anyhow::anyhow!("The record was removed while it opened"),
         ));
     }
-    node.open_service_catalog(Some(record_id), binding)
+    node.open_service_catalog_with_token(Some(record_id), binding)
         .await
         .map_err(|error| (OpenLibraryFailureKind::Storage, error))
 }
@@ -2766,7 +2758,7 @@ async fn open_peer_service_record(
     record_id: LibraryRecordId,
     owner_fingerprint: &str,
     remote_library_id: Uuid,
-) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+) -> StdResult<(u64, Arc<CancellationToken>), (OpenLibraryFailureKind, anyhow::Error)> {
     let hosts = node
         .cert_validator
         .read()
@@ -2808,7 +2800,7 @@ async fn open_peer_service_record(
         }
     };
     listen_local_gui(&params, &params.main_token);
-    Ok(generation)
+    Ok((generation, Arc::clone(&params.main_token)))
 }
 
 /// The library records of this node, as they are on disk now.
@@ -2980,7 +2972,7 @@ async fn open_catalog_record(
     library_id: Uuid,
     path: Option<&str>,
     scrobbler: Arc<Mutex<ScrobblingManager>>,
-) -> result::Result<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+) -> result::Result<(u64, Arc<CancellationToken>), (OpenLibraryFailureKind, anyhow::Error)> {
     if let Some(path) = path {
         #[cfg(not(target_os = "android"))]
         let fsio = FsIo::new();
@@ -3004,10 +2996,9 @@ async fn open_catalog_record(
         .acquire_ui(library_id)
         .await
         .map_err(|error| (local_open_failure(&error), error))?;
-    let generation = run_local_open(Ok(opened), Some(record.record_id), node, &scrobbler)
+    run_local_open(Ok(opened), Some(record.record_id), node, &scrobbler)
         .await
-        .map_err(|error| (OpenLibraryFailureKind::Storage, error))?;
-    Ok(generation)
+        .map_err(|error| (OpenLibraryFailureKind::Storage, error))
 }
 
 /// Why the pool did not open a library on this device.
@@ -3041,12 +3032,13 @@ async fn run_local_open(
     record_id: Option<LibraryRecordId>,
     node: &Arc<NodeContext>,
     scrobbler: &Arc<Mutex<ScrobblingManager>>,
-) -> Result<u64> {
+) -> Result<(u64, Arc<CancellationToken>)> {
     let library = opened?;
     let library_id = library.library_id;
     info!("Resolved library id: {library_id}");
-    local_player_loop(library, node.clone(), Arc::clone(scrobbler)).await?;
-    node.set_open_local_catalog(record_id, library_id).await
+    let installed_token = local_player_loop(library, node.clone(), Arc::clone(scrobbler)).await?;
+    let generation = node.set_open_local_catalog(record_id, library_id).await?;
+    Ok((generation, installed_token))
 }
 
 use crate::service::station_covers::{
