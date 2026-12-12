@@ -1123,7 +1123,7 @@ pub fn measure_text(cps: &[u32], px: i32) -> i32 {
 ///
 /// `y` is the alphabetic baseline. If `max_w > 0` and the unscaled text exceeds `max_w`,
 /// horizontal advance and glyph widths are compressed uniformly to fit `max_w`.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn draw_text(
     buf: &mut [u8],
     buf_w: usize,
@@ -1136,7 +1136,46 @@ pub fn draw_text(
     align: TextAlign,
     max_w: i32,
 ) {
+    draw_text_clipped(
+        buf,
+        buf_w,
+        buf_h,
+        [0, 0, buf_w as i32, buf_h as i32],
+        cps,
+        x,
+        y,
+        px,
+        color,
+        align,
+        max_w,
+    );
+}
+
+/// Draw a slice of Unicode codepoints into an RGBA8 buffer clipped to `[x0, y0, x1, y1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_clipped(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    clip: [i32; 4],
+    cps: &[u32],
+    x: i32,
+    y: i32,
+    px: i32,
+    color: [u8; 4],
+    align: TextAlign,
+    max_w: i32,
+) {
     if cps.is_empty() || px <= 0 || buf_w == 0 || buf_h == 0 {
+        return;
+    }
+    let clip = [
+        clip[0].max(0),
+        clip[1].max(0),
+        clip[2].min(buf_w as i32),
+        clip[3].min(buf_h as i32),
+    ];
+    if clip[0] >= clip[2] || clip[1] >= clip[3] {
         return;
     }
     let raw_w = measure_text(cps, px);
@@ -1164,9 +1203,9 @@ pub fn draw_text(
             let gw = ((gw_raw as f32 * scale_x).round() as i32).max(1);
             if (0x21..=0x7E).contains(&cp) {
                 let bmp = &ASCII_GLYPHS[(cp - 0x20) as usize];
-                blit_1bit_8x12(buf, buf_w, buf_h, bmp, gx, top_y, gw, dst_h, color);
+                blit_1bit_8x12(buf, buf_w, clip, bmp, gx, top_y, gw, dst_h, color);
             } else if let Some(bmp) = lookup_wide(cp) {
-                blit_1bit_16x16(buf, buf_w, buf_h, bmp, gx, top_y, gw, dst_h, color);
+                blit_1bit_16x16(buf, buf_w, clip, bmp, gx, top_y, gw, dst_h, color);
             }
         }
         pen_raw += adv_raw;
@@ -1187,6 +1226,36 @@ pub fn draw_ascii(
     align: TextAlign,
     max_w: i32,
 ) {
+    draw_ascii_clipped(
+        buf,
+        buf_w,
+        buf_h,
+        [0, 0, buf_w as i32, buf_h as i32],
+        text,
+        x,
+        y,
+        px,
+        color,
+        align,
+        max_w,
+    );
+}
+
+/// Convenience wrapper for clipped ASCII strings.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ascii_clipped(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    clip: [i32; 4],
+    text: &str,
+    x: i32,
+    y: i32,
+    px: i32,
+    color: [u8; 4],
+    align: TextAlign,
+    max_w: i32,
+) {
     let mut cps = [0u32; 64];
     let mut n = 0usize;
     for ch in text.chars() {
@@ -1196,14 +1265,26 @@ pub fn draw_ascii(
         cps[n] = ch as u32;
         n += 1;
     }
-    draw_text(buf, buf_w, buf_h, &cps[..n], x, y, px, color, align, max_w);
+    draw_text_clipped(
+        buf,
+        buf_w,
+        buf_h,
+        clip,
+        &cps[..n],
+        x,
+        y,
+        px,
+        color,
+        align,
+        max_w,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
 fn blit_1bit_8x12(
     buf: &mut [u8],
     buf_w: usize,
-    buf_h: usize,
+    clip: [i32; 4],
     bmp: &[u8; 12],
     gx: i32,
     gy: i32,
@@ -1211,11 +1292,9 @@ fn blit_1bit_8x12(
     dh: i32,
     color: [u8; 4],
 ) {
-    let bw = buf_w as i32;
-    let bh = buf_h as i32;
     for dy in 0..dh {
         let py = gy + dy;
-        if py < 0 || py >= bh {
+        if py < clip[1] || py >= clip[3] {
             continue;
         }
         let sy = ((dy * 12) / dh).clamp(0, 11) as usize;
@@ -1226,7 +1305,7 @@ fn blit_1bit_8x12(
         let row_off = py as usize * buf_w;
         for dx in 0..dw {
             let px_x = gx + dx;
-            if px_x < 0 || px_x >= bw {
+            if px_x < clip[0] || px_x >= clip[2] {
                 continue;
             }
             let sx = ((dx * 8) / dw).clamp(0, 7);
@@ -1242,7 +1321,7 @@ fn blit_1bit_8x12(
 fn blit_1bit_16x16(
     buf: &mut [u8],
     buf_w: usize,
-    buf_h: usize,
+    clip: [i32; 4],
     bmp: &[u16; 16],
     gx: i32,
     gy: i32,
@@ -1250,11 +1329,9 @@ fn blit_1bit_16x16(
     dh: i32,
     color: [u8; 4],
 ) {
-    let bw = buf_w as i32;
-    let bh = buf_h as i32;
     for dy in 0..dh {
         let py = gy + dy;
-        if py < 0 || py >= bh {
+        if py < clip[1] || py >= clip[3] {
             continue;
         }
         let sy = ((dy * 16) / dh).clamp(0, 15) as usize;
@@ -1265,7 +1342,7 @@ fn blit_1bit_16x16(
         let row_off = py as usize * buf_w;
         for dx in 0..dw {
             let px_x = gx + dx;
-            if px_x < 0 || px_x >= bw {
+            if px_x < clip[0] || px_x >= clip[2] {
                 continue;
             }
             let sx = ((dx * 16) / dw).clamp(0, 15);

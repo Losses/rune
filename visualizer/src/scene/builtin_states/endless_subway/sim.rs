@@ -1,5 +1,7 @@
 //! Beat timeline, reactive lighting, poster swap manager, walking camera,
 //! flood/rain weather systems, floating prop physics, particle system, and fog.
+//!
+//! Ported 1:1 from `subway-loop-v12.html`.
 
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
@@ -8,17 +10,30 @@ use crate::chart::{Chart, ChartEvent, ChartEventKind};
 
 use super::math::{
     CS, EV_ACCENT, EV_HAT, EV_KICK, EV_SNARE, Mulberry32, PART_MAX, ParticlePacked, PropInstance,
-    WIN, hashf, mul3, rot_y, tilt, translate,
+    WIN, mul3, rot_y, tilt, translate,
 };
 use super::world::{AtlasRects, World};
 
-/// Ordered musical event timeline backed by `Chart::events_in` with a live BPM fallback.
+/// Exact 1:1 port of `hashf(a, b)` in `subway-loop-v12.html`.
+#[inline]
+pub fn js_hashf(a: i32, b: i32) -> f32 {
+    let mut h = ((a as u32) ^ 0x9e37_79b9).wrapping_mul(0x85eb_ca6b)
+        ^ ((b as u32).wrapping_add(0x632b_e5ab)).wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 13;
+    (h as f64 / 4_294_967_296.0) as f32
+}
+
+/// Ordered musical event timeline backed by `Chart::events_in` with a live/attract BPM fallback.
 pub struct SubwayTimeline {
     events: Vec<(f32, u8, f32)>,
     last_chart_t: f32,
     last_fire_t: f32,
     live_next_beat: f32,
     live_step: u32,
+    last_impact_t: f32,
+    prev_impact: bool,
     scratch: Vec<ChartEvent>,
 }
 
@@ -34,8 +49,10 @@ impl SubwayTimeline {
             events: Vec::with_capacity(256),
             last_chart_t: -100.0,
             last_fire_t: -100.0,
-            live_next_beat: 0.0,
+            live_next_beat: 0.8,
             live_step: 0,
+            last_impact_t: -100.0,
+            prev_impact: false,
             scratch: Vec::with_capacity(256),
         }
     }
@@ -44,8 +61,10 @@ impl SubwayTimeline {
         self.events.clear();
         self.last_chart_t = now - 0.1;
         self.last_fire_t = now;
-        self.live_next_beat = now + 0.25;
+        self.live_next_beat = now + 0.8;
         self.live_step = 0;
+        self.last_impact_t = now - 10.0;
+        self.prev_impact = false;
     }
 
     fn push_ordered(&mut self, t: f32, kind: u8, strength: f32) {
@@ -60,7 +79,7 @@ impl SubwayTimeline {
     }
 
     /// Pump upcoming events from the offline `Chart` (or synthesize a beat grid
-    /// from live BPM/energy) and return events firing up to `now`.
+    /// matching `pumpAttract` in `subway-loop-v12.html`) and return events firing up to `now`.
     #[allow(clippy::too_many_arguments)]
     pub fn pump(
         &mut self,
@@ -115,31 +134,48 @@ impl SubwayTimeline {
             let eff_bpm = if (45.0..=220.0).contains(&bpm) {
                 bpm
             } else {
-                114.0
+                92.0
             };
             let beat_s = 60.0 / eff_bpm;
-            if self.live_next_beat < now {
-                self.live_next_beat = now + beat_s * 0.5;
+            if self.live_next_beat < now - beat_s {
+                self.live_next_beat = now + 0.8;
             }
-            while self.live_next_beat < now + 4.0 {
+            let silent = energy <= 0.01 && low <= 0.01 && mid <= 0.01 && high <= 0.01;
+            while self.live_next_beat < now + 3.0 {
                 let t = self.live_next_beat;
                 let step = self.live_step;
-                let ks = (0.45 + 0.55 * low.max(energy)).clamp(0.35, 1.0);
+                let ks = if silent {
+                    0.5
+                } else {
+                    (0.45 + 0.55 * low.max(energy)).clamp(0.35, 1.0)
+                };
+                let hs = if silent {
+                    0.3
+                } else {
+                    (0.3 + 0.6 * high).clamp(0.2, 1.0)
+                };
+                let ss = if silent {
+                    0.35
+                } else {
+                    (0.35 + 0.6 * mid.max(energy * 0.7)).clamp(0.3, 1.0)
+                };
                 self.push_ordered(t, EV_KICK, ks);
-                self.push_ordered(t + beat_s * 0.5, EV_HAT, (0.3 + 0.6 * high).clamp(0.2, 1.0));
+                self.push_ordered(t + beat_s * 0.5, EV_HAT, hs);
                 if step % 2 == 1 {
-                    self.push_ordered(
-                        t + 0.002,
-                        EV_SNARE,
-                        (0.4 + 0.55 * mid.max(energy * 0.7)).clamp(0.3, 1.0),
-                    );
+                    self.push_ordered(t + 0.002, EV_SNARE, ss);
                 }
-                if step % 16 == 8 || impact {
+                if step % 32 == 12 {
                     self.push_ordered(t + 0.003, EV_ACCENT, 1.0);
                 }
                 self.live_next_beat += beat_s;
                 self.live_step = self.live_step.wrapping_add(1);
             }
+            // Rising-edge live impact triggers at most one accent per 8s window (no accent flood).
+            if impact && !self.prev_impact && (now - self.last_impact_t) >= 8.0 {
+                self.last_impact_t = now;
+                self.push_ordered(now, EV_ACCENT, 1.0);
+            }
+            self.prev_impact = impact;
         }
 
         let fire_end = self.events.partition_point(|e| e.0 <= now);
@@ -173,7 +209,7 @@ pub struct BeatState {
     pub acc_t: f32,
     pub kick_t: f32,
     pub kick_s: f32,
-    pub kick_iv: f32,
+    pub kick_iv: Vec<f32>,
 }
 
 impl Default for BeatState {
@@ -185,15 +221,15 @@ impl Default for BeatState {
 impl BeatState {
     pub fn new() -> Self {
         Self {
-            kicks: Vec::with_capacity(16),
-            sn_t: -10.0,
+            kicks: Vec::with_capacity(8),
+            sn_t: -9.0,
             sn_n: 0,
-            hat_t: -10.0,
+            hat_t: -9.0,
             hat_s: 0.0,
-            acc_t: -10.0,
-            kick_t: -10.0,
+            acc_t: -9.0,
+            kick_t: -9.0,
             kick_s: 0.0,
-            kick_iv: 0.52,
+            kick_iv: Vec::with_capacity(12),
         }
     }
 
@@ -201,16 +237,21 @@ impl BeatState {
         let s = strength.clamp(0.1, 1.5);
         match ev_type {
             EV_KICK => {
-                let iv = t - self.kick_t;
-                if (0.24..=1.5).contains(&iv) {
-                    self.kick_iv = self.kick_iv * 0.72 + iv * 0.28;
+                if self.kick_t > -9.0 {
+                    let iv = t - self.kick_t;
+                    if iv > 0.25 && iv < 2.0 {
+                        self.kick_iv.push(iv);
+                        if self.kick_iv.len() > 12 {
+                            self.kick_iv.remove(0);
+                        }
+                    }
+                }
+                self.kicks.push(KickPulse { t, s });
+                if self.kicks.len() > 8 {
+                    self.kicks.remove(0);
                 }
                 self.kick_t = t;
                 self.kick_s = s;
-                self.kicks.push(KickPulse { t, s });
-                if self.kicks.len() > 14 {
-                    self.kicks.remove(0);
-                }
             }
             EV_SNARE => {
                 self.sn_t = t;
@@ -228,21 +269,22 @@ impl BeatState {
     }
 
     /// Power-surge / blackout wave driven by accents at `dist` meters from camera.
+    /// Exact 1:1 port of `accentAt(t, dist)` in `subway-loop-v12.html`.
     pub fn accent_at(&self, t: f32, dist: f32) -> f32 {
         let u = t - self.acc_t;
-        if !(0.0..=4.0).contains(&u) {
+        if !(0.0..=8.0).contains(&u) {
             return 1.0;
         }
         if u < 0.08 {
             return 2.6;
         }
-        let blackout_end = 0.75 + dist / 14.0;
-        if u < blackout_end {
+        let arrive = 0.75 + dist / 14.0;
+        if u < arrive {
             return 0.03;
         }
-        let w = u - blackout_end;
+        let w = u - arrive;
         if w < 0.24 {
-            if ((w * 42.0) as i32 & 1) == 0 {
+            if (((w * 28.0) as i32) % 3) == 1 {
                 0.15
             } else {
                 1.35
@@ -252,14 +294,26 @@ impl BeatState {
         }
     }
 
-    /// Current effective BPM derived from recent kick intervals, with fallback.
+    /// Current effective BPM derived from the 12-sample median of recent kick intervals
+    /// with `[80, 170]` BPM octave folding, falling back to `fallback_bpm` or `110.0`.
     pub fn bpm_now(&self, fallback_bpm: f32) -> f32 {
-        if (0.25..=1.5).contains(&self.kick_iv) {
-            (60.0 / self.kick_iv).clamp(55.0, 210.0)
-        } else if (45.0..=220.0).contains(&fallback_bpm) {
+        if self.kick_iv.len() >= 4 {
+            let mut a = self.kick_iv.clone();
+            a.sort_by(f32::total_cmp);
+            let m = a[a.len() >> 1];
+            let mut b = 60.0 / m;
+            while b < 80.0 {
+                b *= 2.0;
+            }
+            while b > 170.0 {
+                b /= 2.0;
+            }
+            return b;
+        }
+        if (45.0..=220.0).contains(&fallback_bpm) {
             fallback_bpm
         } else {
-            114.0
+            110.0
         }
     }
 }
@@ -272,9 +326,11 @@ struct PosterEntry {
 }
 
 /// Manages cover-art assignments and crossfade transitions for the 64 poster slots.
+/// Preserves the `-1.0` blank sentinel and 0.42s dissolve duration from `subway-loop-v12.html`.
 pub struct PosterManager {
     entries: HashMap<u64, PosterEntry>,
     pub slot_buf: [[f32; 4]; 64],
+    rng: Mulberry32,
 }
 
 impl Default for PosterManager {
@@ -287,7 +343,8 @@ impl PosterManager {
     pub fn new() -> Self {
         Self {
             entries: HashMap::with_capacity(128),
-            slot_buf: [[0.0; 4]; 64],
+            slot_buf: [[-1.0, -1.0, -99.0, 0.0]; 64],
+            rng: Mulberry32::new(0x5057_E264),
         }
     }
 
@@ -296,26 +353,48 @@ impl PosterManager {
         (cell_id as u64) * 16 + (k as u64)
     }
 
-    pub fn sync(&mut self, world: &World, t: f32, pick_cover: &mut dyn FnMut() -> i32) {
+    #[inline]
+    fn shown(e: &PosterEntry, t: f32) -> f32 {
+        if t - e.t0 >= 0.42 || t >= e.t0 {
+            e.nw
+        } else {
+            e.old
+        }
+    }
+
+    pub fn sync(&mut self, world: &World, _t: f32, pick_cover: &mut dyn FnMut() -> i32) {
         for (idx, opt) in world.posters.iter().enumerate() {
             let Some(ps) = opt else {
-                self.slot_buf[idx] = [0.0; 4];
+                self.slot_buf[idx] = [-1.0, -1.0, -99.0, 0.0];
                 continue;
             };
             let key = Self::key(ps.cell_id, ps.k);
             let entry = *self.entries.entry(key).or_insert_with(|| {
-                let c = pick_cover() as f32;
+                let blank = self.rng.next_f32() < 0.72;
+                let layer = if blank { -1.0 } else { pick_cover() as f32 };
                 PosterEntry {
-                    old: c,
-                    nw: c,
-                    t0: t - 10.0,
+                    old: layer,
+                    nw: layer,
+                    t0: -99.0,
                 }
             });
-            let prog = ((t - entry.t0) / 0.45).clamp(0.0, 1.0);
-            self.slot_buf[idx] = [entry.old, entry.nw, prog, ps.kind as f32];
+            self.slot_buf[idx] = [entry.old, entry.nw, entry.t0, 0.0];
+        }
+
+        if self.entries.len() > 600 {
+            self.entries.retain(|&key, _| {
+                let cid = (key / 16) as u32;
+                let k = (key % 16) as usize;
+                world
+                    .posters
+                    .iter()
+                    .flatten()
+                    .any(|ps| ps.cell_id == cid && ps.k == k)
+            });
         }
     }
 
+    /// On every kick, reveal the nearest blank (`nw < 0`) poster ahead of the camera in `[3, 34]`.
     pub fn reveal_next(
         &mut self,
         world: &World,
@@ -323,80 +402,102 @@ impl PosterManager {
         t: f32,
         pick_cover: &mut dyn FnMut() -> i32,
     ) {
-        let mut best: Option<(usize, f32)> = None;
-        for (idx, opt) in world.posters.iter().enumerate() {
-            let Some(ps) = opt else {
+        let mut best: Option<(u64, f32)> = None;
+        for ps in world.posters.iter().flatten() {
+            let key = Self::key(ps.cell_id, ps.k);
+            let Some(e) = self.entries.get(&key) else {
                 continue;
             };
-            let ahead = ps.pd - cam_s;
-            if !(2.0..=36.0).contains(&ahead) {
+            if e.nw >= 0.0 || e.t0 > t - 0.5 {
                 continue;
             }
-            let key = Self::key(ps.cell_id, ps.k);
-            let recent = self.entries.get(&key).is_some_and(|e| t - e.t0 < 2.2);
-            if recent {
+            let d = ps.pd - cam_s;
+            if !(3.0..=34.0).contains(&d) {
                 continue;
             }
-            if best.is_none_or(|(_, d)| ahead < d) {
-                best = Some((idx, ahead));
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((key, d));
             }
         }
-        if let Some((idx, _)) = best
-            && let Some(ps) = world.posters[idx]
+        if let Some((key, _)) = best
+            && let Some(e) = self.entries.get_mut(&key)
         {
-            let key = Self::key(ps.cell_id, ps.k);
-            let prev = self.entries.get(&key).map(|e| e.nw).unwrap_or(0.0);
-            let next = pick_cover() as f32;
-            self.entries.insert(
-                key,
-                PosterEntry {
-                    old: prev,
-                    nw: next,
-                    t0: t,
-                },
-            );
-            self.slot_buf[idx] = [prev, next, 0.0, ps.kind as f32];
+            e.old = e.nw;
+            e.nw = pick_cover() as f32;
+            e.t0 = t;
         }
     }
 
-    pub fn swap_all(&mut self, world: &World, t: f32, pick_cover: &mut dyn FnMut() -> i32) {
-        for (idx, opt) in world.posters.iter().enumerate() {
-            let Some(ps) = opt else {
+    /// On every accent, schedule a staggered wave of poster swaps within 40m of the camera.
+    pub fn swap_all(
+        &mut self,
+        world: &World,
+        cam_s: f32,
+        t: f32,
+        pick_cover: &mut dyn FnMut() -> i32,
+    ) {
+        for ps in world.posters.iter().flatten() {
+            let key = Self::key(ps.cell_id, ps.k);
+            let Some(e) = self.entries.get_mut(&key) else {
                 continue;
             };
-            let key = Self::key(ps.cell_id, ps.k);
-            let prev = self.entries.get(&key).map(|e| e.nw).unwrap_or(0.0);
-            let next = pick_cover() as f32;
-            self.entries.insert(
-                key,
-                PosterEntry {
-                    old: prev,
-                    nw: next,
-                    t0: t,
-                },
-            );
-            self.slot_buf[idx] = [prev, next, 0.0, ps.kind as f32];
+            let d = (ps.pd - cam_s).abs();
+            if d > 40.0 {
+                continue;
+            }
+            e.old = Self::shown(e, t);
+            e.nw = if self.rng.next_f32() < 0.12 {
+                -1.0
+            } else {
+                pick_cover() as f32
+            };
+            e.t0 = t + 0.75 + d / 14.0 + 0.12;
         }
     }
 
     pub fn refresh_all(&mut self, world: &World, t: f32, pick_cover: &mut dyn FnMut() -> i32) {
-        self.entries.clear();
-        for (idx, opt) in world.posters.iter().enumerate() {
-            let Some(ps) = opt else {
-                self.slot_buf[idx] = [0.0; 4];
-                continue;
-            };
-            let next = pick_cover() as f32;
-            let key = Self::key(ps.cell_id, ps.k);
-            self.entries.insert(
-                key,
-                PosterEntry {
-                    old: next,
-                    nw: next,
-                    t0: t - 10.0,
-                },
-            );
-            self.slot_buf[idx] = [next, next, 1.0, ps.kind as f32];
+        let mut ordered: Vec<(u64, f32)> = world
+            .posters
+            .iter()
+            .flatten()
+            .map(|ps| (Self::key(ps.cell_id, ps.k), ps.pd))
+            .collect();
+        ordered.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut updated = Vec::with_capacity(ordered.len());
+        for (key, _) in ordered {
+            if let Some(e) = self.entries.get_mut(&key)
+                && e.nw >= 0.0
+            {
+                e.old = e.nw;
+                e.nw = pick_cover() as f32;
+                e.t0 = t + self.rng.next_f32() * 0.6;
+                updated.push(key);
+            }
+        }
+        let mut rest: Vec<u64> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| !updated.contains(k))
+            .collect();
+        rest.sort_unstable();
+        for key in rest {
+            if let Some(e) = self.entries.get_mut(&key)
+                && e.nw >= 0.0
+            {
+                e.old = e.nw;
+                e.nw = pick_cover() as f32;
+                e.t0 = t + self.rng.next_f32() * 0.6;
+            }
+        }
+        self.sync(world, t, pick_cover);
+    }
+
+    pub fn reset_clock(&mut self) {
+        for e in self.entries.values_mut() {
+            e.old = e.nw;
+            e.t0 = -99.0;
         }
     }
 
@@ -410,10 +511,14 @@ impl PosterManager {
                 .flatten()
                 .any(|ps| ps.cell_id == cid && ps.k == k)
         });
+        self.reset_clock();
     }
 }
 
 /// Populate the dynamic 32x32 light modulation buffer (`dyn_buf`, len `WIN * WIN`).
+///
+/// Exact 1:1 port of `updateLights(t)` in `subway-loop-v12.html`:
+/// `[c.lcol[0] * I, c.lcol[1] * I, c.lcol[2] * I, sec_intensity]`.
 pub fn update_lights(
     world: &World,
     beats: &BeatState,
@@ -426,66 +531,68 @@ pub fn update_lights(
     }
     dyn_buf[..WIN * WIN].fill([0.0; 4]);
 
-    let sn_age = t - beats.sn_t;
-    let tick = (t * 14.0) as i32;
+    let sn = t - beats.sn_t;
 
     for c in world.cells.values() {
         let idx = ((c.j & 31) as usize) * WIN + ((c.i & 31) as usize);
         let dist = (c.pd - cam_s).abs();
         let pw = beats.accent_at(t, dist);
 
+        let sec_i = if c.sec[3] > 0.0 {
+            let k = c.sec[3].round() as i32;
+            match k {
+                5 => 0.5 + 0.18 * (t * 1.1 + c.id as f32).sin(),
+                3 => 0.8 + 0.2 * (t * 6.0).sin(),
+                4 => {
+                    let sgn = if js_hashf(c.id as i32, (t * 9.0) as i32) < 0.1 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    0.85 + 0.08 * sgn * js_hashf(c.id as i32 + 3, (t * 23.0) as i32)
+                }
+                _ => pw.min(1.2),
+            }
+        } else {
+            0.0
+        };
+        dyn_buf[idx][3] = sec_i;
+
+        if !c.light || c.dead_light {
+            continue;
+        }
+
+        let mut intensity = 0.62 * c.lb;
         let mut rip = 0.0f32;
         for k in &beats.kicks {
             let dt = t - k.t - dist / 26.0;
-            if (0.0..1.6).contains(&dt) {
+            if (0.0..1.2).contains(&dt) {
                 rip += k.s * (-dt / 0.2).exp();
             }
         }
+        intensity += 0.75 * rip.min(1.3) * c.lb;
 
-        let sn_mul = if (0.0..0.16).contains(&sn_age) && hashf(c.id as i32, beats.sn_n) < 0.22 {
-            0.18
-        } else {
-            1.0
-        };
-
-        let faulty_mul = if c.faulty_light {
-            let f = hashf(c.id as i32 ^ 0x51F, tick);
-            if f < 0.18 {
-                0.08
-            } else if f < 0.30 {
-                0.45
+        if (0.0..0.16).contains(&sn) && js_hashf(c.id as i32, beats.sn_n) < 0.22 {
+            intensity *= if (((t * 60.0) as i32) & 1) != 0 {
+                0.3
             } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
+                0.08
+            };
+        }
 
-        let main_l = if !c.light || c.dead_light {
-            0.0
-        } else {
-            ((pw + rip * 0.55) * sn_mul * faulty_mul).clamp(0.0, 3.2)
-        };
+        if c.faulty_light {
+            let v = js_hashf(c.id as i32, (t * 14.0) as i32);
+            if v < 0.2 {
+                intensity *= 0.12;
+            } else if js_hashf(c.id as i32 + 7, (t * 0.5) as i32) < 0.25 {
+                intensity *= 0.35 + 0.3 * js_hashf(c.id as i32, (t * 30.0) as i32);
+            }
+        }
 
-        let sec_kind = c.sec[3] as i32;
-        let sec_l = match sec_kind {
-            0 => 0.0,
-            5 => {
-                // Bioluminescent mushroom pulse
-                0.72 + 0.42 * (t * 2.1 + c.id as f32 * 0.73).sin()
-            }
-            3 => {
-                // Fire hydrant alarm pulse
-                0.55 + 0.65 * (0.5 + 0.5 * (t * 4.5 + c.id as f32 * 0.31).sin())
-            }
-            4 => {
-                // Parked train cabin subtle flicker
-                0.90 + 0.10 * (t * 17.0 + c.id as f32 * 1.17).sin()
-            }
-            _ => pw.min(1.2),
-        };
-
-        dyn_buf[idx] = [main_l, sec_l, rip.min(2.0), pw];
+        intensity *= pw;
+        dyn_buf[idx][0] = c.lcol[0] * intensity;
+        dyn_buf[idx][1] = c.lcol[1] * intensity;
+        dyn_buf[idx][2] = c.lcol[2] * intensity;
     }
 }
 
@@ -509,7 +616,7 @@ impl CamState {
     pub fn new() -> Self {
         Self {
             s: 0.0,
-            v: 1.2,
+            v: 0.0,
             ph: 0.0,
             yaw: 0.0,
             pitch: -0.035,
@@ -517,7 +624,8 @@ impl CamState {
         }
     }
 
-    /// Advance the walking camera, trigger world extension/rebasing, and return `(eye, fwd)`.
+    /// Advance the walking camera, trigger world extension/rebasing in exact JS order,
+    /// and return `(eye, fwd)`.
     #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &mut self,
@@ -542,62 +650,66 @@ impl CamState {
         } else {
             1.0
         };
-        let blend_v = 1.0 - (-dt * 4.5).exp();
-        self.v += (target * hold - self.v) * blend_v;
+        self.v += (target * hold - self.v) * (1.0 - (-dt * 1.8).exp());
         self.s += self.v * dt;
-        self.ph += self.v * dt * (PI / STEP);
 
-        // Rebase world coordinates if camera drifts > 40 cells from (128, 128)
-        let mut pose = world.at(self.s);
-        let ci = (pose.x / CS).floor() as i32;
-        let cj = (pose.z / CS).floor() as i32;
+        // 1. Update world BEFORE checking rebase (matches `app.js:walk`).
+        let p0 = world.at(self.s);
+        world.update(self.s, [p0.x, 1.55, p0.z], atlas);
+
+        // 2. Rebase world coordinates if camera drifts > 40 cells from (128, 128).
+        let p1 = world.at(self.s);
+        let ci = (p1.x / CS).floor() as i32;
+        let cj = (p1.z / CS).floor() as i32;
         if (ci - 128).abs() > 40 || (cj - 128).abs() > 40 {
             let di = (((ci - 128) as f32 / 32.0).round() as i32) * 32;
             let dj = (((cj - 128) as f32 / 32.0).round() as i32) * 32;
             if di != 0 || dj != 0 {
                 world.rebase(di, dj, atlas);
+                let p2 = world.at(self.s);
+                world.update(self.s, [p2.x, 1.55, p2.z], atlas);
                 let dx = -(di as f32) * CS;
                 let dz = -(dj as f32) * CS;
                 flood.shift(dx, dz);
                 parts.shift(dx, dz);
-                pose = world.at(self.s);
             }
         }
 
+        // 3. Sample final camera pose after world update & rebase.
+        let pose = world.at(self.s);
         let ahead = world.at(self.s + 1.8);
         let target_yaw = (ahead.z - pose.z).atan2(ahead.x - pose.x);
         if !self.initialized {
             self.yaw = target_yaw;
             self.initialized = true;
-        } else {
-            let mut dy = target_yaw - self.yaw;
-            while dy > PI {
-                dy -= 2.0 * PI;
-            }
-            while dy < -PI {
-                dy += 2.0 * PI;
-            }
-            self.yaw += dy * (1.0 - (-dt * 5.0).exp());
         }
+        let mut dy = target_yaw - self.yaw;
+        while dy > PI {
+            dy -= TAU;
+        }
+        while dy < -PI {
+            dy += TAU;
+        }
+        self.yaw += dy * (1.0 - (-dt * 5.0).exp());
 
-        let sway = 0.07 * (wall * 0.21).sin() + 0.035 * (wall * 0.53 + 1.3).sin();
-        let yaw = self.yaw + sway;
+        self.ph = self.s / STEP * PI;
+        let ka = mt - beats.kick_t;
+        let look = self.yaw + 0.07 * (wall * 0.21).sin() + 0.035 * (wall * 0.53 + 1.3).sin();
         self.pitch = -0.035 + 0.015 * (wall * 0.17).sin();
 
-        let kick_age = mt - beats.kick_t;
-        let kick_dip = if (0.0..0.24).contains(&kick_age) {
-            beats.kick_s * 0.024 * (-kick_age / 0.065).exp()
+        let side = 0.012 * self.ph.sin();
+        let kick_dip = if (0.0..0.3).contains(&ka) {
+            0.01 * beats.kick_s * (-ka / 0.07).exp()
         } else {
             0.0
         };
-        let bob = 0.022 * self.ph.sin().abs() * self.v.min(1.0);
-        let eye_y = 1.55 + bob - kick_dip;
-        let eye = [pose.x, eye_y, pose.z];
+        let ey = 1.55 + 0.022 * self.ph.sin().abs() * self.v.min(1.0) - kick_dip;
+        let ex = pose.x - self.yaw.sin() * side;
+        let ez = pose.z + self.yaw.cos() * side;
+        let eye = [ex, ey, ez];
 
         let cp = self.pitch.cos();
-        let fwd = [yaw.cos() * cp, self.pitch.sin(), yaw.sin() * cp];
-
-        world.update(self.s, eye, atlas);
+        let fwd = [look.cos() * cp, self.pitch.sin(), look.sin() * cp];
         (eye, fwd)
     }
 }
@@ -618,9 +730,11 @@ pub struct FloodState {
     pub r: f32,
     pub h: f32,
     pub bore: f32,
+    pub under: f32,
+    pub wt: f32,
     pub under_t: f32,
     pub cool: f32,
-    pub sprayed: bool,
+    cam_x: f32,
     rng: Mulberry32,
 }
 
@@ -641,9 +755,11 @@ impl FloodState {
             r: 0.0,
             h: 0.0,
             bore: 0.0,
+            under: 0.0,
+            wt: 0.0,
             under_t: 0.0,
-            cool: -100.0,
-            sprayed: false,
+            cool: -1e9,
+            cam_x: -1.0,
             rng: Mulberry32::new(0xF100_D123),
         }
     }
@@ -653,16 +769,15 @@ impl FloodState {
         self.oz += dz;
     }
 
-    pub fn start_flood(&mut self, ox: f32, oz: f32, wall: f32) {
+    pub fn start_flood(&mut self, ox: f32, oz: f32) {
         self.phase = FloodPhase::In;
         self.ox = ox;
         self.oz = oz;
-        self.r = 1.0;
-        self.h = 0.08;
+        self.r = 0.0;
+        self.h = 0.0;
         self.bore = 1.0;
         self.under_t = 0.0;
-        self.cool = wall;
-        self.sprayed = false;
+        self.cam_x = -1.0;
     }
 
     pub fn stop_flood(&mut self) {
@@ -671,23 +786,41 @@ impl FloodState {
         }
     }
 
-    /// Local water height at world `(x, z)` including the advancing bore crest.
+    fn finish_flood(&mut self, wall: f32, parts: &mut ParticleSystem, floats: &mut FloatManager) {
+        self.cool = wall;
+        self.phase = FloodPhase::Idle;
+        self.r = 0.0;
+        self.h = 0.0;
+        self.bore = 0.0;
+        self.under = 0.0;
+        self.cam_x = -1.0;
+        parts.clear();
+        floats.clear();
+    }
+
+    /// Local water height at world `(x, z)` matching shader `water_h()` 1:1.
     pub fn water_at(&self, x: f32, z: f32) -> f32 {
-        if self.phase == FloodPhase::Idle || self.h <= 0.001 {
+        if self.phase == FloodPhase::Idle || self.h <= 0.0 {
             return -10.0;
         }
-        let d = ((x - self.ox).powi(2) + (z - self.oz).powi(2)).sqrt();
-        if self.phase == FloodPhase::In {
-            let behind = self.r - d;
-            if behind < 0.0 {
-                return -10.0;
-            }
-            let ramp = (behind / 6.0).clamp(0.0, 1.0);
-            let crest = (-((behind - 1.2) * 0.7).powi(2)).exp() * 0.45 * self.bore;
-            (self.h * ramp + crest).min(Self::HMAX)
-        } else {
-            self.h
+        let xx = self.r - ((x - self.ox).powi(2) + (z - self.oz).powi(2)).sqrt();
+        if xx <= 0.0 {
+            return -10.0;
         }
+        self.h * (1.0 - (-xx / 10.0).exp())
+            + self.bore * 0.45 * (1.0 - (-xx * 4.0).exp()) * (-xx / 3.0).exp()
+    }
+
+    /// Smoothly update underwater submersion factor `under` in `[0, 1]`.
+    pub fn update_under(&mut self, dt: f32, eye: [f32; 3]) {
+        let dt = dt.clamp(0.0, 0.1);
+        let lvl = if self.phase != FloodPhase::Idle {
+            self.water_at(eye[0], eye[2])
+        } else {
+            -10.0
+        };
+        let u = ((lvl - eye[1]) * 10.0).clamp(0.0, 1.0);
+        self.under += (u - self.under) * (1.0 - (-dt * 14.0).exp());
     }
 
     /// Advance flood simulation. `weather_force`: `0` = auto, `1` = force flood, `2` = rain/dry.
@@ -697,23 +830,24 @@ impl FloodState {
         dt: f32,
         wall: f32,
         eye: [f32; 3],
-        fwd: [f32; 3],
+        cam_s: f32,
+        world: &World,
         accent_fired: bool,
         weather_force: i32,
         parts: &mut ParticleSystem,
+        floats: &mut FloatManager,
         max_parts: usize,
     ) {
         let dt = dt.clamp(0.0, 0.1);
         if self.phase == FloodPhase::Idle {
-            let auto_trigger = accent_fired
+            let auto_trigger = weather_force == 0
+                && accent_fired
                 && wall > 40.0
                 && (wall - self.cool) > 75.0
                 && self.rng.next_f32() < 0.30;
             if weather_force == 1 || auto_trigger {
-                let fl = (fwd[0] * fwd[0] + fwd[2] * fwd[2]).sqrt().max(1e-4);
-                let ox = eye[0] + (fwd[0] / fl) * 30.0;
-                let oz = eye[2] + (fwd[2] / fl) * 30.0;
-                self.start_flood(ox, oz, wall);
+                let p = world.at(cam_s + 30.0);
+                self.start_flood(p.x, p.z);
             }
             return;
         }
@@ -722,64 +856,66 @@ impl FloodState {
             self.stop_flood();
         }
 
+        self.wt += dt;
+        let d_cam = ((eye[0] - self.ox).powi(2) + (eye[2] - self.oz).powi(2)).sqrt();
+
         match self.phase {
             FloodPhase::Idle => {}
             FloodPhase::In => {
                 self.r += 6.0 * dt;
                 self.h = (self.h + 0.3 * dt).min(Self::HMAX);
                 self.bore = 1.0;
-
-                let dist_eye = ((eye[0] - self.ox).powi(2) + (eye[2] - self.oz).powi(2)).sqrt();
-                if !self.sprayed && dist_eye <= self.r + 1.5 {
-                    self.sprayed = true;
-                    parts.burst(
-                        [eye[0] + fwd[0] * 1.4, eye[1] - 0.3, eye[2] + fwd[2] * 1.4],
-                        90,
-                        3.6,
-                        [0.72, 0.88, 0.96],
-                        0.0,
-                        max_parts,
-                    );
-                }
-
-                if self.h >= Self::HMAX - 0.01 || self.r > 64.0 {
+                if self.h >= Self::HMAX && self.r > d_cam + 40.0 {
                     self.phase = FloodPhase::Under;
                     self.under_t = 0.0;
                 }
             }
             FloodPhase::Under => {
-                self.r += 6.0 * dt;
+                self.r = (self.r + 6.0 * dt).min(4000.0);
                 self.bore = (self.bore - dt / 4.0).max(0.0);
                 self.under_t += dt;
-                if weather_force != 1 && self.under_t >= 26.0 {
+                if weather_force != 1 && self.under_t > 26.0 {
                     self.phase = FloodPhase::Drain;
                 }
             }
             FloodPhase::Drain => {
-                self.bore = (self.bore - dt * 0.5).max(0.0);
-                self.h = (self.h - 0.55 * dt).max(0.0);
-                if self.h <= 0.001 {
-                    self.h = 0.0;
-                    self.r = 0.0;
-                    self.bore = 0.0;
-                    self.phase = FloodPhase::Idle;
-                    self.cool = wall;
+                self.r = (self.r + 6.0 * dt).min(4000.0);
+                self.bore = 0.0;
+                self.h -= 0.55 * dt;
+                if self.h <= 0.0 {
+                    self.finish_flood(wall, parts, floats);
+                    return;
                 }
             }
         }
+
+        let x = self.r - d_cam;
+        if self.cam_x <= 0.0 && x > 0.0 {
+            parts.burst(eye, max_parts);
+        }
+        self.cam_x = x;
     }
 
     /// Packed water uniform: `[origin_x, origin_z, radius, water_height]`.
     #[inline]
     pub fn water_vec4(&self) -> [f32; 4] {
-        [self.ox, self.oz, self.r, self.h]
+        [
+            self.ox,
+            self.oz,
+            self.r,
+            if self.phase != FloodPhase::Idle {
+                self.h
+            } else {
+                0.0
+            },
+        ]
     }
 }
 
-/// Ceiling-leak rain weather state with 10s fade-in/out and surface wetness.
+/// Ceiling-leak rain weather state with exponential smoothing and surface wetness.
 pub struct RainState {
     pub active: bool,
-    pub intensity: f32,
+    pub hard: f32,
     pub wet: f32,
     pub t_start: f32,
     pub dur: f32,
@@ -797,79 +933,90 @@ impl RainState {
     pub fn new() -> Self {
         Self {
             active: false,
-            intensity: 0.0,
+            hard: 0.0,
             wet: 0.0,
-            t_start: -100.0,
-            dur: 60.0,
-            cool: -100.0,
+            t_start: 0.0,
+            dur: 0.0,
+            cool: -999.0,
             rng: Mulberry32::new(0xA1A1_4567),
         }
     }
 
     pub fn start_rain(&mut self, wall: f32) {
+        if self.active {
+            return;
+        }
         self.active = true;
         self.t_start = wall;
-        self.dur = self.rng.range(45.0, 80.0);
-        self.cool = wall;
+        self.dur = 45.0 + self.rng.next_f32() * 35.0;
     }
 
-    /// Advance rain simulation. `weather_force`: `0` = auto, `1` = flood, `2` = force rain.
-    pub fn step_rain(&mut self, dt: f32, wall: f32, accent_fired: bool, weather_force: i32) {
+    /// Advance rain simulation. `weather_force`: `0` = auto, `1` = clear/flood, `2` = force rain.
+    pub fn step_rain(
+        &mut self,
+        dt: f32,
+        wall: f32,
+        accent_fired: bool,
+        flood_active: bool,
+        weather_force: i32,
+    ) {
         let dt = dt.clamp(0.0, 0.1);
+        let mut tgt = 0.0f32;
+
         if weather_force == 2 {
             if !self.active {
                 self.start_rain(wall);
             }
-            self.intensity = (self.intensity + dt / 10.0).min(1.0);
-        } else if self.active {
-            let elapsed = wall - self.t_start;
-            if elapsed >= self.dur {
-                self.active = false;
-                self.intensity = 0.0;
-                self.cool = wall;
-            } else {
-                let fade_in = (elapsed / 10.0).clamp(0.0, 1.0);
-                let fade_out = ((self.dur - elapsed) / 10.0).clamp(0.0, 1.0);
-                self.intensity = fade_in.min(fade_out);
-            }
+            tgt = 1.0;
+        } else if weather_force == 1 {
+            self.active = false;
+            tgt = 0.0;
         } else {
-            self.intensity = (self.intensity - dt / 10.0).max(0.0);
-            let auto_trigger = weather_force == 0
+            if !self.active
                 && accent_fired
+                && !flood_active
                 && wall > 50.0
                 && (wall - self.cool) > 80.0
-                && self.rng.next_f32() < 0.15;
-            if auto_trigger {
+                && self.rng.next_f32() < 0.15
+            {
                 self.start_rain(wall);
+            }
+            if self.active {
+                let u = wall - self.t_start;
+                tgt = (u / 10.0).min(1.0) * ((self.dur - u) / 10.0).clamp(0.0, 1.0);
+                if u > self.dur {
+                    self.active = false;
+                    self.cool = wall;
+                }
             }
         }
 
-        if self.intensity > 0.05 {
-            self.wet = (self.wet + 0.35 * self.intensity * dt).min(1.0);
-        } else {
-            self.wet = (self.wet - 0.04 * dt).max(0.0);
-        }
+        self.hard += (tgt - self.hard) * (1.0 - (-dt * 0.8).exp());
+        let k = if self.hard > self.wet { 0.35 } else { 0.04 };
+        self.wet += (self.hard - self.wet) * (1.0 - (-dt * k).exp());
     }
 
+    /// Uniform `uRain`: `[wet, hard]` matching `subway-loop-v12.html`.
     #[inline]
     pub fn rain_vec2(&self) -> [f32; 2] {
-        [self.intensity, self.wet]
+        [self.wet, self.hard]
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct FloatBody {
-    x: f32,
     y: f32,
-    z: f32,
+    dx: f32,
+    dz: f32,
+    ax: f32,
+    az: f32,
     yaw: f32,
-    rx: f32,
-    rz: f32,
-    phase: f32,
-    last_seen: f32,
+    ph: f32,
+    seen: f32,
 }
 
 /// Simulates buoyant floating props during floods and outputs `PropInstance` matrices.
+/// Stores relative `(dx, dz)` offsets so world rebasing shifts props cleanly without drift.
 pub struct FloatManager {
     bodies: HashMap<u64, FloatBody>,
     instances: Vec<PropInstance>,
@@ -891,6 +1038,11 @@ impl FloatManager {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.bodies.clear();
+        self.instances.clear();
+    }
+
     pub fn step_props(
         &mut self,
         dt: f32,
@@ -908,88 +1060,91 @@ impl FloatManager {
                 continue;
             }
             for (pi, p) in c.props.iter().enumerate() {
-                let key = ((c.id as u64) << 8) | (pi as u64);
-                let body = self.bodies.entry(key).or_insert_with(|| FloatBody {
-                    x: p.x,
-                    y: p.base_y,
-                    z: p.z,
-                    yaw: p.yaw,
-                    rx: 0.0,
-                    rz: 0.0,
-                    phase: hashf(c.id as i32, pi as i32) * TAU,
-                    last_seen: wall,
+                let key = (c.id as u64) * 16 + (pi as u64);
+                let s = self.bodies.entry(key).or_insert_with(|| FloatBody {
+                    y: 0.0,
+                    dx: 0.0,
+                    dz: 0.0,
+                    ax: 0.0,
+                    az: 0.0,
+                    yaw: 0.0,
+                    ph: js_hashf(c.id as i32, pi as i32) * TAU,
+                    seen: 0.0,
                 });
-                body.last_seen = wall;
+                s.seen = wall;
 
-                let lvl = flood.water_at(body.x, body.z);
-                if lvl > p.base_y + p.draft {
-                    let target_y = (c.ceil - p.h - 0.04).min(lvl - p.draft).max(p.base_y);
-                    let bob = 0.035 * (wall * 2.3 + body.phase).sin();
-                    body.y += ((target_y + bob) - body.y) * (1.0 - (-dt * 4.0).exp());
-                    body.yaw += (0.28 * (wall * 0.7 + body.phase).sin()) * dt;
-                    let target_rx = 0.18 * (wall * 1.9 + body.phase).sin();
-                    let target_rz = 0.16 * (wall * 1.5 + body.phase * 1.3).cos();
-                    body.rx += (target_rx - body.rx) * (1.0 - (-dt * 3.5).exp());
-                    body.rz += (target_rz - body.rz) * (1.0 - (-dt * 3.5).exp());
-                    // Gentle drift within cell bounds
-                    let drift_x = 0.14 * (wall * 0.6 + body.phase).cos() * dt;
-                    let drift_z = 0.14 * (wall * 0.5 + body.phase * 1.7).sin() * dt;
-                    body.x = (body.x + drift_x).clamp(p.x - 0.65, p.x + 0.65);
-                    body.z = (body.z + drift_z).clamp(p.z - 0.65, p.z + 0.65);
-
-                    // Occasional rising bubbles from submerged props
-                    if self.rng.next_f32() < dt * 2.2 {
-                        parts.spawn(
-                            [body.x, body.y + p.h * 0.5, body.z],
-                            [
-                                self.rng.range(-0.12, 0.12),
-                                self.rng.range(0.45, 0.95),
-                                self.rng.range(-0.12, 0.12),
-                            ],
-                            self.rng.range(0.025, 0.055),
-                            self.rng.range(1.0, 2.2),
-                            [0.75, 0.92, 1.0],
-                            1.0,
-                            max_parts,
-                        );
-                    }
+                let h = if p.h > 0.0 { p.h } else { 0.8 };
+                let lvl = if flood.phase != FloodPhase::Idle {
+                    flood.water_at(p.x + s.dx, p.z + s.dz)
                 } else {
-                    // Settle back onto floor
-                    body.y += (p.base_y - body.y) * (1.0 - (-dt * 6.0).exp());
-                    body.rx *= (-dt * 5.0).exp();
-                    body.rz *= (-dt * 5.0).exp();
-                }
+                    -10.0
+                };
+                let top = (c.ceil - h - 0.04 - p.base_y).max(0.0);
+                let target = if lvl > -5.0 {
+                    (lvl - p.base_y - p.draft).min(top).max(0.0)
+                } else {
+                    0.0
+                };
 
+                let k = if target > s.y { 0.55 } else { 0.9 };
+                s.y += (target - s.y) * (1.0 - (-dt * k).exp());
+                let fl = (s.y / 0.25).min(1.0);
+                if fl > 0.0 {
+                    s.yaw += dt * 0.12 * s.ph.sin() * fl;
+                    s.dx += dt * 0.05 * (wall * 0.3 + s.ph).sin() * fl;
+                    s.dz += dt * 0.05 * (wall * 0.27 + s.ph * 1.7).cos() * fl;
+                    s.dx = s.dx.clamp(-0.5, 0.5);
+                    s.dz = s.dz.clamp(-0.5, 0.5);
+                }
+                s.ax = fl
+                    * (0.22 * (wall * 0.7 + s.ph).sin() + 0.08 * (wall * 1.9 + s.ph * 2.0).sin());
+                s.az = fl * (0.18 * (wall * 0.6 + s.ph * 1.3).cos());
+                let bob = fl * 0.04 * (wall * 1.4 + s.ph).sin();
+
+                let wx = p.x + s.dx;
+                let wy = p.base_y + s.y + bob;
+                let wz = p.z + s.dz;
                 let model = mul3(
-                    translate(body.x, body.y, body.z),
-                    rot_y(body.yaw),
-                    tilt(body.rx, body.rz),
+                    translate(wx, wy, wz),
+                    rot_y(p.yaw + s.yaw),
+                    tilt(s.ax, s.az),
                 );
                 self.instances.push(PropInstance {
                     prop_type: p.prop_type,
                     model,
                 });
+
+                // Occasional rising bubble from submerged floating props (kind = 0).
+                if fl > 0.5 && (p.base_y + s.y + h) < lvl - 0.1 && self.rng.next_f32() < dt * 0.6 {
+                    parts.spawn(
+                        0,
+                        [wx, p.base_y + s.y + h, wz],
+                        [0.0, 0.8, 0.0],
+                        0.04,
+                        max_parts,
+                    );
+                }
             }
         }
 
-        // Prune bodies belonging to dropped cells
-        self.bodies.retain(|_, b| wall - b.last_seen < 1.0);
+        if self.bodies.len() > 600 {
+            self.bodies.retain(|_, b| wall - b.seen <= 5.0);
+        }
         &self.instances
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Particle {
+    kind: u8, // 0 = bubble, 1 = spray, 2 = rain
     pos: [f32; 3],
     vel: [f32; 3],
     size: f32,
-    age: f32,
     life: f32,
-    col: [f32; 3],
-    kind: f32,
+    ph: f32,
 }
 
-/// Pooled particle system supporting spray (0), bubbles (1), rain streaks (2), and dust/spores (3).
+/// Pooled particle system supporting bubbles (0), surge spray (1), and rain streaks (2).
 pub struct ParticleSystem {
     pool: Vec<Particle>,
     packed: Vec<ParticlePacked>,
@@ -1011,6 +1166,11 @@ impl ParticleSystem {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.pool.clear();
+        self.packed.clear();
+    }
+
     pub fn shift(&mut self, dx: f32, dz: f32) {
         for p in &mut self.pool {
             p.pos[0] += dx;
@@ -1018,63 +1178,36 @@ impl ParticleSystem {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
-        &mut self,
-        pos: [f32; 3],
-        vel: [f32; 3],
-        size: f32,
-        life: f32,
-        col: [f32; 3],
-        kind: f32,
-        max_parts: usize,
-    ) {
+    pub fn spawn(&mut self, kind: u8, pos: [f32; 3], vel: [f32; 3], size: f32, max_parts: usize) {
         let cap = max_parts.min(PART_MAX);
-        if cap == 0 {
+        if self.pool.len() >= cap {
             return;
         }
-        let p = Particle {
+        self.pool.push(Particle {
+            kind,
             pos,
             vel,
             size,
-            age: 0.0,
-            life: life.max(0.05),
-            col,
-            kind,
-        };
-        if self.pool.len() < cap {
-            self.pool.push(p);
-        } else {
-            let idx = self.rng.next_usize(cap);
-            self.pool[idx] = p;
-        }
+            life: if kind != 0 { 1.6 } else { 9.0 },
+            ph: self.rng.next_f32() * TAU,
+        });
     }
 
-    pub fn burst(
-        &mut self,
-        pos: [f32; 3],
-        count: usize,
-        speed: f32,
-        col: [f32; 3],
-        kind: f32,
-        max_parts: usize,
-    ) {
-        for _ in 0..count {
-            let a = self.rng.range(0.0, TAU);
-            let sp = self.rng.range(0.25, 1.0) * speed;
-            let vy = self.rng.range(-0.4, 1.2) * speed * 0.6;
-            let px = pos[0] + self.rng.range(-0.6, 0.6);
-            let py = pos[1] + self.rng.range(-0.4, 0.4);
-            let pz = pos[2] + self.rng.range(-0.6, 0.6);
-            let size = self.rng.range(0.03, 0.08);
-            let life = self.rng.range(0.45, 1.35);
+    /// Burst of 90 spray droplets (kind = 1) when the flood surge front hits the camera.
+    pub fn burst(&mut self, eye: [f32; 3], max_parts: usize) {
+        for _ in 0..90 {
+            let a = self.rng.next_f32() * TAU;
+            let r = 0.4 + self.rng.next_f32() * 2.5;
+            let py = 0.2 + self.rng.next_f32() * 0.8;
+            let vx = (self.rng.next_f32() - 0.5) * 2.0;
+            let vy = 1.5 + self.rng.next_f32() * 3.5;
+            let vz = (self.rng.next_f32() - 0.5) * 2.0;
+            let sz = 0.03 + self.rng.next_f32() * 0.04;
             self.spawn(
-                [px, py, pz],
-                [a.cos() * sp, vy, a.sin() * sp],
-                size,
-                life,
-                col,
-                kind,
+                1,
+                [eye[0] + a.cos() * r, py, eye[2] + a.sin() * r],
+                [vx, vy, vz],
+                sz,
                 max_parts,
             );
         }
@@ -1094,114 +1227,142 @@ impl ParticleSystem {
         let dt = dt.clamp(0.0, 0.1);
         let cap = max_parts.min(PART_MAX);
 
-        // Spawn falling rain streaks (kind = 2) from nearby cell ceilings
-        if rain.intensity > 0.02 {
-            let n_spawn = ((rain.intensity * 320.0 * dt) as usize).min(48);
-            for _ in 0..n_spawn {
-                let rx = eye[0] + self.rng.range(-12.0, 12.0);
-                let rz = eye[2] + self.rng.range(-12.0, 12.0);
-                let ci = (rx / CS).floor() as i32;
-                let cj = (rz / CS).floor() as i32;
-                let ceil_y = world.cell_at(ci, cj).map(|c| c.ceil - 0.08).unwrap_or(2.85);
-                let vx = self.rng.range(-0.15, 0.15);
-                let vy = -self.rng.range(7.5, 10.5);
-                let vz = self.rng.range(-0.15, 0.15);
-                let size = self.rng.range(0.018, 0.032);
-                let life = self.rng.range(0.35, 0.65);
-                self.spawn(
-                    [rx, ceil_y, rz],
-                    [vx, vy, vz],
-                    size,
-                    life,
-                    [0.72, 0.84, 0.94],
-                    2.0,
-                    cap,
-                );
+        if flood.phase != FloodPhase::Idle {
+            // Spray thrown up along the advancing surge front near the camera.
+            if flood.phase == FloodPhase::In && flood.r > 1.0 {
+                let thc = (eye[2] - flood.oz).atan2(eye[0] - flood.ox);
+                let span = PI.min(16.0 / flood.r);
+                let n_s = ((dt * 260.0 + self.rng.next_f32()) as usize).min(40);
+                for _ in 0..n_s {
+                    let th = thc + (self.rng.next_f32() - 0.5) * span;
+                    let rr = flood.r - self.rng.next_f32() * 0.8;
+                    let x = flood.ox + th.cos() * rr;
+                    let z = flood.oz + th.sin() * rr;
+                    if (x - eye[0]).powi(2) + (z - eye[2]).powi(2) > 18.0 * 18.0 {
+                        continue;
+                    }
+                    let ci = (x / CS).floor() as i32;
+                    let cj = (z / CS).floor() as i32;
+                    if world.cell_at(ci, cj).is_none() {
+                        continue;
+                    }
+                    let base = flood.water_at(x, z).max(0.0);
+                    let sp = 1.0 + self.rng.next_f32() * 2.0;
+                    let vy = 1.2 + self.rng.next_f32() * 3.2;
+                    let sz = 0.025 + self.rng.next_f32() * 0.045;
+                    self.spawn(
+                        1,
+                        [x, base + 0.05, z],
+                        [th.cos() * sp, vy, th.sin() * sp],
+                        sz,
+                        cap,
+                    );
+                }
+            }
+
+            // Bubbles around the camera once submerged, plus periodic breath bubbles.
+            if flood.under > 0.5 {
+                let n_b = (dt * 34.0 + self.rng.next_f32()) as usize;
+                for _ in 0..n_b {
+                    let a = self.rng.next_f32() * TAU;
+                    let r = 0.6 + self.rng.next_f32() * 4.0;
+                    let py = self.rng.next_f32() * 1.2;
+                    let vy = 0.5 + self.rng.next_f32() * 0.7;
+                    let sz = 0.02 + self.rng.next_f32() * 0.06;
+                    self.spawn(
+                        0,
+                        [eye[0] + a.cos() * r, py, eye[2] + a.sin() * r],
+                        [0.0, vy, 0.0],
+                        sz,
+                        cap,
+                    );
+                }
+                if self.rng.next_f32() < dt * 0.35 {
+                    for _ in 0..8 {
+                        let bx = eye[0] + (self.rng.next_f32() - 0.5) * 0.2;
+                        let bz = eye[2] + (self.rng.next_f32() - 0.5) * 0.2;
+                        let vy = 0.9 + self.rng.next_f32() * 0.5;
+                        let sz = 0.03 + self.rng.next_f32() * 0.03;
+                        self.spawn(0, [bx, eye[1] - 0.15, bz], [0.0, vy, 0.0], sz, cap);
+                    }
+                }
             }
         }
 
-        // Spawn ambient dust / spores (kind = 3) or underwater bubbles (kind = 1)
-        let underwater = flood.water_at(eye[0], eye[2]) > eye[1] - 0.2;
-        if underwater {
-            let n_bub = ((45.0 * dt) as usize).clamp(1, 8);
-            for _ in 0..n_bub {
-                let bx = eye[0] + self.rng.range(-8.0, 8.0);
-                let bz = eye[2] + self.rng.range(-8.0, 8.0);
-                let by = self.rng.range(0.05, 1.8);
-                let vx = self.rng.range(-0.15, 0.15);
-                let vy = self.rng.range(0.4, 1.1);
-                let vz = self.rng.range(-0.15, 0.15);
-                let size = self.rng.range(0.02, 0.05);
-                let life = self.rng.range(1.2, 2.8);
-                self.spawn(
-                    [bx, by, bz],
-                    [vx, vy, vz],
-                    size,
-                    life,
-                    [0.72, 0.92, 1.0],
-                    1.0,
-                    cap,
-                );
+        // Rain drops falling only inside existing cells with `ceil > 0`.
+        if rain.hard > 0.02 {
+            let n_r = (dt * 90.0 * rain.hard + self.rng.next_f32()) as usize;
+            for _ in 0..n_r {
+                let a = self.rng.next_f32() * TAU;
+                let r = 0.5 + self.rng.next_f32() * 7.0;
+                let x = eye[0] + a.cos() * r;
+                let z = eye[2] + a.sin() * r;
+                let ci = (x / CS).floor() as i32;
+                let cj = (z / CS).floor() as i32;
+                let Some(c) = world.cell_at(ci, cj) else {
+                    continue;
+                };
+                if c.ceil <= 0.0 {
+                    continue;
+                }
+                let vy = -1.5 - self.rng.next_f32();
+                let sz = 0.03 + self.rng.next_f32() * 0.02;
+                self.spawn(2, [x, c.ceil - 0.05, z], [0.0, vy, 0.0], sz, cap);
             }
-        } else if self.pool.len() < cap / 3 && self.rng.next_f32() < dt * 18.0 {
-            let ci = (eye[0] / CS).floor() as i32;
-            let cj = (eye[2] / CS).floor() as i32;
-            let skin = world.cell_at(ci, cj).map(|c| c.skin).unwrap_or(0);
-            let col = match skin {
-                2 => [0.65, 1.0, 0.72],
-                3 => world
-                    .cell_at(ci, cj)
-                    .map(|c| c.hue)
-                    .unwrap_or([0.9, 0.2, 0.9]),
-                5 => [1.0, 0.88, 0.65],
-                _ => [0.85, 0.9, 0.95],
-            };
-            let px = eye[0] + self.rng.range(-9.0, 9.0);
-            let py = self.rng.range(0.25, 2.55);
-            let pz = eye[2] + self.rng.range(-9.0, 9.0);
-            let vx = self.rng.range(-0.08, 0.08);
-            let vy = self.rng.range(-0.03, 0.06);
-            let vz = self.rng.range(-0.08, 0.08);
-            let size = self.rng.range(0.014, 0.032);
-            let life = self.rng.range(2.5, 5.0);
-            self.spawn([px, py, pz], [vx, vy, vz], size, life, col, 3.0, cap);
         }
 
-        // Integrate and pack live particles
+        // Integrate and apply exact floor/water/surface death rules.
         self.packed.clear();
-        let mut i = 0;
-        while i < self.pool.len() {
-            let p = &mut self.pool[i];
-            p.age += dt;
-            if p.age >= p.life || p.pos[1] < -1.5 {
-                self.pool.swap_remove(i);
-                continue;
+        let mut w = 0usize;
+        for i in 0..self.pool.len() {
+            let mut q = self.pool[i];
+            q.life -= dt;
+            let lvl = if flood.phase != FloodPhase::Idle {
+                flood.water_at(q.pos[0], q.pos[2])
+            } else {
+                -10.0
+            };
+            if q.kind != 0 {
+                q.vel[1] -= 9.8 * dt;
+                q.pos[0] += q.vel[0] * dt;
+                q.pos[1] += q.vel[1] * dt;
+                q.pos[2] += q.vel[2] * dt;
+                if q.vel[1] < 0.0 && (q.pos[1] < lvl.max(0.0) || q.pos[1] < 0.0) {
+                    q.life = 0.0;
+                }
+            } else {
+                q.pos[1] += q.vel[1] * dt;
+                q.pos[0] += 0.15 * (wall * 3.0 + q.ph).sin() * dt;
+                q.pos[2] += 0.15 * (wall * 2.6 + q.ph).cos() * dt;
+                if q.pos[1] > lvl - 0.03 {
+                    q.life = 0.0;
+                }
             }
-            if p.kind < 0.5 {
-                // Spray droplet
-                p.vel[1] -= 6.8 * dt;
-            } else if p.kind < 1.5 {
-                // Underwater bubble
-                p.pos[0] += (wall * 3.0 + i as f32).sin() * 0.18 * dt;
+            if q.life > 0.0 {
+                self.pool[w] = q;
+                w += 1;
+                if self.packed.len() < cap {
+                    let col_kind = match q.kind {
+                        2 => [0.5, 0.58, 0.66, 2.0],
+                        1 => [0.55, 0.7, 0.72, 1.0],
+                        _ => [0.6, 0.85, 0.9, 0.0],
+                    };
+                    self.packed.push(ParticlePacked {
+                        pos_size: [q.pos[0], q.pos[1], q.pos[2], q.size],
+                        col_kind,
+                    });
+                }
             }
-            p.pos[0] += p.vel[0] * dt;
-            p.pos[1] += p.vel[1] * dt;
-            p.pos[2] += p.vel[2] * dt;
-
-            let fade = (1.0 - p.age / p.life).clamp(0.0, 1.0);
-            self.packed.push(ParticlePacked {
-                pos_size: [p.pos[0], p.pos[1], p.pos[2], p.size * (0.4 + 0.6 * fade)],
-                col_kind: [p.col[0], p.col[1], p.col[2], p.kind],
-            });
-            i += 1;
         }
+        self.pool.truncate(w);
         &self.packed
     }
 }
 
-/// Atmospheric distance fog blended smoothly across station skins.
+/// Atmospheric distance fog and Otherworld hue blended smoothly across station skins.
 pub struct FogState {
     pub color: [f32; 3],
+    pub hue: [f32; 3],
     pub density: f32,
 }
 
@@ -1224,17 +1385,25 @@ impl FogState {
     pub fn new() -> Self {
         Self {
             color: Self::FOGS[0],
-            density: 0.032,
+            hue: [1.0, 0.13, 0.1],
+            density: 0.04,
         }
     }
 
-    pub fn step_fog(&mut self, dt: f32, eye: [f32; 3], _cam_s: f32, world: &World) {
+    pub fn step_fog(&mut self, dt: f32, eye: [f32; 3], cam_s: f32, world: &World) {
         let dt = dt.clamp(0.0, 0.1);
         let ci = (eye[0] / CS).floor() as i32;
         let cj = (eye[2] / CS).floor() as i32;
-        let (target_col, target_dens) = if let Some(c) = world.cell_at(ci, cj) {
+        let cur_cell = world.cell_at(ci, cj);
+
+        let mut tgt = Self::FOGS[0];
+        let mut target_dens = 0.04f32;
+        if let Some(c) = cur_cell
+            && c.skin > 0
+            && c.skin_amt > 0.0
+        {
             let sk = (c.skin as usize).min(5);
-            let skin_col = if sk == 3 {
+            let f = if sk == 3 {
                 [
                     0.004 + c.hue[0] * 0.03,
                     0.004 + c.hue[1] * 0.03,
@@ -1243,30 +1412,37 @@ impl FogState {
             } else {
                 Self::FOGS[sk]
             };
-            let a = if sk == 0 {
-                0.0
-            } else {
-                c.skin_amt.clamp(0.0, 1.0)
+            let a = c.skin_amt.clamp(0.0, 1.0);
+            for i in 0..3 {
+                tgt[i] = Self::FOGS[0][i] + (f[i] - Self::FOGS[0][i]) * a;
+            }
+            target_dens = match sk {
+                4 => 0.04 - 0.018 * a,
+                _ => 0.04,
             };
-            let col = [
-                Self::FOGS[0][0] + (skin_col[0] - Self::FOGS[0][0]) * a,
-                Self::FOGS[0][1] + (skin_col[1] - Self::FOGS[0][1]) * a,
-                Self::FOGS[0][2] + (skin_col[2] - Self::FOGS[0][2]) * a,
-            ];
-            let dens = match sk {
-                4 => 0.018 + 0.014 * (1.0 - a),
-                2 => 0.032 + 0.010 * a,
-                _ => 0.032,
-            };
-            (col, dens)
-        } else {
-            (Self::FOGS[0], 0.032)
-        };
+        }
 
-        let k = 1.0 - (-dt * 1.8).exp();
-        for (dst, &src) in self.color.iter_mut().zip(target_col.iter()) {
-            *dst += (src - *dst) * k;
+        let k = 1.0 - (-dt * 1.2).exp();
+        for (c, &t) in self.color.iter_mut().zip(&tgt) {
+            *c += (t - *c) * k;
         }
         self.density += (target_dens - self.density) * k;
+
+        // Otherworld color: current cell if Otherworld, otherwise nearest ahead Otherworld cell.
+        let mut hc_hue: Option<[f32; 3]> = cur_cell.filter(|c| c.skin == 3).map(|c| c.hue);
+        if hc_hue.is_none() {
+            let mut best = f32::INFINITY;
+            for q in world.cells.values() {
+                if q.skin == 3 && q.skin_amt > 0.0 && q.pd >= cam_s && q.pd < best {
+                    best = q.pd;
+                    hc_hue = Some(q.hue);
+                }
+            }
+        }
+        if let Some(h) = hc_hue {
+            for (c, &hc) in self.hue.iter_mut().zip(&h) {
+                *c += (hc - *c) * k;
+            }
+        }
     }
 }

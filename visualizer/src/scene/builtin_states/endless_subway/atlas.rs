@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
-use super::glyphs::{TextAlign, draw_ascii, draw_text, measure_text};
+use super::glyphs::{TextAlign, draw_ascii_clipped, draw_text_clipped, measure_text};
 use super::world::AtlasRects;
 
 pub const ATLAS_W: usize = 1024;
@@ -46,20 +46,20 @@ impl Atlas {
             let r = packer.alloc(&mut rects, map_name, 256, 128);
             build_metro_map(&mut cv, r, k);
         }
+        build_ads_and_captions(&mut cv, &mut packer, &mut rects);
         build_station_things(&mut cv, &mut packer, &mut rects);
         build_plant_sprites(&mut cv, &mut packer, &mut rects);
         build_root_sprites(&mut cv, &mut packer, &mut rects);
         build_shroom_sprites(&mut cv, &mut packer, &mut rects);
         build_clock_sprite(&mut cv, &mut packer, &mut rects);
-        build_ads_and_captions(&mut cv, &mut packer, &mut rects);
 
         let to_uv = |name: &str| -> [f32; 4] {
             match rects.get(name) {
                 Some(&[x, y, w, h]) => [
-                    x as f32 / ATLAS_W as f32,
-                    y as f32 / ATLAS_H as f32,
-                    w as f32 / ATLAS_W as f32,
-                    h as f32 / ATLAS_H as f32,
+                    (x as f32 + 0.5) / ATLAS_W as f32,
+                    (y as f32 + 0.5) / ATLAS_H as f32,
+                    (w as f32 - 1.0).max(0.0) / ATLAS_W as f32,
+                    (h as f32 - 1.0).max(0.0) / ATLAS_H as f32,
                 ],
                 None => [0.0; 4],
             }
@@ -94,16 +94,16 @@ impl Atlas {
         ]
     }
 
-    /// Normalized `[u0, v0, du, dv]` UV rectangle for a named sprite.
+    /// Normalized `[u0, v0, du, dv]` UV rectangle for a named sprite (with half-texel inset).
     #[inline]
     #[allow(dead_code)]
     pub fn rect_uv(&self, name: &str) -> [f32; 4] {
         match self.rects.get(name) {
             Some(&[x, y, w, h]) => [
-                x as f32 / self.width as f32,
-                y as f32 / self.height as f32,
-                w as f32 / self.width as f32,
-                h as f32 / self.height as f32,
+                (x as f32 + 0.5) / self.width as f32,
+                (y as f32 + 0.5) / self.height as f32,
+                (w as f32 - 1.0).max(0.0) / self.width as f32,
+                (h as f32 - 1.0).max(0.0) / self.height as f32,
             ],
             None => [0.0; 4],
         }
@@ -545,7 +545,9 @@ impl<'a> Canvas<'a> {
         align: TextAlign,
         max_w: i32,
     ) {
-        draw_text(self.buf, self.w, self.h, cps, x, y, px, c, align, max_w);
+        draw_text_clipped(
+            self.buf, self.w, self.h, self.clip, cps, x, y, px, c, align, max_w,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -559,7 +561,9 @@ impl<'a> Canvas<'a> {
         align: TextAlign,
         max_w: i32,
     ) {
-        draw_ascii(self.buf, self.w, self.h, s, x, y, px, c, align, max_w);
+        draw_ascii_clipped(
+            self.buf, self.w, self.h, self.clip, s, x, y, px, c, align, max_w,
+        );
     }
 }
 
@@ -601,7 +605,19 @@ fn build_signs(
                 _ => 1, // Right
             };
             cv.arrow(dir, ax, y + 6, 28, fg);
-            let tx = if left { x + 40 } else { x + 8 };
+            if !s.yellow {
+                let sx = if left { x + w - 10 } else { x + 2 };
+                cv.rect(sx, y + 2, 8, h - 4, BAND_COLORS[k % 5]);
+            }
+            // In `subway-loop-v12.html`, `text()` pads glyphs by 2px inside its scratch canvas,
+            // so non-left navy text clears the x+2..x+10 colored band cleanly.
+            let tx = if left {
+                x + 40
+            } else if !s.yellow {
+                x + 12
+            } else {
+                x + 8
+            };
             if s.exit_badge {
                 cv.rect(tx, y + 7, 34, 26, rgb(0x14, 0x14, 0x14));
                 cv.text_cps(
@@ -618,10 +634,6 @@ fn build_signs(
             let room = (if left { x + w - 12 } else { ax - 4 }) - tx2;
             cv.text_cps(s.jp, tx2, y + 23, 16, fg, TextAlign::Left, room);
             cv.text_ascii(s.en, tx2, y + 35, 10, fg, TextAlign::Left, room);
-            if !s.yellow {
-                let sx = if left { x + w - 10 } else { x + 2 };
-                cv.rect(sx, y + 2, 8, h - 4, BAND_COLORS[k % 5]);
-            }
         }
     }
 
@@ -2490,5 +2502,126 @@ fn build_ads_and_captions(
             TextAlign::Left,
             116,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_contains_all_96_reference_sprites_and_valid_clock_alpha() {
+        let atlas = Atlas::build();
+        assert_eq!(atlas.rects.len(), 96, "expected 96 sprites in atlas");
+
+        let expected: Vec<String> = {
+            let mut v = Vec::with_capacity(96);
+            for k in 0..9 {
+                for ad in ["U", "L", "R"] {
+                    v.push(format!("sign{k}{ad}"));
+                }
+            }
+            v.push("platsign".into());
+            for k in 0..5 {
+                v.push(format!("board{k}"));
+                v.push(format!("pillar{k}"));
+            }
+            for k in 0..3 {
+                v.push(format!("vend{k}"));
+            }
+            v.push("bin".into());
+            for k in 0..2 {
+                v.push(format!("locker{k}"));
+            }
+            for n in ["door", "staff", "hydrant", "vent", "toilet", "exit", "up"] {
+                v.push(n.into());
+            }
+            for k in 0..5 {
+                v.push(format!("map{k}"));
+            }
+            v.push("adblank".into());
+            for k in 0..4 {
+                v.push(format!("cap{k}"));
+            }
+            for k in 0..3 {
+                v.push(format!("bin{k}"));
+            }
+            for n in ["ticket", "info", "infosign", "gate", "train", "wet"] {
+                v.push(n.into());
+            }
+            for k in 0..3 {
+                v.push(format!("shop{k}"));
+            }
+            for n in ["shutter", "signal"] {
+                v.push(n.into());
+            }
+            for k in 0..3 {
+                v.push(format!("grass{k}"));
+                v.push(format!("flower{k}"));
+                v.push(format!("root{k}"));
+                v.push(format!("shroom{k}"));
+            }
+            for k in 0..2 {
+                v.push(format!("tree{k}"));
+                v.push(format!("vine{k}"));
+                v.push(format!("roottree{k}"));
+                v.push(format!("vein{k}"));
+            }
+            v.push("clock".into());
+            v
+        };
+        assert_eq!(expected.len(), 96);
+        for name in &expected {
+            let r = atlas
+                .rect(name)
+                .unwrap_or_else(|| panic!("missing sprite {name}"));
+            assert!(r[0] + r[2] <= ATLAS_W as u32, "{name} overflows width");
+            assert!(r[1] + r[3] <= ATLAS_H as u32, "{name} overflows height");
+        }
+
+        // Verify clock sprite has transparent corners and opaque center
+        let [cx, cy, cw, ch] = atlas.rect("clock").unwrap();
+        let corner_a = atlas.rgba[((cy as usize) * ATLAS_W + cx as usize) * 4 + 3];
+        let mid_a = atlas.rgba[((cy + ch / 2) as usize * ATLAS_W + (cx + cw / 2) as usize) * 4 + 3];
+        assert_eq!(corner_a, 0, "clock corner must be transparent");
+        assert_eq!(mid_a, 255, "clock face must be opaque");
+
+        // Verify half-texel inset in adblank_uv and cap_uv
+        let [ax, ay, aw, ah] = atlas.rect("adblank").unwrap();
+        assert!((atlas.adblank_uv[0] - (ax as f32 + 0.5) / ATLAS_W as f32).abs() < 1e-6);
+        assert!((atlas.adblank_uv[1] - (ay as f32 + 0.5) / ATLAS_H as f32).abs() < 1e-6);
+        assert!((atlas.adblank_uv[2] - (aw as f32 - 1.0) / ATLAS_W as f32).abs() < 1e-6);
+        assert!((atlas.adblank_uv[3] - (ah as f32 - 1.0) / ATLAS_H as f32).abs() < 1e-6);
+
+        // Verify navy sign colored band (x+2..x+10) is intact and untouched by text
+        let [sx, sy, _sw, sh] = atlas.rect("sign0U").unwrap();
+        let band_col = BAND_COLORS[0];
+        for py in (sy + 2)..(sy + sh - 2) {
+            for px in (sx + 2)..(sx + 10) {
+                let idx = (py as usize * ATLAS_W + px as usize) * 4;
+                assert_eq!(
+                    &atlas.rgba[idx..idx + 4],
+                    &band_col,
+                    "sign0U band pixel ({px},{py}) overwritten"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_text_respects_clip_rect() {
+        let mut buf = vec![0u8; 32 * 32 * 4];
+        let mut cv = Canvas::new(&mut buf, 32, 32);
+        cv.set_clip(8, 8, 8, 8);
+        cv.text_ascii("HELLO", 0, 14, 12, [255, 255, 255, 255], TextAlign::Left, 0);
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let inside = (8..16).contains(&x) && (8..16).contains(&y);
+                let a = buf[(y * 32 + x) * 4 + 3];
+                if !inside {
+                    assert_eq!(a, 0, "pixel ({x},{y}) leaked outside clip rect");
+                }
+            }
+        }
     }
 }

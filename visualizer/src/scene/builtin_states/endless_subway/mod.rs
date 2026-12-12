@@ -24,13 +24,13 @@ use crate::scene::rv::{DeviceTier, UpdateContext};
 
 use self::atlas::Atlas;
 use self::covers::CoverBank;
-use self::math::{CS, EV_ACCENT, EV_KICK, WIN};
+use self::math::{EV_ACCENT, EV_KICK, WIN};
 use self::raster::{FrameParams, Rasterizer};
 use self::sim::{
-    BeatState, CamState, FloatManager, FloodState, FogState, ParticleSystem, PosterManager,
-    RainState, SubwayTimeline, update_lights,
+    BeatState, CamState, FloatManager, FloodPhase, FloodState, FogState, ParticleSystem,
+    PosterManager, RainState, SubwayTimeline, update_lights,
 };
-use self::world::{HUES, World};
+use self::world::World;
 
 // `scene.toml` input indices
 const IN_ENERGY: usize = 0;
@@ -101,7 +101,7 @@ impl TierBudget {
                 threads: 2,
             },
             DeviceTier::T2 | DeviceTier::T3 => Self {
-                quality: 1,
+                quality: 2,
                 bloom_levels: 2,
                 water_grid: 97,
                 max_parts: 900,
@@ -130,9 +130,9 @@ struct SubwayRuntime {
     last_skin_param: i32,
     last_song_seed: u32,
     last_eval_t: f32,
+    last_using_song: bool,
     last_had_chart: bool,
     last_rebase_count: u32,
-    kick_count: u32,
 }
 
 #[derive(Default)]
@@ -180,7 +180,9 @@ impl EndlessSubwayState {
             let seed = session_seed();
             let atlas = Atlas::build();
             let covers = CoverBank::new(seed);
-            let world = World::new(seed, &atlas, skin_lock);
+            let mut world = World::new(seed, &atlas, skin_lock);
+            let p0 = world.at(0.0);
+            world.update(0.0, [p0.x, 1.55, p0.z], &atlas);
             let rasterizer = Rasterizer::new(art_w, art_h, budget.threads);
             SubwayRuntime {
                 atlas,
@@ -201,9 +203,9 @@ impl EndlessSubwayState {
                 last_skin_param: skin_param,
                 last_song_seed: ctx.frame.song_seed,
                 last_eval_t: -1.0,
+                last_using_song: ctx.frame.song > 0.0,
                 last_had_chart: ctx.chart.is_some(),
                 last_rebase_count: 0,
-                kick_count: 0,
             }
         });
 
@@ -215,22 +217,32 @@ impl EndlessSubwayState {
             DeviceTier::T1 => 0.035,
             DeviceTier::T2 | DeviceTier::T3 => 0.022,
         };
-        let eval_t = if ctx.frame.song > 0.0 {
+        let using_song = ctx.frame.song > 0.0;
+        let eval_t = if using_song {
             ctx.frame.song + lead
         } else {
             rt.wall
         };
 
-        // Re-anchor timeline cleanly on first frame, song switch, backward seek, or chart arrival.
+        // Re-anchor timeline cleanly on first frame, song switch, backward seek, or chart arrival
+        // without triggering a spurious reset on the frame-0 (`song == 0`) to frame-1 (`song > 0`) transition.
         let has_chart = ctx.chart.is_some();
         let song_switched = ctx.frame.song_seed != 0
             && rt.last_song_seed != 0
             && ctx.frame.song_seed != rt.last_song_seed;
-        let jumped_back = rt.last_eval_t >= 0.0 && eval_t < rt.last_eval_t - 0.35;
+        let clock_switched = rt.last_eval_t >= 0.0 && using_song != rt.last_using_song;
+        let jumped_back = !clock_switched && rt.last_eval_t >= 0.0 && eval_t < rt.last_eval_t - 0.5;
         let chart_arrived = has_chart && !rt.last_had_chart;
-        if ctx.frame.first || song_switched || jumped_back || chart_arrived {
+        let initial_song_handoff = clock_switched && ctx.frame.index <= 1 && using_song;
+        if ctx.frame.first
+            || song_switched
+            || jumped_back
+            || chart_arrived
+            || (clock_switched && !initial_song_handoff)
+        {
             rt.timeline.reset(eval_t);
-            if ctx.frame.first {
+            rt.posters.reset_clock();
+            if ctx.frame.first || song_switched {
                 rt.beats = BeatState::new();
             }
         }
@@ -238,6 +250,7 @@ impl EndlessSubwayState {
             rt.last_song_seed = ctx.frame.song_seed;
         }
         rt.last_eval_t = eval_t;
+        rt.last_using_song = using_song;
         rt.last_had_chart = has_chart;
 
         // Apply skin lock changes immediately and trigger a brief blackout dip when locking a theme.
@@ -276,16 +289,13 @@ impl EndlessSubwayState {
             rt.beats.fire(ev_t, ev_kind, ev_strength);
             match ev_kind {
                 EV_KICK => {
-                    rt.kick_count = rt.kick_count.wrapping_add(1);
-                    if rt.kick_count.is_multiple_of(8) {
-                        rt.posters
-                            .reveal_next(&rt.world, rt.cam.s, eval_t, &mut || rt.covers.pick());
-                    }
+                    rt.posters
+                        .reveal_next(&rt.world, rt.cam.s, eval_t, &mut || rt.covers.pick());
                 }
                 EV_ACCENT => {
                     accent_fired = true;
                     rt.posters
-                        .swap_all(&rt.world, eval_t, &mut || rt.covers.pick());
+                        .swap_all(&rt.world, rt.cam.s, eval_t, &mut || rt.covers.pick());
                 }
                 _ => {}
             }
@@ -327,13 +337,15 @@ impl EndlessSubwayState {
             dt,
             rt.wall,
             eye,
-            fwd,
+            rt.cam.s,
+            &rt.world,
             accent_fired,
             flood_force,
             &mut rt.parts,
+            &mut rt.floats,
             budget.max_parts,
         );
-        rt.rain.step_rain(dt, rt.wall, accent_fired, rain_force);
+        rt.flood.update_under(dt, eye);
 
         let prop_instances = rt.floats.step_props(
             dt,
@@ -342,6 +354,13 @@ impl EndlessSubwayState {
             &rt.flood,
             &mut rt.parts,
             budget.max_parts,
+        );
+        rt.rain.step_rain(
+            dt,
+            rt.wall,
+            accent_fired,
+            rt.flood.phase != FloodPhase::Idle,
+            rain_force,
         );
         let particles = rt.parts.step_parts(
             dt,
@@ -358,32 +377,25 @@ impl EndlessSubwayState {
         update_lights(&rt.world, &rt.beats, rt.cam.s, eval_t, &mut rt.dyn_lights);
         rt.posters.sync(&rt.world, eval_t, &mut || rt.covers.pick());
 
-        // Compute per-frame shader uniforms.
-        let acc_u = eval_t - rt.beats.acc_t;
-        let flash = if (0.0..0.14).contains(&acc_u) {
-            (-acc_u / 0.045).exp()
+        // Compute per-frame shader uniforms (exact 1:1 from `subway-loop-v12.html`).
+        let ha = eval_t - rt.beats.hat_t;
+        let aa = eval_t - rt.beats.acc_t;
+        let hat = if ha >= 0.0 {
+            (-ha / 0.09).exp() * rt.beats.hat_s
         } else {
             0.0
         };
-        let pw_near = rt.beats.accent_at(eval_t, 0.0);
-        let emer = (1.0 - pw_near).clamp(0.0, 1.0);
-        let kick_age = eval_t - rt.beats.kick_t;
-        let kick_env = if (0.0..0.35).contains(&kick_age) {
-            rt.beats.kick_s * (-kick_age / 0.14).exp()
+        let pw = rt.beats.accent_at(eval_t, 0.0);
+        let sign = pw.min(1.6) * (0.9 + 0.35 * hat);
+        let flash = if (0.0..0.4).contains(&aa) {
+            (-aa / 0.05).exp() * 0.8
         } else {
             0.0
         };
-        let poster_glow = (0.35 + 0.65 * kick_env + 0.25 * inp(ctx, IN_ENERGY)).clamp(0.0, 1.6);
-        let sign = (pw_near * (0.85 + 0.30 * inp(ctx, IN_HIGH))).clamp(0.0, 1.6);
-
-        let ci = (eye[0] / CS).floor() as i32;
-        let cj = (eye[2] / CS).floor() as i32;
-        let hue = rt.world.cell_at(ci, cj).map(|c| c.hue).unwrap_or(HUES[0]);
-        let under = if rt.flood.water_at(eye[0], eye[2]) > eye[1] {
-            1.0
-        } else {
-            0.0
-        };
+        let emer = 1.0;
+        let poster_glow = (0.42 + 0.25 * hat) * pw.min(1.2) + 0.05;
+        let hue = rt.fog.hue;
+        let under = rt.flood.under;
 
         let frame_params = FrameParams {
             eye,
@@ -396,6 +408,7 @@ impl EndlessSubwayState {
             poster_glow,
             flash,
             fog: rt.fog.color,
+            fog_density: rt.fog.density,
             hue,
             sky: rt.world.has_void_visible(),
             bloom_levels: budget.bloom_levels,
@@ -448,6 +461,7 @@ mod tests {
 
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn run_frame(
         st: &mut EndlessSubwayState,
         index: u32,
@@ -515,7 +529,7 @@ mod tests {
         let mut max_g = 0u8;
         let mut min_b = 255u8;
         let mut max_b = 0u8;
-        for px in surf.rgba.chunks_exact(4) {
+        for px in surf.rgba.as_chunks::<4>().0 {
             assert_eq!(px[3], 255, "{label}: alpha must be 255");
             min_r = min_r.min(px[0]);
             max_r = max_r.max(px[0]);
@@ -624,10 +638,129 @@ mod tests {
     }
 
     #[test]
+    fn endless_subway_passthrough_uploads_and_assigns_real_cover_art() {
+        let encode_solid_png = |rgba: [u8; 4]| -> Vec<u8> {
+            let img = RgbaImage::from_pixel(16, 16, Rgba(rgba));
+            let mut png_bytes = Vec::new();
+            img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+                .expect("encode solid test PNG");
+            png_bytes
+        };
+
+        let magenta_png = encode_solid_png([250, 10, 230, 255]);
+        let cyan_png = encode_solid_png([10, 240, 245, 255]);
+
+        let mut st = EndlessSubwayState::default();
+        let cb0 = CoverBytes {
+            playing: Some(magenta_png.into()),
+            random: Vec::new().into(),
+            version: 0,
+        };
+
+        // Run enough frames for kicks to reveal posters while keeping blank sentinel slots intact.
+        for i in 0..30u32 {
+            let (_head, surf) = run_frame(
+                &mut st,
+                i,
+                0.1,
+                1.0,
+                1.0,
+                DeviceTier::T1,
+                (1280.0, 720.0),
+                Some(&cb0),
+            );
+            assert_valid_surface(&surf, "real_cover_magenta");
+        }
+
+        {
+            let rt = st.rt.as_ref().expect("runtime initialized");
+            assert!(
+                rt.covers.has_user_covers(),
+                "real album cover art must be active in CoverBank"
+            );
+            let center = rt.covers.fetch_texel(0, 32, 32);
+            assert!(
+                center[0] > 0.9 && center[1] < 0.1 && center[2] > 0.85,
+                "uploaded cover layer 0 should contain magenta pixels, got {center:?}"
+            );
+
+            let mut revealed = 0usize;
+            let mut blanks = 0usize;
+            for (idx, opt) in rt.world.posters.iter().enumerate() {
+                if opt.is_none() {
+                    continue;
+                }
+                let sl = rt.posters.slot_buf[idx];
+                if sl[1] < 0.0 {
+                    blanks += 1;
+                } else {
+                    revealed += 1;
+                    let px = rt.covers.fetch_texel(sl[1] as usize, 32, 32);
+                    assert!(
+                        px[0] > 0.9 && px[1] < 0.1 && px[2] > 0.85,
+                        "revealed poster slot {idx} must point to uploaded magenta cover, got {px:?}"
+                    );
+                }
+            }
+            assert!(
+                revealed > 0,
+                "at least one poster should be revealed with real cover art"
+            );
+            assert!(
+                blanks > 0,
+                "unrevealed poster slots should preserve the -1.0 blank sentinel"
+            );
+        }
+
+        // Switch tracks to a new real album cover and verify smooth swap to cyan pixels.
+        let cb1 = CoverBytes {
+            playing: Some(cyan_png.into()),
+            random: Vec::new().into(),
+            version: 1,
+        };
+        for i in 30..45u32 {
+            let (_head, surf) = run_frame(
+                &mut st,
+                i,
+                0.1,
+                1.0,
+                1.0,
+                DeviceTier::T1,
+                (1280.0, 720.0),
+                Some(&cb1),
+            );
+            assert_valid_surface(&surf, "real_cover_cyan");
+        }
+
+        let rt = st.rt.as_ref().expect("runtime initialized");
+        assert!(rt.covers.has_user_covers());
+        let mut revealed_cyan = 0usize;
+        for (idx, opt) in rt.world.posters.iter().enumerate() {
+            if opt.is_none() {
+                continue;
+            }
+            let sl = rt.posters.slot_buf[idx];
+            if sl[1] >= 0.0 {
+                revealed_cyan += 1;
+                let px = rt.covers.fetch_texel(sl[1] as usize, 32, 32);
+                assert!(
+                    px[0] < 0.1 && px[1] > 0.9 && px[2] > 0.9,
+                    "after track change, revealed poster slot {idx} must show cyan cover, got {px:?}"
+                );
+            }
+        }
+        assert!(
+            revealed_cyan > 0,
+            "revealed posters should update to the new track's real cover art"
+        );
+    }
+
+    #[test]
     #[ignore]
     fn bench_t3_frame() {
         let res = (1920.0, 1080.0);
-        let cases: &[(&str, f32, f32, DeviceTier, (f32, f32))] = &[
+        type BenchCase<'a> = (&'a str, f32, f32, DeviceTier, (f32, f32));
+        let cases: &[BenchCase<'_>] = &[
             ("T3 Kept", 1.0, 1.0, DeviceTier::T3, res),
             ("T3 Rusted", 2.0, 1.0, DeviceTier::T3, res),
             ("T3 Abandoned", 3.0, 1.0, DeviceTier::T3, res),

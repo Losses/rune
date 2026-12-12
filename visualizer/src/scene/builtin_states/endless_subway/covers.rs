@@ -54,7 +54,7 @@ pub struct CoverBank {
     cyc: usize,
     seed: u32,
     shuffle_rng: Mulberry32,
-    last_version: u64,
+    last_version: Option<u64>,
 }
 
 impl CoverBank {
@@ -72,21 +72,28 @@ impl CoverBank {
             cyc: 0,
             seed,
             shuffle_rng: Mulberry32::new(seed ^ 0x9E37_79B9),
-            last_version: 0,
+            last_version: None,
         };
         bank.make_placeholders();
         bank.warm_layers();
         bank
     }
 
+    /// Returns `true` when real external album cover art is currently loaded.
+    #[cfg(test)]
+    #[inline]
+    pub fn has_user_covers(&self) -> bool {
+        self.items.iter().any(|it| it.user)
+    }
+
     /// Synchronize external album art from `CoverBytes` when `version` changes.
     ///
     /// Returns `true` if the cover bank contents changed.
     pub fn sync_external(&mut self, covers: &CoverBytes) -> bool {
-        if covers.version == self.last_version {
+        if self.last_version == Some(covers.version) {
             return false;
         }
-        self.last_version = covers.version;
+        self.last_version = Some(covers.version);
 
         let mut decoded: Vec<CoverItem> = Vec::with_capacity(COVER_N);
         if let Some(ref playing) = covers.playing

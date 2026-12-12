@@ -45,43 +45,63 @@ pub mod pal {
     pub const WOOD: u8 = 15;
 }
 
-/// Linear RGB palette corresponding to `PAL_HEX`:
-/// `['#e9e9e4', '#2b2d31', '#a7abae', '#c9b98f', '#7f8fa0', '#c8302c',
-///   '#e3b21c', '#c4262e', '#2d5fa8', '#dcdcd6', '#2aa39a', '#e8823a',
-///   '#4f9a3d', '#8a5bb5', '#2f4f8f', '#9a6a3c']`
-pub const PAL_LIN: [[f32; 3]; 16] = [
-    [0.8148, 0.8148, 0.7758], // 0  WHITE  #e9e9e4
-    [0.0242, 0.0262, 0.0307], // 1  FRAME  #2b2d31
-    [0.3864, 0.4072, 0.4233], // 2  STEEL  #a7abae
-    [0.5841, 0.4851, 0.2747], // 3  LOCKER #c9b98f
-    [0.2122, 0.2747, 0.3515], // 4  DOOR   #7f8fa0
-    [0.5776, 0.0296, 0.0252], // 5  RED    #c8302c
-    [0.7682, 0.4452, 0.0116], // 6  NOSE   #e3b21c
-    [0.5520, 0.0194, 0.0273], // 7  VRED   #c4262e
-    [0.0262, 0.1144, 0.3916], // 8  VBLUE  #2d5fa8
-    [0.7157, 0.7157, 0.6724], // 9  VWHITE #dcdcd6
-    [0.0232, 0.3663, 0.3231], // 10 TEAL   #2aa39a
-    [0.8070, 0.2232, 0.0423], // 11 ORANGE #e8823a
-    [0.0782, 0.3231, 0.0467], // 12 GREEN  #4f9a3d
-    [0.2542, 0.1046, 0.4621], // 13 PURPLE #8a5bb5
-    [0.0284, 0.0782, 0.2747], // 14 NAVY   #2f4f8f
-    [0.3231, 0.1441, 0.0452], // 15 WOOD   #9a6a3c
+/// Display-space sRGB `[0..1]` palette corresponding verbatim to `PAL_HEX` / `uPal`
+/// in `subway-loop-v12.html` (`render.js:hex2lin` outputs sRGB `[0..1]` because
+/// `scene_fs` squares `o.alb *= o.alb`).
+#[allow(dead_code)]
+pub const PAL_SRGB: [[f32; 3]; 16] = [
+    [0.913725, 0.913725, 0.894118], // 0  WHITE  #e9e9e4
+    [0.168627, 0.176471, 0.192157], // 1  FRAME  #2b2d31
+    [0.654902, 0.670588, 0.682353], // 2  STEEL  #a7abae
+    [0.788235, 0.725490, 0.560784], // 3  LOCKER #c9b98f
+    [0.498039, 0.560784, 0.627451], // 4  DOOR   #7f8fa0
+    [0.784314, 0.188235, 0.172549], // 5  RED    #c8302c
+    [0.890196, 0.698039, 0.109804], // 6  NOSE   #e3b21c
+    [0.768627, 0.149020, 0.180392], // 7  VRED   #c4262e
+    [0.176471, 0.372549, 0.658824], // 8  VBLUE  #2d5fa8
+    [0.862745, 0.862745, 0.839216], // 9  VWHITE #dcdcd6
+    [0.164706, 0.639216, 0.603922], // 10 TEAL   #2aa39a
+    [0.909804, 0.509804, 0.227451], // 11 ORANGE #e8823a
+    [0.309804, 0.603922, 0.239216], // 12 GREEN  #4f9a3d
+    [0.541176, 0.356863, 0.709804], // 13 PURPLE #8a5bb5
+    [0.184314, 0.309804, 0.560784], // 14 NAVY   #2f4f8f
+    [0.603922, 0.415686, 0.235294], // 15 WOOD   #9a6a3c
 ];
 
-/// Convert a `#RRGGBB` (or `RRGGBB`) hex string into linear RGB.
+/// Squared linear RGB palette (`PAL_SRGB[i] * PAL_SRGB[i]`), matching `scene_fs`'s
+/// `o.alb *= o.alb` so `shade.rs` gets exact linear values for `METAL`/`LAMP` and
+/// recovers exact `PAL_SRGB` via `sqrt(PAL_LIN[i])` for wall bands.
+#[allow(dead_code)]
+pub const PAL_LIN: [[f32; 3]; 16] = [
+    [0.834894, 0.834894, 0.799446], // 0  WHITE  #e9e9e4
+    [0.028435, 0.031142, 0.036924], // 1  FRAME  #2b2d31
+    [0.428897, 0.449689, 0.465606], // 2  STEEL  #a7abae
+    [0.621315, 0.526336, 0.314479], // 3  LOCKER #c9b98f
+    [0.248043, 0.314479, 0.393695], // 4  DOOR   #7f8fa0
+    [0.615148, 0.035433, 0.029773], // 5  RED    #c8302c
+    [0.792449, 0.487259, 0.012057], // 6  NOSE   #e3b21c
+    [0.590788, 0.022207, 0.032541], // 7  VRED   #c4262e
+    [0.031142, 0.138793, 0.434048], // 8  VBLUE  #2d5fa8
+    [0.744329, 0.744329, 0.704283], // 9  VWHITE #dcdcd6
+    [0.027128, 0.408597, 0.364721], // 10 TEAL   #2aa39a
+    [0.827743, 0.259900, 0.051734], // 11 ORANGE #e8823a
+    [0.095978, 0.364721, 0.057224], // 12 GREEN  #4f9a3d
+    [0.292872, 0.127351, 0.503822], // 13 PURPLE #8a5bb5
+    [0.033972, 0.095978, 0.314479], // 14 NAVY   #2f4f8f
+    [0.364721, 0.172795, 0.055363], // 15 WOOD   #9a6a3c
+];
+
+/// Convert a `#RRGGBB` (or `RRGGBB`) hex string into display-space `[0..1]` RGB,
+/// matching `render.js:hex2lin` in `subway-loop-v12.html` verbatim.
 #[allow(dead_code)]
 pub fn hex2lin(hex: &str) -> [f32; 3] {
     let s = hex.trim().trim_start_matches('#');
     let v = u32::from_str_radix(s, 16).unwrap_or(0);
-    let ch = |shift: u32| -> f32 {
-        let c = ((v >> shift) & 0xFF) as f32 / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    [ch(16), ch(8), ch(0)]
+    [
+        ((v >> 16) & 0xFF) as f32 / 255.0,
+        ((v >> 8) & 0xFF) as f32 / 255.0,
+        (v & 0xFF) as f32 / 255.0,
+    ]
 }
 
 #[repr(C)]
@@ -125,6 +145,7 @@ impl Mulberry32 {
         ((t ^ (t >> 14)) as f64 / 4_294_967_296.0) as f32
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * self.next_f32()
@@ -147,17 +168,21 @@ impl Mulberry32 {
     }
 }
 
-/// 2D integer hash returning a 32-bit unsigned integer.
+/// 2D integer hash returning a 32-bit unsigned integer, matching `world.js:hash32` verbatim.
 #[inline]
 pub fn hash32(a: i32, b: i32) -> u32 {
-    let mut h = (a as u32)
-        .wrapping_mul(374_761_393)
-        .wrapping_add((b as u32).wrapping_mul(668_265_263));
-    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    h ^ (h >> 16)
+    let mut h = ((a as u32) ^ 0x9E37_79B9).wrapping_mul(0x85EB_CA6B)
+        ^ (b as u32)
+            .wrapping_add(0x632B_E5AB)
+            .wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h
 }
 
 /// 2D integer hash mapped to `[0.0, 1.0)`.
+#[allow(dead_code)]
 #[inline]
 pub fn hashf(a: i32, b: i32) -> f32 {
     (hash32(a, b) as f64 / 4_294_967_296.0) as f32
@@ -280,14 +305,14 @@ pub fn mul_vec4(m: M4, v: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Rotation around the Y axis (column-major).
+/// Rotation around the Y axis (column-major), matching `rotY(a)` in `subway-loop-v12.html`.
 #[inline]
 pub fn rot_y(a: f32) -> M4 {
     let (s, c) = a.sin_cos();
     [
-        c, 0.0, -s, 0.0, //
+        c, 0.0, s, 0.0, //
         0.0, 1.0, 0.0, 0.0, //
-        s, 0.0, c, 0.0, //
+        -s, 0.0, c, 0.0, //
         0.0, 0.0, 0.0, 1.0,
     ]
 }
