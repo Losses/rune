@@ -3,9 +3,13 @@
 
 // 1:1 GLSL port of HEAD:visualizer/scenes/neon-street/{city.wgsl,street.wgsl,glyphs.wgsl}.
 
+#ifndef NS_PASS_GROUND
 uniform sampler2D uGlyphs;
 uniform sampler2D uGlyphsA;
-#ifndef NS_PASS_ARCH
+#endif
+#ifdef NS_PASS_ARCH
+uniform sampler2D uGround;
+#elif !defined(NS_PASS_GROUND)
 uniform sampler2D uArch;
 #endif
 
@@ -285,6 +289,7 @@ vec3 nsStreetLight(vec3 p, bool shops, float stRow0, float stDistrict, float stD
   return e + nsLanternLight(p) + nsHeroLight(p, stHero);
 }
 
+#ifndef NS_PASS_GROUND
 // ---- Glyph lettering ----
 
 float nsGlyphInk(float face, float w, float ci, vec2 g, bool vertical, float aa, float outline) {
@@ -1212,6 +1217,7 @@ vec3 nsBikeFace(float n, float s, float k, vec3 p, float stRow0, float stDistric
   vec3 paint = (nsH21(vec2(n * 3.0 + k, s) + 7.7) < 0.3) ? vec3(0.35, 0.06, 0.05) : vec3(0.3, 0.3, 0.32);
   return paint * light * 0.8;
 }
+#endif
 
 // ---- Sky, fog, wires, strings & wet ground ----
 
@@ -1453,7 +1459,7 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stDistrict, float 
       e += nsLanternColour(m) * 0.45 * nsFacingZ(b, nsStringZ(m), -HALF, HALF, y - 0.25, y + 0.25);
     }
   }
-  float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+  float fresnel = 0.02 + 0.98 * pow(max(1.0 - max(dot(n, v), 0.0), 1e-6), 5.0);
   return e * fresnel;
 }
 
@@ -1491,6 +1497,7 @@ void nsGround(vec3 p, float aa, vec4 stHero, out vec3 albedoOut, out vec3 infoOu
   infoOut = vec3(tilt, wet);
 }
 
+#ifndef NS_PASS_GROUND
 vec3 nsSceneShade(
   vec3 d, vec3 dn, vec3 p, float dist, float pix, vec4 things, Hit hit,
   float stRow0, float stChanges, float stRingTime, float stRingGap, float stSway, float stScroll, float stDistrict, float stDark, float stSignal, vec4 stHero, float quality
@@ -1660,6 +1667,7 @@ vec4 nsScene(
   vec3 col = nsSceneShade(d, dn, p, dist, pix, things, hit, stRow0, stChanges, stRingTime, stRingGap, stSway, stScroll, stDistrict, stDark, stSignal, stHero, quality);
   return vec4(nsFogged(col, dist, dn), t);
 }
+#endif
 
 void main() {
   vec2 invSize = 1.0 / max(uSize, vec2(1.0));
@@ -1692,14 +1700,12 @@ void main() {
   vec3 dn = d / len;
   float archMax = min(tg, FAR);
 
-#ifdef NS_PASS_ARCH
-  // Pass 1 (buildings, sky, billboards, roofs, ground & wet sheen).
-  // Leaves out nsHitStreet, prop shaders, lanterns, and wires so the Vulkan
-  // SPIR-V stays half-sized and avoids Mali's quadratic compile-time cliff.
-  Hit archHit = nsTrace(o, d, gridSteps, archMax);
+#ifdef NS_PASS_GROUND
+  // Pass 0 (wet ground + sheen + fog for downward rays, sky for upward rays).
+  // Leaves out nsTrace, buildings, billboards, torii, and street props so
+  // street_arch can composite hits over this buffer losslessly.
   vec3 col;
-  float hitW = (archHit.kind > 0.5) ? archHit.t : ((archMax < FAR) ? archMax : FAR);
-  if (d.y < 0.0 && tg <= hitW) {
+  if (d.y < 0.0 && tg <= FAR) {
     vec3 p = o + d * tg;
     float dist = tg * len;
     float down = -d.y / len;
@@ -1715,15 +1721,23 @@ void main() {
     }
     col = gAlb * nsGroundLight(p, s3.w, stHero) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
     col = nsFogged(col, dist, dn);
-  } else if (archHit.kind > 0.5) {
-    vec3 p = o + d * archHit.t;
-    float dist = archHit.t * len;
-    col = nsArchShade(d, dn, p, dist, pix, archHit, s4.z, s3.z, s2.x, s2.y, s2.w, s3.w, s3.y, stHero);
-    col = nsFogged(col, dist, dn);
   } else {
     col = nsSky(dn, quality);
   }
   fragColor = rvEncodeHdr(col + keepUniforms);
+#elif defined(NS_PASS_ARCH)
+  // Pass 1 (buildings, billboards, roofs, and rooftop torii composited over uGround).
+  // Leaves out ground/sheen/sky (precomputed in street_ground) and street props.
+  Hit archHit = nsTrace(o, d, gridSteps, archMax);
+  if (archHit.kind > 0.5 && !(d.y < 0.0 && tg <= archHit.t)) {
+    vec3 p = o + d * archHit.t;
+    float dist = archHit.t * len;
+    vec3 col = nsArchShade(d, dn, p, dist, pix, archHit, s4.z, s3.z, s2.x, s2.y, s2.w, s3.w, s3.y, stHero);
+    col = nsFogged(col, dist, dn);
+    fragColor = rvEncodeHdr(col + keepUniforms);
+  } else {
+    fragColor = texture(uGround, uv) + vec4(keepUniforms);
+  }
 #elif defined(NS_PASS_PROPS)
   // Pass 2 (street props, overhead lanterns, and wires composited over uArch).
   Hit archHit = nsTrace(o, d, gridSteps, archMax);

@@ -512,6 +512,56 @@ Hit traceWith(vec3 o, vec3 d0, int steps, float start, vec2 corner) {
   return hit;
 }
 
+bool boxHits(vec3 ro, vec3 rd, vec3 c, vec3 s) {
+  vec3 m = 1.0 / rd;
+  vec3 n = m * (ro - c);
+  vec3 k = abs(m) * s;
+  vec3 t1 = -n - k;
+  vec3 t2 = -n + k;
+  float nearT = max(max(t1.x, t1.y), t1.z);
+  float farT = min(min(t2.x, t2.y), t2.z);
+  return nearT <= farT && farT >= 0.0 && nearT < 1e8;
+}
+
+// Occlusion-only shadow walk for keylit(): bounded to 10 steps (the maximum
+// shadow step count) and returning only whether a set blocks the ray, so FXC
+// does not unroll traceWith()'s 24-step loop a second time.
+bool traceShadow(vec3 o, vec3 d0, int steps, float start, vec2 corner) {
+  vec3 d = vec3(
+    abs(d0.x) < 1e-6 ? 1e-6 : d0.x,
+    abs(d0.y) < 1e-6 ? 1e-6 : d0.y,
+    abs(d0.z) < 1e-6 ? 1e-6 : d0.z
+  );
+  float ta = (-DEEPEST - o.z) / d.z;
+  float tb = -o.z / d.z;
+  float t = max(max(min(ta, tb), 0.0), start);
+  float tEnd = max(ta, tb);
+  if (tEnd <= 0.0) {
+    return false;
+  }
+  for (int k = 0; k < 10; k++) {
+    if (k >= steps || t >= tEnd) {
+      break;
+    }
+    vec3 p = o + d * (t + 1e-4);
+    float b = floor(p.x / BAY);
+    float lift = bayLift(b);
+    float kb = floor((p.y - lift) / BLOCK);
+    int row;
+    Bay bay = plannedBay(b, kb, lift, corner, row);
+    Column col = columnIn(bay, b, kb, p.x);
+    Pile pile = plannedPile(row, col);
+    Set s = setAt(col, pile, p.y);
+    if (s.on && boxHits(o, d, s.centre, s.halfSz)) {
+      return true;
+    }
+    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) / d.x;
+    float ty = ((d.y > 0.0 ? s.y1 : s.y0) - o.y) / d.y;
+    t = max(min(tx, ty), t + 1e-4);
+  }
+  return false;
+}
+
 // ---- Channels & Pictures ----
 
 struct Screen {
@@ -1100,8 +1150,8 @@ float keylit(vec3 p, Hit at, float quality, vec2 corner) {
     start = max(min(tx, ty), 1e-4);
     left = steps - 1;
   }
-  Hit h = traceWith(o, KEY_DIR, left, start, corner);
-  return 1.0 - shadowsP * (h.kind == 1 ? 1.0 : 0.0);
+  bool occluded = traceShadow(o, KEY_DIR, left, start, corner);
+  return 1.0 - shadowsP * (occluded ? 1.0 : 0.0);
 }
 
 vec3 calcSpill(vec3 p, vec3 n, Set s, vec2 corner, float count, float stepAge, float stDark, float stSection, float heroOn, vec2 heroId, float heroKind, float heroPick, float coverW, float coversCount, vec3 stPhosphor) {
