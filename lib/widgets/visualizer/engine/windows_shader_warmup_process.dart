@@ -217,6 +217,7 @@ class WindowsShaderWarmupProcess {
       ..sort();
     final arguments = <String>[
       warmupShadersArgument,
+      '$warmupParentPidArgument=$pid',
       warmupTierArgument,
       tier.storageValue,
       if (sortedDisabled.isNotEmpty)

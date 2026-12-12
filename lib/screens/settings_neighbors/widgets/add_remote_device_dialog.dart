@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../utils/api/add_trusted_server.dart';
+import '../../../utils/api/fetch_server_certificate.dart';
 import '../../../utils/api/register_device_on_server.dart';
 import '../../../utils/dialogs/information/error.dart';
 import '../../../utils/dialogs/information/information.dart';
@@ -26,7 +27,8 @@ typedef TrustedServerRegistrar =
 class AddRemoteDeviceDialog extends StatefulWidget {
   final bool navigateIfFailed;
   final void Function(bool?) $close;
-  final FingerprintQuizPresenter showFingerprintQuiz;
+  final FingerprintQuizPresenter? showFingerprintQuiz;
+  final FingerprintLoader loadFingerprint;
   final TrustedServerRegistrar trustDevice;
   final PairingRegistrar registerDevice;
 
@@ -34,7 +36,8 @@ class AddRemoteDeviceDialog extends StatefulWidget {
     super.key,
     required this.navigateIfFailed,
     required this.$close,
-    this.showFingerprintQuiz = showFingerprintQuizDialog,
+    this.showFingerprintQuiz,
+    this.loadFingerprint = fetchServerCertificate,
     this.trustDevice = addTrustedServer,
     this.registerDevice = registerDeviceOnServer,
   });
@@ -60,7 +63,21 @@ class AddRemoteDeviceDialogState extends State<AddRemoteDeviceDialog> {
 
   _addConnection() async {
     final host = controller.toDeviceAddress();
-    final answer = await widget.showFingerprintQuiz(context, host);
+    var preQuizRegistered = false;
+    final answer = await (widget.showFingerprintQuiz != null
+        ? widget.showFingerprintQuiz!(context, host)
+        : showFingerprintQuizDialog(
+            context,
+            host,
+            loadFingerprint: (targetHost) => initiatePairingForHost(
+              targetHost,
+              loadFingerprint: widget.loadFingerprint,
+              registerDevice: (hosts, fingerprint) async {
+                await widget.registerDevice(hosts, fingerprint);
+                preQuizRegistered = true;
+              },
+            ),
+          ));
     if (answer == null || !mounted) return;
     if (!answer.correct) {
       final s = S.of(context);
@@ -73,7 +90,9 @@ class AddRemoteDeviceDialogState extends State<AddRemoteDeviceDialog> {
     }
     try {
       await widget.trustDevice(answer.fingerprint, [host]);
-      await widget.registerDevice([host], answer.fingerprint);
+      if (!preQuizRegistered) {
+        await widget.registerDevice([host], answer.fingerprint);
+      }
       widget.$close(true);
     } catch (error) {
       if (!mounted) return;

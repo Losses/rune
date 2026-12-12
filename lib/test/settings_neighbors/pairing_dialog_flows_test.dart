@@ -112,6 +112,61 @@ void main() {
     ]);
   });
 
+  testWidgets(
+    'manual add forwards registerDevice into quiz and skips redundant post-quiz registration',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final events = <String>[];
+      bool? closedResult;
+      const fingerprint = 'A1B2C3D4E5F60718293A4B5C6D7E8F90';
+
+      await tester.pumpWidget(
+        FluentApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: AddRemoteDeviceDialog(
+            navigateIfFailed: false,
+            $close: (result) => closedResult = result,
+            loadFingerprint: (host) async {
+              events.add('fetch:$host');
+              return fingerprint;
+            },
+            registerDevice: (hosts, fp) async {
+              events.add('register:$fp:${hosts.single}');
+            },
+            trustDevice: (fp, hosts) async {
+              events.add('trust:$fp:${hosts.single}');
+            },
+          ),
+        ),
+      );
+
+      await tester.tap(find.widgetWithText(FilledButton, s.addConnection));
+      await tester.pumpAndSettle();
+
+      // Pre-quiz registration already ran before the quiz appeared.
+      expect(events, [
+        'fetch:localhost:7863',
+        'register:$fingerprint:localhost:7863',
+      ]);
+
+      final quiz = tester.widget<FingerprintQuiz>(find.byType(FingerprintQuiz));
+      quiz.onAnswer(true);
+      await tester.pumpAndSettle();
+
+      expect(closedResult, isTrue);
+      // Trust runs after the quiz passes; registerDevice is not called twice.
+      expect(events, [
+        'fetch:localhost:7863',
+        'register:$fingerprint:localhost:7863',
+        'trust:$fingerprint:localhost:7863',
+      ]);
+    },
+  );
+
   test(
     'initiatePairingForHost notifies responder before returning fingerprint',
     () async {

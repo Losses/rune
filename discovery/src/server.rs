@@ -332,19 +332,26 @@ impl PermissionManager {
     ) -> Result<(), PermissionError> {
         let fingerprint_clone = fingerprint.clone();
 
-        self.storage
+        let state_changed = self
+            .storage
             .update(|mut permissions| async move {
                 // Update operation on persistent storage
                 if let Some(existing) = permissions.users.get_mut(&fingerprint) {
                     if existing.public_key != public_key {
                         return Err(PermissionError::FingerprintConflict);
                     }
-                    if existing.status == UserStatus::Pending {
+                    let mut changed = false;
+                    if existing.status == UserStatus::Pending
+                        && (existing.alias != alias
+                            || existing.device_model != device_model
+                            || existing.device_type != device_type)
+                    {
                         existing.alias = alias;
                         existing.device_model = device_model;
                         existing.device_type = device_type;
+                        changed = true;
                     }
-                    return Ok::<(PermissionList, ()), PermissionError>((permissions, ()));
+                    return Ok::<(PermissionList, bool), PermissionError>((permissions, changed));
                 }
 
                 let mut ip_apps = self.ip_applications.write().await; // Acquire write lock on IP applications map
@@ -384,12 +391,14 @@ impl PermissionManager {
                         add_time: SystemTime::now(), // Set current time when adding user
                     },
                 );
-                Ok::<_, PermissionError>((permissions, ())) // Return updated permissions and success result
+                Ok::<_, PermissionError>((permissions, true)) // Return updated permissions and success result
             })
             .await?;
 
-        self.change_sender
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        if state_changed {
+            self.change_sender
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         if let Some(user) = self.verify_by_fingerprint(&fingerprint_clone).await
             && user.status != UserStatus::Blocked
             && user.status != UserStatus::Approved
@@ -1088,6 +1097,7 @@ mod change_tests {
         let dir = env::temp_dir().join(format!("permission-repeat-notify-{}", Uuid::new_v4()));
         let manager = PermissionManager::new(&dir)?;
         let mut incoming = manager.subscribe_new_user();
+        let mut generation = manager.changes();
 
         // First registration inserts Pending and notifies the responder.
         manager
@@ -1100,6 +1110,8 @@ mod change_tests {
                 "127.0.0.1".into(),
             )
             .await?;
+        assert!(generation.has_changed()?);
+        let _ = *generation.borrow_and_update();
         let first = timeout(Duration::from_secs(2), incoming.recv()).await??;
         assert_eq!(first.fingerprint, "client-fp");
         assert_eq!(first.alias, "Initial Alias");
@@ -1116,15 +1128,20 @@ mod change_tests {
                 "127.0.0.1".into(),
             )
             .await?;
+        assert!(generation.has_changed()?);
+        let _ = *generation.borrow_and_update();
         let retry = timeout(Duration::from_secs(2), incoming.recv()).await??;
         assert_eq!(retry.fingerprint, "client-fp");
         assert_eq!(retry.alias, "Renamed Device");
         assert_eq!(retry.status, UserStatus::Pending);
 
-        // Once Approved, repeated registration succeeds cleanly without re-notifying.
+        // Once Approved, repeated registration succeeds cleanly without
+        // re-notifying or bumping the change generation.
         manager
             .change_user_status("client-fp", UserStatus::Approved)
             .await?;
+        assert!(generation.has_changed()?);
+        let _ = *generation.borrow_and_update();
         manager
             .add_user(
                 "client-key".into(),
@@ -1135,6 +1152,7 @@ mod change_tests {
                 "127.0.0.1".into(),
             )
             .await?;
+        assert!(!generation.has_changed()?);
         assert!(incoming.try_recv().is_err());
         let approved = manager
             .verify_by_fingerprint("client-fp")
@@ -1143,10 +1161,13 @@ mod change_tests {
         assert_eq!(approved.status, UserStatus::Approved);
         assert_eq!(approved.alias, "Renamed Device");
 
-        // Once Blocked, repeated registration does not emit a new-user notification.
+        // Once Blocked, repeated registration does not emit a new-user
+        // notification or bump the change generation.
         manager
             .change_user_status("client-fp", UserStatus::Blocked)
             .await?;
+        assert!(generation.has_changed()?);
+        let _ = *generation.borrow_and_update();
         manager
             .add_user(
                 "client-key".into(),
@@ -1157,6 +1178,7 @@ mod change_tests {
                 "127.0.0.1".into(),
             )
             .await?;
+        assert!(!generation.has_changed()?);
         assert!(incoming.try_recv().is_err());
         assert_eq!(
             manager

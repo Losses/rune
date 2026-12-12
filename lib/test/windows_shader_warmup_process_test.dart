@@ -111,6 +111,7 @@ void main() {
       expect(launches.single.$1, r'C:\Rune\rune.exe');
       expect(launches.single.$2, [
         '--warmup-shaders',
+        '--parent-pid=$pid',
         '--warmup-tier',
         't2',
         '--profile',
@@ -246,6 +247,7 @@ void main() {
       expect(launches, hasLength(1));
       expect(launches.single.$2, [
         '--warmup-shaders',
+        '--parent-pid=$pid',
         '--warmup-tier',
         't2',
         '--warmup-disabled-scenes=builtin:CRT Wall,builtin:Paperclip',

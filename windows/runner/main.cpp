@@ -4,12 +4,63 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 #include "dxbc_cache.h"
 #include "flutter_window.h"
 #include "utils.h"
+
+namespace {
+
+DWORD ParseParentPidArgument(const std::vector<std::string>& args) {
+  constexpr const char* kPrefix = "--parent-pid=";
+  constexpr size_t kPrefixLen = 13;
+  for (const auto& arg : args) {
+    if (arg.rfind(kPrefix, 0) == 0 && arg.size() > kPrefixLen) {
+      const char* value = arg.c_str() + kPrefixLen;
+      errno = 0;
+      char* end = nullptr;
+      unsigned long parsed = std::strtoul(value, &end, 10);
+      if (errno == 0 && end != value && *end == '\0' && parsed > 0 &&
+          parsed <= MAXDWORD) {
+        return static_cast<DWORD>(parsed);
+      }
+    }
+  }
+  return 0;
+}
+
+DWORD WINAPI ParentProcessWatcherThread(LPVOID param) {
+  const DWORD parent_pid =
+      static_cast<DWORD>(reinterpret_cast<uintptr_t>(param));
+  HANDLE parent_handle = ::OpenProcess(SYNCHRONIZE, FALSE, parent_pid);
+  if (parent_handle == nullptr) {
+    ::TerminateProcess(::GetCurrentProcess(), 0);
+    return 0;
+  }
+  ::WaitForSingleObject(parent_handle, INFINITE);
+  ::CloseHandle(parent_handle);
+  ::TerminateProcess(::GetCurrentProcess(), 0);
+  return 0;
+}
+
+void StartParentProcessWatcher(DWORD parent_pid) {
+  if (parent_pid == 0) {
+    return;
+  }
+  HANDLE thread = ::CreateThread(
+      nullptr, 0, ParentProcessWatcherThread,
+      reinterpret_cast<LPVOID>(static_cast<uintptr_t>(parent_pid)), 0, nullptr);
+  if (thread != nullptr) {
+    ::CloseHandle(thread);
+  }
+}
+
+}  // namespace
 
 #include <bitsdojo_window_windows/bitsdojo_window_plugin.h>
 // The assistant child keeps the stock frame: configuring bitsdojo here would
@@ -55,6 +106,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ReleaseMutex(hMutex);
     CloseHandle(hMutex);
     return (warmup_shaders || assistant_launch) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+
+  if (warmup_shaders) {
+    StartParentProcessWatcher(ParseParentPidArgument(command_line_arguments));
   }
 
   // Attach to console when present (e.g., 'flutter run') or create a

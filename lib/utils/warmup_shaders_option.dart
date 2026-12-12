@@ -4,6 +4,10 @@
 /// frame after an install does not stutter.
 const warmupShadersArgument = '--warmup-shaders';
 
+/// Optional argument specifying the parent process ID so the Windows
+/// `--warmup-shaders` helper can terminate immediately if its parent crashes.
+const warmupParentPidArgument = '--parent-pid';
+
 /// Optional argument specifying the target visualizer tier (e.g. `t2`) for
 /// `--warmup-shaders` launches spawned by the main process.
 const warmupTierArgument = '--warmup-tier';
