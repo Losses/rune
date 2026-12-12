@@ -143,7 +143,7 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
   }
 
   void _handleContentReadyChanged() {
-    if (!mounted) return;
+    if (!mounted || _animationFinished) return;
 
     if (!_revealController.isReady) {
       // Synchronously clamp opacity to 0 before the first frame paints so
@@ -155,29 +155,14 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
       if (_controller.value != 0.0) {
         _controller.value = 0.0;
       }
-      if (_animationFinished) {
-        _animationFinished = false;
-        _requestRebuildSafely();
-      }
       return;
     }
 
-    if (_entranceTriggered && !_animationFinished) {
+    if (_entranceTriggered) {
       _controller.duration = Duration(
         milliseconds: _skipEntranceAnimation ? 200 : 300,
       );
       _controller.forward(from: 0.0);
-    }
-  }
-
-  void _requestRebuildSafely() {
-    if (SchedulerBinding.instance.schedulerPhase ==
-        SchedulerPhase.persistentCallbacks) {
-      SchedulerBinding.instance.addPostFrameCallback((_) {
-        if (mounted) setState(() {});
-      });
-    } else {
-      setState(() {});
     }
   }
 
@@ -231,7 +216,7 @@ class ManagedStartScreenItemState extends State<ManagedStartScreenItem>
       child: widget.child,
     );
 
-    if (_animationFinished && _revealController.isReady) {
+    if (_animationFinished) {
       return SizedBox(
         width: widget.width,
         height: widget.height,

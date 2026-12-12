@@ -120,9 +120,9 @@ class _RouterAnimationState extends State<RouterAnimation>
     }
   }
 
-  /// A page above this one was popped. When that changed the router's
-  /// transition, play the entrance a newly opened page would. A dialog closing
-  /// leaves the router alone and so does not replay.
+  /// A page above this one was popped. Sync the transition metadata without
+  /// resetting and replaying the full entrance animation on an already-loaded
+  /// route, so returning to a settled page does not flicker.
   @override
   void didPopNext() {
     final transition = getRouterTransitionParameter();
@@ -133,6 +133,13 @@ class _RouterAnimationState extends State<RouterAnimation>
       to = transition.to;
       relation = $transition.compareRoute(from, to);
     });
+    if (_hasPlayedInitialAnimation) {
+      if (_animationController.value != 1.0) {
+        _animationController.value = 1.0;
+      }
+      return;
+    }
+    _hasPlayedInitialAnimation = true;
     _playEntranceAnimation();
   }
 

@@ -71,21 +71,21 @@ Finder _inPage(String name, Type type) => find.descendant(
 
 void main() {
   testWidgets(
-    'the revealed page plays the entrance of a page from the popped one',
+    'popping back to an already-loaded route does not replay the entrance animation',
     (tester) async {
       await _pumpApp(tester);
 
-      // Opened from the library: a cross level entrance, settled by now.
+      // Opened from the library: initial entrance has already settled.
       expect($pop(), isTrue);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
-      // The detail page is a child of the list, so going back is "parent".
+      // Returning to /artists must keep it settled without fading/sliding again.
       expect(find.text('/artists'), findsOneWidget);
       final fade = tester.widget<FadeTransition>(
         _inPage('/artists', FadeTransition),
       );
-      expect(fade.opacity.value, lessThan(1));
+      expect(fade.opacity.value, 1);
       final scale = tester.widget<ScaleTransition>(
         _inPage('/artists', ScaleTransition),
       );
@@ -94,9 +94,8 @@ void main() {
         tester
             .widget<SlideTransition>(_inPage('/artists', SlideTransition))
             .position
-            .value
-            .dy,
-        lessThan(0),
+            .value,
+        Offset.zero,
       );
 
       await tester.pumpAndSettle();
