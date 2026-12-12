@@ -31,4 +31,35 @@ void main() {
     // The width is (text width * 5) plus a fixed 12 pixels of padding.
     expect((scaled - 12) / (plain - 12), closeTo(1.3, 0.05));
   });
+
+  testWidgets('the title width resolves the theme font family', (tester) async {
+    Widget themedApp(String? fontFamily) => FluentApp(
+      theme: FluentThemeData(fontFamily: fontFamily),
+      home: Align(
+        alignment: Alignment.topLeft,
+        child: ParentLink(
+          titleFlipKey: 'title',
+          text: 'Tracks',
+          onPressed: () {},
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(themedApp('Ahem'));
+    final width = await _width(tester);
+
+    final painter = TextPainter(
+      text: const TextSpan(
+        text: 'Tracks',
+        style: TextStyle(
+          fontFamily: 'Ahem',
+          fontSize: 17,
+          fontVariations: <FontVariation>[FontVariation('wght', 400)],
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+
+    expect(width, closeTo((painter.width * 5) + 12, 0.5));
+  });
 }

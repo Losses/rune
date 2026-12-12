@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -5,6 +7,25 @@ import '../../providers/responsive_providers.dart';
 import '../playback_controller/constants/playback_controller_height.dart';
 
 import 'constants/navigation_bar_height.dart';
+
+/// Top clearance needed for the full navigation bar so neither the 5x
+/// [ParentLink] nor the sibling link row is clipped behind page content.
+double effectiveFullNavigationBarHeight({
+  TextScaler textScaler = TextScaler.noScaling,
+}) {
+  const double topOffset = -44.0;
+  final double scaledFontSize = textScaler.scale(17.0);
+  // ParentLink scales 17px text by 5x; CJK line height reaches ~1.4x.
+  final double parentVisualBottom = topOffset + scaledFontSize * 1.4 * 5.0;
+  // Sibling links sit below the 92px parent slot with 24px bottom padding.
+  final double siblingVisualBottom =
+      topOffset + 92.0 + scaledFontSize * 1.4 + 24.0;
+
+  return math.max(
+    fullNavigationBarHeight,
+    math.max(parentVisualBottom, siblingVisualBottom).ceilToDouble(),
+  );
+}
 
 /// What the app's own chrome takes from the edges of a page in a layout.
 @immutable
@@ -39,7 +60,11 @@ class PageChrome {
 
 /// The chrome of a page in the layout [responsive] has, in a [screen] of the
 /// window's size at the interface scale.
-PageChrome pageChromeFor(ResponsiveProvider responsive, Size screen) {
+PageChrome pageChromeFor(
+  ResponsiveProvider responsive,
+  Size screen, {
+  TextScaler textScaler = TextScaler.noScaling,
+}) {
   final double header;
   if (responsive.smallerOrEqualTo(DeviceType.dock, false)) {
     header = bandNavigationBarHeight;
@@ -48,7 +73,7 @@ PageChrome pageChromeFor(ResponsiveProvider responsive, Size screen) {
   } else if (responsive.smallerOrEqualTo(DeviceType.car, false)) {
     header = carNavigationBarHeight;
   } else {
-    header = fullNavigationBarHeight;
+    header = effectiveFullNavigationBarHeight(textScaler: textScaler);
   }
 
   final diskAtBottom = responsive.smallerOrEqualTo(DeviceType.zune, false);
@@ -70,7 +95,9 @@ PageChrome pageChromeFor(ResponsiveProvider responsive, Size screen) {
 /// the chrome changes with it: the disk follows the window, the rest does not.
 PageChrome pageChromeOf(BuildContext context) {
   final responsive = Provider.of<ResponsiveProvider>(context);
+  final textScaler = MediaQuery.textScalerOf(context);
   return context.select<ScreenSizeProvider, PageChrome>(
-    (sizes) => pageChromeFor(responsive, sizes.screenSize),
+    (sizes) =>
+        pageChromeFor(responsive, sizes.screenSize, textScaler: textScaler),
   );
 }

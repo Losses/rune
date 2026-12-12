@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../utils/l10n.dart';
@@ -64,10 +66,18 @@ class LargeScreenTrackList extends StatelessWidget {
         builder: (context, constraints) {
           const double gapSize = 8;
           const double cellSize = largeTrackListCellSize;
+          final double scrollbarGutter = desktopScrollbarGutterFor();
+          final double availableHeight = math.max(
+            0.0,
+            constraints.maxHeight - scrollbarGutter,
+          );
 
-          final int rows = (constraints.maxHeight / (cellSize + gapSize))
-              .floor();
-          final double finalHeight = rows * (cellSize + gapSize) - gapSize;
+          final int rows = math.max(
+            1,
+            (availableHeight / (cellSize + gapSize)).floor(),
+          );
+          final double gridHeight = rows * (cellSize + gapSize) - gapSize;
+          final double finalHeight = gridHeight + scrollbarGutter;
 
           const ratio = largeTrackListRatio;
 
@@ -99,6 +109,7 @@ class LargeScreenTrackList extends StatelessWidget {
                     context,
                     leftPlus: underTitle ? 0 : 12,
                     rightPlus: largeTrackListRightPlus,
+                    bottomPlus: scrollbarGutter,
                   ),
                   scrollDirection: Axis.horizontal,
                   controller: scrollController,

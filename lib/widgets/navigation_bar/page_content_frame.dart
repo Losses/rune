@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
@@ -8,10 +9,27 @@ import '../../providers/responsive_providers.dart';
 
 import 'page_chrome.dart';
 
+/// Constant gutter reserved on desktop scroll containers so hover-expanded
+/// scrollbars never overlap adjacent cards and never cause layout jumps.
+const double desktopScrollbarGutter = 14.0;
+
+/// Returns [desktopScrollbarGutter] on desktop platforms and `0` on mobile/web.
+double desktopScrollbarGutterFor([TargetPlatform? platform]) {
+  if (kIsWeb) return 0.0;
+  final resolved = platform ?? defaultTargetPlatform;
+  return switch (resolved) {
+    TargetPlatform.windows ||
+    TargetPlatform.macOS ||
+    TargetPlatform.linux => desktopScrollbarGutter,
+    _ => 0.0,
+  };
+}
+
 /// The padding a scrolling list on a page takes: what the [PageContentFrame]
 /// around it leaves to its content (the sides of the window, the cover art
 /// disk and, where the frame does not clear it, the keyboard), with
-/// [leftPlus] and [rightPlus] on top. [context] must be inside the frame.
+/// [leftPlus], [rightPlus], and [bottomPlus] on top. [context] must be inside
+/// the frame.
 EdgeInsets getScrollContainerPadding(
   BuildContext context, {
   bool left = true,
@@ -19,6 +37,7 @@ EdgeInsets getScrollContainerPadding(
   bool bottom = true,
   double leftPlus = 0,
   double rightPlus = 0,
+  double bottomPlus = 0,
   bool listen = true,
 }) {
   // Outside a frame the padding is the system's, which would put the home
@@ -37,7 +56,7 @@ EdgeInsets getScrollContainerPadding(
     left ? remaining.left + belt + leftPlus : 0,
     0,
     right ? remaining.right + rightPlus : 0,
-    bottom ? remaining.bottom : 0,
+    bottom ? remaining.bottom + bottomPlus : 0,
   );
 }
 

@@ -75,7 +75,10 @@ class _SmallScreenTrackListState extends State<SmallScreenTrackList> {
             : null,
         padding: header == null
             ? getScrollContainerPadding(context, leftPlus: 16, rightPlus: 16)
-            : getScrollContainerPadding(context),
+            : getScrollContainerPadding(
+                context,
+                rightPlus: desktopScrollbarGutterFor(),
+              ),
         itemCount: widget.totalCount + (header == null ? 0 : 1),
         itemBuilder: (context, position) {
           if (header != null && position == 0) return header;
