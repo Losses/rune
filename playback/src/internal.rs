@@ -1124,6 +1124,8 @@ impl PlayerInternal {
         outputs: Arc<dyn Outputs>,
     ) -> Self {
         let (stream_error_sender, stream_error_receiver) = mpsc::unbounded_channel();
+        let realtime_fft = RealTimeFFT::new();
+        realtime_fft.set_playback_active(false);
         Self {
             commands,
             commands_sender,
@@ -1139,7 +1141,7 @@ impl PlayerInternal {
             active_stream_failure: None,
             sink: None,
             _stream: None,
-            realtime_fft: RealTimeFFT::new(),
+            realtime_fft,
             state: InternalPlaybackState::Stopped,
             pending_load: None,
             active_load_completions: Vec::new(),
@@ -1204,8 +1206,19 @@ impl PlayerInternal {
         let mut last_run = Instant::now();
 
         let fft_receiver = self.realtime_fft.subscribe();
+        let mut was_paused_or_stopped = matches!(
+            self.state,
+            InternalPlaybackState::Paused | InternalPlaybackState::Stopped
+        );
 
         loop {
+            if was_paused_or_stopped && self.state == InternalPlaybackState::Playing {
+                progress_interval.reset();
+            }
+            was_paused_or_stopped = matches!(
+                self.state,
+                InternalPlaybackState::Paused | InternalPlaybackState::Stopped
+            );
             tokio::select! {
                 Some(cmd) = self.commands.recv() => {
                     if self.cancellation_token.is_cancelled() {
@@ -1723,6 +1736,9 @@ impl PlayerInternal {
                     }
                     // Whatever the command changed, the host holds the tracks that follow.
                     self.sync_host_run();
+                    if self.state == InternalPlaybackState::Paused {
+                        self.send_progress()?;
+                    }
                     self.complete_current(Ok(()));
                 },
                 Ok(fft_frame) = fft_receiver.recv() => {
@@ -1732,7 +1748,7 @@ impl PlayerInternal {
                         error!("Failed to send FFT data: {e:?}");
                     }
                 },
-                _ = progress_interval.tick(), if self.state != InternalPlaybackState::Stopped => {
+                _ = progress_interval.tick(), if matches!(self.state, InternalPlaybackState::Playing | InternalPlaybackState::Loading) => {
                     self.note_run(&mut last_run);
                     // Only the tick judges a host's deadline, once it left out a time the process
                     // did not run: a command taken before it may report progress too.
@@ -2160,6 +2176,7 @@ impl PlayerInternal {
             error!("Failed to seek to the start position {start:?}: {e:#?}");
         }
         sink.play();
+        self.realtime_fft.set_playback_active(true);
         let position = sink.get_pos();
 
         self.sink = Some(sink);
@@ -2251,6 +2268,7 @@ impl PlayerInternal {
         self.current_item = Some(item);
         self.current_track_path = Some(path);
         self.state = InternalPlaybackState::Stopped;
+        self.realtime_fft.set_playback_active(false);
     }
 
     fn play(&mut self) -> Result<()> {
@@ -2299,6 +2317,7 @@ impl PlayerInternal {
             error!("Failed to seek to {position:?}: {e:#?}");
         }
         sink.play();
+        self.realtime_fft.set_playback_active(true);
         info!("Playback started");
 
         if self.current_track_index.is_some() {
@@ -2331,6 +2350,7 @@ impl PlayerInternal {
 
         if let Some(sink) = &self.sink {
             sink.pause();
+            self.realtime_fft.set_playback_active(false);
             self.suspend_output();
             info!("Playback paused");
 
@@ -2643,6 +2663,7 @@ impl PlayerInternal {
         self.pending_seek = None;
         self.listen_continues = false;
         self.listen.reset(Duration::ZERO, false, Instant::now());
+        self.realtime_fft.set_playback_active(false);
         self.realtime_fft.reset();
         Ok(())
     }
@@ -3662,6 +3683,7 @@ impl PlayerInternal {
         self.current_track_mapped = mapped;
         self.current_item = Some(item.clone());
         self.current_track_path = Some(path.clone());
+        self.realtime_fft.set_playback_active(false);
         self.state = InternalPlaybackState::Playing;
         self.event_sender
             .send(PlayerEvent::Playing {

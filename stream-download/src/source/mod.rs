@@ -469,8 +469,8 @@ where
             if new_written > 0 {
                 self.writer.flush()?;
                 written += new_written;
+                new_position += new_written as u64;
             }
-            new_position = self.writer.stream_position()?;
             if new_position > position {
                 self.downloaded.add(position..new_position);
             }
@@ -575,6 +575,9 @@ where
         download_start: Instant,
         chunk_size: usize,
     ) -> io::Result<()> {
+        if self.on_progress.is_none() {
+            return Ok(());
+        }
         let pos = self.writer.stream_position()?;
         self.report_progress(
             stream,

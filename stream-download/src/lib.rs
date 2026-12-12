@@ -678,6 +678,10 @@ impl<P: StorageProvider> Seek for StreamDownload<P> {
     fn seek(&mut self, relative_position: SeekFrom) -> io::Result<u64> {
         self.check_for_failure()?;
 
+        if relative_position == SeekFrom::Current(0) {
+            return self.output_reader.stream_position();
+        }
+
         let absolute_seek_position = self.get_absolute_seek_position(relative_position)?;
         let absolute_seek_position = self.normalize_requested_position(absolute_seek_position);
         self.check_for_excessive_seek(absolute_seek_position)?;

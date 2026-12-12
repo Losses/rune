@@ -96,12 +96,12 @@ fn detect_ogg_layout(mss: &mut MediaSourceStream) -> Result<bool> {
         is_ogg = true;
         let header_type = header[5];
         let segments = header[26] as usize;
-        let mut table = vec![0u8; segments];
-        if mss.read_exact(&mut table).is_err() {
+        let mut table = [0u8; 255];
+        if mss.read_exact(&mut table[..segments]).is_err() {
             single_stream = false;
             break;
         }
-        let data_len: usize = table.iter().map(|&size| size as usize).sum();
+        let data_len: usize = table[..segments].iter().map(|&size| size as usize).sum();
         if header_type & 0x02 != 0 {
             if saw_non_bos {
                 single_stream = false;
@@ -320,6 +320,22 @@ impl SymphoniaDecoder {
         buffer
     }
 
+    #[inline]
+    fn fill_buffer(
+        buffer: &mut SampleBuffer<Sample>,
+        spec: &mut SignalSpec,
+        decoded: AudioBufferRef,
+    ) {
+        let new_spec = *decoded.spec();
+        let required_samples = decoded.frames() * new_spec.channels.count();
+        if *spec == new_spec && required_samples <= buffer.capacity() {
+            buffer.copy_interleaved_ref(decoded);
+        } else {
+            *spec = new_spec;
+            *buffer = Self::get_buffer(decoded, spec);
+        }
+    }
+
     fn refine_position(&mut self, seek_res: SeekedTo) -> Result<(), source::SeekError> {
         let mut samples_to_pass = seek_res.required_ts.saturating_sub(seek_res.actual_ts);
         let packet = loop {
@@ -370,8 +386,7 @@ impl SymphoniaDecoder {
         }
 
         let decoded = decoded.map_err(|e| source::SeekError::Other(Arc::new(e)))?;
-        decoded.spec().clone_into(&mut self.spec);
-        self.buffer = Self::get_buffer(decoded, &self.spec);
+        Self::fill_buffer(&mut self.buffer, &mut self.spec, decoded);
         self.current_frame_offset = samples_to_pass as usize * self.channels().get() as usize;
         // Some codecs (e.g. Vorbis) emit an empty first packet after a reset. Mid-track, a seek
         // that stops on it would report success with an empty buffer, which consumers treat as
@@ -555,8 +570,7 @@ impl SymphoniaDecoder {
                     if decoded.frames() == 0 {
                         continue;
                     }
-                    decoded.spec().clone_into(&mut self.spec);
-                    self.buffer = Self::get_buffer(decoded, &self.spec);
+                    Self::fill_buffer(&mut self.buffer, &mut self.spec, decoded);
                     self.current_frame_offset = 0;
                     return FillOutcome::Filled;
                 }

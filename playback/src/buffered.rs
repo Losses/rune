@@ -61,7 +61,9 @@ where
 
         let frame_len = self.source.current_span_len().unwrap_or(0);
         if frame_len > 0 {
-            self.current_frame_data = (&mut self.source).take(frame_len).collect();
+            self.current_frame_data.reserve(frame_len);
+            self.current_frame_data
+                .extend((&mut self.source).take(frame_len));
         }
 
         self.position_in_frame = 0;

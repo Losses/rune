@@ -48,11 +48,13 @@ impl<T> SimpleChannel<T> {
 
 impl<T> SimpleSender<T> {
     pub fn send(&self, msg: T) {
-        let mut queue = self.queue.lock().unwrap();
-        if queue.len() == self.capacity {
-            queue.clear(); // Clear the queue if full
+        {
+            let mut queue = self.queue.lock().unwrap();
+            if queue.len() == self.capacity {
+                queue.clear(); // Clear the queue if full
+            }
+            queue.push_back(msg);
         }
-        queue.push_back(msg);
         self.notify.notify_one();
     }
 
@@ -67,13 +69,15 @@ impl<T> SimpleSender<T> {
 impl<T> SimpleReceiver<T> {
     pub async fn recv(&self) -> Result<T, TryRecvError> {
         loop {
+            let mut notified = std::pin::pin!(self.notify.notified());
             {
                 let mut queue = self.queue.lock().unwrap();
                 if let Some(msg) = queue.pop_front() {
                     return Ok(msg);
                 }
+                notified.as_mut().enable();
             }
-            self.notify.notified().await;
+            notified.await;
         }
     }
 }

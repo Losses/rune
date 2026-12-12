@@ -499,6 +499,7 @@ pub struct SpectrumFrame {
 
 struct WorkerControl {
     enabled: bool,
+    playback_active: bool,
     shutdown: bool,
     #[cfg(test)]
     paused: bool,
@@ -523,6 +524,7 @@ impl RealTimeFFT {
         let control = Arc::new((
             Mutex::new(WorkerControl {
                 enabled: false,
+                playback_active: true,
                 shutdown: false,
                 #[cfg(test)]
                 paused: false,
@@ -574,6 +576,20 @@ impl RealTimeFFT {
         }
         cvar.notify_all();
         Ok(())
+    }
+
+    /// Marks whether audio playback is currently active so the worker parks indefinitely while
+    /// paused or stopped instead of waking on [`FFT_IDLE_WAIT`].
+    pub fn set_playback_active(&self, active: bool) {
+        let (lock, cvar) = &*self.control;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.playback_active == active {
+            return;
+        }
+        state.playback_active = active;
+        if state.enabled {
+            cvar.notify_all();
+        }
     }
 
     /// Returns whether realtime FFT capture is currently enabled.
@@ -772,6 +788,9 @@ fn run_worker(
                 tap.pending_wake.store(false, Ordering::Release);
                 tap.worker_idle.store(true, Ordering::Release);
                 if !consumer.is_empty() || tap.pending_wake.load(Ordering::Acquire) {
+                    tap.worker_idle.store(false, Ordering::Relaxed);
+                } else if !state.playback_active {
+                    drop(cvar.wait(state).unwrap_or_else(PoisonError::into_inner));
                     tap.worker_idle.store(false, Ordering::Relaxed);
                 } else {
                     let _ = cvar
