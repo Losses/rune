@@ -26,12 +26,12 @@ class NavigationHistory {
     history.add(entry);
   }
 
-  reset() {
+  void reset([String initialRoute = "/library"]) {
     history.clear();
     history.add(
       RouteEntry(
-        name: "/library",
-        arguments: RouterTransitionParameter("/library", "/library"),
+        name: initialRoute,
+        arguments: RouterTransitionParameter(initialRoute, initialRoute),
       ),
     );
   }

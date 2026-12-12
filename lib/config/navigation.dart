@@ -14,7 +14,11 @@ final List<NavigationItem> navigationItems = [
       final path = $router.path;
 
       if (path != '/library') {
-        $replace('/library');
+        if ($hasLibraryNavigator) {
+          $replace('/library');
+        } else if ($$hasRootNavigator) {
+          $$replace('/library');
+        }
       }
     },
     children: [
