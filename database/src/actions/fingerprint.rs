@@ -124,21 +124,91 @@ pub async fn get_duplicate_files<C: ConnectionTrait>(db: &C) -> Result<Vec<media
         .collect())
 }
 
+const FINGERPRINT_CHUNK_SIZE: usize = 500;
+
+/// Batch-load the supported current fingerprint row for each file in `files`,
+/// preserving the exact identity and duplicate-row checks of [`current_fingerprint`].
+async fn batch_current_fingerprints<C: ConnectionTrait>(
+    db: &C,
+    files: &[media_files::Model],
+) -> Result<HashMap<String, media_file_fingerprint::Model>> {
+    if files.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut expected_pairs: Vec<(&str, String)> = Vec::with_capacity(files.len());
+    let mut unique_fp_uuids: Vec<String> = Vec::with_capacity(files.len());
+    let mut seen_fp_uuids: HashSet<String> = HashSet::with_capacity(files.len());
+
+    for file in files {
+        let file_id: Uuid = file.source_uuid.parse()?;
+        let fp_uuid = catalog_identity::fingerprint(
+            file_id,
+            Some("chromaprint"),
+            Some("rusty-chromaprint-0.3.0/default"),
+            Some(1),
+        )
+        .to_string();
+        if seen_fp_uuids.insert(fp_uuid.clone()) {
+            unique_fp_uuids.push(fp_uuid.clone());
+        }
+        expected_pairs.push((file.source_uuid.as_str(), fp_uuid));
+    }
+
+    let mut by_fp_uuid: HashMap<String, media_file_fingerprint::Model> =
+        HashMap::with_capacity(unique_fp_uuids.len());
+    for chunk in unique_fp_uuids.chunks(FINGERPRINT_CHUNK_SIZE) {
+        let rows = media_file_fingerprint::Entity::find()
+            .filter(media_file_fingerprint::Column::SourceUuid.is_in(chunk.iter().cloned()))
+            .all(db)
+            .await?;
+        for row in rows {
+            anyhow::ensure!(
+                by_fp_uuid.insert(row.source_uuid.clone(), row).is_none(),
+                "duplicate current fingerprint identity"
+            );
+        }
+    }
+
+    let mut by_track_uuid: HashMap<String, media_file_fingerprint::Model> =
+        HashMap::with_capacity(by_fp_uuid.len());
+    for (track_uuid, fp_uuid) in expected_pairs {
+        if let Some(row) = by_fp_uuid.get(&fp_uuid) {
+            anyhow::ensure!(
+                row.track_uuid == track_uuid,
+                "fingerprint identity points to different file"
+            );
+            by_track_uuid
+                .entry(track_uuid.to_owned())
+                .or_insert_with(|| row.clone());
+        }
+    }
+
+    Ok(by_track_uuid)
+}
+
 /// Files whose verified fingerprint is marked as a duplicate, with the hash of that fingerprint.
 async fn collect_duplicate_files<C: ConnectionTrait>(
     db: &C,
     cancel_token: Option<&CancellationToken>,
 ) -> Result<Vec<(media_files::Model, blake3::Hash)>> {
+    let files = MediaFiles::find().all(db).await?;
     let mut duplicates = Vec::new();
-    for file in MediaFiles::find().all(db).await? {
+    for chunk in files.chunks(FINGERPRINT_CHUNK_SIZE) {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
-        if let Some(row) = current_fingerprint(db, &file).await?
-            && row.is_duplicated == 1
-            && fingerprint_status(&row, &file) == SourceStatus::Verified
-        {
-            duplicates.push((file, blake3::hash(&row.fingerprint)));
+        let fps = batch_current_fingerprints(db, chunk).await?;
+        for file in chunk {
+            if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(duplicates);
+            }
+            if let Some(row) = fps.get(&file.source_uuid)
+                && row.is_duplicated == 1
+                && fingerprint_status(row, file) == SourceStatus::Verified
+            {
+                duplicates.push((file.clone(), blake3::hash(&row.fingerprint)));
+            }
         }
     }
     Ok(duplicates)
@@ -199,7 +269,15 @@ where
                     continue;
                 }
             };
-            if hash_file(&fsio, &path_for_hash).ok().as_ref() != Some(&expected) {
+            let pre_hash = {
+                let fs = fsio.clone();
+                let hash_path = path_for_hash.clone();
+                task::spawn_blocking(move || hash_file(fs.as_ref(), &hash_path).ok())
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            if pre_hash.as_ref() != Some(&expected) {
                 log::warn!(
                     "fingerprint source content changed before computation: {}",
                     file.id
@@ -239,7 +317,15 @@ where
                     if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                         return Ok(processed);
                     }
-                    if hash_file(&fsio, &path_for_hash).ok().as_ref() != Some(&expected) {
+                    let post_hash = {
+                        let fs = fsio.clone();
+                        let hash_path = path_for_hash.clone();
+                        task::spawn_blocking(move || hash_file(fs.as_ref(), &hash_path).ok())
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                    if post_hash.as_ref() != Some(&expected) {
                         log::warn!(
                             "fingerprint source content changed during computation: {}",
                             file.id
@@ -317,32 +403,38 @@ where
         .await?;
     let mut tracks = Vec::new();
     let mut fingerprints = Vec::new();
-    for file in files {
+    for chunk in files.chunks(FINGERPRINT_CHUNK_SIZE) {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return Ok(None);
         }
-        let Some(row) = current_fingerprint(db, &file).await? else {
-            continue;
-        };
-        if fingerprint_status(&row, &file) != SourceStatus::Verified {
-            continue;
-        }
-        let hash = blake3::hash(&row.fingerprint);
-        let values = match bytes_to_u32s(row.fingerprint) {
-            Ok(values) => values,
-            Err(error) => {
-                log::warn!(
-                    "Skipping the fingerprint of {} in comparison: {error}",
-                    file.id
-                );
+        let mut fps = batch_current_fingerprints(db, chunk).await?;
+        for file in chunk {
+            if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(None);
+            }
+            let Some(row) = fps.remove(&file.source_uuid) else {
+                continue;
+            };
+            if fingerprint_status(&row, file) != SourceStatus::Verified {
                 continue;
             }
-        };
-        tracks.push(ComparedTrack {
-            source_uuid: file.source_uuid,
-            fingerprint: hash,
-        });
-        fingerprints.push(values);
+            let hash = blake3::hash(&row.fingerprint);
+            let values = match bytes_to_u32s(row.fingerprint) {
+                Ok(values) => values,
+                Err(error) => {
+                    log::warn!(
+                        "Skipping the fingerprint of {} in comparison: {error}",
+                        file.id
+                    );
+                    continue;
+                }
+            };
+            tracks.push(ComparedTrack {
+                source_uuid: file.source_uuid.clone(),
+                fingerprint: hash,
+            });
+            fingerprints.push(values);
+        }
     }
     let token = cancel_token.cloned();
     let groups = task::spawn_blocking(move || {
@@ -369,29 +461,65 @@ async fn unchanged_group_files<C: ConnectionTrait>(
     group: &[usize],
     cancel_token: Option<&CancellationToken>,
 ) -> Result<Option<Vec<media_files::Model>>> {
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(None);
+    }
+    if group.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+
+    let mut unique_uuids: Vec<String> = Vec::with_capacity(group.len());
+    let mut seen_uuids: HashSet<&str> = HashSet::with_capacity(group.len());
+    for &index in group {
+        let uuid = tracks[index].source_uuid.as_str();
+        if seen_uuids.insert(uuid) {
+            unique_uuids.push(uuid.to_owned());
+        }
+    }
+
+    let mut files_by_uuid: HashMap<String, media_files::Model> =
+        HashMap::with_capacity(unique_uuids.len());
+    for chunk in unique_uuids.chunks(FINGERPRINT_CHUNK_SIZE) {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(None);
+        }
+        let rows = MediaFiles::find()
+            .filter(media_files::Column::SourceUuid.is_in(chunk.iter().cloned()))
+            .all(db)
+            .await?;
+        for file in rows {
+            files_by_uuid.insert(file.source_uuid.clone(), file);
+        }
+    }
+
     let mut files = Vec::with_capacity(group.len());
     for &index in group {
+        let Some(file) = files_by_uuid.get(&tracks[index].source_uuid) else {
+            return Ok(None);
+        };
+        files.push(file.clone());
+    }
+
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(None);
+    }
+
+    let fps = batch_current_fingerprints(db, &files).await?;
+    for (&index, file) in group.iter().zip(&files) {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return Ok(None);
         }
         let track = &tracks[index];
-        let Some(file) = MediaFiles::find()
-            .filter(media_files::Column::SourceUuid.eq(track.source_uuid.clone()))
-            .one(db)
-            .await?
-        else {
+        let Some(row) = fps.get(&file.source_uuid) else {
             return Ok(None);
         };
-        let Some(row) = current_fingerprint(db, &file).await? else {
-            return Ok(None);
-        };
-        if fingerprint_status(&row, &file) != SourceStatus::Verified
+        if fingerprint_status(row, file) != SourceStatus::Verified
             || blake3::hash(&row.fingerprint) != track.fingerprint
         {
             return Ok(None);
         }
-        files.push(file);
     }
+
     Ok(Some(files))
 }
 

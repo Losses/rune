@@ -4,12 +4,12 @@
 //! Android. An item the platform draws none for keeps its type icon.
 
 use std::path::Path;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 use anyhow::Result;
 use fsio::FsIo;
 use image::DynamicImage;
+use tokio::sync::Semaphore;
 use tokio::task;
 
 use crate::location::{Location, Root};
@@ -44,6 +44,7 @@ pub struct ThumbnailSize(pub u32);
 pub struct Thumbnailer {
     #[cfg(target_os = "linux")]
     freedesktop: Arc<freedesktop::Freedesktop>,
+    limiter: Arc<Semaphore>,
 }
 
 impl Default for Thumbnailer {
@@ -54,9 +55,14 @@ impl Default for Thumbnailer {
 
 impl Thumbnailer {
     pub fn new() -> Self {
+        let permits = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(4);
         Self {
             #[cfg(target_os = "linux")]
             freedesktop: Arc::new(freedesktop::Freedesktop::new()),
+            limiter: Arc::new(Semaphore::new(permits)),
         }
     }
 
@@ -69,6 +75,11 @@ impl Thumbnailer {
         location: &Location,
         size: ThumbnailSize,
     ) -> Result<Option<Thumbnail>> {
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!("thumbnail limiter closed: {e}"))?;
         match &location.root {
             Root::FileSystem => {
                 let thumbnailer = self.clone();

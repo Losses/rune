@@ -1,9 +1,9 @@
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use fsio::FsIo;
-use futures::future::join_all;
 use log::info;
 use paste::paste;
 use rust_decimal::prelude::FromPrimitive;
@@ -11,7 +11,8 @@ use rust_decimal::prelude::ToPrimitive;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Condition, Expr};
 use sea_orm::{
-    ActiveValue, ExprTrait, JoinType, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
+    ActiveValue, ConnectionTrait, ExprTrait, JoinType, QueryOrder, QuerySelect, QueryTrait,
+    TransactionTrait,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use seq_macro::seq;
@@ -685,30 +686,51 @@ pub async fn get_percentile_analysis_result(
     ]}))
     .collect();
 
-    let total_files = get_analyze_count(main_db).await? as usize;
+    let stmt = media_analysis::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis::Relation::MediaFiles.def(),
+        )
+        .filter(current_analysis_condition())
+        .select_only()
+        .columns(columns)
+        .build(main_db.get_database_backend());
 
-    let futures = columns
-        .iter()
-        .map(|column| get_percentile(main_db, total_files, *column, percentile));
-
-    let percentiles = join_all(futures).await;
-
-    let mut virtual_point = Vec::new();
-    for percentile in percentiles {
-        virtual_point.push(percentile.with_context(|| "Unable to calculate percentiles")?);
+    let rows = main_db.query_all_raw(stmt).await?;
+    let n = rows.len();
+    if n == 0 {
+        return Ok([0.0; 61]);
     }
 
-    if virtual_point.len() != 61 {
-        bail!(
-            "Failed to convert virtual_point to array: incorrect length (got {}, expected {})",
-            virtual_point.len(),
-            61
-        );
+    let index = (percentile * (n as f64 - 1.0)).round() as usize;
+    if index >= n {
+        return Ok([0.0; 61]);
     }
 
-    let virtual_point: [f32; 61] = virtual_point
-        .try_into()
-        .expect("Length checked above, this should never fail");
+    let mut buckets: [Vec<Option<f64>>; 61] = std::array::from_fn(|_| Vec::with_capacity(n));
+    for row in &rows {
+        for (i, col) in buckets.iter_mut().enumerate() {
+            let value = row
+                .try_get_by_index::<Option<f64>>(i)
+                .or_else(|_| {
+                    row.try_get_by_index::<Option<Decimal>>(i)
+                        .map(|d| d.and_then(|v| v.to_f64()))
+                })
+                .with_context(|| format!("Unable to decode analysis column {i}"))?;
+            col.push(value);
+        }
+    }
+
+    let mut virtual_point = [0.0f32; 61];
+    for (col_idx, col) in buckets.iter_mut().enumerate() {
+        let (_, nth, _) = col.select_nth_unstable_by(index, |a, b| match (a, b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => x.total_cmp(y),
+        });
+        virtual_point[col_idx] = nth.unwrap_or(0.0) as f32;
+    }
 
     Ok(virtual_point)
 }

@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Once;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Once};
 
 use analysis::analysis::{NormalizedAnalysisResult, analyze_audio, normalize_analysis_result};
 use anyhow::{Context, Result, ensure};
@@ -625,16 +625,19 @@ where
             continue;
         }
 
-        let predictions: Result<Vec<_>> = work_items
-            .into_par_iter()
-            .map(
-                |(file_id, content_hash, content_size, source_uuid, rune_61)| {
-                    let pred = predict_semantic_tone_from_rune_61(&rune_61, model, vocab)?;
-                    Ok((file_id, content_hash, content_size, source_uuid, pred))
-                },
-            )
-            .collect();
-        let predictions = predictions?;
+        let predictions = tokio::task::spawn_blocking(move || {
+            work_items
+                .into_par_iter()
+                .map(
+                    |(file_id, content_hash, content_size, source_uuid, rune_61)| {
+                        let pred = predict_semantic_tone_from_rune_61(&rune_61, model, vocab)?;
+                        Ok((file_id, content_hash, content_size, source_uuid, pred))
+                    },
+                )
+                .collect::<Result<Vec<_>>>()
+        })
+        .await
+        .context("Semantic Tone backfill worker panicked")??;
 
         if cancel_token
             .as_ref()
@@ -704,18 +707,32 @@ pub async fn analyze_library_semantic_tone(
     lib_path: &Path,
     model_path: &Path,
 ) -> Result<SemanticToneAnalyzeSummary> {
-    let model = SemanticToneStudentModel::load_from_file(model_path, true)
-        .map_err(|e| anyhow::anyhow!("Failed to load RNST0001 model: {e}"))?;
-    let vocab = SemanticToneVocab::load_for_model(model_path)
-        .map_err(|e| anyhow::anyhow!("Failed to load Semantic Tone vocab: {e}"))?;
+    let model = Arc::new(
+        SemanticToneStudentModel::load_from_file(model_path, true)
+            .map_err(|e| anyhow::anyhow!("Failed to load RNST0001 model: {e}"))?,
+    );
+    let vocab = Arc::new(
+        SemanticToneVocab::load_for_model(model_path)
+            .map_err(|e| anyhow::anyhow!("Failed to load Semantic Tone vocab: {e}"))?,
+    );
 
     let files = list_files_pending_semantic_tone(main_db, &model.sha256).await?;
     let mut analyzed = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
+    enum FileAnalyzeOutcome {
+        Ready(SemanticToneFilePrediction),
+        Skipped,
+        Failed,
+    }
+
+    const TXN_BATCH_SIZE: usize = 64;
+    let mut pending_writes: Vec<(i32, String, i64, String, SemanticToneFilePrediction)> =
+        Vec::with_capacity(TXN_BATCH_SIZE);
+
     for file in files {
-        let (Some(content_hash), Some(content_size)) = (&file.content_hash, file.content_size)
+        let (Some(content_hash), Some(content_size)) = (file.content_hash, file.content_size)
         else {
             skipped += 1;
             continue;
@@ -731,60 +748,108 @@ pub async fn analyze_library_semantic_tone(
         } else {
             lib_path.join(rel_dir).join(&file.file_name)
         };
-        if !full_path.is_file() {
-            skipped += 1;
-            continue;
-        }
-        let Ok(meta_before) = fs::metadata(&full_path) else {
-            skipped += 1;
-            continue;
-        };
-        if meta_before.len() as i64 != content_size {
-            skipped += 1;
-            continue;
-        }
 
-        match analyze_file_semantic_tone_with_vocab(fsio, &full_path, &model, &vocab) {
-            Ok(prediction) => {
-                // Verify the local file size & modified time did not change during analysis.
-                let Ok(meta_after) = fs::metadata(&full_path) else {
-                    skipped += 1;
-                    continue;
-                };
-                if meta_after.len() as i64 != content_size
-                    || meta_after.modified().ok() != meta_before.modified().ok()
-                {
-                    skipped += 1;
-                    continue;
+        let fsio_cloned = fsio.clone();
+        let model_arc = Arc::clone(&model);
+        let vocab_arc = Arc::clone(&vocab);
+        let outcome = tokio::task::spawn_blocking(move || {
+            if !full_path.is_file() {
+                return FileAnalyzeOutcome::Skipped;
+            }
+            let Ok(meta_before) = fs::metadata(&full_path) else {
+                return FileAnalyzeOutcome::Skipped;
+            };
+            if meta_before.len() as i64 != content_size {
+                return FileAnalyzeOutcome::Skipped;
+            }
+
+            match analyze_file_semantic_tone_with_vocab(
+                &fsio_cloned,
+                &full_path,
+                &model_arc,
+                &vocab_arc,
+            ) {
+                Ok(prediction) => {
+                    // Verify the local file size & modified time did not change during analysis.
+                    let Ok(meta_after) = fs::metadata(&full_path) else {
+                        return FileAnalyzeOutcome::Skipped;
+                    };
+                    if meta_after.len() as i64 != content_size
+                        || meta_after.modified().ok() != meta_before.modified().ok()
+                    {
+                        return FileAnalyzeOutcome::Skipped;
+                    }
+                    FileAnalyzeOutcome::Ready(prediction)
                 }
+                Err(_) => FileAnalyzeOutcome::Failed,
+            }
+        })
+        .await
+        .context("Semantic Tone analysis worker panicked")?;
 
-                if upsert_semantic_tone_prediction(
-                    main_db,
+        match outcome {
+            FileAnalyzeOutcome::Ready(prediction) => {
+                pending_writes.push((
                     file.id,
                     content_hash,
                     content_size,
-                    &file.source_uuid,
-                    &model.sha256,
-                    &prediction,
-                )
-                .await?
-                {
-                    analyzed += 1;
-                } else {
-                    skipped += 1;
+                    file.source_uuid,
+                    prediction,
+                ));
+                if pending_writes.len() >= TXN_BATCH_SIZE {
+                    let txn = main_db.begin().await?;
+                    for (file_id, hash, size, source_uuid, pred) in pending_writes.drain(..) {
+                        if upsert_semantic_tone_prediction(
+                            &txn,
+                            file_id,
+                            &hash,
+                            size,
+                            &source_uuid,
+                            &model.sha256,
+                            &pred,
+                        )
+                        .await?
+                        {
+                            analyzed += 1;
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                    txn.commit().await?;
                 }
             }
-            Err(_) => {
-                failed += 1;
+            FileAnalyzeOutcome::Skipped => skipped += 1,
+            FileAnalyzeOutcome::Failed => failed += 1,
+        }
+    }
+
+    if !pending_writes.is_empty() {
+        let txn = main_db.begin().await?;
+        for (file_id, hash, size, source_uuid, pred) in pending_writes.drain(..) {
+            if upsert_semantic_tone_prediction(
+                &txn,
+                file_id,
+                &hash,
+                size,
+                &source_uuid,
+                &model.sha256,
+                &pred,
+            )
+            .await?
+            {
+                analyzed += 1;
+            } else {
+                skipped += 1;
             }
         }
+        txn.commit().await?;
     }
 
     Ok(SemanticToneAnalyzeSummary {
         analyzed,
         skipped,
         failed,
-        model_sha256: model.sha256,
+        model_sha256: model.sha256.clone(),
         input_dim: model.input_dim,
     })
 }
@@ -863,19 +928,65 @@ pub async fn recommend_semantic_tone_knn(
     k: usize,
     exclude_self: bool,
 ) -> Result<Vec<(u32, f32)>> {
-    let records = load_current_semantic_tone_records(main_db).await?;
-    let seed_rec = records
-        .iter()
-        .find(|r| r.file_id == seed_file_id)
-        .context("Seed file_id has no current Semantic Tone analysis")?;
-    let seed_model = seed_rec.model_sha256.clone();
-    let seed_dim = seed_rec.embedding.len();
+    let seed_row: Option<(String, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .filter(media_analysis_semantic_tone::Column::FileId.eq(seed_file_id))
+        .select_only()
+        .columns([
+            media_analysis_semantic_tone::Column::ModelSha256,
+            media_analysis_semantic_tone::Column::EmbeddingDim,
+            media_analysis_semantic_tone::Column::EmbeddingBlob,
+        ])
+        .into_tuple::<(String, i32, Vec<u8>)>()
+        .one(main_db)
+        .await?;
 
-    let items: Vec<(u32, Vec<f32>)> = records
-        .into_iter()
-        .filter(|r| r.model_sha256 == seed_model && r.embedding.len() == seed_dim)
-        .filter_map(|r| u32::try_from(r.file_id).ok().map(|id| (id, r.embedding)))
-        .collect();
+    let (seed_model, seed_dim_i32, seed_blob) =
+        seed_row.context("Seed file_id has no current Semantic Tone analysis")?;
+    let seed_embedding =
+        unpack_f32_blob(&seed_blob, Some(usize::try_from(seed_dim_i32).unwrap_or(0)))
+            .map_err(|_| anyhow::anyhow!("Seed file_id has no current Semantic Tone analysis"))?;
+    let seed_dim = seed_embedding.len();
+
+    let rows: Vec<(i32, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(&seed_model))
+        .filter(media_analysis_semantic_tone::Column::EmbeddingDim.eq(seed_dim_i32))
+        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+        .select_only()
+        .columns([
+            media_analysis_semantic_tone::Column::FileId,
+            media_analysis_semantic_tone::Column::EmbeddingDim,
+            media_analysis_semantic_tone::Column::EmbeddingBlob,
+        ])
+        .into_tuple::<(i32, i32, Vec<u8>)>()
+        .all(main_db)
+        .await?;
+
+    let mut items: Vec<(u32, Vec<f32>)> = Vec::with_capacity(rows.len());
+    for (file_id, embedding_dim, embedding_blob) in rows {
+        let Ok(embedding) = unpack_f32_blob(
+            &embedding_blob,
+            Some(usize::try_from(embedding_dim).unwrap_or(0)),
+        ) else {
+            continue;
+        };
+        if embedding.len() != seed_dim {
+            continue;
+        }
+        if let Ok(id) = u32::try_from(file_id) {
+            items.push((id, embedding));
+        }
+    }
+
     let knn = CalibratedKnn::new_with_dim(seed_dim, items);
     let seed = u32::try_from(seed_file_id).context("Invalid seed_file_id")?;
     knn.nearest_by_id(seed, k, exclude_self)

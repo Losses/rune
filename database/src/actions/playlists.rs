@@ -1,5 +1,5 @@
 use crate::error::ExpectedError;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -199,22 +199,62 @@ async fn resolve_m3u8<E>(main_db: &E, lines: &[String]) -> Result<PlaylistImport
 where
     E: DatabaseExecutor + sea_orm::ConnectionTrait,
 {
+    Ok(resolve_m3u8_with_models(main_db, lines).await?.0)
+}
+
+async fn resolve_m3u8_with_models<E>(
+    main_db: &E,
+    lines: &[String],
+) -> Result<(PlaylistImportResult, HashMap<i32, media_files::Model>)>
+where
+    E: DatabaseExecutor + sea_orm::ConnectionTrait,
+{
     let mut matched_ids = Vec::new();
     let mut unmatched_paths = Vec::new();
     let mut ambiguous_paths = Vec::new();
-    for line in lines {
-        // Convert the line into a PathBuf object
-        let path = PathBuf::from(line);
-        // Extract the file name from the path, if possible
-        let file_name = path.file_name().and_then(|n| n.to_str()).map(String::from);
+    let mut matched_files: HashMap<i32, media_files::Model> = HashMap::new();
 
+    let parsed_lines: Vec<(PathBuf, Option<String>)> = lines
+        .iter()
+        .map(|line| {
+            let path = PathBuf::from(line);
+            let file_name = path.file_name().and_then(|n| n.to_str()).map(String::from);
+            (path, file_name)
+        })
+        .collect();
+
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut unique_names: Vec<String> = Vec::new();
+    for (_, file_name) in &parsed_lines {
+        if let Some(name) = file_name
+            && seen_names.insert(name.clone())
+        {
+            unique_names.push(name.clone());
+        }
+    }
+
+    let mut files_by_name: HashMap<String, Vec<media_files::Model>> = HashMap::new();
+    const CHUNK_SIZE: usize = 500;
+    for chunk in unique_names.chunks(CHUNK_SIZE) {
+        let rows = media_files::Entity::find()
+            .filter(media_files::Column::FileName.is_in(chunk.iter().cloned()))
+            .all(main_db)
+            .await?;
+        for row in rows {
+            files_by_name
+                .entry(row.file_name.clone())
+                .or_default()
+                .push(row);
+        }
+    }
+
+    for (line, (path, file_name)) in lines.iter().zip(parsed_lines) {
         // If a file name was successfully extracted
         if let Some(file_name) = file_name {
-            // Query the database for files with the same file name
-            let matching_files = media_files::Entity::find()
-                .filter(media_files::Column::FileName.eq(file_name.clone()))
-                .all(main_db)
-                .await?;
+            let matching_files = files_by_name
+                .get(&file_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             // Handle different cases based on the number of matching files found
             match matching_files.len() {
@@ -224,7 +264,9 @@ where
                 }
                 1 => {
                     // Exactly one matching file found, add its ID to matched_ids
-                    matched_ids.push(matching_files[0].id);
+                    let file = &matching_files[0];
+                    matched_ids.push(file.id);
+                    matched_files.entry(file.id).or_insert_with(|| file.clone());
                 }
                 _ => {
                     // More than one matching file found, need to disambiguate using directory paths
@@ -241,7 +283,7 @@ where
 
                     // Prepare a vector of tuples containing each file and its directory components
                     let mut matches_with_paths: Vec<_> = matching_files
-                        .into_iter()
+                        .iter()
                         .map(|file| {
                             let file_path = PathBuf::from(&file.directory);
                             let mut components: Vec<String> = file_path
@@ -273,7 +315,9 @@ where
 
                         // If only one match is left, add its ID to matched_ids and break
                         if matches_with_paths.len() == 1 {
-                            matched_ids.push(matches_with_paths[0].0.id);
+                            let file = matches_with_paths[0].0;
+                            matched_ids.push(file.id);
+                            matched_files.entry(file.id).or_insert_with(|| file.clone());
                             matched = true;
                             break;
                         }
@@ -288,6 +332,7 @@ where
                             matches_with_paths.into_iter().max_by_key(|(f, _)| f.id)
                         {
                             matched_ids.push(file.id);
+                            matched_files.entry(file.id).or_insert_with(|| file.clone());
                         } else {
                             unmatched_paths.push(line.to_string());
                         }
@@ -301,11 +346,14 @@ where
     }
 
     // Return the result containing matched file IDs and unmatched paths
-    Ok(PlaylistImportResult {
-        matched_ids,
-        unmatched_paths,
-        ambiguous_paths,
-    })
+    Ok((
+        PlaylistImportResult {
+            matched_ids,
+            unmatched_paths,
+            ambiguous_paths,
+        },
+        matched_files,
+    ))
 }
 
 async fn create_on(
@@ -563,13 +611,12 @@ async fn import_on(
     parent: &playlists::Model,
     lines: &[String],
 ) -> Result<PlaylistImportResult> {
-    let result = resolve_m3u8(tx, lines).await?;
+    let (result, matched_files) = resolve_m3u8_with_models(tx, lines).await?;
     for (position, id) in result.matched_ids.iter().enumerate() {
-        let file = media_files::Entity::find_by_id(*id)
-            .one(tx)
-            .await?
+        let file = matched_files
+            .get(id)
             .ok_or(ExpectedError::NotFound { what: "file" })?;
-        add_on(tx, store, parent, &file, i32::try_from(position)?).await?;
+        add_on(tx, store, parent, file, i32::try_from(position)?).await?;
     }
     Ok(result)
 }

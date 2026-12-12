@@ -191,27 +191,26 @@ pub async fn search_for(
             continue;
         }
 
-        let top_docs = search_index::Entity::find()
+        let entry_type = collection_type.to_string();
+        let escaped_type = entry_type.replace('"', "\"\"");
+        let combined_match = format!("doc : ({expression}) AND entry_type : \"{escaped_type}\"");
+
+        let top_keys = search_index::Entity::find()
             .select_only()
-            .columns([
-                search_index::Column::Key,
-                search_index::Column::EntryType,
-                search_index::Column::Doc,
-            ])
+            .column(search_index::Column::Key)
             .filter(
-                Expr::col(search_index::Column::Doc)
-                    .binary(BinOper::Custom("MATCH"), expression.clone()),
+                Expr::col(Alias::new("search_index"))
+                    .binary(BinOper::Custom("MATCH"), combined_match),
             )
-            .filter(search_index::Column::EntryType.eq(collection_type.to_string()))
+            .filter(search_index::Column::EntryType.eq(&entry_type))
             .order_by(Expr::col(Alias::new("rank")), Order::Asc)
             .limit(n.saturating_mul(2) as u64)
-            .into_model::<SearchResult>()
+            .into_tuple::<String>()
             .all(main_db)
             .await?;
 
-        for item in top_docs {
-            let id = item.key.parse::<i64>();
-            if let Ok(id) = id {
+        for key in top_keys {
+            if let Ok(id) = key.parse::<i64>() {
                 results.entry(collection_type.clone()).or_default().push(id);
             } else {
                 warn!("Invalid document ID found!");

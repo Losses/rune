@@ -490,24 +490,41 @@ pub async fn release_obsolete_reservations(db: &DatabaseConnection) -> Result<()
         if jobs.is_empty() {
             return Ok(());
         }
-        for job in jobs {
-            after = job.id.clone();
-            let tx = db.begin().await?;
-            let file = media_files::Entity::find()
-                .filter(media_files::Column::SourceUuid.eq(&job.file_uuid))
-                .one(&tx)
+        after = jobs.last().unwrap().id.clone();
+
+        let tx = db.begin().await?;
+        let file_uuids: Vec<String> = jobs
+            .iter()
+            .map(|job| job.file_uuid.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let files: HashMap<String, media_files::Model> = media_files::Entity::find()
+            .filter(media_files::Column::SourceUuid.is_in(file_uuids))
+            .all(&tx)
+            .await?
+            .into_iter()
+            .map(|file| (file.source_uuid.clone(), file))
+            .collect();
+
+        let obsolete_ids: Vec<String> = jobs
+            .into_iter()
+            .filter(|job| {
+                !files.get(&job.file_uuid).is_some_and(|file| {
+                    file.content_hash.as_deref() == Some(job.digest.as_str())
+                        && file.content_size == Some(job.size)
+                })
+            })
+            .map(|job| job.id)
+            .collect();
+
+        if !obsolete_ids.is_empty() {
+            sync_download_jobs::Entity::delete_many()
+                .filter(sync_download_jobs::Column::Id.is_in(obsolete_ids))
+                .exec(&tx)
                 .await?;
-            let current = file.is_some_and(|file| {
-                file.content_hash.as_deref() == Some(job.digest.as_str())
-                    && file.content_size == Some(job.size)
-            });
-            if !current {
-                sync_download_jobs::Entity::delete_by_id(job.id)
-                    .exec(&tx)
-                    .await?;
-            }
-            tx.commit().await?;
         }
+        tx.commit().await?;
     }
 }
 

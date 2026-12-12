@@ -6,14 +6,14 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use sea_orm::{ColumnTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
-use semantic_tone::{CalibratedKnn, l2_normalize};
+use sea_orm::{
+    ColumnTrait, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
+};
+use semantic_tone::{CalibratedKnn, l2_normalize, unpack_f32_blob};
 
 use crate::actions::analysis::{current_analysis_condition, get_centralized_analysis_result};
 use crate::actions::recommendation::get_recommendation_by_parameter;
-use crate::actions::semantic_tone::{
-    current_semantic_tone_condition, load_current_semantic_tone_records,
-};
+use crate::actions::semantic_tone::current_semantic_tone_condition;
 use crate::connection::{MainDbConnection, RecommendationDbConnection};
 use crate::entities::{audio_artists, media_analysis, media_analysis_semantic_tone, media_files};
 
@@ -110,29 +110,58 @@ pub async fn semantic_anchored_ranking(
         return Ok(None);
     }
 
-    let records = load_current_semantic_tone_records(main_db).await?;
-    if records.is_empty() {
-        return Ok(None);
+    let mut unique_seeds: Vec<i32> = Vec::with_capacity(seed_file_ids.len());
+    let mut seen_seed_ids: HashSet<i32> = HashSet::with_capacity(seed_file_ids.len());
+    for &id in seed_file_ids {
+        if seen_seed_ids.insert(id) {
+            unique_seeds.push(id);
+        }
     }
 
-    let by_id: HashMap<i32, usize> = records
-        .iter()
-        .enumerate()
-        .map(|(idx, rec)| (rec.file_id, idx))
-        .collect();
+    let mut seed_by_id: HashMap<i32, (String, i32, Vec<f32>)> =
+        HashMap::with_capacity(unique_seeds.len());
+    const SEED_CHUNK_SIZE: usize = 500;
+    for chunk in unique_seeds.chunks(SEED_CHUNK_SIZE) {
+        let rows: Vec<(i32, String, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
+            .join(
+                JoinType::InnerJoin,
+                media_analysis_semantic_tone::Relation::MediaFiles.def(),
+            )
+            .filter(current_semantic_tone_condition())
+            .filter(media_analysis_semantic_tone::Column::FileId.is_in(chunk.iter().copied()))
+            .select_only()
+            .columns([
+                media_analysis_semantic_tone::Column::FileId,
+                media_analysis_semantic_tone::Column::ModelSha256,
+                media_analysis_semantic_tone::Column::EmbeddingDim,
+                media_analysis_semantic_tone::Column::EmbeddingBlob,
+            ])
+            .into_tuple::<(i32, String, i32, Vec<u8>)>()
+            .all(main_db)
+            .await?;
+
+        for (file_id, model_sha256, embedding_dim, embedding_blob) in rows {
+            let Ok(embedding) = unpack_f32_blob(
+                &embedding_blob,
+                Some(usize::try_from(embedding_dim).unwrap_or(0)),
+            ) else {
+                continue;
+            };
+            seed_by_id.insert(file_id, (model_sha256, embedding_dim, embedding));
+        }
+    }
 
     let first_seed = seed_file_ids
         .iter()
-        .filter_map(|id| by_id.get(id).copied())
-        .map(|idx| &records[idx])
-        .find(|rec| !rec.embedding.is_empty());
+        .filter_map(|id| seed_by_id.get(id))
+        .find(|(_, _, embedding)| !embedding.is_empty());
 
-    let Some(first_seed) = first_seed else {
+    let Some((seed_model, seed_dim_i32, first_emb)) = first_seed else {
         return Ok(None);
     };
-
-    let seed_model = first_seed.model_sha256.clone();
-    let seed_dim = first_seed.embedding.len();
+    let seed_model = seed_model.clone();
+    let seed_dim_i32 = *seed_dim_i32;
+    let seed_dim = first_emb.len();
 
     let mut anchor_sum = vec![0.0_f32; seed_dim];
     let mut seed_count = 0usize;
@@ -141,14 +170,13 @@ pub async fn semantic_anchored_ranking(
         if !seen_seeds.insert(seed_id) {
             continue;
         }
-        let Some(&idx) = by_id.get(&seed_id) else {
+        let Some((model_sha256, _, embedding)) = seed_by_id.get(&seed_id) else {
             continue;
         };
-        let rec = &records[idx];
-        if rec.model_sha256 != seed_model || rec.embedding.len() != seed_dim {
+        if model_sha256 != &seed_model || embedding.len() != seed_dim {
             continue;
         }
-        let unit = l2_normalize(&rec.embedding);
+        let unit = l2_normalize(embedding);
         for (acc, val) in anchor_sum.iter_mut().zip(unit) {
             *acc += val;
         }
@@ -160,11 +188,40 @@ pub async fn semantic_anchored_ranking(
     }
 
     let anchor = l2_normalize(&anchor_sum);
-    let items: Vec<(u32, Vec<f32>)> = records
-        .into_iter()
-        .filter(|r| r.model_sha256 == seed_model && r.embedding.len() == seed_dim)
-        .filter_map(|r| u32::try_from(r.file_id).ok().map(|id| (id, r.embedding)))
-        .collect();
+    let candidate_rows: Vec<(i32, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(&seed_model))
+        .filter(media_analysis_semantic_tone::Column::EmbeddingDim.eq(seed_dim_i32))
+        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+        .select_only()
+        .columns([
+            media_analysis_semantic_tone::Column::FileId,
+            media_analysis_semantic_tone::Column::EmbeddingDim,
+            media_analysis_semantic_tone::Column::EmbeddingBlob,
+        ])
+        .into_tuple::<(i32, i32, Vec<u8>)>()
+        .all(main_db)
+        .await?;
+
+    let mut items: Vec<(u32, Vec<f32>)> = Vec::with_capacity(candidate_rows.len());
+    for (file_id, embedding_dim, embedding_blob) in candidate_rows {
+        let Ok(embedding) = unpack_f32_blob(
+            &embedding_blob,
+            Some(usize::try_from(embedding_dim).unwrap_or(0)),
+        ) else {
+            continue;
+        };
+        if embedding.len() != seed_dim {
+            continue;
+        }
+        if let Ok(id) = u32::try_from(file_id) {
+            items.push((id, embedding));
+        }
+    }
 
     let knn = CalibratedKnn::new_with_dim(seed_dim, items);
     if knn.is_empty() {
@@ -384,6 +441,53 @@ pub fn select_roaming_candidates(
     selected
 }
 
+fn try_select_strict_fresh(
+    ranked_prefix: &[i32],
+    recent_set: &HashSet<i32>,
+    initial_artist_history: &[Vec<String>],
+    artist_map: &HashMap<i32, Vec<String>>,
+    artist_spacing: usize,
+    limit: usize,
+) -> Option<Vec<i32>> {
+    let mut seen = HashSet::with_capacity(ranked_prefix.len());
+    let mut fresh = Vec::with_capacity(ranked_prefix.len());
+    for &id in ranked_prefix {
+        if seen.insert(id) && !recent_set.contains(&id) {
+            fresh.push(id);
+        }
+    }
+    if fresh.len() < limit {
+        return None;
+    }
+
+    let mut used = vec![false; fresh.len()];
+    let mut artist_history = initial_artist_history.to_vec();
+    let mut selected = Vec::with_capacity(limit);
+    let empty: Vec<String> = Vec::new();
+
+    while selected.len() < limit {
+        let window_start = artist_history.len().saturating_sub(artist_spacing);
+        let window: Vec<&[String]> = artist_history[window_start..]
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+
+        let (idx, &file_id) = fresh.iter().enumerate().find(|(idx, file_id)| {
+            if used[*idx] {
+                return false;
+            }
+            let artists = artist_map.get(file_id).unwrap_or(&empty);
+            !artists_collide(artists, &window)
+        })?;
+
+        used[idx] = true;
+        selected.push(file_id);
+        artist_history.push(artist_map.get(&file_id).cloned().unwrap_or_default());
+    }
+
+    Some(selected)
+}
+
 /// Run anchored similarity roaming from `seed_file_ids` using `options`.
 pub async fn roam_from_anchor(
     main_db: &MainDbConnection,
@@ -446,28 +550,77 @@ pub async fn roam_from_anchor(
         });
     }
 
-    let artist_map = if options.artist_spacing > 0 {
-        let mut ids_to_load = Vec::with_capacity(ranked_candidates.len() + recent_track_ids.len());
-        ids_to_load.extend_from_slice(&ranked_candidates);
-        ids_to_load.extend_from_slice(recent_track_ids);
-        load_track_artist_map(main_db, &ids_to_load).await?
-    } else {
-        HashMap::new()
-    };
+    if options.artist_spacing == 0 {
+        let file_ids = select_roaming_candidates(
+            &ranked_candidates,
+            recent_track_ids,
+            &HashMap::new(),
+            0,
+            limit,
+            true,
+        );
+        return Ok(RoamingResult {
+            file_ids,
+            effective_engine,
+        });
+    }
 
-    let file_ids = select_roaming_candidates(
-        &ranked_candidates,
-        recent_track_ids,
-        &artist_map,
-        options.artist_spacing,
-        limit,
-        true,
-    );
+    let recent_set: HashSet<i32> = recent_track_ids.iter().copied().collect();
+    let tail_start = recent_track_ids
+        .len()
+        .saturating_sub(options.artist_spacing);
+    let recent_tail = &recent_track_ids[tail_start..];
 
-    Ok(RoamingResult {
-        file_ids,
-        effective_engine,
-    })
+    let mut window_end = limit
+        .saturating_mul(4)
+        .max(200)
+        .min(ranked_candidates.len());
+
+    let mut initial_ids = Vec::with_capacity(window_end + recent_tail.len());
+    initial_ids.extend_from_slice(&ranked_candidates[..window_end]);
+    initial_ids.extend_from_slice(recent_tail);
+    let mut artist_map = load_track_artist_map(main_db, &initial_ids).await?;
+
+    let initial_artist_history: Vec<Vec<String>> = recent_tail
+        .iter()
+        .map(|id| artist_map.get(id).cloned().unwrap_or_default())
+        .collect();
+
+    loop {
+        if window_end == ranked_candidates.len() {
+            let file_ids = select_roaming_candidates(
+                &ranked_candidates,
+                recent_track_ids,
+                &artist_map,
+                options.artist_spacing,
+                limit,
+                true,
+            );
+            return Ok(RoamingResult {
+                file_ids,
+                effective_engine,
+            });
+        }
+
+        if let Some(file_ids) = try_select_strict_fresh(
+            &ranked_candidates[..window_end],
+            &recent_set,
+            &initial_artist_history,
+            &artist_map,
+            options.artist_spacing,
+            limit,
+        ) {
+            return Ok(RoamingResult {
+                file_ids,
+                effective_engine,
+            });
+        }
+
+        let prev_end = window_end;
+        window_end = window_end.saturating_mul(2).min(ranked_candidates.len());
+        let more = load_track_artist_map(main_db, &ranked_candidates[prev_end..window_end]).await?;
+        artist_map.extend(more);
+    }
 }
 
 #[cfg(test)]

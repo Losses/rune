@@ -29,9 +29,9 @@ use crate::actions::analysis::{
 };
 use crate::connection::{MainDbConnection, RecommendationDbConnection};
 use crate::entities::{
-    audio_artists, genres, media_analysis, media_file_fingerprint, media_file_genres,
-    media_file_likes, media_file_playlists, media_file_stats, media_files, mix_queries, mixes,
-    playlists, track_album_sources,
+    audio_artists, genres, media_analysis, media_analysis_semantic_tone, media_file_fingerprint,
+    media_file_genres, media_file_likes, media_file_playlists, media_file_stats, media_files,
+    mix_queries, mixes, playlists, track_album_sources,
 };
 
 use super::resolved_metadata::{column, nocase};
@@ -45,7 +45,7 @@ use super::recommendation::get_recommendation_by_parameter;
 use super::roaming::{
     RoamingEngine, RoamingOptions, has_current_semantic_tone_analysis, roam_from_anchor,
 };
-use super::semantic_tone::load_current_semantic_tone_records;
+use super::semantic_tone::current_semantic_tone_condition;
 use super::utils::CollectionDefinition;
 use semantic_tone::dsl::SEMANTIC_TONE_CHANNELS;
 use std::cmp;
@@ -155,20 +155,32 @@ pub async fn count_station_matching_tracks(
         .map(|spec| (spec.slug, 0usize))
         .collect();
 
-    let records = load_current_semantic_tone_records(main_db).await?;
-    for rec in records {
+    let mut query = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_semantic_tone_condition())
+        .select_only();
+
+    for spec in &SEMANTIC_TONE_CHANNELS {
+        query = query.expr_as(
+            Expr::cust_with_values(
+                format!(
+                    "COALESCE(SUM(CASE WHEN json_valid(\"media_analysis_semantic_tone\".\"channels_json\") AND COALESCE(CAST(json_extract(\"media_analysis_semantic_tone\".\"channels_json\", '$.{}') AS REAL), 0.0) >= ? THEN 1 ELSE 0 END), 0)",
+                    spec.slug
+                ),
+                [sea_orm::Value::from(spec.threshold)],
+            ),
+            spec.slug,
+        );
+    }
+
+    let stmt = query.build(main_db.get_database_backend());
+    if let Some(row) = main_db.query_one_raw(stmt).await? {
         for spec in &SEMANTIC_TONE_CHANNELS {
-            let score = rec
-                .channels
-                .get(spec.slug)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            if score >= spec.threshold
-                && let Some(count) = counts.get_mut(spec.slug)
-            {
-                *count += 1;
-            }
+            let count: i64 = row.try_get("", spec.slug).unwrap_or(0);
+            counts.insert(spec.slug, usize::try_from(count).unwrap_or(0));
         }
     }
     Ok(counts)
@@ -269,7 +281,11 @@ pub async fn visible_mix_group_summaries(
     options: MixVisibilityOptions,
 ) -> Result<Vec<(String, i64)>> {
     let all_mixes = mixes::Entity::find().all(main_db).await?;
-    let station_counts = count_station_matching_tracks(main_db).await?;
+    let station_counts = if options.show_semantic_stations && options.hide_sparse_stations {
+        count_station_matching_tracks(main_db).await?
+    } else {
+        HashMap::new()
+    };
 
     let mut counts_by_group: HashMap<String, i64> = HashMap::new();
     for mix in all_mixes {

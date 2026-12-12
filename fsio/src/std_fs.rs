@@ -65,7 +65,11 @@ fn list_details(dir: &Path) -> Result<Vec<DirEntryDetails>, FileIoError> {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        let target = std_fs::metadata(&path).ok();
+        let target = if own.file_type().is_symlink() {
+            std_fs::metadata(&path).ok()
+        } else {
+            None
+        };
         let shown = target.as_ref().unwrap_or(&own);
         let kind = if shown.is_dir() {
             EntryKind::Directory

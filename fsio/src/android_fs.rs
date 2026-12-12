@@ -393,6 +393,13 @@ impl AndroidFsIo {
         let db = Connection::open(&sqlite_path).map_err(|e| {
             FileIoError::Database(format!("{} (path {})", e, sqlite_path.display()))
         })?;
+        db.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4096;
+             PRAGMA synchronous = NORMAL;",
+        )
+        .map_err(|e| FileIoError::Database(e.to_string()))?;
 
         // Schema v2 caches entry metadata (filename/is_dir/size) so listings
         // don't need a provider IPC per entry. Old caches lack these columns;
@@ -419,6 +426,11 @@ impl AndroidFsIo {
                 is_dir INTEGER NOT NULL,
                 size INTEGER NOT NULL
             )",
+            [],
+        )
+        .map_err(|e| FileIoError::Database(e.to_string()))?;
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fs_cache_parent ON fs_cache(parent)",
             [],
         )
         .map_err(|e| FileIoError::Database(e.to_string()))?;
@@ -831,8 +843,8 @@ impl FileIo for AndroidFsIo {
         let conn = self.db.lock().unwrap();
         let path_str = path.to_str().unwrap();
         conn.execute(
-            "DELETE FROM fs_cache WHERE path = ?1 OR path LIKE ?2",
-            params![path_str, format!("{path_str}/%")],
+            "DELETE FROM fs_cache WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            params![path_str, format!("{path_str}/"), format!("{path_str}0")],
         )
         .map_err(|e| FileIoError::Database(e.to_string()))?;
         Ok(())
@@ -877,11 +889,14 @@ impl FileIo for AndroidFsIo {
         } else {
             let mut stmt = conn
                 .prepare(
-                    "SELECT path, filename, is_dir, size FROM fs_cache WHERE path = ?1 OR path LIKE ?2",
+                    "SELECT path, filename, is_dir, size FROM fs_cache WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
                 )
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             let rows = stmt
-                .query_map(params![path_str, format!("{path_str}/%")], &mut collect)
+                .query_map(
+                    params![path_str, format!("{path_str}/"), format!("{path_str}0")],
+                    &mut collect,
+                )
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             for node in rows {
                 if cancel.is_some_and(|token| token.is_cancelled()) {
