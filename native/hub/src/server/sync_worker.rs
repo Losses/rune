@@ -611,9 +611,11 @@ impl ShareWorkerState {
 ///
 /// With `force`, the pass pulls and pushes whatever the schedule says. The caller decides
 /// whether a backoff holds the pass back.
+#[allow(clippy::too_many_arguments)]
 async fn share_library_pass(
     global: &Arc<NodeContext>,
     id: Uuid,
+    registry: Option<&LibraryRegistry>,
     state: &mut ShareWorkerState,
     factory: &dyn ShareStoreFactory,
     timers: &ShareWorkerTimers,
@@ -622,10 +624,15 @@ async fn share_library_pass(
 ) -> Result<Option<bool>, ShareSyncFailure> {
     // Asked of the registry before acquiring, so that this worker never opens a library that
     // is not stored in a shared folder.
-    let in_share = LibraryRegistry::load(Path::new(global.config_path.as_str()))
-        .map_err(|_| ShareSyncFailure::StoreUnavailable)?
-        .catalog(id)
-        .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_)));
+    let in_share = match registry {
+        Some(registry) => registry
+            .catalog(id)
+            .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_))),
+        None => LibraryRegistry::load(Path::new(global.config_path.as_str()))
+            .map_err(|_| ShareSyncFailure::StoreUnavailable)?
+            .catalog(id)
+            .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_))),
+    };
     if !in_share {
         state.forget(id);
         return Ok(None);
@@ -772,8 +779,9 @@ async fn run_share_worker(
             return;
         };
         if let Some((id, reply)) = request {
-            let operation =
-                share_library_pass(&global, id, &mut state, &*factory, &timers, &notify, true);
+            let operation = share_library_pass(
+                &global, id, None, &mut state, &*factory, &timers, &notify, true,
+            );
             let Some(result) = select_share_cancellation(cancel.clone(), operation).await else {
                 return;
             };
@@ -800,13 +808,22 @@ async fn run_share_worker(
             let _ = reply.send(answer);
             continue;
         }
-        let served = match global.library_pool.served_library_ids().await {
-            Ok(ids) => ids,
+        let registry = match LibraryRegistry::load(Path::new(global.config_path.as_str())) {
+            Ok(registry) => registry,
             Err(error) => {
                 log::warn!("Could not discover share libraries: {error:#}");
                 continue;
             }
         };
+        let mut served: Vec<_> = registry
+            .catalogs()
+            .filter_map(LibraryRecord::catalog_library_id)
+            .collect();
+        for id in global.library_pool.ui_library_ids().await {
+            if !served.contains(&id) {
+                served.push(id);
+            }
+        }
         // State is kept for every served library, not only the scheduled ones, so that
         // switching automatic sync off does not drop open store sessions.
         state.retain(&served);
@@ -814,8 +831,16 @@ async fn run_share_worker(
             if state.in_backoff(id) {
                 continue;
             }
-            let operation =
-                share_library_pass(&global, id, &mut state, &*factory, &timers, &notify, false);
+            let operation = share_library_pass(
+                &global,
+                id,
+                Some(&registry),
+                &mut state,
+                &*factory,
+                &timers,
+                &notify,
+                false,
+            );
             let Some(result) = select_share_cancellation(cancel.clone(), operation).await else {
                 return;
             };

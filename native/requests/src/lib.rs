@@ -2221,11 +2221,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             let mut request_tasks: FuturesUnordered<BoxFuture<'_, ()>> =
                 FuturesUnordered::new();
             #(#node_receiver_tasks)*
-            loop {
-                if request_tasks.next().await.is_none() {
-                    sleep(Duration::from_secs(1)).await;
-                }
-            }
+            while request_tasks.next().await.is_some() {}
         }
 
         /// Answer one request outside the GUI listeners: its reply or its typed failure,

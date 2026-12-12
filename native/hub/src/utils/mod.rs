@@ -3204,44 +3204,71 @@ pub async fn parse_media_files(
     media_summaries: Vec<MetadataSummary>,
     lib_path: Arc<String>,
 ) -> Result<Vec<MediaFile>> {
+    use crate::messages::AudioAvailability as ApiState;
+    use database::actions::file::AudioAvailability as LocalState;
+
     let ids: Vec<_> = media_summaries.iter().map(|file| file.id).collect();
     let availability = audio_availability(db, fsio, Path::new(&*lib_path), &ids).await?;
     let remote_content = remote_content_ids(db, &ids).await?;
     let mut media_files = Vec::with_capacity(media_summaries.len());
 
-    for file in media_summaries {
-        // On Android the path stays relative to the SAF tree root and is
-        // opened through FsIo at playback time; canonicalizing it would
-        // produce a /mnt/user/... path that is not directly readable.
-        #[cfg(target_os = "android")]
-        let media_path: Result<PathBuf, fsio::FileIoError> = {
-            let _ = &lib_path;
-            let _ = &fsio;
-            Ok(Path::new(&file.directory).join(&file.file_name))
-        };
-        // Canonicalizing asks the library's storage, which blocks on a remote
-        // library, so it runs off the runtime.
-        #[cfg(not(target_os = "android"))]
-        let media_path = {
+    // Canonicalizing asks the library's storage, which blocks on a remote
+    // library, so batch all local tracks into a single off-runtime pass.
+    #[cfg(not(target_os = "android"))]
+    let mut canonical_local_paths = {
+        let root = PathBuf::from(lib_path.as_ref());
+        let local_targets: Vec<(usize, PathBuf)> = media_summaries
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| availability.get(&file.id).copied() == Some(LocalState::Local))
+            .map(|(idx, file)| (idx, root.join(&file.directory).join(&file.file_name)))
+            .collect();
+        let mut resolved = vec![None; media_summaries.len()];
+        if !local_targets.is_empty() {
             let fsio = fsio.clone();
-            let path = Path::new(lib_path.as_ref())
-                .join(&file.directory)
-                .join(&file.file_name);
-            task::spawn_blocking(move || fsio.canonicalize_path(&path))
-                .await
-                .context("media path task failed")?
-        };
+            let batch = task::spawn_blocking(move || {
+                local_targets
+                    .into_iter()
+                    .map(|(idx, path)| (idx, fsio.canonicalize_path(&path).ok()))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .context("media path task failed")?;
+            for (idx, path) in batch {
+                resolved[idx] = path;
+            }
+        }
+        resolved
+    };
 
-        use crate::messages::AudioAvailability as ApiState;
-        use database::actions::file::AudioAvailability as LocalState;
+    for (idx, file) in media_summaries.into_iter().enumerate() {
         let state = availability
             .get(&file.id)
             .copied()
             .unwrap_or(LocalState::Unavailable);
+
+        // On Android the path stays relative to the SAF tree root and is
+        // opened through FsIo at playback time; canonicalizing it would
+        // produce a /mnt/user/... path that is not directly readable.
+        #[cfg(target_os = "android")]
+        let (media_path, state) = {
+            let _ = (&lib_path, fsio, idx);
+            if state == LocalState::Local {
+                (
+                    Path::new(&file.directory).join(&file.file_name),
+                    ApiState::Local,
+                )
+            } else {
+                let state = ApiState::from_local(state, remote_content.contains(&file.id));
+                (PathBuf::new(), state)
+            }
+        };
+
+        #[cfg(not(target_os = "android"))]
         let (media_path, state) = if state == LocalState::Local {
-            match media_path {
-                Ok(path) => (path, ApiState::Local),
-                Err(_) => (PathBuf::new(), ApiState::Unavailable),
+            match canonical_local_paths[idx].take() {
+                Some(path) => (path, ApiState::Local),
+                None => (PathBuf::new(), ApiState::Unavailable),
             }
         } else {
             let state = ApiState::from_local(state, remote_content.contains(&file.id));

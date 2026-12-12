@@ -1190,6 +1190,7 @@ impl PlayerSession {
         let persistence_task = tokio::spawn(async move {
             let mut written = state.lock().await.clone();
             let mut dirty_deadline = None;
+            let mut last_playback_state = None;
             loop {
                 tokio::select! {
                     biased;
@@ -1201,13 +1202,19 @@ impl PlayerSession {
                     // paused playback's owner emits none — so it must mark the store dirty
                     // itself instead of riding the load's queue and status reports.
                     _ = owner_changed.notified() => {
-                        dirty_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+                        schedule_persist_deadline(&mut dirty_deadline, PERSIST_DEBOUNCE);
                     }
                     Some(value) = persist_playlist_rx.recv() => {
                         record_playlist_change(&state, value.items, &written, &mut dirty_deadline).await;
                     }
                     Some(value) = persist_status_rx.recv() => {
-                        record_status_change(&state, &value, &mut dirty_deadline).await;
+                        record_status_change(
+                            &state,
+                            &value,
+                            &mut last_playback_state,
+                            &mut dirty_deadline,
+                        )
+                        .await;
                     }
                     _ = sleep_until(dirty_deadline.unwrap_or_else(Instant::now)), if dirty_deadline.is_some() =>
                         persist_when_due(&state, &path, &mut written, &mut dirty_deadline, &persistence_writes).await,
@@ -1328,11 +1335,41 @@ async fn revoke_playback_owner_once(
     }
 }
 
-async fn update_persisted_cursor(state: &Mutex<SessionState>, status: &PlayerStatus) -> bool {
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
+const PLAYING_POSITION_PERSIST_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorChange {
+    None,
+    PositionOnly,
+    Structural,
+}
+
+fn schedule_persist_deadline(deadline: &mut Option<Instant>, delay: Duration) {
+    let target = Instant::now() + delay;
+    *deadline = Some(match *deadline {
+        Some(existing) => existing.min(target),
+        None => target,
+    });
+}
+
+async fn update_persisted_cursor(
+    state: &Mutex<SessionState>,
+    status: &PlayerStatus,
+) -> CursorChange {
     let mut state = state.lock().await;
-    let previous = state.clone();
+    let next_mode: crate::messages::PlaybackMode = status.playback_mode.into();
+    let structural = state.index != status.index || state.mode != next_mode;
+    let position_changed = state.position != status.position;
+    if !structural && !position_changed {
+        return CursorChange::None;
+    }
     state.update_cursor(status);
-    *state != previous
+    if structural {
+        CursorChange::Structural
+    } else {
+        CursorChange::PositionOnly
+    }
 }
 
 async fn record_playlist_change(
@@ -1346,17 +1383,37 @@ async fn record_playlist_change(
     // A queue command can have already updated the session before the player's
     // playlist report arrives. Compare with disk, not the pre-report state.
     if *state != *written {
-        deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+        schedule_persist_deadline(deadline, PERSIST_DEBOUNCE);
     }
 }
 
 async fn record_status_change(
     state: &Mutex<SessionState>,
     status: &PlayerStatus,
+    last_playback_state: &mut Option<PlaybackState>,
     deadline: &mut Option<Instant>,
 ) {
-    if update_persisted_cursor(state, status).await {
-        deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+    let was_playing = *last_playback_state == Some(PlaybackState::Playing);
+    let stopped_playing = was_playing && status.state != PlaybackState::Playing;
+    *last_playback_state = Some(status.state.clone());
+
+    match update_persisted_cursor(state, status).await {
+        CursorChange::Structural => {
+            schedule_persist_deadline(deadline, PERSIST_DEBOUNCE);
+        }
+        CursorChange::PositionOnly => {
+            let delay = if status.state == PlaybackState::Playing {
+                PLAYING_POSITION_PERSIST_INTERVAL
+            } else {
+                PERSIST_DEBOUNCE
+            };
+            schedule_persist_deadline(deadline, delay);
+        }
+        CursorChange::None => {
+            if stopped_playing && deadline.is_some() {
+                schedule_persist_deadline(deadline, PERSIST_DEBOUNCE);
+            }
+        }
     }
 }
 
@@ -1371,7 +1428,7 @@ async fn persist_when_due(
         && let Err(error) = persist_session_state(state, path, written, writes).await
     {
         log::error!("Could not persist player session: {error:#}");
-        *deadline = Some(Instant::now() + Duration::from_millis(300));
+        schedule_persist_deadline(deadline, PERSIST_DEBOUNCE);
     }
 }
 
@@ -1392,12 +1449,22 @@ async fn persist_session_state(
     written: &mut SessionState,
     writes: &AtomicUsize,
 ) -> Result<()> {
-    let current = state.lock().await;
-    if *current != *written {
-        current.write(path)?;
-        writes.fetch_add(1, Ordering::AcqRel);
-        *written = current.clone();
-    }
+    let snapshot = {
+        let current = state.lock().await;
+        if *current == *written {
+            return Ok(());
+        }
+        current.clone()
+    };
+    let write_path = path.to_path_buf();
+    let snapshot = task::spawn_blocking(move || -> Result<SessionState> {
+        snapshot.write(&write_path)?;
+        Ok(snapshot)
+    })
+    .await
+    .context("Session persistence task failed")??;
+    writes.fetch_add(1, Ordering::AcqRel);
+    *written = snapshot;
     Ok(())
 }
 

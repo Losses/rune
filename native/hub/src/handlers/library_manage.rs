@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex as StdMutex, PoisonError},
 };
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::Handle;
 
 use anyhow::{Context, Result};
 use log::{info, warn};
@@ -569,14 +569,14 @@ impl Signal for AnalyzeAudioLibraryRequest {
         let worker_broadcaster = broadcaster.clone();
         let worker_record = record_id.clone();
         let worker_run = run_id.clone();
+        let analysis_runtime = Handle::current();
         let worker = task::spawn(async move {
             let callback_owner = worker_owner.clone();
             let callback_broadcaster = worker_broadcaster.clone();
             let callback_record = worker_record.clone();
             let callback_run = worker_run.clone();
             let joined = task::spawn_blocking(move || {
-                let runtime = Runtime::new().map_err(|_| AnalysisFailure::WorkerFailed)?;
-                runtime.block_on(async move {
+                analysis_runtime.block_on(async move {
                     let report_progress = {
                         let owner = callback_owner.clone();
                         let broadcaster = callback_broadcaster.clone();
@@ -724,14 +724,14 @@ impl Signal for DeduplicateAudioLibraryRequest {
         let worker_broadcaster = broadcaster.clone();
         let worker_record = record_id.clone();
         let worker_run = run_id.clone();
+        let deduplicate_runtime = Handle::current();
         let worker = task::spawn(async move {
             let worker_owner_progress = worker_owner.clone();
             let worker_broadcaster_progress = worker_broadcaster.clone();
             let record_progress = worker_record.clone();
             let run_progress = worker_run.clone();
             let result = task::spawn_blocking(move || {
-                let runtime = Runtime::new().map_err(|_| DeduplicationFailure::WorkerFailed)?;
-                runtime.block_on(async move {
+                deduplicate_runtime.block_on(async move {
                     let progress_owner = worker_owner_progress;
                     let progress_broadcaster = worker_broadcaster_progress;
                     let progress_record = record_progress;

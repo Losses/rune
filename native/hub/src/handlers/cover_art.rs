@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::runtime::Runtime;
+use tokio::runtime::Handle;
 use tokio::time as tokio_time;
 
 use anyhow::{Error, Result};
@@ -214,8 +214,8 @@ impl Signal for GetPrimaryColorByTrackIdRequest {
         }
         let library = local_item_library(library, &pool, &item).await?;
         let parsed_item = playing_item_from_request(item.clone(), Some(&library)).await?;
+        let runtime = Handle::current();
         let response = task::spawn_blocking(move || {
-            let runtime = Runtime::new().unwrap();
             runtime.block_on(async move {
                 let dispatcher = PlayingItemActionDispatcher::new();
                 let primary_color = dispatcher

@@ -21,7 +21,12 @@ use database::{
 use fsio::{FsIo, OpenDalConfig};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use sync_orm::causal_store::CommitPermit;
-use tokio::{runtime::Handle, sync::Mutex, time::Instant};
+use tokio::{
+    runtime::Handle,
+    sync::{Mutex, Notify},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -109,6 +114,15 @@ enum LibraryUse {
     Background,
 }
 
+#[derive(Clone)]
+struct PoolHandle(Arc<LibraryPool>);
+
+impl Drop for PoolHandle {
+    fn drop(&mut self) {
+        self.0.idle_notify.notify_one();
+    }
+}
+
 /// A lease which prevents idle closure until all its clones have been dropped.
 #[derive(Clone)]
 pub struct LibraryHandle {
@@ -116,16 +130,18 @@ pub struct LibraryHandle {
     /// The pool's own resources when `resources` is one request's copy of them, which keeps
     /// the library counted as in use.
     pooled: Option<Arc<LibraryResources>>,
-    pool: Arc<LibraryPool>,
     pub(crate) download_rules: Arc<Mutex<DownloadRuleState>>,
     last_released: Arc<StdMutex<Instant>>,
     library_use: LibraryUse,
+    /// Dropped last so `resources` and `pooled` release their strong counts before waking the
+    /// idle reaper.
+    pool: PoolHandle,
 }
 
 impl LibraryHandle {
     /// The node-level pool owning this connection.
     pub fn pool(&self) -> Arc<LibraryPool> {
-        self.pool.clone()
+        self.pool.0.clone()
     }
 
     /// The same library for one request whose writes need `permit`: each write through its
@@ -142,10 +158,10 @@ impl LibraryHandle {
                     .clone()
                     .unwrap_or_else(|| self.resources.clone()),
             ),
-            pool: self.pool.clone(),
             download_rules: self.download_rules.clone(),
             last_released: self.last_released.clone(),
             library_use: self.library_use,
+            pool: self.pool.clone(),
         }
     }
 }
@@ -177,6 +193,14 @@ pub struct LibraryPool {
     credentials: Option<Arc<CredentialStore>>,
     idle_timeout: Duration,
     entries: Mutex<HashMap<Uuid, Entry>>,
+    idle_notify: Arc<Notify>,
+    shutdown: CancellationToken,
+}
+
+impl Drop for LibraryPool {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 
 impl LibraryPool {
@@ -280,16 +304,48 @@ impl LibraryPool {
             credentials,
             idle_timeout,
             entries: Mutex::new(HashMap::new()),
+            idle_notify: Arc::new(Notify::new()),
+            shutdown: CancellationToken::new(),
         });
         pools.insert(config_dir, Arc::downgrade(&pool));
         let weak = Arc::downgrade(&pool);
-        let interval = idle_timeout.clamp(Duration::from_millis(1), Duration::from_secs(30));
+        let notify = Arc::clone(&pool.idle_notify);
+        let shutdown = pool.shutdown.clone();
         tokio::spawn(async move {
             loop {
-                tokio_time::sleep(interval).await;
-                let Some(pool) = weak.upgrade() else { return };
-                if let Err(error) = pool.close_idle().await {
-                    log::warn!("Could not close an idle library: {error:#}");
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let next_deadline = {
+                    let Some(pool) = weak.upgrade() else { return };
+                    pool.next_idle_deadline().await
+                };
+
+                match next_deadline {
+                    Some(deadline) => {
+                        let min_delay = idle_timeout.min(Duration::from_millis(50));
+                        let wake_at = deadline.max(Instant::now() + min_delay);
+                        tokio::select! {
+                            _ = tokio_time::sleep_until(wake_at) => {
+                                let Some(pool) = weak.upgrade() else { return };
+                                if let Err(error) = pool.close_idle().await {
+                                    log::warn!("Could not close an idle library: {error:#}");
+                                    tokio::select! {
+                                        _ = tokio_time::sleep(Duration::from_secs(1)) => {}
+                                        _ = shutdown.cancelled() => return,
+                                    }
+                                }
+                            }
+                            _ = shutdown.cancelled() => return,
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = shutdown.cancelled() => return,
+                        }
+                    }
                 }
             }
         });
@@ -304,10 +360,10 @@ impl LibraryPool {
         LibraryHandle {
             resources: entry.resources.clone(),
             pooled: None,
-            pool: self.clone(),
             download_rules: entry.download_rules.clone(),
             last_released: entry.last_released.clone(),
             library_use,
+            pool: PoolHandle(self.clone()),
         }
     }
 
@@ -690,12 +746,21 @@ impl LibraryPool {
 
     /// Release the UI's registration after its listeners and workers have stopped.
     pub async fn unregister_ui(&self, library_id: Uuid) {
-        if let Some(entry) = self.entries.lock().await.get_mut(&library_id) {
-            entry.ui_users = entry.ui_users.saturating_sub(1);
-            *entry
-                .last_released
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        let became_idle_eligible = {
+            let mut entries = self.entries.lock().await;
+            if let Some(entry) = entries.get_mut(&library_id) {
+                entry.ui_users = entry.ui_users.saturating_sub(1);
+                *entry
+                    .last_released
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                entry.ui_users == 0
+            } else {
+                false
+            }
+        };
+        if became_idle_eligible {
+            self.idle_notify.notify_one();
         }
     }
 
@@ -708,6 +773,21 @@ impl LibraryPool {
         {
             entries.remove(&library_id);
         }
+    }
+
+    async fn next_idle_deadline(&self) -> Option<Instant> {
+        let entries = self.entries.lock().await;
+        entries
+            .values()
+            .filter(|entry| entry.ui_users == 0 && Arc::strong_count(&entry.resources) == 1)
+            .map(|entry| {
+                *entry
+                    .last_released
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    + self.idle_timeout
+            })
+            .min()
     }
 
     pub(crate) async fn close_idle(&self) -> Result<()> {

@@ -7,7 +7,7 @@ use anyhow::Result;
 use axum::{
     body::Body,
     extract::{Extension, Path, State},
-    http::{Request, StatusCode},
+    http::{HeaderMap, Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use database::entities::media_cover_art;
@@ -58,6 +58,8 @@ fn invalid_media_path() -> ExpectedError {
 }
 
 pub async fn file_handler(
+    method: Method,
+    headers: HeaderMap,
     Path(file_path): Path<String>,
     State(state): State<Arc<ServerState>>,
     Extension(AuthorizedLibrary(authorized_library)): Extension<AuthorizedLibrary>,
@@ -94,54 +96,65 @@ pub async fn file_handler(
     }
 
     // Determine the actual root directory based on the prefix
-    let library = if prefix == "library" {
-        Some(authorized_library)
-    } else {
-        None
-    };
-    let root_dir = match prefix {
-        "library" => match library.as_ref() {
-            Some(library) => FilePath::new(&library.media_root),
-            None => return StatusCode::NOT_FOUND.into_response(),
-        },
-        "cache" => cover_temp_dir.as_path(),
+    let library = match prefix {
+        "library" => Some(authorized_library),
+        "cache" => None,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
 
-    // Construct the full file path and normalize it
-    let requested_path = root_dir.join(relative_path);
-    let canonical_root = match library.as_ref() {
-        Some(library) => library.fsio.canonicalize_path(root_dir).ok(),
-        None => dunce::canonicalize(root_dir).ok(),
+    // Canonicalize and validate off the async runtime so storage I/O never blocks workers.
+    let relative = relative_path.to_owned();
+    let validation = if let Some(lib) = library.as_ref() {
+        let fsio = Arc::clone(&lib.fsio);
+        let media_root = PathBuf::from(&lib.media_root);
+        tokio::task::spawn_blocking(move || {
+            let canonical = canonicalize_media_path(&fsio, &media_root, FilePath::new(&relative))
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+            if !canonical.is_file() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Ok(canonical)
+        })
+        .await
+    } else {
+        let root_dir = cover_temp_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let canonical_root =
+                dunce::canonicalize(&root_dir).map_err(|_| StatusCode::FORBIDDEN)?;
+            let requested_path = root_dir.join(&relative);
+            let canonical =
+                dunce::canonicalize(&requested_path).map_err(|_| StatusCode::FORBIDDEN)?;
+            // Security check: Ensure the accessed path does not go beyond the specified directory
+            if !canonical.starts_with(&canonical_root) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            if !canonical.is_file() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Ok(canonical)
+        })
+        .await
     };
-    let Some(canonical_root) = canonical_root else {
-        return StatusCode::FORBIDDEN.into_response();
+    let canonical_path = match validation {
+        Ok(Ok(path)) => path,
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let canonical_path = match library.as_ref() {
-        Some(library) => canonicalize_media_path(
-            &library.fsio,
-            FilePath::new(&library.media_root),
-            FilePath::new(relative_path),
-        )
-        .ok(),
-        None => dunce::canonicalize(&requested_path).ok(),
-    };
-    let Some(canonical_path) = canonical_path else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-
-    // Security check: Ensure the accessed path does not go beyond the specified directory
-    if library.is_none() && !canonical_path.starts_with(&canonical_root) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-
-    if !canonical_path.is_file() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
 
     // Serve the validated file itself so its name is never re-interpreted as URI syntax.
     let service = ServeFile::new(&canonical_path);
-    let request = match Request::builder().uri("/").body(Body::empty()) {
+    let mut builder = Request::builder().method(method).uri("/");
+    for name in [
+        header::RANGE,
+        header::IF_RANGE,
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+    ] {
+        for value in headers.get_all(&name) {
+            builder = builder.header(&name, value);
+        }
+    }
+    let request = match builder.body(Body::empty()) {
         Ok(request) => request,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
