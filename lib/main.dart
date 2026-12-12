@@ -516,6 +516,7 @@ Future<void> _warmupShadersAndExit(List<String> arguments) async {
     start: VisualizerShaderWarmup.instance.start,
     resolveTier: () =>
         resolveWarmupTier(SettingsManager(), arguments: arguments),
+    arguments: arguments,
     buildSignature: executableBuildSignature(),
     exitProcess: exit,
   );

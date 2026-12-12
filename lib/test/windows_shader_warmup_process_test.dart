@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:rune/providers/visualizer_tier.dart';
@@ -224,6 +225,73 @@ void main() {
 
       expect(launchCount, 0);
       expect(coordinator.isRunning, isFalse);
+    });
+
+    test('forwards disabledScenePaths via --warmup-disabled-scenes', () async {
+      final launches = <(String, List<String>)>[];
+      final fake = _FakeProcess();
+      final coordinator = WindowsShaderWarmupProcess.forTesting(
+        startProcess: (exe, args) async {
+          launches.add((exe, args));
+          return fake;
+        },
+      );
+
+      await coordinator.start(
+        tier: VisualizerTier.t2,
+        disabledScenePaths: const {'builtin:Paperclip', 'builtin:CRT Wall'},
+        buildSignature: 'build-1',
+      );
+
+      expect(launches, hasLength(1));
+      expect(launches.single.$2, [
+        '--warmup-shaders',
+        '--warmup-tier',
+        't2',
+        '--warmup-disabled-scenes=builtin:CRT Wall,builtin:Paperclip',
+      ]);
+
+      coordinator.cancel();
+    });
+
+    test('watchdog kills stalled child and resets when progress arrives', () {
+      fakeAsync((async) {
+        final fake = _FakeProcess();
+        final coordinator = WindowsShaderWarmupProcess.forTesting(
+          startProcess: (exe, args) async => fake,
+          stallTimeout: const Duration(seconds: 10),
+        );
+
+        unawaited(
+          coordinator.start(
+            tier: VisualizerTier.t2,
+            disabledScenePaths: const {},
+            buildSignature: 'build-1',
+          ),
+        );
+        async.flushMicrotasks();
+        expect(coordinator.isRunning, isTrue);
+
+        // Progress arriving before the timeout resets the stall timer.
+        async.elapse(const Duration(seconds: 8));
+        expect(fake.killed, isFalse);
+        fake.emitStdoutLine(
+          '{"event":"progress","completed":1,"total":5,"asset":"a.frag"}',
+        );
+        async.flushMicrotasks();
+
+        // Still alive 8s after progress (16s total).
+        async.elapse(const Duration(seconds: 8));
+        expect(fake.killed, isFalse);
+        expect(coordinator.isRunning, isTrue);
+
+        // No further progress for 2 more seconds (10s since last progress) ->
+        // watchdog kills the child and marks finished.
+        async.elapse(const Duration(seconds: 2));
+        expect(fake.killed, isTrue);
+        expect(coordinator.isRunning, isFalse);
+        expect(coordinator.progress.value.running, isFalse);
+      });
     });
   });
 }

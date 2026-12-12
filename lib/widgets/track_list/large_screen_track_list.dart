@@ -77,7 +77,10 @@ class LargeScreenTrackList extends StatelessWidget {
             (availableHeight / (cellSize + gapSize)).floor(),
           );
           final double gridHeight = rows * (cellSize + gapSize) - gapSize;
-          final double finalHeight = gridHeight + scrollbarGutter;
+          final double finalHeight = math.min(
+            gridHeight + scrollbarGutter,
+            constraints.maxHeight,
+          );
 
           const ratio = largeTrackListRatio;
 

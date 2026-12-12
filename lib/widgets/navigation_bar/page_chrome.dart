@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
@@ -12,8 +13,9 @@ import 'constants/navigation_bar_height.dart';
 /// [ParentLink] nor the sibling link row is clipped behind page content.
 double effectiveFullNavigationBarHeight({
   TextScaler textScaler = TextScaler.noScaling,
+  bool isAndroid = false,
 }) {
-  const double topOffset = -44.0;
+  final double topOffset = isAndroid ? 0.0 : -44.0;
   final double scaledFontSize = textScaler.scale(17.0);
   // ParentLink scales 17px text by 5x; CJK line height reaches ~1.4x.
   final double parentVisualBottom = topOffset + scaledFontSize * 1.4 * 5.0;
@@ -64,6 +66,7 @@ PageChrome pageChromeFor(
   ResponsiveProvider responsive,
   Size screen, {
   TextScaler textScaler = TextScaler.noScaling,
+  bool isAndroid = false,
 }) {
   final double header;
   if (responsive.smallerOrEqualTo(DeviceType.dock, false)) {
@@ -73,7 +76,10 @@ PageChrome pageChromeFor(
   } else if (responsive.smallerOrEqualTo(DeviceType.car, false)) {
     header = carNavigationBarHeight;
   } else {
-    header = effectiveFullNavigationBarHeight(textScaler: textScaler);
+    header = effectiveFullNavigationBarHeight(
+      textScaler: textScaler,
+      isAndroid: isAndroid,
+    );
   }
 
   final diskAtBottom = responsive.smallerOrEqualTo(DeviceType.zune, false);
@@ -97,7 +103,11 @@ PageChrome pageChromeOf(BuildContext context) {
   final responsive = Provider.of<ResponsiveProvider>(context);
   final textScaler = MediaQuery.textScalerOf(context);
   return context.select<ScreenSizeProvider, PageChrome>(
-    (sizes) =>
-        pageChromeFor(responsive, sizes.screenSize, textScaler: textScaler),
+    (sizes) => pageChromeFor(
+      responsive,
+      sizes.screenSize,
+      textScaler: textScaler,
+      isAndroid: Platform.isAndroid,
+    ),
   );
 }

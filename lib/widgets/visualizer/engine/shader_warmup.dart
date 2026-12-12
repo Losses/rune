@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -12,6 +13,124 @@ import 'scene_spec.dart';
 import 'scenes/scene_registry.dart';
 import 'shader_graph_renderer.dart';
 
+/// File name for standalone shader warmup persistence, isolated from `rune.gs`
+/// so the `--warmup-shaders` subprocess and main process never race on shared
+/// user settings.
+const kShaderWarmupStateFileName = 'shader_warmup_state.json';
+
+/// Persistence backend for shader warmup progress.
+abstract interface class ShaderWarmupStateStore {
+  /// Reads the latest persisted warmup progress payload directly from storage.
+  Future<String?> readRaw();
+
+  /// Persists the warmup progress payload atomically.
+  Future<void> writeRaw(String value);
+}
+
+/// Standalone file-backed warmup state store stored alongside `rune.gs`.
+///
+/// Every [readRaw] reads directly from disk and every [writeRaw] writes to a
+/// unique temp file with `flush: true` before atomically renaming into place,
+/// so separate processes always observe fresh state without touching `rune.gs`.
+class FileShaderWarmupStateStore implements ShaderWarmupStateStore {
+  FileShaderWarmupStateStore({
+    Future<String> Function()? directoryPathProvider,
+    this.fileName = kShaderWarmupStateFileName,
+  }) : _directoryPathProvider = directoryPathProvider ?? getSettingsPath;
+
+  final Future<String> Function() _directoryPathProvider;
+  final String fileName;
+
+  Future<void> _writeQueue = Future<void>.value();
+  int _tmpSeq = 0;
+
+  Future<String> _resolveFilePath() async {
+    final dirPath = await _directoryPathProvider();
+    return '$dirPath${Platform.pathSeparator}$fileName';
+  }
+
+  @override
+  Future<String?> readRaw() async {
+    final path = await _resolveFilePath();
+    final file = File(path);
+    if (!await file.exists()) return null;
+
+    const delaysMs = <int>[20, 50, 100, 200];
+    for (var attempt = 0; ; attempt++) {
+      try {
+        final content = await file.readAsString();
+        return content.isEmpty ? null : content;
+      } on PathNotFoundException {
+        return null;
+      } on FileSystemException catch (e) {
+        if (attempt >= delaysMs.length) {
+          warn$('Failed to read shader warmup state $path: $e');
+          return null;
+        }
+        await Future<void>.delayed(Duration(milliseconds: delaysMs[attempt]));
+      }
+    }
+  }
+
+  @override
+  Future<void> writeRaw(String value) {
+    final next = _writeQueue.then((_) => _writeAtomically(value));
+    _writeQueue = next.catchError((Object e) {
+      warn$('Failed to write shader warmup state $fileName: $e');
+    });
+    return next;
+  }
+
+  Future<void> _writeAtomically(String value) async {
+    final dirPath = await _directoryPathProvider();
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    final targetPath = '$dirPath${Platform.pathSeparator}$fileName';
+    final tmpPath = '$targetPath.tmp.$pid.${_tmpSeq++}';
+    final tmpFile = File(tmpPath);
+    try {
+      await tmpFile.writeAsBytes(utf8.encode(value), flush: true);
+      await _renameWithRetry(tmpFile, targetPath);
+    } catch (_) {
+      try {
+        if (await tmpFile.exists()) {
+          await tmpFile.delete();
+        }
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  Future<void> _renameWithRetry(File tmpFile, String targetPath) async {
+    const delaysMs = <int>[15, 40, 80, 150];
+    for (var attempt = 0; ; attempt++) {
+      try {
+        await tmpFile.rename(targetPath);
+        return;
+      } on FileSystemException {
+        if (attempt >= delaysMs.length) rethrow;
+        await Future<void>.delayed(Duration(milliseconds: delaysMs[attempt]));
+      }
+    }
+  }
+}
+
+class _SettingsWarmupStateStore implements ShaderWarmupStateStore {
+  _SettingsWarmupStateStore(this._settings);
+
+  final SettingsManager _settings;
+
+  @override
+  Future<String?> readRaw() =>
+      _settings.getValue<String>(kVisualizerShadersWarmedKey);
+
+  @override
+  Future<void> writeRaw(String value) =>
+      _settings.setValue<String>(kVisualizerShadersWarmedKey, value);
+}
+
 /// Callback notified as individual shaders compile during a warmup pass.
 typedef ShaderWarmupProgressCallback =
     void Function(int completed, int total, String asset);
@@ -23,23 +142,34 @@ typedef ShaderWarmupProgressCallback =
 ///
 /// The run starts when a scan starts and is cancelled the moment the scan
 /// ends (`cancel`), so no compilation work outlives the wait it piggybacks
-/// on. Each compiled shader is remembered per build and GPU tier in
-/// [kVisualizerShadersWarmedKey] right away, so a later scan resumes where
+/// on. Each compiled shader is remembered per build and GPU tier in a
+/// dedicated warmup state file right away, so a later scan resumes where
 /// an interrupted run stopped instead of starting over.
 class VisualizerShaderWarmup {
-  VisualizerShaderWarmup._(this._settings);
+  VisualizerShaderWarmup._(this._settings, this._stateStore);
+
+  static final FileShaderWarmupStateStore _defaultStateStore =
+      FileShaderWarmupStateStore();
 
   /// The app-wide warmup, wired to library scans in `main.dart`.
   static final VisualizerShaderWarmup instance = VisualizerShaderWarmup._(
     SettingsManager(),
+    _defaultStateStore,
   );
 
-  /// A warmup with its own [SettingsManager], for tests.
+  /// A warmup with its own [SettingsManager] and optional [stateStore], for
+  /// tests.
   @visibleForTesting
-  factory VisualizerShaderWarmup.forTesting(SettingsManager settings) =>
-      VisualizerShaderWarmup._(settings);
+  factory VisualizerShaderWarmup.forTesting(
+    SettingsManager settings, {
+    ShaderWarmupStateStore? stateStore,
+  }) => VisualizerShaderWarmup._(
+    settings,
+    stateStore ?? _SettingsWarmupStateStore(settings),
+  );
 
   final SettingsManager _settings;
+  final ShaderWarmupStateStore _stateStore;
 
   bool _cancelled = false;
   bool _running = false;
@@ -98,23 +228,25 @@ class VisualizerShaderWarmup {
       jsonEncode({'signature': signature, 'assets': assets.toList()});
 
   /// Whether every shader needed for [tier] and [buildSignature] is already
-  /// recorded as warmed in [settings].
+  /// recorded as warmed in [stateStore].
   static Future<bool> isWarmedFor({
     required VisualizerTier tier,
     required Set<String> disabledScenePaths,
     required String buildSignature,
     SettingsManager? settings,
+    ShaderWarmupStateStore? stateStore,
   }) async {
-    final store = settings ?? SettingsManager();
+    final settingsStore = settings ?? SettingsManager();
+    final warmupStore = stateStore ?? _defaultStateStore;
     final signature = signatureFor(buildSignature, tier);
     final assets = shaderAssetsForTier(
       tier,
       disabledScenePaths,
-      lastScenePath: await store.getValue<String>(kVisualizerLastSceneKey),
+      lastScenePath: await settingsStore.getValue<String>(
+        kVisualizerLastSceneKey,
+      ),
     );
-    final progress = _decodeProgress(
-      await store.getValue<String>(kVisualizerShadersWarmedKey),
-    );
+    final progress = _decodeProgress(await warmupStore.readRaw());
     return progress != null &&
         progress.signature == signature &&
         (progress.complete || assets.every(progress.assets.contains));
@@ -136,9 +268,7 @@ class VisualizerShaderWarmup {
       disabledScenePaths,
       lastScenePath: await _settings.getValue<String>(kVisualizerLastSceneKey),
     );
-    final progress = _decodeProgress(
-      await _settings.getValue<String>(kVisualizerShadersWarmedKey),
-    );
+    final progress = _decodeProgress(await _stateStore.readRaw());
     if (progress != null &&
         progress.signature == signature &&
         (progress.complete || assets.every(progress.assets.contains))) {
@@ -278,9 +408,7 @@ class VisualizerShaderWarmup {
   }) async {
     // Re-read after a replaced run wound down: it may have persisted more
     // shaders since `start` checked.
-    final progress = _decodeProgress(
-      await _settings.getValue<String>(kVisualizerShadersWarmedKey),
-    );
+    final progress = _decodeProgress(await _stateStore.readRaw());
     if (progress != null &&
         progress.signature == signature &&
         progress.complete) {
@@ -323,10 +451,7 @@ class VisualizerShaderWarmup {
           warmed.add(asset);
           completed += 1;
           onProgress?.call(completed, total, asset);
-          await _settings.setValue<String>(
-            kVisualizerShadersWarmedKey,
-            _encodeProgress(signature, warmed),
-          );
+          await _stateStore.writeRaw(_encodeProgress(signature, warmed));
         } catch (e) {
           // One bad shader must not stop the rest of the warmup.
           warn$('Visualizer shader warmup: could not compile $asset: $e');

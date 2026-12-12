@@ -17,4 +17,26 @@ void main() {
     expect(warmupShadersAtLaunch(const ['--warmup-shaders=1']), isFalse);
     expect(warmupShadersAtLaunch(const ['warmup-shaders']), isFalse);
   });
+
+  test('warmupDisabledScenesAtLaunch parses comma-separated disabled scenes', () {
+    expect(warmupDisabledScenesAtLaunch(const []), isEmpty);
+    expect(
+      warmupDisabledScenesAtLaunch(const ['--warmup-disabled-scenes=']),
+      isEmpty,
+    );
+    expect(
+      warmupDisabledScenesAtLaunch(const [
+        '--warmup-shaders',
+        '--warmup-disabled-scenes=builtin:CRT Wall,builtin:Paperclip',
+      ]),
+      {'builtin:CRT Wall', 'builtin:Paperclip'},
+    );
+    expect(
+      warmupDisabledScenesAtLaunch(const [
+        '--warmup-disabled-scenes',
+        ' builtin:Neon Street , , builtin:CRT Wall ',
+      ]),
+      {'builtin:Neon Street', 'builtin:CRT Wall'},
+    );
+  });
 }

@@ -219,5 +219,34 @@ void main() {
         expect(exits, [0]);
       });
     });
+
+    test('forwards --warmup-disabled-scenes parsed from arguments to start', () {
+      fakeAsync((async) {
+        final exits = <int>[];
+        Set<String>? receivedDisabled;
+        runShaderWarmupMode(
+          start:
+              ({
+                required tier,
+                required disabledScenePaths,
+                required buildSignature,
+                onProgress,
+              }) async {
+                receivedDisabled = disabledScenePaths;
+              },
+          resolveTier: () async => VisualizerTier.t2,
+          arguments: const [
+            '--warmup-shaders',
+            '--warmup-disabled-scenes=builtin:CRT Wall,builtin:Paperclip',
+          ],
+          buildSignature: 'build-a',
+          exitProcess: exits.add,
+          writeLine: (_) {},
+        );
+        async.elapse(const Duration(seconds: 1));
+        expect(receivedDisabled, {'builtin:CRT Wall', 'builtin:Paperclip'});
+        expect(exits, [0]);
+      });
+    });
   });
 }

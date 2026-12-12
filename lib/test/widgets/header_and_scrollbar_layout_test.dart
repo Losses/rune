@@ -86,6 +86,20 @@ void main() {
       );
       expect(scaledHeader, greaterThan(fullNavigationBarHeight));
       expect(scaledHeader, greaterThanOrEqualTo(135.0));
+
+      // Android uses topOffset = 0.0 instead of -44.0, matching NavigationBar.
+      final androidDefault = effectiveFullNavigationBarHeight(
+        textScaler: TextScaler.noScaling,
+        isAndroid: true,
+      );
+      expect(androidDefault, greaterThan(fullNavigationBarHeight));
+      expect(androidDefault, 140.0);
+
+      final androidScaled = effectiveFullNavigationBarHeight(
+        textScaler: const TextScaler.linear(1.5),
+        isAndroid: true,
+      );
+      expect(androidScaled, scaledHeader + 44.0);
     },
   );
 
@@ -140,5 +154,68 @@ void main() {
       expect(padding.bottom, 0.0);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets(
+    'LargeScreenTrackList clamps height to constraints.maxHeight on ultra-short viewports',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 240);
+      addTearDown(tester.view.reset);
+
+      final sizes = ScreenSizeProvider.withWriter(null, (_) async {});
+      final responsive = ResponsiveProvider(sizes, () async => null);
+      final layoutManager = StartScreenLayoutManager();
+      addTearDown(sizes.dispose);
+      addTearDown(responsive.dispose);
+      addTearDown(layoutManager.dispose);
+
+      // 72px maxHeight minus 24px vertical padding leaves 48px inside
+      // LayoutBuilder, smaller than a single 64px row + 14px scrollbar gutter.
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: sizes),
+            ChangeNotifierProvider.value(value: responsive),
+            ChangeNotifierProvider.value(value: layoutManager),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: PageContentFrame(
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: 1280,
+                    maxHeight: 72,
+                  ),
+                  child: LargeScreenTrackList(
+                    totalCount: 10,
+                    getItem: _sampleTrack,
+                    queries: const QueryList(),
+                    mode: null,
+                    reloadData: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(tester.takeException(), isNull);
+      final listHeight =
+          tester.getSize(find.byType(LargeScreenTrackList)).height;
+      final gridHeight = tester.getSize(find.byType(GridView)).height;
+      expect(listHeight, lessThanOrEqualTo(72.0));
+      expect(gridHeight, lessThanOrEqualTo(48.0));
+      expect(
+        gridHeight,
+        lessThan(largeTrackListCellSize + desktopScrollbarGutter),
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
   );
 }

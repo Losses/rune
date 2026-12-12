@@ -53,6 +53,8 @@ Future<void> runShaderWarmupMode({
   required Future<VisualizerTier> Function() resolveTier,
   required String buildSignature,
   required void Function(int code) exitProcess,
+  List<String> arguments = const [],
+  Set<String>? disabledScenePaths,
   void Function(String line)? writeLine,
   // A cold FXC compile of the slowest scenes (CRT Wall, Paperclip) can take
   // minutes each on a laptop CPU; 15 minutes lets a full pass finish.
@@ -60,12 +62,14 @@ Future<void> runShaderWarmupMode({
   Duration settleDelay = const Duration(seconds: 1),
 }) async {
   final emit = writeLine ?? _safeWriteStdoutLine;
+  final effectiveDisabled =
+      disabledScenePaths ?? warmupDisabledScenesAtLaunch(arguments);
   try {
     await Future<void>(() async {
       final tier = await resolveTier();
       await start(
         tier: tier,
-        disabledScenePaths: const <String>{},
+        disabledScenePaths: effectiveDisabled,
         buildSignature: buildSignature,
         onProgress: (completed, total, asset) {
           emit(

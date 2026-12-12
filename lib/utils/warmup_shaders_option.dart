@@ -8,6 +8,11 @@ const warmupShadersArgument = '--warmup-shaders';
 /// `--warmup-shaders` launches spawned by the main process.
 const warmupTierArgument = '--warmup-tier';
 
+/// Optional argument specifying comma-separated disabled scene paths (e.g.
+/// `builtin:CRT Wall,builtin:Paperclip`) for `--warmup-shaders` launches
+/// spawned by the main process.
+const warmupDisabledScenesArgument = '--warmup-disabled-scenes';
+
 /// Whether the app was launched to warm shaders and exit.
 bool warmupShadersAtLaunch(List<String> arguments) =>
     arguments.contains(warmupShadersArgument);
@@ -27,4 +32,32 @@ String? warmupTierAtLaunch(List<String> arguments) {
     }
   }
   return null;
+}
+
+/// The disabled scene paths passed via
+/// `--warmup-disabled-scenes=<comma-separated>` or
+/// `--warmup-disabled-scenes <comma-separated>`, or an empty set when absent.
+Set<String> warmupDisabledScenesAtLaunch(List<String> arguments) {
+  const prefix = '$warmupDisabledScenesArgument=';
+  String? raw;
+  for (var i = 0; i < arguments.length; i++) {
+    final arg = arguments[i];
+    if (arg == warmupDisabledScenesArgument) {
+      raw = i + 1 < arguments.length ? arguments[i + 1] : null;
+      break;
+    }
+    if (arg.startsWith(prefix)) {
+      raw = arg.substring(prefix.length);
+      break;
+    }
+  }
+  if (raw == null || raw.isEmpty) return const <String>{};
+  final result = <String>{};
+  for (final part in raw.split(',')) {
+    final trimmed = part.trim();
+    if (trimmed.isNotEmpty) {
+      result.add(trimmed);
+    }
+  }
+  return result;
 }

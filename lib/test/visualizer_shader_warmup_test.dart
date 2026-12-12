@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
@@ -494,5 +495,97 @@ void main() {
         );
       }
     });
+  });
+
+  group('isolated FileShaderWarmupStateStore', () {
+    test(
+      'persists to shader_warmup_state.json without touching SettingsManager and supports fresh cross-instance reads',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'rune_warmup_state_test_',
+        );
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final settings = _InMemorySettings();
+        final writerStore = FileShaderWarmupStateStore(
+          directoryPathProvider: () async => tempDir.path,
+        );
+        final readerStore = FileShaderWarmupStateStore(
+          directoryPathProvider: () async => tempDir.path,
+        );
+
+        expect(
+          await VisualizerShaderWarmup.isWarmedFor(
+            tier: VisualizerTier.t0,
+            disabledScenePaths: const {},
+            buildSignature: 'build-disk',
+            settings: settings,
+            stateStore: readerStore,
+          ),
+          isFalse,
+        );
+
+        final compiled = <String>[];
+        final warmup = VisualizerShaderWarmup.forTesting(
+          settings,
+          stateStore: writerStore,
+        );
+        warmup.pauseBetweenShaders = Duration.zero;
+        warmup.compileAssetOverride = (asset, samplerCount, fallback) async {
+          compiled.add(asset);
+        };
+
+        await warmup.start(
+          tier: VisualizerTier.t0,
+          disabledScenePaths: const {},
+          buildSignature: 'build-disk',
+        );
+
+        expect(compiled, isNotEmpty);
+        // SettingsManager (rune.gs) must never be written to for warmup state.
+        expect(
+          await settings.getValue<String>(kVisualizerShadersWarmedKey),
+          isNull,
+        );
+        final stateFile = File(
+          '${tempDir.path}${Platform.pathSeparator}$kShaderWarmupStateFileName',
+        );
+        expect(await stateFile.exists(), isTrue);
+
+        // A completely separate reader instance immediately observes fresh
+        // disk state without any in-memory sharing.
+        expect(
+          await VisualizerShaderWarmup.isWarmedFor(
+            tier: VisualizerTier.t0,
+            disabledScenePaths: const {},
+            buildSignature: 'build-disk',
+            settings: settings,
+            stateStore: readerStore,
+          ),
+          isTrue,
+        );
+
+        final secondCompiled = <String>[];
+        final secondWarmup = VisualizerShaderWarmup.forTesting(
+          settings,
+          stateStore: readerStore,
+        );
+        secondWarmup.pauseBetweenShaders = Duration.zero;
+        secondWarmup.compileAssetOverride =
+            (asset, samplerCount, fallback) async {
+              secondCompiled.add(asset);
+            };
+        await secondWarmup.start(
+          tier: VisualizerTier.t0,
+          disabledScenePaths: const {},
+          buildSignature: 'build-disk',
+        );
+        expect(secondCompiled, isEmpty);
+      },
+    );
   });
 }

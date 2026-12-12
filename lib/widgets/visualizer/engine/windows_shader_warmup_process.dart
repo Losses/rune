@@ -107,9 +107,16 @@ class WindowsShaderWarmupProcess {
     })?
     isAlreadyWarmed,
     String Function()? executablePath,
+    Duration stallTimeout = defaultStallTimeout,
   }) : _startProcess = startProcess ?? Process.start,
        _isAlreadyWarmed = isAlreadyWarmed ?? VisualizerShaderWarmup.isWarmedFor,
-       _executablePath = executablePath ?? (() => Platform.resolvedExecutable);
+       _executablePath = executablePath ?? (() => Platform.resolvedExecutable),
+       _stallTimeout = stallTimeout;
+
+  /// Default parent-side stall watchdog duration: if no progress or done event
+  /// arrives from the child for this long, the child is killed cleanly so the
+  /// coordinator never hangs indefinitely.
+  static const Duration defaultStallTimeout = Duration(seconds: 180);
 
   static final WindowsShaderWarmupProcess instance =
       WindowsShaderWarmupProcess._();
@@ -128,6 +135,7 @@ class WindowsShaderWarmupProcess {
     })?
     isAlreadyWarmed,
     String Function()? executablePath,
+    Duration stallTimeout = defaultStallTimeout,
   }) => WindowsShaderWarmupProcess._(
     startProcess: startProcess,
     isAlreadyWarmed:
@@ -138,6 +146,7 @@ class WindowsShaderWarmupProcess {
           required String buildSignature,
         }) async => false,
     executablePath: executablePath ?? () => 'rune.exe',
+    stallTimeout: stallTimeout,
   );
 
   final Future<Process> Function(String executable, List<String> arguments)
@@ -149,6 +158,7 @@ class WindowsShaderWarmupProcess {
   })
   _isAlreadyWarmed;
   final String Function() _executablePath;
+  final Duration _stallTimeout;
 
   /// Live progress of the active background warmup subprocess, if any.
   final ValueNotifier<ShaderWarmupProgress> progress = ValueNotifier(
@@ -161,6 +171,7 @@ class WindowsShaderWarmupProcess {
   int _generation = 0;
   StreamSubscription<String>? _stdoutSub;
   StreamSubscription<List<int>>? _stderrSub;
+  Timer? _watchdogTimer;
 
   /// Whether a warmup subprocess is currently starting or running.
   bool get isRunning => _starting || _process != null;
@@ -199,10 +210,17 @@ class WindowsShaderWarmupProcess {
     _activeSignature = signature;
     progress.value = const ShaderWarmupProgress(running: true);
 
+    final sortedDisabled = disabledScenePaths
+        .map((path) => path.trim())
+        .where((path) => path.isNotEmpty)
+        .toList()
+      ..sort();
     final arguments = <String>[
       warmupShadersArgument,
       warmupTierArgument,
       tier.storageValue,
+      if (sortedDisabled.isNotEmpty)
+        '$warmupDisabledScenesArgument=${sortedDisabled.join(',')}',
       if (profile != null && profile.isNotEmpty) ...[profileArgument, profile],
     ];
 
@@ -226,6 +244,7 @@ class WindowsShaderWarmupProcess {
 
     _starting = false;
     _process = process;
+    _resetWatchdog(generation);
 
     _stdoutSub = process.stdout
         .transform(utf8.decoder)
@@ -253,12 +272,29 @@ class WindowsShaderWarmupProcess {
     );
   }
 
+  void _resetWatchdog(int generation) {
+    _watchdogTimer?.cancel();
+    _watchdogTimer = Timer(_stallTimeout, () {
+      if (_generation != generation) return;
+      final stalled = _process;
+      if (stalled == null) return;
+      warn$(
+        'Background shader warmup process stalled for '
+        '${_stallTimeout.inSeconds}s; terminating.',
+      );
+      _generation += 1;
+      _cleanupActive();
+      _killSilently(stalled);
+    });
+  }
+
   void _handleLine(int generation, String line) {
     if (_generation != generation) return;
     final event = parseWarmupProgressLine(line);
     if (event == null) return;
     switch (event) {
       case WarmupProgressEvent(:final completed, :final total, :final asset):
+        _resetWatchdog(generation);
         progress.value = ShaderWarmupProgress(
           running: true,
           completed: completed,
@@ -266,6 +302,8 @@ class WindowsShaderWarmupProcess {
           currentAsset: asset.isEmpty ? null : asset,
         );
       case WarmupDoneEvent():
+        _watchdogTimer?.cancel();
+        _watchdogTimer = null;
         progress.value = const ShaderWarmupProgress();
     }
   }
@@ -281,6 +319,8 @@ class WindowsShaderWarmupProcess {
   }
 
   void _cleanupActive() {
+    _watchdogTimer?.cancel();
+    _watchdogTimer = null;
     _starting = false;
     _process = null;
     _activeSignature = null;
