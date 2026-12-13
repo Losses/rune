@@ -360,6 +360,55 @@ fn zscore_columns(cols: &[Vec<f64>]) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// Lightweight tempo and onset-strength extraction for Semantic Tone.
+///
+/// Computes the exact same `ChartTempo { bpm, confidence, feel }` and `onset_strength`
+/// vector as [`back`] without computing meter/downbeats, structural sections, phrase
+/// starts, event streams, lead stream, or output curves.
+pub fn tempo_and_onset(f: &Front) -> (ChartTempo, Vec<f64>) {
+    let (_, nf, _) = cut(f, None);
+    let odf = onset_strength(f, nf);
+    let mut chart_tempo = ChartTempo {
+        bpm: 0.0,
+        confidence: 0.0,
+        feel: 0.0,
+    };
+    let fl = feel(&f.flux[..nf]);
+    if nf < tempo_window() {
+        return (chart_tempo, odf);
+    }
+    let act_sum: f64 = fl.act.iter().sum();
+    let song_feel = fl
+        .values
+        .iter()
+        .zip(&fl.act)
+        .map(|(v, a)| v * a)
+        .sum::<f64>()
+        / (act_sum + EPS);
+    let t = tempo(&odf, song_feel);
+    let periods: Vec<f64> = t.periods.iter().map(|&p| p as f64).collect();
+    let period: Vec<f64> = (0..nf)
+        .map(|i| interp(i as f64 / FPS, &t.centers, &periods))
+        .collect();
+    let bpm0 = 60.0 * FPS / median(&periods);
+    let conf_w: Vec<f64> = t
+        .clarity
+        .iter()
+        .map(|c| ((c - CLARITY_FROM) / CLARITY_RANGE).clamp(0.0, 1.0))
+        .collect();
+    let song_pulse = percentile(&conf_w, PULSE_PERCENTILE);
+    chart_tempo.confidence = round_to(song_pulse, 2);
+    chart_tempo.feel = round_to(song_feel, 2);
+    if song_pulse >= MIN_PULSE {
+        let odfs = odf_streams(f, nf);
+        let km: Vec<f64> = odfs.low.iter().zip(&odfs.mid).map(|(a, b)| a + b).collect();
+        let b = find_beats(&odf, &km, &period);
+        let beats_t: Vec<f64> = b.iter().map(|&i| i as f64 / FPS).collect();
+        chart_tempo.bpm = round_to(bpm_from_beats(&beats_t, bpm0), 2);
+    }
+    (chart_tempo, odf)
+}
+
 /// The rhythm half of `back()`: onset strengths, tempo, beats, meter and downbeats of the first
 /// `nf` fine and `nc` coarse frames.
 pub fn rhythm(f: &Front, nf: usize, nc: usize) -> Rhythm {
@@ -573,4 +622,58 @@ fn build_chart(f: &Front, r: &Rhythm, duration: f64) -> Chart {
         feel: r3(&feel_curve),
     };
     chart
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front::front;
+    use std::f64::consts::TAU;
+
+    fn beat_signal(seconds: f64, bpm: f64) -> Vec<f32> {
+        let n = (seconds * SR as f64) as usize;
+        let beat_samples = (SR as f64 * 60.0 / bpm).round() as usize;
+        (0..n)
+            .map(|i| {
+                let t = i as f64 / SR as f64;
+                let phase = i % beat_samples;
+                let kick = if phase < 600 {
+                    let env = (-((phase as f64) / 140.0)).exp();
+                    (env * (TAU * 75.0 * (phase as f64 / SR as f64)).sin()) as f32
+                } else {
+                    0.0
+                };
+                let pad = (0.12 * (TAU * 220.0 * t).sin()) as f32;
+                kick * 0.8 + pad
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tempo_and_onset_matches_full_back_bit_for_bit() {
+        let samples = beat_signal(12.0, 120.0);
+        let f = front(&samples);
+        let (tempo, odf) = tempo_and_onset(&f);
+        let chart = back(&f, None);
+        let expected_odf = onset_strength(&f, f.flux.len());
+
+        assert_eq!(tempo.bpm, chart.tempo.bpm);
+        assert_eq!(tempo.confidence, chart.tempo.confidence);
+        assert_eq!(tempo.feel, chart.tempo.feel);
+        assert_eq!(odf, expected_odf);
+        assert!(tempo.bpm > 0.0, "120 BPM signal must produce bpm > 0");
+    }
+
+    #[test]
+    fn tempo_and_onset_short_signal_returns_zero_bpm() {
+        let samples = vec![0.05f32; SR * 2];
+        let f = front(&samples);
+        let (tempo, odf) = tempo_and_onset(&f);
+        let chart = back(&f, None);
+        assert_eq!(tempo.bpm, 0.0);
+        assert_eq!(tempo.bpm, chart.tempo.bpm);
+        assert_eq!(tempo.confidence, chart.tempo.confidence);
+        assert_eq!(tempo.feel, chart.tempo.feel);
+        assert_eq!(odf, onset_strength(&f, f.flux.len()));
+    }
 }

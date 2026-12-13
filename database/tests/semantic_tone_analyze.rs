@@ -61,7 +61,7 @@ async fn insert_media_analysis_row(
         ..Default::default()
     };
     seq!(N in 0..12 {
-        row.chroma~N = ActiveValue::Set(Decimal::from_f32(if N == 0 || N == 4 || N == 7 { 0.8 } else { 0.1 }));
+        row.chroma~N = ActiveValue::Set(Decimal::from_f32(if matches!(N, 0 | 4 | 7) { 0.8 } else { 0.1 }));
     });
     seq!(N in 0..24 {
         row.perceptual_loudness~N = ActiveValue::Set(Decimal::from_f32(0.25));
@@ -441,6 +441,325 @@ async fn analyze_selects_only_files_missing_a_current_semantic_tone_row() -> Res
         .map(|file| file.id)
         .collect();
     assert_eq!(pending, vec![2, 3, 4, 5, 7]);
+
+    Ok(())
+}
+
+fn write_wav_pcm16_mono(path: &std::path::Path, sample_rate: u32, samples: &[f32]) -> Result<()> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut out = Vec::with_capacity((44 + data_bytes) as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+fn synthetic_beat_signal(sr: u32, seconds: f64, bpm: f64) -> Vec<f32> {
+    use std::f64::consts::TAU;
+    let n = (seconds * sr as f64) as usize;
+    let beat_samples = (sr as f64 * 60.0 / bpm).round() as usize;
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / sr as f64;
+            let phase = i % beat_samples;
+            let kick = if phase < (sr as usize / 36) {
+                let env = (-(phase as f64) / (sr as f64 * 0.006)).exp();
+                (env * (TAU * 75.0 * (phase as f64 / sr as f64)).sin()) as f32
+            } else {
+                0.0
+            };
+            let pad = (0.12 * (TAU * 220.0 * t).sin()) as f32;
+            (kick * 0.8 + pad).clamp(-0.98, 0.98)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn v4_upsert_cleans_up_stale_v3_rows_atomically() -> Result<()> {
+    use database::actions::semantic_tone::{
+        SemanticToneFilePrediction, upsert_semantic_tone_prediction,
+    };
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use std::collections::HashMap;
+
+    assert_eq!(semantic_tone::CURRENT_ANALYSIS_VERSION, 4);
+
+    let db = Database::connect("sqlite::memory:").await?;
+    fixtures::migrate(&db, Uuid::new_v4()).await?;
+
+    let t1 = verified_local_file(&db, 1, "stale-v3-upgrade").await?;
+
+    // Seed an older V3 row for t1.
+    media_analysis_semantic_tone::ActiveModel {
+        file_id: ActiveValue::Set(t1.id),
+        analysis_version: ActiveValue::Set(3),
+        source_hash: ActiveValue::Set(t1.content_hash.clone().unwrap()),
+        source_size: ActiveValue::Set(t1.content_size.unwrap()),
+        source_uuid: ActiveValue::Set(t1.source_uuid.clone()),
+        model_sha256: ActiveValue::Set("old-v3-model".to_owned()),
+        bpm: ActiveValue::Set(0.0),
+        bpm_confidence: ActiveValue::Set(0.0),
+        feel_hz: ActiveValue::Set(0.0),
+        key_id: ActiveValue::Set(0),
+        tones_json: ActiveValue::Set("{}".to_owned()),
+        channels_json: ActiveValue::Set("{}".to_owned()),
+        tags_json: ActiveValue::Set("{}".to_owned()),
+        embedding_dim: ActiveValue::Set(4),
+        embedding_blob: ActiveValue::Set(vec![0u8; 16]),
+        updated_at: ActiveValue::Set("2026-12-10T00:00:00Z".to_owned()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await?;
+
+    let pred = SemanticToneFilePrediction {
+        bpm: 120.0,
+        bpm_confidence: 0.88,
+        feel_hz: 2.0,
+        key_id: 0,
+        tones: HashMap::from([("energy".to_owned(), 0.75)]),
+        channels: HashMap::from([("energetic".to_owned(), 0.80)]),
+        tags: HashMap::from([("mood:film".to_owned(), 0.70)]),
+        embedding: vec![0.5, 0.5, 0.5, 0.5],
+    };
+
+    let wrote = upsert_semantic_tone_prediction(
+        &db,
+        t1.id,
+        t1.content_hash.as_deref().unwrap(),
+        t1.content_size.unwrap(),
+        &t1.source_uuid,
+        "v4-model-sha",
+        &pred,
+    )
+    .await?;
+    assert!(wrote);
+
+    let all_rows = media_analysis_semantic_tone::Entity::find()
+        .filter(media_analysis_semantic_tone::Column::FileId.eq(t1.id))
+        .all(&db)
+        .await?;
+    assert_eq!(
+        all_rows.len(),
+        1,
+        "stale V3 row must be deleted atomically on V4 upsert"
+    );
+    assert_eq!(all_rows[0].analysis_version, 4);
+    assert_eq!(all_rows[0].model_sha256, "v4-model-sha");
+    assert_eq!(all_rows[0].bpm, 120.0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_285d_zero_bpm_is_not_requeued_and_preview_never_blocks_or_overwrites_full()
+-> Result<()> {
+    use database::actions::semantic_tone::{
+        SemanticToneFilePrediction, is_preview_source_uuid, upsert_semantic_tone_prediction,
+    };
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use std::collections::HashMap;
+
+    let Ok(model) = default_model() else {
+        return Ok(());
+    };
+
+    let db = Database::connect("sqlite::memory:").await?;
+    fixtures::migrate(&db, Uuid::new_v4()).await?;
+
+    let full_zero_bpm = verified_local_file(&db, 1, "beatless-drone-full").await?;
+    let preview_only = verified_local_file(&db, 2, "preview-only-track").await?;
+
+    // Persist a legitimate full 285-D row with bpm = 0.0 (short/beatless track).
+    let full_pred = SemanticToneFilePrediction {
+        bpm: 0.0,
+        bpm_confidence: 0.0,
+        feel_hz: 0.4,
+        key_id: 0,
+        tones: HashMap::from([("energy".to_owned(), 0.2)]),
+        channels: HashMap::from([("relax".to_owned(), 0.85)]),
+        tags: HashMap::from([("genre:ambient".to_owned(), 0.90)]),
+        embedding: vec![0.5; model.embedding_dim],
+    };
+    assert!(
+        upsert_semantic_tone_prediction(
+            &db,
+            full_zero_bpm.id,
+            full_zero_bpm.content_hash.as_deref().unwrap(),
+            full_zero_bpm.content_size.unwrap(),
+            &full_zero_bpm.source_uuid,
+            &model.sha256,
+            &full_pred,
+        )
+        .await?
+    );
+
+    // Persist a 61-D preview row for track 2 AND attempt a 61-D preview write onto track 1.
+    let raw = AnalysisResult {
+        stat: AudioStat {
+            sample_rate: 44_100,
+            duration: 120.0,
+            total_samples: 44_100 * 120,
+        },
+        parameters: AnalysisParameter {
+            window_size: 1024,
+            overlap_size: 512,
+        },
+        rms: 0.15,
+        zcr: 32,
+        energy: 0.4,
+        spectral_centroid: 1200.0,
+        spectral_flatness: 0.1,
+        spectral_flux: 0.1,
+        spectral_slope: -0.1,
+        spectral_rolloff: 3000.0,
+        spectral_spread: 700.0,
+        spectral_skewness: 0.2,
+        spectral_kurtosis: 1.2,
+        chromagram: [0.5; 12],
+        perceptual_spread: 0.4,
+        perceptual_sharpness: 0.25,
+        perceptual_loudness: [0.2; 24],
+        mfcc: [0.1; 13],
+    };
+    let normalized = normalize_analysis_result(&raw);
+
+    // Preview write must NOT overwrite the existing full 285-D row (even though bpm == 0.0)!
+    let overwrote_full =
+        persist_semantic_tone_from_normalized(&db, &full_zero_bpm, &normalized).await?;
+    assert!(
+        !overwrote_full,
+        "61-D preview must never overwrite an existing full 285-D row"
+    );
+
+    // Preview write succeeds for track 2 which has no full row yet.
+    assert!(persist_semantic_tone_from_normalized(&db, &preview_only, &normalized).await?);
+
+    // Verify full_zero_bpm is NOT marked as preview, while preview_only IS marked as preview.
+    let row1 = media_analysis_semantic_tone::Entity::find()
+        .filter(media_analysis_semantic_tone::Column::FileId.eq(full_zero_bpm.id))
+        .one(&db)
+        .await?
+        .expect("row1 must exist");
+    assert!(!is_preview_source_uuid(&row1.source_uuid));
+    assert_eq!(row1.feel_hz, 0.4, "full row data must remain untouched");
+
+    let row2 = media_analysis_semantic_tone::Entity::find()
+        .filter(media_analysis_semantic_tone::Column::FileId.eq(preview_only.id))
+        .one(&db)
+        .await?
+        .expect("row2 must exist");
+    assert!(is_preview_source_uuid(&row2.source_uuid));
+
+    // list_files_pending_semantic_tone must NOT re-queue full_zero_bpm (bpm == 0.0),
+    // and MUST include preview_only so preview never blocks full 285-D analysis.
+    let pending: Vec<i32> = list_files_pending_semantic_tone(&db, &model.sha256)
+        .await?
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(pending, vec![preview_only.id]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn gui_single_pass_285d_writes_real_bpm_and_matches_mix_studio_bpm_filter() -> Result<()> {
+    use database::actions::analysis::analysis_audio_library;
+    use database::actions::mixes::query_mix_media_files;
+    use database::actions::semantic_tone::analyze_pending_library_semantic_tone;
+    use database::connection::RecommendationDbConnection;
+    use fsio::FsIo;
+
+    let Ok(model) = default_model() else {
+        // CI checkouts with `lfs: false` contain an unmaterialized Git LFS pointer; skip cleanly.
+        return Ok(());
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let wav_name = "beat_120.wav";
+    let wav_path = tmp.path().join(wav_name);
+    let samples = synthetic_beat_signal(22_050, 12.0, 120.0);
+    write_wav_pcm16_mono(&wav_path, 22_050, &samples)?;
+
+    let bytes = std::fs::read(&wav_path)?;
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    let size = bytes.len() as i64;
+
+    let db = Database::connect("sqlite::memory:").await?;
+    let recommend_db = RecommendationDbConnection::new();
+    fixtures::migrate(&db, Uuid::new_v4()).await?;
+
+    let t1 = local_file(&db, 1, Uuid::new_v4(), "beat-track").await?;
+    let mut active = t1.into_active_model();
+    active.directory = ActiveValue::Set(String::new());
+    active.file_name = ActiveValue::Set(wav_name.to_owned());
+    active.content_hash = ActiveValue::Set(Some(hash));
+    active.content_size = ActiveValue::Set(Some(size));
+    let t1 = active.update(&db).await?;
+
+    let fsio = Arc::new(FsIo::new());
+
+    // 1. Run GUI analysis_audio_library (single-pass 285-D on new track).
+    let analyzed =
+        analysis_audio_library(Arc::clone(&fsio), &db, tmp.path(), 4, |_, _| {}, None).await?;
+    assert_eq!(analyzed, 1);
+
+    let records = load_current_semantic_tone_records(&db).await?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].file_id, t1.id);
+    assert_eq!(records[0].model_sha256, model.sha256);
+    assert!(
+        records[0].bpm > 100.0 && records[0].bpm < 140.0,
+        "expected real detected BPM near 120, got {}",
+        records[0].bpm
+    );
+
+    // 2. Mix Studio BPM filter query (min=100, max=140) must match this track!
+    let matched: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![
+            ("filter::tone.bpm.min".into(), "100".into()),
+            ("filter::tone.bpm.max".into(), "140".into()),
+        ],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(matched, vec![t1.id]);
+
+    // 3. Pending upgrade pass should see 0 pending tracks now that full 285-D is stored.
+    let pending_after = analyze_pending_library_semantic_tone(
+        Arc::clone(&fsio),
+        &db,
+        tmp.path(),
+        4,
+        |_, _| {},
+        None,
+    )
+    .await?;
+    assert_eq!(pending_after, 0);
 
     Ok(())
 }

@@ -1210,7 +1210,14 @@ fn record_tone_value(rec: &super::semantic_tone::LoadedSemanticToneRecord, axis:
     }
 }
 
-fn record_tag_score(
+fn default_station_threshold(slug: &str) -> Option<f64> {
+    SEMANTIC_TONE_CHANNELS
+        .iter()
+        .find(|spec| spec.slug == slug)
+        .map(|spec| spec.threshold)
+}
+
+fn record_tag_score_direct(
     rec: &super::semantic_tone::LoadedSemanticToneRecord,
     term: &str,
     kind: Option<TagKind>,
@@ -1231,6 +1238,26 @@ fn record_tag_score(
         if let Some(&v) = rec.tags.get(&qualified) {
             best = best.max(v);
         }
+    }
+    best.clamp(0.0, 1.0)
+}
+
+fn record_tag_score(
+    rec: &super::semantic_tone::LoadedSemanticToneRecord,
+    term: &str,
+    kind: Option<TagKind>,
+) -> f64 {
+    let mut best = record_tag_score_direct(rec, term, kind);
+    if let Some((alias_kind, alias_term)) =
+        semantic_tone::resolve_legacy_tag_alias(term, kind.map(TagKind::syntax))
+    {
+        let mapped_kind = alias_kind.and_then(|k| match k {
+            "mood" => Some(TagKind::Mood),
+            "genre" => Some(TagKind::Genre),
+            "instrument" => Some(TagKind::Instrument),
+            _ => None,
+        });
+        best = best.max(record_tag_score_direct(rec, alias_term, mapped_kind));
     }
     best.clamp(0.0, 1.0)
 }
@@ -1266,6 +1293,7 @@ fn try_parse_legacy_semantic_clause(
                     detail: format!("invalid legacy pipe::semantic_tone channel `{raw_slug}`"),
                 });
             }
+            let min_prob = min_prob.or_else(|| default_station_threshold(&slug));
             plan.push_station(slug, min_prob);
             Ok(true)
         }
@@ -1943,7 +1971,8 @@ pub async fn query_mix_media_files_with_roaming(
             QueryOperator::PipeLimit(limit) => pipe_limit = Some(limit),
             QueryOperator::PipeRecommend(recommend) => pipe_recommend = Some(recommend),
             QueryOperator::PipeStation(slug) => {
-                semantic_plan.push_station(slug, None);
+                let min_prob = default_station_threshold(&slug);
+                semantic_plan.push_station(slug, min_prob);
             }
         }
     }

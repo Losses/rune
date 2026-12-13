@@ -46,4 +46,6 @@ pub use simd_kernels::{
     SimdKernels, dot_f32, global_kernels, l2_distance_sq_f32, l2_normalize_f32, matvec_f32,
     zscore_f32,
 };
-pub use vocab::{SemanticToneVocab, default_vocab};
+pub use vocab::{
+    LEGACY_V1_TAG_ALIASES, SemanticToneVocab, default_vocab, resolve_legacy_tag_alias,
+};

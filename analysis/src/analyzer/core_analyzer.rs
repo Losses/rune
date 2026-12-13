@@ -156,6 +156,46 @@ impl Analyzer {
         }))
     }
 
+    /// Feed already-decoded mono `f32` samples at `sample_rate` Hz into this analyzer
+    /// without opening or decoding the audio file a second time.
+    pub fn push_mono_samples(&mut self, sample_rate: u32, mono: &[f32]) {
+        if mono.is_empty() {
+            return;
+        }
+        check_cancellation!(self);
+        if self.sample_rate == 0 {
+            self.sample_rate = sample_rate;
+            self.initialize_resampler();
+        }
+        let mut samples = mem::take(&mut self.sample_buffer);
+        samples.extend_from_slice(mono);
+        self.consume_mixed_samples(samples, mono.len());
+    }
+
+    /// Finalize a streaming mono-PCM analysis started with [`Self::push_mono_samples`].
+    pub fn finish_mono_stream(mut self) -> Option<AudioDescription> {
+        if self.sample_rate == 0 || self.is_cancelled || (self.fn_is_cancelled)() {
+            return None;
+        }
+        self.finish_audio_stream();
+        if self.is_cancelled || (self.fn_is_cancelled)() || self.count == 0 {
+            return None;
+        }
+        for value in self.avg_spectrum.iter_mut() {
+            *value = Complex::new((value.re / self.count as f32).sqrt(), 0.0);
+        }
+        let duration = self.total_samples as f64 / self.sample_rate as f64;
+        Some(AudioDescription {
+            sample_rate: self.sample_rate,
+            duration,
+            total_samples: self.total_samples,
+            spectrum: self.avg_spectrum,
+            rms: self.total_rms / self.count as f32,
+            zcr: self.total_zcr / self.count,
+            energy: self.total_energy / self.count as f32,
+        })
+    }
+
     fn process_audio_chunk(&mut self, chunk: &[f32], force: bool) {
         let mut sub_analyzer = self.sub_analyzer.take().expect("sub_analyzer missing");
         sub_analyzer.process_audio_chunk(self, chunk, force);

@@ -7,7 +7,7 @@
 //!   `source_hash = content_hash AND source_size = content_size` with non-NULL provenance)
 
 pub const LEGACY_ANALYSIS_VERSION: i32 = 2;
-pub const CURRENT_ANALYSIS_VERSION: i32 = 3;
+pub const CURRENT_ANALYSIS_VERSION: i32 = 4;
 pub const MIGRATION_44_NAME: &str = "m20261208_000044_add_media_analysis_semantic_tone";
 
 /// Local-only DDL for Rune Migration 44 (`media_analysis_semantic_tone`).
@@ -52,7 +52,7 @@ WHERE ms.analysis_version = ?1
   AND ms.source_size = mf.content_size
 ORDER BY ms.file_id ASC;";
 
-/// Upsert statement for writing verified Semantic Tone v3 analysis rows.
+/// Upsert statement for writing verified Semantic Tone v4 analysis rows.
 pub const UPSERT_SEMANTIC_TONE_SQL: &str = "\
 INSERT INTO media_analysis_semantic_tone (
     file_id, analysis_version, source_hash, source_size, source_uuid,

@@ -18,11 +18,13 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use seq_macro::seq;
 use tokio_util::sync::CancellationToken;
 
-use analysis::analysis::{NormalizedAnalysisResult, analyze_audio, normalize_analysis_result};
 use uuid::Uuid;
 
 use crate::actions::file::run_with_verified_content;
-use crate::actions::semantic_tone::persist_semantic_tone_from_normalized;
+use crate::actions::semantic_tone::{
+    SinglePassAnalysisOutput, analyze_audio_and_default_semantic_tone_single_pass,
+    upsert_semantic_tone_prediction,
+};
 use crate::actions::utils::ParallelMediaFilesResult as BatchResult;
 use crate::entities::{media_analysis, media_files};
 use crate::parallel_media_files_processing;
@@ -107,7 +109,7 @@ where
         },
         |db,
          file: media_files::Model,
-         analysis_result: Result<Option<NormalizedAnalysisResult>>| async move {
+         analysis_result: Result<Option<SinglePassAnalysisOutput>>| async move {
             match analysis_result {
                 Ok(analysis_result) => {
                     if let Some(x) = analysis_result {
@@ -162,7 +164,7 @@ fn analysis_file(
     file: &media_files::Model,
     lib_path: &Path,
     cancel_token: Option<CancellationToken>,
-) -> Result<Option<NormalizedAnalysisResult>> {
+) -> Result<Option<SinglePassAnalysisOutput>> {
     // Construct the full path to the file
     let file_path = resolve_analysis_path(lib_path, &file.directory, &file.file_name);
 
@@ -177,9 +179,9 @@ fn analysis_file(
     // The file row can be older than the bytes at the path. Only analyze the
     // content the row describes, using the shared snapshot + hash guard.
     let Some(analysis_result) = run_with_verified_content(fsio, &file_path, &expected, || {
-        analyze_audio(
+        analyze_audio_and_default_semantic_tone_single_pass(
             fsio,
-            file_path.to_str().expect("Unable to convert file path"),
+            &file_path,
             1024, // Example window size
             512,  // Example overlap size
             cancel_token,
@@ -193,25 +195,23 @@ fn analysis_file(
         return Ok(None);
     };
 
-    let Some(analysis_result) = analysis_result else {
-        return Ok(None);
-    };
-
-    // Normalize the analysis result
-    Ok(Some(normalize_analysis_result(&analysis_result)))
+    Ok(analysis_result)
 }
 
-/// Insert the normalized analysis result into the database.
+/// Insert the normalized analysis result (and single-pass full Semantic Tone prediction,
+/// if available) into the database.
 ///
 /// # Arguments
 /// * `main_db` - A reference to the database connection.
 /// * `observed` - The file row the analysis was started from.
-/// * `result` - The normalized analysis result.
+/// * `output` - The single-pass normalized acoustic analysis and optional Semantic Tone prediction.
 async fn insert_analysis_result(
     main_db: &DatabaseConnection,
     observed: &media_files::Model,
-    result: NormalizedAnalysisResult,
+    output: SinglePassAnalysisOutput,
 ) -> Result<()> {
+    let result = output.normalized;
+    let semantic_tone = output.semantic_tone;
     // Only the small replacement is transactional; decoding and DSP happen beforehand.
     let txn = main_db.begin().await?;
     let current = media_files::Entity::find_by_id(observed.id)
@@ -252,7 +252,7 @@ async fn insert_analysis_result(
     let mut new_analysis = media_analysis::ActiveModel {
         file_id: ActiveValue::Set(current.id),
         analysis_version: ActiveValue::Set(analysis::CURRENT_ANALYSIS_VERSION),
-        source_hash: ActiveValue::Set(Some(source_hash)),
+        source_hash: ActiveValue::Set(Some(source_hash.clone())),
         source_size: ActiveValue::Set(Some(source_size)),
         rms: ActiveValue::Set(Decimal::from_f32(result.raw.rms)),
         zcr: ActiveValue::Set(Decimal::from_f32(result.zcr)),
@@ -301,7 +301,18 @@ async fn insert_analysis_result(
     media_analysis::Entity::insert(new_analysis)
         .exec(&txn)
         .await?;
-    persist_semantic_tone_from_normalized(&txn, &current, &result).await?;
+    if let Some((model_sha256, prediction)) = &semantic_tone {
+        upsert_semantic_tone_prediction(
+            &txn,
+            current.id,
+            &source_hash,
+            source_size,
+            &current.source_uuid,
+            model_sha256,
+            prediction,
+        )
+        .await?;
+    }
     txn.commit().await?;
 
     Ok(())
@@ -734,7 +745,10 @@ mod tests {
     use super::*;
     use crate::actions::file::hash_file;
     use crate::test_fixtures::fixtures::{audio_fixture, audio_fixture_at};
-    use analysis::analysis::{AnalysisParameter, AnalysisResult, AudioStat};
+    use analysis::analysis::{
+        AnalysisParameter, AnalysisResult, AudioStat, NormalizedAnalysisResult,
+        normalize_analysis_result,
+    };
     use migration::{Migrator, MigratorTrait};
     use sea_orm::{Database, Set};
 
@@ -803,7 +817,15 @@ mod tests {
             .exec(&db)
             .await?;
 
-        insert_analysis_result(&db, &observed, normalized_result(0.5)).await?;
+        insert_analysis_result(
+            &db,
+            &observed,
+            SinglePassAnalysisOutput {
+                normalized: normalized_result(0.5),
+                semantic_tone: None,
+            },
+        )
+        .await?;
 
         assert_eq!(
             media_analysis::Entity::find().count(&db).await?,

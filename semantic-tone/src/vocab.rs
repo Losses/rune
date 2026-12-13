@@ -8,6 +8,74 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// A `(optional_kind, tag_term)` reference used by [`LEGACY_V1_TAG_ALIASES`].
+pub type TagAliasRef = (Option<&'static str>, &'static str);
+
+/// Static deterministic query-time alias table mapping legacy V1 tag references
+/// `(optional_kind, legacy_term)` to canonical `(optional_kind, canonical_term)`.
+///
+/// Only strictly equivalent V1 terms are included (never guessed mappings for
+/// deleted stock-music tags, and never merging `drama` with `dramatic`).
+pub const LEGACY_V1_TAG_ALIASES: &[(TagAliasRef, TagAliasRef)] = &[
+    // Cross-namespace & exact V1 -> V2 canonical equivalents
+    ((Some("mood"), "movie"), (Some("mood"), "film")),
+    ((None, "movie"), (None, "film")),
+    ((Some("mood"), "ambiental"), (Some("genre"), "ambient")),
+    ((None, "ambiental"), (None, "ambient")),
+    ((Some("mood"), "game"), (Some("genre"), "game")),
+    // Pure hyphenated spelling variants
+    ((None, "hip-hop"), (None, "hip_hop")),
+    ((None, "lo-fi"), (None, "lo_fi")),
+    ((None, "trip-hop"), (None, "trip_hop")),
+    ((None, "post-rock"), (None, "post_rock")),
+    ((None, "math-rock"), (None, "math_rock")),
+    ((None, "avant-garde"), (None, "avant_garde")),
+    ((None, "drum-and-bass"), (None, "drum_and_bass")),
+    ((None, "bossa-nova"), (None, "bossa_nova")),
+    ((None, "new-age"), (None, "new_age")),
+    ((None, "acid-jazz"), (None, "acid_jazz")),
+    ((None, "dark-ambient"), (None, "dark_ambient")),
+    ((None, "easy-listening"), (None, "easy_listening")),
+    ((None, "singer-songwriter"), (None, "singer_songwriter")),
+];
+
+/// Deterministically resolve a legacy V1 tag query `(term, kind)` via `LEGACY_V1_TAG_ALIASES`.
+///
+/// Returns `Some((canonical_kind, canonical_term))` when an exact deterministic alias exists,
+/// or `None` otherwise. Never rewrites saved queries and never guesses mappings for deleted
+/// stock-music tags.
+pub fn resolve_legacy_tag_alias(
+    term: &str,
+    kind: Option<&str>,
+) -> Option<(Option<&'static str>, &'static str)> {
+    let lower_term = term.trim().to_lowercase();
+    let lower_kind = kind.map(|k| k.trim().to_lowercase());
+    let kind_ref = lower_kind.as_deref();
+
+    if let Some(k) = kind_ref
+        && let Some(&(_, (dst_kind, dst_term))) = LEGACY_V1_TAG_ALIASES
+            .iter()
+            .find(|&&((src_k, src_t), _)| src_k == Some(k) && src_t == lower_term)
+    {
+        return Some((dst_kind, dst_term));
+    }
+
+    if let Some(&(_, (dst_kind, dst_term))) = LEGACY_V1_TAG_ALIASES
+        .iter()
+        .find(|&&((src_k, src_t), _)| src_k.is_none() && src_t == lower_term)
+    {
+        let resolved_kind = dst_kind.or(match kind_ref {
+            Some("mood") => Some("mood"),
+            Some("genre") => Some("genre"),
+            Some("instrument") => Some("instrument"),
+            _ => None,
+        });
+        return Some((resolved_kind, dst_term));
+    }
+
+    None
+}
+
 /// Canonical vocabulary for Semantic Tone channels, moods, genres, and instruments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticToneVocab {
@@ -71,6 +139,21 @@ impl SemanticToneVocab {
             }
         }
         Ok(default_vocab().clone())
+    }
+
+    /// Look up an instrument tag's slot index by name (case-insensitive).
+    pub fn instrument_index(&self, name: &str) -> Option<usize> {
+        self.instruments
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(name))
+    }
+
+    /// Resolve a legacy V1 tag alias using `LEGACY_V1_TAG_ALIASES`.
+    pub fn resolve_legacy_tag_alias(
+        term: &str,
+        kind: Option<&str>,
+    ) -> Option<(Option<&'static str>, &'static str)> {
+        resolve_legacy_tag_alias(term, kind)
     }
 }
 
@@ -171,5 +254,65 @@ mod tests {
             meta_names_lower, meta_slugs,
             "meta.json channel_names and channel_slugs must align 1:1"
         );
+    }
+
+    #[test]
+    fn legacy_v1_tag_aliases_resolve_deterministically_and_never_guess_deleted_tags() {
+        assert_eq!(
+            resolve_legacy_tag_alias("movie", Some("mood")),
+            Some((Some("mood"), "film"))
+        );
+        assert_eq!(
+            resolve_legacy_tag_alias("MOVIE", None),
+            Some((None, "film"))
+        );
+        assert_eq!(
+            resolve_legacy_tag_alias("ambiental", Some("mood")),
+            Some((Some("genre"), "ambient"))
+        );
+        assert_eq!(
+            resolve_legacy_tag_alias("ambiental", None),
+            Some((None, "ambient"))
+        );
+        assert_eq!(
+            resolve_legacy_tag_alias("game", Some("mood")),
+            Some((Some("genre"), "game"))
+        );
+        assert_eq!(resolve_legacy_tag_alias("game", Some("genre")), None);
+        assert_eq!(
+            resolve_legacy_tag_alias("hip-hop", Some("genre")),
+            Some((Some("genre"), "hip_hop"))
+        );
+        // drama and dramatic remain distinct leaf nodes
+        assert_eq!(resolve_legacy_tag_alias("drama", Some("mood")), None);
+        assert_eq!(resolve_legacy_tag_alias("dramatic", Some("mood")), None);
+        // 6 deleted stock-music tags must never have guessed aliases
+        for deleted in [
+            "corporate",
+            "advertising",
+            "commercial",
+            "trailer",
+            "documentary",
+            "background",
+        ] {
+            assert_eq!(resolve_legacy_tag_alias(deleted, None), None);
+            assert_eq!(resolve_legacy_tag_alias(deleted, Some("mood")), None);
+        }
+    }
+
+    #[test]
+    fn instrument_index_finds_vocals_by_name() {
+        let v = default_vocab();
+        assert_eq!(v.instrument_index("vocals"), Some(0));
+        assert_eq!(v.instrument_index("VOCALS"), Some(0));
+
+        let custom = SemanticToneVocab {
+            channels: vec![],
+            moods: vec![],
+            genres: vec![],
+            instruments: vec!["piano".into(), "guitar".into(), "vocals".into()],
+        };
+        assert_eq!(custom.instrument_index("vocals"), Some(2));
+        assert_eq!(custom.instrument_index("nonexistent"), None);
     }
 }
