@@ -1547,6 +1547,7 @@ fn otherworld(
     fu: [f32; 2],
     tc: [i32; 2],
     ps: [f32; 3],
+    n: [f32; 3],
     bay: f32,
     cache: Option<&mut LightCache>,
 ) {
@@ -1578,7 +1579,10 @@ fn otherworld(
     if m == mat::WALL || m == mat::ATLAS || m == mat::METAL {
         let ceil_h = ctx
             .light_grid
-            .cell(fast_floor_i(ps[0] * 0.25), fast_floor_i(ps[2] * 0.25))
+            .cell(
+                fast_floor_i((ps[0] + n[0] * 0.03) * 0.25),
+                fast_floor_i((ps[2] + n[2] * 0.03) * 0.25),
+            )
             .ceil;
         let (fl_h, fh_h) = if let Some(c) = cache {
             if c.last_ow_gen == c.gen_id && c.last_ow_col == tc[0] {
@@ -1865,6 +1869,7 @@ fn apply_weather(
     fu: [f32; 2],
     tc: [i32; 2],
     ps: [f32; 3],
+    n: [f32; 3],
     bay: f32,
     kind: i32,
     cache: Option<&mut LightCache>,
@@ -1881,7 +1886,7 @@ fn apply_weather(
         return;
     }
     if kind >= 3 {
-        otherworld(ctx, o, m, fu, tc, ps, bay, cache);
+        otherworld(ctx, o, m, fu, tc, ps, n, bay, cache);
         return;
     }
 
@@ -2087,12 +2092,13 @@ fn void_surface(
     fu: [f32; 2],
     tc: [i32; 2],
     ps: [f32; 3],
+    n: [f32; 3],
 ) -> Option<[f32; 3]> {
     let m = f.mat[0];
     let to_cam = sub3(ps, ctx.eye);
     let d = dot3(to_cam, to_cam).sqrt();
-    let ci = fast_floor_i(ps[0] * 0.25);
-    let cj = fast_floor_i(ps[2] * 0.25);
+    let ci = fast_floor_i((ps[0] + n[0] * 0.03) * 0.25);
+    let cj = fast_floor_i((ps[2] + n[2] * 0.03) * 0.25);
     let lamp = ctx.light_grid.cell(ci, cj).dyn_rgb;
     let l_max = lamp[0].max(lamp[1]).max(lamp[2]);
     let ph = fract(ctx.time * 0.32);
@@ -2433,7 +2439,7 @@ pub fn shade_scene(
             } else {
                 MatOut::default()
             };
-            return void_surface(ctx, f, &mt, fu, tc, ps);
+            return void_surface(ctx, f, &mt, fu, tc, ps, n);
         }
     }
 
@@ -2474,6 +2480,7 @@ pub fn shade_scene(
             fu,
             tc,
             ps,
+            n,
             bay,
             skin_id,
             light_cache.as_deref_mut(),
@@ -6576,5 +6583,175 @@ mod tests {
         let wet_rgba = shade_water(&ctx, 10, 10, [12.0, wet_h, 20.0], [0.0, 1.0, 0.0], 3.0)
             .expect("positive v_front must shade");
         assert!(wet_rgba[3] > 0.0 && wet_rgba[3] <= 1.0);
+    }
+
+    #[test]
+    fn otherworld_cell_boundary_wall_scalar_matches_simd() {
+        use fearless_simd::{Level, dispatch};
+
+        let atlas = Atlas::build();
+        let covers = CoverBank::new(11);
+        let mut world = World::new(42, &atlas, 0);
+        world.stat.fill([0.0; 4]);
+
+        // Carve only cell (2, 2) covering x in [8, 12), z in [8, 12).
+        // Neighbor cells (3, 2) and (2, 3) remain uncarved with ceil == 0.0.
+        world.stat[stat_idx(2, 2, 0)] = [15.0, 0.0, 0.0, 3.2];
+        world.stat[stat_idx(2, 2, 1)] = [0.6, 0.6, 1.4, 1.4];
+        world.stat[stat_idx(2, 2, 2)] = [2.0, 1.0, 2.0, 3.0];
+        world.stat[stat_idx(2, 2, 3)] = [2.0, 0.85, 2.0, 0.85];
+
+        let mut dyn_lights = vec![[0.0; 4]; WIN * WIN];
+        dyn_lights[stat_idx(2, 2, 0)] = [0.85, 0.82, 0.78, 0.65];
+
+        let mut grid = LightGrid::new();
+        grid.build(&world, &dyn_lights, 0.0, 0.0);
+        assert!((grid.cell(2, 2).ceil - 3.2).abs() < 1e-5);
+        assert_eq!(grid.cell(3, 2).ceil, 0.0);
+        assert_eq!(grid.cell(2, 3).ceil, 0.0);
+
+        let poster_slots = [[-1.0, -1.0, -99.0, 0.0]; 64];
+        let ctx = SceneCtx {
+            light_grid: &grid,
+            atlas: &atlas,
+            covers: &covers,
+            poster_slots: &poster_slots,
+            mirror_buf: None,
+            mirror_w: 1,
+            mirror_h: 1,
+            inv_w: 1.0 / 480.0,
+            inv_h: 1.0 / 270.0,
+            eye: [10.0, 1.6, 10.0],
+            time: 0.0,
+            wtime: 0.0,
+            sign: 1.0,
+            emer: 0.5,
+            poster_glow: 0.6,
+            flash: 0.2,
+            fog: [0.012, 0.016, 0.018],
+            hue: [1.0, 0.13, 0.1],
+            water: [0.0; 4],
+            bore: 0.0,
+            rain: [0.0; 2],
+            mirror_pass: false,
+            refl_on: false,
+        };
+
+        let level = Level::new();
+        let mat_v = [mat::WALL, 1, 0, 0];
+        let cases: &[(&str, [f32; 3], [f32; 3], [f32; 3])] = &[
+            (
+                "+X exact",
+                [-1.0, 0.0, 0.0],
+                [12.0, 1.6, 9.2],
+                [0.0, 0.0, 0.05],
+            ),
+            (
+                "+X +1e-6 ULP",
+                [-1.0, 0.0, 0.0],
+                [12.0 + 1e-6, 1.6, 9.2],
+                [0.0, 0.0, 0.05],
+            ),
+            (
+                "+Z exact",
+                [0.0, 0.0, -1.0],
+                [9.2, 1.6, 12.0],
+                [0.05, 0.0, 0.0],
+            ),
+            (
+                "+Z +1e-6 ULP",
+                [0.0, 0.0, -1.0],
+                [9.2, 1.6, 12.0 + 1e-6],
+                [0.05, 0.0, 0.0],
+            ),
+        ];
+
+        for &(label, nrm, p0, dp) in cases {
+            let inv_w0 = 0.25_f32;
+            let d_inv_w = 0.0_f32;
+            let pos_w0 = [p0[0] * inv_w0, p0[1] * inv_w0, p0[2] * inv_w0];
+            let d_pos_w = [dp[0] * inv_w0, dp[1] * inv_w0, dp[2] * inv_w0];
+
+            #[allow(clippy::too_many_arguments)]
+            fn run_span<S: Simd>(
+                simd: S,
+                ctx: &SceneCtx,
+                inv_w0: f32,
+                d_inv_w: f32,
+                pos_w0: [f32; 3],
+                d_pos_w: [f32; 3],
+                nrm: [f32; 3],
+                mat_v: [u8; 4],
+                out: &mut [[f32; 3]],
+            ) -> (usize, bool) {
+                let n = S::f32s::LEN;
+                let ok = shade_span_simd(
+                    simd,
+                    ctx,
+                    64,
+                    80,
+                    inv_w0,
+                    d_inv_w,
+                    pos_w0,
+                    d_pos_w,
+                    nrm,
+                    mat_v,
+                    3,
+                    1.0,
+                    &mut out[..n],
+                );
+                (n, ok)
+            }
+
+            let mut simd_out = [[0.0f32; 3]; 16];
+            let (lanes, ran) = dispatch!(level, simd => {
+                run_span(simd, &ctx, inv_w0, d_inv_w, pos_w0, d_pos_w, nrm, mat_v, &mut simd_out)
+            });
+            assert!(
+                ran,
+                "SIMD span fell back on otherworld boundary wall {label}"
+            );
+
+            let mut max_diff = 0.0f32;
+            let mut max_luma = 0.0f32;
+            for (lane, simd_px) in simd_out.iter().enumerate().take(lanes) {
+                let pos = [
+                    p0[0] + lane as f32 * dp[0],
+                    p0[1] + lane as f32 * dp[1],
+                    p0[2] + lane as f32 * dp[2],
+                ];
+                let frag = FragIn {
+                    sx: 64 + lane as i32,
+                    sy: 80,
+                    pos,
+                    nrm,
+                    nrm_unit: true,
+                    nrm_w: 0.0,
+                    flat_skin_id: 3,
+                    flat_skin_mix: 1.0,
+                    uv: [0.0; 2],
+                    fuv: [0.0; 2],
+                    mat: mat_v,
+                    duv_dx: [0.0; 2],
+                    duv_dy: [0.0; 2],
+                    dfu_dx: [0.0; 2],
+                    dfu_dy: [0.0; 2],
+                };
+                let scalar = shade_scene(&ctx, &frag, None).expect("opaque wall shade");
+                for c in 0..3 {
+                    max_diff = max_diff.max((simd_px[c] - scalar[c]).abs());
+                }
+                let luma = dot3(scalar, [0.3, 0.5, 0.2]);
+                max_luma = max_luma.max(luma);
+            }
+            assert!(
+                max_diff <= 1e-3,
+                "Otherworld boundary wall {label} SIMD/scalar mismatch: max_diff={max_diff}"
+            );
+            assert!(
+                max_luma > 0.02,
+                "Otherworld boundary wall {label} collapsed to INK black: max_luma={max_luma}"
+            );
+        }
     }
 }
