@@ -668,7 +668,7 @@ impl Scene {
                 &mut self.decider,
                 &self.files.manifest,
                 song,
-                input.song.0,
+                input.song,
                 &mut self.forced_cut,
                 quality,
                 self.first || rebuilt,

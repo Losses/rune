@@ -131,7 +131,7 @@ fn merge(frame: &mut Decision, step: Decision) {
 }
 
 impl Stepper {
-    /// The frame at song time `time` of `song`, for `decider`, the decider of a scene of
+    /// The frame at the song time and playing state of `song`, for the decider of a scene of
     /// `manifest`. `forced` is a cut a lab made, taken by the first step of the frame; `first`
     /// tells the scene's first frame; `runtime` is the version of the runtime's decisions the
     /// decider reads. None while a chart that came during the song waits for its decider's cut:
@@ -142,7 +142,7 @@ impl Stepper {
         decider: &mut Decider,
         manifest: &Manifest,
         song: &SongChart,
-        time: f64,
+        (time, playing): (f64, bool),
         forced: &mut Option<CutInfo>,
         quality: f32,
         first: bool,
@@ -150,18 +150,17 @@ impl Stepper {
     ) -> Option<Stepped> {
         self.check_snapshots(decider, song, runtime);
         let target = steps_until(time);
-        let mut stepped = if !self.on.as_ref().is_some_and(|on| on.is(song)) {
-            if first {
-                // Nothing on screen to keep: the scene opens where the song is.
-                self.shadow = None;
-                *forced = None;
-                self.restore(decider, manifest, song, target);
-                self.jump(decider, time)
-            } else {
-                self.follow(decider, manifest, song, target, time, forced)?
-            }
-        } else if target + BEHIND < self.steps || target > self.steps + AHEAD {
-            // A cut a lab made is of the decider replaced.
+        let on_screen = self.on.as_ref().is_some_and(|on| on.is(song));
+        // A paused position change is a seek even when it spans only a few
+        // steps. Repainting the same paused step keeps the current decision.
+        let mut stepped = if !on_screen && !first && playing {
+            self.follow(decider, manifest, song, target, time, forced)?
+        } else if !on_screen
+            || (!playing && target != self.steps)
+            || target + BEHIND < self.steps
+            || target > self.steps + AHEAD
+        {
+            self.shadow = None;
             *forced = None;
             self.restore(decider, manifest, song, target);
             self.jump(decider, time)
@@ -573,7 +572,7 @@ mod tests {
                         &mut decider,
                         &manifest,
                         song,
-                        time,
+                        (time, true),
                         &mut None,
                         1.0,
                         segment == 0 && i == 0,
@@ -608,7 +607,7 @@ mod tests {
                         &mut decider,
                         &manifest,
                         &song,
-                        time,
+                        (time, true),
                         &mut None,
                         1.0,
                         i == 0,
@@ -742,7 +741,14 @@ mod tests {
         let frame = |stepper: &mut Stepper, decider: &mut Decider, time, quality, first| {
             stepper
                 .frame(
-                    decider, &manifest, &song, time, &mut None, quality, first, 0,
+                    decider,
+                    &manifest,
+                    &song,
+                    (time, true),
+                    &mut None,
+                    quality,
+                    first,
+                    0,
                 )
                 .unwrap()
         };
@@ -784,6 +790,41 @@ mod tests {
     }
 
     #[test]
+    fn paused_scrubbing_skips_the_cut_that_a_slow_frame_plays() {
+        let song = song();
+        let manifest = fixtures::manifest();
+        let mut decider = fixtures::decider();
+        let mut stepper = Stepper::default();
+        stepper.record(true);
+        let mut frame = |time, playing, first| {
+            stepper
+                .frame(
+                    &mut decider,
+                    &manifest,
+                    &song,
+                    (time, playing),
+                    &mut None,
+                    1.0,
+                    first,
+                    0,
+                )
+                .unwrap()
+        };
+        // Cross the section boundary in two tenths of a second.
+        frame(29.9, true, true);
+        let played = frame(30.1, true, false);
+        assert!(played.decision.cut.is_some());
+        frame(29.9, false, false);
+        let sought = frame(30.1, false, false);
+        assert!(sought.jumped);
+        assert_eq!(sought.decision.shot, played.decision.shot);
+        assert!(sought.decision.cut.is_none() && sought.decision.overlay.is_none());
+        assert!(sought.events.iter().all(|event| event.time == 30.1));
+        let redraw = frame(30.1, false, false);
+        assert!(!redraw.jumped && redraw.events.is_empty());
+    }
+
+    #[test]
     fn a_song_clock_that_pulls_back_a_little_is_waited_for() {
         let song = song();
         let manifest = fixtures::manifest();
@@ -791,7 +832,16 @@ mod tests {
         let mut stepper = Stepper::default();
         let mut frame = |t: f64, first: bool| {
             stepper
-                .frame(&mut decider, &manifest, &song, t, &mut None, 1.0, first, 0)
+                .frame(
+                    &mut decider,
+                    &manifest,
+                    &song,
+                    (t, true),
+                    &mut None,
+                    1.0,
+                    first,
+                    0,
+                )
                 .unwrap()
         };
         frame(10.0, true);
@@ -825,7 +875,7 @@ mod tests {
                 &mut decider,
                 &manifest,
                 &song,
-                time,
+                (time, true),
                 &mut None,
                 1.0,
                 false,
@@ -857,7 +907,16 @@ mod tests {
         decider.hold_shot(1, &MusicValues::default());
         let mut stepper = Stepper::default();
         let mut frame = |decider: &mut Decider, t: f64| {
-            stepper.frame(decider, &manifest, &song, t, &mut None, 1.0, false, 0)
+            stepper.frame(
+                decider,
+                &manifest,
+                &song,
+                (t, true),
+                &mut None,
+                1.0,
+                false,
+                0,
+            )
         };
         let stepped = frame(&mut decider, 12.0).expect("taken over");
         assert!(stepped.replaced && !stepped.jumped && stepped.decision.cut.is_none());
@@ -878,7 +937,7 @@ mod tests {
                 decider,
                 &manifest,
                 &song,
-                t,
+                (t, true),
                 &mut None,
                 1.0,
                 t == 25.0,
@@ -906,10 +965,28 @@ mod tests {
         let manifest = fixtures::manifest();
         let mut decider = fixtures::decider();
         let mut stepper = Stepper::default();
-        stepper.frame(&mut decider, &manifest, &song, 1.0, &mut None, 1.0, true, 0);
+        stepper.frame(
+            &mut decider,
+            &manifest,
+            &song,
+            (1.0, true),
+            &mut None,
+            1.0,
+            true,
+            0,
+        );
         stepper.taint();
         for t in jittery(1.0, 25.0) {
-            stepper.frame(&mut decider, &manifest, &song, t, &mut None, 1.0, false, 0);
+            stepper.frame(
+                &mut decider,
+                &manifest,
+                &song,
+                (t, true),
+                &mut None,
+                1.0,
+                false,
+                0,
+            );
         }
         assert_eq!(stepper.snapshot_steps(), [0]);
     }
