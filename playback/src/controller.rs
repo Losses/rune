@@ -2,6 +2,8 @@
 use std::ffi::c_void;
 use std::io::Write;
 use std::time::Duration;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::time::Instant;
 use std::{env, fs::File};
 use std::{
     path::{Path, PathBuf},
@@ -29,8 +31,10 @@ use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
 
 use simple_channel::{SimpleChannel, SimpleReceiver, SimpleSender};
 
-use crate::MediaPlayback;
 use crate::player::{Playable, PlaybackState};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::shown_playback::ShownPlayback;
+use crate::{MediaMetadata, MediaPlayback};
 
 // Use include_bytes! to embed the image into the binary
 const IMAGE_DATA: &[u8] = include_bytes!("default_cover_art.png");
@@ -55,6 +59,8 @@ pub fn get_default_cover_art_path() -> &'static Path {
 pub struct MediaControlManager {
     pub controls: MediaControls,
     event_sender: SimpleSender<MediaControlEvent>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    shown_playback: ShownPlayback,
     // Dropped after `controls` so the hidden HWND stays valid until SMTC is released.
     #[cfg(target_os = "windows")]
     _dummy_window: windows::DummyWindow,
@@ -93,6 +99,8 @@ impl MediaControlManager {
         Ok(Self {
             controls,
             event_sender,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            shown_playback: ShownPlayback::new(Instant::now()),
             #[cfg(target_os = "windows")]
             _dummy_window: dummy_window,
         })
@@ -155,6 +163,17 @@ impl MediaControlManager {
         Ok(())
     }
 
+    /// Publishes metadata for the current track and marks playback state stale so the next
+    /// playback report is always forwarded.
+    pub fn set_metadata(&mut self, metadata: MediaMetadata<'_>) -> Result<()> {
+        if let Err(e) = self.controls.set_metadata(metadata) {
+            bail!(Error::msg(format!("{e:?}")));
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.shown_playback.new_item(Instant::now());
+        Ok(())
+    }
+
     /// Shows the player's playback. `buffering` says that the player is to play a platform
     /// host's track that does not move on yet, as while the host's player loads the audio. On
     /// Android, where the media controls show a host's track as Rune's own, they show it as
@@ -163,9 +182,17 @@ impl MediaControlManager {
     pub fn set_playback(&mut self, playback: MediaPlayback, buffering: bool) -> Result<()> {
         #[cfg(target_os = "android")]
         let result = self.controls.set_playback(playback, buffering);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
         let result = {
             let _ = buffering;
+            self.controls.set_playback(playback)
+        };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let result = {
+            let _ = buffering;
+            if !self.shown_playback.report(&playback, Instant::now()) {
+                return Ok(());
+            }
             self.controls.set_playback(playback)
         };
         if let Err(e) = result {

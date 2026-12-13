@@ -97,7 +97,6 @@ use url::Url;
 
 #[cfg(target_os = "android")]
 use tracing_logcat::{LogcatMakeWriter, LogcatTag};
-#[cfg(not(target_os = "android"))]
 use tracing_subscriber::EnvFilter;
 #[cfg(target_os = "android")]
 use tracing_subscriber::fmt::format::Format;
@@ -3688,9 +3687,14 @@ pub fn init_logging() {
         }
     };
 
+    let filter = EnvFilter::new(
+        "symphonia_format_ogg=off,symphonia_core=off,symphonia_bundle_mp3::demuxer=off,sea_orm_migration::migrator=off,info",
+    );
+
     // JNI_OnLoad (playback::android_utils) may have already installed a global
     // subscriber; a second .init() would panic and kill the Rust main thread.
     let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
         .event_format(Format::default().with_level(false).without_time())
         .with_writer(writer)
         .with_ansi(false)

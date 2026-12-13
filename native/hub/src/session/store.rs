@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{ErrorKind, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -104,11 +104,46 @@ pub(crate) struct StoredPlaybackOwner {
     pub public_key: String,
 }
 
+const CURSOR_VERSION: u32 = 1;
+
+pub(crate) fn cursor_path(path: &Path) -> PathBuf {
+    path.with_extension("cursor.json")
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SessionCursor {
+    version: u32,
+    pub session_id: Uuid,
+    pub queue_revision: u64,
+    pub cursor_epoch: u64,
+    pub index: Option<usize>,
+    pub position: Duration,
+    pub mode: WirePlaybackMode,
+}
+
+impl SessionCursor {
+    pub fn write(&self, session_path: &Path) -> Result<()> {
+        let dir = session_path
+            .parent()
+            .context("Session store has no directory")?;
+        fs::create_dir_all(dir).context("Create session directory")?;
+        let target = cursor_path(session_path);
+        let temporary = session_path.with_extension("cursor.json.tmp");
+        let mut file = File::create(&temporary).context("Create temporary session cursor")?;
+        file.write_all(&serde_json::to_vec(self)?)
+            .context("Write session cursor")?;
+        fs::rename(&temporary, &target).context("Publish session cursor")?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SessionState {
     version: u32,
     pub session_id: Uuid,
     pub queue_revision: u64,
+    #[serde(default)]
+    pub cursor_epoch: u64,
     queue: Vec<StoredQueueEntry>,
     pub handoff_blocks: Vec<HandoffBlock>,
     pub index: Option<usize>,
@@ -199,6 +234,7 @@ impl Default for SessionState {
             version: 6,
             session_id: Uuid::new_v4(),
             queue_revision: 0,
+            cursor_epoch: 0,
             queue: Vec::new(),
             handoff_blocks: Vec::new(),
             index: None,
@@ -238,7 +274,21 @@ impl SessionState {
                     .and_then(Value::as_u64)
                     .unwrap_or_default();
                 if version == 6 {
-                    return serde_json::from_value(value).context("Read player session v6");
+                    let mut state: Self =
+                        serde_json::from_value(value).context("Read player session v6")?;
+                    if let Ok(cursor_bytes) = fs::read(cursor_path(path))
+                        && let Ok(cursor) = serde_json::from_slice::<SessionCursor>(&cursor_bytes)
+                        && cursor.version == CURSOR_VERSION
+                        && cursor.session_id == state.session_id
+                        && cursor.queue_revision == state.queue_revision
+                        && cursor.cursor_epoch == state.cursor_epoch
+                        && cursor.index.is_none_or(|i| i < state.queue.len())
+                    {
+                        state.index = cursor.index;
+                        state.position = cursor.position;
+                        state.mode = cursor.mode;
+                    }
+                    return Ok(state);
                 }
                 log::info!(
                     "Player session store has unsupported version {version}; starting empty"
@@ -271,9 +321,36 @@ impl SessionState {
         self.version = 6;
     }
     pub fn update_cursor(&mut self, status: &PlayerStatus) {
-        self.index = status.index;
-        self.position = status.position;
-        self.mode = status.playback_mode.into();
+        self.update_cursor_fields(status.index, status.position, status.playback_mode);
+    }
+    pub fn update_cursor_fields(
+        &mut self,
+        index: Option<usize>,
+        position: Duration,
+        mode: PlaybackMode,
+    ) {
+        self.index = index;
+        self.position = position;
+        self.mode = mode.into();
+    }
+    pub fn cursor(&self) -> SessionCursor {
+        SessionCursor {
+            version: CURSOR_VERSION,
+            session_id: self.session_id,
+            queue_revision: self.queue_revision,
+            cursor_epoch: self.cursor_epoch,
+            index: self.index,
+            position: self.position,
+            mode: self.mode,
+        }
+    }
+    pub fn structural_eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.session_id == other.session_id
+            && self.queue_revision == other.queue_revision
+            && self.queue == other.queue
+            && self.handoff_blocks == other.handoff_blocks
+            && self.playback_owner == other.playback_owner
     }
     pub fn queue_entries(&self) -> Vec<QueueEntry> {
         self.queue.iter().map(QueueEntry::from).collect()
@@ -290,6 +367,11 @@ impl SessionState {
             .context("Write session store")?;
         file.sync_all().context("Sync session store")?;
         fs::rename(&temporary, path).context("Publish session store")?;
+        match fs::remove_file(cursor_path(path)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Remove stale session cursor"),
+        }
         #[cfg(unix)]
         File::open(dir)?
             .sync_all()
@@ -412,5 +494,111 @@ mod tests {
         assert_eq!(restored, state);
         assert_eq!(restored.queue_entries()[0].block, Some(id));
         assert!(restored.handoff_block(id).is_some());
+    }
+
+    #[test]
+    fn cursor_sidecar_overlays_valid_cursor_and_structural_write_cleans_it_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let item_a = PlayingItem::from(ServiceItem {
+            library_id: Uuid::new_v4(),
+            track: "track-a".to_owned(),
+        });
+        let item_b = PlayingItem::from(ServiceItem {
+            library_id: Uuid::new_v4(),
+            track: "track-b".to_owned(),
+        });
+
+        let mut state = SessionState::default();
+        state.queue_revision = 3;
+        state.cursor_epoch = 1;
+        state.update_queue(&[QueueEntry::untagged(item_a), QueueEntry::untagged(item_b)]);
+        state.update_cursor_fields(
+            Some(0),
+            std::time::Duration::from_secs(10),
+            PlaybackMode::Sequential,
+        );
+        state.write(&path).unwrap();
+
+        // Write a lightweight cursor sidecar advancing position, index, and mode.
+        state.update_cursor_fields(
+            Some(1),
+            std::time::Duration::from_secs(42),
+            PlaybackMode::Shuffle,
+        );
+        state.cursor().write(&path).unwrap();
+        assert!(super::cursor_path(&path).exists());
+
+        let restored = SessionState::read(&path).unwrap();
+        assert_eq!(restored.index, Some(1));
+        assert_eq!(restored.position, std::time::Duration::from_secs(42));
+        assert_eq!(restored.playback_mode(), PlaybackMode::Shuffle);
+
+        // A structural write bumps cursor_epoch and removes the stale sidecar.
+        state.cursor_epoch += 1;
+        state.write(&path).unwrap();
+        assert!(!super::cursor_path(&path).exists());
+    }
+
+    #[test]
+    fn cursor_sidecar_rejects_stale_epoch_revision_session_or_oob_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let item = PlayingItem::from(ServiceItem {
+            library_id: Uuid::new_v4(),
+            track: "only-track".to_owned(),
+        });
+
+        let mut state = SessionState::default();
+        state.queue_revision = 5;
+        state.cursor_epoch = 2;
+        state.update_queue(&[QueueEntry::untagged(item)]);
+        state.update_cursor_fields(
+            Some(0),
+            std::time::Duration::from_secs(15),
+            PlaybackMode::Sequential,
+        );
+        state.write(&path).unwrap();
+
+        let base_cursor = state.cursor();
+
+        // Mismatched cursor_epoch
+        let mut bad_epoch = base_cursor.clone();
+        bad_epoch.cursor_epoch = 1;
+        bad_epoch.position = std::time::Duration::from_secs(99);
+        bad_epoch.write(&path).unwrap();
+        assert_eq!(
+            SessionState::read(&path).unwrap().position,
+            std::time::Duration::from_secs(15)
+        );
+
+        // Mismatched queue_revision
+        let mut bad_rev = base_cursor.clone();
+        bad_rev.queue_revision = 4;
+        bad_rev.position = std::time::Duration::from_secs(99);
+        bad_rev.write(&path).unwrap();
+        assert_eq!(
+            SessionState::read(&path).unwrap().position,
+            std::time::Duration::from_secs(15)
+        );
+
+        // Mismatched session_id
+        let mut bad_session = base_cursor.clone();
+        bad_session.session_id = Uuid::new_v4();
+        bad_session.position = std::time::Duration::from_secs(99);
+        bad_session.write(&path).unwrap();
+        assert_eq!(
+            SessionState::read(&path).unwrap().position,
+            std::time::Duration::from_secs(15)
+        );
+
+        // Out-of-bounds index
+        let mut bad_index = base_cursor;
+        bad_index.index = Some(1);
+        bad_index.position = std::time::Duration::from_secs(99);
+        bad_index.write(&path).unwrap();
+        let restored = SessionState::read(&path).unwrap();
+        assert_eq!(restored.index, Some(0));
+        assert_eq!(restored.position, std::time::Duration::from_secs(15));
     }
 }

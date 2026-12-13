@@ -15,7 +15,10 @@ use jni::{
 use ndk_context::initialize_android_context;
 use tracing::{error, info};
 use tracing_logcat::{LogcatMakeWriter, LogcatTag};
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::Format;
+
+const LOG_FILTER: &str = "symphonia_format_ogg=off,symphonia_core=off,symphonia_bundle_mp3::demuxer=off,sea_orm_migration::migrator=off,info";
 
 /// Invalid JNI version constant, signifying JNI_OnLoad failure.
 const INVALID_JNI_VERSION: jint = 0;
@@ -35,6 +38,7 @@ pub extern "system" fn JNI_OnLoad(vm: *mut JavaVM, _: *mut c_void) -> jint {
             // init_logging() (hub::utils) installs a subscriber too; whichever
             // runs second must not panic, or the Rust main thread dies silently.
             let _ = tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::new(LOG_FILTER))
                 .event_format(Format::default().with_level(false).without_time())
                 .with_writer(writer)
                 .with_ansi(false)

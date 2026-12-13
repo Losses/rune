@@ -333,8 +333,8 @@ fn edit_playlist(
                 LoadPlay::Auto => position.is_none() || playback_mode.is_some(),
             },
         });
-    let changed = (mode == PlaylistOperateMode::Replace && !player.get_playlist().is_empty())
-        || !prepared.is_empty();
+    let changed =
+        (mode == PlaylistOperateMode::Replace && player.playlist_len() > 0) || !prepared.is_empty();
     // A commanded load always displaces the track that plays, and replacing the playlist
     // clears it outright; inserting behind or next to it does not. Whatever plays the
     // displaced track later is no longer the playback the current owner started.
@@ -788,7 +788,7 @@ impl Signal for RemoveRequest {
     ) -> Result<Option<Self::Response>> {
         node.session()?
             .edit_queue(dart_signal.expected_revision, |player| {
-                let changed = (dart_signal.index as usize) < player.get_playlist().len();
+                let changed = (dart_signal.index as usize) < player.playlist_len();
                 player.remove_from_playlist(dart_signal.index as usize);
                 changed
             })
@@ -854,7 +854,7 @@ impl Signal for MovePlaylistItemRequest {
         })?;
         node.session()?
             .edit_queue(dart_signal.expected_revision, |player| {
-                let len = player.get_playlist().len();
+                let len = player.playlist_len();
                 let changed = old_index != new_index && old_index < len && new_index < len;
                 player.move_playlist_item(old_index, new_index);
                 changed
@@ -2046,14 +2046,14 @@ pub(crate) fn session_snapshot_from_status(
 ) -> Result<SessionSnapshotResponse> {
     let items = status
         .playlist
-        .into_iter()
-        .map(|entry| match entry.item {
+        .iter()
+        .map(|entry| match &entry.item {
             PlayingItem::LibraryTrack { library_id, track }
-                if !service_library_ids.contains(&library_id) =>
+                if !service_library_ids.contains(library_id) =>
             {
                 Ok(PlayingItemRef::LibraryTrack {
                     library_id: library_id.to_string(),
-                    track,
+                    track: track.clone(),
                 })
             }
             PlayingItem::LibraryTrack { .. } => {

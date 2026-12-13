@@ -799,8 +799,8 @@ impl PlayerSession {
         )
         .await;
         let playlist = PlaylistStatus {
-            items: status.playlist,
-            unavailable: status.unavailable_reasons,
+            items: status.playlist.to_vec(),
+            unavailable: (*status.unavailable_reasons).clone(),
             revision,
         };
         send_playlist(&node, &playlist, broadcaster.as_ref(), &session_id).await;
@@ -814,12 +814,12 @@ impl PlayerSession {
             .await
             .get_status()
             .playlist
-            .into_iter()
-            .filter_map(|entry| match entry.item {
+            .iter()
+            .filter_map(|entry| match &entry.item {
                 PlayingItem::LibraryTrack {
                     library_id: item_library,
                     track,
-                } if item_library == library_id => Some(track),
+                } if *item_library == library_id => Some(track.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -955,6 +955,7 @@ impl PlayerSession {
         }
         let mut state = self.state.lock().await;
         state.update(&status);
+        state.cursor_epoch = state.cursor_epoch.wrapping_add(1);
         let result = state.write(&self.path);
         self.player.lock().await.terminate();
         result
@@ -1071,7 +1072,7 @@ impl PlayerSession {
                                 handle_played_event(&node, played, &mut item_state, &scrobbler).await;
                             }
                             playback::player::PlaybackEvent::Status(value) => {
-                                if persist_status_tx.send(value.clone()).await.is_err() { return; }
+                                if persist_status_tx.send(StatusCursor::from(&value)).await.is_err() { return; }
                                 last_status = Some(value.clone());
                                 // A report handled after the barrier answered says at least as much as the
                                 // answer, so the session shows again without noting the answer over it.
@@ -1210,7 +1211,7 @@ impl PlayerSession {
                     Some(value) = persist_status_rx.recv() => {
                         record_status_change(
                             &state,
-                            &value,
+                            value,
                             &mut last_playback_state,
                             &mut dirty_deadline,
                         )
@@ -1336,7 +1337,26 @@ async fn revoke_playback_owner_once(
 }
 
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
-const PLAYING_POSITION_PERSIST_INTERVAL: Duration = Duration::from_secs(5);
+const PLAYING_POSITION_PERSIST_INTERVAL: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug)]
+struct StatusCursor {
+    index: Option<usize>,
+    position: Duration,
+    playback_mode: PlaybackMode,
+    state: PlaybackState,
+}
+
+impl From<&PlayerStatus> for StatusCursor {
+    fn from(status: &PlayerStatus) -> Self {
+        Self {
+            index: status.index,
+            position: status.position,
+            playback_mode: status.playback_mode,
+            state: status.state,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CursorChange {
@@ -1355,16 +1375,16 @@ fn schedule_persist_deadline(deadline: &mut Option<Instant>, delay: Duration) {
 
 async fn update_persisted_cursor(
     state: &Mutex<SessionState>,
-    status: &PlayerStatus,
+    cursor: StatusCursor,
 ) -> CursorChange {
     let mut state = state.lock().await;
-    let next_mode: crate::messages::PlaybackMode = status.playback_mode.into();
-    let structural = state.index != status.index || state.mode != next_mode;
-    let position_changed = state.position != status.position;
+    let next_mode: crate::messages::PlaybackMode = cursor.playback_mode.into();
+    let structural = state.index != cursor.index || state.mode != next_mode;
+    let position_changed = state.position != cursor.position;
     if !structural && !position_changed {
         return CursorChange::None;
     }
-    state.update_cursor(status);
+    state.update_cursor_fields(cursor.index, cursor.position, cursor.playback_mode);
     if structural {
         CursorChange::Structural
     } else {
@@ -1389,20 +1409,20 @@ async fn record_playlist_change(
 
 async fn record_status_change(
     state: &Mutex<SessionState>,
-    status: &PlayerStatus,
+    cursor: StatusCursor,
     last_playback_state: &mut Option<PlaybackState>,
     deadline: &mut Option<Instant>,
 ) {
     let was_playing = *last_playback_state == Some(PlaybackState::Playing);
-    let stopped_playing = was_playing && status.state != PlaybackState::Playing;
-    *last_playback_state = Some(status.state.clone());
+    let stopped_playing = was_playing && cursor.state != PlaybackState::Playing;
+    *last_playback_state = Some(cursor.state);
 
-    match update_persisted_cursor(state, status).await {
+    match update_persisted_cursor(state, cursor).await {
         CursorChange::Structural => {
             schedule_persist_deadline(deadline, PERSIST_DEBOUNCE);
         }
         CursorChange::PositionOnly => {
-            let delay = if status.state == PlaybackState::Playing {
+            let delay = if cursor.state == PlaybackState::Playing {
                 PLAYING_POSITION_PERSIST_INTERVAL
             } else {
                 PERSIST_DEBOUNCE
@@ -1425,7 +1445,7 @@ async fn persist_when_due(
     writes: &AtomicUsize,
 ) {
     if deadline.take().is_some()
-        && let Err(error) = persist_session_state(state, path, written, writes).await
+        && let Err(error) = persist_session_state(state, path, written, writes, false).await
     {
         log::error!("Could not persist player session: {error:#}");
         schedule_persist_deadline(deadline, PERSIST_DEBOUNCE);
@@ -1438,9 +1458,14 @@ async fn flush_session_state(
     written: &mut SessionState,
     writes: &AtomicUsize,
 ) {
-    if let Err(error) = persist_session_state(state, path, written, writes).await {
+    if let Err(error) = persist_session_state(state, path, written, writes, true).await {
         log::error!("Could not flush player session: {error:#}");
     }
+}
+
+enum PersistWork {
+    Structural(SessionState),
+    Cursor(store::SessionCursor, SessionState),
 }
 
 async fn persist_session_state(
@@ -1448,18 +1473,32 @@ async fn persist_session_state(
     path: &Path,
     written: &mut SessionState,
     writes: &AtomicUsize,
+    force_structural: bool,
 ) -> Result<()> {
-    let snapshot = {
-        let current = state.lock().await;
+    let work = {
+        let mut current = state.lock().await;
         if *current == *written {
             return Ok(());
         }
-        current.clone()
+        if force_structural || !current.structural_eq(written) {
+            current.cursor_epoch = current.cursor_epoch.wrapping_add(1);
+            PersistWork::Structural(current.clone())
+        } else {
+            PersistWork::Cursor(current.cursor(), current.clone())
+        }
     };
     let write_path = path.to_path_buf();
     let snapshot = task::spawn_blocking(move || -> Result<SessionState> {
-        snapshot.write(&write_path)?;
-        Ok(snapshot)
+        match work {
+            PersistWork::Structural(snapshot) => {
+                snapshot.write(&write_path)?;
+                Ok(snapshot)
+            }
+            PersistWork::Cursor(cursor, snapshot) => {
+                cursor.write(&write_path)?;
+                Ok(snapshot)
+            }
+        }
     })
     .await
     .context("Session persistence task failed")??;
@@ -1981,7 +2020,6 @@ async fn handle_status_event(
     let stream = playing_stream(item_state, &value, file_path);
     // This device is the source: its player gives the spectrum and the chart is analysed here,
     // whether or not an item is loaded.
-    node.visualizer().set_playing(playing);
     match &stream {
         Some((id, _)) => node.visualizer().set_stream_playback(
             id.clone(),
@@ -2225,7 +2263,7 @@ async fn run_mpris(
                 let status = reports.borrow_and_update().clone();
                 let metadata = mpris_metadata(status.as_ref());
                 if metadata != mpris_metadata(displayed.as_ref())
-                    && let Err(error) = manager.controls.set_metadata(metadata)
+                    && let Err(error) = manager.set_metadata(metadata)
                 {
                     log::warn!("Failed to publish MPRIS metadata: {error:?}");
                     break;
@@ -2240,7 +2278,7 @@ async fn run_mpris(
                         ReportedState::Stopped => MediaPlayback::Stopped,
                     }
                 });
-                if let Err(error) = manager.controls.set_playback(playback) {
+                if let Err(error) = manager.set_playback(playback, false) {
                     log::warn!("Failed to publish MPRIS playback: {error:?}");
                     break;
                 }
@@ -2692,7 +2730,7 @@ fn format_status(
 ) -> PlaybackStatus {
     PlaybackStatus {
         session_id: session_id.to_string(),
-        state: status.state.clone().into(),
+        state: status.state.into(),
         progress_seconds: status.position.as_secs_f32(),
         progress_percentage: if metadata.duration > 0.0 {
             status.position.as_secs_f32() / metadata.duration as f32
@@ -2735,6 +2773,7 @@ impl Drop for PlayerSession {
 #[cfg(test)]
 mod system_now_playing_tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use playback::PlaybackMode;
@@ -2926,9 +2965,9 @@ mod system_now_playing_tests {
             path: None,
             position: Duration::from_secs(1),
             state,
-            playlist: vec![item.into()],
-            unavailable: Vec::new(),
-            unavailable_reasons: HashMap::new(),
+            playlist: Arc::from([item.into()]),
+            unavailable: Arc::from([]),
+            unavailable_reasons: Arc::new(HashMap::new()),
             playback_mode: PlaybackMode::Sequential,
             ready: true,
             volume: 1.0,

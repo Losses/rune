@@ -1,15 +1,15 @@
 #[cfg(any(test, target_os = "android"))]
 mod android_media_session;
 mod internal;
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(target_os = "ios")]
 mod ios_now_playing;
 #[cfg(any(test, target_os = "ios"))]
 mod ios_session;
 mod listen;
 mod realtime_fft;
 mod sfx_internal;
+mod shown_playback;
 
-pub mod buffered;
 pub mod controller;
 pub mod decoder;
 pub mod hosted;

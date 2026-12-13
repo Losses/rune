@@ -20,8 +20,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::buffered::{RuneBuffered, rune_buffered};
-use crate::decoder::RuneDecoder;
+use crate::decoder::{OggLayoutMode, RuneDecoder};
 use crate::hosted::{
     FROZEN_GAP, HostAction, HostBridge, HostCommand, HostEvent, HostedTrack, RUN_LIMIT,
 };
@@ -84,12 +83,13 @@ async fn probe_decoder<R>(
     reader: R,
     extension: Option<String>,
     known_len: Option<u64>,
+    ogg_layout_mode: OggLayoutMode,
 ) -> Result<RuneDecoder<R>>
 where
     R: io::Read + io::Seek + Send + Sync + 'static,
 {
     task::spawn_blocking(move || {
-        RuneDecoder::new_with_length(reader, extension.as_deref(), known_len)
+        RuneDecoder::new_with_options(reader, extension.as_deref(), known_len, ogg_layout_mode)
     })
     .await
     .context("decoder probe task failed")?
@@ -123,33 +123,44 @@ async fn open_local_source(fsio: Arc<FsIo>, path: PathBuf) -> Result<AnySource> 
         stream
     };
     let extension = path.extension().and_then(|value| value.to_str());
-    let mut decoder =
-        match probe_decoder(BufReader::new(stream), extension.map(str::to_owned), None).await {
-            Ok(decoder) => decoder,
-            Err(error) => {
-                if let Some(reason) = failure.lock().ok().and_then(|value| *value) {
-                    return Err(match reason {
-                        UnavailableReason::AccessRevoked => {
-                            anyhow!(RemoteAudioError::AccessRevoked)
-                        }
-                        UnavailableReason::SourceUnreachable => {
-                            anyhow!(RemoteAudioError::unreachable(error))
-                        }
-                        UnavailableReason::LibraryUnavailable => {
-                            anyhow!(RemoteAudioError::LibraryUnavailable)
-                        }
-                        UnavailableReason::Unreadable => error,
-                        UnavailableReason::CredentialsRejected => {
-                            anyhow!(RemoteAudioError::CredentialsRejected)
-                        }
-                        UnavailableReason::TrackGone => anyhow!(RemoteAudioError::TrackGone),
-                    });
-                }
-                return Err(error);
+    let ogg_layout_mode = if remote {
+        OggLayoutMode::AssumeChained
+    } else {
+        OggLayoutMode::LazyProbe
+    };
+    let mut decoder = match probe_decoder(
+        BufReader::new(stream),
+        extension.map(str::to_owned),
+        None,
+        ogg_layout_mode,
+    )
+    .await
+    {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            if let Some(reason) = failure.lock().ok().and_then(|value| *value) {
+                return Err(match reason {
+                    UnavailableReason::AccessRevoked => {
+                        anyhow!(RemoteAudioError::AccessRevoked)
+                    }
+                    UnavailableReason::SourceUnreachable => {
+                        anyhow!(RemoteAudioError::unreachable(error))
+                    }
+                    UnavailableReason::LibraryUnavailable => {
+                        anyhow!(RemoteAudioError::LibraryUnavailable)
+                    }
+                    UnavailableReason::Unreadable => error,
+                    UnavailableReason::CredentialsRejected => {
+                        anyhow!(RemoteAudioError::CredentialsRejected)
+                    }
+                    UnavailableReason::TrackGone => anyhow!(RemoteAudioError::TrackGone),
+                });
             }
-        };
+            return Err(error);
+        }
+    };
     decoder.set_failure_sink(failure.clone());
-    Ok(AnySource::Local(rune_buffered(decoder), Some(failure)))
+    Ok(AnySource::Local(decoder, Some(failure)))
 }
 
 struct FailureTrackingFile {
@@ -208,18 +219,18 @@ impl FileStream for FailureTrackingFile {
 
 pub enum AnySource {
     Local(
-        RuneBuffered<RuneDecoder<BufReader<Box<dyn FileStream>>>>,
+        RuneDecoder<BufReader<Box<dyn FileStream>>>,
         Option<Arc<Mutex<Option<UnavailableReason>>>>,
     ),
     /// A stream, with the audio its download keeps for readers other than the player, if any.
     Online(
-        RuneBuffered<RuneDecoder<ManagedStream>>,
+        RuneDecoder<ManagedStream>,
         Arc<Mutex<Option<UnavailableReason>>>,
         Option<StreamAudio>,
     ),
     /// A track buffered whole, with its audio for readers other than the player.
     Buffered(
-        RuneBuffered<RuneDecoder<Cursor<Bytes>>>,
+        RuneDecoder<Cursor<Bytes>>,
         AudioPlaybackNote,
         Arc<Mutex<Option<UnavailableReason>>>,
         StreamAudio,
@@ -243,7 +254,13 @@ async fn open_library_stream(
     debug!("Probing decoder for library track {id}");
     // A transport failure boxes its typed cause away, so the failure slot of the source is what
     // keeps why the audio ended; the probe error is retyped from it before it is classified.
-    let probed = probe_decoder(reader, Some(remote.extension), Some(size)).await;
+    let probed = probe_decoder(
+        reader,
+        Some(remote.extension),
+        Some(size),
+        OggLayoutMode::AssumeChained,
+    )
+    .await;
     let probed = match probed {
         Err(error) => {
             let reason = failed.lock().ok().and_then(|reason| *reason);
@@ -270,10 +287,7 @@ async fn open_library_stream(
     decoder.set_failure_sink(failed.clone());
     guard.disarm();
     debug!("Decoder ready for library track {id}");
-    Ok((
-        AnySource::Online(rune_buffered(decoder), failed, audio),
-        PathBuf::new(),
-    ))
+    Ok((AnySource::Online(decoder, failed, audio), PathBuf::new()))
 }
 
 async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, PathBuf)> {
@@ -286,12 +300,17 @@ async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, Pa
             // Shared, not copied, with the audio kept for other readers.
             let bytes = Bytes::from(bytes);
             let audio = StreamAudio::buffered(bytes.clone(), Some(remote.extension.clone()));
-            let mut decoder =
-                probe_decoder(Cursor::new(bytes), Some(remote.extension), size).await?;
+            let mut decoder = probe_decoder(
+                Cursor::new(bytes),
+                Some(remote.extension),
+                size,
+                OggLayoutMode::LazyProbe,
+            )
+            .await?;
             decoder.set_failure_sink(failed.clone());
             guard.disarm();
             return Ok((
-                AnySource::Buffered(rune_buffered(decoder), note, failed, audio),
+                AnySource::Buffered(decoder, note, failed, audio),
                 PathBuf::new(),
             ));
         }
@@ -319,14 +338,16 @@ async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, Pa
     };
     let audio = storage.audio(&reader, failed.clone(), Some(remote.extension.clone()));
     let reader = ManagedStream::new_with_failure(reader, remote.cancellation, failed.clone());
-    let mut decoder =
-        probe_decoder(reader, Some(remote.extension), (size != 0).then_some(size)).await?;
+    let mut decoder = probe_decoder(
+        reader,
+        Some(remote.extension),
+        (size != 0).then_some(size),
+        OggLayoutMode::AssumeChained,
+    )
+    .await?;
     decoder.set_failure_sink(failed.clone());
     guard.disarm();
-    Ok((
-        AnySource::Online(rune_buffered(decoder), failed, audio),
-        PathBuf::new(),
-    ))
+    Ok((AnySource::Online(decoder, failed, audio), PathBuf::new()))
 }
 
 /// What a load brings: audio this player decodes, or a track that a platform host plays.
@@ -1210,6 +1231,7 @@ impl PlayerInternal {
             self.state,
             InternalPlaybackState::Paused | InternalPlaybackState::Stopped
         );
+        let mut buffered_command: Option<PlayerCommand> = None;
 
         loop {
             if was_paused_or_stopped && self.state == InternalPlaybackState::Playing {
@@ -1220,7 +1242,13 @@ impl PlayerInternal {
                 InternalPlaybackState::Paused | InternalPlaybackState::Stopped
             );
             tokio::select! {
-                Some(cmd) = self.commands.recv() => {
+                Some(cmd) = async {
+                    if let Some(cmd) = buffered_command.take() {
+                        Some(cmd)
+                    } else {
+                        self.commands.recv().await
+                    }
+                } => {
                     if self.cancellation_token.is_cancelled() {
                         debug!("Cancellation token triggered, exiting run loop");
                         self.stop()?;
@@ -1265,12 +1293,7 @@ impl PlayerInternal {
                     // command that leaves the playlist as it is stamps nothing: its edit bumps
                     // no revision either.
                     let queue_tag = cmd.queue_tag();
-                    let playlist_before = queue_tag.map(|_| {
-                        self.playlist
-                            .iter()
-                            .map(|entry| (entry.item.clone(), entry.block))
-                            .collect::<Vec<_>>()
-                    });
+                    let mut playlist_mutated = false;
                     match cmd {
                         PlayerCommand::WithCompletion { .. } => unreachable!(),
                         PlayerCommand::Restore { tracks, index, position, mode } => {
@@ -1503,16 +1526,47 @@ impl PlayerInternal {
                                 self.switch(index)?;
                             }
                         }
-                        PlayerCommand::Seek(position) => {
+                        PlayerCommand::Seek(mut position) => {
+                            let mut extra_completions = Vec::new();
+                            while let Ok(next) = self.commands.try_recv() {
+                                match next {
+                                    PlayerCommand::Seek(next_pos) => position = next_pos,
+                                    PlayerCommand::WithCompletion { command, response }
+                                        if matches!(command.as_ref(), PlayerCommand::Seek(_)) =>
+                                    {
+                                        if let PlayerCommand::Seek(next_pos) = *command {
+                                            position = next_pos;
+                                        }
+                                        extra_completions.push(CommandCompletion {
+                                            response,
+                                            requires_playing: false,
+                                        });
+                                    }
+                                    other => {
+                                        buffered_command = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
                             match self.seek(position)? {
-                                SeekOutcome::Applied => {}
-                                SeekOutcome::Deferred => self.attach_current_to_active_load(),
+                                SeekOutcome::Applied => {
+                                    Self::complete_completions(extra_completions, Ok(()));
+                                }
+                                SeekOutcome::Deferred => {
+                                    self.attach_current_to_active_load();
+                                    self.active_load_completions.extend(extra_completions);
+                                }
                                 SeekOutcome::CannotApply => {
                                     self.complete_current(Err(PlayerCommandError::CannotApply));
+                                    Self::complete_completions(
+                                        extra_completions,
+                                        Err(PlayerCommandError::CannotApply),
+                                    );
                                 }
                             }
                         }
                         PlayerCommand::AddToPlaylist { tracks, mode, .. } => {
+                            playlist_mutated = !tracks.is_empty();
                             self.add_to_playlist(tracks, mode);
                         },
                         PlayerCommand::EditPlaylist(edit, _) => {
@@ -1522,6 +1576,7 @@ impl PlayerInternal {
                                 }
                                 PlaylistPlacement::PlayNext => AddMode::PlayNext,
                             };
+                            let had_items = !self.playlist.is_empty();
                             let insertion = match edit.placement {
                                 PlaylistPlacement::Replace => {
                                     self.clear_playlist()?;
@@ -1532,6 +1587,8 @@ impl PlayerInternal {
                                     .map_or(self.playlist.len(), |index| index + 1),
                             };
                             let added = !edit.tracks.is_empty();
+                            playlist_mutated =
+                                (edit.placement == PlaylistPlacement::Replace && had_items) || added;
                             if added {
                                 self.add_to_playlist_tagged(edit.tracks, add_mode, edit.block);
                             }
@@ -1584,6 +1641,7 @@ impl PlayerInternal {
                                 self.current_track_index = Some(index);
                                 self.current_track_mapped = false;
                             }
+                            playlist_mutated = !tracks.is_empty();
                             self.add_to_playlist_tagged(tracks, AddMode::PlayNext, Some(block));
                             if let Some(mode) = playback_mode {
                                 self.set_playback_mode(mode)?;
@@ -1629,9 +1687,28 @@ impl PlayerInternal {
                                     let removed_before = indices.partition_point(|&removed| removed < index);
                                     (indices.get(removed_before) != Some(&index)).then_some(index - removed_before)
                                 });
-                            for index in indices.iter().copied().rev() {
-                                self.remove_from_playlist(index)?;
+                            let current_position = self.resolved_current_position();
+                            self.playlist.retain(|item| item.block != Some(block));
+                            for entry in &block_items {
+                                self.clear_unavailable(Some(entry.item.clone()))?;
                             }
+                            self.playback_strategy.on_playlist_updated(
+                                self.playlist.len(),
+                                UpdateReason::RemoveFromPlaylist { index: indices[0] },
+                            );
+                            if self.playlist.is_empty() {
+                                self.current_track_index = None;
+                                self.stop()?;
+                            } else {
+                                self.relocate_queue_positions(current_position, true, |position| {
+                                    let removed_before =
+                                        indices.partition_point(|&removed| removed < position);
+                                    (indices.get(removed_before) != Some(&position))
+                                        .then_some(position - removed_before)
+                                });
+                            }
+                            self.schedule_playlist_update();
+                            playlist_mutated = true;
                             // A rollback undoes the handoff wherever the failure recovery left
                             // the player: the interrupted state replaces whatever plays now. An
                             // ordinary handback restores it only while the player is still
@@ -1695,18 +1772,57 @@ impl PlayerInternal {
                             if changed {
                                 self.schedule_playlist_update();
                             }
+                            playlist_mutated = changed;
                             let _ = response.send(ClearHandoffBlocksResult {
                                 changed,
                                 items: self.playlist.iter().map(queue_entry).collect(),
                             });
                         },
-                        PlayerCommand::RemoveFromPlaylist { index, .. } => self.remove_from_playlist(index)?,
-                        PlayerCommand::ClearPlaylist { .. } => self.clear_playlist()?,
+                        PlayerCommand::RemoveFromPlaylist { index, .. } => {
+                            self.remove_from_playlist(index)?;
+                            playlist_mutated = true;
+                        },
+                        PlayerCommand::ClearPlaylist { .. } => {
+                            playlist_mutated = !self.playlist.is_empty();
+                            self.clear_playlist()?;
+                        },
                         PlayerCommand::MovePlayListItem { old_index, new_index, .. } => {
+                            playlist_mutated = old_index < self.playlist.len()
+                                && new_index < self.playlist.len()
+                                && old_index != new_index;
                             self.move_playlist_item(old_index, new_index);
                         },
                         PlayerCommand::SetPlaybackMode(mode) => self.set_playback_mode(mode)?,
-                        PlayerCommand::SetVolume(volume) => self.set_volume(volume)?,
+                        PlayerCommand::SetVolume(mut volume) => {
+                            let mut extra_completions = Vec::new();
+                            if self.hosted.is_none() {
+                                while let Ok(next) = self.commands.try_recv() {
+                                    match next {
+                                        PlayerCommand::SetVolume(next_vol) => volume = next_vol,
+                                        PlayerCommand::WithCompletion { command, response }
+                                            if matches!(
+                                                command.as_ref(),
+                                                PlayerCommand::SetVolume(_)
+                                            ) =>
+                                        {
+                                            if let PlayerCommand::SetVolume(next_vol) = *command {
+                                                volume = next_vol;
+                                            }
+                                            extra_completions.push(CommandCompletion {
+                                                response,
+                                                requires_playing: false,
+                                            });
+                                        }
+                                        other => {
+                                            buffered_command = Some(other);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            self.set_volume(volume)?;
+                            Self::complete_completions(extra_completions, Ok(()));
+                        },
                         PlayerCommand::SetRealtimeFFTEnabled(enabled) => self.set_realtime_fft_enabled(enabled)?,
                         PlayerCommand::SetAdaptiveSwitchingEnabled(enabled) => self.set_adaptive_switching(enabled)?,
                         PlayerCommand::SetMixWithOthers(enabled) => self.set_mix_with_others(enabled)?,
@@ -1724,15 +1840,10 @@ impl PlayerInternal {
                             self.host_run_resolved(request, track);
                         }
                     };
-                    if let (Some(revision), Some(before)) = (queue_tag, playlist_before) {
-                        let after = self
-                            .playlist
-                            .iter()
-                            .map(|entry| (entry.item.clone(), entry.block))
-                            .collect::<Vec<_>>();
-                        if after != before {
-                            self.queue_revision = revision;
-                        }
+                    if let Some(revision) = queue_tag
+                        && playlist_mutated
+                    {
+                        self.queue_revision = revision;
                     }
                     // Whatever the command changed, the host holds the tracks that follow.
                     self.sync_host_run();
@@ -2020,11 +2131,16 @@ impl PlayerInternal {
                                 CancellationToken::new(),
                                 failed.clone(),
                             );
-                            let mut decoder =
-                                probe_decoder(reader, ext.map(str::to_owned), None).await?;
+                            let mut decoder = probe_decoder(
+                                reader,
+                                ext.map(str::to_owned),
+                                None,
+                                OggLayoutMode::AssumeChained,
+                            )
+                            .await?;
                             decoder.set_failure_sink(failed.clone());
                             Ok((
-                                AnySource::Online(rune_buffered(decoder), failed, audio).into(),
+                                AnySource::Online(decoder, failed, audio).into(),
                                 PathBuf::new(),
                                 resolved_item.clone(),
                             ))
@@ -2654,6 +2770,7 @@ impl PlayerInternal {
         } else {
             warn!("Stop command received but no track is loaded");
         }
+        self._stream = None;
         self.current_item = None;
         self.current_track_path = None;
         self.active_stream_failure = None;
@@ -2894,16 +3011,14 @@ impl PlayerInternal {
         let block = requested_block.or(inherited_block);
 
         if let Some(index) = insert_index {
-            for (i, track) in tracks.into_iter().enumerate() {
-                self.playlist.insert(
-                    index + i,
-                    PlaylistItem {
-                        item: track.0,
-                        source: track.1,
-                        block,
-                    },
-                );
-            }
+            self.playlist.splice(
+                index..index,
+                tracks.into_iter().map(|track| PlaylistItem {
+                    item: track.0,
+                    source: track.1,
+                    block,
+                }),
+            );
         } else {
             self.playlist
                 .extend(tracks.into_iter().map(|track| PlaylistItem {
@@ -3066,6 +3181,8 @@ impl PlayerInternal {
         self.schedule_playlist_update();
         self.state = InternalPlaybackState::Stopped;
         self.listen.reset(Duration::ZERO, false, Instant::now());
+        self.realtime_fft.set_playback_active(false);
+        self.realtime_fft.reset();
 
         Ok(())
     }
@@ -3326,8 +3443,10 @@ impl PlayerInternal {
     }
 
     fn report_progress(&mut self, report: ProgressReport) -> Result<()> {
-        if self.state == InternalPlaybackState::Paused
-            && self.last_progress.as_ref() == Some(&report)
+        if matches!(
+            self.state,
+            InternalPlaybackState::Paused | InternalPlaybackState::Loading
+        ) && self.last_progress.as_ref() == Some(&report)
         {
             return Ok(());
         }
@@ -4736,7 +4855,12 @@ mod stream_open_tests {
             TEST_DEADLINE,
             bound_source_start(
                 Duration::from_millis(25),
-                probe_decoder(reader, Some("ogg".to_owned()), None),
+                probe_decoder(
+                    reader,
+                    Some("ogg".to_owned()),
+                    None,
+                    OggLayoutMode::AssumeChained,
+                ),
             ),
         )
         .await?;

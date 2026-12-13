@@ -9,24 +9,20 @@ mod mitm;
 mod mpris;
 
 use super::gui_listener_tests::start;
-use anyhow::Context;
-use crate::server::utils::device::RunMode;
 use crate::Session;
 use crate::macros::{
     RequestAccess, RequestScope, RequestSlots, capability_snapshot, request_scope,
 };
 use crate::messages::PlaybackMode as WirePlaybackMode;
 use crate::messages::{
-    ExcludedItems, CallerQueue,
-    CapabilityReason, LoadPlay, CloseLibraryRequest, CloseLibraryResponse, CreatePlaylistRequest,
-    FetchAllPlaylistsRequest, FetchAllPlaylistsResponse, GetPlaylistByIdRequest,
-    LibraryContentChanged, LibraryInitializeMode, ListLocalLibrariesRequest, MixQuery,
+    CallerQueue, CapabilityReason, CloseLibraryRequest, CloseLibraryResponse,
+    CreatePlaylistRequest, ExcludedItems, FetchAllPlaylistsRequest, FetchAllPlaylistsResponse,
+    GetPlaylistByIdRequest, LibraryContentChanged, LibraryInitializeMode, LibraryRecordKindSummary,
+    LibraryRecordSummary, ListLocalLibrariesRequest, LoadPlay, MixQuery, OpenDalServiceKind,
     OpenLibraryRequest, PlaybackState, PlaybackStatus, PlaylistOperateMode,
     RegisterLibraryFailureKind, RegisterLibraryOutcome, RemoteConnectionLost,
     RemoteLibraryReconnected, RemoteLibraryReconnecting, RemoteLossKind, RequestCapabilities,
-    RequestCapability, RequestFailedResponse, LibraryRecordKindSummary, LibraryRecordSummary,
-    OpenDalServiceKind,
-    SetLikedRequest,
+    RequestCapability, RequestFailedResponse, SetLikedRequest,
 };
 use crate::messages::{
     OpenDalLibraryService, RegisterOpenDalLibraryRequest, RegisterSubsonicLibraryRequest,
@@ -35,17 +31,20 @@ use crate::messages::{
 use crate::node::{NodeContext, ReconnectConfig};
 use crate::request_owner::{CurrentPlayer, OpenLibrary};
 use crate::rpc::TargetRequest;
+use crate::server::utils::device::RunMode;
 use crate::test_wait::{HeavyDeadline, TEST_DEADLINE, wait_deadline, wait_until};
 use crate::utils::{
     files_to_playback_request, library_item_metadata, open_library_by_record_on_node,
-    playback_implementation_for_item, record_library_item_played,
-    register_local_library_on_node, register_opendal_library_on_node,
-    register_remote_control_on_node, register_subsonic_library_on_node,
-    register_subsonic_library_with_node, replace_subsonic_credential_on_node,
-    report_item_played_through,
+    playback_implementation_for_item, record_library_item_played, register_local_library_on_node,
+    register_opendal_library_on_node, register_remote_control_on_node,
+    register_subsonic_library_on_node, register_subsonic_library_with_node,
+    replace_subsonic_credential_on_node, report_item_played_through,
 };
+use anyhow::Context;
+use anyhow::Error;
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
+use axum::http as axum_http;
 use axum::http::{
     StatusCode,
     header::{ACCEPT_RANGES, CONTENT_RANGE, RANGE},
@@ -58,9 +57,17 @@ use database::{
     },
     sync::model::RuneModel,
 };
+use discovery::protocol_version;
 use fsio::test_fixtures::WebDavFixture;
 use fsio::{OpenDalConfig, OpenDalObjectStore};
+use futures::future;
+use playback::player;
+use playback::player::PausedPlayback;
+use reqwest::StatusCode as ReqwestStatusCode;
+use reqwest::header;
 use serde_json::json;
+use std::collections;
+use std::slice;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -71,20 +78,6 @@ use std::{
         mpsc as std_mpsc,
     },
 };
-use anyhow::Error;
-use axum::http as axum_http;
-use discovery::protocol_version;
-use futures::future;
-use playback::player;
-use playback::player::PausedPlayback;
-use reqwest::StatusCode as ReqwestStatusCode;
-use reqwest::header;
-use std::collections;
-use std::slice;
-use tokio::task;
-use tokio::time as tokio_time;
-use visualizer::Chart;
-use visualizer::Visualizer;
 #[cfg(target_os = "linux")]
 use std::{env, process::Command};
 use sync::{
@@ -92,9 +85,13 @@ use sync::{
     share::{FORMAT_VERSION, LibraryFile, ObjectStore, encode_library},
 };
 use tempfile::TempDir;
-use visualizer::VisualizerInputs;
+use tokio::task;
+use tokio::time as tokio_time;
 use url::Url;
 use uuid::Uuid;
+use visualizer::Chart;
+use visualizer::Visualizer;
+use visualizer::VisualizerInputs;
 
 use crate::{
     Signal,
@@ -106,11 +103,11 @@ use crate::{
     messages::{
         CastLibraryState, CastPreflightRequest, CastResolvedItemsRequest, CastTarget,
         GetLikedRequest, GetLyricByTrackIdRequest, GetMediaFilesCountRequest,
-        GetPrimaryColorByTrackIdRequest, ListRenderersRequest,
-        LoadResolvedItemsRequest, LyricContentLine, MediaFile, PlayingItemRef, PlaylistRevisionRequest,
-        PlaylistUpdate, RendererAvailability, RendererCandidate, RequestErrorKind,
-        RequestFailureCause, ResolveMixQueryRequest, ResolveMixQueryResponse,
-        SessionSnapshotRequest, SwitchRequest, VolumeRequest,
+        GetPrimaryColorByTrackIdRequest, ListRenderersRequest, LoadResolvedItemsRequest,
+        LyricContentLine, MediaFile, PlayingItemRef, PlaylistRevisionRequest, PlaylistUpdate,
+        RendererAvailability, RendererCandidate, RequestErrorKind, RequestFailureCause,
+        ResolveMixQueryRequest, ResolveMixQueryResponse, SessionSnapshotRequest, SwitchRequest,
+        VolumeRequest,
     },
     request_error::{ExpectedRequestError, classify},
     request_owner::Implementation,
@@ -196,9 +193,7 @@ impl SubsonicMockGate {
         self.released.store(true, Ordering::SeqCst);
         self.stream_release.notify_waiters();
     }
-
 }
-
 
 async fn subsonic_hub_mock(
     reject_credentials: bool,
@@ -295,8 +290,7 @@ async fn subsonic_hub_mock_with_hook(
 
 /// A mock server whose stream gate the test keeps: it can hold one song's stream at the
 /// endpoint while others answer.
-pub(super) async fn subsonic_hub_mock_with_gate(
-) -> (
+pub(super) async fn subsonic_hub_mock_with_gate() -> (
     String,
     Arc<StdMutex<Vec<String>>>,
     SubsonicMockGate,
@@ -348,7 +342,10 @@ async fn subsonic_hub_response(
         "scrobble" => format!(
             "scrobble id={} submission={}",
             query.get("id").map(String::as_str).unwrap_or_default(),
-            query.get("submission").map(String::as_str).unwrap_or_default(),
+            query
+                .get("submission")
+                .map(String::as_str)
+                .unwrap_or_default(),
         ),
         "star" | "unstar" => format!(
             "{action} id={}",
@@ -367,7 +364,13 @@ async fn subsonic_hub_response(
             return axum::Json(json!({ "subsonic-response": { "status": "failed", "error": { "code": 40, "message": format!("rejected t={} s={} p=test-secret", query.get("t").map(String::as_str).unwrap_or_default(), query.get("s").map(String::as_str).unwrap_or_default()) } } })).into_response();
         }
         let id = query.get("id").map(String::as_str).unwrap_or_default();
-        let held = state.gate.held_streams.lock().unwrap().iter().any(|held| held == id);
+        let held = state
+            .gate
+            .held_streams
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|held| held == id);
         if held {
             // Register for the wakeup before the released check: a release landing between
             // them must not be missed, or the stream hangs forever. Announce entry on every
@@ -580,7 +583,8 @@ async fn register_relogin_record(
     .context("registered Subsonic record")?;
     let id = LibraryRecordId(Uuid::parse_str(&record.record_id)?);
     let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
-    let ProtocolAdapter::SubsonicTranslate { credential, .. } = registry.record(id)?.protocol else {
+    let ProtocolAdapter::SubsonicTranslate { credential, .. } = registry.record(id)?.protocol
+    else {
         anyhow::bail!("expected a Subsonic record");
     };
     Ok((id, credential))
@@ -683,7 +687,11 @@ impl MixPlaybackTestRequest {
             },
         };
         let resolved = resolve_request
-            .handle(resolve_request.extract_params(&params), session, &resolve_request)
+            .handle(
+                resolve_request.extract_params(&params),
+                session,
+                &resolve_request,
+            )
             .await?
             .context("mix query resolution")?;
         let load = LoadResolvedItemsRequest {
@@ -1125,7 +1133,8 @@ async fn subsonic_open_search_fetch_and_unsupported_requests() -> Result<()> {
     .await?;
     fixture.global_params.player.lock().await.switch(1);
     wait_player(&fixture, |status| {
-        status.item == Some(PlayingItem::from(rune_item)) && status.state == PlayerPlaybackState::Playing
+        status.item == Some(PlayingItem::from(rune_item))
+            && status.state == PlayerPlaybackState::Playing
     })
     .await?;
     fixture.global_params.player.lock().await.switch(0);
@@ -1178,7 +1187,10 @@ async fn subsonic_open_search_fetch_and_unsupported_requests() -> Result<()> {
     let ranged = source.request.get(Some((12, Some(23)))).await?;
     assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
     assert!(stream_ranges.lock().unwrap().iter().any(Option::is_some));
-    wait_player(&fixture, |status| status.state == PlayerPlaybackState::Stopped).await?;
+    wait_player(&fixture, |status| {
+        status.state == PlayerPlaybackState::Stopped
+    })
+    .await?;
     supports_ranges.store(false, Ordering::Release);
     assert!(matches!(
         source.request.prepare().await?,
@@ -1308,7 +1320,10 @@ async fn subsonic_open_search_fetch_and_unsupported_requests() -> Result<()> {
         scrobbler,
     )
     .await;
-    assert_eq!(opened_failure_kind(unreachable)?, OpenLibraryFailureKind::RemoteUnreachable);
+    assert_eq!(
+        opened_failure_kind(unreachable)?,
+        OpenLibraryFailureKind::RemoteUnreachable
+    );
 
     reject_stream.store(false, Ordering::Release);
     let fixture = reopen_fixture(&fixture).await?;
@@ -1387,13 +1402,8 @@ async fn open_fails_and_closes_when_the_last_selection_cannot_be_saved() -> Resu
         call_id: Some(1),
         record_id: record.record_id.0.to_string(),
     };
-    let open = || {
-        open_library_by_record_on_node(
-            &open_request,
-            node.clone(),
-            Arc::clone(&scrobbler),
-        )
-    };
+    let open =
+        || open_library_by_record_on_node(&open_request, node.clone(), Arc::clone(&scrobbler));
     // The registry cannot be written once its file no longer parses. The open reads the
     // record before it asks the server about the account, so corrupting the file while that
     // answer is on the way makes the final save, made after the binding opened, fail there.
@@ -1482,10 +1492,7 @@ async fn a_failed_open_leaves_a_binding_opened_during_its_save_open() -> Result<
     let registered = register_local_library_on_node(
         &RegisterLocalLibraryRequest {
             call_id: None,
-            path: second_library_dir
-                .path()
-                .to_string_lossy()
-                .into_owned(),
+            path: second_library_dir.path().to_string_lossy().into_owned(),
             alias: "Newer open".into(),
             mode: Some(LibraryInitializeMode::Portable),
         },
@@ -1570,9 +1577,7 @@ async fn a_failed_open_leaves_a_binding_opened_during_its_save_open() -> Result<
         let node = node.clone();
         let request = open(first_id.0.to_string());
         let scrobbler = scrobbler();
-        tokio::spawn(async move {
-            open_library_by_record_on_node(&request, node, scrobbler).await
-        })
+        tokio::spawn(async move { open_library_by_record_on_node(&request, node, scrobbler).await })
     };
 
     let first_library_id = fixture.global_params.library_id.context("local library")?;
@@ -1591,9 +1596,7 @@ async fn a_failed_open_leaves_a_binding_opened_during_its_save_open() -> Result<
         let node = node.clone();
         let request = open(second_id);
         let scrobbler = scrobbler();
-        tokio::spawn(async move {
-            open_library_by_record_on_node(&request, node, scrobbler).await
-        })
+        tokio::spawn(async move { open_library_by_record_on_node(&request, node, scrobbler).await })
     };
 
     wait_until("the second open installs its binding", || {
@@ -1687,7 +1690,8 @@ async fn play_clicked_track(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_load_starts_the_selected_track_after_the_catalog_drops_an_earlier_one() -> Result<()> {
+async fn local_load_starts_the_selected_track_after_the_catalog_drops_an_earlier_one() -> Result<()>
+{
     let dir = tempfile::tempdir()?;
     let fixture = super::fixture(dir.path()).await?;
     let ids = [
@@ -1765,11 +1769,8 @@ async fn local_load_starts_the_selected_track_after_the_catalog_drops_an_earlier
         "the load started a different track after the catalog changed"
     );
     assert_eq!(
-        playing.playlist,
-        vec![
-            PlayingItem::from(items[1]),
-            PlayingItem::from(items[2])
-        ]
+        &*playing.playlist,
+        vec![PlayingItem::from(items[1]), PlayingItem::from(items[2])]
     );
     fixture.global_params.node.shutdown().await
 }
@@ -1820,7 +1821,7 @@ async fn local_load_maps_duplicate_occurrences_and_rejects_a_removed_selection()
     );
     assert_eq!(playing.index, Some(1));
     assert_eq!(
-        playing.playlist,
+        &*playing.playlist,
         vec![
             PlayingItem::from(items[0]),
             PlayingItem::from(items[0]),
@@ -1968,7 +1969,8 @@ async fn clicked_subsonic_tracks_play_on_this_device() -> Result<()> {
         album_items.push(playing_item_from_request(track, None).await?);
     }
     let playing = wait_player(&fixture, |status| {
-        status.state == PlayerPlaybackState::Playing && status.item.as_ref() == Some(&album_items[1])
+        status.state == PlayerPlaybackState::Playing
+            && status.item.as_ref() == Some(&album_items[1])
     })
     .await?;
     assert_eq!(
@@ -2027,7 +2029,10 @@ async fn subsonic_playlist_detail_lists_its_occurrences_in_order() -> Result<()>
         page.entries
             .iter()
             .map(|entry| {
-                let file = entry.file.as_ref().expect("a listed Subsonic entry has its track");
+                let file = entry
+                    .file
+                    .as_ref()
+                    .expect("a listed Subsonic entry has its track");
                 (entry.position, file.track.clone(), file.title.clone())
             })
             .collect::<Vec<_>>()
@@ -2038,7 +2043,10 @@ async fn subsonic_playlist_detail_lists_its_occurrences_in_order() -> Result<()>
     assert_eq!(first.request_id, "playlist-detail");
     assert_eq!(
         listed(&first),
-        [(0, "song-a".into(), "A".into()), (1, "song-b".into(), "B".into())]
+        [
+            (0, "song-a".into(), "A".into()),
+            (1, "song-b".into(), "B".into())
+        ]
     );
     let second = dispatch_gui_request(&fixture.global_params, &page(first.next.clone()))
         .await?
@@ -2187,10 +2195,9 @@ async fn subsonic_relogin_replaces_only_a_verified_secret() -> Result<()> {
             record_id: record_id.0.to_string(),
         })
     );
-    let rejected_error =
-        replace_subsonic_credential_on_node(&replacement("wrong-password"), &node)
-            .await
-            .expect_err("a rejected password must not replace the credential");
+    let rejected_error = replace_subsonic_credential_on_node(&replacement("wrong-password"), &node)
+        .await
+        .expect_err("a rejected password must not replace the credential");
     assert_eq!(
         request_failure_cause(&rejected_error),
         Some(RequestFailureCause::LibraryRegistrationFailed {
@@ -2541,8 +2548,7 @@ async fn a_subsonic_library_opened_from_what_it_kept_takes_the_probe_its_server_
     })
     .await?;
     wait_until("the probe kept on disk", || async {
-        let kept =
-            SubsonicBinding::kept_probe(Path::new(&*node.config_path), record_id.0, "alice");
+        let kept = SubsonicBinding::kept_probe(Path::new(&*node.config_path), record_id.0, "alice");
         Ok(kept
             .is_some_and(|probe| probe.roles.jukebox_role)
             .then_some(()))
@@ -2881,7 +2887,9 @@ fn recorded_handoff_order(
         .filter_map(|(index, (_, payload))| {
             rinf::deserialize::<PlaybackStatus>(payload)
                 .ok()
-                .filter(|status| status.session_id == source_session_id && status.state == PlaybackState::Paused)
+                .filter(|status| {
+                    status.session_id == source_session_id && status.state == PlaybackState::Paused
+                })
                 .map(|_| index)
         })
         .next()
@@ -3466,7 +3474,9 @@ async fn valid_embedded_lyrics_win_over_a_broken_sidecar() -> Result<()> {
         &fixture.global_params.node,
     )
     .await?;
-    let record = registered.record.context("embedded lyrics library record")?;
+    let record = registered
+        .record
+        .context("embedded lyrics library record")?;
     let library_id = LibraryRegistry::load(node_dir.path())?
         .catalogs()
         .find(|library| library.alias == record.alias)
@@ -3668,7 +3678,11 @@ async fn server_start_and_stop_failures_are_reported() -> Result<()> {
     let node_dir = tempfile::tempdir()?;
     let fixture = fixture(node_dir.path()).await?;
     let node = &fixture.global_params.node;
-    let manager = node.server_manager.get().cloned().context("server manager")?;
+    let manager = node
+        .server_manager
+        .get()
+        .cloned()
+        .context("server manager")?;
 
     // 192.0.2.1 is reserved for documentation (RFC 5737), so no interface of
     // this device has it and the server cannot listen there.
@@ -3697,7 +3711,10 @@ async fn server_start_and_stop_failures_are_reported() -> Result<()> {
         Ok(()) => anyhow::bail!("stopping a server that is not running must fail"),
         Err(error) => error,
     };
-    assert!(format!("{error:#}").contains("Server not running"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("Server not running"),
+        "{error:#}"
+    );
     Ok(())
 }
 
@@ -3726,7 +3743,11 @@ async fn approving_or_blocking_an_unknown_device_is_not_found() -> Result<()> {
             preset,
         };
         let result = request
-            .handle(request.extract_params(&fixture.global_params), None, &request)
+            .handle(
+                request.extract_params(&fixture.global_params),
+                None,
+                &request,
+            )
             .await;
         assert_eq!(
             refused_kind("UpdateClientStatusRequest", result)?,
@@ -3746,7 +3767,10 @@ async fn connecting_without_a_reachable_host_is_typed() -> Result<()> {
     // Nothing listens on port 1 of this device.
     for (hosts, kind) in [
         (Vec::new(), RequestErrorKind::InvalidInput),
-        (vec!["127.0.0.1:1".to_owned()], RequestErrorKind::Unavailable),
+        (
+            vec!["127.0.0.1:1".to_owned()],
+            RequestErrorKind::Unavailable,
+        ),
     ] {
         let request = ConnectRequest {
             call_id: None,
@@ -3801,7 +3825,11 @@ async fn remote_file_requests_that_cannot_be_served_are_typed() -> Result<()> {
             url: url.clone(),
         };
         let result = request
-            .handle(request.extract_params(&fixture.global_params), None, &request)
+            .handle(
+                request.extract_params(&fixture.global_params),
+                None,
+                &request,
+            )
             .await;
         assert_eq!(refused_kind(&url, result)?, kind, "{url}");
     }
@@ -3815,7 +3843,10 @@ async fn removing_trust_with_an_unreadable_trust_store_fails() -> Result<()> {
     let node_dir = tempfile::tempdir()?;
     let fixture = fixture(node_dir.path()).await?;
     let params = &fixture.global_params;
-    fs::write(node_dir.path().join(".known-servers"), "not [ a trust store")?;
+    fs::write(
+        node_dir.path().join(".known-servers"),
+        "not [ a trust store",
+    )?;
     let request = RemoveTrustedClientRequest {
         call_id: None,
         fingerprint: "some-device".into(),
@@ -3998,11 +4029,10 @@ async fn renderer_link_forwards_controls_routes_status_and_keeps_local_queue() -
         session_audio(&b, "remote-renderer-first.ogg").await?,
         session_audio(&b, "remote-renderer-second.ogg").await?,
     ];
-    let b_items =
-        future::join_all(b_tracks.iter().map(|id| library_track_for_id(&b, *id)))
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+    let b_items = future::join_all(b_tracks.iter().map(|id| library_track_for_id(&b, *id)))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let expected_first_uuid = b_items[1].file_uuid;
     b.global_params
         .node
@@ -4318,8 +4348,14 @@ async fn renderer_link_forwards_controls_routes_status_and_keeps_local_queue() -
     );
 
     a.global_params.node.detach_renderer().await?;
-    assert!(matches!(a.global_params.node.current_player()?, CurrentPlayer::Local));
-    assert_eq!(a.global_params.node.current_player()?.visualizer_inputs(), VisualizerInputs::Full);
+    assert!(matches!(
+        a.global_params.node.current_player()?,
+        CurrentPlayer::Local
+    ));
+    assert_eq!(
+        a.global_params.node.current_player()?.visualizer_inputs(),
+        VisualizerInputs::Full
+    );
     let detached = signals
         .0
         .lock()
@@ -4945,11 +4981,10 @@ async fn attached_mix_query_resolves_for_controller_library_and_loads_resolved_i
         session_audio(&host, "mix-cast-second.ogg").await?,
         session_audio(&host, "mix-cast-local-queue.ogg").await?,
     ];
-    let host_items =
-        future::join_all(ids[..2].iter().map(|id| library_track_for_id(&host, *id)))
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+    let host_items = future::join_all(ids[..2].iter().map(|id| library_track_for_id(&host, *id)))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let (_, renderer_replica) = replicate_host_library(&host, &renderer).await?;
     let host_addr = host.get_address().await.context("host listener address")?;
     pair(&host, &controller).await?;
@@ -5047,11 +5082,13 @@ async fn attached_mix_query_resolves_for_controller_library_and_loads_resolved_i
             .collect::<Vec<_>>(),
     )
     .await?;
-    let host_queue =
-        dispatch_gui_request(&host.global_params, &SessionSnapshotRequest { call_id: None })
-            .await?
-            .context("host player snapshot")?
-            .items;
+    let host_queue = dispatch_gui_request(
+        &host.global_params,
+        &SessionSnapshotRequest { call_id: None },
+    )
+    .await?
+    .context("host player snapshot")?
+    .items;
     let mut local_request = resolve_with_exclusion(host_queue);
     local_request.queries = host_items
         .iter()
@@ -5096,7 +5133,7 @@ async fn attached_mix_query_resolves_for_controller_library_and_loads_resolved_i
         })
         .collect::<Result<Vec<_>>>()?;
     let renderer_status = wait_player(&renderer_replica, |status| {
-        status.playlist == expected_items && status.item == expected_items.first().cloned()
+        &*status.playlist == expected_items && status.item == expected_items.first().cloned()
     })
     .await?;
     renderer_replica.global_params.player.lock().await.pause();
@@ -5104,7 +5141,7 @@ async fn attached_mix_query_resolves_for_controller_library_and_loads_resolved_i
         status.state == PlayerPlaybackState::Paused
     })
     .await?;
-    assert_eq!(renderer_status.playlist, expected_items);
+    assert_eq!(&*renderer_status.playlist, expected_items);
     assert_eq!(
         controller_replica
             .global_params
@@ -5159,7 +5196,7 @@ async fn attached_mix_query_resolves_for_controller_library_and_loads_resolved_i
             .lock()
             .await
             .get_playlist(),
-        renderer_status.playlist
+        &*renderer_status.playlist
     );
 
     controller_replica
@@ -5194,7 +5231,8 @@ async fn attached_mix_query_resolves_for_controller_library_and_loads_resolved_i
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mix_exclusion_ignores_the_nodes_queue_and_rejects_an_unreadable_excluded_track() -> Result<()> {
+async fn mix_exclusion_ignores_the_nodes_queue_and_rejects_an_unreadable_excluded_track()
+-> Result<()> {
     use crate::messages::{MixQuery, MixQueryRequest, PlayingItemRef};
     use crate::request_error::classify;
 
@@ -5487,7 +5525,10 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
     .await?;
     assert_eq!(renderer_status.playlist.len(), 1);
     renderer.global_params.player.lock().await.pause();
-    wait_player(&renderer, |status| status.state == PlayerPlaybackState::Paused).await?;
+    wait_player(&renderer, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
     let local_after = controller_replica
         .global_params
         .player
@@ -5520,11 +5561,17 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
         .connect_renderer(&renderer_info.fingerprint, RendererLinkUse::Cast)
         .await?;
     renderer.global_params.player.lock().await.play();
-    wait_player(&renderer, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&renderer, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     // The playing status is the barrier before checking that a detached cast emits no renderer status.
     tokio_time::sleep(Duration::from_secs(2)).await;
     renderer.global_params.player.lock().await.pause();
-    wait_player(&renderer, |status| status.state == PlayerPlaybackState::Paused).await?;
+    wait_player(&renderer, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
     cast_link.close();
     drop(cast_link);
     assert!(
@@ -5565,7 +5612,10 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
     })
     .await?;
     renderer.global_params.player.lock().await.pause();
-    wait_player(&renderer, |status| status.state == PlayerPlaybackState::Paused).await?;
+    wait_player(&renderer, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
     assert_eq!(
         controller_replica
             .global_params
@@ -5595,7 +5645,10 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
         }),
     };
     renderer.global_params.player.lock().await.play();
-    let current = wait_player(&renderer, |status| status.state == PlayerPlaybackState::Playing).await?;
+    let current = wait_player(&renderer, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     append
         .handle(
             append.extract_params(&controller_replica.global_params),
@@ -5608,7 +5661,10 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
     assert_eq!(after_next.item, current.item);
     assert_eq!(after_next.playlist[1], PlayingItem::from(host_items[1]));
     renderer.global_params.player.lock().await.pause();
-    wait_player(&renderer, |status| status.state == PlayerPlaybackState::Paused).await?;
+    wait_player(&renderer, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
 
     signals.0.lock().unwrap().clear();
     controller_replica
@@ -5629,7 +5685,10 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
 
     signals.0.lock().unwrap().clear();
     renderer.global_params.player.lock().await.play();
-    wait_player(&renderer, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&renderer, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     controller_replica
         .global_params
         .node
@@ -5652,7 +5711,10 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
         Some(other_info.fingerprint.as_str())
     );
     wait_controller_count(&renderer.global_params.node, 0).await?;
-    wait_player(&renderer, |status| status.state == PlayerPlaybackState::Paused).await?;
+    wait_player(&renderer, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
     assert_eq!(
         controller_replica
             .global_params
@@ -5725,7 +5787,7 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
     };
     dispatch_gui_request(&controller_replica.global_params, &targeted_load).await?;
     let forwarded_status = wait_player(&renderer, |status| {
-        status.playlist
+        &*status.playlist
             == vec![
                 PlayingItem::from(host_items[0]),
                 PlayingItem::from(host_items[1]),
@@ -5915,7 +5977,7 @@ async fn session_f2_batches_playlist_metadata_per_library_in_queue_order() -> Re
                 .collect(),
             AddMode::AppendToEnd,
         );
-    wait_player(&a, |status| status.playlist == queue).await?;
+    wait_player(&a, |status| &*status.playlist == queue).await?;
 
     a.global_params.player.lock().await.switch(0);
     wait_player(&a, |status| {
@@ -5969,7 +6031,7 @@ async fn session_f2_batches_playlist_metadata_per_library_in_queue_order() -> Re
         .await
         .status_after_pending()
         .await;
-    assert_eq!(status.playlist, queue);
+    assert_eq!(&*status.playlist, queue);
 
     let unavailable =
         playlist_update_with_titles(&signals, &["Unknown Title", "B1", "Unknown Title"]).await?;
@@ -6207,7 +6269,10 @@ async fn playlist_update_uses_library_track_after_switching_ui_library() -> Resu
             vec![(PlayingItem::from(a_item), PlaybackSource::LibraryStream)],
             AddMode::AppendToEnd,
         );
-    wait_player(&a, |status| status.playlist == [PlayingItem::from(a_item)]).await?;
+    wait_player(&a, |status| {
+        &*status.playlist == [PlayingItem::from(a_item)]
+    })
+    .await?;
     a.global_params.player.lock().await.switch(0);
     wait_player(&a, |status| status.item == Some(PlayingItem::from(a_item))).await?;
     let update = wait_until("playlist update with stable library item", || async {
@@ -6438,7 +6503,9 @@ async fn played_through_counts(completions: usize, hold_handler: bool) -> Result
         .to_f64()
         .context("completion track duration")?;
     let counts = || async {
-        let rows = media_file_stats::Entity::find().all(&*library.main_db).await?;
+        let rows = media_file_stats::Entity::find()
+            .all(&*library.main_db)
+            .await?;
         Ok::<_, anyhow::Error>(
             tracks
                 .iter()
@@ -6640,7 +6707,9 @@ async fn session_f1_repeat_all_wraps_after_failed_last_item() -> Result<()> {
         .set_playback_mode(PlaybackMode::RepeatAll);
     b.global_params.player.lock().await.switch(1);
     wait_player(&b, |s| {
-        s.item == Some(good.clone()) && s.index == Some(0) && s.state == PlayerPlaybackState::Playing
+        s.item == Some(good.clone())
+            && s.index == Some(0)
+            && s.state == PlayerPlaybackState::Playing
     })
     .await?;
     a.global_params.node.shutdown().await
@@ -6749,7 +6818,8 @@ async fn deleted_queued_uuid_is_unreadable_and_playback_advances() -> Result<()>
         .await?;
     f.global_params.player.lock().await.switch(0);
     wait_player(&f, |status| {
-        status.item == Some(PlayingItem::from(queued[0])) && status.state == PlayerPlaybackState::Playing
+        status.item == Some(PlayingItem::from(queued[0]))
+            && status.state == PlayerPlaybackState::Playing
     })
     .await?;
     f.global_params.player.lock().await.next();
@@ -6927,17 +6997,17 @@ async fn scenario_revoking_host_grant_stops_remote_playback() -> Result<()> {
         library_id: c_library_id,
         file_uuid: library_track_for_id(&c, b_c_ids[1]).await?.file_uuid,
     });
-    let playing_result = peer_step_with_timeout("B starts remote C track", TEST_DEADLINE, async {
-        wait_until("remote C track to start", || async {
-            let status = b.global_params.player.lock().await.get_status();
-            Ok(
-                (status.item == Some(first.clone()) && status.state == PlayerPlaybackState::Playing)
-                    .then_some(status),
-            )
+    let playing_result =
+        peer_step_with_timeout("B starts remote C track", TEST_DEADLINE, async {
+            wait_until("remote C track to start", || async {
+                let status = b.global_params.player.lock().await.get_status();
+                Ok((status.item == Some(first.clone())
+                    && status.state == PlayerPlaybackState::Playing)
+                    .then_some(status))
+            })
+            .await
         })
-        .await
-    })
-    .await;
+        .await;
     let playing = match playing_result {
         Ok(playing) => playing,
         Err(error) => {
@@ -7091,28 +7161,33 @@ async fn scenario_revoking_host_grant_stops_remote_playback() -> Result<()> {
         },
     )
     .await?;
-    peer_step("B broadcast the playback failure as a typed request failure", async {
-        // The log row is written before the broadcast, so the row being present does not mean
-        // the broadcast has landed yet: poll for it instead of reading once.
-        let failure = wait_until("the typed playback failure broadcast", || async {
-            let failure = b_signals
-                .0
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(name, _)| name == "RequestFailedResponse")
-                .filter_map(|(_, payload)| rinf::deserialize::<RequestFailedResponse>(payload).ok())
-                .find(|failure| failure.request == "Playback");
-            Ok(failure)
-        })
-        .await?;
-        anyhow::ensure!(
-            failure.kind == RequestErrorKind::PermissionDenied,
-            "access revocation surfaced as {:?}, not permission denied",
-            failure.kind
-        );
-        Ok(())
-    })
+    peer_step(
+        "B broadcast the playback failure as a typed request failure",
+        async {
+            // The log row is written before the broadcast, so the row being present does not mean
+            // the broadcast has landed yet: poll for it instead of reading once.
+            let failure = wait_until("the typed playback failure broadcast", || async {
+                let failure = b_signals
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(name, _)| name == "RequestFailedResponse")
+                    .filter_map(|(_, payload)| {
+                        rinf::deserialize::<RequestFailedResponse>(payload).ok()
+                    })
+                    .find(|failure| failure.request == "Playback");
+                Ok(failure)
+            })
+            .await?;
+            anyhow::ensure!(
+                failure.kind == RequestErrorKind::PermissionDenied,
+                "access revocation surfaced as {:?}, not permission denied",
+                failure.kind
+            );
+            Ok(())
+        },
+    )
     .await?;
 
     let local = PlayingItem::from(library_track_for_id(&b, b_local_id).await?);
@@ -7131,10 +7206,9 @@ async fn scenario_revoking_host_grant_stops_remote_playback() -> Result<()> {
         async {
             wait_until("local track to resume", || async {
                 let status = b.global_params.player.lock().await.get_status();
-                Ok(
-                    (status.item == Some(local.clone()) && status.state == PlayerPlaybackState::Playing)
-                        .then_some(()),
-                )
+                Ok((status.item == Some(local.clone())
+                    && status.state == PlayerPlaybackState::Playing)
+                    .then_some(()))
             })
             .await
         },
@@ -7194,11 +7268,10 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
         session_audio(&host, "cast-missing.ogg").await?,
         session_audio(&host, "cast-third.ogg").await?,
     ];
-    let host_items =
-        future::join_all(host_ids.iter().map(|id| library_track_for_id(&host, *id)))
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+    let host_items = future::join_all(host_ids.iter().map(|id| library_track_for_id(&host, *id)))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let (_, renderer_replica) = replicate_host_library(&host, &renderer).await?;
     let renderer_library = renderer_replica
         .global_params
@@ -7279,7 +7352,7 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
     wait_player(&renderer, |status| {
         status.state == PlayerPlaybackState::Playing
             && status.item == Some(PlayingItem::from(host_items[2]))
-            && status.playlist
+            && &*status.playlist
                 == vec![
                     PlayingItem::from(host_items[0]),
                     PlayingItem::from(host_items[2]),
@@ -7635,8 +7708,7 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
 async fn relayed_cast_and_revision_check_the_controller_not_only_the_intermediary() -> Result<()> {
     use crate::backends::remote::connect_remote;
     use crate::messages::{
-        CastResolvedItemsResponse, RemotePlaylistRevisionRequest,
-        RemoteRequestFailed,
+        CastResolvedItemsResponse, RemotePlaylistRevisionRequest, RemoteRequestFailed,
     };
 
     let controller_dir = tempfile::tempdir()?;
@@ -7759,8 +7831,7 @@ async fn relayed_cast_and_revision_check_the_controller_not_only_the_intermediar
     )
     .await?;
     assert_eq!(name, "RemotePlaylistRevisionResponse");
-    let revision: crate::messages::RemotePlaylistRevisionResponse =
-        rinf::deserialize(&payload)?;
+    let revision: crate::messages::RemotePlaylistRevisionResponse = rinf::deserialize(&payload)?;
     assert_eq!(
         revision.revision,
         target.global_params.node.session()?.queue_revision().await
@@ -7874,8 +7945,8 @@ async fn relaying_to_a_target_older_than_the_relayed_requests_fails_closed() -> 
 /// decode, and one encoded now must decode on such a build. Both directions are the same
 /// check, so the layouts are encoded by hand in the shape that minor had.
 #[test]
-fn playlist_revision_and_load_requests_decode_the_layout_before_the_relayed_requests()
--> Result<()> {
+fn playlist_revision_and_load_requests_decode_the_layout_before_the_relayed_requests() -> Result<()>
+{
     use serde::Serialize;
 
     #[derive(Serialize)]
@@ -8154,11 +8225,10 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
         session_audio(&renderer, "request-play-next.ogg").await?,
         session_audio(&renderer, "request-handoff-last.ogg").await?,
     ];
-    let items =
-        future::join_all(ids.iter().map(|id| library_track_for_id(&renderer, *id)))
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+    let items = future::join_all(ids.iter().map(|id| library_track_for_id(&renderer, *id)))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let anchor = items[0];
     renderer
         .global_params
@@ -8180,7 +8250,8 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
     .await?;
     renderer.global_params.player.lock().await.pause();
     wait_player(&renderer, |status| {
-        status.item == Some(PlayingItem::from(items[0])) && status.state == PlayerPlaybackState::Paused
+        status.item == Some(PlayingItem::from(items[0]))
+            && status.state == PlayerPlaybackState::Paused
     })
     .await?;
 
@@ -8326,7 +8397,7 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
     ));
     assert_eq!(
         renderer.global_params.player.lock().await.get_playlist(),
-        queue_before_invalid
+        &*queue_before_invalid
     );
     assert_eq!(
         renderer
@@ -8384,14 +8455,14 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
     };
     link.call(&handoff).await?;
     let merged = wait_player(&renderer, |status| {
-        status.playlist == expected_merged
+        &*status.playlist == expected_merged
             && status.index == Some(insertion + 1)
             && status.item == Some(PlayingItem::from(items[3]))
             && status.state == PlayerPlaybackState::Playing
             && status.playback_mode == PlaybackMode::Shuffle
     })
     .await?;
-    assert_eq!(merged.playlist, expected_merged);
+    assert_eq!(&*merged.playlist, expected_merged);
     assert!(merged.position.abs_diff(Duration::from_millis(1250)) <= Duration::from_millis(1500));
 
     renderer.global_params.player.lock().await.pause();
@@ -8435,7 +8506,7 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
             && status.state == PlayerPlaybackState::Playing
     })
     .await?;
-    assert_eq!(idle_merged.playlist[..2], idle_queue);
+    assert_eq!(&idle_merged.playlist[..2], &*idle_queue);
     assert_eq!(
         idle_merged.playlist[2..],
         [PlayingItem::from(items[2]), PlayingItem::from(items[3])]
@@ -8469,7 +8540,7 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
     })
     .await?;
     assert_eq!(
-        empty_loaded.playlist,
+        &*empty_loaded.playlist,
         items
             .iter()
             .copied()
@@ -8584,7 +8655,7 @@ async fn session_c2a_revision_conflicts_and_identity_persist() -> Result<()> {
             true
         })
         .await?;
-    wait_player(&fixture, |status| status.playlist == [item.clone()]).await?;
+    wait_player(&fixture, |status| &*status.playlist == [item.clone()]).await?;
     assert_eq!(session.queue_revision().await, 1);
 
     fixture.global_params.player.lock().await.play();
@@ -8905,8 +8976,8 @@ pub(super) async fn replicate_host_library_at(
     peer: &Fixture,
     host_addr: SocketAddr,
 ) -> Result<(SocketAddr, Fixture)> {
-    use crate::server::sync_worker::share_worker_tests::TestPeerSession;
     use crate::server::sync_worker::PeerEndpoint;
+    use crate::server::sync_worker::share_worker_tests::TestPeerSession;
 
     let host_info = info(host).await?;
     let peer_info = info(peer).await?;
@@ -8929,7 +9000,12 @@ pub(super) async fn replicate_host_library_at(
         .libraries
         .iter()
         .find(|library| library.library_id == host_library_id.to_string())
-        .with_context(|| format!("host library was not listed (libraries {:?})", listed.libraries))?;
+        .with_context(|| {
+            format!(
+                "host library was not listed (libraries {:?})",
+                listed.libraries
+            )
+        })?;
     let replica_path = request_add_library(peer, &host_info.fingerprint, hosted).await?;
     let replica = fixture_open_record(peer, replica_path).await?;
     let endpoint = PeerEndpoint {
@@ -9026,7 +9102,10 @@ async fn attached_handoff_source_with_player(
     }
     source.global_params.player.lock().await.load(0);
     source.global_params.player.lock().await.play();
-    wait_player(&source, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     let source_address = if hold_source_library {
         replicate_host_library(&source, &controller).await?.0
     } else {
@@ -9147,7 +9226,10 @@ impl player::PlaybackSourceResolver for GatedResolver {
             }))
         })
     }
-    fn resolve_id(&self, file_uuid: Uuid) -> futures::future::BoxFuture<'static, Result<Option<i32>>> {
+    fn resolve_id(
+        &self,
+        file_uuid: Uuid,
+    ) -> futures::future::BoxFuture<'static, Result<Option<i32>>> {
         gated!(self, resolve_id(file_uuid))
     }
     fn local_path(&self, id: i32) -> futures::future::BoxFuture<'static, Result<Option<PathBuf>>> {
@@ -9156,7 +9238,10 @@ impl player::PlaybackSourceResolver for GatedResolver {
     fn requires_stream(&self, id: i32) -> futures::future::BoxFuture<'static, Result<bool>> {
         gated!(self, requires_stream(id))
     }
-    fn resolve(&self, id: i32) -> futures::future::BoxFuture<'static, Result<player::RemoteAudioSource>> {
+    fn resolve(
+        &self,
+        id: i32,
+    ) -> futures::future::BoxFuture<'static, Result<player::RemoteAudioSource>> {
         gated!(self, resolve(id))
     }
 }
@@ -9261,10 +9346,7 @@ async fn attached_paused_handoff_source_at_version(
 /// A reload of the source's track to play that stalls inside its resolution. Once `reload`
 /// has run, the source's player is loading the track again in order to play it, and a pause
 /// meanwhile must still answer that the source was playing.
-async fn start_gated_reload_to_play(
-    source: &Fixture,
-    gate: &watch::Sender<bool>,
-) {
+async fn start_gated_reload_to_play(source: &Fixture, gate: &watch::Sender<bool>) {
     let _ = gate.send(false);
     source
         .global_params
@@ -9324,8 +9406,12 @@ async fn undecodable_handoff_target(
     let target_address = paired_full(&target, controller)
         .await
         .context("pair target with controller")?;
-    pair(source, &target).await.context("pair target with source")?;
-    pair(&target, source).await.context("pair source with target")?;
+    pair(source, &target)
+        .await
+        .context("pair target with source")?;
+    pair(&target, source)
+        .await
+        .context("pair source with target")?;
     let (_, target_replica) = replicate_host_library_at(source, &target, source_address)
         .await
         .context("replicate source library to target")?;
@@ -9479,18 +9565,18 @@ async fn handoff_of_an_old_protocol_renderer_uses_the_pause_it_knows() -> Result
 }
 
 mod faulty_player {
-    use std::future;
-    use std::result;
     use super::*;
     use futures::future::BoxFuture;
+    use playback::pcm_tap::PcmTap;
     use playback::player::{
         ClearHandoffBlocksResult, HandoffBlockId, HandoffLoadResult, InterruptedItem,
         PausedPlayback, PlaybackSourceResolver, Player, PlayerCommandError, PlaylistEdit,
         PlaylistStatus, TakeBackBlockResult,
     };
-    use playback::pcm_tap::PcmTap;
     use playback::stream_audio::StreamAudios;
     use playback::{InternalLog, PlayerCommand, SimpleReceiver};
+    use std::future;
+    use std::result;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::oneshot::{self, Receiver};
 
@@ -9507,26 +9593,18 @@ mod faulty_player {
         fn command_with_completion(
             &mut self,
             command: PlayerCommand,
-        ) -> BoxFuture<
-            'static,
-            result::Result<(), PlayerCommandError>,
-        > {
+        ) -> BoxFuture<'static, result::Result<(), PlayerCommandError>> {
             if matches!(
                 command,
                 PlayerCommand::Pause | PlayerCommand::PauseReporting { .. }
             ) {
-                return Box::pin(future::ready(Err(
-                    PlayerCommandError::CannotApply,
-                )));
+                return Box::pin(future::ready(Err(PlayerCommandError::CannotApply)));
             }
             self.0.command_with_completion(command)
         }
         fn command_completion(
             &mut self,
-        ) -> BoxFuture<
-            'static,
-            result::Result<PlayerStatus, PlayerCommandError>,
-        > {
+        ) -> BoxFuture<'static, result::Result<PlayerStatus, PlayerCommandError>> {
             self.0.command_completion()
         }
         fn load(&self, index: usize) {
@@ -9589,9 +9667,7 @@ mod faulty_player {
         ) -> Receiver<Option<TakeBackBlockResult>> {
             self.0.take_back_block(block, interrupted, resume)
         }
-        fn clear_handoff_blocks(
-            &self,
-        ) -> Receiver<ClearHandoffBlocksResult> {
+        fn clear_handoff_blocks(&self) -> Receiver<ClearHandoffBlocksResult> {
             self.0.clear_handoff_blocks()
         }
         fn pause_reporting(&self) -> Receiver<PausedPlayback> {
@@ -9615,7 +9691,8 @@ mod faulty_player {
             mode: PlaybackMode,
             revision: u64,
         ) {
-            self.0.restore_tagged(entries, index, position, mode, revision)
+            self.0
+                .restore_tagged(entries, index, position, mode, revision)
         }
         fn set_source_resolver(&self, resolver: Arc<dyn PlaybackSourceResolver>) {
             self.0.set_source_resolver(resolver)
@@ -9686,26 +9763,18 @@ mod faulty_player {
         fn command_with_completion(
             &mut self,
             command: PlayerCommand,
-        ) -> BoxFuture<
-            'static,
-            result::Result<(), PlayerCommandError>,
-        > {
+        ) -> BoxFuture<'static, result::Result<(), PlayerCommandError>> {
             if matches!(
                 command,
                 PlayerCommand::Pause | PlayerCommand::PauseReporting { .. }
             ) {
-                return Box::pin(future::ready(Err(
-                    PlayerCommandError::CannotApply,
-                )));
+                return Box::pin(future::ready(Err(PlayerCommandError::CannotApply)));
             }
             self.0.command_with_completion(command)
         }
         fn command_completion(
             &mut self,
-        ) -> BoxFuture<
-            'static,
-            result::Result<PlayerStatus, PlayerCommandError>,
-        > {
+        ) -> BoxFuture<'static, result::Result<PlayerStatus, PlayerCommandError>> {
             self.0.command_completion()
         }
         fn load(&self, index: usize) {
@@ -9768,9 +9837,7 @@ mod faulty_player {
         ) -> Receiver<Option<TakeBackBlockResult>> {
             self.0.take_back_block(block, interrupted, resume)
         }
-        fn clear_handoff_blocks(
-            &self,
-        ) -> Receiver<ClearHandoffBlocksResult> {
+        fn clear_handoff_blocks(&self) -> Receiver<ClearHandoffBlocksResult> {
             self.0.clear_handoff_blocks()
         }
         fn pause_reporting(&self) -> Receiver<PausedPlayback> {
@@ -9803,7 +9870,8 @@ mod faulty_player {
             mode: PlaybackMode,
             revision: u64,
         ) {
-            self.0.restore_tagged(entries, index, position, mode, revision)
+            self.0
+                .restore_tagged(entries, index, position, mode, revision)
         }
         fn set_source_resolver(&self, resolver: Arc<dyn PlaybackSourceResolver>) {
             self.0.set_source_resolver(resolver)
@@ -9938,7 +10006,10 @@ async fn handoff_pause_failure_leaves_destination_unchanged() -> Result<()> {
             .fingerprint(),
         super::info(&source).await?.fingerprint
     );
-    wait_player(&source, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     controller.global_params.node.shutdown().await?;
     source.global_params.node.shutdown().await?;
     Ok(())
@@ -10110,17 +10181,19 @@ async fn handoff_dispatch_appends_to_idle_renderer_queue_and_starts_source_curso
     );
 
     let merged = wait_player(&target, |status| {
-        status.playlist == expected_queue
+        &*status.playlist == expected_queue
             && status.index == Some(3 + 2)
             && status.item == source_before.item
             && status.state == PlayerPlaybackState::Playing
             && status.playback_mode == PlaybackMode::Shuffle
     })
     .await?;
-    let source_paused =
-        wait_player(&source, |status| status.state == PlayerPlaybackState::Paused).await?;
+    let source_paused = wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
     assert!(merged.position.abs_diff(source_paused.position) <= Duration::from_millis(1500));
-    assert_eq!(source_paused.playlist, source_queue);
+    assert_eq!(&*source_paused.playlist, source_queue);
     assert_eq!(source_paused.item, source_before.item);
 
     let back = HandoffRequest {
@@ -10130,12 +10203,12 @@ async fn handoff_dispatch_appends_to_idle_renderer_queue_and_starts_source_curso
     };
     dispatch_gui_request(&source.global_params, &back).await?;
     let returned_source = wait_player(&source, |status| {
-        status.state == PlayerPlaybackState::Playing && status.playlist == source_queue
+        status.state == PlayerPlaybackState::Playing && &*status.playlist == source_queue
     })
     .await?;
     assert_eq!(returned_source.item, source_before.item);
     let idle_target = wait_player(&target, |status| {
-        status.playlist == expected_target_queue
+        &*status.playlist == expected_target_queue
             && status.index.is_none()
             && status.state == PlayerPlaybackState::Stopped
     })
@@ -10151,7 +10224,7 @@ async fn handoff_dispatch_appends_to_idle_renderer_queue_and_starts_source_curso
     };
     dispatch_gui_request(&source.global_params, &second_handoff).await?;
     wait_player(&target, |status| {
-        status.playlist == source_queue
+        &*status.playlist == source_queue
             && status.index == Some(2)
             && status.item == source_before.item
             && status.state == PlayerPlaybackState::Playing
@@ -10180,7 +10253,10 @@ async fn failed_pause_does_not_block_a_later_handoff() -> Result<()> {
         "{error:#}"
     );
     hand_off(&controller, Some(source_fingerprint)).await?;
-    wait_player(&source, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     controller.global_params.node.shutdown().await?;
     source.global_params.node.shutdown().await?;
     Ok(())
@@ -10198,7 +10274,10 @@ async fn failed_handoff_load_restores_source_playback_state() -> Result<()> {
     assert_eq!(target_after.playlist, target_before.playlist);
     assert_eq!(target_after.index, target_before.index);
     assert_eq!(target_after.item, target_before.item);
-    wait_player(&source, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     let failed_handoff_states = wait_until("source pause and resume statuses", || async {
         let states = signals
             .decoded::<PlaybackStatus>("PlaybackStatus")
@@ -10226,7 +10305,10 @@ async fn failed_handoff_load_restores_source_playback_state() -> Result<()> {
         "source statuses after failed load: {failed_handoff_states:?}"
     );
     source.global_params.player.lock().await.pause();
-    wait_player(&source, |status| status.state == PlayerPlaybackState::Paused).await?;
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
     signals.clear();
     assert!(hand_off(&controller, None).await.is_err());
     assert_eq!(
@@ -10309,8 +10391,10 @@ async fn handoff_unplayable_and_decode_failures_roll_back_and_resume_source() ->
         .set_playback_mode(PlaybackMode::RepeatAll);
     source.global_params.player.lock().await.load(0);
     source.global_params.player.lock().await.play();
-    let source_before =
-        wait_player(&source, |status| status.state == PlayerPlaybackState::Playing).await?;
+    let source_before = wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     let expected_item = source_before.item.clone().context("source item")?;
     assert_eq!(source_before.path.as_deref(), Some(source_file.as_path()));
 
@@ -10352,7 +10436,8 @@ async fn handoff_unplayable_and_decode_failures_roll_back_and_resume_source() ->
     let target_id = session_audio(&target, "handoff-target-before-corrupt.ogg").await?;
     let target_during_handoff_id =
         session_audio(&target, "handoff-target-edited-during-handoff.ogg").await?;
-    let target_during_handoff_item = library_track_for_id(&target, target_during_handoff_id).await?;
+    let target_during_handoff_item =
+        library_track_for_id(&target, target_during_handoff_id).await?;
     queue_session(&target, &[target_id]).await?;
     target
         .global_params
@@ -10362,8 +10447,10 @@ async fn handoff_unplayable_and_decode_failures_roll_back_and_resume_source() ->
         .set_playback_mode(PlaybackMode::RepeatAll);
     target.global_params.player.lock().await.load(0);
     target.global_params.player.lock().await.play();
-    let target_before =
-        wait_player(&target, |status| status.state == PlayerPlaybackState::Playing).await?;
+    let target_before = wait_player(&target, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     let target_track_id = file_ids_by_uuid(
         &target_replica.global_params.test_library().main_db,
         &[host_item.file_uuid],
@@ -10394,7 +10481,13 @@ async fn handoff_unplayable_and_decode_failures_roll_back_and_resume_source() ->
     };
     // The source plays on until a handoff pauses it, so where it resumes is compared with where
     // it stood right before the handoff was asked for.
-    let mut expected_position = source.global_params.player.lock().await.get_status().position;
+    let mut expected_position = source
+        .global_params
+        .player
+        .lock()
+        .await
+        .get_status()
+        .position;
     let unplayable_result = timeout(
         TEST_DEADLINE,
         dispatch_gui_request(&source.global_params, &handoff),
@@ -10456,10 +10549,15 @@ async fn handoff_unplayable_and_decode_failures_roll_back_and_resume_source() ->
         call_id: None,
         target: handoff.target.clone(),
     };
-    expected_position = source.global_params.player.lock().await.get_status().position;
-    let handoff_task = tokio::spawn(async move {
-        dispatch_gui_request(&source_params, &handoff_request).await
-    });
+    expected_position = source
+        .global_params
+        .player
+        .lock()
+        .await
+        .get_status()
+        .position;
+    let handoff_task =
+        tokio::spawn(async move { dispatch_gui_request(&source_params, &handoff_request).await });
     let concurrent_edit = async {
         let handed_off = PlayingItem::LibraryTrack {
             library_id: target_replica.global_params.library_id.unwrap(),
@@ -10478,10 +10576,11 @@ async fn handoff_unplayable_and_decode_failures_roll_back_and_resume_source() ->
         .context("the decode failure should surface on the target player")?;
         let before_rollback = target.global_params.player.lock().await.get_status();
         assert!(before_rollback.playlist.iter().any(|entry| {
-            entry.item == PlayingItem::LibraryTrack {
-                library_id: target_replica.global_params.library_id.unwrap(),
-                track: host_item.file_uuid.to_string(),
-            }
+            entry.item
+                == PlayingItem::LibraryTrack {
+                    library_id: target_replica.global_params.library_id.unwrap(),
+                    track: host_item.file_uuid.to_string(),
+                }
         }));
         // The answered edit is its commit proof: the player command queue is serial, so the
         // rollback enqueued behind it cannot have started.
@@ -10537,14 +10636,16 @@ async fn handoff_unplayable_and_decode_failures_roll_back_and_resume_source() ->
     );
     let target_after = wait_player(&target, |status| {
         status.item == target_before.item
-            && status.playlist.iter().any(|entry| {
-                entry.item == PlayingItem::from(target_during_handoff_item)
-            })
+            && status
+                .playlist
+                .iter()
+                .any(|entry| entry.item == PlayingItem::from(target_during_handoff_item))
             && !status.playlist.iter().any(|entry| {
-                entry.item == PlayingItem::LibraryTrack {
-                    library_id: target_replica.global_params.library_id.unwrap(),
-                    track: host_item.file_uuid.to_string(),
-                }
+                entry.item
+                    == PlayingItem::LibraryTrack {
+                        library_id: target_replica.global_params.library_id.unwrap(),
+                        track: host_item.file_uuid.to_string(),
+                    }
             })
     })
     .await
@@ -10563,8 +10664,10 @@ async fn handoff_unplayable_and_decode_failures_roll_back_and_resume_source() ->
         PlaybackMode::RepeatAll,
         "the rollback restores the playback mode the handoff replaced: {target_after:?}"
     );
-    let source_after =
-        wait_player(&source, |status| status.state == PlayerPlaybackState::Playing).await?;
+    let source_after = wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     assert_eq!(source_after.item, Some(expected_item));
     assert!(source_after.position.abs_diff(expected_position) <= Duration::from_millis(1500));
     source.global_params.node.shutdown().await?;
@@ -10681,10 +10784,14 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
     close.stop().await;
     assert!(params.main_token.is_cancelled());
     handoff.join().await;
-    let (target_after, revision) = target.global_params.node.session()?.playback_snapshot().await;
+    let (target_after, revision) = target
+        .global_params
+        .node
+        .session()?
+        .playback_snapshot()
+        .await;
     assert_eq!(
-        target_after.playlist,
-        target_before.playlist,
+        target_after.playlist, target_before.playlist,
         "closing the source library must remove the unconfirmed handoff block",
     );
     assert_eq!(
@@ -10693,7 +10800,7 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
     );
     wait_until("the rolled-back target queue to persist", || async {
         let stored = serde_json::from_slice::<SessionState>(&fs::read(&store)?)?;
-        Ok((stored.queue_entries() == target_before.playlist
+        Ok((stored.queue_entries() == &*target_before.playlist
             && stored.index == target_before.index
             && stored.queue_revision == revision)
             .then_some(()))
@@ -10789,7 +10896,10 @@ async fn handoff_is_not_confirmed_by_this_devices_own_playing_status() -> Result
         .set_playback_mode(PlaybackMode::RepeatAll);
     source.global_params.player.lock().await.load(0);
     source.global_params.player.lock().await.play();
-    wait_player(&source, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
 
     // The target's session reports nothing while its UI library is held, as when it lags behind.
     let target_ui = target.global_params.node.current_ui().await?;
@@ -10800,9 +10910,8 @@ async fn handoff_is_not_confirmed_by_this_devices_own_playing_status() -> Result
         call_id: None,
         target: Some(target_fingerprint),
     };
-    let handoff = tokio::spawn(async move {
-        dispatch_gui_request(&source_params, &handoff_request).await
-    });
+    let handoff =
+        tokio::spawn(async move { dispatch_gui_request(&source_params, &handoff_request).await });
     let handed_off = PlayingItem::from(item);
     wait_player(&target, |status| {
         status.playlist.iter().any(|entry| entry.item == handed_off)
@@ -10852,16 +10961,18 @@ async fn handoff_is_not_confirmed_by_this_devices_own_playing_status() -> Result
         .context("handoff did not finish")?
         .context("join handoff")?;
     assert!(
-        result.as_ref().is_err_and(|error| error.chain().any(|cause| matches!(
-            cause.downcast_ref::<ExpectedRequestError>(),
-            Some(
-                ExpectedRequestError::Unavailable { .. }
-                    | ExpectedRequestError::Remote {
-                        kind: RequestErrorKind::Unavailable,
-                        ..
-                    }
-            )
-        ))),
+        result
+            .as_ref()
+            .is_err_and(|error| error.chain().any(|cause| matches!(
+                cause.downcast_ref::<ExpectedRequestError>(),
+                Some(
+                    ExpectedRequestError::Unavailable { .. }
+                        | ExpectedRequestError::Remote {
+                            kind: RequestErrorKind::Unavailable,
+                            ..
+                        }
+                )
+            ))),
         "a handoff the target never started should fail as unavailable: {result:?}"
     );
     wait_player(&target, |status| {
@@ -10869,7 +10980,10 @@ async fn handoff_is_not_confirmed_by_this_devices_own_playing_status() -> Result
     })
     .await
     .context("the failed handoff should take its block back from the target")?;
-    wait_player(&source, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     source.global_params.node.shutdown().await?;
     target.global_params.node.shutdown().await?;
     Ok(())
@@ -10975,8 +11089,10 @@ async fn handoff_of_a_paused_session_leaves_the_target_paused_at_its_position() 
     })
     .await?;
     source.global_params.player.lock().await.pause();
-    let source_paused =
-        wait_player(&source, |status| status.state == PlayerPlaybackState::Paused).await?;
+    let source_paused = wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
 
     let handoff = HandoffRequest {
         ticket: None,
@@ -11004,7 +11120,11 @@ async fn handoff_of_a_paused_session_leaves_the_target_paused_at_its_position() 
         target_queue[1].clone(),
     ];
     let target_after = wait_player(&target, |status| {
-        status.playlist.iter().map(|entry| entry.item.clone()).collect::<Vec<_>>()
+        status
+            .playlist
+            .iter()
+            .map(|entry| entry.item.clone())
+            .collect::<Vec<_>>()
             == expected_queue
             && status.index == Some(2)
             && status.item == source_paused.item
@@ -11094,21 +11214,25 @@ async fn hand_off_right_after_play_and_expect_resume(
     .await
     .context("handoff to an undecodable target did not finish")?;
     assert!(
-        result.as_ref().is_err_and(|error| error.chain().any(|cause| matches!(
-            cause.downcast_ref::<ExpectedRequestError>(),
-            Some(
-                ExpectedRequestError::Unavailable { .. }
-                    | ExpectedRequestError::Remote {
-                        kind: RequestErrorKind::Unavailable,
-                        ..
-                    }
-            )
-        ))),
+        result
+            .as_ref()
+            .is_err_and(|error| error.chain().any(|cause| matches!(
+                cause.downcast_ref::<ExpectedRequestError>(),
+                Some(
+                    ExpectedRequestError::Unavailable { .. }
+                        | ExpectedRequestError::Remote {
+                            kind: RequestErrorKind::Unavailable,
+                            ..
+                        }
+                )
+            ))),
         "a handoff to an undecodable target should fail as unavailable: {result:?}"
     );
-    wait_player(source, |status| status.state == PlayerPlaybackState::Playing)
-        .await
-        .context("the source should play on after the failed handoff")?;
+    wait_player(source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await
+    .context("the source should play on after the failed handoff")?;
     Ok(())
 }
 
@@ -11118,9 +11242,15 @@ async fn failed_handoff_resumes_a_paused_source_whose_play_was_just_pressed() ->
         handoff_source_and_undecodable_target("handoff-play-pressed").await?;
     source.global_params.player.lock().await.load(0);
     source.global_params.player.lock().await.play();
-    wait_player(&source, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     source.global_params.player.lock().await.pause();
-    wait_player(&source, |status| status.state == PlayerPlaybackState::Paused).await?;
+    wait_player(&source, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
 
     hand_off_right_after_play_and_expect_resume(&source, target_fingerprint).await?;
     source.global_params.node.shutdown().await?;
@@ -11298,7 +11428,10 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
     })
     .await?;
     controller.global_params.player.lock().await.play();
-    wait_player(controller, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(controller, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     let target_ids = [
         session_audio(&b, "handoff-target-a.ogg").await?,
         session_audio(&b, "handoff-target-b.ogg").await?,
@@ -11306,11 +11439,10 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
         session_audio(&b, "handoff-target-d.ogg").await?,
         session_audio(&b, "handoff-target-e.ogg").await?,
     ];
-    let target_items =
-        future::join_all(target_ids.iter().map(|id| library_track_for_id(&b, *id)))
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+    let target_items = future::join_all(target_ids.iter().map(|id| library_track_for_id(&b, *id)))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let target_queue = target_items
         .iter()
         .copied()
@@ -11331,14 +11463,15 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
             true
         })
         .await?;
-    wait_player(&b, |status| status.playlist == target_queue).await?;
+    wait_player(&b, |status| &*status.playlist == target_queue).await?;
     b.global_params.player.lock().await.switch(2);
     wait_player(&b, |status| status.index == Some(2)).await?;
     b.global_params.player.lock().await.play();
     wait_player(&b, |status| status.state == PlayerPlaybackState::Playing).await?;
     b.global_params.player.lock().await.seek(1.1);
     let source_before = wait_player(controller, |status| {
-        status.state == PlayerPlaybackState::Playing && status.position >= Duration::from_millis(1900)
+        status.state == PlayerPlaybackState::Playing
+            && status.position >= Duration::from_millis(1900)
     })
     .await?;
     let target_before = wait_player(&b, |status| status.position >= Duration::from_secs(1)).await?;
@@ -11417,13 +11550,13 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
     let mut combined_queue = target_queue[..3].to_vec();
     combined_queue.extend(source_queue.clone());
     combined_queue.extend(target_queue[3..].iter().cloned());
-    assert_eq!(b_status.playlist, combined_queue);
+    assert_eq!(&*b_status.playlist, combined_queue);
     let a_paused = wait_player(controller, |status| {
-        status.state == PlayerPlaybackState::Paused && status.playlist == source_queue
+        status.state == PlayerPlaybackState::Paused && &*status.playlist == source_queue
     })
     .await?;
     assert!(b_status.position.abs_diff(a_paused.position) <= Duration::from_millis(1500));
-    assert_eq!(a_paused.playlist, source_queue);
+    assert_eq!(&*a_paused.playlist, source_queue);
     assert_eq!(a_paused.index, Some(source_index));
     assert_eq!(
         controller
@@ -11603,11 +11736,11 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
         status.index == Some(block_index)
             && status.item == b_before_return.item
             && status.state == PlayerPlaybackState::Playing
-            && status.playlist == block_items
+            && &*status.playlist == block_items
             && status.position.abs_diff(b_before_return.position) <= Duration::from_millis(1500)
     })
     .await?;
-    assert_eq!(a_returned.playlist, block_items);
+    assert_eq!(&*a_returned.playlist, block_items);
     let b_session_id = b
         .global_params
         .node
@@ -11631,7 +11764,7 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
     assert!(a_returned.position.abs_diff(b_paused_source_position) <= Duration::from_millis(1500));
     assert!(controller.global_params.node.renderer_link()?.is_none());
     let b_paused = wait_player(&b, |status| {
-        status.state == PlayerPlaybackState::Paused && status.playlist == expected_target_queue
+        status.state == PlayerPlaybackState::Paused && &*status.playlist == expected_target_queue
     })
     .await?;
     assert_eq!(b_paused.item, target_before.item);
@@ -11641,11 +11774,16 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
         b_paused.position
     );
     controller.global_params.player.lock().await.pause();
-    wait_player(controller, |status| status.state == PlayerPlaybackState::Paused).await?;
+    wait_player(controller, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
 
     controller.global_params.player.lock().await.play();
-    let a_before_refused =
-        wait_player(controller, |status| status.state == PlayerPlaybackState::Playing).await?;
+    let a_before_refused = wait_player(controller, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     let c_before = c.global_params.player.lock().await.get_playlist();
     let refused = HandoffRequest {
         ticket: None,
@@ -11668,7 +11806,10 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
         })
     );
     assert!(controller.global_params.node.renderer_link()?.is_none());
-    wait_player(controller, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(controller, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     assert_eq!(
         controller
             .global_params
@@ -11681,7 +11822,10 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
     );
     assert_eq!(c.global_params.player.lock().await.get_playlist(), c_before);
     controller.global_params.player.lock().await.pause();
-    wait_player(controller, |status| status.state == PlayerPlaybackState::Paused).await?;
+    wait_player(controller, |status| {
+        status.state == PlayerPlaybackState::Paused
+    })
+    .await?;
 
     controller
         .global_params
@@ -11699,7 +11843,8 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
         })
         .await?;
     let independent_before = wait_player(controller, |status| {
-        status.state == PlayerPlaybackState::Paused && status.playlist.len() == source_queue.len() + 1
+        status.state == PlayerPlaybackState::Paused
+            && status.playlist.len() == source_queue.len() + 1
     })
     .await?;
     let b_before_independent = b.global_params.player.lock().await.get_status();
@@ -11742,7 +11887,10 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
         })
         .await?;
     controller.global_params.player.lock().await.switch(0);
-    wait_player(controller, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(controller, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     let second_handoff = HandoffRequest {
         ticket: None,
         call_id: None,
@@ -11767,14 +11915,14 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
     };
     dispatch_gui_request(&controller.global_params, &second_back).await?;
     let returned_stopped = wait_player(controller, |status| {
-        status.state == PlayerPlaybackState::Stopped && status.playlist == expected_block
+        status.state == PlayerPlaybackState::Stopped && &*status.playlist == expected_block
     })
     .await?;
     assert!(returned_stopped.index.is_none());
     let target_kept_playing = wait_player(&b, |status| {
         status.state == PlayerPlaybackState::Playing
             && status.item == Some(target_queue[3].clone())
-            && status.playlist == expected_target_queue
+            && &*status.playlist == expected_target_queue
     })
     .await?;
     assert_eq!(target_kept_playing.item, Some(target_queue[3].clone()));
@@ -11789,9 +11937,8 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
 #[test]
 fn session_snapshot_rejects_independent_files() {
     let mut status = MockPlayer.get_status();
-    status
-        .playlist
-        .push(PlayingItem::IndependentFile("outside-library.ogg".into()).into());
+    status.playlist =
+        std::sync::Arc::from([PlayingItem::IndependentFile("outside-library.ogg".into()).into()]);
     let error = match session_snapshot_from_status(status, 0, &HashSet::new()) {
         Ok(_) => panic!("independent file unexpectedly appeared in a handoff snapshot"),
         Err(error) => error,
@@ -11812,7 +11959,7 @@ fn session_snapshot_rejects_subsonic_tracks_without_mutating_the_queue() {
     };
     let item = PlayingItem::from(subsonic_track.clone());
     let mut status = MockPlayer.get_status();
-    status.playlist.push(QueueEntry::untagged(item.clone()));
+    status.playlist = std::sync::Arc::from([QueueEntry::untagged(item.clone())]);
     let original = status.playlist.clone();
     let error = match session_snapshot_from_status(
         status.clone(),
@@ -11866,7 +12013,7 @@ async fn playback_snapshot_waits_for_accepted_queue_changes() -> Result<()> {
     let (status, revision) = timeout(TEST_DEADLINE, session.playback_snapshot())
         .await
         .context("snapshot barrier did not return")?;
-    assert_eq!(status.playlist, [PlayingItem::from(item)]);
+    assert_eq!(&*status.playlist, [PlayingItem::from(item)]);
     assert_eq!(revision, 1);
     super::step(
         "shutdown snapshot fixture",
@@ -12308,7 +12455,11 @@ async fn m3u8_import_reports_ambiguous_paths_and_keeps_occurrence_order() -> Res
         path: mixed_path.to_string_lossy().into_owned(),
     };
     let mixed = mixed_request
-        .handle((Some(library.clone()), Arc::new(Quiet)), None, &mixed_request)
+        .handle(
+            (Some(library.clone()), Arc::new(Quiet)),
+            None,
+            &mixed_request,
+        )
         .await?
         .context("mixed import response")?;
     let mixed_payload = serde_json::to_value(&mixed)?;
@@ -12539,11 +12690,8 @@ async fn rpc_target_blacklisted_request_returns_typed_failure_without_sending() 
     // requests like PauseRequest are unsupported with AccountRoleMissing.
     let dir = tempfile::tempdir()?;
     let fixture = super::step("create subsonic fixture", fixture(dir.path())).await?;
-    let (endpoint, _, _, _, _, server) = super::step(
-        "start subsonic mock",
-        subsonic_hub_mock(false),
-    )
-    .await;
+    let (endpoint, _, _, _, _, server) =
+        super::step("start subsonic mock", subsonic_hub_mock(false)).await;
     let subsonic_library_response = super::step(
         "register subsonic library",
         register_subsonic_library_on_node(
@@ -12600,16 +12748,15 @@ async fn rpc_target_blacklisted_request_returns_typed_failure_without_sending() 
     assert_eq!(classify(&error), RequestErrorKind::Unavailable);
 
     // Verify that dispatch_gui_request still answers for a successful request after the unsupported error
-    let result = dispatch_gui_request(&fixture.global_params, &ListLocalLibrariesRequest { call_id: None })
-        .await;
+    let result = dispatch_gui_request(
+        &fixture.global_params,
+        &ListLocalLibrariesRequest { call_id: None },
+    )
+    .await;
     assert!(result.is_ok());
 
     server.abort();
-    super::step(
-        "shutdown fixture",
-        fixture.global_params.node.shutdown(),
-    )
-    .await?;
+    super::step("shutdown fixture", fixture.global_params.node.shutdown()).await?;
     Ok(())
 }
 
@@ -12629,10 +12776,7 @@ async fn library_reached_through_remote(
     let b = fixture(second).await?;
     b.global_params
         .node
-        .set_open_local_catalog(
-            None,
-            b.global_params.library_id.context("library node id")?,
-        )
+        .set_open_local_catalog(None, b.global_params.library_id.context("library node id")?)
         .await?;
     let address = super::paired_full(&b, &a).await?;
     let fingerprint = super::info(&b).await?.fingerprint;
@@ -12687,10 +12831,18 @@ async fn rr_mix_calls_use_the_queue_the_caller_sent() -> Result<()> {
     assert_eq!(nothing_excluded.playing_items.len(), 2);
 
     // `lib::queue` selects the caller's queue, which is not B's own player queue.
-    let PlayingItemRef::LibraryTrack { track: playing_track, .. } = &playing_ref else {
+    let PlayingItemRef::LibraryTrack {
+        track: playing_track,
+        ..
+    } = &playing_ref
+    else {
         anyhow::bail!("expected a library track");
     };
-    let PlayingItemRef::LibraryTrack { track: queued_track, .. } = &queued_ref else {
+    let PlayingItemRef::LibraryTrack {
+        track: queued_track,
+        ..
+    } = &queued_ref
+    else {
         anyhow::bail!("expected a library track");
     };
     let paged = |items| MixQueryRequest {
@@ -12933,9 +13085,8 @@ async fn rr_library_requests_use_the_queue_the_caller_sent() -> Result<()> {
 async fn rr_library_routes_gui_edits_events_and_lifecycle_between_real_nodes() -> Result<()> {
     use crate::backends::remote::update_visualizer_feed;
     use crate::messages::{
-        AnalysisOutcome, LibraryTaskState, LibraryTaskStateChanged,
-        PlaylistItem, PlayingItemRef, ScanTaskPhase,
-        RealtimeFFT, VisualizerFeedChart, VisualizerFeedCovers,
+        AnalysisOutcome, LibraryTaskState, LibraryTaskStateChanged, PlayingItemRef, PlaylistItem,
+        RealtimeFFT, ScanTaskPhase, VisualizerFeedChart, VisualizerFeedCovers,
     };
     use crate::utils::broadcastable::REMOTE_EVENT_DECLARATIONS;
 
@@ -12951,10 +13102,13 @@ async fn rr_library_routes_gui_edits_events_and_lifecycle_between_real_nodes() -
     )
     .await?;
     let b = fixture(second.path()).await?;
-    b.global_params.node.set_open_local_catalog(
-        None,
-        b.global_params.library_id.context("renderer library id")?,
-    ).await?;
+    b.global_params
+        .node
+        .set_open_local_catalog(
+            None,
+            b.global_params.library_id.context("renderer library id")?,
+        )
+        .await?;
     let address = super::paired_full(&b, &a).await?;
     let fingerprint = super::info(&b).await?.fingerprint;
     a.global_params
@@ -13037,23 +13191,27 @@ async fn rr_library_routes_gui_edits_events_and_lifecycle_between_real_nodes() -
         .broadcast(&LibraryContentChanged {
             path: "declared-library".into(),
         });
-    b.global_params.broadcaster.broadcast(&LibraryTaskStateChanged {
-        state: LibraryTaskState::AnalysisRunning {
-            record_id: "declared-library".into(),
-            run_id: "declared-run".into(),
-            progress: 1,
-            total: 2,
-        },
-    });
-    b.global_params.broadcaster.broadcast(&LibraryTaskStateChanged {
-        state: LibraryTaskState::AnalysisEnded {
-            record_id: "declared-library".into(),
-            run_id: "declared-run".into(),
-            progress: 2,
-            total: 2,
-            outcome: AnalysisOutcome::Finished,
-        },
-    });
+    b.global_params
+        .broadcaster
+        .broadcast(&LibraryTaskStateChanged {
+            state: LibraryTaskState::AnalysisRunning {
+                record_id: "declared-library".into(),
+                run_id: "declared-run".into(),
+                progress: 1,
+                total: 2,
+            },
+        });
+    b.global_params
+        .broadcaster
+        .broadcast(&LibraryTaskStateChanged {
+            state: LibraryTaskState::AnalysisEnded {
+                record_id: "declared-library".into(),
+                run_id: "declared-run".into(),
+                progress: 2,
+                total: 2,
+                outcome: AnalysisOutcome::Finished,
+            },
+        });
     b.global_params
         .broadcaster
         .broadcast(&capability_snapshot(&b.global_params.node)?);
@@ -13257,9 +13415,7 @@ async fn rr_library_routes_gui_edits_events_and_lifecycle_between_real_nodes() -
         let chart = signals
             .decoded::<VisualizerFeedChart>("VisualizerFeedChart")
             .into_iter()
-            .find(|chart| {
-                chart.item == feed_item && Chart::decode(&chart.chart).is_ok()
-            });
+            .find(|chart| chart.item == feed_item && Chart::decode(&chart.chart).is_ok());
         let covers = signals
             .decoded::<VisualizerFeedCovers>("VisualizerFeedCovers")
             .into_iter()
@@ -13307,9 +13463,7 @@ async fn rr_library_routes_gui_edits_events_and_lifecycle_between_real_nodes() -
         let chart_arrived = signals
             .decoded::<VisualizerFeedChart>("VisualizerFeedChart")
             .iter()
-            .any(|chart| {
-                chart.item == next_item && Chart::decode(&chart.chart).is_ok()
-            });
+            .any(|chart| chart.item == next_item && Chart::decode(&chart.chart).is_ok());
         let covers_arrived = signals
             .decoded::<VisualizerFeedCovers>("VisualizerFeedCovers")
             .iter()
@@ -13360,15 +13514,17 @@ async fn rr_library_routes_gui_edits_events_and_lifecycle_between_real_nodes() -
         a.global_params.player.lock().await.get_playlist(),
         local_queue
     );
-    b.global_params.broadcaster.broadcast(&LibraryTaskStateChanged {
-        state: LibraryTaskState::ScanRunning {
-            record_id: "B".into(),
-            run_id: "rr-scan".into(),
-            progress: 3,
-            total: 10,
-            phase: ScanTaskPhase::IndexFiles,
-        },
-    });
+    b.global_params
+        .broadcaster
+        .broadcast(&LibraryTaskStateChanged {
+            state: LibraryTaskState::ScanRunning {
+                record_id: "B".into(),
+                run_id: "rr-scan".into(),
+                progress: 3,
+                total: 10,
+                phase: ScanTaskPhase::IndexFiles,
+            },
+        });
     wait_until("RR status, content and scan events", || async {
         let ready = {
             let events = signals.0.lock().unwrap();
@@ -13581,7 +13737,10 @@ async fn opendal_registration_reports_auth_rejection_without_storing_anything() 
     )
     .await
     .context("WebDAV authentication probe hung")?;
-    assert_eq!(registration_failure_kind(response)?, RegisterLibraryFailureKind::OpenDalAuthenticationRejected);
+    assert_eq!(
+        registration_failure_kind(response)?,
+        RegisterLibraryFailureKind::OpenDalAuthenticationRejected
+    );
     let registry = LibraryRegistry::load(PathBuf::from(&*node.config_path).as_path())?;
     assert!(registry.libraries.iter().all(|record| {
         !record
@@ -13614,7 +13773,10 @@ async fn opendal_registration_reports_unreachable_endpoint() -> Result<()> {
     )
     .await
     .context("unreachable WebDAV probe hung")?;
-    assert_eq!(registration_failure_kind(response)?, RegisterLibraryFailureKind::OpenDalUnreachable);
+    assert_eq!(
+        registration_failure_kind(response)?,
+        RegisterLibraryFailureKind::OpenDalUnreachable
+    );
     let registry = LibraryRegistry::load(PathBuf::from(&*node.config_path).as_path())?;
     assert!(registry.libraries.iter().all(|record| {
         !record
@@ -13661,7 +13823,10 @@ async fn opendal_registration_reports_non_folder_root() -> Result<()> {
     )
     .await
     .context("non-folder WebDAV probe hung")?;
-    assert_eq!(registration_failure_kind(response)?, RegisterLibraryFailureKind::OpenDalNotFolder);
+    assert_eq!(
+        registration_failure_kind(response)?,
+        RegisterLibraryFailureKind::OpenDalNotFolder
+    );
     let registry = LibraryRegistry::load(PathBuf::from(&*node.config_path).as_path())?;
     assert!(registry.libraries.iter().all(|record| {
         !record
@@ -13854,7 +14019,10 @@ async fn keep_in_share_rejects_a_read_only_share_before_registration() -> Result
     )
     .await;
 
-    assert_eq!(registration_failure_kind(response)?, RegisterLibraryFailureKind::OpenDalReadOnly);
+    assert_eq!(
+        registration_failure_kind(response)?,
+        RegisterLibraryFailureKind::OpenDalReadOnly
+    );
     let registry = LibraryRegistry::load(PathBuf::from(&*node.config_path).as_path())?;
     assert!(registry.libraries.iter().all(|record| {
         !record
@@ -14135,7 +14303,10 @@ async fn subsonic_registration_resolves_mode_stores_secret_and_deduplicates() ->
         node.current_player()?,
         CurrentPlayer::ServicePlayer(_)
     ));
-    assert_eq!(node.current_player()?.visualizer_inputs(), VisualizerInputs::None);
+    assert_eq!(
+        node.current_player()?.visualizer_inputs(),
+        VisualizerInputs::None
+    );
     let snapshot = dispatch_gui_request(
         &fixture.global_params,
         &SessionSnapshotRequest { call_id: None },
@@ -14200,7 +14371,10 @@ async fn subsonic_registration_resolves_mode_stores_secret_and_deduplicates() ->
     );
     node.close_ui(&ui.main_token).await;
     assert!(matches!(node.current_player()?, CurrentPlayer::Local));
-    assert_eq!(node.current_player()?.visualizer_inputs(), VisualizerInputs::Full);
+    assert_eq!(
+        node.current_player()?.visualizer_inputs(),
+        VisualizerInputs::Full
+    );
     server.task.abort();
     node.shutdown().await?;
     Ok(())
@@ -14362,7 +14536,10 @@ async fn local_session_signals_are_hidden_during_subsonic_remote_control() -> Re
     let local_track = session_audio(&fixture, "local-hidden-by-jukebox.ogg").await?;
     queue_session(&fixture, &[local_track]).await?;
     dispatch_gui_request(&fixture.global_params, &PlayRequest { call_id: None }).await?;
-    wait_player(&fixture, |status| status.state == PlayerPlaybackState::Playing).await?;
+    wait_player(&fixture, |status| {
+        status.state == PlayerPlaybackState::Playing
+    })
+    .await?;
     let local_session_id = node.session()?.session_id().await;
     signals.clear();
 
@@ -14388,7 +14565,10 @@ async fn local_session_signals_are_hidden_during_subsonic_remote_control() -> Re
             record_id: record.record_id,
         },
         node.clone(),
-        Arc::new(Mutex::new(ScrobblingManager::new(10, Duration::from_secs(5)))),
+        Arc::new(Mutex::new(ScrobblingManager::new(
+            10,
+            Duration::from_secs(5),
+        ))),
     )
     .await?;
     let subsonic_ui = node.current_ui().await?;
@@ -14403,7 +14583,12 @@ async fn local_session_signals_are_hidden_during_subsonic_remote_control() -> Re
         CurrentPlayer::ServicePlayer(player) => player.library_id().to_string(),
         _ => anyhow::bail!("Subsonic remote-control player did not become current"),
     };
-    let local_status = fixture.global_params.player.lock().await.status_after_pending();
+    let local_status = fixture
+        .global_params
+        .player
+        .lock()
+        .await
+        .status_after_pending();
     anyhow::ensure!(
         local_status.await.state == PlayerPlaybackState::Paused,
         "local audio was not paused when the jukebox became current"
@@ -14524,7 +14709,10 @@ async fn opening_local_library_restores_local_session_signals() -> Result<()> {
             record_id: record.record_id,
         },
         node.clone(),
-        Arc::new(Mutex::new(ScrobblingManager::new(10, Duration::from_secs(5)))),
+        Arc::new(Mutex::new(ScrobblingManager::new(
+            10,
+            Duration::from_secs(5),
+        ))),
     )
     .await?;
 
@@ -14612,7 +14800,10 @@ async fn subsonic_remote_control_pauses_and_restores_local_session_position() ->
             record_id: record.record_id,
         },
         node.clone(),
-        Arc::new(Mutex::new(ScrobblingManager::new(10, Duration::from_secs(5)))),
+        Arc::new(Mutex::new(ScrobblingManager::new(
+            10,
+            Duration::from_secs(5),
+        ))),
     )
     .await?;
 
@@ -14664,7 +14855,10 @@ async fn open_subsonic_jukebox(node: Arc<NodeContext>, endpoint: String) -> Resu
             record_id: record.record_id,
         },
         node,
-        Arc::new(Mutex::new(ScrobblingManager::new(10, Duration::from_secs(5)))),
+        Arc::new(Mutex::new(ScrobblingManager::new(
+            10,
+            Duration::from_secs(5),
+        ))),
     )
     .await?;
     Ok(())
@@ -14672,10 +14866,11 @@ async fn open_subsonic_jukebox(node: Arc<NodeContext>, endpoint: String) -> Resu
 
 async fn wait_for_jukebox_player(node: &NodeContext) -> Result<()> {
     wait_until("the jukebox to become the current player", || async {
-        Ok(
-            matches!(node.current_player_snapshot()?, CurrentPlayer::ServicePlayer(_))
-                .then_some(()),
+        Ok(matches!(
+            node.current_player_snapshot()?,
+            CurrentPlayer::ServicePlayer(_)
         )
+        .then_some(()))
     })
     .await
 }
@@ -14687,8 +14882,11 @@ async fn a_local_load_still_pending_when_a_renderer_becomes_current_never_plays(
     let a = fixture(a_dir.path()).await?;
     let b = fixture(b_dir.path()).await?;
     let node = a.global_params.node.clone();
-    let track = library_track_for_id(&a, session_audio(&a, "pending-load-before-renderer.ogg").await?)
-        .await?;
+    let track = library_track_for_id(
+        &a,
+        session_audio(&a, "pending-load-before-renderer.ogg").await?,
+    )
+    .await?;
     let renderer = pair_renderer(&a, &b).await?;
 
     // Holding the local player keeps the load from reaching it until the renderer is current.
@@ -14723,7 +14921,11 @@ async fn a_local_load_still_pending_when_a_renderer_becomes_current_never_plays(
     let attach_node = node.clone();
     let attach = tokio::spawn(async move { attach_node.attach_renderer(&renderer).await });
     wait_until("the renderer to become the current player", || async {
-        Ok(matches!(node.current_player_snapshot()?, CurrentPlayer::RunePeer { .. }).then_some(()))
+        Ok(matches!(
+            node.current_player_snapshot()?,
+            CurrentPlayer::RunePeer { .. }
+        )
+        .then_some(()))
     })
     .await?;
     drop(held_player);
@@ -14921,7 +15123,10 @@ async fn detach_during_attach_does_not_acknowledge_a_renderer_that_is_gone() -> 
     let mut detach = std::pin::pin!(dispatch_gui_request(&a.global_params, &request));
     assert!(futures::poll!(&mut detach).is_pending());
     assert!(node.renderer_link()?.is_none());
-    assert!(matches!(node.current_player_snapshot()?, CurrentPlayer::Local));
+    assert!(matches!(
+        node.current_player_snapshot()?,
+        CurrentPlayer::Local
+    ));
     assert!(attached.is_closed());
     drop(player);
 
@@ -14932,7 +15137,10 @@ async fn detach_during_attach_does_not_acknowledge_a_renderer_that_is_gone() -> 
     wait_player(&a, |status| status.state == PlayerPlaybackState::Paused).await?;
     assert!(node.renderer_link()?.is_none());
     assert!(matches!(node.current_player()?, CurrentPlayer::Local));
-    assert!(matches!(node.current_player_snapshot()?, CurrentPlayer::Local));
+    assert!(matches!(
+        node.current_player_snapshot()?,
+        CurrentPlayer::Local
+    ));
     // A cast waits for the attach acknowledgement before sending its load to the current
     // player. That would send the load to this device instead of the requested renderer.
     let error = reply
@@ -14992,7 +15200,10 @@ async fn a_renderer_closed_during_attach_is_not_left_selected() -> Result<()> {
         .err()
         .context("attach acknowledged a closed renderer")?;
     assert_eq!(classify(&error), RequestErrorKind::Conflict);
-    assert!(left.is_none(), "the failed attach left its closed link selected");
+    assert!(
+        left.is_none(),
+        "the failed attach left its closed link selected"
+    );
     assert!(matches!(current, CurrentPlayer::Local));
     Ok(())
 }
@@ -15025,39 +15236,28 @@ async fn rr_library_pauses_and_restores_local_session_position() -> Result<()> {
         .cert_validator
         .read()
         .await
-        .replace_hosts_for_fingerprint(
-            &fingerprint,
-            vec![format!("127.0.0.1:{}", address.port())],
-        )
+        .replace_hosts_for_fingerprint(&fingerprint, vec![format!("127.0.0.1:{}", address.port())])
         .await?;
 
     let local_track = session_audio(&a, "local-paused-by-rr.ogg").await?;
     queue_session(&a, &[local_track]).await?;
     dispatch_gui_request(&a.global_params, &PlayRequest { call_id: None }).await?;
     let playing = wait_player(&a, |status| {
-        status.state == PlayerPlaybackState::Playing && status.position >= Duration::from_millis(500)
+        status.state == PlayerPlaybackState::Playing
+            && status.position >= Duration::from_millis(500)
     })
     .await?;
     let before_switch_position = playing.position;
 
-    let remote = super::open_remote_control_record(a.global_params.node.clone(), &fingerprint)
-        .await?;
-    let paused = a
-        .global_params
-        .node
-        .session()?
-        .playback_snapshot()
-        .await
-        .0;
+    let remote =
+        super::open_remote_control_record(a.global_params.node.clone(), &fingerprint).await?;
+    let paused = a.global_params.node.session()?.playback_snapshot().await.0;
     assert_eq!(paused.state, PlayerPlaybackState::Paused);
     assert!(paused.position >= before_switch_position);
     let paused_position = paused.position;
 
     signals.clear();
-    a.global_params
-        .node
-        .close_ui(&remote.main_token)
-        .await;
+    a.global_params.node.close_ui(&remote.main_token).await;
     let local_session_id = a.global_params.node.session()?.session_id().await;
     let local_status = signals
         .decoded::<PlaybackStatus>("PlaybackStatus")
@@ -15109,7 +15309,9 @@ fn statuses_for(
     signals
         .decoded::<PlaybackStatus>("PlaybackStatus")
         .into_iter()
-        .filter(|status| status.session_id == session_id && status.item_request.as_ref() == Some(item))
+        .filter(|status| {
+            status.session_id == session_id && status.item_request.as_ref() == Some(item)
+        })
         .collect()
 }
 
@@ -15363,7 +15565,10 @@ async fn rr_library_close_shows_no_local_status_from_before_the_pause() -> Resul
     // the queue keeps these reports however long the rest takes.
     let (held_at, release) = signals.hold_next_status(&local_session_id).await?;
     let held_since = Instant::now();
-    wait_player(&a, |status| status.position >= held_at + Duration::from_millis(50)).await?;
+    wait_player(&a, |status| {
+        status.position >= held_at + Duration::from_millis(50)
+    })
+    .await?;
     a.global_params.player.lock().await.pause();
     wait_player(&a, |status| status.state == PlayerPlaybackState::Paused).await?;
     let played_held = held_since.elapsed();
@@ -15511,7 +15716,9 @@ async fn rr_library_close_shows_the_local_session_when_its_caller_stops_waiting(
     .await?;
     let shown = signals.statuses(&local_session_id);
     assert!(
-        shown.iter().all(|(state, _)| *state == PlaybackState::Paused),
+        shown
+            .iter()
+            .all(|(state, _)| *state == PlaybackState::Paused),
         "the local session showed statuses from before the pause: {shown:?}"
     );
 
@@ -15570,14 +15777,18 @@ async fn local_player_current_again_hides_statuses_its_player_reports_late() -> 
         link: None,
         reconnecting: None,
     };
-    node.transition_current_player(CurrentPlayer::Local, away.clone()).await?;
+    node.transition_current_player(CurrentPlayer::Local, away.clone())
+        .await?;
 
     // This device's player is current again before it has sent what it reported before the
     // pause.
     signals.signals.clear();
     let returning = tokio::spawn({
         let node = node.clone();
-        async move { node.transition_current_player(away, CurrentPlayer::Local).await }
+        async move {
+            node.transition_current_player(away, CurrentPlayer::Local)
+                .await
+        }
     });
     wait_until("this device's player to be current again", || async {
         Ok(matches!(node.current_player_snapshot()?, CurrentPlayer::Local).then_some(()))
@@ -15595,11 +15806,16 @@ async fn local_player_current_again_hides_statuses_its_player_reports_late() -> 
         blocked_at + Duration::from_millis(50),
     )
     .await?;
-    assert!(late > 0, "inconclusive: the player sent no report late from before the pause");
+    assert!(
+        late > 0,
+        "inconclusive: the player sent no report late from before the pause"
+    );
     let shown = signals.statuses(&session_id);
     assert!(!shown.is_empty(), "the local session was not shown again");
     assert!(
-        shown.iter().all(|(state, _)| *state == PlaybackState::Paused),
+        shown
+            .iter()
+            .all(|(state, _)| *state == PlaybackState::Paused),
         "the local session showed statuses from before the pause: {shown:?}"
     );
 
@@ -15637,7 +15853,8 @@ async fn cancelled_session_dropping_a_show_request_leaves_the_next_session_visib
         link: None,
         reconnecting: None,
     };
-    node.transition_current_player(CurrentPlayer::Local, away.clone()).await?;
+    node.transition_current_player(CurrentPlayer::Local, away.clone())
+        .await?;
     signals.signals.clear();
     // The return's first poll switches the player and queues its request to show the session,
     // with nothing to wait for in between. The held loop keeps the request queued, so the return
@@ -15705,9 +15922,13 @@ async fn visualizer_cover_wall_does_not_follow_a_player_queue() -> Result<()> {
 
     // The wall shows covers of the playing item's library, whatever this device's player has
     // queued: with nothing queued and with one of the two tracks queued it is the same wall.
-    let (_, unqueued_wall) = Implementation::Local.visualizer_covers(&item, &node).await?;
+    let (_, unqueued_wall) = Implementation::Local
+        .visualizer_covers(&item, &node)
+        .await?;
     queue_session(&fixture, &[queued]).await?;
-    let (_, queued_wall) = Implementation::Local.visualizer_covers(&item, &node).await?;
+    let (_, queued_wall) = Implementation::Local
+        .visualizer_covers(&item, &node)
+        .await?;
     let sorted = |mut wall: Vec<String>| {
         wall.sort();
         wall
@@ -15880,7 +16101,13 @@ async fn open_service_library_translates_requests_through_its_binding() -> Resul
             .collect::<Vec<_>>(),
         ["Road"]
     );
-    assert!(calls.lock().unwrap().iter().any(|call| call == "getPlaylists"));
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "getPlaylists")
+    );
 
     server.abort();
     node.shutdown().await?;
@@ -15916,14 +16143,17 @@ async fn service_track_playing_here_reports_its_metadata() -> Result<()> {
     // The track is short, so it plays to its end: the server hears that it started, and once
     // that it was played through.
     let submitted = "scrobble id=song-opaque submission=true";
-    wait_until("the server to hear the track was played through", || async {
-        Ok(calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|call| call == submitted)
-            .then_some(()))
-    })
+    wait_until(
+        "the server to hear the track was played through",
+        || async {
+            Ok(calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == submitted)
+                .then_some(()))
+        },
+    )
     .await?;
     let calls = calls.lock().unwrap().clone();
     let started = calls
@@ -15967,16 +16197,8 @@ async fn closed_service_library_is_not_opened_for_item_metadata() -> Result<()> 
 
     // Opening the library would sign in to its server. Only an open library answers about its
     // items, so the server hears nothing.
-    assert!(
-        library_item_metadata(&node, &item, true)
-            .await
-            .is_err()
-    );
-    assert!(
-        report_item_played_through(&node, &item)
-            .await
-            .is_err()
-    );
+    assert!(library_item_metadata(&node, &item, true).await.is_err());
+    assert!(report_item_played_through(&node, &item).await.is_err());
     assert!(calls.lock().unwrap().is_empty());
 
     server.abort();
@@ -16008,9 +16230,15 @@ async fn log_requests_answer_while_a_service_library_is_open() -> Result<()> {
     .await?
     .context("the log page")?;
     assert!(log.result.is_empty());
-    let removed = dispatch_gui_request(&ui, &RemoveLogRequest { id: 1, call_id: None })
-        .await?
-        .context("the removed entry")?;
+    let removed = dispatch_gui_request(
+        &ui,
+        &RemoveLogRequest {
+            id: 1,
+            call_id: None,
+        },
+    )
+    .await?
+    .context("the removed entry")?;
     assert_eq!(removed.id, 1);
     assert!(
         dispatch_gui_request(&ui, &ClearLogRequest { call_id: None })
@@ -16035,9 +16263,15 @@ async fn visualizer_starts_while_a_service_library_is_open() -> Result<()> {
     let ui = node.current_ui().await?;
 
     assert!(
-        dispatch_gui_request(&ui, &SetVisualizerLogRequest { enabled: false, call_id: None })
-            .await?
-            .is_some()
+        dispatch_gui_request(
+            &ui,
+            &SetVisualizerLogRequest {
+                enabled: false,
+                call_id: None
+            }
+        )
+        .await?
+        .is_some()
     );
     // The test holds the player's audio, so the visualizer finds it in use and reports that
     // instead of starting its renderer, which needs a GPU. The start gets that far only when the
@@ -16056,7 +16290,10 @@ async fn visualizer_starts_while_a_service_library_is_open() -> Result<()> {
     assert!(started?.is_some());
     let node_visualizer = Arc::clone(node.node_visualizer().visualizer());
     let reported = node_visualizer.status().last_error.unwrap_or_default();
-    assert!(reported.contains("PCM tap"), "unexpected report: {reported}");
+    assert!(
+        reported.contains("PCM tap"),
+        "unexpected report: {reported}"
+    );
 
     server.abort();
     node.shutdown().await?;
@@ -16139,7 +16376,13 @@ async fn an_open_subsonic_library_answers_its_home() -> Result<()> {
     assert_eq!(names(0), ["Artist", "Beta"]);
     assert_eq!(names(1), ["Road"]);
     assert_eq!(names(2), ["Song title"]);
-    assert!(calls.lock().unwrap().iter().any(|call| call == "getPlaylists"));
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "getPlaylists")
+    );
 
     server.abort();
     node.shutdown().await?;
@@ -16198,7 +16441,10 @@ async fn played_service_track_leaves_local_statistics_alone() -> Result<()> {
 }
 
 /// Registers the Subsonic server at `endpoint` as a library, without opening it.
-pub(super) async fn register_subsonic_here(node: &Arc<NodeContext>, endpoint: String) -> Result<Uuid> {
+pub(super) async fn register_subsonic_here(
+    node: &Arc<NodeContext>,
+    endpoint: String,
+) -> Result<Uuid> {
     let record = register_subsonic_library_on_node(
         &subsonic_registration_request(
             endpoint,
@@ -16491,8 +16737,10 @@ async fn a_request_about_an_item_of_a_library_without_its_credential_asks_for_a_
     let (endpoint, _, _, _, _, server) = subsonic_hub_mock(false).await;
     let record_id = register_subsonic_here(&node, endpoint).await?;
     let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
-    let ProtocolAdapter::SubsonicTranslate { credential, .. } =
-        registry.record(LibraryRecordId(record_id))?.protocol.clone()
+    let ProtocolAdapter::SubsonicTranslate { credential, .. } = registry
+        .record(LibraryRecordId(record_id))?
+        .protocol
+        .clone()
     else {
         anyhow::bail!("expected a Subsonic record");
     };
@@ -16613,8 +16861,8 @@ async fn the_ui_hears_what_a_service_track_supports_before_the_status_that_names
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_ui_hears_that_a_service_track_answers_nothing_once_its_record_is_removed()
--> Result<()> {
+async fn the_ui_hears_that_a_service_track_answers_nothing_once_its_record_is_removed() -> Result<()>
+{
     use crate::messages::{PlayingItemCapabilities, RemoveLibraryRecordRequest, RequestCapability};
 
     let dir = tempfile::tempdir()?;
@@ -16698,7 +16946,10 @@ async fn subsonic_registration_uses_single_role_and_rejects_no_roles() -> Result
         &node,
     )
     .await;
-    assert_eq!(registration_failure_kind(response)?, RegisterLibraryFailureKind::SubsonicRoleMissing);
+    assert_eq!(
+        registration_failure_kind(response)?,
+        RegisterLibraryFailureKind::SubsonicRoleMissing
+    );
     assert!(
         !PathBuf::from(&*node.config_path)
             .join("credentials.enc")
@@ -16802,7 +17053,10 @@ async fn subsonic_registration_unreachable_is_bounded() -> Result<()> {
     )
     .await
     .context("unreachable registration hung")?;
-    assert_eq!(registration_failure_kind(response)?, RegisterLibraryFailureKind::SubsonicUnreachable);
+    assert_eq!(
+        registration_failure_kind(response)?,
+        RegisterLibraryFailureKind::SubsonicUnreachable
+    );
     unreachable_server.abort();
     node.shutdown().await?;
     Ok(())
@@ -17185,8 +17439,7 @@ async fn library_records_register_open_and_preserve_previous_ui_on_failure() -> 
     invalid_record.library_id = Some(Uuid::new_v4());
     invalid_record.fs.clear();
     let registry_path = PathBuf::from(&*node.config_path).join("libraries.json");
-    let mut registry_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&registry_path)?)?;
+    let mut registry_json: serde_json::Value = serde_json::from_slice(&fs::read(&registry_path)?)?;
     registry_json["libraries"]
         .as_array_mut()
         .context("registry libraries")?
@@ -17210,7 +17463,10 @@ async fn library_records_register_open_and_preserve_previous_ui_on_failure() -> 
         scrobbler.clone(),
     )
     .await;
-    assert_eq!(opened_failure_kind(invalid_open)?, OpenLibraryFailureKind::InvalidRecord);
+    assert_eq!(
+        opened_failure_kind(invalid_open)?,
+        OpenLibraryFailureKind::InvalidRecord
+    );
     assert!(
         LibraryRegistry::load(PathBuf::from(&*node.config_path).as_path())?
             .invalid
@@ -17237,7 +17493,10 @@ async fn library_records_register_open_and_preserve_previous_ui_on_failure() -> 
         scrobbler.clone(),
     )
     .await;
-    assert_eq!(opened_failure_kind(unknown)?, OpenLibraryFailureKind::RecordNotFound);
+    assert_eq!(
+        opened_failure_kind(unknown)?,
+        OpenLibraryFailureKind::RecordNotFound
+    );
 
     let unreachable = format!("unreachable-{}", Uuid::new_v4());
     let missing_replica = LibraryRecord {
@@ -17270,7 +17529,10 @@ async fn library_records_register_open_and_preserve_previous_ui_on_failure() -> 
         scrobbler.clone(),
     )
     .await;
-    assert_eq!(opened_failure_kind(missing)?, OpenLibraryFailureKind::MediaFolderMissing);
+    assert_eq!(
+        opened_failure_kind(missing)?,
+        OpenLibraryFailureKind::MediaFolderMissing
+    );
 
     let subsonic_credential = node
         .credentials
@@ -17305,7 +17567,10 @@ async fn library_records_register_open_and_preserve_previous_ui_on_failure() -> 
         scrobbler.clone(),
     )
     .await;
-    assert_eq!(opened_failure_kind(unreachable_subsonic)?, OpenLibraryFailureKind::RemoteUnreachable);
+    assert_eq!(
+        opened_failure_kind(unreachable_subsonic)?,
+        OpenLibraryFailureKind::RemoteUnreachable
+    );
 
     node.cert_validator
         .read()
@@ -17488,7 +17753,10 @@ async fn library_records_register_open_and_preserve_previous_ui_on_failure() -> 
         &node,
     )
     .await;
-    assert_eq!(registration_failure_kind(untrusted)?, RegisterLibraryFailureKind::Untrusted);
+    assert_eq!(
+        registration_failure_kind(untrusted)?,
+        RegisterLibraryFailureKind::Untrusted
+    );
     assert_eq!(
         LibraryRegistry::load(PathBuf::from(&*node.config_path).as_path())?
             .libraries
@@ -17512,10 +17780,13 @@ async fn registered_remote_control_opens_and_routes_library_and_session_requests
     let b_dir = tempfile::tempdir()?;
     let a = fixture(a_dir.path()).await?;
     let b = fixture(b_dir.path()).await?;
-    b.global_params.node.set_open_local_catalog(
-        None,
-        b.global_params.library_id.context("renderer library id")?,
-    ).await?;
+    b.global_params
+        .node
+        .set_open_local_catalog(
+            None,
+            b.global_params.library_id.context("renderer library id")?,
+        )
+        .await?;
     let address = super::paired_full(&b, &a).await?;
     let fingerprint = super::info(&b).await?.fingerprint;
     a.global_params
@@ -17680,14 +17951,17 @@ async fn remote_library_request_without_renderer_library_is_typed_and_not_sent()
     let renderer_dir = tempfile::tempdir()?;
     let controller = fixture(controller_dir.path()).await?;
     let renderer = fixture(renderer_dir.path()).await?;
-    renderer.global_params.node.set_open_local_catalog(
-        None,
-        renderer
-            .global_params
-            .library_id
-            .context("renderer library id")?,
-    )
-    .await?;
+    renderer
+        .global_params
+        .node
+        .set_open_local_catalog(
+            None,
+            renderer
+                .global_params
+                .library_id
+                .context("renderer library id")?,
+        )
+        .await?;
     let address = super::paired_full(&renderer, &controller).await?;
     controller.stop_worker().await?;
     renderer.stop_worker().await?;
@@ -17784,10 +18058,7 @@ async fn opening_a_remote_library_publishes_the_remote_queue() -> Result<()> {
         .cert_validator
         .read()
         .await
-        .replace_hosts_for_fingerprint(
-            &fingerprint,
-            vec![format!("127.0.0.1:{}", address.port())],
-        )
+        .replace_hosts_for_fingerprint(&fingerprint, vec![format!("127.0.0.1:{}", address.port())])
         .await?;
     let expected: Vec<PlayingItemRef> = renderer
         .global_params
@@ -17822,20 +18093,27 @@ async fn opening_a_remote_library_publishes_the_remote_queue() -> Result<()> {
     let update = {
         let remote_session_id = remote_session_id.clone();
         let expected = expected.clone();
-        wait_until("the remote queue update from opening the library", move || {
-            let remote_session_id = remote_session_id.clone();
-            let expected = expected.clone();
-            let signals = signals.clone();
-            async move {
-                Ok(signals
-                    .decoded::<PlaylistUpdate>("PlaylistUpdate")
-                    .into_iter()
-                    .find(|update| {
-                        update.session_id == remote_session_id
-                            && update.items.iter().map(|item| item.item.clone()).eq(expected.iter().cloned())
-                    }))
-            }
-        })
+        wait_until(
+            "the remote queue update from opening the library",
+            move || {
+                let remote_session_id = remote_session_id.clone();
+                let expected = expected.clone();
+                let signals = signals.clone();
+                async move {
+                    Ok(signals
+                        .decoded::<PlaylistUpdate>("PlaylistUpdate")
+                        .into_iter()
+                        .find(|update| {
+                            update.session_id == remote_session_id
+                                && update
+                                    .items
+                                    .iter()
+                                    .map(|item| item.item.clone())
+                                    .eq(expected.iter().cloned())
+                        }))
+                }
+            },
+        )
         .await?
     };
     assert_eq!(update.items.len(), 2);
@@ -17882,7 +18160,9 @@ async fn failed_remote_open_installs_nothing_and_keeps_the_local_player() -> Res
         CurrentPlayer::Local
     ));
     assert!(
-        signals.decoded::<PlaylistUpdate>("PlaylistUpdate").is_empty(),
+        signals
+            .decoded::<PlaylistUpdate>("PlaylistUpdate")
+            .is_empty(),
         "a failed open must not publish queue events"
     );
     controller.global_params.node.shutdown().await?;
@@ -18263,7 +18543,11 @@ async fn rr_reconnect_leaving_stops_attempts() -> Result<()> {
         .await?;
         match exit {
             ReconnectFixtureExit::Shutdown => {
-                step("shutdown renderer fixture", f.b.global_params.node.shutdown()).await?;
+                step(
+                    "shutdown renderer fixture",
+                    f.b.global_params.node.shutdown(),
+                )
+                .await?;
             }
             ReconnectFixtureExit::Close | ReconnectFixtureExit::Switch => {
                 f.remote = step(
@@ -18335,7 +18619,11 @@ async fn local_library_answers_the_artist_page_with_derived_sections_and_tracks(
     // compilation.
     let root = Path::new(&library.media_root);
     let single = [("ALBUM", "Single"), ("RELEASETYPE", "single")];
-    let collected = [("ALBUM", "Collected"), ("COMPILATION", "1"), ("DATE", "2021-04-01")];
+    let collected = [
+        ("ALBUM", "Collected"),
+        ("COMPILATION", "1"),
+        ("DATE", "2021-04-01"),
+    ];
     for (path, number, tags) in [
         ("Single/1.flac", "1", &single[..]),
         ("Single/2.flac", "2", &single[..]),
@@ -18422,7 +18710,10 @@ async fn local_library_answers_the_artist_page_with_derived_sections_and_tracks(
     let ids = |groups: Vec<(String, Vec<i32>)>| -> Vec<i32> {
         groups.into_iter().flat_map(|(_, ids)| ids).collect()
     };
-    assert_eq!(ids(section_albums(0, 0, 10).await?), vec![album_of("Single")?]);
+    assert_eq!(
+        ids(section_albums(0, 0, 10).await?),
+        vec![album_of("Single")?]
+    );
     // The albums are in groups by the year of their release dates.
     assert_eq!(
         section_albums(1, 0, 10).await?,
@@ -18546,8 +18837,7 @@ async fn controller_capabilities_follow_catalogue_access_grants() -> Result<()> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_scopes_resolve_to_the_current_implementations() -> Result<()> {
     use crate::messages::{
-        FetchAllPlaylistsRequest, HandoffRequest, OpenLibraryRequest,
-        PauseRequest,
+        FetchAllPlaylistsRequest, HandoffRequest, OpenLibraryRequest, PauseRequest,
     };
     use scrobbling::manager::ScrobblingManager;
     use tokio::sync::Mutex;
@@ -18823,9 +19113,12 @@ async fn own_ui_receives_capabilities_while_a_rune_player_is_current() -> Result
     let controller_dir = tempfile::tempdir()?;
     let renderer_dir = tempfile::tempdir()?;
     let signals = Arc::new(RecordedSignals::default());
-    let (controller, renderer) =
-        attached_controller_and_renderer(controller_dir.path(), renderer_dir.path(), signals.clone())
-            .await?;
+    let (controller, renderer) = attached_controller_and_renderer(
+        controller_dir.path(),
+        renderer_dir.path(),
+        signals.clone(),
+    )
+    .await?;
     let node = &controller.global_params.node;
     assert!(matches!(
         node.current_player()?,
@@ -18854,9 +19147,12 @@ async fn controller_receives_the_remote_player_capabilities() -> Result<()> {
     let controller_dir = tempfile::tempdir()?;
     let renderer_dir = tempfile::tempdir()?;
     let signals = Arc::new(RecordedSignals::default());
-    let (controller, renderer) =
-        attached_controller_and_renderer(controller_dir.path(), renderer_dir.path(), signals.clone())
-            .await?;
+    let (controller, renderer) = attached_controller_and_renderer(
+        controller_dir.path(),
+        renderer_dir.path(),
+        signals.clone(),
+    )
+    .await?;
 
     let library_id = Uuid::new_v4();
     signals.clear();
@@ -18914,13 +19210,16 @@ async fn own_ui_receives_capabilities_while_a_subsonic_jukebox_is_current() -> R
         node.current_player()?,
         CurrentPlayer::ServicePlayer(_)
     ));
-    wait_until("this device's snapshot for the Subsonic library", || async {
-        Ok(signals
-            .decoded::<RequestCapabilities>("RequestCapabilities")
-            .iter()
-            .any(|snapshot| snapshot.record_id.as_deref() == Some(summary.record_id.as_str()))
-            .then_some(()))
-    })
+    wait_until(
+        "this device's snapshot for the Subsonic library",
+        || async {
+            Ok(signals
+                .decoded::<RequestCapabilities>("RequestCapabilities")
+                .iter()
+                .any(|snapshot| snapshot.record_id.as_deref() == Some(summary.record_id.as_str()))
+                .then_some(()))
+        },
+    )
     .await?;
     server.task.abort();
     node.shutdown().await?;
@@ -18948,21 +19247,32 @@ async fn session_binding_prefers_remote_peer_over_attached_renderer() -> Result<
 
     let node = &controller.global_params.node;
     assert!(matches!(node.current_player()?, CurrentPlayer::Local));
-    assert_eq!(node.current_player()?.visualizer_inputs(), VisualizerInputs::Full);
+    assert_eq!(
+        node.current_player()?.visualizer_inputs(),
+        VisualizerInputs::Full
+    );
     node.attach_renderer(&renderer_info.fingerprint).await?;
-    assert_eq!(node.current_player()?.visualizer_inputs(), VisualizerInputs::Full);
+    assert_eq!(
+        node.current_player()?.visualizer_inputs(),
+        VisualizerInputs::Full
+    );
     let attached = match node.current_player()? {
         CurrentPlayer::RunePeer {
-            link: Some(renderer), ..
+            link: Some(renderer),
+            ..
         } => renderer,
         _ => anyhow::bail!("expected attached renderer binding"),
     };
     node.attach_remote_ui(&controller.global_params, renderer_info.fingerprint, None)
         .await?;
-    assert_eq!(node.current_player()?.visualizer_inputs(), VisualizerInputs::Full);
+    assert_eq!(
+        node.current_player()?.visualizer_inputs(),
+        VisualizerInputs::Full
+    );
     match node.current_player()? {
         CurrentPlayer::RunePeer {
-            link: Some(renderer), ..
+            link: Some(renderer),
+            ..
         } => assert_eq!(renderer.id(), attached.id()),
         _ => anyhow::bail!("remote peer must take precedence over attached renderer"),
     }
@@ -19176,7 +19486,8 @@ async fn capability_snapshot_agrees_with_unsupported_dispatch_by_scope() -> Resu
 
     // Node scope: ListLocalLibrariesRequest is supported by Local implementation
     assert_eq!(
-        RequestCapabilities::from_implementation(&Implementation::Local).list_local_libraries_request,
+        RequestCapabilities::from_implementation(&Implementation::Local)
+            .list_local_libraries_request,
         RequestCapability::Available
     );
     let node_response = super::step(
@@ -19186,16 +19497,12 @@ async fn capability_snapshot_agrees_with_unsupported_dispatch_by_scope() -> Resu
     .await
     .context("node request should succeed")?;
     assert!(node_response.is_some());
-    let result = dispatch_gui_request(params, &ListLocalLibrariesRequest { call_id: None })
-        .await;
+    let result = dispatch_gui_request(params, &ListLocalLibrariesRequest { call_id: None }).await;
     assert!(result.is_ok());
 
     // Session scope: PauseRequest is unsupported by Subsonic without jukebox role
-    let (endpoint, _, _, _, _, server) = super::step(
-        "start subsonic mock",
-        subsonic_hub_mock(false),
-    )
-    .await;
+    let (endpoint, _, _, _, _, server) =
+        super::step("start subsonic mock", subsonic_hub_mock(false)).await;
     let subsonic_library_response = super::step(
         "register subsonic library",
         register_subsonic_library_on_node(
@@ -19249,8 +19556,7 @@ async fn capability_snapshot_agrees_with_unsupported_dispatch_by_scope() -> Resu
         })
     ));
     // Verify dispatch_gui_request still answers for a successful request after the failure
-    let result = dispatch_gui_request(params, &ListLocalLibrariesRequest { call_id: None })
-        .await;
+    let result = dispatch_gui_request(params, &ListLocalLibrariesRequest { call_id: None }).await;
     assert!(result.is_ok());
 
     // Library scope: ScanAudioLibraryRequest is a library request unsupported by Subsonic
@@ -19261,7 +19567,13 @@ async fn capability_snapshot_agrees_with_unsupported_dispatch_by_scope() -> Resu
     );
     let library_error = super::step(
         "library scope unsupported request",
-        subsonic_implementation.run(params, &ScanAudioLibraryRequest { force: false, call_id: None }),
+        subsonic_implementation.run(
+            params,
+            &ScanAudioLibraryRequest {
+                force: false,
+                call_id: None,
+            },
+        ),
     )
     .await
     .err()
@@ -19274,16 +19586,11 @@ async fn capability_snapshot_agrees_with_unsupported_dispatch_by_scope() -> Resu
         })
     ));
     // Verify dispatch_gui_request still answers for a successful request after the failure
-    let result = dispatch_gui_request(params, &ListLocalLibrariesRequest { call_id: None })
-        .await;
+    let result = dispatch_gui_request(params, &ListLocalLibrariesRequest { call_id: None }).await;
     assert!(result.is_ok());
 
     server.abort();
-    super::step(
-        "shutdown fixture",
-        fixture.global_params.node.shutdown(),
-    )
-    .await?;
+    super::step("shutdown fixture", fixture.global_params.node.shutdown()).await?;
     Ok(())
 }
 
@@ -19489,7 +19796,7 @@ async fn failed_settings_and_scene_requests_answer_typed_failures() -> Result<()
             .handle(request.extract_params(params), None, &request)
             .await
             .err()
-        .expect("an offline rule that selects nothing or a missing mix");
+            .expect("an offline rule that selects nothing or a missing mix");
         assert_eq!(classify(&error), kind, "{error:#}");
     }
 
@@ -19531,7 +19838,11 @@ async fn failed_scrobble_login_answers_its_typed_failure() -> Result<()> {
         .await
         .err()
         .expect("a Last.fm login without its API credentials");
-    assert_eq!(classify(&error), RequestErrorKind::InvalidInput, "{error:#}");
+    assert_eq!(
+        classify(&error),
+        RequestErrorKind::InvalidInput,
+        "{error:#}"
+    );
     assert_eq!(
         request_failure_cause(&error),
         Some(RequestFailureCause::ScrobbleAuthentication {
@@ -19979,8 +20290,7 @@ impl Broadcaster for QueueRevisionAudit {
         if message.name() != "PlaylistUpdate" {
             return;
         }
-        let Ok(update) =
-            rinf::deserialize::<PlaylistUpdate>(&message.encode_to_vec().unwrap())
+        let Ok(update) = rinf::deserialize::<PlaylistUpdate>(&message.encode_to_vec().unwrap())
         else {
             return;
         };
@@ -20012,7 +20322,13 @@ impl Broadcaster for QueueRevisionAudit {
 async fn stale_queue_snapshot_does_not_remove_wrong_track() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let audit = Arc::new(QueueRevisionAudit::new());
-    let fixture = fixture_with_broadcaster(dir.path(), Uuid::new_v4(), Duration::from_secs(300), audit.clone()).await?;
+    let fixture = fixture_with_broadcaster(
+        dir.path(),
+        Uuid::new_v4(),
+        Duration::from_secs(300),
+        audit.clone(),
+    )
+    .await?;
 
     let ids = [
         session_audio(&fixture, "audit-rev-a.ogg").await?,
@@ -20038,7 +20354,10 @@ async fn stale_queue_snapshot_does_not_remove_wrong_track() -> Result<()> {
         &fixture.global_params,
         &LoadResolvedItemsRequest {
             call_id: None,
-            items: items.iter().map(|item| PlayingItemRef::from(*item)).collect(),
+            items: items
+                .iter()
+                .map(|item| PlayingItemRef::from(*item))
+                .collect(),
             start_index: None,
             mode: PlaylistOperateMode::Replace,
             expected_revision: Some(0),
@@ -20051,12 +20370,14 @@ async fn stale_queue_snapshot_does_not_remove_wrong_track() -> Result<()> {
     wait_player(&fixture, |status| status.playlist.len() == 3).await?;
 
     let uuid_of = async |id: i32| -> Result<String> {
-        Ok(file_uuids_by_id(&fixture.global_params.test_library().main_db, &[id])
-            .await?
-            .get(&id)
-            .copied()
-            .context("file uuid")?
-            .to_string())
+        Ok(
+            file_uuids_by_id(&fixture.global_params.test_library().main_db, &[id])
+                .await?
+                .get(&id)
+                .copied()
+                .context("file uuid")?
+                .to_string(),
+        )
     };
     let ua = uuid_of(ids[0]).await?;
     let ub = uuid_of(ids[1]).await?;
@@ -20076,7 +20397,11 @@ async fn stale_queue_snapshot_does_not_remove_wrong_track() -> Result<()> {
     // Remove A: the queue becomes [B, C] under revision 2.
     dispatch_gui_request(
         &fixture.global_params,
-        &RemoveRequest { call_id: Some(6010), index: 0, expected_revision: Some(1) },
+        &RemoveRequest {
+            call_id: Some(6010),
+            index: 0,
+            expected_revision: Some(1),
+        },
     )
     .await?;
     // The debounced publication is the edit settling: it and the queue it shows arrive
@@ -20102,7 +20427,12 @@ async fn stale_queue_snapshot_does_not_remove_wrong_track() -> Result<()> {
     // snapshot must not go out under it.
     dispatch_gui_request(
         &fixture.global_params,
-        &MovePlaylistItemRequest { call_id: Some(6011), old_index: 0, new_index: 1, expected_revision: Some(2) },
+        &MovePlaylistItemRequest {
+            call_id: Some(6011),
+            old_index: 0,
+            new_index: 1,
+            expected_revision: Some(2),
+        },
     )
     .await?;
     wait_until("unavailable report", || async {
@@ -20110,11 +20440,7 @@ async fn stale_queue_snapshot_does_not_remove_wrong_track() -> Result<()> {
             .recorded
             .decoded::<PlaylistUpdate>("PlaylistUpdate")
             .iter()
-            .any(|p| {
-                p.items
-                    .iter()
-                    .any(|entry| entry.unavailable.is_some())
-            })
+            .any(|p| p.items.iter().any(|entry| entry.unavailable.is_some()))
             .then_some(()))
     })
     .await?;
@@ -20155,10 +20481,17 @@ async fn stale_queue_snapshot_does_not_remove_wrong_track() -> Result<()> {
     // An edit against the revision of the queue before the move is stale now.
     let result = dispatch_gui_request(
         &fixture.global_params,
-        &RemoveRequest { call_id: Some(6012), index: 0, expected_revision: Some(2) },
+        &RemoveRequest {
+            call_id: Some(6012),
+            index: 0,
+            expected_revision: Some(2),
+        },
     )
     .await;
-    assert!(result.is_err(), "Expected error when removing with stale revision");
+    assert!(
+        result.is_err(),
+        "Expected error when removing with stale revision"
+    );
     let error = result.unwrap_err();
     assert_eq!(classify(&error), RequestErrorKind::Conflict);
 
@@ -20215,7 +20548,10 @@ async fn restart_restores_the_queue_under_its_persisted_revision() -> Result<()>
     )
     .await?;
     let session_revision = node.session()?.queue_revision().await;
-    assert_eq!(session_revision, 1, "the persisted revision survived the restart");
+    assert_eq!(
+        session_revision, 1,
+        "the persisted revision survived the restart"
+    );
 
     let restored = wait_until("the restored playlist publication", || async {
         Ok(signals

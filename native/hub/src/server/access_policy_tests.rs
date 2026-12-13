@@ -1,9 +1,5 @@
 use crate::macros::non_local_request_names;
 mod access_policy_tests {
-    use reqwest::StatusCode;
-    use sea_orm::sqlx;
-    use tokio::time as tokio_time;
-    use url::Url;
     use super::player_session_tests::replicate_host_library_at;
     use super::*;
     use crate::Session;
@@ -14,18 +10,16 @@ mod access_policy_tests {
         request_scope,
     };
     use crate::messages::{
-        CastLibraryState, CastPreflightRequest, CastPreflightResponse,
-        CastResolvedItemsRequest, CastResolvedItemsResponse, HandoffBlockId,
-        HandoffLoadRequest, HandoffLoadResponse, LoadPlay, LoadResolvedItemsRequest,
-        PlaylistOperateMode, RendererAvailability,
+        CastLibraryState, CastPreflightRequest, CastPreflightResponse, CastResolvedItemsRequest,
+        CastResolvedItemsResponse, HandoffBlockId, HandoffLoadRequest, HandoffLoadResponse,
+        LoadPlay, LoadResolvedItemsRequest, PlaylistOperateMode, RendererAvailability,
     };
     use crate::messages::{DeviceGrantsChange, DeviceGrantsInfo, RemoveTrustedClientRequest};
-    use crate::messages::{
-        GetLikedRequest, GetLyricByTrackIdRequest, GetPrimaryColorByTrackIdRequest,
-        PlayingItemRef, SetLikedRequest,
-    };
-    use playback::player::PlayingItem;
     use crate::messages::{ExcludedItems, ResolveMixQueryRequest};
+    use crate::messages::{
+        GetLikedRequest, GetLyricByTrackIdRequest, GetPrimaryColorByTrackIdRequest, PlayingItemRef,
+        SetLikedRequest,
+    };
     use crate::request_error::ExpectedRequestError;
     use crate::server::api::{fetch_device_info, remove_trusted_device};
     use crate::server::libraries::{
@@ -35,27 +29,35 @@ mod access_policy_tests {
     use crate::server::sync::client::LibrarySession;
     use crate::server::sync_worker::share_worker_tests::TestPeerSession;
     use crate::test_wait::{TEST_DEADLINE, wait_until};
-    use database::actions::{file::file_ids_by_uuid, stats::{get_liked, set_liked}};
+    use database::actions::{
+        file::file_ids_by_uuid,
+        stats::{get_liked, set_liked},
+    };
     use database::entities::{media_cover_art, media_files};
     use database::library_registry::{
         CatalogPlacement, FsAdapter, ProtocolAdapter, RuneForwardMode,
     };
     use http_request::sync::MetadataPeer;
+    use playback::player::Playable;
+    use playback::player::PlayingItem;
+    use reqwest::StatusCode;
+    use sea_orm::prelude::Decimal;
+    use sea_orm::sqlx;
     use sea_orm::{
         ActiveValue, EntityTrait, Set,
         sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions},
     };
-    use sea_orm::prelude::Decimal;
-    use std::fs;
     use std::collections::BTreeMap;
+    use std::fs;
     use std::path::PathBuf;
     use sync::protocol::SyncError;
     use tempfile::TempDir;
+    use tokio::time as tokio_time;
     use tokio::{
         sync::{Mutex, broadcast},
         time::sleep,
     };
-    use playback::player::Playable;
+    use url::Url;
 
     // get_playlist reads an asynchronously refreshed cache; round-trip so answered loads are visible.
     async fn settled_playlist(player: &Mutex<dyn Playable>) -> Vec<PlayingItem> {
@@ -65,8 +67,8 @@ mod access_policy_tests {
             .status_after_pending()
             .await
             .playlist
-            .into_iter()
-            .map(|entry| entry.item)
+            .iter()
+            .map(|entry| entry.item.clone())
             .collect()
     }
 
@@ -75,7 +77,10 @@ mod access_policy_tests {
         let pair = PolicyPair::new().await?;
         let second_dir = tempfile::tempdir()?;
         let second = fixture_open_local_library(&pair.a, second_dir.path()).await?;
-        let library_b = second.global_params.library_id.context("second library id")?;
+        let library_b = second
+            .global_params
+            .library_id
+            .context("second library id")?;
         let library_b_handle = second
             .global_params
             .library
@@ -218,18 +223,25 @@ mod access_policy_tests {
             ("GetPrimaryColorByTrackIdRequest", color_result),
         ] {
             let error = result.expect_err(name);
-            assert_eq!(classify(&error), RequestErrorKind::PermissionDenied, "{name}");
-            assert!(matches!(
-                error.downcast_ref::<Denial>(),
-                Some(Denial::Action {
-                    action: Action::ConnectionEdit { library_id }
-                }) if *library_id == library_b
-            ) || matches!(
-                error.downcast_ref::<Denial>(),
-                Some(Denial::Action {
-                    action: Action::ConnectionView { library_id }
-                }) if *library_id == library_b
-            ), "{name}: {error:#}");
+            assert_eq!(
+                classify(&error),
+                RequestErrorKind::PermissionDenied,
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    error.downcast_ref::<Denial>(),
+                    Some(Denial::Action {
+                        action: Action::ConnectionEdit { library_id }
+                    }) if *library_id == library_b
+                ) || matches!(
+                    error.downcast_ref::<Denial>(),
+                    Some(Denial::Action {
+                        action: Action::ConnectionView { library_id }
+                    }) if *library_id == library_b
+                ),
+                "{name}: {error:#}"
+            );
         }
         let track_id = file_ids_by_uuid(&library_b_handle.main_db, &[track])
             .await?
@@ -246,7 +258,10 @@ mod access_policy_tests {
         let pair = PolicyPair::new().await?;
         let second_dir = tempfile::tempdir()?;
         let second = fixture_open_local_library(&pair.a, second_dir.path()).await?;
-        let library_b = second.global_params.library_id.context("second library id")?;
+        let library_b = second
+            .global_params
+            .library_id
+            .context("second library id")?;
         let peer = info(&pair.b).await?;
         let mut grants = DeviceGrants::guest();
         grants.connection.all_libraries = None;
@@ -297,12 +312,15 @@ mod access_policy_tests {
 
         let error = result.expect_err("an item of an ungranted library must be refused");
         assert_eq!(classify(&error), RequestErrorKind::PermissionDenied);
-        assert!(matches!(
-            error.downcast_ref::<Denial>(),
-            Some(Denial::Action {
-                action: Action::ConnectionView { library_id }
-            }) if *library_id == library_b
-        ), "{error:#}");
+        assert!(
+            matches!(
+                error.downcast_ref::<Denial>(),
+                Some(Denial::Action {
+                    action: Action::ConnectionView { library_id }
+                }) if *library_id == library_b
+            ),
+            "{error:#}"
+        );
         pair.close().await?;
         Ok(())
     }
@@ -556,17 +574,12 @@ mod access_policy_tests {
                 .await
                 .contains(&playing_item(granted_library, granted_track))
         );
-        assert!(
-            pair.a.global_params.node.session()?.queue_revision().await > renderer_revision
-        );
+        assert!(pair.a.global_params.node.session()?.queue_revision().await > renderer_revision);
         assert_eq!(
             settled_playlist(&pair.b.global_params.player).await,
             controller_queue
         );
-        assert_eq!(
-            node.session()?.queue_revision().await,
-            controller_revision
-        );
+        assert_eq!(node.session()?.queue_revision().await, controller_revision);
 
         pair.close().await?;
         Ok(())
@@ -692,9 +705,7 @@ mod access_policy_tests {
             let session = session.clone();
             let node = Arc::clone(&node);
             let serialized = rinf::serialize(request).context("serialize preflight");
-            async move {
-                send_player_read(&node, "CastPreflightRequest", serialized?, &session).await
-            }
+            async move { send_player_read(&node, "CastPreflightRequest", serialized?, &session).await }
         };
 
         // Denied: the one library the caller may not read.
@@ -1189,22 +1200,22 @@ mod access_policy_tests {
         }
         async fn pass(&self, owner: bool) -> Result<PeerPass> {
             wait_until("peer sync pass to complete", || async {
-            let (local, remote, addr) = if owner {
-                (&self.a, &self.b, self.b_addr)
-            } else {
-                (&self.b, &self.a, self.addr)
-            };
-            let session = if owner {
-                &self.owner_session
-            } else {
-                &self.replica_session
-            };
-            let endpoint = PeerEndpoint {
-                fingerprint: info(remote).await?.fingerprint,
-                trusted_host: "127.0.0.1".into(),
-                host: "127.0.0.1".into(),
-                port: addr.port(),
-            };
+                let (local, remote, addr) = if owner {
+                    (&self.a, &self.b, self.b_addr)
+                } else {
+                    (&self.b, &self.a, self.addr)
+                };
+                let session = if owner {
+                    &self.owner_session
+                } else {
+                    &self.replica_session
+                };
+                let endpoint = PeerEndpoint {
+                    fingerprint: info(remote).await?.fingerprint,
+                    trusted_host: "127.0.0.1".into(),
+                    host: "127.0.0.1".into(),
+                    port: addr.port(),
+                };
                 match session
                     .pass(
                         local.global_params.clone(),
@@ -1649,28 +1660,23 @@ mod access_policy_tests {
             format!("https://{}/libraries/{}", pair.addr, pair.id),
             pair.client.clone(),
         );
-        let session = Arc::new(Mutex::new(LibrarySession::new(
-            right.library_sync.clone(),
-        )?));
+        let session = Arc::new(Mutex::new(LibrarySession::new(right.library_sync.clone())?));
         let peer = Arc::new(peer);
-        let result = wait_until(
-            "read-only sync pass to reject its write",
-            {
+        let result = wait_until("read-only sync pass to reject its write", {
+            let session = session.clone();
+            let peer = peer.clone();
+            move || {
                 let session = session.clone();
                 let peer = peer.clone();
-                move || {
-                    let session = session.clone();
-                    let peer = peer.clone();
-                    async move {
-                        match session.lock().await.advance(&peer, Arc::new(|| {})).await {
-                            Ok(true) => Ok(Some(Ok(()))),
-                            Ok(false) => Ok(None),
-                            Err(error) => Ok(Some(Err(error))),
-                        }
+                async move {
+                    match session.lock().await.advance(&peer, Arc::new(|| {})).await {
+                        Ok(true) => Ok(Some(Ok(()))),
+                        Ok(false) => Ok(None),
+                        Err(error) => Ok(Some(Err(error))),
                     }
                 }
-            },
-        )
+            }
+        })
         .await?;
         let error = result.expect_err("read-only push was accepted");
         assert!(matches!(
@@ -2227,7 +2233,10 @@ mod access_policy_tests {
             ] {
                 let (name, reply) =
                     socket_request_for_library(socket, request_name, &payload, library_id).await?;
-                assert_eq!(name, "RemoteRequestFailed", "{request_name} on {library_id}");
+                assert_eq!(
+                    name, "RemoteRequestFailed",
+                    "{request_name} on {library_id}"
+                );
                 let failure: RemoteRequestFailed = rinf::deserialize(&reply)?;
                 assert_eq!(
                     failure.kind,
@@ -2952,10 +2961,7 @@ mod access_policy_tests {
             response.libraries[0].connection,
             DeviceConnectionLevel::None
         ));
-        assert!(matches!(
-            response.libraries[0].sync,
-            DeviceSyncLevel::None
-        ));
+        assert!(matches!(response.libraries[0].sync, DeviceSyncLevel::None));
         let mut grants = DeviceGrants::my_device();
         let later = Uuid::new_v4();
         assert_eq!(grants.sync_level(later), SyncLevel::PullPush);
@@ -3272,12 +3278,7 @@ mod access_policy_tests {
 
         let blocker = dir.path().join("grants.json.tmp");
         fs::create_dir(&blocker)?;
-        assert!(
-            TrustMutation::Block
-                .apply(&a, fingerprint)
-                .await
-                .is_err()
-        );
+        assert!(TrustMutation::Block.apply(&a, fingerprint).await.is_err());
 
         assert_eq!(
             trust_status(&a, fingerprint).await,
@@ -3917,7 +3918,10 @@ mod access_policy_tests {
                 false,
             )
             .await?;
-        let server_addr = server.get_address().await.context("server listener address")?;
+        let server_addr = server
+            .get_address()
+            .await
+            .context("server listener address")?;
         let server_host = format!("127.0.0.1:{}", server_addr.port());
         let server_fp = info(&server).await?.fingerprint;
         let client_fp = info(&client).await?.fingerprint;
@@ -4042,7 +4046,10 @@ mod access_policy_tests {
             .handle(Some(client.manager.clone()), None, &list_req)
             .await?
             .context("list peer libraries response")?;
-        assert!(listed.can_control, "MyDevice + accept_remote_control must report can_control");
+        assert!(
+            listed.can_control,
+            "MyDevice + accept_remote_control must report can_control"
+        );
         let peer_lib = listed
             .libraries
             .iter()
@@ -4060,17 +4067,19 @@ mod access_policy_tests {
             kind: peer_lib.kind,
         };
         let added = add_lib
-            .handle(Arc::clone(&client.global_params.config_path), None, &add_lib)
+            .handle(
+                Arc::clone(&client.global_params.config_path),
+                None,
+                &add_lib,
+            )
             .await?
             .context("add remote library response")?;
         assert!(!added.record_id.is_empty());
 
         // 6. Client sees server in Play On renderer candidates and attaches remote control over /ws.
-        let candidates = list_renderer_candidates(
-            client.global_params.node.clone(),
-            vec![server_library_id],
-        )
-        .await?;
+        let candidates =
+            list_renderer_candidates(client.global_params.node.clone(), vec![server_library_id])
+                .await?;
         let server_candidate = candidates
             .iter()
             .find(|c| c.fingerprint == server_fp)
@@ -4144,7 +4153,10 @@ mod access_policy_tests {
             )
             .await?;
 
-        let server_addr = server.get_address().await.context("server listener address")?;
+        let server_addr = server
+            .get_address()
+            .await
+            .context("server listener address")?;
         let server_host = format!("127.0.0.1:{}", server_addr.port());
         let server_fp = info(&server).await?.fingerprint;
         let client_fp = info(&client).await?.fingerprint;
@@ -4197,11 +4209,8 @@ mod access_policy_tests {
 
         // Responder immediately receives the incoming pairing notification so it can show its
         // fingerprint dialog while the initiator's quiz is open.
-        let notified = tokio::time::timeout(
-            Duration::from_secs(5),
-            incoming_notifications.recv(),
-        )
-        .await??;
+        let notified =
+            tokio::time::timeout(Duration::from_secs(5), incoming_notifications.recv()).await??;
         assert_eq!(notified.fingerprint, client_fp);
         assert_eq!(notified.status, discovery::server::UserStatus::Pending);
 
@@ -4260,11 +4269,7 @@ mod access_policy_tests {
             call_id: None,
         };
         let checked = check
-            .handle(
-                check.extract_params(&client.global_params),
-                None,
-                &check,
-            )
+            .handle(check.extract_params(&client.global_params), None, &check)
             .await?
             .context("check device on server response")?;
         assert!(matches!(checked.status, ClientStatus::Approved));

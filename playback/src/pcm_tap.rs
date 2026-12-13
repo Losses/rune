@@ -28,11 +28,12 @@ const BATCH: usize = 1024;
 
 pub struct PcmTap {
     enabled: AtomicBool,
+    capacity: usize,
     channels: Arc<AtomicU32>,
     sample_rate: Arc<AtomicU32>,
     /// Generation counter - increments on each ring replacement
     generation: Arc<AtomicU64>,
-    producer: Mutex<Producer<f32>>,
+    producer: Mutex<Option<Producer<f32>>>,
     consumer: Mutex<Option<Consumer<f32>>>,
 }
 
@@ -42,14 +43,14 @@ impl PcmTap {
     }
 
     pub fn with_capacity(capacity: usize) -> Arc<Self> {
-        let (producer, consumer) = RingBuffer::new(capacity);
         Arc::new(Self {
             enabled: AtomicBool::new(false),
+            capacity,
             channels: Arc::new(AtomicU32::new(0)),
             sample_rate: Arc::new(AtomicU32::new(0)),
             generation: Arc::new(AtomicU64::new(1)),
-            producer: Mutex::new(producer),
-            consumer: Mutex::new(Some(consumer)),
+            producer: Mutex::new(None),
+            consumer: Mutex::new(None),
         })
     }
 
@@ -77,17 +78,36 @@ impl PcmTap {
     }
 
     /// Take the consumer end. There is only one; give it back with [`Self::restore_consumer`].
-    /// Returns None if the ring was recreated and this consumer is stale.
+    /// Allocates the ring buffer lazily on first checkout when unallocated.
+    /// Returns `None` if a consumer is already checked out.
     pub fn take_consumer(&self) -> Option<Consumer<f32>> {
-        self.consumer.lock().ok()?.take()
+        let mut consumer_guard = self.consumer.lock().ok()?;
+        if let Some(consumer) = consumer_guard.take() {
+            return Some(consumer);
+        }
+        let mut producer_guard = self.producer.lock().ok()?;
+        if producer_guard.is_some() {
+            return None;
+        }
+        let (new_producer, new_consumer) = RingBuffer::new(self.capacity);
+        *producer_guard = Some(new_producer);
+        Some(new_consumer)
     }
 
     pub fn restore_consumer(&self, consumer: Consumer<f32>) {
-        if let Ok(mut slot) = self.consumer.lock() {
+        if let Ok(mut consumer_guard) = self.consumer.lock() {
+            if !self.is_enabled() {
+                let mut producer_guard =
+                    self.producer.lock().unwrap_or_else(PoisonError::into_inner);
+                *producer_guard = None;
+                *consumer_guard = None;
+                drop(consumer);
+                return;
+            }
             // Only restore if this consumer belongs to the current generation
             // to avoid overwriting a pending replacement with a stale consumer
             if !consumer.is_abandoned() {
-                *slot = Some(consumer);
+                *consumer_guard = Some(consumer);
             }
             // If the consumer is abandoned, it means the ring was recreated,
             // so we intentionally do NOT restore it to avoid stale state
@@ -99,18 +119,23 @@ impl PcmTap {
     /// as abandoned and can request a new one via the tap. The replacement is atomic: both
     /// producer and consumer are swapped together to avoid inconsistent state.
     ///
-    /// This method uses blocking locks to ensure the replacement always succeeds.
-    /// If a lock is poisoned (due to a panic in another thread), we recover it.
+    /// When the ring is currently unallocated, this skips allocation and only advances the
+    /// generation counter.
     fn recreate_ring(&self) {
-        let (new_producer, new_consumer) = RingBuffer::new(PCM_TAP_CAPACITY);
-
         // Lock consumer first as it's less likely to be held during audio playback.
         let mut consumer_guard = self.consumer.lock().unwrap_or_else(PoisonError::into_inner);
         let mut producer_guard = self.producer.lock().unwrap_or_else(PoisonError::into_inner);
 
+        if producer_guard.is_none() && consumer_guard.is_none() {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let (new_producer, new_consumer) = RingBuffer::new(self.capacity);
+
         // Both locks acquired - replace atomically
-        let old_producer = std::mem::replace(&mut *producer_guard, new_producer);
-        let old_consumer = (*consumer_guard).replace(new_consumer);
+        let old_producer = producer_guard.replace(new_producer);
+        let old_consumer = consumer_guard.replace(new_consumer);
         drop(old_producer);
         drop(old_consumer);
 
@@ -159,7 +184,8 @@ impl PcmTap {
     /// Move staged samples to the ring, dropping all of them if the producer is busy or the ring
     /// cannot take them all (a partial batch would split a frame and shift the channels).
     fn push(&self, samples: &[f32], source_generation: u64) {
-        if let Ok(mut producer) = self.producer.try_lock()
+        if let Ok(mut producer_guard) = self.producer.try_lock()
+            && let Some(producer) = producer_guard.as_mut()
             && let Ok(mut chunk) = producer.write_chunk_uninit(samples.len())
         {
             // Check generation while holding the producer lock to prevent stale writes.
@@ -663,7 +689,6 @@ mod tests {
 
     #[test]
     fn mid_frame_seek_keeps_channel_alignment_and_discards_partial_frame() {
-        use crate::buffered::rune_buffered;
         use crate::decoder::RuneDecoder;
         use std::io::Cursor;
 
@@ -680,13 +705,10 @@ mod tests {
         }
         let wav = stereo_wav_bytes(1_000, &raw);
 
-        // Verify across SamplesBuffer, raw Symphonia-backed RuneDecoder, and RuneBuffered<RuneDecoder>.
-        let sources: [Box<dyn Source>; 3] = [
+        // Verify across SamplesBuffer and raw Symphonia-backed RuneDecoder.
+        let sources: [Box<dyn Source>; 2] = [
             Box::new(buffer(2, 1_000, &raw)),
-            Box::new(RuneDecoder::new(Cursor::new(wav.clone()), Some("wav")).unwrap()),
-            Box::new(rune_buffered(
-                RuneDecoder::new(Cursor::new(wav), Some("wav")).unwrap(),
-            )),
+            Box::new(RuneDecoder::new(Cursor::new(wav), Some("wav")).unwrap()),
         ];
 
         let expected_left = 20000.0_f32 / 32768.0;
@@ -723,5 +745,86 @@ mod tests {
                 &got[..got.len().min(8)]
             );
         }
+    }
+
+    #[test]
+    fn ring_buffer_is_lazily_allocated_and_reclaimed_when_disabled() {
+        let tap = PcmTap::new();
+        assert!(
+            tap.producer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "ring buffer must not be allocated until a consumer is taken"
+        );
+        assert!(
+            tap.consumer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+
+        // Wrapping sources and changing formats while unallocated must not allocate the ring.
+        let _: Vec<f32> = tap.wrap(buffer(1, 44_100, &[1000_i16; 16])).collect();
+        let _: Vec<f32> = tap.wrap(buffer(2, 48_000, &[2000_i16; 16])).collect();
+        assert!(
+            tap.producer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "format change while unallocated must not allocate the ring buffer"
+        );
+
+        // Taking the consumer allocates the ring buffer.
+        tap.set_enabled(true);
+        let consumer = tap.take_consumer().expect("consumer should be allocated");
+        assert!(
+            tap.producer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        );
+
+        // Restoring the consumer while still enabled keeps the ring allocated.
+        tap.restore_consumer(consumer);
+        assert!(
+            tap.producer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        );
+        assert!(
+            tap.consumer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        );
+
+        // Disabling and restoring reclaims both ends of the ring buffer.
+        let consumer = tap.take_consumer().expect("consumer should be available");
+        tap.set_enabled(false);
+        tap.restore_consumer(consumer);
+        assert!(
+            tap.producer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "producer must be dropped when restoring a disabled consumer"
+        );
+        assert!(
+            tap.consumer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "consumer must be dropped when restoring a disabled consumer"
+        );
+
+        // A later take_consumer lazily allocates a fresh ring.
+        tap.set_enabled(true);
+        let mut consumer = tap
+            .take_consumer()
+            .expect("fresh consumer should be allocated");
+        let _: Vec<f32> = tap.wrap(buffer(2, 48_000, &[16384_i16; 64])).collect();
+        assert!(consumer.pop().is_ok());
     }
 }

@@ -49,16 +49,11 @@ pub struct ShuffleStrategy {
 ///
 /// Returns a Vec<usize> with a randomized sequence, 0 always at the first position
 pub fn get_random_sequence(max_value: usize) -> Vec<usize> {
-    if max_value == 0 {
-        return vec![0];
+    let mut result: Vec<usize> = (0..=max_value).collect();
+    if max_value > 0 {
+        let mut rng = rand::rng();
+        result[1..].shuffle(&mut rng);
     }
-
-    let mut values: Vec<usize> = (1..(max_value + 1)).collect();
-    let mut rng = rand::rng();
-    values.shuffle(&mut rng);
-
-    let mut result: Vec<usize> = vec![0];
-    result.extend(values);
     result
 }
 
@@ -148,14 +143,14 @@ impl ShuffleStrategy {
     }
 
     fn insert_randomized(&mut self, start: usize, count: usize) {
-        let new_tracks: Vec<usize> = (start..start + count).collect();
-        let mut rng = rand::rng();
-        let mut shuffled = new_tracks[1..].to_vec();
-        shuffled.shuffle(&mut rng);
-
-        let mut to_insert = vec![new_tracks[0]];
-        to_insert.extend(shuffled);
-
+        if count == 0 {
+            return;
+        }
+        let mut to_insert: Vec<usize> = (start..start + count).collect();
+        if count > 1 {
+            let mut rng = rand::rng();
+            to_insert[1..].shuffle(&mut rng);
+        }
         self.random_map.splice(start..start, to_insert);
     }
 }
@@ -201,7 +196,7 @@ impl PlaybackStrategy for ShuffleStrategy {
                     }
                 }
                 AddMode::AppendToEnd => {
-                    let new_tracks_count = playlist_len - self.random_map.len();
+                    let new_tracks_count = playlist_len.saturating_sub(self.random_map.len());
                     self.insert_randomized(self.random_map.len(), new_tracks_count);
                 }
             },
@@ -235,5 +230,31 @@ mod tests {
         let mut mapped = strategy.random_map.clone();
         mapped.sort_unstable();
         assert_eq!(mapped, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn shuffle_zero_count_insert_is_a_no_op() {
+        let mut strategy = ShuffleStrategy::new(3);
+        let before = strategy.random_map.clone();
+
+        strategy.on_playlist_updated(
+            3,
+            UpdateReason::AddToPlaylist {
+                mode: AddMode::PlayNext,
+                index: Some(1),
+                count: 0,
+            },
+        );
+        assert_eq!(strategy.random_map, before);
+
+        strategy.on_playlist_updated(
+            3,
+            UpdateReason::AddToPlaylist {
+                mode: AddMode::AppendToEnd,
+                index: None,
+                count: 0,
+            },
+        );
+        assert_eq!(strategy.random_map, before);
     }
 }

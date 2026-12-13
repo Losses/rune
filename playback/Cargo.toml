@@ -95,7 +95,7 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "
 ndk-context = "0.1.1"
 jni = "0.21.1"
 tracing = "0.1.40"
-tracing-subscriber = { version = "0.3.20", features = ["fmt"] }
+tracing-subscriber = { version = "0.3.20", features = ["fmt", "env-filter"] }
 tracing-logcat = "0.1.0"
 ndk-saf = { git = "https://github.com/Losses/Rust-SAF", version = "0.1.11" }
 
