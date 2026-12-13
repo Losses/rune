@@ -3,13 +3,10 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::runtime::Handle;
 use tokio::time as tokio_time;
 
 use anyhow::{Error, Result};
 use futures::future::join_all;
-
-use tokio::task;
 
 use ::database::playing_item::dispatcher::PlayingItemActionDispatcher;
 use ::playback::player::RemoteAudioError;
@@ -214,29 +211,21 @@ impl Signal for GetPrimaryColorByTrackIdRequest {
         }
         let library = local_item_library(library, &pool, &item).await?;
         let parsed_item = playing_item_from_request(item.clone(), Some(&library)).await?;
-        let runtime = Handle::current();
-        let response = task::spawn_blocking(move || {
-            runtime.block_on(async move {
-                let dispatcher = PlayingItemActionDispatcher::new();
-                let primary_color = dispatcher
-                    .get_cover_art_primary_color(
-                        &library.fsio,
-                        Path::new(&library.media_root),
-                        &library.main_db,
-                        &parsed_item,
-                    )
-                    .await;
+        let dispatcher = PlayingItemActionDispatcher::new();
+        let primary_color = dispatcher
+            .get_cover_art_primary_color(
+                &library.fsio,
+                Path::new(&library.media_root),
+                &library.main_db,
+                &parsed_item,
+            )
+            .await;
 
-                GetPrimaryColorByTrackIdResponse {
-                    call_id: None,
-                    item,
-                    primary_color,
-                }
-            })
-        })
-        .await?;
-
-        Ok(Some(response))
+        Ok(Some(GetPrimaryColorByTrackIdResponse {
+            call_id: None,
+            item,
+            primary_color,
+        }))
     }
 }
 

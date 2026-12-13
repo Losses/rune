@@ -550,8 +550,7 @@ struct ReloginServer {
     release_user: Notify,
     /// Gives the account the jukebox role whatever its password.
     jukebox: AtomicBool,
-    /// How many times the server gave the jukebox queue, which a poll reads once the status it
-    /// read first was decoded.
+    /// How many times the server gave the jukebox status while polling.
     jukebox_reads: AtomicUsize,
 }
 
@@ -621,13 +620,13 @@ async fn subsonic_relogin_response(
     } else if action == "getPlaylists" {
         json!({"subsonic-response":{"status":"ok","playlists":{"playlist":[{"id":"p","name":"Road"}]}}})
     } else if action == "jukeboxControl" {
-        let jukebox = json!({"currentIndex":0,"playing":false,"gain":1.0,"position":0});
+        let jukebox = json!({"currentIndex":0,"playing":true,"gain":1.0,"position":0});
         if query.get("action").is_some_and(|action| action == "get") {
-            state.jukebox_reads.fetch_add(1, Ordering::SeqCst);
             let mut playlist = jukebox;
             playlist["entry"] = json!([{"id":"track-1","title":"Song","duration":10}]);
             json!({"subsonic-response":{"status":"ok","jukeboxPlaylist":playlist}})
         } else {
+            state.jukebox_reads.fetch_add(1, Ordering::SeqCst);
             json!({"subsonic-response":{"status":"ok","jukeboxStatus":jukebox}})
         }
     } else if action == "getArtists" {

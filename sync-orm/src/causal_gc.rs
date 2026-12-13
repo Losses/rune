@@ -156,7 +156,7 @@ pub async fn step_on(
             .map_err(|_| err("invalid retained manifest digest"))?;
         let previous = last;
         last = Some(digest);
-        match collect_incremental_on(tx, namespace, digest, max_rows, max_bytes).await? {
+        match collect_incremental_locked_on(tx, namespace, digest, max_rows, max_bytes).await? {
             IncrementalReclaim::LiveOrMissing => {}
             IncrementalReclaim::More => {
                 return Ok(GcStep {
@@ -202,6 +202,19 @@ pub async fn collect_incremental_on(
         return Err(err("invalid incremental reclamation budget"));
     }
     lock_on(tx, namespace).await?;
+    collect_incremental_locked_on(tx, namespace, digest, max_rows, max_bytes).await
+}
+
+async fn collect_incremental_locked_on(
+    tx: &DatabaseTransaction,
+    namespace: Uuid,
+    digest: [u8; 32],
+    max_rows: u64,
+    max_bytes: u64,
+) -> Result<IncrementalReclaim, DbErr> {
+    if namespace.is_nil() || max_rows == 0 || max_rows > 1024 || max_bytes == 0 {
+        return Err(err("invalid incremental reclamation budget"));
+    }
     let ns = namespace.as_bytes().to_vec();
     let value = digest.to_vec();
     let q = Query::select()

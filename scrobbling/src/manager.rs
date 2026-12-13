@@ -954,41 +954,49 @@ impl ScrobblingServiceManager for ScrobblingManager {
         let error_sender = Arc::clone(&self.error_sender);
 
         tokio::spawn(async move {
-            if let Some(client) = lastfm
-                && client.session_key.is_some()
-                && let Err(e) = client.update_now_playing(&track).await
-            {
-                error_sender.send(ScrobblingError {
-                    service: ScrobblingService::LastFm,
-                    action: ActionType::UpdateNowPlaying,
-                    library_id: track.library_id.clone(),
-                    error: e,
-                });
-            }
+            let lastfm_fut = async {
+                if let Some(client) = lastfm
+                    && client.session_key.is_some()
+                    && let Err(e) = client.update_now_playing(&track).await
+                {
+                    error_sender.send(ScrobblingError {
+                        service: ScrobblingService::LastFm,
+                        action: ActionType::UpdateNowPlaying,
+                        library_id: track.library_id.clone(),
+                        error: e,
+                    });
+                }
+            };
 
-            if let Some(client) = librefm
-                && client.session_key.is_some()
-                && let Err(e) = client.update_now_playing(&track).await
-            {
-                error_sender.send(ScrobblingError {
-                    service: ScrobblingService::LibreFm,
-                    action: ActionType::UpdateNowPlaying,
-                    library_id: track.library_id.clone(),
-                    error: e,
-                });
-            }
+            let librefm_fut = async {
+                if let Some(client) = librefm
+                    && client.session_key.is_some()
+                    && let Err(e) = client.update_now_playing(&track).await
+                {
+                    error_sender.send(ScrobblingError {
+                        service: ScrobblingService::LibreFm,
+                        action: ActionType::UpdateNowPlaying,
+                        library_id: track.library_id.clone(),
+                        error: e,
+                    });
+                }
+            };
 
-            if let Some(client) = listenbrainz
-                && client.session_key.is_some()
-                && let Err(e) = client.update_now_playing(&track).await
-            {
-                error_sender.send(ScrobblingError {
-                    service: ScrobblingService::ListenBrainz,
-                    action: ActionType::UpdateNowPlaying,
-                    library_id: track.library_id.clone(),
-                    error: e,
-                });
-            }
+            let listenbrainz_fut = async {
+                if let Some(client) = listenbrainz
+                    && client.session_key.is_some()
+                    && let Err(e) = client.update_now_playing(&track).await
+                {
+                    error_sender.send(ScrobblingError {
+                        service: ScrobblingService::ListenBrainz,
+                        action: ActionType::UpdateNowPlaying,
+                        library_id: track.library_id.clone(),
+                        error: e,
+                    });
+                }
+            };
+
+            tokio::join!(lastfm_fut, librefm_fut, listenbrainz_fut);
         });
     }
 
@@ -1084,71 +1092,76 @@ impl ScrobblingServiceManager for ScrobblingManager {
         let error_sender = Arc::clone(&self.error_sender);
 
         tokio::spawn(async move {
-            // Handle Last.fm
-            if let Some(mut client) = lastfm
-                && client.session_key.is_some()
-            {
-                let result = ScrobblingManager::retry_scrobble(
-                    &mut client,
-                    &track,
-                    max_retries,
-                    retry_delay,
-                )
-                .await;
+            let lastfm_fut = async {
+                if let Some(mut client) = lastfm
+                    && client.session_key.is_some()
+                {
+                    let result = ScrobblingManager::retry_scrobble(
+                        &mut client,
+                        &track,
+                        max_retries,
+                        retry_delay,
+                    )
+                    .await;
 
-                if let Err(e) = result {
-                    error_sender.send(ScrobblingError {
-                        service: ScrobblingService::LastFm,
-                        action: ActionType::Scrobbling,
-                        library_id: track.library_id.clone(),
-                        error: e,
-                    });
+                    if let Err(e) = result {
+                        error_sender.send(ScrobblingError {
+                            service: ScrobblingService::LastFm,
+                            action: ActionType::Scrobbling,
+                            library_id: track.library_id.clone(),
+                            error: e,
+                        });
+                    }
                 }
-            }
+            };
 
-            // Handle Libre.fm
-            if let Some(mut client) = librefm
-                && client.session_key.is_some()
-            {
-                let result = ScrobblingManager::retry_scrobble(
-                    &mut client,
-                    &track,
-                    max_retries,
-                    retry_delay,
-                )
-                .await;
+            let librefm_fut = async {
+                if let Some(mut client) = librefm
+                    && client.session_key.is_some()
+                {
+                    let result = ScrobblingManager::retry_scrobble(
+                        &mut client,
+                        &track,
+                        max_retries,
+                        retry_delay,
+                    )
+                    .await;
 
-                if let Err(e) = result {
-                    error_sender.send(ScrobblingError {
-                        service: ScrobblingService::LibreFm,
-                        action: ActionType::Scrobbling,
-                        library_id: track.library_id.clone(),
-                        error: e,
-                    });
+                    if let Err(e) = result {
+                        error_sender.send(ScrobblingError {
+                            service: ScrobblingService::LibreFm,
+                            action: ActionType::Scrobbling,
+                            library_id: track.library_id.clone(),
+                            error: e,
+                        });
+                    }
                 }
-            }
+            };
 
-            // Handle ListenBrainz
-            if let Some(mut client) = listenbrainz
-                && client.session_key.is_some()
-            {
-                let result = ScrobblingManager::retry_scrobble(
-                    &mut client,
-                    &track,
-                    max_retries,
-                    retry_delay,
-                )
-                .await;
+            let listenbrainz_fut = async {
+                if let Some(mut client) = listenbrainz
+                    && client.session_key.is_some()
+                {
+                    let result = ScrobblingManager::retry_scrobble(
+                        &mut client,
+                        &track,
+                        max_retries,
+                        retry_delay,
+                    )
+                    .await;
 
-                if let Err(e) = result {
-                    error_sender.send(ScrobblingError {
-                        service: ScrobblingService::ListenBrainz,
-                        action: ActionType::Scrobbling,
-                        library_id: track.library_id.clone(),
-                        error: e,
-                    });
+                    if let Err(e) = result {
+                        error_sender.send(ScrobblingError {
+                            service: ScrobblingService::ListenBrainz,
+                            action: ActionType::Scrobbling,
+                            library_id: track.library_id.clone(),
+                            error: e,
+                        });
+                    }
                 }
-            }
+            };
+
+            tokio::join!(lastfm_fut, librefm_fut, listenbrainz_fut);
         });
     }
 

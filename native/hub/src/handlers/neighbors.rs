@@ -33,9 +33,7 @@ use uuid::Uuid;
 use ::database::actions::cover_art::COVER_TEMP_DIR;
 use ::database::error::ExpectedError;
 use ::discovery::{
-    client::{
-        CertValidator, CertValidatorError, fetch_server_certificate, select_best_host, try_connect,
-    },
+    client::{CertValidator, CertValidatorError, fetch_server_certificate, select_best_host},
     endpoint::{DEFAULT_DEVICE_PORT, DeviceAddress, DeviceScheme},
     protocol::DiscoveryService,
     server::{PermissionError, PermissionManager, UserStatus},
@@ -790,39 +788,21 @@ impl Signal for ConnectRequest {
         _session: Option<Session>,
         req: &Self,
     ) -> Result<Option<Self::Response>> {
-        let tasks = req.hosts.iter().map(|host| {
-            let validator = Arc::clone(&validator);
-            let host = host.clone();
-            tokio::spawn(async move {
-                try_connect(
-                    &host,
-                    Arc::new(validator.read().await.clone()).into_client_config(),
-                )
-                .await
-            })
-        });
-
-        let mut last_err = None;
-        for task in tasks {
-            match task.await {
-                Ok(Ok(host)) => {
-                    return Ok(Some(ConnectResponse {
-                        call_id: None,
-                        connected_host: host,
-                    }));
-                }
-                Ok(Err(e)) => last_err = Some(e),
-                Err(e) => last_err = Some(anyhow!(e)),
-            }
+        if req.hosts.is_empty() {
+            return Err(ExpectedRequestError::invalid_input("No host to connect to").into());
         }
 
-        let unreachable = anyhow::Error::new(ExpectedRequestError::Unavailable {
-            what: "remote device",
-        });
-        Err(match last_err {
-            Some(error) => unreachable.context(error),
-            None => ExpectedRequestError::invalid_input("No host to connect to").into(),
-        })
+        let config = Arc::new(validator.read().await.clone()).into_client_config();
+        match select_best_host(req.hosts.clone(), Arc::new(config)).await {
+            Ok(host) => Ok(Some(ConnectResponse {
+                call_id: None,
+                connected_host: host,
+            })),
+            Err(error) => Err(anyhow::Error::new(ExpectedRequestError::Unavailable {
+                what: "remote device",
+            })
+            .context(error)),
+        }
     }
 }
 
@@ -1051,12 +1031,20 @@ impl Signal for FetchRemoteFileRequest {
             remote_file_cache_path(&COVER_TEMP_DIR, &server_fingerprint, library_id, &file_name);
         let cache_dir = local_path
             .parent()
-            .context("remote file cache path has no parent")?;
-        fs::create_dir_all(cache_dir).context("Failed to create the remote file cache")?;
+            .context("remote file cache path has no parent")?
+            .to_path_buf();
 
         // The host is a trusted peer (checked above) and the name is content-addressed
         // within that peer and library, so a cached copy needs no new download.
-        if local_path.exists() {
+        let check_dir = cache_dir.clone();
+        let check_path = local_path.clone();
+        let already_cached = tokio::task::spawn_blocking(move || -> Result<bool> {
+            fs::create_dir_all(&check_dir).context("Failed to create the remote file cache")?;
+            Ok(check_path.exists())
+        })
+        .await
+        .context("Remote file cache check task failed")??;
+        if already_cached {
             return Ok(Some(FetchRemoteFileResponse {
                 call_id: None,
                 local_path: local_path.to_string_lossy().into_owned(),
@@ -1071,8 +1059,13 @@ impl Signal for FetchRemoteFileRequest {
             .bytes()
             .await
             .map_err(|error| unavailable(error.into()))?;
-        let published_path =
-            publish_verified_remote_file(cache_dir, &file_name, &body).map_err(unavailable)?;
+        let publish_name = file_name.clone();
+        let published_path = tokio::task::spawn_blocking(move || {
+            publish_verified_remote_file(&cache_dir, &publish_name, &body)
+        })
+        .await
+        .map_err(|error| unavailable(error.into()))?
+        .map_err(unavailable)?;
 
         Ok(Some(FetchRemoteFileResponse {
             call_id: None,

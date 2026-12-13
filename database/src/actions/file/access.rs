@@ -72,6 +72,7 @@ fn resolve_local_row_path(
         .library_path_prefix(root)
         .unwrap_or(Path::new(""))
         .join(&relative);
+    #[cfg(target_os = "android")]
     if !fsio.exists(&path)? {
         return Ok(None);
     }

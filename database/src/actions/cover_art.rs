@@ -834,19 +834,34 @@ pub async fn get_primary_color_by_cover_art_id(
     main_db: &DatabaseConnection,
     cover_art_id: i32,
 ) -> Result<i32> {
-    // Step 1: Retrieve the cover art record from the database
-    let cover_art = media_cover_art::Entity::find_by_id(cover_art_id)
+    // Step 1: Retrieve only the primary color column without fetching the artwork BLOB.
+    let (_, primary_color): (i32, Option<i32>) = media_cover_art::Entity::find_by_id(cover_art_id)
+        .select_only()
+        .columns([
+            media_cover_art::Column::Id,
+            media_cover_art::Column::PrimaryColor,
+        ])
+        .into_tuple()
         .one(main_db)
         .await?
         .ok_or(ExpectedError::NotFound { what: "cover art" })?;
 
-    // Step 2: Check if the primary color is null
-    if let Some(primary_color) = cover_art.primary_color {
+    // Step 2: Return cached primary color when present.
+    if let Some(primary_color) = primary_color {
         return Ok(primary_color);
     }
 
+    // Step 3: Fallback to fetching the binary BLOB only when primary color is missing.
+    let binary: Vec<u8> = media_cover_art::Entity::find_by_id(cover_art_id)
+        .select_only()
+        .column(media_cover_art::Column::Binary)
+        .into_tuple()
+        .one(main_db)
+        .await?
+        .ok_or(ExpectedError::NotFound { what: "cover art" })?;
+
     // Reads may compute a missing value but do not author a source change.
-    get_primary_color(&cover_art.binary).ok_or_else(|| anyhow::anyhow!("No primary color found"))
+    get_primary_color(&binary).ok_or_else(|| anyhow::anyhow!("No primary color found"))
 }
 
 #[cfg(test)]
@@ -1009,46 +1024,75 @@ async fn attach_verified_body_on(
     primary_color: Option<i32>,
 ) -> Result<i32> {
     use crate::entities::media_cover_art;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
-    let rows = media_cover_art::Entity::find()
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
+    type ArtworkMetaRow = (i32, Option<i32>, bool, Option<String>, Option<i64>);
+    let rows: Vec<ArtworkMetaRow> = media_cover_art::Entity::find()
+        .select_only()
+        .columns([
+            media_cover_art::Column::Id,
+            media_cover_art::Column::PrimaryColor,
+            media_cover_art::Column::LocalAvailable,
+            media_cover_art::Column::ContentHash,
+            media_cover_art::Column::ContentSize,
+        ])
         .filter(media_cover_art::Column::SourceUuid.eq(id.to_string()))
+        .into_tuple()
         .all(tx)
         .await?;
     ensure!(rows.len() <= 1, "duplicate artwork identity");
-    if let Some(row) = rows.into_iter().next() {
-        if row.binary != body {
+    if let Some((row_id, row_primary_color, local_available, content_hash, content_size)) =
+        rows.into_iter().next()
+    {
+        if local_available
+            && content_hash.as_deref() == Some(digest)
+            && content_size == Some(size as i64)
+        {
+            if row_primary_color != primary_color {
+                use sea_orm::sea_query::Expr;
+                media_cover_art::Entity::update_many()
+                    .col_expr(
+                        media_cover_art::Column::PrimaryColor,
+                        Expr::value(primary_color),
+                    )
+                    .filter(media_cover_art::Column::Id.eq(row_id))
+                    .exec(tx)
+                    .await?;
+            }
+            return Ok(row_id);
+        }
+        let existing_binary: Option<Vec<u8>> = media_cover_art::Entity::find_by_id(row_id)
+            .select_only()
+            .column(media_cover_art::Column::Binary)
+            .into_tuple()
+            .one(tx)
+            .await?;
+        let row_binary = existing_binary.unwrap_or_default();
+        if row_binary != body {
             ensure!(
-                verify_body(id, digest, size, &row.binary).is_err(),
+                verify_body(id, digest, size, &row_binary).is_err(),
                 "artwork identity collision"
             );
         }
-        if row.binary != body
-            || row.primary_color != primary_color
-            || !row.local_available
-            || row.content_hash.as_deref() != Some(digest)
-            || row.content_size != Some(size as i64)
-        {
-            use sea_orm::sea_query::Expr;
-            media_cover_art::Entity::update_many()
-                .col_expr(media_cover_art::Column::Binary, Expr::value(body))
-                .col_expr(
-                    media_cover_art::Column::ContentHash,
-                    Expr::value(Some(digest.to_owned())),
-                )
-                .col_expr(
-                    media_cover_art::Column::ContentSize,
-                    Expr::value(Some(size as i64)),
-                )
-                .col_expr(media_cover_art::Column::LocalAvailable, Expr::value(true))
-                .col_expr(
-                    media_cover_art::Column::PrimaryColor,
-                    Expr::value(primary_color),
-                )
-                .filter(media_cover_art::Column::Id.eq(row.id))
-                .exec(tx)
-                .await?;
-        }
-        return Ok(row.id);
+        use sea_orm::sea_query::Expr;
+        media_cover_art::Entity::update_many()
+            .col_expr(media_cover_art::Column::Binary, Expr::value(body))
+            .col_expr(
+                media_cover_art::Column::ContentHash,
+                Expr::value(Some(digest.to_owned())),
+            )
+            .col_expr(
+                media_cover_art::Column::ContentSize,
+                Expr::value(Some(size as i64)),
+            )
+            .col_expr(media_cover_art::Column::LocalAvailable, Expr::value(true))
+            .col_expr(
+                media_cover_art::Column::PrimaryColor,
+                Expr::value(primary_color),
+            )
+            .filter(media_cover_art::Column::Id.eq(row_id))
+            .exec(tx)
+            .await?;
+        return Ok(row_id);
     }
     Ok(
         media_cover_art::Entity::insert(media_cover_art::ActiveModel {

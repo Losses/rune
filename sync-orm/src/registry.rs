@@ -100,9 +100,32 @@ macro_rules! row_registry {
                         .exists(db).await),+
                 }
             }
+            async fn existing_source_uuids_on<C: sea_orm::ConnectionTrait>(
+                db: &C,
+                collection: &$collection,
+                ids: &[uuid::Uuid],
+            ) -> Result<std::collections::HashSet<String>, sea_orm::DbErr> {
+                use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+                let mut present = std::collections::HashSet::with_capacity(ids.len());
+                for chunk in ids.chunks(500) {
+                    let uuid_strings: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+                    let found: Vec<String> = match collection {
+                        $($collection::$variant => <$entity>::find()
+                            .select_only()
+                            .column(<$mapping as $crate::row_policy::RowMapping<$entity>>::uuid_column())
+                            .filter(<$mapping as $crate::row_policy::RowMapping<$entity>>::uuid_column().is_in(uuid_strings))
+                            .filter(<$mapping as $crate::row_policy::RowMapping<$entity>>::source_filter())
+                            .into_tuple()
+                            .all(db)
+                            .await?),+
+                    };
+                    present.extend(found);
+                }
+                Ok(present)
+            }
             pub async fn missing_references_on<C: sea_orm::ConnectionTrait>(db: &C, value: &$payload, max_reads: u32) -> Result<Vec<sync::protocol::ObjectKey<Self>>, sea_orm::DbErr> {
                 use sync::protocol::SyncModel;
-                use std::collections::BTreeSet;
+                use std::collections::{BTreeMap, BTreeSet};
                 let mut keys = BTreeSet::new();
                 for (tag, id) in Self::references(value) {
                     let collection = Self::collection_from_tag(tag).ok_or_else(|| sea_orm::DbErr::Custom("unknown reference target".into()))?;
@@ -110,8 +133,19 @@ macro_rules! row_registry {
                     keys.insert(sync::protocol::ObjectKey::<Self> { collection, id });
                 }
                 if keys.len() as u64 > u64::from(max_reads) { return Err(sea_orm::DbErr::Custom("reference read budget exceeded".into())); }
+                let mut by_collection: BTreeMap<$collection, Vec<uuid::Uuid>> = BTreeMap::new();
+                for key in keys {
+                    by_collection.entry(key.collection).or_default().push(key.id);
+                }
                 let mut missing = Vec::new();
-                for key in keys { if !Self::contains_source_on(db, &key).await? { missing.push(key); } }
+                for (collection, ids) in by_collection {
+                    let present = Self::existing_source_uuids_on(db, &collection, &ids).await?;
+                    for id in ids {
+                        if !present.contains(&id.to_string()) {
+                            missing.push(sync::protocol::ObjectKey::<Self> { collection, id });
+                        }
+                    }
+                }
                 Ok(missing)
             }
             /// Check static registration before opening a store.
