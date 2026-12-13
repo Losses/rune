@@ -409,6 +409,7 @@ mod tests {
     use crate::scene::inputs::MusicValues;
     use crate::scene::rv::{FrameInfo, LookInfo, ShotInfo, v2, v4};
 
+    #[allow(clippy::too_many_arguments)]
     fn make_ctx<'a>(
         music: &'a MusicValues,
         inputs: &'a [f32],
