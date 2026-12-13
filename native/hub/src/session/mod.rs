@@ -69,7 +69,8 @@ use crate::{
     server::PairedAudioResolver,
     service::ServiceBinding,
     utils::{
-        Broadcaster, library_item_metadata, playback_implementation_for_item,
+        Broadcaster, library_item_metadata, library_items_metadata,
+        playback_implementation_for_item,
         player::{
             metadata_summary_to_scrobbling_track, update_media_controls_metadata,
             update_media_controls_progress,
@@ -2645,6 +2646,7 @@ async fn send_playlist(
 
     let dispatcher = PlayingItemActionDispatcher::new();
     let mut metadata = HashMap::<PlayingItem, PlayingItemMetadataSummary>::new();
+    let mut uncached_library_items = Vec::new();
     for entry in &playlist.items {
         let PlayingItem::LibraryTrack { library_id, track } = &entry.item else {
             continue;
@@ -2657,8 +2659,13 @@ async fn send_playlist(
             }
             continue;
         }
-        if let Ok((summary, _)) = library_item_metadata(node, &entry.item, false).await {
-            metadata.insert(entry.item.clone(), summary);
+        uncached_library_items.push(entry.item.clone());
+    }
+    if !uncached_library_items.is_empty() {
+        for (item, (summary, _)) in
+            library_items_metadata(node, &uncached_library_items, false).await
+        {
+            metadata.insert(item, summary);
         }
     }
 

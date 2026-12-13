@@ -2931,6 +2931,45 @@ pub(crate) async fn library_item_metadata(
         .await
 }
 
+fn group_unique_library_items(items: &[PlayingItem]) -> HashMap<Uuid, Vec<PlayingItem>> {
+    let mut grouped: HashMap<Uuid, Vec<PlayingItem>> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let PlayingItem::LibraryTrack { library_id, .. } = item else {
+            continue;
+        };
+        if seen.insert(item.clone()) {
+            grouped.entry(*library_id).or_default().push(item.clone());
+        }
+    }
+    grouped
+}
+
+pub(crate) async fn library_items_metadata(
+    node: &NodeContext,
+    items: &[PlayingItem],
+    with_cover: bool,
+) -> HashMap<PlayingItem, (PlayingItemMetadataSummary, Option<String>)> {
+    let grouped = group_unique_library_items(items);
+    let total_unique = grouped.values().map(Vec::len).sum();
+    let mut result = HashMap::with_capacity(total_unique);
+    for (library_id, lib_items) in grouped {
+        let Ok(library) = node.library_pool.acquire(library_id).await else {
+            continue;
+        };
+        let Ok(implementation) = playback_implementation_for_library(node, &library).await else {
+            continue;
+        };
+        if let Ok(entries) = implementation
+            .items_metadata(&lib_items, with_cover, &library)
+            .await
+        {
+            result.extend(entries);
+        }
+    }
+    result
+}
+
 pub(crate) async fn record_library_item_played(
     node: &NodeContext,
     item: &PlayingItem,
@@ -3798,6 +3837,42 @@ mod opendal_share_data_detection_tests {
             ),
             Err(RegisterLibraryFailureKind::OpenDalUnreachable),
         );
+    }
+}
+
+#[cfg(test)]
+mod library_items_metadata_tests {
+    use super::{PlayingItem, group_unique_library_items};
+    use uuid::Uuid;
+
+    #[test]
+    fn groups_unique_library_tracks_by_library_and_skips_independent_files() {
+        let lib_a = Uuid::new_v4();
+        let lib_b = Uuid::new_v4();
+        let track_a1 = PlayingItem::LibraryTrack {
+            library_id: lib_a,
+            track: "track-1".into(),
+        };
+        let track_a2 = PlayingItem::LibraryTrack {
+            library_id: lib_a,
+            track: "track-2".into(),
+        };
+        let track_b1 = PlayingItem::LibraryTrack {
+            library_id: lib_b,
+            track: "track-9".into(),
+        };
+        let items = vec![
+            track_a1.clone(),
+            PlayingItem::IndependentFile("/tmp/example.flac".into()),
+            track_b1.clone(),
+            track_a1.clone(),
+            track_a2.clone(),
+        ];
+
+        let grouped = group_unique_library_items(&items);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped.get(&lib_a), Some(&vec![track_a1, track_a2]));
+        assert_eq!(grouped.get(&lib_b), Some(&vec![track_b1]));
     }
 }
 

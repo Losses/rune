@@ -4,7 +4,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -23,7 +23,8 @@ use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use sync_orm::causal_store::CommitPermit;
 use tokio::{
     runtime::Handle,
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, RwLock, watch},
+    task,
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -185,6 +186,28 @@ impl Drop for LibraryHandle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RegistryFileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl RegistryFileStamp {
+    fn of(config_dir: &Path) -> Option<Self> {
+        let meta = fs::metadata(config_dir.join("libraries.json")).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+struct CachedRegistry {
+    stamp: Option<RegistryFileStamp>,
+    generation: u64,
+    registry: Arc<LibraryRegistry>,
+}
+
 /// One connection manager per node configuration, shared across library switches.
 pub struct LibraryPool {
     config_dir: PathBuf,
@@ -194,6 +217,9 @@ pub struct LibraryPool {
     idle_timeout: Duration,
     entries: Mutex<HashMap<Uuid, Entry>>,
     idle_notify: Arc<Notify>,
+    library_opened: Arc<Notify>,
+    registry_cache: Arc<RwLock<Option<CachedRegistry>>>,
+    registry_changes_tx: watch::Sender<u64>,
     shutdown: CancellationToken,
 }
 
@@ -297,6 +323,7 @@ impl LibraryPool {
             );
             return Ok(pool);
         }
+        let (registry_changes_tx, _) = watch::channel(0u64);
         let pool = Arc::new(Self {
             config_dir: config_dir.clone(),
             db_path,
@@ -305,6 +332,9 @@ impl LibraryPool {
             idle_timeout,
             entries: Mutex::new(HashMap::new()),
             idle_notify: Arc::new(Notify::new()),
+            library_opened: Arc::new(Notify::new()),
+            registry_cache: Arc::new(RwLock::new(None)),
+            registry_changes_tx,
             shutdown: CancellationToken::new(),
         });
         pools.insert(config_dir, Arc::downgrade(&pool));
@@ -367,10 +397,54 @@ impl LibraryPool {
         }
     }
 
+    /// Returns a cached snapshot of this node's `LibraryRegistry`, reloading it on a
+    /// blocking worker thread only when `libraries.json` changes or `invalidate_registry()`
+    /// has been called.
+    pub async fn registry(&self) -> Result<Arc<LibraryRegistry>> {
+        let generation = *self.registry_changes_tx.borrow();
+        let stamp = RegistryFileStamp::of(&self.config_dir);
+        if let Some(cached) = self.registry_cache.read().await.as_ref()
+            && cached.generation == generation
+            && cached.stamp == stamp
+        {
+            return Ok(Arc::clone(&cached.registry));
+        }
+        let config_dir = self.config_dir.clone();
+        let loaded = task::spawn_blocking(move || LibraryRegistry::load(&config_dir))
+            .await
+            .context("Library registry loader task failed")??;
+        let registry = Arc::new(loaded);
+        *self.registry_cache.write().await = Some(CachedRegistry {
+            stamp,
+            generation,
+            registry: Arc::clone(&registry),
+        });
+        Ok(registry)
+    }
+
+    /// Marks the cached `LibraryRegistry` stale and notifies background watchers.
+    pub fn invalidate_registry(&self) {
+        self.registry_changes_tx.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    /// Subscribes to registry invalidation notifications.
+    pub fn subscribe_registry_changes(&self) -> watch::Receiver<u64> {
+        self.registry_changes_tx.subscribe()
+    }
+
+    /// Notifier woken whenever a library connection is opened in this pool.
+    pub fn library_opened_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.library_opened)
+    }
+
     /// The libraries this node serves: every catalog in the registry, and any library
     /// registered by the UI.
     pub async fn served_library_ids(&self) -> Result<Vec<Uuid>> {
-        let mut ids: Vec<_> = LibraryRegistry::load(&self.config_dir)?
+        let mut ids: Vec<_> = self
+            .registry()
+            .await?
             .catalogs()
             .filter_map(LibraryRecord::catalog_library_id)
             .collect();
@@ -445,10 +519,7 @@ impl LibraryPool {
                 .await
                 .map(Some);
         }
-        let descriptor = LibraryRegistry::load(&self.config_dir)?
-            .catalog(library_id)
-            .ok()
-            .cloned();
+        let descriptor = self.registry().await?.catalog(library_id).ok().cloned();
         let Some(descriptor) = descriptor else {
             return Ok(None);
         };
@@ -498,7 +569,9 @@ impl LibraryPool {
 
     /// Acquire a library for a WebSocket request with request-boundary errors.
     pub async fn acquire_for_request(self: &Arc<Self>, library_id: Uuid) -> Result<LibraryHandle> {
-        let descriptor = LibraryRegistry::load(&self.config_dir)
+        let descriptor = self
+            .registry()
+            .await
             .context("Could not read the library registry")?
             .catalog(library_id)
             .ok()
@@ -536,9 +609,7 @@ impl LibraryPool {
         }
         let descriptor = match descriptor {
             Some(descriptor) => descriptor,
-            None => LibraryRegistry::load(&self.config_dir)?
-                .catalog(library_id)?
-                .clone(),
+            None => self.registry().await?.catalog(library_id)?.clone(),
         };
         ensure!(
             descriptor.access_level() != Some(LibraryAccess::NotShared),
@@ -680,6 +751,7 @@ impl LibraryPool {
         };
         let handle = self.handle_with_use(&entry, library_use);
         entries.insert(library_id, entry);
+        self.library_opened.notify_waiters();
         Ok(handle)
     }
 
@@ -699,7 +771,9 @@ impl LibraryPool {
     /// the UI gets storage under the path it opened (a portable library on a
     /// drive mounted elsewhere). Holders of the old handle keep it until dropped.
     async fn forget_moved(&self, library_id: Uuid) -> Result<()> {
-        let registered = LibraryRegistry::load(&self.config_dir)
+        let registered = self
+            .registry()
+            .await
             .ok()
             .and_then(|registry| registry.catalog(library_id).ok().cloned());
         let Some(descriptor) = registered else {
@@ -741,6 +815,7 @@ impl LibraryPool {
         };
         let handle = self.handle(&entry);
         entries.insert(id, entry);
+        self.library_opened.notify_waiters();
         Ok(handle)
     }
 
@@ -1543,6 +1618,25 @@ mod tests {
         tokio_time::timeout(TEST_DEADLINE, closing).await???;
         let reopened = tokio_time::timeout(TEST_DEADLINE, reopening).await???;
         assert_eq!(reopened.library_id, id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registry_cache_reuses_loaded_registry_and_reloads_on_invalidation() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let mut changes = f.pool.subscribe_registry_changes();
+        let initial_gen = *changes.borrow();
+
+        let first = f.pool.registry().await?;
+        let second = f.pool.registry().await?;
+        assert!(Arc::ptr_eq(&first, &second));
+
+        f.pool.invalidate_registry();
+        tokio_time::timeout(TEST_DEADLINE, changes.changed()).await??;
+        assert_eq!(*changes.borrow(), initial_gen + 1);
+
+        let reloaded = f.pool.registry().await?;
+        assert!(!Arc::ptr_eq(&first, &reloaded));
         Ok(())
     }
 }

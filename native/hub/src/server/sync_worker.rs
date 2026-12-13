@@ -86,7 +86,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task;
 use tokio::time as tokio_time;
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::Instant;
 use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync as tokio_util_sync;
 use tokio_util::sync::CancellationToken;
@@ -95,6 +95,10 @@ use uuid::Uuid;
 const PEER_CONCURRENCY: usize = 4;
 const PEER_RETRY_START: Duration = Duration::from_secs(1);
 const PEER_RETRY_CAP: Duration = Duration::from_secs(30);
+const PEER_ACTIVE_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
+const PEER_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(60);
+const SHARE_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
+const METADATA_IDLE_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
 const TOKEN_SAFETY_MARGIN: Duration = Duration::from_secs(30);
 const SHARE_RETRY_START: Duration = Duration::from_secs(1);
 const SHARE_RETRY_CAP: Duration = Duration::from_secs(30);
@@ -374,6 +378,67 @@ impl SyncTokenStore {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PeerHttpProfile {
+    Sync,
+    RemoteFile,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PeerHttpClientPool {
+    clients: Arc<StdMutex<HashMap<(String, PeerHttpProfile), reqwest::Client>>>,
+}
+
+impl PeerHttpClientPool {
+    pub(crate) fn get_or_create(
+        &self,
+        fingerprint: &str,
+        profile: PeerHttpProfile,
+        validator: client::CertValidator,
+    ) -> Result<reqwest::Client> {
+        let key = (fingerprint.to_owned(), profile);
+        if let Some(existing) = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let mut builder = Client::builder()
+            .use_preconfigured_tls(tls_config(validator, fingerprint))
+            .tcp_nodelay(true)
+            .redirect(Policy::none());
+        if profile == PeerHttpProfile::Sync {
+            builder = builder
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(30));
+        }
+        let client = builder.build()?;
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(clients.entry(key).or_insert(client).clone())
+    }
+
+    pub(crate) fn remove_peer(&self, fingerprint: &str) {
+        self.clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(peer, _), _| peer != fingerprint);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PeerEndpoint {
     pub fingerprint: String,
@@ -628,7 +693,10 @@ async fn share_library_pass(
         Some(registry) => registry
             .catalog(id)
             .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_))),
-        None => LibraryRegistry::load(Path::new(global.config_path.as_str()))
+        None => global
+            .library_pool
+            .registry()
+            .await
             .map_err(|_| ShareSyncFailure::StoreUnavailable)?
             .catalog(id)
             .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_))),
@@ -744,11 +812,13 @@ async fn run_share_worker(
     factory: Arc<dyn ShareStoreFactory>,
     timers: ShareWorkerTimers,
 ) {
-    let Some(requests) = global
-        .upgrade()
-        .map(|global| global.share_sync_requests.receiver.clone())
-    else {
-        return;
+    let (requests, mut registry_changes, library_opened) = match global.upgrade() {
+        Some(global) => (
+            global.share_sync_requests.receiver.clone(),
+            global.library_pool.subscribe_registry_changes(),
+            global.library_pool.library_opened_notify(),
+        ),
+        None => return,
     };
     // Held for as long as this worker runs: a restarted worker takes the queue over only when
     // this one has ended.
@@ -757,23 +827,48 @@ async fn run_share_worker(
         requests = requests.lock_owned() => requests,
     };
     let mut state = ShareWorkerState::default();
-    let mut interval = tokio_time::interval(timers.tick);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut first_pass = true;
+    let mut idle = false;
     loop {
         // Manual and scheduled passes are both run from this loop, one at a time, so they
         // never work on the same library at once.
-        let request = tokio::select! {
-            // A stop wins over a request that is ready at the same moment, so the worker
-            // never starts opening a library for a pass it is about to abandon. A request
-            // comes before the tick: when passes take longer than a tick, a tick is always
-            // ready, and a request behind it would never be taken.
-            biased;
-            _ = cancel.cancelled() => {
-                flush_share_worker(&global, &state.sessions, &notify).await;
-                return;
-            },
-            Some(request) = requests.recv() => Some(request),
-            _ = interval.tick() => None,
+        let request = if first_pass {
+            first_pass = false;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    flush_share_worker(&global, &state.sessions, &notify).await;
+                    return;
+                }
+                Some(request) = requests.recv() => Some(request),
+                _ = std_future::ready(()) => None,
+            }
+        } else {
+            let wait = if idle {
+                SHARE_IDLE_SAFETY_INTERVAL
+            } else {
+                timers.tick
+            };
+            tokio::select! {
+                // A stop wins over a request that is ready at the same moment, so the worker
+                // never starts opening a library for a pass it is about to abandon. A request
+                // comes before the timer: when passes take longer than a tick, a timer is
+                // always ready, and a request behind it would never be taken.
+                biased;
+                _ = cancel.cancelled() => {
+                    flush_share_worker(&global, &state.sessions, &notify).await;
+                    return;
+                }
+                Some(request) = requests.recv() => Some(request),
+                changed = registry_changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    None
+                }
+                _ = library_opened.notified(), if idle => None,
+                _ = tokio_time::sleep(wait) => None,
+            }
         };
         let Some(global) = global.upgrade() else {
             return;
@@ -808,10 +903,11 @@ async fn run_share_worker(
             let _ = reply.send(answer);
             continue;
         }
-        let registry = match LibraryRegistry::load(Path::new(global.config_path.as_str())) {
+        let registry = match global.library_pool.registry().await {
             Ok(registry) => registry,
             Err(error) => {
                 log::warn!("Could not discover share libraries: {error:#}");
+                idle = false;
                 continue;
             }
         };
@@ -827,7 +923,14 @@ async fn run_share_worker(
         // State is kept for every served library, not only the scheduled ones, so that
         // switching automatic sync off does not drop open store sessions.
         state.retain(&served);
-        for id in scheduled_share_libraries(&global, served).await {
+        let scheduled = scheduled_share_libraries(&global, served).await;
+        let has_share_library = scheduled.iter().any(|id| {
+            registry
+                .catalog(*id)
+                .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_)))
+        });
+        idle = !has_share_library;
+        for id in scheduled {
             if state.in_backoff(id) {
                 continue;
             }
@@ -965,15 +1068,43 @@ async fn device_sync_libraries(global: &NodeContext) -> Option<Vec<Uuid>> {
 }
 
 async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::CancellationToken) {
+    let (mut registry_changes, library_opened) = match global.upgrade() {
+        Some(global) => (
+            global.library_pool.subscribe_registry_changes(),
+            global.library_pool.library_opened_notify(),
+        ),
+        None => return,
+    };
     let mut maintenance = HashMap::<Uuid, Maintenance>::new();
     let mut integrity = HashMap::<Uuid, BodyIntegritySweep>::new();
-    let mut interval = tokio_time::interval(Duration::from_secs(30));
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // Full-body verification is a backstop behind the cheap identity check, so it
     // rotates slowly instead of reading every library's artwork on every tick.
     let mut ticks_until_sweep = 2u32;
+    let mut first_pass = true;
+    let mut had_open = true;
     loop {
-        tokio::select! { _ = cancel.cancelled() => return, _ = interval.tick() => () }
+        if first_pass {
+            first_pass = false;
+            if cancel.is_cancelled() {
+                return;
+            }
+        } else {
+            let wait = if had_open {
+                Duration::from_secs(30)
+            } else {
+                METADATA_IDLE_SAFETY_INTERVAL
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = registry_changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = library_opened.notified(), if !had_open => {}
+                _ = tokio_time::sleep(wait) => {}
+            }
+        }
         ticks_until_sweep = ticks_until_sweep.saturating_sub(1);
         let sweep_due = ticks_until_sweep == 0;
         if sweep_due {
@@ -983,11 +1114,13 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
             return;
         };
         let Some(ids) = served_libraries(&global).await else {
+            had_open = false;
             continue;
         };
         // Kept for every served library, so that a library closing does not reset its pass.
         maintenance.retain(|id, _| ids.contains(id));
         integrity.retain(|id, _| ids.contains(id));
+        let mut any_open = false;
         for id in ids {
             // Maintenance alone is no reason to open a library, or to keep one open.
             let library = tokio::select! {
@@ -997,6 +1130,7 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
             let Some(library) = library else {
                 continue;
             };
+            any_open = true;
             let state = maintenance.entry(id).or_default();
             let mut worked = true;
             let mut did_work = false;
@@ -1050,6 +1184,7 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
                 }
             }
         }
+        had_open = any_open;
     }
 }
 
@@ -1080,19 +1215,34 @@ async fn verify_managed_audio(
     notify: Arc<dyn Fn() + Send + Sync>,
     cancel: tokio_util_sync::CancellationToken,
 ) {
+    let (mut registry_changes, library_opened) = match global.upgrade() {
+        Some(global) => (
+            global.library_pool.subscribe_registry_changes(),
+            global.library_pool.library_opened_notify(),
+        ),
+        None => return,
+    };
     let mut verifiers = HashMap::<Uuid, ManagedAudioVerifier>::new();
     let mut cooldown_until = HashMap::<Uuid, Instant>::new();
     let mut next_delay = MANAGED_AUDIO_ACTIVE_POLL;
+    let mut idle_wait = false;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return,
+            changed = registry_changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = library_opened.notified(), if idle_wait => {}
             _ = tokio_time::sleep(next_delay) => {}
         }
         let Some(global) = global.upgrade() else {
             return;
         };
         let Some(ids) = served_libraries(&global).await else {
-            next_delay = MANAGED_AUDIO_IDLE_POLL;
+            next_delay = MANAGED_AUDIO_CYCLE_COOLDOWN;
+            idle_wait = true;
             continue;
         };
         // Kept for every served library, so that a library closing does not reset its pass.
@@ -1100,11 +1250,13 @@ async fn verify_managed_audio(
         cooldown_until.retain(|id, _| ids.contains(id));
         let now = Instant::now();
         let mut any_active = false;
+        let mut any_open = false;
         for id in ids {
             if cooldown_until
                 .get(&id)
                 .is_some_and(|deadline| *deadline > now)
             {
+                any_open = true;
                 continue;
             }
             let result = async {
@@ -1133,6 +1285,7 @@ async fn verify_managed_audio(
             };
             match result {
                 Ok(Some(step)) => {
+                    any_open = true;
                     if step.cycle_complete {
                         cooldown_until.insert(id, Instant::now() + MANAGED_AUDIO_CYCLE_COOLDOWN);
                     } else {
@@ -1141,15 +1294,26 @@ async fn verify_managed_audio(
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    any_open = true;
                     log::warn!("Managed audio verification failed: {error:#}");
                 }
             }
         }
-        next_delay = if any_active {
-            MANAGED_AUDIO_ACTIVE_POLL
+        if any_active {
+            next_delay = MANAGED_AUDIO_ACTIVE_POLL;
+            idle_wait = false;
+        } else if !any_open {
+            next_delay = MANAGED_AUDIO_CYCLE_COOLDOWN;
+            idle_wait = true;
         } else {
-            MANAGED_AUDIO_IDLE_POLL
-        };
+            let now = Instant::now();
+            next_delay = cooldown_until
+                .values()
+                .filter_map(|deadline| deadline.checked_duration_since(now))
+                .min()
+                .unwrap_or(MANAGED_AUDIO_IDLE_POLL);
+            idle_wait = true;
+        }
     }
 }
 
@@ -1402,12 +1566,42 @@ async fn run_loop(
             (key, Duration::from_secs(30), true)
         }
     };
-    schedule_peers(
+    let wake = Arc::new(tokio_sync::Notify::new());
+    let wake_task = if let Some(node) = global.upgrade() {
+        let mut registry_changes = node.library_pool.subscribe_registry_changes();
+        let mut permission_changes = node.permission_manager.read().await.changes();
+        let mut policy_changes = node.access_policy.changes();
+        let wake = Arc::clone(&wake);
+        let cancel = cancel.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    res = registry_changes.changed() => {
+                        if res.is_err() { return; }
+                        wake.notify_one();
+                    }
+                    res = permission_changes.changed() => {
+                        if res.is_err() { return; }
+                        wake.notify_one();
+                    }
+                    res = policy_changes.changed() => {
+                        if res.is_err() { return; }
+                        wake.notify_one();
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    schedule_peers_with_wake(
         discover,
         work,
         |(id, hosts)| (hosts[0].fingerprint.clone(), *id),
         if metadata { PEER_CONCURRENCY } else { 1 },
         cancel.clone(),
+        Some(wake),
         || async {
             if metadata {
                 let Some(global) = global.upgrade() else {
@@ -1427,6 +1621,9 @@ async fn run_loop(
         },
     )
     .await;
+    if let Some(handle) = wake_task {
+        handle.abort();
+    }
     if let Some(global) = global.upgrade() {
         for key in retrying.lock().unwrap().drain() {
             publish_peer_metadata_status(&global, &key, false);
@@ -1437,6 +1634,7 @@ async fn run_loop(
 type PeerWorkResult<Q> = (Q, Duration, bool);
 type PeerTaskResult<Q> = (Q, Result<PeerWorkResult<Q>, Aborted>);
 
+#[cfg(test)]
 async fn schedule_peers<P, Q, D, DF, W, WF, K, C, CF>(
     discover: D,
     work: W,
@@ -1454,41 +1652,86 @@ async fn schedule_peers<P, Q, D, DF, W, WF, K, C, CF>(
     C: Fn() -> CF,
     CF: Future<Output = ()>,
 {
+    schedule_peers_with_wake(discover, work, key, limit, cancel, None, cleanup).await;
+}
+
+async fn schedule_peers_with_wake<P, Q, D, DF, W, WF, K, C, CF>(
+    discover: D,
+    work: W,
+    key: K,
+    limit: usize,
+    cancel: tokio_util_sync::CancellationToken,
+    wake: Option<Arc<tokio_sync::Notify>>,
+    cleanup: C,
+) where
+    D: Fn() -> DF,
+    DF: Future<Output = Option<Vec<P>>>,
+    W: Fn(P) -> WF,
+    WF: Future<Output = PeerWorkResult<Q>> + Send + 'static,
+    K: Fn(&P) -> Q,
+    Q: Clone + Eq + Hash + Send + 'static,
+    C: Fn() -> CF,
+    CF: Future<Output = ()>,
+{
     let mut due = HashMap::<Q, Instant>::new();
     let mut backoff = HashMap::<Q, PeerFailureBackoff>::new();
     let mut running = HashMap::<Q, AbortHandle>::new();
     // Discovery and cleanup may await locks held by an in-flight peer pass.
     let mut tasks: JoinSet<PeerTaskResult<Q>> = JoinSet::new();
-    let mut tick = tokio_time::interval(Duration::from_secs(5));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut next_due = None;
+    let mut next_due: Option<Instant> = None;
+    let mut first_pass = true;
+    let mut has_peers = false;
+    let mut discovery_failed = false;
     loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
+        let mut should_cleanup = first_pass;
+        if first_pass {
+            first_pass = false;
+            if cancel.is_cancelled() {
                 tasks.shutdown().await;
                 return;
-            },
-            _ = tick.tick() => {},
-            _ = async { match next_due { Some(deadline) => tokio_time::sleep_until(deadline).await, None => std_future::pending().await } } => {},
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                let (key, result) = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        log::error!("Background peer task failed: {error}");
-                        tasks.shutdown().await;
-                        return;
+            }
+        } else {
+            let sleep_deadline = if has_peers || !tasks.is_empty() || discovery_failed {
+                let safety = Instant::now() + PEER_ACTIVE_DISCOVERY_INTERVAL;
+                next_due.map_or(safety, |deadline| deadline.min(safety))
+            } else {
+                Instant::now() + PEER_IDLE_SAFETY_INTERVAL
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    tasks.shutdown().await;
+                    return;
+                },
+                _ = tokio_time::sleep_until(sleep_deadline) => {},
+                _ = async {
+                    match &wake {
+                        Some(notify) => notify.notified().await,
+                        None => std_future::pending().await,
                     }
-                };
-                running.remove(&key);
-                if let Ok((key, wait, failed)) = result {
-                    let policy = backoff.entry(key.clone()).or_default();
-                    let wait = if failed {
-                        policy.next_failure_delay()
-                    } else {
-                        policy.reset();
-                        wait
+                } => {
+                    should_cleanup = true;
+                },
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                    should_cleanup = true;
+                    let (key, result) = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            log::error!("Background peer task failed: {error}");
+                            tasks.shutdown().await;
+                            return;
+                        }
                     };
-                    due.insert(key, Instant::now() + wait);
+                    running.remove(&key);
+                    if let Ok((key, wait, failed)) = result {
+                        let policy = backoff.entry(key.clone()).or_default();
+                        let wait = if failed {
+                            policy.next_failure_delay()
+                        } else {
+                            policy.reset();
+                            wait
+                        };
+                        due.insert(key, Instant::now() + wait);
+                    }
                 }
             }
         }
@@ -1502,9 +1745,12 @@ async fn schedule_peers<P, Q, D, DF, W, WF, K, C, CF>(
         let Some(peers) = peers else {
             // A failed discovery does not invalidate the previous snapshot.
             next_due = None;
+            discovery_failed = true;
             continue;
         };
+        discovery_failed = false;
         let eligible: HashSet<_> = peers.iter().map(&key).collect();
+        has_peers = !eligible.is_empty();
         due.retain(|fingerprint, _| eligible.contains(fingerprint));
         backoff.retain(|fingerprint, _| eligible.contains(fingerprint));
         for (key, handle) in &running {
@@ -1542,7 +1788,9 @@ async fn schedule_peers<P, Q, D, DF, W, WF, K, C, CF>(
         } else {
             None
         };
-        cleanup().await;
+        if should_cleanup {
+            cleanup().await;
+        }
     }
 }
 
@@ -2145,18 +2393,15 @@ pub(super) async fn authenticated_client(
         }),
         "peer endpoint is not trusted"
     );
-    let tls = tls_config(validator, fingerprint);
     let base = peer_base(host, peer_port)?;
-    let client = Client::builder()
-        .use_preconfigured_tls(tls)
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .redirect(Policy::none())
-        .build()?;
+    let pooled_client = global.peer_http_clients.get_or_create(
+        fingerprint,
+        PeerHttpProfile::Sync,
+        validator.clone(),
+    )?;
     let token = obtain_or_reuse_token(
         &global.sync_tokens,
-        &client,
+        &pooled_client,
         &base,
         own,
         private_key,
@@ -2165,7 +2410,6 @@ pub(super) async fn authenticated_client(
     .await?;
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
-    let validator = global.cert_validator.read().await.clone();
     let client = Client::builder()
         .use_preconfigured_tls(tls_config(validator, fingerprint))
         .tcp_nodelay(true)
@@ -2177,8 +2421,8 @@ pub(super) async fn authenticated_client(
     Ok((base, client))
 }
 
-/// Send one authenticated peer request, renewing a cached token once if the
-/// peer no longer recognizes it.
+/// Send one authenticated peer request using the pooled peer HTTP client and
+/// per-request bearer authorization, renewing a cached token once on 401.
 pub(super) async fn send_authenticated_request<F>(
     global: &NodeContext,
     own: &str,
@@ -2191,17 +2435,49 @@ pub(super) async fn send_authenticated_request<F>(
 where
     F: Fn(&str, &reqwest::Client) -> reqwest::RequestBuilder,
 {
-    let (base, client) =
-        authenticated_client(global, own, private_key, fingerprint, host, peer_port).await?;
-    let response = request(&base, &client).send().await?;
+    let validator = global.cert_validator.read().await.clone();
+    let trusted = validator.get_hosts_for_fingerprint(fingerprint).await;
+    ensure!(
+        trusted.iter().any(|candidate| {
+            candidate
+                .parse::<DeviceAddress>()
+                .is_ok_and(|address| address.host() == host && address.port() == peer_port)
+        }),
+        "peer endpoint is not trusted"
+    );
+    let base = peer_base(host, peer_port)?;
+    let client =
+        global
+            .peer_http_clients
+            .get_or_create(fingerprint, PeerHttpProfile::Sync, validator)?;
+    let token = obtain_or_reuse_token(
+        &global.sync_tokens,
+        &client,
+        &base,
+        own,
+        private_key,
+        fingerprint,
+    )
+    .await?;
+    let response = request(&base, &client).bearer_auth(&token).send().await?;
     if response.status() != ReqwestStatusCode::UNAUTHORIZED {
         return Ok(response);
     }
 
     invalidate_sync_token(global, fingerprint, host, peer_port)?;
-    let (base, client) =
-        authenticated_client(global, own, private_key, fingerprint, host, peer_port).await?;
-    Ok(request(&base, &client).send().await?)
+    let refreshed = obtain_or_reuse_token(
+        &global.sync_tokens,
+        &client,
+        &base,
+        own,
+        private_key,
+        fingerprint,
+    )
+    .await?;
+    Ok(request(&base, &client)
+        .bearer_auth(&refreshed)
+        .send()
+        .await?)
 }
 
 pub(crate) async fn obtain_or_reuse_token(
@@ -2221,6 +2497,33 @@ pub(crate) async fn obtain_or_reuse_token(
                 Some(token) => token,
                 None => {
                     let token = obtain_token(client, base, own, private_key, fingerprint).await?;
+                    store.insert(fingerprint, base, token.clone());
+                    token
+                }
+            }
+        }
+    };
+    Ok(token)
+}
+
+pub(crate) async fn obtain_or_reuse_token_with_key(
+    store: &SyncTokenStore,
+    client: &reqwest::Client,
+    base: &str,
+    own: &str,
+    private_key: &RsaPrivateKey,
+    fingerprint: &str,
+) -> Result<String> {
+    let token = match store.get(fingerprint, base) {
+        Some(token) => token,
+        None => {
+            let lock = store.authorization_lock(fingerprint, base);
+            let _authorization = lock.lock().await;
+            match store.get(fingerprint, base) {
+                Some(token) => token,
+                None => {
+                    let token =
+                        obtain_token_with_key(client, base, own, private_key, fingerprint).await?;
                     store.insert(fingerprint, base, token.clone());
                     token
                 }
@@ -2254,9 +2557,20 @@ pub(crate) async fn obtain_token(
     private_key: &str,
     fingerprint: &str,
 ) -> Result<String> {
+    let private = RsaPrivateKey::from_pkcs8_pem(private_key)?;
+    obtain_token_with_key(client, base, own, &private, fingerprint).await
+}
+
+pub(crate) async fn obtain_token_with_key(
+    client: &reqwest::Client,
+    base: &str,
+    own: &str,
+    private: &RsaPrivateKey,
+    fingerprint: &str,
+) -> Result<String> {
     let mut retries = 0;
     loop {
-        match obtain_token_once(client, base, own, private_key, fingerprint).await {
+        match obtain_token_once(client, base, own, private, fingerprint).await {
             Ok(token) => return Ok(token),
             Err(error) if is_too_many_requests(&error) && retries < 2 => {
                 retries += 1;
@@ -2271,7 +2585,7 @@ async fn obtain_token_once(
     client: &reqwest::Client,
     base: &str,
     own: &str,
-    private_key: &str,
+    private: &RsaPrivateKey,
     fingerprint: &str,
 ) -> Result<String> {
     let challenge: Challenge =
@@ -2280,7 +2594,6 @@ async fn obtain_token_once(
         challenge.server_fingerprint == fingerprint,
         "peer identity mismatch"
     );
-    let private = RsaPrivateKey::from_pkcs8_pem(private_key)?;
     let digest = Sha256::digest(message(fingerprint, &challenge.nonce));
     let signature = private.sign_with_rng(&mut OsRng, Pss::new::<Sha256>(), &digest)?;
     let token: Token = bounded_json(
@@ -2948,6 +3261,88 @@ mod tests {
         assert!(outbound_eligible(Some(UserStatus::Approved)));
         assert!(!outbound_eligible(Some(UserStatus::Blocked)));
         assert!(!outbound_eligible(Some(UserStatus::Pending)));
+    }
+
+    #[tokio::test]
+    async fn schedule_peers_with_wake_stays_idle_and_wakes_immediately_on_notify() {
+        let cancel = CancellationToken::new();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let cleanup_calls = Arc::new(AtomicUsize::new(0));
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+        let discovered_after_wake = Arc::new(tokio::sync::Notify::new());
+
+        let cleanup_counter = cleanup_calls.clone();
+        let discover_counter = discover_calls.clone();
+        let wake_signal = discovered_after_wake.clone();
+        let scheduler = tokio::spawn(schedule_peers_with_wake(
+            move || {
+                let discover_counter = discover_counter.clone();
+                let wake_signal = wake_signal.clone();
+                async move {
+                    let count = discover_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count >= 2 {
+                        wake_signal.notify_one();
+                    }
+                    Some(Vec::<String>::new())
+                }
+            },
+            |peer: String| async move { (peer, Duration::from_secs(60), true) },
+            |peer: &String| peer.clone(),
+            2,
+            cancel.clone(),
+            Some(wake.clone()),
+            move || {
+                let cleanup_counter = cleanup_counter.clone();
+                async move {
+                    cleanup_counter.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        ));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+
+        wake.notify_one();
+        tokio::time::timeout(TEST_DEADLINE, discovered_after_wake.notified())
+            .await
+            .expect("idle scheduler should wake immediately on notify");
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 2);
+
+        cancel.cancel();
+        tokio::time::timeout(TEST_DEADLINE, scheduler)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_http_client_pool_reuses_clients_and_evicts_on_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let validator = client::CertValidator::new(dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let pool = PeerHttpClientPool::default();
+
+        let _a1 = pool
+            .get_or_create("peer-a", PeerHttpProfile::Sync, validator.clone())
+            .unwrap();
+        let _a2 = pool
+            .get_or_create("peer-a", PeerHttpProfile::Sync, validator.clone())
+            .unwrap();
+        assert_eq!(pool.len(), 1);
+
+        let _a_remote = pool
+            .get_or_create("peer-a", PeerHttpProfile::RemoteFile, validator.clone())
+            .unwrap();
+        let _b_sync = pool
+            .get_or_create("peer-b", PeerHttpProfile::Sync, validator)
+            .unwrap();
+        assert_eq!(pool.len(), 3);
+
+        pool.remove_peer("peer-a");
+        assert_eq!(pool.len(), 1);
     }
 }
 

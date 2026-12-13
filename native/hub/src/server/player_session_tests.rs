@@ -10938,7 +10938,7 @@ async fn handoff_is_not_confirmed_by_this_devices_own_playing_status() -> Result
                 Err(RecvError::Lagged(_)) => continue,
                 Err(error) => return Err(Error::new(error)),
             };
-            let Some((name, payload, _)) = decode_message(&frame) else {
+            let Some((name, payload, _)) = decode_message(&frame.wire_frame) else {
                 continue;
             };
             if name != "PlaybackStatus" {
@@ -15515,7 +15515,7 @@ async fn local_playing_beside_rr_host(
 /// its first paused one. The session sends its controllers what its loop handled, whether the UI
 /// was shown it or not.
 async fn playing_handled_before_the_pause(
-    sent: &mut broadcast::Receiver<Vec<u8>>,
+    sent: &mut broadcast::Receiver<Arc<crate::server::BroadcastEnvelope>>,
     session_id: &str,
     after: Duration,
 ) -> Result<usize> {
@@ -15530,7 +15530,7 @@ async fn playing_handled_before_the_pause(
                 Err(RecvError::Lagged(_)) => continue,
                 Err(error) => return Err(Error::new(error)),
             };
-            let Some(status) = decode_message(&frame)
+            let Some(status) = decode_message(&frame.wire_frame)
                 .filter(|(name, _, _)| name == "PlaybackStatus")
                 .and_then(|(_, payload, _)| rinf::deserialize::<PlaybackStatus>(&payload).ok())
                 .filter(|status| status.session_id == session_id)

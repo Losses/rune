@@ -23,7 +23,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::time::MissedTickBehavior;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -109,6 +108,10 @@ pub struct DiscoveryService {
     announcements: Mutex<Option<AnnouncementTask>>,
     /// Cancellation token for controlling the lifecycle of device listening tasks.
     listening_cancel_token: Mutex<Option<CancellationToken>>,
+    /// Whether IPv4 multicast loopback is enabled on discovery sockets.
+    /// Defaults to `false` in production so a node does not wake itself on its own
+    /// announcements; tests that require local loopback can opt in via `with_multicast_loop`.
+    multicast_loop: bool,
 }
 
 struct AnnouncementTask {
@@ -215,6 +218,7 @@ impl DiscoveryService {
 
             announcements: Mutex::new(None),
             listening_cancel_token: Mutex::new(None),
+            multicast_loop: false,
         };
 
         match result.initialize().await {
@@ -243,9 +247,21 @@ impl DiscoveryService {
 
             announcements: Mutex::new(None),
             listening_cancel_token: Mutex::new(None),
+            multicast_loop: false,
         };
         info!("Discovery service initialized without store");
         result
+    }
+
+    /// Configures whether IPv4 multicast loopback is enabled when sockets are initialized.
+    pub fn with_multicast_loop(mut self, enabled: bool) -> Self {
+        self.multicast_loop = enabled;
+        self
+    }
+
+    /// Returns whether IPv4 multicast loopback is enabled for this service.
+    pub fn multicast_loop(&self) -> bool {
+        self.multicast_loop
     }
 
     /// Initializes the discovery service by loading device states from persistent storage, if enabled.
@@ -302,7 +318,7 @@ impl DiscoveryService {
 
         // Retry loop with exponential backoff
         while retries > 0 {
-            match Self::try_init_sockets().await {
+            match Self::try_init_sockets(self.multicast_loop).await {
                 Ok(sockets) => {
                     let sockets = Arc::new(sockets);
                     *lock = Some(sockets.to_vec());
@@ -330,7 +346,7 @@ impl DiscoveryService {
     /// # Returns
     /// `Result<Vec<Arc<UdpSocket>>>` - A `Result` containing a vector of `Arc<UdpSocket>` for successfully initialized sockets,
     ///                                or an error if no valid multicast interfaces are found or socket initialization fails.
-    async fn try_init_sockets() -> Result<Vec<Arc<UdpSocket>>> {
+    async fn try_init_sockets(multicast_loop: bool) -> Result<Vec<Arc<UdpSocket>>> {
         let mut sockets = Vec::new();
         let mut last_error = None;
 
@@ -355,7 +371,7 @@ impl DiscoveryService {
 
                     // Configure multicast specific options
                     socket.set_multicast_ttl_v4(255)?; // Set TTL to maximum for local network scope
-                    socket.set_multicast_loop_v4(true)?; // Enable multicast loopback for local announcements
+                    socket.set_multicast_loop_v4(multicast_loop)?;
                     socket.set_multicast_if_v4(&interface_ip)?; // Specify the interface for multicast
                     socket.join_multicast_v4(&MULTICAST_GROUP, &interface_ip)?; // Join the multicast group on the interface
 
@@ -423,6 +439,26 @@ impl DiscoveryService {
         interval: Duration,
         duration_limit: Option<Duration>,
     ) -> Result<()> {
+        self.start_adaptive_announcements(
+            device_info,
+            interval,
+            Duration::ZERO,
+            interval,
+            duration_limit,
+        )
+        .await
+    }
+
+    /// Starts the device announcement service with an initial fast burst interval for
+    /// `burst_duration`, then relaxes to `steady_interval`.
+    pub async fn start_adaptive_announcements(
+        &self,
+        device_info: DeviceInfo,
+        burst_interval: Duration,
+        burst_duration: Duration,
+        steady_interval: Duration,
+        duration_limit: Option<Duration>,
+    ) -> Result<()> {
         let mut announcements = self.announcements.lock().await;
         if let Some(task) = announcements.as_ref().filter(|task| task.is_active()) {
             return Err(AnnouncementsAlreadyRunning {
@@ -435,7 +471,9 @@ impl DiscoveryService {
         }
 
         let sockets = self.get_sockets_with_retry().await?;
-        let deadline = duration_limit.map(|limit| Instant::now() + limit);
+        let started_at = Instant::now();
+        let deadline = duration_limit.map(|limit| started_at + limit);
+        let burst_until = (!burst_duration.is_zero()).then_some(started_at + burst_duration);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
 
@@ -455,10 +493,16 @@ impl DiscoveryService {
                 }
             };
             let announce = async {
-                let mut interval = tokio_time::interval(interval);
-                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                let mut first = true;
                 loop {
-                    interval.tick().await;
+                    if !first {
+                        let wait = match burst_until {
+                            Some(until) if Instant::now() < until => burst_interval,
+                            _ => steady_interval,
+                        };
+                        tokio_time::sleep(wait).await;
+                    }
+                    first = false;
                     let payload = Arc::clone(&*task_announcement.read().await);
                     if let Err(error) = Self::send_announcement(&sockets, &payload).await {
                         error!("Announcement failed: {error}");
@@ -1023,5 +1067,14 @@ mod endpoint_tests {
         }
 
         service.stop_announcements().await;
+    }
+
+    #[test]
+    fn multicast_loopback_defaults_to_false_and_is_configurable() {
+        let default_service = DiscoveryService::without_store();
+        assert!(!default_service.multicast_loop());
+
+        let loopback_service = DiscoveryService::without_store().with_multicast_loop(true);
+        assert!(loopback_service.multicast_loop());
     }
 }

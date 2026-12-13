@@ -1,7 +1,7 @@
 //! Canonical codecs and integrity checks for share objects.
 use super::formats::*;
 use super::keys::valid_prefix;
-use crate::protocol::{SyncModel, Uuid, event_digest, next_anchor};
+use crate::protocol::{Candidate, SyncModel, Uuid, event_digest, next_anchor};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -176,7 +176,7 @@ fn validate_head(head: &Head) -> Result<(), FormatError> {
     valid_prefix(&head.floor_base.owner_prefix)
 }
 
-pub fn encode_segment<M: SyncModel>(segment: &Segment<M>) -> Result<Vec<u8>, FormatError> {
+fn validate_segment<M: SyncModel>(segment: &Segment<M>) -> Result<(), FormatError> {
     check_format(segment.format, "segment")?;
     let mut anchor = segment.prev_anchor;
     let mut expected_seq: Option<u64> = None;
@@ -196,6 +196,11 @@ pub fn encode_segment<M: SyncModel>(segment: &Segment<M>) -> Result<Vec<u8>, For
     if anchor != segment.last_anchor {
         return Err(FormatError::Digest);
     }
+    Ok(())
+}
+
+pub fn encode_segment<M: SyncModel>(segment: &Segment<M>) -> Result<Vec<u8>, FormatError> {
+    validate_segment(segment)?;
     let body = canonical(segment)?;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(&body).map_err(parse_error)?;
@@ -208,8 +213,7 @@ pub fn decode_segment<M: SyncModel>(bytes: &[u8]) -> Result<Segment<M>, FormatEr
         .read_to_end(&mut body)
         .map_err(|error| FormatError::Compression(error.to_string()))?;
     let segment: Segment<M> = verify_version(&body, "segment")?;
-    // Re-encoding validates every link and rejects noncanonical gzip payloads.
-    encode_segment(&segment)?;
+    validate_segment(&segment)?;
     Ok(segment)
 }
 
@@ -273,22 +277,22 @@ pub fn encode_chunk(candidates: Vec<u8>) -> Result<(String, Vec<u8>), FormatErro
     encoder.write_all(&bytes).map_err(parse_error)?;
     Ok((name, encoder.finish().map_err(parse_error)?))
 }
-pub fn decode_chunk(name: &str, gzip: &[u8]) -> Result<Chunk, FormatError> {
+pub fn decode_chunk_canonical(name: &str, canonical_bytes: &[u8]) -> Result<Chunk, FormatError> {
+    decode_chunk_canonical_owned(name, canonical_bytes.to_vec())
+}
+
+fn decode_chunk_canonical_owned(
+    name: &str,
+    canonical_bytes: Vec<u8>,
+) -> Result<Chunk, FormatError> {
     if !valid_hash(name) {
         return Err(FormatError::Invalid("invalid chunk name".into()));
     }
-    let mut decoder = GzDecoder::new(gzip);
-    let mut canonical_bytes = Vec::new();
-    decoder
-        .read_to_end(&mut canonical_bytes)
-        .map_err(|error| FormatError::Compression(error.to_string()))?;
     if hex(blake3::hash(&canonical_bytes).as_bytes()) != name {
         return Err(FormatError::Digest);
     }
     let wire: ChunkWire = verify_version(&canonical_bytes, "chunk")?;
-    let mut recoded = Vec::new();
-    write_canonical(&wire.candidates, &mut recoded)?;
-    if !wire.candidates.is_array() || recoded.is_empty() {
+    if !wire.candidates.is_array() {
         return Err(FormatError::Parse("noncanonical chunk JSON".into()));
     }
     Ok(Chunk {
@@ -298,11 +302,44 @@ pub fn decode_chunk(name: &str, gzip: &[u8]) -> Result<Chunk, FormatError> {
     })
 }
 
+pub fn decode_chunk(name: &str, gzip: &[u8]) -> Result<Chunk, FormatError> {
+    if !valid_hash(name) {
+        return Err(FormatError::Invalid("invalid chunk name".into()));
+    }
+    let mut decoder = GzDecoder::new(gzip);
+    let mut canonical_bytes = Vec::new();
+    decoder
+        .read_to_end(&mut canonical_bytes)
+        .map_err(|error| FormatError::Compression(error.to_string()))?;
+    decode_chunk_canonical_owned(name, canonical_bytes)
+}
+
+pub fn decode_chunk_candidates<M: SyncModel>(
+    name: &str,
+    canonical_bytes: &[u8],
+) -> Result<Vec<Candidate<M>>, FormatError> {
+    if !valid_hash(name) {
+        return Err(FormatError::Invalid("invalid chunk name".into()));
+    }
+    if hex(blake3::hash(canonical_bytes).as_bytes()) != name {
+        return Err(FormatError::Digest);
+    }
+    let wire: ChunkCandidatesWire<M> = verify_version(canonical_bytes, "chunk")?;
+    Ok(wire.candidates)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChunkWire {
     format: u32,
     candidates: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound(serialize = "", deserialize = ""))]
+struct ChunkCandidatesWire<M: SyncModel> {
+    format: u32,
+    candidates: Vec<Candidate<M>>,
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {

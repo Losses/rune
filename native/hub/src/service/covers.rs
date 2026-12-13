@@ -42,6 +42,9 @@ const MAX_WAITING_SCHEDULED: usize = 512;
 /// How long finished covers are gathered into one announcement.
 const CHANGE_WINDOW: Duration = Duration::from_millis(500);
 
+/// Minimum age before a cached cover's mtime is touched on read.
+const COVER_MTIME_TOUCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
 /// The largest cover a service may send.
 pub(crate) const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 
@@ -429,7 +432,13 @@ impl ServiceCoverCache {
             if !metadata.is_file() || metadata.len() == 0 {
                 return Ok(None);
             }
-            if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+            let should_touch = match metadata.modified() {
+                Ok(modified) => SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= COVER_MTIME_TOUCH_INTERVAL),
+                Err(_) => true,
+            };
+            if should_touch && let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
                 let _ = file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()));
             }
             Ok(path.to_str().map(str::to_owned))
@@ -773,8 +782,8 @@ mod tests {
     use tokio::time as tokio_time;
 
     use super::{
-        CoverCacheLimits, CoverSource, MAX_WAITING_SCHEDULED, ServiceCoverCache, Turn,
-        evict_cover_cache, keep_primary_color,
+        COVER_MTIME_TOUCH_INTERVAL, CoverCacheLimits, CoverSource, MAX_WAITING_SCHEDULED,
+        ServiceCoverCache, Turn, evict_cover_cache, keep_primary_color,
     };
     use crate::test_wait::wait_until;
     use crate::utils::{Broadcaster, RinfRustSignal};
@@ -1330,6 +1339,47 @@ mod tests {
         assert_eq!(
             fs::read_to_string(cached.with_extension("color")).unwrap(),
             "digest 7"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_path_skips_mtime_touch_for_recent_files_and_touches_stale_files() {
+        let root = TempDir::new().unwrap();
+        let cache = ServiceCoverCache::new(root.path().to_path_buf(), Arc::new(Quiet));
+        let path = cache.path_for("cover-fresh");
+        fs::write(&path, b"fresh-bytes").unwrap();
+        let recent = SystemTime::now() - Duration::from_secs(60);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(recent))
+            .unwrap();
+        let before_fresh = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let hit = cache.cached_path("cover-fresh").await.unwrap();
+        assert_eq!(hit.as_deref(), path.to_str());
+        let after_fresh = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(
+            before_fresh, after_fresh,
+            "fresh cached cover must not have its mtime rewritten on read"
+        );
+
+        let stale = SystemTime::now() - (COVER_MTIME_TOUCH_INTERVAL + Duration::from_secs(120));
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(stale))
+            .unwrap();
+        let before_stale = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let hit = cache.cached_path("cover-fresh").await.unwrap();
+        assert_eq!(hit.as_deref(), path.to_str());
+        let after_stale = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            after_stale > before_stale,
+            "stale cached cover older than 1 hour must refresh its mtime on read"
         );
     }
 }

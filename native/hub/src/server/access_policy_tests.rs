@@ -3380,13 +3380,14 @@ mod access_policy_tests {
     }
 
     /// Whether the node told the devices connected to it that a library changed.
-    fn published_library_change(published: &mut broadcast::Receiver<Vec<u8>>) -> bool {
+    fn published_library_change(
+        published: &mut broadcast::Receiver<Arc<crate::server::BroadcastEnvelope>>,
+    ) -> bool {
         let mut changed = false;
         loop {
             match published.try_recv() {
-                Ok(message) => {
-                    changed |= decode_message(&message)
-                        .is_some_and(|(name, _, _)| name == "LibraryContentChanged");
+                Ok(envelope) => {
+                    changed |= envelope.name.as_ref() == "LibraryContentChanged";
                 }
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                 Err(_) => return changed,

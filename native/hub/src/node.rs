@@ -39,7 +39,7 @@ use rinf::DartSignal;
 #[cfg(target_os = "linux")]
 use tokio::sync::watch;
 use tokio::{
-    sync::{Mutex, RwLock, RwLockReadGuard, broadcast},
+    sync::{Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -53,7 +53,7 @@ use crate::macros::{
 use crate::request_error::{ExpectedRequestError, player_command_error};
 use crate::request_owner::{CurrentPlayer, Implementation, OpenLibrary};
 use crate::rpc::{Slot, TargetRequest};
-use crate::server::sync_worker::{ShareSyncRequests, SyncTokenStore};
+use crate::server::sync_worker::{PeerHttpClientPool, ShareSyncRequests, SyncTokenStore};
 use crate::service::ServicePlayer;
 use crate::service::{
     ServiceBinding,
@@ -235,6 +235,18 @@ pub(crate) enum HandoffPause {
     Unreported,
 }
 
+/// Cached local TLS/RSA node identity so authenticated peer requests do not
+/// re-read PEM files from disk or re-parse the RSA private key per call.
+#[derive(Clone)]
+pub(crate) struct CachedLocalIdentity {
+    pub(crate) fingerprint: String,
+    #[allow(dead_code)]
+    pub(crate) cert: String,
+    #[allow(dead_code)]
+    pub(crate) private_key: String,
+    pub(crate) parsed_key: Arc<rsa::RsaPrivateKey>,
+}
+
 /// Process services shared by every local library and remote controller.
 pub struct NodeContext {
     protocol_version: StdMutex<ProtocolVersion>,
@@ -315,6 +327,8 @@ pub struct NodeContext {
     visualizer: NodeVisualizer,
     pub token: Arc<CancellationToken>,
     pub(crate) sync_tokens: SyncTokenStore,
+    pub(crate) peer_http_clients: PeerHttpClientPool,
+    local_identity: OnceCell<Arc<CachedLocalIdentity>>,
     /// Requests for a manual share sync, taken by whichever sync worker is running.
     pub(crate) share_sync_requests: ShareSyncRequests,
     pub library_tasks: Arc<StdMutex<LibraryTaskOwner>>,
@@ -686,6 +700,8 @@ impl NodeContext {
             visualizer: NodeVisualizer::new(visualizer),
             token: Arc::new(CancellationToken::new()),
             sync_tokens,
+            peer_http_clients: PeerHttpClientPool::default(),
+            local_identity: OnceCell::new(),
             share_sync_requests: ShareSyncRequests::default(),
             library_tasks: Arc::new(StdMutex::new(LibraryTaskOwner::default())),
             sync_library_tokens: Mutex::new(HashMap::new()),
@@ -1321,7 +1337,31 @@ impl NodeContext {
         }
     }
 
+    pub(crate) async fn local_identity(&self) -> Result<Arc<CachedLocalIdentity>> {
+        self.local_identity
+            .get_or_try_init(|| async {
+                use rsa::pkcs8::DecodePrivateKey;
+                let config_path = Path::new(&*self.config_path);
+                let alias = crate::server::get_or_generate_alias(config_path).await?;
+                let (fingerprint, cert, private_key) =
+                    crate::server::generate_or_load_certificates(config_path, &alias).await?;
+                let parsed_key = Arc::new(
+                    rsa::RsaPrivateKey::from_pkcs8_pem(&private_key)
+                        .context("Failed to parse local node private key")?,
+                );
+                Ok(Arc::new(CachedLocalIdentity {
+                    fingerprint,
+                    cert,
+                    private_key,
+                    parsed_key,
+                }))
+            })
+            .await
+            .map(Arc::clone)
+    }
+
     pub(crate) async fn revoke_outgoing_for(self: &Arc<Self>, fingerprint: &str) {
+        self.peer_http_clients.remove_peer(fingerprint);
         let link = self
             .renderer_link()
             .ok()

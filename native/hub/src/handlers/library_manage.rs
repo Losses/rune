@@ -1610,7 +1610,7 @@ mod scan_task_tests {
         )
         .await??
         .expect("cancel response");
-        let (_, bytes, _) = decode_message(&broadcasts.try_recv()?).expect("broadcast");
+        let (_, bytes, _) = decode_message(&broadcasts.try_recv()?.wire_frame).expect("broadcast");
         let event = rinf::deserialize::<LibraryTaskStateChanged>(&bytes)?;
         assert_eq!(event.state, response.state);
         assert!(matches!(

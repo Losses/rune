@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::slice::from_ref;
 use std::sync::Arc;
 
@@ -209,6 +210,51 @@ impl Implementation {
                     None
                 };
                 Ok((metadata, cover))
+            }
+        }
+    }
+
+    pub(crate) async fn items_metadata(
+        &self,
+        items: &[PlayingItem],
+        with_cover: bool,
+        library: &LibraryHandle,
+    ) -> Result<HashMap<PlayingItem, (PlayingItemMetadataSummary, Option<String>)>> {
+        if items.is_empty() {
+            return Ok(HashMap::new());
+        }
+        match self {
+            Self::Service(binding) => {
+                let mut result = HashMap::with_capacity(items.len());
+                for item in items {
+                    let PlayingItem::LibraryTrack { track, .. } = item else {
+                        continue;
+                    };
+                    if let Ok(entry) = binding.item_metadata(track, with_cover).await {
+                        result.insert(item.clone(), entry);
+                    }
+                }
+                Ok(result)
+            }
+            _ => {
+                let dispatcher = PlayingItemActionDispatcher::new();
+                let summaries = dispatcher
+                    .get_metadata_summary(&library.fsio, &library.main_db, items)
+                    .await?;
+                let mut covers = if with_cover {
+                    dispatcher
+                        .bake_cover_art(&library.fsio, &library.media_root, &library.main_db, items)
+                        .await?
+                } else {
+                    HashMap::new()
+                };
+                let mut result = HashMap::with_capacity(summaries.len());
+                for summary in summaries {
+                    let item = summary.item.clone();
+                    let cover = covers.remove(&item);
+                    result.insert(item, (summary, cover));
+                }
+                Ok(result)
             }
         }
     }

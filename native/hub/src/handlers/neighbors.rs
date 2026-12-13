@@ -9,7 +9,8 @@ use crate::server::{
     generate_or_load_certificates, get_or_generate_alias,
     libraries::list_paired_servers,
     sync_worker::{
-        SyncTokenStore, obtain_or_reuse_token, peer_base, tls_config, trusted_fingerprint,
+        PeerHttpProfile, SyncTokenStore, obtain_or_reuse_token, obtain_or_reuse_token_with_key,
+        peer_base, tls_config, trusted_fingerprint,
     },
     utils::device::RunMode,
 };
@@ -855,9 +856,7 @@ impl Signal for FetchServerCertificateRequest {
 }
 
 pub struct FetchRemoteFileParams {
-    validator: Arc<RwLock<CertValidator>>,
-    config_path: Arc<String>,
-    sync_tokens: SyncTokenStore,
+    node: Arc<NodeContext>,
 }
 
 impl ParamsExtractor for FetchRemoteFileRequest {
@@ -865,14 +864,56 @@ impl ParamsExtractor for FetchRemoteFileRequest {
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
         FetchRemoteFileParams {
-            validator: Arc::clone(&all_params.cert_validator),
-            config_path: Arc::clone(&all_params.config_path),
-            sync_tokens: all_params.node.sync_tokens.clone(),
+            node: Arc::clone(&all_params.node),
         }
     }
 }
 
+/// Fetches `url` from a trusted peer using the node's pooled peer HTTP client
+/// and cached local identity, attaching a proof-of-key bearer token per request.
+pub(crate) async fn authorized_get_on_node(
+    node: &NodeContext,
+    validator: CertValidator,
+    host: &str,
+    port: u16,
+    url: Url,
+) -> Result<reqwest::Response> {
+    let server_fingerprint = trusted_fingerprint(&validator, host, port).await?;
+    let identity = node.local_identity().await?;
+    let client = node.peer_http_clients.get_or_create(
+        &server_fingerprint,
+        PeerHttpProfile::RemoteFile,
+        validator,
+    )?;
+    let base = peer_base(host, port)?;
+    let token = obtain_or_reuse_token_with_key(
+        &node.sync_tokens,
+        &client,
+        &base,
+        &identity.fingerprint,
+        &identity.parsed_key,
+        &server_fingerprint,
+    )
+    .await?;
+    let response = client.get(url.clone()).bearer_auth(&token).send().await?;
+    if response.status() != StatusCode::UNAUTHORIZED {
+        return Ok(response);
+    }
+    node.sync_tokens.invalidate(&server_fingerprint, &base);
+    let refreshed = obtain_or_reuse_token_with_key(
+        &node.sync_tokens,
+        &client,
+        &base,
+        &identity.fingerprint,
+        &identity.parsed_key,
+        &server_fingerprint,
+    )
+    .await?;
+    Ok(client.get(url).bearer_auth(refreshed).send().await?)
+}
+
 /// Fetches `url` from a trusted peer with a proof-of-key bearer token.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn authorized_get(
     config_path: &str,
     validator: CertValidator,
@@ -957,7 +998,7 @@ impl Signal for FetchRemoteFileRequest {
         _session: Option<Session>,
         req: &Self,
     ) -> Result<Option<Self::Response>> {
-        let validator = params.validator.read().await.clone();
+        let validator = params.node.cert_validator.read().await.clone();
         let invalid =
             |detail: &str| anyhow::Error::new(ExpectedRequestError::invalid_input(detail));
         let unavailable = |error: anyhow::Error| {
@@ -1022,16 +1063,9 @@ impl Signal for FetchRemoteFileRequest {
             }));
         }
 
-        let res = authorized_get(
-            &params.config_path,
-            validator,
-            &params.sync_tokens,
-            &host,
-            port,
-            url,
-        )
-        .await
-        .map_err(unavailable)?;
+        let res = authorized_get_on_node(&params.node, validator, &host, port, url)
+            .await
+            .map_err(unavailable)?;
         remote_file_status(res.status())?;
         let body = res
             .bytes()

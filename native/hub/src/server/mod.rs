@@ -22,6 +22,7 @@ use std::{
 };
 
 use anyhow::Result;
+use axum::body::Bytes;
 use log::error;
 use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
@@ -37,7 +38,16 @@ use crate::{
     utils::{Broadcaster, RinfRustSignal},
 };
 
-pub type BroadcastTx = broadcast::Sender<Vec<u8>>;
+#[derive(Debug)]
+pub struct BroadcastEnvelope {
+    pub name: Arc<str>,
+    pub record_id: Option<Uuid>,
+    pub withhold_on_unknown: bool,
+    pub request_id: Uuid,
+    pub wire_frame: Bytes,
+}
+
+pub type BroadcastTx = broadcast::Sender<Arc<BroadcastEnvelope>>;
 
 pub struct AppState {
     pub cover_temp_dir: PathBuf,
@@ -66,7 +76,7 @@ impl Default for WebSocketService {
 
 impl WebSocketService {
     pub fn new() -> Self {
-        let (broadcast_tx, _) = broadcast::channel(100);
+        let (broadcast_tx, _) = broadcast::channel(256);
         WebSocketService { broadcast_tx }
     }
 
@@ -97,10 +107,15 @@ impl WebSocketService {
 impl Broadcaster for WebSocketService {
     fn broadcast(&self, message: &dyn RinfRustSignal) {
         let type_name = message.name();
-        let remote_scan = message
-            .as_any()
-            .downcast_ref::<LibraryTaskStateChanged>()
-            .and_then(|event| event.state.remote_scan_failure());
+        let (record_id, withhold_on_unknown, remote_scan) =
+            match message.as_any().downcast_ref::<LibraryTaskStateChanged>() {
+                Some(event) => (
+                    Uuid::parse_str(event.state.record_id()).ok(),
+                    false,
+                    event.state.remote_scan_failure(),
+                ),
+                None => (None, type_name == "LibraryTaskStateChanged", None),
+            };
         let payload = match remote_scan.map_or_else(
             || message.encode_to_vec(),
             |state| LibraryTaskStateChanged { state }.encode_to_vec(),
@@ -112,9 +127,17 @@ impl Broadcaster for WebSocketService {
             }
         };
 
-        let message_data = encode_message(&type_name, &payload, None);
+        let request_id = Uuid::new_v4();
+        let wire_frame = Bytes::from(encode_message(&type_name, &payload, Some(request_id)));
+        let envelope = Arc::new(BroadcastEnvelope {
+            name: Arc::from(type_name),
+            record_id,
+            withhold_on_unknown,
+            request_id,
+            wire_frame,
+        });
 
-        if let Err(e) = self.broadcast_tx.send(message_data) {
+        if let Err(e) = self.broadcast_tx.send(envelope) {
             error!("Failed to broadcast message: {e}");
         }
     }
