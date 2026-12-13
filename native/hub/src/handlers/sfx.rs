@@ -1,15 +1,27 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use tokio::sync::Mutex;
+use rinf::RustSignal;
+use tokio::sync::{Mutex, broadcast::error::RecvError};
 
-use ::playback::sfx_player::SfxPlayer;
+use ::playback::sfx_player::{SfxClockState as PlaybackSfxClockState, SfxPlayer};
 
 use crate::{
     Session, Signal,
     messages::*,
     utils::{GlobalParams, ParamsExtractor},
 };
+
+impl From<PlaybackSfxClockState> for SfxClockState {
+    fn from(value: PlaybackSfxClockState) -> Self {
+        match value {
+            PlaybackSfxClockState::Started => Self::Started,
+            PlaybackSfxClockState::Tick => Self::Tick,
+            PlaybackSfxClockState::Completed => Self::Completed,
+            PlaybackSfxClockState::Error => Self::Error,
+        }
+    }
+}
 
 impl ParamsExtractor for SfxPlayRequest {
     type Params = (Arc<Mutex<SfxPlayer>>,);
@@ -29,10 +41,35 @@ impl Signal for SfxPlayRequest {
         _session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
-        sfx_player
-            .lock()
-            .await
-            .load(dart_signal.path.clone().into());
+        let player = sfx_player.lock().await;
+        if let Some(seq_id) = dart_signal.seq_id {
+            let mut clock_rx = player.subscribe_clock();
+            tokio::spawn(async move {
+                loop {
+                    match clock_rx.recv().await {
+                        Ok(event) if event.seq_id == seq_id => {
+                            let is_terminal = matches!(
+                                event.state,
+                                PlaybackSfxClockState::Completed | PlaybackSfxClockState::Error
+                            );
+                            SfxPlaybackClock {
+                                seq_id: event.seq_id,
+                                state: event.state.into(),
+                                position_ms: event.position_ms,
+                            }
+                            .send_signal_to_dart();
+                            if is_terminal {
+                                break;
+                            }
+                        }
+                        Ok(_) => continue,
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+        player.load_with_seq_id(dart_signal.path.clone().into(), dart_signal.seq_id);
         Ok(Some(()))
     }
 }

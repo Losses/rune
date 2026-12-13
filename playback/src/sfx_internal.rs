@@ -1,18 +1,46 @@
-use crate::decoder::RuneDecoder;
-use std::{fs::File, io::BufReader, path::PathBuf, time::Duration};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use log::{debug, error, info};
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
-use tokio::{sync::mpsc, time::interval};
+use rodio::buffer::SamplesBuffer;
+use rodio::{ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source};
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-// How often the player looks whether its sound has finished.
-const FINISHED_CHECK: Duration = Duration::from_millis(100);
+use crate::decoder::RuneDecoder;
+
+// Poll interval while waiting for the audio device callback to pull the first sample.
+const START_POLL_INTERVAL: Duration = Duration::from_millis(10);
+// Clock tick cadence while an SFX is actively playing.
+const CLOCK_TICK_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Lifecycle state reported by [`SfxClockEvent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SfxClockState {
+    Started,
+    Tick,
+    Completed,
+    Error,
+}
+
+/// Sample-accurate playback clock update for an active SFX request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SfxClockEvent {
+    pub seq_id: u64,
+    pub state: SfxClockState,
+    pub position_ms: u64,
+}
 
 #[derive(Debug)]
 pub enum SfxPlayerCommand {
-    Load { path: PathBuf },
+    Load { path: PathBuf, seq_id: Option<u64> },
     SetVolume(f32),
 }
 
@@ -23,11 +51,152 @@ enum InternalSfxPlaybackState {
     Empty,
 }
 
+/// Pre-decoded interleaved f32 PCM samples cached in memory so replays never touch disk or decode
+/// on the audio callback thread.
+#[derive(Clone, Debug)]
+pub(crate) struct DecodedSfx {
+    pub samples: Arc<Vec<f32>>,
+    pub channels: ChannelCount,
+    pub sample_rate: SampleRate,
+}
+
+impl DecodedSfx {
+    pub(crate) fn to_samples_buffer(&self) -> SamplesBuffer {
+        SamplesBuffer::new(self.channels, self.sample_rate, (*self.samples).clone())
+    }
+}
+
+/// Shared atomic handle for reading sample-accurate progress from a [`ClockedSource`].
+#[derive(Clone, Debug)]
+pub(crate) struct ClockedSourceHandle {
+    played_samples: Arc<AtomicU64>,
+    started: Arc<AtomicBool>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl ClockedSourceHandle {
+    pub(crate) fn is_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn played_samples(&self) -> u64 {
+        self.played_samples.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn position_ms(&self) -> u64 {
+        let samples_per_sec = u128::from(self.sample_rate) * u128::from(self.channels);
+        if samples_per_sec == 0 {
+            return 0;
+        }
+        let samples = u128::from(self.played_samples());
+        ((samples * 1000) / samples_per_sec) as u64
+    }
+}
+
+/// Lightweight [`rodio::Source`] wrapper that tracks sample consumption on the audio thread
+/// using lock-free atomics.
+pub(crate) struct ClockedSource<S> {
+    inner: S,
+    played_samples: Arc<AtomicU64>,
+    started: Arc<AtomicBool>,
+    started_local: bool,
+}
+
+impl<S> ClockedSource<S>
+where
+    S: Source<Item = f32>,
+{
+    pub(crate) fn new(inner: S) -> (Self, ClockedSourceHandle) {
+        let played_samples = Arc::new(AtomicU64::new(0));
+        let started = Arc::new(AtomicBool::new(false));
+        let handle = ClockedSourceHandle {
+            played_samples: Arc::clone(&played_samples),
+            started: Arc::clone(&started),
+            sample_rate: inner.sample_rate().get(),
+            channels: inner.channels().get(),
+        };
+        (
+            Self {
+                inner,
+                played_samples,
+                started,
+                started_local: false,
+            },
+            handle,
+        )
+    }
+}
+
+impl<S> Iterator for ClockedSource<S>
+where
+    S: Source<Item = f32>,
+{
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        if !self.started_local {
+            self.started_local = true;
+            self.started.store(true, Ordering::Release);
+        }
+        self.played_samples.fetch_add(1, Ordering::Relaxed);
+        Some(sample)
+    }
+}
+
+impl<S> Source for ClockedSource<S>
+where
+    S: Source<Item = f32>,
+{
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
+fn decode_sfx_file(path: &Path) -> Result<DecodedSfx> {
+    let file = File::open(path).with_context(|| format!("Failed to open file: {path:?}"))?;
+    let ext = path.extension().and_then(|e| e.to_str());
+    let decoder =
+        RuneDecoder::new(BufReader::new(file), ext).with_context(|| "Failed to decode audio")?;
+    let channels = decoder.channels();
+    let sample_rate = decoder.sample_rate();
+    let samples: Vec<f32> = decoder.collect();
+    Ok(DecodedSfx {
+        samples: Arc::new(samples),
+        channels,
+        sample_rate,
+    })
+}
+
+struct ActiveSfxPlayback {
+    seq_id: Option<u64>,
+    clock: ClockedSourceHandle,
+    started_emitted: bool,
+    next_poll: Instant,
+}
+
 pub(crate) struct SfxPlayerInternal {
     commands: mpsc::UnboundedReceiver<SfxPlayerCommand>,
+    clock_sender: broadcast::Sender<SfxClockEvent>,
     current_track_path: Option<PathBuf>,
+    decoded_cache: HashMap<PathBuf, DecodedSfx>,
     sink: Option<Player>,
     _stream: Option<MixerDeviceSink>,
+    active: Option<ActiveSfxPlayback>,
     state: InternalSfxPlaybackState,
     cancellation_token: CancellationToken,
     volume: f32,
@@ -36,13 +205,17 @@ pub(crate) struct SfxPlayerInternal {
 impl SfxPlayerInternal {
     pub fn new(
         commands: mpsc::UnboundedReceiver<SfxPlayerCommand>,
+        clock_sender: broadcast::Sender<SfxClockEvent>,
         cancellation_token: CancellationToken,
     ) -> Self {
         Self {
             commands,
+            clock_sender,
             current_track_path: None,
+            decoded_cache: HashMap::new(),
             sink: None,
             _stream: None,
+            active: None,
             state: InternalSfxPlaybackState::Stopped,
             cancellation_token,
             volume: 1.0,
@@ -50,20 +223,25 @@ impl SfxPlayerInternal {
     }
 
     pub async fn run(&mut self) -> Result<()> {
-        let mut finished_check = interval(FINISHED_CHECK);
         loop {
             if self.cancellation_token.is_cancelled() {
                 break;
             }
 
+            let next_poll = self.active.as_ref().map(|active| active.next_poll);
             let cmd = tokio::select! {
                 _ = self.cancellation_token.cancelled() => break,
-                _ = finished_check.tick(), if self.sink.is_some() => {
-                    self.close_finished_output();
+                _ = async {
+                    if let Some(deadline) = next_poll {
+                        sleep_until(deadline).await;
+                    }
+                }, if next_poll.is_some() => {
+                    self.poll_active_playback();
                     continue;
                 },
                 cmd = self.commands.recv() => cmd,
             };
+
             if let Some(cmd) = cmd {
                 if self.cancellation_token.is_cancelled() {
                     debug!("Cancellation token triggered, exiting run loop");
@@ -77,7 +255,15 @@ impl SfxPlayerInternal {
                 // A failed command, such as an effect whose file cannot be opened or decoded,
                 // is logged and dropped; the player lives on for the next command.
                 let result = match cmd {
-                    SfxPlayerCommand::Load { path } => self.load(Some(path)),
+                    SfxPlayerCommand::Load { path, seq_id } => {
+                        let res = self.load(path, seq_id);
+                        if res.is_err()
+                            && let Some(id) = seq_id
+                        {
+                            self.emit_clock(id, SfxClockState::Error, 0);
+                        }
+                        res
+                    }
                     SfxPlayerCommand::SetVolume(volume) => self.set_volume(volume),
                 };
                 if let Err(e) = result {
@@ -91,49 +277,120 @@ impl SfxPlayerInternal {
         Ok(())
     }
 
-    fn load(&mut self, path: Option<PathBuf>) -> Result<()> {
+    fn emit_clock(&self, seq_id: u64, state: SfxClockState, position_ms: u64) {
+        let _ = self.clock_sender.send(SfxClockEvent {
+            seq_id,
+            state,
+            position_ms,
+        });
+    }
+
+    pub(crate) fn get_or_decode(&mut self, path: &Path) -> Result<DecodedSfx> {
+        if let Some(cached) = self.decoded_cache.get(path) {
+            return Ok(cached.clone());
+        }
+        let decoded = decode_sfx_file(path)?;
+        self.decoded_cache
+            .insert(path.to_path_buf(), decoded.clone());
+        Ok(decoded)
+    }
+
+    fn load(&mut self, path: PathBuf, seq_id: Option<u64>) -> Result<()> {
+        if let Some(previous) = self.active.take()
+            && let Some(prev_id) = previous.seq_id
+        {
+            self.emit_clock(
+                prev_id,
+                SfxClockState::Completed,
+                previous.clock.position_ms(),
+            );
+        }
         if let Some(sink) = &self.sink {
             sink.stop();
         }
         self.sink = None;
         self._stream = None;
 
-        if let Some(path) = path {
-            debug!("Loading track at index: {:?}", path.clone());
-            let file = File::open(path.clone())
-                .with_context(|| format!("Failed to open file: {:?}", path.clone()))?;
-            let ext = path.extension().and_then(|e| e.to_str());
-            let source = RuneDecoder::new(BufReader::new(file), ext)
-                .with_context(|| "Failed to decode audio")?;
-            let mut stream =
-                DeviceSinkBuilder::open_default_sink().context("Failed to create output stream")?;
-            // The output closes once each effect has finished, which is not worth a line on
-            // stderr each time.
-            stream.log_on_drop(false);
-            let sink = Player::connect_new(stream.mixer());
+        debug!("Loading SFX track: {path:?}");
+        let decoded = self.get_or_decode(&path)?;
+        let (clocked_source, clock_handle) = ClockedSource::new(decoded.to_samples_buffer());
 
-            sink.set_volume(self.volume);
-            sink.append(source);
+        let mut stream =
+            DeviceSinkBuilder::open_default_sink().context("Failed to create output stream")?;
+        // The output closes once each effect has finished, which is not worth a line on
+        // stderr each time.
+        stream.log_on_drop(false);
+        let sink = Player::connect_new(stream.mixer());
 
-            self.sink = Some(sink);
-            self._stream = Some(stream);
-            self.current_track_path = Some(path.clone());
-            self.state = InternalSfxPlaybackState::Playing;
-            info!("SFX track loaded and playing: {path:?}");
-        } else {
-            error!("Load command received without index");
-        }
+        sink.set_volume(self.volume);
+        sink.append(clocked_source);
+
+        self.sink = Some(sink);
+        self._stream = Some(stream);
+        self.current_track_path = Some(path.clone());
+        self.state = InternalSfxPlaybackState::Playing;
+        self.active = Some(ActiveSfxPlayback {
+            seq_id,
+            clock: clock_handle,
+            started_emitted: false,
+            next_poll: Instant::now() + START_POLL_INTERVAL,
+        });
+        info!("SFX track loaded and playing: {path:?}");
         Ok(())
     }
 
-    // Closes the output once its sound has finished. An open output keeps the device's audio
-    // running, and on iOS the system then takes the app for one that plays.
-    fn close_finished_output(&mut self) {
-        if self.sink.as_ref().is_some_and(Player::empty) {
+    // Polls the active SFX clock and closes the output once the sound has finished.
+    // An open output keeps the device's audio running, and on iOS the system then takes
+    // the app for one that plays.
+    fn poll_active_playback(&mut self) {
+        let is_empty = self.sink.as_ref().is_some_and(Player::empty);
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+
+        let is_started = active.clock.is_started();
+        let seq_id = active.seq_id;
+        let position_ms = active.clock.position_ms();
+
+        if !active.started_emitted && is_started {
+            active.started_emitted = true;
+            if let Some(id) = seq_id {
+                let _ = self.clock_sender.send(SfxClockEvent {
+                    seq_id: id,
+                    state: SfxClockState::Started,
+                    position_ms: 0,
+                });
+            }
+            if !is_empty {
+                active.next_poll = Instant::now() + CLOCK_TICK_INTERVAL;
+                return;
+            }
+        }
+
+        if is_empty {
+            let final_seq_id = active.seq_id;
+            self.active = None;
             self.sink = None;
             self._stream = None;
             self.state = InternalSfxPlaybackState::Empty;
+            if let Some(id) = final_seq_id {
+                self.emit_clock(id, SfxClockState::Completed, position_ms);
+            }
             debug!("SFX finished, so its output is closed");
+            return;
+        }
+
+        if active.started_emitted {
+            if let Some(id) = seq_id {
+                let _ = self.clock_sender.send(SfxClockEvent {
+                    seq_id: id,
+                    state: SfxClockState::Tick,
+                    position_ms,
+                });
+            }
+            active.next_poll = Instant::now() + CLOCK_TICK_INTERVAL;
+        } else {
+            active.next_poll = Instant::now() + START_POLL_INTERVAL;
         }
     }
 
@@ -150,24 +407,38 @@ impl SfxPlayerInternal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rodio::Source;
     use rodio::source::SineWave;
+    use std::io::Write;
+    use std::num::NonZero;
     use tokio::task;
     use tokio::time as tokio_time;
 
-    // Advances the player's timer through several finished-output checks.
-    async fn run_briefly(
+    fn make_internal() -> (
+        SfxPlayerInternal,
+        mpsc::UnboundedSender<SfxPlayerCommand>,
+        broadcast::Receiver<SfxClockEvent>,
+    ) {
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (clock_sender, clock_rx) = broadcast::channel(32);
+        let internal = SfxPlayerInternal::new(commands, clock_sender, CancellationToken::new());
+        (internal, commands_sender, clock_rx)
+    }
+
+    // Advances the player's timer through several poll steps.
+    async fn run_for_steps(
         internal: &mut SfxPlayerInternal,
         commands_sender: &mpsc::UnboundedSender<SfxPlayerCommand>,
+        steps: usize,
+        step_duration: Duration,
     ) {
         let cancellation = internal.cancellation_token.clone();
         {
             let run = internal.run();
             tokio::pin!(run);
-            for _ in 0..3 {
+            for _ in 0..steps {
                 assert!(!commands_sender.is_closed());
                 tokio::select! {
-                    _ = tokio_time::advance(FINISHED_CHECK) => {},
+                    _ = tokio_time::advance(step_duration) => {},
                     result = &mut run => panic!("SFX player stopped unexpectedly: {result:?}"),
                 }
                 tokio::select! {
@@ -181,48 +452,170 @@ mod tests {
         internal.cancellation_token = CancellationToken::new();
     }
 
+    fn write_minimal_wav(path: &Path, sample_rate: u32, num_samples: usize) {
+        let num_channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let byte_rate = sample_rate * u32::from(num_channels) * u32::from(bits_per_sample / 8);
+        let block_align = num_channels * (bits_per_sample / 8);
+        let data_size = (num_samples * usize::from(num_channels) * 2) as u32;
+        let riff_size = 36 + data_size;
+
+        let mut file = File::create(path).unwrap();
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&riff_size.to_le_bytes()).unwrap();
+        file.write_all(b"WAVE").unwrap();
+        file.write_all(b"fmt ").unwrap();
+        file.write_all(&16u32.to_le_bytes()).unwrap();
+        file.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+        file.write_all(&num_channels.to_le_bytes()).unwrap();
+        file.write_all(&sample_rate.to_le_bytes()).unwrap();
+        file.write_all(&byte_rate.to_le_bytes()).unwrap();
+        file.write_all(&block_align.to_le_bytes()).unwrap();
+        file.write_all(&bits_per_sample.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&data_size.to_le_bytes()).unwrap();
+        for i in 0..(num_samples * usize::from(num_channels)) {
+            let sample = ((i % 64) as i16) * 256;
+            file.write_all(&sample.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn clocked_source_tracks_first_sample_and_position_ms() {
+        let channels = NonZero::new(2u16).unwrap();
+        let sample_rate = NonZero::new(48_000u32).unwrap();
+        // 100ms of stereo 48kHz PCM = 4800 frames * 2 channels = 9600 samples.
+        let samples = vec![0.25f32; 9_600];
+        let buffer = SamplesBuffer::new(channels, sample_rate, samples);
+        let (mut clocked, handle) = ClockedSource::new(buffer);
+
+        assert!(!handle.is_started());
+        assert_eq!(handle.played_samples(), 0);
+        assert_eq!(handle.position_ms(), 0);
+
+        // Pulling the first sample flips `started`.
+        assert_eq!(clocked.next(), Some(0.25));
+        assert!(handle.is_started());
+        assert_eq!(handle.played_samples(), 1);
+        assert_eq!(handle.position_ms(), 0);
+
+        // Pull up to 50ms (4800 samples total).
+        for _ in 1..4_800 {
+            assert!(clocked.next().is_some());
+        }
+        assert_eq!(handle.played_samples(), 4_800);
+        assert_eq!(handle.position_ms(), 50);
+
+        // Drain the rest (100ms total).
+        while clocked.next().is_some() {}
+        assert_eq!(handle.played_samples(), 9_600);
+        assert_eq!(handle.position_ms(), 100);
+    }
+
+    #[test]
+    fn decoded_sfx_is_predecoded_and_cached_in_memory() {
+        let (mut internal, _, _) = make_internal();
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("test_sfx.wav");
+        write_minimal_wav(&wav_path, 48_000, 480);
+
+        let first = internal.get_or_decode(&wav_path).unwrap();
+        assert_eq!(first.channels.get(), 2);
+        assert_eq!(first.sample_rate.get(), 48_000);
+        assert_eq!(first.samples.len(), 960);
+
+        // Remove the file from disk; a cached lookup must still succeed without touching disk.
+        std::fs::remove_file(&wav_path).unwrap();
+        let second = internal.get_or_decode(&wav_path).unwrap();
+        assert!(Arc::ptr_eq(&first.samples, &second.samples));
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn the_player_survives_a_failed_effect() {
-        let (commands_sender, commands) = mpsc::unbounded_channel();
-        let mut internal = SfxPlayerInternal::new(commands, CancellationToken::new());
+    async fn the_player_survives_a_failed_effect_and_emits_error() {
+        let (mut internal, commands_sender, mut clock_rx) = make_internal();
 
         // A file that does not exist fails before any output device is needed.
         commands_sender
             .send(SfxPlayerCommand::Load {
                 path: PathBuf::from("/nonexistent/no-such-effect.ogg"),
+                seq_id: Some(7),
             })
             .unwrap();
-        run_briefly(&mut internal, &commands_sender).await;
+        run_for_steps(&mut internal, &commands_sender, 3, CLOCK_TICK_INTERVAL).await;
+
+        let event = clock_rx.try_recv().unwrap();
+        assert_eq!(
+            event,
+            SfxClockEvent {
+                seq_id: 7,
+                state: SfxClockState::Error,
+                position_ms: 0,
+            }
+        );
 
         // Later commands are still applied.
         commands_sender
             .send(SfxPlayerCommand::SetVolume(0.5))
             .unwrap();
-        run_briefly(&mut internal, &commands_sender).await;
+        run_for_steps(&mut internal, &commands_sender, 3, CLOCK_TICK_INTERVAL).await;
         assert_eq!(internal.volume, 0.5);
         assert!(!commands_sender.is_closed());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_output_closes_once_the_sound_has_finished() {
-        let (commands_sender, commands) = mpsc::unbounded_channel();
-        let mut internal = SfxPlayerInternal::new(commands, CancellationToken::new());
+    async fn the_output_closes_and_emits_clock_lifecycle() {
+        let (mut internal, commands_sender, mut clock_rx) = make_internal();
         // A sink without a device, whose queue the test plays by hand.
         let (sink, mut queue) = Player::new();
-        sink.append(SineWave::new(440.0).take_duration(Duration::from_millis(10)));
+        let source = SineWave::new(440.0).take_duration(Duration::from_millis(200));
+        let (clocked, handle) = ClockedSource::new(source);
+        sink.append(clocked);
         internal.sink = Some(sink);
         internal.state = InternalSfxPlaybackState::Playing;
+        internal.active = Some(ActiveSfxPlayback {
+            seq_id: Some(42),
+            clock: handle,
+            started_emitted: false,
+            next_poll: Instant::now() + START_POLL_INTERVAL,
+        });
 
-        // A sound that still plays keeps its output.
-        run_briefly(&mut internal, &commands_sender).await;
+        // Before the audio thread pulls any sample, no Started event is emitted.
+        run_for_steps(&mut internal, &commands_sender, 2, START_POLL_INTERVAL).await;
+        assert!(clock_rx.try_recv().is_err());
+
+        // Pull 50ms of samples (48kHz mono SineWave -> 2400 samples).
+        for _ in 0..2_400 {
+            queue.next();
+        }
+        run_for_steps(&mut internal, &commands_sender, 1, START_POLL_INTERVAL).await;
+        assert_eq!(
+            clock_rx.try_recv().unwrap(),
+            SfxClockEvent {
+                seq_id: 42,
+                state: SfxClockState::Started,
+                position_ms: 0,
+            }
+        );
+
+        // Advance one tick cadence while still playing -> Tick event with sample-accurate ms.
+        run_for_steps(&mut internal, &commands_sender, 1, CLOCK_TICK_INTERVAL).await;
+        let tick = clock_rx.try_recv().unwrap();
+        assert_eq!(tick.seq_id, 42);
+        assert_eq!(tick.state, SfxClockState::Tick);
+        assert!(tick.position_ms >= 40);
         assert!(internal.sink.is_some());
 
+        // Drain the rest of the sound -> Completed event and output closed.
         for _ in 0..48_000 {
             queue.next();
         }
         assert!(internal.sink.as_ref().is_some_and(Player::empty));
-        run_briefly(&mut internal, &commands_sender).await;
+        run_for_steps(&mut internal, &commands_sender, 2, CLOCK_TICK_INTERVAL).await;
+        let completed = clock_rx.try_recv().unwrap();
+        assert_eq!(completed.seq_id, 42);
+        assert_eq!(completed.state, SfxClockState::Completed);
         assert!(internal.sink.is_none());
+        assert!(internal.active.is_none());
         assert_eq!(internal.state, InternalSfxPlaybackState::Empty);
     }
 }
