@@ -190,6 +190,11 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     if (widget.shaderDir != null && widget.shaderDir!.isNotEmpty) {
       return widget.shaderDir!;
     }
+    if (Platform.isAndroid) {
+      // Android packages assets inside the APK; visualizer-gl falls back to
+      // embedded GLSL sources when no loose shader directory is present.
+      return '';
+    }
     const candidates = [
       'lib/shaders/visualizer',
       'data/flutter_assets/lib/shaders/visualizer',
@@ -211,6 +216,11 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     if (widget.assetDir != null && widget.assetDir!.isNotEmpty) {
       return widget.assetDir!;
     }
+    if (Platform.isAndroid) {
+      // Android packages assets inside the APK; visualizer-gl falls back to
+      // embedded Growth PNG textures when no loose asset directory is present.
+      return '';
+    }
     const candidates = [
       'assets/visualizer',
       'data/flutter_assets/assets/visualizer',
@@ -231,6 +241,10 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
   String _resolveCacheDir() {
     if (widget.cacheDir != null && widget.cacheDir!.isNotEmpty) {
       return widget.cacheDir!;
+    }
+    if (Platform.isAndroid) {
+      // Let the Android plugin resolve Context.cacheDir for program caching.
+      return '';
     }
     final sep = Platform.pathSeparator;
     if (Platform.isWindows) {

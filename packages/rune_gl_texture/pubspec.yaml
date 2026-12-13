@@ -19,6 +19,9 @@ dev_dependencies:
 flutter:
   plugin:
     platforms:
+      android:
+        package: ci.not.rune_gl_texture
+        pluginClass: RuneGlTexturePlugin
       linux:
         pluginClass: RuneGlTexturePlugin
       windows:

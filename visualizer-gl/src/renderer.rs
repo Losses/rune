@@ -651,20 +651,38 @@ impl GlVisualizerRenderer {
         if let Some(&tex) = res.assets.get(rel_path) {
             return tex;
         }
-        let full_path = self.asset_dir.join(rel_path);
-        match unsafe { load_png_texture(gl, &full_path) } {
-            Ok(tex) => {
-                res.assets.insert(rel_path.to_string(), tex);
-                tex
+        let disk_err = if !self.asset_dir.as_os_str().is_empty() {
+            let full_path = self.asset_dir.join(rel_path);
+            match unsafe { load_png_texture(gl, &full_path) } {
+                Ok(tex) => {
+                    res.assets.insert(rel_path.to_string(), tex);
+                    return tex;
+                }
+                Err(err) => Some((full_path, err)),
             }
-            Err(err) => {
-                warn!(
-                    "Could not load asset texture {}: {err}",
-                    full_path.display()
-                );
-                res.fallback_tex
+        } else {
+            None
+        };
+
+        if let Some(bytes) = embedded_asset_bytes(rel_path) {
+            match unsafe { load_png_texture_from_memory(gl, bytes, rel_path) } {
+                Ok(tex) => {
+                    res.assets.insert(rel_path.to_string(), tex);
+                    return tex;
+                }
+                Err(err) => {
+                    warn!("Could not decode embedded asset texture {rel_path}: {err}");
+                }
             }
+        } else if let Some((full_path, err)) = disk_err {
+            warn!(
+                "Could not load asset texture {}: {err}",
+                full_path.display()
+            );
+        } else {
+            warn!("Could not load asset texture {rel_path}: no disk path or embedded fallback");
         }
+        res.fallback_tex
     }
 
     unsafe fn render_validation(
@@ -1249,10 +1267,18 @@ unsafe fn create_1x1_black_texture(gl: &glow::Context) -> Result<Texture> {
     Ok(texture)
 }
 
-unsafe fn load_png_texture(gl: &glow::Context, path: &Path) -> Result<Texture> {
-    let img = image::open(path)
-        .with_context(|| format!("Failed to decode PNG {}", path.display()))?
-        .to_rgba8();
+fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
+    let normalized = rel_path.replace('\\', "/");
+    match normalized.trim_start_matches('/') {
+        "growth/surface.png" => Some(include_bytes!("../../assets/visualizer/growth/surface.png")),
+        "growth/surface_tone.png" => Some(include_bytes!(
+            "../../assets/visualizer/growth/surface_tone.png"
+        )),
+        _ => None,
+    }
+}
+
+unsafe fn upload_rgba_texture(gl: &glow::Context, img: &image::RgbaImage) -> Result<Texture> {
     let (w, h) = img.dimensions();
     let texture = unsafe { gl.create_texture() }
         .map_err(|e| anyhow::anyhow!("glCreateTexture (PNG) failed: {e}"))?;
@@ -1283,6 +1309,24 @@ unsafe fn load_png_texture(gl: &glow::Context, path: &Path) -> Result<Texture> {
         );
     }
     Ok(texture)
+}
+
+unsafe fn load_png_texture(gl: &glow::Context, path: &Path) -> Result<Texture> {
+    let img = image::open(path)
+        .with_context(|| format!("Failed to decode PNG {}", path.display()))?
+        .to_rgba8();
+    unsafe { upload_rgba_texture(gl, &img) }
+}
+
+unsafe fn load_png_texture_from_memory(
+    gl: &glow::Context,
+    bytes: &[u8],
+    label: &str,
+) -> Result<Texture> {
+    let img = image::load_from_memory(bytes)
+        .with_context(|| format!("Failed to decode embedded PNG {label}"))?
+        .to_rgba8();
+    unsafe { upload_rgba_texture(gl, &img) }
 }
 
 /// Minimal fallback snapshot used only before the first engine snapshot arrives.
@@ -1385,5 +1429,17 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn embedded_growth_assets_decode_cleanly() {
+        for rel in ["growth/surface.png", "growth/surface_tone.png"] {
+            let bytes =
+                embedded_asset_bytes(rel).unwrap_or_else(|| panic!("missing embedded asset {rel}"));
+            let img = image::load_from_memory(bytes)
+                .unwrap_or_else(|e| panic!("failed to decode embedded asset {rel}: {e}"))
+                .to_rgba8();
+            assert!(img.width() > 0 && img.height() > 0);
+        }
     }
 }
