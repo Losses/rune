@@ -103,16 +103,18 @@ def decode_audio(path: str) -> np.ndarray:
 
 
 def stft(x: np.ndarray, n: int, hop: int) -> np.ndarray:
-    frames = (len(x) + 1 + hop - 1) // hop
-    pad = np.pad(x, (n // 2, n // 2 + hop), mode="constant")
+    pad = np.pad(x, (n // 2, n - n // 2))
+    windows = np.lib.stride_tricks.sliding_window_view(pad, n)[::hop]
+    frames = len(windows)
     win = np.hanning(n).astype(np.float32)
     bins = n // 2 + 1
     out = np.empty((frames, bins), dtype=np.float32)
     scale = np.float32(n // 4)
-    for start in range(0, frames, 4096):
-        end = min(frames, start + 4096)
-        idx = np.arange(start, end)[:, None] * hop + np.arange(n)[None, :]
-        seg = (pad[idx] * win).astype(np.float64)
+    # Bound temporary FFT storage by sample count, independent of window length.
+    block = max(1, (1 << 20) // n)
+    for start in range(0, frames, block):
+        end = min(frames, start + block)
+        seg = (windows[start:end] * win).astype(np.float64)
         out[start:end] = np.abs(np.fft.rfft(seg, axis=1)).astype(np.float32) / scale
     return out
 
@@ -1019,15 +1021,22 @@ def analyze_file(
     dur = len(x) / SR
 
     S = stft(x, N, HOP)
-    Hm = median_filter(S, size=(17, 1), mode="reflect")
-    Pm = median_filter(S, size=(1, 17), mode="reflect")
-    mask = (Hm * Hm) / (Hm * Hm + Pm * Pm + EPS32)
-    L_spec = np.log1p(1000.0 * S)
+    # Filter each time or frequency trace using SciPy's 1-D median kernel.
+    Hm = np.apply_along_axis(median_filter, 0, S, size=17, mode="reflect")
+    Pm = np.apply_along_axis(median_filter, 1, S, size=17, mode="reflect")
+    Hm *= Hm
+    Pm *= Pm
+    mask = Hm / (Hm + Pm + EPS32)
+    del Hm, Pm
     LP = np.log1p(1000.0 * S * (1.0 - mask))
+    del mask
     kick = scale01(gaussian_filter1d(superflux(LP, 30, 160, 2), 1.0))
     snare = scale01(gaussian_filter1d(superflux(LP, 160, 4000, 2), 1.0))
     hat = scale01(gaussian_filter1d(superflux(LP, 5000, 11000, 2), 1.0))
+    del LP
 
+    L_spec = np.log1p(1000.0 * S)
+    del S
     s = np.zeros(len(kick))
     for lo, hi in [(30, 160), (160, 4000), (5000, 11000)]:
         b = superflux(L_spec, lo, hi, 2)
@@ -1037,6 +1046,7 @@ def analyze_file(
     odf = odf / (np.std(odf) + EPS)
     flux = np.zeros(L_spec.shape[0])
     flux[2:] = np.sum(np.maximum(L_spec[2:] - L_spec[:-2], 0.0), axis=1)
+    del L_spec
 
     C = stft(x, CN, CHOP)
     freqs = np.arange(C.shape[1]) * SR / CN
@@ -1047,6 +1057,7 @@ def analyze_file(
             chroma[:, pc] += np.log1p(100.0 * (C[:, b] ** 2))
     chroma /= (np.linalg.norm(chroma, axis=1, keepdims=True) + EPS)
     power = np.sum(C * C, axis=1)
+    del C
     loud = 10.0 * np.log10(power + 1e-10)
     top = np.percentile(loud, 99.0)
     fl = max(np.percentile(loud, 5.0), top - 40.0)
