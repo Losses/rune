@@ -16,6 +16,23 @@ pub type GetProcAddrFn = unsafe extern "C" fn(*const c_char) -> *const c_void;
 /// Opaque FFI handle owning a [`GlVisualizerRenderer`] instance.
 pub struct RuneGlRenderer {
     inner: GlVisualizerRenderer,
+    gl: Option<(usize, glow::Context)>,
+}
+
+impl RuneGlRenderer {
+    unsafe fn get_or_init_gl(
+        &mut self,
+        loader: GetProcAddrFn,
+    ) -> (&mut GlVisualizerRenderer, &glow::Context) {
+        let loader_key = loader as usize;
+        let needs_init = !matches!(self.gl, Some((k, _)) if k == loader_key);
+        if needs_init {
+            let ctx = unsafe { create_glow_context(loader) };
+            self.gl = Some((loader_key, ctx));
+        }
+        let (_, ref gl) = *self.gl.as_ref().expect("gl context initialized");
+        (&mut self.inner, gl)
+    }
 }
 
 unsafe fn cstr_to_string(ptr: *const c_char) -> Option<String> {
@@ -58,7 +75,7 @@ pub unsafe extern "C" fn rune_gl_create(
     let result = catch_unwind(AssertUnwindSafe(|| {
         let shader_path = unsafe { cstr_to_string(shader_dir) }
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("lib/shaders/visualizer"));
+            .unwrap_or_default();
         let asset_path = unsafe { cstr_to_string(asset_dir) }
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("assets/visualizer"));
@@ -66,7 +83,10 @@ pub unsafe extern "C" fn rune_gl_create(
 
         let renderer = GlVisualizerRenderer::new(shader_path, asset_path, cache_path);
         crate::state::increment_active_renderers();
-        Box::into_raw(Box::new(RuneGlRenderer { inner: renderer }))
+        Box::into_raw(Box::new(RuneGlRenderer {
+            inner: renderer,
+            gl: None,
+        }))
     }));
 
     match result {
@@ -96,8 +116,15 @@ pub unsafe extern "C" fn rune_gl_destroy(
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let mut boxed = unsafe { Box::from_raw(ctx) };
         if let Some(loader) = get_proc_addr {
-            let gl = unsafe { create_glow_context(loader) };
-            unsafe { boxed.inner.destroy(&gl) };
+            let loader_key = loader as usize;
+            if let Some((cached_key, cached_gl)) = boxed.gl.take()
+                && cached_key == loader_key
+            {
+                unsafe { boxed.inner.destroy(&cached_gl) };
+            } else {
+                let gl = unsafe { create_glow_context(loader) };
+                unsafe { boxed.inner.destroy(&gl) };
+            }
         }
     }));
 }
@@ -158,9 +185,8 @@ pub unsafe extern "C" fn rune_gl_render(
         return -2;
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let gl = unsafe { create_glow_context(loader) };
-        let renderer = unsafe { &mut (*ctx).inner };
-        match unsafe { renderer.render(&gl, width, height) } {
+        let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
+        match unsafe { renderer.render(gl, width, height) } {
             Ok(tex_id) => {
                 unsafe { *out_texture_id = tex_id };
                 0
@@ -201,9 +227,8 @@ pub unsafe extern "C" fn rune_gl_render_to_surface(
     };
     let flip_y = (flags & RUNE_GL_SURFACE_FLAG_FLIP_Y) != 0;
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let gl = unsafe { create_glow_context(loader) };
-        let renderer = unsafe { &mut (*ctx).inner };
-        match unsafe { renderer.render_to_surface(&gl, width, height, flip_y) } {
+        let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
+        match unsafe { renderer.render_to_surface(gl, width, height, flip_y) } {
             Ok(()) => 0,
             Err(err) => {
                 error!("rune_gl_render_to_surface failed: {err:#}");
@@ -245,9 +270,8 @@ pub unsafe extern "C" fn rune_gl_render_to_fbo(
     };
     let flip_y = (flags & RUNE_GL_SURFACE_FLAG_FLIP_Y) != 0;
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let gl = unsafe { create_glow_context(loader) };
-        let renderer = unsafe { &mut (*ctx).inner };
-        match unsafe { renderer.render_to_fbo(&gl, fbo_id, width, height, flip_y) } {
+        let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
+        match unsafe { renderer.render_to_fbo(gl, fbo_id, width, height, flip_y) } {
             Ok(()) => 0,
             Err(err) => {
                 error!("rune_gl_render_to_fbo failed: {err:#}");

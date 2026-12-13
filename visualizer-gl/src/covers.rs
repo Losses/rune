@@ -47,57 +47,89 @@ fn blit_cell(atlas: &mut [u8], slot: usize, cell: &image::RgbaImage) {
     }
 }
 
-/// Decode a [`CoverPayload`] into CPU RGBA8 buffers matching Flutter's `CoverAtlas`.
-pub fn decode_cover_payload(payload: &CoverPayload) -> DecodedCoverBuffers {
-    let playing_img = payload
-        .playing_cover
-        .as_deref()
-        .and_then(|bytes| decode_resized_rgba(bytes, PLAYING_COVER_SIZE));
+/// Decode a playing track cover into `(playing_rgba_256, slot0_cell_rgba_128)`.
+pub fn decode_playing_cover_rgba(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let playing_img = decode_resized_rgba(bytes, PLAYING_COVER_SIZE)?;
+    let playing_cell = image::imageops::resize(
+        &playing_img,
+        COVER_CELL_SIZE as u32,
+        COVER_CELL_SIZE as u32,
+        FilterType::Triangle,
+    );
+    Some((playing_img.into_raw(), playing_cell.into_raw()))
+}
 
-    let playing_cell = playing_img.as_ref().map(|img| {
-        image::imageops::resize(
-            img,
-            COVER_CELL_SIZE as u32,
-            COVER_CELL_SIZE as u32,
-            FilterType::Triangle,
-        )
-    });
-
+/// Decode library cover images (up to 63 slots) into a `1024x1024` RGBA8 atlas
+/// with slot 0 left transparent black and slots `1..63` populated.
+/// Returns `None` if no library covers decoded successfully.
+pub fn decode_library_atlas_rgba(covers: &[Vec<u8>]) -> Option<Vec<u8>> {
     let mut library_cells = Vec::new();
-    for bytes in payload.covers.iter().take(COVER_MAX_CELLS - 1) {
+    for bytes in covers.iter().take(COVER_MAX_CELLS - 1) {
         if let Some(cell) = decode_resized_rgba(bytes, COVER_CELL_SIZE as u32) {
             library_cells.push(cell);
         }
     }
+    if library_cells.is_empty() {
+        return None;
+    }
+    let mut atlas = vec![0_u8; COVER_ATLAS_SIZE * COVER_ATLAS_SIZE * 4];
+    for (i, cell) in library_cells.iter().enumerate() {
+        if i + 1 >= COVER_MAX_CELLS {
+            break;
+        }
+        blit_cell(&mut atlas, i + 1, cell);
+    }
+    Some(atlas)
+}
 
-    let atlas_rgba = if playing_cell.is_none() && library_cells.is_empty() {
-        None
-    } else {
-        // Transparent black everywhere so slot 0 has alpha == 0 when no playing cover exists.
-        let mut atlas = vec![0_u8; COVER_ATLAS_SIZE * COVER_ATLAS_SIZE * 4];
-        if let Some(ref cell) = playing_cell {
-            blit_cell(&mut atlas, 0, cell);
+/// Decode a [`CoverPayload`] into CPU RGBA8 buffers matching Flutter's `CoverAtlas`.
+pub fn decode_cover_payload(payload: &CoverPayload) -> DecodedCoverBuffers {
+    let playing = payload
+        .playing_cover
+        .as_deref()
+        .and_then(decode_playing_cover_rgba);
+
+    let library_atlas = decode_library_atlas_rgba(&payload.covers);
+
+    let atlas_rgba = match (library_atlas, playing.as_ref()) {
+        (None, None) => None,
+        (Some(mut atlas), Some((_, cell_raw))) => {
+            blit_cell_raw(&mut atlas, 0, cell_raw);
+            Some(atlas)
         }
-        for (i, cell) in library_cells.iter().enumerate() {
-            if i + 1 >= COVER_MAX_CELLS {
-                break;
-            }
-            blit_cell(&mut atlas, i + 1, cell);
+        (Some(atlas), None) => Some(atlas),
+        (None, Some((_, cell_raw))) => {
+            let mut atlas = vec![0_u8; COVER_ATLAS_SIZE * COVER_ATLAS_SIZE * 4];
+            blit_cell_raw(&mut atlas, 0, cell_raw);
+            Some(atlas)
         }
-        Some(atlas)
     };
 
-    let playing_rgba = playing_img.map(image::RgbaImage::into_raw);
+    let playing_rgba = playing.map(|(full, _)| full);
     DecodedCoverBuffers {
         atlas_rgba,
         playing_rgba,
     }
 }
 
+fn blit_cell_raw(atlas: &mut [u8], slot: usize, raw: &[u8]) {
+    let gx = slot % COVER_GRID_SIDE;
+    let gy = slot / COVER_GRID_SIDE;
+    let dst_x0 = gx * COVER_CELL_SIZE;
+    let dst_y0 = gy * COVER_CELL_SIZE;
+    let row_bytes = COVER_CELL_SIZE * 4;
+    for y in 0..COVER_CELL_SIZE {
+        let src_off = y * row_bytes;
+        let dst_off = ((dst_y0 + y) * COVER_ATLAS_SIZE + dst_x0) * 4;
+        atlas[dst_off..dst_off + row_bytes].copy_from_slice(&raw[src_off..src_off + row_bytes]);
+    }
+}
+
 /// GPU-side 8x8 cover atlas and playing-cover textures.
 #[derive(Default)]
 pub struct CoverAtlasGpu {
-    last_generation: u64,
+    last_playing_generation: u64,
+    last_library_generation: u64,
     atlas_tex: Option<Texture>,
     playing_tex: Option<Texture>,
 }
@@ -109,57 +141,117 @@ impl CoverAtlasGpu {
 
     /// Synchronize GPU cover textures with the latest published [`CoverPayload`].
     ///
+    /// All CPU image decoding happens off the GL thread inside `publish_covers`;
+    /// this method only performs GPU texture uploads (`glTexImage2D` / `glTexSubImage2D`).
+    ///
     /// # Safety
     /// Must be called with a valid, current OpenGL / OpenGL ES context.
     pub unsafe fn sync_if_changed(&mut self, gl: &glow::Context) {
         let Some(published) = latest_covers() else {
-            if self.last_generation != 0 {
+            if self.last_playing_generation != 0 || self.last_library_generation != 0 {
                 unsafe { self.destroy(gl) };
-                self.last_generation = 0;
+                self.last_playing_generation = 0;
+                self.last_library_generation = 0;
             }
             return;
         };
 
-        if published.generation == self.last_generation {
+        let playing_changed = published.playing_generation != self.last_playing_generation;
+        let library_changed = published.library_generation != self.last_library_generation;
+        if !playing_changed && !library_changed {
             return;
         }
-        self.last_generation = published.generation;
 
-        let decoded = decode_cover_payload(&published.payload);
+        if playing_changed {
+            match published.playing_rgba.as_deref() {
+                Some(bytes) => unsafe {
+                    upload_or_update_rgba(
+                        gl,
+                        &mut self.playing_tex,
+                        PLAYING_COVER_SIZE,
+                        PLAYING_COVER_SIZE,
+                        bytes,
+                    );
+                },
+                None => {
+                    if let Some(tex) = self.playing_tex.take() {
+                        unsafe { gl.delete_texture(tex) };
+                    }
+                }
+            }
+        }
 
-        match decoded.atlas_rgba {
-            Some(bytes) => unsafe {
-                upload_or_replace_rgba(
+        let need_atlas =
+            published.library_atlas_rgba.is_some() || published.playing_cell_rgba.is_some();
+        if !need_atlas {
+            if let Some(tex) = self.atlas_tex.take() {
+                unsafe { gl.delete_texture(tex) };
+            }
+        } else if library_changed || self.atlas_tex.is_none() {
+            let empty_atlas;
+            let base_bytes: &[u8] = match published.library_atlas_rgba.as_deref() {
+                Some(bytes) => bytes,
+                None => {
+                    empty_atlas = vec![0_u8; COVER_ATLAS_SIZE * COVER_ATLAS_SIZE * 4];
+                    &empty_atlas
+                }
+            };
+            unsafe {
+                upload_or_update_rgba(
                     gl,
                     &mut self.atlas_tex,
                     COVER_ATLAS_SIZE as u32,
                     COVER_ATLAS_SIZE as u32,
-                    &bytes,
+                    base_bytes,
                 );
-            },
-            None => {
-                if let Some(tex) = self.atlas_tex.take() {
-                    unsafe { gl.delete_texture(tex) };
+            }
+            if let (Some(tex), Some(cell_bytes)) =
+                (self.atlas_tex, published.playing_cell_rgba.as_deref())
+            {
+                unsafe {
+                    upload_sub_rgba(
+                        gl,
+                        tex,
+                        0,
+                        0,
+                        COVER_CELL_SIZE as u32,
+                        COVER_CELL_SIZE as u32,
+                        cell_bytes,
+                    );
+                }
+            }
+        } else if playing_changed && let Some(tex) = self.atlas_tex {
+            match published.playing_cell_rgba.as_deref() {
+                Some(cell_bytes) => unsafe {
+                    upload_sub_rgba(
+                        gl,
+                        tex,
+                        0,
+                        0,
+                        COVER_CELL_SIZE as u32,
+                        COVER_CELL_SIZE as u32,
+                        cell_bytes,
+                    );
+                },
+                None => {
+                    let transparent_cell = vec![0_u8; COVER_CELL_SIZE * COVER_CELL_SIZE * 4];
+                    unsafe {
+                        upload_sub_rgba(
+                            gl,
+                            tex,
+                            0,
+                            0,
+                            COVER_CELL_SIZE as u32,
+                            COVER_CELL_SIZE as u32,
+                            &transparent_cell,
+                        );
+                    }
                 }
             }
         }
 
-        match decoded.playing_rgba {
-            Some(bytes) => unsafe {
-                upload_or_replace_rgba(
-                    gl,
-                    &mut self.playing_tex,
-                    PLAYING_COVER_SIZE,
-                    PLAYING_COVER_SIZE,
-                    &bytes,
-                );
-            },
-            None => {
-                if let Some(tex) = self.playing_tex.take() {
-                    unsafe { gl.delete_texture(tex) };
-                }
-            }
-        }
+        self.last_playing_generation = published.playing_generation;
+        self.last_library_generation = published.library_generation;
     }
 
     /// Returns the 8x8 cover atlas texture, or `transparent_fallback` when no
@@ -190,25 +282,26 @@ impl CoverAtlasGpu {
     }
 }
 
-unsafe fn upload_or_replace_rgba(
+unsafe fn upload_or_update_rgba(
     gl: &glow::Context,
     slot: &mut Option<Texture>,
     width: u32,
     height: u32,
     bytes: &[u8],
 ) {
-    let tex = match *slot {
-        Some(existing) => existing,
-        None => match unsafe { gl.create_texture() } {
-            Ok(created) => {
-                *slot = Some(created);
-                created
-            }
-            Err(err) => {
-                warn!("glCreateTexture (cover atlas) failed: {err}");
-                return;
-            }
-        },
+    if let Some(existing) = *slot {
+        unsafe { upload_sub_rgba(gl, existing, 0, 0, width, height, bytes) };
+        return;
+    }
+    let tex = match unsafe { gl.create_texture() } {
+        Ok(created) => {
+            *slot = Some(created);
+            created
+        }
+        Err(err) => {
+            warn!("glCreateTexture (cover atlas) failed: {err}");
+            return;
+        }
     };
     unsafe {
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
@@ -239,6 +332,31 @@ unsafe fn upload_or_replace_rgba(
             width as i32,
             height as i32,
             0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            PixelUnpackData::Slice(Some(bytes)),
+        );
+    }
+}
+
+unsafe fn upload_sub_rgba(
+    gl: &glow::Context,
+    tex: Texture,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) {
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            x,
+            y,
+            width as i32,
+            height as i32,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
             PixelUnpackData::Slice(Some(bytes)),

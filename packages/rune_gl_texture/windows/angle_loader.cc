@@ -299,22 +299,22 @@ EGLsizeiANDROID __stdcall GetBlobCacheCallback(const void* key,
 }
 
 HMODULE LoadDllNearExecutableOrPath(const wchar_t* dll_name) {
-  HMODULE mod = LoadLibraryW(dll_name);
-  if (mod != nullptr) {
-    return mod;
-  }
   wchar_t exe_path[MAX_PATH] = {};
   DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-  if (len == 0 || len >= MAX_PATH) {
-    return nullptr;
+  if (len > 0 && len < MAX_PATH) {
+    std::wstring dir(exe_path, len);
+    size_t sep = dir.find_last_of(L"\\/");
+    if (sep != std::wstring::npos) {
+      std::wstring candidate = dir.substr(0, sep + 1) + dll_name;
+      HMODULE mod = LoadLibraryExW(
+          candidate.c_str(), nullptr,
+          LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+      if (mod != nullptr) {
+        return mod;
+      }
+    }
   }
-  std::wstring dir(exe_path, len);
-  size_t sep = dir.find_last_of(L"\\/");
-  if (sep == std::wstring::npos) {
-    return nullptr;
-  }
-  std::wstring candidate = dir.substr(0, sep + 1) + dll_name;
-  return LoadLibraryW(candidate.c_str());
+  return LoadLibraryW(dll_name);
 }
 
 template <typename Fn>

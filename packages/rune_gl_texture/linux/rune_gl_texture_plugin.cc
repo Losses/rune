@@ -155,31 +155,73 @@ static FlMethodResponse* handle_mark_frame_available(RuneGlTexturePlugin* self,
 }
 
 struct PendingUnregister {
+  gint ref_count;
   GWeakRef plugin_ref;
+  GWeakRef texture_ref;
   int64_t texture_id;
+  guint timeout_id;
+  gboolean finished;
 };
 
-static void pending_unregister_free(gpointer data) {
-  auto* ctx = static_cast<PendingUnregister*>(data);
-  g_weak_ref_clear(&ctx->plugin_ref);
-  g_free(ctx);
+static PendingUnregister* pending_unregister_ref(PendingUnregister* ctx) {
+  g_atomic_int_inc(&ctx->ref_count);
+  return ctx;
 }
 
-static void finish_texture_unregister_on_main(RuneGlTexture* texture,
-                                              gpointer user_data) {
-  auto* ctx = static_cast<PendingUnregister*>(user_data);
+static void pending_unregister_unref(gpointer data) {
+  auto* ctx = static_cast<PendingUnregister*>(data);
+  if (g_atomic_int_dec_and_test(&ctx->ref_count)) {
+    g_weak_ref_clear(&ctx->plugin_ref);
+    g_weak_ref_clear(&ctx->texture_ref);
+    g_free(ctx);
+  }
+}
+
+static void complete_pending_unregister_on_main(PendingUnregister* ctx,
+                                                RuneGlTexture* texture_opt) {
+  if (ctx->finished) {
+    return;
+  }
+  ctx->finished = TRUE;
+
+  if (ctx->timeout_id != 0) {
+    guint id = ctx->timeout_id;
+    ctx->timeout_id = 0;
+    g_source_remove(id);
+  }
+
   auto* plugin =
       static_cast<RuneGlTexturePlugin*>(g_weak_ref_get(&ctx->plugin_ref));
   if (plugin != nullptr) {
-    if (plugin->texture_registrar != nullptr) {
-      fl_texture_registrar_unregister_texture(plugin->texture_registrar,
-                                              FL_TEXTURE(texture));
+    RuneGlTexture* texture = texture_opt != nullptr
+                                 ? RUNE_GL_TEXTURE(g_object_ref(texture_opt))
+                                 : static_cast<RuneGlTexture*>(
+                                       g_weak_ref_get(&ctx->texture_ref));
+    if (texture != nullptr) {
+      if (plugin->texture_registrar != nullptr) {
+        fl_texture_registrar_unregister_texture(plugin->texture_registrar,
+                                                FL_TEXTURE(texture));
+      }
+      g_object_unref(texture);
     }
     if (plugin->textures != nullptr) {
       g_hash_table_remove(plugin->textures, &ctx->texture_id);
     }
     g_object_unref(plugin);
   }
+}
+
+static void finish_texture_unregister_on_main(RuneGlTexture* texture,
+                                              gpointer user_data) {
+  auto* ctx = static_cast<PendingUnregister*>(user_data);
+  complete_pending_unregister_on_main(ctx, texture);
+}
+
+static gboolean timeout_texture_unregister_on_main(gpointer user_data) {
+  auto* ctx = static_cast<PendingUnregister*>(user_data);
+  ctx->timeout_id = 0;
+  complete_pending_unregister_on_main(ctx, nullptr);
+  return G_SOURCE_REMOVE;
 }
 
 static FlMethodResponse* handle_dispose(RuneGlTexturePlugin* self,
@@ -195,12 +237,21 @@ static FlMethodResponse* handle_dispose(RuneGlTexturePlugin* self,
   if (texture != nullptr) {
     // Defer GL resource destruction to the raster thread via one final
     // populate() call while keeping our strong reference in self->textures.
+    // Schedule a 200ms fallback timeout on the main loop in case Flutter has
+    // already unmounted TextureLayer and never invokes populate() again.
     auto* ctx = g_new0(PendingUnregister, 1);
+    ctx->ref_count = 1;
     g_weak_ref_init(&ctx->plugin_ref, self);
+    g_weak_ref_init(&ctx->texture_ref, texture);
     ctx->texture_id = texture_id;
+    ctx->timeout_id = 0;
+    ctx->finished = FALSE;
     if (rune_gl_texture_request_destroy(texture,
                                         finish_texture_unregister_on_main, ctx,
-                                        pending_unregister_free)) {
+                                        pending_unregister_unref)) {
+      ctx->timeout_id = g_timeout_add_full(
+          G_PRIORITY_DEFAULT, 200, timeout_texture_unregister_on_main,
+          pending_unregister_ref(ctx), pending_unregister_unref);
       fl_texture_registrar_mark_texture_frame_available(self->texture_registrar,
                                                         FL_TEXTURE(texture));
     }

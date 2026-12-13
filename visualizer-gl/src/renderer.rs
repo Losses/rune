@@ -4,6 +4,7 @@
 //! preserving and restoring all touched GL state via an RAII guard so Skia's
 //! command state is never corrupted.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use crate::cache::ProgramCache;
 use crate::covers::CoverAtlasGpu;
 use crate::fbo::{FboPool, TextureSampling};
 use crate::glsl::{
-    FallbackShaderProvider, GlslDialect, MemoryShaderProvider, ShaderWatch,
+    DirShaderProvider, FallbackShaderProvider, GlslDialect, MemoryShaderProvider, ShaderWatch,
     fullscreen_vertex_shader, preprocess_fragment_shader_with_deps,
 };
 use crate::scenes;
@@ -85,10 +86,12 @@ struct GlStateGuard<'a> {
     scissor: bool,
     depth_test: bool,
     cull_face: bool,
+    stencil_test: bool,
+    framebuffer_srgb: Option<bool>,
 }
 
 impl<'a> GlStateGuard<'a> {
-    unsafe fn capture(gl: &'a glow::Context) -> Self {
+    unsafe fn capture(gl: &'a glow::Context, is_core_gl: bool) -> Self {
         let draw_fbo_id = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) } as u32;
         let draw_fbo = NonZeroU32::new(draw_fbo_id).map(NativeFramebuffer);
 
@@ -149,6 +152,8 @@ impl<'a> GlStateGuard<'a> {
         let scissor = unsafe { gl.is_enabled(glow::SCISSOR_TEST) };
         let depth_test = unsafe { gl.is_enabled(glow::DEPTH_TEST) };
         let cull_face = unsafe { gl.is_enabled(glow::CULL_FACE) };
+        let stencil_test = unsafe { gl.is_enabled(glow::STENCIL_TEST) };
+        let framebuffer_srgb = is_core_gl.then(|| unsafe { gl.is_enabled(glow::FRAMEBUFFER_SRGB) });
 
         // Ensure clean fullscreen pass & pixel upload state.
         unsafe {
@@ -162,6 +167,10 @@ impl<'a> GlStateGuard<'a> {
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
+            gl.disable(glow::STENCIL_TEST);
+            if is_core_gl {
+                gl.disable(glow::FRAMEBUFFER_SRGB);
+            }
         }
 
         Self {
@@ -185,6 +194,8 @@ impl<'a> GlStateGuard<'a> {
             scissor,
             depth_test,
             cull_face,
+            stencil_test,
+            framebuffer_srgb,
         }
     }
 }
@@ -237,6 +248,10 @@ impl Drop for GlStateGuard<'_> {
             set_cap(self.gl, glow::SCISSOR_TEST, self.scissor);
             set_cap(self.gl, glow::DEPTH_TEST, self.depth_test);
             set_cap(self.gl, glow::CULL_FACE, self.cull_face);
+            set_cap(self.gl, glow::STENCIL_TEST, self.stencil_test);
+            if let Some(srgb) = self.framebuffer_srgb {
+                set_cap(self.gl, glow::FRAMEBUFFER_SRGB, srgb);
+            }
         }
     }
 }
@@ -355,6 +370,7 @@ impl StateTexture {
 struct LoadedProgram {
     program: Program,
     watch: Option<ShaderWatch>,
+    uniform_locations: RefCell<HashMap<&'static str, Option<glow::UniformLocation>>>,
 }
 
 struct GlResources {
@@ -388,6 +404,7 @@ pub(crate) struct GlHandles {
 #[derive(Clone, Copy)]
 pub(crate) struct GlOps<'a> {
     gl: &'a glow::Context,
+    programs: &'a HashMap<String, LoadedProgram>,
 }
 
 impl<'a> GlOps<'a> {
@@ -395,8 +412,22 @@ impl<'a> GlOps<'a> {
     /// Caller must guarantee that `gl` is bound to a valid, current OpenGL /
     /// OpenGL ES context on the calling thread and that `GlStateGuard` is held
     /// for the lifetime `'a`.
-    unsafe fn new(gl: &'a glow::Context) -> Self {
-        Self { gl }
+    unsafe fn new(gl: &'a glow::Context, programs: &'a HashMap<String, LoadedProgram>) -> Self {
+        Self { gl, programs }
+    }
+
+    fn uniform_location(
+        &self,
+        program: Program,
+        name: &'static str,
+    ) -> Option<glow::UniformLocation> {
+        if let Some(loaded) = self.programs.values().find(|p| p.program == program) {
+            let mut cache = loaded.uniform_locations.borrow_mut();
+            return *cache
+                .entry(name)
+                .or_insert_with(|| unsafe { self.gl.get_uniform_location(program, name) });
+        }
+        unsafe { self.gl.get_uniform_location(program, name) }
     }
 
     pub(crate) fn bind_framebuffer(&self, fbo: Option<Framebuffer>) {
@@ -414,19 +445,19 @@ impl<'a> GlOps<'a> {
         unsafe { self.gl.use_program(Some(program)) };
     }
 
-    pub(crate) fn set_uniform_1f(&self, program: Program, name: &str, v0: f32) {
+    pub(crate) fn set_uniform_1f(&self, program: Program, name: &'static str, v0: f32) {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe {
-            if let Some(loc) = self.gl.get_uniform_location(program, name) {
+            if let Some(loc) = self.uniform_location(program, name) {
                 self.gl.uniform_1_f32(Some(&loc), v0);
             }
         }
     }
 
-    pub(crate) fn set_uniform_2f(&self, program: Program, name: &str, v0: f32, v1: f32) {
+    pub(crate) fn set_uniform_2f(&self, program: Program, name: &'static str, v0: f32, v1: f32) {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe {
-            if let Some(loc) = self.gl.get_uniform_location(program, name) {
+            if let Some(loc) = self.uniform_location(program, name) {
                 self.gl.uniform_2_f32(Some(&loc), v0, v1);
             }
         }
@@ -435,7 +466,7 @@ impl<'a> GlOps<'a> {
     pub(crate) fn set_uniform_4f(
         &self,
         program: Program,
-        name: &str,
+        name: &'static str,
         v0: f32,
         v1: f32,
         v2: f32,
@@ -443,16 +474,21 @@ impl<'a> GlOps<'a> {
     ) {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe {
-            if let Some(loc) = self.gl.get_uniform_location(program, name) {
+            if let Some(loc) = self.uniform_location(program, name) {
                 self.gl.uniform_4_f32(Some(&loc), v0, v1, v2, v3);
             }
         }
     }
 
-    pub(crate) fn set_uniform_4_f32_slice(&self, program: Program, name: &str, values: &[f32]) {
+    pub(crate) fn set_uniform_4_f32_slice(
+        &self,
+        program: Program,
+        name: &'static str,
+        values: &[f32],
+    ) {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe {
-            if let Some(loc) = self.gl.get_uniform_location(program, name) {
+            if let Some(loc) = self.uniform_location(program, name) {
                 self.gl.uniform_4_f32_slice(Some(&loc), values);
             }
         }
@@ -461,7 +497,7 @@ impl<'a> GlOps<'a> {
     pub(crate) fn bind_sampler_2d(
         &self,
         program: Program,
-        name: &str,
+        name: &'static str,
         unit: u32,
         texture: Texture,
     ) {
@@ -473,7 +509,7 @@ impl<'a> GlOps<'a> {
         unsafe {
             self.gl.active_texture(glow::TEXTURE0 + unit);
             self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            if let Some(loc) = self.gl.get_uniform_location(program, name) {
+            if let Some(loc) = self.uniform_location(program, name) {
                 self.gl.uniform_1_i32(Some(&loc), unit as i32);
             }
         }
@@ -505,9 +541,10 @@ impl<'a> ScenePassContext<'a> {
         Self { renderer, gl }
     }
 
-    pub(crate) fn ops(&self) -> GlOps<'a> {
+    pub(crate) fn ops(&self) -> GlOps<'_> {
+        let programs = &self.renderer.gl_res.as_ref().expect("gl_res").programs;
         // SAFETY: Inherits active GL context & `GlStateGuard` invariant from `ScenePassContext`.
-        unsafe { GlOps::new(self.gl) }
+        unsafe { GlOps::new(self.gl, programs) }
     }
 
     pub(crate) fn prepare_scene_frame(
@@ -726,7 +763,8 @@ impl GlVisualizerRenderer {
         if self.gl_res.is_none() || self.shader_dir.as_os_str().is_empty() {
             return 0;
         }
-        let _guard = unsafe { GlStateGuard::capture(gl) };
+        let is_core_gl = unsafe { self.is_core_gl(gl) };
+        let _guard = unsafe { GlStateGuard::capture(gl, is_core_gl) };
         unsafe { self.reload_shaders_locked(gl) }
     }
 
@@ -746,7 +784,11 @@ impl GlVisualizerRenderer {
 
         let dialect = res.dialect;
         let vert = fullscreen_vertex_shader(dialect);
-        let provider = FallbackShaderProvider::new(&self.shader_dir);
+        // Use DirShaderProvider (not FallbackShaderProvider) so a transiently
+        // missing/empty file during an editor's atomic save fails cleanly and
+        // keeps the previous working program alive instead of silently
+        // reverting to the compile-time embedded shader.
+        let provider = DirShaderProvider::new(&self.shader_dir);
         let mut reloaded = 0_usize;
 
         for key in changed_keys {
@@ -767,6 +809,7 @@ impl GlVisualizerRenderer {
                         let old_prog = loaded.program;
                         loaded.program = new_prog;
                         loaded.watch = Some(ShaderWatch::capture(&self.shader_dir, &deps));
+                        loaded.uniform_locations.borrow_mut().clear();
                         unsafe { gl.delete_program(old_prog) };
                         reloaded += 1;
                         info!("Hot-reloaded GL shader '{key}'");
@@ -870,6 +913,14 @@ impl GlVisualizerRenderer {
         Ok(())
     }
 
+    unsafe fn is_core_gl(&self, gl: &glow::Context) -> bool {
+        if let Some(res) = self.gl_res.as_ref() {
+            return res.dialect == GlslDialect::Core330;
+        }
+        let version = unsafe { gl.get_parameter_string(glow::VERSION) };
+        !version.starts_with("OpenGL ES")
+    }
+
     unsafe fn render_with_destination(
         &mut self,
         gl: &glow::Context,
@@ -880,7 +931,8 @@ impl GlVisualizerRenderer {
         let width = width.max(2);
         let height = height.max(2);
 
-        let _guard = unsafe { GlStateGuard::capture(gl) };
+        let is_core_gl = unsafe { self.is_core_gl(gl) };
+        let _guard = unsafe { GlStateGuard::capture(gl, is_core_gl) };
         unsafe { self.ensure_gl_initialized(gl) }?;
 
         if self.hot_reload_enabled && self.last_hot_reload_check.elapsed() >= HOT_RELOAD_INTERVAL {
@@ -942,7 +994,7 @@ impl GlVisualizerRenderer {
         let Some(mut res) = self.gl_res.take() else {
             return;
         };
-        let _guard = unsafe { GlStateGuard::capture(gl) };
+        let _guard = unsafe { GlStateGuard::capture(gl, res.dialect == GlslDialect::Core330) };
         unsafe {
             res.fbo_pool.destroy_all(gl);
             for loaded in res.programs.values() {
@@ -1107,6 +1159,7 @@ impl GlVisualizerRenderer {
             LoadedProgram {
                 program: prog,
                 watch,
+                uniform_locations: RefCell::new(HashMap::new()),
             },
         );
         Ok(prog)
@@ -1263,7 +1316,6 @@ impl GlVisualizerRenderer {
             let prog_bloom_down =
                 unsafe { self.get_or_compile_program(gl, "bloom_pass.frag", None) }?;
             let prog_bloom_up = unsafe { self.get_or_compile_program(gl, "bloom_up.frag", None) }?;
-            let ops = unsafe { GlOps::new(gl) };
             let mut down_mips: Vec<(Texture, u32, u32)> = Vec::with_capacity(3);
             let mut prev_tex = out_tex;
             let mut bw = (width / 4).clamp(32, 480);
@@ -1272,6 +1324,8 @@ impl GlVisualizerRenderer {
             for lvl in 0..3_u32 {
                 let key = format!("bloom:down:{lvl}");
                 let (bfbo, btex) = unsafe { self.ensure_target(gl, &key, bw, bh) }?;
+                let ops =
+                    unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
                 ops.bind_framebuffer(Some(bfbo));
                 ops.viewport(bw, bh);
                 ops.use_program(prog_bloom_down);
@@ -1296,6 +1350,8 @@ impl GlVisualizerRenderer {
                 let (lower_tex, lw, lh) = down_mips[lvl];
                 let key = format!("bloom:up:{lvl}");
                 let (ufbo, utex) = unsafe { self.ensure_target(gl, &key, lw, lh) }?;
+                let ops =
+                    unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
                 ops.bind_framebuffer(Some(ufbo));
                 ops.viewport(lw, lh);
                 ops.use_program(prog_bloom_up);
@@ -1312,7 +1368,7 @@ impl GlVisualizerRenderer {
             handles.fallback_tex
         };
 
-        let ops = unsafe { GlOps::new(gl) };
+        let ops = unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
         let (trans_kind, trans_progress, trans_seed, trans_color, trans_cutin, trans_extra) =
             match &snapshot.transition {
                 Some(t) => (
@@ -1469,7 +1525,7 @@ impl GlVisualizerRenderer {
             )
         };
 
-        let ops = unsafe { GlOps::new(gl) };
+        let ops = unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
         ops.bind_framebuffer(target_fbo);
         ops.viewport(width, height);
         ops.use_program(prog);

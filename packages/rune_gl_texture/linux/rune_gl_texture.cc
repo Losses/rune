@@ -73,6 +73,8 @@ struct _RuneGlTexture {
   FlTextureGL parent_instance;
 
   GMutex mutex;
+  GCond populate_cond;
+  gboolean in_populate;
   HubSymbols syms;
   void* renderer;
   uint32_t width;
@@ -118,9 +120,20 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
                                          GError** error) {
   RuneGlTexture* self = RUNE_GL_TEXTURE(texture);
 
+  struct PopulateGuard {
+    RuneGlTexture* tex;
+    ~PopulateGuard() {
+      g_mutex_lock(&tex->mutex);
+      tex->in_populate = FALSE;
+      g_cond_broadcast(&tex->populate_cond);
+      g_mutex_unlock(&tex->mutex);
+    }
+  };
+
   // Snapshot shared state under mutex, then release the lock before invoking
   // GL / shader compilation / teardown so the GTK UI thread never stalls.
   g_mutex_lock(&self->mutex);
+  self->in_populate = TRUE;
   gboolean pending_destroy = self->pending_destroy;
   uint32_t req_w = self->width < 2 ? 2 : self->width;
   uint32_t req_h = self->height < 2 ? 2 : self->height;
@@ -141,6 +154,8 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
     }
   }
   g_mutex_unlock(&self->mutex);
+
+  PopulateGuard populate_guard{self};
 
   if (pending_destroy) {
     g_free(scene_id);
@@ -192,6 +207,9 @@ static void rune_gl_texture_dispose(GObject* object) {
 
   g_mutex_lock(&self->mutex);
   self->pending_destroy = TRUE;
+  while (self->in_populate) {
+    g_cond_wait(&self->populate_cond, &self->mutex);
+  }
   void* renderer = self->renderer;
   self->renderer = nullptr;
   RuneGlDestroyFn destroy_fn = self->syms.destroy;
@@ -226,6 +244,7 @@ static void rune_gl_texture_dispose(GObject* object) {
 
 static void rune_gl_texture_finalize(GObject* object) {
   RuneGlTexture* self = RUNE_GL_TEXTURE(object);
+  g_cond_clear(&self->populate_cond);
   g_mutex_clear(&self->mutex);
   G_OBJECT_CLASS(rune_gl_texture_parent_class)->finalize(object);
 }
@@ -238,6 +257,8 @@ static void rune_gl_texture_class_init(RuneGlTextureClass* klass) {
 
 static void rune_gl_texture_init(RuneGlTexture* self) {
   g_mutex_init(&self->mutex);
+  g_cond_init(&self->populate_cond);
+  self->in_populate = FALSE;
   self->syms = HubSymbols{};
   self->renderer = nullptr;
   self->width = 2;

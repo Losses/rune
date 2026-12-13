@@ -4,9 +4,11 @@
 //! and `lib/widgets/visualizer/engine/state_packer.dart` 1:1.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use visualizer::{CoverPayload, FrameSnapshot};
+
+use crate::covers::{decode_library_atlas_rgba, decode_playing_cover_rgba};
 
 /// Width of the RGBA8 `uState` texture in texels.
 pub const STATE_TEXTURE_WIDTH: usize = 256;
@@ -43,17 +45,30 @@ pub struct PublishedSnapshot {
     pub snapshot: Arc<FrameSnapshot>,
 }
 
-/// Latest published album cover payload tagged with a monotonic generation counter.
+/// Latest published album cover payload with pre-decoded RGBA8 buffers and
+/// independent monotonic generation counters for the playing track cover and
+/// the 63-slot library cover atlas.
 #[derive(Clone, Debug)]
 pub struct PublishedCovers {
     pub generation: u64,
+    pub playing_generation: u64,
+    pub library_generation: u64,
     pub payload: Arc<CoverPayload>,
+    /// Pre-decoded `256x256` RGBA8 playing cover for `composite.frag`.
+    pub playing_rgba: Option<Arc<Vec<u8>>>,
+    /// Pre-decoded `128x128` RGBA8 playing cover for slot 0 of `uCovers`.
+    pub playing_cell_rgba: Option<Arc<Vec<u8>>>,
+    /// Pre-decoded `1024x1024` RGBA8 library atlas (slot 0 transparent, slots `1..63` populated).
+    pub library_atlas_rgba: Option<Arc<Vec<u8>>>,
 }
 
 static LATEST_SNAPSHOT: OnceLock<RwLock<Option<PublishedSnapshot>>> = OnceLock::new();
 static SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LATEST_COVERS: OnceLock<RwLock<Option<PublishedCovers>>> = OnceLock::new();
+static PUBLISH_COVERS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static COVERS_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PLAYING_COVER_GENERATION: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_COVERS_GENERATION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_RENDERER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Increment the count of active native GL renderer instances.
@@ -114,16 +129,77 @@ fn covers_slot() -> &'static RwLock<Option<PublishedCovers>> {
     LATEST_COVERS.get_or_init(|| RwLock::new(None))
 }
 
+fn publish_covers_lock() -> &'static Mutex<()> {
+    PUBLISH_COVERS_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Publish updated album cover bytes in-process for `CRT Wall` and cut-in transitions.
+///
+/// Pre-decodes the playing track cover (`256x256` RGBA8 + `128x128` slot-0 RGBA8)
+/// and library covers (`1024x1024` RGBA8 atlas) off the GL/raster thread. Tracks
+/// `playing_cover` and library `covers` independently so track switches only
+/// re-decode the single playing cover without re-decoding all 63 library covers.
+///
 /// Returns the monotonic generation assigned to this cover payload.
 pub fn publish_covers(payload: Arc<CoverPayload>) -> u64 {
+    let _publish_guard = publish_covers_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let prev = {
+        let guard = covers_slot()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone()
+    };
+
+    let playing_changed = prev
+        .as_ref()
+        .is_none_or(|p| p.payload.playing_cover != payload.playing_cover);
+    let library_changed = prev
+        .as_ref()
+        .is_none_or(|p| p.payload.covers != payload.covers);
+
+    let (playing_generation, playing_rgba, playing_cell_rgba) = if playing_changed {
+        let playing_gen = PLAYING_COVER_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        match payload
+            .playing_cover
+            .as_deref()
+            .and_then(decode_playing_cover_rgba)
+        {
+            Some((full, cell)) => (playing_gen, Some(Arc::new(full)), Some(Arc::new(cell))),
+            None => (playing_gen, None, None),
+        }
+    } else {
+        let p = prev.as_ref().expect("prev exists when unchanged");
+        (
+            p.playing_generation,
+            p.playing_rgba.clone(),
+            p.playing_cell_rgba.clone(),
+        )
+    };
+
+    let (library_generation, library_atlas_rgba) = if library_changed {
+        let library_gen = LIBRARY_COVERS_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        let atlas = decode_library_atlas_rgba(&payload.covers).map(Arc::new);
+        (library_gen, atlas)
+    } else {
+        let p = prev.as_ref().expect("prev exists when unchanged");
+        (p.library_generation, p.library_atlas_rgba.clone())
+    };
+
     let generation = COVERS_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let mut guard = covers_slot()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some(PublishedCovers {
         generation,
+        playing_generation,
+        library_generation,
         payload,
+        playing_rgba,
+        playing_cell_rgba,
+        library_atlas_rgba,
     });
     generation
 }
@@ -138,6 +214,9 @@ pub fn latest_covers() -> Option<PublishedCovers> {
 
 /// Clear the published album cover payload (for example when the visualizer stops).
 pub fn clear_covers() {
+    let _publish_guard = publish_covers_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut guard = covers_slot()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -466,5 +545,48 @@ mod tests {
         assert!(g2 > g1);
         let latest = latest_snapshot().expect("snapshot should be present");
         assert_eq!(latest.generation, g2);
+    }
+
+    #[test]
+    fn publish_covers_tracks_playing_and_library_generations_independently() {
+        use std::io::Cursor;
+
+        fn tiny_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([r, g, b, 255]));
+            let mut buf = Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png)
+                .expect("encode png");
+            buf.into_inner()
+        }
+
+        clear_covers();
+        let lib = vec![tiny_png(10, 20, 30)];
+        let track_a = tiny_png(200, 10, 10);
+        let track_b = tiny_png(10, 200, 10);
+
+        publish_covers(Arc::new(CoverPayload {
+            playing_cover: Some(track_a),
+            covers: lib.clone(),
+        }));
+        let first = latest_covers().expect("first covers");
+        assert!(first.playing_rgba.is_some());
+        assert!(first.playing_cell_rgba.is_some());
+        assert!(first.library_atlas_rgba.is_some());
+
+        // Switching track with the same library covers must update playing_generation
+        // without re-decoding or bumping library_generation.
+        publish_covers(Arc::new(CoverPayload {
+            playing_cover: Some(track_b),
+            covers: lib,
+        }));
+        let second = latest_covers().expect("second covers");
+        assert!(second.playing_generation > first.playing_generation);
+        assert_eq!(second.library_generation, first.library_generation);
+        assert!(Arc::ptr_eq(
+            first.library_atlas_rgba.as_ref().unwrap(),
+            second.library_atlas_rgba.as_ref().unwrap(),
+        ));
+
+        clear_covers();
     }
 }

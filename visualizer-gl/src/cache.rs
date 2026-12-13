@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use glow::{HasContext, ProgramBinary};
@@ -16,6 +17,8 @@ use sha2::{Digest, Sha256};
 const CACHE_MAGIC: &[u8; 4] = b"RGLB";
 const CACHE_VERSION: u32 = 1;
 const HEADER_LEN: usize = 16;
+
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Compute a deterministic SHA-256 hex key from the preprocessed fragment shader
 /// source and the active GL driver identity strings.
@@ -154,9 +157,21 @@ impl ProgramCache {
         buf.extend_from_slice(&payload_len.to_le_bytes());
         buf.extend_from_slice(data);
 
-        let tmp_path = path.with_extension("bin.tmp");
-        if fs::write(&tmp_path, &buf).is_ok() {
-            let _ = fs::rename(&tmp_path, &path);
+        let tmp_name = format!(
+            "{key}.{}.{}.tmp",
+            std::process::id(),
+            CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        if fs::write(&tmp_path, &buf).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return;
+        }
+        if fs::rename(&tmp_path, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if fs::rename(&tmp_path, &path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            }
         }
     }
 
@@ -189,7 +204,9 @@ impl ProgramCache {
             unsafe { gl.delete_program(program) };
         }
 
-        let program = unsafe { compile_and_link(gl, vert_source, frag_source) }?;
+        let program = unsafe {
+            compile_and_link(gl, vert_source, frag_source, self.binary_formats_supported)
+        }?;
 
         if self.binary_formats_supported
             && let Some(prog_bin) = unsafe { gl.get_program_binary(program) }
@@ -224,6 +241,7 @@ unsafe fn compile_and_link(
     gl: &glow::Context,
     vert_source: &str,
     frag_source: &str,
+    binary_retrievable: bool,
 ) -> Result<glow::Program> {
     let vert = unsafe { compile_shader(gl, glow::VERTEX_SHADER, vert_source) }?;
     let frag = match unsafe { compile_shader(gl, glow::FRAGMENT_SHADER, frag_source) } {
@@ -248,6 +266,9 @@ unsafe fn compile_and_link(
     unsafe {
         gl.attach_shader(program, vert);
         gl.attach_shader(program, frag);
+        if binary_retrievable {
+            gl.program_binary_retrievable_hint(program, true);
+        }
         gl.link_program(program);
         gl.detach_shader(program, vert);
         gl.detach_shader(program, frag);
