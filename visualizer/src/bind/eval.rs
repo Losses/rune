@@ -1099,16 +1099,23 @@ impl Evaluator {
                     // different group lengths. Only scale the unshifted count.
                     let bar = music.bar_clock();
                     let delta = env.num(self.add) + offset;
-                    let shift = if delta == 0.0 {
-                        0.0
-                    } else if let Some((chart, beat)) = env.chart.zip(music.action_clock)
-                        && let Some(target) = chart.bar_at_beat(beat + f64::from(delta))
-                    {
-                        target as f32 - bar
+                    let scaled = bar * self.multiplier(music, env);
+                    if delta == 0.0 {
+                        scaled
+                    } else if let Some((chart, beat)) = env.chart.zip(music.action_clock) {
+                        // A rest holds just before the next action. Adding
+                        // the offset can round the sum onto that boundary.
+                        let delta = f64::from(delta);
+                        let mut shifted = beat + delta;
+                        if shifted - delta > beat {
+                            shifted = shifted.next_down();
+                        }
+                        chart
+                            .bar_at_beat(shifted)
+                            .map_or(scaled, |target| target as f32 + (scaled - bar))
                     } else {
-                        delta / music.meter.max(1.0)
-                    };
-                    bar * self.multiplier(music, env) + shift
+                        scaled + delta / music.meter.max(1.0)
+                    }
                 } else {
                     (reading.value + offset) / music.meter.max(1.0)
                 };
@@ -2414,6 +2421,25 @@ mod tests {
                 ..Default::default()
             });
         }
+        // Hold before beat 8 through a free passage, then resume mid-bar.
+        timeline.actions[7].end = 7.5;
+        timeline.spans[3].t1 = 7.5;
+        timeline.spans.splice(
+            4..4,
+            [
+                MeterSpan {
+                    t0: 7.5,
+                    t1: 8.0,
+                    ..Default::default()
+                },
+                MeterSpan {
+                    t0: 8.0,
+                    t1: 10.0,
+                    state: MeterState::Meter,
+                    ..Default::default()
+                },
+            ],
+        );
         let mut analysis = chart_analyzer::Chart::empty(14.0);
         analysis.meter_tree = Some(timeline);
         let chart = Chart::from_analysis(analysis);
@@ -2425,12 +2451,12 @@ mod tests {
             times.map(|t| {
                 let state = chart.at(t);
                 let music = MusicValues {
-                    bpm: 60.0,
+                    bpm: state.bpm as f32,
                     clock: t as f32,
                     bar: state.bar as f32,
                     meter: state.beats_per_bar as f32,
                     beats_per_bar: state.beats_per_bar as f32,
-                    action_clock: Some(t),
+                    action_clock: Some(state.beat),
                     ..a()
                 };
                 bindings.tick_with_chart(0.1, &music, &[], 0, Frame::default(), Some(&chart))[0]
@@ -2438,6 +2464,7 @@ mod tests {
         };
         assert_eq!(steps(4, 3, [5.99, 6.0, 7.0]), [0.0, 0.0, 1.0]);
         assert_eq!(steps(1, -3, [5.99, 6.0, 7.0]), [1.0, 1.0, 2.0]);
+        assert_eq!(steps(4, 2, [7.49, 7.99, 8.0]), [0.0, 0.0, 1.0]);
     }
 
     #[test]

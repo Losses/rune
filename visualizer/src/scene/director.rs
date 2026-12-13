@@ -737,7 +737,18 @@ impl Director {
             } else if fill == 1 {
                 self.burst_taken = true;
             }
-            return Some(self.burst_cut(fill, music, tier));
+            let cut = self.burst_cut(fill, music, tier);
+            if kind == Burst::Lift && self.measured_burst(music) {
+                // Starts are stored last first. The last shot ends at the
+                // section boundary, which may fall between two actions.
+                let remaining = self.bursts() - fill;
+                self.state.length = if remaining == 0 {
+                    music.cue_in
+                } else {
+                    music.burst_in[remaining as usize - 1].unwrap_or(self.state.length)
+                };
+            }
+            return Some(cut);
         }
         // The cadence of the section: its seconds since the last cut, landing on the event of
         // `director.cut`, and not close to a section start or the burst before it, which cut
@@ -2203,6 +2214,8 @@ mod tests {
             };
             if let Some(cut) = director.tick(t - last, &music) {
                 cuts.push((t, cut.fill));
+                let expected = [0.4, 0.4, 0.6, 0.15][cuts.len() - 1];
+                assert!((director.state().length - expected).abs() < 1e-5);
             }
             last = t;
         }
