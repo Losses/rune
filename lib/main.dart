@@ -357,28 +357,18 @@ void main(List<String> arguments) async {
     kRememberWindowSizeKey,
   );
 
-  final firstView = WidgetsBinding.instance.platformDispatcher.views.first;
-
   Size windowSize = windowSizes[windowSizeMode]!;
-  var hasRememberedSize = false;
 
   if (rememberWindowSize == true) {
     final rememberedWindowSize = await getSavedWindowSize();
 
     if (rememberedWindowSize != null) {
       windowSize = rememberedWindowSize;
-      hasRememberedSize = true;
     }
   }
 
-  if (isDesktop) {
-    if (!Platform.isLinux) {
-      appWindow.size = windowSize;
-    }
-
-    if (Platform.isLinux && !hasRememberedSize) {
-      windowSize = windowSize / firstView.devicePixelRatio;
-    }
+  if (isDesktop && !Platform.isLinux) {
+    appWindow.size = windowSize;
   }
 
   setAdaptiveSwitchingEnabled();
@@ -395,11 +385,16 @@ void main(List<String> arguments) async {
       (c) => c.getPrimaryColorByTrackIdRequest,
     ),
   );
+  final screenSizeProvider = ScreenSizeProvider(
+    appScale,
+    !isDesktop,
+  );
 
   mainLoop(
     licenseProvider,
     linuxCustomWindowControls,
     appScale,
+    screenSizeProvider: screenSizeProvider,
     peerSyncNotification: peerSyncNotification,
     playbackStatus: playbackStatus,
     playingItemCapabilities: playingItemCapabilities,
@@ -420,8 +415,12 @@ void main(List<String> arguments) async {
       }
 
       appWindow.size = windowSize;
-      appWindow.alignment = Alignment.center;
+      // Wayland forbids client-side window positioning; skip alignment there.
+      if (!Platform.isLinux || Platform.environment['WAYLAND_DISPLAY'] == null) {
+        appWindow.alignment = Alignment.center;
+      }
       appWindow.show();
+      screenSizeProvider.enablePersistence();
 
       if (storedFullScreen != null && !isHeadlessLinux) {
         FullScreen.setFullScreen(storedFullScreen);
@@ -512,6 +511,7 @@ void mainLoop(
   LicenseProvider licenseProvider,
   bool linuxCustomWindowControls,
   AppScaleProvider appScale, {
+  required ScreenSizeProvider screenSizeProvider,
   required PeerSyncNotification peerSyncNotification,
   required PlaybackStatusProvider playbackStatus,
   required PlayingItemCapabilitiesProvider playingItemCapabilities,
@@ -544,11 +544,7 @@ void mainLoop(
       ),
       ChangeNotifierProvider.value(value: playingItemCapabilities),
       ChangeNotifierProvider(lazy: false, create: (_) => ControllersProvider()),
-      ChangeNotifierProvider(
-        lazy: false,
-        create: (context) =>
-            ScreenSizeProvider(context.read<AppScaleProvider>()),
-      ),
+      ChangeNotifierProvider.value(value: screenSizeProvider),
       ChangeNotifierProvider.value(value: playbackStatus),
       ChangeNotifierProvider.value(value: libraryRegistry),
       Provider(create: (_) => LocalFolderPickerProvider()),

@@ -84,11 +84,9 @@ packages:
   bitsdojo_window_linux:
     dependency: "direct overridden"
     description:
-      path: bitsdojo_window_linux
-      ref: "2877c2e6c11e7b5a132426035d3fe3df55f73f4f"
-      resolved-ref: "2877c2e6c11e7b5a132426035d3fe3df55f73f4f"
-      url: "https://github.com/Losses/bitsdojo_window.git"
-    source: git
+      path: "packages/bitsdojo_window_linux"
+      relative: true
+    source: path
     version: "0.1.4"
   bitsdojo_window_macos:
     dependency: transitive

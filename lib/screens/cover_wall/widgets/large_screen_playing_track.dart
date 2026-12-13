@@ -57,25 +57,33 @@ class LargeScreenPlayingTrack extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 24),
-              Column(
-                mainAxisAlignment: MainAxisAlignment.end,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    p.$3.isEmpty ? S.of(context).unknownAlbum : p.$3,
-                    style: typography.bodyLarge?.apply(shadows: shadows),
-                  ),
-                  Text(
-                    p.$4.isEmpty ? S.of(context).unknownTrack : p.$4,
-                    style: typography.subtitle?.apply(shadows: shadows),
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    p.$2.isEmpty ? S.of(context).unknownArtist : p.$2,
-                    style: typography.body?.apply(shadows: shadows),
-                  ),
-                  const SizedBox(height: 28),
-                ],
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      p.$3.isEmpty ? S.of(context).unknownAlbum : p.$3,
+                      style: typography.bodyLarge?.apply(shadows: shadows),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      p.$4.isEmpty ? S.of(context).unknownTrack : p.$4,
+                      style: typography.subtitle?.apply(shadows: shadows),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      p.$2.isEmpty ? S.of(context).unknownArtist : p.$2,
+                      style: typography.body?.apply(shadows: shadows),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 28),
+                  ],
+                ),
               ),
             ],
           ),

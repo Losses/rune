@@ -184,11 +184,22 @@ bool isPhoneLayoutSize(Size layoutSize) {
       type.start >= DeviceType.zune.start;
 }
 
-Future<Size?> getSavedWindowSize() async {
-  final savedSize = await SettingsManager().getValue<String>(
-    kRememberdWindowSizeKey,
-  );
+/// Minimum logical window size accepted when persisting or restoring the
+/// remembered window size. Discards collapsed or degenerate startup frames
+/// (such as Wayland initial configure frames like 0.71x35).
+const Size kMinSavedWindowSize = Size(300, 200);
 
+/// Returns whether [size] is a valid, non-degenerate logical window size that
+/// can be persisted and restored across launches.
+bool isValidSavedWindowSize(Size size) =>
+    size.width.isFinite &&
+    size.height.isFinite &&
+    size.width >= kMinSavedWindowSize.width &&
+    size.height >= kMinSavedWindowSize.height;
+
+/// Parses a persisted `"width,height"` string and rejects values below
+/// [kMinSavedWindowSize] or non-finite numbers.
+Size? parseSavedWindowSize(String? savedSize) {
   if (savedSize == null) return null;
 
   try {
@@ -196,8 +207,9 @@ Future<Size?> getSavedWindowSize() async {
     if (parts.length == 2) {
       final width = double.parse(parts[0]);
       final height = double.parse(parts[1]);
-      if (width.isFinite && height.isFinite && width > 0 && height > 0) {
-        return Size(width, height);
+      final size = Size(width, height);
+      if (isValidSavedWindowSize(size)) {
+        return size;
       }
     }
   } catch (e) {
@@ -206,15 +218,29 @@ Future<Size?> getSavedWindowSize() async {
   return null;
 }
 
-class ScreenSizeProvider extends ChangeNotifier with WidgetsBindingObserver {
-  ScreenSizeProvider([AppScaleProvider? scale])
-    : this.withWriter(
-        scale,
-        (size) =>
-            SettingsManager().setValue<String>(kRememberdWindowSizeKey, size),
-      );
+Future<Size?> getSavedWindowSize() async {
+  final savedSize = await SettingsManager().getValue<String>(
+    kRememberdWindowSizeKey,
+  );
+  return parseSavedWindowSize(savedSize);
+}
 
-  ScreenSizeProvider.withWriter(this._scale, this._writeSize) {
+class ScreenSizeProvider extends ChangeNotifier with WidgetsBindingObserver {
+  ScreenSizeProvider([
+    AppScaleProvider? scale,
+    bool persistenceEnabled = true,
+  ]) : this.withWriter(
+         scale,
+         (size) =>
+             SettingsManager().setValue<String>(kRememberdWindowSizeKey, size),
+         persistenceEnabled: persistenceEnabled,
+       );
+
+  ScreenSizeProvider.withWriter(
+    this._scale,
+    this._writeSize, {
+    bool persistenceEnabled = true,
+  }) : _persistenceEnabled = persistenceEnabled {
     _scale?.addListener(_scaleChanged);
     WidgetsBinding.instance.addObserver(this);
     _updateScreenSize();
@@ -223,10 +249,18 @@ class ScreenSizeProvider extends ChangeNotifier with WidgetsBindingObserver {
   final AppScaleProvider? _scale;
   final Future<void> Function(String) _writeSize;
   Future<void> _writes = Future.value();
+  bool _persistenceEnabled;
   Size _rawWindowSize = Size.zero;
   EdgeInsets _keptClear = EdgeInsets.zero;
   Timer? _debounceTimer;
   Size get rawWindowSize => _rawWindowSize;
+
+  /// Enables persisting window size changes once startup window restoration
+  /// has finished, preventing transient pre-restore sizes from overwriting
+  /// the remembered size.
+  void enablePersistence() {
+    _persistenceEnabled = true;
+  }
 
   /// The whole window at the interface scale, for what is sized by it.
   Size get screenSize => _rawWindowSize / (_scale?.scaleFactor ?? 1);
@@ -262,8 +296,9 @@ class ScreenSizeProvider extends ChangeNotifier with WidgetsBindingObserver {
       _rawWindowSize = size;
       notifyListeners();
       _debounceTimer?.cancel();
-      // Minimized windows must not overwrite the last usable size.
-      if (size.width > 0 && size.height > 0) {
+      // Minimized, collapsed, or pre-restore windows must not overwrite the
+      // last usable size.
+      if (_persistenceEnabled && isValidSavedWindowSize(size)) {
         _debounceTimer = Timer(const Duration(seconds: 1), () {
           _writes = _writes
               .then((_) => _writeSize('${size.width},${size.height}'))
