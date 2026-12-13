@@ -517,7 +517,11 @@ impl SemanticToneClapProjector {
         self.output_dim
     }
 
-    /// Load a `RNPJ0001` `.bin` file, verifying SHA-256 against its sibling `.meta.json` if present.
+    /// Load a `RNPJ0001` `.bin` file.
+    ///
+    /// When `verify_checksum` is `true`, the sibling `.meta.json` sidecar must exist and contain a
+    /// valid 64-hex `sha256` field matching the binary payload; missing sidecar files or
+    /// missing/invalid digests return `Err(SaeError)`.
     pub fn load_from_file<P: AsRef<Path>>(
         bin_path: P,
         verify_checksum: bool,
@@ -527,18 +531,42 @@ impl SemanticToneClapProjector {
 
         let expected_sha = if verify_checksum {
             let meta_path = meta_path_for(path);
-            if meta_path.exists() {
-                let meta_text =
-                    fs::read_to_string(&meta_path).map_err(|e| SaeError::Io(e.to_string()))?;
-                extract_json_string_field(&meta_text, "sha256")
-            } else {
-                None
-            }
+            let meta_text = fs::read_to_string(&meta_path).map_err(|e| {
+                SaeError::Io(format!(
+                    "Failed to read sidecar metadata '{}': {e}",
+                    meta_path.display()
+                ))
+            })?;
+            Some(parse_meta_sha256_field(&meta_text, "sha256")?)
         } else {
             None
         };
 
         Self::from_bytes(&bytes, expected_sha.as_deref())
+    }
+
+    /// Verify that `sae_bytes` matches the `paired_sae_sha256` field declared in the sibling
+    /// `.meta.json` sidecar of `projector_bin_path`.
+    pub fn verify_paired_sae_bytes<P: AsRef<Path>>(
+        projector_bin_path: P,
+        sae_bytes: &[u8],
+    ) -> Result<(), SaeError> {
+        let meta_path = meta_path_for(projector_bin_path.as_ref());
+        let meta_text = fs::read_to_string(&meta_path).map_err(|e| {
+            SaeError::Io(format!(
+                "Failed to read sidecar metadata '{}': {e}",
+                meta_path.display()
+            ))
+        })?;
+        let expected_sha = parse_meta_sha256_field(&meta_text, "paired_sae_sha256")?;
+        let actual_sha = sha256_hex(sae_bytes);
+        if !expected_sha.eq_ignore_ascii_case(&actual_sha) {
+            return Err(SaeError::ChecksumMismatch {
+                expected: expected_sha,
+                actual: actual_sha,
+            });
+        }
+        Ok(())
     }
 
     /// Parse a `RNPJ0001` binary artifact from memory.
@@ -1043,15 +1071,30 @@ fn meta_path_for(bin_path: &Path) -> PathBuf {
     }
 }
 
-fn extract_json_string_field(json: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\"");
-    let pos = json.find(&needle)?;
-    let after = &json[pos + needle.len()..];
-    let colon = after.find(':')?;
-    let val = after[colon + 1..].trim_start();
-    let rest = val.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
+fn parse_meta_sha256_field(meta_text: &str, field: &str) -> Result<String, SaeError> {
+    let root = parse_json_value(meta_text)?;
+    let obj = match root {
+        JsonValue::Object(map) => map,
+        _ => {
+            return Err(SaeError::InvalidFormat(
+                "Sidecar .meta.json must be a JSON object".to_owned(),
+            ));
+        }
+    };
+    let sha = match obj.get(field) {
+        Some(JsonValue::Str(s)) => s,
+        _ => {
+            return Err(SaeError::InvalidFormat(format!(
+                "Sidecar .meta.json is missing a string '{field}' field"
+            )));
+        }
+    };
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SaeError::InvalidFormat(format!(
+            "Sidecar .meta.json contains invalid '{field}' digest: '{sha}'"
+        )));
+    }
+    Ok(sha.to_ascii_lowercase())
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,6 +1645,196 @@ mod tests {
         }
     }
 
+    fn build_synthetic_rnpj0001_projector() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(PROJECTOR_MAGIC);
+        buf.extend_from_slice(&PROJECTOR_SCHEMA_VERSION.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+
+        let push = |out: &mut Vec<u8>, name: &str, shape: &[u32], vals: &[f32]| {
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.push(shape.len() as u8);
+            for &d in shape {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.push(0u8); // f32
+            out.extend_from_slice(&((vals.len() * 4) as u32).to_le_bytes());
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+
+        push(&mut buf, "input_mean", &[3], &[0.0, 0.0, 0.0]);
+        push(&mut buf, "input_std", &[3], &[1.0, 1.0, 1.0]);
+        push(
+            &mut buf,
+            "proj.weight",
+            &[4, 3],
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+        );
+        push(&mut buf, "proj.bias", &[4], &[0.0, 0.0, 0.0, 0.0]);
+        buf
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BundledValidationOutcome {
+        BothValidated,
+        ProjectorOnlyValidated,
+        SaeOnlyValidated,
+        BothLfsPointersSkipped,
+    }
+
+    struct BundledWeightExpectations {
+        projector_input_dim: usize,
+        embedding_dim: usize,
+        sae_dict_size: usize,
+        sae_top_k: usize,
+    }
+
+    fn validate_bundled_projector_and_sae(
+        proj_path: &Path,
+        sae_path: &Path,
+        expected: &BundledWeightExpectations,
+    ) -> Result<BundledValidationOutcome, SaeError> {
+        let proj_bytes = fs::read(proj_path).map_err(|e| SaeError::Io(e.to_string()))?;
+        let sae_bytes = fs::read(sae_path).map_err(|e| SaeError::Io(e.to_string()))?;
+        let proj_is_pointer = crate::model::is_git_lfs_pointer(&proj_bytes);
+        let sae_is_pointer = crate::model::is_git_lfs_pointer(&sae_bytes);
+
+        if proj_is_pointer && sae_is_pointer {
+            return Ok(BundledValidationOutcome::BothLfsPointersSkipped);
+        }
+
+        let projected_emb = if !proj_is_pointer {
+            let projector = SemanticToneClapProjector::load_from_file(proj_path, true)?;
+            if projector.input_dim() != expected.projector_input_dim
+                || projector.output_dim() != expected.embedding_dim
+            {
+                return Err(SaeError::ShapeMismatch(format!(
+                    "Unexpected projector dims ({} -> {}), expected ({} -> {})",
+                    projector.input_dim(),
+                    projector.output_dim(),
+                    expected.projector_input_dim,
+                    expected.embedding_dim
+                )));
+            }
+            let feat: Vec<f32> = (0..expected.projector_input_dim)
+                .map(|i| ((i as f32) * 0.07).cos())
+                .collect();
+            let emb = projector.project(&feat)?;
+            if emb.len() != expected.embedding_dim {
+                return Err(SaeError::ShapeMismatch(format!(
+                    "Projected embedding len {} != {}",
+                    emb.len(),
+                    expected.embedding_dim
+                )));
+            }
+            let emb_norm: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if (emb_norm - 1.0).abs() >= 1e-4 {
+                return Err(SaeError::InvalidFormat(format!(
+                    "Projected embedding is not unit-normalized: norm={emb_norm}"
+                )));
+            }
+            Some(emb)
+        } else {
+            eprintln!(
+                "Skipping projector validation: '{}' is an unresolved Git LFS pointer",
+                proj_path.display()
+            );
+            None
+        };
+
+        if !sae_is_pointer {
+            SemanticToneClapProjector::verify_paired_sae_bytes(proj_path, &sae_bytes)?;
+            let sae = BatchTopKSae::load_from_safetensors(sae_path)?;
+            if sae.act_size() != expected.embedding_dim
+                || sae.dict_size() != expected.sae_dict_size
+                || sae.top_k != expected.sae_top_k
+            {
+                return Err(SaeError::ShapeMismatch(format!(
+                    "Unexpected SAE config (act={}, dict={}, top_k={}), expected ({}, {}, {})",
+                    sae.act_size(),
+                    sae.dict_size(),
+                    sae.top_k,
+                    expected.embedding_dim,
+                    expected.sae_dict_size,
+                    expected.sae_top_k
+                )));
+            }
+
+            let sae_input = projected_emb.unwrap_or_else(|| {
+                (0..expected.embedding_dim)
+                    .map(|i| ((i as f32) * 0.13 + 0.5).cos())
+                    .collect()
+            });
+            let out = sae.forward_topk(&sae_input, None)?;
+            if out.x_hat.len() != expected.embedding_dim
+                || out.active_atoms.is_empty()
+                || out.active_atoms.len() > expected.sae_top_k
+            {
+                return Err(SaeError::InvalidFormat(format!(
+                    "Unexpected SAE forward_topk output: x_hat_len={}, active_atoms={}",
+                    out.x_hat.len(),
+                    out.active_atoms.len()
+                )));
+            }
+
+            let top_atom = out.active_atoms[0].0;
+            let steered = sae.steer_sparse_concepts(&sae_input, &[(top_atom, 0.25)], None)?;
+            if steered.steered_embedding.len() != expected.embedding_dim {
+                return Err(SaeError::ShapeMismatch(format!(
+                    "Steered embedding len {} != {}",
+                    steered.steered_embedding.len(),
+                    expected.embedding_dim
+                )));
+            }
+            let s_norm: f32 = steered
+                .steered_embedding
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>()
+                .sqrt();
+            if (s_norm - 1.0).abs() >= 1e-4 {
+                return Err(SaeError::InvalidFormat(format!(
+                    "Steered embedding is not unit-normalized: norm={s_norm}"
+                )));
+            }
+        } else {
+            eprintln!(
+                "Skipping SAE validation: '{}' is an unresolved Git LFS pointer",
+                sae_path.display()
+            );
+        }
+
+        Ok(match (proj_is_pointer, sae_is_pointer) {
+            (false, false) => BundledValidationOutcome::BothValidated,
+            (false, true) => BundledValidationOutcome::ProjectorOnlyValidated,
+            (true, false) => BundledValidationOutcome::SaeOnlyValidated,
+            (true, true) => BundledValidationOutcome::BothLfsPointersSkipped,
+        })
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "rune_semantic_tone_sae_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    fn synthetic_lfs_pointer(sha256: &str, size: usize) -> Vec<u8> {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{sha256}\nsize {size}\n")
+            .into_bytes()
+    }
+
     #[test]
     fn bundled_projector_and_sae_smoke_skips_git_lfs_pointer() {
         let weights_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("weights");
@@ -1612,48 +1845,223 @@ mod tests {
             "Bundled projector and SAE weight files must exist in semantic-tone/weights/"
         );
 
-        let proj_bytes = fs::read(&proj_path).expect("read bundled projector");
-        let sae_bytes = fs::read(&sae_path).expect("read bundled SAE");
-        if crate::model::is_git_lfs_pointer(&proj_bytes)
-            || crate::model::is_git_lfs_pointer(&sae_bytes)
-        {
-            return;
-        }
+        let expected = BundledWeightExpectations {
+            projector_input_dim: 285,
+            embedding_dim: 512,
+            sae_dict_size: 4096,
+            sae_top_k: 10,
+        };
+        let outcome = validate_bundled_projector_and_sae(&proj_path, &sae_path, &expected)
+            .expect("bundled projector and SAE validation must succeed");
+        assert!(matches!(
+            outcome,
+            BundledValidationOutcome::BothValidated
+                | BundledValidationOutcome::ProjectorOnlyValidated
+                | BundledValidationOutcome::SaeOnlyValidated
+                | BundledValidationOutcome::BothLfsPointersSkipped
+        ));
+    }
 
-        let projector = SemanticToneClapProjector::load_from_file(&proj_path, true)
-            .expect("load bundled projector with SHA-256 verification");
-        assert_eq!(projector.input_dim(), 285);
-        assert_eq!(projector.output_dim(), 512);
+    #[test]
+    fn projector_load_from_file_requires_sidecar_when_verify_checksum_true() {
+        let dir = make_temp_test_dir("missing_sidecar");
+        let proj_path = dir.join("projector.bin");
+        fs::write(&proj_path, build_synthetic_rnpj0001_projector()).expect("write projector");
 
-        let sae = BatchTopKSae::load_from_safetensors(&sae_path).expect("load bundled HTSAT SAE");
-        assert_eq!(sae.act_size(), 512);
-        assert_eq!(sae.dict_size(), 4096);
-        assert_eq!(sae.top_k, 10);
+        let err = SemanticToneClapProjector::load_from_file(&proj_path, true)
+            .expect_err("missing .meta.json must fail when verify_checksum is true");
+        assert!(
+            matches!(err, SaeError::Io(_)),
+            "expected SaeError::Io, got {err:?}"
+        );
 
-        let feat: Vec<f32> = (0..285).map(|i| ((i as f32) * 0.07).cos()).collect();
-        let emb512 = projector.project(&feat).expect("project 285-D -> 512-D");
-        assert_eq!(emb512.len(), 512);
-        let emb_norm: f32 = emb512.iter().map(|v| v * v).sum::<f32>().sqrt();
-        assert!((emb_norm - 1.0).abs() < 1e-4);
+        let ok = SemanticToneClapProjector::load_from_file(&proj_path, false)
+            .expect("verify_checksum == false must load without sidecar");
+        assert_eq!(ok.input_dim(), 3);
+        assert_eq!(ok.output_dim(), 4);
 
-        let out = sae
-            .forward_topk(&emb512, None)
-            .expect("encode projected embedding with bundled SAE");
-        assert_eq!(out.x_hat.len(), 512);
-        assert!(!out.active_atoms.is_empty());
-        assert!(out.active_atoms.len() <= 10);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        let top_atom = out.active_atoms[0].0;
-        let steered = sae
-            .steer_sparse_concepts(&emb512, &[(top_atom, 0.25)], None)
-            .expect("steer bundled SAE concept");
-        assert_eq!(steered.steered_embedding.len(), 512);
-        let s_norm: f32 = steered
-            .steered_embedding
-            .iter()
-            .map(|v| v * v)
-            .sum::<f32>()
-            .sqrt();
-        assert!((s_norm - 1.0).abs() < 1e-4);
+    #[test]
+    fn projector_load_from_file_rejects_missing_or_invalid_sha256_in_sidecar() {
+        let dir = make_temp_test_dir("invalid_sidecar_sha");
+        let proj_bytes = build_synthetic_rnpj0001_projector();
+        let proj_sha = sha256_hex(&proj_bytes);
+        let proj_path = dir.join("projector.bin");
+        let meta_path = meta_path_for(&proj_path);
+        fs::write(&proj_path, &proj_bytes).expect("write projector");
+
+        // Missing sha256 field
+        fs::write(&meta_path, r#"{"schema_version": 1}"#).expect("write meta without sha256");
+        let err_missing = SemanticToneClapProjector::load_from_file(&proj_path, true)
+            .expect_err("missing sha256 field must fail");
+        assert!(
+            matches!(err_missing, SaeError::InvalidFormat(_)),
+            "expected SaeError::InvalidFormat, got {err_missing:?}"
+        );
+
+        // Non-hex / wrong-length sha256 field
+        fs::write(&meta_path, r#"{"sha256": "not-a-valid-sha256"}"#).expect("write bad sha256");
+        let err_invalid = SemanticToneClapProjector::load_from_file(&proj_path, true)
+            .expect_err("invalid sha256 digest must fail");
+        assert!(
+            matches!(err_invalid, SaeError::InvalidFormat(_)),
+            "expected SaeError::InvalidFormat, got {err_invalid:?}"
+        );
+
+        // Valid 64-hex digest that does not match payload
+        let wrong_sha = "0".repeat(64);
+        fs::write(&meta_path, format!(r#"{{"sha256": "{wrong_sha}"}}"#))
+            .expect("write mismatched sha256");
+        let err_mismatch = SemanticToneClapProjector::load_from_file(&proj_path, true)
+            .expect_err("mismatched sha256 digest must fail");
+        assert!(
+            matches!(err_mismatch, SaeError::ChecksumMismatch { .. }),
+            "expected SaeError::ChecksumMismatch, got {err_mismatch:?}"
+        );
+
+        // verify_checksum == false remains unaffected even with bad sidecar
+        SemanticToneClapProjector::load_from_file(&proj_path, false)
+            .expect("verify_checksum == false must ignore bad sidecar");
+
+        // Valid matching sha256 succeeds
+        fs::write(&meta_path, format!(r#"{{"sha256": "{proj_sha}"}}"#))
+            .expect("write matching sha256");
+        let loaded = SemanticToneClapProjector::load_from_file(&proj_path, true)
+            .expect("matching sha256 must succeed");
+        assert_eq!(loaded.sha256, proj_sha);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_validation_rejects_mismatched_paired_sae_sha256() {
+        let dir = make_temp_test_dir("mismatched_sae_sha");
+        let proj_bytes = build_synthetic_rnpj0001_projector();
+        let sae_bytes = build_synthetic_safetensors(true);
+        let proj_sha = sha256_hex(&proj_bytes);
+        let wrong_sae_sha = "f".repeat(64);
+
+        let proj_path = dir.join("projector.bin");
+        let meta_path = meta_path_for(&proj_path);
+        let sae_path = dir.join("sae.safetensors");
+        fs::write(&proj_path, &proj_bytes).expect("write projector");
+        fs::write(&sae_path, &sae_bytes).expect("write sae");
+        fs::write(
+            &meta_path,
+            format!(r#"{{"sha256": "{proj_sha}", "paired_sae_sha256": "{wrong_sae_sha}"}}"#),
+        )
+        .expect("write meta");
+
+        let expected = BundledWeightExpectations {
+            projector_input_dim: 3,
+            embedding_dim: 4,
+            sae_dict_size: 6,
+            sae_top_k: 2,
+        };
+        let err = validate_bundled_projector_and_sae(&proj_path, &sae_path, &expected)
+            .expect_err("mismatched paired_sae_sha256 must fail validation");
+        assert!(
+            matches!(err, SaeError::ChecksumMismatch { .. }),
+            "expected SaeError::ChecksumMismatch, got {err:?}"
+        );
+
+        // Missing paired_sae_sha256 must also fail
+        fs::write(&meta_path, format!(r#"{{"sha256": "{proj_sha}"}}"#))
+            .expect("write meta without paired_sae_sha256");
+        let err_missing = validate_bundled_projector_and_sae(&proj_path, &sae_path, &expected)
+            .expect_err("missing paired_sae_sha256 must fail validation");
+        assert!(
+            matches!(err_missing, SaeError::InvalidFormat(_)),
+            "expected SaeError::InvalidFormat, got {err_missing:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_validation_all_four_lfs_materialization_states() {
+        let dir = make_temp_test_dir("lfs_states");
+        let proj_bytes = build_synthetic_rnpj0001_projector();
+        let sae_bytes = build_synthetic_safetensors(true);
+        let proj_sha = sha256_hex(&proj_bytes);
+        let sae_sha = sha256_hex(&sae_bytes);
+        let proj_pointer = synthetic_lfs_pointer(&proj_sha, proj_bytes.len());
+        let sae_pointer = synthetic_lfs_pointer(&sae_sha, sae_bytes.len());
+
+        let proj_path = dir.join("projector.bin");
+        let meta_path = meta_path_for(&proj_path);
+        let sae_path = dir.join("sae.safetensors");
+        let valid_meta = format!(r#"{{"sha256": "{proj_sha}", "paired_sae_sha256": "{sae_sha}"}}"#);
+        fs::write(&meta_path, &valid_meta).expect("write valid meta");
+
+        let expected = BundledWeightExpectations {
+            projector_input_dim: 3,
+            embedding_dim: 4,
+            sae_dict_size: 6,
+            sae_top_k: 2,
+        };
+
+        // 1. Both materialized
+        fs::write(&proj_path, &proj_bytes).expect("write proj");
+        fs::write(&sae_path, &sae_bytes).expect("write sae");
+        assert_eq!(
+            validate_bundled_projector_and_sae(&proj_path, &sae_path, &expected)
+                .expect("both materialized must pass"),
+            BundledValidationOutcome::BothValidated
+        );
+
+        // 2. Only projector materialized (SAE is LFS pointer)
+        fs::write(&proj_path, &proj_bytes).expect("write proj");
+        fs::write(&sae_path, &sae_pointer).expect("write sae pointer");
+        assert_eq!(
+            validate_bundled_projector_and_sae(&proj_path, &sae_path, &expected)
+                .expect("projector-only materialized must validate projector"),
+            BundledValidationOutcome::ProjectorOnlyValidated
+        );
+
+        // Corrupt projector checksum while SAE is pointer -> must still fail!
+        let mut corrupt_proj = proj_bytes.clone();
+        *corrupt_proj.last_mut().expect("non-empty proj") ^= 0xFF;
+        fs::write(&proj_path, &corrupt_proj).expect("write corrupt proj");
+        let err_corrupt_proj = validate_bundled_projector_and_sae(&proj_path, &sae_path, &expected)
+            .expect_err("corrupt materialized projector must fail even when SAE is pointer");
+        assert!(matches!(
+            err_corrupt_proj,
+            SaeError::ChecksumMismatch { .. }
+        ));
+
+        // 3. Only SAE materialized (projector is LFS pointer)
+        fs::write(&proj_path, &proj_pointer).expect("write proj pointer");
+        fs::write(&sae_path, &sae_bytes).expect("write sae");
+        assert_eq!(
+            validate_bundled_projector_and_sae(&proj_path, &sae_path, &expected)
+                .expect("sae-only materialized must validate SAE"),
+            BundledValidationOutcome::SaeOnlyValidated
+        );
+
+        // Mismatched paired_sae_sha256 while projector is pointer -> must still fail!
+        let wrong_sae_sha = "a".repeat(64);
+        fs::write(
+            &meta_path,
+            format!(r#"{{"sha256": "{proj_sha}", "paired_sae_sha256": "{wrong_sae_sha}"}}"#),
+        )
+        .expect("write mismatched sae meta");
+        let err_bad_sae = validate_bundled_projector_and_sae(&proj_path, &sae_path, &expected)
+            .expect_err("mismatched SAE must fail even when projector is pointer");
+        assert!(matches!(err_bad_sae, SaeError::ChecksumMismatch { .. }));
+
+        // 4. Both are LFS pointers (lfs: false CI checkout)
+        fs::write(&meta_path, &valid_meta).expect("restore valid meta");
+        fs::write(&proj_path, &proj_pointer).expect("write proj pointer");
+        fs::write(&sae_path, &sae_pointer).expect("write sae pointer");
+        assert_eq!(
+            validate_bundled_projector_and_sae(&proj_path, &sae_path, &expected)
+                .expect("both pointers must skip cleanly"),
+            BundledValidationOutcome::BothLfsPointersSkipped
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
