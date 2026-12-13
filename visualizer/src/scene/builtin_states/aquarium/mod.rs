@@ -341,12 +341,15 @@ impl AquariumState {
                 || chart_arrived
                 || self.last_eval_t < 0.0
             {
-                (eval_t - dt).max(0.0)
+                f64::from((eval_t - dt).max(0.0))
             } else {
-                self.last_eval_t.max(eval_t - 0.25)
+                // The previous frame already included its right endpoint.
+                f64::from(self.last_eval_t)
+                    .next_up()
+                    .max(f64::from(eval_t - 0.25))
             };
-            if eval_t > from {
-                ch.motion_events_in(f64::from(from), f64::from(eval_t), &mut self.chart_scratch);
+            if f64::from(eval_t) > from {
+                ch.motion_events_in(from, f64::from(eval_t), &mut self.chart_scratch);
                 for ev in &self.chart_scratch {
                     let kind = match ev.kind {
                         ChartEventKind::Beat | ChartEventKind::Low => EV_KICK,

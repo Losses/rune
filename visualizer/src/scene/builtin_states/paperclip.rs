@@ -103,6 +103,8 @@ pub struct PaperclipState {
     gate_last: f32,
     move_bar: f32,
     move_gap: f32,
+    // The trailing dancers follow the leader by up to one beat.
+    beat_weights: [f32; 2],
     hit_t: [f32; 8],
     hit_n: u32,
     hit_last: f32,
@@ -153,6 +155,7 @@ impl Default for PaperclipState {
             gate_last: 0.0,
             move_bar: -1000.0,
             move_gap: 1.0,
+            beat_weights: [1.0; 2],
             hit_t: [0.0; 8],
             hit_n: 0,
             hit_last: -1000.0,
@@ -371,8 +374,10 @@ impl PaperclipState {
     }
 
     fn groove_at(&self, ctx: &UpdateContext, late: f32) -> V3 {
-        let b = inp(ctx, IN_CLOCK) - late;
-        let on_beat = v3(Self::dip_on_beat(b), (fract(b) * PI).sin(), (PI * b).cos());
+        let clock = inp(ctx, IN_CLOCK);
+        let b = clock - late;
+        let weight = self.beat_weights[usize::from(late > fract(clock))];
+        let on_beat = v3(Self::dip_on_beat(b), (fract(b) * PI).sin(), (PI * b).cos()) * weight;
         let locked = inp(ctx, IN_LOCKED);
         if locked >= 1.0 {
             return on_beat;
@@ -730,6 +735,12 @@ impl PaperclipState {
 
         self.level = inp(ctx, IN_LEVEL) * prm(ctx, PM_DANCE);
         self.amp = Self::strength(ctx) * inp(ctx, IN_AUDIBLE);
+        if ctx.frame.first || ctx.music.bpm <= 0.0 {
+            self.beat_weights = [1.0; 2];
+        }
+        if ctx.music.beats > 0 {
+            self.beat_weights = [ctx.music.beat_weight(), self.beat_weights[0]];
+        }
 
         // A chart can change meter or lose the pulse without crossing a bar line.
         let changed = now_bar.floor() != self.gate_last;

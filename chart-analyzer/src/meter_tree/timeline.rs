@@ -17,10 +17,11 @@ pub enum MeterState {
     Free,
 }
 
-/// One node in the pre-order traversal of a repeating phrase.
+/// One node in the pre-order traversal of a bar hierarchy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeterGroup {
-    /// First slot relative to the phrase downbeat.
+    /// First grid slot relative to the phrase downbeat for a repeating meter,
+    /// or to the span's first grid slot for a changing meter.
     pub offset: usize,
     /// Number of grid slots in this group.
     pub length: usize,
@@ -47,7 +48,7 @@ pub struct MeterSpan {
     pub slots_per_beat: usize,
     /// Index of the first phrase downbeat on this span's grid.
     pub phase: usize,
-    /// Bars and their subdivisions in one complete cycle.
+    /// Bars and subdivisions of a repeating cycle or each observed changing bar.
     pub groups: Vec<MeterGroup>,
     /// Separate runs of observed downbeats, indexed on this span's grid.
     pub shifting: Vec<Vec<usize>>,
@@ -58,7 +59,7 @@ pub struct MeterSpan {
 pub struct MeterAction {
     /// Start of the action in song seconds.
     pub t: f64,
-    /// Exclusive end, clipped at the next span.
+    /// Exclusive end at the next group start, a free passage or the end of the song.
     pub end: f64,
     /// Bar number in the song. A pickup precedes bar zero.
     pub bar: i64,
@@ -89,11 +90,15 @@ impl MeterTimeline {
         t0: f64,
         t1: f64,
         points: &[Point],
-        desc: Description,
+        mut desc: Description,
         cycle: usize,
         state: MeterState,
     ) {
         let unit = if desc.compound { 3 } else { 2 };
+        let mut first = self.actions.len();
+        if state != MeterState::Free && self.actions.last().is_some_and(|a| a.end == t0) {
+            first -= 1;
+        }
         let mut grid = Grid {
             points,
             unit,
@@ -120,14 +125,22 @@ impl MeterTimeline {
                         grid.pulse(from, run[0]);
                         for pair in run.windows(2) {
                             let bar = &points[pair[0]..pair[1]];
-                            let groups = super::form::local_groups(bar);
-                            grid.bar(pair[0] as isize, bar.len(), 0, &groups);
+                            let index = desc.groups.len();
+                            super::form::append_local_groups(bar, pair[0], &mut desc.groups);
+                            grid.bar(pair[0] as isize, bar.len(), pair[0], &desc.groups[index..]);
                         }
                         from = run[run.len() - 1];
                     }
                     grid.pulse(from, points.len());
                 }
             }
+        }
+        // A cut between two pulsed spans need not be a group start. Hold the
+        // preceding action through the pickup, stopping at the first real attack.
+        let mut end = t1;
+        for action in self.actions[first..].iter_mut().rev() {
+            action.end = end;
+            end = action.t;
         }
         self.spans.push(MeterSpan {
             t0,
@@ -152,10 +165,6 @@ struct Grid<'a> {
 }
 
 impl Grid<'_> {
-    fn time(&self, slot: usize) -> f64 {
-        self.points.get(slot).map_or(self.end, |p| p.t)
-    }
-
     /// Measure tempo from actual slot intervals. A track's trailing audio can
     /// end arbitrarily soon after the last slot and is not a timing sample.
     fn slot_duration(&self, a: usize, b: usize) -> f64 {
@@ -181,9 +190,11 @@ impl Grid<'_> {
         heads.dedup();
         // An ordinary beat remains a beat even with a syncopated pattern above it.
         // In an asymmetric bar the groups themselves set the motion intervals.
-        let regular = length.is_multiple_of(self.unit)
-            && (length == 8 || heads.iter().all(|h| h.is_multiple_of(self.unit)));
-        if regular || heads.len() < 2 {
+        let equal = heads.len() > 1
+            && heads[1].is_multiple_of(self.unit)
+            && length == heads[1] * heads.len()
+            && heads.windows(2).all(|pair| pair[1] - pair[0] == heads[1]);
+        if (length == 8 && self.unit == 2) || equal || heads.len() < 2 {
             heads = (0..length).step_by(self.unit).collect();
             if length - heads[heads.len() - 1] == 1 {
                 heads.pop();
@@ -198,9 +209,7 @@ impl Grid<'_> {
                 continue;
             }
             let p = &self.points[i as usize];
-            let next = heads.get(pos + 1).copied().unwrap_or(length);
-            let end = self.time((start + next as isize) as usize);
-            if end <= p.t {
+            if self.end <= p.t {
                 continue;
             }
             let depth = groups
@@ -215,7 +224,7 @@ impl Grid<'_> {
             };
             self.actions.push(MeterAction {
                 t: p.t,
-                end,
+                end: self.end,
                 bar: self.last_bar() + i64::from(pos == 0),
                 pos,
                 beats_per_bar: heads.len(),
@@ -242,13 +251,12 @@ impl Grid<'_> {
         for i in (first..end).step_by(self.unit) {
             let p = &self.points[i];
             let stop = (i + self.unit).min(end);
-            let until = self.time(stop);
-            if until <= p.t {
+            if self.end <= p.t {
                 continue;
             }
             self.actions.push(MeterAction {
                 t: p.t,
-                end: until,
+                end: self.end,
                 bar: self.last_bar(),
                 pos: 0,
                 beats_per_bar: 0,
@@ -308,6 +316,54 @@ mod tests {
     }
 
     #[test]
+    fn unequal_quarter_groups_preserve_their_measured_spacing() {
+        let mut accents = [0.0; 14];
+        accents[0] = 1.0;
+        accents[4] = 0.6;
+        accents[10] = 0.6;
+        let points = pattern(&accents, 0);
+        let desc = describe(&points, 14, 14, false);
+        let mut timeline = MeterTimeline::default();
+        timeline.push(0.0, 14.0, &points, desc, 14, MeterState::Meter);
+        let actions = &timeline.actions[..3];
+        assert_eq!(
+            actions.iter().map(|a| (a.t, a.end)).collect::<Vec<_>>(),
+            [(0.0, 1.0), (1.0, 2.5), (2.5, 3.5)]
+        );
+        assert!(actions.iter().all(|a| a.beats_per_bar == 3));
+    }
+
+    #[test]
+    fn a_pickup_extends_the_previous_action_only_across_pulsed_spans() {
+        let mut timeline = MeterTimeline::default();
+        let points = pattern(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0);
+        let desc = describe(&points, 8, 8, false);
+        timeline.push(0.0, 8.0, &points, desc, 8, MeterState::Meter);
+        assert_eq!(timeline.actions.len(), 16);
+        let pickup = |timeline: &mut MeterTimeline, start| {
+            let mut points = pattern(&[1.0, 0.0, 0.6, 0.0, 0.6, 0.0, 0.0], 6);
+            for p in &mut points {
+                p.t += start;
+            }
+            let desc = describe(&points, 7, 7, false);
+            timeline.push(start, start + 7.0, &points, desc, 7, MeterState::Meter);
+        };
+        pickup(&mut timeline, 8.0);
+        timeline.push(15.0, 17.0, &[], Description::free(), 0, MeterState::Free);
+        pickup(&mut timeline, 17.0);
+        assert_eq!(timeline.actions[15].end, 8.25);
+        assert_eq!(timeline.actions[16].t, 8.25);
+        let gaps: Vec<_> = timeline
+            .actions
+            .windows(2)
+            .filter(|w| w[0].end != w[1].t)
+            .map(|w| (w[0].end, w[1].t))
+            .collect();
+        assert_eq!(gaps, [(15.0, 17.25)]);
+        assert_eq!(timeline.actions.last().unwrap().end, 24.0);
+    }
+
+    #[test]
     fn changing_bars_keep_observed_anchors_and_their_internal_accents() {
         let mut points = pattern(&[0.0; 12], 0);
         for i in [0, 5, 12, 17, 24, 33, 38, 46] {
@@ -330,6 +386,13 @@ mod tests {
             [(0.0, 2), (0.75, 2), (1.25, 3), (1.75, 3), (2.25, 3)]
         );
         assert_eq!(timeline.actions.last().unwrap().beats_per_bar, 0);
+        let second: Vec<_> = timeline.spans[0]
+            .groups
+            .iter()
+            .filter(|g| (5..12).contains(&g.offset))
+            .map(|g| (g.offset, g.length, g.depth))
+            .collect();
+        assert_eq!(second, [(5, 7, 0), (5, 2, 1), (7, 2, 1), (9, 3, 1)]);
     }
 
     #[test]

@@ -361,9 +361,9 @@ impl Default for Tick {
     }
 }
 
-/// What a frame's output comes from; the flag says whether the source counts events.
+/// What a frame's output comes from.
 enum Means {
-    Source(bool, Reading),
+    Source,
     Fallback(&'static Source, Reading),
     Value(f32),
     Hold,
@@ -930,8 +930,8 @@ impl Evaluator {
     pub fn tick_in(&mut self, dt: f32, music: &MusicValues, level: Level, env: &Env) -> Tick {
         let own = self.modulated(self.source.read(music, env), music, env);
         let means = match self.fallback {
-            Fallback::None => Means::Source(self.source.event(), own),
-            _ if self.source.meaningful_at(level) => Means::Source(self.source.event(), own),
+            Fallback::None => Means::Source,
+            _ if self.source.meaningful_at(level) => Means::Source,
             Fallback::Source(other) => Means::Fallback(
                 other,
                 self.modulated(other.read_in(music, &env.frame), music, env),
@@ -941,12 +941,10 @@ impl Evaluator {
             Fallback::Rest => Means::Rest,
         };
         let (used, output) = match means {
-            Means::Source(event, reading) => {
-                (Used::Source, self.advance(dt, music, env, event, reading))
-            }
+            Means::Source => (Used::Source, self.advance(dt, music, env, self.source, own)),
             Means::Fallback(source, reading) => (
                 Used::Fallback(source.name),
-                self.advance(dt, music, env, source.event, reading),
+                self.advance(dt, music, env, Src::Source(source), reading),
             ),
             Means::Value(value) => (Used::Value, value),
             Means::Hold => (Used::Hold, self.last),
@@ -980,14 +978,13 @@ impl Evaluator {
         reading
     }
 
-    /// Move the state on a frame with what a source said (`event`: it counts events), and give
-    /// the output.
+    /// Move the state on a frame with what the active source said, and give the output.
     fn advance(
         &mut self,
         dt: f32,
         music: &MusicValues,
         env: &Env,
-        event: bool,
+        source: Src,
         reading: Reading,
     ) -> f32 {
         let beats = beats_in(dt, music);
@@ -1089,7 +1086,21 @@ impl Evaluator {
             } => {
                 let unit = if *bars { music.meter.max(1.0) } else { 1.0 };
                 let every = env.num(*every).max(1e-6) * unit;
-                let t = (reading.value + env.num(*offset)).max(0.0) / every;
+                // The current meter only describes the current bar. Count from
+                // measured bar lines, keeping modulation and offset in beats.
+                let value = if *bars
+                    && music.has_meter()
+                    && matches!(source, Src::Source(s) if matches!(s.name, "clock" | "beat"))
+                {
+                    let local = Reading {
+                        value: music.bar_clock() * unit,
+                        ..reading
+                    };
+                    self.modulated(local, music, env).value
+                } else {
+                    reading.value
+                };
+                let t = (value + env.num(*offset)).max(0.0) / every;
                 let counted = match ease {
                     Ease::None => t.floor(),
                     _ => ease.apply(t, power.map(|p| env.num(p))),
@@ -1106,7 +1117,7 @@ impl Evaluator {
                 jump,
             } => {
                 let len = options.len().max(1) as u32;
-                if event {
+                if source.event() {
                     if !self.state.started {
                         self.state.started = true;
                         self.state.index = match start {
@@ -2318,6 +2329,34 @@ mod tests {
             error("source = \"clock\"\nhow = \"step\"\nwhen = { unit = \"year\" }")
                 .contains("no `when.unit`")
         );
+    }
+
+    #[test]
+    fn bar_steps_follow_measured_downbeats_across_a_meter_change() {
+        let at = |beat, bar, meter| MusicValues {
+            clock: beat,
+            beat,
+            bar,
+            meter,
+            beats_per_bar: meter,
+            bpm: 120.0,
+            ..a()
+        };
+        // Three bars of four, then a 7/8 bar with three actions (2+2+3).
+        let frames = [
+            at(11.5, 2.875, 4.0),
+            at(12.0, 3.0, 3.0),
+            at(14.0, 3.0 + 2.0 / 3.0, 3.0),
+            at(15.0, 4.0, 3.0),
+        ];
+        let mut step = evaluator(
+            "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = { every = 4, unit = \"bar\", wrap = 2 }",
+        );
+        assert_eq!(run(&mut step, &frames), [0.0, 0.0, 0.0, 1.0]);
+        let mut early = evaluator(
+            "source = \"beat\"\nhow = \"step\"\nease = \"none\"\nwhen = { every = 4, unit = \"bar\", offset = 1 }",
+        );
+        assert_eq!(run(&mut early, &frames), [0.0, 0.0, 1.0, 1.0]);
     }
 
     #[test]

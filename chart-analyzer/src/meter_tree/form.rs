@@ -152,12 +152,17 @@ fn small_groups(accent: &[f64]) -> Vec<usize> {
 
 /// An isolated changing bar has no repeated profile to fold. Use its own
 /// measured accents to choose the group starts within the observed anchors.
-pub(super) fn local_groups(points: &[Point]) -> Vec<MeterGroup> {
+pub(super) fn append_local_groups(points: &[Point], offset: usize, groups: &mut Vec<MeterGroup>) {
     let accents: Vec<_> = points
         .iter()
         .map(|p| p.kick + p.snare + p.odf + p.hchg)
         .collect();
-    groups_at(&small_groups(&accents), 0, 1).collect()
+    groups.push(MeterGroup {
+        offset,
+        length: points.len(),
+        depth: 0,
+    });
+    groups.extend(groups_at(&small_groups(&accents), offset, 1));
 }
 
 fn groups_at(

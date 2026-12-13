@@ -547,37 +547,75 @@ fn near<T>(events: &[T], t: f32, time: impl Fn(&T) -> f32) -> bool {
 
 /// The feed cannot run the action clock on overlapping, unordered or unbounded intervals.
 fn validate_meter(tree: &MeterTimeline) -> anyhow::Result<()> {
+    // The longest phrase the analyzer admits has 42 slots.
+    const MAX_ACTIONS_PER_BAR: usize = 42;
     let mut end = 0.0;
     for span in &tree.spans {
         anyhow::ensure!(
             end <= span.t0 && span.t0 < span.t1 && span.t1.is_finite(),
             "chart has an invalid meter span"
         );
+        // Fixed groups use phrase-relative offsets. Each shifting bar and its
+        // children use the observed downbeat pair on the span's own grid.
+        let mut anchors = span.shifting.iter().flat_map(|run| run.windows(2));
+        let mut bar = None;
+        for group in &span.groups {
+            let stop = group.offset.checked_add(group.length);
+            let valid = match span.state {
+                MeterState::Meter => stop.is_some_and(|n| n <= span.cycle_eighths),
+                MeterState::Shifting if group.depth == 0 => {
+                    bar = anchors.next();
+                    bar.is_some_and(|p| group.offset == p[0] && stop == Some(p[1]))
+                }
+                MeterState::Shifting => {
+                    bar.is_some_and(|p| p[0] <= group.offset && stop.is_some_and(|n| n <= p[1]))
+                }
+                MeterState::Free => false,
+            };
+            anyhow::ensure!(
+                group.length > 0 && valid,
+                "chart has an invalid meter group"
+            );
+        }
         anyhow::ensure!(
-            span.groups.iter().all(|g| g.length > 0
-                && g.offset
-                    .checked_add(g.length)
-                    .is_some_and(|end| end <= span.cycle_eighths)),
-            "chart has an invalid meter group"
+            anchors.next().is_none(),
+            "chart has an unmatched bar anchor"
         );
         end = span.t1;
     }
-    let mut end = 0.0;
-    for action in &tree.actions {
-        let span = span_at(&tree.spans, action.t, |s| (s.t0, s.t1));
-        anyhow::ensure!(
-            end <= action.t
-                && action.t < action.end
-                && span.is_some_and(|s| s.state != MeterState::Free && action.end <= s.t1)
-                && action.pos < action.beats_per_bar.max(1)
-                && action.bpm.is_finite()
-                && action.bpm > 0.0
-                && (0.0..=1.0).contains(&action.confidence)
-                && (0.0..=1.0).contains(&action.strength),
-            "chart has an invalid meter action"
-        );
-        end = action.end;
+    // An action can last into the next meter until its first group starts.
+    // Only consecutive pulsed spans can share such an interval.
+    let mut actions = tree.actions.iter().peekable();
+    for run in tree
+        .spans
+        .chunk_by(|a, b| a.state != MeterState::Free && b.state != MeterState::Free && a.t1 == b.t0)
+    {
+        if run[0].state == MeterState::Free {
+            continue;
+        }
+        let mut end = run[0].t0;
+        let until = run.last().unwrap().t1;
+        while let Some(action) = actions.next_if(|a| a.t < until) {
+            let bpm = action.bpm as f32;
+            anyhow::ensure!(
+                end <= action.t
+                    && action.t < action.end
+                    && action.end <= until
+                    && action.beats_per_bar <= MAX_ACTIONS_PER_BAR
+                    && action.pos < action.beats_per_bar.max(1)
+                    && bpm.is_finite()
+                    && bpm > 0.0
+                    && (0.0..=1.0).contains(&action.confidence)
+                    && (0.0..=1.0).contains(&action.strength),
+                "chart has an invalid meter action"
+            );
+            end = action.end;
+        }
     }
+    anyhow::ensure!(
+        actions.next().is_none(),
+        "chart has an action outside the pulse"
+    );
     Ok(())
 }
 
@@ -1287,6 +1325,81 @@ mod tests {
     }
 
     #[test]
+    fn meter_feed_follows_observed_bars_across_a_change_of_meter() {
+        use chart_analyzer::meter_tree::{MeterAction, MeterGroup, MeterSpan};
+
+        let action = MeterAction {
+            t: 0.5,
+            end: 1.25,
+            bar: 0,
+            pos: 1,
+            beats_per_bar: 2,
+            strength: 0.7,
+            confidence: 0.9,
+            bpm: 96.0,
+        };
+        let mut chart = chart();
+        chart.meter_tree = Some(MeterTimeline {
+            spans: vec![
+                MeterSpan {
+                    t1: 1.0,
+                    state: MeterState::Meter,
+                    ..Default::default()
+                },
+                MeterSpan {
+                    t0: 1.0,
+                    t1: 2.5,
+                    state: MeterState::Shifting,
+                    shifting: vec![vec![1, 6]],
+                    groups: vec![
+                        MeterGroup {
+                            offset: 1,
+                            length: 5,
+                            depth: 0,
+                        },
+                        MeterGroup {
+                            offset: 1,
+                            length: 3,
+                            depth: 1,
+                        },
+                        MeterGroup {
+                            offset: 4,
+                            length: 2,
+                            depth: 1,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            actions: vec![
+                action,
+                MeterAction {
+                    t: 1.25,
+                    end: 2.0,
+                    bar: 1,
+                    pos: 0,
+                    ..action
+                },
+            ],
+        });
+        let roundtrip = |chart: &Chart| Chart::decode(&chart.encode().unwrap());
+        let received = roundtrip(&chart).unwrap();
+        assert_eq!(received.at(1.125).meter_strength, Some(0.7));
+        assert_eq!(received.at(1.25).bar, 1.0);
+        chart.meter_tree.as_mut().unwrap().actions[0].beats_per_bar = usize::MAX;
+        assert!(roundtrip(&chart).is_err());
+        chart.meter_tree.as_mut().unwrap().actions[0] = MeterAction {
+            bpm: f64::MAX,
+            ..action
+        };
+        assert!(roundtrip(&chart).is_err());
+        let tree = chart.meter_tree.as_mut().unwrap();
+        tree.actions[0] = action;
+        tree.spans[1].groups[2].length += 1;
+        assert!(roundtrip(&chart).is_err());
+    }
+
+    #[test]
     fn a_chart_without_beats_silences_the_trackers_beat() {
         let live = Rhythm {
             bpm: 120.0,
@@ -1536,9 +1649,10 @@ mod tests {
         assert!(follower.tick(&playback, Instant::now()).is_none());
         let state = wait_for_chart(&mut follower, &playback).expect("no chart in time");
         fs::remove_dir_all(path.parent().unwrap()).ok();
-        // What the analyzer gives for it: the clicks' own 120 beats per minute.
+        // Equal clicks establish a pulse but do not identify a downbeat.
         assert!((state.bpm - 120.0).abs() < 1.0, "{}", state.bpm);
-        assert!(state.beat > 5.0 && state.beats_per_bar >= 1.0);
+        assert!(state.beat > 5.0);
+        assert_eq!(state.beats_per_bar, 0.0);
     }
 
     #[test]

@@ -38,6 +38,8 @@ const PHRASE_STREAM: usize = 4;
 pub struct HitInput<'a> {
     /// The beats of this frame when they are to be trusted (0 otherwise), and whether they are.
     pub beats: u32,
+    /// A bar started during this frame, possibly before its last beat.
+    pub downbeat: bool,
     pub trusted: bool,
     pub chart: Option<&'a ChartState>,
     pub rhythm: &'a Rhythm,
@@ -98,7 +100,11 @@ impl HitCounter {
         let (hits, strength) = if input.trusted {
             self.seen = input.chart.map_or([0; 5], |c| c.latest.map(|l| l.count));
             self.above = false;
-            let strength = input.chart.and_then(|c| c.meter_strength).unwrap_or(1.0);
+            let strength = if input.downbeat {
+                1.0
+            } else {
+                input.chart.and_then(|c| c.meter_strength).unwrap_or(1.0)
+            };
             (input.beats, strength)
         } else if let Some(chart) = input.chart {
             self.above = false;
@@ -719,6 +725,7 @@ mod tests {
         let trusted = beat_trusted(rhythm, chart.is_some());
         hits.tick(&HitInput {
             beats: 0,
+            downbeat: false,
             trusted,
             chart,
             rhythm,
@@ -733,6 +740,7 @@ mod tests {
         let rhythm = Rhythm::default();
         let input = |beats, wall_dt| HitInput {
             beats,
+            downbeat: false,
             trusted: true,
             chart: None,
             rhythm: &rhythm,
@@ -751,6 +759,7 @@ mod tests {
         let rhythm = Rhythm::default();
         let (n, hit) = hits.tick(&HitInput {
             beats: 3,
+            downbeat: false,
             trusted: true,
             chart: None,
             rhythm: &rhythm,

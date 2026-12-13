@@ -402,6 +402,7 @@ pub fn music(
     }
     let input = HitInput {
         beats: m.beats,
+        downbeat: m.bars > 0,
         trusted,
         chart,
         rhythm,
@@ -513,6 +514,11 @@ mod tests {
         let next = at(5.75, 11.0, 3.0, 9.0, 1.0);
         assert_eq!((next.meter, next.bar_clock(), next.bars), (9.0, 3.0, 1));
         assert_eq!(next.clock - down.clock, 3.0);
+
+        // A slow frame crosses a downbeat and lands on a weaker group.
+        at(9.75, 19.5, 3.0 + 8.5 / 9.0, 9.0, 0.65);
+        let crossed = at(10.5, 21.0, 4.0 + 1.0 / 3.0, 3.0, 0.6);
+        assert_eq!((crossed.hits, crossed.bars, crossed.hit), (2, 1, 1.0));
     }
 
     #[test]
