@@ -9,8 +9,17 @@ String libraryRegistryFailureMessage(
   RemoveLibraryRecordFailureKind.recordNotFound => s.libraryRecordNotFound,
   RemoveLibraryRecordFailureKind.recordIsOpen => s.libraryRecordIsOpen,
   OpenLibraryFailureKind.mediaFolderMissing => s.libraryMediaFolderMissing,
+  RegisterLibraryFailureKind.documentFolderUnavailable ||
   OpenLibraryFailureKind.documentFolderUnavailable =>
     s.documentFolderUnavailable,
+  RegisterLibraryFailureKind.nodeNotInitialized ||
+  OpenLibraryFailureKind.nodeNotInitialized => s.libraryNodeNotInitialized,
+  RegisterLibraryFailureKind.permissionDenied ||
+  OpenLibraryFailureKind.permissionDenied => s.libraryPermissionDenied,
+  RegisterLibraryFailureKind.orphanedRedirect => s.libraryOrphanedRedirect,
+  RegisterLibraryFailureKind.databaseMigrationFailed ||
+  OpenLibraryFailureKind.databaseMigrationFailed =>
+    s.libraryDatabaseMigrationFailed,
   RegisterLibraryFailureKind.untrusted ||
   RegisterLibraryFailureKind.remoteUntrusted ||
   OpenLibraryFailureKind.remoteUntrusted => s.libraryUntrusted,

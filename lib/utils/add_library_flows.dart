@@ -51,9 +51,11 @@ Future<void> addLocalFolderLibrary(
     libraryManager.scanLibrary(record.recordId, isInitializeTask: true);
   } catch (error) {
     if (!context.mounted) return;
+    final s = S.of(context);
     await showFailedToInitializeLibrary(
       context,
-      libraryFailureMessage(S.of(context), error),
+      libraryFailureMessage(s, error),
+      technicalDetails: libraryFailureDetails(s, error),
     );
     if (navigateIfFailed) $$replace('/');
   }

@@ -459,13 +459,12 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                   await registry.remove(record.recordId);
                 } catch (error) {
                   if (!context.mounted) return;
+                  final s = S.of(context);
                   await showErrorDialog(
                     context: context,
-                    title: S.of(context).unknownError,
-                    errorMessage: libraryFailureMessage(
-                      S.of(context),
-                      error,
-                    ),
+                    title: s.unknownError,
+                    errorMessage: libraryFailureMessage(s, error),
+                    technicalDetails: libraryFailureDetails(s, error),
                   );
                 }
               },
@@ -593,9 +592,11 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                   }
                 } catch (error) {
                   if (!context.mounted) return;
+                  final s = S.of(context);
                   await showFailedToInitializeLibrary(
                     context,
-                    libraryFailureMessage(S.of(context), error),
+                    libraryFailureMessage(s, error),
+                    technicalDetails: libraryFailureDetails(s, error),
                   );
                   $$replace('/');
                   return;
@@ -618,13 +619,12 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                         if (wasOpen) $$replace("/");
                       } catch (error) {
                         if (!context.mounted) return;
+                        final s = S.of(context);
                         await showErrorDialog(
                           context: context,
-                          title: S.of(context).unknownError,
-                          errorMessage: libraryFailureMessage(
-                            S.of(context),
-                            error,
-                          ),
+                          title: s.unknownError,
+                          errorMessage: libraryFailureMessage(s, error),
+                          technicalDetails: libraryFailureDetails(s, error),
                         );
                       }
                     },

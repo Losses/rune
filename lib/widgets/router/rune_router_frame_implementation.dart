@@ -12,6 +12,8 @@ import '../../utils/filter_audio_files.dart';
 import '../../utils/is_cover_art_wall_layout.dart';
 import '../../utils/api/operate_playback_with_mix_query.dart';
 import '../../screens/bsod/bsod.dart';
+import '../../screens/lyrics/widgets/lyrics_layout.dart'
+    show shouldUseOverlayBackButton;
 import '../../widgets/navigation_bar/flip_animation.dart';
 import '../../widgets/navigation_bar/navigation_bar.dart';
 import '../../widgets/navigation_bar/navigation_back_button.dart';
@@ -138,6 +140,8 @@ class _RuneRouterFrameImplementationState
 
     final path = Provider.of<RouterPathProvider>(context).path;
     final isSpecialLayout = isCoverArtWallLayout(path);
+    final hideOverlayNavigationBar =
+        path == '/lyrics' && shouldUseOverlayBackButton(r);
     final labMode = watchVisualizerLabMode(context);
     final keptClear = context.keptClear;
 
@@ -224,9 +228,10 @@ class _RuneRouterFrameImplementationState
                           ),
                         ),
                       ),
-                    FocusTraversalOrder(
-                      order: const NumericFocusOrder(1),
-                      child: DeviceTypeBuilder(
+                    if (!hideOverlayNavigationBar)
+                      FocusTraversalOrder(
+                        order: const NumericFocusOrder(1),
+                        child: DeviceTypeBuilder(
                         deviceType: const [
                           DeviceType.band,
                           DeviceType.dock,

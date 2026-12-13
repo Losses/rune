@@ -24,6 +24,7 @@ import 'utils/profile_option.dart';
 import 'utils/display_blank_option.dart';
 import 'utils/l10n.dart';
 import 'utils/api/close_library.dart';
+import 'utils/api/ensure_node_initialized.dart';
 import 'utils/api/request_failure.dart';
 import 'utils/device_sign_in.dart';
 import 'utils/library_sign_in.dart';
@@ -185,23 +186,8 @@ void main(List<String> arguments) async {
   // Rust startup (PlayerSession::new / restore_tagged) can access library paths.
   await MacSecureManager().completed;
   // Start device-level sharing and sync before any library is open. A
-  // failure here is not fatal: opening a library retries and reports it.
-  try {
-    final configPath = await getSettingsPath();
-    await awaitResponse(
-      'InitializeNodeRequest',
-      InitializeNodeResponse.rustSignalStream,
-      responseCallId: (response) => response.message.callId?.toInt(),
-      send: (callId) => InitializeNodeRequest(
-        configPath: configPath,
-        callId: callId,
-      ).sendSignalToRust(),
-    );
-  } on TimeoutException {
-    error$('Device initialization did not answer within 30 seconds');
-  } on RequestFailure catch (failure) {
-    error$('Could not initialize this device: ${failure.detail}');
-  }
+  // failure here is not fatal: library operations retry initialization lazily.
+  await ensureNodeInitialized();
 
   appTheme.cursorBlinks = cursorBlinksAtLaunch(
     arguments,
@@ -1092,9 +1078,13 @@ class RuneLifecycleState extends State<RuneLifecycle>
       },
       showChooser: (failure) {
         if (!mounted) return;
+        final s = S.of(context);
         final message = failure == null
             ? null
-            : libraryFailureMessage(S.of(context), failure);
+            : libraryFailureMessage(s, failure);
+        final technicalDetails = failure == null
+            ? null
+            : libraryFailureDetails(s, failure);
         $$replace('/');
         WidgetsBinding.instance.addPostFrameCallback((_) {
           final rootContext = rootNavigatorKey.currentContext;
@@ -1112,7 +1102,11 @@ class RuneLifecycleState extends State<RuneLifecycle>
             );
             return;
           }
-          showFailedToInitializeLibrary(rootContext, message);
+          showFailedToInitializeLibrary(
+            rootContext,
+            message,
+            technicalDetails: technicalDetails,
+          );
         });
       },
     );

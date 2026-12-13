@@ -495,6 +495,11 @@ pub enum RegisterLibraryFailureKind {
     Untrusted,
     InvalidSource,
     Storage,
+    NodeNotInitialized,
+    PermissionDenied,
+    DocumentFolderUnavailable,
+    OrphanedRedirect,
+    DatabaseMigrationFailed,
     RemoteUntrusted,
     RemoteNotAuthorized,
     RemoteUnreachable,
@@ -567,6 +572,9 @@ pub enum OpenLibraryFailureKind {
     NewerVersion,
     Storage,
     DocumentFolderUnavailable,
+    NodeNotInitialized,
+    PermissionDenied,
+    DatabaseMigrationFailed,
 }
 
 #[derive(Deserialize, Serialize, RustSignal)]

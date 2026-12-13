@@ -8,10 +8,14 @@ Future<void> showErrorDialog({
   required String title,
   String? subtitle,
   String? errorMessage,
+  String? technicalDetails,
   bool useFilledButton = true,
   bool barrierDismissible = true,
   bool useRootNavigator = true,
 }) async {
+  final trimmedDetails = technicalDetails?.trim();
+  final hasDetails = trimmedDetails != null && trimmedDetails.isNotEmpty;
+
   await $showModal<bool>(
     context,
     (context, $close) => ContentDialog(
@@ -21,24 +25,36 @@ Future<void> showErrorDialog({
           Text(title),
         ],
       ),
-      constraints: const BoxConstraints(maxHeight: 320, maxWidth: 400),
-      content: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (subtitle != null)
-            Text(
-              subtitle,
-              style: const TextStyle(height: 1.4),
-            ),
-          if (subtitle != null) const SizedBox(height: 8),
-          Expanded(
-            child: SingleChildScrollView(
-              child: SelectableText(
-                errorMessage ?? S.of(context).unknownError,
+      constraints: BoxConstraints(
+        maxHeight: hasDetails ? 420 : 320,
+        maxWidth: 420,
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (subtitle != null)
+              Text(
+                subtitle,
+                style: const TextStyle(height: 1.4),
               ),
+            if (subtitle != null) const SizedBox(height: 8),
+            SelectableText(
+              errorMessage ?? S.of(context).unknownError,
             ),
-          ),
-        ],
+            if (hasDetails) ...[
+              const SizedBox(height: 12),
+              Expander(
+                header: Text(S.of(context).technicalDetails),
+                content: SelectableText(
+                  trimmedDetails,
+                  style: FluentTheme.of(context).typography.caption,
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
       actions: [
         useFilledButton

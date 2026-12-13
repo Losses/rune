@@ -40,7 +40,10 @@ use std::{
 use crate::handlers::local_libraries::publish_library_records_changed;
 use crate::node::{NodeContext, NodeSlot};
 use anyhow::{Context, Result};
-use fsio::{FileIoError, FsIo, OpenDalConfig, OpenDalObjectStore, is_document_root_unavailable};
+use fsio::{
+    FileIoError, FsIo, OpenDalConfig, OpenDalObjectStore, is_document_provider_error,
+    is_document_root_unavailable,
+};
 use log::info;
 use scrobbling::manager::ScrobblingServiceManager;
 use tokio::sync::{Mutex, RwLock};
@@ -60,7 +63,7 @@ use ::database::{
     },
     credentials::{Credential, CredentialRef, CredentialStore, Secret},
     entities::media_files,
-    error::NewerLibraryDatabase,
+    error::{DatabaseMigrationFailed, NewerLibraryDatabase, OrphanedRedirectCatalog},
     library_registry::{
         CatalogPlacement, FsAdapter, InvalidRecord, LibraryRecord, LibraryRecordId,
         LibraryRegistry, ProtocolAdapter, RuneForwardMode, ServiceKind, SubsonicOpenMode,
@@ -639,13 +642,10 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
 
     fn handle_test_library_initialized_request(
         &self,
-        node: &NodeSlot,
+        _node: &NodeSlot,
         request: &TestLibraryInitializedRequest,
     ) -> impl Future<Output = Result<Option<TestLibraryInitializedResponse>>> + Send {
-        async move {
-            node.current().await?;
-            request.handle((), None, request).await
-        }
+        async move { request.handle((), None, request).await }
     }
 
     fn handle_set_mix_with_others_request(
@@ -890,10 +890,12 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         request: &ReplaceSubsonicCredentialRequest,
     ) -> impl Future<Output = Result<Option<ReplaceSubsonicCredentialResponse>>> + Send {
         async move {
-            let node = node
-                .current()
-                .await
-                .map_err(|_| credential_failure(RegisterLibraryFailureKind::Storage))?;
+            let node = node.current().await.map_err(|error| {
+                registration_failure(
+                    RegisterLibraryFailureKind::NodeNotInitialized,
+                    format!("{error:#}"),
+                )
+            })?;
             replace_subsonic_credential_on_node(request, &node).await?;
             Ok(Some(ReplaceSubsonicCredentialResponse {
                 call_id: request.call_id,
@@ -907,10 +909,10 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         request: &RegisterServiceLibraryRequest,
     ) -> impl Future<Output = Result<Option<RegisterLibraryResponse>>> + Send {
         async move {
-            let node = node.current().await.map_err(|_| {
+            let node = node.current().await.map_err(|error| {
                 registration_failure(
-                    RegisterLibraryFailureKind::Storage,
-                    "Could not access library storage",
+                    RegisterLibraryFailureKind::NodeNotInitialized,
+                    format!("{error:#}"),
                 )
             })?;
             register_service_library_on_node(request, &node)
@@ -925,10 +927,10 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         request: &SignInServiceLibraryRequest,
     ) -> impl Future<Output = Result<Option<SignInServiceLibraryResponse>>> + Send {
         async move {
-            let node = node.current().await.map_err(|_| {
+            let node = node.current().await.map_err(|error| {
                 registration_failure(
-                    RegisterLibraryFailureKind::Storage,
-                    "Could not access library storage",
+                    RegisterLibraryFailureKind::NodeNotInitialized,
+                    format!("{error:#}"),
                 )
             })?;
             sign_in_service_library_on_node(request, &node).await?;
@@ -944,10 +946,10 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         request: &SignOutServiceLibraryRequest,
     ) -> impl Future<Output = Result<Option<SignOutServiceLibraryResponse>>> + Send {
         async move {
-            let node = node.current().await.map_err(|_| {
+            let node = node.current().await.map_err(|error| {
                 registration_failure(
-                    RegisterLibraryFailureKind::Storage,
-                    "Could not access library storage",
+                    RegisterLibraryFailureKind::NodeNotInitialized,
+                    format!("{error:#}"),
                 )
             })?;
             sign_out_service_library_on_node(request, &node).await?;
@@ -1001,10 +1003,10 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         request: &DetectOpenDalShareDataRequest,
     ) -> impl Future<Output = Result<Option<DetectOpenDalShareDataResponse>>> + Send {
         async move {
-            node.current().await.map_err(|_| {
+            node.current().await.map_err(|error| {
                 registration_failure(
-                    RegisterLibraryFailureKind::Storage,
-                    "Could not access library storage",
+                    RegisterLibraryFailureKind::NodeNotInitialized,
+                    format!("{error:#}"),
                 )
             })?;
             let result = detect_opendal_share_data(&request.service)
@@ -1037,9 +1039,9 @@ async fn register_opendal_library(
 ) -> Result<RegisterLibraryResponse> {
     match node_slot.current().await {
         Ok(node) => register_opendal_library_on_node(request, &node).await,
-        Err(_) => Err(registration_failure(
-            RegisterLibraryFailureKind::Storage,
-            "Could not access library storage",
+        Err(error) => Err(registration_failure(
+            RegisterLibraryFailureKind::NodeNotInitialized,
+            format!("{error:#}"),
         )),
     }
 }
@@ -1508,7 +1510,10 @@ async fn register_local_library(
     request: &RegisterLocalLibraryRequest,
 ) -> Result<RegisterLibraryResponse> {
     let node = node_slot.current().await.map_err(|error| {
-        registration_failure(RegisterLibraryFailureKind::Storage, format!("{error:#}"))
+        registration_failure(
+            RegisterLibraryFailureKind::NodeNotInitialized,
+            format!("{error:#}"),
+        )
     })?;
     register_local_library_on_node(request, &node).await
 }
@@ -1525,11 +1530,22 @@ pub(crate) async fn register_local_library_on_node(
     #[cfg(target_os = "android")]
     let fsio = match FsIo::new(Path::new(".rune/.android-fs.db"), path) {
         Ok(fsio) => fsio,
-        Err(error) => return Err(fail(RegisterLibraryFailureKind::Storage, error.into())),
+        Err(error) => {
+            let error: anyhow::Error = error.into();
+            return Err(fail(local_register_failure(&error), error));
+        }
     };
     let state = match check_library_state(&fsio, path) {
         Ok(state) => state,
-        Err(error) => return Err(fail(RegisterLibraryFailureKind::InvalidSource, error)),
+        Err(error) => {
+            let kind = local_register_failure(&error);
+            let kind = if kind == RegisterLibraryFailureKind::Storage {
+                RegisterLibraryFailureKind::InvalidSource
+            } else {
+                kind
+            };
+            return Err(fail(kind, error));
+        }
     };
     if matches!(state, LibraryState::Uninitialized) && request.mode.is_none() {
         return Ok(RegisterLibraryResponse {
@@ -1568,10 +1584,7 @@ pub(crate) async fn register_local_library_on_node(
                 outcome: RegisterLibraryOutcome::Registered,
             })
         }
-        Err(error) if error.downcast_ref::<InvalidRecord>().is_some() => {
-            Err(fail(RegisterLibraryFailureKind::InvalidRecord, error))
-        }
-        Err(error) => Err(fail(RegisterLibraryFailureKind::Storage, error)),
+        Err(error) => Err(fail(local_register_failure(&error), error)),
     }
 }
 
@@ -1580,7 +1593,10 @@ async fn register_remote_control(
     request: &RegisterRemoteControlRequest,
 ) -> Result<RegisterLibraryResponse> {
     let node = node_slot.current().await.map_err(|error| {
-        registration_failure(RegisterLibraryFailureKind::Storage, format!("{error:#}"))
+        registration_failure(
+            RegisterLibraryFailureKind::NodeNotInitialized,
+            format!("{error:#}"),
+        )
     })?;
     register_remote_control_on_node(request, &node).await
 }
@@ -1635,9 +1651,9 @@ async fn register_subsonic_library(
 ) -> Result<RegisterLibraryResponse> {
     match node_slot.current().await {
         Ok(node) => register_subsonic_library_with_node(request, &node).await,
-        Err(_) => Err(registration_failure(
-            RegisterLibraryFailureKind::Storage,
-            "Could not access library storage",
+        Err(error) => Err(registration_failure(
+            RegisterLibraryFailureKind::NodeNotInitialized,
+            format!("{error:#}"),
         )),
     }
 }
@@ -2266,7 +2282,7 @@ async fn open_library_by_record(
     let node = node_slot
         .current()
         .await
-        .map_err(|error| open_failure(OpenLibraryFailureKind::Storage, error))?;
+        .map_err(|error| open_failure(OpenLibraryFailureKind::NodeNotInitialized, error))?;
     open_library_by_record_on_node(request, node, scrobbler).await
 }
 
@@ -3040,14 +3056,59 @@ async fn open_catalog_record(
         .map_err(|error| (OpenLibraryFailureKind::Storage, error))
 }
 
+fn error_chain_has<E: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<E>())
+}
+
+fn is_permission_denied(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(file_err) = cause.downcast_ref::<FileIoError>() {
+            return match file_err {
+                FileIoError::PermissionDenied(_) => true,
+                FileIoError::Io(io_err) => io_err.kind() == ErrorKind::PermissionDenied,
+                FileIoError::Saf(detail) => detail.contains("SecurityException"),
+                _ => false,
+            };
+        }
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == ErrorKind::PermissionDenied)
+    })
+}
+
+/// Why registering a local library folder failed on this device.
+pub(crate) fn local_register_failure(error: &anyhow::Error) -> RegisterLibraryFailureKind {
+    if error_chain_has::<InvalidRecord>(error) {
+        RegisterLibraryFailureKind::InvalidRecord
+    } else if error_chain_has::<OrphanedRedirectCatalog>(error) {
+        RegisterLibraryFailureKind::OrphanedRedirect
+    } else if error_chain_has::<DatabaseMigrationFailed>(error) {
+        RegisterLibraryFailureKind::DatabaseMigrationFailed
+    } else if is_document_root_unavailable(error) {
+        RegisterLibraryFailureKind::DocumentFolderUnavailable
+    } else if is_permission_denied(error) {
+        RegisterLibraryFailureKind::PermissionDenied
+    } else if is_document_provider_error(error) {
+        RegisterLibraryFailureKind::DocumentFolderUnavailable
+    } else {
+        RegisterLibraryFailureKind::Storage
+    }
+}
+
 /// Why the pool did not open a library on this device.
 pub(crate) fn local_open_failure(error: &anyhow::Error) -> OpenLibraryFailureKind {
-    if error.downcast_ref::<MediaFolderMissing>().is_some() {
+    if error_chain_has::<MediaFolderMissing>(error) {
         OpenLibraryFailureKind::MediaFolderMissing
     } else if is_document_root_unavailable(error) {
         OpenLibraryFailureKind::DocumentFolderUnavailable
-    } else if error.downcast_ref::<NewerLibraryDatabase>().is_some() {
+    } else if error_chain_has::<NewerLibraryDatabase>(error) {
         OpenLibraryFailureKind::NewerVersion
+    } else if error_chain_has::<DatabaseMigrationFailed>(error) {
+        OpenLibraryFailureKind::DatabaseMigrationFailed
+    } else if is_permission_denied(error) {
+        OpenLibraryFailureKind::PermissionDenied
+    } else if is_document_provider_error(error) {
+        OpenLibraryFailureKind::DocumentFolderUnavailable
     } else {
         OpenLibraryFailureKind::Storage
     }
@@ -3973,6 +4034,118 @@ mod library_items_metadata_tests {
         assert_eq!(grouped.len(), 2);
         assert_eq!(grouped.get(&lib_a), Some(&vec![track_a1, track_a2]));
         assert_eq!(grouped.get(&lib_b), Some(&vec![track_b1]));
+    }
+}
+
+#[cfg(test)]
+mod library_failure_classification_tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use anyhow::Error;
+    use database::error::{DatabaseMigrationFailed, NewerLibraryDatabase, OrphanedRedirectCatalog};
+    use fsio::FileIoError;
+
+    use super::{
+        OpenLibraryFailureKind, RegisterLibraryFailureKind, local_open_failure,
+        local_register_failure,
+    };
+
+    #[test]
+    fn local_register_failure_distinguishes_causes() {
+        let orphaned = Error::new(OrphanedRedirectCatalog {
+            path: PathBuf::from("/tmp/example/.0.db"),
+        })
+        .context("while resolving library");
+        assert_eq!(
+            local_register_failure(&orphaned),
+            RegisterLibraryFailureKind::OrphanedRedirect
+        );
+
+        let migration = Error::new(DatabaseMigrationFailed {
+            detail: "table already exists".into(),
+        })
+        .context("Failed to connect to main DB");
+        assert_eq!(
+            local_register_failure(&migration),
+            RegisterLibraryFailureKind::DatabaseMigrationFailed
+        );
+
+        let perm = Error::new(FileIoError::PermissionDenied("/restricted".into()));
+        assert_eq!(
+            local_register_failure(&perm),
+            RegisterLibraryFailureKind::PermissionDenied
+        );
+
+        let io_perm = Error::new(io::Error::new(io::ErrorKind::PermissionDenied, "EACCES"))
+            .context("opening folder");
+        assert_eq!(
+            local_register_failure(&io_perm),
+            RegisterLibraryFailureKind::PermissionDenied
+        );
+
+        let saf_sec = Error::new(FileIoError::Saf(
+            "create directory: SecurityException".into(),
+        ));
+        assert_eq!(
+            local_register_failure(&saf_sec),
+            RegisterLibraryFailureKind::PermissionDenied
+        );
+
+        let root_missing = Error::new(FileIoError::DocumentRootUnavailable(
+            "query root document: FileNotFoundException".into(),
+        ));
+        assert_eq!(
+            local_register_failure(&root_missing),
+            RegisterLibraryFailureKind::DocumentFolderUnavailable
+        );
+
+        let generic = anyhow::anyhow!("disk full");
+        assert_eq!(
+            local_register_failure(&generic),
+            RegisterLibraryFailureKind::Storage
+        );
+    }
+
+    #[test]
+    fn local_open_failure_distinguishes_causes() {
+        let migration = Error::new(DatabaseMigrationFailed {
+            detail: "corrupt schema".into(),
+        })
+        .context("Failed to connect to main DB");
+        assert_eq!(
+            local_open_failure(&migration),
+            OpenLibraryFailureKind::DatabaseMigrationFailed
+        );
+
+        let newer = Error::new(NewerLibraryDatabase {
+            migrations: vec!["m9999".into()],
+        })
+        .context("Failed to connect to main DB");
+        assert_eq!(
+            local_open_failure(&newer),
+            OpenLibraryFailureKind::NewerVersion
+        );
+
+        let perm = Error::new(FileIoError::PermissionDenied("/restricted".into()));
+        assert_eq!(
+            local_open_failure(&perm),
+            OpenLibraryFailureKind::PermissionDenied
+        );
+
+        let saf_err = Error::new(FileIoError::Saf(
+            "create document: IllegalStateException".into(),
+        ));
+        assert_eq!(
+            local_open_failure(&saf_err),
+            OpenLibraryFailureKind::DocumentFolderUnavailable
+        );
+
+        let generic = anyhow::anyhow!("unexpected failure");
+        assert_eq!(
+            local_open_failure(&generic),
+            OpenLibraryFailureKind::Storage
+        );
     }
 }
 
