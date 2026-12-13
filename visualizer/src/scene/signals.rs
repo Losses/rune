@@ -27,7 +27,7 @@ pub const CHART_HIT_MIN: f64 = 0.3;
 /// above this to be a hit.
 pub const LIVE_HIT_MIN: f64 = 0.5;
 /// As for the song stepper, more than one second ahead is a seek.
-pub const HIT_MAX_FRAME: f64 = 1.0;
+pub const HIT_MAX_FRAME: f64 = crate::chart::ACTION_WINDOW;
 
 fn continuous(before: f64, time: f64, playing: bool) -> bool {
     before == time || (playing && (0.0..=HIT_MAX_FRAME).contains(&(time - before)))
@@ -486,10 +486,16 @@ impl Signals {
             let whole = if input.chart.is_some_and(|c| c.meter_strength.is_some()) {
                 // An uneven group can last longer than the average beat. Advance
                 // exactly once per action; the chart supplies the bar separately.
-                if hits == 0 && (!self.clock_trusted || realign) {
-                    (self.clock - phase).ceil()
+                // A short rest may end before the clock reaches the last hit.
+                let anchor = if realign {
+                    self.clock
                 } else {
-                    self.clock.floor() + f64::from(hits)
+                    self.clock_target
+                };
+                if hits == 0 && (!self.clock_trusted || realign) {
+                    (anchor - phase).ceil()
+                } else {
+                    anchor.floor() + f64::from(hits)
                 }
             } else {
                 // The nearest whole beat that keeps the phase of `beat`.

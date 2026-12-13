@@ -408,9 +408,15 @@ pub fn music(
     let trusted = beat_trusted(rhythm, chart.is_some()) && !chart.is_some_and(|c| c.silent);
     if !trusted {
         m.bpm = 0.0;
-        if !timeline.is_some_and(|c| c.bpm == 0.0 && c.meter_strength == Some(0.0)) {
-            (m.beats, m.bars) = (0, 0);
-        }
+    }
+    if let Some(c) = timeline.filter(|c| c.bpm > 0.0 || c.meter_strength == Some(0.0)) {
+        let crossed = ((1u16 << m.beats) - 1) as u8;
+        m.beats -= (crossed & c.silent_actions).count_ones();
+        m.bars = m
+            .bars
+            .saturating_sub((crossed & c.silent_downbeats).count_ones());
+    } else if !trusted {
+        (m.beats, m.bars) = (0, 0);
     }
     if trusted || m.beats > 0 {
         m.weights = timeline
@@ -623,6 +629,57 @@ mod tests {
         assert_eq!(at(1.36, true).hits, 0);
         at(0.24, false);
         assert_eq!(at(0.76, false).hits, 0);
+    }
+
+    #[test]
+    fn a_short_rest_counts_each_audible_action_once_before_relocking() {
+        use chart_analyzer::meter_tree::{MeterAction, MeterTimeline};
+        let mut raw = chart_analyzer::Chart::empty(2.1);
+        let actions = [(0.0, 1.0), (1.0, 1.02), (1.1, 2.1)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (t, end))| MeterAction {
+                t,
+                end,
+                bar: i as i64,
+                pos: 0,
+                beats_per_bar: 1,
+                strength: 1.0,
+                confidence: 1.0,
+                bpm: 60.0,
+            })
+            .collect();
+        raw.meter_tree = Some(MeterTimeline {
+            actions,
+            ..Default::default()
+        });
+        let play = |raw| {
+            let chart = crate::chart::Chart::from_analysis(raw);
+            let mut events = EventCounter::default();
+            [0.9, 1.05, 1.11].map(|t| {
+                let state = chart.at(t);
+                music(
+                    &trusted_rhythm(Rhythm::default(), Some(&state)),
+                    Some(&state),
+                    Levels::default(),
+                    (t, true),
+                    &mut events,
+                    1.0 / 60.0,
+                )
+            })
+        };
+        let [_, rest, next] = play(raw.clone());
+        assert_eq!((rest.beats, rest.bars, rest.hits), (1, 1, 1));
+        assert!((next.clock - 2.01).abs() < 1e-5);
+        raw.curves.hop = 0.01;
+        raw.curves.loudness = vec![0.0; 120];
+        let [_, muted, _] = play(raw.clone());
+        assert_eq!((muted.beats, muted.bars, muted.hits), (0, 0, 0));
+        // This sample is inside the attack's one-second window, but
+        // outside the frame's window 50 ms later.
+        raw.curves.loudness[0] = 0.05;
+        let [_, audible, _] = play(raw);
+        assert_eq!((audible.beats, audible.bars, audible.hits), (1, 1, 1));
     }
 
     #[test]

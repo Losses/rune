@@ -170,6 +170,8 @@ pub struct LatestOnset {
 
 /// The longest run of actions a single frame can count before it is treated as a seek.
 pub(crate) const MAX_ACTIONS_PER_FRAME: usize = 8;
+/// Forward jumps larger than a stepper catch-up cannot deliver action starts.
+pub(crate) const ACTION_WINDOW: f64 = 1.0;
 
 /// The chart at one moment, for the scenes.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -184,8 +186,12 @@ pub struct ChartState {
     pub meter_strength: Option<f64>,
     /// The actual group in this local meter, independent of the time to the next downbeat.
     pub action_pos: Option<u32>,
-    /// Strengths of recent action starts, newest first, covering one slow frame.
+    /// Strengths of audible action starts, newest first, covering one slow frame.
     pub action_weights: Option<[f32; MAX_ACTIONS_PER_FRAME]>,
+    /// Bit 0 is the latest action. Muted actions still advance the raw chart clock.
+    pub silent_actions: u8,
+    /// Which of the muted actions also started a bar.
+    pub silent_downbeats: u8,
     /// Start of the current unpulsed passage, or zero before any pulse.
     pub unpulsed_since: f64,
     /// Seconds until the last four actions of this section, counted back from its end.
@@ -489,7 +495,7 @@ impl Chart {
     pub fn at(&self, t: f64) -> ChartState {
         let mut state = ChartState::default();
         if let Some(tree) = &self.meter_tree {
-            meter_at(tree, t, &mut state);
+            meter_at(tree, &self.curves, t, &mut state);
             state.bar = self.bar_at_beat(state.beat).unwrap();
         } else {
             state.beats_per_bar = self.beats_per_bar;
@@ -691,7 +697,7 @@ fn validate_meter(tree: &MeterTimeline) -> anyhow::Result<()> {
 
 /// Count only real group starts. During a rest, hold the last indices so the next
 /// group advances the counters once, no matter how long the rest lasted.
-fn meter_at(tree: &MeterTimeline, t: f64, state: &mut ChartState) {
+fn meter_at(tree: &MeterTimeline, curves: &Curves, t: f64, state: &mut ChartState) {
     let count = tree.actions.partition_point(|a| a.t <= t);
     state.beat = count as f64 - 1.0;
     state.meter_strength = Some(0.0);
@@ -700,8 +706,21 @@ fn meter_at(tree: &MeterTimeline, t: f64, state: &mut ChartState) {
     };
     let action = &tree.actions[i];
     let mut weights = [1.0; MAX_ACTIONS_PER_FRAME];
-    for (weight, a) in weights.iter_mut().zip(tree.actions[..count].iter().rev()) {
-        *weight = a.strength as f32;
+    let mut audible = 0;
+    // Check at each attack, just as in motion_events_in. The frame can
+    // arrive on the other side of a silence boundary.
+    for offset in 0..count.min(MAX_ACTIONS_PER_FRAME) {
+        let j = i - offset;
+        let a = &tree.actions[j];
+        if t - a.t <= ACTION_WINDOW && silent(&curves.loudness, curves.hop, a.t) {
+            state.silent_actions |= 1 << offset;
+            if a.bar > j.checked_sub(1).map_or(-1, |k| tree.actions[k].bar) {
+                state.silent_downbeats |= 1 << offset;
+            }
+        } else {
+            weights[audible] = a.strength as f32;
+            audible += 1;
+        }
     }
     state.action_weights = Some(weights);
     if t >= action.end {
