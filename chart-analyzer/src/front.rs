@@ -793,21 +793,28 @@ impl FrontBuilder {
 /// Curves for tempo and meter, with the onsets scaled over the whole song.
 pub struct MeterInput {
     /// Length of the audio in samples.
-    pub samples: usize,
+    pub(crate) samples: usize,
     /// Full-spectrum onset strength at fine frame rate.
-    pub odf: Vec<f64>,
+    pub(crate) odf: Vec<f64>,
     /// Low-frequency percussive onsets.
-    pub kick: Vec<f64>,
+    pub(crate) kick: Vec<f64>,
     /// Mid-frequency percussive onsets.
-    pub snare: Vec<f64>,
+    pub(crate) snare: Vec<f64>,
     /// High-frequency percussive onsets.
-    pub hat: Vec<f64>,
+    pub(crate) hat: Vec<f64>,
     /// Spectral flux at fine frame rate.
-    pub flux: Vec<f64>,
+    pub(crate) flux: Vec<f64>,
     /// Normalized pitch-class strengths at coarse frame rate.
-    pub chroma: Vec<[f64; 12]>,
+    pub(crate) chroma: Vec<[f64; 12]>,
     /// Coarse frame loudness in dB.
-    pub loud: Vec<f64>,
+    pub(crate) loud: Vec<f64>,
+}
+
+impl MeterInput {
+    /// Number of mono samples supplied to the builder.
+    pub fn samples(&self) -> usize {
+        self.samples
+    }
 }
 
 /// Streaming front end for meter analysis, without chart energies, melody or timbre.

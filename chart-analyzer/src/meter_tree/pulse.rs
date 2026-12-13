@@ -261,6 +261,7 @@ fn regions(pulse: &Pulse, bpm: &[f64]) -> Vec<Region> {
             if i == b || slope(i) != slope(start) {
                 if let Some(prev) = ranges.last_mut()
                     && i - start < 5
+                    && active[prev.start] == active[start]
                     && !jump(start)
                 {
                     prev.end = i;
@@ -432,4 +433,24 @@ pub(super) fn report(
         regions,
         curve,
     }
+}
+
+#[test]
+fn short_changes_of_pulse_survive_tempo_smoothing() {
+    let pulse = Pulse {
+        times: (0..12).map(|i| i as f64 * 0.5).collect(),
+        periods: vec![FPS / 2.0; 12],
+        clarity: [vec![0.8; 5], vec![0.0; 4], vec![0.8; 3]].concat(),
+        acfs: vec![],
+    };
+    let tempo = report(&pulse, 6.0, false, &[]);
+    let regions: Vec<_> = tempo
+        .regions
+        .iter()
+        .map(|r| (r.kind, r.bpm_median))
+        .collect();
+    assert_eq!(
+        regions,
+        [("steady", 120.0), ("unpulsed", 0.0), ("steady", 120.0)]
+    );
 }

@@ -78,6 +78,9 @@ fn finish(front: front::FrontBuilder, cancel: &AtomicBool, start: Instant) -> Re
         return Err(decode::Cancelled.into());
     }
     let mut chart = back::playback_chart(&front.finish());
+    if cancel.load(Ordering::Relaxed) {
+        return Err(decode::Cancelled.into());
+    }
     chart.analysis_seconds = np::round_to(start.elapsed().as_secs_f64(), 2);
     Ok(chart)
 }

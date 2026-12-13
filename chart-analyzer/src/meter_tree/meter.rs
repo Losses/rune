@@ -468,7 +468,11 @@ fn tempo(points: &[Point], slots: f64, periods: &[f64]) -> (f64, f64, f64, &'sta
     let n = points.len() - 1;
     let speed =
         |a: usize, b: usize| 60.0 * (b - a) as f64 / (slots * (points[b].t - points[a].t) + EPS);
-    let bpm = speed(0, n);
+    // A single slot can be a frame early or late. Measure overlapping spans
+    // of eight beats so quantization has little effect on the median.
+    let width = n.min(8 * slots as usize);
+    let rates: Vec<_> = (width..=n).map(|i| speed(i - width, i)).collect();
+    let bpm = median(&rates);
     if n < 12 {
         return (bpm, bpm, bpm, "steady");
     }
@@ -493,12 +497,18 @@ fn tempo(points: &[Point], slots: f64, periods: &[f64]) -> (f64, f64, f64, &'sta
     (start, end, bpm, kind)
 }
 
+fn report_seconds<S: serde::Serializer>(t: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(round_to(*t, 2))
+}
+
 /// Meter, tempo and local fit measurements for one interval of a standalone analysis.
 #[derive(Serialize)]
 pub struct SegmentReport {
-    /// Start of the interval in seconds, rounded for reporting.
+    /// Start of the interval in seconds, rounded only when serialized.
+    #[serde(serialize_with = "report_seconds")]
     pub t0: f64,
     /// Exclusive end of the interval in seconds.
+    #[serde(serialize_with = "report_seconds")]
     pub t1: f64,
     /// The kind of rhythmic evidence present.
     pub state: MeterState,
@@ -682,8 +692,8 @@ fn resolve(grid: &Grid, switch_penalty: f64, shifting_baseline: f64, mut output:
                     )
                 };
                 segments.push(SegmentReport {
-                    t0: round_to(t0, 2),
-                    t1: round_to(t1, 2),
+                    t0,
+                    t1,
                     state,
                     meter: desc.meter,
                     tree: desc.tree,
@@ -740,8 +750,8 @@ fn changing_bars_on_both_sides_of_a_steady_groove() {
     assert_eq!(timeline.spans.len(), segments.len());
     for (span, report) in timeline.spans.iter().zip(&segments) {
         assert_eq!(span.state, report.state);
-        assert_eq!(round_to(span.t0, 2), report.t0);
-        assert_eq!(round_to(span.t1, 2), report.t1);
+        assert_eq!(span.t0, report.t0);
+        assert_eq!(span.t1, report.t1);
         assert_eq!(span.tree, report.tree);
     }
     let at = |t| {

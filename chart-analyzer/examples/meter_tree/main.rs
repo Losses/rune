@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 use std::{env, process, thread};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chart_analyzer::{
     decode::decode_source_with,
     front::{MeterBuilder, SR},
@@ -18,6 +18,7 @@ use chart_analyzer::{
 };
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 
 const USAGE: &str = "Usage: meter_tree [OPTIONS] FILE_OR_DIRECTORY...
   -o, --output FILE            Write JSON to FILE (default: stdout)
@@ -47,32 +48,32 @@ fn arguments() -> Result<(Options, Vec<PathBuf>)> {
         compact: false,
     };
     let mut inputs = Vec::new();
-    let mut args = env::args().skip(1);
+    let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
+        let mut number = || {
+            args.next()
+                .with_context(|| format!("missing value for {arg:?}"))?
+                .into_string()
+                .map_err(|_| anyhow!("expected a number for {arg:?}"))
+        };
+        match arg.to_str() {
+            Some("-h" | "--help") => {
                 println!("{USAGE}");
                 process::exit(0);
             }
-            "-o" | "--output" => {
+            Some("-o" | "--output") => {
                 options.output = Some(args.next().context("missing output path")?.into())
             }
-            "-w" | "--workers" => {
-                options.workers = args.next().context("missing worker count")?.parse()?
-            }
-            "--switch-penalty" => {
-                options.penalty = args.next().context("missing switch penalty")?.parse()?
-            }
-            "--shifting-baseline" => {
-                options.baseline = args.next().context("missing shifting baseline")?.parse()?
-            }
-            "--include-tempo-curve" => options.curve = true,
-            "--compact" => options.compact = true,
-            "--" => {
+            Some("-w" | "--workers") => options.workers = number()?.parse()?,
+            Some("--switch-penalty") => options.penalty = number()?.parse()?,
+            Some("--shifting-baseline") => options.baseline = number()?.parse()?,
+            Some("--include-tempo-curve") => options.curve = true,
+            Some("--compact") => options.compact = true,
+            Some("--") => {
                 inputs.extend(args.map(PathBuf::from));
                 break;
             }
-            _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
+            Some(s) if s.starts_with('-') => bail!("unknown option {s}\n{USAGE}"),
             _ => inputs.push(PathBuf::from(arg)),
         }
     }
@@ -131,8 +132,12 @@ fn analyze(path: &Path, options: &Options) -> Result<Value> {
     )
     .with_context(|| format!("decoding {}", path.display()))?;
     let front = front.finish();
-    ensure!(front.samples > 0, "no audio samples in {}", path.display());
-    let duration = round_to(front.samples as f64 / SR as f64, 2);
+    ensure!(
+        front.samples() > 0,
+        "no audio samples in {}",
+        path.display()
+    );
+    let duration = front.samples() as f64 / SR as f64;
     let (tempo, segments) =
         meter_tree::analyze(front, options.penalty, options.baseline, options.curve);
     let mut meters = BTreeSet::new();
@@ -148,7 +153,7 @@ fn analyze(path: &Path, options: &Options) -> Result<Value> {
             MeterState::Free => free += span,
         }
     }
-    let pct = |seconds: f64| round_to(seconds / duration.max(1e-9) * 100.0, 1);
+    let pct = |seconds: f64| round_to(seconds / duration * 100.0, 1);
     let elapsed = start.elapsed().as_secs_f64();
     let name = path.file_name().unwrap().to_string_lossy();
     eprintln!(
@@ -159,7 +164,7 @@ fn analyze(path: &Path, options: &Options) -> Result<Value> {
     let result = json!({
         "file": name,
         "path": absolute(path)?.to_string_lossy(),
-        "duration": duration,
+        "duration": round_to(duration, 2),
         "elapsed_sec": round_to(elapsed, 2),
         "tempo": tempo,
         "segments": segments,
@@ -190,12 +195,16 @@ fn run(
             results.serialize_element(&analyze(&batch[0], options)?)?;
         } else {
             thread::scope(|scope| -> Result<()> {
-                let jobs: Vec<_> = batch
+                let jobs = batch
                     .iter()
-                    .map(|path| scope.spawn(|| analyze(path, options)))
-                    .collect();
+                    .map(|path| {
+                        thread::Builder::new().spawn_scoped(scope, || analyze(path, options))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
                 for job in jobs {
-                    let result = job.join().expect("analysis worker panicked")?;
+                    let result = job
+                        .join()
+                        .map_err(|_| anyhow!("analysis worker panicked"))??;
                     results.serialize_element(&result)?;
                 }
                 Ok(())
@@ -230,7 +239,7 @@ fn main() -> Result<()> {
         Ok(writer.flush()?)
     };
     if let Some(target) = &options.output {
-        if target.try_exists()? {
+        let permissions = if target.try_exists()? {
             let output = target.canonicalize()?;
             for path in &files {
                 ensure!(
@@ -239,16 +248,18 @@ fn main() -> Result<()> {
                     path.display()
                 );
             }
-        }
+            Some(fs::metadata(target)?.permissions())
+        } else {
+            None
+        };
         // Replace only after every track has been analyzed and the JSON flushed.
-        let pending = target.with_extension(format!("{}.tmp", process::id()));
-        let mut file = File::create_new(&pending)?;
-        let result = write(&mut file);
-        drop(file);
-        if let Err(error) = result.and_then(|()| Ok(fs::rename(&pending, target)?)) {
-            let _ = fs::remove_file(pending);
-            return Err(error);
+        let mut pending =
+            NamedTempFile::new_in(target.parent().context("missing output directory")?)?;
+        write(&mut pending)?;
+        if let Some(permissions) = permissions {
+            pending.as_file().set_permissions(permissions)?;
         }
+        pending.persist(target)?;
         Ok(())
     } else {
         write(&mut io::stdout().lock())
