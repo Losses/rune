@@ -907,12 +907,14 @@ impl ArmillaryState {
         let round = s * held;
         let up = v3(0.0, 1.0, 0.0);
         let mut upward = up;
-        let push =
-            0.04 * smoothstep(
-                0.0,
-                1.0,
-                (ctx.shot.age / ctx.shot.length.max(0.25)).clamp(0.0, 1.0),
-            ) * audible;
+        // A lift may cut the final group short at the section boundary.
+        let length =
+            if ctx.music.action_clock.is_some() && ctx.shot.fill > 0 && ctx.shot.length > 0.0 {
+                ctx.shot.length
+            } else {
+                ctx.shot.length.max(0.25)
+            };
+        let push = 0.04 * smoothstep(0.0, 1.0, (ctx.shot.age / length).clamp(0.0, 1.0)) * audible;
 
         let (mut cam, aim, mut focal) = if view < 0.5 {
             let aim = c + v3(0.0, 0.3, 0.0);

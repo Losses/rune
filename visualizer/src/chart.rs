@@ -384,6 +384,9 @@ impl Chart {
         if let Some(tree) = &self.meter_tree {
             let first = tree.actions.partition_point(|a| a.t < start);
             for action in tree.actions[first..].iter().take_while(|a| a.t <= end) {
+                if motion && silent(&self.curves.loudness, self.curves.hop, action.t) {
+                    continue;
+                }
                 out.push(ChartEvent {
                     time: action.t as f32,
                     strength: action.strength as f32,
@@ -1327,6 +1330,7 @@ mod tests {
         let mut analysis: chart_analyzer::Chart = serde_json::from_str(CHART).unwrap();
         // Off-group drum hits, a coincident attack, and one just inside the free passage.
         analysis.streams.low.events = vec![[0.25, 0.8], [1.0, 1.0], [1.25, 0.6], [1.875, 0.8]];
+        analysis.curves.loudness.fill(1.0);
         analysis.meter_tree = Some(MeterTimeline {
             spans: vec![
                 MeterSpan {
@@ -1396,6 +1400,12 @@ mod tests {
         chart.motion_events_in(1.8, 3.0, &mut events);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].time, 1.875);
+
+        source.curves.loudness.fill(0.0);
+        source.events_in(0.5, 0.5, &mut events);
+        assert_eq!(events[0].kind, ChartEventKind::Beat);
+        source.motion_events_in(0.5, 0.5, &mut events);
+        assert!(events.is_empty());
 
         bytes.push(0);
         assert!(Chart::decode(&bytes).is_err());

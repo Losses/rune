@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::chart::{ChartEvent, ChartEventKind};
 use crate::scene::rv::{DeviceTier, UpdateContext};
+use crate::scene::signals::HIT_MAX_FRAME;
 
 use self::world::{Aquarium, AudioLevels, EV_ACCENT, EV_HAT, EV_KICK, EV_SNARE, TodWeights};
 
@@ -314,7 +315,7 @@ impl AquariumState {
             DeviceTier::T1 => 0.035,
             DeviceTier::T2 | DeviceTier::T3 => 0.022,
         };
-        let eval_t = if ctx.frame.song > 0.0 {
+        let eval_t = if has_chart {
             ctx.frame.song + lead
         } else {
             self.wall
@@ -323,7 +324,6 @@ impl AquariumState {
         let song_switched = ctx.frame.song_seed != 0
             && self.last_song_seed != 0
             && ctx.frame.song_seed != self.last_song_seed;
-        let jumped_back = self.last_eval_t >= 0.0 && eval_t < self.last_eval_t - 0.35;
         let chart_arrived = has_chart && !self.last_had_chart;
 
         let energy = inp(ctx, IN_ENERGY).clamp(0.0, 1.0);
@@ -332,23 +332,17 @@ impl AquariumState {
         let high = inp(ctx, IN_HIGH).clamp(0.0, 1.0);
         let impact = inp(ctx, IN_IMPACT).clamp(0.0, 1.0);
 
-        if let Some(ch) = ctx.chart
-            && ctx.frame.song > 0.0
-        {
-            let from = if ctx.frame.first
-                || song_switched
-                || jumped_back
-                || chart_arrived
-                || self.last_eval_t < 0.0
+        if let Some(ch) = ctx.chart {
+            let elapsed = eval_t - self.last_eval_t;
+            if ctx.music.playing != 0
+                && !ctx.frame.first
+                && !song_switched
+                && !chart_arrived
+                && elapsed > 0.0
+                && elapsed <= HIT_MAX_FRAME as f32
             {
-                f64::from((eval_t - dt).max(0.0))
-            } else {
-                // The previous frame already included its right endpoint.
-                f64::from(self.last_eval_t)
-                    .next_up()
-                    .max(f64::from(eval_t - 0.25))
-            };
-            if f64::from(eval_t) > from {
+                // Consume the entire slow frame, excluding the preceding endpoint.
+                let from = f64::from(self.last_eval_t).next_up();
                 ch.motion_events_in(from, f64::from(eval_t), &mut self.chart_scratch);
                 for ev in &self.chart_scratch {
                     let kind = match ev.kind {
@@ -450,6 +444,37 @@ mod tests {
         let xs = [0.0, 32.0, 100.0, 250.0, 400.0];
         let got: Vec<i32> = xs.iter().map(|&x| aq.ground_y(x)).collect();
         assert_eq!(got, vec![141, 135, 141, 151, 151]);
+    }
+
+    #[test]
+    fn a_slow_frame_hears_every_kick_but_a_seek_replays_none() {
+        let mut raw = chart_analyzer::Chart::empty(4.0);
+        raw.streams.low.events = vec![[0.2, 1.0], [0.6, 0.7], [2.6, 0.9]];
+        let chart = crate::Chart::from_analysis(raw);
+        let mut state = AquariumState::default();
+        let music = MusicValues {
+            playing: 1,
+            ..Default::default()
+        };
+        let mut post = [0.0; 18];
+        for (index, song) in [0.1, 0.7, 2.7].into_iter().enumerate() {
+            let mut ctx = make_ctx(
+                &music,
+                &[],
+                &[],
+                &mut post,
+                index as u32,
+                index == 0,
+                (320.0, 180.0),
+                DeviceTier::T0,
+            );
+            ctx.chart = Some(&chart);
+            ctx.frame.song = song;
+            state.update(&mut ctx);
+            if index > 0 {
+                assert_eq!(state.aquarium.waves.len(), 2);
+            }
+        }
     }
 
     #[test]

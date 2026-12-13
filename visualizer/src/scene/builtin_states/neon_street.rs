@@ -729,7 +729,7 @@ impl NeonStreetState {
         let heard = beat > 0.5 && audible > 0.3;
         let beat_s = 0.667 / pace;
         if heard {
-            self.changes += audible;
+            self.changes += audible * ctx.music.hits.max(1) as f32;
             self.ring_gap = (t - self.ring_time).min(2.0);
             self.ring_time = t;
         }
