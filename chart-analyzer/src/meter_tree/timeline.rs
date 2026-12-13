@@ -120,18 +120,18 @@ impl MeterTimeline {
                     }
                 }
                 MeterState::Shifting => {
-                    let mut from = 0;
+                    let mut anchor = None;
                     for run in &desc.shifting {
-                        grid.pulse(from, run[0]);
+                        grid.pulse(anchor, run[0]);
                         for pair in run.windows(2) {
                             let bar = &points[pair[0]..pair[1]];
                             let index = desc.groups.len();
                             super::form::append_local_groups(bar, pair[0], &mut desc.groups);
                             grid.bar(pair[0] as isize, bar.len(), pair[0], &desc.groups[index..]);
                         }
-                        from = run[run.len() - 1];
+                        anchor = run.last().copied();
                     }
-                    grid.pulse(from, points.len());
+                    grid.pulse(anchor, points.len());
                 }
             }
         }
@@ -188,13 +188,13 @@ impl Grid<'_> {
             .map(|g| g.offset - offset)
             .collect();
         heads.dedup();
-        // An ordinary beat remains a beat even with a syncopated pattern above it.
-        // In an asymmetric bar the groups themselves set the motion intervals.
+        // Unequal groups set the motion intervals even in an eight-slot bar.
+        // Equal groups aligned with the beat leave the regular pulse intact.
         let equal = heads.len() > 1
             && heads[1].is_multiple_of(self.unit)
             && length == heads[1] * heads.len()
             && heads.windows(2).all(|pair| pair[1] - pair[0] == heads[1]);
-        if (length == 8 && self.unit == 2) || equal || heads.len() < 2 {
+        if equal || heads.len() < 2 {
             heads = (0..length).step_by(self.unit).collect();
             if length - heads[heads.len() - 1] == 1 {
                 heads.pop();
@@ -235,9 +235,10 @@ impl Grid<'_> {
         }
     }
 
-    /// Without reliable bar anchors follow the strongest pulse phase only.
-    fn pulse(&mut self, start: usize, end: usize) {
-        let phase = (start..end.min(start + self.unit)).max_by(|&a, &b| {
+    /// A run's final downbeat fixes the phase but not the length of its next bar.
+    /// Only search for a phase before the first observed bar.
+    fn pulse(&mut self, anchor: Option<usize>, end: usize) {
+        let first = anchor.unwrap_or_else(|| {
             let score = |i| {
                 self.points[i..end]
                     .iter()
@@ -245,11 +246,13 @@ impl Grid<'_> {
                     .map(|p| p.kick + p.snare)
                     .sum::<f64>()
             };
-            score(a).total_cmp(&score(b))
+            (0..end.min(self.unit))
+                .max_by(|&a, &b| score(a).total_cmp(&score(b)))
+                .unwrap_or(0)
         });
-        let Some(first) = phase else { return };
         for i in (first..end).step_by(self.unit) {
             let p = &self.points[i];
+            let downbeat = anchor == Some(i);
             let stop = (i + self.unit).min(end);
             if self.end <= p.t {
                 continue;
@@ -257,10 +260,14 @@ impl Grid<'_> {
             self.actions.push(MeterAction {
                 t: p.t,
                 end: self.end,
-                bar: self.last_bar(),
+                bar: self.last_bar() + i64::from(downbeat),
                 pos: 0,
                 beats_per_bar: 0,
-                strength: 0.5 + 0.3 * (p.odf / 3.0).clamp(0.0, 1.0),
+                strength: if downbeat {
+                    1.0
+                } else {
+                    0.5 + 0.3 * (p.odf / 3.0).clamp(0.0, 1.0)
+                },
                 confidence: p.confidence,
                 bpm: 60.0 / (self.slot_duration(i, stop) * self.unit as f64),
             });
@@ -313,6 +320,32 @@ mod tests {
         );
         assert!(bar[1..].iter().all(|a| a.strength < bar[0].strength));
         assert_eq!((actions[4].bar, actions[4].pos), (1, 0));
+    }
+
+    #[test]
+    fn eight_slot_bars_follow_measured_accents_or_the_regular_pulse() {
+        for (accent, times) in [
+            (
+                [1.0, 0.0, 0.0, 0.95, 0.0, 0.4, 0.75, 0.0],
+                vec![0.0, 0.75, 1.5],
+            ),
+            (
+                [1.0, 0.0, 0.5, 0.0, 0.6, 0.0, 0.5, 0.0],
+                vec![0.0, 0.5, 1.0, 1.5],
+            ),
+        ] {
+            let points = pattern(&accent, 0);
+            let desc = describe(&points, 8, 8, false);
+            let mut timeline = MeterTimeline::default();
+            timeline.push(0.0, 8.0, &points, desc, 8, MeterState::Meter);
+            let first_bar: Vec<_> = timeline
+                .actions
+                .iter()
+                .take_while(|a| a.bar == 0)
+                .map(|a| a.t)
+                .collect();
+            assert_eq!(first_bar, times);
+        }
     }
 
     #[test]
@@ -369,9 +402,11 @@ mod tests {
         for i in [0, 5, 12, 17, 24, 33, 38, 46] {
             points[i].kick = 1.0;
         }
-        for i in [3, 7, 9] {
+        for i in [3, 7, 9, 41, 43] {
             points[i].snare = 0.6;
         }
+        // The last observed bar start is followed by a louder offbeat.
+        points[47].snare = 1.25;
         let desc = describe(&points, 0, 0, false);
         let mut timeline = MeterTimeline::default();
         timeline.push(0.0, 12.0, &points, desc, 0, MeterState::Shifting);
@@ -385,7 +420,15 @@ mod tests {
             first,
             [(0.0, 2), (0.75, 2), (1.25, 3), (1.75, 3), (2.25, 3)]
         );
-        assert_eq!(timeline.actions.last().unwrap().beats_per_bar, 0);
+        let tail: Vec<_> = timeline
+            .actions
+            .iter()
+            .filter(|a| a.t >= 9.5)
+            .map(|a| (a.t, a.bar))
+            .collect();
+        assert_eq!(tail, [(9.5, 6), (10.25, 6), (10.75, 6), (11.5, 7)]);
+        let last = timeline.actions.last().unwrap();
+        assert_eq!((last.beats_per_bar, last.strength), (0, 1.0));
         let second: Vec<_> = timeline.spans[0]
             .groups
             .iter()

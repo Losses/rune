@@ -66,7 +66,7 @@ fn triplets(pulse: &Pulse, odf: &[f64]) -> Vec<bool> {
 
 // One continuous path across changes of subdivision, with a log penalty
 // around the local slot period. Return frame indices and their grid type.
-fn grid(odf: &[f64], pulse: &Pulse) -> (Vec<usize>, Vec<bool>) {
+fn grid(odf: &[f64], pulse: &Pulse, audible: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<bool>) {
     let triple = triplets(pulse, odf);
     let middle: Vec<_> = pulse
         .times
@@ -110,7 +110,18 @@ fn grid(odf: &[f64], pulse: &Pulse) -> (Vec<usize>, Vec<bool>) {
         i -= period(i).round_ties_even() as usize;
         frames.push(i);
     }
+    // Flux cannot measure an attack at frame zero. Recover the missing slot
+    // only when the grid lands there (to one frame) and the song starts audibly.
+    if frames.len() > 1 && i.abs_diff(period(i).round_ties_even() as usize) <= 1 && audible(0) {
+        frames.push(0);
+    }
     frames.reverse();
+    // A projected slot in the last, incomplete hop is not another attack
+    // if the recording has already fallen silent.
+    let last = odf.len() - 1;
+    if frames.len() > 1 && frames.last() == Some(&last) && !audible(last) {
+        frames.pop();
+    }
     let kinds = frames.iter().copied().map(ternary).collect();
     (frames, kinds)
 }
@@ -136,15 +147,17 @@ fn features(
 ) -> Grid {
     let n = odf.len();
     let pulse = pulse::track(odf, speed);
-    let (frames, triple) = grid(odf, &pulse);
     let top = percentile(loud, 99.0);
     let floor = percentile(loud, 5.0).max(top - 40.0);
+    let coarse = |frame: usize| ((frame as f64 / FPS * CFPS).ceil() as usize).min(loud.len() - 1);
+    let level = |c: usize| ((loud[c] - floor) / (top - floor + EPS)).clamp(0.0, 1.0);
+    let (frames, triple) = grid(odf, &pulse, |i| level(coarse(i)) >= 0.12);
     let mut pts: Vec<_> = frames
         .into_iter()
         .map(|frame| {
             let t = frame as f64 / FPS;
-            let c = ((t * CFPS).ceil() as usize).min(loud.len() - 1);
-            let level = ((loud[c] - floor) / (top - floor + EPS)).clamp(0.0, 1.0);
+            let c = coarse(frame);
+            let level = level(c);
             let i = frame.clamp(1, n.saturating_sub(2).max(1));
             let near = |v: &[f64]| v[i - 1..(i + 2).min(n)].iter().copied().fold(0.0, f64::max);
             let clarity = interp(t, &pulse.times, &pulse.clarity);
@@ -717,27 +730,43 @@ fn resolve(grid: &Grid, switch_penalty: f64, shifting_baseline: f64, mut output:
     }
 }
 
-#[test]
-fn changing_bars_on_both_sides_of_a_steady_groove() {
-    use crate::front::MeterBuilder;
-    // A bass drum on each downbeat, snare on the third eighth and a hat
-    // marking each subdivision. The two irregular phrases surround 4/4.
-    let mixed = [5, 7, 9, 5, 11, 7, 5, 8, 9, 5, 7, 11];
+// A bass drum on each downbeat and a hat on each eighth.
+#[cfg(test)]
+fn drum_pattern(lengths: impl IntoIterator<Item = usize>, snares: &[usize]) -> Vec<f32> {
     let mut audio = Vec::new();
-    for length in mixed.into_iter().chain([8; 12]).chain(mixed) {
+    for length in lengths {
         for slot in 0..length {
             audio.extend((0..SR / 5).map(|i| {
                 let t = i as f64 / SR as f64;
                 let hit = |hz: f64, rate: f64| (TAU * hz * t).sin() * (-rate * t).exp();
                 let drum = match slot {
                     0 => 0.8 * hit(61.0, 16.0) + 0.2 * hit(131.0, 7.0),
-                    2 => 0.2 * hit(212.0, 18.0),
+                    slot if snares.contains(&slot) => 0.2 * hit(212.0, 18.0),
                     _ => 0.0,
                 };
                 (drum + 0.08 * hit(7000.0, 65.0)) as f32
             }));
         }
     }
+    audio
+}
+
+#[test]
+fn audible_start_and_silent_tail_do_not_shift_the_bar_count() {
+    let audio = drum_pattern([8; 7], &[2, 6]);
+    let timeline = crate::analyze(&audio).meter_tree.unwrap();
+    let first = timeline.actions.first().unwrap();
+    let last = timeline.actions.last().unwrap();
+    assert_eq!((first.t, first.bar, first.pos), (0.0, 0, 0));
+    assert_eq!((last.bar, last.pos), (6, 3));
+    assert_eq!(timeline.actions.len(), 28);
+}
+
+#[test]
+fn changing_bars_on_both_sides_of_a_steady_groove() {
+    use crate::front::MeterBuilder;
+    let mixed = [5, 7, 9, 5, 11, 7, 5, 8, 9, 5, 7, 11];
+    let audio = drum_pattern(mixed.into_iter().chain([8; 12]).chain(mixed), &[2]);
     let mut front = MeterBuilder::with_block(64);
     front.push(&audio);
     let (_, segments) = analyze(
