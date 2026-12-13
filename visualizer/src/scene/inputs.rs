@@ -656,7 +656,7 @@ mod tests {
         let play = |raw| {
             let chart = crate::chart::Chart::from_analysis(raw);
             let mut events = EventCounter::default();
-            [0.9, 1.05, 1.11].map(|t| {
+            [0.99, 1.05, 1.11].map(|t| {
                 let state = chart.at(t);
                 music(
                     &trusted_rhythm(Rhythm::default(), Some(&state)),
@@ -678,8 +678,17 @@ mod tests {
         // This sample is inside the attack's one-second window, but
         // outside the frame's window 50 ms later.
         raw.curves.loudness[0] = 0.05;
-        let [_, audible, _] = play(raw);
+        let [_, audible, _] = play(raw.clone());
         assert_eq!((audible.beats, audible.bars, audible.hits), (1, 1, 1));
+
+        // The frame can also end in silence while the same action is
+        // still running. Its harmonic onset is part of the audible beat.
+        let actions = &mut raw.meter_tree.as_mut().unwrap().actions;
+        actions.truncate(2);
+        actions[1].end = 1.5;
+        raw.streams.harmonic.events.push([1.0, 0.8]);
+        let [_, held, _] = play(raw);
+        assert_eq!((held.beats, held.hits, held.bpm), (1, 1, 0.0));
     }
 
     #[test]

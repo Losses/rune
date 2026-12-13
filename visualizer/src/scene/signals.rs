@@ -40,10 +40,11 @@ const PHRASE_STREAM: usize = 4;
 
 /// What [`HitCounter::tick`] looks at in one frame.
 pub struct HitInput<'a> {
-    /// The beats of this frame when they are to be trusted (0 otherwise), and whether they are.
+    /// Audible beats crossed since the last frame, even if the frame ends in silence.
     pub beats: u32,
     /// A bar started during this frame, possibly before its last beat.
     pub downbeat: bool,
+    /// Whether the beat is still trusted at the end of the frame.
     pub trusted: bool,
     pub chart: Option<&'a ChartState>,
     pub rhythm: &'a Rhythm,
@@ -102,7 +103,10 @@ impl HitCounter {
         }
         self.envelope *= (-input.wall_dt / HIT_DECAY).exp();
 
-        let (onsets, mut strength) = if input.trusted {
+        // Silence can drop trust after an audible attack. While its action
+        // still runs, the accompanying onsets belong to that beat.
+        let active_beat = input.beats > 0 && input.chart.is_some_and(|c| c.bpm > 0.0);
+        let (onsets, mut strength) = if input.trusted || active_beat {
             self.seen = input.chart.map_or([0; 5], |c| c.latest.map(|l| l.count));
             self.above = false;
             (0, 0.0)
