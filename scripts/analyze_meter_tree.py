@@ -151,7 +151,8 @@ def _windowed_acf(odf: np.ndarray, win_sec: float, step_sec: float, max_lag: int
         ac = np.fft.irfft(sp.real**2 + sp.imag**2, n=n)
         row = np.zeros(max_lag + 1)
         if ac[0] > EPS:
-            lim = min(len(ac), max_lag + 1)
+            # The second half of the zero-padded FFT result wraps to negative lags.
+            lim = min(m, max_lag + 1)
             # Gentle sqrt-tapered overlap compensation: keeps slower tempos fair at 2x-4x
             # lags without amplifying tail variance at large lags.
             overlap = np.maximum(1.0 - np.arange(lim) / max(m, 1), 0.50) ** 0.5
@@ -273,8 +274,7 @@ def compute_tempo_path(odf: np.ndarray, flux: np.ndarray):
         hi = min(len(a), l + 3)
         return float(np.max(a[lo:hi])) if lo < hi else 0.0
 
-    # Pulse clarity uses MAX of agile 4s ACF and blended ACF (including triplet lag l//3),
-    # scaled slightly (0.88) to match the unbiased ACF amplitude to the 0.17 clarity gate.
+    # Pulse clarity takes the strongest beat or subdivision peak in either ACF.
     clarity = 0.94 * np.array([
         max(
             at(a4, int(l) // 3), at(a4, int(l) // 2), at(a4, int(l)), at(a4, 2 * int(l)),
@@ -282,6 +282,8 @@ def compute_tempo_path(odf: np.ndarray, flux: np.ndarray):
         )
         for a4, am, l in zip(acfs_4, acfs, periods)
     ])
+    # Subdivisions alone cannot establish a beat longer than the observed span.
+    clarity[periods >= len(odf)] = 0.0
     return centers, periods, clarity, acfs
 
 
