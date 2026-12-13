@@ -59,7 +59,7 @@ pub struct PeerMetadataSyncProgressUpdated {
 crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncProgressUpdated);
 
 /// A device-local selection for persistent audio downloads.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetDownloadRuleRequest {
     pub request_id: String,
     pub queries: Vec<MixQuery>,
@@ -78,7 +78,7 @@ pub struct SetDownloadRuleResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RemoveDownloadRuleRequest {
     pub request_id: String,
     pub rule_id: String,
@@ -146,7 +146,7 @@ pub struct MediaServerStatusUpdated {
 
 crate::implement_rinf_rust_signal_trait!(MediaServerStatusUpdated);
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct GetSyncSettingsRequest {
     pub request_id: String,
     #[serde(default)]
@@ -169,7 +169,7 @@ pub struct GetSyncSettingsResponse {
 }
 /// Changes the named sync settings. An absent field is left as it is, so writers that each
 /// change a different setting do not overwrite one another.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetSyncSettingsRequest {
     pub request_id: String,
     pub media_server: Option<bool>,
@@ -191,7 +191,7 @@ pub struct SetSyncSettingsResponse {
 
 /// Sync one library stored in a shared folder with that folder now. The answer comes when the
 /// pass has ended.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SyncShareLibraryRequest {
     pub library_id: String,
     #[serde(default)]
@@ -310,7 +310,7 @@ pub struct AppleMusicSyncSummary {
 /// Lets a sync of the Apple Music library of the record `record_id` append the catalog songs of
 /// Rune's mixes to the user's Apple Music, or stops it. The choice is kept on this device, with
 /// the library's records; it is off until the user turns it on.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetAppleMusicSyncMixesRequest {
     pub record_id: String,
     pub enabled: bool,
@@ -327,7 +327,7 @@ pub struct SetAppleMusicSyncMixesResponse {
 /// Syncs the Apple Music library of the record `library_id` with the user's Apple Music account
 /// now: likes both ways, playlists both ways as far as Apple's API allows, and, when the user lets
 /// them, the catalog songs Rune's mixes play. The answer comes when the sync has ended.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SyncAppleMusicLibraryRequest {
     /// The record id of the Apple Music library.
     pub library_id: String,

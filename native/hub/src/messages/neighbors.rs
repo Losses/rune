@@ -46,20 +46,20 @@ pub struct TrustedServerCertificate {
     pub hosts: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct StartListeningRequest {
     pub alias: String,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct StopListeningRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Deserialize, Serialize, SignalPiece, RustSignal)]
+#[derive(Clone, Deserialize, Serialize, SignalPiece, RustSignal)]
 pub struct DiscoveredDeviceMessage {
     pub alias: String,
     pub device_model: String,
@@ -69,7 +69,7 @@ pub struct DiscoveredDeviceMessage {
     pub addresses: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct GetDiscoveredDeviceRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -82,7 +82,7 @@ pub struct GetDiscoveredDeviceResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListClientsRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -95,7 +95,7 @@ pub struct ListClientsResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListPairedServersRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -117,7 +117,7 @@ pub struct IncommingClientPermissionNotification {
     pub user: ClientSummary,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct GetSslCertificateFingerprintRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -130,7 +130,7 @@ pub struct GetSslCertificateFingerprintResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct GetDeviceAliasRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -143,7 +143,7 @@ pub struct GetDeviceAliasResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetDeviceAliasRequest {
     pub alias: String,
     #[serde(default)]
@@ -157,7 +157,7 @@ pub struct SetDeviceAliasResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RemoveTrustedClientRequest {
     pub fingerprint: String,
     #[serde(default)]
@@ -170,7 +170,7 @@ pub struct RemoveTrustedClientResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct UpdateClientStatusRequest {
     pub fingerprint: String,
     pub status: ClientStatus,
@@ -185,7 +185,7 @@ pub struct UpdateClientStatusResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct EditHostsRequest {
     pub fingerprint: String,
     pub hosts: Vec<String>,
@@ -199,7 +199,7 @@ pub struct EditHostsResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct AddTrustedServerRequest {
     pub certificate: Option<TrustedServerCertificate>,
     #[serde(default)]
@@ -212,7 +212,7 @@ pub struct AddTrustedServerResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RemoveTrustedServerRequest {
     pub fingerprint: String,
     #[serde(default)]
@@ -225,7 +225,7 @@ pub struct RemoveTrustedServerResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ServerAvailabilityTestRequest {
     pub hosts: Vec<String>,
     #[serde(default)]
@@ -253,7 +253,7 @@ pub struct ServerAvailabilityTestResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RegisterDeviceOnServerRequest {
     pub alias: String,
     pub hosts: Vec<String>,
@@ -268,7 +268,7 @@ pub struct RegisterDeviceOnServerResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct CheckDeviceOnServerRequest {
     pub alias: String,
     pub hosts: Vec<String>,
@@ -289,7 +289,7 @@ pub struct TrustListUpdated {
     pub certificates: Vec<TrustedServerCertificate>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ConnectRequest {
     pub hosts: Vec<String>,
     #[serde(default)]
@@ -303,7 +303,7 @@ pub struct ConnectResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct FetchServerCertificateRequest {
     pub url: String,
     #[serde(default)]
@@ -317,7 +317,7 @@ pub struct FetchServerCertificateResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct FetchRemoteFileRequest {
     pub url: String,
     #[serde(default)]

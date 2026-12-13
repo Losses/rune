@@ -2,7 +2,7 @@ use requests::NamedLibraries;
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct InitializeNodeRequest {
     pub config_path: String,
     #[serde(default)]
@@ -15,7 +15,7 @@ pub struct InitializeNodeResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct CloseLibraryRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -27,14 +27,14 @@ pub struct CloseLibraryResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct ScanAudioLibraryRequest {
     pub force: bool,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, SignalPiece, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, SignalPiece, NamedLibraries)]
 pub struct EmptyLibraryCleanupProposal {
     pub generation: u64,
     pub scan_run_id: String,
@@ -42,7 +42,7 @@ pub struct EmptyLibraryCleanupProposal {
     pub fingerprint: String,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct EmptyLibraryCleanupRequest {
     pub record_id: String,
     pub confirmation: Option<EmptyLibraryCleanupProposal>,
@@ -58,14 +58,14 @@ pub struct EmptyLibraryCleanupResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Debug, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct AnalyzeAudioLibraryRequest {
     pub workload_factor: f32,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct DeduplicateAudioLibraryRequest {
     pub similarity_threshold: f32,
     pub workload_factor: f32,
@@ -82,7 +82,7 @@ pub enum CancelTaskType {
     DeduplicateAudioLibrary,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct CancelTaskRequest {
     pub record_id: String,
     pub r#type: CancelTaskType,

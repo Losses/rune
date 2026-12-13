@@ -142,7 +142,7 @@ impl From<::visualizer::Event> for CharacterEvent {
 
 /// Tell a character to do something. The reply carries the queued request's handle, or none for a
 /// command that queues nothing (`Show`, `Hide`, `Stop`, `StopAll`, `SetIdleOn`, `Load`, `Unload`).
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct CharacterCommandRequest {
     pub character: String,
     pub command: CharacterCommand,
@@ -161,7 +161,7 @@ pub struct CharacterCommandResponse {
 /// Read a character's properties and the animation names its catalog declares. The assistant's width and
 /// height belong to the window that draws it, and its speed and popup commands come in a later
 /// package, so none of those are read here.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct CharacterStatusRequest {
     pub character: String,
     #[serde(default)]

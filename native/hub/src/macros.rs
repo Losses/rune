@@ -7,8 +7,8 @@ macro_rules! implement_rinf_rust_signal_trait {
                     self
                 }
 
-                fn name(&self) -> String {
-                    stringify!($t).to_string()
+                fn name(&self) -> &'static str {
+                    stringify!($t)
                 }
 
                 fn encode_to_vec(&self) -> anyhow::Result<Vec<u8>> {
@@ -518,7 +518,7 @@ mod node_request_loop_tests {
         let (output_tx, mut output_rx) = mpsc::unbounded_channel();
         let emit = move |signal: &dyn RinfRustSignal| {
             output_tx
-                .send((signal.name(), signal.encode_to_vec().unwrap()))
+                .send((signal.name().to_owned(), signal.encode_to_vec().unwrap()))
                 .unwrap();
         };
         let node = NodeSlot::new();

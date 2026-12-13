@@ -717,13 +717,12 @@ impl Signal for SwitchRequest {
         let mut completion = None;
         node.session()?
             .edit_queue(dart_signal.expected_revision, |player| {
-                let playlist = player.get_playlist();
-                if index >= playlist.len() {
+                let Some(item) = player.get_playlist_item(index) else {
                     invalid_index = true;
                     return false;
-                }
+                };
                 previous_item = player.get_status().item;
-                selected_item = Some(playlist[index].clone());
+                selected_item = Some(item);
                 completion = Some(player.command_with_completion(PlayerCommand::Switch(index)));
                 false
             })
@@ -1214,22 +1213,31 @@ impl Signal for LoadResolvedItemsRequest {
             }
             let library = require_library(library)?;
             let items = playing_items_from_requests(&request.items, Some(&library)).await?;
+            use std::collections::hash_map::Entry;
             let mut items_by_library: HashMap<Uuid, Vec<PlayingItem>> = HashMap::new();
             let mut local_items = Vec::new();
             let mut prepared_by_item = HashMap::new();
+            let mut acquired_libraries: HashMap<Uuid, crate::library_pool::LibraryHandle> =
+                HashMap::new();
             for item in &items {
                 match item {
                     PlayingItem::LibraryTrack { library_id, .. } => {
-                        let item_library = node
-                            .library_pool
-                            .acquire_for_request(*library_id)
-                            .await
-                            .map_err(|error| {
-                                Error::new(ExpectedRequestError::Unavailable {
-                                    what: "resolved library item",
-                                })
-                                .context(error)
-                            })?;
+                        let item_library = match acquired_libraries.entry(*library_id) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let handle = node
+                                    .library_pool
+                                    .acquire_for_request(*library_id)
+                                    .await
+                                    .map_err(|error| {
+                                        Error::new(ExpectedRequestError::Unavailable {
+                                            what: "resolved library item",
+                                        })
+                                        .context(error)
+                                    })?;
+                                entry.insert(handle)
+                            }
+                        };
                         if item_library.descriptor.protocol.service().is_some() {
                             prepared_by_item.insert(
                                 item.clone(),
@@ -1247,16 +1255,9 @@ impl Signal for LoadResolvedItemsRequest {
             }
             let dispatcher = PlayingItemActionDispatcher::new();
             for (library_id, library_tracks) in items_by_library {
-                let item_library = node
-                    .library_pool
-                    .acquire_for_request(library_id)
-                    .await
-                    .map_err(|error| {
-                        Error::new(ExpectedRequestError::Unavailable {
-                            what: "resolved library item",
-                        })
-                        .context(error)
-                    })?;
+                let item_library = acquired_libraries
+                    .get(&library_id)
+                    .expect("library handle cached during item classification");
                 let handles = dispatcher
                     .get_file_handle(&item_library.fsio, &item_library.main_db, &library_tracks)
                     .await?;

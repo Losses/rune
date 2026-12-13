@@ -18,7 +18,7 @@ pub struct LyricContentLineSection {
     pub content: String,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct GetLyricByTrackIdRequest {
     pub item: Option<PlayingItemRef>,
     #[serde(default)]
@@ -34,7 +34,7 @@ pub struct GetLyricByTrackIdResponse {
 }
 
 /// Reads whether this device may look up lyrics online when a track has none of its own.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct GetOnlineLyricsRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -51,7 +51,7 @@ pub struct GetOnlineLyricsResponse {
 /// Allows or stops looking up lyrics at an online lyrics database on this device.
 /// When `clear_cache` is set with `enabled == false`, also deletes the kept consent
 /// and cache folder on disk (as a factory reset does).
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetOnlineLyricsRequest {
     pub enabled: bool,
     #[serde(default)]

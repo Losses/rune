@@ -1,12 +1,13 @@
-use std::sync::Arc;
-use std::{collections::HashMap, process::exit};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use futures::{SinkExt, StreamExt};
 use log::error;
 use rinf::DartSignal;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
@@ -17,8 +18,24 @@ use hub::{
     rpc::{RequestScope, TargetRequest},
 };
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 type ResponseFrame = (String, Vec<u8>);
-type ResponseChannels = Arc<RwLock<HashMap<Uuid, mpsc::Sender<ResponseFrame>>>>;
+type ResponseChannels = Arc<Mutex<HashMap<Uuid, oneshot::Sender<ResponseFrame>>>>;
+
+struct PendingRequestGuard {
+    channels: ResponseChannels,
+    uuid: Uuid,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        self.channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.uuid);
+    }
+}
 
 pub struct WSConnection {
     tx: mpsc::Sender<Vec<u8>>,
@@ -31,8 +48,8 @@ impl WSConnection {
         let (write, mut read) = stream.split();
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-        let response_channels = Arc::new(RwLock::new(
-            HashMap::<Uuid, mpsc::Sender<ResponseFrame>>::new(),
+        let response_channels = Arc::new(Mutex::new(
+            HashMap::<Uuid, oneshot::Sender<ResponseFrame>>::new(),
         ));
         let response_channels_clone = response_channels.clone();
 
@@ -53,20 +70,28 @@ impl WSConnection {
                 match msg {
                     Ok(Message::Binary(payload)) => {
                         if let Some((type_name, payload, uuid)) = decode_message(&payload) {
-                            let channels = response_channels_clone.read().await;
-                            if let Some(channel) = channels.get(&uuid) {
-                                let _ = channel.send((type_name, payload)).await;
+                            let sender = response_channels_clone
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .remove(&uuid);
+                            if let Some(sender) = sender {
+                                let _ = sender.send((type_name, payload));
                             }
                         }
                     }
                     Ok(Message::Close(_)) => break,
                     Err(e) => {
                         error!("Error receiving message: {e}");
-                        exit(0);
+                        break;
                     }
                     _ => {}
                 }
             }
+            // Drop all pending response senders so awaiting callers receive an error immediately.
+            response_channels_clone
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
         });
 
         Ok(Self {
@@ -81,23 +106,28 @@ impl WSConnection {
         R: TargetRequest + DartSignal + Serialize,
         R::Response: for<'a> Deserialize<'a>,
     {
-        let (response_tx, mut response_rx) = mpsc::channel(1);
+        let (response_tx, response_rx) = oneshot::channel();
         let uuid = Uuid::new_v4();
 
         {
-            let mut channels = self.response_channels.write().await;
-            channels.insert(uuid, response_tx);
+            self.response_channels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(uuid, response_tx);
         }
+        let _cleanup = PendingRequestGuard {
+            channels: Arc::clone(&self.response_channels),
+            uuid,
+        };
 
         let payload = rinf::serialize(&request).with_context(|| "Failed to serialize request")?;
         let frame = encode_client_request::<R>(R::wire_name(), &payload, uuid, self.library_id);
         self.tx.send(frame).await?;
 
-        let (name, response) = response_rx
-            .recv()
+        let (name, response) = tokio::time::timeout(REQUEST_TIMEOUT, response_rx)
             .await
-            .ok_or_else(|| anyhow!("No response received"))?;
-        self.response_channels.write().await.remove(&uuid);
+            .map_err(|_| anyhow!("Request timed out waiting for response"))?
+            .map_err(|_| anyhow!("No response received"))?;
         if name == "RemoteRequestFailed" {
             let failure = rinf::deserialize::<RemoteRequestFailed>(&response)?;
             return Err(ExpectedRequestError::Remote {
@@ -115,11 +145,6 @@ impl WSConnection {
             .into());
         }
         let decoded = rinf::deserialize::<R::Response>(&response[..])?;
-
-        {
-            let mut channels = self.response_channels.write().await;
-            channels.remove(&uuid);
-        }
 
         Ok(decoded)
     }

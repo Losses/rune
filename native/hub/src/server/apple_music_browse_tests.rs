@@ -1725,7 +1725,8 @@ impl OpenApple {
                 Params = <R as crate::utils::ParamsExtractor>::Params,
             > + crate::utils::ParamsExtractor
             + rinf::DartSignal
-            + serde::Serialize,
+            + serde::Serialize
+            + Clone,
         <R as crate::TypedRequest>::Response: serde::de::DeserializeOwned,
     {
         dispatch_gui_request(&self.fixture.global_params, request)
@@ -3724,7 +3725,7 @@ impl crate::utils::Broadcaster for Heard {
         self.0
             .lock()
             .unwrap()
-            .push((message.name(), message.encode_to_vec().unwrap()));
+            .push((message.name().to_owned(), message.encode_to_vec().unwrap()));
     }
 }
 

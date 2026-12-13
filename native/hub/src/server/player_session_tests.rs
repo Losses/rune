@@ -2852,7 +2852,7 @@ impl Broadcaster for RecordedSignals {
         self.0
             .lock()
             .unwrap()
-            .push((message.name(), message.encode_to_vec().unwrap()));
+            .push((message.name().to_owned(), message.encode_to_vec().unwrap()));
     }
 }
 

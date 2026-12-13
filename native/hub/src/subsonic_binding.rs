@@ -1594,7 +1594,7 @@ mod visualizer_feed_tests {
 
     impl Broadcaster for Signals {
         fn broadcast(&self, message: &dyn RinfRustSignal) {
-            self.names.lock().unwrap().push(message.name());
+            self.names.lock().unwrap().push(message.name().to_owned());
             if let Some(status) = message.as_any().downcast_ref::<PlaybackStatus>() {
                 self.playback_states.lock().unwrap().push(status.state);
                 self.playback_statuses.lock().unwrap().push(status.clone());

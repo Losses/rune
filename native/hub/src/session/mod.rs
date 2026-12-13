@@ -217,6 +217,10 @@ impl PlayerSession {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub fn attached_controller_count(&self) -> usize {
+        self.controllers().len()
+    }
+
     pub(crate) fn attached_controllers(&self) -> Vec<AttachedControllerInfo> {
         self.controllers()
             .iter()
@@ -386,6 +390,7 @@ impl PlayerSession {
             .queue_revision
             .checked_add(1)
             .context("Queue revision overflow")?;
+        let previous_revision = state.queue_revision;
         state.queue_revision = candidate;
         player.tag_queue_revision(candidate);
         let (started_report, started_rx) = oneshot::channel();
@@ -393,7 +398,9 @@ impl PlayerSession {
             edit(&mut *player, started_report);
         player.clear_queue_revision_tag();
         if !edit_made_changes {
-            state.queue_revision -= 1;
+            state.queue_revision = previous_revision;
+        } else {
+            state.bump_structure_gen();
         }
         // Whether the edit started playback is the player's own answer where the edit applies
         // when it carries the report channel; the player's decision cannot be mirrored from
@@ -415,16 +422,16 @@ impl PlayerSession {
                 state.playback_owner_generation,
             ));
             if started {
-                state.playback_owner = initiator.map(|initiator| StoredPlaybackOwner {
+                state.set_playback_owner(initiator.map(|initiator| StoredPlaybackOwner {
                     fingerprint: initiator.fingerprint,
                     public_key: initiator.public_key,
-                });
+                }));
             } else {
                 // A load that displaces the current track without starting playback ends the
                 // playback the previous owner started: whatever plays the new track later —
                 // a resume, which never moves the ownership — is no longer it. A plain pause
                 // and play on the untouched queue displaces nothing and keeps the owner.
-                state.playback_owner = None;
+                state.set_playback_owner(None);
             }
             state.playback_owner_generation = generation;
             // A revocation landing between the admission check above and this write cannot be
@@ -453,7 +460,7 @@ impl PlayerSession {
                     owner.fingerprint
                 );
                 player.pause();
-                state.playback_owner = None;
+                state.set_playback_owner(None);
                 ownership = None;
             }
         }
@@ -496,7 +503,7 @@ impl PlayerSession {
         };
         let mut state = self.state.lock().await;
         if state.playback_owner_generation == generation {
-            state.playback_owner = previous_owner;
+            state.set_playback_owner(previous_owner);
             state.playback_owner_generation = previous_generation;
             drop(state);
             self.playback_owner_changed.notify_one();
@@ -559,12 +566,12 @@ impl PlayerSession {
                 state.playback_owner_generation,
             ));
             if starts {
-                state.playback_owner = params.initiator.map(|initiator| StoredPlaybackOwner {
+                state.set_playback_owner(params.initiator.map(|initiator| StoredPlaybackOwner {
                     fingerprint: initiator.fingerprint,
                     public_key: initiator.public_key,
-                });
+                }));
             } else {
-                state.playback_owner = None;
+                state.set_playback_owner(None);
             }
             state.playback_owner_generation = generation;
             // The same revocation window re-check as in `edit_queue_inner`.
@@ -586,7 +593,7 @@ impl PlayerSession {
                     owner.fingerprint
                 );
                 player.pause();
-                state.playback_owner = None;
+                state.set_playback_owner(None);
                 ownership = None;
             }
         }
@@ -605,10 +612,11 @@ impl PlayerSession {
         let result = result.context("Handoff load player command failed")?;
         state.add_handoff_block(params.block, result.interrupted);
         state.update_queue(&result.items);
-        state.queue_revision = state
+        let next_revision = state
             .queue_revision
             .checked_add(1)
             .context("Queue revision overflow")?;
+        state.set_queue_revision(next_revision);
         drop(state);
         Ok(())
     }
@@ -646,10 +654,11 @@ impl PlayerSession {
             })?;
         state.update_queue(&result.remaining);
         state.remove_handoff_block(block);
-        state.queue_revision = state
+        let next_revision = state
             .queue_revision
             .checked_add(1)
             .context("Queue revision overflow")?;
+        state.set_queue_revision(next_revision);
         let new_revision = state.queue_revision;
         drop(state);
         Ok((result, new_revision))
@@ -674,11 +683,12 @@ impl PlayerSession {
             return Ok(());
         }
         state.update_queue(&result.items);
-        state.handoff_blocks.clear();
-        state.queue_revision = state
+        state.clear_handoff_blocks();
+        let next_revision = state
             .queue_revision
             .checked_add(1)
             .context("Queue revision overflow")?;
+        state.set_queue_revision(next_revision);
         drop(state);
         Ok(())
     }
@@ -954,10 +964,17 @@ impl PlayerSession {
         {
             log::warn!("Could not detach OS media controls: {error:?}");
         }
-        let mut state = self.state.lock().await;
-        state.update(&status);
-        state.cursor_epoch = state.cursor_epoch.wrapping_add(1);
-        let result = state.write(&self.path);
+        let snapshot = {
+            let mut state = self.state.lock().await;
+            state.update(&status);
+            state.cursor_epoch = state.cursor_epoch.wrapping_add(1);
+            state.clone()
+        };
+        let path = self.path.clone();
+        let result = task::spawn_blocking(move || snapshot.write(&path))
+            .await
+            .context("Player session shutdown persistence task failed")
+            .and_then(|res| res);
         self.player.lock().await.terminate();
         result
     }
@@ -1074,11 +1091,16 @@ impl PlayerSession {
                             }
                             playback::player::PlaybackEvent::Status(value) => {
                                 if persist_status_tx.send(StatusCursor::from(&value)).await.is_err() { return; }
+                                let track_identity_changed = last_status.as_ref().is_none_or(|prev| {
+                                    prev.item != value.item || prev.path != value.path
+                                });
                                 last_status = Some(value.clone());
                                 // A report handled after the barrier answered says at least as much as the
                                 // answer, so the session shows again without noting the answer over it.
-                                answered = None;
-                                note_local_track(&node, &value);
+                                let had_barrier_answer = answered.take().is_some();
+                                if track_identity_changed || had_barrier_answer {
+                                    note_local_track(&node, &value);
+                                }
                                 handle_status_event(&node, value, &mut item_state, &status_controls, Some(&now_playing_tx), &broadcaster, &session_id).await;
                             }
                         }
@@ -1328,7 +1350,7 @@ async fn revoke_playback_owner_once(
         if state.playback_owner.as_ref() == Some(&owner)
             && state.playback_owner_generation == generation
         {
-            state.playback_owner = None;
+            state.set_playback_owner(None);
             drop(state);
             owner_notify.notify_one();
         } else {
@@ -1402,8 +1424,8 @@ async fn record_playlist_change(
     let mut state = state.lock().await;
     state.update_queue(&items);
     // A queue command can have already updated the session before the player's
-    // playlist report arrives. Compare with disk, not the pre-report state.
-    if *state != *written {
+    // playlist report arrives. Compare generations with disk, not the pre-report state.
+    if state.structure_gen != written.structure_gen || state.cursor_gen != written.cursor_gen {
         schedule_persist_deadline(deadline, PERSIST_DEBOUNCE);
     }
 }
@@ -1466,7 +1488,10 @@ async fn flush_session_state(
 
 enum PersistWork {
     Structural(SessionState),
-    Cursor(store::SessionCursor, SessionState),
+    Cursor {
+        cursor: store::SessionCursor,
+        cursor_gen: u64,
+    },
 }
 
 async fn persist_session_state(
@@ -1478,33 +1503,48 @@ async fn persist_session_state(
 ) -> Result<()> {
     let work = {
         let mut current = state.lock().await;
-        if *current == *written {
+        let structure_dirty = current.structure_gen != written.structure_gen;
+        let cursor_dirty = current.cursor_gen != written.cursor_gen;
+        if !structure_dirty && !cursor_dirty {
             return Ok(());
         }
-        if force_structural || !current.structural_eq(written) {
+        if force_structural || structure_dirty {
             current.cursor_epoch = current.cursor_epoch.wrapping_add(1);
             PersistWork::Structural(current.clone())
         } else {
-            PersistWork::Cursor(current.cursor(), current.clone())
+            PersistWork::Cursor {
+                cursor: current.cursor(),
+                cursor_gen: current.cursor_gen,
+            }
         }
     };
     let write_path = path.to_path_buf();
-    let snapshot = task::spawn_blocking(move || -> Result<SessionState> {
+    let outcome = task::spawn_blocking(move || -> Result<PersistWork> {
         match work {
             PersistWork::Structural(snapshot) => {
                 snapshot.write(&write_path)?;
-                Ok(snapshot)
+                Ok(PersistWork::Structural(snapshot))
             }
-            PersistWork::Cursor(cursor, snapshot) => {
+            PersistWork::Cursor { cursor, cursor_gen } => {
                 cursor.write(&write_path)?;
-                Ok(snapshot)
+                Ok(PersistWork::Cursor { cursor, cursor_gen })
             }
         }
     })
     .await
     .context("Session persistence task failed")??;
     writes.fetch_add(1, Ordering::AcqRel);
-    *written = snapshot;
+    match outcome {
+        PersistWork::Structural(snapshot) => {
+            *written = snapshot;
+        }
+        PersistWork::Cursor { cursor, cursor_gen } => {
+            written.index = cursor.index;
+            written.position = cursor.position;
+            written.mode = cursor.mode;
+            written.cursor_gen = cursor_gen;
+        }
+    }
     Ok(())
 }
 
@@ -2072,7 +2112,7 @@ async fn handle_status_event(
 
     let attached_controllers = node
         .session()
-        .map_or(0, |session| session.attached_controllers().len());
+        .map_or(0, |session| session.attached_controller_count());
     let controller_set_changed = attached_controllers != item_state.feed_controller_count;
     item_state.feed_controller_count = attached_controllers;
     if attached_controllers == 0 {
@@ -2093,7 +2133,11 @@ async fn handle_status_event(
         playing_download,
         attached_controllers > 0,
     );
-    let feed_item = value.item.as_ref().and_then(playing_item_ref);
+    let feed_item = if attached_controllers > 0 {
+        value.item.as_ref().and_then(playing_item_ref)
+    } else {
+        None
+    };
     let feed_item_changed = feed_item
         .as_ref()
         .is_some_and(|item| item_state.feed_item.as_ref() != Some(item));
@@ -2156,7 +2200,7 @@ async fn handle_status_event(
                     if weak_node
                         .upgrade()
                         .and_then(|node| node.session().ok())
-                        .is_some_and(|session| !session.attached_controllers().is_empty())
+                        .is_some_and(|session| session.attached_controller_count() > 0)
                     {
                         broadcaster.broadcast(&VisualizerFeedChart { item, chart });
                     }
@@ -2184,9 +2228,9 @@ async fn handle_status_event(
             .await
             {
                 Ok((playing, random))
-                    if !node
+                    if node
                         .session()
-                        .is_ok_and(|session| session.attached_controllers().is_empty()) =>
+                        .is_ok_and(|session| session.attached_controller_count() > 0) =>
                 {
                     broadcaster.broadcast(&VisualizerFeedCovers {
                         item,
@@ -2418,7 +2462,7 @@ fn send_stream_feed_chart(
             || !weak_node
                 .upgrade()
                 .and_then(|node| node.session().ok())
-                .is_some_and(|session| !session.attached_controllers().is_empty())
+                .is_some_and(|session| session.attached_controller_count() > 0)
         {
             return;
         }

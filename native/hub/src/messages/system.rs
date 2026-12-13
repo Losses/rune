@@ -7,7 +7,7 @@ use super::{
     ScrobbleAuthenticationFailure,
 };
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SystemInfoRequest {
     #[serde(default)]
     pub call_id: Option<u64>,

@@ -10,14 +10,14 @@ pub enum PeerLibraryKind {
     RemoteService,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListPeerLibrariesRequest {
     pub fingerprint: String,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, SignalPiece, Debug)]
+#[derive(Clone, Serialize, Deserialize, SignalPiece, Debug)]
 pub struct PeerLibrary {
     pub library_id: String,
     pub alias: String,
@@ -37,7 +37,7 @@ pub struct ListPeerLibrariesResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct AddRemoteLibraryRequest {
     pub fingerprint: String,
     pub library_id: String,

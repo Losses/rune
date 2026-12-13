@@ -137,7 +137,7 @@ impl SessionCursor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SessionState {
     version: u32,
     pub session_id: Uuid,
@@ -156,6 +156,28 @@ pub(crate) struct SessionState {
     /// restart no interrupted load survives to roll anything back.
     #[serde(skip)]
     pub playback_owner_generation: u64,
+    /// Monotonic counter bumped on structural mutations (queue, revision, handoff blocks, owner).
+    #[serde(skip)]
+    pub structure_gen: u64,
+    /// Monotonic counter bumped on cursor mutations (index, position, mode).
+    #[serde(skip)]
+    pub cursor_gen: u64,
+}
+
+impl PartialEq for SessionState {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.session_id == other.session_id
+            && self.queue_revision == other.queue_revision
+            && self.cursor_epoch == other.cursor_epoch
+            && self.queue == other.queue
+            && self.handoff_blocks == other.handoff_blocks
+            && self.index == other.index
+            && self.position == other.position
+            && self.mode == other.mode
+            && self.playback_owner == other.playback_owner
+            && self.playback_owner_generation == other.playback_owner_generation
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,15 +264,36 @@ impl Default for SessionState {
             mode: WirePlaybackMode::Sequential,
             playback_owner: None,
             playback_owner_generation: 0,
+            structure_gen: 0,
+            cursor_gen: 0,
         }
     }
 }
 impl SessionState {
+    pub fn bump_structure_gen(&mut self) {
+        self.structure_gen = self.structure_gen.wrapping_add(1);
+    }
+
+    pub fn set_queue_revision(&mut self, revision: u64) {
+        if self.queue_revision != revision {
+            self.queue_revision = revision;
+            self.bump_structure_gen();
+        }
+    }
+
+    pub fn set_playback_owner(&mut self, owner: Option<StoredPlaybackOwner>) {
+        if self.playback_owner != owner {
+            self.playback_owner = owner;
+            self.bump_structure_gen();
+        }
+    }
+
     pub fn add_handoff_block(&mut self, id: HandoffBlockId, interrupted: InterruptedItem) {
         self.handoff_blocks.push(HandoffBlock {
             id: id.0,
             interrupted: interrupted.into(),
         });
+        self.bump_structure_gen();
     }
 
     pub fn handoff_block(&self, id: HandoffBlockId) -> Option<HandoffBlock> {
@@ -261,7 +304,18 @@ impl SessionState {
     }
 
     pub fn remove_handoff_block(&mut self, id: HandoffBlockId) {
+        let before = self.handoff_blocks.len();
         self.handoff_blocks.retain(|block| block.id != id.0);
+        if self.handoff_blocks.len() != before {
+            self.bump_structure_gen();
+        }
+    }
+
+    pub fn clear_handoff_blocks(&mut self) {
+        if !self.handoff_blocks.is_empty() {
+            self.handoff_blocks.clear();
+            self.bump_structure_gen();
+        }
     }
 
     pub fn read(path: &Path) -> Result<Self> {
@@ -310,15 +364,25 @@ impl SessionState {
         self.update_queue(&status.playlist);
     }
     pub fn update_queue(&mut self, entries: &[QueueEntry]) {
-        self.queue = entries.iter().cloned().map(Into::into).collect();
+        let new_queue: Vec<StoredQueueEntry> = entries.iter().cloned().map(Into::into).collect();
+        let queue_changed = self.queue != new_queue;
+        if queue_changed {
+            self.queue = new_queue;
+        }
         let live_blocks = entries
             .iter()
             .filter_map(|entry| entry.block)
             .map(|id| id.0)
             .collect::<HashSet<_>>();
+        let blocks_before = self.handoff_blocks.len();
         self.handoff_blocks
             .retain(|block| live_blocks.contains(&block.id));
+        let blocks_changed = self.handoff_blocks.len() != blocks_before;
+        let version_changed = self.version != 6;
         self.version = 6;
+        if queue_changed || blocks_changed || version_changed {
+            self.bump_structure_gen();
+        }
     }
     pub fn update_cursor(&mut self, status: &PlayerStatus) {
         self.update_cursor_fields(status.index, status.position, status.playback_mode);
@@ -329,9 +393,13 @@ impl SessionState {
         position: Duration,
         mode: PlaybackMode,
     ) {
-        self.index = index;
-        self.position = position;
-        self.mode = mode.into();
+        let next_mode: WirePlaybackMode = mode.into();
+        if self.index != index || self.position != position || self.mode != next_mode {
+            self.index = index;
+            self.position = position;
+            self.mode = next_mode;
+            self.cursor_gen = self.cursor_gen.wrapping_add(1);
+        }
     }
     pub fn cursor(&self) -> SessionCursor {
         SessionCursor {
@@ -343,14 +411,6 @@ impl SessionState {
             position: self.position,
             mode: self.mode,
         }
-    }
-    pub fn structural_eq(&self, other: &Self) -> bool {
-        self.version == other.version
-            && self.session_id == other.session_id
-            && self.queue_revision == other.queue_revision
-            && self.queue == other.queue
-            && self.handoff_blocks == other.handoff_blocks
-            && self.playback_owner == other.playback_owner
     }
     pub fn queue_entries(&self) -> Vec<QueueEntry> {
         self.queue.iter().map(QueueEntry::from).collect()
@@ -509,9 +569,11 @@ mod tests {
             track: "track-b".to_owned(),
         });
 
-        let mut state = SessionState::default();
-        state.queue_revision = 3;
-        state.cursor_epoch = 1;
+        let mut state = SessionState {
+            queue_revision: 3,
+            cursor_epoch: 1,
+            ..SessionState::default()
+        };
         state.update_queue(&[QueueEntry::untagged(item_a), QueueEntry::untagged(item_b)]);
         state.update_cursor_fields(
             Some(0),
@@ -549,9 +611,11 @@ mod tests {
             track: "only-track".to_owned(),
         });
 
-        let mut state = SessionState::default();
-        state.queue_revision = 5;
-        state.cursor_epoch = 2;
+        let mut state = SessionState {
+            queue_revision: 5,
+            cursor_epoch: 2,
+            ..SessionState::default()
+        };
         state.update_queue(&[QueueEntry::untagged(item)]);
         state.update_cursor_fields(
             Some(0),

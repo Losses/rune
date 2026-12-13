@@ -281,7 +281,7 @@ pub trait ParamsExtractor {
 pub trait RinfRustSignal: 'static {
     fn as_any(&self) -> &dyn Any;
 
-    fn name(&self) -> String;
+    fn name(&self) -> &'static str;
 
     fn remote_event(&self) -> Option<RemoteEventScope> {
         let type_id = TypeId::of::<Self>();

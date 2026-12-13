@@ -20,7 +20,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use log::{debug, error, info, warn};
 use tokio::{
-    sync::{Mutex, Semaphore, broadcast::Receiver, broadcast::error::RecvError, mpsc},
+    sync::{Mutex, Semaphore, broadcast::Receiver, broadcast::error::RecvError, mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -77,7 +77,7 @@ fn tailor_capability_envelope(
 ) -> Bytes {
     match rinf::serialize(capabilities) {
         Ok(payload) => Bytes::from(encode_message(
-            &envelope.name,
+            envelope.name,
             &payload,
             Some(envelope.request_id),
         )),
@@ -94,7 +94,7 @@ pub(crate) fn withheld_envelope(
     access_policy: &RuneAccessPolicy,
     envelope: &BroadcastEnvelope,
 ) -> bool {
-    if envelope.name.as_ref() != "LibraryTaskStateChanged" {
+    if envelope.name != "LibraryTaskStateChanged" {
         return false;
     }
     match envelope.record_id {
@@ -197,6 +197,9 @@ pub async fn websocket_handler(
                 return StatusCode::BAD_REQUEST.into_response();
             };
             let broadcast_rx = state.websocket_service.broadcast_tx.subscribe();
+            let mut fft_rx = state.websocket_service.fft_tx.subscribe();
+            // Skip any stale FFT frame sent before this client connected.
+            fft_rx.borrow_and_update();
             (
                 response_headers,
                 ws.on_upgrade(move |socket| {
@@ -206,6 +209,7 @@ pub async fn websocket_handler(
                         user,
                         base_url,
                         broadcast_rx,
+                        fft_rx,
                         remote_control_cancel,
                     )
                 }),
@@ -225,6 +229,7 @@ pub async fn handle_socket(
     user: User,
     base_url: url::Url,
     mut broadcast_rx: Receiver<Arc<BroadcastEnvelope>>,
+    mut fft_rx: watch::Receiver<Option<Bytes>>,
     remote_control_cancel: CancellationToken,
 ) {
     let mut changes = state.permission_manager.read().await.changes();
@@ -455,6 +460,7 @@ pub async fn handle_socket(
         enum OutgoingFrame {
             Envelope(Arc<BroadcastEnvelope>),
             Capabilities(Bytes),
+            Fft(Bytes),
         }
 
         let mut grant_changes = outgoing_policy.changes();
@@ -502,6 +508,13 @@ pub async fn handle_socket(
                     }
                     Err(RecvError::Closed) => break,
                 },
+                changed = fft_rx.changed() => {
+                    if changed.is_err() {
+                        None
+                    } else {
+                        fft_rx.borrow_and_update().clone().map(OutgoingFrame::Fft)
+                    }
+                },
                 changed = grant_changes.changed() => {
                     if changed.is_err() {
                         break;
@@ -531,13 +544,24 @@ pub async fn handle_socket(
             {
                 continue;
             }
-            let frame = match next {
-                OutgoingFrame::Capabilities(frame) => frame,
+            match next {
+                OutgoingFrame::Fft(frame) => {
+                    match broadcast_tx.try_send(WsMessage::Binary(frame)) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+                OutgoingFrame::Capabilities(frame) => {
+                    if let Err(error) = broadcast_tx.send(WsMessage::Binary(frame)).await {
+                        error!("[{outgoing_alias}] Failed to queue broadcast: {error}");
+                        break;
+                    }
+                }
                 OutgoingFrame::Envelope(envelope) => {
                     if withheld_envelope(&outgoing_policy, &envelope) {
                         continue;
                     }
-                    if envelope.name.as_ref() == "RequestCapabilities" {
+                    let frame = if envelope.name == "RequestCapabilities" {
                         let Some(node) = outgoing_node.upgrade() else {
                             break;
                         };
@@ -548,12 +572,12 @@ pub async fn handle_socket(
                         tailor_capability_envelope(&envelope, &capabilities)
                     } else {
                         envelope.wire_frame.clone()
+                    };
+                    if let Err(error) = broadcast_tx.send(WsMessage::Binary(frame)).await {
+                        error!("[{outgoing_alias}] Failed to queue broadcast: {error}");
+                        break;
                     }
                 }
-            };
-            if let Err(error) = broadcast_tx.send(WsMessage::Binary(frame)).await {
-                error!("[{outgoing_alias}] Failed to queue broadcast: {error}");
-                break;
             }
         }
 
@@ -722,7 +746,7 @@ mod failure_tests {
         let env_a = rx_a.try_recv().expect("subscriber A receives envelope");
         let env_b = rx_b.try_recv().expect("subscriber B receives envelope");
         assert!(std::sync::Arc::ptr_eq(&env_a, &env_b));
-        assert_eq!(env_a.name.as_ref(), "LibraryTaskStateChanged");
+        assert_eq!(env_a.name, "LibraryTaskStateChanged");
         assert_eq!(env_a.record_id, Some(record_id));
         assert!(!env_a.withhold_on_unknown);
         let (decoded_name, _, decoded_req_id) =
@@ -732,11 +756,41 @@ mod failure_tests {
     }
 
     #[test]
+    fn realtime_fft_uses_dedicated_watch_channel_without_flooding_broadcast() {
+        use crate::backends::remote::decode_message;
+        use crate::messages::RealtimeFFT;
+        use crate::server::WebSocketService;
+        use crate::utils::Broadcaster;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let service = WebSocketService::new();
+        let mut broadcast_rx = service.broadcast_tx.subscribe();
+        let mut fft_rx = service.fft_tx.subscribe();
+        fft_rx.borrow_and_update();
+
+        for i in 0..512 {
+            service.broadcast(&RealtimeFFT {
+                value: vec![i as f32],
+            });
+        }
+
+        // Reliable broadcast channel stayed completely empty and never lagged.
+        assert!(matches!(broadcast_rx.try_recv(), Err(TryRecvError::Empty)));
+        // Watch channel holds the latest encoded FFT frame.
+        assert!(fft_rx.has_changed().unwrap());
+        let frame = fft_rx
+            .borrow_and_update()
+            .clone()
+            .expect("latest FFT frame present");
+        let (name, _, _) = decode_message(&frame).expect("valid FFT wire frame");
+        assert_eq!(name, "RealtimeFFT");
+    }
+
+    #[test]
     fn withheld_envelope_fails_closed_for_unknown_task_events() {
         use crate::access_policy::RuneAccessPolicy;
         use crate::server::BroadcastEnvelope;
         use axum::body::Bytes;
-        use std::sync::Arc;
         use tempfile::TempDir;
         use uuid::Uuid;
 
@@ -746,7 +800,7 @@ mod failure_tests {
         policy.keep_on_this_device(kept_id);
 
         let unknown_task = BroadcastEnvelope {
-            name: Arc::from("LibraryTaskStateChanged"),
+            name: "LibraryTaskStateChanged",
             record_id: None,
             withhold_on_unknown: true,
             request_id: Uuid::new_v4(),
@@ -755,7 +809,7 @@ mod failure_tests {
         assert!(super::withheld_envelope(&policy, &unknown_task));
 
         let kept_task = BroadcastEnvelope {
-            name: Arc::from("LibraryTaskStateChanged"),
+            name: "LibraryTaskStateChanged",
             record_id: Some(kept_id),
             withhold_on_unknown: false,
             request_id: Uuid::new_v4(),
@@ -764,7 +818,7 @@ mod failure_tests {
         assert!(super::withheld_envelope(&policy, &kept_task));
 
         let other_task = BroadcastEnvelope {
-            name: Arc::from("LibraryTaskStateChanged"),
+            name: "LibraryTaskStateChanged",
             record_id: Some(Uuid::new_v4()),
             withhold_on_unknown: false,
             request_id: Uuid::new_v4(),
@@ -773,7 +827,7 @@ mod failure_tests {
         assert!(!super::withheld_envelope(&policy, &other_task));
 
         let non_task = BroadcastEnvelope {
-            name: Arc::from("PlaybackStatus"),
+            name: "PlaybackStatus",
             record_id: None,
             withhold_on_unknown: false,
             request_id: Uuid::new_v4(),

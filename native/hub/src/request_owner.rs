@@ -104,17 +104,17 @@ fn names_only_libraries_kept_here<R: TargetRequest>(node: &NodeContext, request:
 /// A copy of `request` without the items it lists of libraries kept on this device, when it
 /// lists any: it names them only to skip or select them, and the other device has no use for
 /// them. None when it lists none, so the request goes as it is.
-fn without_items_kept_here<R>(node: &NodeContext, request: &R) -> Result<Option<R>>
+fn without_items_kept_here<R>(node: &NodeContext, request: &R) -> Option<R>
 where
-    R: TargetRequest + DartSignal + Serialize,
+    R: TargetRequest + Clone,
 {
     let kept = |library_id: &str| library_kept_here(node, library_id);
     if !request.forwarded_lists_kept(&kept) {
-        return Ok(None);
+        return None;
     }
-    let mut copy: R = rinf::deserialize(&rinf::serialize(request)?)?;
+    let mut copy = request.clone();
     copy.leave_kept_out_of_forwarded(&kept);
-    Ok(Some(copy))
+    Some(copy)
 }
 
 /// Executes requests for one concrete library or player implementation.
@@ -336,7 +336,8 @@ impl Implementation {
                 Params = <R as ParamsExtractor>::Params,
             > + ParamsExtractor
             + DartSignal
-            + Serialize,
+            + Serialize
+            + Clone,
         <R as TypedRequest>::Response: DeserializeOwned,
     {
         let mut slot = R::slot(&self.slots());
@@ -390,7 +391,7 @@ impl Implementation {
                 refuse_libraries_kept_here(&params.node, loads_player, |visit| {
                     request.visit_forwarded_libraries(visit)
                 })?;
-                let copy = without_items_kept_here(&params.node, request)?;
+                let copy = without_items_kept_here(&params.node, request);
                 let request = copy.as_ref().unwrap_or(request);
                 let response = if R::SCOPE == RequestScope::Library {
                     link.call_for_current_library(request).await?

@@ -1057,7 +1057,12 @@ pub async fn generate_or_load_certificates<P: AsRef<Path>>(
         let (_, fingerprint) = parse_certificate(&cert)?;
         Ok((fingerprint, cert, private_key))
     } else {
-        let cert = generate_self_signed_cert(certificate_id, "Rune Player", "NET", 3650)?;
+        let cert_id = certificate_id.to_owned();
+        let cert = tokio::task::spawn_blocking(move || {
+            generate_self_signed_cert(&cert_id, "Rune Player", "NET", 3650)
+        })
+        .await
+        .context("Certificate generation task failed")??;
 
         tokio_fs::write(&cert_path, &cert.certificate)
             .await
@@ -1105,7 +1110,11 @@ pub async fn update_root_password<P: AsRef<Path>>(config_path: P, password: &str
         return Err(anyhow::anyhow!("Root password already initialized"));
     }
 
-    let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST).context("Failed to hash password")?;
+    let password = password.to_owned();
+    let hash = tokio::task::spawn_blocking(move || bcrypt::hash(password, bcrypt::DEFAULT_COST))
+        .await
+        .context("Password hashing task failed")?
+        .context("Failed to hash password")?;
 
     tokio_fs::write(&password_path, &hash)
         .await

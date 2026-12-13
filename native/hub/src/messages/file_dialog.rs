@@ -107,7 +107,7 @@ pub struct FileDialogVolume {
 }
 
 /// The navigation pane's places as this device's system knows them.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListFileDialogPlacesRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -126,7 +126,7 @@ pub struct ListFileDialogPlacesResponse {
 
 /// What a person typed into the address bar or the file name box, resolved
 /// against the folder the dialog shows.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ResolveFileDialogPathRequest {
     pub typed: String,
     pub current: FileDialogLocation,
@@ -154,7 +154,7 @@ pub struct ResolveFileDialogPathResponse {
 }
 
 /// The items of one folder.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListFileDialogFolderRequest {
     pub location: FileDialogLocation,
     #[serde(default)]
@@ -170,7 +170,7 @@ pub struct ListFileDialogFolderResponse {
 
 /// A thumbnail of one item, scaled to fit a square of `size` pixels. The
 /// reply is a [`FileDialogThumbnailResponse`] carrying the pixels as binary.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct FetchFileDialogThumbnailRequest {
     pub location: FileDialogLocation,
     pub size: u32,
@@ -196,7 +196,7 @@ pub struct FileDialogThumbnailResponse {
 }
 
 /// A new folder named `name` inside `parent`.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct CreateFileDialogFolderRequest {
     pub parent: FileDialogLocation,
     pub name: String,
@@ -212,7 +212,7 @@ pub struct CreateFileDialogFolderResponse {
 }
 
 /// A new name for a file or folder, within the folder it is in.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RenameFileDialogEntryRequest {
     pub location: FileDialogLocation,
     pub name: String,

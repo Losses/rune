@@ -9,7 +9,7 @@ use requests::NamedLibraries;
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct GetOpenLibraryRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -28,7 +28,7 @@ pub enum LibraryInitializeMode {
     Redirected,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct TestLibraryInitializedRequest {
     pub path: String,
     #[serde(default)]
@@ -51,7 +51,7 @@ pub enum LibraryOpenErrorKind {
     RemoteProtocol,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RegisterLocalLibraryRequest {
     pub path: String,
     pub alias: String,
@@ -60,7 +60,7 @@ pub struct RegisterLocalLibraryRequest {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RegisterRemoteControlRequest {
     pub fingerprint: String,
     pub alias: String,
@@ -92,7 +92,7 @@ impl From<SubsonicOpenMode> for SubsonicOpenModeMessage {
     }
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RegisterSubsonicLibraryRequest {
     pub endpoint: String,
     pub username: String,
@@ -103,7 +103,7 @@ pub struct RegisterSubsonicLibraryRequest {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ReplaceSubsonicCredentialRequest {
     pub record_id: String,
     pub username: String,
@@ -163,7 +163,7 @@ impl fmt::Debug for ServiceSignIn {
 
 /// Registers the library of a streaming service, signed in with `sign_in`. A service
 /// already registered keeps its record and is only signed in again.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RegisterServiceLibraryRequest {
     pub service: StreamingService,
     pub alias: String,
@@ -173,7 +173,7 @@ pub struct RegisterServiceLibraryRequest {
 }
 
 /// Signs the streaming service library of `record_id` in, for example after Rune started.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SignInServiceLibraryRequest {
     pub record_id: String,
     pub sign_in: ServiceSignIn,
@@ -189,7 +189,7 @@ pub struct SignInServiceLibraryResponse {
 }
 
 /// Forgets the sign-in of the streaming service library of `record_id` on this device.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SignOutServiceLibraryRequest {
     pub record_id: String,
     #[serde(default)]
@@ -229,7 +229,7 @@ pub enum ShareDataChoice {
     ThisDeviceOnly,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RegisterOpenDalLibraryRequest {
     pub service: OpenDalLibraryService,
     pub alias: String,
@@ -239,7 +239,7 @@ pub struct RegisterOpenDalLibraryRequest {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct DetectOpenDalShareDataRequest {
     pub service: OpenDalLibraryService,
     #[serde(default)]
@@ -438,7 +438,7 @@ impl From<LibraryConnectionAccess> for LibraryConnectionAccessSummary {
     }
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListLibraryRecordsRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -467,7 +467,7 @@ pub struct LibraryRecordsChanged {
     pub open: Option<OpenRecord>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RemoveLibraryRecordRequest {
     pub record_id: String,
     #[serde(default)]
@@ -545,7 +545,7 @@ pub struct RegisterLibraryResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct OpenLibraryRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -619,25 +619,25 @@ pub struct AttachedControllerInfo {
     pub connected_at: u64,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListControllersRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, SignalPiece, RustSignal)]
+#[derive(Clone, Serialize, Deserialize, SignalPiece, RustSignal)]
 pub struct ListControllersResponse {
     pub controllers: Vec<AttachedControllerInfo>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, SignalPiece, RustSignal)]
+#[derive(Clone, Serialize, Deserialize, SignalPiece, RustSignal)]
 pub struct ControllersUpdated {
     pub controllers: Vec<AttachedControllerInfo>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct DetachControllerRequest {
     pub id: String,
     #[serde(default)]

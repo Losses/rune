@@ -3,13 +3,13 @@ use serde::{Deserialize, Serialize};
 
 use super::{DeviceConnectionLevel, DeviceSyncLevel};
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListLocalLibrariesRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, SignalPiece, Debug)]
+#[derive(Clone, Serialize, Deserialize, SignalPiece, Debug)]
 pub struct LocalLibrary {
     pub library_id: String,
     pub alias: String,

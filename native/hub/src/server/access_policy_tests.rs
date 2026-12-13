@@ -3387,7 +3387,7 @@ mod access_policy_tests {
         loop {
             match published.try_recv() {
                 Ok(envelope) => {
-                    changed |= envelope.name.as_ref() == "LibraryContentChanged";
+                    changed |= envelope.name == "LibraryContentChanged";
                 }
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                 Err(_) => return changed,

@@ -2041,8 +2041,12 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
                 quote! { visit(#access, &mut self.#field); }
             });
     let capability_snapshot_fields = types.iter().zip(&slot_fields).map(|(entry, field)| {
-        let request = format_ident!("{}", entry.request);
-        quote! { #field: node.request_slot::<#request>()?.into(), }
+        let table = match entry.scope {
+            RequestScope::Node => quote! { node_slots },
+            RequestScope::Library => quote! { library_slots },
+            RequestScope::Session => quote! { session_slots },
+        };
+        quote! { #field: #table.#field.into(), }
     });
     let item_capability_fields = types
         .iter()
@@ -2321,6 +2325,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
 
         pub(crate) fn capability_snapshot(node: &NodeContext) -> Result<RequestCapabilities> {
             let (record_id, generation, library_id) = node.capability_library_identity()?;
+            let (node_slots, library_slots, session_slots) = node.request_slot_tables()?;
             Ok(RequestCapabilities { record_id, generation, library_id: library_id.map(|id| id.to_string()), #(#capability_snapshot_fields)* })
         }
 

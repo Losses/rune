@@ -42,17 +42,19 @@ use tokio::{
     sync::{Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast},
     task::JoinHandle,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::access_policy::{Action, Denial, RuneAccessPolicy};
 use crate::backends::remote::{RemoteConnectError, RendererLink, RendererLinkUse};
 use crate::macros::{
-    RequestAccess, RequestScope, StandaloneRequestReceiver, answer_node_request,
+    RequestAccess, RequestScope, RequestSlots, StandaloneRequestReceiver, answer_node_request,
     capability_snapshot, listen_local_gui, request_access, request_scope,
 };
 use crate::request_error::{ExpectedRequestError, player_command_error};
 use crate::request_owner::{CurrentPlayer, Implementation, OpenLibrary};
-use crate::rpc::{Slot, TargetRequest};
+#[cfg(test)]
+use crate::rpc::Slot;
+use crate::rpc::TargetRequest;
 use crate::server::sync_worker::{PeerHttpClientPool, ShareSyncRequests, SyncTokenStore};
 use crate::service::ServicePlayer;
 use crate::service::{
@@ -131,6 +133,7 @@ struct OpenLibraryState {
     generation: u64,
     library_id: Option<Uuid>,
     catalog: LibraryBinding,
+    _cancel_guard: DropGuard,
 }
 
 enum LibraryBinding {
@@ -291,7 +294,7 @@ pub struct NodeContext {
     ui_library: Arc<StdMutex<UiLibrary>>,
     current_player: Arc<StdMutex<CurrentPlayer>>,
     #[cfg(target_os = "linux")]
-    pub(crate) mpris_status: Option<watch::Sender<Option<PlaybackStatus>>>,
+    pub(crate) mpris_status: Option<MprisStatusChannel>,
     /// Ends when another player takes over from the local player, which cancels the UI
     /// requests to the local player that are still running. The ended tenure stays here until
     /// the local player's departure has queued its pause.
@@ -387,10 +390,85 @@ impl Debug for NodeContext {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct MprisStatusChannel {
+    sender: watch::Sender<Option<PlaybackStatus>>,
+    last_sent: Arc<StdMutex<Option<(std::time::Instant, f32)>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl MprisStatusChannel {
+    fn new() -> Self {
+        Self {
+            sender: watch::Sender::new(None),
+            last_sent: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<PlaybackStatus>> {
+        self.sender.subscribe()
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut last) = self.last_sent.lock() {
+            *last = None;
+        }
+        self.sender.send_replace(None);
+    }
+
+    /// Publishes a status update to MPRIS only when track identity, metadata, playback state,
+    /// or a seek/scrub changes, avoiding 10 Hz D-Bus wakeups on pure position ticks.
+    pub(crate) fn publish(&self, status: &PlaybackStatus) {
+        use crate::messages::PlaybackState;
+
+        let needs_update = {
+            let prev = self.sender.borrow();
+            match prev.as_ref() {
+                None => true,
+                Some(prev) => {
+                    if prev.state != status.state
+                        || prev.index != status.index
+                        || prev.title != status.title
+                        || prev.artist != status.artist
+                        || prev.album != status.album
+                        || prev.cover_art_path != status.cover_art_path
+                        || prev.duration != status.duration
+                        || prev.item_request != status.item_request
+                    {
+                        true
+                    } else if let Ok(last) = self.last_sent.lock() {
+                        match *last {
+                            None => true,
+                            Some((instant, pos)) => {
+                                if status.state == PlaybackState::Playing {
+                                    let expected = pos + instant.elapsed().as_secs_f32();
+                                    (status.progress_seconds - expected).abs() > 1.5
+                                } else {
+                                    (status.progress_seconds - pos).abs() > 0.5
+                                }
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                }
+            }
+        };
+        if !needs_update {
+            return;
+        }
+        if let Ok(mut last) = self.last_sent.lock() {
+            *last = Some((std::time::Instant::now(), status.progress_seconds));
+        }
+        self.sender.send_replace(Some(status.clone()));
+    }
+}
+
 struct NodeBroadcaster {
     current_player: Arc<StdMutex<CurrentPlayer>>,
     #[cfg(target_os = "linux")]
-    mpris_status: Option<watch::Sender<Option<PlaybackStatus>>>,
+    mpris_status: Option<MprisStatusChannel>,
     local_session_hidden: Arc<AtomicUsize>,
     local: Arc<dyn Broadcaster>,
     remote: Arc<WebSocketService>,
@@ -446,13 +524,13 @@ impl Broadcaster for NodeBroadcaster {
                 .as_ref()
                 .is_ok_and(|player| matches!(**player, CurrentPlayer::Local))
         {
-            sender.send_replace(Some(status.clone()));
+            sender.publish(status);
         }
         drop(current);
         if !suppress_local_status {
             self.local.broadcast(message);
         }
-        if self.remote.broadcast_tx.receiver_count() > 0 && remote_event.is_some() {
+        if self.remote.has_subscribers() && remote_event.is_some() {
             self.remote.broadcast(message);
         }
     }
@@ -461,7 +539,7 @@ impl Broadcaster for NodeBroadcaster {
 #[cfg(target_os = "linux")]
 struct ServiceMprisBroadcaster {
     current_player: Weak<StdMutex<CurrentPlayer>>,
-    sender: watch::Sender<Option<PlaybackStatus>>,
+    sender: MprisStatusChannel,
     gui: Arc<dyn Broadcaster>,
     service: Weak<dyn ServicePlayer>,
 }
@@ -475,7 +553,7 @@ impl Broadcaster for ServiceMprisBroadcaster {
             && let CurrentPlayer::ServicePlayer(player) = &*current
             && self.service.ptr_eq(&Arc::downgrade(player))
         {
-            self.sender.send_replace(Some(status.clone()));
+            self.sender.publish(status);
         }
         self.gui.broadcast(message);
     }
@@ -509,8 +587,12 @@ impl NodeContext {
             } = &*current
             && link.id() == id
         {
-            sender.send_replace(Some(status.clone()));
+            sender.publish(status);
         }
+    }
+
+    pub(crate) fn has_handoff_playback_subscribers(&self) -> bool {
+        self.handoff_playback_events.receiver_count() > 0
     }
 
     pub(crate) fn subscribe_handoff_playback_events(
@@ -618,7 +700,7 @@ impl NodeContext {
         let ui_library = Arc::new(StdMutex::new(UiLibrary::Closed));
         let current_player = Arc::new(StdMutex::new(CurrentPlayer::Local));
         #[cfg(target_os = "linux")]
-        let mpris_status = os_media_controls.then(|| watch::Sender::new(None));
+        let mpris_status = os_media_controls.then(MprisStatusChannel::new);
         let local_session_hidden = Arc::new(AtomicUsize::new(0));
         let sync_tokens = SyncTokenStore::default();
         let credentials = Arc::new(CredentialStore::open(Path::new(config_path)));
@@ -1433,8 +1515,67 @@ impl NodeContext {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn request_slot<R: TargetRequest>(&self) -> Result<Slot> {
         Ok(R::slot(&self.implementation_for_scope::<R>()?.slots()))
+    }
+
+    /// Snapshots `renderer_link` and `ui_library` once (2 mutex locks total) and computes
+    /// the three scope slot tables `(Node, Library, Session)` once for O(1) capability reads.
+    pub(crate) fn request_slot_tables(&self) -> Result<(RequestSlots, RequestSlots, RequestSlots)> {
+        let renderer_link = self.renderer_link()?;
+        let (open_library, current_player) = {
+            let ui = self
+                .ui_library
+                .lock()
+                .map_err(|_| anyhow::anyhow!("UI library lock poisoned"))?;
+            let open_library = match &*ui {
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::Local,
+                    ..
+                }) => OpenLibrary::Local,
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::RemotePeer { reconnect, .. },
+                    ..
+                }) => OpenLibrary::RunePeer {
+                    reconnecting: reconnect.as_ref().map(|task| task.alias.clone()),
+                    link: renderer_link.clone(),
+                },
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::Service(binding),
+                    ..
+                }) => OpenLibrary::Service(Arc::clone(binding)),
+                UiLibrary::Closed => OpenLibrary::Closed,
+            };
+            let current_player = match &*ui {
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::RemotePeer { reconnect, .. },
+                    ..
+                }) => CurrentPlayer::RunePeer {
+                    link: renderer_link,
+                    reconnecting: reconnect.as_ref().map(|task| task.alias.clone()),
+                },
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::Service(binding),
+                    ..
+                }) => Arc::clone(binding)
+                    .own_player()
+                    .map_or(CurrentPlayer::Local, CurrentPlayer::ServicePlayer),
+                _ => match renderer_link {
+                    Some(link) => CurrentPlayer::RunePeer {
+                        link: Some(link),
+                        reconnecting: None,
+                    },
+                    None => CurrentPlayer::Local,
+                },
+            };
+            (open_library, current_player)
+        };
+        Ok((
+            open_library.node_implementation().slots(),
+            open_library.implementation().slots(),
+            current_player.implementation().slots(),
+        ))
     }
 
     /// What this device's own UI may ask of the open library. Besides what the slots say, it
@@ -1546,7 +1687,7 @@ impl NodeContext {
                 _ => false,
             }
         {
-            sender.send_replace(None);
+            sender.clear();
         }
         *current = player;
         // This device's player owns the visualizer again, so its session's reports are the
@@ -1811,8 +1952,8 @@ impl NodeContext {
             .own_player()
             .map(|player| player.visualizer_input_changes());
         let library_id = binding.library_id();
-        let generation = self
-            .set_open_catalog(
+        let (generation, cancel) = self
+            .set_open_catalog_with_cancel(
                 record_id,
                 Some(library_id),
                 LibraryBinding::Service(binding),
@@ -1820,11 +1961,20 @@ impl NodeContext {
             .await?;
         // The visualizer inputs are published only from the current player. What the service's
         // own player gives the visualizer may change, as when its feed drops or returns, which
-        // publishes them again. The task ends when the binding is dropped.
+        // publishes them again. The task ends when the UI library is replaced, closed, or the
+        // node shuts down.
         if let Some(mut input_changes) = input_changes {
             let node = Arc::downgrade(self);
             tokio::spawn(async move {
-                while input_changes.changed().await.is_ok() {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        changed = input_changes.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     let Some(node) = node.upgrade() else {
                         break;
                     };
@@ -1921,11 +2071,24 @@ impl NodeContext {
         library_id: Option<Uuid>,
         catalog: LibraryBinding,
     ) -> Result<u64> {
+        let (generation, _) = self
+            .set_open_catalog_with_cancel(record_id, library_id, catalog)
+            .await?;
+        Ok(generation)
+    }
+
+    async fn set_open_catalog_with_cancel(
+        &self,
+        record_id: Option<LibraryRecordId>,
+        library_id: Option<Uuid>,
+        catalog: LibraryBinding,
+    ) -> Result<(u64, CancellationToken)> {
         let previous_player = self.current_player_snapshot()?;
         let own_player = match &catalog {
             LibraryBinding::Service(binding) => Arc::clone(binding).own_player(),
             _ => None,
         };
+        let cancel = self.token.child_token();
         let generation = {
             let mut ui = self
                 .ui_library
@@ -1937,6 +2100,7 @@ impl NodeContext {
                 generation,
                 library_id,
                 catalog,
+                _cancel_guard: cancel.clone().drop_guard(),
             });
             generation
         };
@@ -1946,7 +2110,7 @@ impl NodeContext {
             player.follow();
         }
         self.publish_capabilities()?;
-        Ok(generation)
+        Ok((generation, cancel))
     }
 
     pub(crate) fn capability_library_identity(
@@ -2654,7 +2818,7 @@ mod tests {
     impl Broadcaster for Quiet {
         fn broadcast(&self, message: &dyn RinfRustSignal) {
             if let Some(sender) = &self.0 {
-                let _ = sender.send(message.name());
+                let _ = sender.send(message.name().to_owned());
             }
         }
     }

@@ -67,7 +67,7 @@ pub struct ComplexQuery {
     pub query: LibraryHomeQuery,
 }
 
-#[derive(Serialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, DartSignal, NamedLibraries)]
 pub struct ComplexQueryRequest {
     pub queries: Vec<ComplexQuery>,
     #[serde(default)]

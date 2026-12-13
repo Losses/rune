@@ -36,14 +36,14 @@ pub struct DeviceGrantsInfo {
     pub libraries: Vec<DeviceLibraryGrant>,
     pub administer: bool,
 }
-#[derive(Serialize, Deserialize, SignalPiece)]
+#[derive(Clone, Serialize, Deserialize, SignalPiece)]
 pub struct DeviceLibraryAccess {
     pub library_id: String,
     pub alias: String,
     pub connection: DeviceConnectionLevel,
     pub sync: DeviceSyncLevel,
 }
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct GetDeviceGrantsRequest {
     pub fingerprint: String,
     #[serde(default)]
@@ -57,13 +57,13 @@ pub struct GetDeviceGrantsResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, SignalPiece)]
+#[derive(Clone, Serialize, Deserialize, SignalPiece)]
 pub enum DeviceGrantsChange {
     Preset(DevicePreset),
     Set(DeviceGrantsInfo),
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetDeviceGrantsRequest {
     pub fingerprint: String,
     pub grants: DeviceGrantsChange,

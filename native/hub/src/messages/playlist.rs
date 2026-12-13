@@ -18,7 +18,7 @@ pub struct PlaylistsGroup {
     pub playlists: Vec<Playlist>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct FetchAllPlaylistsRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -31,7 +31,7 @@ pub struct FetchAllPlaylistsResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct CreatePlaylistRequest {
     pub name: String,
     pub group: String,
@@ -46,7 +46,7 @@ pub struct CreatePlaylistResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct UpdatePlaylistRequest {
     pub playlist_id: i32,
     pub name: String,
@@ -62,7 +62,7 @@ pub struct UpdatePlaylistResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct RemovePlaylistRequest {
     pub playlist_id: i32,
     #[serde(default)]
@@ -76,7 +76,7 @@ pub struct RemovePlaylistResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct AddItemToPlaylistRequest {
     pub playlist_id: i32,
     pub media_file_id: i32,
@@ -92,7 +92,7 @@ pub struct AddItemToPlaylistResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct ReorderPlaylistItemPositionRequest {
     pub playlist_id: i32,
     pub occurrence_id: String,
@@ -107,7 +107,7 @@ pub struct ReorderPlaylistItemPositionResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct GetPlaylistByIdRequest {
     pub playlist_id: i32,
     #[serde(default)]
@@ -127,7 +127,7 @@ pub struct PlaylistSummary {
     pub name: String,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct CreateM3u8PlaylistRequest {
     pub name: String,
     pub group: String,
@@ -152,7 +152,7 @@ pub struct CreateM3u8PlaylistResponse {
 }
 
 /// Ask the open library to format a collection as M3U8 without exposing its track URLs on other requests.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct BuildCollectionM3u8Request {
     pub collection_type: CollectionType,
     pub collection_id: i32,
@@ -166,7 +166,7 @@ pub struct BuildCollectionM3u8Response {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct RemoveItemFromPlaylistRequest {
     pub playlist_id: i32,
     pub occurrence_id: String,
@@ -194,7 +194,7 @@ pub struct PlaylistOccurrence {
     pub file: Option<super::MediaFile>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct FetchPlaylistOccurrencesRequest {
     pub request_id: String,
     pub playlist_id: i32,

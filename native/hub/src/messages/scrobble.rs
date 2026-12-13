@@ -41,7 +41,7 @@ pub struct LoginRequestItem {
     pub secret_input: ScrobbleSecretInput,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct AuthenticateSingleServiceRequest {
     pub request: Option<LoginRequestItem>,
     #[serde(default)]
@@ -55,7 +55,7 @@ pub struct AuthenticateSingleServiceResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct AuthenticateMultipleServiceRequest {
     pub requests: Vec<LoginRequestItem>,
     #[serde(default)]
@@ -74,7 +74,7 @@ pub struct ScrobbleServiceStatusUpdated {
     pub services: Vec<ScrobbleServiceStatus>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct LogoutSingleServiceRequest {
     pub service_id: String,
     pub credential_ref: String,
