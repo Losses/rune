@@ -168,6 +168,9 @@ pub struct LatestOnset {
     pub strength: f64,
 }
 
+/// The longest run of actions a single frame can count before it is treated as a seek.
+pub(crate) const MAX_ACTIONS_PER_FRAME: usize = 8;
+
 /// The chart at one moment, for the scenes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChartState {
@@ -181,8 +184,10 @@ pub struct ChartState {
     pub meter_strength: Option<f64>,
     /// The actual group in this local meter, independent of the time to the next downbeat.
     pub action_pos: Option<u32>,
-    /// Strengths of the two most recent action starts, newest first.
-    pub action_weights: Option<[f32; 2]>,
+    /// Strengths of recent action starts, newest first, covering one slow frame.
+    pub action_weights: Option<[f32; MAX_ACTIONS_PER_FRAME]>,
+    /// Start of the current unpulsed passage, or zero before any pulse.
+    pub unpulsed_since: f64,
     /// Seconds until the last four actions of this section, counted back from its end.
     pub burst_in: [Option<f32>; 4],
     /// Bars since the first, with the phase within the bar as the fraction.
@@ -553,16 +558,20 @@ impl Chart {
         state.section_time = (t - s.start).max(0.0);
         state.section_left = (s.end - t).max(0.0);
         if let Some(tree) = &self.meter_tree {
-            let end = tree.actions.partition_point(|a| a.t < s.end);
+            // Section boundaries are rounded to milliseconds. An action
+            // aligned with the end belongs to the next section.
+            let mut until = s.end - 0.0005;
+            let end = tree.actions.partition_point(|a| a.t < until);
             for (slot, a) in state
                 .burst_in
                 .iter_mut()
                 .zip(tree.actions[..end].iter().rev())
             {
-                if a.t < s.start {
+                if a.t < s.start - 0.0005 || a.end < until {
                     break;
                 }
                 *slot = Some((a.t - t) as f32);
+                until = a.t;
             }
         }
         state.section_confidence = s.confidence;
@@ -682,10 +691,14 @@ fn meter_at(tree: &MeterTimeline, t: f64, state: &mut ChartState) {
         return;
     };
     let action = &tree.actions[i];
-    let previous = i.checked_sub(1).map_or(1.0, |j| tree.actions[j].strength);
-    state.action_weights = Some([action.strength as f32, previous as f32]);
+    let mut weights = [1.0; MAX_ACTIONS_PER_FRAME];
+    for (weight, a) in weights.iter_mut().zip(tree.actions[..count].iter().rev()) {
+        *weight = a.strength as f32;
+    }
+    state.action_weights = Some(weights);
     if t >= action.end {
         state.beat = (count as f64).next_down();
+        state.unpulsed_since = action.end;
         return;
     }
     let phase = (t - action.t) / (action.end - action.t);
@@ -1449,6 +1462,11 @@ mod tests {
             ],
         });
         let roundtrip = |chart: &Chart| Chart::decode(&chart.encode().unwrap());
+        // The first section extends past the pulse. Even its last two
+        // actions are too early to count towards a burst at the boundary.
+        assert_eq!(chart.at(1.125).burst_in, [None; 4]);
+        chart.sections[0].end = 2.0;
+        chart.sections[1].start = 2.0;
         let received = roundtrip(&chart).unwrap();
         assert_eq!(received.at(1.125).meter_strength, Some(0.7));
         assert_eq!(
@@ -1456,6 +1474,8 @@ mod tests {
             [Some(0.125), Some(-0.625), None, None]
         );
         assert_eq!(received.at(1.25).bar, 1.0);
+        chart.meter_tree.as_mut().unwrap().actions[0].end = 1.0;
+        assert_eq!(chart.at(1.125).burst_in, [Some(0.125), None, None, None]);
         chart.meter_tree.as_mut().unwrap().actions[0].beats_per_bar = usize::MAX;
         assert!(roundtrip(&chart).is_err());
         chart.meter_tree.as_mut().unwrap().actions[0] = MeterAction {

@@ -102,21 +102,10 @@ impl HitCounter {
         }
         self.envelope *= (-input.wall_dt / HIT_DECAY).exp();
 
-        let (hits, strength) = if input.trusted || input.beats > 0 {
+        let (onsets, mut strength) = if input.trusted {
             self.seen = input.chart.map_or([0; 5], |c| c.latest.map(|l| l.count));
             self.above = false;
-            let strength = if input.downbeat {
-                1.0
-            } else if let Some([latest, previous]) = input.chart.and_then(|c| c.action_weights) {
-                f64::from(if input.beats > 1 {
-                    latest.max(previous)
-                } else {
-                    latest
-                })
-            } else {
-                input.chart.and_then(|c| c.meter_strength).unwrap_or(1.0)
-            };
-            (input.beats, strength)
+            (0, 0.0)
         } else if let Some(chart) = input.chart {
             self.above = false;
             self.chart_onsets(chart, steady)
@@ -124,6 +113,22 @@ impl HitCounter {
             self.seen = [0; 5];
             self.live_onset(input.rhythm, input.song_time, steady)
         };
+        // A slow frame can include several groups followed by an independent
+        // onset after the pulse has stopped. Preserve both and the loudest hit.
+        if input.beats > 0 {
+            let beat = if input.downbeat {
+                1.0
+            } else if let Some(weights) = input.chart.and_then(|c| c.action_weights) {
+                weights
+                    .into_iter()
+                    .take(input.beats as usize)
+                    .fold(0.0, f32::max) as f64
+            } else {
+                input.chart.and_then(|c| c.meter_strength).unwrap_or(1.0)
+            };
+            strength = strength.max(beat);
+        }
+        let hits = input.beats + onsets;
         if hits > 0 {
             self.envelope = strength.clamp(0.0, 1.0);
         }
@@ -138,21 +143,23 @@ impl HitCounter {
             0 => FALLBACK_STREAM,
             stream => stream - 1,
         };
-        let mut fresh: Vec<LatestOnset> = [lead, PHRASE_STREAM]
-            .into_iter()
-            .filter(|&i| steady && chart.latest[i].count > self.seen[i])
-            .map(|i| chart.latest[i])
-            .collect();
-        self.seen = chart.latest.map(|l| l.count);
-        fresh.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let mut streams = [lead, PHRASE_STREAM];
+        streams.sort_unstable_by(|&a, &b| chart.latest[a].time.total_cmp(&chart.latest[b].time));
         let (mut hits, mut strength) = (0, 0.0f64);
-        for onset in fresh {
-            if onset.strength >= CHART_HIT_MIN && onset.time - self.last_hit >= HIT_GAP {
+        for i in streams {
+            let onset = chart.latest[i];
+            if steady
+                && onset.count > self.seen[i]
+                && onset.time >= chart.unpulsed_since
+                && onset.strength >= CHART_HIT_MIN
+                && onset.time - self.last_hit >= HIT_GAP
+            {
                 self.last_hit = onset.time;
                 hits += 1;
                 strength = strength.max(onset.strength);
             }
         }
+        self.seen = chart.latest.map(|l| l.count);
         (hits, strength)
     }
 
@@ -769,17 +776,23 @@ mod tests {
     fn several_beats_in_a_slow_frame_are_several_hits() {
         let mut hits = HitCounter::default();
         let rhythm = Rhythm::default();
+        let mut weights = [1.0; crate::chart::MAX_ACTIONS_PER_FRAME];
+        weights[..3].copy_from_slice(&[0.6, 0.7, 0.9]);
+        let chart = ChartState {
+            action_weights: Some(weights),
+            ..Default::default()
+        };
         let (n, hit) = hits.tick(&HitInput {
             beats: 3,
             downbeat: false,
             playing: true,
             trusted: true,
-            chart: None,
+            chart: Some(&chart),
             rhythm: &rhythm,
             song_time: 5.0,
             wall_dt: 0.5,
         });
-        assert_eq!((n, hit), (3, 1.0));
+        assert_eq!((n, hit), (3, 0.9));
     }
 
     #[test]

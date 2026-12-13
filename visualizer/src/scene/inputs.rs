@@ -285,7 +285,7 @@ impl WallClock {
 }
 
 impl EventCounter {
-    const MAX_JUMP: f64 = 8.0;
+    const MAX_JUMP: f64 = crate::chart::MAX_ACTIONS_PER_FRAME as f64;
 
     /// The crossings since the last call, for the beat, bar and section counters now.
     pub fn tick(&mut self, beat: f64, bar: f64, section: f64) -> (u32, u32, u32) {
@@ -413,7 +413,9 @@ pub fn music(
         }
     }
     if trusted || m.beats > 0 {
-        m.weights = timeline.and_then(|c| c.action_weights);
+        m.weights = timeline
+            .and_then(|c| c.action_weights)
+            .map(|[a, b, ..]| [a, b]);
     }
     let input = HitInput {
         beats: m.beats,
@@ -591,6 +593,9 @@ mod tests {
             actions,
             ..Default::default()
         });
+        // Only the second onset is independent of the measured groups.
+        raw.streams.harmonic.events.push([1.2, 0.8]);
+        raw.streams.phrase.events.push([1.255, 0.7]);
         let chart = crate::chart::Chart::from_analysis(raw);
         let mut events = EventCounter::default();
         let mut at = |t, playing| {
@@ -612,8 +617,8 @@ mod tests {
         assert_eq!(pickup.action_weights(), [0.6, 0.6]);
         let free = at(1.26, true);
         assert_eq!(
-            (free.beats, free.bars, free.hit, free.bpm),
-            (1, 1, 1.0, 0.0)
+            (free.beats, free.bars, free.hit, free.bpm, free.hits),
+            (1, 1, 1.0, 0.0, 2)
         );
         assert_eq!(at(1.36, true).hits, 0);
         at(0.24, false);
