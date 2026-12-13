@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -139,19 +141,22 @@ class _VisualizerLoadingIndicatorState extends State<VisualizerLoadingIndicator>
   }
 }
 
-/// Fades [VisualizerLoadingIndicator] out smoothly once the first frame
-/// arrives and unmounts it completely after the fade finishes.
+/// Fades [VisualizerLoadingIndicator] in after [showDelay] so fast frame
+/// readiness never flashes the loading UI, then fades it out smoothly once
+/// the first frame arrives and unmounts it completely after the fade finishes.
 class VisualizerLoadingOverlay extends StatefulWidget {
   const VisualizerLoadingOverlay({
     super.key,
     required this.visible,
     required this.progress,
     this.duration = const Duration(milliseconds: 220),
+    this.showDelay = const Duration(milliseconds: 250),
   });
 
   final bool visible;
   final ValueListenable<ShaderWarmupProgress> progress;
   final Duration duration;
+  final Duration showDelay;
 
   @override
   State<VisualizerLoadingOverlay> createState() =>
@@ -159,27 +164,93 @@ class VisualizerLoadingOverlay extends StatefulWidget {
 }
 
 class _VisualizerLoadingOverlayState extends State<VisualizerLoadingOverlay> {
-  late bool _mountedChild = widget.visible;
+  bool _mountedChild = false;
+  bool _revealed = false;
+  bool _pendingReveal = false;
+  Timer? _showTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.visible) {
+      if (widget.showDelay <= Duration.zero) {
+        _mountedChild = true;
+        _revealed = true;
+      } else {
+        _scheduleReveal();
+      }
+    }
+  }
 
   @override
   void didUpdateWidget(covariant VisualizerLoadingOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.visible && !_mountedChild) {
-      _mountedChild = true;
+    if (widget.visible && !oldWidget.visible) {
+      if (widget.showDelay <= Duration.zero) {
+        _cancelShowTimer();
+        _pendingReveal = false;
+        _mountedChild = true;
+        _revealed = true;
+      } else if (!_revealed) {
+        _scheduleReveal();
+      }
+    } else if (!widget.visible && oldWidget.visible) {
+      _cancelShowTimer();
+      if (_pendingReveal) {
+        _pendingReveal = false;
+        _mountedChild = false;
+      }
+      if (_revealed) {
+        _revealed = false;
+      }
     }
+  }
+
+  void _scheduleReveal() {
+    _cancelShowTimer();
+    _showTimer = Timer(widget.showDelay, () {
+      _showTimer = null;
+      if (!mounted || !widget.visible) return;
+      setState(() {
+        _mountedChild = true;
+        _pendingReveal = true;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (!widget.visible || !_mountedChild) {
+          _pendingReveal = false;
+          return;
+        }
+        setState(() {
+          _pendingReveal = false;
+          _revealed = true;
+        });
+      });
+    });
+  }
+
+  void _cancelShowTimer() {
+    _showTimer?.cancel();
+    _showTimer = null;
+  }
+
+  @override
+  void dispose() {
+    _cancelShowTimer();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     if (!_mountedChild) return const SizedBox.shrink();
     return IgnorePointer(
-      ignoring: !widget.visible,
+      ignoring: !_revealed,
       child: AnimatedOpacity(
-        opacity: widget.visible ? 1.0 : 0.0,
+        opacity: _revealed ? 1.0 : 0.0,
         duration: widget.duration,
         curve: Curves.easeOut,
         onEnd: () {
-          if (!widget.visible && mounted && _mountedChild) {
+          if (!_revealed && !_pendingReveal && mounted && _mountedChild) {
             setState(() {
               _mountedChild = false;
             });
@@ -189,7 +260,7 @@ class _VisualizerLoadingOverlayState extends State<VisualizerLoadingOverlay> {
           color: Colors.black,
           child: VisualizerLoadingIndicator(
             progress: widget.progress,
-            active: widget.visible,
+            active: widget.visible && (_revealed || _pendingReveal),
           ),
         ),
       ),

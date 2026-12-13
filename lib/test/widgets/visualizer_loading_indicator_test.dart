@@ -211,6 +211,12 @@ void main() {
         ),
       );
 
+      // Before the 250ms showDelay elapses, the loading overlay does not flash.
+      await tester.pump();
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+
+      // Once showDelay elapses, the loading indicator mounts and fades in.
+      await tester.pump(const Duration(milliseconds: 250));
       await tester.pump();
       expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
       expect(find.text('Preparing visualizer (4/10)...'), findsOneWidget);
@@ -236,6 +242,107 @@ void main() {
       await tester.pump();
       expect(find.byType(VisualizerLoadingIndicator), findsNothing);
       expect(find.byKey(const ValueKey('visualizer_frame')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'VisualizerLoadingOverlay never flashes when visible flips false before '
+    'showDelay elapses',
+    (tester) async {
+      final progress = ValueNotifier<ShaderWarmupProgress>(
+        const ShaderWarmupProgress(),
+      );
+      addTearDown(progress.dispose);
+
+      Future<void> pumpOverlay({required bool visible}) async {
+        await tester.pumpWidget(
+          FluentApp(
+            locale: const Locale('en'),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: VisualizerLoadingOverlay(
+              visible: visible,
+              progress: progress,
+            ),
+          ),
+        );
+      }
+
+      await pumpOverlay(visible: true);
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+
+      // Advance 200ms (< 250ms default showDelay); still not mounted.
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+
+      // Flip visible to false before the 250ms timer fires.
+      await pumpOverlay(visible: false);
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+
+      // Pump well past showDelay + fade duration; indicator must never appear.
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'VisualizerLoadingOverlay fades in after showDelay and fades out and '
+    'unmounts once visible flips false',
+    (tester) async {
+      final progress = ValueNotifier<ShaderWarmupProgress>(
+        const ShaderWarmupProgress(),
+      );
+      addTearDown(progress.dispose);
+
+      Future<void> pumpOverlay({required bool visible}) async {
+        await tester.pumpWidget(
+          FluentApp(
+            locale: const Locale('en'),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: VisualizerLoadingOverlay(
+              visible: visible,
+              progress: progress,
+            ),
+          ),
+        );
+      }
+
+      await pumpOverlay(visible: true);
+      await tester.pump(const Duration(milliseconds: 249));
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+
+      // At 250ms, the overlay mounts at opacity 0.0 and schedules fade-in.
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
+      expect(
+        tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity,
+        0.0,
+      );
+
+      // Next frame starts fading in toward opacity 1.0.
+      await tester.pump();
+      expect(
+        tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity,
+        1.0,
+      );
+      // First tick starts the fade-in ticker; second advances past 220ms to 1.0.
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
+
+      // Flipping visible to false fades out over 220ms and then unmounts.
+      await pumpOverlay(visible: false);
+      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
+      expect(
+        tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity,
+        0.0,
+      );
+
+      // Let the fade-out animation complete and unmount (also verifies no
+      // repeating tickers remain active after visible flips false).
+      await tester.pumpAndSettle();
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
     },
   );
 }

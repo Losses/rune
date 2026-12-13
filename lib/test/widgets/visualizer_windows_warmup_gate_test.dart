@@ -232,8 +232,12 @@ void main() {
       await tester.pump(const Duration(milliseconds: 20));
 
       expect(loadedPrograms, isEmpty);
-      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
       expect(warmup.isRunning, isTrue);
+      // Loading overlay waits for its 250ms showDelay before mounting.
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
 
       // Complete all required assets for Armillary while leaving unrelatedAsset pending.
       for (final asset in armillaryAssets) {
