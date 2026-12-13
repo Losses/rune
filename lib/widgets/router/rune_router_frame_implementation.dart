@@ -55,19 +55,49 @@ class _RuneRouterFrameImplementationState
   /// scheduling frames (its lens flare used to tick every 16ms), so it is
   /// removed as soon as it completes.
   late bool _showBrandingAnimation;
+  late bool _mainContentMounted;
+  late bool _mainContentRevealed;
 
   @override
   void initState() {
     super.initState();
     _showBrandingAnimation = !disableBrandingAnimation;
+    _mainContentMounted = disableBrandingAnimation;
+    _mainContentRevealed = disableBrandingAnimation;
+  }
+
+  void _handleBrandingMainMount() {
+    if (!mounted || _mainContentMounted) {
+      return;
+    }
+    setState(() {
+      _mainContentMounted = true;
+    });
+  }
+
+  void _handleBrandingMainReveal() {
+    if (!mounted || (_mainContentMounted && _mainContentRevealed)) {
+      return;
+    }
+    setState(() {
+      _mainContentMounted = true;
+      _mainContentRevealed = true;
+    });
   }
 
   void _handleBrandingAnimationCompleted() {
-    if (!mounted || !_showBrandingAnimation) {
+    if (!mounted) {
+      return;
+    }
+    if (!_showBrandingAnimation &&
+        _mainContentMounted &&
+        _mainContentRevealed) {
       return;
     }
     setState(() {
       _showBrandingAnimation = false;
+      _mainContentMounted = true;
+      _mainContentRevealed = true;
     });
   }
 
@@ -147,15 +177,18 @@ class _RuneRouterFrameImplementationState
       child: Stack(
         children: [
           if (_showBrandingAnimation)
-            BrandingAnimation(onCompleted: _handleBrandingAnimationCompleted),
-          ScaleFadeContainer(
-            delay: disableBrandingAnimation
-                ? const Duration(milliseconds: 0)
-                : const Duration(milliseconds: 4350),
-            duration: disableBrandingAnimation
-                ? const Duration(milliseconds: 200)
-                : const Duration(milliseconds: 500),
-            child: FlipAnimationContext(
+            BrandingAnimation(
+              onMainMount: _handleBrandingMainMount,
+              onMainReveal: _handleBrandingMainReveal,
+              onCompleted: _handleBrandingAnimationCompleted,
+            ),
+          if (_mainContentMounted)
+            ScaleFadeContainer(
+              revealed: _mainContentRevealed,
+              duration: disableBrandingAnimation
+                  ? const Duration(milliseconds: 200)
+                  : const Duration(milliseconds: 500),
+              child: FlipAnimationContext(
               child: FocusTraversalGroup(
                 policy: OrderedTraversalPolicy(),
                 child: RuneStack(

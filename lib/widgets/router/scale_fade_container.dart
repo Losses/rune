@@ -1,21 +1,25 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
-/// Reveals [child] by scaling and fading it in once [delay] has passed.
+/// Reveals [child] by scaling and fading it in once [revealed] becomes true
+/// (when externally synchronized) or once [delay] has passed.
 ///
-/// Until then [child] is invisible but would still be hit-testable, so it
-/// ignores pointers: taps must not reach controls the user cannot see. This
-/// follows the reveal's own timer rather than any animation shown meanwhile, so
-/// it lifts even if that animation never completes.
+/// Until revealed, [child] is invisible and ignores pointers so taps cannot
+/// reach hidden controls.
 class ScaleFadeContainer extends StatefulWidget {
   final Widget child;
   final Duration delay;
   final Duration duration;
+
+  /// When non-null, controls the reveal externally (for example, from the
+  /// branding timeline) instead of scheduling an independent [delay] timer.
+  final bool? revealed;
 
   const ScaleFadeContainer({
     super.key,
     required this.child,
     this.delay = const Duration(seconds: 0),
     this.duration = const Duration(milliseconds: 500),
+    this.revealed,
   });
 
   @override
@@ -27,7 +31,7 @@ class ScaleFadeContainerState extends State<ScaleFadeContainer>
   late AnimationController _controller;
   late Animation<double> _scaleAnimation;
   late Animation<double> _fadeAnimation;
-  late bool _revealing;
+  late bool _ignoringPointers;
 
   @override
   void initState() {
@@ -52,19 +56,38 @@ class ScaleFadeContainerState extends State<ScaleFadeContainer>
       ),
     );
 
-    // A zero delay starts revealed so the first frame is already interactive.
-    _revealing = widget.delay > Duration.zero;
-    if (_revealing) {
-      Future.delayed(widget.delay, _reveal);
+    if (widget.revealed != null) {
+      _ignoringPointers = !widget.revealed!;
+      if (widget.revealed!) {
+        _controller.forward();
+      }
     } else {
-      _controller.forward();
+      // A zero delay starts revealed so the first frame is already interactive.
+      _ignoringPointers = widget.delay > Duration.zero;
+      if (_ignoringPointers) {
+        Future.delayed(widget.delay, _reveal);
+      } else {
+        _controller.forward();
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ScaleFadeContainer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.revealed == true && oldWidget.revealed != true) {
+      _reveal();
     }
   }
 
   void _reveal() {
     if (!mounted) return;
-    setState(() => _revealing = false);
-    _controller.forward();
+    if (_ignoringPointers) {
+      setState(() => _ignoringPointers = false);
+    }
+    if (_controller.status == AnimationStatus.dismissed) {
+      _controller.forward();
+    }
   }
 
   @override
@@ -82,10 +105,11 @@ class ScaleFadeContainerState extends State<ScaleFadeContainer>
           scale: _scaleAnimation.value,
           child: Opacity(
             opacity: _fadeAnimation.value,
-            child: IgnorePointer(ignoring: _revealing, child: widget.child),
+            child: IgnorePointer(ignoring: _ignoringPointers, child: child),
           ),
         );
       },
+      child: widget.child,
     );
   }
 }

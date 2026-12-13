@@ -69,7 +69,9 @@ class SettingsManager {
   }
 
   Future<T?> getValue<T>(String key) async {
-    await _initFuture;
+    if (!_initialized) {
+      await _initFuture;
+    }
     String storageKey = StorageKeyManager.getStorageKey(key);
     return castSetting<T>(storageKey, _storage.read(storageKey));
   }
