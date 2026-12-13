@@ -18,10 +18,8 @@ use chart_analyzer::{
 };
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{Value, json};
-use tempfile::NamedTempFile;
 
 const USAGE: &str = "Usage: meter_tree [OPTIONS] FILE_OR_DIRECTORY...
-  -o, --output FILE            Write JSON to FILE (default: stdout)
   -w, --workers N              Analyze up to N tracks at once (default: 1)
       --switch-penalty X       Penalty per meter/state switch (default: 3.6)
       --shifting-baseline X    Minimum similarity for fixed meter (default: 0.13)
@@ -30,7 +28,6 @@ const USAGE: &str = "Usage: meter_tree [OPTIONS] FILE_OR_DIRECTORY...
   -h, --help                   Print this help";
 
 struct Options {
-    output: Option<PathBuf>,
     workers: usize,
     penalty: f64,
     baseline: f64,
@@ -40,7 +37,6 @@ struct Options {
 
 fn arguments() -> Result<(Options, Vec<PathBuf>)> {
     let mut options = Options {
-        output: None,
         workers: 1,
         penalty: meter_tree::DEFAULT_SWITCH_PENALTY,
         baseline: meter_tree::DEFAULT_SHIFTING_BASELINE,
@@ -60,9 +56,6 @@ fn arguments() -> Result<(Options, Vec<PathBuf>)> {
             Some("-h" | "--help") => {
                 println!("{USAGE}");
                 process::exit(0);
-            }
-            Some("-o" | "--output") => {
-                options.output = Some(args.next().context("missing output path")?.into())
             }
             Some("-w" | "--workers") => options.workers = number()?.parse()?,
             Some("--switch-penalty") => options.penalty = number()?.parse()?,
@@ -218,50 +211,22 @@ fn main() -> Result<()> {
     let (options, inputs) = arguments()?;
     let single = inputs.len() == 1 && inputs[0].is_file();
     let files = collect_inputs(inputs)?;
-    let write = |out: &mut dyn Write| -> Result<()> {
-        let mut writer = BufWriter::new(out);
-        if options.compact {
-            run(
-                &mut serde_json::Serializer::new(&mut writer),
-                &files,
-                single,
-                &options,
-            )?;
-        } else {
-            run(
-                &mut serde_json::Serializer::pretty(&mut writer),
-                &files,
-                single,
-                &options,
-            )?;
-        }
-        writeln!(writer)?;
-        Ok(writer.flush()?)
-    };
-    if let Some(target) = &options.output {
-        let permissions = if target.try_exists()? {
-            let output = target.canonicalize()?;
-            for path in &files {
-                ensure!(
-                    path.canonicalize()? != output,
-                    "output would overwrite input: {}",
-                    path.display()
-                );
-            }
-            Some(fs::metadata(target)?.permissions())
-        } else {
-            None
-        };
-        // Replace only after every track has been analyzed and the JSON flushed.
-        let mut pending =
-            NamedTempFile::new_in(target.parent().context("missing output directory")?)?;
-        write(&mut pending)?;
-        if let Some(permissions) = permissions {
-            pending.as_file().set_permissions(permissions)?;
-        }
-        pending.persist(target)?;
-        Ok(())
+    let mut writer = BufWriter::new(io::stdout().lock());
+    if options.compact {
+        run(
+            &mut serde_json::Serializer::new(&mut writer),
+            &files,
+            single,
+            &options,
+        )?;
     } else {
-        write(&mut io::stdout().lock())
+        run(
+            &mut serde_json::Serializer::pretty(&mut writer),
+            &files,
+            single,
+            &options,
+        )?;
     }
+    writeln!(writer)?;
+    Ok(writer.flush()?)
 }
