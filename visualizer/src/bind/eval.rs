@@ -1090,6 +1090,8 @@ impl Evaluator {
                 wrap,
             } => {
                 let offset = env.num(*offset);
+                let every = env.num(*every).max(1e-6);
+                let mut held = false;
                 let value = if !*bars {
                     reading.value + offset
                 } else if matches!(source, Src::Source(s) if matches!(s.name, "clock" | "beat"))
@@ -1097,25 +1099,26 @@ impl Evaluator {
                 {
                     let mul = self.multiplier(music, env);
                     let delta = f64::from(env.num(self.add)) + f64::from(offset);
-                    if mul == 1.0 && delta == 0.0 {
-                        music.bar_clock()
-                    } else if let Some((chart, beat)) = env.chart.zip(music.action_clock) {
-                        // Apply both scale and displacement in action units
-                        // before looking up a possibly different meter.
-                        let scaled = beat * f64::from(mul);
-                        let mut shifted = scaled + delta;
-                        // A held action must not round onto the next downbeat.
-                        if shifted - delta > scaled {
-                            shifted = shifted.next_down();
+                    if let Some((chart, beat)) = env.chart.zip(music.action_clock) {
+                        // During a rest the chart holds just below the next action.
+                        // Carry that open endpoint through the conversion: rounding
+                        // the action or the bar first can advance a fractional step.
+                        held = mul > 0.0 && beat == beat.ceil().next_down();
+                        if !held && mul == 1.0 && delta == 0.0 {
+                            music.bar_clock()
+                        } else {
+                            let action = if held { beat.ceil() } else { beat };
+                            let shifted = action * f64::from(mul) + delta;
+                            chart.bar_at_beat(shifted).unwrap_or_default() as f32
                         }
-                        chart.bar_at_beat(shifted).unwrap_or_default() as f32
                     } else {
                         music.bar_clock() * mul + delta as f32 / music.meter.max(1.0)
                     }
                 } else {
                     (reading.value + offset) / music.meter.max(1.0)
                 };
-                let t = value.max(0.0) / env.num(*every).max(1e-6);
+                let t = value.max(0.0) / every;
+                let t = if held && t > 0.0 { t.next_down() } else { t };
                 let counted = match ease {
                     Ease::None => t.floor(),
                     _ => ease.apply(t, power.map(|p| env.num(p))),
@@ -2439,7 +2442,7 @@ mod tests {
         let mut analysis = chart_analyzer::Chart::empty(14.0);
         analysis.meter_tree = Some(timeline);
         let chart = Chart::from_analysis(analysis);
-        let steps = |every, mul: f32, offset, times: [f64; 3]| {
+        let steps = |every: f32, mul: f32, offset, times: [f64; 3]| {
             let bind = bind(&format!(
                 "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = {{ every = {every}, unit = \"bar\", mul = {mul}, offset = {offset} }}"
             ));
@@ -2458,12 +2461,13 @@ mod tests {
                 bindings.tick_with_chart(0.1, &music, &[], 0, Frame::default(), Some(&chart))[0]
             })
         };
-        assert_eq!(steps(4, 1.0, 3, [5.99, 6.0, 7.0]), [0.0, 0.0, 1.0]);
-        assert_eq!(steps(1, 1.0, -3, [5.99, 6.0, 7.0]), [1.0, 1.0, 2.0]);
-        assert_eq!(steps(4, 1.0, 2, [7.49, 7.99, 8.0]), [0.0, 0.0, 1.0]);
-        assert_eq!(steps(1, 0.1, 2, [4.0, 5.5, 6.0]), [1.0, 1.0, 1.0]);
-        assert_eq!(steps(1, 2.0, 0, [7.0, 10.0, 12.0]), [5.0, 6.0, 7.0]);
-        assert_eq!(steps(1, 2.0, 2, [7.49, 7.99, 8.0]), [5.0, 5.0, 6.0]);
+        assert_eq!(steps(4.0, 1.0, 3, [5.99, 6.0, 7.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(steps(1.0, 1.0, -3, [5.99, 6.0, 7.0]), [1.0, 1.0, 2.0]);
+        assert_eq!(steps(4.0, 1.0, 2, [7.49, 7.99, 8.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(steps(1.0, 0.1, 2, [4.0, 5.5, 6.0]), [1.0, 1.0, 1.0]);
+        assert_eq!(steps(1.0, 2.0, 0, [7.0, 10.0, 12.0]), [5.0, 6.0, 7.0]);
+        assert_eq!(steps(1.0, 2.0, 2, [7.49, 7.99, 8.0]), [5.0, 5.0, 6.0]);
+        assert_eq!(steps(0.5, 1.0, 4, [7.49, 7.99, 8.0]), [8.0, 8.0, 9.0]);
     }
 
     #[test]
