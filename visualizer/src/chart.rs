@@ -182,7 +182,7 @@ pub struct ChartState {
     /// outside the analyzed range.
     pub beat: f64,
     pub beat_confidence: f64,
-    /// Strength of the current accent group, zero outside an action; absent on legacy charts.
+    /// Strength of the current accent group, zero outside an action; absent without a timeline.
     pub meter_strength: Option<f64>,
     /// The actual group in this local meter, independent of the time to the next downbeat.
     pub action_pos: Option<u32>,
@@ -245,14 +245,6 @@ pub struct ChartState {
     /// beats go on through it at the last tempo, but there is no beat there to follow, so
     /// scenes are told of none (see [`crate::scene::inputs::music`]).
     pub silent: bool,
-}
-
-impl ChartState {
-    /// Count action starts across free passages, but not when the lab removes the pulse.
-    pub(crate) fn follows_actions(&self) -> bool {
-        self.meter_strength
-            .is_some_and(|strength| self.bpm > 0.0 || strength == 0.0)
-    }
 }
 
 impl Chart {

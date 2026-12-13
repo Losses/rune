@@ -103,7 +103,7 @@ impl HitCounter {
         }
         self.envelope *= (-input.wall_dt / HIT_DECAY).exp();
 
-        let follows_actions = input.chart.is_some_and(ChartState::follows_actions);
+        let follows_actions = input.chart.is_some_and(|c| c.meter_strength.is_some());
         let (onsets, mut strength) = if input.trusted && !follows_actions {
             self.seen = input.chart.map_or([0; 5], |c| c.latest.map(|l| l.count));
             self.above = false;
@@ -145,7 +145,7 @@ impl HitCounter {
             stream => stream - 1,
         };
         let mut streams = [lead, PHRASE_STREAM];
-        let latest = if chart.follows_actions() {
+        let latest = if chart.meter_strength.is_some() {
             &chart.independent_onsets
         } else {
             &chart.latest

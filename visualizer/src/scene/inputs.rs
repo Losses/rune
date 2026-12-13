@@ -393,11 +393,10 @@ pub fn music(
             (rhythm.beat / 4.0, 0.0)
         }
     };
-    // A meter timeline holds its last action index across a free passage.
-    // The trusted rhythm drops to zero there, so counting it would replay
-    // the earlier actions when a beat returns.
+    // Keep the chart position across free passages and while the lab hides
+    // the beat, so returning to the pulse never replays earlier crossings.
     let timeline = chart.filter(|c| c.meter_strength.is_some());
-    let beat = match timeline {
+    let beat = match chart {
         Some(c) => c.beat,
         None if rhythm.bpm > 0.0 => rhythm.beat,
         None => 0.0,
@@ -409,7 +408,7 @@ pub fn music(
     if !trusted {
         m.bpm = 0.0;
     }
-    if let Some(c) = timeline.filter(|c| c.follows_actions()) {
+    if let Some(c) = timeline {
         let crossed = ((1u16 << m.beats) - 1) as u8;
         m.beats -= (crossed & c.silent_actions).count_ones();
         m.bars = m
@@ -633,6 +632,7 @@ mod tests {
 
     #[test]
     fn a_short_rest_counts_each_audible_action_once_before_relocking() {
+        use crate::bind::{Level, forced_chart};
         use chart_analyzer::meter_tree::{MeterAction, MeterTimeline};
         let mut raw = chart_analyzer::Chart::empty(2.1);
         let actions = [(0.0, 1.0), (1.0, 1.02), (1.1, 2.1)]
@@ -653,20 +653,20 @@ mod tests {
             actions,
             ..Default::default()
         });
+        let frame = |state, t, events: &mut EventCounter| {
+            music(
+                &trusted_rhythm(Rhythm::default(), Some(&state)),
+                Some(&state),
+                Levels::default(),
+                (t, true),
+                events,
+                1.0 / 60.0,
+            )
+        };
         let play = |raw, times: [f64; 3]| {
             let chart = crate::chart::Chart::from_analysis(raw);
             let mut events = EventCounter::default();
-            times.map(|t| {
-                let state = chart.at(t);
-                music(
-                    &trusted_rhythm(Rhythm::default(), Some(&state)),
-                    Some(&state),
-                    Levels::default(),
-                    (t, true),
-                    &mut events,
-                    1.0 / 60.0,
-                )
-            })
+            times.map(|t| frame(chart.at(t), t, &mut events))
         };
         let short = [0.99, 1.05, 1.11];
         let [_, rest, next] = play(raw.clone(), short);
@@ -704,9 +704,23 @@ mod tests {
         // A new audible beat with its own onset in the same stream must
         // still leave the free onset visible.
         raw.curves.loudness[100] = 0.05;
-        raw.streams.harmonic.events.push([1.5, 0.9]);
-        let [_, resumed, _] = play(raw, across);
+        raw.streams.harmonic.events.push([1.56, 0.9]);
+        let [_, resumed, _] = play(raw.clone(), across);
         assert_eq!((resumed.beats, resumed.hits), (2, 3));
+
+        // Level B hears both raw onsets, including the one inside the next
+        // action. Restoring A inside that action must not replay its beat.
+        let chart = crate::chart::Chart::from_analysis(raw);
+        let mut events = EventCounter::default();
+        let mut lab = |t, level| {
+            let state = forced_chart(Some(level), Some(chart.at(t))).unwrap();
+            let m = frame(state, t, &mut events);
+            (m.beats, m.bars, m.hits)
+        };
+        lab(0.99, Level::B);
+        assert_eq!(lab(1.4, Level::B), (0, 0, 1));
+        assert_eq!(lab(1.6, Level::B), (0, 0, 1));
+        assert_eq!(lab(1.7, Level::A), (0, 0, 0));
     }
 
     #[test]
