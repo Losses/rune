@@ -1,8 +1,8 @@
 //! The front end, a port of the Python prototype's `front()`: the part of the analysis that
 //! looks only at its own neighbourhood in time, so it is computed once for a whole song and
 //! cut at any point. The spectra, the percussive and harmonic split, the raw onset curves, the
-//! chroma and timbre, the raw energies. Nothing here is scaled against the song or decided
-//! over it, that is `back`.
+//! chroma and timbre, the raw energies. [`FrontBuilder`] leaves song-wide scaling to `back`;
+//! [`MeterBuilder`] keeps just the meter inputs and applies the same scaling at the end.
 //!
 //! The Python holds the whole song's spectrograms; this streams. `FrontBuilder` takes the
 //! samples as they come, keeps only the window the STFT needs, and runs the spectra through the
@@ -459,14 +459,14 @@ impl Hpss {
     }
 
     /// Takes the next frame's spectrum.
-    fn push(&mut self, row: &[f32]) {
+    fn push<const FULL: bool>(&mut self, row: &[f32]) {
         self.s.data.extend_from_slice(row);
-        self.run(false);
+        self.run::<FULL>(false);
     }
 
     /// Makes the blocks that can be made: all the frames when the song is over, else whole
     /// blocks of those with their margin after them.
-    fn run(&mut self, over: bool) {
+    fn run<const FULL: bool>(&mut self, over: bool) {
         loop {
             let have = self.s.end();
             let ready = if over {
@@ -479,13 +479,13 @@ impl Hpss {
                 break;
             }
             let to = self.done + todo.min(self.block);
-            self.make(self.done, to);
+            self.make::<FULL>(self.done, to);
             self.done = to;
         }
     }
 
     /// Frames `from..to` of everything.
-    fn make(&mut self, from: usize, to: usize) {
+    fn make<const FULL: bool>(&mut self, from: usize, to: usize) {
         let bins = self.s.bins;
         // The spectra the medians of these frames read: running off the song's first or last
         // frame is the one place the median reflects, and the chunk ends there too.
@@ -498,8 +498,10 @@ impl Hpss {
             bins,
             &mut self.hpss_scratch,
         );
-        self.hpss_scratch.energy_p.resize(bins, 0.0);
-        self.hpss_scratch.energy_h.resize(bins, 0.0);
+        if FULL {
+            self.hpss_scratch.energy_p.resize(bins, 0.0);
+            self.hpss_scratch.energy_h.resize(bins, 0.0);
+        }
         let hm = &self.hpss_scratch.hm;
         let pm = &self.hpss_scratch.pm;
         let energy_p = &mut self.hpss_scratch.energy_p;
@@ -513,31 +515,40 @@ impl Hpss {
                     pm[i - (from - lo) * bins] * pm[i - (from - lo) * bins],
                 );
                 let mask = h2 / (h2 + p2 + EPS32);
-                let (h, p) = (v * mask, v * (1.0 - mask));
-                (energy_p[b], energy_h[b]) = (p * p, h * h);
+                let p = v * (1.0 - mask);
                 self.l.data.push((COMPRESSION * v).ln_1p());
                 self.lp.data.push((COMPRESSION * p).ln_1p());
-                self.lh.data.push((COMPRESSION * h).ln_1p());
+                if FULL {
+                    let h = v * mask;
+                    (energy_p[b], energy_h[b]) = (p * p, h * h);
+                    self.lh.data.push((COMPRESSION * h).ln_1p());
+                }
             }
-            let [p, h, low, mid, high] = energy_sums(energy_p, energy_h);
-            self.e.p.push(p);
-            self.e.h.push(h);
-            self.e.low.push(low);
-            self.e.mid.push(mid);
-            self.e.high.push(high);
+            if FULL {
+                let [p, h, low, mid, high] = energy_sums(energy_p, energy_h);
+                self.e.p.push(p);
+                self.e.h.push(h);
+                self.e.low.push(low);
+                self.e.mid.push(mid);
+                self.e.high.push(high);
+            }
         }
         let s = &mut self.scratch;
         self.raw_low.push(&self.lp, from, to, s);
         self.raw_mid.push(&self.lp, from, to, s);
         self.raw_high.push(&self.lp, from, to, s);
-        self.raw_harmonic.push(&self.lh, from, to, s);
+        if FULL {
+            self.raw_harmonic.push(&self.lh, from, to, s);
+        }
         self.band_low.push(&self.l, from, to, s);
         self.band_mid.push(&self.l, from, to, s);
         self.band_high.push(&self.l, from, to, s);
         push_spectral_flux(&mut self.flux, &self.l, from, to, &mut s.change);
         let keep = to.saturating_sub(MAX_LAG);
-        for rows in [&mut self.l, &mut self.lp, &mut self.lh] {
-            rows.drop_before(keep);
+        self.l.drop_before(keep);
+        self.lp.drop_before(keep);
+        if FULL {
+            self.lh.drop_before(keep);
         }
         self.s.drop_before(to.saturating_sub(MARGIN));
     }
@@ -553,23 +564,17 @@ pub(crate) fn band_ranges(band_of: &[Option<usize>]) -> [ops::Range<usize>; TIMB
     })
 }
 
-/// The sums of `chroma_timbre` over a coarse frame's spectrum `row`, as numpy makes them (`sum`
-/// of a `float32` row is pairwise in `f32`, of the `float64` products with the frequencies
-/// `f` pairwise in `f64`): the power in all, the power weighted by the bins' frequencies, and
-/// the power in each timbre band.
-pub(crate) fn power_sums_with_scratch(
-    row: &[f32],
+/// Weighted power for the centroid and the power in each timbre band.
+fn timbre_sums(
+    pw: &[f32],
     f: &[f64],
     bands: &[ops::Range<usize>; TIMBRE_BANDS],
-    pw: &mut Vec<f32>,
     weighted: &mut Vec<f64>,
-) -> (f32, f64, [f32; TIMBRE_BANDS]) {
-    pw.clear();
-    pw.extend(row.iter().map(|&v| v * v));
+) -> (f64, [f32; TIMBRE_BANDS]) {
     weighted.clear();
     weighted.extend(pw.iter().zip(f).map(|(&p, &hz)| f64::from(p) * hz));
     let in_band = array::from_fn(|k| pairwise_sum(&pw[bands[k].clone()]));
-    (pairwise_sum(pw), pairwise_sum(weighted), in_band)
+    (pairwise_sum(weighted), in_band)
 }
 
 #[cfg(test)]
@@ -578,9 +583,9 @@ pub(crate) fn power_sums(
     f: &[f64],
     bands: &[ops::Range<usize>; TIMBRE_BANDS],
 ) -> (f32, f64, [f32; TIMBRE_BANDS]) {
-    let mut pw = Vec::with_capacity(row.len());
-    let mut weighted = Vec::with_capacity(row.len());
-    power_sums_with_scratch(row, f, bands, &mut pw, &mut weighted)
+    let pw: Vec<_> = row.iter().map(|&v| v * v).collect();
+    let (weighted, in_band) = timbre_sums(&pw, f, bands, &mut Vec::new());
+    (pairwise_sum(&pw), weighted, in_band)
 }
 
 /// The curves `chroma_timbre` makes per coarse frame.
@@ -595,30 +600,22 @@ pub struct ChromaTimbre {
 /// votes for its pitch class), 12 timbre coefficients (log energy in 24 log-spaced bands, then
 /// a DCT), the loudness (dB) and the centroid (Hz).
 struct ChromaTimbreStage {
-    f: Vec<f64>,
     /// The pitch class of the bins that vote, MIDI number mod 12.
     pitch_class: Vec<Option<usize>>,
-    bands: [ops::Range<usize>; TIMBRE_BANDS],
-    dct: Vec<Vec<f64>>,
+    timbre: Option<Timbre>,
     pw_scratch: Vec<f32>,
-    weighted_scratch: Vec<f64>,
     out: ChromaTimbre,
 }
 
-impl ChromaTimbreStage {
-    fn new() -> ChromaTimbreStage {
-        let f: Vec<f64> = (0..CN / 2 + 1)
-            .map(|i| (i * SR) as f64 / CN as f64)
-            .collect();
-        let pitch_class = f
-            .iter()
-            .map(|&hz| {
-                (CHROMA_RANGE.0..=CHROMA_RANGE.1).contains(&hz).then(|| {
-                    (round_half_even(12.0 * (hz / 440.0).log2() + 69.0) as i64).rem_euclid(12)
-                        as usize
-                })
-            })
-            .collect();
+struct Timbre {
+    f: Vec<f64>,
+    bands: [ops::Range<usize>; TIMBRE_BANDS],
+    dct: Vec<Vec<f64>>,
+    weighted_scratch: Vec<f64>,
+}
+
+impl Timbre {
+    fn new(f: Vec<f64>) -> Self {
         let edges = geomspace(TIMBRE_RANGE.0, TIMBRE_RANGE.1, TIMBRE_BANDS + 1);
         let band_of: Vec<Option<usize>> = f
             .iter()
@@ -631,14 +628,32 @@ impl ChromaTimbreStage {
                     .collect()
             })
             .collect();
-        let bins = f.len();
-        ChromaTimbreStage {
+        Self {
+            weighted_scratch: Vec::with_capacity(f.len()),
             f,
-            pitch_class,
             bands: band_ranges(&band_of),
             dct,
+        }
+    }
+}
+
+impl ChromaTimbreStage {
+    fn new(full: bool) -> ChromaTimbreStage {
+        let bins = CN / 2 + 1;
+        let f: Vec<f64> = (0..bins).map(|i| (i * SR) as f64 / CN as f64).collect();
+        let pitch_class = f
+            .iter()
+            .map(|&hz| {
+                (CHROMA_RANGE.0..=CHROMA_RANGE.1).contains(&hz).then(|| {
+                    (round_half_even(12.0 * (hz / 440.0).log2() + 69.0) as i64).rem_euclid(12)
+                        as usize
+                })
+            })
+            .collect();
+        ChromaTimbreStage {
+            pitch_class,
+            timbre: full.then(|| Timbre::new(f)),
             pw_scratch: Vec::with_capacity(bins),
-            weighted_scratch: Vec::with_capacity(bins),
             out: ChromaTimbre {
                 chroma: Vec::new(),
                 timbre: Vec::new(),
@@ -656,13 +671,12 @@ impl ChromaTimbreStage {
                 chroma[pc] += f64::from((CHROMA_COMPRESSION * (v * v)).ln_1p());
             }
         }
-        let (total, weighted, bands) = power_sums_with_scratch(
-            row,
-            &self.f,
-            &self.bands,
-            &mut self.pw_scratch,
-            &mut self.weighted_scratch,
-        );
+        self.pw_scratch.clear();
+        self.pw_scratch.extend(row.iter().map(|&v| v * v));
+        let total = pairwise_sum(&self.pw_scratch);
+        self.out
+            .loud
+            .push(f64::from(10.0 * (total + LOUD_FLOOR).log10()));
         let chroma = chroma.map(|v| v as f32);
         let norm = chroma
             .iter()
@@ -673,17 +687,23 @@ impl ChromaTimbreStage {
         self.out
             .chroma
             .push(chroma.map(|v| (v / norm as f32) as f64));
+        let Some(timbre) = &mut self.timbre else {
+            return;
+        };
+        let (weighted, bands) = timbre_sums(
+            &self.pw_scratch,
+            &timbre.f,
+            &timbre.bands,
+            &mut timbre.weighted_scratch,
+        );
         let log_bands = bands.map(|v| (v + TIMBRE_FLOOR).ln());
         self.out.timbre.push(array::from_fn(|j| {
             log_bands
                 .iter()
-                .zip(&self.dct[j])
+                .zip(&timbre.dct[j])
                 .map(|(&l, w)| f64::from(l) * w)
                 .sum()
         }));
-        self.out
-            .loud
-            .push(f64::from(10.0 * (total + LOUD_FLOOR).log10()));
         self.out.cent.push(weighted / f64::from(total + EPS32));
     }
 }
@@ -712,30 +732,43 @@ impl FrontBuilder {
     /// A builder that makes `block` frames of the fine spectra at a time (at least 1), which
     /// changes the memory it uses and nothing it returns.
     pub fn with_block(block: usize) -> FrontBuilder {
+        Self::build(block, true)
+    }
+
+    fn build(block: usize, full: bool) -> FrontBuilder {
         FrontBuilder {
             fine: Stft::new(N, HOP),
             coarse: Stft::new(CN, CHOP),
             hpss: Hpss::new(block.max(1)),
-            timbre: ChromaTimbreStage::new(),
+            timbre: ChromaTimbreStage::new(full),
             samples: 0,
         }
     }
 
     /// The next samples of the song: mono, 22050 Hz.
     pub fn push(&mut self, x: &[f32]) {
+        self.ingest::<true>(x);
+    }
+
+    fn ingest<const FULL: bool>(&mut self, x: &[f32]) {
         self.samples += x.len();
-        self.fine.push(x, &mut |row| self.hpss.push(row));
+        self.fine.push(x, &mut |row| self.hpss.push::<FULL>(row));
         self.coarse.push(x, &mut |row| self.timbre.push(row));
     }
 
-    /// The song is over: its `Front`.
-    pub fn finish(mut self) -> Front {
-        self.fine.finish(&mut |row| self.hpss.push(row));
+    fn flush<const FULL: bool>(mut self) -> (Hpss, ChromaTimbre) {
+        self.fine.finish(&mut |row| self.hpss.push::<FULL>(row));
         self.coarse.finish(&mut |row| self.timbre.push(row));
-        self.hpss.run(true);
-        let (h, c) = (self.hpss, self.timbre.out);
+        self.hpss.run::<FULL>(true);
+        (self.hpss, self.timbre.out)
+    }
+
+    /// The song is over: its `Front`.
+    pub fn finish(self) -> Front {
+        let samples = self.samples;
+        let (h, c) = self.flush::<true>();
         Front {
-            samples: self.samples,
+            samples,
             raw_low: h.raw_low.out,
             raw_mid: h.raw_mid.out,
             raw_high: h.raw_high.out,
@@ -753,6 +786,65 @@ impl FrontBuilder {
             share_low: h.e.low,
             share_mid: h.e.mid,
             share_high: h.e.high,
+        }
+    }
+}
+
+/// Curves for tempo and meter, with the onsets scaled over the whole song.
+pub struct MeterInput {
+    /// Length of the audio in samples.
+    pub samples: usize,
+    /// Full-spectrum onset strength at fine frame rate.
+    pub odf: Vec<f64>,
+    /// Low-frequency percussive onsets.
+    pub kick: Vec<f64>,
+    /// Mid-frequency percussive onsets.
+    pub snare: Vec<f64>,
+    /// High-frequency percussive onsets.
+    pub hat: Vec<f64>,
+    /// Spectral flux at fine frame rate.
+    pub flux: Vec<f64>,
+    /// Normalized pitch-class strengths at coarse frame rate.
+    pub chroma: Vec<[f64; 12]>,
+    /// Coarse frame loudness in dB.
+    pub loud: Vec<f64>,
+}
+
+/// Streaming front end for meter analysis, without chart energies, melody or timbre.
+pub struct MeterBuilder(FrontBuilder);
+
+impl MeterBuilder {
+    /// Process `block` fine frames at a time, as in [`FrontBuilder::with_block`].
+    pub fn with_block(block: usize) -> Self {
+        Self(FrontBuilder::build(block, false))
+    }
+
+    /// Append mono samples at 22050 Hz.
+    pub fn push(&mut self, x: &[f32]) {
+        self.0.ingest::<false>(x);
+    }
+
+    /// Finish the spectra and scale the onsets after releasing the block buffers.
+    pub fn finish(self) -> MeterInput {
+        let samples = self.0.samples;
+        let (raw, bands, flux, c) = {
+            let (h, c) = self.0.flush::<false>();
+            let raw = [h.raw_low.out, h.raw_mid.out, h.raw_high.out];
+            let bands = [h.band_low.out, h.band_mid.out, h.band_high.out];
+            (raw, bands, h.flux, c)
+        };
+        let odf = crate::back::band_strength(bands.each_ref().map(Vec::as_slice));
+        drop(bands);
+        let [kick, snare, hat] = raw.map(|v| crate::back::scaled_onset(&v));
+        MeterInput {
+            samples,
+            odf,
+            kick,
+            snare,
+            hat,
+            flux,
+            chroma: c.chroma,
+            loud: c.loud,
         }
     }
 }
@@ -814,6 +906,25 @@ mod tests {
         }
         assert_eq!(a.chroma, b.chroma);
         assert_eq!(a.timbre, b.timbre);
+    }
+
+    #[test]
+    fn meter_curves_match_the_full_chart() {
+        let x = signal(3.0);
+        let chart = front(&x);
+        let mut b = MeterBuilder::with_block(64);
+        x.chunks(4099).for_each(|part| b.push(part));
+        let meter = b.finish();
+        let n = chart.flux.len();
+        let drums = crate::back::odf_streams(&chart, n);
+        assert_eq!(meter.samples, chart.samples);
+        assert_eq!(meter.odf, crate::back::onset_strength(&chart, n));
+        assert_eq!(meter.kick, drums.low);
+        assert_eq!(meter.snare, drums.mid);
+        assert_eq!(meter.hat, drums.high);
+        assert_eq!(meter.flux, chart.flux);
+        assert_eq!(meter.chroma, chart.chroma);
+        assert_eq!(meter.loud, chart.loud);
     }
 
     #[test]

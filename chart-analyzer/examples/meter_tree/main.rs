@@ -16,7 +16,7 @@ use std::{env, process, thread};
 use anyhow::{Context, Result, bail, ensure};
 use chart_analyzer::{
     decode::decode_source_with,
-    front::{FrontBuilder, SR},
+    front::{MeterBuilder, SR},
     np::round_to,
 };
 use serde::ser::{Serialize, SerializeSeq, Serializer};
@@ -147,7 +147,7 @@ fn collect_inputs(inputs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 
 fn analyze(path: &Path, options: &Options) -> Result<Value> {
     let start = Instant::now();
-    let mut front = FrontBuilder::with_block(64);
+    let mut front = MeterBuilder::with_block(64);
     decode_source_with(
         Box::new(File::open(path)?),
         path.extension().and_then(|s| s.to_str()),

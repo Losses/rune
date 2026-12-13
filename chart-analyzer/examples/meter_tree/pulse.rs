@@ -83,15 +83,7 @@ fn evidence(row: &[f64; LAGS], lag: usize) -> f64 {
 
 /// Viterbi path over periods. The global tempo resolves octave ambiguity;
 /// a separate transition cost discourages half-time flips on gradual ramps.
-fn path(scores: &[Scores], activity: &[f64], flux: &[f64]) -> Vec<usize> {
-    let feel = feel(flux);
-    let speed = feel
-        .values
-        .iter()
-        .zip(&feel.act)
-        .map(|(f, a)| f * a)
-        .sum::<f64>()
-        / (feel.act.iter().sum::<f64>() + EPS);
+fn path(scores: &[Scores], activity: &[f64], speed: f64) -> Vec<usize> {
     let bpm: Scores = from_fn(|j| 60.0 * FPS / (FIRST + j) as f64);
     let prior = bpm.map(|b| (-0.5 * (b / 140.0).log2().powi(2)).exp());
     let mut totals = [0.0; PERIODS];
@@ -148,7 +140,17 @@ fn path(scores: &[Scores], activity: &[f64], flux: &[f64]) -> Vec<usize> {
 }
 
 /// Track a beat every half second, retaining only the blended ACF for meter analysis.
-pub(super) fn track(odf: &[f64], flux: &[f64]) -> Pulse {
+pub(super) fn track(odf: &[f64], flux: Vec<f64>) -> Pulse {
+    let feel = feel(&flux);
+    drop(flux);
+    let speed = feel
+        .values
+        .iter()
+        .zip(&feel.act)
+        .map(|(f, a)| f * a)
+        .sum::<f64>()
+        / (feel.act.iter().sum::<f64>() + EPS);
+
     let short = odf.len().min((4.0 * FPS) as usize);
     let long = odf.len().min((8.0 * FPS) as usize);
     let mut fast = autocorrelation(short);
@@ -193,7 +195,7 @@ pub(super) fn track(odf: &[f64], flux: &[f64]) -> Pulse {
                 .collect(),
         );
     }
-    let path = path(&scores, &activity, flux);
+    let path = path(&scores, &activity, speed);
     Pulse {
         periods: path.iter().map(|&j| (FIRST + j) as f64).collect(),
         clarity: path

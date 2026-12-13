@@ -3,8 +3,7 @@
 
 use super::{Point, Pulse, form, pulse};
 use chart_analyzer::{
-    back::{odf_streams, onset_strength},
-    front::{CFPS, EPS, FPS, Front, SR},
+    front::{CFPS, EPS, FPS, MeterInput, SR},
     ndimage::uniform_filter1d,
     np::{argmax, interp, median, percentile, round_to, searchsorted, std},
 };
@@ -115,30 +114,19 @@ fn dot(a: &[f64; 12], b: &[f64; 12]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn features(mut front: Front) -> (Pulse, Vec<Point>, Vec<bool>) {
-    // The chart also includes timbre and energy features not needed for meter.
-    front.timbre = Vec::new();
-    front.cent = Vec::new();
-    front.energy_p = Vec::new();
-    front.energy_h = Vec::new();
-    front.share_low = Vec::new();
-    front.share_mid = Vec::new();
-    front.share_high = Vec::new();
-    let n = front.flux.len();
-    let odf = onset_strength(&front, n);
-    front.band_low = Vec::new();
-    front.band_mid = Vec::new();
-    front.band_high = Vec::new();
-    let drums = odf_streams(&front, n);
-    drop(drums.harmonic);
-    let (chroma, loud, flux) = {
-        // Move only curves still in use so the rest of the front end is
-        // dropped before allocating the tempo windows.
-        let curves = front;
-        (curves.chroma, curves.loud, curves.flux)
-    };
-    let pulse = pulse::track(&odf, &flux);
-    drop(flux);
+fn features(front: MeterInput) -> (Pulse, Vec<Point>, Vec<bool>) {
+    let MeterInput {
+        odf,
+        kick,
+        snare,
+        hat,
+        flux,
+        chroma,
+        loud,
+        ..
+    } = front;
+    let n = odf.len();
+    let pulse = pulse::track(&odf, flux);
     let (frames, triple) = grid(&odf, &pulse);
     let top = percentile(&loud, 99.0);
     let floor = percentile(&loud, 5.0).max(top - 40.0);
@@ -152,9 +140,9 @@ fn features(mut front: Front) -> (Pulse, Vec<Point>, Vec<bool>) {
             let near = |v: &[f64]| v[i - 1..(i + 2).min(n)].iter().copied().fold(0.0, f64::max);
             Point {
                 t,
-                kick: near(&drums.low),
-                snare: near(&drums.mid),
-                hat: near(&drums.high),
+                kick: near(&kick),
+                snare: near(&snare),
+                hat: near(&hat),
                 odf: near(&odf),
                 hchg: 0.0,
                 loud: level,
@@ -491,7 +479,7 @@ fn tempo(points: &[Point], slots: f64, periods: &[f64]) -> (f64, f64, f64, &'sta
 /// Track pulse and meter, keeping only grid features and window correlations
 /// after the streamed front end has supplied the onset curves.
 pub(super) fn analyze(
-    front: Front,
+    front: MeterInput,
     switch_penalty: f64,
     shifting_baseline: f64,
     include_curve: bool,
@@ -618,7 +606,7 @@ pub(super) fn analyze(
 
 #[test]
 fn changing_bars_on_both_sides_of_a_steady_groove() {
-    use chart_analyzer::front::front;
+    use chart_analyzer::front::MeterBuilder;
     // A bass drum on each downbeat, snare on the third eighth and a hat
     // marking each subdivision. The two irregular phrases surround 4/4.
     let mixed = [5, 7, 9, 5, 11, 7, 5, 8, 9, 5, 7, 11];
@@ -637,7 +625,9 @@ fn changing_bars_on_both_sides_of_a_steady_groove() {
             }));
         }
     }
-    let (_, segments) = analyze(front(&audio), 3.6, 0.13, false);
+    let mut front = MeterBuilder::with_block(64);
+    front.push(&audio);
+    let (_, segments) = analyze(front.finish(), 3.6, 0.13, false);
     let at = |t| {
         segments
             .iter()
