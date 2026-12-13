@@ -402,13 +402,26 @@ def verify_fp16_student_parity(
     *,
     atol: float = 2e-3,
 ) -> tuple[float, bool]:
-    """Verify FP16 RNST0001 output finiteness, unit-norm embeddings, and `< atol` diff vs FP32."""
+    """Verify FP16 RNST0001 output finiteness, unit-norm embeddings, and `< atol` diff vs FP32.
+
+    Checks all prediction heads including tones, calibrated channel probabilities,
+    all tag logits (mood/genre/instrument/vocal heads), and L2-normalized embeddings.
+    """
     x = np.asarray(sample_features, dtype=np.float32)
     m32, _ = load_student_bin(fp32_bin_path, verify_checksum=True)
     m16, _ = load_student_bin(fp16_bin_path, verify_checksum=True)
     o32 = m32.predict(x)
     o16 = m16.predict(x)
-    if not _all_finite(o32.tones, o32.channel_probs, o32.embedding, o16.tones, o16.channel_probs, o16.embedding):
+    if not _all_finite(
+        o32.tones,
+        o32.channel_probs,
+        o32.all_tag_logits,
+        o32.embedding,
+        o16.tones,
+        o16.channel_probs,
+        o16.all_tag_logits,
+        o16.embedding,
+    ):
         return float("nan"), False
     norms = np.linalg.norm(o16.embedding, axis=-1)
     if not bool(np.all(np.abs(norms - 1.0) < 1e-3)):
@@ -416,6 +429,7 @@ def verify_fp16_student_parity(
     diff = max(
         float(np.max(np.abs(o32.tones - o16.tones))),
         float(np.max(np.abs(o32.channel_probs - o16.channel_probs))),
+        float(np.max(np.abs(o32.all_tag_logits - o16.all_tag_logits))),
         float(np.max(np.abs(o32.embedding - o16.embedding))),
     )
     return diff, bool(np.isfinite(diff) and diff < atol)

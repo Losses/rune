@@ -9,7 +9,11 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-from .eval import evaluate_knn_retrieval, evaluate_multitask_predictions
+from .eval import (
+    evaluate_knn_retrieval,
+    evaluate_multitask_predictions,
+    validate_evaluation_metrics,
+)
 from .schema import (
     CHANNEL_SLUGS,
     TONE_AXES,
@@ -52,6 +56,7 @@ __all__ = [
     "build_train_vocab",
     "evaluate_knn_retrieval",
     "evaluate_multitask_predictions",
+    "validate_evaluation_metrics",
     "load_feature_matrix",
     "load_manifest",
     "verify_disjoint_splits",

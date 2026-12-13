@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -20,7 +21,11 @@ from .distill import (
     train_student_distillation,
     train_teacher_probe,
 )
-from .eval import evaluate_knn_retrieval, evaluate_multitask_predictions
+from .eval import (
+    evaluate_knn_retrieval,
+    evaluate_multitask_predictions,
+    validate_evaluation_metrics,
+)
 from .export import (
     export_projector_bin,
     export_projector_onnx,
@@ -32,6 +37,53 @@ from .export import (
 )
 from .model import load_distillation_targets, save_distillation_targets
 from .schema import CHANNEL_SLUGS, TONE_AXES, VocabManifest, load_feature_matrix, load_manifest
+
+
+def sanitize_json_value(obj: Any) -> Any:
+    """Recursively convert non-finite floats (NaN/+Inf/-Inf) to None for strict JSON."""
+    if isinstance(obj, dict):
+        return {k: sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_json_value(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return sanitize_json_value(obj.tolist())
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (float, np.floating)):
+        fv = float(obj)
+        return None if not math.isfinite(fv) else fv
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    return obj
+
+
+def dumps_strict_json(obj: Any, *, indent: int = 2) -> str:
+    """Serialize to RFC 8259 compliant JSON with non-finite floats sanitized to null."""
+    return json.dumps(sanitize_json_value(obj), indent=indent, allow_nan=False)
+
+
+def _prepare_eval_features(
+    feats: np.ndarray,
+    model_input_mean: np.ndarray,
+    *,
+    eval_dim: int | None = None,
+) -> tuple[np.ndarray, int]:
+    """Prepare evaluation features for `model_input_dim`, mean-padding tail dims (e.g. 61-D -> 285-D)."""
+    model_dim = int(model_input_mean.shape[0])
+    feat_dim = int(feats.shape[1])
+    active_dim = feat_dim if eval_dim is None else int(eval_dim)
+    if active_dim <= 0 or active_dim > feat_dim:
+        raise ValueError(f"eval_dim={active_dim} must be in [1, {feat_dim}]")
+    if active_dim > model_dim:
+        raise ValueError(f"Feature dimension {active_dim} exceeds model input_dim={model_dim}")
+    if active_dim == model_dim and feat_dim == model_dim:
+        return feats, active_dim
+    padded = np.broadcast_to(
+        np.asarray(model_input_mean, dtype=np.float32),
+        (feats.shape[0], model_dim),
+    ).copy()
+    padded[:, :active_dim] = feats[:, :active_dim]
+    return padded, active_dim
 
 
 def _load_array(path: Path, key: str = "embeddings") -> np.ndarray:
@@ -143,7 +195,7 @@ def run_synthetic_smoke(out_dir: Path) -> dict[str, Any]:
         "test_metrics": metrics,
         "test_knn": knn,
     }
-    (out_dir / "smoke_report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "smoke_report.json").write_text(dumps_strict_json(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
 
@@ -178,13 +230,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_p.add_argument("--out-dir", type=Path, required=True)
     p_p.add_argument("--epochs", type=int, default=80)
 
-    p_e = sub.add_parser("evaluate", help="Evaluate an exported RNST0001 student on test split")
+    p_e = sub.add_parser("evaluate", help="Evaluate an exported RNST0001 student on test/val/train split")
     p_e.add_argument("--manifest", type=Path, required=True)
     p_e.add_argument("--features", type=Path, required=True)
     p_e.add_argument("--input-dim", type=int, default=285)
+    p_e.add_argument(
+        "--eval-dim",
+        type=int,
+        default=None,
+        help="Optional active prefix dim (e.g. 61 on a 285-D feature file); remaining dims are mean-padded.",
+    )
     p_e.add_argument("--model-bin", type=Path, required=True)
     p_e.add_argument("--vocab", type=Path, default=None)
+    p_e.add_argument("--split", choices=("test", "val", "train"), default="test")
+    p_e.add_argument("--k-values", type=int, nargs="+", default=[5, 10])
     p_e.add_argument("--out-json", type=Path, required=True)
+    p_e.add_argument(
+        "--allow-invalid",
+        action="store_true",
+        help="Return exit code 0 even if validity check flags zero-valid-sample or zero-valid-class metrics.",
+    )
 
     p_x = sub.add_parser("export", help="Re-export a saved PyTorch student checkpoint to RNST0001 + ONNX")
     p_x.add_argument("--checkpoint", type=Path, required=True)
@@ -196,7 +261,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.synthetic_smoke:
         summary = run_synthetic_smoke(args.out_dir)
-        print(json.dumps(summary, indent=2))
+        print(dumps_strict_json(summary, indent=2))
         return 0
 
     if args.command == "train-teacher":
@@ -209,8 +274,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         torch.save(model.state_dict(), args.out_dir / "teacher_probe.pt")
         save_distillation_targets(args.out_dir / "teacher_kd_targets.safetensors", kd)
         ds.vocab.save_json(args.out_dir / "vocab.json")
-        (args.out_dir / "teacher_report.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(info, indent=2))
+        (args.out_dir / "teacher_report.json").write_text(dumps_strict_json(info, indent=2) + "\n", encoding="utf-8")
+        print(dumps_strict_json(info, indent=2))
         return 0
 
     if args.command == "train-student":
@@ -237,8 +302,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "fp16_max_diff": fp16_diff,
             "fp16_passed": fp16_ok,
         }
-        (args.out_dir / "student_report.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(out, indent=2))
+        (args.out_dir / "student_report.json").write_text(dumps_strict_json(out, indent=2) + "\n", encoding="utf-8")
+        print(dumps_strict_json(out, indent=2))
         if not par.passed or not fp16_ok:
             return 1
         return 0
@@ -252,8 +317,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = export_projector_bin(proj, args.out_dir / "semantic_tone_projector.bin", dtype="float32")
         export_projector_onnx(proj, args.out_dir / "semantic_tone_projector.onnx")
         out = {**info, "bin_mb": res.size_mb, "sha256": res.sha256}
-        (args.out_dir / "projector_report.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(out, indent=2))
+        (args.out_dir / "projector_report.json").write_text(dumps_strict_json(out, indent=2) + "\n", encoding="utf-8")
+        print(dumps_strict_json(out, indent=2))
         return 0
 
     if args.command == "evaluate":
@@ -270,23 +335,56 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         vocab = VocabManifest.load_json(vocab_path)
         ds = load_manifest(args.manifest, vocab=vocab)
+        split_map = {"test": ds.test_idx, "val": ds.val_idx, "train": ds.train_idx}
+        split_idx = split_map[args.split]
+        if split_idx.size == 0:
+            raise ValueError(f"Manifest {args.split} split is empty.")
         feats = load_feature_matrix(args.features, num_rows=len(ds.track_ids), input_dim=args.input_dim)
         stu, _ = load_student_bin(args.model_bin, verify_checksum=True)
-        pred = stu.predict(feats[ds.test_idx])
-        metrics = evaluate_multitask_predictions(
+        eval_feats, active_dim = _prepare_eval_features(
+            feats[split_idx],
+            stu.t["input_mean"],
+            eval_dim=args.eval_dim,
+        )
+        pred = stu.predict(eval_feats)
+        multitask = evaluate_multitask_predictions(
             tones_pred=pred.tones,
             channel_probs=pred.channel_probs,
             tag_logits=pred.all_tag_logits,
-            tone_true=ds.tone_y[ds.test_idx],
-            tone_mask=ds.tone_mask[ds.test_idx],
-            channel_true=ds.channel_y[ds.test_idx],
-            channel_mask=ds.channel_mask[ds.test_idx],
-            tag_true=ds.tag_y[ds.test_idx],
-            tag_mask=ds.tag_mask[ds.test_idx],
+            tone_true=ds.tone_y[split_idx],
+            tone_mask=ds.tone_mask[split_idx],
+            channel_true=ds.channel_y[split_idx],
+            channel_mask=ds.channel_mask[split_idx],
+            tag_true=ds.tag_y[split_idx],
+            tag_mask=ds.tag_mask[split_idx],
         )
+        rel_sets = [set(ds.genre_rows[int(i)] + ds.channel_rows[int(i)]) for i in split_idx]
+        prim_ch = [ds.channel_rows[int(i)][0] if ds.channel_rows[int(i)] else None for i in split_idx]
+        k_vals = tuple(int(k) for k in args.k_values)
+        knn = evaluate_knn_retrieval(pred.embedding, rel_sets, primary_channels=prim_ch, k_values=k_vals)
+        validity = validate_evaluation_metrics(multitask, knn)
+        report: dict[str, Any] = {
+            **multitask,
+            "knn_retrieval": knn,
+            "validity": validity,
+            "evaluation_valid": validity["valid"],
+            "evaluation_status": validity["status"],
+            "evaluation_meta": {
+                "split": args.split,
+                "num_samples": int(split_idx.size),
+                "model_input_dim": int(stu.input_dim),
+                "feature_input_dim": int(args.input_dim),
+                "active_input_dim": int(active_dim),
+                "vocab_fingerprint": vocab.fingerprint(),
+                "k_values": list(k_vals),
+            },
+        }
+        serialized = dumps_strict_json(report, indent=2)
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(metrics, indent=2))
+        args.out_json.write_text(serialized + "\n", encoding="utf-8")
+        print(serialized)
+        if not validity["valid"] and not args.allow_invalid:
+            return 1
         return 0
 
     if args.command == "export":
@@ -298,7 +396,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         b32 = export_student_bin(m, args.out_dir / "semantic_tone_student_fp32.bin", dtype="float32")
         b16 = export_student_bin(m, args.out_dir / "semantic_tone_student_fp16.bin", dtype="float16")
         export_student_onnx(m, args.out_dir / "semantic_tone_student.onnx")
-        print(json.dumps({"fp32_mb": b32.size_mb, "fp16_mb": b16.size_mb}, indent=2))
+        print(dumps_strict_json({"fp32_mb": b32.size_mb, "fp16_mb": b16.size_mb}, indent=2))
         return 0
 
     parser.print_help()
