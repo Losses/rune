@@ -18,6 +18,8 @@ use std::ops::Range;
 
 const FREE: usize = 0;
 const SHIFTING: usize = 1;
+const MIN_SPAN: usize = 10;
+const AUDIBLE: f64 = 0.12;
 // Candidate periods in grid slots, including multi-bar phrases.
 const MODELS: [usize; 29] = [
     FREE, SHIFTING, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
@@ -66,7 +68,7 @@ fn triplets(pulse: &Pulse, odf: &[f64]) -> Vec<bool> {
 
 // One continuous path across changes of subdivision, with a log penalty
 // around the local slot period. Return frame indices and their grid type.
-fn grid(odf: &[f64], pulse: &Pulse, audible: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<bool>) {
+fn grid(odf: &[f64], pulse: &Pulse, starts_audibly: bool) -> (Vec<usize>, Vec<bool>) {
     let triple = triplets(pulse, odf);
     let middle: Vec<_> = pulse
         .times
@@ -112,16 +114,10 @@ fn grid(odf: &[f64], pulse: &Pulse, audible: impl Fn(usize) -> bool) -> (Vec<usi
     }
     // Flux cannot measure an attack at frame zero. Recover the missing slot
     // only when the grid lands there (to one frame) and the song starts audibly.
-    if frames.len() > 1 && i.abs_diff(period(i).round_ties_even() as usize) <= 1 && audible(0) {
+    if frames.len() > 1 && i.abs_diff(period(i).round_ties_even() as usize) <= 1 && starts_audibly {
         frames.push(0);
     }
     frames.reverse();
-    // A projected slot in the last, incomplete hop is not another attack
-    // if the recording has already fallen silent.
-    let last = odf.len() - 1;
-    if frames.len() > 1 && frames.last() == Some(&last) && !audible(last) {
-        frames.pop();
-    }
     let kinds = frames.iter().copied().map(ternary).collect();
     (frames, kinds)
 }
@@ -151,7 +147,16 @@ fn features(
     let floor = percentile(loud, 5.0).max(top - 40.0);
     let coarse = |frame: usize| ((frame as f64 / FPS * CFPS).ceil() as usize).min(loud.len() - 1);
     let level = |c: usize| ((loud[c] - floor) / (top - floor + EPS)).clamp(0.0, 1.0);
-    let (frames, triple) = grid(odf, &pulse, |i| level(coarse(i)) >= 0.12);
+    let (mut frames, mut triple) = grid(odf, &pulse, level(0) >= AUDIBLE);
+    // Keep long silent tails on the grid for FREE. Shorter tails cannot form
+    // their own segment, and their projected slots would bias the last bar.
+    if let Some(last) = (0..loud.len()).rfind(|&c| level(c) >= AUDIBLE) {
+        let keep = frames.partition_point(|&frame| coarse(frame) <= last);
+        if keep > 0 && frames.len() - keep < MIN_SPAN {
+            frames.truncate(keep);
+            triple.truncate(keep);
+        }
+    }
     let mut pts: Vec<_> = frames
         .into_iter()
         .map(|frame| {
@@ -171,7 +176,7 @@ fn features(
                 hchg: 0.0,
                 loud: level,
                 chroma: chroma[c],
-                pulsed: level >= 0.12 && clarity >= 0.17,
+                pulsed: level >= AUDIBLE && clarity >= 0.17,
                 confidence: clarity.clamp(0.0, 1.0),
             }
         })
@@ -341,7 +346,7 @@ struct Segment {
 fn partition(points: &[Point], sim: &Similarity, penalty: f64, baseline: f64) -> Vec<Segment> {
     let n = points.len();
     let step = if n <= 1500 { 2 } else { 4 };
-    let min_span = (10 / step).min(n.div_ceil(step));
+    let min_span = (MIN_SPAN / step).min(n.div_ceil(step));
     let max_span = (200 / step).max(55);
     let cuts: Vec<_> = (0..n).step_by(step).chain([n]).collect();
     let mut count = vec![0; n + 1];
@@ -753,13 +758,18 @@ fn drum_pattern(lengths: impl IntoIterator<Item = usize>, snares: &[usize]) -> V
 
 #[test]
 fn audible_start_and_silent_tail_do_not_shift_the_bar_count() {
-    let audio = drum_pattern([8; 7], &[2, 6]);
-    let timeline = crate::analyze(&audio).meter_tree.unwrap();
-    let first = timeline.actions.first().unwrap();
-    let last = timeline.actions.last().unwrap();
-    assert_eq!((first.t, first.bar, first.pos), (0.0, 0, 0));
-    assert_eq!((last.bar, last.pos), (6, 3));
-    assert_eq!(timeline.actions.len(), 28);
+    let mut audio = drum_pattern([8; 7], &[2, 6]);
+    let len = audio.len();
+    // One extra sample can open a new spectral frame at the silent end.
+    for tail in [0, 99, 100, SR / 5] {
+        audio.resize(len + tail, 0.0);
+        let timeline = crate::analyze(&audio).meter_tree.unwrap();
+        let first = timeline.actions.first().unwrap();
+        let last = timeline.actions.last().unwrap();
+        assert_eq!((first.t, first.bar, first.pos), (0.0, 0, 0));
+        assert_eq!((last.bar, last.pos), (6, 3));
+        assert_eq!(timeline.actions.len(), 28);
+    }
 }
 
 #[test]

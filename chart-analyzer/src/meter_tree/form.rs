@@ -332,15 +332,17 @@ pub(super) fn describe(
         format!("{}/4", length / 2)
     };
 
-    // Fold the complete phrase before subdividing it, so accents may vary
-    // between bars even when their underlying length stays the same.
+    // Frame zero has no preceding spectrum for measuring an onset. Keep its
+    // position on the grid, but infer its accent from later cycles.
+    let first_measured = usize::from(points[0].t == 0.0);
     let fold = |feature: fn(&Point) -> f64| {
         let mut profile = vec![0.0; cycle];
-        for (i, p) in points.iter().enumerate() {
+        for (i, p) in points.iter().enumerate().skip(first_measured) {
             profile[i % cycle] += feature(p);
         }
         for (i, v) in profile.iter_mut().enumerate() {
-            *v /= (points.len() - i).div_ceil(cycle) as f64;
+            let count = (points.len() - i).div_ceil(cycle) - usize::from(i < first_measured);
+            *v /= count as f64;
         }
         profile
     };
