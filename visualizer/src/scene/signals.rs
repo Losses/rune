@@ -103,10 +103,8 @@ impl HitCounter {
         }
         self.envelope *= (-input.wall_dt / HIT_DECAY).exp();
 
-        // Silence can drop trust after an audible attack. While its action
-        // still runs, the accompanying onsets belong to that beat.
-        let active_beat = input.beats > 0 && input.chart.is_some_and(|c| c.bpm > 0.0);
-        let (onsets, mut strength) = if input.trusted || active_beat {
+        let follows_actions = input.chart.is_some_and(ChartState::follows_actions);
+        let (onsets, mut strength) = if input.trusted && !follows_actions {
             self.seen = input.chart.map_or([0; 5], |c| c.latest.map(|l| l.count));
             self.above = false;
             (0, 0.0)
@@ -117,8 +115,7 @@ impl HitCounter {
             self.seen = [0; 5];
             self.live_onset(input.rhythm, input.song_time, steady)
         };
-        // A slow frame can include several groups followed by an independent
-        // onset after the pulse has stopped. Preserve both and the loudest hit.
+        // A slow frame can include both measured groups and a free passage.
         if input.beats > 0 {
             let beat = if input.downbeat {
                 1.0
@@ -148,13 +145,17 @@ impl HitCounter {
             stream => stream - 1,
         };
         let mut streams = [lead, PHRASE_STREAM];
-        streams.sort_unstable_by(|&a, &b| chart.latest[a].time.total_cmp(&chart.latest[b].time));
+        let latest = if chart.follows_actions() {
+            &chart.independent_onsets
+        } else {
+            &chart.latest
+        };
+        streams.sort_unstable_by(|&a, &b| latest[a].time.total_cmp(&latest[b].time));
         let (mut hits, mut strength) = (0, 0.0f64);
         for i in streams {
-            let onset = chart.latest[i];
+            let onset = latest[i];
             if steady
                 && onset.count > self.seen[i]
-                && onset.time >= chart.unpulsed_since
                 && onset.strength >= CHART_HIT_MIN
                 && onset.time - self.last_hit >= HIT_GAP
             {

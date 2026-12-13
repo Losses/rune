@@ -192,8 +192,8 @@ pub struct ChartState {
     pub silent_actions: u8,
     /// Which of the muted actions also started a bar.
     pub silent_downbeats: u8,
-    /// Start of the current unpulsed passage, or zero before any pulse.
-    pub unpulsed_since: f64,
+    /// Latest onsets in the frame window not covered by an audible action.
+    pub independent_onsets: [LatestOnset; 5],
     /// Seconds until the last four actions of this section, counted back from its end.
     pub burst_in: [Option<f32>; 4],
     /// Bars since the first, with the phase within the bar as the fraction.
@@ -245,6 +245,14 @@ pub struct ChartState {
     /// beats go on through it at the last tempo, but there is no beat there to follow, so
     /// scenes are told of none (see [`crate::scene::inputs::music`]).
     pub silent: bool,
+}
+
+impl ChartState {
+    /// Count action starts across free passages, but not when the lab removes the pulse.
+    pub(crate) fn follows_actions(&self) -> bool {
+        self.meter_strength
+            .is_some_and(|strength| self.bpm > 0.0 || strength == 0.0)
+    }
 }
 
 impl Chart {
@@ -491,8 +499,12 @@ impl Chart {
     /// The chart at song time `t` (seconds).
     pub fn at(&self, t: f64) -> ChartState {
         let mut state = ChartState::default();
+        for (i, events) in self.streams.iter().enumerate() {
+            state.events[i] = envelope(events, t, EVENT_DECAY[i]);
+            state.latest[i] = latest_onset(events, t);
+        }
         if let Some(tree) = &self.meter_tree {
-            meter_at(tree, &self.curves, t, &mut state);
+            meter_at(tree, self, t, &mut state);
             state.bar = self.bar_at_beat(state.beat).unwrap();
         } else {
             state.beats_per_bar = self.beats_per_bar;
@@ -500,10 +512,6 @@ impl Chart {
             self.beats_at(t, &mut state);
         }
         self.section_at(t, &mut state);
-        for (i, events) in self.streams.iter().enumerate() {
-            state.events[i] = envelope(events, t, EVENT_DECAY[i]);
-            state.latest[i] = latest_onset(events, t);
-        }
         if let Some(lead) = span_at(&self.lead, t, |l| (l.start, l.end)) {
             state.lead = lead.stream;
             if lead.stream > 0.0 {
@@ -694,10 +702,12 @@ fn validate_meter(tree: &MeterTimeline) -> anyhow::Result<()> {
 
 /// Count only real group starts. During a rest, hold the last indices so the next
 /// group advances the counters once, no matter how long the rest lasted.
-fn meter_at(tree: &MeterTimeline, curves: &Curves, t: f64, state: &mut ChartState) {
+fn meter_at(tree: &MeterTimeline, chart: &Chart, t: f64, state: &mut ChartState) {
+    let curves = &chart.curves;
     let count = tree.actions.partition_point(|a| a.t <= t);
     state.beat = count as f64 - 1.0;
     state.meter_strength = Some(0.0);
+    state.independent_onsets = state.latest;
     let Some(i) = count.checked_sub(1) else {
         return;
     };
@@ -709,7 +719,8 @@ fn meter_at(tree: &MeterTimeline, curves: &Curves, t: f64, state: &mut ChartStat
     for offset in 0..count.min(MAX_ACTIONS_PER_FRAME) {
         let j = i - offset;
         let a = &tree.actions[j];
-        if t - a.t <= ACTION_WINDOW && silent(&curves.loudness, curves.hop, a.t) {
+        let overlaps = t - a.end < ACTION_WINDOW;
+        if overlaps && silent(&curves.loudness, curves.hop, a.t) {
             state.silent_actions |= 1 << offset;
             if a.bar > j.checked_sub(1).map_or(-1, |k| tree.actions[k].bar) {
                 state.silent_downbeats |= 1 << offset;
@@ -717,12 +728,20 @@ fn meter_at(tree: &MeterTimeline, curves: &Curves, t: f64, state: &mut ChartStat
         } else {
             weights[audible] = a.strength as f32;
             audible += 1;
+            // Walk backwards past paired onsets, keeping any earlier onset
+            // in a free passage even when the pulse has already resumed.
+            if overlaps {
+                for (i, onset) in state.independent_onsets.iter_mut().enumerate() {
+                    if onset.count > 0 && (a.t..a.end).contains(&onset.time) {
+                        *onset = latest_onset(&chart.streams[i], a.t.next_down());
+                    }
+                }
+            }
         }
     }
     state.action_weights = Some(weights);
     if t >= action.end {
         state.beat = (count as f64).next_down();
-        state.unpulsed_since = action.end;
         return;
     }
     let phase = (t - action.t) / (action.end - action.t);

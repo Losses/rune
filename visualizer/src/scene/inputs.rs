@@ -409,7 +409,7 @@ pub fn music(
     if !trusted {
         m.bpm = 0.0;
     }
-    if let Some(c) = timeline.filter(|c| c.bpm > 0.0 || c.meter_strength == Some(0.0)) {
+    if let Some(c) = timeline.filter(|c| c.follows_actions()) {
         let crossed = ((1u16 << m.beats) - 1) as u8;
         m.beats -= (crossed & c.silent_actions).count_ones();
         m.bars = m
@@ -653,10 +653,10 @@ mod tests {
             actions,
             ..Default::default()
         });
-        let play = |raw| {
+        let play = |raw, times: [f64; 3]| {
             let chart = crate::chart::Chart::from_analysis(raw);
             let mut events = EventCounter::default();
-            [0.99, 1.05, 1.11].map(|t| {
+            times.map(|t| {
                 let state = chart.at(t);
                 music(
                     &trusted_rhythm(Rhythm::default(), Some(&state)),
@@ -668,27 +668,45 @@ mod tests {
                 )
             })
         };
-        let [_, rest, next] = play(raw.clone());
+        let short = [0.99, 1.05, 1.11];
+        let [_, rest, next] = play(raw.clone(), short);
         assert_eq!((rest.beats, rest.bars, rest.hits), (1, 1, 1));
         assert!((next.clock - 2.01).abs() < 1e-5);
         raw.curves.hop = 0.01;
         raw.curves.loudness = vec![0.0; 120];
-        let [_, muted, _] = play(raw.clone());
+        let [_, muted, _] = play(raw.clone(), short);
         assert_eq!((muted.beats, muted.bars, muted.hits), (0, 0, 0));
         // This sample is inside the attack's one-second window, but
         // outside the frame's window 50 ms later.
         raw.curves.loudness[0] = 0.05;
-        let [_, audible, _] = play(raw.clone());
+        let [_, audible, _] = play(raw.clone(), short);
         assert_eq!((audible.beats, audible.bars, audible.hits), (1, 1, 1));
 
         // The frame can also end in silence while the same action is
         // still running. Its harmonic onset is part of the audible beat.
-        let actions = &mut raw.meter_tree.as_mut().unwrap().actions;
+        let mut held = raw.clone();
+        let actions = &mut held.meter_tree.as_mut().unwrap().actions;
         actions.truncate(2);
         actions[1].end = 1.5;
-        raw.streams.harmonic.events.push([1.0, 0.8]);
-        let [_, held, _] = play(raw);
+        held.streams.harmonic.events.push([1.0, 0.8]);
+        let [_, held, _] = play(held, short);
         assert_eq!((held.beats, held.hits, held.bpm), (1, 1, 0.0));
+
+        // One frame crosses an audible beat, a free onset, then a muted beat.
+        raw.meter_tree.as_mut().unwrap().actions[2].t = 1.5;
+        raw.curves.loudness[0] = 0.0;
+        raw.curves.loudness[25] = 0.05;
+        raw.streams.harmonic.events.push([1.3, 0.8]);
+        let across = [0.99, 1.6, 1.7];
+        let [_, muted, next] = play(raw.clone(), across);
+        assert_eq!((muted.beats, muted.hits, next.hits), (1, 2, 0));
+
+        // A new audible beat with its own onset in the same stream must
+        // still leave the free onset visible.
+        raw.curves.loudness[100] = 0.05;
+        raw.streams.harmonic.events.push([1.5, 0.9]);
+        let [_, resumed, _] = play(raw, across);
+        assert_eq!((resumed.beats, resumed.hits), (2, 3));
     }
 
     #[test]
