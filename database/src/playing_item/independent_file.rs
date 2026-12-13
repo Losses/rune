@@ -15,7 +15,8 @@ use ::metadata::{
     cover_art::extract_cover_art_binary,
     crc::media_crc32,
     describe::{describe_file, get_codec_information_from_node},
-    reader::get_metadata,
+    reader::legacy_tags,
+    taglib::{self, ReadFields},
 };
 use ::playback::player::PlayingItem;
 
@@ -102,41 +103,44 @@ impl PlayingFileMetadataProvider for IndependentFileProcessor {
                         Err(_) => return None,
                     };
 
-                    let metadata: Result<Vec<(String, String)>> =
-                        get_metadata(&fsio, &fs_node, None);
-                    let codec: Result<(u32, f64)> =
-                        get_codec_information_from_node(&fsio, &fs_node);
+                    let snapshot = match taglib::read_file(&fsio, &fs_node.path, ReadFields::Tags) {
+                        Ok(snapshot) => snapshot,
+                        Err(_) => return None,
+                    };
+                    let metadata_vec = legacy_tags(&snapshot.tags, None);
+                    let duration = match (snapshot.sample_rate, snapshot.duration_ms) {
+                        (Some(_), Some(duration_ms)) => duration_ms as f64 / 1000.0,
+                        _ => match get_codec_information_from_node(&fsio, &fs_node) {
+                            Ok((_, duration)) => duration,
+                            Err(_) => return None,
+                        },
+                    };
 
-                    match (metadata, codec) {
-                        (Ok(metadata_vec), Ok((_, duration))) => {
-                            let metadata: HashMap<_, _> = metadata_vec.iter().cloned().collect();
+                    let metadata: HashMap<_, _> = metadata_vec.into_iter().collect();
 
-                            let parsed_disk_number = metadata
-                                .get("disc_number")
-                                .and_then(|s| extract_number(s))
-                                .unwrap_or(0);
+                    let parsed_disk_number = metadata
+                        .get("disc_number")
+                        .and_then(|s| extract_number(s))
+                        .unwrap_or(0);
 
-                            let parsed_track_number = metadata
-                                .get("track_number")
-                                .and_then(|s| extract_number(s))
-                                .unwrap_or(0);
+                    let parsed_track_number = metadata
+                        .get("track_number")
+                        .and_then(|s| extract_number(s))
+                        .unwrap_or(0);
 
-                            let track_number = parsed_disk_number * 1000 + parsed_track_number;
+                    let track_number = parsed_disk_number * 1000 + parsed_track_number;
 
-                            Some(PlayingItemMetadataSummary {
-                                item: playing_item.clone(),
-                                artist: metadata.get("artist").cloned().unwrap_or_default(),
-                                album: metadata.get("album").cloned().unwrap_or_default(),
-                                title: metadata
-                                    .get("track_title")
-                                    .cloned()
-                                    .unwrap_or(fs_node.filename),
-                                track_number,
-                                duration,
-                            })
-                        }
-                        _ => None,
-                    }
+                    Some(PlayingItemMetadataSummary {
+                        item: playing_item.clone(),
+                        artist: metadata.get("artist").cloned().unwrap_or_default(),
+                        album: metadata.get("album").cloned().unwrap_or_default(),
+                        title: metadata
+                            .get("track_title")
+                            .cloned()
+                            .unwrap_or(fs_node.filename),
+                        track_number,
+                        duration,
+                    })
                 })
                 .collect()
         })

@@ -15,8 +15,8 @@ use fsio::FsIo;
 use rayon::prelude::*;
 use sea_orm::sea_query::{Alias, Condition, Expr, Func, OnConflict, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, JoinType,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, FromQueryResult,
+    JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
     TransactionTrait,
 };
 use semantic_tone::{
@@ -871,53 +871,195 @@ pub async fn analyze_library_semantic_tone(
     })
 }
 
-/// Load all current Semantic Tone records honoring the Migration 38 `INNER JOIN media_files` gate.
-pub async fn load_current_semantic_tone_records(
+const SEMANTIC_TONE_QUERY_CHUNK_SIZE: usize = 500;
+
+/// Partial projection of `media_analysis_semantic_tone` omitting `embedding_blob`
+/// when callers only evaluate tones, channels, tags, BPM, or key.
+#[derive(FromQueryResult)]
+struct SemanticToneMetadataRow {
+    file_id: i32,
+    model_sha256: String,
+    bpm: f64,
+    bpm_confidence: f64,
+    feel_hz: f64,
+    key_id: i32,
+    tones_json: String,
+    channels_json: String,
+    tags_json: String,
+}
+
+/// Load current Semantic Tone records honoring the Migration 38 `INNER JOIN media_files` gate,
+/// optionally scoped to `candidate_ids` (chunked by 500) and optionally omitting `embedding_blob`.
+pub async fn load_current_semantic_tone_records_scoped(
     main_db: &MainDbConnection,
+    candidate_ids: Option<&[i32]>,
+    include_embedding: bool,
 ) -> Result<Vec<LoadedSemanticToneRecord>> {
-    let models = media_analysis_semantic_tone::Entity::find()
-        .join(
-            JoinType::InnerJoin,
-            media_analysis_semantic_tone::Relation::MediaFiles.def(),
-        )
-        .filter(current_semantic_tone_condition())
-        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
-        .all(main_db)
-        .await?;
+    if let Some(ids) = candidate_ids
+        && ids.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+
+    if include_embedding {
+        let mut models = Vec::new();
+        match candidate_ids {
+            Some(ids) => {
+                for chunk in ids.chunks(SEMANTIC_TONE_QUERY_CHUNK_SIZE) {
+                    let mut chunk_rows = media_analysis_semantic_tone::Entity::find()
+                        .join(
+                            JoinType::InnerJoin,
+                            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+                        )
+                        .filter(current_semantic_tone_condition())
+                        .filter(
+                            media_analysis_semantic_tone::Column::FileId
+                                .is_in(chunk.iter().copied()),
+                        )
+                        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+                        .all(main_db)
+                        .await?;
+                    models.append(&mut chunk_rows);
+                }
+                if ids.len() > SEMANTIC_TONE_QUERY_CHUNK_SIZE {
+                    models.sort_unstable_by_key(|row| row.file_id);
+                }
+            }
+            None => {
+                models = media_analysis_semantic_tone::Entity::find()
+                    .join(
+                        JoinType::InnerJoin,
+                        media_analysis_semantic_tone::Relation::MediaFiles.def(),
+                    )
+                    .filter(current_semantic_tone_condition())
+                    .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+                    .all(main_db)
+                    .await?;
+            }
+        }
+
+        return tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(models.len());
+            for model in models {
+                let Ok(embedding) = unpack_f32_blob(
+                    &model.embedding_blob,
+                    Some(usize::try_from(model.embedding_dim).unwrap_or(0)),
+                ) else {
+                    continue;
+                };
+                let tones: HashMap<String, f64> =
+                    serde_json::from_str(&model.tones_json).unwrap_or_default();
+                let channels: HashMap<String, f64> =
+                    serde_json::from_str(&model.channels_json).unwrap_or_default();
+                let tags: HashMap<String, f64> =
+                    serde_json::from_str(&model.tags_json).unwrap_or_default();
+
+                out.push(LoadedSemanticToneRecord {
+                    file_id: model.file_id,
+                    model_sha256: model.model_sha256,
+                    bpm: model.bpm,
+                    bpm_confidence: model.bpm_confidence,
+                    feel_hz: model.feel_hz,
+                    key_id: model.key_id,
+                    tones,
+                    channels,
+                    tags,
+                    embedding,
+                });
+            }
+            out
+        })
+        .await
+        .context("Semantic Tone unpack worker panicked");
+    }
+
+    let columns = [
+        media_analysis_semantic_tone::Column::FileId,
+        media_analysis_semantic_tone::Column::ModelSha256,
+        media_analysis_semantic_tone::Column::Bpm,
+        media_analysis_semantic_tone::Column::BpmConfidence,
+        media_analysis_semantic_tone::Column::FeelHz,
+        media_analysis_semantic_tone::Column::KeyId,
+        media_analysis_semantic_tone::Column::TonesJson,
+        media_analysis_semantic_tone::Column::ChannelsJson,
+        media_analysis_semantic_tone::Column::TagsJson,
+    ];
+
+    let mut rows = Vec::new();
+    match candidate_ids {
+        Some(ids) => {
+            for chunk in ids.chunks(SEMANTIC_TONE_QUERY_CHUNK_SIZE) {
+                let mut chunk_rows = media_analysis_semantic_tone::Entity::find()
+                    .join(
+                        JoinType::InnerJoin,
+                        media_analysis_semantic_tone::Relation::MediaFiles.def(),
+                    )
+                    .filter(current_semantic_tone_condition())
+                    .filter(
+                        media_analysis_semantic_tone::Column::FileId.is_in(chunk.iter().copied()),
+                    )
+                    .select_only()
+                    .columns(columns)
+                    .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+                    .into_model::<SemanticToneMetadataRow>()
+                    .all(main_db)
+                    .await?;
+                rows.append(&mut chunk_rows);
+            }
+            if ids.len() > SEMANTIC_TONE_QUERY_CHUNK_SIZE {
+                rows.sort_unstable_by_key(|row| row.file_id);
+            }
+        }
+        None => {
+            rows = media_analysis_semantic_tone::Entity::find()
+                .join(
+                    JoinType::InnerJoin,
+                    media_analysis_semantic_tone::Relation::MediaFiles.def(),
+                )
+                .filter(current_semantic_tone_condition())
+                .select_only()
+                .columns(columns)
+                .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+                .into_model::<SemanticToneMetadataRow>()
+                .all(main_db)
+                .await?;
+        }
+    }
 
     tokio::task::spawn_blocking(move || {
-        let mut out = Vec::with_capacity(models.len());
-        for model in models {
-            let Ok(embedding) = unpack_f32_blob(
-                &model.embedding_blob,
-                Some(usize::try_from(model.embedding_dim).unwrap_or(0)),
-            ) else {
-                continue;
-            };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
             let tones: HashMap<String, f64> =
-                serde_json::from_str(&model.tones_json).unwrap_or_default();
+                serde_json::from_str(&row.tones_json).unwrap_or_default();
             let channels: HashMap<String, f64> =
-                serde_json::from_str(&model.channels_json).unwrap_or_default();
+                serde_json::from_str(&row.channels_json).unwrap_or_default();
             let tags: HashMap<String, f64> =
-                serde_json::from_str(&model.tags_json).unwrap_or_default();
+                serde_json::from_str(&row.tags_json).unwrap_or_default();
 
             out.push(LoadedSemanticToneRecord {
-                file_id: model.file_id,
-                model_sha256: model.model_sha256,
-                bpm: model.bpm,
-                bpm_confidence: model.bpm_confidence,
-                feel_hz: model.feel_hz,
-                key_id: model.key_id,
+                file_id: row.file_id,
+                model_sha256: row.model_sha256,
+                bpm: row.bpm,
+                bpm_confidence: row.bpm_confidence,
+                feel_hz: row.feel_hz,
+                key_id: row.key_id,
                 tones,
                 channels,
                 tags,
-                embedding,
+                embedding: Vec::new(),
             });
         }
         out
     })
     .await
     .context("Semantic Tone unpack worker panicked")
+}
+
+/// Load all current Semantic Tone records honoring the Migration 38 `INNER JOIN media_files` gate.
+pub async fn load_current_semantic_tone_records(
+    main_db: &MainDbConnection,
+) -> Result<Vec<LoadedSemanticToneRecord>> {
+    load_current_semantic_tone_records_scoped(main_db, None, true).await
 }
 
 /// Evaluate a Semantic Tone Tone+Operator DSL expression over all verified tracks, ranked descending.

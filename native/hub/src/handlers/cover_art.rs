@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::time as tokio_time;
 
 use anyhow::{Error, Result};
-use futures::future::join_all;
+use futures::stream::{self, StreamExt};
 
 use ::database::playing_item::dispatcher::PlayingItemActionDispatcher;
 use ::playback::player::RemoteAudioError;
@@ -21,7 +21,9 @@ use crate::{
     messages::*,
     request_error::ExpectedRequestError,
     service::{ServiceBinding, covers::cover_primary_color},
-    utils::{GlobalParams, ParamsExtractor, query_cover_arts, require_library},
+    utils::{
+        COVER_QUERY_CONCURRENCY, GlobalParams, ParamsExtractor, query_cover_arts, require_library,
+    },
 };
 use std::collections;
 
@@ -70,14 +72,18 @@ impl Signal for GetCoverArtIdsByMixQueriesRequest {
                             .iter()
                             .filter_map(|file| file.cover_art_uuid.as_deref())
                             .collect();
-                        let mut cover_art_ids: Vec<i32> = media_cover_art::Entity::find()
-                            .select_only()
-                            .column(Column::Id)
-                            .filter(Column::SourceUuid.is_in(uuids))
-                            .into_tuple()
-                            .all(&*main_db)
-                            .await
-                            .unwrap_or_default();
+                        let mut cover_art_ids: Vec<i32> = if uuids.is_empty() {
+                            Vec::new()
+                        } else {
+                            media_cover_art::Entity::find()
+                                .select_only()
+                                .column(Column::Id)
+                                .filter(Column::SourceUuid.is_in(uuids))
+                                .into_tuple()
+                                .all(&*main_db)
+                                .await
+                                .unwrap_or_default()
+                        };
 
                         cover_art_ids.dedup();
 
@@ -94,9 +100,14 @@ impl Signal for GetCoverArtIdsByMixQueriesRequest {
             }
         });
 
+        let result = stream::iter(files_futures)
+            .buffered(COVER_QUERY_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+
         Ok(Some(GetCoverArtIdsByMixQueriesResponse {
             call_id: None,
-            result: join_all(files_futures).await,
+            result,
         }))
     }
 }

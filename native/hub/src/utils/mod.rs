@@ -3084,6 +3084,8 @@ use crate::service::station_covers::{
     DEFAULT_STATION_COVER_SIZE, StationCoverCache, StationCoverRequest,
 };
 
+pub const COVER_QUERY_CONCURRENCY: usize = 4;
+
 pub struct CollectionCoverOptions<'a> {
     pub bake: bool,
     pub library_id: uuid::Uuid,
@@ -3092,14 +3094,10 @@ pub struct CollectionCoverOptions<'a> {
     pub station_covers: Option<&'a Arc<StationCoverCache>>,
 }
 
-pub async fn inject_cover_art_map(
-    fsio: &FsIo,
-    main_db: &MainDbConnection,
-    recommend_db: Arc<RecommendationDbConnection>,
-    collection: Collection,
-    n: Option<i32>,
-    options: CollectionCoverOptions<'_>,
-) -> Result<Collection> {
+async fn resolve_station_cover(
+    collection: &Collection,
+    options: &CollectionCoverOptions<'_>,
+) -> Result<Option<HashMap<i32, String>>> {
     if collection.collection_type == CollectionType::Mix
         && let Some(cache) = options.station_covers
         && let Some(station_slug) = collection
@@ -3117,29 +3115,47 @@ pub async fn inject_cover_art_map(
             );
             let mut cover_art_map = HashMap::new();
             cover_art_map.insert(0, processed);
-            return Ok(Collection {
-                id: collection.id,
-                name: collection.name,
-                queries: collection.queries,
-                collection_type: collection.collection_type,
-                cover_art_map,
-                readonly: collection.readonly,
-            });
+            return Ok(Some(cover_art_map));
         }
+    }
+    Ok(None)
+}
+
+fn cover_queries_for_collection(collection: &Collection) -> Vec<MixQuery> {
+    if collection.collection_type == CollectionType::Track {
+        if collection.queries.is_empty() {
+            vec![]
+        } else {
+            vec![collection.queries[0].clone()]
+        }
+    } else {
+        collection.queries.clone()
+    }
+}
+
+pub async fn inject_cover_art_map(
+    fsio: &FsIo,
+    main_db: &MainDbConnection,
+    recommend_db: Arc<RecommendationDbConnection>,
+    collection: Collection,
+    n: Option<i32>,
+    options: CollectionCoverOptions<'_>,
+) -> Result<Collection> {
+    if let Some(cover_art_map) = resolve_station_cover(&collection, &options).await? {
+        return Ok(Collection {
+            id: collection.id,
+            name: collection.name,
+            queries: collection.queries,
+            collection_type: collection.collection_type,
+            cover_art_map,
+            readonly: collection.readonly,
+        });
     }
 
     let files = query_cover_arts(
         main_db,
         recommend_db,
-        if collection.collection_type == CollectionType::Track {
-            if collection.queries.is_empty() {
-                vec![]
-            } else {
-                vec![collection.queries[0].clone()]
-            }
-        } else {
-            collection.queries.clone()
-        },
+        cover_queries_for_collection(&collection),
         n,
         options.playback_queue,
     )
@@ -3160,6 +3176,98 @@ pub async fn inject_cover_art_map(
         cover_art_map,
         readonly: collection.readonly,
     })
+}
+
+/// Populate `cover_art_map` for a batch of collections using bounded query
+/// concurrency (`COVER_QUERY_CONCURRENCY`) and a single batched
+/// `bake_cover_art_by_media_files` call, preserving exact input ordering.
+pub async fn inject_cover_art_maps_batch(
+    fsio: &FsIo,
+    main_db: &MainDbConnection,
+    recommend_db: Arc<RecommendationDbConnection>,
+    collections: Vec<Collection>,
+    n: Option<i32>,
+    options: CollectionCoverOptions<'_>,
+) -> Result<Vec<Collection>> {
+    use futures::stream::{self, StreamExt};
+    use std::collections::HashSet;
+
+    if collections.is_empty() {
+        return Ok(collections);
+    }
+
+    enum PreparedCollection {
+        Ready(Collection),
+        Pending(Collection, Vec<media_files::Model>),
+    }
+
+    let prepared: Vec<PreparedCollection> =
+        stream::iter(collections.into_iter().map(|mut collection| {
+            let recommend_db = Arc::clone(&recommend_db);
+            let options = &options;
+            async move {
+                if !collection.cover_art_map.is_empty() {
+                    return Ok(PreparedCollection::Ready(collection));
+                }
+                if let Some(cover_art_map) = resolve_station_cover(&collection, options).await? {
+                    collection.cover_art_map = cover_art_map;
+                    return Ok(PreparedCollection::Ready(collection));
+                }
+                let files = query_cover_arts(
+                    main_db,
+                    recommend_db,
+                    cover_queries_for_collection(&collection),
+                    n,
+                    options.playback_queue,
+                )
+                .await?;
+                Ok::<PreparedCollection, Error>(PreparedCollection::Pending(collection, files))
+            }
+        }))
+        .buffered(COVER_QUERY_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut seen_file_ids: HashSet<i32> = HashSet::new();
+    let mut unique_files: Vec<media_files::Model> = Vec::new();
+    for item in &prepared {
+        if let PreparedCollection::Pending(_, files) = item {
+            for file in files {
+                if seen_file_ids.insert(file.id) {
+                    unique_files.push(file.clone());
+                }
+            }
+        }
+    }
+
+    let baked_all = if unique_files.is_empty() {
+        HashMap::new()
+    } else {
+        bake_cover_art_by_media_files(fsio, main_db, &unique_files).await?
+    };
+
+    let result = prepared
+        .into_iter()
+        .map(|item| match item {
+            PreparedCollection::Ready(collection) => collection,
+            PreparedCollection::Pending(mut collection, files) => {
+                let raw_cover_art_map: HashMap<i32, String> = files
+                    .into_iter()
+                    .map(|file| {
+                        let path = baked_all.get(&file.id).cloned().unwrap_or_default();
+                        (file.id, path)
+                    })
+                    .collect();
+                collection.cover_art_map =
+                    process_cover_art_map(raw_cover_art_map, options.library_id, options.session);
+                collection
+            }
+        })
+        .collect();
+
+    Ok(result)
 }
 
 pub fn process_cover_art_map(

@@ -930,6 +930,14 @@ impl FileIo for AndroidFsIo {
         Ok(!is_dir)
     }
 
+    fn is_file_sync(&self, path: &Path) -> Result<bool, FileIoError> {
+        match self.get_cached_meta(path) {
+            Ok((_, is_dir, _)) => Ok(!is_dir),
+            Err(FileIoError::PathNotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn is_dir(&self, path: &Path) -> Result<bool, FileIoError> {
         let (_, is_dir, _) = self.get_cached_meta(path)?;
         Ok(is_dir)

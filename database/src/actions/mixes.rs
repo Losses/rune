@@ -1078,6 +1078,12 @@ impl SemanticMixPlan {
         self.stations.is_empty() && self.tags.is_empty() && self.tones.is_empty()
     }
 
+    /// Returns whether any clause in this plan reads the dense embedding vector.
+    /// Flat station, tag, and tone clauses only read channels/tags/tones/BPM/key.
+    pub(crate) fn needs_embedding(&self) -> bool {
+        false
+    }
+
     pub(crate) fn push_station(&mut self, slug: String, min_prob: Option<f64>) {
         self.stations.push(StationClause { slug, min_prob });
     }
@@ -2174,7 +2180,7 @@ pub async fn query_mix_media_files_with_roaming(
     }
 
     if !semantic_plan.is_empty() {
-        let candidate_ids: HashSet<i32> = query
+        let candidate_ids: Vec<i32> = query
             .clone()
             .select_only()
             .column(media_files::Column::Id)
@@ -2182,19 +2188,18 @@ pub async fn query_mix_media_files_with_roaming(
             .into_tuple::<i32>()
             .all(main_db)
             .await
-            .with_context(|| "Failed to query candidate file ids for Semantic Tone")?
-            .into_iter()
-            .collect();
+            .with_context(|| "Failed to query candidate file ids for Semantic Tone")?;
 
         if candidate_ids.is_empty() {
             return Ok(vec![]);
         }
 
-        let records: Vec<_> = super::semantic_tone::load_current_semantic_tone_records(main_db)
-            .await?
-            .into_iter()
-            .filter(|rec| candidate_ids.contains(&rec.file_id))
-            .collect();
+        let records = super::semantic_tone::load_current_semantic_tone_records_scoped(
+            main_db,
+            Some(&candidate_ids),
+            semantic_plan.needs_embedding(),
+        )
+        .await?;
         if records.is_empty() {
             return Err(anyhow::anyhow!(
                 "No current local semantic tone analysis records available for candidate tracks"
