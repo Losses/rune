@@ -8,7 +8,6 @@ use std::{env, fs::File};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    thread,
 };
 
 use anyhow::{Error, Result, bail};
@@ -111,10 +110,7 @@ impl MediaControlManager {
 
         let event_sender = self.event_sender.clone();
         let request = self.controls.attach(move |event: MediaControlEvent| {
-            let event_sender = event_sender.clone();
-            thread::spawn(move || {
-                event_sender.send(event);
-            });
+            event_sender.send(event);
         });
 
         match request {

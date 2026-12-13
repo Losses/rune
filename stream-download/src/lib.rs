@@ -568,12 +568,7 @@ impl<P: StorageProvider> StreamDownload<P> {
                 .output_reader
                 .stream_position()?
                 .saturating_add(max_capacity as u64);
-            if absolute_seek_position
-                > self
-                    .output_reader
-                    .stream_position()?
-                    .saturating_add(max_capacity as u64)
-            {
+            if absolute_seek_position > max_possible_seek_position {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(

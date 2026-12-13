@@ -170,12 +170,16 @@ impl PcmTap {
             self.sample_rate.swap(new_sample_rate, Ordering::Relaxed);
         }
 
+        let cached_channels = source.channels().get().max(1);
+        let remaining_in_span = source.current_span_len();
         PcmTapSource {
             inner: source,
             tap: Arc::clone(self),
             staged: [0.0; BATCH],
             len: 0,
             position: 0,
+            channels: cached_channels,
+            remaining_in_span,
             active: false,
             source_generation: self.generation.load(Ordering::Relaxed),
         }
@@ -216,6 +220,10 @@ pub struct PcmTapSource<S: Source> {
     len: usize,
     /// Index of the next sample within its frame (0 = first channel).
     position: u16,
+    /// Cached channel count of the current span to avoid per-sample virtual/trait calls.
+    channels: u16,
+    /// Remaining samples in the current span (`None` when the format is constant).
+    remaining_in_span: Option<usize>,
     /// Staging has started at a frame boundary since the tap was enabled.
     active: bool,
     /// The generation when this source was created - if this doesn't match current generation,
@@ -224,6 +232,29 @@ pub struct PcmTapSource<S: Source> {
 }
 
 impl<S: Source> PcmTapSource<S> {
+    #[inline]
+    fn refresh_span(&mut self) {
+        if let Some(remaining) = &mut self.remaining_in_span {
+            if *remaining == 0 {
+                self.channels = self.inner.channels().get().max(1);
+                self.remaining_in_span = self.inner.current_span_len();
+                if self.position >= self.channels {
+                    self.position = 0;
+                }
+            } else {
+                *remaining -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn advance_position(&mut self, channels: u16) {
+        self.position += 1;
+        if self.position >= channels {
+            self.position = 0;
+        }
+    }
+
     fn flush(&mut self) {
         if self.len == 0 {
             return;
@@ -245,11 +276,19 @@ impl<S: Source> Iterator for PcmTapSource<S> {
             self.flush();
             return None;
         };
-        let channels = self.inner.channels().get();
+        if self.remaining_in_span.is_some() {
+            self.refresh_span();
+        }
+        let channels = self.channels;
         if !self.tap.is_enabled() {
-            self.active = false;
-            self.len = 0;
-        } else if self.active || self.position == 0 {
+            if self.active {
+                self.active = false;
+                self.len = 0;
+            }
+            self.advance_position(channels);
+            return Some(sample);
+        }
+        if self.active || self.position == 0 {
             self.active = true;
             self.staged[self.len] = sample;
             self.len += 1;
@@ -258,7 +297,7 @@ impl<S: Source> Iterator for PcmTapSource<S> {
                 self.flush();
             }
         }
-        self.position = (self.position + 1) % channels;
+        self.advance_position(channels);
         Some(sample)
     }
 
@@ -292,6 +331,8 @@ impl<S: Source> Source for PcmTapSource<S> {
             // capture until the next complete frame starts at channel 0.
             self.len = 0;
             self.active = false;
+            self.channels = self.inner.channels().get().max(1);
+            self.remaining_in_span = self.inner.current_span_len();
         }
         result
     }
@@ -826,5 +867,76 @@ mod tests {
             .expect("fresh consumer should be allocated");
         let _: Vec<f32> = tap.wrap(buffer(2, 48_000, &[16384_i16; 64])).collect();
         assert!(consumer.pop().is_ok());
+    }
+
+    #[test]
+    fn fast_path_caches_channels_and_wraps_multi_channel_frames() {
+        struct CountingSource {
+            samples: Vec<f32>,
+            index: usize,
+            channels: u16,
+            channel_calls: Arc<AtomicU64>,
+        }
+
+        impl Iterator for CountingSource {
+            type Item = f32;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                let sample = *self.samples.get(self.index)?;
+                self.index += 1;
+                Some(sample)
+            }
+        }
+
+        impl Source for CountingSource {
+            fn current_span_len(&self) -> Option<usize> {
+                None
+            }
+
+            fn channels(&self) -> ChannelCount {
+                self.channel_calls.fetch_add(1, Ordering::Relaxed);
+                NonZero::new(self.channels).unwrap()
+            }
+
+            fn sample_rate(&self) -> SampleRate {
+                NonZero::new(48_000).unwrap()
+            }
+
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let tap = PcmTap::new();
+        let mut consumer = tap.take_consumer().unwrap();
+        let channel_calls = Arc::new(AtomicU64::new(0));
+        // 5-channel source with 300 frames (1500 samples).
+        let samples: Vec<f32> = (0..1500).map(|i| (i % 5) as f32).collect();
+        let mut wrapped = tap.wrap(CountingSource {
+            samples,
+            index: 0,
+            channels: 5,
+            channel_calls: Arc::clone(&channel_calls),
+        });
+        let calls_after_wrap = channel_calls.load(Ordering::Relaxed);
+
+        // Disabled fast path: pull 2 samples (mid-frame) with zero extra `channels()` calls.
+        assert_eq!(wrapped.next(), Some(0.0));
+        assert_eq!(wrapped.next(), Some(1.0));
+        assert_eq!(channel_calls.load(Ordering::Relaxed), calls_after_wrap);
+        assert!(consumer.pop().is_err());
+
+        // Enable mid-frame: capture must start cleanly at channel 0 of the next frame.
+        tap.set_enabled(true);
+        let _: Vec<f32> = wrapped.collect();
+        assert_eq!(channel_calls.load(Ordering::Relaxed), calls_after_wrap);
+
+        let captured: Vec<f32> = iter::from_fn(|| consumer.pop().ok()).collect();
+        assert_eq!(captured.len(), 1500 - 5);
+        assert!(
+            captured
+                .chunks_exact(5)
+                .all(|frame| frame == [0.0, 1.0, 2.0, 3.0, 4.0])
+        );
     }
 }

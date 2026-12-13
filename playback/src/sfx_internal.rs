@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use log::{debug, error, info};
-use rodio::buffer::SamplesBuffer;
 use rodio::{ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep_until};
@@ -60,9 +59,61 @@ pub(crate) struct DecodedSfx {
     pub sample_rate: SampleRate,
 }
 
+/// Zero-copy [`rodio::Source`] backed by a shared `Arc<Vec<f32>>` buffer.
+pub(crate) struct ArcSamplesSource {
+    samples: Arc<Vec<f32>>,
+    index: usize,
+    channels: ChannelCount,
+    sample_rate: SampleRate,
+}
+
+impl Iterator for ArcSamplesSource {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = *self.samples.get(self.index)?;
+        self.index += 1;
+        Some(sample)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.samples.len().saturating_sub(self.index);
+        (remaining, Some(remaining))
+    }
+}
+
+impl Source for ArcSamplesSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        let samples_per_sec = u128::from(self.sample_rate.get()) * u128::from(self.channels.get());
+        if samples_per_sec == 0 {
+            return None;
+        }
+        let nanos = (self.samples.len() as u128 * 1_000_000_000) / samples_per_sec;
+        Some(Duration::from_nanos(nanos as u64))
+    }
+}
+
 impl DecodedSfx {
-    pub(crate) fn to_samples_buffer(&self) -> SamplesBuffer {
-        SamplesBuffer::new(self.channels, self.sample_rate, (*self.samples).clone())
+    pub(crate) fn to_samples_source(&self) -> ArcSamplesSource {
+        ArcSamplesSource {
+            samples: Arc::clone(&self.samples),
+            index: 0,
+            channels: self.channels,
+            sample_rate: self.sample_rate,
+        }
     }
 }
 
@@ -99,6 +150,7 @@ impl ClockedSourceHandle {
 pub(crate) struct ClockedSource<S> {
     inner: S,
     played_samples: Arc<AtomicU64>,
+    local_played: u64,
     started: Arc<AtomicBool>,
     started_local: bool,
 }
@@ -120,6 +172,7 @@ where
             Self {
                 inner,
                 played_samples,
+                local_played: 0,
                 started,
                 started_local: false,
             },
@@ -141,7 +194,9 @@ where
             self.started_local = true;
             self.started.store(true, Ordering::Release);
         }
-        self.played_samples.fetch_add(1, Ordering::Relaxed);
+        self.local_played += 1;
+        self.played_samples
+            .store(self.local_played, Ordering::Relaxed);
         Some(sample)
     }
 }
@@ -256,7 +311,7 @@ impl SfxPlayerInternal {
                 // is logged and dropped; the player lives on for the next command.
                 let result = match cmd {
                     SfxPlayerCommand::Load { path, seq_id } => {
-                        let res = self.load(path, seq_id);
+                        let res = self.load(path, seq_id).await;
                         if res.is_err()
                             && let Some(id) = seq_id
                         {
@@ -285,6 +340,7 @@ impl SfxPlayerInternal {
         });
     }
 
+    #[cfg(test)]
     pub(crate) fn get_or_decode(&mut self, path: &Path) -> Result<DecodedSfx> {
         if let Some(cached) = self.decoded_cache.get(path) {
             return Ok(cached.clone());
@@ -295,7 +351,20 @@ impl SfxPlayerInternal {
         Ok(decoded)
     }
 
-    fn load(&mut self, path: PathBuf, seq_id: Option<u64>) -> Result<()> {
+    async fn get_or_decode_async(&mut self, path: &Path) -> Result<DecodedSfx> {
+        if let Some(cached) = self.decoded_cache.get(path) {
+            return Ok(cached.clone());
+        }
+        let path_owned = path.to_path_buf();
+        let decoded = tokio::task::spawn_blocking(move || decode_sfx_file(&path_owned))
+            .await
+            .context("SFX decode task panicked")??;
+        self.decoded_cache
+            .insert(path.to_path_buf(), decoded.clone());
+        Ok(decoded)
+    }
+
+    async fn load(&mut self, path: PathBuf, seq_id: Option<u64>) -> Result<()> {
         if let Some(previous) = self.active.take()
             && let Some(prev_id) = previous.seq_id
         {
@@ -312,8 +381,8 @@ impl SfxPlayerInternal {
         self._stream = None;
 
         debug!("Loading SFX track: {path:?}");
-        let decoded = self.get_or_decode(&path)?;
-        let (clocked_source, clock_handle) = ClockedSource::new(decoded.to_samples_buffer());
+        let decoded = self.get_or_decode_async(&path).await?;
+        let (clocked_source, clock_handle) = ClockedSource::new(decoded.to_samples_source());
 
         let mut stream =
             DeviceSinkBuilder::open_default_sink().context("Failed to create output stream")?;
@@ -407,6 +476,7 @@ impl SfxPlayerInternal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rodio::buffer::SamplesBuffer;
     use rodio::source::SineWave;
     use std::io::Write;
     use std::num::NonZero;

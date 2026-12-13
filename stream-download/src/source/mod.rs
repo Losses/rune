@@ -393,17 +393,21 @@ where
 
     async fn write_batched(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let mut written = 0;
-        loop {
-            let write_size = self.batch_write_size.min(bytes[written..].len());
+        while written < bytes.len() {
+            let write_size = self.batch_write_size.min(bytes.len() - written);
             let batch_written = self.writer.write(&bytes[written..written + write_size])?;
             if batch_written == 0 {
                 return Ok(written);
             }
             written += batch_written;
+            if written >= bytes.len() {
+                break;
+            }
             // yield between writes to ensure we don't spend too long on writes
             // without an await point
             yield_now().await;
         }
+        Ok(written)
     }
 
     async fn handle_bytes(

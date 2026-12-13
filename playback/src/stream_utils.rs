@@ -205,11 +205,7 @@ impl ManagedStream {
         }
     }
 
-    fn fail_on_incomplete_eof(
-        &mut self,
-        position: u64,
-        result: io::Result<usize>,
-    ) -> io::Result<usize> {
+    fn fail_on_incomplete_eof(&mut self, result: io::Result<usize>) -> io::Result<usize> {
         let bytes_read = match result {
             Ok(bytes_read) => bytes_read,
             Err(error) => {
@@ -223,10 +219,8 @@ impl ManagedStream {
             }
         };
         if bytes_read == 0
-            && self
-                .inner
-                .content_length()
-                .is_some_and(|length| position < length)
+            && let Some(length) = self.inner.content_length()
+            && self.inner.stream_position()? < length
         {
             if let Ok(mut reason) = self.failed.lock() {
                 *reason = Some(UnavailableReason::SourceUnreachable);
@@ -239,9 +233,8 @@ impl ManagedStream {
 impl io::Read for ManagedStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.ensure_active()?;
-        let position = self.inner.stream_position()?;
         let result = self.inner.read(buf);
-        self.fail_on_incomplete_eof(position, result)
+        self.fail_on_incomplete_eof(result)
     }
 }
 impl io::Seek for ManagedStream {
@@ -437,7 +430,7 @@ mod tests {
         let mut managed =
             ManagedStream::new_with_failure(stream, CancellationToken::new(), reason.clone());
         let incomplete = managed
-            .fail_on_incomplete_eof(0, Ok(0))
+            .fail_on_incomplete_eof(Ok(0))
             .expect_err("early EOF must produce a typed stream error");
         assert!(matches!(
             incomplete

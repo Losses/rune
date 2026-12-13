@@ -167,9 +167,15 @@ impl FftTap {
     fn wrap<S: Source>(self: &Arc<Self>, source: S) -> FftTapSource<S> {
         let source_id = self.source_id.fetch_add(1, Ordering::AcqRel) + 1;
         let epoch = self.advance_epoch();
+        let channels = source.channels().get().max(1);
+        let sample_rate = source.sample_rate().get();
+        let remaining_in_span = source.current_span_len();
         FftTapSource {
-            staged_channels: source.channels().get().max(1),
-            staged_sample_rate: source.sample_rate().get(),
+            staged_channels: channels,
+            staged_sample_rate: sample_rate,
+            channels,
+            sample_rate,
+            remaining_in_span,
             inner: source,
             tap: Arc::clone(self),
             staged: [0.0; CHUNK_SAMPLES],
@@ -195,6 +201,12 @@ pub struct FftTapSource<S: Source> {
     staged_channels: u16,
     staged_sample_rate: u32,
     staged_epoch: u64,
+    /// Cached channel count of the current span.
+    channels: u16,
+    /// Cached sample rate of the current span.
+    sample_rate: u32,
+    /// Remaining samples in the current span (`None` when the format is constant).
+    remaining_in_span: Option<usize>,
     /// Index of the next sample within its frame (0 = first channel).
     position: u16,
     /// Staging has started at a frame boundary for the current epoch and format.
@@ -204,16 +216,41 @@ pub struct FftTapSource<S: Source> {
 }
 
 impl<S: Source> FftTapSource<S> {
+    #[inline]
+    fn refresh_span(&mut self) {
+        if let Some(remaining) = &mut self.remaining_in_span {
+            if *remaining == 0 {
+                self.channels = self.inner.channels().get().max(1);
+                self.sample_rate = self.inner.sample_rate().get();
+                self.remaining_in_span = self.inner.current_span_len();
+                if self.position >= self.channels {
+                    self.position = 0;
+                }
+            } else {
+                *remaining -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn advance_position(&mut self, channels: u16) {
+        self.position += 1;
+        if self.position >= channels {
+            self.position = 0;
+        }
+    }
+
     fn flush(&mut self) {
         if self.len == 0 {
             return;
         }
         let channels = usize::from(self.staged_channels.max(1));
         let whole_len = self.len - (self.len % channels);
+        let current_epoch = self.tap.current_epoch();
         if whole_len > 0
             && self.tap.is_enabled()
             && self.source_id == self.tap.current_source_id()
-            && self.staged_epoch == self.tap.current_epoch()
+            && self.staged_epoch == current_epoch
             && let Ok(mut producer) = self.tap.producer.try_lock()
             && self.source_id == self.tap.current_source_id()
             && self.staged_epoch == self.tap.current_epoch()
@@ -229,6 +266,7 @@ impl<S: Source> FftTapSource<S> {
         {
             self.tap.wake_if_idle();
         }
+        self.staged_epoch = current_epoch;
         self.len = 0;
     }
 }
@@ -241,43 +279,47 @@ impl<S: Source> Iterator for FftTapSource<S> {
             self.flush();
             return None;
         };
-        let channels = self.inner.channels().get().max(1);
+        if self.remaining_in_span.is_some() {
+            self.refresh_span();
+        }
+        let channels = self.channels;
         if !self.tap.is_enabled() || usize::from(channels) > CHUNK_SAMPLES {
-            self.active = false;
-            self.len = 0;
-        } else {
-            let sample_rate = self.inner.sample_rate().get();
-            let epoch = self.tap.current_epoch();
-            if self.active
-                && (self.staged_epoch != epoch
-                    || self.staged_channels != channels
-                    || self.staged_sample_rate != sample_rate)
-            {
-                if self.staged_epoch == epoch && self.position == 0 {
-                    self.flush();
-                } else {
-                    self.len = 0;
-                }
+            if self.active {
                 self.active = false;
+                self.len = 0;
             }
-            if self.active || self.position == 0 {
-                if !self.active {
-                    self.active = true;
-                    self.len = 0;
-                    self.staged_channels = channels;
-                    self.staged_sample_rate = sample_rate;
-                    self.staged_epoch = epoch;
-                }
-                self.staged[self.len] = sample;
-                self.len += 1;
-                // Flush when the next whole frame would not fit, so chunks never split a frame.
-                if self.position + 1 == channels && self.len + usize::from(channels) > CHUNK_SAMPLES
-                {
-                    self.flush();
-                }
+            self.advance_position(channels);
+            return Some(sample);
+        }
+
+        let sample_rate = self.sample_rate;
+        if self.active
+            && (self.staged_channels != channels || self.staged_sample_rate != sample_rate)
+        {
+            if self.position == 0 {
+                self.flush();
+            } else {
+                self.len = 0;
+            }
+            self.active = false;
+        }
+
+        if self.active || self.position == 0 {
+            if !self.active || self.len == 0 {
+                self.active = true;
+                self.len = 0;
+                self.staged_channels = channels;
+                self.staged_sample_rate = sample_rate;
+                self.staged_epoch = self.tap.current_epoch();
+            }
+            self.staged[self.len] = sample;
+            self.len += 1;
+            // Flush when the next whole frame would not fit, so chunks never split a frame.
+            if self.position + 1 == channels && self.len + usize::from(channels) > CHUNK_SAMPLES {
+                self.flush();
             }
         }
-        self.position = (self.position + 1) % channels;
+        self.advance_position(channels);
         Some(sample)
     }
 
@@ -311,6 +353,9 @@ impl<S: Source> Source for FftTapSource<S> {
             // capture until the next complete frame starts at channel 0.
             self.len = 0;
             self.active = false;
+            self.channels = self.inner.channels().get().max(1);
+            self.sample_rate = self.inner.sample_rate().get();
+            self.remaining_in_span = self.inner.current_span_len();
             if self.source_id == self.tap.current_source_id() {
                 self.tap.advance_epoch();
             }
@@ -1236,6 +1281,93 @@ mod tests {
         assert!(
             !fft.is_current_epoch(frame_b.epoch),
             "frame should be rejected after reset"
+        );
+    }
+
+    #[test]
+    fn fft_tap_fast_path_caches_format_and_wraps_channels() {
+        struct CountingSource {
+            samples: Vec<f32>,
+            index: usize,
+            channels: u16,
+            format_calls: Arc<AtomicU64>,
+        }
+
+        impl Iterator for CountingSource {
+            type Item = f32;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                let sample = *self.samples.get(self.index)?;
+                self.index += 1;
+                Some(sample)
+            }
+        }
+
+        impl Source for CountingSource {
+            fn current_span_len(&self) -> Option<usize> {
+                None
+            }
+
+            fn channels(&self) -> ChannelCount {
+                self.format_calls.fetch_add(1, Ordering::Relaxed);
+                std::num::NonZero::new(self.channels).unwrap()
+            }
+
+            fn sample_rate(&self) -> SampleRate {
+                self.format_calls.fetch_add(1, Ordering::Relaxed);
+                std::num::NonZero::new(48_000).unwrap()
+            }
+
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let control = Arc::new((
+            Mutex::new(WorkerControl {
+                enabled: false,
+                playback_active: false,
+                shutdown: false,
+                paused: false,
+                worker_parked: false,
+            }),
+            Condvar::new(),
+        ));
+        let tap = FftTap::new(control);
+        let mut consumer = tap.take_consumer().unwrap();
+        let format_calls = Arc::new(AtomicU64::new(0));
+        // 3-channel source: 300 frames (900 samples).
+        let samples: Vec<f32> = (0..900).map(|i| (i % 3) as f32).collect();
+        let mut wrapped = tap.wrap(CountingSource {
+            samples,
+            index: 0,
+            channels: 3,
+            format_calls: Arc::clone(&format_calls),
+        });
+        let calls_after_wrap = format_calls.load(Ordering::Relaxed);
+
+        // Pull 1 sample while disabled -> zero extra format calls, nothing queued.
+        assert_eq!(wrapped.next(), Some(0.0));
+        assert_eq!(format_calls.load(Ordering::Relaxed), calls_after_wrap);
+        assert!(consumer.pop().is_err());
+
+        // Enable mid-frame -> capture starts cleanly on channel 0 of the next frame with zero
+        // extra format calls.
+        tap.set_enabled(true);
+        let _: Vec<f32> = wrapped.collect();
+        assert_eq!(format_calls.load(Ordering::Relaxed), calls_after_wrap);
+
+        let mut captured = Vec::new();
+        while let Ok(chunk) = consumer.pop() {
+            assert_eq!(chunk.channels, 3);
+            assert_eq!(chunk.sample_rate, 48_000);
+            captured.extend_from_slice(&chunk.samples[..usize::from(chunk.len)]);
+        }
+        assert_eq!(captured.len(), 900 - 3);
+        assert!(
+            captured
+                .chunks_exact(3)
+                .all(|frame| frame == [0.0, 1.0, 2.0])
         );
     }
 }

@@ -181,28 +181,31 @@ struct Waiter {
 // anything that tries to hold a reference to this struct.
 // Here we can use AssertUnwindSafe as long as we ensure we don't panic while holding a lock.
 #[derive(Default, Clone, Debug)]
-pub(super) struct PositionReached(Arc<(AssertUnwindSafe<Mutex<Waiter>>, Condvar)>);
+pub(super) struct PositionReached(Arc<(AssertUnwindSafe<Mutex<Waiter>>, Condvar, AtomicBool)>);
 
 impl PositionReached {
     pub(super) fn notify_position_reached(&self) {
-        let (mutex, cvar) = self.0.as_ref();
+        let (mutex, cvar, _) = self.0.as_ref();
         mutex.lock().position_reached = true;
         cvar.notify_all();
     }
 
     pub(super) fn notify_stream_done(&self) {
-        let (mutex, cvar) = self.0.as_ref();
+        let (mutex, cvar, stream_done) = self.0.as_ref();
+        stream_done.store(true, Ordering::Release);
         mutex.lock().stream_done = true;
         cvar.notify_all();
     }
 
     pub(super) fn is_stream_done(&self) -> bool {
-        let (mutex, _) = self.0.as_ref();
-        mutex.lock().stream_done
+        self.0.2.load(Ordering::Acquire)
     }
 
     fn wait_for_position_reached(&self) {
-        let (mutex, cvar) = self.0.as_ref();
+        if self.is_stream_done() {
+            return;
+        }
+        let (mutex, cvar, _) = self.0.as_ref();
         let mut waiter = mutex.lock();
         if waiter.stream_done {
             return;
@@ -258,7 +261,12 @@ impl Downloaded {
 
     /// One past the last downloaded byte, or 0 when nothing is downloaded.
     pub(super) fn end(&self) -> u64 {
-        self.0.read().iter().map(|range| range.end).max().unwrap_or(0)
+        self.0
+            .read()
+            .iter()
+            .map(|range| range.end)
+            .max()
+            .unwrap_or(0)
     }
 
     pub(super) fn next_gap(&self, range: Range<u64>) -> Option<Range<u64>> {
@@ -388,7 +396,9 @@ mod tests {
         let failure = io::Error::new(io::ErrorKind::UnexpectedEof, TypedCause);
         status.set_failed_with(failure);
 
-        let reported = status.failure_error().expect("the failure is kept for reads");
+        let reported = status
+            .failure_error()
+            .expect("the failure is kept for reads");
         assert_eq!(reported.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(reported.to_string(), "the typed cause");
         // The original error survives inside the shared handle: an io error does not report a
@@ -401,12 +411,16 @@ mod tests {
 
         // The first failure is what happened; a later teardown error must not overwrite it.
         status.set_failed_with(io::Error::new(io::ErrorKind::BrokenPipe, "teardown noise"));
-        let reported = status.failure_error().expect("the failure is kept for reads");
+        let reported = status
+            .failure_error()
+            .expect("the failure is kept for reads");
         assert_eq!(reported.to_string(), "the typed cause");
 
         // Every read position gets its own handle over the shared failure, and the original
         // error itself is still inside it for whoever inspects deeper.
-        let second = status.failure_error().expect("the failure is kept for reads");
+        let second = status
+            .failure_error()
+            .expect("the failure is kept for reads");
         assert_eq!(second.kind(), io::ErrorKind::UnexpectedEof);
         assert!(
             second
@@ -422,7 +436,9 @@ mod tests {
     fn an_interrupted_failure_does_not_report_as_interrupted() {
         let status = DownloadStatus::default();
         status.set_failed_with(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        let reported = status.failure_error().expect("the failure is kept for reads");
+        let reported = status
+            .failure_error()
+            .expect("the failure is kept for reads");
         assert_ne!(reported.kind(), io::ErrorKind::Interrupted);
     }
 

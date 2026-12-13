@@ -1046,6 +1046,7 @@ pub(crate) struct PlayerInternal {
     active_stream_failure: Option<Arc<Mutex<Option<UnavailableReason>>>>,
     sink: Option<Player>,
     _stream: Option<RuneOutputStream>,
+    output_handle: Option<RuneOutputStreamHandle>,
     state: InternalPlaybackState,
     pending_load: Option<PendingLoad>,
     active_load_completions: Vec<CommandCompletion>,
@@ -1162,6 +1163,7 @@ impl PlayerInternal {
             active_stream_failure: None,
             sink: None,
             _stream: None,
+            output_handle: None,
             realtime_fft,
             state: InternalPlaybackState::Stopped,
             pending_load: None,
@@ -2260,16 +2262,44 @@ impl PlayerInternal {
         track: LoadedTrack,
         start: Option<Duration>,
     ) -> Result<()> {
-        let output = self.open_output().and_then(|(stream, stream_handle)| {
-            let sink = try_new_sink(&stream_handle).context("Failed to create sink")?;
-            Ok((stream, sink))
-        });
-        let (stream, sink) = match output {
-            Ok(output) => output,
-            Err(e) => {
-                self.output_failed(e, track, start.unwrap_or_default())?;
-                self.complete_output_failure();
-                return Ok(());
+        // Reuse the existing healthy output stream across track transitions to avoid tearing down
+        // and reopening the OS audio device on every track load.
+        let reused_sink = if !self.output_stale
+            && self._stream.is_some()
+            && let Some(handle) = self.output_handle.as_ref()
+        {
+            let resumed = if self
+                ._stream
+                .as_ref()
+                .is_some_and(RuneOutputStream::is_suspended)
+            {
+                self.resume_output().is_ok()
+            } else {
+                true
+            };
+            if resumed {
+                try_new_sink(handle).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (new_output, sink) = if let Some(sink) = reused_sink {
+            (None, sink)
+        } else {
+            let output = self.open_output().and_then(|(stream, stream_handle)| {
+                let sink = try_new_sink(&stream_handle).context("Failed to create sink")?;
+                Ok((stream, stream_handle, sink))
+            });
+            match output {
+                Ok((stream, stream_handle, sink)) => (Some((stream, stream_handle)), sink),
+                Err(e) => {
+                    self.output_failed(e, track, start.unwrap_or_default())?;
+                    self.complete_output_failure();
+                    return Ok(());
+                }
             }
         };
         self.output_stale = false;
@@ -2291,12 +2321,18 @@ impl PlayerInternal {
         {
             error!("Failed to seek to the start position {start:?}: {e:#?}");
         }
+        // Drop the previous track's sink before starting the new one so both never overlap when
+        // sharing the reused output mixer.
+        self.sink = None;
         sink.play();
         self.realtime_fft.set_playback_active(true);
         let position = sink.get_pos();
 
         self.sink = Some(sink);
-        self._stream = Some(stream);
+        if let Some((stream, stream_handle)) = new_output {
+            self._stream = Some(stream);
+            self.output_handle = Some(stream_handle);
+        }
         let LoadedTrack {
             item,
             index,
@@ -2375,6 +2411,7 @@ impl PlayerInternal {
     ) {
         self.sink = None;
         self._stream = None;
+        self.output_handle = None;
         self.active_stream_failure = None;
         self.output_stale = true;
         self.restore_position = Some(position);
@@ -2607,6 +2644,7 @@ impl PlayerInternal {
             self.output_lost()?;
         }
         self._stream = None;
+        self.output_handle = None;
         Ok(())
     }
 
@@ -2771,6 +2809,7 @@ impl PlayerInternal {
             warn!("Stop command received but no track is loaded");
         }
         self._stream = None;
+        self.output_handle = None;
         self.current_item = None;
         self.current_track_path = None;
         self.active_stream_failure = None;
@@ -3173,6 +3212,7 @@ impl PlayerInternal {
         self.resume_after_interruption = false;
         self.sink = None;
         self._stream = None;
+        self.output_handle = None;
         self.release_host()?;
         info!("Playlist cleared");
         self.event_sender
@@ -3215,8 +3255,9 @@ impl PlayerInternal {
         if self.playback_mode != PlaybackMode::Shuffle {
             return (position, mapped);
         }
-        if let Some(cursor) =
-            (0..self.playlist.len()).find(|&cursor| self.get_mapped_track_index(cursor) == position)
+        if let Some(cursor) = self
+            .playback_strategy
+            .get_cursor_for_position(position, self.playlist.len())
         {
             (cursor, true)
         } else {
@@ -3248,8 +3289,9 @@ impl PlayerInternal {
         if playlist_len == 0 {
             return None;
         }
-        let strategy_index = (0..playlist_len)
-            .find(|index| self.get_mapped_track_index(*index) == failed_playlist_index)?;
+        let strategy_index = self
+            .playback_strategy
+            .get_cursor_for_position(failed_playlist_index, playlist_len)?;
         let repeat = matches!(
             self.playback_mode,
             PlaybackMode::RepeatAll | PlaybackMode::Shuffle
@@ -3747,6 +3789,7 @@ impl PlayerInternal {
             sink.stop();
         }
         self._stream = None;
+        self.output_handle = None;
         self.active_stream_failure = None;
         self.output_stale = false;
         self.restore_position = None;
@@ -7076,8 +7119,10 @@ mod playback_state_tests {
 
                     commands_sender.send(PlayerCommand::Switch(1))?;
                     expect_playing(&mut events, &tracks[1]).await?;
+                    // Track 1 reuses output 1; late errors from failed output 0 still must not
+                    // interrupt playback.
+                    assert_eq!(opens.load(Ordering::SeqCst), 2);
                     outputs.fail(0);
-                    outputs.fail(1);
                     plays_on_to(&mut events, Duration::from_millis(500)).await?;
 
                     runner.abort();
@@ -7095,6 +7140,7 @@ mod playback_state_tests {
     -> Result<()> {
         let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
         let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let opens = internal.test_outputs().opens.clone();
         let failing_opens = internal.test_outputs().failing_opens.clone();
         let outputs = internal.test_outputs().opened.clone();
         let local = LocalSet::new();
@@ -7135,8 +7181,10 @@ mod playback_state_tests {
 
                     commands_sender.send(PlayerCommand::Switch(1))?;
                     expect_playing(&mut events, &tracks[1]).await?;
+                    // Track 1 reuses the healthy output (open #3); late errors from failed output 0
+                    // still must not interrupt playback.
+                    assert_eq!(opens.load(Ordering::SeqCst), 3);
                     outputs.fail(0);
-                    outputs.fail(1);
                     plays_on_to(&mut events, Duration::from_millis(500)).await?;
 
                     runner.abort();
@@ -8254,7 +8302,7 @@ mod playback_state_tests {
 
                     release.notify_one();
                     expect_playing(&mut events, &expected).await?;
-                    assert_eq!(opens.load(Ordering::SeqCst), 2);
+                    assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
                     let _ = fs::remove_file(wav_path);

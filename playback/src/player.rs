@@ -658,6 +658,9 @@ pub trait Playable: Send {
     /// Return status after the player has applied commands already in its queue.
     fn status_after_pending(&self) -> BoxFuture<'static, PlayerStatus>;
     fn get_playlist(&self) -> Vec<PlayingItem>;
+    fn get_playlist_item(&self, index: usize) -> Option<PlayingItem> {
+        self.get_playlist().into_iter().nth(index)
+    }
     fn playlist_len(&self) -> usize {
         self.get_playlist().len()
     }
@@ -750,6 +753,15 @@ impl Default for Player {
 }
 
 impl Player {
+    pub fn get_playlist_item(&self, index: usize) -> Option<PlayingItem> {
+        self.current_status
+            .lock()
+            .unwrap()
+            .playlist
+            .get(index)
+            .map(|entry| entry.item.clone())
+    }
+
     // Create a new Player instance and return the Player and the event receiver
     pub fn new(fsio: Arc<FsIo>, cancellation_token: Option<CancellationToken>) -> Self {
         // Create an unbounded channel for sending commands
@@ -1478,6 +1490,15 @@ impl Playable for Player {
             .collect()
     }
 
+    fn get_playlist_item(&self, index: usize) -> Option<PlayingItem> {
+        self.current_status
+            .lock()
+            .unwrap()
+            .playlist
+            .get(index)
+            .map(|entry| entry.item.clone())
+    }
+
     fn playlist_len(&self) -> usize {
         self.current_status.lock().unwrap().playlist.len()
     }
@@ -1627,6 +1648,9 @@ impl Playable for MockPlayer {
     }
     fn get_playlist(&self) -> Vec<PlayingItem> {
         Vec::new()
+    }
+    fn get_playlist_item(&self, _index: usize) -> Option<PlayingItem> {
+        None
     }
     fn playlist_len(&self) -> usize {
         0
