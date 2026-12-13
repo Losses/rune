@@ -812,7 +812,7 @@ impl EmojiTunnelState {
             && heard
             && (ctx.music.beats > 0 || self.step_age >= 0.5 * beat_len)
         {
-            self.count += 1.0;
+            self.count += ctx.music.beats.max(1) as f32;
             self.step_age = 0.0;
             let bar = if self.bar_age < 0.12 { 1.5 } else { 1.0 };
             self.push_moment(

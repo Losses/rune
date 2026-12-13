@@ -969,13 +969,18 @@ impl ToriiSeaState {
         }
 
         let beat_no = i_at(ctx.inputs, IN_BEAT_NO).max(0.0) as u32;
-        let sea_beats = (p_at(ctx.params, P_SEA_BEATS).max(0.0) + 0.5) as u32;
-        let sea_turn = (i_at(ctx.inputs, IN_TICK) > 0.5
-            && beat_no.is_multiple_of(sea_beats.max(1)))
-            || accent > 0.0
-            || (onset && t - self.sea_last > 1.2);
-        if sea_turn || ctx.frame.first {
-            self.sea_gen = (((self.sea_gen.max(0.0) as u32) + 1) % 4096) as f32;
+        let sea_beats = p_at(ctx.params, P_SEA_BEATS).round().max(1.0) as u32;
+        let turns = if i_at(ctx.inputs, IN_TICK) > 0.5 {
+            let beats = ctx.music.beats.max(1);
+            // Count full periods and a boundary crossed by the remaining beats.
+            beats / sea_beats + u32::from(beat_no % sea_beats < beats % sea_beats)
+        } else {
+            0
+        };
+        let refresh = ctx.frame.first || accent > 0.0 || (onset && t - self.sea_last > 1.2);
+        let turns = turns.max(u32::from(refresh));
+        if turns > 0 {
+            self.sea_gen = ((self.sea_gen as u32 + turns) % 4096) as f32;
             self.sea_amp =
                 self.wave * (1.0 + p_at(ctx.params, P_WAVE_KICK) * kin) + 1.2 * self.swell;
             self.sea_last = t;
@@ -1063,11 +1068,37 @@ impl ToriiSeaState {
         let pb = (fb / every).floor();
         let since_pose = fb - pb * every;
         let pose_snap = 1.0 - (1.0 - (since_pose + snap).clamp(0.0, 1.0)).powf(3.0);
-        let big = if ctx.chart.is_some() {
-            ctx.music.has_meter() && (since_pose - ctx.music.beat_in_bar() as f32).abs() < 0.5
+        // Sample both ends of the blend at their own pose starts. A pose
+        // may last across several bar lines or a change of meter.
+        let pose_scale = |back: f32| {
+            let downbeat = match (ctx.chart, ctx.music.action_clock) {
+                (Some(chart), Some(clock)) if ctx.music.bpm > 0.0 => {
+                    let index = clock.floor() - f64::from(back);
+                    let i = index as usize;
+                    index >= 0.0
+                        && chart.action_at(i).is_some_and(|a| {
+                            a.bar >= 0
+                                && (i == 0
+                                    || chart.action_at(i - 1).is_some_and(|prev| prev.bar < a.bar))
+                        })
+                }
+                (Some(_), _) => {
+                    ctx.music.has_meter()
+                        && (ctx.music.beat_in_bar() as f32 - back)
+                            .rem_euclid(ctx.music.meter.max(1.0))
+                            < 0.5
+                }
+                (None, _) => {
+                    (fb - back).rem_euclid(i_at(ctx.inputs, IN_METER).floor().max(1.0)) < 0.5
+                }
+            };
+            if downbeat { 1.6 } else { 1.0 }
+        };
+        let pose_scale_now = pose_scale(since_pose);
+        let pose_scale_was = if ctx.chart.is_some() {
+            pose_scale(since_pose + every)
         } else {
-            let per_bar = i_at(ctx.inputs, IN_METER).floor().max(1.0);
-            (pb * every).rem_euclid(per_bar) < 0.5
+            1.0
         };
         let through = p_at(ctx.params, P_THROUGH);
         let spread = p_at(ctx.params, P_SPREAD);
@@ -1161,13 +1192,14 @@ impl ToriiSeaState {
                 hash2(v2(fh + 13.0, pb)),
             ) * 2.0
                 - V3::splat(1.0))
-                * if big { 1.6 } else { 1.0 };
-            let pose_was = v3(
+                * pose_scale_now;
+            let pose_was = (v3(
                 hash2(v2(fh, pb - 1.0)),
                 hash2(v2(fh + 7.0, pb - 1.0)),
                 hash2(v2(fh + 13.0, pb - 1.0)),
             ) * 2.0
-                - V3::splat(1.0);
+                - V3::splat(1.0))
+                * pose_scale_was;
             let wander = mix3(pose_was, pose_now, pose_snap)
                 * v3(1.0, 0.7, 1.5)
                 * (p_at(ctx.params, P_WANDER) * 1.2 * drive);

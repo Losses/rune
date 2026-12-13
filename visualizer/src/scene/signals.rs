@@ -26,9 +26,13 @@ pub const CHART_HIT_MIN: f64 = 0.3;
 /// A live onset (kick, snare or hat, 1 on a hit as strong as the recent strongest) must rise
 /// above this to be a hit.
 pub const LIVE_HIT_MIN: f64 = 0.5;
-/// A song time that moves by more than this between frames (seconds) is a seek or a stall, not
-/// a frame: no hit comes of it.
-pub const HIT_MAX_FRAME: f64 = 2.0;
+/// As for the song stepper, more than one second ahead is a seek.
+pub const HIT_MAX_FRAME: f64 = 1.0;
+
+fn continuous(before: f64, time: f64, playing: bool) -> bool {
+    before == time || (playing && (0.0..=HIT_MAX_FRAME).contains(&(time - before)))
+}
+
 /// The streams of the chart, as indices into [`ChartState::latest`], that make hits when there
 /// is no beat: the lead (or this one when nothing leads) and the phrase starts.
 const FALLBACK_STREAM: usize = 3;
@@ -45,6 +49,7 @@ pub struct HitInput<'a> {
     pub rhythm: &'a Rhythm,
     /// The song time, and the wall seconds since the last frame.
     pub song_time: f64,
+    pub playing: bool,
     pub wall_dt: f64,
 }
 
@@ -88,7 +93,7 @@ impl HitCounter {
     pub fn tick(&mut self, input: &HitInput) -> (u32, f32) {
         let has_chart = input.chart.is_some();
         let steady = self.time.is_some_and(|before| {
-            (0.0..=HIT_MAX_FRAME).contains(&(input.song_time - before)) && self.chart == has_chart
+            continuous(before, input.song_time, input.playing) && self.chart == has_chart
         });
         self.time = Some(input.song_time);
         self.chart = has_chart;
@@ -97,11 +102,17 @@ impl HitCounter {
         }
         self.envelope *= (-input.wall_dt / HIT_DECAY).exp();
 
-        let (hits, strength) = if input.trusted {
+        let (hits, strength) = if input.trusted || input.beats > 0 {
             self.seen = input.chart.map_or([0; 5], |c| c.latest.map(|l| l.count));
             self.above = false;
             let strength = if input.downbeat {
                 1.0
+            } else if let Some([latest, previous]) = input.chart.and_then(|c| c.action_weights) {
+                f64::from(if input.beats > 1 {
+                    latest.max(previous)
+                } else {
+                    latest
+                })
             } else {
                 input.chart.and_then(|c| c.meter_strength).unwrap_or(1.0)
             };
@@ -367,17 +378,16 @@ impl Default for Signals {
 
 impl Signals {
     /// A step on the same timeline, rather than a seek, a stall or a chart change.
-    pub(super) fn steady(&self, song_time: f64, has_chart: bool) -> bool {
-        self.time.is_some_and(|before| {
-            (0.0..=HIT_MAX_FRAME).contains(&(song_time - before)) && self.chart == has_chart
-        })
+    pub(super) fn steady(&self, song_time: f64, has_chart: bool, playing: bool) -> bool {
+        self.time
+            .is_some_and(|before| continuous(before, song_time, playing) && self.chart == has_chart)
     }
 
     /// Fills in the signals of `m`, whose raw values (and `hits`) are final.
     pub fn tick(&mut self, input: &SignalInput, m: &mut MusicValues) {
         let first = self.time.is_none();
         let has_chart = input.chart.is_some();
-        let steady = self.steady(input.song_time, has_chart);
+        let steady = self.steady(input.song_time, has_chart, m.playing != 0);
         self.time = Some(input.song_time);
         self.chart = has_chart;
         let dt = input.wall_dt.max(0.0);
@@ -726,6 +736,7 @@ mod tests {
         hits.tick(&HitInput {
             beats: 0,
             downbeat: false,
+            playing: true,
             trusted,
             chart,
             rhythm,
@@ -741,6 +752,7 @@ mod tests {
         let input = |beats, wall_dt| HitInput {
             beats,
             downbeat: false,
+            playing: true,
             trusted: true,
             chart: None,
             rhythm: &rhythm,
@@ -760,6 +772,7 @@ mod tests {
         let (n, hit) = hits.tick(&HitInput {
             beats: 3,
             downbeat: false,
+            playing: true,
             trusted: true,
             chart: None,
             rhythm: &rhythm,
@@ -938,6 +951,7 @@ mod tests {
                 raw.bpm = 0.0;
             }
             raw.beat = rhythm.beat as f32;
+            raw.playing = 1;
             self.signals.tick(
                 &SignalInput {
                     trusted,

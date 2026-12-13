@@ -19,12 +19,10 @@ const DRIVE: f32 = 0.25;
 const TURN: f32 = 6.4;
 
 pub struct ArmillaryState {
-    count: f32,
     beat_age: f32,
     phase: f32,
     colour: f32,
-    bars: f32,
-    phrases: f32,
+    bars: usize,
     sections: f32,
     beat_in_bar: f32,
     lits: f32,
@@ -77,12 +75,10 @@ pub struct ArmillaryState {
 impl Default for ArmillaryState {
     fn default() -> Self {
         Self {
-            count: 0.0,
             beat_age: 1000.0,
             phase: 0.0,
             colour: 0.0,
-            bars: 0.0,
-            phrases: 0.0,
+            bars: 0,
             sections: 0.0,
             beat_in_bar: 0.0,
             lits: 0.0,
@@ -760,7 +756,6 @@ impl ArmillaryState {
             && heard
             && (ctx.music.beats > 0 || self.beat_age >= 0.5 * beat_time);
         if beat {
-            self.count += 1.0;
             self.beat_age = 0.0;
             self.core_vel += prm(ctx, PM_CORE_KICK) * ctx.music.beat_weight();
         }
@@ -773,11 +768,11 @@ impl ArmillaryState {
         };
 
         let section = inp(ctx, IN_SECTION) > 0.5 && !ctx.frame.first && heard;
+        let before = self.bars;
         if barred {
-            self.bars += 1.0;
-            let bar = self.bars as usize;
-            if bar.is_multiple_of(4) {
-                self.phrases += 1.0;
+            self.bars += ctx.music.bars.max(1) as usize;
+            let bar = self.bars;
+            if bar / 4 != before / 4 {
                 const OTHERS: [usize; 4] = [0, 1, 3, 4];
                 let mut pick = OTHERS[(Self::random(ctx, 60) * 4.0) as usize % 4];
                 if pick as f32 == self.spec_ring {
@@ -787,7 +782,7 @@ impl ArmillaryState {
                 self.spec_ring = pick as f32;
                 if !section {
                     const ORDER: [usize; 5] = [4, 2, 0, 3, 1];
-                    let phr = self.phrases as usize;
+                    let phr = bar / 4;
                     let way = if phr.is_multiple_of(2) { 1.0 } else { -1.0 };
                     self.whirl_one(ctx, ORDER[phr % 5], way, Self::random(ctx, 4) * TAU);
                 }
@@ -825,11 +820,11 @@ impl ArmillaryState {
         } else if barred {
             self.beat_in_bar = 0.0;
         } else if beat {
-            self.beat_in_bar += 1.0;
+            self.beat_in_bar += ctx.music.beats.max(1) as f32;
         }
 
         let layer_bars = prm(ctx, PM_LAYER_BARS).max(1.0) as usize;
-        if barred && (self.bars as usize).is_multiple_of(layer_bars) {
+        if (self.bars / layer_bars) % 2 != (before / layer_bars) % 2 {
             self.layer = 1.0 - self.layer;
         }
         self.layer_mix += (self.layer - self.layer_mix) * (1.0 - (-dt / 0.4).exp());

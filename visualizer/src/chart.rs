@@ -24,7 +24,7 @@ use std::{
 use chart_analyzer::MediaSource;
 use chart_analyzer::chart::{Beat, Curves};
 use chart_analyzer::decode::Cancelled;
-use chart_analyzer::meter_tree::{MeterState, MeterTimeline};
+use chart_analyzer::meter_tree::{MeterAction, MeterState, MeterTimeline};
 use fsio::FsIo;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -179,6 +179,12 @@ pub struct ChartState {
     pub beat_confidence: f64,
     /// Strength of the current accent group, zero outside an action; absent on legacy charts.
     pub meter_strength: Option<f64>,
+    /// The actual group in this local meter, independent of the time to the next downbeat.
+    pub action_pos: Option<u32>,
+    /// Strengths of the two most recent action starts, newest first.
+    pub action_weights: Option<[f32; 2]>,
+    /// Seconds until the last four actions of this section, counted back from its end.
+    pub burst_in: [Option<f32>; 4],
     /// Bars since the first, with the phase within the bar as the fraction.
     pub bar: f64,
     pub beats_per_bar: f64,
@@ -443,11 +449,35 @@ impl Chart {
         self.sections.last().map_or(beat, |s| s.end)
     }
 
+    /// The action at this absolute index, for motions spanning several groups.
+    pub(crate) fn action_at(&self, index: usize) -> Option<&MeterAction> {
+        self.meter_tree.as_ref()?.actions.get(index)
+    }
+
+    /// Map an action index and phase to bar time. A pickup after a meter
+    /// change can have a different local group number from its index since
+    /// the last downbeat. Give each actual interval in the bar equal weight.
+    pub(crate) fn bar_at_beat(&self, beat: f64) -> Option<f64> {
+        let actions = &self.meter_tree.as_ref()?.actions;
+        if beat < 0.0 || actions.is_empty() {
+            return Some(-1.0);
+        }
+        let i = (beat as usize).min(actions.len() - 1);
+        let bar = actions[i].bar;
+        let first = actions[..i].partition_point(|a| a.bar < bar);
+        let end = i + 1 + actions[i + 1..].partition_point(|a| a.bar == bar);
+        let phase = (beat - first as f64) / (end - first) as f64;
+        // The frame stores bar positions as f32. Do not round onto the next
+        // downbeat before it actually starts, even at the end of a long rest.
+        Some((bar as f64 + phase).min(f64::from((bar as f32 + 1.0).next_down())))
+    }
+
     /// The chart at song time `t` (seconds).
     pub fn at(&self, t: f64) -> ChartState {
         let mut state = ChartState::default();
         if let Some(tree) = &self.meter_tree {
             meter_at(tree, t, &mut state);
+            state.bar = self.bar_at_beat(state.beat).unwrap();
         } else {
             state.beats_per_bar = self.beats_per_bar;
             state.meter_confidence = self.meter_confidence;
@@ -522,6 +552,19 @@ impl Chart {
             .fold(0.0, f64::max);
         state.section_time = (t - s.start).max(0.0);
         state.section_left = (s.end - t).max(0.0);
+        if let Some(tree) = &self.meter_tree {
+            let end = tree.actions.partition_point(|a| a.t < s.end);
+            for (slot, a) in state
+                .burst_in
+                .iter_mut()
+                .zip(tree.actions[..end].iter().rev())
+            {
+                if a.t < s.start {
+                    break;
+                }
+                *slot = Some((a.t - t) as f32);
+            }
+        }
         state.section_confidence = s.confidence;
         state.song = Some(Arc::clone(&self.song));
     }
@@ -593,6 +636,7 @@ fn validate_meter(tree: &MeterTimeline) -> anyhow::Result<()> {
     // An action can last into the next meter until its first group starts.
     // Only consecutive pulsed spans can share such an interval.
     let mut actions = tree.actions.iter().peekable();
+    let mut bar = -1;
     for run in tree
         .spans
         .chunk_by(|a, b| a.state != MeterState::Free && b.state != MeterState::Free && a.t1 == b.t0)
@@ -608,6 +652,7 @@ fn validate_meter(tree: &MeterTimeline) -> anyhow::Result<()> {
                 end <= action.t
                     && action.t < action.end
                     && action.end <= until
+                    && action.bar >= bar
                     && action.beats_per_bar <= MAX_ACTIONS_PER_BAR
                     && action.pos < action.beats_per_bar.max(1)
                     && bpm.is_finite()
@@ -617,6 +662,7 @@ fn validate_meter(tree: &MeterTimeline) -> anyhow::Result<()> {
                 "chart has an invalid meter action"
             );
             end = action.end;
+            bar = action.bar;
         }
     }
     anyhow::ensure!(
@@ -631,14 +677,15 @@ fn validate_meter(tree: &MeterTimeline) -> anyhow::Result<()> {
 fn meter_at(tree: &MeterTimeline, t: f64, state: &mut ChartState) {
     let count = tree.actions.partition_point(|a| a.t <= t);
     state.beat = count as f64 - 1.0;
-    state.bar = -1.0;
     state.meter_strength = Some(0.0);
     let Some(i) = count.checked_sub(1) else {
         return;
     };
     let action = &tree.actions[i];
-    state.bar = action.bar as f64;
+    let previous = i.checked_sub(1).map_or(1.0, |j| tree.actions[j].strength);
+    state.action_weights = Some([action.strength as f32, previous as f32]);
     if t >= action.end {
+        state.beat = (count as f64).next_down();
         return;
     }
     let phase = (t - action.t) / (action.end - action.t);
@@ -647,8 +694,8 @@ fn meter_at(tree: &MeterTimeline, t: f64, state: &mut ChartState) {
     state.beat_confidence = action.confidence;
     state.meter_strength = Some(action.strength);
     if action.beats_per_bar > 0 {
+        state.action_pos = Some(action.pos as u32);
         state.beats_per_bar = action.beats_per_bar as f64;
-        state.bar += (action.pos as f64 + phase) / state.beats_per_bar;
         state.meter_confidence = action.confidence;
     }
 }
@@ -1404,6 +1451,10 @@ mod tests {
         let roundtrip = |chart: &Chart| Chart::decode(&chart.encode().unwrap());
         let received = roundtrip(&chart).unwrap();
         assert_eq!(received.at(1.125).meter_strength, Some(0.7));
+        assert_eq!(
+            received.at(1.125).burst_in,
+            [Some(0.125), Some(-0.625), None, None]
+        );
         assert_eq!(received.at(1.25).bar, 1.0);
         chart.meter_tree.as_mut().unwrap().actions[0].beats_per_bar = usize::MAX;
         assert!(roundtrip(&chart).is_err());

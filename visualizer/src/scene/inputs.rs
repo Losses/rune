@@ -113,6 +113,11 @@ pub struct MusicValues {
     /// How high the section is in the song, 0 to 1: half its loudness, half its rank among the
     /// song's sections (see `scene::signals`).
     pub level: f32,
+    // Timing metadata for CPU scenes and bindings; not part of the packed uniform.
+    pub(crate) action_clock: Option<f64>,
+    pub(crate) burst_in: [Option<f32>; 4],
+    pub(crate) action_pos: Option<u32>,
+    pub(crate) weights: Option<[f32; 2]>,
 }
 
 impl MusicValues {
@@ -124,7 +129,7 @@ impl MusicValues {
     /// Follow the measured bar through meter changes. Without one, use the
     /// motion clock for continuous animation, never as a source of bar events.
     pub(crate) fn bar_clock(&self) -> f32 {
-        if self.has_meter() {
+        if self.action_clock.is_some() || self.has_meter() {
             self.bar
         } else {
             self.clock / self.meter.max(1.0)
@@ -134,7 +139,9 @@ impl MusicValues {
     /// Zero-based action in the current bar. Subtracting the action phase
     /// before rounding avoids losing an onset to f32 bar-time rounding.
     pub(crate) fn beat_in_bar(&self) -> u32 {
-        if self.has_meter() {
+        if let Some(pos) = self.action_pos {
+            pos
+        } else if self.has_meter() {
             (self.bar.rem_euclid(1.0) * self.beats_per_bar - self.beat.rem_euclid(1.0))
                 .round()
                 .rem_euclid(self.beats_per_bar) as u32
@@ -146,6 +153,11 @@ impl MusicValues {
     /// Scale the response to a beat without attenuating onset-driven motion.
     pub(crate) fn beat_weight(&self) -> f32 {
         if self.beats > 0 { self.hit } else { 1.0 }
+    }
+
+    /// Actual group weights, distinct from the strongest hit crossed by a slow frame.
+    pub(crate) fn action_weights(&self) -> [f32; 2] {
+        self.weights.unwrap_or([1.0; 2])
     }
 
     /// Name and value of every field, in the order of `struct Music`. New fields go at the end.
@@ -311,7 +323,7 @@ pub fn music(
     events: &mut EventCounter,
     wall_dt: f64,
 ) -> MusicValues {
-    if !events.signals.steady(song.0, chart.is_some()) {
+    if !events.signals.steady(song.0, chart.is_some(), song.1) {
         events.last = None;
     }
     let mut m = MusicValues {
@@ -332,6 +344,9 @@ pub fn music(
     let (bar, section) = match chart {
         Some(c) => {
             m.has_chart = 1;
+            m.action_clock = c.meter_strength.map(|_| c.beat);
+            m.burst_in = c.burst_in;
+            m.action_pos = c.action_pos;
             m.beats_per_bar = c.beats_per_bar as f32;
             m.bar = c.bar as f32;
             m.meter_confidence = c.meter_confidence as f32;
@@ -388,17 +403,17 @@ pub fn music(
         None => 0.0,
     };
     (m.beats, m.bars, m.sections) = events.tick(beat, bar, section);
-    // Beats and bars only count where there is a beat to trust; the counters ran on regardless,
-    // so that a beat found later does not fire what went by. Nor is an untrusted tempo shown:
-    // a scene reads `bpm > 0` as "there is a beat" and takes its speeds from `feel` otherwise.
-    // A chart's beats run on through a silent end or gap, but nothing is heard there to follow.
+    // A timeline counts actual starts, including the last one just before a
+    // free passage. The current pulse governs tempo, not past crossings.
     let trusted = beat_trusted(rhythm, chart.is_some()) && !chart.is_some_and(|c| c.silent);
     if !trusted {
-        (m.beats, m.bars, m.bpm) = (0, 0, 0.0);
-    } else if timeline.is_some() && (!m.has_meter() || m.beats <= m.beat_in_bar()) {
-        // A new meter can begin partway through a bar. Count only a downbeat
-        // included in the actions that actually crossed this frame.
-        m.bars = 0;
+        m.bpm = 0.0;
+        if !timeline.is_some_and(|c| c.bpm == 0.0 && c.meter_strength == Some(0.0)) {
+            (m.beats, m.bars) = (0, 0);
+        }
+    }
+    if trusted || m.beats > 0 {
+        m.weights = timeline.and_then(|c| c.action_weights);
     }
     let input = HitInput {
         beats: m.beats,
@@ -407,6 +422,7 @@ pub fn music(
         chart,
         rhythm,
         song_time: song.0,
+        playing: song.1,
         wall_dt,
     };
     (m.hits, m.hit) = events.hits.tick(&input);
@@ -546,9 +562,62 @@ mod tests {
         at(3.0, 5.8, 1.45, 4.0, 120.0);
         assert_eq!(at(3.1, 5.0, 1.0, 0.0, 0.0), (0, 0, 0));
         assert_eq!(at(4.0, 6.0, 1.0, 0.0, 120.0), (1, 0, 1));
-        assert_eq!(at(4.5, 7.0, 2.75, 4.0, 120.0), (1, 0, 1));
-        assert_eq!(at(5.0, 8.0, 3.0, 4.0, 120.0), (1, 1, 1));
+        assert_eq!(at(4.5, 7.0, 1.75, 4.0, 120.0), (1, 0, 1));
+        assert_eq!(at(5.0, 8.0, 2.0, 4.0, 120.0), (1, 1, 1));
         assert_eq!(at(8.0, 14.0, 4.5, 4.0, 120.0), (0, 0, 0));
+    }
+
+    #[test]
+    fn crossings_follow_the_actual_downbeats_through_pickups_and_rests() {
+        use chart_analyzer::meter_tree::{MeterAction, MeterTimeline};
+
+        let mut raw = chart_analyzer::Chart::empty(3.0);
+        // A pickup in the new meter comes after the second group of the old one.
+        let actions = [(0, 1, 2), (1, 0, 2), (1, 1, 2), (1, 3, 4), (2, 0, 4)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (bar, pos, beats_per_bar))| MeterAction {
+                t: i as f64 * 0.25,
+                end: (i + 1) as f64 * 0.25,
+                bar,
+                pos,
+                beats_per_bar,
+                strength: if pos == 0 { 1.0 } else { 0.6 },
+                confidence: 1.0,
+                bpm: 240.0,
+            })
+            .collect();
+        raw.meter_tree = Some(MeterTimeline {
+            actions,
+            ..Default::default()
+        });
+        let chart = crate::chart::Chart::from_analysis(raw);
+        let mut events = EventCounter::default();
+        let mut at = |t, playing| {
+            let state = chart.at(t);
+            music(
+                &trusted_rhythm(Rhythm::default(), Some(&state)),
+                Some(&state),
+                Levels::default(),
+                (t, playing),
+                &mut events,
+                0.016,
+            )
+        };
+        at(0.24, true);
+        let pickup = at(0.76, true);
+        assert_eq!((pickup.beats, pickup.bars, pickup.hit), (3, 1, 1.0));
+        assert_eq!(pickup.beat_in_bar(), 3);
+        assert!(pickup.bar_clock() > chart.at(0.74).bar as f32);
+        assert_eq!(pickup.action_weights(), [0.6, 0.6]);
+        let free = at(1.26, true);
+        assert_eq!(
+            (free.beats, free.bars, free.hit, free.bpm),
+            (1, 1, 1.0, 0.0)
+        );
+        assert_eq!(at(1.36, true).hits, 0);
+        at(0.24, false);
+        assert_eq!(at(0.76, false).hits, 0);
     }
 
     #[test]

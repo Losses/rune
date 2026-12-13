@@ -164,7 +164,7 @@ fn play(
             // As the scene on screen counts it: a cut, or the first frame of a scene with a
             // director.
             let cut = decision.cut.is_some() || (frame == 0 && decider.director().is_some());
-            recorder.step(frame, &music, &decider.lab_row(&music), cut);
+            recorder.step(frame, &music, &decider.lab_row(&music), cut, chart);
         }
         for event in decider.events(time, &decision, frame == 0) {
             match event.kind {

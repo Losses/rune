@@ -736,7 +736,12 @@ impl NeonStreetState {
 
         let followed = i_at(ctx.inputs, IN_TICK) > 0.5;
         if followed || (heard && t - self.sway_time > 2.0 * beat_s) {
-            self.sway_n += 1.0;
+            // Push once, but preserve left/right parity across skipped frames.
+            self.sway_n += if followed {
+                ctx.music.beats.max(1) as f32
+            } else {
+                1.0
+            };
             self.sway_time = t;
             self.sway_v += p_at(ctx.params, P_SWING)
                 * 6.0
