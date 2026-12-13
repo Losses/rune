@@ -11,7 +11,7 @@ use ::visualizer::{
     Inspect, LabCommand, LabEvent, LabEventKind, LabTransition, Level, Location, PcmInput,
     SceneInputs,
 };
-use rinf::{RustSignal, RustSignalBinary};
+use rinf::RustSignalBinary;
 
 use crate::{
     Session, Signal,
@@ -150,8 +150,7 @@ impl Signal for StartVisualizerRequest {
             signal.send_signal_to_dart(surface_rgba);
         })));
         visualizer.set_covers_listener(Some(Arc::new(|payload| {
-            visualizer_gl::state::publish_covers(Arc::new(payload.clone()));
-            VisualizerCoversSignal::from(payload).send_signal_to_dart();
+            visualizer_gl::state::publish_covers(Arc::new(payload));
         })));
         let result = visualizer.start(input, dart_signal.fps);
         if result.is_err() {

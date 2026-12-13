@@ -10,8 +10,8 @@ uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
-// No state texture: this pass reads only uHead and the CPU surface, so the
-// renderer packs and uploads no uState for it (StatePacker.scheduleSurfaceUpload).
+// No state texture: this pass reads only uHead and the CPU surface, so
+// PixelSurfaceRenderer uploads no uState texture for it.
 #define RV_NO_STATE 1
 #include "state_helpers.glsl"
 uniform sampler2D uSurface;

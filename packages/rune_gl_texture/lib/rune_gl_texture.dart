@@ -47,9 +47,11 @@ class RuneGlTextureController {
     }
     if (_disposed) {
       unawaited(
-        _channel.invokeMethod<void>('dispose', <String, Object>{
-          'textureId': id,
-        }),
+        _channel
+            .invokeMethod<void>('dispose', <String, Object>{
+              'textureId': id,
+            })
+            .catchError((Object _) {}),
       );
       throw StateError('RuneGlTextureController disposed during create');
     }
@@ -111,9 +113,11 @@ class RuneGlTextureView extends StatefulWidget {
     this.assetDir,
     this.cacheDir,
     this.active = true,
+    this.onTextureReady,
+    this.onError,
   });
 
-  /// Native GL scene identifier (`"growth"` or `"validation"`).
+  /// Native GL scene identifier (`"armillary"`, `"growth"`, `"validation"`, etc.).
   final String sceneId;
 
   /// Directory containing `*.frag` / `*.glsl` visualizer shaders.
@@ -128,6 +132,12 @@ class RuneGlTextureView extends StatefulWidget {
   /// Whether the ticker should request new frames.
   final bool active;
 
+  /// Optional callback invoked once the native GL texture is created and ready.
+  final VoidCallback? onTextureReady;
+
+  /// Optional callback invoked when native GL texture creation fails.
+  final void Function(Object error)? onError;
+
   @override
   State<RuneGlTextureView> createState() => _RuneGlTextureViewState();
 }
@@ -140,6 +150,7 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
   int? _textureId;
   bool _creating = false;
   bool _frameInFlight = false;
+  int _sceneEpoch = 0;
   int _lastWidth = 0;
   int _lastHeight = 0;
   String? _error;
@@ -150,11 +161,32 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     _ticker = createTicker(_onTick);
   }
 
+  void _applyScene(String targetScene) {
+    final epoch = ++_sceneEpoch;
+    unawaited(
+      _controller
+          .setScene(targetScene)
+          .then((_) {
+            if (!mounted || _controller.isDisposed || _sceneEpoch != epoch) {
+              return;
+            }
+            widget.onTextureReady?.call();
+          })
+          .catchError((Object err, StackTrace st) {
+            if (!mounted || _controller.isDisposed) return;
+            debugPrint(
+              'RuneGlTextureView: failed to switch scene to $targetScene: $err',
+            );
+            widget.onError?.call(err);
+          }),
+    );
+  }
+
   @override
   void didUpdateWidget(covariant RuneGlTextureView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.sceneId != widget.sceneId && _textureId != null) {
-      unawaited(_controller.setScene(widget.sceneId));
+      _applyScene(widget.sceneId);
     }
     _syncTicker();
   }
@@ -163,7 +195,11 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
   void dispose() {
     _ticker.stop();
     _ticker.dispose();
-    unawaited(_controller.dispose());
+    unawaited(
+      _controller.dispose().catchError((Object _) {
+        // Ignore teardown errors when the platform plugin is unavailable.
+      }),
+    );
     super.dispose();
   }
 
@@ -180,9 +216,14 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     if (!widget.active || _textureId == null || _frameInFlight) return;
     _frameInFlight = true;
     unawaited(
-      _controller.markFrameAvailable().whenComplete(() {
-        _frameInFlight = false;
-      }),
+      _controller
+          .markFrameAvailable()
+          .catchError((Object err) {
+            debugPrint('RuneGlTextureView: markFrameAvailable failed: $err');
+          })
+          .whenComplete(() {
+            _frameInFlight = false;
+          }),
     );
   }
 
@@ -271,6 +312,7 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
       _creating = true;
       _lastWidth = width;
       _lastHeight = height;
+      final createdSceneId = widget.sceneId;
       unawaited(
         _controller
             .create(
@@ -279,22 +321,31 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
               shaderDir: _resolveShaderDir(),
               assetDir: _resolveAssetDir(),
               cacheDir: _resolveCacheDir(),
-              sceneId: widget.sceneId,
+              sceneId: createdSceneId,
             )
             .then((id) {
-              if (!mounted) return;
+              if (!mounted || _controller.isDisposed) return;
               setState(() {
                 _textureId = id;
                 _creating = false;
               });
               _syncTicker();
+              if (widget.sceneId != createdSceneId) {
+                _applyScene(widget.sceneId);
+              } else {
+                widget.onTextureReady?.call();
+              }
             })
             .catchError((Object err) {
-              if (!mounted) return;
+              if (!mounted || _controller.isDisposed) return;
+              debugPrint(
+                'RuneGlTextureView: failed to create native GL texture for ${widget.sceneId}: $err',
+              );
               setState(() {
                 _error = err.toString();
                 _creating = false;
               });
+              widget.onError?.call(err);
             }),
       );
       return;
@@ -303,7 +354,11 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     if (width != _lastWidth || height != _lastHeight) {
       _lastWidth = width;
       _lastHeight = height;
-      unawaited(_controller.resize(width, height));
+      unawaited(
+        _controller.resize(width, height).catchError((Object err) {
+          debugPrint('RuneGlTextureView: resize failed: $err');
+        }),
+      );
     }
   }
 

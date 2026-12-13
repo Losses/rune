@@ -23,14 +23,13 @@ class VisualizerController {
   /// [scenePath] is.
   final ValueNotifier<String?> sceneName = ValueNotifier(null);
 
-  /// The latest rendered visualizer frame owned by [ShaderGraphRenderer], or
-  /// null while there is none. Widgets displaying the same output elsewhere
-  /// (such as [LabScenePreview]) render this image with `RawImage` when
-  /// populated (e.g. in tests).
+  /// The latest rendered visualizer frame, or null while there is none.
+  /// Widgets displaying the same output elsewhere (such as [LabScenePreview])
+  /// render this image with `RawImage` when populated (e.g. in tests).
   final ValueNotifier<ui.Image?> previewImage = ValueNotifier(null);
 
-  /// Monotonically incremented each time [ShaderGraphRenderer] prepares a new
-  /// composite snapshot for direct `CustomPaint` rendering.
+  /// Monotonically incremented each time the CPU pixel-surface renderer
+  /// prepares a new snapshot for direct `CustomPaint` rendering.
   final ValueNotifier<int> frameTick = ValueNotifier(0);
 
   /// Direct canvas painter callback supplied by the active [VisualizerSurface].

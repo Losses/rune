@@ -11,7 +11,6 @@ import 'package:rune/providers/visualizer_tier.dart';
 import 'package:rune/screens/settings_laboratory/widgets/settings/visualizer_tier_settings.dart';
 import 'package:rune/widgets/settings/settings_box_combo_box.dart';
 import 'package:rune/utils/settings_manager.dart';
-import 'package:rune/widgets/visualizer/engine/scenes/scene_registry.dart';
 import 'package:rune/widgets/visualizer/lab/lab_data.dart';
 import 'package:rune/widgets/visualizer/lab/lab_overlay.dart';
 import 'package:rune/widgets/visualizer/lab/lab_pip_layout.dart';
@@ -173,75 +172,11 @@ void main() {
       expect((pw / ph - 400 / 900).abs(), lessThan(0.02));
     });
 
-    test('PassSpec selects liteShaderAsset for T0/T1 and full shader for T2/T3', () {
-      for (final spec in [
-        SceneRegistry.armillary,
-        SceneRegistry.crtWall,
-        SceneRegistry.emojiTunnel,
-        SceneRegistry.growth,
-        SceneRegistry.neonStreet,
-        SceneRegistry.toriiSea,
-      ]) {
-        final hasLite = spec.passes.any((p) => p.liteShaderAsset != null);
-        expect(hasLite, isTrue, reason: '${spec.id} should define a lite pass');
-        for (final pass in spec.passes) {
-          if (pass.liteShaderAsset != null) {
-            expect(
-              pass.shaderAssetForTier(VisualizerTier.t0),
-              pass.t0ShaderAsset ?? pass.liteShaderAsset,
-            );
-            expect(
-              pass.shaderAssetForTier(VisualizerTier.t1),
-              pass.liteShaderAsset,
-            );
-            expect(pass.shaderAssetForTier(VisualizerTier.t2), pass.shaderAsset);
-            expect(pass.shaderAssetForTier(VisualizerTier.t3), pass.shaderAsset);
-          }
-        }
-      }
-    });
-
-    test('Neon Street, CRT Wall and Torii Sea run their own T0 shaders on T0 alone', () {
-      const dir = 'lib/shaders/visualizer';
-      for (final (spec, name) in [
-        (SceneRegistry.neonStreet, 'neon_street_street'),
-        (SceneRegistry.crtWall, 'crt_wall_view'),
-        (SceneRegistry.toriiSea, 'torii_sea'),
-      ]) {
-        final pass = spec.passes.singleWhere((p) => p.t0ShaderAsset != null);
-        expect(
-          pass.shaderAssetForTier(VisualizerTier.t0),
-          '$dir/${name}_t0.frag',
-        );
-        expect(
-          pass.shaderAssetForTier(VisualizerTier.t1),
-          '$dir/${name}_lite.frag',
-        );
-        expect(pass.shaderAssetForTier(VisualizerTier.t2), '$dir/$name.frag');
-      }
-    });
-
     test('every tier draws at a rate a 60 Hz screen shows evenly', () {
       for (final tier in VisualizerTier.values) {
         final fps = TierProfile.forTier(tier).targetFps;
         expect(60 % fps, 0, reason: '$tier draws $fps fps');
       }
-    });
-
-    test('CRT Wall and Emoji Tunnel draw at 0.75 scale on T0 alone', () {
-      for (final spec in [SceneRegistry.crtWall, SceneRegistry.emojiTunnel]) {
-        final view = spec.passes.singleWhere((p) => p.id == 'out');
-        expect(view.scaleForTier(VisualizerTier.t0), 0.75, reason: spec.id);
-        for (final tier in [
-          VisualizerTier.t1,
-          VisualizerTier.t2,
-          VisualizerTier.t3,
-        ]) {
-          expect(view.scaleForTier(tier), 1.0, reason: spec.id);
-        }
-      }
-      final armillary = SceneRegistry.armillary.passes.single;
-      expect(armillary.scaleForTier(VisualizerTier.t0), armillary.scale);
     });
 
     test('persists manual tier override and clears cleanly back to Auto', () async {

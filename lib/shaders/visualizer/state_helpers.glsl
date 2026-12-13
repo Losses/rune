@@ -1,7 +1,7 @@
 // Shared state lookups and T0/T1 local tone-map finisher.
 // Included immediately after `uniform sampler2D uState;` in every scene shader,
 // so the two uniform arrays below always start at float 22, right after the
-// standard uniforms (`kSceneFrameUniformOffset` in shader_graph_renderer.dart).
+// standard uniforms (`kSceneFrameUniformOffset` in scene_uniforms.dart).
 // A shader that reads no state texture defines `RV_NO_STATE` before including
 // this file and declares no `uState`: the texture readers below are left out,
 // while the uniform arrays and their macros keep the same layout.
@@ -14,9 +14,9 @@
 // found through data (tile lists, ids, plan rows) comes from `uState`.
 
 // Params 0..127, inputs 128..159, shot 160..175, look 176..183, post 184..207,
-// core scalars 208..239 (`kSceneFrameFloats` in shader_graph_renderer.dart).
+// core scalars 208..239 (`kSceneFrameFloats` in scene_uniforms.dart).
 uniform vec4 uFrame[60];
-// Scene state floats 0..543 (`kSceneHeadFloats` in shader_graph_renderer.dart).
+// Scene state floats 0..543 (`kSceneHeadFloats` in scene_uniforms.dart).
 uniform vec4 uHead[136];
 
 // T0 and T1 (frame quality below 0.6) take the scenes' low-detail paths. The

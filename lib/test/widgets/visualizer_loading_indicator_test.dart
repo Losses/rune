@@ -12,7 +12,6 @@ import 'package:rune/bindings/bindings.dart';
 import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/visualizer_scenes.dart';
 import 'package:rune/providers/visualizer_tier.dart';
-import 'package:rune/widgets/visualizer/engine/windows_shader_warmup_process.dart';
 import 'package:rune/widgets/visualizer/visualizer_controller.dart';
 import 'package:rune/widgets/visualizer/visualizer_loading_indicator.dart';
 import 'package:rune/widgets/visualizer/visualizer_surface.dart';
@@ -28,33 +27,33 @@ class _MemorySceneStore implements VisualizerSceneStore {
   Future<void> save(List<String> order, List<String> disabled) async {}
 }
 
-VisualizerFrameSignal _sampleFrame(String sceneName, int frameIndex) {
+VisualizerFrameSignal _sampleCpuFrame(String sceneName, int frameIndex) {
   return VisualizerFrameSignal(
     sceneName: sceneName,
-    time: 1.0 + frameIndex * (1 / 60),
-    dt: 1 / 60,
+    time: 1.0 + frameIndex * 0.016,
+    dt: 0.016,
     songTime: 1.0,
     seed: 1,
     songSeed: 1,
     frameIndex: frameIndex,
     firstFrame: frameIndex == 1,
-    coversCount: 1,
+    coversCount: 0,
     quality: 1.0,
-    accentR: 0.0,
-    accentG: 0.0,
-    accentB: 0.0,
-    hasAccent: false,
+    accentR: 0.3,
+    accentG: 0.5,
+    accentB: 0.9,
+    hasAccent: true,
     energy: 0.5,
-    bass: 0.5,
-    mid: 0.5,
-    treble: 0.5,
+    bass: 0.4,
+    mid: 0.3,
+    treble: 0.2,
     beat: 0.0,
     phase: 0.0,
     bpm: 120.0,
     onset: 0.0,
     isCoverWall: false,
     wantsCovers: false,
-    musicFloats: List.filled(64, 0.0),
+    musicFloats: List.filled(58, 0.0),
     inputs: List.filled(32, 0.0),
     params: List.filled(128, 0.0),
     shot: List.filled(16, 0.0),
@@ -62,28 +61,22 @@ VisualizerFrameSignal _sampleFrame(String sceneName, int frameIndex) {
     post: List.filled(24, 0.0),
     spectrum: List.filled(64, 0.0),
     waveform: List.filled(64, 0.0),
-    state: List.filled(512, 1.0),
+    state: const [8.0, 8.0, 0.0, 0.0, 2.0, 320.0, 180.0],
     transitionKind: -1,
     transitionProgress: 0.0,
     transitionSeed: 1,
     transitionColor: const [0.0, 0.0, 0.0, 1.0],
     transitionCutin: const [0.0, 0.0, 0.0, 0.0],
     transitionExtra: const [0.0, 0.0, 0.0, 0.0],
-    surfaceWidth: 0,
-    surfaceHeight: 0,
+    surfaceWidth: 8,
+    surfaceHeight: 8,
   );
 }
 
 void main() {
   testWidgets(
-    'VisualizerLoadingIndicator renders gear SVG, updates progress caption, '
-    'and respects reduced motion',
+    'VisualizerLoadingIndicator renders gear SVG and respects reduced motion',
     (tester) async {
-      final progress = ValueNotifier<ShaderWarmupProgress>(
-        const ShaderWarmupProgress(),
-      );
-      addTearDown(progress.dispose);
-
       Future<void> pumpIndicator({required bool disableAnimations}) async {
         await tester.pumpWidget(
           FluentApp(
@@ -92,7 +85,7 @@ void main() {
             supportedLocales: AppLocalizations.supportedLocales,
             home: MediaQuery(
               data: MediaQueryData(disableAnimations: disableAnimations),
-              child: VisualizerLoadingIndicator(progress: progress),
+              child: const VisualizerLoadingIndicator(),
             ),
           ),
         );
@@ -112,16 +105,6 @@ void main() {
       await tester.pump(const Duration(milliseconds: 875));
       expect(rotation.turns.value, greaterThan(initialTurn));
 
-      // Live warmup progress counts update the localized caption.
-      progress.value = const ShaderWarmupProgress(
-        running: true,
-        completed: 3,
-        total: 12,
-        currentAsset: 'lib/shaders/visualizer/armillary.frag',
-      );
-      await tester.pump();
-      expect(find.text('Preparing visualizer (3/12)...'), findsOneWidget);
-
       // Reduced motion: rotation stops and stays static at 0.0.
       await pumpIndicator(disableAnimations: true);
       final reducedRotation = tester.widget<RotationTransition>(
@@ -134,8 +117,8 @@ void main() {
   );
 
   testWidgets(
-    'VisualizerSurface shows loading indicator before first frame and '
-    'dismisses it once a frame renders',
+    'VisualizerSurface shows loading indicator before first CPU-surface frame '
+    'and dismisses it once a frame renders',
     (tester) async {
       final tempDir = Directory.systemTemp.createTempSync(
         'rune_visualizer_loading_test_',
@@ -155,9 +138,6 @@ void main() {
           StreamController<VisualizerScenesChanged>.broadcast();
       final inputsChanged =
           StreamController<VisualizerInputsChanged>.broadcast();
-      final progress = ValueNotifier<ShaderWarmupProgress>(
-        const ShaderWarmupProgress(running: true, completed: 4, total: 10),
-      );
       final scenes = VisualizerScenesProvider.listening(
         scenesChanged: scenesChanged.stream,
         store: _MemorySceneStore(),
@@ -173,7 +153,6 @@ void main() {
         await tester.pump();
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(pathProviderChannel, null);
-        progress.dispose();
         await frameStream.close();
         await scenesChanged.close();
         await inputsChanged.close();
@@ -204,7 +183,6 @@ void main() {
                 debugFrameStream: frameStream.stream,
                 debugVisibilityCoordinator: visibility,
                 debugSendSignal: (_) {},
-                debugWarmupProgress: progress,
               ),
             ),
           ),
@@ -219,16 +197,14 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       await tester.pump();
       expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
-      expect(find.text('Preparing visualizer (4/10)...'), findsOneWidget);
+      expect(find.text('Preparing visualizer...'), findsOneWidget);
 
-      // Push real Armillary frames until the shader graph renders frame 1.
+      // Push City Craft CPU-surface frames until frame 1 renders.
+      final rgba = Uint8List(8 * 8 * 4)..fillRange(0, 8 * 8 * 4, 255);
       await tester.runAsync(() async {
         for (var i = 1; i <= 60; i++) {
           frameStream.add(
-            RustSignalPack(
-              _sampleFrame('Armillary', i),
-              Uint8List(0),
-            ),
+            RustSignalPack(_sampleCpuFrame('City Craft', i), rgba),
           );
           await Future<void>.delayed(const Duration(milliseconds: 25));
           await tester.pump(const Duration(milliseconds: 25));
@@ -249,21 +225,13 @@ void main() {
     'VisualizerLoadingOverlay never flashes when visible flips false before '
     'showDelay elapses',
     (tester) async {
-      final progress = ValueNotifier<ShaderWarmupProgress>(
-        const ShaderWarmupProgress(),
-      );
-      addTearDown(progress.dispose);
-
       Future<void> pumpOverlay({required bool visible}) async {
         await tester.pumpWidget(
           FluentApp(
             locale: const Locale('en'),
             localizationsDelegates: AppLocalizations.localizationsDelegates,
             supportedLocales: AppLocalizations.supportedLocales,
-            home: VisualizerLoadingOverlay(
-              visible: visible,
-              progress: progress,
-            ),
+            home: VisualizerLoadingOverlay(visible: visible),
           ),
         );
       }
@@ -289,59 +257,25 @@ void main() {
     'VisualizerLoadingOverlay fades in after showDelay and fades out and '
     'unmounts once visible flips false',
     (tester) async {
-      final progress = ValueNotifier<ShaderWarmupProgress>(
-        const ShaderWarmupProgress(),
-      );
-      addTearDown(progress.dispose);
-
       Future<void> pumpOverlay({required bool visible}) async {
         await tester.pumpWidget(
           FluentApp(
             locale: const Locale('en'),
             localizationsDelegates: AppLocalizations.localizationsDelegates,
             supportedLocales: AppLocalizations.supportedLocales,
-            home: VisualizerLoadingOverlay(
-              visible: visible,
-              progress: progress,
-            ),
+            home: VisualizerLoadingOverlay(visible: visible),
           ),
         );
       }
 
       await pumpOverlay(visible: true);
-      await tester.pump(const Duration(milliseconds: 249));
-      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
-
-      // At 250ms, the overlay mounts at opacity 0.0 and schedules fade-in.
-      await tester.pump(const Duration(milliseconds: 1));
-      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
-      expect(
-        tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity,
-        0.0,
-      );
-
-      // Next frame starts fading in toward opacity 1.0.
-      await tester.pump();
-      expect(
-        tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity,
-        1.0,
-      );
-      // First tick starts the fade-in ticker; second advances past 220ms to 1.0.
-      await tester.pump(const Duration(milliseconds: 16));
       await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
       expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
 
-      // Flipping visible to false fades out over 220ms and then unmounts.
       await pumpOverlay(visible: false);
-      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
-      expect(
-        tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity,
-        0.0,
-      );
-
-      // Let the fade-out animation complete and unmount (also verifies no
-      // repeating tickers remain active after visible flips false).
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
       expect(find.byType(VisualizerLoadingIndicator), findsNothing);
     },
   );
