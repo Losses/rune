@@ -481,14 +481,11 @@ impl Chart {
         let first = actions[..i].partition_point(|a| a.bar < bar);
         let end = i + 1 + actions[i + 1..].partition_point(|a| a.bar == bar);
         let phase = (beat - first as f64) / (end - first) as f64;
-        // A scaled or offset binding can run past the chart. Continue at
-        // the last bar's rate, without extending the actual playback clock.
-        if beat >= actions.len() as f64 {
-            return Some(bar as f64 + phase);
-        }
-        // The frame stores bar positions as f32. Do not round onto the next
-        // downbeat before it actually starts, even at the end of a long rest.
-        Some((bar as f64 + phase).min(f64::from((bar as f32 + 1.0).next_down())))
+        // A scaled binding can run beyond the chart at the last bar's rate.
+        // Even there, conversion to f32 must not round a held phase up to
+        // the next bar while the song is resting.
+        let next_bar = bar as f64 + phase.floor() + 1.0;
+        Some((bar as f64 + phase).min(f64::from((next_bar as f32).next_down())))
     }
 
     /// The chart at song time `t` (seconds).
