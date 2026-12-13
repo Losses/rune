@@ -26,18 +26,20 @@ They are added at the end of `struct Music`, after `hit`; the existing fields ke
 | Field | Type, range | Meaning |
 |---|---|---|
 | `tempo` | f32, beats per minute, never 0 | The speed to take motion from. |
-| `clock` | f32, beats | A beat clock that always runs. |
-| `meter` | f32, 2 to 7, never 0 | Beats per bar. |
+| `clock` | f32, beats | A beat clock that never goes backwards. |
+| `meter` | f32, positive integer | Beats in the current bar, or 4 without a measured bar. |
 | `locked` | f32, 0 to 1 | Whether the music's beat is being followed right now. |
 | `flow` | f32, beats | A phase that moves on as much as the music does, beat or not. |
 
 **`tempo`.** With a trusted beat it equals `bpm`. Without one it is worked out from `feel`: 3 to 7 Hz map linearly to 70 to 110, and 90 when `feel` has not been measured. When the source changes (the chart arrives or leaves, the beat becomes trusted or is lost) or the target steps by more than 2 bpm in one frame (as where the chart's tempo changes), it glides to the new value with a time constant of 1 s, until it is within 0.5 bpm or for at most 5 s. Otherwise a trusted tempo is told as it comes, and the tempo from `feel` is followed with a time constant of 1 s. Drive with it: speeds of continuous motion (flying, rotating, drifting) as `tempo` times a parameter, and durations given in beats (convert with `60.0 / music.tempo`). Do not read `bpm` or `feel` for this.
 
-**`clock`.** With a trusted beat it is in phase with `beat`. Without one it makes up no tempo: each hit moves it on to the next whole beat, easing there with a time constant of 0.08 s, and it rests between hits, so that what steps on it steps on what is heard (several hits in one frame are several steps). It never goes backwards: where the beat's phase is behind it, the clock waits for it. When the beat becomes trusted, and after a seek or when the chart arrives or leaves (the beat then counts from elsewhere), the integer part is also aligned to the bar by moving forward once, by at most `meter - 1` beats, so that `floor(clock) % meter == 0` marks the downbeat; otherwise only the phase is corrected. The fractional part is the phase within the beat. Drive with it: one step or one pose per beat (`floor` for which beat, `fract` for the phase) and `rv_beat_pulse`. Do not keep your own `last_beat` or your own clock.
+**`clock`.** With a trusted beat it follows the measured phase of each beat. Without one, each hit moves it on to the next whole beat, easing there with a time constant of 0.08 s, and it rests between hits. It never goes backwards. Drive one step or pose per beat with `floor(clock)`, and motion within the beat with `fract(clock)` or `rv_beat_pulse`. Use `bars` for downbeats: a change of meter can put a bar line anywhere on the clock.
 
 **`flow`.** A phase in beats that advances at `tempo` times how loud the three bands are against their average (`band_low`, `band_mid` and `band_high`, about 1 on average, at most 3 counted): it slows in quiet passages, speeds up when the music swells and stops in silence. It is MilkDrop's way of moving with `bass_att`, and it needs no beat. Drive with it: rotation and drift that should breathe with the music. Use `tempo` instead for a steady speed.
 
-**`meter`.** The chart's `beats_per_bar` when there is one, 4 when there is none, limited to 2 to 7. A downbeat is `floor(clock) % u32(meter) == 0`.
+**`meter`.** Scenes follow the accent groups in the current bar. For example, a 7/8 bar grouped 2+2+3 gives `meter = 3` and three steps lasting two, two and three eighth notes. The first is strongest. A 12/8 bar grouped in threes gives four steps. Use `tempo` for the average speed and `clock` for the actual timing. With a pulse but no clear bar, `beats` still fire, `bars` do not, and `meter` defaults to 4.
+
+The renderer feed carries the meter tree and the measured times of the groups. Upgrade the receiving renderer before sending these charts. New renderers also read older charts. Those charts have one meter for the whole song (`meter` is limited to 2 to 7) and full-strength beats.
 
 **`locked`.** 1 when the beat is trusted (with a chart: not in a silent stretch, see case A below) and a beat arrived within the last 2.5 beats, else 0, smoothed to the output with a time constant of 0.3 s. It replaces the `sure` that scenes used to compute. Use it to fade grid motion (steps on the beat) in and out, so that a scene is quiet when the beat is lost.
 
@@ -97,7 +99,7 @@ They rise with a time constant of 0.03 s and fall with 0.2 s. They are three sca
 | `tempo` | `bpm` | from `feel` | from `feel` |
 | `clock` | follows `beat` | steps on hits | steps on hits |
 | `flow` | tempo times activity | tempo times activity | tempo times activity |
-| `meter` | chart's | chart's | 4 |
+| `meter` | current bar's, else 4 | 4 without a measured bar | 4 |
 | `locked` | 0 or 1 by beats | 0 | 0 |
 | `drive` | section energy | section energy | smoothed loudness |
 | `cues` | section starts, and every 8 bars without one | section starts, and the first hit after 16 s without one | every 8 bars if locked, else the first hit after 16 s without one |
@@ -109,8 +111,8 @@ The raw fields keep the order of `MusicValues::fields()` in `src/scene/inputs.rs
 
 The three cases:
 
-- **A**: the song has a chart and the chart has a beat. `bpm`, `beat` and `beat_confidence` come from the chart's beats. Where the song is silent (its loudness under 0.05 of its range for the last second: before the first sound, a gap of a second or more, a silent end or the end of a fade-out) the chart's beats go on at the last tempo, but there is nothing to follow: the frame is told of no beat there, as in B (`bpm` 0, no `beats` or `bars`, `locked` falls), and the beats that went by are not fired when the sound comes back.
-- **B**: the song has a chart but the whole song has no steady pulse (a chart without beats). That is the verdict for the song, whatever the live tracker thinks. `bpm`, `beat` and `beat_confidence` read 0, and `beats` and `bars` never fire. Sections and levels still come from the chart.
+- **A**: the chart has a beat here. A beat can last through a pickup into the next meter until its first group starts. Where the song is silent (loudness under 0.05 of its range for the last second), the frame suppresses `bpm`, `beats` and `bars`, and `locked` falls. Skipped beats do not fire when the sound comes back.
+- **B**: the chart has no pulse here. This can be a free passage within a song or the whole song. `bpm`, `beat` and `beat_confidence` read 0, and `beats` and `bars` do not fire. Sections, levels and onsets still come from the chart.
 - **C**: no chart (still being analysed, the analysis failed, or an online track). There is no beat: the live tracker's tempo is often off by half or double, and a beat that does not match what is heard looks worse than none. `bpm`, `beat`, `beat_confidence`, `beats` and `bars` read 0. What the live analysis hears still counts: its onsets (as `hits`), the levels of the spectrum and how fast the music feels (`feel`, so `tempo`). `bpm > 0` therefore always means there is a beat to trust, and only a chart has one.
 
 Without a chart, `music()` fills in as follows: `has_chart` is 0, `beats_per_bar` is 4, `bar` is 0, there is one long section (`section`, `section_label`, `section_repeat`, `section_time`, `section_left`, `section_confidence`, `next_label` and `sections` read 0), `low`, `mid` and `high` are the tracker's kick, snare and hat onsets, `loudness` is the tracker's `energy / 2` limited to 0 to 1, and `section_energy` and `next_energy` both equal that `loudness`. `pulse` is 0, `lead` is -1, and `harmonic`, `phrase`, `lead_onset`, `brightness`, `percussive` and `meter_confidence` read 0.
@@ -119,12 +121,12 @@ Without a chart, `music()` fills in as follows: `has_chart` is 0, `beats_per_bar
 |---|---|---|---|---|---|---|
 | `song_time` | Seconds into the song | same | same | same | not restricted | |
 | `playing` | u32, 1 while the song plays | same | same | same | not restricted | |
-| `bpm` | Tempo in beats per minute; 0 means no trusted beat | Chart's, over the 8 beats around now | 0 | 0 | no | `tempo`, `locked` |
+| `bpm` | Tempo in beats per minute; 0 means no trusted beat | Mean group rate in the bar, or the local pulse without a bar | 0 | 0 | no | `tempo`, `locked` |
 | `beat` | Beat count; the integer part is which beat, the fraction is the phase (0 on the beat) | Beats since the song's first beat, so it jumps on a seek | 0 | 0 | no | `clock` |
-| `beat_confidence` | 0 to 1, how clearly the music has a beat | Chart's confidence at the nearest beat | 0 | 0 | no | `locked` |
-| `beats_per_bar` | Beats in a bar | Chart's meter | Chart's meter | 4 | no | `meter` |
-| `bar` | Bar count with the phase in the bar as the fraction | Chart's | 0 | 0 | yes | |
-| `meter_confidence` | 0 to 1, how sure the meter is | Chart's | Chart's | 0 | not restricted | |
+| `beat_confidence` | 0 to 1, how clearly the music has a beat | Current beat's confidence | 0 | 0 | no | `locked` |
+| `beats_per_bar` | Beats in the current bar | Number of groups, 0 if unknown | 0 | 4 | no | `meter` |
+| `bar` | Bar number plus phase, each group an equal share of the phase | Chart's | Last bar number, −1 before the first | 0 | yes | |
+| `meter_confidence` | 0 to 1, confidence in the pulse of a measured bar | Beat confidence if the bar is known, else 0 | 0 | 0 | not restricted | |
 | `beats` | u32, beats since the last frame | Counted, 0 unless trusted | 0 | Counted while trusted, else 0 | yes | |
 | `bars` | u32, bars since the last frame | Counted, 0 unless trusted | 0 | Counted while trusted, else 0 | yes | |
 | `sections` | u32, section starts since the last frame | Counted | Counted | 0 | no | `cues` |
@@ -147,7 +149,7 @@ Without a chart, `music()` fills in as follows: `has_chart` is 0, `beats_per_bar
 | `loudness` | 0 to 1, loudness relative to this song | Chart's curve | Chart's curve | Tracker's `energy / 2`, limited to 0 to 1 | no | `intensity`, `drive` |
 | `brightness` | 0 to 1, spectral brightness | Chart's curve | Chart's curve | 0 | yes | |
 | `percussive` | 0 to 1, how percussive the sound is | Chart's curve | Chart's curve | 0 | yes | |
-| `pulse` | 0 to 1, how clear the rhythm is around now | Chart's curve | Chart's curve | 0 | not restricted | |
+| `pulse` | 0 to 1, how clear the rhythm is around now | Current beat's confidence | 0 | 0 | not restricted | |
 | `bass` | Live low level, about 1 on average | Live | Live | Live | no | `band_low` |
 | `mids` | Live mid level, about 1 on average | Live | Live | Live | no | `band_mid` |
 | `treble` | Live high level, about 1 on average | Live | Live | Live | no | `band_high` |
@@ -155,15 +157,16 @@ Without a chart, `music()` fills in as follows: `has_chart` is 0, `beats_per_bar
 | `has_chart` | u32, 1 when the values come from a chart | 1 | 1 | 0 | no | Scenes do not check this |
 | `feel` | How fast it sounds now, in Hz: about 3 for a ballad, 7 for drum and bass; 0 until measured | Chart's curve when the chart has one, else live | same as A | Live | no | `tempo` |
 | `song_feel` | `feel` over the whole song | Chart's when it has one, else live | same as A | Live, over the song so far | no | `tempo` |
-| `hits` | u32, moments to move on since the last frame | Every trusted beat, strength 1 | Onsets of the leading stream (the harmonic one if none leads) and phrase starts, at least 0.3 | Live kick, snare or hat onsets rising above 0.5 | yes | |
+| `hits` | u32, moments to move on since the last frame | Every trusted beat, weighted by its accent | Onsets of the leading stream (the harmonic one if none leads) and phrase starts, at least 0.3 | Live kick, snare or hat onsets rising above 0.5 | yes | |
 | `hit` | Envelope of the last hit: jumps to its strength (0 to 1), decays with a time constant of 0.2 s | same | same | same | yes | |
 
 Notes on the table:
 
 - Two hits made of onsets are at least 0.25 s apart, and a seek, a stall or the chart arriving fires none. `hits - beats` is the number of hits that were not beats.
-- The chart's `bar` is derived from its beats, so in B it is 0.
+- A pickup can precede bar zero. When the chart loses the pulse, it holds the last bar number and stops counting beats until the next actual group.
+- On older charts `bpm` measures up to eight nearby beats, `pulse` comes from the chart's curve, and the meter and its confidence apply to the whole song.
 - `pulse`, `section_time`, `section_confidence`, `meter_confidence`, `song_time` and `playing` have no semantic replacement and are not on the restricted list.
-- Fields that no case fills (a 0 in the table) stay 0 for the whole song, so a scene that reads one of them in a case that does not fill it gets a constant.
+- A 0 in the table applies while the frame is in that case. A song can move between A and B.
 
 Always allowed besides these fields: `rv_spectrum`, `rv_waveform`, and every `frame.*` field.
 
@@ -309,7 +312,7 @@ Each source has a value and, if it is an event, a count of events this frame (th
 | `audible` | value | A B C | How much is heard: the loudness against a usual one (`loudness / 0.25`, at most 1), so 1 while the music plays, falling with a fade-out and 0 in silence. Multiply a steady motion by it (`mul = "audible"`) so that it slows with the song's own fade and stops where nothing is heard; smooth it in the bind (`smooth`) as the motion needs |
 | `hits` `cues` `impacts` `notes` | event | A B C | Count, with the envelope (`hit`, `cue`, ...) as strength |
 | `hit` `cue` `impact` `note` | value | A B C | The envelopes alone |
-| `bars` `beats` | event | A | Strength 1; they only count while the beat is followed. `bars`, `beats`, `bar` and `beat` mean something only at A (the bindings are gated by the level: a bind with a `fallback` takes it at B and C). A scene that counted `bar % 4` from the raw signals read a bar that stays 0 at C and so got every bar there |
+| `bars` `beats` | event | A | `beats` carries the accent strength. A frame that crosses a downbeat gets strength 1, even if it also crosses a weaker beat. `bars` fires at strength 1 only on measured bar lines. A bind with a `fallback` takes it at B and C. |
 | `cut` | event | A B C | Strength 1; the scene's own camera director cut to another shot in this frame (also one forced from a lab), or the scene's first frame began its first shot. It exists only in a scene's bindings: the runtime's own bindings never see one, and a scene without `[[shot]]`s has no cuts |
 | `bar` `beat` | value | A | The absolute bar and beat number, the fraction the phase (the chart's `bar`, and `beat`) |
 | `low` `mid` `high` | value | A B C | The percussive onset envelopes (kick, snare, hat): they jump to an onset's strength and decay |
@@ -324,7 +327,7 @@ Each source has a value and, if it is an event, a count of events this frame (th
 |---|---|---|
 | `follow` | The output is the source mapped from a range to a range. | `from = [lo, hi]` (`[0, 1]`), `to = [lo, hi]` (the input's range), `curve` = `linear` \| `smooth` \| `in` \| `out` (`linear`), `smooth` = a time constant in `per` (0), `per` = `beat` \| `second` (`beat`: the unit of `smooth`), `clamp` (true: hold the ends; false: go straight on past them, for an unbounded `clock`). `ease_power = p` (with `ease = "out"`) eases with `1 - (1 - x)^p` in place of the engine's own exponential ease. The `ease` itself is a key of the `[[bind]]`, beside `how`, not of `when`: `ease = "out"` eases a beat time first, `"smooth"` with a smoothstep. |
 | `trigger` | An event starts an envelope; the output goes from the input's rest to the top of its range. Needs an event source. | `strength` = the least strength that counts (0), `attack` and `release` in beats (0 and 0.25: an attack of 0 jumps, the release is a straight fall), `scale` (true: the peak is the event's strength, false: always the top), `decay` = `linear` \| `exp` (`linear`; `exp` takes `release` as a time constant and is cut to 0 under a thousandth), `per` = `beat` \| `second` (`beat`) for `attack` and `release`, `decay_from` = `next` \| `event` (`next`: the fall starts the frame after the event, so the event's own frame shows the peak; `event`: the frame's own time step is already taken off the peak, or with an `attack` already rises by it, as a scene that wrote `k = 1; k *= exp(-dt / tau)` saw it; a `release` of 0 has nothing to fall by and shows the peak that one frame either way). Several events in a frame are one. |
-| `step` | A counter that goes up by one every `every` beats of the source, on the **eased clock** `floor(t) + ease(fract(t))`: continuous, with a push at each step (the push of `course::eased`). The count is absolute, so a `clock` source steps in phase with the bar. | `every` (1), `wrap` = the count goes round at this (none), `offset` = added to the source before counting, in its units (0), `unit` = `beat` \| `bar` (`beat`: whether `every` counts beats or bars of `meter` beats). `ease = "none"` gives plain `floor` steps; `ease_power` and `ease = "smooth"` as for `follow`. |
+| `step` | A counter that goes up by one every `every` units of the source, on the **eased clock** `floor(t) + ease(fract(t))`: continuous, with a push at each step (the push of `course::eased`). With `unit = "bar"`, a `clock` or `beat` source follows the chart's measured bar position across meter changes. Without a measured bar it counts `meter` beats per bar. | `every` (1), `wrap` = the count goes round at this (none), `offset` = added before counting, still in beats for `clock` and `beat` (0), `unit` = `beat` \| `bar` (default `beat`). `ease = "none"` gives plain `floor` steps; `ease_power` and `ease = "smooth"` as for `follow`. |
 | `pick` | An index from 0 to `options - 1`, as a float. A value source (normally `section_label`) picks through the same hash as the transitions (`switching::pick_by_label`), so the same label keeps the same option, and the index changes only when the label does. An event source moves on at each event it counts. | `options` (required, 1 to 64); for an event source also `strength` = the least strength that counts (0), `max_strength` = the most (none: with `strength`, a band of strengths), `every` = N: only every N-th counted event moves it (1), `chance` = 0 to 1, a hash of the section and the event's number in it decides, so a song repeats itself (1), `start` = the first index, or `"seed"` to take it from the frame's seed (0), `jump` = `next` \| `random` (`next`; `random` is a hash-picked other index). The events are numbered from 1 in each section. A pick by label also takes `start = "seed"`: the frame seed of the bind's first frame salts the label's hash, so one play of a song gets one assignment (the same label always the same option) and another play may get another. |
 | `accumulate` | The output grows by `source * rate` per beat while the beat is followed, per second otherwise; a position from a speed. With `per = "event"` it counts events instead: it grows by `rate` for each event, with no time in it. Starts at the input's rest, is not clamped. | `rate` (1), `per` = `beat` \| `second` \| `event` (`beat`; `second` for a source that already is a speed in beats, such as `tempo`; `event` needs an event source, also as the fallback), `strength` = for `event`, the least strength of a frame's events that counts (0), `reset` = an event source that sets the sum back to 0 on its event, after this frame is added, so the sum is 0 on the event (none), `wrap` = goes round at this (none) |
 
