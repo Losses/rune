@@ -73,6 +73,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "Aquarium",
                 "Armillary",
                 "Bellamy",
                 "CRT Wall",

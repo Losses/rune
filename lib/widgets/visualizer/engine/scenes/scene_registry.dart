@@ -45,7 +45,7 @@ class SceneRegistry {
       // It reads only uHead and the surface, so no state texture is packed.
       PassSpec(
         id: 'out',
-        shaderAsset: 'lib/shaders/visualizer/pixel_city_post.frag',
+        shaderAsset: 'lib/shaders/visualizer/pixel_surface_post.frag',
         scale: 1.0,
         inputs: [PassInput.cpuSurface()],
       ),
@@ -122,7 +122,7 @@ class SceneRegistry {
       // Rust reads cover bytes directly, so no GPU cover atlas is needed.
       PassSpec(
         id: 'out',
-        shaderAsset: 'lib/shaders/visualizer/pixel_city_post.frag',
+        shaderAsset: 'lib/shaders/visualizer/pixel_surface_post.frag',
         scale: 1.0,
         inputs: [PassInput.cpuSurface()],
       ),
@@ -265,6 +265,22 @@ class SceneRegistry {
     ],
   );
 
+  static const SceneSpec aquarium = SceneSpec(
+    id: 'aquarium',
+    displayName: 'Aquarium',
+    bloomScale: 0.0,
+    bypassToneMap: true,
+    pixelArt: true,
+    passes: [
+      PassSpec(
+        id: 'out',
+        shaderAsset: 'lib/shaders/visualizer/pixel_surface_post.frag',
+        scale: 1.0,
+        inputs: [PassInput.cpuSurface()],
+      ),
+    ],
+  );
+
   static const SceneSpec toriiSea = SceneSpec(
     id: 'torii_sea',
     displayName: 'Torii Sea',
@@ -282,6 +298,7 @@ class SceneRegistry {
   );
 
   static const List<SceneSpec> all = [
+    aquarium,
     armillary,
     bellamy,
     cityCraft,

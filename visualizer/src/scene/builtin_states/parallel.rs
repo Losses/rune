@@ -102,9 +102,9 @@ impl ThreadPool {
         for _ in 1..threads {
             let shared = Arc::clone(&shared);
             let handle = std::thread::Builder::new()
-                .name("pixel-city".into())
+                .name("visualizer-cpu".into())
                 .spawn(move || worker_loop(&shared))
-                .expect("spawn pixel-city worker");
+                .expect("spawn visualizer-cpu worker");
             workers.push(handle);
         }
         Self { shared, workers }
@@ -146,7 +146,9 @@ impl ThreadPool {
         });
     }
 
-    fn par_items<T: Send, F: Fn(usize, &mut T) + Sync>(&self, scratch: &mut [T], f: F) {
+    /// Run `f(k, &mut scratch[k])` for every item `0..scratch.len()`, using
+    /// the resident workers when more than one item is queued.
+    pub fn par_items<T: Send, F: Fn(usize, &mut T) + Sync>(&self, scratch: &mut [T], f: F) {
         if self.workers.is_empty() || scratch.len() <= 1 {
             for (k, s) in scratch.iter_mut().enumerate() {
                 f(k, s);
