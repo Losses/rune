@@ -114,6 +114,8 @@ class RuneGlTextureView extends StatefulWidget {
     this.cacheDir,
     this.active = true,
     this.onTextureReady,
+    this.onTextureIdChanged,
+    this.onFrameRendered,
     this.onError,
   });
 
@@ -134,6 +136,13 @@ class RuneGlTextureView extends StatefulWidget {
 
   /// Optional callback invoked once the native GL texture is created and ready.
   final VoidCallback? onTextureReady;
+
+  /// Optional callback invoked when the underlying Flutter texture id is
+  /// created (non-null) or cleared on error/dispose (`null`).
+  final ValueChanged<int?>? onTextureIdChanged;
+
+  /// Optional callback invoked after each successful `markFrameAvailable` call.
+  final VoidCallback? onFrameRendered;
 
   /// Optional callback invoked when native GL texture creation fails.
   final void Function(Object error)? onError;
@@ -170,10 +179,18 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
             if (!mounted || _controller.isDisposed || _sceneEpoch != epoch) {
               return;
             }
+            if (_error != null) {
+              setState(() {
+                _error = null;
+              });
+              _syncTicker();
+            }
             widget.onTextureReady?.call();
           })
           .catchError((Object err, StackTrace st) {
-            if (!mounted || _controller.isDisposed) return;
+            if (!mounted || _controller.isDisposed || _sceneEpoch != epoch) {
+              return;
+            }
             debugPrint(
               'RuneGlTextureView: failed to switch scene to $targetScene: $err',
             );
@@ -195,6 +212,11 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
   void dispose() {
     _ticker.stop();
     _ticker.dispose();
+    final hadTexture = _textureId != null;
+    _textureId = null;
+    if (hadTexture) {
+      widget.onTextureIdChanged?.call(null);
+    }
     unawaited(
       _controller.dispose().catchError((Object _) {
         // Ignore teardown errors when the platform plugin is unavailable.
@@ -218,6 +240,10 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     unawaited(
       _controller
           .markFrameAvailable()
+          .then((_) {
+            if (!mounted || _controller.isDisposed) return;
+            widget.onFrameRendered?.call();
+          })
           .catchError((Object err) {
             debugPrint('RuneGlTextureView: markFrameAvailable failed: $err');
           })
@@ -329,6 +355,7 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
                 _textureId = id;
                 _creating = false;
               });
+              widget.onTextureIdChanged?.call(id);
               _syncTicker();
               if (widget.sceneId != createdSceneId) {
                 _applyScene(widget.sceneId);
@@ -345,6 +372,7 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
                 _error = err.toString();
                 _creating = false;
               });
+              widget.onTextureIdChanged?.call(null);
               widget.onError?.call(err);
             }),
       );

@@ -45,8 +45,8 @@ void main() {
     }
   });
 
-  test('the noise texture is bundled in pubspec.yaml', () {
-    final pubspec = File('pubspec.yaml').readAsStringSync();
-    expect(pubspec, contains('    - $_noiseTextureAsset\n'));
+  test('the noise texture is embedded in visualizer-gl', () {
+    final renderer = File('visualizer-gl/src/renderer.rs').readAsStringSync();
+    expect(renderer, contains('include_bytes!("../../$_noiseTextureAsset")'));
   });
 }

@@ -144,15 +144,6 @@ flutter:
 
   # To add assets to your application, add an assets section, like this:
   assets:
-    - assets/visualizer/crt_wall/plastic.png
-    - assets/visualizer/crt_wall/plastic_tone.png
-    - assets/visualizer/emoji_tunnel/crests.png
-    - assets/visualizer/emoji_tunnel/emoji.png
-    - assets/visualizer/growth/surface.png
-    - assets/visualizer/growth/surface_tone.png
-    - assets/visualizer/neon_street/glyphs.png
-    - assets/visualizer/neon_street/glyphs_a.png
-    - assets/visualizer/noise.png
     - assets/arrow-circle-left-solid.svg
     - assets/mono_color_logo.svg
     - assets/device-layer-1.svg

@@ -62,6 +62,10 @@ String? resolveNativeGlSceneId(String? sceneId) {
 /// recovery pending marker for a CPU pixel-art scene.
 const int _stableFramesBeforeClearingPending = 20;
 
+/// Number of completed native GL frames required before clearing the startup
+/// crash recovery pending marker for a GPU scene.
+const int _stableNativeFrames = 5;
+
 /// Coordinates whether the Rust visualizer engine should run
 /// (`SetVisualizerVisibleRequest`) across both main-window [VisualizerSurface]s
 /// and the desktop assistant.
@@ -153,6 +157,9 @@ class VisualizerProblemCoordinator {
     _shaderError = error;
     _sync();
   }
+
+  /// Clears any active CPU or native GL shader error.
+  void clearShaderError() => setShaderError(null);
 
   /// Records the active [spec] (or `null` when Cover Wall or a native GL scene
   /// is active) and updates the shader error from [renderer].
@@ -340,8 +347,14 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           _renderer.clearVisualState();
           _hasFrame.value = false;
         } else {
+          if (!_controller.isDisposed) {
+            _controller.nativeTextureId.value = null;
+          }
           unawaited(_renderer.prepareScene(spec));
-          if (_started && !_ticker.isActive && !_disposed) {
+          if (_started &&
+              _visible != false &&
+              !_ticker.isActive &&
+              !_disposed) {
             unawaited(_ticker.start());
           }
         }
@@ -400,16 +413,24 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _preparedScenePath = null;
     _stableFrameCount = 0;
     _sceneRendered = false;
+    _sleep.cancel();
+    if (_ticker.isActive) {
+      _ticker.stop();
+    }
     _problems.syncActiveScene(_renderer, spec: null);
     _renderer.clearVisualState();
     final changed =
         wasUsingNativeGl ||
         _hasFrame.value ||
+        _controller.nativeTextureId.value != null ||
         _controller.previewImage.value != null ||
         _controller.frameTick.value != 0;
     _hasFrame.value = false;
-    _controller.previewImage.value = null;
-    _controller.frameTick.value = 0;
+    if (!_controller.isDisposed) {
+      _controller.nativeTextureId.value = null;
+      _controller.previewImage.value = null;
+      _controller.frameTick.value = 0;
+    }
     if (changed && mounted) {
       setState(() {});
     }
@@ -517,6 +538,21 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (_visible == visible) return;
     _visible = visible;
     _visibility.setMainWindowVisibility(visible);
+    if (!visible) {
+      _sleep.cancel();
+      if (_ticker.isActive) {
+        _ticker.stop();
+      }
+    } else if (_started &&
+        !_disposed &&
+        !_isUsingNativeGl &&
+        _preparedSceneId != null &&
+        !_ticker.isActive) {
+      unawaited(_ticker.start());
+    }
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   @override
@@ -538,7 +574,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     final tierProvider = _tierProvider;
     final scenes = _scenes;
     scheduleMicrotask(() {
-      controller.previewImage.value = null;
+      if (!controller.isDisposed) {
+        controller.previewImage.value = null;
+        controller.nativeTextureId.value = null;
+      }
       scenes.sceneShowing = false;
       tierProvider.updatePerfStats(null);
       renderer.dispose();
@@ -579,7 +618,11 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       } else {
         request.sendSignalToRust();
       }
-      if (!_isUsingNativeGl && !_ticker.isActive && !_disposed) {
+      if (_preparedSceneId != null &&
+          !_isUsingNativeGl &&
+          _visible != false &&
+          !_ticker.isActive &&
+          !_disposed) {
         unawaited(_ticker.start());
       }
     } catch (e) {
@@ -632,16 +675,31 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
 
   void _handleNativeGlReady() {
     if (_disposed) return;
-    _sceneRendered = true;
-    final renderedPath = _preparedScenePath ?? _controller.scenePath.value;
-    if (renderedPath != null) {
-      _scenes.markSceneRendered(renderedPath);
+    _problems.clearShaderError();
+    _controller.stopWaiting();
+  }
+
+  void _handleNativeGlTextureIdChanged(int? id) {
+    if (_disposed || _controller.isDisposed) return;
+    _controller.nativeTextureId.value = id;
+  }
+
+  void _handleNativeGlFrameRendered() {
+    if (_disposed || !_isUsingNativeGl) return;
+    _stableFrameCount += 1;
+    if (!_sceneRendered && _stableFrameCount >= _stableNativeFrames) {
+      _sceneRendered = true;
+      final renderedPath = _preparedScenePath ?? _controller.scenePath.value;
+      if (renderedPath != null) {
+        _scenes.markSceneRendered(renderedPath);
+      }
     }
   }
 
   void _handleNativeGlError(Object error) {
     if (_disposed) return;
     warn$('Native GL visualizer unavailable for $_preparedSceneId: $error');
+    _problems.setShaderError(error.toString());
   }
 
   @override
@@ -683,6 +741,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           sceneId: nativeScene,
           active: _visible != false,
           onTextureReady: _handleNativeGlReady,
+          onTextureIdChanged: _handleNativeGlTextureIdChanged,
+          onFrameRendered: _handleNativeGlFrameRendered,
           onError: _handleNativeGlError,
         ),
       );
