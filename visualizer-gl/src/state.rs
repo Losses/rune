@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use visualizer::FrameSnapshot;
+use visualizer::{CoverPayload, FrameSnapshot};
 
 /// Width of the RGBA8 `uState` texture in texels.
 pub const STATE_TEXTURE_WIDTH: usize = 256;
@@ -43,8 +43,17 @@ pub struct PublishedSnapshot {
     pub snapshot: Arc<FrameSnapshot>,
 }
 
+/// Latest published album cover payload tagged with a monotonic generation counter.
+#[derive(Clone, Debug)]
+pub struct PublishedCovers {
+    pub generation: u64,
+    pub payload: Arc<CoverPayload>,
+}
+
 static LATEST_SNAPSHOT: OnceLock<RwLock<Option<PublishedSnapshot>>> = OnceLock::new();
 static SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static LATEST_COVERS: OnceLock<RwLock<Option<PublishedCovers>>> = OnceLock::new();
+static COVERS_GENERATION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_RENDERER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Increment the count of active native GL renderer instances.
@@ -96,6 +105,40 @@ pub fn latest_snapshot() -> Option<PublishedSnapshot> {
 /// Clear the published snapshot slot (for example when the visualizer stops).
 pub fn clear_snapshot() {
     let mut guard = snapshot_slot()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+fn covers_slot() -> &'static RwLock<Option<PublishedCovers>> {
+    LATEST_COVERS.get_or_init(|| RwLock::new(None))
+}
+
+/// Publish updated album cover bytes in-process for `CRT Wall` and cut-in transitions.
+/// Returns the monotonic generation assigned to this cover payload.
+pub fn publish_covers(payload: Arc<CoverPayload>) -> u64 {
+    let generation = COVERS_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut guard = covers_slot()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(PublishedCovers {
+        generation,
+        payload,
+    });
+    generation
+}
+
+/// Read the latest published [`CoverPayload`], if any.
+pub fn latest_covers() -> Option<PublishedCovers> {
+    let guard = covers_slot()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.clone()
+}
+
+/// Clear the published album cover payload (for example when the visualizer stops).
+pub fn clear_covers() {
+    let mut guard = covers_slot()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = None;

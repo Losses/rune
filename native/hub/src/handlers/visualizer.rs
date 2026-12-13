@@ -150,6 +150,7 @@ impl Signal for StartVisualizerRequest {
             signal.send_signal_to_dart(surface_rgba);
         })));
         visualizer.set_covers_listener(Some(Arc::new(|payload| {
+            visualizer_gl::state::publish_covers(Arc::new(payload.clone()));
             VisualizerCoversSignal::from(payload).send_signal_to_dart();
         })));
         let result = visualizer.start(input, dart_signal.fps);
@@ -188,6 +189,7 @@ impl Signal for StopVisualizerRequest {
         visualizer.set_frame_listener(None);
         visualizer.set_covers_listener(None);
         visualizer_gl::state::clear_snapshot();
+        visualizer_gl::state::clear_covers();
         if let Some(input) = visualizer.stop() {
             tap.restore_consumer(input.consumer);
         }

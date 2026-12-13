@@ -72,12 +72,32 @@ impl ShaderSourceProvider for MemoryShaderProvider {
     }
 }
 
-/// Look up a built-in Milestone 1 GLSL shader source embedded at compile time.
+/// Look up a built-in GLSL shader source embedded at compile time.
 pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
     match normalize_rel_path(relative_path).as_str() {
         "prelude.glsl" => Some(include_str!("../../lib/shaders/visualizer/prelude.glsl")),
         "state_helpers.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/state_helpers.glsl"
+        )),
+        "noise_tex.glsl" => Some(include_str!("../../lib/shaders/visualizer/noise_tex.glsl")),
+        "armillary.frag" => Some(include_str!("../../lib/shaders/visualizer/armillary.frag")),
+        "armillary_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary_body.glsl"
+        )),
+        "crt_wall_scope.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_scope.frag"
+        )),
+        "crt_wall_view.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_view.frag"
+        )),
+        "crt_wall_view_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_view_body.glsl"
+        )),
+        "emoji_tunnel.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel.frag"
+        )),
+        "emoji_tunnel_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel_body.glsl"
         )),
         "growth_common.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/growth_common.glsl"
@@ -92,6 +112,10 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
             "../../lib/shaders/visualizer/growth_depth.frag"
         )),
         "growth_dof.frag" => Some(include_str!("../../lib/shaders/visualizer/growth_dof.frag")),
+        "torii_sea.frag" => Some(include_str!("../../lib/shaders/visualizer/torii_sea.frag")),
+        "torii_sea_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea_body.glsl"
+        )),
         "bloom_pass.frag" => Some(include_str!("../../lib/shaders/visualizer/bloom_pass.frag")),
         "bloom_up.frag" => Some(include_str!("../../lib/shaders/visualizer/bloom_up.frag")),
         "composite.frag" => Some(include_str!("../../lib/shaders/visualizer/composite.frag")),
@@ -392,12 +416,17 @@ mod tests {
     }
 
     #[test]
-    fn preprocesses_all_growth_bloom_and_composite_shaders() {
+    fn preprocesses_all_scene_bloom_and_composite_shaders() {
         let provider = DirShaderProvider::new(workspace_shader_dir());
         let shaders = [
+            "armillary.frag",
+            "crt_wall_scope.frag",
+            "crt_wall_view.frag",
+            "emoji_tunnel.frag",
             "growth_view.frag",
             "growth_depth.frag",
             "growth_dof.frag",
+            "torii_sea.frag",
             "bloom_pass.frag",
             "bloom_up.frag",
             "composite.frag",
@@ -475,11 +504,16 @@ mod tests {
     }
 
     #[test]
-    fn embedded_fallback_preprocesses_all_six_shaders_for_empty_missing_and_binary_dirs() {
+    fn embedded_fallback_preprocesses_all_eleven_shaders_for_empty_missing_and_binary_dirs() {
         let shaders = [
+            "armillary.frag",
+            "crt_wall_scope.frag",
+            "crt_wall_view.frag",
+            "emoji_tunnel.frag",
             "growth_view.frag",
             "growth_depth.frag",
             "growth_dof.frag",
+            "torii_sea.frag",
             "bloom_pass.frag",
             "bloom_up.frag",
             "composite.frag",

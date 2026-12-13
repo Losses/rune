@@ -5,7 +5,10 @@
 //! state in-process without serialization overhead.
 
 pub mod cache;
+pub mod covers;
+pub mod fbo;
 pub mod ffi;
 pub mod glsl;
 pub mod renderer;
+pub mod scenes;
 pub mod state;

@@ -32,8 +32,9 @@ const int _engineTickFps = 60;
 /// visualizer backend on Linux (`FlTextureGL`), Windows (ANGLE D3D11 +
 /// `DxgiSharedHandle`), macOS (CGL Core Profile + `IOSurface`-backed
 /// `CVPixelBuffer`), and Android (`SurfaceProducer` + native EGL/GLES 3.0)
-/// for supported scenes (`growth`, `validation`). Keeps [ShaderGraphRenderer]
-/// as the untouched default until Milestone 3.
+/// for supported scenes (`armillary`, `crt_wall`, `emoji_tunnel`, `growth`,
+/// `torii_sea`, `validation`). Keeps [ShaderGraphRenderer] as the untouched
+/// default until Milestone 3 completes.
 const bool _kNativeGlCompileFlag = bool.fromEnvironment('RUNE_NATIVE_GL');
 
 bool _isNativeGlEnabled() {
@@ -47,12 +48,21 @@ bool _isNativeGlEnabled() {
   return Platform.environment['RUNE_NATIVE_GL'] == '1';
 }
 
+const Set<String> _kSupportedNativeGlScenes = {
+  'armillary',
+  'crt_wall',
+  'emoji_tunnel',
+  'growth',
+  'torii_sea',
+  'validation',
+};
+
 String? _nativeGlSceneId(String? sceneId) {
-  if (sceneId == 'growth' || sceneId == 'validation') {
+  if (sceneId != null && _kSupportedNativeGlScenes.contains(sceneId)) {
     return sceneId;
   }
   final override = Platform.environment['RUNE_NATIVE_GL_SCENE'];
-  if (override == 'validation' || override == 'growth') {
+  if (override != null && _kSupportedNativeGlScenes.contains(override)) {
     return override;
   }
   return null;

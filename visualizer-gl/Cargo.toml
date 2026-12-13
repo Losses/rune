@@ -11,7 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = "1.0.98"
 glow = "0.16"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 log = "0.4.22"
 sha2 = "0.10.8"
 visualizer = { path = "../visualizer" }
