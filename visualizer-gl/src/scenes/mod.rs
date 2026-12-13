@@ -3,9 +3,12 @@
 //! Modular native OpenGL scene renderers matching `SceneRegistry`.
 
 pub mod armillary;
+pub mod bellamy;
 pub mod crt_wall;
 pub mod emoji_tunnel;
 pub mod growth;
+pub mod neon_street;
+pub mod paperclip;
 pub mod torii_sea;
 
 use glow::Program;
@@ -20,8 +23,11 @@ pub enum ActiveScene {
     Validation,
     Growth,
     Armillary,
+    Bellamy,
     CrtWall,
     EmojiTunnel,
+    NeonStreet,
+    Paperclip,
     ToriiSea,
 }
 
@@ -39,8 +45,11 @@ impl ActiveScene {
             "validation" => Some(Self::Validation),
             "growth" => Some(Self::Growth),
             "armillary" => Some(Self::Armillary),
+            "bellamy" => Some(Self::Bellamy),
             "crtwall" => Some(Self::CrtWall),
             "emojitunnel" => Some(Self::EmojiTunnel),
+            "neonstreet" => Some(Self::NeonStreet),
+            "paperclip" => Some(Self::Paperclip),
             "toriisea" => Some(Self::ToriiSea),
             _ => None,
         }
@@ -51,8 +60,11 @@ impl ActiveScene {
             Self::Validation => "Validation",
             Self::Growth => "Growth",
             Self::Armillary => "Armillary",
+            Self::Bellamy => "Bellamy",
             Self::CrtWall => "CRT Wall",
             Self::EmojiTunnel => "Emoji Tunnel",
+            Self::NeonStreet => "Neon Street",
+            Self::Paperclip => "Paperclip",
             Self::ToriiSea => "Torii Sea",
         }
     }
@@ -154,6 +166,11 @@ mod tests {
             ActiveScene::parse("builtin:Armillary"),
             Some(ActiveScene::Armillary)
         );
+        assert_eq!(ActiveScene::parse("bellamy"), Some(ActiveScene::Bellamy));
+        assert_eq!(
+            ActiveScene::parse("builtin:Bellamy"),
+            Some(ActiveScene::Bellamy)
+        );
         assert_eq!(ActiveScene::parse("crt_wall"), Some(ActiveScene::CrtWall));
         assert_eq!(ActiveScene::parse("CRT Wall"), Some(ActiveScene::CrtWall));
         assert_eq!(
@@ -171,6 +188,26 @@ mod tests {
         assert_eq!(
             ActiveScene::parse("builtin:emoji-tunnel"),
             Some(ActiveScene::EmojiTunnel)
+        );
+        assert_eq!(
+            ActiveScene::parse("neon_street"),
+            Some(ActiveScene::NeonStreet)
+        );
+        assert_eq!(
+            ActiveScene::parse("Neon Street"),
+            Some(ActiveScene::NeonStreet)
+        );
+        assert_eq!(
+            ActiveScene::parse("builtin:neon-street"),
+            Some(ActiveScene::NeonStreet)
+        );
+        assert_eq!(
+            ActiveScene::parse("paperclip"),
+            Some(ActiveScene::Paperclip)
+        );
+        assert_eq!(
+            ActiveScene::parse("builtin:Paperclip"),
+            Some(ActiveScene::Paperclip)
         );
         assert_eq!(ActiveScene::parse("torii_sea"), Some(ActiveScene::ToriiSea));
         assert_eq!(ActiveScene::parse("Torii Sea"), Some(ActiveScene::ToriiSea));

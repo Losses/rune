@@ -8,28 +8,29 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use glow::{
     Buffer, Framebuffer, HasContext, NativeBuffer, NativeFramebuffer, NativeProgram, NativeSampler,
     NativeTexture, NativeVertexArray, PixelUnpackData, Program, Sampler, Texture, VertexArray,
 };
-use log::{debug, warn};
+use log::{debug, info, warn};
 use visualizer::FrameSnapshot;
 
 use crate::cache::ProgramCache;
 use crate::covers::CoverAtlasGpu;
 use crate::fbo::{FboPool, TextureSampling};
 use crate::glsl::{
-    FallbackShaderProvider, GlslDialect, MemoryShaderProvider, fullscreen_vertex_shader,
-    preprocess_fragment_shader,
+    FallbackShaderProvider, GlslDialect, MemoryShaderProvider, ShaderWatch,
+    fullscreen_vertex_shader, preprocess_fragment_shader_with_deps,
 };
 use crate::scenes;
 pub use crate::scenes::ActiveScene;
 use crate::state::{PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot};
 
 const SAVED_TEXTURE_UNITS: usize = 8;
+const HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(500);
 
 const VALIDATION_FRAG_SRC: &str = r#"#version 460 core
 #include <flutter/runtime_effect.glsl>
@@ -351,6 +352,11 @@ impl StateTexture {
     }
 }
 
+struct LoadedProgram {
+    program: Program,
+    watch: Option<ShaderWatch>,
+}
+
 struct GlResources {
     dialect: GlslDialect,
     cache: ProgramCache,
@@ -360,7 +366,7 @@ struct GlResources {
     state_tex: StateTexture,
     covers: CoverAtlasGpu,
     fbo_pool: FboPool,
-    programs: HashMap<String, Program>,
+    programs: HashMap<String, LoadedProgram>,
     assets: HashMap<String, Texture>,
 }
 
@@ -540,6 +546,20 @@ impl<'a> ScenePassContext<'a> {
         unsafe { self.renderer.ensure_target(self.gl, key, width, height) }
     }
 
+    pub(crate) fn ensure_target_with_sampling(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .ensure_target_with_sampling(self.gl, key, width, height, sampling)
+        }
+    }
+
     pub(crate) fn ensure_ping_pong(
         &mut self,
         key: &str,
@@ -584,7 +604,7 @@ impl<'a> ScenePassContext<'a> {
     ) -> Result<u32> {
         // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
         unsafe {
-            self.renderer.finish_hdr_post(
+            self.renderer.finish_post(
                 self.gl,
                 snapshot,
                 out_tex,
@@ -593,6 +613,35 @@ impl<'a> ScenePassContext<'a> {
                 width,
                 height,
                 bloom_scale,
+                false,
+                destination,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_sdr_post(
+        &mut self,
+        snapshot: &FrameSnapshot,
+        out_tex: Texture,
+        out_w: u32,
+        out_h: u32,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> Result<u32> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer.finish_post(
+                self.gl,
+                snapshot,
+                out_tex,
+                out_w,
+                out_h,
+                width,
+                height,
+                0.0,
+                true,
                 destination,
             )
         }
@@ -623,11 +672,22 @@ pub enum RenderDestination {
     },
 }
 
+fn should_enable_hot_reload(shader_dir: &Path) -> bool {
+    if shader_dir.as_os_str().is_empty() || !shader_dir.is_dir() {
+        return false;
+    }
+    std::env::var("RUNE_GL_HOT_RELOAD")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
 /// Multi-pass native OpenGL visualizer renderer.
 pub struct GlVisualizerRenderer {
     shader_dir: PathBuf,
     asset_dir: PathBuf,
     cache_dir: Option<PathBuf>,
+    hot_reload_enabled: bool,
+    last_hot_reload_check: Instant,
     active_scene: ActiveScene,
     pending_ping_pong_clear: bool,
     start_instant: Instant,
@@ -637,16 +697,97 @@ pub struct GlVisualizerRenderer {
 
 impl GlVisualizerRenderer {
     pub fn new(shader_dir: PathBuf, asset_dir: PathBuf, cache_dir: Option<PathBuf>) -> Self {
+        let hot_reload_enabled = should_enable_hot_reload(&shader_dir);
+        let now = Instant::now();
         Self {
             shader_dir,
             asset_dir,
             cache_dir,
+            hot_reload_enabled,
+            last_hot_reload_check: now,
             active_scene: ActiveScene::Growth,
             pending_ping_pong_clear: false,
-            start_instant: Instant::now(),
+            start_instant: now,
             cached_packed: None,
             gl_res: None,
         }
+    }
+
+    /// Check all loaded on-disk shaders (and their transitive `#include`
+    /// dependencies) for modification timestamp changes, recompiling and
+    /// swapping any modified program in place. Failed compiles keep the
+    /// previous working program alive without crashing or blacking out.
+    ///
+    /// Returns the number of programs successfully hot-reloaded.
+    ///
+    /// # Safety
+    /// Must be called on a thread with the owning OpenGL / OpenGL ES context current.
+    pub unsafe fn reload_shaders(&mut self, gl: &glow::Context) -> usize {
+        if self.gl_res.is_none() || self.shader_dir.as_os_str().is_empty() {
+            return 0;
+        }
+        let _guard = unsafe { GlStateGuard::capture(gl) };
+        unsafe { self.reload_shaders_locked(gl) }
+    }
+
+    unsafe fn reload_shaders_locked(&mut self, gl: &glow::Context) -> usize {
+        let Some(res) = self.gl_res.as_mut() else {
+            return 0;
+        };
+        let changed_keys: Vec<String> = res
+            .programs
+            .iter()
+            .filter(|(_, loaded)| loaded.watch.as_ref().is_some_and(ShaderWatch::has_changed))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if changed_keys.is_empty() {
+            return 0;
+        }
+
+        let dialect = res.dialect;
+        let vert = fullscreen_vertex_shader(dialect);
+        let provider = FallbackShaderProvider::new(&self.shader_dir);
+        let mut reloaded = 0_usize;
+
+        for key in changed_keys {
+            let result = preprocess_fragment_shader_with_deps(&provider, &key, dialect).and_then(
+                |preprocessed| {
+                    let prog = unsafe {
+                        res.cache
+                            .compile_or_load_program(gl, vert, &preprocessed.source)
+                    }
+                    .with_context(|| format!("Failed to compile hot-reloaded shader '{key}'"))?;
+                    Ok((prog, preprocessed.dependencies))
+                },
+            );
+
+            match result {
+                Ok((new_prog, deps)) => {
+                    if let Some(loaded) = res.programs.get_mut(&key) {
+                        let old_prog = loaded.program;
+                        loaded.program = new_prog;
+                        loaded.watch = Some(ShaderWatch::capture(&self.shader_dir, &deps));
+                        unsafe { gl.delete_program(old_prog) };
+                        reloaded += 1;
+                        info!("Hot-reloaded GL shader '{key}'");
+                    } else {
+                        unsafe { gl.delete_program(new_prog) };
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "Shader hot-reload failed for '{key}' (keeping previous working program): {err:#}"
+                    );
+                    if let Some(loaded) = res.programs.get_mut(&key)
+                        && let Some(watch) = loaded.watch.as_mut()
+                    {
+                        watch.refresh();
+                    }
+                }
+            }
+        }
+
+        reloaded
     }
 
     pub fn active_scene(&self) -> ActiveScene {
@@ -742,6 +883,11 @@ impl GlVisualizerRenderer {
         let _guard = unsafe { GlStateGuard::capture(gl) };
         unsafe { self.ensure_gl_initialized(gl) }?;
 
+        if self.hot_reload_enabled && self.last_hot_reload_check.elapsed() >= HOT_RELOAD_INTERVAL {
+            self.last_hot_reload_check = Instant::now();
+            let _ = unsafe { self.reload_shaders_locked(gl) };
+        }
+
         if self.pending_ping_pong_clear {
             if let Some(res) = self.gl_res.as_ref() {
                 unsafe { res.fbo_pool.clear_all_ping_pong(gl) };
@@ -765,11 +911,20 @@ impl GlVisualizerRenderer {
                     ActiveScene::Armillary => {
                         scenes::armillary::render(&mut ctx, width, height, destination)
                     }
+                    ActiveScene::Bellamy => {
+                        scenes::bellamy::render(&mut ctx, width, height, destination)
+                    }
                     ActiveScene::CrtWall => {
                         scenes::crt_wall::render(&mut ctx, width, height, destination)
                     }
                     ActiveScene::EmojiTunnel => {
                         scenes::emoji_tunnel::render(&mut ctx, width, height, destination)
+                    }
+                    ActiveScene::NeonStreet => {
+                        scenes::neon_street::render(&mut ctx, width, height, destination)
+                    }
+                    ActiveScene::Paperclip => {
+                        scenes::paperclip::render(&mut ctx, width, height, destination)
                     }
                     ActiveScene::ToriiSea => {
                         scenes::torii_sea::render(&mut ctx, width, height, destination)
@@ -790,8 +945,8 @@ impl GlVisualizerRenderer {
         let _guard = unsafe { GlStateGuard::capture(gl) };
         unsafe {
             res.fbo_pool.destroy_all(gl);
-            for &program in res.programs.values() {
-                gl.delete_program(program);
+            for loaded in res.programs.values() {
+                gl.delete_program(loaded.program);
             }
             for &tex in res.assets.values() {
                 gl.delete_texture(tex);
@@ -927,22 +1082,33 @@ impl GlVisualizerRenderer {
         embedded_source: Option<&str>,
     ) -> Result<Program> {
         let res = self.gl_res.as_mut().expect("gl_res initialized");
-        if let Some(&prog) = res.programs.get(key) {
-            return Ok(prog);
+        if let Some(loaded) = res.programs.get(key) {
+            return Ok(loaded.program);
         }
         let dialect = res.dialect;
         let vert = fullscreen_vertex_shader(dialect);
-        let frag = if let Some(src) = embedded_source {
+        let (frag, watch) = if let Some(src) = embedded_source {
             let mut mem = MemoryShaderProvider::new();
             mem.insert(key, src);
-            preprocess_fragment_shader(&mem, key, dialect)?
+            let preprocessed = preprocess_fragment_shader_with_deps(&mem, key, dialect)?;
+            (preprocessed.source, None)
         } else {
             let provider = FallbackShaderProvider::new(&self.shader_dir);
-            preprocess_fragment_shader(&provider, key, dialect)?
+            let preprocessed = preprocess_fragment_shader_with_deps(&provider, key, dialect)?;
+            let watch = self
+                .hot_reload_enabled
+                .then(|| ShaderWatch::capture(&self.shader_dir, &preprocessed.dependencies));
+            (preprocessed.source, watch)
         };
         let prog = unsafe { res.cache.compile_or_load_program(gl, vert, &frag) }
             .with_context(|| format!("Failed to build program '{key}'"))?;
-        res.programs.insert(key.to_string(), prog);
+        res.programs.insert(
+            key.to_string(),
+            LoadedProgram {
+                program: prog,
+                watch,
+            },
+        );
         Ok(prog)
     }
 
@@ -955,6 +1121,21 @@ impl GlVisualizerRenderer {
     ) -> Result<(Framebuffer, Texture)> {
         let res = self.gl_res.as_mut().expect("gl_res initialized");
         unsafe { res.fbo_pool.ensure_target(gl, key, width, height) }
+    }
+
+    pub(crate) unsafe fn ensure_target_with_sampling(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        unsafe {
+            res.fbo_pool
+                .ensure_target_with_sampling(gl, key, width, height, sampling)
+        }
     }
 
     pub(crate) unsafe fn ensure_ping_pong(
@@ -1022,11 +1203,16 @@ impl GlVisualizerRenderer {
         res.fallback_tex
     }
 
-    /// Shared HDR Dual Kawase Bloom (3 levels, quarter-res start) + `composite.frag`
-    /// final pass used by all HDR scenes (`growth`, `armillary`, `crt_wall`,
-    /// `emoji_tunnel`, `torii_sea`).
+    /// Shared post-processing pipeline: optional Dual Kawase Bloom (3 levels,
+    /// quarter-res start) + `composite.frag` final pass.
+    ///
+    /// HDR scenes (`growth`, `armillary`, `crt_wall`, `emoji_tunnel`,
+    /// `neon_street`, `torii_sea`) run with `bypass_tone_map = false`.
+    /// SDR scenes (`bellamy`, `paperclip`) run with `bypass_tone_map = true`
+    /// and `bloom_scale = 0.0`, skipping bloom and AgX tone mapping while
+    /// preserving transitions and `uFlipYHeight`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn finish_hdr_post(
+    pub(crate) unsafe fn finish_post(
         &mut self,
         gl: &glow::Context,
         snapshot: &FrameSnapshot,
@@ -1036,10 +1222,9 @@ impl GlVisualizerRenderer {
         width: u32,
         height: u32,
         bloom_scale: f32,
+        bypass_tone_map: bool,
         destination: RenderDestination,
     ) -> Result<u32> {
-        let prog_bloom_down = unsafe { self.get_or_compile_program(gl, "bloom_pass.frag", None) }?;
-        let prog_bloom_up = unsafe { self.get_or_compile_program(gl, "bloom_up.frag", None) }?;
         let prog_composite = unsafe { self.get_or_compile_program(gl, "composite.frag", None) }?;
 
         let (final_fbo, final_tex_id, final_flip_y_height) = match destination {
@@ -1058,7 +1243,11 @@ impl GlVisualizerRenderer {
         let handles = self.gl_handles();
         let post = self.packed_frame().normalized_post;
         let exposure = post[0];
-        let bloom_intensity = post[1] * bloom_scale;
+        let bloom_intensity = if bypass_tone_map {
+            0.0
+        } else {
+            post[1] * bloom_scale
+        };
         let bloom_threshold = post[2];
         let chromatic = post[4];
         let vignette = post[5];
@@ -1070,8 +1259,11 @@ impl GlVisualizerRenderer {
         let leak_x = post[13];
         let leak_y = post[14];
 
-        let ops = unsafe { GlOps::new(gl) };
         let bloom_tex = if bloom_intensity > 0.01 {
+            let prog_bloom_down =
+                unsafe { self.get_or_compile_program(gl, "bloom_pass.frag", None) }?;
+            let prog_bloom_up = unsafe { self.get_or_compile_program(gl, "bloom_up.frag", None) }?;
+            let ops = unsafe { GlOps::new(gl) };
             let mut down_mips: Vec<(Texture, u32, u32)> = Vec::with_capacity(3);
             let mut prev_tex = out_tex;
             let mut bw = (width / 4).clamp(32, 480);
@@ -1120,6 +1312,7 @@ impl GlVisualizerRenderer {
             handles.fallback_tex
         };
 
+        let ops = unsafe { GlOps::new(gl) };
         let (trans_kind, trans_progress, trans_seed, trans_color, trans_cutin, trans_extra) =
             match &snapshot.transition {
                 Some(t) => (
@@ -1185,7 +1378,11 @@ impl GlVisualizerRenderer {
             trans_extra[3],
         );
         ops.set_uniform_4f(prog_composite, "uLensA", flare, leak, leak_x, leak_y);
-        ops.set_uniform_1f(prog_composite, "uBypassToneMap", 0.0);
+        ops.set_uniform_1f(
+            prog_composite,
+            "uBypassToneMap",
+            if bypass_tone_map { 1.0 } else { 0.0 },
+        );
 
         ops.bind_sampler_2d(prog_composite, "uScene", 0, out_tex);
         ops.bind_sampler_2d(prog_composite, "uBloom", 1, bloom_tex);
@@ -1354,6 +1551,12 @@ pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
         "emoji_tunnel/crests.png" => Some(include_bytes!(
             "../../assets/visualizer/emoji_tunnel/crests.png"
         )),
+        "neon_street/glyphs.png" => Some(include_bytes!(
+            "../../assets/visualizer/neon_street/glyphs.png"
+        )),
+        "neon_street/glyphs_a.png" => Some(include_bytes!(
+            "../../assets/visualizer/neon_street/glyphs_a.png"
+        )),
         "noise.png" => Some(include_bytes!("../../assets/visualizer/noise.png")),
         _ => None,
     }
@@ -1442,6 +1645,7 @@ fn default_scene_snapshot(scene_name: &str, time: f32) -> FrameSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glsl::preprocess_fragment_shader;
     use std::fs;
     use std::process::Command;
 
@@ -1465,12 +1669,21 @@ mod tests {
         let provider = FallbackShaderProvider::new(PathBuf::new());
         let prod_shaders = [
             "armillary.frag",
+            "bellamy.frag",
             "crt_wall_scope.frag",
             "crt_wall_view.frag",
             "emoji_tunnel.frag",
             "growth_view.frag",
             "growth_depth.frag",
             "growth_dof.frag",
+            "neon_street_ground.frag",
+            "neon_street_arch.frag",
+            "neon_street_street.frag",
+            "neon_street_depth.frag",
+            "neon_street_compose.frag",
+            "neon_street_grade.frag",
+            "paperclip_view.frag",
+            "paperclip_pixel.frag",
             "torii_sea.frag",
             "bloom_pass.frag",
             "bloom_up.frag",
@@ -1543,6 +1756,8 @@ mod tests {
             "crt_wall/plastic_tone.png",
             "emoji_tunnel/emoji.png",
             "emoji_tunnel/crests.png",
+            "neon_street/glyphs.png",
+            "neon_street/glyphs_a.png",
             "noise.png",
         ] {
             let bytes =
@@ -1555,15 +1770,19 @@ mod tests {
     }
 
     #[test]
-    fn set_scene_registers_all_batch_a_scenes_and_marks_ping_pong_clear() {
+    fn set_scene_registers_all_eight_gpu_scenes_and_marks_ping_pong_clear() {
         let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
         assert_eq!(renderer.active_scene(), ActiveScene::Growth);
         assert!(!renderer.pending_ping_pong_clear);
+        assert!(!renderer.hot_reload_enabled);
 
         for (id, expected) in [
             ("armillary", ActiveScene::Armillary),
+            ("bellamy", ActiveScene::Bellamy),
             ("crt_wall", ActiveScene::CrtWall),
             ("emoji_tunnel", ActiveScene::EmojiTunnel),
+            ("neon_street", ActiveScene::NeonStreet),
+            ("paperclip", ActiveScene::Paperclip),
             ("torii_sea", ActiveScene::ToriiSea),
             ("validation", ActiveScene::Validation),
             ("growth", ActiveScene::Growth),

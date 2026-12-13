@@ -32,9 +32,10 @@ const int _engineTickFps = 60;
 /// visualizer backend on Linux (`FlTextureGL`), Windows (ANGLE D3D11 +
 /// `DxgiSharedHandle`), macOS (CGL Core Profile + `IOSurface`-backed
 /// `CVPixelBuffer`), and Android (`SurfaceProducer` + native EGL/GLES 3.0)
-/// for supported scenes (`armillary`, `crt_wall`, `emoji_tunnel`, `growth`,
-/// `torii_sea`, `validation`). Keeps [ShaderGraphRenderer] as the untouched
-/// default until Milestone 3 completes.
+/// for all 8 GPU scenes (`armillary`, `bellamy`, `crt_wall`, `emoji_tunnel`,
+/// `growth`, `neon_street`, `paperclip`, `torii_sea`, plus `validation`).
+/// Keeps [ShaderGraphRenderer] as the untouched default until Milestone 3
+/// completes.
 const bool _kNativeGlCompileFlag = bool.fromEnvironment('RUNE_NATIVE_GL');
 
 bool _isNativeGlEnabled() {
@@ -50,9 +51,12 @@ bool _isNativeGlEnabled() {
 
 const Set<String> _kSupportedNativeGlScenes = {
   'armillary',
+  'bellamy',
   'crt_wall',
   'emoji_tunnel',
   'growth',
+  'neon_street',
+  'paperclip',
   'torii_sea',
   'validation',
 };
