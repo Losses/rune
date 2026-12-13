@@ -77,8 +77,16 @@ pub const MULTICAST_PORT: u16 = 57863;
 /// Pre-built multicast socket address for sending announcements without formatting per tick.
 const MULTICAST_ADDR: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(MULTICAST_GROUP, MULTICAST_PORT));
+/// Receive buffer size for incoming discovery announcements (~200 B JSON, 4 KiB gives 20x headroom).
+const MULTICAST_RECV_BUF_SIZE: usize = 4096;
 /// Minimum interval between disk writes for unchanged device `last_seen` refreshes.
 const LAST_SEEN_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+struct MulticastSockets {
+    listen: Vec<Arc<UdpSocket>>,
+    send: Vec<Arc<UdpSocket>>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DeviceList {
@@ -93,7 +101,7 @@ pub struct DiscoveryService {
     /// Lazily initialized multicast sockets, wrapped in a Mutex for thread-safe access.
     /// Only a successful initialization is cached; a failure is returned to the caller so a
     /// later attempt can try the available interfaces again.
-    sockets_init: Mutex<Option<Vec<Arc<UdpSocket>>>>,
+    sockets_init: Mutex<Option<MulticastSockets>>,
     /// Optional persistence layer for storing and retrieving discovered device information.
     store: Option<Arc<PersistentDataManager<DeviceList>>>,
     /// List of active listener tasks, managed to allow for graceful shutdown.
@@ -168,15 +176,36 @@ impl Default for RetryPolicy {
     }
 }
 
+/// Returns `true` for common virtual/container bridge interface names that should be
+/// skipped for LAN multicast discovery when physical/overlay interfaces are available.
+fn is_virtual_bridge_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("docker")
+        || lower.starts_with("veth")
+        || lower.starts_with("br-")
+        || lower.starts_with("virbr")
+}
+
 /// Retrieves a list of network interfaces that are suitable for multicast communication.
 ///
-/// This function filters all available network interfaces and returns only those that are up and multicast-enabled.
-/// These interfaces are considered valid candidates for setting up multicast sockets.
+/// This function filters all available network interfaces to those that are up and multicast-enabled,
+/// preferring non-loopback, non-virtual-bridge interfaces and falling back if filtering would leave
+/// no IPv4-capable interfaces.
 fn get_multicast_interfaces() -> Vec<Interface> {
-    netdev::get_interfaces()
+    let all: Vec<Interface> = netdev::get_interfaces()
         .into_iter()
         .filter(|iface| iface.is_up() && iface.is_multicast())
-        .collect()
+        .collect();
+    let has_preferred = all.iter().any(|iface| {
+        !iface.is_loopback() && !is_virtual_bridge_interface(&iface.name) && !iface.ipv4.is_empty()
+    });
+    if has_preferred {
+        all.into_iter()
+            .filter(|iface| !iface.is_loopback() && !is_virtual_bridge_interface(&iface.name))
+            .collect()
+    } else {
+        all
+    }
 }
 
 /// The announcement a device multicasts to describe itself to its neighbours.
@@ -305,11 +334,11 @@ impl DiscoveryService {
     /// # Returns
     /// `Result<Arc<Vec<Arc<UdpSocket>>>>` - A `Result` containing a vector of `Arc<UdpSocket>` representing the initialized multicast sockets,
     ///                                     or an error if socket initialization fails after all retry attempts.
-    async fn get_sockets_with_retry(&self) -> Result<Arc<Vec<Arc<UdpSocket>>>> {
+    async fn get_sockets_with_retry(&self) -> Result<MulticastSockets> {
         let mut lock = self.sockets_init.lock().await;
 
         if let Some(sockets) = &*lock {
-            return Ok(Arc::new(sockets.clone()));
+            return Ok(sockets.clone());
         }
 
         let mut retries = self.retry_policy.max_retries;
@@ -320,8 +349,7 @@ impl DiscoveryService {
         while retries > 0 {
             match Self::try_init_sockets(self.multicast_loop).await {
                 Ok(sockets) => {
-                    let sockets = Arc::new(sockets);
-                    *lock = Some(sockets.to_vec());
+                    *lock = Some(sockets.clone());
                     return Ok(sockets);
                 }
                 Err(e) => {
@@ -340,13 +368,99 @@ impl DiscoveryService {
 
     /// Attempts to initialize multicast sockets on all suitable network interfaces.
     ///
-    /// This method iterates through available multicast-capable interfaces and creates a UDP socket for each.
-    /// It configures each socket to join the multicast group and sets necessary socket options for multicast communication.
-    ///
-    /// # Returns
-    /// `Result<Vec<Arc<UdpSocket>>>` - A `Result` containing a vector of `Arc<UdpSocket>` for successfully initialized sockets,
-    ///                                or an error if no valid multicast interfaces are found or socket initialization fails.
-    async fn try_init_sockets(multicast_loop: bool) -> Result<Vec<Arc<UdpSocket>>> {
+    /// On non-Windows platforms, inbound listening is consolidated onto a single UDP socket
+    /// bound to `0.0.0.0:MULTICAST_PORT` that joins the multicast group on every eligible
+    /// interface, while outbound announcements use dedicated ephemeral-port sockets per interface.
+    /// On Windows, per-interface sockets are preserved for compatibility with Windows multicast binding.
+    #[cfg(not(target_os = "windows"))]
+    async fn try_init_sockets(multicast_loop: bool) -> Result<MulticastSockets> {
+        let interfaces: Vec<(String, Ipv4Addr)> = get_multicast_interfaces()
+            .into_iter()
+            .flat_map(|iface| {
+                let name = iface.name;
+                iface
+                    .ipv4
+                    .into_iter()
+                    .map(move |ipv4_net| (name.clone(), ipv4_net.addr()))
+            })
+            .collect();
+
+        if interfaces.is_empty() {
+            return Err(anyhow!("No valid multicast interfaces found"));
+        }
+
+        let init_result = task::spawn_blocking(move || {
+            let listen_socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            listen_socket.set_nonblocking(true)?;
+
+            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), MULTICAST_PORT);
+            listen_socket.set_reuse_address(true)?;
+            listen_socket.set_reuse_port(true)?;
+            listen_socket.bind(&bind_addr.into())?;
+            listen_socket.set_multicast_loop_v4(multicast_loop)?;
+
+            let mut send_sockets = Vec::new();
+            let mut last_error = None;
+
+            for (iface_name, interface_ip) in interfaces {
+                if let Err(error) = listen_socket.join_multicast_v4(&MULTICAST_GROUP, &interface_ip)
+                {
+                    debug!("Skipping multicast interface {iface_name} ({interface_ip}): {error}");
+                    last_error = Some(anyhow::Error::from(error));
+                    continue;
+                }
+
+                let send_socket = (|| -> Result<Socket> {
+                    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+                    socket.set_nonblocking(true)?;
+                    let ephemeral = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                    socket.bind(&ephemeral.into())?;
+                    socket.set_multicast_ttl_v4(255)?;
+                    socket.set_multicast_loop_v4(multicast_loop)?;
+                    socket.set_multicast_if_v4(&interface_ip)?;
+                    Ok(socket)
+                })();
+
+                match send_socket {
+                    Ok(socket) => send_sockets.push(socket),
+                    Err(error) => {
+                        debug!(
+                            "Skipping multicast send socket for {iface_name} ({interface_ip}): {error}"
+                        );
+                        last_error = Some(error);
+                    }
+                }
+            }
+
+            if send_sockets.is_empty() {
+                return Err(
+                    last_error.unwrap_or_else(|| anyhow!("No valid multicast interfaces found"))
+                );
+            }
+
+            Ok((listen_socket, send_sockets))
+        })
+        .await??;
+
+        let (listen_socket, send_sockets) = init_result;
+        let tokio_listen = UdpSocket::from_std(listen_socket.into())
+            .context("Failed to convert listener socket to tokio socket")?;
+
+        let mut send = Vec::with_capacity(send_sockets.len());
+        for socket in send_sockets {
+            let tokio_socket = UdpSocket::from_std(socket.into())
+                .context("Failed to convert send socket to tokio socket")?;
+            send.push(Arc::new(tokio_socket));
+        }
+
+        Ok(MulticastSockets {
+            listen: vec![Arc::new(tokio_listen)],
+            send,
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn try_init_sockets(multicast_loop: bool) -> Result<MulticastSockets> {
         let mut sockets = Vec::new();
         let mut last_error = None;
 
@@ -365,8 +479,6 @@ impl DiscoveryService {
 
                     // Configure socket options for multicast
                     socket.set_reuse_address(true)?; // Allow reuse of the socket address
-                    #[cfg(not(target_os = "windows"))]
-                    socket.set_reuse_port(true)?; // Allow multiple processes to bind to the same port
                     socket.bind(&bind_addr.into())?; // Bind to the multicast port
 
                     // Configure multicast specific options
@@ -406,7 +518,10 @@ impl DiscoveryService {
             );
         }
 
-        Ok(sockets)
+        Ok(MulticastSockets {
+            listen: sockets.clone(),
+            send: sockets,
+        })
     }
 
     /// Broadcasts a pre-serialized device announcement payload to the multicast group.
@@ -470,7 +585,7 @@ impl DiscoveryService {
             task.stop().await;
         }
 
-        let sockets = self.get_sockets_with_retry().await?;
+        let send_sockets = self.get_sockets_with_retry().await?.send;
         let started_at = Instant::now();
         let deadline = duration_limit.map(|limit| started_at + limit);
         let burst_until = (!burst_duration.is_zero()).then_some(started_at + burst_duration);
@@ -504,7 +619,7 @@ impl DiscoveryService {
                     }
                     first = false;
                     let payload = Arc::clone(&*task_announcement.read().await);
-                    if let Err(error) = Self::send_announcement(&sockets, &payload).await {
+                    if let Err(error) = Self::send_announcement(&send_sockets, &payload).await {
                         error!("Announcement failed: {error}");
                     }
                 }
@@ -567,8 +682,8 @@ impl DiscoveryService {
     /// # Remarks
     /// This method returns immediately after starting the listeners in the background. Use [`shutdown`] to stop the listeners and the discovery service gracefully.
     pub async fn start_listening(&self, self_fingerprint: Option<String>) -> Result<()> {
-        let sockets = self.get_sockets_with_retry().await?;
-        info!("Starting to listen on {} interfaces", sockets.len());
+        let sockets = self.get_sockets_with_retry().await?.listen;
+        info!("Starting to listen on {} socket(s)", sockets.len());
 
         let mut token_guard = self.listening_cancel_token.lock().await;
         if token_guard.is_some() {
@@ -577,12 +692,6 @@ impl DiscoveryService {
         let cancel_token = CancellationToken::new();
         *token_guard = Some(cancel_token.clone());
         drop(token_guard);
-
-        {
-            // Scope to set the new cancel token after checking and creating it
-            let mut listening_cancel_token_guard = self.listening_cancel_token.lock().await;
-            *listening_cancel_token_guard = Some(cancel_token.clone()); // Store the new cancel token
-        }
 
         let devices = self.device_states.clone();
         let last_persisted = self.last_persisted.clone();
@@ -599,7 +708,7 @@ impl DiscoveryService {
 
             // Spawn a listener task for each socket to handle incoming datagrams
             let handle = tokio::spawn(async move {
-                let mut buf = vec![0u8; 65535]; // Buffer for incoming UDP packets (max size)
+                let mut buf = vec![0u8; MULTICAST_RECV_BUF_SIZE];
                 loop {
                     tokio::select! {
                         _ = cancel_token.cancelled() => {
@@ -1076,5 +1185,17 @@ mod endpoint_tests {
 
         let loopback_service = DiscoveryService::without_store().with_multicast_loop(true);
         assert!(loopback_service.multicast_loop());
+    }
+
+    #[test]
+    fn virtual_bridge_interface_filter_matches_container_bridges_only() {
+        assert!(is_virtual_bridge_interface("docker0"));
+        assert!(is_virtual_bridge_interface("veth1234abcd"));
+        assert!(is_virtual_bridge_interface("br-9f8e7d6c"));
+        assert!(is_virtual_bridge_interface("virbr0"));
+        assert!(!is_virtual_bridge_interface("eth0"));
+        assert!(!is_virtual_bridge_interface("wlan0"));
+        assert!(!is_virtual_bridge_interface("enp4s0"));
+        assert!(!is_virtual_bridge_interface("tailscale0"));
     }
 }
