@@ -1,10 +1,11 @@
 //! Infer the accent hierarchy of a segment on its local subdivision grid.
 
-use super::Point;
-use chart_analyzer::front::EPS;
-use chart_analyzer::np::{argmax, mean, round_to, std};
+use super::{Point, timeline::MeterGroup};
+use crate::front::EPS;
+use crate::np::{argmax, mean, round_to, std};
 
 /// Meter labels and measurements at the selected bar length, in grid slots.
+#[derive(Default)]
 pub(super) struct Description {
     pub(super) meter: String,
     pub(super) tree: String,
@@ -12,6 +13,19 @@ pub(super) struct Description {
     pub(super) rest: f64,
     pub(super) compound: bool,
     pub(super) length: usize,
+    pub(super) phase: usize,
+    pub(super) groups: Vec<MeterGroup>,
+    pub(super) shifting: Vec<Vec<usize>>,
+}
+
+impl Description {
+    pub(super) fn free() -> Self {
+        Self {
+            meter: "FREE".into(),
+            tree: "FREE".into(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Loud bass attacks are possible downbeats; the spacing determines whether
@@ -95,9 +109,9 @@ fn normalize(values: &mut [f64]) {
 
 /// Divide a short meter into groups of two, three or four slots; a
 /// single extra slot can close the bar. Weak boundaries pay a penalty.
-fn small_groups(accent: &[f64]) -> String {
+fn small_groups(accent: &[f64]) -> Vec<usize> {
     if accent.len() <= 4 {
-        return String::new();
+        return Vec::new();
     }
     let mut salience = accent.to_vec();
     normalize(&mut salience);
@@ -125,20 +139,61 @@ fn small_groups(accent: &[f64]) -> String {
     }
     let mut end = accent.len();
     if score[end] <= 0.0 {
-        return String::new();
+        return Vec::new();
     }
     let mut groups = Vec::new();
     while end > 0 {
-        groups.push((end - previous[end]).to_string());
+        groups.push(end - previous[end]);
         end = previous[end];
     }
     groups.reverse();
-    groups.join("+")
+    groups
+}
+
+/// An isolated changing bar has no repeated profile to fold. Use its own
+/// measured accents to choose the group starts within the observed anchors.
+pub(super) fn local_groups(points: &[Point]) -> Vec<MeterGroup> {
+    let accents: Vec<_> = points
+        .iter()
+        .map(|p| p.kick + p.snare + p.odf + p.hchg)
+        .collect();
+    groups_at(&small_groups(&accents), 0, 1).collect()
+}
+
+fn groups_at(
+    lengths: &[usize],
+    mut offset: usize,
+    scale: usize,
+) -> impl Iterator<Item = MeterGroup> {
+    lengths.iter().map(move |n| {
+        let group = MeterGroup {
+            offset,
+            length: n * scale,
+            depth: 1,
+        };
+        offset += group.length;
+        group
+    })
+}
+
+/// Write the score in its own units while keeping all offsets on the common grid.
+fn grouped(lengths: &[usize], offset: usize, scale: usize, groups: &mut Vec<MeterGroup>) -> String {
+    groups.extend(groups_at(lengths, offset, scale));
+    lengths
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// Split a phrase at similarly strong downbeats, then inspect each child
 /// on its own accent scale. The five-slot minimum is the shortest meter.
-fn phrase(accents: &[f64]) -> Option<String> {
+fn phrase(
+    accents: &[f64],
+    offset: usize,
+    depth: usize,
+    groups: &mut Vec<MeterGroup>,
+) -> Option<String> {
     let n = accents.len();
     if n < 10 {
         return None;
@@ -163,7 +218,13 @@ fn phrase(accents: &[f64]) -> Option<String> {
         .map(|w| {
             let child = &accents[w[0]..w[1]];
             let length = child.len();
-            match phrase(child) {
+            let offset = offset + w[0];
+            groups.push(MeterGroup {
+                offset,
+                length,
+                depth,
+            });
+            match phrase(child, offset, depth + 1, groups) {
                 Some(groups) => format!("{length}[{groups}]"),
                 None => length.to_string(),
             }
@@ -172,14 +233,29 @@ fn phrase(accents: &[f64]) -> Option<String> {
     Some(parts.join("+"))
 }
 
-fn bar_tree(meter: &str, accent: &[f64], downbeat: &[f64], compound: bool, offbeat: f64) -> String {
+fn bar_tree(
+    meter: &str,
+    accent: &[f64],
+    downbeat: &[f64],
+    compound: bool,
+    offbeat: f64,
+    offset: usize,
+    hierarchy: &mut Vec<MeterGroup>,
+) -> String {
     let length = accent.len();
+    hierarchy.push(MeterGroup {
+        offset,
+        length,
+        depth: 0,
+    });
     if compound && length.is_multiple_of(3) {
-        return format!("{meter}[{}]", vec!["3"; length / 3].join("+"));
+        let groups = grouped(&vec![3; length / 3], offset, 1, hierarchy);
+        return format!("{meter}[{groups}]");
     }
     if length == 8 && !compound {
         if offbeat >= 0.42 && accent[3] + accent[6] > accent[2] + accent[4] + 0.20 {
-            return format!("{meter}[套拍 3+3+2]");
+            let groups = grouped(&[3, 3, 2], offset, 1, hierarchy);
+            return format!("{meter}[套拍 {groups}]");
         }
         if offbeat >= 0.46 {
             return format!("{meter}[强切分]");
@@ -190,11 +266,11 @@ fn bar_tree(meter: &str, accent: &[f64], downbeat: &[f64], compound: bool, offbe
     let use_beats = in_quarters && length <= 14 && offbeat < 0.47;
     let groups = if use_beats {
         let beats: Vec<_> = accent.iter().step_by(2).copied().collect();
-        small_groups(&beats)
-    } else if let Some(children) = phrase(downbeat) {
+        grouped(&small_groups(&beats), offset, 2, hierarchy)
+    } else if let Some(children) = phrase(downbeat, offset, 1, hierarchy) {
         children
     } else if length <= 14 {
-        small_groups(accent)
+        grouped(&small_groups(accent), offset, 1, hierarchy)
     } else {
         String::new()
     };
@@ -216,7 +292,8 @@ pub(super) fn describe(
 ) -> Description {
     if fundamental == 0 {
         let mut tree = "SHIFTING".to_owned();
-        for starts in variable_bars(points) {
+        let shifting = variable_bars(points);
+        for starts in &shifting {
             let lengths: Vec<_> = starts
                 .windows(2)
                 .map(|w| (w[1] - w[0]).to_string())
@@ -226,10 +303,9 @@ pub(super) fn describe(
         return Description {
             meter: "SHIFTING".into(),
             tree,
-            sync: 0.0,
-            rest: 0.0,
             compound: triple_grid,
-            length: 0,
+            shifting,
+            ..Description::default()
         };
     }
 
@@ -288,6 +364,7 @@ pub(super) fn describe(
     let beat = if compound { 3 } else { 2 };
     let mut sync = 0.0;
     let mut children = Vec::new();
+    let mut groups = Vec::new();
     for i in (0..cycle).step_by(length) {
         let e = &energy[i..i + length];
         let a = &accent[i..i + length];
@@ -304,6 +381,8 @@ pub(super) fn describe(
             &downbeat[i..i + length],
             compound,
             offbeat,
+            i,
+            &mut groups,
         ));
     }
     let tree = if children.len() == 1 {
@@ -318,5 +397,8 @@ pub(super) fn describe(
         rest: round_to(rest, 2),
         compound,
         length,
+        phase: first,
+        groups,
+        shifting: Vec::new(),
     }
 }

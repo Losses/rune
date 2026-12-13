@@ -346,18 +346,8 @@ impl AquariumState {
                 self.last_eval_t.max(eval_t - 0.25)
             };
             if eval_t > from {
-                self.chart_scratch.clear();
-                ch.events_in(f64::from(from), f64::from(eval_t), &mut self.chart_scratch);
-                for idx in 0..self.chart_scratch.len() {
-                    let ev = self.chart_scratch[idx];
-                    if ev.kind == ChartEventKind::Beat {
-                        let has_low_near = self.chart_scratch.iter().any(|o| {
-                            o.kind == ChartEventKind::Low && (o.time - ev.time).abs() < 0.14
-                        });
-                        if has_low_near {
-                            continue;
-                        }
-                    }
+                ch.motion_events_in(f64::from(from), f64::from(eval_t), &mut self.chart_scratch);
+                for ev in &self.chart_scratch {
                     let kind = match ev.kind {
                         ChartEventKind::Beat | ChartEventKind::Low => EV_KICK,
                         ChartEventKind::Mid => EV_SNARE,

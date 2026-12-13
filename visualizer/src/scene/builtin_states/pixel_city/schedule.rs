@@ -125,22 +125,10 @@ impl Timeline {
             // always finds its target accent well before entering the viewport.
             let to = now + 12.0;
             if to > from + 0.05 {
-                ch.events_in(f64::from(from), f64::from(to), &mut self.scratch);
-                let mut low_times = Vec::new();
-                for ev in &self.scratch {
-                    if ev.kind == ChartEventKind::Low && ev.time > self.last_chart_t {
-                        low_times.push(ev.time);
-                    }
-                }
+                ch.motion_events_in(f64::from(from), f64::from(to), &mut self.scratch);
                 let mut added = Vec::with_capacity(self.scratch.len());
                 for ev in &self.scratch {
                     if ev.time <= self.last_chart_t {
-                        continue;
-                    }
-                    // Avoid double-counting `Beat` + `Low` as two kicks (which ran Q at ~2x speed).
-                    if ev.kind == ChartEventKind::Beat
-                        && low_times.iter().any(|&lt| (lt - ev.time).abs() < 0.14)
-                    {
                         continue;
                     }
                     let kind = match ev.kind {

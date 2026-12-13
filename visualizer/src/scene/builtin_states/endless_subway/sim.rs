@@ -103,13 +103,7 @@ impl SubwayTimeline {
             let from = self.last_chart_t.max(now - 0.25);
             let to = now + 4.0;
             if to > from + 0.04 {
-                ch.events_in(f64::from(from), f64::from(to), &mut self.scratch);
-                let mut low_times = Vec::new();
-                for ev in &self.scratch {
-                    if ev.kind == ChartEventKind::Low && ev.time > self.last_chart_t {
-                        low_times.push(ev.time);
-                    }
-                }
+                ch.motion_events_in(f64::from(from), f64::from(to), &mut self.scratch);
                 let eff_bpm = if (45.0..=220.0).contains(&bpm) {
                     bpm
                 } else {
@@ -121,11 +115,6 @@ impl SubwayTimeline {
                 let mut added = Vec::with_capacity(self.scratch.len());
                 for ev in &self.scratch {
                     if ev.time <= self.last_chart_t {
-                        continue;
-                    }
-                    if ev.kind == ChartEventKind::Beat
-                        && low_times.iter().any(|&lt| (lt - ev.time).abs() < 0.14)
-                    {
                         continue;
                     }
                     if ev.kind == ChartEventKind::Mid {

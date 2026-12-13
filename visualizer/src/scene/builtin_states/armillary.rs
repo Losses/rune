@@ -756,15 +756,17 @@ impl ArmillaryState {
         let heard = audible > 0.3;
 
         self.beat_age = (self.beat_age + dt).min(1000.0);
-        let beat = inp(ctx, IN_HIT) > 0.5 && heard && self.beat_age >= 0.5 * beat_time;
+        let beat = inp(ctx, IN_HIT) > 0.5
+            && heard
+            && (ctx.music.beats > 0 || self.beat_age >= 0.5 * beat_time);
         if beat {
             self.count += 1.0;
             self.beat_age = 0.0;
-            self.core_vel += prm(ctx, PM_CORE_KICK);
+            self.core_vel += prm(ctx, PM_CORE_KICK) * ctx.music.beat_weight();
         }
 
         let followed = inp(ctx, IN_FOLLOWED) > 0.5;
-        let barred = if followed {
+        let barred = if ctx.chart.is_some() || followed {
             inp(ctx, IN_BAR_LINE) > 0.5 && heard
         } else {
             beat && self.beat_in_bar + 1.0 >= 4.0
@@ -818,7 +820,9 @@ impl ArmillaryState {
             }
         }
 
-        if barred {
+        if ctx.music.has_meter() {
+            self.beat_in_bar = ctx.music.beat_in_bar() as f32;
+        } else if barred {
             self.beat_in_bar = 0.0;
         } else if beat {
             self.beat_in_bar += 1.0;
@@ -847,10 +851,11 @@ impl ArmillaryState {
         let view = self.view;
 
         if beat {
-            let at = (self.beat_in_bar as usize) % 4;
-            let weight = if at == 0 {
+            let weight = if ctx.music.beats > 0 {
+                ctx.music.beat_weight()
+            } else if self.beat_in_bar == 0.0 {
                 1.0
-            } else if at == 2 {
+            } else if self.beat_in_bar == 2.0 {
                 0.75
             } else {
                 0.5

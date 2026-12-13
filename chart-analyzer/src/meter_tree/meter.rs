@@ -1,13 +1,18 @@
 //! Pulse-aligned activity, periodicity and optimal partition into metered,
 //! changing and unpulsed passages. All cuts are half-open grid intervals.
 
-use super::{Point, Pulse, form, pulse};
-use chart_analyzer::{
-    front::{CFPS, EPS, FPS, MeterInput, SR},
+use super::{
+    DEFAULT_SHIFTING_BASELINE, DEFAULT_SWITCH_PENALTY, MeterState, MeterTimeline, Point, Pulse,
+    TempoReport, form, pulse,
+};
+use crate::{
+    back::Rhythm,
+    front::{CFPS, EPS, FPS, Front, MeterInput, SR},
     ndimage::uniform_filter1d,
     np::{argmax, interp, median, percentile, round_to, searchsorted, std},
+    tempo::feel,
 };
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::f64::consts::TAU;
 use std::ops::Range;
 
@@ -114,22 +119,26 @@ fn dot(a: &[f64; 12], b: &[f64; 12]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn features(front: MeterInput) -> (Pulse, Vec<Point>, Vec<bool>) {
-    let MeterInput {
-        odf,
-        kick,
-        snare,
-        hat,
-        flux,
-        chroma,
-        loud,
-        ..
-    } = front;
+struct Grid {
+    duration: f64,
+    pulse: Pulse,
+    points: Vec<Point>,
+    triple: Vec<bool>,
+}
+
+fn features(
+    samples: usize,
+    speed: f64,
+    odf: &[f64],
+    drums: [&[f64]; 3],
+    chroma: &[[f64; 12]],
+    loud: &[f64],
+) -> Grid {
     let n = odf.len();
-    let pulse = pulse::track(&odf, flux);
-    let (frames, triple) = grid(&odf, &pulse);
-    let top = percentile(&loud, 99.0);
-    let floor = percentile(&loud, 5.0).max(top - 40.0);
+    let pulse = pulse::track(odf, speed);
+    let (frames, triple) = grid(odf, &pulse);
+    let top = percentile(loud, 99.0);
+    let floor = percentile(loud, 5.0).max(top - 40.0);
     let mut pts: Vec<_> = frames
         .into_iter()
         .map(|frame| {
@@ -138,16 +147,19 @@ fn features(front: MeterInput) -> (Pulse, Vec<Point>, Vec<bool>) {
             let level = ((loud[c] - floor) / (top - floor + EPS)).clamp(0.0, 1.0);
             let i = frame.clamp(1, n.saturating_sub(2).max(1));
             let near = |v: &[f64]| v[i - 1..(i + 2).min(n)].iter().copied().fold(0.0, f64::max);
+            let clarity = interp(t, &pulse.times, &pulse.clarity);
+            let [kick, snare, hat] = drums.map(near);
             Point {
                 t,
-                kick: near(&kick),
-                snare: near(&snare),
-                hat: near(&hat),
-                odf: near(&odf),
+                kick,
+                snare,
+                hat,
+                odf: near(odf),
                 hchg: 0.0,
                 loud: level,
                 chroma: chroma[c],
-                pulsed: level >= 0.12 && interp(t, &pulse.times, &pulse.clarity) >= 0.17,
+                pulsed: level >= 0.12 && clarity >= 0.17,
+                confidence: clarity.clamp(0.0, 1.0),
             }
         })
         .collect();
@@ -157,7 +169,12 @@ fn features(front: MeterInput) -> (Pulse, Vec<Point>, Vec<bool>) {
         let (u, v) = (avg(i - 2), avg(i));
         pts[i].hchg = 1.0 - dot(&u, &v) / ((dot(&u, &u).sqrt() + EPS) * (dot(&v, &v).sqrt() + EPS));
     }
-    (pulse, pts, triple)
+    Grid {
+        duration: samples as f64 / SR as f64,
+        pulse,
+        points: pts,
+        triple,
+    }
 }
 
 type Features = [f64; 5];
@@ -476,23 +493,113 @@ fn tempo(points: &[Point], slots: f64, periods: &[f64]) -> (f64, f64, f64, &'sta
     (start, end, bpm, kind)
 }
 
-/// Track pulse and meter, keeping only grid features and window correlations
-/// after the streamed front end has supplied the onset curves.
-pub(super) fn analyze(
+/// Meter, tempo and local fit measurements for one interval of a standalone analysis.
+#[derive(Serialize)]
+pub struct SegmentReport {
+    /// Start of the interval in seconds, rounded for reporting.
+    pub t0: f64,
+    /// Exclusive end of the interval in seconds.
+    pub t1: f64,
+    /// The kind of rhythmic evidence present.
+    pub state: MeterState,
+    /// Meter label for the primary cycle, or FREE or SHIFTING.
+    pub meter: String,
+    tree: String,
+    subdivision: &'static str,
+    polyrhythm: String,
+    cycle_eighths: usize,
+    fundamental_eighths: usize,
+    phrase: String,
+    bpm_start: f64,
+    bpm_end: f64,
+    bpm_median: f64,
+    tempo_kind: &'static str,
+    sim: f64,
+    r2_local: f64,
+    syncopation: f64,
+    rest_ratio: f64,
+}
+
+/// Track pulse, local meter and tempo from the streaming meter front end.
+/// The two scores control the penalty for changing model and the evidence
+/// required to accept a periodic meter instead of a changing pulse.
+pub fn analyze(
     front: MeterInput,
     switch_penalty: f64,
     shifting_baseline: f64,
     include_curve: bool,
-) -> (Value, Vec<Value>) {
-    let duration = front.samples as f64 / SR as f64;
-    let (pulse, points, triple) = features(front);
-    let mut segments = vec![];
-    let mut compound = vec![];
+) -> (TempoReport, Vec<SegmentReport>) {
+    let grid = {
+        let MeterInput {
+            samples,
+            odf,
+            kick,
+            snare,
+            hat,
+            flux,
+            chroma,
+            loud,
+        } = front;
+        let speed = feel(&flux).song_feel();
+        drop(flux);
+        features(samples, speed, &odf, [&kick, &snare, &hat], &chroma, &loud)
+    };
+    let mut segments = Vec::new();
+    let mut compound = Vec::new();
+    resolve(
+        &grid,
+        switch_penalty,
+        shifting_baseline,
+        Output::Report {
+            segments: &mut segments,
+            compound: &mut compound,
+        },
+    );
+    let tempo = pulse::report(&grid.pulse, grid.duration, include_curve, &compound);
+    (tempo, segments)
+}
+
+pub(crate) fn timeline(front: &Front, r: &Rhythm) -> MeterTimeline {
+    let grid = features(
+        front.samples,
+        r.song_feel,
+        &r.odf,
+        [&r.odfs.low, &r.odfs.mid, &r.odfs.high],
+        &front.chroma,
+        &front.loud,
+    );
+    let mut timeline = MeterTimeline::default();
+    resolve(
+        &grid,
+        DEFAULT_SWITCH_PENALTY,
+        DEFAULT_SHIFTING_BASELINE,
+        Output::Timeline(&mut timeline),
+    );
+    timeline
+}
+
+enum Output<'a> {
+    Timeline(&'a mut MeterTimeline),
+    Report {
+        segments: &'a mut Vec<SegmentReport>,
+        compound: &'a mut Vec<(f64, f64, f64)>,
+    },
+}
+
+// Resolve each interval once. Playback needs the original grid points and
+// downbeat phase; the standalone report adds local diagnostic scores.
+fn resolve(grid: &Grid, switch_penalty: f64, shifting_baseline: f64, mut output: Output<'_>) {
+    let Grid {
+        pulse,
+        points,
+        triple,
+        duration,
+    } = grid;
     let edge = |i: usize| {
         if i == 0 {
             0.0
         } else {
-            points.get(i).map_or(duration, |p| p.t)
+            points.get(i).map_or(*duration, |p| p.t)
         }
     };
     // Never compare lags across a change of grid scale.
@@ -509,7 +616,7 @@ pub(super) fn analyze(
         for block in partition(region, &sim, switch_penalty, shifting_baseline) {
             let cuts = tempo_cuts(
                 &region[block.start..block.end],
-                &pulse,
+                pulse,
                 block.model,
                 edge(offset + block.start),
                 edge(offset + block.end),
@@ -532,19 +639,19 @@ pub(super) fn analyze(
                     }
                 }
                 let (state, desc) = match block.model {
-                    FREE => (
-                        "free",
-                        form::Description {
-                            meter: "FREE".into(),
-                            tree: "FREE".into(),
-                            rest: 0.0,
-                            sync: 0.0,
-                            length: 0,
-                            compound: false,
-                        },
+                    FREE => (MeterState::Free, form::Description::free()),
+                    SHIFTING => (MeterState::Shifting, form::describe(local, 0, 0, ternary)),
+                    _ => (
+                        MeterState::Meter,
+                        form::describe(local, length, cycle, ternary),
                     ),
-                    SHIFTING => ("shifting", form::describe(local, 0, 0, ternary)),
-                    _ => ("meter", form::describe(local, length, cycle, ternary)),
+                };
+                let (segments, compound) = match &mut output {
+                    Output::Timeline(timeline) => {
+                        timeline.push(t0, t1, local, desc, cycle, state);
+                        continue;
+                    }
+                    Output::Report { segments, compound } => (segments, compound),
                 };
                 let fundamental = desc.length;
                 let phrase = if fundamental > 0 && cycle > fundamental {
@@ -571,42 +678,38 @@ pub(super) fn analyze(
                         bpm,
                         kind,
                         if grouped { "triple" } else { "duple" },
-                        cross_rhythm(&pulse, windows, grouped),
+                        cross_rhythm(pulse, windows, grouped),
                     )
                 };
-                segments.push(json!({
-                    "t0": round_to(t0, 2),
-                    "t1": round_to(t1, 2),
-                    "state": state,
-                    "meter": desc.meter,
-                    "tree": desc.tree,
-                    "subdivision": subdivision,
-                    "polyrhythm": hints,
-                    "cycle_eighths": cycle,
-                    "fundamental_eighths": fundamental,
-                    "phrase": phrase,
-                    "bpm_start": round_to(start, 1),
-                    "bpm_end": round_to(end, 1),
-                    "bpm_median": round_to(bpm, 1),
-                    "tempo_kind": kind,
-                    "sim": round_to(score, 3),
-                    "r2_local": round_to(sim.local_r2(&x, a, b, fundamental), 2),
-                    "syncopation": round_to(desc.sync, 2),
-                    "rest_ratio": round_to(desc.rest, 2),
-                }));
+                segments.push(SegmentReport {
+                    t0: round_to(t0, 2),
+                    t1: round_to(t1, 2),
+                    state,
+                    meter: desc.meter,
+                    tree: desc.tree,
+                    subdivision,
+                    polyrhythm: hints,
+                    cycle_eighths: cycle,
+                    fundamental_eighths: fundamental,
+                    phrase,
+                    bpm_start: round_to(start, 1),
+                    bpm_end: round_to(end, 1),
+                    bpm_median: round_to(bpm, 1),
+                    tempo_kind: kind,
+                    sim: round_to(score, 3),
+                    r2_local: round_to(sim.local_r2(&x, a, b, fundamental), 2),
+                    syncopation: round_to(desc.sync, 2),
+                    rest_ratio: round_to(desc.rest, 2),
+                });
             }
         }
         offset += size;
     }
-    (
-        pulse::report(&pulse, duration, include_curve, &compound),
-        segments,
-    )
 }
 
 #[test]
 fn changing_bars_on_both_sides_of_a_steady_groove() {
-    use chart_analyzer::front::MeterBuilder;
+    use crate::front::MeterBuilder;
     // A bass drum on each downbeat, snare on the third eighth and a hat
     // marking each subdivision. The two irregular phrases surround 4/4.
     let mixed = [5, 7, 9, 5, 11, 7, 5, 8, 9, 5, 7, 11];
@@ -627,14 +730,27 @@ fn changing_bars_on_both_sides_of_a_steady_groove() {
     }
     let mut front = MeterBuilder::with_block(64);
     front.push(&audio);
-    let (_, segments) = analyze(front.finish(), 3.6, 0.13, false);
+    let (_, segments) = analyze(
+        front.finish(),
+        DEFAULT_SWITCH_PENALTY,
+        DEFAULT_SHIFTING_BASELINE,
+        false,
+    );
+    let timeline = crate::analyze(&audio).meter_tree.unwrap();
+    assert_eq!(timeline.spans.len(), segments.len());
+    for (span, report) in timeline.spans.iter().zip(&segments) {
+        assert_eq!(span.state, report.state);
+        assert_eq!(round_to(span.t0, 2), report.t0);
+        assert_eq!(round_to(span.t1, 2), report.t1);
+        assert_eq!(span.tree, report.tree);
+    }
     let at = |t| {
         segments
             .iter()
-            .find(|s| s["t0"].as_f64().unwrap() <= t && s["t1"].as_f64().unwrap() > t)
-            .unwrap()["meter"]
-            .as_str()
+            .find(|s| s.t0 <= t && s.t1 > t)
             .unwrap()
+            .meter
+            .as_str()
     };
     assert_eq!(
         [at(9.0), at(27.0), at(45.0)],

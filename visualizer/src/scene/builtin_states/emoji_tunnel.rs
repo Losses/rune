@@ -808,13 +808,16 @@ impl EmojiTunnelState {
         } else {
             (self.bar_age + dt).min(1000.0)
         };
-        if inp(ctx, IN_HIT) > 0.5 && heard && self.step_age >= 0.5 * beat_len {
+        if inp(ctx, IN_HIT) > 0.5
+            && heard
+            && (ctx.music.beats > 0 || self.step_age >= 0.5 * beat_len)
+        {
             self.count += 1.0;
             self.step_age = 0.0;
             let bar = if self.bar_age < 0.12 { 1.5 } else { 1.0 };
             self.push_moment(
                 t,
-                mix(0.6, 1.1, inp(ctx, IN_ENERGY)),
+                mix(0.6, 1.1, inp(ctx, IN_ENERGY)) * ctx.music.beat_weight(),
                 prm(ctx, PM_DANCE) * mix(0.35, 1.0, inp(ctx, IN_ENERGY)) * bar,
             );
         }

@@ -398,14 +398,7 @@ pub fn rhythm(f: &Front, nf: usize, nc: usize) -> Rhythm {
         r.fcenters = fl.centers;
         return r;
     }
-    let act_sum: f64 = fl.act.iter().sum();
-    r.song_feel = fl
-        .values
-        .iter()
-        .zip(&fl.act)
-        .map(|(v, a)| v * a)
-        .sum::<f64>()
-        / (act_sum + EPS);
+    r.song_feel = fl.song_feel();
     r.feels = fl.values;
     r.fcenters = fl.centers;
     let t = tempo(&r.odf, r.song_feel);
@@ -500,6 +493,24 @@ pub fn back(f: &Front, samples: Option<usize>) -> Chart {
     let (samples, nf, nc) = cut(f, samples);
     let duration = samples as f64 / SR as f64;
     let r = rhythm(f, nf, nc);
+    build_chart(f, &r, duration)
+}
+
+/// Analyze the whole song, sharing the same onset curves and song feel with
+/// the meter detector. Short recordings have no reliable tempo window.
+pub(crate) fn playback_chart(f: &Front) -> Chart {
+    let duration = f.samples as f64 / SR as f64;
+    let r = rhythm(f, f.flux.len(), f.loud.len());
+    let mut chart = build_chart(f, &r, duration);
+    if f.flux.len() >= tempo_window() {
+        chart.meter_tree = Some(crate::meter_tree::timeline(f, &r));
+    }
+    chart
+}
+
+fn build_chart(f: &Front, r: &Rhythm, duration: f64) -> Chart {
+    let nf = r.odf.len();
+    let nc = r.ctimes.len();
     let mut chart = Chart::empty(round_to(duration, 3));
     chart.tempo = r.tempo.clone();
     chart.beats = r.beats.clone();

@@ -943,7 +943,7 @@ impl ToriiSeaState {
         let onset = i_at(ctx.inputs, IN_BEAT) > 0.5 && i_at(ctx.inputs, IN_TICK) < 0.5;
         let locked = i_at(ctx.inputs, IN_LOCKED);
 
-        let kin = beat.max(i_at(ctx.inputs, IN_KICK));
+        let kin = (beat * ctx.music.beat_weight()).max(i_at(ctx.inputs, IN_KICK));
         self.kick = (self.kick * (-dt / p_at(ctx.params, P_KICK_DECAY).max(1e-4)).exp()).max(kin);
         self.surge = i_at(ctx.inputs, IN_SURGE_ENV);
         if i_at(ctx.inputs, IN_SNARE_HIT) > 0.5 && self.flick < 0.3 {
@@ -1059,7 +1059,16 @@ impl ToriiSeaState {
         let stepped = i_at(ctx.inputs, IN_BEAT_POS);
         let fb = i_at(ctx.inputs, IN_BEAT_NO);
         let snap = stepped - fb;
-        let per_bar = i_at(ctx.inputs, IN_METER).floor();
+        let every = p_at(ctx.params, P_POSE_BEATS).max(1.0);
+        let pb = (fb / every).floor();
+        let since_pose = fb - pb * every;
+        let pose_snap = 1.0 - (1.0 - (since_pose + snap).clamp(0.0, 1.0)).powf(3.0);
+        let big = if ctx.chart.is_some() {
+            ctx.music.has_meter() && (since_pose - ctx.music.beat_in_bar() as f32).abs() < 0.5
+        } else {
+            let per_bar = i_at(ctx.inputs, IN_METER).floor().max(1.0);
+            (pb * every).rem_euclid(per_bar) < 0.5
+        };
         let through = p_at(ctx.params, P_THROUGH);
         let spread = p_at(ctx.params, P_SPREAD);
         let orbit = p_at(ctx.params, P_ORBIT);
@@ -1146,11 +1155,6 @@ impl ToriiSeaState {
                 .clamp(0.4, 1.8);
             rad *= mix(1.0, swell_k, p_at(ctx.params, P_BREATHE));
 
-            let every = p_at(ctx.params, P_POSE_BEATS).max(1.0);
-            let pb = (fb / every).floor();
-            let into = (fb - pb * every + snap) / every;
-            let pose_snap = 1.0 - (1.0 - (into * every).clamp(0.0, 1.0)).powf(3.0);
-            let big = (pb * every) - per_bar * (pb * every / per_bar.max(1.0)).floor() < 0.5;
             let pose_now = (v3(
                 hash2(v2(fh, pb)),
                 hash2(v2(fh + 7.0, pb)),

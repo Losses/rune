@@ -48,9 +48,9 @@ pub struct HitInput<'a> {
 
 /// Makes the moments to move on from whatever the music has. Tick it once per frame.
 ///
-/// In order of what there is: every trusted beat (strength 1); else, with a chart, its onsets of
-/// the leading stream (the harmonic one when none leads) and phrase starts; else the live
-/// tracker's onsets. Onsets weaker than a threshold are left out and two are never closer than
+/// Every trusted beat carries the chart's accent or full strength. Without beats, use
+/// the leading stream's onsets (harmonic when none leads) and phrase starts, or the live
+/// tracker's onsets without a chart. Weak onsets are left out and two are never closer than
 /// [`HIT_GAP`]. A seek or a stall, and the chart arriving, fire nothing.
 #[derive(Clone, Debug)]
 pub struct HitCounter {
@@ -98,7 +98,8 @@ impl HitCounter {
         let (hits, strength) = if input.trusted {
             self.seen = input.chart.map_or([0; 5], |c| c.latest.map(|l| l.count));
             self.above = false;
-            (input.beats, 1.0)
+            let strength = input.chart.and_then(|c| c.meter_strength).unwrap_or(1.0);
+            (input.beats, strength)
         } else if let Some(chart) = input.chart {
             self.above = false;
             self.chart_onsets(chart, steady)
@@ -176,7 +177,7 @@ const CLOCK_ARRIVED: f64 = 0.002;
 /// The most `flow` moves on in a beat's time: the bands are about 1 on average and up to 4 on a
 /// burst.
 const FLOW_MAX: f64 = 3.0;
-/// The fewest and the most beats a bar of `meter` has, and the meter without a chart.
+/// Limits for a legacy whole-song meter, and the fallback without a measured bar.
 const METER_MIN: f64 = 2.0;
 const METER_MAX: f64 = 7.0;
 const METER_DEFAULT: f64 = 4.0;
@@ -359,13 +360,18 @@ impl Default for Signals {
 }
 
 impl Signals {
+    /// A step on the same timeline, rather than a seek, a stall or a chart change.
+    pub(super) fn steady(&self, song_time: f64, has_chart: bool) -> bool {
+        self.time.is_some_and(|before| {
+            (0.0..=HIT_MAX_FRAME).contains(&(song_time - before)) && self.chart == has_chart
+        })
+    }
+
     /// Fills in the signals of `m`, whose raw values (and `hits`) are final.
     pub fn tick(&mut self, input: &SignalInput, m: &mut MusicValues) {
         let first = self.time.is_none();
         let has_chart = input.chart.is_some();
-        let steady = self.time.is_some_and(|before| {
-            (0.0..=HIT_MAX_FRAME).contains(&(input.song_time - before)) && self.chart == has_chart
-        });
+        let steady = self.steady(input.song_time, has_chart);
         self.time = Some(input.song_time);
         self.chart = has_chart;
         let dt = input.wall_dt.max(0.0);
@@ -375,10 +381,13 @@ impl Signals {
         }
 
         let meter = match input.chart {
-            Some(_) if m.beats_per_bar.is_finite() && m.beats_per_bar > 0.0 => {
-                f64::from(m.beats_per_bar)
-                    .round()
-                    .clamp(METER_MIN, METER_MAX)
+            Some(chart) if m.beats_per_bar.is_finite() && m.beats_per_bar > 0.0 => {
+                let actions = f64::from(m.beats_per_bar).round();
+                if chart.meter_strength.is_some() {
+                    actions.max(1.0)
+                } else {
+                    actions.clamp(METER_MIN, METER_MAX)
+                }
             }
             _ => METER_DEFAULT,
         };
@@ -444,25 +453,31 @@ impl Signals {
         (self.tempo_target, self.tempo_source) = (target, source);
     }
 
-    /// `clock`: with a beat to trust it runs at the tempo with the beat's phase, and when it
-    /// gets one, or the beat counts from elsewhere after a seek or a chart (`realign`), it also
-    /// takes its place in the bar. Without one it does not make up a tempo: each hit moves it on to
-    /// the next whole beat and it rests between hits, so that what steps on it steps on what is
-    /// heard. It never goes back.
+    /// Follow the action phase without going backwards. Legacy charts also align
+    /// whole beats to the bar when acquired or after a seek. Without a trusted beat,
+    /// each hit advances the clock to the next whole beat and it rests between hits.
     fn run_clock(&mut self, input: &SignalInput, meter: f64, hits: u32, realign: bool, dt: f64) {
         if input.trusted {
-            let mut clock = self.clock + dt * self.tempo / 60.0;
             let beat = input.rhythm.beat;
             let phase = beat - beat.floor();
-            // The whole beat nearest the clock that keeps the phase of `beat`.
-            let mut whole = (clock - phase).round();
-            if !self.clock_trusted || realign {
-                let bar = meter as i64;
-                let ahead = (beat.floor() as i64 - whole as i64).rem_euclid(bar);
-                whole += ahead as f64;
-            }
-            clock = whole + phase;
-            self.clock = clock.max(self.clock);
+            let whole = if input.chart.is_some_and(|c| c.meter_strength.is_some()) {
+                // An uneven group can last longer than the average beat. Advance
+                // exactly once per action; the chart supplies the bar separately.
+                if hits == 0 && (!self.clock_trusted || realign) {
+                    (self.clock - phase).ceil()
+                } else {
+                    self.clock.floor() + f64::from(hits)
+                }
+            } else {
+                // The nearest whole beat that keeps the phase of `beat`.
+                let mut whole = (self.clock + dt * self.tempo / 60.0 - phase).round();
+                if !self.clock_trusted || realign {
+                    let ahead = (beat.floor() as i64 - whole as i64).rem_euclid(meter as i64);
+                    whole += ahead as f64;
+                }
+                whole
+            };
+            self.clock = (whole + phase).max(self.clock);
             self.clock_target = self.clock;
         } else {
             if hits > 0 {

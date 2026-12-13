@@ -458,7 +458,7 @@ impl GrowthState {
 
         let beat = inp(ctx, IN_BEAT) > 0.5;
         let onset = beat && inp(ctx, IN_TICK) < 0.5;
-        let kin = (if beat { 1.0_f32 } else { 0.0_f32 })
+        let kin = (if beat { ctx.music.beat_weight() } else { 0.0 })
             .max(prm(ctx, PM_HITS) * inp(ctx, IN_KICK) * inp(ctx, IN_LOCKED));
         self.kick = (self.kick * (-dt / prm(ctx, PM_KICK_DECAY).max(1e-3)).exp()).max(kin);
 

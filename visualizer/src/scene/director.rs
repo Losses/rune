@@ -284,8 +284,7 @@ pub struct Director {
     bars_in_section: u32,
     /// Seconds since the last cut.
     seconds_since_cut: f32,
-    /// Which beat of the bar the last beat was (0 on the downbeat); none before the first
-    /// downbeat.
+    /// Current action within the bar, zero on the downbeat and unknown without a bar.
     beat_in_bar: Option<u32>,
     /// The position of the last cut in a burst, 0 when the last cut was not in one.
     last_fill: u32,
@@ -657,7 +656,9 @@ impl Director {
         self.state.age += dt;
         self.seconds_since_cut += dt;
         self.bars_in_section += music.bars;
-        if music.bars > 0 {
+        if music.has_chart != 0 {
+            self.beat_in_bar = music.has_meter().then(|| music.beat_in_bar());
+        } else if music.bars > 0 {
             self.beat_in_bar = Some(0);
         } else if music.beats > 0 {
             self.beat_in_bar = self.beat_in_bar.map(|beat| beat + music.beats);
@@ -1266,6 +1267,10 @@ mod tests {
         (from..from + count)
             .filter_map(|beat| {
                 let frame = MusicValues {
+                    bpm: base.tempo,
+                    beats_per_bar: base.meter,
+                    beat: beat as f32,
+                    bar: beat as f32 / base.meter,
                     beats: 1,
                     bars: u32::from(beat % 4 == 0),
                     ..*base

@@ -3,12 +3,12 @@
 use std::array::from_fn;
 use std::ops::Range;
 
-use chart_analyzer::front::{EPS, FPS};
-use chart_analyzer::ndimage::reflect;
-use chart_analyzer::np::{argmax, mean, median, round_to};
-use chart_analyzer::tempo::{FEEL_FAST, MAX_BPM, MIN_BPM, feel};
+use crate::front::{EPS, FPS};
+use crate::ndimage::reflect;
+use crate::np::{argmax, mean, median, round_to};
+use crate::tempo::{FEEL_FAST, MAX_BPM, MIN_BPM};
 use realfft::RealFftPlanner;
-use serde_json::{Value, json};
+use serde::Serialize;
 
 use super::Pulse;
 
@@ -140,17 +140,7 @@ fn path(scores: &[Scores], activity: &[f64], speed: f64) -> Vec<usize> {
 }
 
 /// Track a beat every half second, retaining only the blended ACF for meter analysis.
-pub(super) fn track(odf: &[f64], flux: Vec<f64>) -> Pulse {
-    let feel = feel(&flux);
-    drop(flux);
-    let speed = feel
-        .values
-        .iter()
-        .zip(&feel.act)
-        .map(|(f, a)| f * a)
-        .sum::<f64>()
-        / (feel.act.iter().sum::<f64>() + EPS);
-
+pub(super) fn track(odf: &[f64], speed: f64) -> Pulse {
     let short = odf.len().min((4.0 * FPS) as usize);
     let long = odf.len().min((8.0 * FPS) as usize);
     let mut fast = autocorrelation(short);
@@ -332,13 +322,43 @@ fn regions(pulse: &Pulse, bpm: &[f64]) -> Vec<Region> {
     merged
 }
 
+/// Global tempo statistics, contiguous tempo regions and an optional half-second curve.
+#[derive(Serialize)]
+pub struct TempoReport {
+    /// Median speed in beats per minute, excluding windows without a pulse.
+    pub median_bpm: f64,
+    min_bpm: f64,
+    max_bpm: f64,
+    has_tempo_change: bool,
+    regions: Vec<TempoRegion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    curve: Option<Vec<TempoSample>>,
+}
+
+#[derive(Serialize)]
+struct TempoRegion {
+    t0: f64,
+    t1: f64,
+    kind: &'static str,
+    bpm_start: f64,
+    bpm_end: f64,
+    bpm_median: f64,
+}
+
+#[derive(Serialize)]
+struct TempoSample {
+    t: f64,
+    bpm: f64,
+    clarity: f64,
+}
+
 /// Convert the pulse path to the beat unit selected for each meter segment.
 pub(super) fn report(
     pulse: &Pulse,
     duration: f64,
     include_curve: bool,
     compound: &[(f64, f64, f64)],
-) -> Value {
+) -> TempoReport {
     let times = &pulse.times;
     let mut bpm: Vec<_> = pulse.periods.iter().map(|p| 60.0 * FPS / p).collect();
     for &(t0, t1, scale) in compound {
@@ -382,36 +402,34 @@ pub(super) fn report(
         };
         round_to(t, 2)
     };
-    let regions: Vec<_> = parts
+    let regions = parts
         .iter()
-        .map(|r| {
-            json!({
-                "t0": edge(r.span.start), "t1": edge(r.span.end), "kind": r.kind,
-                "bpm_start": r.start, "bpm_end": r.end, "bpm_median": r.bpm,
-            })
+        .map(|r| TempoRegion {
+            t0: edge(r.span.start),
+            t1: edge(r.span.end),
+            kind: r.kind,
+            bpm_start: r.start,
+            bpm_end: r.end,
+            bpm_median: r.bpm,
         })
         .collect();
-    let mut out = json!({
-        "median_bpm": round_to(median(&valid), 1),
-        "min_bpm": round_to(valid.iter().copied().fold(f64::INFINITY, f64::min), 1),
-        "max_bpm": round_to(valid.iter().copied().fold(0.0, f64::max), 1),
-        "has_tempo_change": ramp || high > 1.07 * low,
-        "regions": regions,
+    let curve = include_curve.then(|| {
+        times
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| TempoSample {
+                t: round_to(t, 2),
+                bpm: round_to(bpm[i], 1),
+                clarity: round_to(pulse.clarity[i], 2),
+            })
+            .collect()
     });
-    if include_curve {
-        out["curve"] = Value::Array(
-            times
-                .iter()
-                .enumerate()
-                .map(|(i, &t)| {
-                    json!({
-                        "t": round_to(t,2),
-                        "bpm": round_to(bpm[i],1),
-                        "clarity": round_to(pulse.clarity[i],2),
-                    })
-                })
-                .collect(),
-        );
+    TempoReport {
+        median_bpm: round_to(median(&valid), 1),
+        min_bpm: round_to(valid.iter().copied().fold(f64::INFINITY, f64::min), 1),
+        max_bpm: round_to(valid.iter().copied().fold(0.0, f64::max), 1),
+        has_tempo_change: ramp || high > 1.07 * low,
+        regions,
+        curve,
     }
-    out
 }

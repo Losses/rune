@@ -83,16 +83,15 @@ pub struct PaperclipState {
     ring: f32,
     lift: f32,
     cuts: u32,
-    bar_idx: f32,
     level: f32,
     brow: f32,
     section: f32,
     face_from: f32,
     face_to: f32,
-    face_bar: f32,
+    face_beat: f32,
     mood: f32,
     mood_prev: f32,
-    mood_bar: f32,
+    mood_beat: f32,
     surprise: f32,
     amp: f32,
     burst_side: f32,
@@ -134,16 +133,15 @@ impl Default for PaperclipState {
             ring: 0.0,
             lift: 0.0,
             cuts: 0,
-            bar_idx: 0.0,
             level: 0.0,
             brow: 0.0,
             section: 0.0,
             face_from: 0.0,
             face_to: 0.0,
-            face_bar: 0.0,
+            face_beat: 0.0,
             mood: 0.0,
             mood_prev: 0.0,
-            mood_bar: 0.0,
+            mood_beat: 0.0,
             surprise: 0.0,
             amp: 0.0,
             burst_side: 1.0,
@@ -410,7 +408,7 @@ impl PaperclipState {
         let amp = self.amp * scale;
         let b = inp(ctx, IN_CLOCK) - late;
         let meter = inp(ctx, IN_METER).max(1.0);
-        let bar = b / meter;
+        let bar = ctx.music.bar_clock() - late / meter;
         let n = bar.floor();
         let u = fract(bar);
         let mv = self.move_of(n);
@@ -434,7 +432,7 @@ impl PaperclipState {
         let fill = ease(u / 0.3) * ease((1.0 - u) / 0.3);
         let side = self.side_of(n);
         let turn_beats = prm(ctx, PM_TURN_BEATS).max(0.25);
-        let turn = ((bar - self.face_bar) * meter / turn_beats).clamp(0.0, 1.0);
+        let turn = ((b - self.face_beat) / turn_beats).clamp(0.0, 1.0);
         let s1 = turn - 1.0;
         let swing = 1.0 + 2.70158 * s1 * s1 * s1 + 1.70158 * s1 * s1;
         p.spin = mix(self.face_from, self.face_to, swing);
@@ -486,15 +484,15 @@ impl PaperclipState {
         }
         let b = inp(ctx, IN_CLOCK) - late;
         let meter = inp(ctx, IN_METER).max(1.0);
-        let bar = b / meter;
+        let bar = ctx.music.bar_clock() - late / meter;
         let n = bar.floor();
-        let mood = if bar < self.mood_bar {
+        let mood = if b < self.mood_beat {
             self.mood_prev
         } else {
             self.mood
         };
         let turn_beats = prm(ctx, PM_TURN_BEATS).max(0.25);
-        let turn = (bar - self.face_bar) * meter / turn_beats;
+        let turn = (b - self.face_beat) / turn_beats;
         if (turn > -0.15 && turn < 1.1) || (self.move_of(n) == 3 && fract(bar) < 0.8) {
             let locked_mood = if mood == 1.0 || mood == 2.0 || mood == 5.0 {
                 mood
@@ -558,7 +556,7 @@ impl PaperclipState {
         if mood != self.mood {
             self.mood_prev = self.mood;
             self.mood = mood;
-            self.mood_bar = inp(ctx, IN_CLOCK) / inp(ctx, IN_METER).max(1.0);
+            self.mood_beat = inp(ctx, IN_CLOCK);
         }
     }
 
@@ -714,6 +712,7 @@ impl PaperclipState {
         let t = ctx.frame.time;
         let meter = inp(ctx, IN_METER).max(1.0);
         let clock = inp(ctx, IN_CLOCK);
+        let now_bar = ctx.music.bar_clock();
 
         if ctx.frame.first {
             self.level = 0.5;
@@ -723,22 +722,25 @@ impl PaperclipState {
             self.rec_bar = [-1.0; 4];
             self.move_bar = -1000.0;
             self.move_gap = 1.0;
-            self.gate_last = (clock / meter).floor() - 1.0;
+            self.gate_last = now_bar.floor() - 1.0;
             self.hit_last = -1000.0;
         }
 
         let bar_len = meter * Self::beat_len(ctx);
-        let now_bar = clock / meter;
-        if ctx.frame.first {
-            self.bar_idx = now_bar.floor();
-        }
 
         self.level = inp(ctx, IN_LEVEL) * prm(ctx, PM_DANCE);
         self.amp = Self::strength(ctx) * inp(ctx, IN_AUDIBLE);
 
-        if now_bar.floor() != self.gate_last {
+        // A chart can change meter or lose the pulse without crossing a bar line.
+        let changed = now_bar.floor() != self.gate_last;
+        let downbeat = if ctx.chart.is_some() {
+            ctx.music.bars > 0
+        } else {
+            changed
+        };
+        if changed || downbeat {
             let n = now_bar.floor();
-            if fract(now_bar) < 0.25 {
+            if downbeat && fract(now_bar) < 0.25 {
                 self.decide_bar(ctx, n);
             } else {
                 let slot = (n.max(0.0) as usize) % 4;
@@ -749,7 +751,9 @@ impl PaperclipState {
             self.gate_last = n;
         }
 
-        if inp(ctx, IN_HIT) > 0.5 && t - self.hit_last >= 0.5 * Self::beat_len(ctx) {
+        if inp(ctx, IN_HIT) > 0.5
+            && (ctx.music.beats > 0 || t - self.hit_last >= 0.5 * Self::beat_len(ctx))
+        {
             let slot = (self.hit_n % 8) as usize;
             self.hit_t[slot] = t;
             self.hit_n = self.hit_n.wrapping_add(1);
@@ -839,10 +843,8 @@ impl PaperclipState {
         let off = (self.pol.0 - self.face_to)
             .sin()
             .atan2((self.pol.0 - self.face_to).cos());
-        let settled = (now_bar - self.face_bar) * meter > prm(ctx, PM_TURN_BEATS) + 1.5;
-        let due = now_bar.floor() != self.bar_idx;
-        self.bar_idx = now_bar.floor();
-        if off.abs() > TURN && settled && due {
+        let settled = clock - self.face_beat > prm(ctx, PM_TURN_BEATS) + 1.5;
+        if off.abs() > TURN && settled && downbeat && !ctx.frame.first {
             self.face_from = self.face_to;
             self.face_to += off
                 + if self.view > 4.5 && self.view < 5.5 {
@@ -850,7 +852,7 @@ impl PaperclipState {
                 } else {
                     0.0
                 };
-            self.face_bar = now_bar.round();
+            self.face_beat = clock.floor();
         }
 
         let mut paper = v3(

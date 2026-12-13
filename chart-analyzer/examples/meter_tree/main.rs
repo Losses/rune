@@ -1,10 +1,6 @@
 //! Analyze meter and tempo from Rune's streaming audio front end.
 //! Build with `cargo build --release -p chart_analyzer --example meter_tree`.
 
-mod form;
-mod meter;
-mod pulse;
-
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -17,32 +13,11 @@ use anyhow::{Context, Result, bail, ensure};
 use chart_analyzer::{
     decode::decode_source_with,
     front::{MeterBuilder, SR},
+    meter_tree::{self, MeterState},
     np::round_to,
 };
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{Value, json};
-
-/// One slot on the tempo-following grid.
-#[derive(Clone, Copy)]
-struct Point {
-    t: f64,
-    kick: f64,
-    snare: f64,
-    hat: f64,
-    odf: f64,
-    hchg: f64,
-    loud: f64,
-    chroma: [f64; 12],
-    pulsed: bool,
-}
-
-/// Beat periods in fine frames, sampled at the window centers in seconds.
-struct Pulse {
-    times: Vec<f64>,
-    periods: Vec<f64>,
-    clarity: Vec<f64>,
-    acfs: Vec<Vec<f32>>,
-}
 
 const USAGE: &str = "Usage: meter_tree [OPTIONS] FILE_OR_DIRECTORY...
   -o, --output FILE            Write JSON to FILE (default: stdout)
@@ -66,8 +41,8 @@ fn arguments() -> Result<(Options, Vec<PathBuf>)> {
     let mut options = Options {
         output: None,
         workers: 1,
-        penalty: 3.6,
-        baseline: 0.13,
+        penalty: meter_tree::DEFAULT_SWITCH_PENALTY,
+        baseline: meter_tree::DEFAULT_SHIFTING_BASELINE,
         curve: false,
         compact: false,
     };
@@ -158,19 +133,19 @@ fn analyze(path: &Path, options: &Options) -> Result<Value> {
     let front = front.finish();
     ensure!(front.samples > 0, "no audio samples in {}", path.display());
     let duration = round_to(front.samples as f64 / SR as f64, 2);
-    let (tempo, segments) = meter::analyze(front, options.penalty, options.baseline, options.curve);
+    let (tempo, segments) =
+        meter_tree::analyze(front, options.penalty, options.baseline, options.curve);
     let mut meters = BTreeSet::new();
     let (mut steady, mut shifting, mut free) = (0.0, 0.0, 0.0);
     for segment in &segments {
-        let span = segment["t1"].as_f64().unwrap() - segment["t0"].as_f64().unwrap();
-        match segment["state"].as_str() {
-            Some("meter") => {
+        let span = segment.t1 - segment.t0;
+        match segment.state {
+            MeterState::Meter => {
                 steady += span;
-                meters.insert(segment["meter"].as_str().unwrap());
+                meters.insert(segment.meter.as_str());
             }
-            Some("shifting") => shifting += span,
-            Some("free") => free += span,
-            _ => bail!("invalid meter state"),
+            MeterState::Shifting => shifting += span,
+            MeterState::Free => free += span,
         }
     }
     let pct = |seconds: f64| round_to(seconds / duration.max(1e-9) * 100.0, 1);
@@ -178,14 +153,16 @@ fn analyze(path: &Path, options: &Options) -> Result<Value> {
     let name = path.file_name().unwrap().to_string_lossy();
     eprintln!(
         "Done {name} ({duration:.0}s, {elapsed:.1}s) | bpm={} | pulsed={}% | meters={meters:?}",
-        tempo["median_bpm"],
+        tempo.median_bpm,
         pct(steady + shifting)
     );
-    let mut result = json!({
+    let result = json!({
         "file": name,
         "path": absolute(path)?.to_string_lossy(),
         "duration": duration,
         "elapsed_sec": round_to(elapsed, 2),
+        "tempo": tempo,
+        "segments": segments,
         "summary": {
             "steady_meter_pct": pct(steady),
             "shifting_pct": pct(shifting),
@@ -194,8 +171,6 @@ fn analyze(path: &Path, options: &Options) -> Result<Value> {
             "meters_found": meters,
         }
     });
-    result["tempo"] = tempo;
-    result["segments"] = Value::Array(segments);
     Ok(result)
 }
 

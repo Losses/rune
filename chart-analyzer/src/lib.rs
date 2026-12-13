@@ -10,6 +10,7 @@ pub mod decode;
 pub mod front;
 #[cfg(test)]
 mod front_whole;
+pub mod meter_tree;
 pub mod ndimage;
 pub mod np;
 pub mod sections;
@@ -29,7 +30,7 @@ pub use chart::Chart;
 
 /// The chart of mono samples at 22050 Hz.
 pub fn analyze(samples: &[f32]) -> Chart {
-    back::back(&front::front(samples), None)
+    back::playback_chart(&front::front(samples))
 }
 
 /// The chart of the audio file at `path`: its title is the file's stem, its `audio` the path
@@ -76,7 +77,7 @@ fn finish(front: front::FrontBuilder, cancel: &AtomicBool, start: Instant) -> Re
     if cancel.load(Ordering::Relaxed) {
         return Err(decode::Cancelled.into());
     }
-    let mut chart = back::back(&front.finish(), None);
+    let mut chart = back::playback_chart(&front.finish());
     chart.analysis_seconds = np::round_to(start.elapsed().as_secs_f64(), 2);
     Ok(chart)
 }
