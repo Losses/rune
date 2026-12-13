@@ -354,8 +354,18 @@ impl Chart {
 
     /// Collect musical events whose song time lies in `[start, end]`, sorted by time.
     ///
-    /// Used by rhythm-lookahead scenes (e.g. falling buildings that land on the beat).
+    /// All measured onsets are present. Downbeats are strong beats; accents mark sections.
     pub fn events_in(&self, start: f64, end: f64, out: &mut Vec<ChartEvent>) {
+        self.collect_events(start, end, false, out);
+    }
+
+    /// For scenes that map both beats and low onsets to the same motion, follow
+    /// the accent groups where known. Elsewhere, retain independent low onsets.
+    pub(crate) fn motion_events_in(&self, start: f64, end: f64, out: &mut Vec<ChartEvent>) {
+        self.collect_events(start, end, true, out);
+    }
+
+    fn collect_events(&self, start: f64, end: f64, motion: bool, out: &mut Vec<ChartEvent>) {
         out.clear();
         if end < start {
             return;
@@ -363,22 +373,18 @@ impl Chart {
         if let Some(tree) = &self.meter_tree {
             let first = tree.actions.partition_point(|a| a.t < start);
             for action in tree.actions[first..].iter().take_while(|a| a.t <= end) {
-                let beat = ChartEvent {
+                out.push(ChartEvent {
                     time: action.t as f32,
                     strength: action.strength as f32,
                     kind: ChartEventKind::Beat,
-                };
-                out.push(beat);
-                if action.beats_per_bar > 0 && action.pos == 0 {
-                    out.push(ChartEvent {
-                        kind: ChartEventKind::Accent,
-                        ..beat
-                    });
-                }
+                });
             }
         } else {
             let first = self.beats.partition_point(|b| b.t < start);
             for b in self.beats[first..].iter().take_while(|b| b.t <= end) {
+                if motion && near(&self.streams[0], b.t, |&(time, _)| time) {
+                    continue;
+                }
                 out.push(ChartEvent {
                     time: b.t as f32,
                     strength: b.strength.clamp(0.1, 1.0) as f32,
@@ -386,7 +392,6 @@ impl Chart {
                 });
             }
         }
-        let group_events = out.len();
         // Percussive onset streams: 0 = low (kick), 1 = mid (snare), 2 = high (hat).
         const STREAM_KINDS: [(usize, ChartEventKind); 3] = [
             (0, ChartEventKind::Low),
@@ -399,6 +404,13 @@ impl Chart {
             for &(t, s) in &stream[i0..] {
                 if t > end {
                     break;
+                }
+                if motion
+                    && kind == ChartEventKind::Low
+                    && let Some(tree) = &self.meter_tree
+                    && !independent_low(tree, t)
+                {
+                    continue;
                 }
                 out.push(ChartEvent {
                     time: t as f32,
@@ -413,14 +425,6 @@ impl Chart {
             if sec.start > end {
                 break;
             }
-            // A downbeat on the section boundary is already a full-strength accent.
-            if self.meter_tree.is_some()
-                && out[..group_events]
-                    .iter()
-                    .any(|e| e.kind == ChartEventKind::Accent && e.time == sec.start as f32)
-            {
-                continue;
-            }
             out.push(ChartEvent {
                 time: sec.start as f32,
                 strength: sec.energy.clamp(0.5, 1.0) as f32,
@@ -428,22 +432,6 @@ impl Chart {
             });
         }
         out.sort_by(|a, b| a.time.total_cmp(&b.time));
-    }
-
-    /// Scenes mapping both low onsets and beats to kicks should count a coincident pair once.
-    /// Check across the window edges too, so splitting a schedule never doubles a kick.
-    pub(crate) fn motion_events_in(&self, start: f64, end: f64, out: &mut Vec<ChartEvent>) {
-        self.events_in(start, end, out);
-        out.retain(|event| {
-            let t = event.time;
-            match (&self.meter_tree, event.kind) {
-                (Some(tree), ChartEventKind::Low) => !near(&tree.actions, t, |a| a.t as f32),
-                (None, ChartEventKind::Beat) => {
-                    !near(&self.streams[0], t, |&(time, _)| time as f32)
-                }
-                _ => true,
-            }
-        });
     }
 
     /// The song length in seconds, including any final passage without a beat.
@@ -539,8 +527,27 @@ impl Chart {
     }
 }
 
-fn near<T>(events: &[T], t: f32, time: impl Fn(&T) -> f32) -> bool {
-    const KICK_GAP: f32 = 0.14;
+/// Look across scheduling windows, but never discard a free passage's onsets
+/// because of beats from a different passage.
+fn independent_low(tree: &MeterTimeline, t: f64) -> bool {
+    let Some(span) = span_at(&tree.spans, t, |s| (s.t0, s.t1)) else {
+        return true;
+    };
+    match span.state {
+        MeterState::Free => true,
+        MeterState::Meter => false,
+        MeterState::Shifting => {
+            // Changing bars can contain runs of known groups and stretches
+            // with only a pulse. Only the latter need proximity deduplication.
+            let grouped =
+                span_at(&tree.actions, t, |a| (a.t, a.end)).is_some_and(|a| a.beats_per_bar > 0);
+            !grouped && !near(&tree.actions, t, |a| a.t)
+        }
+    }
+}
+
+fn near<T>(events: &[T], t: f64, time: impl Fn(&T) -> f64) -> bool {
+    const KICK_GAP: f64 = 0.14;
     let i = events.partition_point(|e| time(e) <= t - KICK_GAP);
     events.get(i).is_some_and(|e| time(e) < t + KICK_GAP)
 }
@@ -1258,10 +1265,12 @@ mod tests {
         use chart_analyzer::meter_tree::{MeterAction, MeterSpan};
 
         let mut analysis: chart_analyzer::Chart = serde_json::from_str(CHART).unwrap();
+        // Off-group drum hits, a coincident attack, and one just inside the free passage.
+        analysis.streams.low.events = vec![[0.25, 0.8], [1.0, 1.0], [1.25, 0.6], [1.875, 0.8]];
         analysis.meter_tree = Some(MeterTimeline {
             spans: vec![
                 MeterSpan {
-                    t1: 1.75,
+                    t1: 1.8,
                     state: MeterState::Meter,
                     tree: "7/8[2+2+3]".into(),
                     cycle_eighths: 7,
@@ -1270,21 +1279,21 @@ mod tests {
                     ..Default::default()
                 },
                 MeterSpan {
-                    t0: 1.75,
+                    t0: 1.8,
                     t1: 20.0,
                     ..Default::default()
                 },
             ],
-            actions: [0.0, 0.5, 1.0, 1.75]
+            actions: [0.0, 0.5, 1.0, 1.75, 1.8]
                 .windows(2)
                 .enumerate()
-                .map(|(pos, times)| MeterAction {
+                .map(|(i, times)| MeterAction {
                     t: times[0],
                     end: times[1],
-                    bar: 0,
-                    pos,
+                    bar: (i / 3) as i64,
+                    pos: i % 3,
                     beats_per_bar: 3,
-                    strength: if pos == 0 { 1.0 } else { 0.6 },
+                    strength: if i % 3 == 0 { 1.0 } else { 0.6 },
                     confidence: 0.9,
                     bpm: 180.0 / 1.75,
                 })
@@ -1301,10 +1310,17 @@ mod tests {
         );
         assert_eq!(state.meter_strength, Some(0.6));
         assert_eq!(state.bpm, chart.at(0.25).bpm);
-        assert_eq!(chart.at(1.75).bpm, 0.0);
+        assert_eq!(chart.at(1.8).bpm, 0.0);
         assert_eq!(chart.at(3.0).meter_strength, Some(0.0));
 
         let mut events = Vec::new();
+        chart.events_in(0.0, 3.0, &mut events);
+        let lows: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == ChartEventKind::Low)
+            .map(|e| e.time)
+            .collect();
+        assert_eq!(lows, [0.25, 1.0, 1.25, 1.875]);
         chart.motion_events_in(0.0, 3.0, &mut events);
         let times = |kind| {
             events
@@ -1313,14 +1329,17 @@ mod tests {
                 .map(|e| e.time)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(times(ChartEventKind::Beat), [0.0, 0.5, 1.0]);
+        assert_eq!(times(ChartEventKind::Beat), [0.0, 0.5, 1.0, 1.75]);
+        // The second downbeat does not start a new section.
         assert_eq!(times(ChartEventKind::Accent), [0.0]);
-        // The low attack at 1 s coincides with the group, the one at 2 s is independent.
-        assert_eq!(times(ChartEventKind::Low), [2.0]);
+        assert_eq!(times(ChartEventKind::Low), [1.875]);
+        chart.motion_events_in(1.8, 3.0, &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].time, 1.875);
 
         bytes.push(0);
         assert!(Chart::decode(&bytes).is_err());
-        source.meter_tree.as_mut().unwrap().actions[2].end = 2.0;
+        source.meter_tree.as_mut().unwrap().actions[3].end = 2.0;
         assert!(Chart::decode(&source.encode().unwrap()).is_err());
     }
 
