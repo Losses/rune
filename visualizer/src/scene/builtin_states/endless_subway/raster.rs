@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use fearless_simd::{Level, dispatch};
+use fearless_simd::{Level, Simd, dispatch, prelude::*};
 
 use crate::scene::rv::CpuSurface;
 
@@ -19,7 +19,8 @@ use super::math::{
 use super::post::{PostBuffers, PostParams};
 use super::shade::{
     FragIn, LightCache, LightGrid, SceneCtx, is_atlas_plant_discarded, is_cutout_discarded, mix3,
-    norm3, shade_particle, shade_scene, shade_sky_row, shade_water, water_height_and_normal,
+    norm3, shade_particle, shade_scene, shade_sky_row, shade_span_simd, shade_water,
+    void_cutout_keep_mask_simd, water_height_and_normal,
 };
 use super::world::World;
 
@@ -125,6 +126,7 @@ impl ThreadPool {
             let s = Arc::clone(&shared);
             let h = std::thread::Builder::new()
                 .name("endless-subway".into())
+                .stack_size(4 * 1024 * 1024)
                 .spawn(move || worker_loop(&s, tid))
                 .expect("spawn endless-subway worker");
             workers.push(h);
@@ -296,8 +298,7 @@ struct ScreenTri {
 struct WaterVert {
     clip: [f32; 4],
     pos: [f32; 3],
-    nrm: [f32; 3],
-    crest: f32,
+    front: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -307,8 +308,8 @@ struct WaterScreenTri {
     nz: [f32; 3],
     inv_w: [f32; 3],
     pos: [[f32; 3]; 3],
-    nrm: [[f32; 3]; 3],
-    crest: [f32; 3],
+    face_nrm: [f32; 3],
+    front: [f32; 3],
     min_x: i32,
     max_x: i32,
     min_y: i32,
@@ -582,8 +583,11 @@ impl Rasterizer {
                     if tid == u32::MAX {
                         continue;
                     }
-                    let m = self.screen_tris[tid as usize].mat[0];
-                    if m == mat::FLOOR || m == mat::TACT {
+                    let tri = &self.screen_tris[tid as usize];
+                    let m = tri.mat[0];
+                    // Full Void wireframe (`void_surface`) returns early and never samples `mirror_buf`.
+                    let is_full_void = tri.flat_skin_id == 4 && tri.flat_skin_mix * 1.08 >= 1.0;
+                    if !is_full_void && (m == mat::FLOOR || m == mat::TACT) {
                         let mx_c = (x / 2).min(mw - 1);
                         self.mirror_mask[mrow + mx_c] = 1;
                         row_hit = true;
@@ -944,16 +948,11 @@ fn render_water(
         let z = oz + iz as f32 * step;
         for ix in 0..g {
             let x = ox + ix as f32 * step;
-            let (y, nrm, crest) =
+            let (y, _nrm, front) =
                 water_height_and_normal(x, z, params.wtime, params.water, params.bore);
             let pos = [x, y, z];
             let clip = mul_vec4(vp, [x, y, z, 1.0]);
-            water_grid_buf.push(WaterVert {
-                clip,
-                pos,
-                nrm,
-                crest,
-            });
+            water_grid_buf.push(WaterVert { clip, pos, front });
         }
     }
 
@@ -969,7 +968,7 @@ fn render_water(
             let v10 = water_grid_buf[row0 + ix + 1];
             let v01 = water_grid_buf[row1 + ix];
             let v11 = water_grid_buf[row1 + ix + 1];
-            if v00.pos[1] < -9.0 && v10.pos[1] < -9.0 && v01.pos[1] < -9.0 && v11.pos[1] < -9.0 {
+            if v00.front <= 0.0 && v10.front <= 0.0 && v01.front <= 0.0 && v11.front <= 0.0 {
                 continue;
             }
             emit_water_tri([v00, v10, v11], w, h, wf, hf, water_tris);
@@ -1060,29 +1059,23 @@ fn render_water(
                         let iw1 = b1 * tri.inv_w[1];
                         let iw2 = b2 * tri.inv_w[2];
                         let pw = (iw0 + iw1 + iw2).recip();
-                        let py_w =
-                            (tri.pos[0][1] * iw0 + tri.pos[1][1] * iw1 + tri.pos[2][1] * iw2) * pw;
-                        if py_w >= -9.0 {
+                        let v_front =
+                            (tri.front[0] * iw0 + tri.front[1] * iw1 + tri.front[2] * iw2) * pw;
+                        if v_front > 0.0 {
                             let pos = [
                                 (tri.pos[0][0] * iw0 + tri.pos[1][0] * iw1 + tri.pos[2][0] * iw2)
                                     * pw,
-                                py_w,
+                                (tri.pos[0][1] * iw0 + tri.pos[1][1] * iw1 + tri.pos[2][1] * iw2)
+                                    * pw,
                                 (tri.pos[0][2] * iw0 + tri.pos[1][2] * iw1 + tri.pos[2][2] * iw2)
                                     * pw,
                             ];
-                            let nrm = [
-                                (tri.nrm[0][0] * iw0 + tri.nrm[1][0] * iw1 + tri.nrm[2][0] * iw2)
-                                    * pw,
-                                (tri.nrm[0][1] * iw0 + tri.nrm[1][1] * iw1 + tri.nrm[2][1] * iw2)
-                                    * pw,
-                                (tri.nrm[0][2] * iw0 + tri.nrm[1][2] * iw1 + tri.nrm[2][2] * iw2)
-                                    * pw,
-                            ];
-                            let crest =
-                                (tri.crest[0] * iw0 + tri.crest[1] * iw1 + tri.crest[2] * iw2) * pw;
-                            let rgba = shade_water(ctx, px, py, pos, nrm, crest);
-                            col_slice[idx] =
-                                mix3(col_slice[idx], [rgba[0], rgba[1], rgba[2]], rgba[3]);
+                            if let Some(rgba) =
+                                shade_water(ctx, px, py, pos, tri.face_nrm, v_front)
+                            {
+                                col_slice[idx] =
+                                    mix3(col_slice[idx], [rgba[0], rgba[1], rgba[2]], rgba[3]);
+                            }
                         }
                     }
                     e0 += a12;
@@ -1825,6 +1818,21 @@ fn build_frag(tri: &ScreenTri, px: i32, py: i32, b0: f32, b1: f32, b2: f32) -> F
     }
 }
 
+/// Prefer 8-wide AVX2 over 16-wide AVX-512 for scanline span shading and Void cutout:
+/// 8-wide matches native 256-bit execution width on Zen 4/Raptor Lake, halves register
+/// pressure in complex procedural shaders, and increases contiguous triangle span hit rate.
+#[inline]
+fn optimal_span_level() -> Level {
+    let level = Level::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if matches!(level, Level::Avx512(_)) {
+        // SAFETY: `Level::Avx512` detection already verified x86-64-v4, which is a strict
+        // superset of x86-64-v3 (`Avx2`: avx2, fma, bmi1, bmi2, f16c, lzcnt, movbe, popcnt).
+        return Level::Avx2(unsafe { fearless_simd::Avx2::assume_supported() });
+    }
+    level
+}
+
 /// Pass B: Shade strictly visible pixels (opaque + cutout) from the Visibility Buffer (1.00x shading,
 /// zero overdraw, incremental scanline attribute stepping, and per-thread L1 LightCache).
 #[allow(clippy::too_many_arguments)]
@@ -1855,7 +1863,7 @@ fn shade_vis_parallel(
     let cache_ptr = light_caches.as_mut_ptr() as usize;
     let cache_len = light_caches.len();
 
-    let level = Level::new();
+    let level = optimal_span_level();
     pool.par_for_tid(chunks, |b, thread_id| {
         let y0 = y_start + b * rows_per_chunk;
         let y1 = (y0 + rows_per_chunk).min(y_end);
@@ -1867,156 +1875,209 @@ fn shade_vis_parallel(
         let light_cache =
             unsafe { &mut *(cache_ptr as *mut LightCache).add(thread_id % cache_len) };
 
-        dispatch!(level, _simd => {
-            // Traverse in 32-pixel-wide 2D tiles so row `y+1` hits row `y`'s 24 texel/m
-            // world-snapped lighting entries while they are still hot in the L1 cache.
-            const TILE_W: usize = 32;
-            let mut tx = 0usize;
-            while tx < w {
-                let x1 = (tx + TILE_W).min(w);
-                for y in y0..y1 {
-                    let fy = y as f32 + 0.5;
-                    let py = y as i32;
-                    let row = y * w;
-                    let mut prev_tid = u32::MAX;
-                    let mut fast_step = false;
-                    let mut b0 = 0.0_f32;
-                    let mut b1 = 0.0_f32;
-                    let mut db0_dx = 0.0_f32;
-                    let mut db1_dx = 0.0_f32;
-                    let mut inv_w = 0.0_f32;
-                    let mut d_inv_w = 0.0_f32;
-                    let mut pos_w = [0.0_f32; 3];
-                    let mut d_pos_w = [0.0_f32; 3];
-                    let mut uv_w = [0.0_f32; 2];
-                    let mut d_uv_w = [0.0_f32; 2];
-
-                    for x in tx..x1 {
-                        let idx = row + x;
-                        if let Some(m) = mask
-                            && m[idx] == 0
-                        {
-                            prev_tid = u32::MAX;
-                            continue;
-                        }
-                        let tid = vis_tri[idx];
-                        if tid == u32::MAX {
-                            col_slice[idx] = ctx.fog;
-                            prev_tid = u32::MAX;
-                            continue;
-                        }
-                        let tri = &tris[tid as usize];
-                        let frag = if tid == prev_tid {
-                            if fast_step {
-                                inv_w += d_inv_w;
-                                pos_w[0] += d_pos_w[0];
-                                pos_w[1] += d_pos_w[1];
-                                pos_w[2] += d_pos_w[2];
-                                uv_w[0] += d_uv_w[0];
-                                uv_w[1] += d_uv_w[1];
-                                let pw = inv_w.recip();
-                                FragIn {
-                                    sx: x as i32,
-                                    sy: py,
-                                    pos: [pos_w[0] * pw, pos_w[1] * pw, pos_w[2] * pw],
-                                    nrm: tri.flat_nrm,
-                                    nrm_unit: true,
-                                    nrm_w: 0.0,
-                                    flat_skin_id: tri.flat_skin_id,
-                                    flat_skin_mix: tri.flat_skin_mix,
-                                    uv: [uv_w[0] * pw, uv_w[1] * pw],
-                                    fuv: [0.0; 2],
-                                    mat: tri.mat,
-                                    duv_dx: [0.0; 2],
-                                    duv_dy: [0.0; 2],
-                                    dfu_dx: [0.0; 2],
-                                    dfu_dy: [0.0; 2],
-                                }
-                            } else {
-                                b0 += db0_dx;
-                                b1 += db1_dx;
-                                build_frag(tri, x as i32, py, b0, b1, 1.0 - b0 - b1)
-                            }
-                        } else {
-                            prev_tid = tid;
-                            let v0 = &tri.v[0];
-                            let v1 = &tri.v[1];
-                            let v2 = &tri.v[2];
-                            let fx = x as f32 + 0.5;
-                            let inv_area = tri.inv_area;
-                            db0_dx = (v1.sy - v2.sy) * inv_area;
-                            db1_dx = (v2.sy - v0.sy) * inv_area;
-                            b0 = ((v2.sx - v1.sx) * (fy - v1.sy) + (v1.sy - v2.sy) * (fx - v1.sx))
-                                * inv_area;
-                            b1 = ((v0.sx - v2.sx) * (fy - v2.sy) + (v2.sy - v0.sy) * (fx - v2.sx))
-                                * inv_area;
-                            let b2 = 1.0 - b0 - b1;
-                            fast_step = tri.is_flat_nrm && tri.flat_skin_id >= 0 && !tri.is_void;
-                            if fast_step {
-                                let db2_dx = -db0_dx - db1_dx;
-                                inv_w = b0 * v0.inv_w + b1 * v1.inv_w + b2 * v2.inv_w;
-                                d_inv_w = db0_dx * v0.inv_w + db1_dx * v1.inv_w + db2_dx * v2.inv_w;
-                                pos_w = [
-                                    b0 * v0.pos_w[0] + b1 * v1.pos_w[0] + b2 * v2.pos_w[0],
-                                    b0 * v0.pos_w[1] + b1 * v1.pos_w[1] + b2 * v2.pos_w[1],
-                                    b0 * v0.pos_w[2] + b1 * v1.pos_w[2] + b2 * v2.pos_w[2],
-                                ];
-                                d_pos_w = [
-                                    db0_dx * v0.pos_w[0]
-                                        + db1_dx * v1.pos_w[0]
-                                        + db2_dx * v2.pos_w[0],
-                                    db0_dx * v0.pos_w[1]
-                                        + db1_dx * v1.pos_w[1]
-                                        + db2_dx * v2.pos_w[1],
-                                    db0_dx * v0.pos_w[2]
-                                        + db1_dx * v1.pos_w[2]
-                                        + db2_dx * v2.pos_w[2],
-                                ];
-                                uv_w = [
-                                    b0 * v0.uv_w[0] + b1 * v1.uv_w[0] + b2 * v2.uv_w[0],
-                                    b0 * v0.uv_w[1] + b1 * v1.uv_w[1] + b2 * v2.uv_w[1],
-                                ];
-                                d_uv_w = [
-                                    db0_dx * v0.uv_w[0]
-                                        + db1_dx * v1.uv_w[0]
-                                        + db2_dx * v2.uv_w[0],
-                                    db0_dx * v0.uv_w[1]
-                                        + db1_dx * v1.uv_w[1]
-                                        + db2_dx * v2.uv_w[1],
-                                ];
-                                let pw = inv_w.recip();
-                                FragIn {
-                                    sx: x as i32,
-                                    sy: py,
-                                    pos: [pos_w[0] * pw, pos_w[1] * pw, pos_w[2] * pw],
-                                    nrm: tri.flat_nrm,
-                                    nrm_unit: true,
-                                    nrm_w: 0.0,
-                                    flat_skin_id: tri.flat_skin_id,
-                                    flat_skin_mix: tri.flat_skin_mix,
-                                    uv: [uv_w[0] * pw, uv_w[1] * pw],
-                                    fuv: [0.0; 2],
-                                    mat: tri.mat,
-                                    duv_dx: [0.0; 2],
-                                    duv_dy: [0.0; 2],
-                                    dfu_dx: [0.0; 2],
-                                    dfu_dy: [0.0; 2],
-                                }
-                            } else {
-                                build_frag(tri, x as i32, py, b0, b1, b2)
-                            }
-                        };
-                        if let Some(col) = shade_scene(ctx, &frag, Some(light_cache)) {
-                            col_slice[idx] = col;
-                        } else {
-                            col_slice[idx] = ctx.fog;
-                        }
-                    }
-                }
-                tx = x1;
-            }
+        dispatch!(level, simd => {
+            shade_vis_band(
+                simd,
+                tris,
+                vis_tri,
+                mask,
+                ctx,
+                w,
+                y0,
+                y1,
+                col_slice,
+                light_cache,
+            );
         });
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn shade_vis_band<S: Simd>(
+    simd: S,
+    tris: &[ScreenTri],
+    vis_tri: &[u32],
+    mask: Option<&[u8]>,
+    ctx: &SceneCtx,
+    w: usize,
+    y0: usize,
+    y1: usize,
+    col_slice: &mut [[f32; 3]],
+    light_cache: &mut LightCache,
+) {
+    let lanes = S::f32s::LEN;
+    // Traverse in 64-pixel-wide 2D tiles to preserve row-to-row LightCache L1 locality
+    // while minimizing SIMD span splits at tile boundaries.
+    const TILE_W: usize = 64;
+    let mut tx = 0usize;
+    while tx < w {
+        let x1 = (tx + TILE_W).min(w);
+        for y in y0..y1 {
+            let fy = y as f32 + 0.5;
+            let py = y as i32;
+            let row = y * w;
+            let mut prev_tid = u32::MAX;
+            let mut fast_step = false;
+            let mut b0 = 0.0_f32;
+            let mut b1 = 0.0_f32;
+            let mut db0_dx = 0.0_f32;
+            let mut db1_dx = 0.0_f32;
+            let mut inv_w = 0.0_f32;
+            let mut d_inv_w = 0.0_f32;
+            let mut pos_w = [0.0_f32; 3];
+            let mut d_pos_w = [0.0_f32; 3];
+            let mut uv_w = [0.0_f32; 2];
+            let mut d_uv_w = [0.0_f32; 2];
+
+            let mut x = tx;
+            while x < x1 {
+                let idx = row + x;
+                if let Some(m) = mask
+                    && m[idx] == 0
+                {
+                    prev_tid = u32::MAX;
+                    x += 1;
+                    continue;
+                }
+                let tid = vis_tri[idx];
+                if tid == u32::MAX {
+                    col_slice[idx] = ctx.fog;
+                    prev_tid = u32::MAX;
+                    x += 1;
+                    continue;
+                }
+                let tri = &tris[tid as usize];
+
+                // Step or initialize per-triangle scanline attributes to pixel `x`
+                let frag_ready_fast;
+                if tid == prev_tid {
+                    if fast_step {
+                        inv_w += d_inv_w;
+                        pos_w[0] += d_pos_w[0];
+                        pos_w[1] += d_pos_w[1];
+                        pos_w[2] += d_pos_w[2];
+                        uv_w[0] += d_uv_w[0];
+                        uv_w[1] += d_uv_w[1];
+                        frag_ready_fast = true;
+                    } else {
+                        b0 += db0_dx;
+                        b1 += db1_dx;
+                        frag_ready_fast = false;
+                    }
+                } else {
+                    prev_tid = tid;
+                    let v0 = &tri.v[0];
+                    let v1 = &tri.v[1];
+                    let v2 = &tri.v[2];
+                    let fx = x as f32 + 0.5;
+                    let inv_area = tri.inv_area;
+                    db0_dx = (v1.sy - v2.sy) * inv_area;
+                    db1_dx = (v2.sy - v0.sy) * inv_area;
+                    b0 = ((v2.sx - v1.sx) * (fy - v1.sy) + (v1.sy - v2.sy) * (fx - v1.sx))
+                        * inv_area;
+                    b1 = ((v0.sx - v2.sx) * (fy - v2.sy) + (v2.sy - v0.sy) * (fx - v2.sx))
+                        * inv_area;
+                    let b2 = 1.0 - b0 - b1;
+                    fast_step = tri.is_flat_nrm && tri.flat_skin_id >= 0 && !tri.is_void;
+                    if fast_step {
+                        let db2_dx = -db0_dx - db1_dx;
+                        inv_w = b0 * v0.inv_w + b1 * v1.inv_w + b2 * v2.inv_w;
+                        d_inv_w = db0_dx * v0.inv_w + db1_dx * v1.inv_w + db2_dx * v2.inv_w;
+                        pos_w = [
+                            b0 * v0.pos_w[0] + b1 * v1.pos_w[0] + b2 * v2.pos_w[0],
+                            b0 * v0.pos_w[1] + b1 * v1.pos_w[1] + b2 * v2.pos_w[1],
+                            b0 * v0.pos_w[2] + b1 * v1.pos_w[2] + b2 * v2.pos_w[2],
+                        ];
+                        d_pos_w = [
+                            db0_dx * v0.pos_w[0] + db1_dx * v1.pos_w[0] + db2_dx * v2.pos_w[0],
+                            db0_dx * v0.pos_w[1] + db1_dx * v1.pos_w[1] + db2_dx * v2.pos_w[1],
+                            db0_dx * v0.pos_w[2] + db1_dx * v1.pos_w[2] + db2_dx * v2.pos_w[2],
+                        ];
+                        uv_w = [
+                            b0 * v0.uv_w[0] + b1 * v1.uv_w[0] + b2 * v2.uv_w[0],
+                            b0 * v0.uv_w[1] + b1 * v1.uv_w[1] + b2 * v2.uv_w[1],
+                        ];
+                        d_uv_w = [
+                            db0_dx * v0.uv_w[0] + db1_dx * v1.uv_w[0] + db2_dx * v2.uv_w[0],
+                            db0_dx * v0.uv_w[1] + db1_dx * v1.uv_w[1] + db2_dx * v2.uv_w[1],
+                        ];
+                        frag_ready_fast = true;
+                    } else {
+                        frag_ready_fast = false;
+                    }
+                }
+
+                // SIMD span fast path: contiguous `lanes` pixels on the same flat procedural triangle
+                if frag_ready_fast
+                    && lanes >= 4
+                    && x + lanes <= x1
+                    && matches!(
+                        tri.mat[0],
+                        mat::WALL | mat::FLOOR | mat::TACT | mat::CEIL | mat::METAL | mat::BALLAST
+                    )
+                    && vis_tri[idx + 1..idx + lanes].iter().all(|&t| t == tid)
+                    && mask.is_none_or(|m| m[idx + 1..idx + lanes].iter().all(|&v| v != 0))
+                    && shade_span_simd(
+                        simd,
+                        ctx,
+                        x as i32,
+                        py,
+                        inv_w,
+                        d_inv_w,
+                        pos_w,
+                        d_pos_w,
+                        tri.flat_nrm,
+                        tri.mat,
+                        tri.flat_skin_id as i32,
+                        tri.flat_skin_mix,
+                        &mut col_slice[idx..idx + lanes],
+                    )
+                {
+                    let step_n = (lanes - 1) as f32;
+                    inv_w += d_inv_w * step_n;
+                    pos_w[0] += d_pos_w[0] * step_n;
+                    pos_w[1] += d_pos_w[1] * step_n;
+                    pos_w[2] += d_pos_w[2] * step_n;
+                    uv_w[0] += d_uv_w[0] * step_n;
+                    uv_w[1] += d_uv_w[1] * step_n;
+                    x += lanes;
+                    continue;
+                }
+
+                let frag = if frag_ready_fast {
+                    let pw = inv_w.recip();
+                    FragIn {
+                        sx: x as i32,
+                        sy: py,
+                        pos: [pos_w[0] * pw, pos_w[1] * pw, pos_w[2] * pw],
+                        nrm: tri.flat_nrm,
+                        nrm_unit: true,
+                        nrm_w: 0.0,
+                        flat_skin_id: tri.flat_skin_id,
+                        flat_skin_mix: tri.flat_skin_mix,
+                        uv: [uv_w[0] * pw, uv_w[1] * pw],
+                        fuv: [0.0; 2],
+                        mat: tri.mat,
+                        duv_dx: [0.0; 2],
+                        duv_dy: [0.0; 2],
+                        dfu_dx: [0.0; 2],
+                        dfu_dy: [0.0; 2],
+                    }
+                } else {
+                    build_frag(tri, x as i32, py, b0, b1, 1.0 - b0 - b1)
+                };
+                if let Some(col) = shade_scene(ctx, &frag, Some(light_cache)) {
+                    col_slice[idx] = col;
+                } else {
+                    col_slice[idx] = ctx.fog;
+                }
+                x += 1;
+            }
+        }
+        tx = x1;
+    }
 }
 
 /// Pass C (Deferred Cutout VisBuf): Rasterize alpha-cutout triangles (`PLANT`, `ATLAS`, Void)
@@ -2047,7 +2108,7 @@ fn raster_cutout_vis_parallel(
     let vis_ptr = vis_tri.as_mut_ptr() as usize;
     let total_len = depth.len();
 
-    let level = Level::new();
+    let level = optimal_span_level();
     pool.par_for(bands, |b| {
         if bins[b].is_empty() {
             return;
@@ -2063,135 +2124,323 @@ fn raster_cutout_vis_parallel(
         let y0_i = y0 as i32;
         let y1_i = (y1 as i32) - 1;
 
-        dispatch!(level, _simd => {
-        for &tri_idx in &bins[b] {
-            let tri = &tris[tri_idx];
-            let r_y0 = tri.min_y.max(y0_i);
-            let r_y1 = tri.max_y.min(y1_i);
-            if r_y0 > r_y1 {
-                continue;
-            }
-            let v0 = &tri.v[0];
-            let v1 = &tri.v[1];
-            let v2 = &tri.v[2];
-
-            let a01 = v0.sy - v1.sy;
-            let b01 = v1.sx - v0.sx;
-            let a12 = v1.sy - v2.sy;
-            let b12 = v2.sx - v1.sx;
-            let a20 = v2.sy - v0.sy;
-            let b20 = v0.sx - v2.sx;
-
-            let px0 = tri.min_x as f32 + 0.5;
-            let py0 = r_y0 as f32 + 0.5;
-            let mut w0_row = b12 * (py0 - v1.sy) + a12 * (px0 - v1.sx);
-            let mut w1_row = b20 * (py0 - v2.sy) + a20 * (px0 - v2.sx);
-            let mut w2_row = b01 * (py0 - v0.sy) + a01 * (px0 - v0.sx);
-
-            let inv_area = tri.inv_area;
-            let dz_dx = (a12 * v0.ndc_z + a20 * v1.ndc_z + a01 * v2.ndc_z) * inv_area;
-            let dz_dy = (b12 * v0.ndc_z + b20 * v1.ndc_z + b01 * v2.ndc_z) * inv_area;
-            let mut z_row = (w0_row * v0.ndc_z + w1_row * v1.ndc_z + w2_row * v2.ndc_z) * inv_area;
-            let tid = tri_idx as u32;
-
-            if !tri.is_void {
-                // Fast path for non-Void ATLAS / PLANT: only perspective-interpolate UV + atlas alpha!
-                let m = tri.mat[0];
-                let flat_skin = tri.flat_skin_id >= 0;
-                let flat_id = tri.flat_skin_id as i32;
-                let flat_mix = tri.flat_skin_mix;
-
-                for py in r_y0..=r_y1 {
-                    let mut e0 = w0_row;
-                    let mut e1 = w1_row;
-                    let mut e2 = w2_row;
-                    let mut z = z_row;
-                    let row_off = py as usize * w;
-                    let mut inside = false;
-
-                    for px in tri.min_x..=tri.max_x {
-                        if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
-                            inside = true;
-                            let idx = row_off + px as usize;
-                            if z < dep_slice[idx] && z >= -1.0 && mask.is_none_or(|mk| mk[idx] != 0)
-                            {
-                                let b0 = e0 * inv_area;
-                                let b1 = e1 * inv_area;
-                                let b2 = e2 * inv_area;
-                                let pw = (b0 * v0.inv_w + b1 * v1.inv_w + b2 * v2.inv_w).recip();
-                                let uv = [
-                                    (b0 * v0.uv_w[0] + b1 * v1.uv_w[0] + b2 * v2.uv_w[0]) * pw,
-                                    (b0 * v0.uv_w[1] + b1 * v1.uv_w[1] + b2 * v2.uv_w[1]) * pw,
-                                ];
-                                let (sid, smix) = if flat_skin {
-                                    (flat_id, flat_mix)
-                                } else {
-                                    let nw = (b0 * v0.skin_w + b1 * v1.skin_w + b2 * v2.skin_w) * pw;
-                                    let sw = (nw.clamp(0.0, 1.0) * 127.0 + 0.5).floor();
-                                    ((sw / 18.0).floor() as i32, (sw % 18.0) / 17.0)
-                                };
-                                if !is_atlas_plant_discarded(ctx, m, uv, sid, smix) {
-                                    dep_slice[idx] = z;
-                                    vis_slice[idx] = tid;
-                                }
-                            }
-                        } else if inside {
-                            break;
-                        }
-                        e0 += a12;
-                        e1 += a20;
-                        e2 += a01;
-                        z += dz_dx;
-                    }
-
-                    w0_row += b12;
-                    w1_row += b20;
-                    w2_row += b01;
-                    z_row += dz_dy;
-                }
-            } else {
-                // Void-skin cutout triangle: run fast Void discard test only (no lighting/material)
-                for py in r_y0..=r_y1 {
-                    let mut e0 = w0_row;
-                    let mut e1 = w1_row;
-                    let mut e2 = w2_row;
-                    let mut z = z_row;
-                    let row_off = py as usize * w;
-                    let mut inside = false;
-
-                    for px in tri.min_x..=tri.max_x {
-                        if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
-                            inside = true;
-                            let idx = row_off + px as usize;
-                            if z < dep_slice[idx] && z >= -1.0 && mask.is_none_or(|mk| mk[idx] != 0)
-                            {
-                                let b0 = e0 * inv_area;
-                                let b1 = e1 * inv_area;
-                                let b2 = e2 * inv_area;
-                                let frag = build_frag(tri, px, py, b0, b1, b2);
-                                if !is_cutout_discarded(ctx, &frag, true) {
-                                    dep_slice[idx] = z;
-                                    vis_slice[idx] = tid;
-                                }
-                            }
-                        } else if inside {
-                            break;
-                        }
-                        e0 += a12;
-                        e1 += a20;
-                        e2 += a01;
-                        z += dz_dx;
-                    }
-
-                    w0_row += b12;
-                    w1_row += b20;
-                    w2_row += b01;
-                    z_row += dz_dy;
-                }
-            }
-        }
+        dispatch!(level, simd => {
+            raster_cutout_band(
+                simd,
+                tris,
+                &bins[b],
+                mask,
+                ctx,
+                w,
+                y0_i,
+                y1_i,
+                dep_slice,
+                vis_slice,
+            );
         });
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn raster_cutout_band<S: Simd>(
+    simd: S,
+    tris: &[ScreenTri],
+    bin: &[usize],
+    mask: Option<&[u8]>,
+    ctx: &SceneCtx,
+    w: usize,
+    y0_i: i32,
+    y1_i: i32,
+    dep_slice: &mut [f32],
+    vis_slice: &mut [u32],
+) {
+    let lanes = S::f32s::LEN;
+    let mut lane_arr = [0.0f32; 16];
+    for (i, slot) in lane_arr.iter_mut().take(lanes).enumerate() {
+        *slot = i as f32;
+    }
+    let lane_off = S::f32s::from_slice(simd, &lane_arr[..lanes]);
+    let v = |c: f32| S::f32s::splat(simd, c);
+
+    for &tri_idx in bin {
+        let tri = &tris[tri_idx];
+        let r_y0 = tri.min_y.max(y0_i);
+        let r_y1 = tri.max_y.min(y1_i);
+        if r_y0 > r_y1 {
+            continue;
+        }
+        let v0 = &tri.v[0];
+        let v1 = &tri.v[1];
+        let v2 = &tri.v[2];
+
+        let a01 = v0.sy - v1.sy;
+        let b01 = v1.sx - v0.sx;
+        let a12 = v1.sy - v2.sy;
+        let b12 = v2.sx - v1.sx;
+        let a20 = v2.sy - v0.sy;
+        let b20 = v0.sx - v2.sx;
+
+        let px0 = tri.min_x as f32 + 0.5;
+        let py0 = r_y0 as f32 + 0.5;
+        let mut w0_row = b12 * (py0 - v1.sy) + a12 * (px0 - v1.sx);
+        let mut w1_row = b20 * (py0 - v2.sy) + a20 * (px0 - v2.sx);
+        let mut w2_row = b01 * (py0 - v0.sy) + a01 * (px0 - v0.sx);
+
+        let inv_area = tri.inv_area;
+        let dz_dx = (a12 * v0.ndc_z + a20 * v1.ndc_z + a01 * v2.ndc_z) * inv_area;
+        let dz_dy = (b12 * v0.ndc_z + b20 * v1.ndc_z + b01 * v2.ndc_z) * inv_area;
+        let mut z_row = (w0_row * v0.ndc_z + w1_row * v1.ndc_z + w2_row * v2.ndc_z) * inv_area;
+        let tid = tri_idx as u32;
+
+        if !tri.is_void {
+            // Fast path for non-Void ATLAS / PLANT: only perspective-interpolate UV + atlas alpha!
+            let m = tri.mat[0];
+            let flat_skin = tri.flat_skin_id >= 0;
+            let flat_id = tri.flat_skin_id as i32;
+            let flat_mix = tri.flat_skin_mix;
+
+            for py in r_y0..=r_y1 {
+                let mut e0 = w0_row;
+                let mut e1 = w1_row;
+                let mut e2 = w2_row;
+                let mut z = z_row;
+                let row_off = py as usize * w;
+                let mut inside = false;
+
+                for px in tri.min_x..=tri.max_x {
+                    if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                        inside = true;
+                        let idx = row_off + px as usize;
+                        if z < dep_slice[idx] && z >= -1.0 && mask.is_none_or(|mk| mk[idx] != 0) {
+                            let b0 = e0 * inv_area;
+                            let b1 = e1 * inv_area;
+                            let b2 = e2 * inv_area;
+                            let pw = (b0 * v0.inv_w + b1 * v1.inv_w + b2 * v2.inv_w).recip();
+                            let uv = [
+                                (b0 * v0.uv_w[0] + b1 * v1.uv_w[0] + b2 * v2.uv_w[0]) * pw,
+                                (b0 * v0.uv_w[1] + b1 * v1.uv_w[1] + b2 * v2.uv_w[1]) * pw,
+                            ];
+                            let (sid, smix) = if flat_skin {
+                                (flat_id, flat_mix)
+                            } else {
+                                let nw = (b0 * v0.skin_w + b1 * v1.skin_w + b2 * v2.skin_w) * pw;
+                                let sw = (nw.clamp(0.0, 1.0) * 127.0 + 0.5).floor();
+                                ((sw / 18.0).floor() as i32, (sw % 18.0) / 17.0)
+                            };
+                            if !is_atlas_plant_discarded(ctx, m, uv, sid, smix) {
+                                dep_slice[idx] = z;
+                                vis_slice[idx] = tid;
+                            }
+                        }
+                    } else if inside {
+                        break;
+                    }
+                    e0 += a12;
+                    e1 += a20;
+                    e2 += a01;
+                    z += dz_dx;
+                }
+
+                w0_row += b12;
+                w1_row += b20;
+                w2_row += b01;
+                z_row += dz_dy;
+            }
+        } else if lanes >= 4
+            && tri.is_flat_nrm
+            && tri.flat_skin_id == 4
+            && tri.flat_skin_mix * 1.08 >= 1.0
+            && !matches!(tri.mat[0], mat::ATLAS | mat::PLANT | mat::POSTER)
+        {
+            // SIMD Void-skin cutout fast path: Early-Z first, then N-wide void_cutout_keep_mask_simd
+            let dw0_dx = a12 * inv_area;
+            let dw1_dx = a20 * inv_area;
+            let dw2_dx = a01 * inv_area;
+            let dw0_dy = b12 * inv_area;
+            let dw1_dy = b20 * inv_area;
+            let dw2_dy = b01 * inv_area;
+
+            let d_inv_w_dx = dw0_dx * v0.inv_w + dw1_dx * v1.inv_w + dw2_dx * v2.inv_w;
+            let d_inv_w_dy = dw0_dy * v0.inv_w + dw1_dy * v1.inv_w + dw2_dy * v2.inv_w;
+            let d_pos_w_dx = [
+                dw0_dx * v0.pos_w[0] + dw1_dx * v1.pos_w[0] + dw2_dx * v2.pos_w[0],
+                dw0_dx * v0.pos_w[1] + dw1_dx * v1.pos_w[1] + dw2_dx * v2.pos_w[1],
+                dw0_dx * v0.pos_w[2] + dw1_dx * v1.pos_w[2] + dw2_dx * v2.pos_w[2],
+            ];
+            let d_fuv_w_dx = [
+                dw0_dx * v0.fuv_w[0] + dw1_dx * v1.fuv_w[0] + dw2_dx * v2.fuv_w[0],
+                dw0_dx * v0.fuv_w[1] + dw1_dx * v1.fuv_w[1] + dw2_dx * v2.fuv_w[1],
+            ];
+            let d_fuv_w_dy = [
+                dw0_dy * v0.fuv_w[0] + dw1_dy * v1.fuv_w[0] + dw2_dy * v2.fuv_w[0],
+                dw0_dy * v0.fuv_w[1] + dw1_dy * v1.fuv_w[1] + dw2_dy * v2.fuv_w[1],
+            ];
+
+            let lanes_i = lanes as i32;
+            let step_n = lanes as f32;
+            let step_m1 = (lanes - 1) as f32;
+
+            for py in r_y0..=r_y1 {
+                let mut e0 = w0_row;
+                let mut e1 = w1_row;
+                let mut e2 = w2_row;
+                let mut z = z_row;
+                let row_off = py as usize * w;
+                let mut inside = false;
+                let mut px = tri.min_x;
+
+                while px <= tri.max_x {
+                    if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                        inside = true;
+                        // Check if full SIMD chunk of `lanes` pixels lies inside the triangle
+                        if px + lanes_i - 1 <= tri.max_x
+                            && e0 + a12 * step_m1 >= 0.0
+                            && e1 + a20 * step_m1 >= 0.0
+                            && e2 + a01 * step_m1 >= 0.0
+                        {
+                            let idx = row_off + px as usize;
+                            let z_vec = v(z) + lane_off * v(dz_dx);
+                            let dep_vec = S::f32s::from_slice(simd, &dep_slice[idx..idx + lanes]);
+                            let z_pass = z_vec.simd_lt(dep_vec) & z_vec.simd_ge(v(-1.0));
+                            let mut z_bits = z_pass.to_bitmask();
+                            if let Some(mk) = mask
+                                && z_bits != 0
+                            {
+                                let mut m_bits = 0u64;
+                                let mut tmp = z_bits;
+                                while tmp != 0 {
+                                    let k = tmp.trailing_zeros() as usize;
+                                    tmp &= tmp - 1;
+                                    if mk[idx + k] != 0 {
+                                        m_bits |= 1u64 << k;
+                                    }
+                                }
+                                z_bits = m_bits;
+                            }
+
+                            if z_bits != 0 {
+                                let b0 = e0 * inv_area;
+                                let b1 = e1 * inv_area;
+                                let b2 = e2 * inv_area;
+                                let inv_w0 = b0 * v0.inv_w + b1 * v1.inv_w + b2 * v2.inv_w;
+                                let pos_w0 = [
+                                    b0 * v0.pos_w[0] + b1 * v1.pos_w[0] + b2 * v2.pos_w[0],
+                                    b0 * v0.pos_w[1] + b1 * v1.pos_w[1] + b2 * v2.pos_w[1],
+                                    b0 * v0.pos_w[2] + b1 * v1.pos_w[2] + b2 * v2.pos_w[2],
+                                ];
+                                let fuv_w0 = [
+                                    b0 * v0.fuv_w[0] + b1 * v1.fuv_w[0] + b2 * v2.fuv_w[0],
+                                    b0 * v0.fuv_w[1] + b1 * v1.fuv_w[1] + b2 * v2.fuv_w[1],
+                                ];
+                                let inv_w_v = v(inv_w0) + lane_off * v(d_inv_w_dx);
+                                let pos_w_v = [
+                                    v(pos_w0[0]) + lane_off * v(d_pos_w_dx[0]),
+                                    v(pos_w0[1]) + lane_off * v(d_pos_w_dx[1]),
+                                    v(pos_w0[2]) + lane_off * v(d_pos_w_dx[2]),
+                                ];
+                                let fuv_w_v = [
+                                    v(fuv_w0[0]) + lane_off * v(d_fuv_w_dx[0]),
+                                    v(fuv_w0[1]) + lane_off * v(d_fuv_w_dx[1]),
+                                ];
+                                let keep = void_cutout_keep_mask_simd(
+                                    simd,
+                                    ctx,
+                                    tri.mat[0],
+                                    tri.flat_nrm,
+                                    inv_w_v,
+                                    d_inv_w_dx,
+                                    d_inv_w_dy,
+                                    pos_w_v,
+                                    fuv_w_v,
+                                    d_fuv_w_dx,
+                                    d_fuv_w_dy,
+                                );
+                                let mut commit_bits = z_bits & keep.to_bitmask();
+                                while commit_bits != 0 {
+                                    let k = commit_bits.trailing_zeros() as usize;
+                                    commit_bits &= commit_bits - 1;
+                                    dep_slice[idx + k] = z + k as f32 * dz_dx;
+                                    vis_slice[idx + k] = tid;
+                                }
+                            }
+
+                            e0 += a12 * step_n;
+                            e1 += a20 * step_n;
+                            e2 += a01 * step_n;
+                            z += dz_dx * step_n;
+                            px += lanes_i;
+                            continue;
+                        }
+
+                        // Scalar tail pixel inside Void triangle
+                        let idx = row_off + px as usize;
+                        if z < dep_slice[idx] && z >= -1.0 && mask.is_none_or(|mk| mk[idx] != 0) {
+                            let b0 = e0 * inv_area;
+                            let b1 = e1 * inv_area;
+                            let b2 = e2 * inv_area;
+                            let frag = build_frag(tri, px, py, b0, b1, b2);
+                            if !is_cutout_discarded(ctx, &frag, true) {
+                                dep_slice[idx] = z;
+                                vis_slice[idx] = tid;
+                            }
+                        }
+                    } else if inside {
+                        break;
+                    }
+                    e0 += a12;
+                    e1 += a20;
+                    e2 += a01;
+                    z += dz_dx;
+                    px += 1;
+                }
+
+                w0_row += b12;
+                w1_row += b20;
+                w2_row += b01;
+                z_row += dz_dy;
+            }
+        } else {
+            // General Void-skin cutout triangle (non-flat, partial mix, or ATLAS/PLANT/POSTER)
+            for py in r_y0..=r_y1 {
+                let mut e0 = w0_row;
+                let mut e1 = w1_row;
+                let mut e2 = w2_row;
+                let mut z = z_row;
+                let row_off = py as usize * w;
+                let mut inside = false;
+
+                for px in tri.min_x..=tri.max_x {
+                    if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                        inside = true;
+                        let idx = row_off + px as usize;
+                        if z < dep_slice[idx] && z >= -1.0 && mask.is_none_or(|mk| mk[idx] != 0) {
+                            let b0 = e0 * inv_area;
+                            let b1 = e1 * inv_area;
+                            let b2 = e2 * inv_area;
+                            let frag = build_frag(tri, px, py, b0, b1, b2);
+                            if !is_cutout_discarded(ctx, &frag, true) {
+                                dep_slice[idx] = z;
+                                vis_slice[idx] = tid;
+                            }
+                        }
+                    } else if inside {
+                        break;
+                    }
+                    e0 += a12;
+                    e1 += a20;
+                    e2 += a01;
+                    z += dz_dx;
+                }
+
+                w0_row += b12;
+                w1_row += b20;
+                w2_row += b01;
+                z_row += dz_dy;
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2209,13 +2458,31 @@ fn lerp_water_vert(a: &WaterVert, b: &WaterVert, t: f32) -> WaterVert {
             l(a.pos[1], b.pos[1]),
             l(a.pos[2], b.pos[2]),
         ],
-        nrm: [
-            l(a.nrm[0], b.nrm[0]),
-            l(a.nrm[1], b.nrm[1]),
-            l(a.nrm[2], b.nrm[2]),
-        ],
-        crest: l(a.crest, b.crest),
+        front: l(a.front, b.front),
     }
+}
+
+/// Flat geometric face normal for a water triangle, matching
+/// `normalize(cross(dFdx(vPos), dFdy(vPos)))` with `ny >= 0.0`.
+#[inline]
+pub(crate) fn water_face_normal(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> [f32; 3] {
+    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    let c = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    let len2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+    if len2 <= 1e-12 {
+        return [0.0, 1.0, 0.0];
+    }
+    let inv = len2.sqrt().recip();
+    let mut n = [c[0] * inv, c[1] * inv, c[2] * inv];
+    if n[1] < 0.0 {
+        n = [-n[0], -n[1], -n[2]];
+    }
+    n
 }
 
 fn clip_water_plane<F: Fn(&WaterVert) -> f32>(
@@ -2259,6 +2526,10 @@ fn emit_water_tri(
     hf: f32,
     out: &mut Vec<WaterScreenTri>,
 ) {
+    if tri[0].front <= 0.0 && tri[1].front <= 0.0 && tri[2].front <= 0.0 {
+        return;
+    }
+    let face_nrm = water_face_normal(tri[0].pos, tri[1].pos, tri[2].pos);
     let w0 = tri[0].clip[3];
     let w1 = tri[1].clip[3];
     let w2 = tri[2].clip[3];
@@ -2350,13 +2621,69 @@ fn emit_water_tri(
             nz,
             inv_w,
             pos: [vs[0].pos, vs[1].pos, vs[2].pos],
-            nrm: [vs[0].nrm, vs[1].nrm, vs[2].nrm],
-            crest: [vs[0].crest, vs[1].crest, vs[2].crest],
+            face_nrm,
+            front: [vs[0].front, vs[1].front, vs[2].front],
             min_x,
             max_x,
             min_y,
             max_y,
             inv_area: area.recip(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn water_uses_flat_geometric_face_normal() {
+        let p0 = [0.0, 0.0, 0.0];
+        let p1 = [2.0, 0.5, 0.0];
+        let p2 = [0.0, 1.0, 2.0];
+        let n_ccw = water_face_normal(p0, p1, p2);
+        let n_cw = water_face_normal(p0, p2, p1);
+        assert!(n_ccw[1] >= 0.0);
+        for c in 0..3 {
+            assert!(
+                (n_ccw[c] - n_cw[c]).abs() < 1e-6,
+                "water face normal must orient upward regardless of winding"
+            );
+        }
+        // Expected normal for z-slope 0.5, x-slope 0.25 -> normalize([-0.25, 1.0, -0.5])
+        let len = (0.25f32 * 0.25 + 1.0 + 0.5 * 0.5).sqrt();
+        let expected = [-0.25 / len, 1.0 / len, -0.5 / len];
+        for c in 0..3 {
+            assert!((n_ccw[c] - expected[c]).abs() < 1e-5);
+        }
+
+        // Verify emit_water_tri stores the flat geometric face normal and signed front values.
+        let tri = [
+            WaterVert {
+                clip: [-0.5, -0.5, 0.5, 2.0],
+                pos: p0,
+                front: 2.0,
+            },
+            WaterVert {
+                clip: [0.5, -0.5, 0.5, 2.0],
+                pos: p1,
+                front: 0.5,
+            },
+            WaterVert {
+                clip: [0.0, 0.5, 0.5, 2.0],
+                pos: p2,
+                front: -1.5,
+            },
+        ];
+        let mut out = Vec::new();
+        emit_water_tri(tri, 160, 90, 160.0, 90.0, &mut out);
+        assert_eq!(out.len(), 1);
+        for c in 0..3 {
+            assert!((out[0].face_nrm[c] - expected[c]).abs() < 1e-5);
+        }
+        assert!(
+            out[0].front.iter().any(|&f| f < 0.0) && out[0].front.iter().any(|&f| f > 0.0),
+            "straddling boundary triangle must retain signed front values"
+        );
     }
 }

@@ -74,6 +74,46 @@ fn session_seed() -> u32 {
     })
 }
 
+/// Clock-anchored spatial phase for the Voronoi skin field: drifts smoothly along a diagonal
+/// at ~0.04 grid cells/sec so short re-entries stay in the same theme region while later sessions
+/// or app restarts begin in a different theme area.
+fn clock_skin_phase() -> [f32; 2] {
+    #[cfg(test)]
+    {
+        [0.0, 0.0]
+    }
+    #[cfg(not(test))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| (d.as_secs() % 86_400) as f32 + d.subsec_millis() as f32 * 0.001)
+            .unwrap_or(0.0);
+        let drift = secs * 0.04;
+        [drift * 0.8, drift * 0.6]
+    }
+}
+
+/// Dynamic runtime seed for simulation subsystems (posters, flood, rain, floats, particles):
+/// deterministic in tests, time-mixed in normal runs.
+fn runtime_sim_seed() -> u32 {
+    #[cfg(test)]
+    {
+        0x2025_0519
+    }
+    #[cfg(not(test))]
+    {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut s = (nanos as u32) ^ ((nanos >> 32) as u32).wrapping_mul(0x9E37_79B9);
+        s ^= s >> 16;
+        s = s.wrapping_mul(0x7FEB_352D);
+        s ^= s >> 15;
+        if s == 0 { 0x2025_0519 } else { s }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TierBudget {
     quality: u8,
@@ -178,9 +218,11 @@ impl EndlessSubwayState {
 
         let rt = self.rt.get_or_insert_with(|| {
             let seed = session_seed();
+            let sim_seed = runtime_sim_seed();
+            let skin_phase = clock_skin_phase();
             let atlas = Atlas::build();
             let covers = CoverBank::new(seed);
-            let mut world = World::new(seed, &atlas, skin_lock);
+            let mut world = World::new_with_phase(seed, &atlas, skin_lock, skin_phase);
             let p0 = world.at(0.0);
             world.update(0.0, [p0.x, 1.55, p0.z], &atlas);
             let rasterizer = Rasterizer::new(art_w, art_h, budget.threads);
@@ -192,12 +234,12 @@ impl EndlessSubwayState {
                 dyn_lights: vec![[0.0; 4]; WIN * WIN],
                 timeline: SubwayTimeline::new(),
                 beats: BeatState::new(),
-                posters: PosterManager::new(),
+                posters: PosterManager::new(sim_seed ^ 0x5057_E264),
                 cam: CamState::new(),
-                flood: FloodState::new(),
-                rain: RainState::new(),
-                floats: FloatManager::new(),
-                parts: ParticleSystem::new(),
+                flood: FloodState::new(sim_seed ^ 0xF100_D123),
+                rain: RainState::new(sim_seed ^ 0xA1A1_4567),
+                floats: FloatManager::new(sim_seed ^ 0xB0A7_7777),
+                parts: ParticleSystem::new(sim_seed ^ 0x50A2_9001),
                 fog: FogState::new(),
                 wall: 0.0,
                 last_skin_param: skin_param,

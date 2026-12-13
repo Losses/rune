@@ -6,7 +6,12 @@
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
-use super::glyphs::{TextAlign, draw_ascii_clipped, draw_text_clipped, measure_text};
+#[cfg(test)]
+use super::glyphs::draw_ascii_clipped;
+use super::glyphs::{
+    PixelFont, TextAlign, TextBaseline, draw_ascii_aligned, draw_ascii_in_font, draw_text_aligned,
+    draw_text_in_font, measure_ink_size, measure_ink_size_in_font,
+};
 use super::world::AtlasRects;
 
 pub const ATLAS_W: usize = 1024;
@@ -535,21 +540,204 @@ impl<'a> Canvas<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn text_cps(
+    fn text_cps_centered(
         &mut self,
         cps: &[u32],
         x: i32,
-        y: i32,
-        px: i32,
+        cy: i32,
+        scale: i32,
         c: [u8; 4],
         align: TextAlign,
         max_w: i32,
     ) {
-        draw_text_clipped(
-            self.buf, self.w, self.h, self.clip, cps, x, y, px, c, align, max_w,
+        draw_text_aligned(
+            self.buf,
+            self.w,
+            self.h,
+            self.clip,
+            cps,
+            x,
+            cy,
+            scale,
+            c,
+            align,
+            TextBaseline::Middle,
+            max_w,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn text_ascii_centered(
+        &mut self,
+        s: &str,
+        x: i32,
+        cy: i32,
+        scale: i32,
+        c: [u8; 4],
+        align: TextAlign,
+        max_w: i32,
+    ) {
+        draw_ascii_aligned(
+            self.buf,
+            self.w,
+            self.h,
+            self.clip,
+            s,
+            x,
+            cy,
+            scale,
+            c,
+            align,
+            TextBaseline::Middle,
+            max_w,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_cps_fusion8(
+        &mut self,
+        cps: &[u32],
+        x: i32,
+        cy: i32,
+        scale: i32,
+        c: [u8; 4],
+        align: TextAlign,
+        max_w: i32,
+    ) {
+        draw_text_in_font(
+            self.buf,
+            self.w,
+            self.h,
+            self.clip,
+            PixelFont::Fusion8,
+            cps,
+            x,
+            cy,
+            scale,
+            c,
+            align,
+            TextBaseline::Middle,
+            max_w,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_ascii_fusion8(
+        &mut self,
+        s: &str,
+        x: i32,
+        cy: i32,
+        scale: i32,
+        c: [u8; 4],
+        align: TextAlign,
+        max_w: i32,
+    ) {
+        draw_ascii_in_font(
+            self.buf,
+            self.w,
+            self.h,
+            self.clip,
+            PixelFont::Fusion8,
+            s,
+            x,
+            cy,
+            scale,
+            c,
+            align,
+            TextBaseline::Middle,
+            max_w,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_stack_fonts(
+        &mut self,
+        y0: i32,
+        y1: i32,
+        x: i32,
+        align: TextAlign,
+        max_w: i32,
+        top_font: PixelFont,
+        top_cps: &[u32],
+        top_scale: i32,
+        top_c: [u8; 4],
+        bot_font: PixelFont,
+        bot_cps: &[u32],
+        bot_scale: i32,
+        bot_c: [u8; 4],
+        gap: i32,
+    ) {
+        let (_, h1) = measure_ink_size_in_font(top_font, top_cps, top_scale, max_w);
+        let (_, h2) = measure_ink_size_in_font(bot_font, bot_cps, bot_scale, max_w);
+        let total_h = h1 + gap + h2;
+        let top_y = y0 + (y1 - y0 - total_h) / 2;
+        draw_text_in_font(
+            self.buf,
+            self.w,
+            self.h,
+            self.clip,
+            top_font,
+            top_cps,
+            x,
+            top_y,
+            top_scale,
+            top_c,
+            align,
+            TextBaseline::Top,
+            max_w,
+        );
+        draw_text_in_font(
+            self.buf,
+            self.w,
+            self.h,
+            self.clip,
+            bot_font,
+            bot_cps,
+            x,
+            top_y + h1 + gap,
+            bot_scale,
+            bot_c,
+            align,
+            TextBaseline::Top,
+            max_w,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_stack_centered(
+        &mut self,
+        y0: i32,
+        y1: i32,
+        x: i32,
+        align: TextAlign,
+        max_w: i32,
+        top_cps: &[u32],
+        top_scale: i32,
+        top_c: [u8; 4],
+        bot_cps: &[u32],
+        bot_scale: i32,
+        bot_c: [u8; 4],
+        gap: i32,
+    ) {
+        self.text_stack_fonts(
+            y0,
+            y1,
+            x,
+            align,
+            max_w,
+            PixelFont::Mplus10,
+            top_cps,
+            top_scale,
+            top_c,
+            PixelFont::Mplus10,
+            bot_cps,
+            bot_scale,
+            bot_c,
+            gap,
+        );
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn text_ascii(
         &mut self,
@@ -565,6 +753,18 @@ impl<'a> Canvas<'a> {
             self.buf, self.w, self.h, self.clip, s, x, y, px, c, align, max_w,
         );
     }
+}
+
+fn ascii_to_cps(s: &str, out: &mut [u32; 64]) -> usize {
+    let mut n = 0usize;
+    for ch in s.chars() {
+        if n >= out.len() {
+            break;
+        }
+        out[n] = ch as u32;
+        n += 1;
+    }
+    n
 }
 
 // -----------------------------------------------------------------------------
@@ -620,11 +820,11 @@ fn build_signs(
             };
             if s.exit_badge {
                 cv.rect(tx, y + 7, 34, 26, rgb(0x14, 0x14, 0x14));
-                cv.text_cps(
+                cv.text_cps_fusion8(
                     &exit_badge_cps,
                     tx + 17,
-                    y + 27,
-                    16,
+                    y + 20,
+                    2,
                     rgb(0xf2, 0xc2, 0x00),
                     TextAlign::Center,
                     32,
@@ -632,8 +832,24 @@ fn build_signs(
             }
             let tx2 = if s.exit_badge { tx + 40 } else { tx };
             let room = (if left { x + w - 12 } else { ax - 4 }) - tx2;
-            cv.text_cps(s.jp, tx2, y + 23, 16, fg, TextAlign::Left, room);
-            cv.text_ascii(s.en, tx2, y + 35, 10, fg, TextAlign::Left, room);
+            let mut en_buf = [0u32; 64];
+            let en_len = ascii_to_cps(s.en, &mut en_buf);
+            cv.text_stack_fonts(
+                y + 2,
+                y + h - 2,
+                tx2,
+                TextAlign::Left,
+                room,
+                PixelFont::Mplus10,
+                s.jp,
+                2,
+                fg,
+                PixelFont::Fusion8,
+                &en_buf[..en_len],
+                2,
+                fg,
+                2,
+            );
         }
     }
 
@@ -645,26 +861,26 @@ fn build_signs(
     cv.frame(x, y, w, h, rgb(0x0c, 0x11, 0x1c), 2);
     for (num, cx) in [("1", x + 22), ("2", x + w - 22)] {
         cv.fill_circle(cx as f32, (y + 20) as f32, 13.0, off_white);
-        cv.text_ascii(num, cx, y + 27, 18, navy, TextAlign::Center, 0);
+        cv.text_ascii_centered(num, cx, y + 20, 2, navy, TextAlign::Center, 0);
     }
     let plat_jp = [0x306Eu32, 0x308A, 0x3070];
-    cv.text_cps(
+    let mut en_buf = [0u32; 64];
+    let en_len = ascii_to_cps("Platforms", &mut en_buf);
+    cv.text_stack_fonts(
+        y + 2,
+        y + h - 2,
+        x + w / 2,
+        TextAlign::Center,
+        106,
+        PixelFont::Mplus10,
         &plat_jp,
-        x + w / 2,
-        y + 23,
-        16,
+        2,
         off_white,
-        TextAlign::Center,
-        100,
-    );
-    cv.text_ascii(
-        "Platforms",
-        x + w / 2,
-        y + 35,
-        10,
+        PixelFont::Fusion8,
+        &en_buf[..en_len],
+        2,
         off_white,
-        TextAlign::Center,
-        100,
+        2,
     );
 }
 
@@ -679,61 +895,60 @@ fn build_boards(
         let bh = 18;
         cv.rect(x, y + h - bh, w, bh, BAND_COLORS[k]);
         cv.frame(x, y, w, h, rgb(0x2b, 0x2d, 0x31), 1);
-        cv.text_cps(
+        let mut en_buf = [0u32; 64];
+        let en_len = ascii_to_cps(STATIONS_EN[k], &mut en_buf);
+        cv.text_stack_centered(
+            y + 1,
+            y + h - bh,
+            x + w / 2,
+            TextAlign::Center,
+            170,
             STATIONS_JP[k],
-            x + w / 2,
-            y + 33,
-            30,
+            3,
             rgb(0x15, 0x15, 0x15),
-            TextAlign::Center,
-            150,
-        );
-        cv.text_ascii(
-            STATIONS_EN[k],
-            x + w / 2,
-            y + 47,
-            10,
+            &en_buf[..en_len],
+            2,
             rgb(0x3a, 0x3a, 0x3a),
-            TextAlign::Center,
-            150,
+            3,
         );
         let prev = STATIONS_JP[(k + 4) % 5];
         let next = STATIONS_JP[(k + 1) % 5];
+        let band_cy = y + h - bh + (bh - 1) / 2;
         let mut prev_buf = [0u32; 8];
         prev_buf[0] = 0x2190;
         prev_buf[1] = 0x0020;
         prev_buf[2..2 + prev.len()].copy_from_slice(prev);
-        cv.text_cps(
+        cv.text_cps_centered(
             &prev_buf[..2 + prev.len()],
             x + 8,
-            y + h - 5,
-            11,
+            band_cy,
+            1,
             rgb(0xff, 0xff, 0xff),
             TextAlign::Left,
-            110,
+            114,
         );
         let mut next_buf = [0u32; 8];
         next_buf[..next.len()].copy_from_slice(next);
         next_buf[next.len()] = 0x0020;
         next_buf[next.len() + 1] = 0x2192;
-        cv.text_cps(
+        cv.text_cps_centered(
             &next_buf[..next.len() + 2],
             x + w - 8,
-            y + h - 5,
-            11,
+            band_cy,
+            1,
             rgb(0xff, 0xff, 0xff),
             TextAlign::Right,
-            110,
+            114,
         );
         // Line badge
         cv.rect(x + 10, y + 10, 24, 24, rgb(0xff, 0xff, 0xff));
         cv.frame(x + 10, y + 10, 24, 24, BAND_COLORS[k], 3);
         let badge_cp = [75u32 + k as u32];
-        cv.text_cps(
+        cv.text_cps_centered(
             &badge_cp,
             x + 22,
-            y + 27,
-            12,
+            y + 22,
+            2,
             rgb(0x15, 0x15, 0x15),
             TextAlign::Center,
             0,
@@ -742,11 +957,11 @@ fn build_boards(
         let [px, py, pw, ph] = packer.alloc(rects, PILLAR_NAMES[k], 90, 32);
         cv.rect(px, py, pw, ph, rgb(0xf3, 0xf2, 0xec));
         cv.rect(px, py + ph - 5, pw, 5, BAND_COLORS[k]);
-        cv.text_cps(
+        cv.text_cps_centered(
             STATIONS_JP[k],
             px + pw / 2,
-            py + 20,
-            16,
+            py + (ph - 5) / 2,
+            2,
             rgb(0x15, 0x15, 0x15),
             TextAlign::Center,
             84,
@@ -798,7 +1013,7 @@ fn build_vending_and_lockers(
         };
         let hdr_fg = if k == 2 { rgb(0xff, 0xff, 0xff) } else { body };
         cv.rect(x + 4, y + 4, w - 8, 14, hdr_bg);
-        cv.text_cps(label, x + w / 2, y + 15, 10, hdr_fg, TextAlign::Center, 84);
+        cv.text_cps_centered(label, x + w / 2, y + 11, 1, hdr_fg, TextAlign::Center, 84);
         cv.rect(x + 6, y + 22, w - 12, 88, win);
         for r in 0..3i32 {
             for c in 0..6i32 {
@@ -820,14 +1035,14 @@ fn build_vending_and_lockers(
         }
         cv.rect(x + 6, y + 114, w - 12, 18, rgb(0x1d, 0x1d, 0x1d));
         cv.rect(x + 10, y + 118, 22, 9, rgb(0x5e, 0xf0, 0x8a));
-        cv.text_ascii(
+        cv.text_ascii_fusion8(
             "120",
             x + 21,
-            y + 126,
-            8,
+            y + 122,
+            1,
             rgb(0x00, 0x66, 0x33),
             TextAlign::Center,
-            0,
+            20,
         );
         cv.rect(x + w - 26, y + 117, 6, 12, rgb(0x77, 0x77, 0x77));
         cv.rect(x + w - 16, y + 117, 6, 12, rgb(0x77, 0x77, 0x77));
@@ -842,11 +1057,11 @@ fn build_vending_and_lockers(
         cv.rect(x, y, w, h, rgb(0x9a, 0xa2, 0xa8));
         cv.rect(x + 6, y + 10, w - 12, 10, rgb(0x11, 0x11, 0x11));
         let lbl = [0x3073u32, 0x3093, 0x30FB, 0x7F36];
-        cv.text_cps(
+        cv.text_cps_centered(
             &lbl,
             x + w / 2,
             y + 36,
-            8,
+            1,
             rgb(0x1a, 0x1a, 0x1a),
             TextAlign::Center,
             36,
@@ -884,14 +1099,14 @@ fn build_vending_and_lockers(
                 if c == 3 && r == 1 {
                     cv.rect(dx, dy, cw - 2, rh * 2 + 2, rgb(0x24, 0x26, 0x28));
                     cv.rect(dx + 4, dy + 6, cw - 10, 16, rgb(0x66, 0xd1, 0x8f));
-                    cv.text_ascii(
+                    cv.text_ascii_fusion8(
                         "PAY",
-                        dx + cw / 2 - 1,
-                        dy + 18,
-                        8,
+                        dx + 4 + (cw - 10) / 2,
+                        dy + 14,
+                        1,
                         rgb(0x00, 0x66, 0x33),
                         TextAlign::Center,
-                        0,
+                        cw - 12,
                     );
                     cv.rect(dx + 5, dy + 30, cw - 12, 6, rgb(0x55, 0x55, 0x55));
                     continue;
@@ -901,16 +1116,16 @@ fn build_vending_and_lockers(
                 }
                 cv.rect(dx, dy, cw - 2, rh, door_c);
                 cv.frame(dx, dy, cw - 2, rh, frame_c, 1);
-                cv.rect(dx + 4, dy + 4, 10, 6, rgb(0xf6, 0xf6, 0xf2));
+                cv.rect(dx + 3, dy + 3, 12, 9, rgb(0xf6, 0xf6, 0xf2));
                 let num = format!("{}", r * cols + c + 1);
-                cv.text_ascii(
+                cv.text_ascii_fusion8(
                     &num,
                     dx + 9,
-                    dy + 10,
-                    8,
+                    dy + 7,
+                    1,
                     rgb(0x22, 0x22, 0x22),
                     TextAlign::Center,
-                    0,
+                    10,
                 );
                 cv.rect(dx + cw - 9, dy + rh / 2 - 4, 4, 8, rgb(0x3b, 0x3b, 0x3b));
                 if (r * 3 + c * 5 + k as i32) % 7 == 0 {
@@ -948,8 +1163,8 @@ fn build_facilities(
         cv.rect(x, y, w, h, rgb(0xf4, 0xf4, 0xf0));
         cv.frame(x, y, w, h, red, 2);
         let jp = [0x4FC2u32, 0x54E1, 0x5C02, 0x7528];
-        cv.text_cps(&jp, x + 30, y + 17, 12, red, TextAlign::Center, 54);
-        cv.text_ascii("STAFF", x + 76, y + 16, 9, red, TextAlign::Center, 0);
+        cv.text_cps_fusion8(&jp, x + 20, y + h / 2, 1, red, TextAlign::Center, 36);
+        cv.text_ascii_fusion8("STAFF", x + 67, y + h / 2, 2, red, TextAlign::Center, 52);
     }
     // Hydrant
     {
@@ -959,7 +1174,7 @@ fn build_facilities(
         cv.frame(x, y, w, h, rgb(0x7a, 0x16, 0x12), 2);
         cv.rect(x + 6, y + 6, w - 12, 18, rgb(0xf4, 0xf4, 0xf0));
         let jp = [0x6D88u32, 0x706B, 0x6813];
-        cv.text_cps(&jp, x + w / 2, y + 20, 12, red, TextAlign::Center, 46);
+        cv.text_cps_centered(&jp, x + w / 2, y + 15, 1, red, TextAlign::Center, 46);
         cv.rect(x + 10, y + 32, w - 20, 40, rgb(0x6e, 0x14, 0x10));
         for i in 0..5 {
             cv.rect(x + 14, y + 36 + i * 7, w - 28, 3, rgb(0xe8, 0xe2, 0xd0));
@@ -1000,23 +1215,24 @@ fn build_facilities(
         cv.rect(wx + 3, y + 24, 2, 7, red);
         cv.rect(wx + 7, y + 24, 2, 7, red);
         let jp = [0x304Au32, 0x624B, 0x6D17];
-        cv.text_cps(
-            &jp,
+        let mut en_buf = [0u32; 64];
+        let en_len = ascii_to_cps("Toilets", &mut en_buf);
+        let off_white = rgb(0xf4, 0xf4, 0xf0);
+        cv.text_stack_fonts(
+            y + 2,
+            y + h - 2,
             x + 40,
-            y + 21,
-            14,
-            rgb(0xf4, 0xf4, 0xf0),
             TextAlign::Left,
             66,
-        );
-        cv.text_ascii(
-            "Toilets",
-            x + 40,
-            y + 31,
-            9,
-            rgb(0xf4, 0xf4, 0xf0),
-            TextAlign::Left,
-            0,
+            PixelFont::Fusion8,
+            &jp,
+            2,
+            off_white,
+            PixelFont::Fusion8,
+            &en_buf[..en_len],
+            2,
+            off_white,
+            2,
         );
     }
     // Emergency exit pictogram
@@ -1044,23 +1260,25 @@ fn build_facilities(
         cv.rect(x, y, w, h, rgb(0xf2, 0xc2, 0x00));
         cv.frame(x, y, w, h, rgb(0x8a, 0x6d, 0x00), 2);
         cv.arrow(0, x + 6, y + 6, 28, ink);
-        let exit_jp = [0x51FAu32, 0x53E3];
-        cv.text_cps(&exit_jp, x + 40, y + 24, 16, ink, TextAlign::Left, 0);
-        let way_out = [
-            0x5730u32,
-            0x4E0A,
-            0x3078,
-            0x0020,
-            0x0020,
-            b'W' as u32,
-            b'a' as u32,
-            b'y' as u32,
-            b' ' as u32,
-            b'O' as u32,
-            b'u' as u32,
-            b't' as u32,
-        ];
-        cv.text_cps(&way_out, x + 40, y + 35, 9, ink, TextAlign::Left, 96);
+        let exit_jp = [0x51FAu32, 0x53E3, 0x0020, 0x5730, 0x4E0A, 0x3078];
+        let mut en_buf = [0u32; 64];
+        let en_len = ascii_to_cps("Way Out", &mut en_buf);
+        cv.text_stack_fonts(
+            y + 2,
+            y + h - 2,
+            x + 40,
+            TextAlign::Left,
+            96,
+            PixelFont::Fusion8,
+            &exit_jp,
+            2,
+            ink,
+            PixelFont::Fusion8,
+            &en_buf[..en_len],
+            2,
+            ink,
+            2,
+        );
     }
 }
 
@@ -1500,21 +1718,22 @@ fn build_metro_map(cv: &mut Canvas<'_>, r: [i32; 4], k: usize) {
         let st_jp = STATIONS_JP[k];
         lbl[4..4 + st_jp.len()].copy_from_slice(st_jp);
         let lbl_slice = &lbl[..4 + st_jp.len()];
-        let tw = (measure_text(lbl_slice, 10) + 8).min(70);
-        let bx = if right { tx - 2 } else { tx - tw + 2 };
-        cv.rect(bx, py - 8, tw, 14, white);
-        cv.text_cps(
+        let (ink_w, _) = measure_ink_size(lbl_slice, 1, 70);
+        let tw = (ink_w + 6).min(76);
+        let bx = if right { tx - 3 } else { tx - tw + 3 };
+        cv.rect(bx, py - 7, tw, 14, white);
+        cv.text_cps_centered(
             lbl_slice,
             tx,
-            py + 4,
-            10,
+            py,
+            1,
             red_pin,
             if right {
                 TextAlign::Left
             } else {
                 TextAlign::Right
             },
-            66,
+            70,
         );
     }
 
@@ -1538,7 +1757,7 @@ fn build_metro_map(cv: &mut Canvas<'_>, r: [i32; 4], k: usize) {
         b'a' as u32,
         b'p' as u32,
     ];
-    cv.text_cps(&hdr, x0 + 6, y0 + 11, 10, bg, TextAlign::Left, 120);
+    cv.text_cps_centered(&hdr, x0 + 6, y0 + 7, 1, bg, TextAlign::Left, 160);
     for (i, l) in lines.iter().enumerate() {
         cv.rect(x0 + w - 10 - i as i32 * 10, y0 + 4, 8, 6, l.col);
     }
@@ -1610,16 +1829,24 @@ fn build_station_things(
         }
         cv.rect(x + 4, y + 22, w - 8, 30, rgb(0xf4, 0xf4, 0xf0));
         cv.frame(x + 4, y + 22, w - 8, 30, col, 2);
-        cv.text_cps(
-            jp,
+        let mut en_buf = [0u32; 64];
+        let en_len = ascii_to_cps(en, &mut en_buf);
+        cv.text_stack_fonts(
+            y + 24,
+            y + 50,
             x + w / 2,
-            y + 36,
-            8,
-            rgb(0x15, 0x15, 0x15),
             TextAlign::Center,
             w - 12,
+            PixelFont::Fusion8,
+            jp,
+            1,
+            rgb(0x15, 0x15, 0x15),
+            PixelFont::Fusion8,
+            &en_buf[..en_len],
+            1,
+            col,
+            2,
         );
-        cv.text_ascii(en, x + w / 2, y + 47, 7, col, TextAlign::Center, w - 12);
         cv.rect(x, y + h - 8, w, 8, rgb(0x6a, 0x71, 0x76));
         cv.frame(x, y, w, h, rgb(0x4b, 0x51, 0x55), 1);
     }
@@ -1631,11 +1858,11 @@ fn build_station_things(
         cv.frame(x, y, w, h, rgb(0x5e, 0x62, 0x66), 2);
         cv.rect(x + 4, y + 4, w - 8, 12, rgb(0x2f, 0x4f, 0x8f));
         let jp = [0x304Du32, 0x3063, 0x3077];
-        cv.text_cps(
+        cv.text_cps_centered(
             &jp,
             x + w / 2,
-            y + 14,
-            9,
+            y + 10,
+            1,
             rgb(0xff, 0xff, 0xff),
             TextAlign::Center,
             w - 12,
@@ -1658,14 +1885,14 @@ fn build_station_things(
         cv.rect(x + 12, y + 77, w - 24, 4, rgb(0x56, 0xd3, 0x8a));
         cv.rect(x + 6, y + 96, w - 12, 14, rgb(0x2b, 0x2d, 0x31));
         cv.rect(x + 10, y + 100, w - 20, 6, rgb(0x0b, 0x0b, 0x0b));
-        cv.text_ascii(
+        cv.text_ascii_fusion8(
             "IC",
             x + w - 12,
-            y + 70,
-            8,
+            y + 90,
+            2,
             rgb(0x2f, 0x4f, 0x8f),
             TextAlign::Center,
-            0,
+            20,
         );
     }
 
@@ -1681,25 +1908,25 @@ fn build_station_things(
             13.0,
             rgb(0xff, 0xff, 0xff),
         );
-        cv.text_ascii("i", x + 24, y + 28, 20, blue, TextAlign::Center, 0);
+        cv.text_ascii_centered("i", x + 24, y + 20, 2, blue, TextAlign::Center, 0);
         let jp = [0x3054u32, 0x6848, 0x5185];
-        cv.text_cps(
+        let mut en_buf = [0u32; 64];
+        let en_len = ascii_to_cps("Information", &mut en_buf);
+        cv.text_stack_fonts(
+            y,
+            y + h - 8,
+            x + 46,
+            TextAlign::Left,
+            140,
+            PixelFont::Mplus10,
             &jp,
-            x + 46,
-            y + 22,
-            16,
+            2,
             rgb(0xff, 0xff, 0xff),
-            TextAlign::Left,
-            120,
-        );
-        cv.text_ascii(
-            "Information",
-            x + 46,
-            y + 34,
-            10,
+            PixelFont::Fusion8,
+            &en_buf[..en_len],
+            2,
             rgb(0xcf, 0xe0, 0xff),
-            TextAlign::Left,
-            120,
+            2,
         );
     }
 
@@ -1710,26 +1937,26 @@ fn build_station_things(
         cv.rect(x, y, w, h, rgb(0xf4, 0xf4, 0xf0));
         cv.frame(x, y, w, h, blue, 2);
         cv.fill_circle((x + 16) as f32, (y + 16) as f32, 10.0, blue);
-        cv.text_ascii(
+        cv.text_ascii_centered(
             "i",
             x + 16,
-            y + 22,
-            15,
+            y + 16,
+            2,
             rgb(0xff, 0xff, 0xff),
             TextAlign::Center,
             0,
         );
         let jp = [0x6848u32, 0x5185, 0x6240];
-        cv.text_cps(
+        cv.text_cps_centered(
             &jp,
             x + 32,
-            y + 21,
-            14,
+            y + h / 2,
+            2,
             rgb(0x1c, 0x27, 0x40),
             TextAlign::Left,
             60,
         );
-        cv.text_ascii("Info", x + 96, y + 21, 10, blue, TextAlign::Left, 28);
+        cv.text_ascii_fusion8("Info", x + 94, y + h / 2, 2, blue, TextAlign::Left, 32);
     }
 
     // Ticket gate cabinet top
@@ -1812,15 +2039,23 @@ fn build_station_things(
         cv.rect(x + 19, y + 15, 3, 8, ink);
         cv.rect(x + 19, y + 25, 3, 2, ink);
         let jp = [0x8DB3u32, 0x5143, 0x6CE8, 0x610F];
-        cv.text_cps(&jp, x + w / 2, y + 44, 8, ink, TextAlign::Center, w - 6);
-        cv.text_ascii(
-            "CAUTION",
+        let mut en_buf = [0u32; 64];
+        let en_len = ascii_to_cps("CAUTION", &mut en_buf);
+        cv.text_stack_fonts(
+            y + 31,
+            y + h - 1,
             x + w / 2,
-            y + 56,
-            7,
-            ink,
             TextAlign::Center,
-            w - 6,
+            w - 4,
+            PixelFont::Fusion8,
+            &jp,
+            1,
+            ink,
+            PixelFont::Fusion8,
+            &en_buf[..en_len],
+            1,
+            ink,
+            3,
         );
     }
 
@@ -1850,8 +2085,8 @@ fn build_station_things(
         let [x, y, w, h] = packer.alloc(rects, SHOP_NAMES[k], 160, 32);
         cv.rect(x, y, w, h, bg);
         cv.frame(x, y, w, h, rgb(0x15, 0x15, 0x15), 2);
-        cv.text_cps(jp, x + 10, y + 22, 16, fg, TextAlign::Left, 100);
-        cv.text_ascii(en, x + w - 10, y + 21, 10, fg, TextAlign::Right, 46);
+        cv.text_cps_centered(jp, x + 10, y + h / 2, 2, fg, TextAlign::Left, 80);
+        cv.text_ascii_fusion8(en, x + w - 10, y + h / 2, 2, fg, TextAlign::Right, 62);
     }
 
     // Shutter
@@ -2459,23 +2694,59 @@ fn build_ads_and_captions(
             cv.rect(x, y + i * 16, w, 1, rgb(0xd7, 0xd4, 0xcb));
         }
         let jp = [0x5E83u32, 0x544A, 0x52DF, 0x96C6, 0x4E2D];
-        cv.text_cps(
+        let mut en1 = [0u32; 64];
+        let en1_len = ascii_to_cps("AD SPACE", &mut en1);
+        let mut en2 = [0u32; 64];
+        let en2_len = ascii_to_cps("AVAILABLE", &mut en2);
+        let (_, h_jp) = measure_ink_size_in_font(PixelFont::Mplus10, &jp, 2, 112);
+        let (_, h_e1) = measure_ink_size_in_font(PixelFont::Fusion8, &en1[..en1_len], 2, 112);
+        let (_, h_e2) = measure_ink_size_in_font(PixelFont::Fusion8, &en2[..en2_len], 2, 112);
+        let total_h = h_jp + 8 + h_e1 + 4 + h_e2;
+        let top_y = (y + 7) + ((y + h - 7) - (y + 7) - total_h) / 2;
+        draw_text_in_font(
+            cv.buf,
+            cv.w,
+            cv.h,
+            cv.clip,
+            PixelFont::Mplus10,
             &jp,
             x + w / 2,
-            y + 62,
-            16,
+            top_y,
+            2,
             rgb(0x5a, 0x5a, 0x5a),
             TextAlign::Center,
-            110,
+            TextBaseline::Top,
+            112,
         );
-        cv.text_ascii(
-            "AD SPACE AVAILABLE",
+        draw_text_in_font(
+            cv.buf,
+            cv.w,
+            cv.h,
+            cv.clip,
+            PixelFont::Fusion8,
+            &en1[..en1_len],
             x + w / 2,
-            y + 78,
-            8,
+            top_y + h_jp + 8,
+            2,
             rgb(0x7a, 0x7a, 0x7a),
             TextAlign::Center,
-            116,
+            TextBaseline::Top,
+            112,
+        );
+        draw_text_in_font(
+            cv.buf,
+            cv.w,
+            cv.h,
+            cv.clip,
+            PixelFont::Fusion8,
+            &en2[..en2_len],
+            x + w / 2,
+            top_y + h_jp + 8 + h_e1 + 4,
+            2,
+            rgb(0x7a, 0x7a, 0x7a),
+            TextAlign::Center,
+            TextBaseline::Top,
+            112,
         );
         cv.frame(x + 6, y + 6, w - 12, h - 12, rgb(0xbd, 0xb9, 0xad), 1);
     }
@@ -2484,23 +2755,21 @@ fn build_ads_and_captions(
     for k in 0..4usize {
         let [x, y, w, h] = packer.alloc(rects, CAP_NAMES[k], 128, 48);
         cv.clear_rect(x, y, w, h);
-        cv.text_ascii(
-            CAPTIONS_EN[k],
-            x + 6,
-            y + 20,
-            16,
-            rgb(0xff, 0xff, 0xff),
+        let mut en_buf = [0u32; 64];
+        let en_len = ascii_to_cps(CAPTIONS_EN[k], &mut en_buf);
+        cv.text_stack_centered(
+            y,
+            y + h,
+            x + 4,
             TextAlign::Left,
-            116,
-        );
-        cv.text_cps(
+            120,
+            &en_buf[..en_len],
+            2,
+            rgb(0xff, 0xff, 0xff),
             CAPTIONS_JP[k],
-            x + 6,
-            y + 38,
-            12,
+            2,
             rgb(0xff, 0xff, 0xff),
-            TextAlign::Left,
-            116,
+            4,
         );
     }
 }
@@ -2623,5 +2892,194 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sign_text_is_vertically_centered_by_actual_ink_bounds() {
+        let atlas = Atlas::build();
+        let ink_y_span =
+            |name: &str, rx0: u32, rx1: u32, ry0: u32, ry1: u32, ink: [u8; 4]| -> (u32, u32) {
+                let [sx, sy, _, _] = atlas.rect(name).unwrap();
+                let mut min_y = u32::MAX;
+                let mut max_y = 0u32;
+                for py in ry0..ry1 {
+                    for px in rx0..rx1 {
+                        let idx = ((sy + py) as usize * ATLAS_W + (sx + px) as usize) * 4;
+                        if atlas.rgba[idx..idx + 4] == ink {
+                            min_y = min_y.min(py);
+                            max_y = max_y.max(py + 1);
+                        }
+                    }
+                }
+                assert!(
+                    min_y < max_y,
+                    "no ink found in {name} region ({rx0}..{rx1}, {ry0}..{ry1})"
+                );
+                (min_y - ry0, ry1 - max_y)
+            };
+
+        // Check hanging signs (navy + yellow): text region inside y=2..38
+        for (name, rx0, rx1, fg) in [
+            ("sign0U", 12, 146, rgb(0xf4, 0xf4, 0xf0)),
+            ("sign7R", 12, 146, rgb(0xf4, 0xf4, 0xf0)),
+            ("sign1U", 48, 146, rgb(0x14, 0x14, 0x14)),
+            ("sign8L", 80, 172, rgb(0x14, 0x14, 0x14)),
+            ("platsign", 40, 144, rgb(0xf4, 0xf4, 0xf0)),
+        ] {
+            let (top_m, bot_m) = ink_y_span(name, rx0, rx1, 2, 38, fg);
+            assert!(
+                top_m.abs_diff(bot_m) <= 1,
+                "{name} vertical margins unbalanced: top={top_m}, bottom={bot_m}"
+            );
+        }
+
+        // Check yellow sign exit badge (y=7..33)
+        let (top_m, bot_m) = ink_y_span("sign1U", 8, 42, 7, 33, rgb(0xf2, 0xc2, 0x00));
+        assert!(
+            top_m.abs_diff(bot_m) <= 1,
+            "sign1U exit badge margins unbalanced: top={top_m}, bottom={bot_m}"
+        );
+
+        // Check single-line signs (pillar, staff, hydrant, infosign, shop)
+        for (name, rx0, rx1, ry0, ry1, fg) in [
+            ("pillar0", 0, 90, 0, 27, rgb(0x15, 0x15, 0x15)),
+            ("staff", 2, 94, 2, 22, rgb(0xc8, 0x30, 0x2c)),
+            ("hydrant", 6, 54, 6, 24, rgb(0xc8, 0x30, 0x2c)),
+            ("infosign", 32, 94, 2, 30, rgb(0x1c, 0x27, 0x40)),
+            ("shop0", 8, 152, 2, 30, rgb(0xf5, 0xe6, 0xc8)),
+            ("shop2", 8, 152, 2, 30, rgb(0xff, 0xff, 0xff)),
+        ] {
+            let (top_m, bot_m) = ink_y_span(name, rx0, rx1, ry0, ry1, fg);
+            assert!(
+                top_m.abs_diff(bot_m) <= 1,
+                "{name} vertical margins unbalanced: top={top_m}, bottom={bot_m}"
+            );
+        }
+
+        // Check multi-line facility/poster signs (toilet, up, info, adblank, cap0)
+        let (top_m, bot_m) = ink_y_span("toilet", 40, 108, 2, 34, rgb(0xf4, 0xf4, 0xf0));
+        assert!(
+            top_m.abs_diff(bot_m) <= 1,
+            "toilet margins unbalanced: top={top_m}, bottom={bot_m}"
+        );
+        let (top_m, bot_m) = ink_y_span("up", 40, 138, 2, 38, rgb(0x14, 0x14, 0x14));
+        assert!(
+            top_m.abs_diff(bot_m) <= 1,
+            "up margins unbalanced: top={top_m}, bottom={bot_m}"
+        );
+        let (top_m, bot_m) = ink_y_span("cap0", 0, 128, 0, 48, rgb(0xff, 0xff, 0xff));
+        assert!(
+            top_m.abs_diff(bot_m) <= 1,
+            "cap0 margins unbalanced: top={top_m}, bottom={bot_m}"
+        );
+    }
+
+    #[test]
+    fn exit_and_sign_english_text_have_thick_2px_vertical_strokes() {
+        let atlas = Atlas::build();
+
+        // Helper: assert every horizontal contiguous run of `ink` in the given sub-rect
+        // has width >= 2px (no 1px-thin or dropped vertical stems) and at least one run exists.
+        let assert_min_run_2px = |name: &str,
+                                  rx0: u32,
+                                  rx1: u32,
+                                  ry0: u32,
+                                  ry1: u32,
+                                  ink: [u8; 4]| {
+            let [sx, sy, _, _] = atlas.rect(name).unwrap();
+            let mut total_runs = 0usize;
+            for py in ry0..ry1 {
+                let mut x = rx0;
+                while x < rx1 {
+                    let idx = ((sy + py) as usize * ATLAS_W + (sx + x) as usize) * 4;
+                    if atlas.rgba[idx..idx + 4] == ink {
+                        let start = x;
+                        while x < rx1 {
+                            let i2 = ((sy + py) as usize * ATLAS_W + (sx + x) as usize) * 4;
+                            if atlas.rgba[i2..i2 + 4] == ink {
+                                x += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let run_len = x - start;
+                        assert!(
+                            run_len >= 2,
+                            "{name} has 1px-thin stroke at local ({start},{py}) in ({rx0}..{rx1}, {ry0}..{ry1})"
+                        );
+                        total_runs += 1;
+                    } else {
+                        x += 1;
+                    }
+                }
+            }
+            assert!(
+                total_runs > 0,
+                "no ink runs found in {name} ({rx0}..{rx1}, {ry0}..{ry1})"
+            );
+        };
+
+        // Emergency exit pictogram: door + running man region (x=4..32, y=1..19)
+        // has >=2px thick vertical strokes and balanced vertical margins.
+        let exit_ink = rgb(0xf4, 0xff, 0xf6);
+        assert_min_run_2px("exit", 4, 32, 1, 19, exit_ink);
+        {
+            let [sx, sy, _, _] = atlas.rect("exit").unwrap();
+            let mut min_y = u32::MAX;
+            let mut max_y = 0u32;
+            for py in 1..19u32 {
+                for px in 1..55u32 {
+                    let idx = ((sy + py) as usize * ATLAS_W + (sx + px) as usize) * 4;
+                    if atlas.rgba[idx..idx + 4] == exit_ink {
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py + 1);
+                    }
+                }
+            }
+            let top_m = min_y - 1;
+            let bot_m = 19 - max_y;
+            assert!(
+                top_m.abs_diff(bot_m) <= 1,
+                "exit sprite vertical margins unbalanced: top={top_m}, bottom={bot_m}"
+            );
+        }
+
+        // All 27 hanging signs (sign0U..sign8R): both JP heading and Fusion8 2x English subtitle
+        // plus yellow exit badges must have >= 2px wide horizontal runs on every row.
+        for (k, s) in SIGNS.iter().enumerate() {
+            let fg = if s.yellow {
+                rgb(0x14, 0x14, 0x14)
+            } else {
+                rgb(0xf4, 0xf4, 0xf0)
+            };
+            for (ad_i, &name) in SIGN_NAMES[k].iter().enumerate() {
+                let left = ad_i == 1;
+                let tx = if left {
+                    40
+                } else if !s.yellow {
+                    12
+                } else {
+                    8
+                };
+                if s.exit_badge {
+                    assert_min_run_2px(name, tx, tx + 34, 7, 33, rgb(0xf2, 0xc2, 0x00));
+                }
+                let tx2 = if s.exit_badge { tx + 40 } else { tx };
+                let rx1 = if left { 172 } else { 146 };
+                assert_min_run_2px(name, tx2, rx1, 2, 38, fg);
+            }
+        }
+
+        // Platform, toilet, up, info, infosign, staff, adblank, and shop English labels
+        assert_min_run_2px("platsign", 40, 144, 2, 38, rgb(0xf4, 0xf4, 0xf0));
+        assert_min_run_2px("toilet", 40, 108, 2, 34, rgb(0xf4, 0xf4, 0xf0));
+        assert_min_run_2px("up", 40, 138, 2, 38, rgb(0x14, 0x14, 0x14));
+        assert_min_run_2px("info", 46, 188, 0, 40, rgb(0xcf, 0xe0, 0xff));
+        assert_min_run_2px("infosign", 94, 126, 2, 30, rgb(0x2f, 0x4f, 0x8f));
+        assert_min_run_2px("staff", 40, 94, 2, 22, rgb(0xc8, 0x30, 0x2c));
+        assert_min_run_2px("adblank", 7, 121, 7, 121, rgb(0x7a, 0x7a, 0x7a));
+        assert_min_run_2px("shop0", 90, 152, 2, 30, rgb(0xf5, 0xe6, 0xc8));
+        assert_min_run_2px("shop1", 90, 152, 2, 30, rgb(0xe8, 0xf3, 0xec));
+        assert_min_run_2px("shop2", 90, 152, 2, 30, rgb(0xff, 0xff, 0xff));
     }
 }

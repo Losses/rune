@@ -796,6 +796,7 @@ pub struct World {
     pub skin_target: u8,
     pub skin_amt: f32,
     pub skin_lock: i32,
+    pub skin_phase: [f32; 2],
     pub decay: i32,
     pub hue: [f32; 3],
     pub last_cam_s: f32,
@@ -803,23 +804,118 @@ pub struct World {
     pub last_rebase: (i32, i32),
 }
 
+const SKIN_VORONOI_CELL: f32 = 16.0;
+const SKIN_BORDER_BAND: f32 = 4.5;
+
+#[inline]
+fn voronoi_hash(cx: i32, cz: i32, salt: u32, seed: u32) -> u32 {
+    let mut h = (cx as u32).wrapping_mul(0x9E37_79B9)
+        ^ (cz as u32).wrapping_mul(0x85EB_CA6B)
+        ^ salt.wrapping_mul(0xC2B2_AE35)
+        ^ seed;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    h
+}
+
 impl World {
+    /// Stateless 2D spatial Voronoi skin field at macro scale (~16 grid cells ≈ 64 m per region).
+    /// Returns `(skin_id, skin_amt)` where `skin_id` is in `0..6` and `skin_amt` smoothly ramps
+    /// down to `0.0` across a ~4.5-cell border band between regions of differing skins.
+    pub fn sample_spatial_skin(
+        seed: u32,
+        gx: f32,
+        gz: f32,
+        phase_x: f32,
+        phase_z: f32,
+    ) -> (u8, f32) {
+        let vx = (gx + phase_x) / SKIN_VORONOI_CELL;
+        let vz = (gz + phase_z) / SKIN_VORONOI_CELL;
+        let cx = vx.floor() as i32;
+        let cz = vz.floor() as i32;
+
+        let mut best_d2 = f32::MAX;
+        let mut best_s = 0u8;
+        let mut sites = [(f32::MAX, 0u8); 9];
+        let mut idx = 0usize;
+
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let nx = cx + dx;
+                let nz = cz + dz;
+                let jx = 0.12
+                    + 0.76 * ((voronoi_hash(nx, nz, 1, seed) >> 8) as f32 * (1.0 / 16_777_216.0));
+                let jz = 0.12
+                    + 0.76 * ((voronoi_hash(nx, nz, 2, seed) >> 8) as f32 * (1.0 / 16_777_216.0));
+                let sx = nx as f32 + jx;
+                let sz = nz as f32 + jz;
+                let ddx = vx - sx;
+                let ddz = vz - sz;
+                let d2 = ddx * ddx + ddz * ddz;
+                let sk = (voronoi_hash(nx, nz, 3, seed) % 6) as u8;
+                sites[idx] = (d2, sk);
+                idx += 1;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_s = sk;
+                }
+            }
+        }
+
+        if best_s == 0 {
+            return (0, 0.0);
+        }
+        // Distance to the closest Voronoi site carrying a different skin guarantees
+        // C0-continuous fading to 0.0 along every inter-skin border even when two
+        // neighboring Voronoi cells share the same skin.
+        let mut other_d2 = f32::MAX;
+        for &(d2, sk) in &sites {
+            if sk != best_s && d2 < other_d2 {
+                other_d2 = d2;
+            }
+        }
+        if other_d2 == f32::MAX {
+            return (best_s, 1.0);
+        }
+        let edge_dist = (other_d2.sqrt() - best_d2.sqrt()) * SKIN_VORONOI_CELL;
+        let amt = (edge_dist / SKIN_BORDER_BAND).clamp(0.0, 1.0);
+        (best_s, amt)
+    }
+
+    #[allow(dead_code)]
     pub fn new(seed: u32, atlas: &dyn AtlasRects, decay: i32) -> Self {
+        Self::new_with_phase(seed, atlas, decay, [0.0, 0.0])
+    }
+
+    pub fn new_with_phase(
+        seed: u32,
+        atlas: &dyn AtlasRects,
+        decay: i32,
+        skin_phase: [f32; 2],
+    ) -> Self {
         let forced = if decay < 0 { -1 } else { decay };
         let rng = Mulberry32::new(seed);
         let mut srng = Mulberry32::new(seed ^ 0x2545_F491);
         let hue = HUES[srng.next_usize(3)];
+        let head_i = 128i32;
+        let head_j = 128i32;
         let (skin_cur, skin_target, skin_amt) = if forced >= 0 {
             (forced as u8, forced as u8, 1.0)
         } else {
-            const START: [u8; 5] = [0, 1, 2, 3, 5];
-            let k = START[srng.next_usize(5)];
-            (k, k, if k == 0 { 0.0 } else { 1.0 })
+            let (k, a) = Self::sample_spatial_skin(
+                seed,
+                head_i as f32,
+                head_j as f32,
+                skin_phase[0],
+                skin_phase[1],
+            );
+            (k, k, a)
         };
         let (prop_verts, prop_meshes) = build_prop_meshes(atlas);
 
-        let head_i = 128i32;
-        let head_j = 128i32;
         let exit = [head_i as f32 * CS + 2.0, head_j as f32 * CS + 2.0];
 
         let mut world = Self {
@@ -855,6 +951,7 @@ impl World {
             skin_target,
             skin_amt,
             skin_lock: forced,
+            skin_phase,
             decay: forced,
             hue,
             last_cam_s: 0.0,
@@ -890,6 +987,16 @@ impl World {
     }
 
     fn make_cell(&mut self, i: i32, j: i32, kind: CellKind) -> Cell {
+        self.make_cell_with_skin(i, j, kind, None)
+    }
+
+    fn make_cell_with_skin(
+        &mut self,
+        i: i32,
+        j: i32,
+        kind: CellKind,
+        override_skin: Option<(u8, f32)>,
+    ) -> Cell {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let seed = hash32(self.seed as i32, (self.next_id as i32).wrapping_mul(7919));
@@ -909,14 +1016,30 @@ impl World {
             [0.93, 1.0, 0.96]
         };
 
-        if !matches!(
-            kind,
-            CellKind::Hall | CellKind::Plat | CellKind::Pit | CellKind::Gate
-        ) {
-            self.step_skin();
-        }
-        let skin = self.skin_cur;
-        let skin_amt = (self.skin_amt * 31.0).round() / 31.0;
+        let (skin, raw_amt) = if let Some((sk, amt)) = override_skin {
+            (sk, amt)
+        } else if self.skin_lock < 0 {
+            let (sk, amt) = Self::sample_spatial_skin(
+                self.seed,
+                i as f32,
+                j as f32,
+                self.skin_phase[0],
+                self.skin_phase[1],
+            );
+            self.skin_cur = sk;
+            self.skin_target = sk;
+            self.skin_amt = amt;
+            (sk, amt)
+        } else {
+            if !matches!(
+                kind,
+                CellKind::Hall | CellKind::Plat | CellKind::Pit | CellKind::Gate
+            ) {
+                self.step_skin();
+            }
+            (self.skin_cur, self.skin_amt)
+        };
+        let skin_amt = (raw_amt * 31.0).round() / 31.0;
         let hue = self.hue;
 
         let mut c = Cell {
@@ -1033,8 +1156,8 @@ impl World {
             if ku == 0 {
                 di *= 1.0 - t;
             } else if dk == ku || di <= 0.001 {
-                let same = dk == c.skin;
                 dk = ku;
+                let same = dk == c.skin;
                 let a0 = if same { di } else { 0.0 };
                 let a1 = t * 2.0 - 1.0;
                 let a2 = if same { t } else { 0.0 };
@@ -1490,11 +1613,24 @@ impl World {
         self.station = self.zone;
         self.next_skin();
 
+        let (ai, aj) = at(1, 0);
+        let station_skin = if self.skin_lock < 0 {
+            Some(Self::sample_spatial_skin(
+                self.seed,
+                ai as f32,
+                aj as f32,
+                self.skin_phase[0],
+                self.skin_phase[1],
+            ))
+        } else {
+            None
+        };
+
         let mut g = [[(0i32, 0i32); 3]; 4];
         for (a, row) in g.iter_mut().enumerate() {
             for (bi, b) in (-1..=1).enumerate() {
                 let (i, j) = at(a as i32, b);
-                let mut c = self.make_cell(i, j, CellKind::Hall);
+                let mut c = self.make_cell_with_skin(i, j, CellKind::Hall, station_skin);
                 c.axis = (d & 1) as u8;
                 c.ceil = 3.4;
                 c.hall = Some(HallMeta { a: a as i32, b });
@@ -1729,7 +1865,18 @@ impl World {
         self.next_skin();
 
         let (gi, gj) = at(0, 0);
-        let mut gate = self.make_cell(gi, gj, CellKind::Gate);
+        let station_skin = if self.skin_lock < 0 {
+            Some(Self::sample_spatial_skin(
+                self.seed,
+                gi as f32,
+                gj as f32,
+                self.skin_phase[0],
+                self.skin_phase[1],
+            ))
+        } else {
+            None
+        };
+        let mut gate = self.make_cell_with_skin(gi, gj, CellKind::Gate, station_skin);
         gate.axis = (d & 1) as u8;
         gate.ceil = 3.0;
         gate.tin = ((d + 2) & 3) as i8;
@@ -1752,7 +1899,7 @@ impl World {
             for &b in &bs {
                 let pit_cell = b == side || b == -2 * side;
                 let (ci, cj) = at(a, b);
-                let mut c = self.make_cell(
+                let mut c = self.make_cell_with_skin(
                     ci,
                     cj,
                     if pit_cell {
@@ -1760,6 +1907,7 @@ impl World {
                     } else {
                         CellKind::Plat
                     },
+                    station_skin,
                 );
                 c.axis = (d & 1) as u8;
                 c.ceil = 4.2;
@@ -1961,6 +2109,8 @@ impl World {
         self.exit[1] -= z_off;
         self.head_i -= di;
         self.head_j -= dj;
+        self.skin_phase[0] += di as f32;
+        self.skin_phase[1] += dj as f32;
         for ps in self.posters.iter_mut().flatten() {
             ps.x -= x_off;
             ps.z -= z_off;
@@ -4187,5 +4337,90 @@ mod tests {
                 assert!(c.skin_amt > 0.95);
             }
         }
+    }
+
+    #[test]
+    fn spatial_voronoi_skin_field_smooth_across_junctions_and_covers_all_skins() {
+        let mut seen = [false; 6];
+        let seed = 0x1357_9BDF;
+        for gz in -64..=64 {
+            for gx in -64..=64 {
+                let (s, amt) = World::sample_spatial_skin(seed, gx as f32, gz as f32, 0.0, 0.0);
+                assert!(s < 6, "skin id out of range: {s}");
+                assert!((0.0..=1.0).contains(&amt));
+                if s == 0 {
+                    assert_eq!(amt, 0.0);
+                }
+                seen[s as usize] = true;
+
+                // Neighboring grid cells with differing non-zero skins must both be in the
+                // border fade band (never a hard 1.0-to-1.0 cut across a 1-cell step).
+                let (sn, amtn) =
+                    World::sample_spatial_skin(seed, (gx + 1) as f32, gz as f32, 0.0, 0.0);
+                if s != sn && s != 0 && sn != 0 {
+                    assert!(
+                        amt < 0.5 && amtn < 0.5,
+                        "hard cut between skin {s} (amt={amt}) and skin {sn} (amt={amtn}) at ({gx},{gz})"
+                    );
+                }
+            }
+        }
+        assert!(
+            seen.iter().all(|&v| v),
+            "spatial Voronoi field must cover all 6 skins, seen={seen:?}"
+        );
+
+        // Verify Auto-mode World generates smooth stub junctions and cohesive stations.
+        let atlas = Atlas::build();
+        let mut world = World::new_with_phase(seed, &atlas, -1, [3.5, 7.25]);
+        for step in 0..80 {
+            let s = step as f32 * 4.0;
+            let pose = world.at(s);
+            world.update(s, [pose.x, 1.55, pose.z], &atlas);
+        }
+        let mut station_skins: HashMap<u32, (u8, f32)> = HashMap::new();
+        for c in world.cells.values() {
+            if matches!(
+                c.kind,
+                CellKind::Hall | CellKind::Plat | CellKind::Pit | CellKind::Gate
+            ) {
+                let entry = station_skins
+                    .entry(c.station)
+                    .or_insert((c.skin, c.skin_amt));
+                assert_eq!(
+                    entry.0, c.skin,
+                    "station {} cells must share one skin",
+                    c.station
+                );
+                assert!(
+                    (entry.1 - c.skin_amt).abs() < 1e-5,
+                    "station {} cells must share one skin_amt",
+                    c.station
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lock_skin_at_evaluates_same_after_assigning_target_skin() {
+        let atlas = Atlas::build();
+        let mut world = World::new(777, &atlas, 0); // Kept (skin=0, skin_amt=0.0)
+        // Pick a cell and place it at ahead = 9.5m -> t = (9.5 - 6.0) / 14.0 = 0.25 < 0.5.
+        let key = (world.head_i, world.head_j);
+        if let Some(c) = world.cells.get_mut(&key) {
+            c.pd = 9.5;
+            c.skin = 0;
+            c.skin_amt = 0.0;
+        }
+        world.lock_skin_at(1, 0.0, &atlas);
+        let c = world.cell_at(key.0, key.1).expect("target cell exists");
+        // With `dk = ku` before `same = dk == c.skin`:
+        // `c.skin` was 0, `ku` is 1, so `same` is false and `di = max(0, 2*0.25 - 1, 0) = 0.0`.
+        assert_eq!(c.skin, 1);
+        assert!(
+            c.skin_amt <= 1e-5,
+            "at t=0.25 switching from Kept(0) to Rusted(1), skin_amt must remain 0.0, got {}",
+            c.skin_amt
+        );
     }
 }

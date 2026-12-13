@@ -30,6 +30,7 @@ pub struct SubwayTimeline {
     events: Vec<(f32, u8, f32)>,
     last_chart_t: f32,
     last_fire_t: f32,
+    last_chart_snare_t: f32,
     live_next_beat: f32,
     live_step: u32,
     last_impact_t: f32,
@@ -49,6 +50,7 @@ impl SubwayTimeline {
             events: Vec::with_capacity(256),
             last_chart_t: -100.0,
             last_fire_t: -100.0,
+            last_chart_snare_t: -100.0,
             live_next_beat: 0.8,
             live_step: 0,
             last_impact_t: -100.0,
@@ -61,6 +63,7 @@ impl SubwayTimeline {
         self.events.clear();
         self.last_chart_t = now - 0.1;
         self.last_fire_t = now;
+        self.last_chart_snare_t = now - 10.0;
         self.live_next_beat = now + 0.8;
         self.live_step = 0;
         self.last_impact_t = now - 10.0;
@@ -107,6 +110,14 @@ impl SubwayTimeline {
                         low_times.push(ev.time);
                     }
                 }
+                let eff_bpm = if (45.0..=220.0).contains(&bpm) {
+                    bpm
+                } else {
+                    110.0
+                };
+                // Gate mid-band onsets to a 2/4 backbeat cadence so dense vocal/guitar
+                // streams never cause nonstop ceiling-light strobing.
+                let snare_min_gap = (60.0 / eff_bpm).clamp(0.45, 0.75);
                 let mut added = Vec::with_capacity(self.scratch.len());
                 for ev in &self.scratch {
                     if ev.time <= self.last_chart_t {
@@ -116,6 +127,13 @@ impl SubwayTimeline {
                         && low_times.iter().any(|&lt| (lt - ev.time).abs() < 0.14)
                     {
                         continue;
+                    }
+                    if ev.kind == ChartEventKind::Mid {
+                        if ev.strength < 0.25 || (ev.time - self.last_chart_snare_t) < snare_min_gap
+                        {
+                            continue;
+                        }
+                        self.last_chart_snare_t = ev.time;
                     }
                     let kind = match ev.kind {
                         ChartEventKind::Beat | ChartEventKind::Low => EV_KICK,
@@ -335,16 +353,16 @@ pub struct PosterManager {
 
 impl Default for PosterManager {
     fn default() -> Self {
-        Self::new()
+        Self::new(0x5057_E264)
     }
 }
 
 impl PosterManager {
-    pub fn new() -> Self {
+    pub fn new(seed: u32) -> Self {
         Self {
             entries: HashMap::with_capacity(128),
             slot_buf: [[-1.0, -1.0, -99.0, 0.0]; 64],
-            rng: Mulberry32::new(0x5057_E264),
+            rng: Mulberry32::new(seed),
         }
     }
 
@@ -740,14 +758,14 @@ pub struct FloodState {
 
 impl Default for FloodState {
     fn default() -> Self {
-        Self::new()
+        Self::new(0xF100_D123)
     }
 }
 
 impl FloodState {
     pub const HMAX: f32 = 4.6;
 
-    pub fn new() -> Self {
+    pub fn new(seed: u32) -> Self {
         Self {
             phase: FloodPhase::Idle,
             ox: 0.0,
@@ -760,7 +778,7 @@ impl FloodState {
             under_t: 0.0,
             cool: -1e9,
             cam_x: -1.0,
-            rng: Mulberry32::new(0xF100_D123),
+            rng: Mulberry32::new(seed),
         }
     }
 
@@ -925,12 +943,12 @@ pub struct RainState {
 
 impl Default for RainState {
     fn default() -> Self {
-        Self::new()
+        Self::new(0xA1A1_4567)
     }
 }
 
 impl RainState {
-    pub fn new() -> Self {
+    pub fn new(seed: u32) -> Self {
         Self {
             active: false,
             hard: 0.0,
@@ -938,7 +956,7 @@ impl RainState {
             t_start: 0.0,
             dur: 0.0,
             cool: -999.0,
-            rng: Mulberry32::new(0xA1A1_4567),
+            rng: Mulberry32::new(seed),
         }
     }
 
@@ -1025,16 +1043,16 @@ pub struct FloatManager {
 
 impl Default for FloatManager {
     fn default() -> Self {
-        Self::new()
+        Self::new(0xB0A7_7777)
     }
 }
 
 impl FloatManager {
-    pub fn new() -> Self {
+    pub fn new(seed: u32) -> Self {
         Self {
             bodies: HashMap::with_capacity(128),
             instances: Vec::with_capacity(128),
-            rng: Mulberry32::new(0xB0A7_7777),
+            rng: Mulberry32::new(seed),
         }
     }
 
@@ -1153,16 +1171,16 @@ pub struct ParticleSystem {
 
 impl Default for ParticleSystem {
     fn default() -> Self {
-        Self::new()
+        Self::new(0x50A2_9001)
     }
 }
 
 impl ParticleSystem {
-    pub fn new() -> Self {
+    pub fn new(seed: u32) -> Self {
         Self {
             pool: Vec::with_capacity(PART_MAX),
             packed: Vec::with_capacity(PART_MAX),
-            rng: Mulberry32::new(0x50A2_9001),
+            rng: Mulberry32::new(seed),
         }
     }
 
@@ -1443,6 +1461,57 @@ impl FogState {
             for (c, &hc) in self.hue.iter_mut().zip(&h) {
                 *c += (hc - *c) * k;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_mid_chart_events_are_rate_limited_to_backbeat_cadence() {
+        let mut raw = chart_analyzer::Chart::empty(6.0);
+        // Dense mid-band onsets every 0.10 s (10 Hz) plus weak noise events.
+        raw.streams.mid.events = (1..=50)
+            .map(|i| {
+                let t = i as f64 * 0.10;
+                let strength = if i == 1 { 0.15 } else { 0.70 };
+                [t, strength]
+            })
+            .collect();
+        let chart = Chart::from_analysis(raw);
+
+        let mut timeline = SubwayTimeline::new();
+        let mut snare_times = Vec::new();
+        // Step through 5.0 s at 120 BPM (expected min gap = 0.50 s >= 0.45 s).
+        for step in 0..=100 {
+            let now = step as f32 * 0.05;
+            let fired = timeline.pump(now, Some(&chart), 120.0, 0.7, 0.5, 0.7, 0.5, false);
+            for (t, kind, _s) in fired {
+                if kind == EV_SNARE {
+                    snare_times.push(t);
+                }
+            }
+        }
+
+        assert!(
+            snare_times.len() >= 6 && snare_times.len() <= 11,
+            "expected backbeat-cadence snare count over 5 s, got {} ({snare_times:?})",
+            snare_times.len()
+        );
+        // First weak mid event at t=0.10 s (strength 0.15) should be ignored.
+        assert!(
+            snare_times[0] >= 0.19,
+            "weak mid onset should not trigger snare, first snare at {}",
+            snare_times[0]
+        );
+        for w in snare_times.windows(2) {
+            let gap = w[1] - w[0];
+            assert!(
+                gap >= 0.45 - 1e-4,
+                "snare interval {gap:.3}s violates >= 0.45s cooldown ({w:?})"
+            );
         }
     }
 }

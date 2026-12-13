@@ -105,9 +105,7 @@ fn fast_tm_gamma_31_simd<S: Simd>(simd: S, c: S::f32s) -> S::f32s {
                     * (S::f32s::splat(simd, -0.721_347_5)
                         + y_m
                             * (S::f32s::splat(simd, 0.480_898_3)
-                                + y_m
-                                    * (S::f32s::splat(simd, -0.360_673_8)
-                                        + y_m * 0.288_539))));
+                                + y_m * (S::f32s::splat(simd, -0.360_673_8) + y_m * 0.288_539))));
     let y = (exp_f + log2_m) * (1.0_f32 / 2.2);
 
     // exp2(y) = 2^yi * 2^yf with yf in [0, 1)
@@ -678,8 +676,8 @@ fn composite_band<S: Simd>(
             //   float wob = sin(float(ap.y) * 0.13 + uTime * 2.1)
             //             + 0.6 * sin(float(ap.y) * 0.31 - uTime * 3.3);
             //   ap.x += int(floor(wob * 0.9 * uUnder + 0.5));
-            let wob = (y as f32 * 0.13 + time * 2.1).sin()
-                + 0.6 * (y as f32 * 0.31 - time * 3.3).sin();
+            let wob =
+                (y as f32 * 0.13 + time * 2.1).sin() + 0.6 * (y as f32 * 0.31 - time * 3.3).sin();
             let dx = (wob * 0.9 * under + 0.5).floor() as i32;
 
             for x in 0..w {
@@ -893,11 +891,8 @@ fn blur_h_plane<S: Simd>(simd: S, src: &[f32], dst: &mut [f32]) {
             let m1 = S::f32s::from_slice(simd, &src[x - 1..x - 1 + lanes]);
             let p1 = S::f32s::from_slice(simd, &src[x + 1..x + 1 + lanes]);
             let c0 = S::f32s::from_slice(simd, &src[x..x + lanes]);
-            let acc = (m4 + p4) * vw4
-                + (m3 + p3) * vw3
-                + (m2 + p2) * vw2
-                + (m1 + p1) * vw1
-                + c0 * vw0;
+            let acc =
+                (m4 + p4) * vw4 + (m3 + p3) * vw3 + (m2 + p2) * vw2 + (m1 + p1) * vw1 + c0 * vw0;
             acc.store_slice(&mut dst[x..x + lanes]);
             x += lanes;
         }
@@ -1072,14 +1067,7 @@ fn blur_v_par(
 }
 
 /// Sequential 2x2 box downsample on planar RGB (used for small quarter-res `b2`).
-fn down_pass_seq(
-    src: &PlanarRgb,
-    sw: usize,
-    sh: usize,
-    dst: &mut PlanarRgb,
-    dw: usize,
-    dh: usize,
-) {
+fn down_pass_seq(src: &PlanarRgb, sw: usize, sh: usize, dst: &mut PlanarRgb, dw: usize, dh: usize) {
     let sw_m1 = sw - 1;
     let sh_m1 = sh - 1;
     for (s_plane, d_plane) in [
@@ -1138,8 +1126,22 @@ mod tests {
     fn simd_tonemap_gamma_matches_exact_powf() {
         let level = Level::new();
         let samples: [f32; 16] = [
-            0.0, -1.0, f32::NAN, 0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.15, TM_C_MAX,
-            5.0, 100.0, f32::INFINITY,
+            0.0,
+            -1.0,
+            f32::NAN,
+            0.001,
+            0.01,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            0.75,
+            1.0,
+            1.15,
+            TM_C_MAX,
+            5.0,
+            100.0,
+            f32::INFINITY,
         ];
         let mut out = [0.0f32; 16];
         fn eval_simd<S: Simd>(simd: S, samples: &[f32], out: &mut [f32]) {
@@ -1163,10 +1165,7 @@ mod tests {
             let safe = if c > 0.0 { c.min(TM_C_MAX) } else { 0.0 };
             let tm = ((safe / (1.0 + 0.28 * safe)) * 1.12).clamp(0.0, 1.0);
             let want = tm.powf(1.0 / 2.2) * 31.0;
-            assert!(
-                (got - want).abs() < 0.01,
-                "c={c}: got={got}, want={want}"
-            );
+            assert!((got - want).abs() < 0.01, "c={c}: got={got}, want={want}");
         }
     }
 
