@@ -24,5 +24,7 @@ flutter:
         pluginClass: RuneGlTexturePlugin
       linux:
         pluginClass: RuneGlTexturePlugin
+      macos:
+        pluginClass: RuneGlTexturePlugin
       windows:
         pluginClass: RuneGlTexturePluginCApi

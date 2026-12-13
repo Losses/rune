@@ -214,6 +214,50 @@ pub unsafe extern "C" fn rune_gl_render_to_surface(
     result.unwrap_or(-99)
 }
 
+/// Render one frame at `width x height` directly into a caller-owned
+/// framebuffer object (`fbo_id`, where `0` targets the default framebuffer).
+///
+/// Used by macOS CGL `IOSurface`-backed `GL_TEXTURE_RECTANGLE` FBOs where the
+/// host owns the output FBO and flushes it for zero-copy `CVPixelBuffer`
+/// presentation. Pass `flags = 0` when OpenGL row 0 (`gl_FragCoord.y = 0.5`)
+/// maps directly to top-of-screen in the consumer (true for `CGLTexImageIOSurface2D`
+/// sampled by CoreVideo/Metal), or `RUNE_GL_SURFACE_FLAG_FLIP_Y` to flip Y.
+/// Returns `0` on success, non-zero on error.
+///
+/// # Safety
+/// Must be called with a valid, current GL context and a complete framebuffer
+/// object `fbo_id` (or `0` for the default framebuffer). `ctx` and
+/// `get_proc_addr` must be non-null and valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_render_to_fbo(
+    ctx: *mut RuneGlRenderer,
+    fbo_id: u32,
+    width: u32,
+    height: u32,
+    flags: u32,
+    get_proc_addr: Option<GetProcAddrFn>,
+) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let Some(loader) = get_proc_addr else {
+        return -2;
+    };
+    let flip_y = (flags & RUNE_GL_SURFACE_FLAG_FLIP_Y) != 0;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let gl = unsafe { create_glow_context(loader) };
+        let renderer = unsafe { &mut (*ctx).inner };
+        match unsafe { renderer.render_to_fbo(&gl, fbo_id, width, height, flip_y) } {
+            Ok(()) => 0,
+            Err(err) => {
+                error!("rune_gl_render_to_fbo failed: {err:#}");
+                -3
+            }
+        }
+    }));
+    result.unwrap_or(-99)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +282,27 @@ mod tests {
                 rune_gl_render_to_surface(handle, 640, 360, RUNE_GL_SURFACE_FLAG_FLIP_Y, None),
                 -2
             );
+
+            rune_gl_destroy(handle, None);
+        }
+    }
+
+    #[test]
+    fn render_to_fbo_validates_null_ctx_and_loader() {
+        unsafe {
+            assert_eq!(
+                rune_gl_render_to_fbo(ptr::null_mut(), 1, 640, 360, 0, None),
+                -1
+            );
+
+            let shader_dir = CString::new("").unwrap();
+            let asset_dir = CString::new("").unwrap();
+            let handle = rune_gl_create(shader_dir.as_ptr(), asset_dir.as_ptr(), ptr::null());
+            assert!(!handle.is_null());
+
+            let scene = CString::new("validation").unwrap();
+            assert_eq!(rune_gl_set_scene(handle, scene.as_ptr()), 0);
+            assert_eq!(rune_gl_render_to_fbo(handle, 1, 640, 360, 0, None), -2);
 
             rune_gl_destroy(handle, None);
         }

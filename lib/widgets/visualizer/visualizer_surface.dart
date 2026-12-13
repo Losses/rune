@@ -30,13 +30,17 @@ const int _engineTickFps = 60;
 
 /// Opt-in compile-time or runtime feature flag enabling the native OpenGL
 /// visualizer backend on Linux (`FlTextureGL`), Windows (ANGLE D3D11 +
-/// `DxgiSharedHandle`), and Android (`SurfaceProducer` + native EGL/GLES 3.0)
+/// `DxgiSharedHandle`), macOS (CGL Core Profile + `IOSurface`-backed
+/// `CVPixelBuffer`), and Android (`SurfaceProducer` + native EGL/GLES 3.0)
 /// for supported scenes (`growth`, `validation`). Keeps [ShaderGraphRenderer]
 /// as the untouched default until Milestone 3.
 const bool _kNativeGlCompileFlag = bool.fromEnvironment('RUNE_NATIVE_GL');
 
 bool _isNativeGlEnabled() {
-  if (!Platform.isLinux && !Platform.isWindows && !Platform.isAndroid) {
+  if (!Platform.isLinux &&
+      !Platform.isWindows &&
+      !Platform.isMacOS &&
+      !Platform.isAndroid) {
     return false;
   }
   if (_kNativeGlCompileFlag) return true;

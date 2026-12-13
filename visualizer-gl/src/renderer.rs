@@ -448,6 +448,12 @@ enum RenderDestination {
     InternalTexture,
     /// Render directly into the currently bound default framebuffer (`FBO 0`).
     BoundSurface { flip_y: bool },
+    /// Render directly into a caller-owned framebuffer object (such as a macOS
+    /// CGL `IOSurface`-backed `GL_TEXTURE_RECTANGLE` FBO). `None` targets FBO 0.
+    ExternalFbo {
+        fbo: Option<Framebuffer>,
+        flip_y: bool,
+    },
 }
 
 /// Multi-pass native OpenGL visualizer renderer.
@@ -515,6 +521,32 @@ impl GlVisualizerRenderer {
                 width,
                 height,
                 RenderDestination::BoundSurface { flip_y },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Render the active scene at `width x height` directly into a caller-owned
+    /// framebuffer object (`fbo_id`, where `0` targets the default framebuffer).
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a complete framebuffer object `fbo_id` (or `0` for the default FBO).
+    pub unsafe fn render_to_fbo(
+        &mut self,
+        gl: &glow::Context,
+        fbo_id: u32,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<()> {
+        let fbo = NonZeroU32::new(fbo_id).map(NativeFramebuffer);
+        unsafe {
+            self.render_with_destination(
+                gl,
+                width,
+                height,
+                RenderDestination::ExternalFbo { fbo, flip_y },
             )?;
         }
         Ok(())
@@ -703,6 +735,9 @@ impl GlVisualizerRenderer {
             RenderDestination::BoundSurface { flip_y } => {
                 (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
             }
+            RenderDestination::ExternalFbo { fbo, flip_y } => {
+                (fbo, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
+            }
         };
         let vao = self.gl_res.as_ref().expect("gl_res").empty_vao;
 
@@ -863,6 +898,9 @@ impl GlVisualizerRenderer {
             }
             RenderDestination::BoundSurface { flip_y } => {
                 (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
+            }
+            RenderDestination::ExternalFbo { fbo, flip_y } => {
+                (fbo, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
             }
         };
 
