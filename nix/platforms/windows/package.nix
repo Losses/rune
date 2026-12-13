@@ -16,7 +16,7 @@
 }:
 
 let
-  version = "2.0.1023";
+  version = "2.0.1024";
 
   # Step 1: Rust core (hub.dll and hub.dll.lib)
   libhub = (derivation {

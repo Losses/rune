@@ -57,6 +57,26 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.24" date="2026-12-13">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add the Endless Subway and Aquarium visualizer scenes.</li>
+          <li>Speed up visualizer startup on Windows.</li>
+          <li>Improve performance and smoothness in the Neon Street visualizer scene.</li>
+          <li>Speed up audio analysis, Semantic Tone processing, and cover art loading.</li>
+          <li>Improve library responsiveness and reduce background CPU and disk usage during playback and multi-device sync.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Prevent a brief loading indicator flash when visualizer scenes load quickly, and fix visualizer startup and layout edge cases.</li>
+          <li>Fix back navigation getting blocked and prevent tile flicker or replayed entrance animations when returning to a previous page.</li>
+          <li>Fix page header text spacing and keep desktop scrollbar gutters consistent.</li>
+          <li>Improve device pairing reliability.</li>
+          <li>Ensure failed library open attempts recover cleanly.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.23" date="2026-12-11">
       <description>
         <p>Features</p>
