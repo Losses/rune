@@ -1095,26 +1095,22 @@ impl Evaluator {
                 } else if matches!(source, Src::Source(s) if matches!(s.name, "clock" | "beat"))
                     && (music.has_meter() || music.action_clock.is_some())
                 {
-                    // An offset is in actions, so it may reach a bar with
-                    // different group lengths. Only scale the unshifted count.
-                    let bar = music.bar_clock();
-                    let delta = env.num(self.add) + offset;
-                    let scaled = bar * self.multiplier(music, env);
-                    if delta == 0.0 {
-                        scaled
+                    let mul = self.multiplier(music, env);
+                    let delta = f64::from(env.num(self.add)) + f64::from(offset);
+                    if mul == 1.0 && delta == 0.0 {
+                        music.bar_clock()
                     } else if let Some((chart, beat)) = env.chart.zip(music.action_clock) {
-                        // A rest holds just before the next action. Adding
-                        // the offset can round the sum onto that boundary.
-                        let delta = f64::from(delta);
-                        let mut shifted = beat + delta;
-                        if shifted - delta > beat {
+                        // Apply both scale and displacement in action units
+                        // before looking up a possibly different meter.
+                        let scaled = beat * f64::from(mul);
+                        let mut shifted = scaled + delta;
+                        // A held action must not round onto the next downbeat.
+                        if shifted - delta > scaled {
                             shifted = shifted.next_down();
                         }
-                        chart
-                            .bar_at_beat(shifted)
-                            .map_or(scaled, |target| target as f32 + (scaled - bar))
+                        chart.bar_at_beat(shifted).unwrap_or_default() as f32
                     } else {
-                        scaled + delta / music.meter.max(1.0)
+                        music.bar_clock() * mul + delta as f32 / music.meter.max(1.0)
                     }
                 } else {
                     (reading.value + offset) / music.meter.max(1.0)
@@ -2443,9 +2439,9 @@ mod tests {
         let mut analysis = chart_analyzer::Chart::empty(14.0);
         analysis.meter_tree = Some(timeline);
         let chart = Chart::from_analysis(analysis);
-        let steps = |every, offset, times: [f64; 3]| {
+        let steps = |every, mul: f32, offset, times: [f64; 3]| {
             let bind = bind(&format!(
-                "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = {{ every = {every}, unit = \"bar\", offset = {offset} }}"
+                "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = {{ every = {every}, unit = \"bar\", mul = {mul}, offset = {offset} }}"
             ));
             let mut bindings = Bindings::new(&[input([0.0, 10.0], None)], &[bind]).unwrap();
             times.map(|t| {
@@ -2462,9 +2458,11 @@ mod tests {
                 bindings.tick_with_chart(0.1, &music, &[], 0, Frame::default(), Some(&chart))[0]
             })
         };
-        assert_eq!(steps(4, 3, [5.99, 6.0, 7.0]), [0.0, 0.0, 1.0]);
-        assert_eq!(steps(1, -3, [5.99, 6.0, 7.0]), [1.0, 1.0, 2.0]);
-        assert_eq!(steps(4, 2, [7.49, 7.99, 8.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(steps(4, 1.0, 3, [5.99, 6.0, 7.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(steps(1, 1.0, -3, [5.99, 6.0, 7.0]), [1.0, 1.0, 2.0]);
+        assert_eq!(steps(4, 1.0, 2, [7.49, 7.99, 8.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(steps(1, 0.1, 2, [4.0, 5.5, 6.0]), [1.0, 1.0, 1.0]);
+        assert_eq!(steps(1, 2.0, 0, [7.0, 10.0, 12.0]), [5.0, 6.0, 7.0]);
     }
 
     #[test]
