@@ -118,8 +118,8 @@ pub async fn semantic_anchored_ranking(
         }
     }
 
-    let mut seed_by_id: HashMap<i32, (String, i32, Vec<f32>)> =
-        HashMap::with_capacity(unique_seeds.len());
+    let mut raw_seed_rows: Vec<(i32, String, i32, Vec<u8>)> =
+        Vec::with_capacity(unique_seeds.len());
     const SEED_CHUNK_SIZE: usize = 500;
     for chunk in unique_seeds.chunks(SEED_CHUNK_SIZE) {
         let rows: Vec<(i32, String, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
@@ -139,55 +139,71 @@ pub async fn semantic_anchored_ranking(
             .into_tuple::<(i32, String, i32, Vec<u8>)>()
             .all(main_db)
             .await?;
-
-        for (file_id, model_sha256, embedding_dim, embedding_blob) in rows {
-            let Ok(embedding) = unpack_f32_blob(
-                &embedding_blob,
-                Some(usize::try_from(embedding_dim).unwrap_or(0)),
-            ) else {
-                continue;
-            };
-            seed_by_id.insert(file_id, (model_sha256, embedding_dim, embedding));
-        }
+        raw_seed_rows.extend(rows);
     }
 
-    let first_seed = seed_file_ids
-        .iter()
-        .filter_map(|id| seed_by_id.get(id))
-        .find(|(_, _, embedding)| !embedding.is_empty());
+    let seed_ids_owned = seed_file_ids.to_vec();
+    let Some((seed_model, seed_dim_i32, seed_dim, anchor)) =
+        tokio::task::spawn_blocking(move || {
+            let mut seed_by_id: HashMap<i32, (String, i32, Vec<f32>)> =
+                HashMap::with_capacity(raw_seed_rows.len());
+            for (file_id, model_sha256, embedding_dim, embedding_blob) in raw_seed_rows {
+                let Ok(embedding) = unpack_f32_blob(
+                    &embedding_blob,
+                    Some(usize::try_from(embedding_dim).unwrap_or(0)),
+                ) else {
+                    continue;
+                };
+                seed_by_id.insert(file_id, (model_sha256, embedding_dim, embedding));
+            }
 
-    let Some((seed_model, seed_dim_i32, first_emb)) = first_seed else {
+            let first_seed = seed_ids_owned
+                .iter()
+                .filter_map(|id| seed_by_id.get(id))
+                .find(|(_, _, embedding)| !embedding.is_empty());
+
+            let (seed_model, seed_dim_i32, first_emb) = first_seed?;
+            let seed_model = seed_model.clone();
+            let seed_dim_i32 = *seed_dim_i32;
+            let seed_dim = first_emb.len();
+
+            let mut anchor_sum = vec![0.0_f32; seed_dim];
+            let mut seed_count = 0usize;
+            let mut seen_seeds = HashSet::new();
+            for &seed_id in &seed_ids_owned {
+                if !seen_seeds.insert(seed_id) {
+                    continue;
+                }
+                let Some((model_sha256, _, embedding)) = seed_by_id.get(&seed_id) else {
+                    continue;
+                };
+                if model_sha256 != &seed_model || embedding.len() != seed_dim {
+                    continue;
+                }
+                let unit = l2_normalize(embedding);
+                for (acc, val) in anchor_sum.iter_mut().zip(unit) {
+                    *acc += val;
+                }
+                seed_count += 1;
+            }
+
+            if seed_count == 0 {
+                return None;
+            }
+
+            Some((
+                seed_model,
+                seed_dim_i32,
+                seed_dim,
+                l2_normalize(&anchor_sum),
+            ))
+        })
+        .await
+        .context("Roaming seed anchor worker panicked")?
+    else {
         return Ok(None);
     };
-    let seed_model = seed_model.clone();
-    let seed_dim_i32 = *seed_dim_i32;
-    let seed_dim = first_emb.len();
 
-    let mut anchor_sum = vec![0.0_f32; seed_dim];
-    let mut seed_count = 0usize;
-    let mut seen_seeds = HashSet::new();
-    for &seed_id in seed_file_ids {
-        if !seen_seeds.insert(seed_id) {
-            continue;
-        }
-        let Some((model_sha256, _, embedding)) = seed_by_id.get(&seed_id) else {
-            continue;
-        };
-        if model_sha256 != &seed_model || embedding.len() != seed_dim {
-            continue;
-        }
-        let unit = l2_normalize(embedding);
-        for (acc, val) in anchor_sum.iter_mut().zip(unit) {
-            *acc += val;
-        }
-        seed_count += 1;
-    }
-
-    if seed_count == 0 {
-        return Ok(None);
-    }
-
-    let anchor = l2_normalize(&anchor_sum);
     let candidate_rows: Vec<(i32, i32, Vec<u8>)> = media_analysis_semantic_tone::Entity::find()
         .join(
             JoinType::InnerJoin,
@@ -207,33 +223,37 @@ pub async fn semantic_anchored_ranking(
         .all(main_db)
         .await?;
 
-    let mut items: Vec<(u32, Vec<f32>)> = Vec::with_capacity(candidate_rows.len());
-    for (file_id, embedding_dim, embedding_blob) in candidate_rows {
-        let Ok(embedding) = unpack_f32_blob(
-            &embedding_blob,
-            Some(usize::try_from(embedding_dim).unwrap_or(0)),
-        ) else {
-            continue;
-        };
-        if embedding.len() != seed_dim {
-            continue;
+    tokio::task::spawn_blocking(move || {
+        let mut items: Vec<(u32, Vec<f32>)> = Vec::with_capacity(candidate_rows.len());
+        for (file_id, embedding_dim, embedding_blob) in candidate_rows {
+            let Ok(embedding) = unpack_f32_blob(
+                &embedding_blob,
+                Some(usize::try_from(embedding_dim).unwrap_or(0)),
+            ) else {
+                continue;
+            };
+            if embedding.len() != seed_dim {
+                continue;
+            }
+            if let Ok(id) = u32::try_from(file_id) {
+                items.push((id, embedding));
+            }
         }
-        if let Ok(id) = u32::try_from(file_id) {
-            items.push((id, embedding));
+
+        let knn = CalibratedKnn::new_with_dim(seed_dim, items);
+        if knn.is_empty() {
+            return None;
         }
-    }
 
-    let knn = CalibratedKnn::new_with_dim(seed_dim, items);
-    if knn.is_empty() {
-        return Ok(None);
-    }
-
-    let ranked = knn
-        .nearest(&anchor, knn.len())
-        .into_iter()
-        .map(|(id, _)| id as i32)
-        .collect();
-    Ok(Some(ranked))
+        let ranked = knn
+            .nearest(&anchor, knn.len())
+            .into_iter()
+            .map(|(id, _)| id as i32)
+            .collect();
+        Some(ranked)
+    })
+    .await
+    .context("Roaming k-NN ranking worker panicked")
 }
 
 /// Compute an anchored legacy 61-D Acoustic ranking over all vectors in `recommend_db`.

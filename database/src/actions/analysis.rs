@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use analysis::analysis::{NormalizedAnalysisResult, analyze_audio, normalize_analysis_result};
 use uuid::Uuid;
 
-use crate::actions::file::hash_file;
+use crate::actions::file::run_with_verified_content;
 use crate::actions::semantic_tone::persist_semantic_tone_from_normalized;
 use crate::actions::utils::ParallelMediaFilesResult as BatchResult;
 use crate::entities::{media_analysis, media_files};
@@ -175,35 +175,27 @@ fn analysis_file(
     };
 
     // The file row can be older than the bytes at the path. Only analyze the
-    // content the row describes, as fingerprint computation does.
-    if hash_file(fsio, &file_path)? != expected {
+    // content the row describes, using the shared snapshot + hash guard.
+    let Some(analysis_result) = run_with_verified_content(fsio, &file_path, &expected, || {
+        analyze_audio(
+            fsio,
+            file_path.to_str().expect("Unable to convert file path"),
+            1024, // Example window size
+            512,  // Example overlap size
+            cancel_token,
+        )
+    })?
+    else {
         info!(
-            "Discarding analysis for file {} because its source changed before analysis",
+            "Discarding analysis for file {} because its source changed before or during analysis",
             file.id
         );
         return Ok(None);
-    }
-
-    // Perform audio analysis
-    let analysis_result = analyze_audio(
-        fsio,
-        file_path.to_str().expect("Unable to convert file path"),
-        1024, // Example window size
-        512,  // Example overlap size
-        cancel_token,
-    )?;
+    };
 
     let Some(analysis_result) = analysis_result else {
         return Ok(None);
     };
-
-    if hash_file(fsio, &file_path)? != expected {
-        info!(
-            "Discarding analysis for file {} because its source changed during analysis",
-            file.id
-        );
-        return Ok(None);
-    }
 
     // Normalize the analysis result
     Ok(Some(normalize_analysis_result(&analysis_result)))
@@ -337,27 +329,29 @@ pub struct AggregatedAnalysisResult {
 
 impl From<AggregatedAnalysisResult> for [f32; 61] {
     fn from(val: AggregatedAnalysisResult) -> Self {
-        [
-            val.rms,
-            val.zcr,
-            val.energy,
-            val.spectral_centroid,
-            val.spectral_flatness,
-            val.spectral_slope,
-            val.spectral_rolloff,
-            val.spectral_spread,
-            val.spectral_skewness,
-            val.spectral_kurtosis,
-        ]
-        .iter()
-        .chain(&val.chroma)
-        .chain(&vec![val.perceptual_spread, val.perceptual_sharpness])
-        .chain(&val.perceptual_loudness)
-        .chain(&val.mfcc)
-        .map(|x| *x as f32)
-        .collect::<Vec<f32>>()
-        .try_into()
-        .expect("Expected a Vec of length 61")
+        let mut out = [0.0f32; 61];
+        out[0] = val.rms as f32;
+        out[1] = val.zcr as f32;
+        out[2] = val.energy as f32;
+        out[3] = val.spectral_centroid as f32;
+        out[4] = val.spectral_flatness as f32;
+        out[5] = val.spectral_slope as f32;
+        out[6] = val.spectral_rolloff as f32;
+        out[7] = val.spectral_spread as f32;
+        out[8] = val.spectral_skewness as f32;
+        out[9] = val.spectral_kurtosis as f32;
+        for (dst, src) in out[10..22].iter_mut().zip(val.chroma.iter()) {
+            *dst = *src as f32;
+        }
+        out[22] = val.perceptual_spread as f32;
+        out[23] = val.perceptual_sharpness as f32;
+        for (dst, src) in out[24..48].iter_mut().zip(val.perceptual_loudness.iter()) {
+            *dst = *src as f32;
+        }
+        for (dst, src) in out[48..61].iter_mut().zip(val.mfcc.iter()) {
+            *dst = *src as f32;
+        }
+        out
     }
 }
 
@@ -738,6 +732,7 @@ pub async fn get_percentile_analysis_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::file::hash_file;
     use crate::test_fixtures::fixtures::{audio_fixture, audio_fixture_at};
     use analysis::analysis::{AnalysisParameter, AnalysisResult, AudioStat};
     use migration::{Migrator, MigratorTrait};

@@ -20,9 +20,9 @@ use sea_orm::{
     TransactionTrait,
 };
 use semantic_tone::{
-    CURRENT_ANALYSIS_VERSION, CalibratedKnn, ChartFeatureInputs, ChartFeatureInputsV2,
-    SEMANTIC_TONE_CHANNELS, SemanticToneStudentModel, SemanticToneVocab, StudentPrediction,
-    TrackContext, assemble_semantic_tone_285, default_model, default_vocab,
+    BorrowedTrackContext, CURRENT_ANALYSIS_VERSION, CalibratedKnn, ChartFeatureInputs,
+    ChartFeatureInputsV2, SEMANTIC_TONE_CHANNELS, SemanticToneStudentModel, SemanticToneVocab,
+    StudentPrediction, TrackContext, assemble_semantic_tone_285, default_model, default_vocab,
     estimate_key_from_chroma, evaluate_dsl, is_finite_285, pack_f32_blob, parse_dsl,
     unpack_f32_blob,
 };
@@ -80,6 +80,20 @@ pub struct LoadedSemanticToneRecord {
 }
 
 impl LoadedSemanticToneRecord {
+    /// Borrow this persisted record as a zero-clone `BorrowedTrackContext` for DSL evaluation.
+    pub fn as_track_context(&self) -> BorrowedTrackContext<'_> {
+        BorrowedTrackContext {
+            tones: &self.tones,
+            bpm: self.bpm,
+            bpm_confidence: self.bpm_confidence,
+            feel_hz: self.feel_hz,
+            tags: &self.tags,
+            channel_scores: &self.channels,
+            embedding: Some(&self.embedding),
+            prototypes: None,
+        }
+    }
+
     /// Convert this persisted record into a `semantic_tone::TrackContext` for DSL evaluation.
     pub fn to_track_context(&self) -> TrackContext {
         let mut tones = self.tones.clone();
@@ -626,15 +640,18 @@ where
         }
 
         let predictions = tokio::task::spawn_blocking(move || {
-            work_items
-                .into_par_iter()
-                .map(
-                    |(file_id, content_hash, content_size, source_uuid, rune_61)| {
-                        let pred = predict_semantic_tone_from_rune_61(&rune_61, model, vocab)?;
-                        Ok((file_id, content_hash, content_size, source_uuid, pred))
-                    },
-                )
-                .collect::<Result<Vec<_>>>()
+            use crate::actions::utils::background_compute_pool;
+            background_compute_pool().install(|| {
+                work_items
+                    .into_par_iter()
+                    .map(
+                        |(file_id, content_hash, content_size, source_uuid, rune_61)| {
+                            let pred = predict_semantic_tone_from_rune_61(&rune_61, model, vocab)?;
+                            Ok((file_id, content_hash, content_size, source_uuid, pred))
+                        },
+                    )
+                    .collect::<Result<Vec<_>>>()
+            })
         })
         .await
         .context("Semantic Tone backfill worker panicked")??;
@@ -868,34 +885,39 @@ pub async fn load_current_semantic_tone_records(
         .all(main_db)
         .await?;
 
-    let mut out = Vec::with_capacity(models.len());
-    for model in models {
-        let Ok(embedding) = unpack_f32_blob(
-            &model.embedding_blob,
-            Some(usize::try_from(model.embedding_dim).unwrap_or(0)),
-        ) else {
-            continue;
-        };
-        let tones: HashMap<String, f64> =
-            serde_json::from_str(&model.tones_json).unwrap_or_default();
-        let channels: HashMap<String, f64> =
-            serde_json::from_str(&model.channels_json).unwrap_or_default();
-        let tags: HashMap<String, f64> = serde_json::from_str(&model.tags_json).unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(models.len());
+        for model in models {
+            let Ok(embedding) = unpack_f32_blob(
+                &model.embedding_blob,
+                Some(usize::try_from(model.embedding_dim).unwrap_or(0)),
+            ) else {
+                continue;
+            };
+            let tones: HashMap<String, f64> =
+                serde_json::from_str(&model.tones_json).unwrap_or_default();
+            let channels: HashMap<String, f64> =
+                serde_json::from_str(&model.channels_json).unwrap_or_default();
+            let tags: HashMap<String, f64> =
+                serde_json::from_str(&model.tags_json).unwrap_or_default();
 
-        out.push(LoadedSemanticToneRecord {
-            file_id: model.file_id,
-            model_sha256: model.model_sha256,
-            bpm: model.bpm,
-            bpm_confidence: model.bpm_confidence,
-            feel_hz: model.feel_hz,
-            key_id: model.key_id,
-            tones,
-            channels,
-            tags,
-            embedding,
-        });
-    }
-    Ok(out)
+            out.push(LoadedSemanticToneRecord {
+                file_id: model.file_id,
+                model_sha256: model.model_sha256,
+                bpm: model.bpm,
+                bpm_confidence: model.bpm_confidence,
+                feel_hz: model.feel_hz,
+                key_id: model.key_id,
+                tones,
+                channels,
+                tags,
+                embedding,
+            });
+        }
+        out
+    })
+    .await
+    .context("Semantic Tone unpack worker panicked")
 }
 
 /// Evaluate a Semantic Tone Tone+Operator DSL expression over all verified tracks, ranked descending.
@@ -907,17 +929,21 @@ pub async fn query_semantic_tone_dsl(
 ) -> Result<Vec<(i32, f64)>> {
     let ast = parse_dsl(dsl_expr).map_err(|e| anyhow::anyhow!("{e}"))?;
     let records = load_current_semantic_tone_records(main_db).await?;
-    let mut scored: Vec<(i32, f64)> = Vec::new();
-    for rec in records {
-        let ctx = rec.to_track_context();
-        let score = evaluate_dsl(&ast, &ctx).map_err(|e| anyhow::anyhow!("{e}"))?;
-        if score >= min_score {
-            scored.push((rec.file_id, score));
+    tokio::task::spawn_blocking(move || -> Result<Vec<(i32, f64)>> {
+        let mut scored: Vec<(i32, f64)> = Vec::new();
+        for rec in &records {
+            let ctx = rec.as_track_context();
+            let score = evaluate_dsl(&ast, &ctx).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if score >= min_score {
+                scored.push((rec.file_id, score));
+            }
         }
-    }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    scored.truncate(limit);
-    Ok(scored)
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.truncate(limit);
+        Ok(scored)
+    })
+    .await
+    .context("Semantic Tone DSL worker panicked")?
 }
 
 /// Run calibrated L2-normalized embedding k-NN for `seed_file_id` (ascending `file_id` ties),
@@ -971,26 +997,30 @@ pub async fn recommend_semantic_tone_knn(
         .all(main_db)
         .await?;
 
-    let mut items: Vec<(u32, Vec<f32>)> = Vec::with_capacity(rows.len());
-    for (file_id, embedding_dim, embedding_blob) in rows {
-        let Ok(embedding) = unpack_f32_blob(
-            &embedding_blob,
-            Some(usize::try_from(embedding_dim).unwrap_or(0)),
-        ) else {
-            continue;
-        };
-        if embedding.len() != seed_dim {
-            continue;
-        }
-        if let Ok(id) = u32::try_from(file_id) {
-            items.push((id, embedding));
-        }
-    }
-
-    let knn = CalibratedKnn::new_with_dim(seed_dim, items);
     let seed = u32::try_from(seed_file_id).context("Invalid seed_file_id")?;
-    knn.nearest_by_id(seed, k, exclude_self)
-        .context("Seed file_id has no current Semantic Tone analysis")
+    tokio::task::spawn_blocking(move || -> Result<Vec<(u32, f32)>> {
+        let mut items: Vec<(u32, Vec<f32>)> = Vec::with_capacity(rows.len());
+        for (file_id, embedding_dim, embedding_blob) in rows {
+            let Ok(embedding) = unpack_f32_blob(
+                &embedding_blob,
+                Some(usize::try_from(embedding_dim).unwrap_or(0)),
+            ) else {
+                continue;
+            };
+            if embedding.len() != seed_dim {
+                continue;
+            }
+            if let Ok(id) = u32::try_from(file_id) {
+                items.push((id, embedding));
+            }
+        }
+
+        let knn = CalibratedKnn::new_with_dim(seed_dim, items);
+        knn.nearest_by_id(seed, k, exclude_self)
+            .context("Seed file_id has no current Semantic Tone analysis")
+    })
+    .await
+    .context("Semantic Tone k-NN worker panicked")?
 }
 
 /// Count occurrences of each qualified semantic tag (`mood:*`, `genre:*`, `instrument:*`)
@@ -1010,31 +1040,35 @@ pub async fn list_semantic_tag_frequencies(
         .all(main_db)
         .await?;
 
-    let mut counts: HashMap<(String, String), u32> = HashMap::new();
-    for tags_json in tag_jsons {
-        let Ok(tags) = serde_json::from_str::<HashMap<String, f64>>(&tags_json) else {
-            continue;
-        };
-        for key in tags.keys() {
-            if let Some((kind, term)) = key.split_once(':')
-                && matches!(kind, "mood" | "genre" | "instrument")
-                && !term.is_empty()
-            {
-                *counts
-                    .entry((kind.to_owned(), term.to_owned()))
-                    .or_insert(0) += 1;
+    tokio::task::spawn_blocking(move || {
+        let mut counts: HashMap<(String, String), u32> = HashMap::new();
+        for tags_json in tag_jsons {
+            let Ok(tags) = serde_json::from_str::<HashMap<String, f64>>(&tags_json) else {
+                continue;
+            };
+            for key in tags.keys() {
+                if let Some((kind, term)) = key.split_once(':')
+                    && matches!(kind, "mood" | "genre" | "instrument")
+                    && !term.is_empty()
+                {
+                    *counts
+                        .entry((kind.to_owned(), term.to_owned()))
+                        .or_insert(0) += 1;
+                }
             }
         }
-    }
 
-    let mut out: Vec<(String, String, u32)> = counts
-        .into_iter()
-        .map(|((kind, term), count)| (kind, term, count))
-        .collect();
-    out.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    Ok(out)
+        let mut out: Vec<(String, String, u32)> = counts
+            .into_iter()
+            .map(|((kind, term), count)| (kind, term, count))
+            .collect();
+        out.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out
+    })
+    .await
+    .context("Semantic Tone tag frequency worker panicked")
 }

@@ -22,7 +22,8 @@ pub mod player;
 pub mod sync_settings;
 
 use database::actions::file::{
-    AudioAvailability, audio_availability, audio_origin, remote_content_ids,
+    AudioAvailability, AudioOrigin, audio_availability, get_files_by_ids, remote_content_ids,
+    resolve_files_access,
 };
 use std::{
     any::{Any, TypeId},
@@ -3145,7 +3146,7 @@ pub async fn inject_cover_art_map(
     .await?;
 
     // Get the base cover art paths
-    let raw_cover_art_map = bake_cover_art_by_media_files(fsio, main_db, files).await?;
+    let raw_cover_art_map = bake_cover_art_by_media_files(fsio, main_db, &files).await?;
 
     // Process cover art paths for this request's caller.
     let cover_art_map =
@@ -3237,89 +3238,80 @@ pub fn process_cover_art_path(
 pub async fn parse_media_files(
     fsio: &FsIo,
     db: &MainDbConnection,
+    node_id: &str,
+    library_id: &str,
+    media_summaries: Vec<MetadataSummary>,
+    lib_path: Arc<String>,
+) -> Result<Vec<MediaFile>> {
+    let ids: Vec<_> = media_summaries.iter().map(|file| file.id).collect();
+    let files = get_files_by_ids(db, &ids).await?;
+    parse_media_files_with_models(
+        fsio,
+        db,
+        node_id,
+        library_id,
+        &files,
+        media_summaries,
+        lib_path,
+    )
+    .await
+}
+
+pub async fn parse_media_files_with_models(
+    fsio: &FsIo,
+    db: &MainDbConnection,
     _node_id: &str,
     library_id: &str,
+    files: &[media_files::Model],
     media_summaries: Vec<MetadataSummary>,
     lib_path: Arc<String>,
 ) -> Result<Vec<MediaFile>> {
     use crate::messages::AudioAvailability as ApiState;
     use database::actions::file::AudioAvailability as LocalState;
 
-    let ids: Vec<_> = media_summaries.iter().map(|file| file.id).collect();
-    let availability = audio_availability(db, fsio, Path::new(&*lib_path), &ids).await?;
-    let remote_content = remote_content_ids(db, &ids).await?;
+    let access_map = resolve_files_access(db, fsio, Path::new(&*lib_path), files).await?;
     let mut media_files = Vec::with_capacity(media_summaries.len());
 
-    // Canonicalizing asks the library's storage, which blocks on a remote
-    // library, so batch all local tracks into a single off-runtime pass.
-    #[cfg(not(target_os = "android"))]
-    let mut canonical_local_paths = {
-        let root = PathBuf::from(lib_path.as_ref());
-        let local_targets: Vec<(usize, PathBuf)> = media_summaries
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| availability.get(&file.id).copied() == Some(LocalState::Local))
-            .map(|(idx, file)| (idx, root.join(&file.directory).join(&file.file_name)))
-            .collect();
-        let mut resolved = vec![None; media_summaries.len()];
-        if !local_targets.is_empty() {
-            let fsio = fsio.clone();
-            let batch = task::spawn_blocking(move || {
-                local_targets
-                    .into_iter()
-                    .map(|(idx, path)| (idx, fsio.canonicalize_path(&path).ok()))
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .context("media path task failed")?;
-            for (idx, path) in batch {
-                resolved[idx] = path;
-            }
-        }
-        resolved
-    };
-
-    for (idx, file) in media_summaries.into_iter().enumerate() {
-        let state = availability
-            .get(&file.id)
-            .copied()
+    for file in media_summaries {
+        let access = access_map.get(&file.id);
+        let state = access
+            .map(|entry| entry.availability)
             .unwrap_or(LocalState::Unavailable);
+        let has_remote_content = access.is_some_and(|entry| entry.has_remote_content);
 
         // On Android the path stays relative to the SAF tree root and is
         // opened through FsIo at playback time; canonicalizing it would
         // produce a /mnt/user/... path that is not directly readable.
         #[cfg(target_os = "android")]
         let (media_path, state) = {
-            let _ = (&lib_path, fsio, idx);
             if state == LocalState::Local {
                 (
                     Path::new(&file.directory).join(&file.file_name),
                     ApiState::Local,
                 )
             } else {
-                let state = ApiState::from_local(state, remote_content.contains(&file.id));
+                let state = ApiState::from_local(state, has_remote_content);
                 (PathBuf::new(), state)
             }
         };
 
         #[cfg(not(target_os = "android"))]
         let (media_path, state) = if state == LocalState::Local {
-            match canonical_local_paths[idx].take() {
+            match access.and_then(|entry| entry.local_path.clone()) {
                 Some(path) => (path, ApiState::Local),
                 None => (PathBuf::new(), ApiState::Unavailable),
             }
         } else {
-            let state = ApiState::from_local(state, remote_content.contains(&file.id));
+            let state = ApiState::from_local(state, has_remote_content);
             (PathBuf::new(), state)
         };
-        let origin = audio_origin(
-            if state == ApiState::Local {
-                LocalState::Local
-            } else {
-                LocalState::Unavailable
-            },
-            &file.directory,
-        );
+        let origin = if state == ApiState::Local {
+            access
+                .map(|entry| entry.origin)
+                .unwrap_or(AudioOrigin::Remote)
+        } else {
+            AudioOrigin::Remote
+        };
         let media_file = MediaFile {
             id: file.id,
             library_id: library_id.to_owned(),

@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [features]
 sync-crash-probe = []
 test-fixtures = ["dep:reqwest"]
+sql-debug = ["sea-orm/debug-print"]
 
 [dependencies]
 sync-orm = { path = "../sync-orm" }
@@ -19,7 +20,6 @@ sea-orm = { version = "2.0.4", features = [
     "sqlx-sqlite",
     "runtime-tokio-native-tls",
     "macros",
-    "debug-print",
 ] }
 sea-orm-migration = "2.0.4"
 serde = "1.0.219"

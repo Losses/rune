@@ -14181,8 +14181,7 @@ async fn assert_opendal_library_scan(service_kind: OpenDalServiceKind) -> Result
         remote_copy.content_hash = Set(Some("a".repeat(64)));
         remote_copy.content_size = Set(Some(1024));
         remote_copy.update(&*library.main_db).await?;
-        let mut summaries =
-            get_metadata_summary_by_files(&*library.main_db, tracks.clone()).await?;
+        let mut summaries = get_metadata_summary_by_files(&*library.main_db, &tracks).await?;
         summaries.sort_by(|left, right| left.file_name.cmp(&right.file_name));
         anyhow::ensure!(summaries.len() == 2, "expected two tracks");
         anyhow::ensure!(

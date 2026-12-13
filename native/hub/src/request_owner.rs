@@ -166,7 +166,7 @@ impl Implementation {
                 .await?;
                 let ids = files.iter().map(|file| file.id).collect::<Vec<_>>();
                 let paths =
-                    bake_cover_art_by_media_files(&library.fsio, &library.main_db, files).await?;
+                    bake_cover_art_by_media_files(&library.fsio, &library.main_db, &files).await?;
                 Ok((
                     playing,
                     ids.into_iter()

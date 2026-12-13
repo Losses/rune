@@ -25,6 +25,53 @@ pub async fn assign_computed_fingerprint(
     observed: &media_files::Model,
     computed: ComputedFingerprint,
 ) -> Result<()> {
+    use sea_orm::TransactionTrait;
+    let tx = db.begin().await?;
+    store.lock(&tx).await?;
+    let file = checked_file(&tx, observed).await?;
+    assign_computed_fingerprint_for_checked_file(&tx, store, file, computed).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Commit a batch of computed fingerprints in a single transaction, skipping
+/// any row whose source file disappeared or changed since observation.
+pub async fn assign_computed_fingerprints_batch(
+    db: &sea_orm::DatabaseConnection,
+    store: &crate::sync::SeaOrmSyncStore,
+    items: Vec<(media_files::Model, ComputedFingerprint)>,
+) -> Result<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    use sea_orm::TransactionTrait;
+    let tx = db.begin().await?;
+    store.lock(&tx).await?;
+    let mut committed = 0usize;
+    for (observed, computed) in items {
+        let file = match checked_file(&tx, &observed).await {
+            Ok(file) => file,
+            Err(error) => {
+                log::warn!(
+                    "skipping stale fingerprint for file {}: {error:#}",
+                    observed.id
+                );
+                continue;
+            }
+        };
+        assign_computed_fingerprint_for_checked_file(&tx, store, file, computed).await?;
+        committed += 1;
+    }
+    tx.commit().await?;
+    Ok(committed)
+}
+
+async fn assign_computed_fingerprint_for_checked_file(
+    tx: &DatabaseTransaction,
+    store: &crate::sync::SeaOrmSyncStore,
+    file: media_files::Model,
+    computed: ComputedFingerprint,
+) -> Result<()> {
     let ComputedFingerprint {
         algorithm,
         configuration,
@@ -33,10 +80,6 @@ pub async fn assign_computed_fingerprint(
         is_duplicated,
     } = computed;
     use crate::sync::model::ObjectKey;
-    use sea_orm::TransactionTrait;
-    let tx = db.begin().await?;
-    store.lock(&tx).await?;
-    let file = checked_file(&tx, observed).await?;
     let file_id = file.source_uuid.parse()?;
     let id = catalog_identity::fingerprint(
         file_id,
@@ -50,15 +93,15 @@ pub async fn assign_computed_fingerprint(
             id,
         };
         if store
-            .get_on(&tx, &key)
+            .get_on(tx, &key)
             .await?
             .is_some_and(|record| record.value.is_some())
         {
-            store.author_on(&tx, key, None).await?;
+            store.author_on(tx, key, None).await?;
         }
         let existing = media_file_fingerprint::Entity::find()
             .filter(media_file_fingerprint::Column::SourceUuid.eq(id.to_string()))
-            .one(&tx)
+            .one(tx)
             .await?;
         let mut row: media_file_fingerprint::ActiveModel =
             existing.map(Into::into).unwrap_or_default();
@@ -71,20 +114,19 @@ pub async fn assign_computed_fingerprint(
         row.algorithm = Set(Some(algorithm));
         row.configuration = Set(Some(configuration));
         row.format_version = Set(Some(format_version));
-        row.save(&tx).await?;
+        row.save(tx).await?;
         log::debug!("keeping oversized fingerprint local for {}", file.id);
-        tx.commit().await?;
         return Ok(());
     }
     if let Some(existing) = media_file_fingerprint::Entity::find()
         .filter(media_file_fingerprint::Column::SourceUuid.eq(id.to_string()))
-        .one(&tx)
+        .one(tx)
         .await?
         && existing.fingerprint.len() > MAX_PORTABLE_FINGERPRINT_BYTES
     {
         let mut update: media_file_fingerprint::ActiveModel = existing.into();
         update.fingerprint = Set(bytes.clone());
-        update.update(&tx).await?;
+        update.update(tx).await?;
     }
     let value = Some(Payload::Fingerprint(Fingerprint {
         file_id,
@@ -100,12 +142,11 @@ pub async fn assign_computed_fingerprint(
         collection: Collection::Fingerprints,
         id,
     };
-    let record = match store.get_on(&tx, &key).await? {
+    let record = match store.get_on(tx, &key).await? {
         Some(record) if record.value == value => record,
-        _ => store.author_on(&tx, key, value).await?,
+        _ => store.author_on(tx, key, value).await?,
     };
-    apply(&tx, &record.key, record.value.as_ref()).await?;
-    tx.commit().await?;
+    apply(tx, &record.key, record.value.as_ref()).await?;
     Ok(())
 }
 

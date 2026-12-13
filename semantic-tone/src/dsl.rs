@@ -17,6 +17,31 @@ impl fmt::Display for DslError {
 
 impl std::error::Error for DslError {}
 
+/// Read-only view of track features for zero-clone Semantic Tone DSL evaluation.
+pub trait TrackContextRef {
+    fn get_tone(&self, axis: &str) -> f64;
+    fn get_tag(&self, term: &str, kind: Option<&str>) -> f64;
+    fn get_channel_score(&self, key: &str) -> Option<f64>;
+    fn embedding(&self) -> Option<&[f32]>;
+    fn prototype(&self, target: &str) -> Option<&[f32]>;
+}
+
+fn lookup_tag(tags: &HashMap<String, f64>, term: &str, kind: Option<&str>) -> f64 {
+    let t = term.to_lowercase();
+    if let Some(k) = kind {
+        let qualified = format!("{}:{t}", k.to_lowercase());
+        return tags.get(&qualified).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    }
+    let mut best = tags.get(&t).copied().unwrap_or(0.0);
+    for prefix in ["mood", "genre", "instrument"] {
+        let qualified = format!("{prefix}:{t}");
+        if let Some(&v) = tags.get(&qualified) {
+            best = best.max(v);
+        }
+    }
+    best.clamp(0.0, 1.0)
+}
+
 /// Track evaluation context for Semantic Tone DSL expressions.
 #[derive(Debug, Clone, Default)]
 pub struct TrackContext {
@@ -33,24 +58,71 @@ impl TrackContext {
     }
 
     pub fn get_tag(&self, term: &str, kind: Option<&str>) -> f64 {
-        let t = term.to_lowercase();
-        if let Some(k) = kind {
-            let qualified = format!("{}:{t}", k.to_lowercase());
-            return self
-                .tags
-                .get(&qualified)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
+        lookup_tag(&self.tags, term, kind)
+    }
+}
+
+impl TrackContextRef for TrackContext {
+    fn get_tone(&self, axis: &str) -> f64 {
+        TrackContext::get_tone(self, axis)
+    }
+
+    fn get_tag(&self, term: &str, kind: Option<&str>) -> f64 {
+        TrackContext::get_tag(self, term, kind)
+    }
+
+    fn get_channel_score(&self, key: &str) -> Option<f64> {
+        self.channel_scores.get(key).copied()
+    }
+
+    fn embedding(&self) -> Option<&[f32]> {
+        self.embedding.as_deref()
+    }
+
+    fn prototype(&self, target: &str) -> Option<&[f32]> {
+        self.prototypes.get(target).map(Vec::as_slice)
+    }
+}
+
+/// Zero-clone borrowed evaluation context for Semantic Tone DSL expressions.
+#[derive(Debug, Clone, Copy)]
+pub struct BorrowedTrackContext<'a> {
+    pub tones: &'a HashMap<String, f64>,
+    pub bpm: f64,
+    pub bpm_confidence: f64,
+    pub feel_hz: f64,
+    pub tags: &'a HashMap<String, f64>,
+    pub channel_scores: &'a HashMap<String, f64>,
+    pub embedding: Option<&'a [f32]>,
+    pub prototypes: Option<&'a HashMap<String, Vec<f32>>>,
+}
+
+impl TrackContextRef for BorrowedTrackContext<'_> {
+    fn get_tone(&self, axis: &str) -> f64 {
+        let lower = axis.to_lowercase();
+        match lower.as_str() {
+            "bpm" => self.bpm,
+            "bpm_confidence" => self.bpm_confidence,
+            "feel_hz" => self.feel_hz,
+            _ => self.tones.get(&lower).copied().unwrap_or(0.0),
         }
-        let mut best = self.tags.get(&t).copied().unwrap_or(0.0);
-        for prefix in ["mood", "genre", "instrument"] {
-            let qualified = format!("{prefix}:{t}");
-            if let Some(&v) = self.tags.get(&qualified) {
-                best = best.max(v);
-            }
-        }
-        best.clamp(0.0, 1.0)
+    }
+
+    fn get_tag(&self, term: &str, kind: Option<&str>) -> f64 {
+        lookup_tag(self.tags, term, kind)
+    }
+
+    fn get_channel_score(&self, key: &str) -> Option<f64> {
+        self.channel_scores.get(key).copied()
+    }
+
+    fn embedding(&self) -> Option<&[f32]> {
+        self.embedding
+    }
+
+    fn prototype(&self, target: &str) -> Option<&[f32]> {
+        self.prototypes
+            .and_then(|map| map.get(target).map(Vec::as_slice))
     }
 }
 
@@ -585,14 +657,14 @@ pub fn find_channel(ch_ref: &ChannelRef) -> Option<&'static SemanticToneChannelS
 // Evaluator
 // ---------------------------------------------------------------------------
 
-pub fn evaluate_dsl(expr: &Expr, ctx: &TrackContext) -> Result<f64, DslError> {
+pub fn evaluate_dsl<C: TrackContextRef + ?Sized>(expr: &Expr, ctx: &C) -> Result<f64, DslError> {
     let mut visiting = HashSet::new();
     eval_inner(expr, ctx, &mut visiting)
 }
 
-fn eval_inner(
+fn eval_inner<C: TrackContextRef + ?Sized>(
     expr: &Expr,
-    ctx: &TrackContext,
+    ctx: &C,
     visiting: &mut HashSet<String>,
 ) -> Result<f64, DslError> {
     let val = match expr {
@@ -626,7 +698,7 @@ fn eval_inner(
         }
         Expr::Channel(ch_ref) => {
             let key = ch_ref.to_key();
-            if let Some(&v) = ctx.channel_scores.get(&key) {
+            if let Some(v) = ctx.get_channel_score(&key) {
                 v
             } else if let Some(spec) = find_channel(ch_ref) {
                 let canonical = spec.slug.to_owned();
@@ -677,12 +749,15 @@ fn eval_inner(
     Ok(val.clamp(0.0, 1.0))
 }
 
-fn eval_sim(ctx: &TrackContext, target: &str, metric: &str) -> Result<f64, DslError> {
+fn eval_sim<C: TrackContextRef + ?Sized>(
+    ctx: &C,
+    target: &str,
+    metric: &str,
+) -> Result<f64, DslError> {
     let b = ctx
-        .prototypes
-        .get(target)
+        .prototype(target)
         .ok_or_else(|| DslError(format!("Missing SIM prototype: {target}")))?;
-    let Some(a) = ctx.embedding.as_ref() else {
+    let Some(a) = ctx.embedding() else {
         return Ok(0.0);
     };
     if a.len() != b.len() || a.is_empty() {
@@ -723,7 +798,9 @@ fn eval_sim(ctx: &TrackContext, target: &str, metric: &str) -> Result<f64, DslEr
 }
 
 /// Score all 13 Semantic Tone channels for `ctx`, keyed by canonical channel slug.
-pub fn score_all_channels(ctx: &TrackContext) -> Result<HashMap<&'static str, f64>, DslError> {
+pub fn score_all_channels<C: TrackContextRef + ?Sized>(
+    ctx: &C,
+) -> Result<HashMap<&'static str, f64>, DslError> {
     let mut scores = HashMap::with_capacity(SEMANTIC_TONE_CHANNELS.len());
     for ch in &SEMANTIC_TONE_CHANNELS {
         let expr = parse_dsl(ch.dsl)?;
@@ -888,5 +965,81 @@ mod tests {
 
         let sim_expr = parse_dsl("SIM(\"nonexistent_proto\")").unwrap();
         assert!(evaluate_dsl(&sim_expr, &ctx).is_err());
+    }
+
+    #[test]
+    fn borrowed_track_context_is_bit_identical_to_owned_track_context() {
+        let mut base_tones = HashMap::new();
+        base_tones.insert("energy".to_owned(), 0.73);
+        base_tones.insert("valence".to_owned(), 0.61);
+        base_tones.insert("brightness".to_owned(), 0.54);
+        base_tones.insert("danceability".to_owned(), 0.82);
+        base_tones.insert("calmness".to_owned(), 0.27);
+        base_tones.insert("intensity".to_owned(), 0.68);
+        base_tones.insert("acousticness".to_owned(), 0.31);
+        base_tones.insert("percussiveness".to_owned(), 0.77);
+        base_tones.insert("harmonic_complexity".to_owned(), 0.48);
+        base_tones.insert("vocal_presence".to_owned(), 0.65);
+        base_tones.insert("dynamic_range".to_owned(), 0.59);
+        base_tones.insert("feel".to_owned(), 0.71);
+        // Ensure scalar fields override any stale map entry identically.
+        base_tones.insert("bpm".to_owned(), 99.0);
+
+        let mut tags = HashMap::new();
+        tags.insert("mood:energetic".to_owned(), 0.88);
+        tags.insert("genre:electronic".to_owned(), 0.91);
+        tags.insert("instrument:synth".to_owned(), 0.64);
+
+        let mut channel_scores = HashMap::new();
+        channel_scores.insert("dance".to_owned(), 0.83);
+
+        let embedding = vec![0.5_f32, -0.25, 0.75, 0.125];
+        let mut prototypes = HashMap::new();
+        prototypes.insert("warm".to_owned(), vec![0.4_f32, 0.1, 0.8, 0.2]);
+
+        let mut owned_tones = base_tones.clone();
+        owned_tones.insert("bpm".to_owned(), 126.5);
+        owned_tones.insert("bpm_confidence".to_owned(), 0.92);
+        owned_tones.insert("feel_hz".to_owned(), 2.1);
+
+        let owned = TrackContext {
+            tones: owned_tones,
+            tags: tags.clone(),
+            channel_scores: channel_scores.clone(),
+            embedding: Some(embedding.clone()),
+            prototypes: prototypes.clone(),
+        };
+        let borrowed = BorrowedTrackContext {
+            tones: &base_tones,
+            bpm: 126.5,
+            bpm_confidence: 0.92,
+            feel_hz: 2.1,
+            tags: &tags,
+            channel_scores: &channel_scores,
+            embedding: Some(&embedding),
+            prototypes: Some(&prototypes),
+        };
+
+        let owned_channels = score_all_channels(&owned).unwrap();
+        let borrowed_channels = score_all_channels(&borrowed).unwrap();
+        for ch in &SEMANTIC_TONE_CHANNELS {
+            assert_eq!(
+                owned_channels[ch.slug].to_bits(),
+                borrowed_channels[ch.slug].to_bits(),
+                "channel {} diverged",
+                ch.slug
+            );
+        }
+
+        for expr_str in [
+            "AND(CHANNEL(\"dance\"), OR(TAG(\"energetic\", \"mood\"), TAG(\"electronic\")), NOT(RANGE(bpm, 60, 100, 10)))",
+            "WEIGHT(0.4: SIM(\"warm\", \"cosine\"), 0.3: SIM(\"warm\", \"l2\"), 0.3: GAUSS(feel_hz, 2.0, 0.5))",
+            "CHANNEL(\"morning\")",
+        ] {
+            let expr = parse_dsl(expr_str).unwrap();
+            let a = evaluate_dsl(&expr, &owned).unwrap();
+            let b = evaluate_dsl(&expr, &borrowed).unwrap();
+            assert_eq!(a.to_bits(), b.to_bits(), "expr {expr_str} diverged");
+        }
     }
 }

@@ -87,12 +87,12 @@ impl Signal for FetchArtistPageRequest {
         };
         let summaries = page.sections;
 
-        let files = summaries
+        let files: Vec<_> = summaries
             .iter()
             .flat_map(|summary| summary.cover_files.iter().cloned())
             .collect();
         let paths = process_cover_art_map(
-            bake_cover_art_by_media_files(&library.fsio, &library.main_db, files)
+            bake_cover_art_by_media_files(&library.fsio, &library.main_db, &files)
                 .await
                 .with_context(|| "Failed to bake the covers of an artist's page")?,
             library.library_id,

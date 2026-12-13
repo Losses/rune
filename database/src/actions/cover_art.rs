@@ -1,4 +1,4 @@
-use crate::actions::file::hash_file;
+use crate::actions::file::{get_files_by_ids, hash_file, run_with_verified_content};
 use crate::error::ExpectedError;
 use crate::sync::SeaOrmSyncStore;
 use crate::sync::accepted as crate_sync_accepted;
@@ -146,7 +146,7 @@ fn bake_cover_arts_to_temp_dir(
 
 /// Write `bytes` via a unique temp file in the same directory and rename it
 /// into place, so concurrent readers never observe a half-written cover file.
-fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp_path = path.with_file_name(format!(
         "{}.{}.tmp",
         path.file_name()
@@ -249,20 +249,24 @@ pub async fn bake_cover_art_by_cover_art_ids(
         return Ok(HashMap::new());
     }
 
-    let rows: Vec<CoverArtBakeMeta> = media_cover_art::Entity::find()
-        .select_only()
-        .columns([
-            media_cover_art::Column::Id,
-            media_cover_art::Column::SourceUuid,
-            media_cover_art::Column::ContentHash,
-            media_cover_art::Column::ContentSize,
-            media_cover_art::Column::LocalAvailable,
-        ])
-        .filter(media_cover_art::Column::Id.is_in(cover_art_ids))
-        .filter(media_cover_art::Column::LocalAvailable.eq(true))
-        .into_model::<CoverArtBakeMeta>()
-        .all(main_db)
-        .await?;
+    let mut rows: Vec<CoverArtBakeMeta> = Vec::new();
+    for chunk in cover_art_ids.chunks(500) {
+        let mut chunk_rows: Vec<CoverArtBakeMeta> = media_cover_art::Entity::find()
+            .select_only()
+            .columns([
+                media_cover_art::Column::Id,
+                media_cover_art::Column::SourceUuid,
+                media_cover_art::Column::ContentHash,
+                media_cover_art::Column::ContentSize,
+                media_cover_art::Column::LocalAvailable,
+            ])
+            .filter(media_cover_art::Column::Id.is_in(chunk.iter().copied()))
+            .filter(media_cover_art::Column::LocalAvailable.eq(true))
+            .into_model::<CoverArtBakeMeta>()
+            .all(main_db)
+            .await?;
+        rows.append(&mut chunk_rows);
+    }
 
     bake_cover_art_by_metadata(fsio, main_db, rows).await
 }
@@ -270,7 +274,7 @@ pub async fn bake_cover_art_by_cover_art_ids(
 pub async fn bake_cover_art_by_media_files(
     fsio: &FsIo,
     main_db: &DatabaseConnection,
-    files: Vec<media_files::Model>,
+    files: &[media_files::Model],
 ) -> Result<HashMap<i32, String>> {
     let ids: collections::BTreeSet<_> = files
         .iter()
@@ -304,7 +308,7 @@ pub async fn bake_cover_art_by_media_files(
         }
     }
     Ok(files
-        .into_iter()
+        .iter()
         .map(|file| {
             let path = file
                 .cover_art_uuid
@@ -322,12 +326,9 @@ pub async fn bake_cover_art_by_file_ids(
     main_db: &DatabaseConnection,
     file_ids: Vec<i32>,
 ) -> Result<HashMap<i32, String>> {
-    let files = media_files::Entity::find()
-        .filter(media_files::Column::Id.is_in(file_ids))
-        .all(main_db)
-        .await?;
+    let files = get_files_by_ids(main_db, &file_ids).await?;
 
-    bake_cover_art_by_media_files(fsio, main_db, files).await
+    bake_cover_art_by_media_files(fsio, main_db, &files).await
 }
 
 pub fn extract_cover_art_by_file_id(
@@ -399,29 +400,23 @@ where
                 let path = root.join(&file.directory).join(&file.file_name);
                 let expected = file_reference(&file);
                 let inspected = task::spawn_blocking(move || {
-                    let before = if expected.is_some() {
-                        file_version_snapshot(&fs, &path)
-                    } else {
-                        None
-                    };
-                    if let Some(expected) = &expected
-                        && hash_file(&fs, &path).ok().as_ref() != Some(expected)
-                    {
-                        return None;
-                    }
-                    let art = cover_art::extract_cover_art_binary_checked(&fs, Some(&root), &path);
                     if let Some(expected) = &expected {
-                        // The pre-extraction hash already proved the body matches the
-                        // indexed digest. An unchanged size and modification time across
-                        // the extraction means no new version landed, so a second full
-                        // read is only needed when that cheap proof is unavailable.
-                        let unchanged =
-                            before.is_some() && file_version_snapshot(&fs, &path) == before;
-                        if !unchanged && hash_file(&fs, &path).ok().as_ref() != Some(expected) {
-                            return None;
-                        }
+                        run_with_verified_content(&fs, &path, expected, || {
+                            Ok(cover_art::extract_cover_art_binary_checked(
+                                &fs,
+                                Some(&root),
+                                &path,
+                            ))
+                        })
+                        .ok()
+                        .flatten()
+                    } else {
+                        Some(cover_art::extract_cover_art_binary_checked(
+                            &fs,
+                            Some(&root),
+                            &path,
+                        ))
                     }
-                    Some(art)
                 })
                 .await?;
                 Ok::<_, anyhow::Error>((file, inspected))
@@ -700,16 +695,6 @@ fn file_reference(file: &media_files::Model) -> Option<BlobRef> {
         digest: digest.clone(),
         size: size.try_into().ok()?,
     })
-}
-
-/// Cheap (size, modification time) identity of a file, used to detect a new
-/// version landing during artwork inspection without re-reading the body.
-/// `None` when the backend cannot report both, so the caller falls back to a
-/// full re-hash rather than trusting an incomplete proof.
-fn file_version_snapshot(fsio: &FsIo, path: &Path) -> Option<(u64, u64)> {
-    let node = fsio.canonicalize(path).ok()?;
-    let modified = fsio.modified_time(path).ok()?;
-    Some((node.size, modified))
 }
 
 fn artwork_inspection_is_current(file: &media_files::Model) -> bool {
@@ -1911,7 +1896,7 @@ mod bake_cache_tests {
             content_size: None,
             source_uuid: "track-uuid-42".to_owned(),
         };
-        let by_files_hit = bake_cover_art_by_media_files(&fsio, &db, vec![dummy_file]).await?;
+        let by_files_hit = bake_cover_art_by_media_files(&fsio, &db, &[dummy_file]).await?;
         assert_eq!(by_files_hit.get(&42), Some(&expected_str));
 
         // Removing the cached file triggers a cache miss; restoring binary re-bakes it.

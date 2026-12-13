@@ -130,7 +130,7 @@ async fn build_track_collections(
     main_db: &MainDbConnection,
     tracks: Vec<media_files::Model>,
 ) -> Result<Vec<UnifiedCollection>> {
-    let metadata = get_metadata_summary_by_files(main_db, tracks).await?;
+    let metadata = get_metadata_summary_by_files(main_db, &tracks).await?;
     let all_ids: Vec<String> = metadata.iter().map(|x| x.id.to_string()).collect();
 
     Ok(metadata

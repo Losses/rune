@@ -229,7 +229,7 @@ async fn random_covers(
     )
     .await?;
     let ids: Vec<i32> = files.iter().map(|file| file.id).collect();
-    let paths = bake_cover_art_by_media_files(fsio, main_db, files).await?;
+    let paths = bake_cover_art_by_media_files(fsio, main_db, &files).await?;
     Ok(ids
         .iter()
         .filter_map(|id| paths.get(id))

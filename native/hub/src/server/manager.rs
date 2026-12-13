@@ -8598,7 +8598,7 @@ mod lifecycle_tests {
         );
         let summaries = get_metadata_summary_by_files(
             params.test_library().main_db.as_ref(),
-            vec![file.clone()],
+            std::slice::from_ref(&file),
         )
         .await?;
         let parsed = crate::utils::parse_media_files(

@@ -13,9 +13,10 @@ pub mod simd_kernels;
 pub mod vocab;
 
 pub use dsl::{
-    ChannelCategory, ChannelRef, DslError, Expr, MAX_DSL_DEPTH, RuneMixClause,
-    SEMANTIC_TONE_CHANNELS, SemanticToneChannelSpec, TrackContext, deserialize_mix_clauses,
-    evaluate_dsl, find_channel, parse_dsl, score_all_channels, serialize_mix_clauses,
+    BorrowedTrackContext, ChannelCategory, ChannelRef, DslError, Expr, MAX_DSL_DEPTH,
+    RuneMixClause, SEMANTIC_TONE_CHANNELS, SemanticToneChannelSpec, TrackContext, TrackContextRef,
+    deserialize_mix_clauses, evaluate_dsl, find_channel, parse_dsl, score_all_channels,
+    serialize_mix_clauses,
 };
 pub use features::{
     ChartFeatureInputs, ChartFeatureInputsV2, NormalizeMode, SEMANTIC_TONE_FEATURE_DIM,

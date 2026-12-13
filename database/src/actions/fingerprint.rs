@@ -1,12 +1,14 @@
 mod candidates;
 mod source;
 
-use crate::actions::file::hash_file;
+use crate::actions::file::run_with_verified_content;
+use crate::actions::utils::background_compute_concurrency;
 use crate::sync::model::{BlobRef, MAX_PORTABLE_FINGERPRINT_BYTES};
 use migration::catalog_identity;
 pub use source::{
-    ComputedFingerprint, SourceStatus, assign_computed_fingerprint, assign_duplicate_mark,
-    current_fingerprint, default_similarity_configuration, fingerprint_status, similarity_status,
+    ComputedFingerprint, SourceStatus, assign_computed_fingerprint,
+    assign_computed_fingerprints_batch, assign_duplicate_mark, current_fingerprint,
+    default_similarity_configuration, fingerprint_status, similarity_status,
     unavailable_fingerprints, unavailable_similarities,
 };
 use tokio::task;
@@ -40,7 +42,7 @@ fn compute_single_fingerprint(
     file: &media_files::Model,
     config: &Configuration,
     cancel_token: Option<CancellationToken>,
-) -> Result<(Vec<u32>, Duration)> {
+) -> Result<Option<(Vec<u32>, Duration)>> {
     let file_path = lib_path.join(&file.directory).join(&file.file_name);
 
     info!("Computing fingerprint for: {}", file.file_name);
@@ -62,17 +64,10 @@ fn compute_single_fingerprint(
         },
         _ => bail!("fingerprint source has no verified content identity"),
     };
-    anyhow::ensure!(
-        hash_file(fsio, &file_path)? == expected,
-        "fingerprint source changed before computation"
-    );
-    let result = calc_fingerprint(fsio, &file_path, config)
-        .with_context(|| format!("compute fingerprint for: {}", file_path.display()))?;
-    anyhow::ensure!(
-        hash_file(fsio, &file_path)? == expected,
-        "fingerprint source changed during computation"
-    );
-    Ok(result)
+    run_with_verified_content(fsio, &file_path, &expected, || {
+        calc_fingerprint(fsio, &file_path, config)
+            .with_context(|| format!("compute fingerprint for: {}", file_path.display()))
+    })
 }
 
 pub async fn has_fingerprint(main_db: &DatabaseConnection, file_id: i32) -> Result<bool> {
@@ -228,12 +223,18 @@ pub async fn compute_file_fingerprints<F>(
 where
     F: Fn(usize, usize) + Send + Sync + 'static,
 {
+    use futures::{StreamExt, stream};
+
     anyhow::ensure!(batch_size > 0, "batch size must be positive");
     let query = MediaFiles::find().filter(media_files::Column::LocalAvailable.eq(true));
     let total = query.clone().count(db).await? as usize;
+    let concurrency = background_compute_concurrency().min(batch_size);
     let mut cursor = 0;
     let mut processed = 0;
     loop {
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Ok(processed);
+        }
         let rows = query
             .clone()
             .filter(media_files::Column::Id.gt(cursor))
@@ -244,102 +245,69 @@ where
         if rows.is_empty() {
             break;
         }
+        cursor = rows.last().unwrap().id;
+
+        let existing = batch_current_fingerprints(db, &rows).await?;
+        let mut to_compute = Vec::with_capacity(rows.len());
         for file in rows {
-            cursor = file.id;
             if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 return Ok(processed);
             }
-            if let Some(current) = current_fingerprint(db, &file).await?
-                && fingerprint_status(&current, &file) == SourceStatus::Verified
+            if let Some(current) = existing.get(&file.source_uuid)
+                && fingerprint_status(current, &file) == SourceStatus::Verified
             {
                 processed += 1;
                 progress(processed, total);
                 continue;
             }
-            let path_for_hash = root.join(&file.directory).join(&file.file_name);
-            let expected = match (&file.content_hash, file.content_size) {
-                (Some(hash), Some(size)) if size >= 0 => BlobRef {
-                    digest: hash.clone(),
-                    size: size as u64,
-                },
-                _ => {
-                    log::warn!("fingerprint source identity unavailable: {}", file.id);
-                    processed += 1;
-                    progress(processed, total);
-                    continue;
-                }
-            };
-            let pre_hash = {
-                let fs = fsio.clone();
-                let hash_path = path_for_hash.clone();
-                task::spawn_blocking(move || hash_file(fs.as_ref(), &hash_path).ok())
-                    .await
-                    .ok()
-                    .flatten()
-            };
-            if pre_hash.as_ref() != Some(&expected) {
-                log::warn!(
-                    "fingerprint source content changed before computation: {}",
-                    file.id
-                );
+            let has_identity = matches!(
+                (&file.content_hash, file.content_size),
+                (Some(_), Some(size)) if size >= 0
+            );
+            if !has_identity {
+                log::warn!("fingerprint source identity unavailable: {}", file.id);
                 processed += 1;
                 progress(processed, total);
                 continue;
             }
+            to_compute.push(file);
+        }
+
+        let mut work = stream::iter(to_compute.into_iter().map(|file| {
             let fs = fsio.clone();
             let path = root.to_path_buf();
-            let observed = file.clone();
             let token = cancel.clone();
-            let result = task::spawn_blocking(move || {
-                compute_single_fingerprint(
-                    fs.as_ref(),
-                    &path,
-                    &observed,
-                    &Configuration::default(),
-                    token,
-                )
-            })
-            .await;
-            let result = match result {
-                Ok(result) => result,
-                Err(error) => {
-                    log::warn!(
-                        "Fingerprint computation failed for {}: {error}",
-                        file.file_name
-                    );
-                    processed += 1;
-                    progress(processed, total);
-                    continue;
+            async move {
+                if token.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    return (file, None);
                 }
+                let observed = file.clone();
+                let res = task::spawn_blocking(move || {
+                    compute_single_fingerprint(
+                        fs.as_ref(),
+                        &path,
+                        &observed,
+                        &Configuration::default(),
+                        token,
+                    )
+                })
+                .await;
+                (file, Some(res))
+            }
+        }))
+        .buffer_unordered(concurrency);
+
+        let mut computed_batch: Vec<(media_files::Model, ComputedFingerprint)> = Vec::new();
+        while let Some((file, outcome)) = work.next().await {
+            let Some(result) = outcome else {
+                continue;
             };
             match result {
-                Ok((fingerprint, _)) => {
-                    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                        return Ok(processed);
-                    }
-                    let post_hash = {
-                        let fs = fsio.clone();
-                        let hash_path = path_for_hash.clone();
-                        task::spawn_blocking(move || hash_file(fs.as_ref(), &hash_path).ok())
-                            .await
-                            .ok()
-                            .flatten()
-                    };
-                    if post_hash.as_ref() != Some(&expected) {
-                        log::warn!(
-                            "fingerprint source content changed during computation: {}",
-                            file.id
-                        );
-                        processed += 1;
-                        progress(processed, total);
-                        continue;
-                    }
+                Ok(Ok(Some((fingerprint, _)))) => {
                     let bytes: Vec<u8> =
                         fingerprint.into_iter().flat_map(u32::to_le_bytes).collect();
-                    if let Err(error) = assign_computed_fingerprint(
-                        db,
-                        store,
-                        &file,
+                    computed_batch.push((
+                        file,
                         ComputedFingerprint {
                             algorithm: "chromaprint".into(),
                             configuration: "rusty-chromaprint-0.3.0/default".into(),
@@ -347,19 +315,44 @@ where
                             bytes,
                             is_duplicated: 0,
                         },
-                    )
-                    .await
-                    {
-                        return Err(error)
-                            .with_context(|| format!("assign fingerprint for {}", file.file_name));
-                    }
+                    ));
+                }
+                Ok(Ok(None)) => {
+                    log::warn!(
+                        "fingerprint source content changed before or during computation: {}",
+                        file.id
+                    );
+                    processed += 1;
+                    progress(processed, total);
+                }
+                Ok(Err(error)) => {
+                    log::warn!("Fingerprint computation failed for {}: {error:#}", file.id);
+                    processed += 1;
+                    progress(processed, total);
                 }
                 Err(error) => {
-                    log::warn!("Fingerprint computation failed for {}: {error:#}", file.id)
+                    log::warn!(
+                        "Fingerprint computation failed for {}: {error}",
+                        file.file_name
+                    );
+                    processed += 1;
+                    progress(processed, total);
                 }
             }
+        }
+
+        // Commit work already completed in this chunk in one transaction before reporting progress.
+        let committed_count = computed_batch.len();
+        assign_computed_fingerprints_batch(db, store, computed_batch)
+            .await
+            .context("assign computed fingerprints batch")?;
+        for _ in 0..committed_count {
             processed += 1;
             progress(processed, total);
+        }
+
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Ok(processed);
         }
     }
     Ok(processed)

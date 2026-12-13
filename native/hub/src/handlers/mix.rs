@@ -19,7 +19,8 @@ use super::playback::queue_file_ids;
 use crate::library_pool::LibraryHandle;
 use crate::node::NodeContext;
 use crate::utils::{
-    GlobalParams, ParamsExtractor, parse_media_files, process_cover_art_map, require_library,
+    GlobalParams, ParamsExtractor, parse_media_files_with_models, process_cover_art_map,
+    require_library,
 };
 use crate::{Session, Signal, messages::*};
 
@@ -336,21 +337,22 @@ impl Signal for MixQueryRequest {
         .with_context(|| "Unable to query mix media files")?;
 
         let media_summaries =
-            get_metadata_summary_by_files(library.main_db.as_ref(), media_entries.clone())
+            get_metadata_summary_by_files(library.main_db.as_ref(), &media_entries)
                 .await
                 .with_context(|| "Failed to get media summaries")?;
 
-        let files = parse_media_files(
+        let files = parse_media_files_with_models(
             &library.fsio,
             &library.main_db,
             &node_id,
             &library.library_id.to_string(),
+            &media_entries,
             media_summaries,
             lib_path,
         )
         .await?;
         let cover_art_map = if request.bake_cover_arts {
-            bake_cover_art_by_media_files(&library.fsio, &library.main_db, media_entries).await?
+            bake_cover_art_by_media_files(&library.fsio, &library.main_db, &media_entries).await?
         } else {
             HashMap::new()
         };

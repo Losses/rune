@@ -101,31 +101,34 @@ pub(super) fn duplicate_groups(
         if cancelled() {
             return Ok(None);
         }
-        let matches = chunk
-            .par_iter()
-            .map_init(
-                || Counts::new(distinct.len()),
-                |counts, &first| -> Result<Vec<(usize, usize)>> {
-                    let mut matches = Vec::new();
-                    // After a cancellation the remaining work of the chunk is skipped, and the
-                    // chunk then reports it.
-                    let Some(candidates) =
-                        index.candidates(first, &distinct, threshold, minimum, counts, cancelled)
-                    else {
-                        return Ok(matches);
-                    };
-                    for second in candidates {
-                        if cancelled() {
-                            break;
+        use crate::actions::utils::background_compute_pool;
+        let matches = background_compute_pool().install(|| {
+            chunk
+                .par_iter()
+                .map_init(
+                    || Counts::new(distinct.len()),
+                    |counts, &first| -> Result<Vec<(usize, usize)>> {
+                        let mut matches = Vec::new();
+                        // After a cancellation the remaining work of the chunk is skipped, and the
+                        // chunk then reports it.
+                        let Some(candidates) = index
+                            .candidates(first, &distinct, threshold, minimum, counts, cancelled)
+                        else {
+                            return Ok(matches);
+                        };
+                        for second in candidates {
+                            if cancelled() {
+                                break;
+                            }
+                            if similarity(distinct[first], distinct[second], config)? >= threshold {
+                                matches.push((first, second));
+                            }
                         }
-                        if similarity(distinct[first], distinct[second], config)? >= threshold {
-                            matches.push((first, second));
-                        }
-                    }
-                    Ok(matches)
-                },
-            )
-            .collect::<Result<Vec<_>>>()?;
+                        Ok(matches)
+                    },
+                )
+                .collect::<Result<Vec<_>>>()
+        })?;
         for (first, second) in matches.into_iter().flatten() {
             groups.join(copies[first][0], copies[second][0]);
         }

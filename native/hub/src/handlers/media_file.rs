@@ -1,6 +1,6 @@
 use crate::messages as crate_messages;
 use crate::request_error::ExpectedRequestError;
-use database::actions::file::{AudioAvailability, audio_availability, remote_content_ids};
+use database::actions::file::{AudioAvailability, resolve_files_access};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow};
 
 use ::database::actions::{
-    cover_art::{bake_cover_art_by_file_ids, bake_cover_art_by_media_files},
+    cover_art::bake_cover_art_by_media_files,
     file::{get_files_by_ids, get_media_files, get_media_files_count, list_files},
     metadata::{get_metadata_summary_by_files, get_parsed_file_by_id},
 };
@@ -18,7 +18,8 @@ use crate::{
     library_pool::LibraryHandle,
     messages::*,
     utils::{
-        GlobalParams, ParamsExtractor, parse_media_files, process_cover_art_map, require_library,
+        GlobalParams, ParamsExtractor, parse_media_files, parse_media_files_with_models,
+        process_cover_art_map, require_library,
     },
 };
 
@@ -60,24 +61,25 @@ impl Signal for FetchMediaFilesRequest {
         .await?;
 
         let cover_art_map = if request.bake_cover_arts {
-            bake_cover_art_by_media_files(fsio, main_db, media_entries.clone()).await?
+            bake_cover_art_by_media_files(fsio, main_db, &media_entries).await?
         } else {
             HashMap::new()
         };
         let cover_art_map =
             process_cover_art_map(cover_art_map, library.library_id, session.as_ref());
 
-        let media_summaries = get_metadata_summary_by_files(main_db.as_ref(), media_entries)
+        let media_summaries = get_metadata_summary_by_files(main_db.as_ref(), &media_entries)
             .await
             .with_context(|| {
                 format!("Failed to fetch media list, page: {cursor}, size: {page_size}")
             })?;
 
-        let media_files = parse_media_files(
+        let media_files = parse_media_files_with_models(
             fsio,
             main_db,
             &node_id,
             &library.library_id.to_string(),
+            &media_entries,
             media_summaries,
             Arc::new(media_root.clone()),
         )
@@ -118,15 +120,16 @@ impl Signal for FetchMediaFileByIdsRequest {
             .await
             .with_context(|| format!("Failed to get media summaries for id: {:?}", request.ids))?;
 
-        let media_summaries = get_metadata_summary_by_files(main_db.as_ref(), media_entries)
+        let media_summaries = get_metadata_summary_by_files(main_db.as_ref(), &media_entries)
             .await
             .with_context(|| "Unable to get media summaries")?;
 
-        let items = parse_media_files(
+        let items = parse_media_files_with_models(
             fsio,
             main_db,
             &node_id,
             &library.library_id.to_string(),
+            &media_entries,
             media_summaries,
             Arc::new(media_root.clone()),
         )
@@ -134,7 +137,7 @@ impl Signal for FetchMediaFileByIdsRequest {
         .with_context(|| "Failed to parse media summaries")?;
 
         let cover_art_map = if request.bake_cover_arts {
-            bake_cover_art_by_file_ids(fsio, main_db, request.ids.clone()).await?
+            bake_cover_art_by_media_files(fsio, main_db, &media_entries).await?
         } else {
             HashMap::new()
         };
@@ -247,41 +250,33 @@ impl Signal for SearchMediaFileSummaryRequest {
         .await
         .with_context(|| "Failed to search media file summary")?;
 
-        let media_summaries = get_metadata_summary_by_files(main_db.as_ref(), items)
+        let media_summaries = get_metadata_summary_by_files(main_db.as_ref(), &items)
             .await
             .with_context(|| "Failed to get media summaries")?;
 
-        let states = audio_availability(
-            &**main_db,
-            fsio,
-            Path::new(media_root),
-            &media_summaries.iter().map(|row| row.id).collect::<Vec<_>>(),
-        )
-        .await?;
-        let remote_content = remote_content_ids(
-            main_db,
-            &media_summaries.iter().map(|row| row.id).collect::<Vec<_>>(),
-        )
-        .await?;
+        let access_map =
+            resolve_files_access(&**main_db, fsio, Path::new(media_root), &items).await?;
         Ok(Some(SearchMediaFileSummaryResponse {
             call_id: None,
             result: media_summaries
                 .into_iter()
-                .map(|x| MediaFileSummary {
-                    id: x.id,
-                    name: if x.title.is_empty() {
-                        x.file_name
-                    } else {
-                        x.title
-                    },
-                    cover_art_id: x.cover_art_id,
-                    audio_availability: crate_messages::AudioAvailability::from_local(
-                        states
-                            .get(&x.id)
-                            .copied()
-                            .unwrap_or(AudioAvailability::Unavailable),
-                        remote_content.contains(&x.id),
-                    ),
+                .map(|x| {
+                    let access = access_map.get(&x.id);
+                    MediaFileSummary {
+                        id: x.id,
+                        name: if x.title.is_empty() {
+                            x.file_name
+                        } else {
+                            x.title
+                        },
+                        cover_art_id: x.cover_art_id,
+                        audio_availability: crate_messages::AudioAvailability::from_local(
+                            access
+                                .map(|entry| entry.availability)
+                                .unwrap_or(AudioAvailability::Unavailable),
+                            access.is_some_and(|entry| entry.has_remote_content),
+                        ),
+                    }
                 })
                 .collect(),
         }))

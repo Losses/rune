@@ -35,7 +35,7 @@ pub struct CoverArt {
 
 fn thumbnail_rgb_16(img: &DynamicImage) -> Vec<u8> {
     // Resize the image to 16x16 pixels
-    let resized = img.resize_exact(16, 16, FilterType::Lanczos3);
+    let resized = img.resize_exact(16, 16, FilterType::Triangle);
 
     // Create a new RGB image buffer
     let mut rgb_image = ImageBuffer::new(16, 16);

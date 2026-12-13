@@ -7,16 +7,17 @@ mod content;
 mod integrity;
 
 pub use access::{
-    AudioAvailability, AudioOrigin, audio_availability, audio_origin, is_materialized,
-    materialized_path, remote_required_ids, resolve_local_id,
+    AudioAvailability, AudioOrigin, ResolvedFileAccess, audio_availability, audio_origin,
+    is_materialized, materialized_path, remote_required_ids, resolve_files_access,
+    resolve_local_id,
 };
-pub(crate) use content::canonical_download_path;
 pub(super) use content::index_cached_download;
 pub use content::{
     MANAGED_AUDIO_DIRECTORY, MAX_BLOB_BYTES, attach_download, blob_path, blob_path_for_track,
     cached_blob_path, catalog_track, hash_file, is_managed_directory, local_audio_path,
     remote_content_ids, validate_digest, validate_extension,
 };
+pub(crate) use content::{canonical_download_path, run_with_verified_content};
 pub use integrity::{ManagedAudioVerifier, VerificationStep};
 
 use sea_orm::ExprTrait;
@@ -43,14 +44,24 @@ use migration::{Func, SimpleExpr};
 
 use crate::entities::media_files;
 
+const FILE_QUERY_CHUNK_SIZE: usize = 500;
+
 pub async fn get_files_by_ids(
     db: &DatabaseConnection,
     ids: &[i32],
 ) -> Result<Vec<media_files::Model>, DbErr> {
-    media_files::Entity::find()
-        .filter(media_files::Column::Id.is_in(ids.to_vec()))
-        .all(db)
-        .await
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(FILE_QUERY_CHUNK_SIZE) {
+        let mut batch = media_files::Entity::find()
+            .filter(media_files::Column::Id.is_in(chunk.iter().copied()))
+            .all(db)
+            .await?;
+        files.append(&mut batch);
+    }
+    Ok(files)
 }
 
 /// Load the rows for stable file identities, keyed by identity.
@@ -58,18 +69,23 @@ pub async fn files_by_uuid(
     db: &DatabaseConnection,
     file_uuids: &[Uuid],
 ) -> Result<HashMap<Uuid, media_files::Model>> {
+    if file_uuids.is_empty() {
+        return Ok(HashMap::new());
+    }
     let identities = file_uuids.iter().map(Uuid::to_string).collect::<Vec<_>>();
-    Ok(media_files::Entity::find()
-        .filter(media_files::Column::SourceUuid.is_in(identities))
-        .all(db)
-        .await?
-        .into_iter()
-        .filter_map(|file| {
-            Uuid::parse_str(&file.source_uuid)
-                .ok()
-                .map(|uuid| (uuid, file))
-        })
-        .collect())
+    let mut map = HashMap::with_capacity(identities.len());
+    for chunk in identities.chunks(FILE_QUERY_CHUNK_SIZE) {
+        let rows = media_files::Entity::find()
+            .filter(media_files::Column::SourceUuid.is_in(chunk.iter().cloned()))
+            .all(db)
+            .await?;
+        for file in rows {
+            if let Ok(uuid) = Uuid::parse_str(&file.source_uuid) {
+                map.insert(uuid, file);
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// Resolve stable file identities to the row ids local to this database.

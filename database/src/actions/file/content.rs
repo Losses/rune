@@ -87,6 +87,41 @@ pub fn hash_file(fsio: &FsIo, path: &Path) -> Result<BlobRef> {
     })
 }
 
+/// Cheap (size, modification time) identity of a file, used to detect a new
+/// version landing during inspection or computation without re-reading the body.
+/// `None` when the backend cannot report both, so the caller falls back to a
+/// full re-hash rather than trusting an incomplete proof.
+pub(crate) fn file_version_snapshot(fsio: &FsIo, path: &Path) -> Option<(u64, u64)> {
+    let node = fsio.canonicalize(path).ok()?;
+    let modified = fsio.modified_time(path).ok()?;
+    Some((node.size, modified))
+}
+
+/// Execute `work` only while `path` matches `expected`.
+///
+/// Performs a single pre-work BLAKE3 hash after snapshotting `(size, mtime)`.
+/// If the snapshot is available and unchanged after `work`, skips the second
+/// full-file hash; otherwise falls back to re-hashing to confirm the bytes did
+/// not change mid-flight. Returns `Ok(None)` when pre- or post-verification
+/// fails.
+pub(crate) fn run_with_verified_content<T>(
+    fsio: &FsIo,
+    path: &Path,
+    expected: &BlobRef,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
+    let before = file_version_snapshot(fsio, path);
+    if hash_file(fsio, path)? != *expected {
+        return Ok(None);
+    }
+    let output = work()?;
+    let unchanged = before.is_some() && file_version_snapshot(fsio, path) == before;
+    if !unchanged && hash_file(fsio, path)? != *expected {
+        return Ok(None);
+    }
+    Ok(Some(output))
+}
+
 /// Return the local download path after validating all remote components.
 pub fn blob_path(fsio: &FsIo, root: &Path, digest: &str, extension: &str) -> Result<PathBuf> {
     validate_digest(digest)?;
@@ -481,6 +516,41 @@ mod tests {
             remote_content_ids(&db, &[1, 2, 3, 4, 5, 99]).await?,
             [1, 2].into_iter().collect()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn run_with_verified_content_guards_unchanged_and_modified_files() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let path = temp_dir.path().join("sample.bin");
+        std::fs::write(&path, b"original-audio-bytes")?;
+        let fsio = FsIo::new();
+        let expected = hash_file(&fsio, &path)?;
+
+        // Unchanged file succeeds and returns work output.
+        let unchanged = run_with_verified_content(&fsio, &path, &expected, || Ok(42usize))?;
+        assert_eq!(unchanged, Some(42));
+
+        // Mismatched pre-hash short-circuits without running work.
+        let wrong_expected = BlobRef {
+            digest: "0".repeat(64),
+            size: expected.size,
+        };
+        let mut ran = false;
+        let pre_mismatch = run_with_verified_content(&fsio, &path, &wrong_expected, || {
+            ran = true;
+            Ok(99usize)
+        })?;
+        assert_eq!(pre_mismatch, None);
+        assert!(!ran);
+
+        // File modified during work is discarded via post-verification fallback.
+        let mid_flight_modified = run_with_verified_content(&fsio, &path, &expected, || {
+            std::fs::write(&path, b"different-audio-bytes-after-start")?;
+            Ok(7usize)
+        })?;
+        assert_eq!(mid_flight_modified, None);
+
         Ok(())
     }
 }
