@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 import 'package:rinf/rinf.dart';
+import 'package:rune_gl_texture/rune_gl_texture.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/visualizer_scenes.dart';
@@ -26,6 +27,29 @@ import 'visualizer_loading_indicator.dart';
 import 'visualizer_render_size.dart';
 
 const int _engineTickFps = 60;
+
+/// Opt-in compile-time or runtime feature flag enabling the native OpenGL
+/// `FlTextureGL` visualizer backend on Linux for supported scenes (`growth`,
+/// `validation`). Keeps [ShaderGraphRenderer] as the untouched default until
+/// Milestone 3.
+const bool _kNativeGlCompileFlag = bool.fromEnvironment('RUNE_NATIVE_GL');
+
+bool _isNativeGlEnabled() {
+  if (!Platform.isLinux) return false;
+  if (_kNativeGlCompileFlag) return true;
+  return Platform.environment['RUNE_NATIVE_GL'] == '1';
+}
+
+String? _nativeGlSceneId(String? sceneId) {
+  if (sceneId == 'growth' || sceneId == 'validation') {
+    return sceneId;
+  }
+  final override = Platform.environment['RUNE_NATIVE_GL_SCENE'];
+  if (override == 'validation' || override == 'growth') {
+    return override;
+  }
+  return null;
+}
 
 /// Number of stable rendered frames required before clearing the startup crash
 /// recovery pending marker for the active scene.
@@ -269,6 +293,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   int _sceneGateGeneration = 0;
 
   VisualizerController get _controller => widget.controller;
+  bool get _isUsingNativeGl =>
+      _isNativeGlEnabled() &&
+      _latestFrame?.isCoverWall != true &&
+      _nativeGlSceneId(_preparedSceneId) != null;
   bool get _useWindowsWarmupGate =>
       widget.debugUseWindowsWarmupGate ?? Platform.isWindows;
   WindowsShaderWarmupProcess get _warmupProcess =>
@@ -326,20 +354,40 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       _latestSurfaceBytes = signal.binary.isNotEmpty ? signal.binary : null;
       final spec = SceneRegistry.byName(signal.message.sceneName);
       if (_preparedSceneId != spec.id) {
+        final prevNativeScene = _isNativeGlEnabled()
+            ? _nativeGlSceneId(_preparedSceneId)
+            : null;
         _preparedSceneId = spec.id;
+        final nextNativeScene = _isNativeGlEnabled()
+            ? _nativeGlSceneId(_preparedSceneId)
+            : null;
+        final usingNativeGl = nextNativeScene != null;
         final scenePath = 'builtin:${spec.displayName}';
         _preparedScenePath = scenePath;
         _stableFrameCount = 0;
         _sceneRendered = false;
         _problems.syncActiveScene(
           _renderer,
-          spec: spec,
+          spec: usingNativeGl ? null : spec,
           tier: _tierProvider.effectiveTier,
         );
         _scenes.markScenePending(scenePath);
-        unawaited(
-          _prepareSceneWhenReady(spec, tier: _tierProvider.effectiveTier),
-        );
+        if (usingNativeGl) {
+          _sleep.cancel();
+          if (_ticker.isActive) {
+            _ticker.stop();
+          }
+        } else {
+          unawaited(
+            _prepareSceneWhenReady(spec, tier: _tierProvider.effectiveTier),
+          );
+          if (_started && !_ticker.isActive && !_disposed) {
+            unawaited(_ticker.start());
+          }
+        }
+        if (prevNativeScene != nextNativeScene && mounted) {
+          setState(() {});
+        }
         // The viewport resolution depends on the scene (physical for Pixel
         // City, tier-scaled otherwise), so re-send it on a scene switch even
         // when the window size has not changed.
@@ -351,7 +399,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           );
         }
       }
-      if (_visible == true &&
+      if (!_isUsingNativeGl &&
+          _visible == true &&
           _viewportSize.width >= 2 &&
           _viewportSize.height >= 2) {
         _renderer.prefetchFrame(
@@ -388,6 +437,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   }
 
   void _clearToCoverWall() {
+    final wasUsingNativeGl = _isUsingNativeGl;
     _sceneGateGeneration += 1;
     _gatedSceneId = null;
     _sceneGateWaiting.value = false;
@@ -404,6 +454,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     );
     _renderer.clearVisualState();
     final changed =
+        wasUsingNativeGl ||
         _hasFrame.value ||
         _controller.previewImage.value != null ||
         _controller.frameTick.value != 0;
@@ -418,6 +469,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   void _onTick(Duration elapsed) {
     if (_disposed || !mounted) return;
     if (_visible == false) return;
+    if (_isUsingNativeGl) return;
     final frame = _latestFrame;
     if (frame == null) return;
 
@@ -567,24 +619,28 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       }
       if (_disposed) return;
       final defaultScene = SceneRegistry.defaultScene;
+      final defaultUsesNativeGl =
+          _isNativeGlEnabled() && _nativeGlSceneId(defaultScene.id) != null;
       _problems.syncActiveScene(
         _renderer,
-        spec: defaultScene,
+        spec: defaultUsesNativeGl ? null : defaultScene,
         tier: _tierProvider.effectiveTier,
       );
-      unawaited(
-        _prepareSceneWhenReady(
-          defaultScene,
-          tier: _tierProvider.effectiveTier,
-        ),
-      );
+      if (!defaultUsesNativeGl) {
+        unawaited(
+          _prepareSceneWhenReady(
+            defaultScene,
+            tier: _tierProvider.effectiveTier,
+          ),
+        );
+      }
       final request = StartVisualizerRequest(fps: _engineTickFps);
       if (widget.debugSendSignal != null) {
         widget.debugSendSignal!(request);
       } else {
         request.sendSignalToRust();
       }
-      if (!_ticker.isActive && !_disposed) {
+      if (!_isUsingNativeGl && !_ticker.isActive && !_disposed) {
         unawaited(_ticker.start());
       }
     } catch (e) {
@@ -741,6 +797,19 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   Widget _buildOutput() {
     if (_latestFrame?.isCoverWall == true) {
       return const SizedBox.expand();
+    }
+    if (_isNativeGlEnabled()) {
+      final nativeScene = _nativeGlSceneId(_preparedSceneId);
+      if (nativeScene != null) {
+        return ColoredBox(
+          key: const ValueKey('visualizer_native_gl'),
+          color: Colors.black,
+          child: RuneGlTextureView(
+            sceneId: nativeScene,
+            active: _visible != false,
+          ),
+        );
+      }
     }
     return ListenableBuilder(
       listenable: Listenable.merge([

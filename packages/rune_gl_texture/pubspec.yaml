@@ -1,0 +1,23 @@
+name: rune_gl_texture
+description: Native OpenGL texture plugin for Rune visualizer rendering via FlTextureGL.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ">=3.8.1 <4.0.0"
+  flutter: ">=3.24.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      linux:
+        pluginClass: RuneGlTexturePlugin

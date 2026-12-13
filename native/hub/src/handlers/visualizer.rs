@@ -143,6 +143,9 @@ impl Signal for StartVisualizerRequest {
             on_consumer_abandoned: Box::new(on_consumer_abandoned),
         };
         visualizer.set_frame_listener(Some(Arc::new(|snapshot| {
+            if visualizer_gl::state::has_active_renderers() {
+                visualizer_gl::state::publish_snapshot(Arc::new(snapshot.clone()));
+            }
             let (signal, surface_rgba) = VisualizerFrameSignal::from_snapshot(snapshot);
             signal.send_signal_to_dart(surface_rgba);
         })));
@@ -184,6 +187,7 @@ impl Signal for StopVisualizerRequest {
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
         visualizer.set_frame_listener(None);
         visualizer.set_covers_listener(None);
+        visualizer_gl::state::clear_snapshot();
         if let Some(input) = visualizer.stop() {
             tap.restore_consumer(input.consumer);
         }

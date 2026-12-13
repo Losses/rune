@@ -41,7 +41,7 @@ pub mod utils;
 pub mod visualizer;
 mod visualizer_log;
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{ffi::c_void, future::Future, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use log::{debug, error, info};
@@ -51,6 +51,25 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 pub use tokio;
 pub use utils::{RemoteEventDeclaration, RemoteEventScope, RinfRustSignal};
+pub use visualizer_gl::ffi::{
+    GetProcAddrFn, RuneGlRenderer, rune_gl_create, rune_gl_destroy, rune_gl_render,
+    rune_gl_set_scene,
+};
+
+#[repr(transparent)]
+struct KeepAlivePtr(*const c_void);
+
+// SAFETY: Static function pointers are immutable and safe to share across threads.
+unsafe impl Sync for KeepAlivePtr {}
+
+// Keep the C ABI entry points reachable so `cdylib` + thin LTO exports them from `libhub.so`.
+#[used]
+static RUNE_GL_FFI_KEEPALIVE: [KeepAlivePtr; 4] = [
+    KeepAlivePtr(rune_gl_create as *const c_void),
+    KeepAlivePtr(rune_gl_destroy as *const c_void),
+    KeepAlivePtr(rune_gl_set_scene as *const c_void),
+    KeepAlivePtr(rune_gl_render as *const c_void),
+];
 
 use ::scrobbling::manager::ScrobblingManager;
 

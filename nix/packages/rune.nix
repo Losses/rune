@@ -18,6 +18,7 @@
   libayatana-appindicator,
   gtk3,
   xorg,
+  libGL,
   vulkan-loader,
   rinf-cli,
   targetFlutterPlatform ? "linux",
@@ -169,6 +170,7 @@ flutter.buildFlutterApplication {
     gtk3
     xorg.libX11
     xorg.libXi
+    libGL
   ];
 
   # Flutter's graphics backend loads the Vulkan loader at run time, so it is not
