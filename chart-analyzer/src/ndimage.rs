@@ -23,7 +23,10 @@ pub fn reflect(i: isize, n: usize) -> usize {
 fn pad_reflect<T: Copy>(x: &[T], before: usize, after: usize, buf: &mut Vec<T>) {
     buf.clear();
     let n = x.len();
-    buf.extend((0..before + n + after).map(|k| x[reflect(k as isize - before as isize, n)]));
+    buf.reserve(before + n + after);
+    buf.extend((-(before as isize)..0).map(|i| x[reflect(i, n)]));
+    buf.extend_from_slice(x);
+    buf.extend((n..n + after).map(|i| x[reflect(i as isize, n)]));
 }
 
 /// `scipy.ndimage.maximum_filter1d(x, size)` into `out` (same length as `x`). `buf` is scratch.
@@ -48,6 +51,39 @@ pub fn maximum_filter1d<T: Copy + PartialOrd>(
     }
 }
 
+// The spectrogram's 17-sample window shifts only the keys between the outgoing
+// and incoming values. Both shift directions have fixed, vectorizable bounds.
+fn median17(padded: &[f32], out: &mut [f32]) {
+    // Flip the low 31 bits of negative numbers for signed integer comparisons
+    // in f32::total_cmp order. The same transform undoes itself.
+    fn flip(bits: i32) -> i32 {
+        if bits < 0 { bits ^ i32::MAX } else { bits }
+    }
+    let key = |v: f32| flip(v.to_bits() as i32);
+    let mut window: [i32; 17] = std::array::from_fn(|i| key(padded[i]));
+    window.sort_unstable();
+    out[0] = f32::from_bits(flip(window[8]) as u32);
+    for ((&old, &new), dst) in padded.iter().zip(&padded[17..]).zip(&mut out[1..]) {
+        let (old, new) = (key(old), key(new));
+        if old <= new {
+            for i in 0..16 {
+                if old <= window[i] && window[i] < new {
+                    window[i] = window[i + 1].min(new);
+                }
+            }
+            window[16] = window[16].max(new);
+        } else {
+            for i in (1..17).rev() {
+                if new < window[i] && window[i] <= old {
+                    window[i] = window[i - 1].max(new);
+                }
+            }
+            window[0] = window[0].min(new);
+        }
+        *dst = f32::from_bits(flip(window[8]) as u32);
+    }
+}
+
 /// `scipy.ndimage.median_filter(x, size)` along one line into `out` (same length as `x`): the
 /// middle value of the sorted window, which a sorted copy of it keeps up to date as the window
 /// slides. `buf` and `sorted` are scratch.
@@ -62,6 +98,9 @@ pub fn median_filter1d(
         return;
     }
     pad_reflect(x, size / 2, size - size / 2 - 1, buf);
+    if size == 17 {
+        return median17(buf, out);
+    }
     sorted.clear();
     sorted.extend_from_slice(&buf[..size]);
     sorted.sort_by(f32::total_cmp);
@@ -171,6 +210,19 @@ mod tests {
         let mut short = [0.0f32; 3];
         median_filter1d(&[1.0, 2.0, 3.0], 7, &mut buf, &mut sorted, &mut short);
         assert_eq!(short, [2.0, 2.0, 2.0]);
+    }
+
+    #[test]
+    fn median17_matches_sorting_each_reflected_window() {
+        let x = [4.0, 4.0, -3.0, -7.0, 0.0, -0.0, f32::NAN, -3.0, 1.0, -1.0].repeat(3);
+        let mut out = vec![0.0; x.len()];
+        median_filter1d(&x, 17, &mut Vec::new(), &mut Vec::new(), &mut out);
+        for (i, value) in out.iter().enumerate() {
+            let mut window: [f32; 17] =
+                std::array::from_fn(|j| x[reflect((i + j) as isize - 8, x.len())]);
+            window.sort_by(f32::total_cmp);
+            assert_eq!(value.to_bits(), window[8].to_bits(), "sample {i}");
+        }
     }
 
     #[test]
