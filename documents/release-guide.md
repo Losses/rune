@@ -104,7 +104,9 @@ Follow the established style in `assets/source/linux/rune.metainfo.xml` (refined
 
 1. **Write for end users, not developers**
    - Describe user-visible features, improvements, and bug fixes in plain, user-facing language.
-   - Do **not** disclose internal implementation details (such as internal algorithms, data structures, database schemas or migrations, worker threads, shader or rendering internals, SDK/framework version bumps, or compiler/build-only warnings).
+   - State **what** changed for the user, not **how** it is achieved. Do **not** explain technical or operational mechanisms—even in plain English—such as `by ...` clauses describing background preparation, caching, preloading, or internal workflows, and do **not** disclose internal implementation details (such as internal algorithms, data structures, database schemas or migrations, worker threads, shader or rendering internals, SDK/framework version bumps, or compiler/build-only warnings).
+     - **Prefer:** `Speed up visualizer startup on Windows.`
+     - **Avoid:** `Speed up visualizer startup on Windows by preparing scenes in the background and caching startup data across launches.`
 
 2. **Use only `[Features]`, `[Bugs]`, and `[Security]`**
    - Historically, `rune.metainfo.xml` uses `Features`, `Bugs`, and (when applicable) `Security`.
@@ -114,6 +116,9 @@ Follow the established style in `assets/source/linux/rune.metainfo.xml` (refined
    - Start each item with an imperative/base verb (e.g., `Add ...`, `Support ...`, `Fix ...`, `Accelerate ...`, `Replace ...`).
    - Do **not** use `Topic: description` prefixes.
    - Keep each bullet concise and focused on one coherent topic (or tightly related fixes in the same subsystem).
+   - Do **not** pad a feature with decorative sub-details or feature-enumeration lists (such as trailing `with ...` clauses listing visual elements or minor sub-components).
+     - **Prefer:** `Add the Endless Subway visualizer scene.`
+     - **Avoid:** `Add the Endless Subway visualizer scene with reactive lighting, pixel signage, shifting environments, and album artwork posters.`
 
 4. **PR and Contributor Attribution**
    - **Single PR**: append `by @<github_handle> in https://github.com/Losses/rune/pull/<number>.`
