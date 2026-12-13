@@ -441,6 +441,15 @@ struct GlResources {
     assets: HashMap<String, Texture>,
 }
 
+/// Output destination for the final render pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderDestination {
+    /// Render into an internal `GL_RGBA8` FBO and return its `GL_TEXTURE_2D` ID.
+    InternalTexture,
+    /// Render directly into the currently bound default framebuffer (`FBO 0`).
+    BoundSurface { flip_y: bool },
+}
+
 /// Multi-pass native OpenGL visualizer renderer.
 pub struct GlVisualizerRenderer {
     shader_dir: PathBuf,
@@ -478,6 +487,46 @@ impl GlVisualizerRenderer {
     /// # Safety
     /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context.
     pub unsafe fn render(&mut self, gl: &glow::Context, width: u32, height: u32) -> Result<u32> {
+        unsafe {
+            self.render_with_destination(gl, width, height, RenderDestination::InternalTexture)
+        }
+    }
+
+    /// Render the active scene at `width x height` directly into the currently
+    /// bound default framebuffer (`FBO 0`, e.g. an ANGLE D3D11 shared-handle
+    /// Pbuffer `EGLSurface`).
+    ///
+    /// When `flip_y` is `true`, the final pass flips `FlutterFragCoord().y` so
+    /// row 0 of the surface matches top-left display coordinates.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a bound target surface on `FBO 0`.
+    pub unsafe fn render_to_surface(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<()> {
+        unsafe {
+            self.render_with_destination(
+                gl,
+                width,
+                height,
+                RenderDestination::BoundSurface { flip_y },
+            )?;
+        }
+        Ok(())
+    }
+
+    unsafe fn render_with_destination(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> Result<u32> {
         let width = width.max(2);
         let height = height.max(2);
 
@@ -485,8 +534,10 @@ impl GlVisualizerRenderer {
         unsafe { self.ensure_gl_initialized(gl) }?;
 
         match self.active_scene {
-            ActiveScene::Validation => unsafe { self.render_validation(gl, width, height) },
-            ActiveScene::Growth => unsafe { self.render_growth(gl, width, height) },
+            ActiveScene::Validation => unsafe {
+                self.render_validation(gl, width, height, destination)
+            },
+            ActiveScene::Growth => unsafe { self.render_growth(gl, width, height, destination) },
         }
     }
 
@@ -621,11 +672,20 @@ impl GlVisualizerRenderer {
         gl: &glow::Context,
         width: u32,
         height: u32,
+        destination: RenderDestination,
     ) -> Result<u32> {
         let prog = unsafe {
             self.get_or_compile_program(gl, "__validation.frag", Some(VALIDATION_FRAG_SRC))
         }?;
-        let (fbo, out_tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
+        let (target_fbo, out_tex_id, flip_y_height) = match destination {
+            RenderDestination::InternalTexture => {
+                let (fbo, out_tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
+                (Some(fbo), out_tex.0.get(), 0.0_f32)
+            }
+            RenderDestination::BoundSurface { flip_y } => {
+                (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
+            }
+        };
         let vao = self.gl_res.as_ref().expect("gl_res").empty_vao;
 
         let elapsed = self.start_instant.elapsed().as_secs_f32();
@@ -680,9 +740,10 @@ impl GlVisualizerRenderer {
         };
 
         unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
             gl.viewport(0, 0, width as i32, height as i32);
             gl.use_program(Some(prog));
+            set_uniform_1f(gl, prog, "uFlipYHeight", flip_y_height);
             set_uniform_2f(gl, prog, "uSize", width as f32, height as f32);
             set_uniform_4f(gl, prog, "uTimeInfo", time, dt, song_time, 0.0);
             set_uniform_4f(gl, prog, "uAudio", energy, bass, mid, treble);
@@ -700,10 +761,16 @@ impl GlVisualizerRenderer {
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
 
-        Ok(out_tex.0.get())
+        Ok(out_tex_id)
     }
 
-    unsafe fn render_growth(&mut self, gl: &glow::Context, width: u32, height: u32) -> Result<u32> {
+    unsafe fn render_growth(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> Result<u32> {
         let published = latest_snapshot();
         let (generation, snapshot) = match published {
             Some(p) => (p.generation, p.snapshot),
@@ -771,7 +838,15 @@ impl GlVisualizerRenderer {
         let (depth_fbo, depth_tex) =
             unsafe { self.ensure_target(gl, "growth:depth", depth_w, depth_h) }?;
         let (out_fbo, out_tex) = unsafe { self.ensure_target(gl, "growth:out", width, height) }?;
-        let (final_fbo, final_tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
+        let (final_fbo, final_tex_id, final_flip_y_height) = match destination {
+            RenderDestination::InternalTexture => {
+                let (fbo, tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
+                (Some(fbo), tex.0.get(), 0.0_f32)
+            }
+            RenderDestination::BoundSurface { flip_y } => {
+                (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
+            }
+        };
 
         let (vao, state_tex, fallback_tex) = {
             let res = self.gl_res.as_ref().expect("gl_res");
@@ -935,9 +1010,10 @@ impl GlVisualizerRenderer {
             };
 
         unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(final_fbo));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, final_fbo);
             gl.viewport(0, 0, width as i32, height as i32);
             gl.use_program(Some(prog_composite));
+            set_uniform_1f(gl, prog_composite, "uFlipYHeight", final_flip_y_height);
             set_uniform_2f(gl, prog_composite, "uSize", width as f32, height as f32);
             set_uniform_2f(
                 gl,
@@ -1016,7 +1092,7 @@ impl GlVisualizerRenderer {
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
 
-        Ok(final_tex.0.get())
+        Ok(final_tex_id)
     }
 }
 

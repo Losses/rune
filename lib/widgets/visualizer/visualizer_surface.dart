@@ -29,13 +29,13 @@ import 'visualizer_render_size.dart';
 const int _engineTickFps = 60;
 
 /// Opt-in compile-time or runtime feature flag enabling the native OpenGL
-/// `FlTextureGL` visualizer backend on Linux for supported scenes (`growth`,
-/// `validation`). Keeps [ShaderGraphRenderer] as the untouched default until
-/// Milestone 3.
+/// visualizer backend on Linux (`FlTextureGL`) and Windows (ANGLE D3D11 +
+/// `DxgiSharedHandle`) for supported scenes (`growth`, `validation`). Keeps
+/// [ShaderGraphRenderer] as the untouched default until Milestone 3.
 const bool _kNativeGlCompileFlag = bool.fromEnvironment('RUNE_NATIVE_GL');
 
 bool _isNativeGlEnabled() {
-  if (!Platform.isLinux) return false;
+  if (!Platform.isLinux && !Platform.isWindows) return false;
   if (_kNativeGlCompileFlag) return true;
   return Platform.environment['RUNE_NATIVE_GL'] == '1';
 }

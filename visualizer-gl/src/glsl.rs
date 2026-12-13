@@ -200,9 +200,20 @@ pub fn fullscreen_vertex_shader(dialect: GlslDialect) -> &'static str {
 /// Returning `gl_FragCoord.xy` keeps every intermediate FBO and the final
 /// `FlTextureGL` output aligned with row 0 (`v = 0.0`) at the top with zero
 /// vertical flips across any number of passes.
+///
+/// When rendering the final pass directly into an externally bound default
+/// framebuffer (`FBO 0`) whose host expects top-left row 0 (such as ANGLE D3D11
+/// `EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE` sampled by Flutter's DXGI shared
+/// handle texture), the renderer sets `uFlipYHeight = float(height)` on the
+/// final pass so `FlutterFragCoord().y` flips cleanly from bottom-up to
+/// top-down. For all other passes `uFlipYHeight` remains `0.0`.
 const FLUTTER_FRAG_COORD_SHIM: &str = "\
+uniform float uFlipYHeight;\n\
 vec2 FlutterFragCoord() {\n\
-  return gl_FragCoord.xy;\n\
+  return vec2(\n\
+    gl_FragCoord.x,\n\
+    (uFlipYHeight > 0.5) ? (uFlipYHeight - gl_FragCoord.y) : gl_FragCoord.y\n\
+  );\n\
 }\n";
 
 /// Preprocess a Flutter fragment shader into standard GLES 3.00 or GL 3.30 Core.

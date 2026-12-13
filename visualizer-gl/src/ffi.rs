@@ -131,6 +131,11 @@ pub unsafe extern "C" fn rune_gl_set_scene(
     result.unwrap_or(-99)
 }
 
+/// Bitflag for [`rune_gl_render_to_surface`]: flip `FlutterFragCoord().y` on
+/// the final pass so OpenGL ES FBO `0` renders top-left aligned into a D3D11
+/// shared texture (ANGLE D3D11 `EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE`).
+pub const RUNE_GL_SURFACE_FLAG_FLIP_Y: u32 = 1 << 0;
+
 /// Render one frame at `width x height` on the current GL context and write the
 /// resulting `GL_TEXTURE_2D` name into `*out_texture_id`.
 /// Returns `0` on success, non-zero on error.
@@ -167,4 +172,79 @@ pub unsafe extern "C" fn rune_gl_render(
         }
     }));
     result.unwrap_or(-99)
+}
+
+/// Render one frame at `width x height` directly into the currently bound
+/// default framebuffer (`FBO 0`, such as an ANGLE D3D11 shared-handle Pbuffer
+/// `EGLSurface`).
+///
+/// Pass `flags = RUNE_GL_SURFACE_FLAG_FLIP_Y` when the bound surface expects
+/// top-left row 0 (e.g., Windows ANGLE D3D11 + Flutter DXGI shared handle).
+/// Returns `0` on success, non-zero on error.
+///
+/// # Safety
+/// Must be called with a valid, current GL context and a bound target surface.
+/// `ctx` and `get_proc_addr` must be non-null and valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_render_to_surface(
+    ctx: *mut RuneGlRenderer,
+    width: u32,
+    height: u32,
+    flags: u32,
+    get_proc_addr: Option<GetProcAddrFn>,
+) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let Some(loader) = get_proc_addr else {
+        return -2;
+    };
+    let flip_y = (flags & RUNE_GL_SURFACE_FLAG_FLIP_Y) != 0;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let gl = unsafe { create_glow_context(loader) };
+        let renderer = unsafe { &mut (*ctx).inner };
+        match unsafe { renderer.render_to_surface(&gl, width, height, flip_y) } {
+            Ok(()) => 0,
+            Err(err) => {
+                error!("rune_gl_render_to_surface failed: {err:#}");
+                -3
+            }
+        }
+    }));
+    result.unwrap_or(-99)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn render_to_surface_validates_null_ctx_and_loader() {
+        unsafe {
+            assert_eq!(
+                rune_gl_render_to_surface(ptr::null_mut(), 640, 360, 0, None),
+                -1
+            );
+
+            let shader_dir = CString::new("").unwrap();
+            let asset_dir = CString::new("").unwrap();
+            let handle = rune_gl_create(shader_dir.as_ptr(), asset_dir.as_ptr(), ptr::null());
+            assert!(!handle.is_null());
+
+            let scene = CString::new("validation").unwrap();
+            assert_eq!(rune_gl_set_scene(handle, scene.as_ptr()), 0);
+            assert_eq!(
+                rune_gl_render_to_surface(handle, 640, 360, RUNE_GL_SURFACE_FLAG_FLIP_Y, None),
+                -2
+            );
+
+            rune_gl_destroy(handle, None);
+        }
+    }
+
+    #[test]
+    fn surface_flip_flag_bit_is_nonzero_and_stable() {
+        assert_eq!(RUNE_GL_SURFACE_FLAG_FLIP_Y, 1);
+    }
 }

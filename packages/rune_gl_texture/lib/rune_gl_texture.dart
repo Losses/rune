@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Directory, Platform;
+import 'dart:io' show Directory, File, Platform;
 
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -199,7 +199,9 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     }
     final exeDir = FileSystemEntityHelper.executableDir();
     if (exeDir != null) {
-      final bundled = '$exeDir/data/flutter_assets/lib/shaders/visualizer';
+      final sep = Platform.pathSeparator;
+      final bundled =
+          '$exeDir${sep}data${sep}flutter_assets${sep}lib${sep}shaders${sep}visualizer';
       if (Directory(bundled).existsSync()) return bundled;
     }
     return 'lib/shaders/visualizer';
@@ -218,7 +220,9 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     }
     final exeDir = FileSystemEntityHelper.executableDir();
     if (exeDir != null) {
-      final bundled = '$exeDir/data/flutter_assets/assets/visualizer';
+      final sep = Platform.pathSeparator;
+      final bundled =
+          '$exeDir${sep}data${sep}flutter_assets${sep}assets${sep}visualizer';
       if (Directory(bundled).existsSync()) return bundled;
     }
     return 'assets/visualizer';
@@ -228,7 +232,14 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     if (widget.cacheDir != null && widget.cacheDir!.isNotEmpty) {
       return widget.cacheDir!;
     }
-    return '${Directory.systemTemp.path}/rune_gl_program_cache';
+    final sep = Platform.pathSeparator;
+    if (Platform.isWindows) {
+      final localAppData = Platform.environment['LOCALAPPDATA'];
+      if (localAppData != null && localAppData.isNotEmpty) {
+        return '$localAppData${sep}Rune${sep}shader_cache';
+      }
+    }
+    return '${Directory.systemTemp.path}${sep}rune_gl_program_cache';
   }
 
   void _ensureSize(int width, int height) {
@@ -302,14 +313,13 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
   }
 }
 
-/// Helper for locating bundled assets next to the running Linux executable.
+/// Helper for locating bundled assets next to the running desktop executable.
 class FileSystemEntityHelper {
   static String? executableDir() {
     try {
       final exe = Platform.resolvedExecutable;
-      final slash = exe.lastIndexOf('/');
-      if (slash > 0) {
-        return exe.substring(0, slash);
+      if (exe.isNotEmpty) {
+        return File(exe).parent.path;
       }
     } catch (_) {
       // Ignore if platform does not expose resolvedExecutable.
