@@ -1,0 +1,653 @@
+//! Pulse-aligned activity, periodicity and optimal partition into metered,
+//! changing and unpulsed passages. All cuts are half-open grid intervals.
+
+use super::{Point, Pulse, form, pulse};
+use chart_analyzer::{
+    back::{odf_streams, onset_strength},
+    front::{CFPS, EPS, FPS, Front, SR},
+    ndimage::uniform_filter1d,
+    np::{argmax, interp, median, percentile, round_to, searchsorted, std},
+};
+use serde_json::{Value, json};
+use std::f64::consts::TAU;
+use std::ops::Range;
+
+const FREE: usize = 0;
+const SHIFTING: usize = 1;
+// Candidate periods in grid slots, including multi-bar phrases.
+const MODELS: [usize; 29] = [
+    FREE, SHIFTING, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
+    28, 30, 32, 34, 36, 42,
+];
+
+fn peak(acf: &[f32], lag: f64) -> f64 {
+    let i = lag.round_ties_even() as usize;
+    acf[i - 2..=i + 2]
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max) as f64
+}
+
+// Require both recurrent triplet lags and stronger phase locking of real
+// onsets at three subdivisions per beat. Ignore isolated window decisions.
+fn triplets(pulse: &Pulse, odf: &[f64]) -> Vec<bool> {
+    let mut hits = vec![false; pulse.times.len()];
+    for (i, &center) in pulse.times.iter().enumerate() {
+        let p = pulse.periods[i];
+        let ac = &pulse.acfs[i];
+        let three = (peak(ac, p / 3.0) + peak(ac, 2.0 * p / 3.0)) / 2.0;
+        if three <= 0.22 || three <= 1.25 * peak(ac, p / 2.0) {
+            continue;
+        }
+        let a = ((center - 2.0) * FPS).round() as usize;
+        let b = (((center + 2.0) * FPS).round() as usize).min(odf.len());
+        let energy = |div: f64| {
+            let (mut x, mut y) = (0.0, 0.0);
+            for (j, &v) in odf[a..b].iter().enumerate() {
+                let (sin, cos) = (TAU * div * j as f64 / p).sin_cos();
+                x += v * cos;
+                y += v * sin;
+            }
+            x * x + y * y
+        };
+        hits[i] = energy(3.0) > energy(2.0);
+    }
+    (0..hits.len())
+        .map(|i| {
+            let window = &hits[i.saturating_sub(2)..(i + 3).min(hits.len())];
+            window.iter().filter(|&&v| v).count() >= 3
+        })
+        .collect()
+}
+
+// One continuous path across changes of subdivision, with a log penalty
+// around the local slot period. Return frame indices and their grid type.
+fn grid(odf: &[f64], pulse: &Pulse) -> (Vec<usize>, Vec<bool>) {
+    let triple = triplets(pulse, odf);
+    let middle: Vec<_> = pulse
+        .times
+        .windows(2)
+        .map(|x| (x[0] + x[1]) * 0.5)
+        .collect();
+    let ternary = |i: usize| triple[searchsorted(&middle, i as f64 / FPS)];
+    let period = |i: usize| {
+        interp(i as f64 / FPS, &pulse.times, &pulse.periods) / if ternary(i) { 3.0 } else { 2.0 }
+    };
+    let mut score = odf.to_vec();
+    let mut prev = vec![usize::MAX; score.len()];
+    let max_step = (pulse.periods.iter().copied().fold(0.0, f64::max) * 0.75).ceil() as usize;
+    let logs: Vec<_> = (0..=max_step).map(|d| (d as f64).ln()).collect();
+    for i in 0..score.len() {
+        let p = period(i);
+        let lo = (0.65 * p).round_ties_even() as usize;
+        let hi = ((1.5 * p).round_ties_even() as usize).min(i);
+        let log_p = p.ln();
+        let mut best = 0.0;
+        for d in lo..=hi {
+            let value = score[i - d] - 200.0 * (logs[d] - log_p).powi(2);
+            if value > best {
+                best = value;
+                prev[i] = i - d;
+            }
+        }
+        score[i] += best;
+    }
+    let tail = score
+        .len()
+        .saturating_sub((1.6 * period(score.len() - 1)) as usize);
+    let mut i = tail + argmax(&score[tail..]);
+    let mut frames = vec![i];
+    while prev[i] != usize::MAX {
+        i = prev[i];
+        frames.push(i);
+    }
+    // Cover a silent lead-in even when it has no onset to backtrack to.
+    while frames.len() > 1 && i as f64 > 1.6 * period(i) {
+        i -= period(i).round_ties_even() as usize;
+        frames.push(i);
+    }
+    frames.reverse();
+    let kinds = frames.iter().copied().map(ternary).collect();
+    (frames, kinds)
+}
+
+fn dot(a: &[f64; 12], b: &[f64; 12]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn features(mut front: Front) -> (Pulse, Vec<Point>, Vec<bool>) {
+    // The chart also includes timbre and energy features not needed for meter.
+    front.timbre = Vec::new();
+    front.cent = Vec::new();
+    front.energy_p = Vec::new();
+    front.energy_h = Vec::new();
+    front.share_low = Vec::new();
+    front.share_mid = Vec::new();
+    front.share_high = Vec::new();
+    let n = front.flux.len();
+    let odf = onset_strength(&front, n);
+    front.band_low = Vec::new();
+    front.band_mid = Vec::new();
+    front.band_high = Vec::new();
+    let drums = odf_streams(&front, n);
+    drop(drums.harmonic);
+    let (chroma, loud, flux) = {
+        // Move only curves still in use so the rest of the front end is
+        // dropped before allocating the tempo windows.
+        let curves = front;
+        (curves.chroma, curves.loud, curves.flux)
+    };
+    let pulse = pulse::track(&odf, &flux);
+    drop(flux);
+    let (frames, triple) = grid(&odf, &pulse);
+    let top = percentile(&loud, 99.0);
+    let floor = percentile(&loud, 5.0).max(top - 40.0);
+    let mut pts: Vec<_> = frames
+        .into_iter()
+        .map(|frame| {
+            let t = frame as f64 / FPS;
+            let c = ((t * CFPS).ceil() as usize).min(loud.len() - 1);
+            let level = ((loud[c] - floor) / (top - floor + EPS)).clamp(0.0, 1.0);
+            let i = frame.clamp(1, n.saturating_sub(2).max(1));
+            let near = |v: &[f64]| v[i - 1..(i + 2).min(n)].iter().copied().fold(0.0, f64::max);
+            Point {
+                t,
+                kick: near(&drums.low),
+                snare: near(&drums.mid),
+                hat: near(&drums.high),
+                odf: near(&odf),
+                hchg: 0.0,
+                loud: level,
+                chroma: chroma[c],
+                pulsed: level >= 0.12 && interp(t, &pulse.times, &pulse.clarity) >= 0.17,
+            }
+        })
+        .collect();
+    for i in 2..pts.len().saturating_sub(2) {
+        let avg =
+            |j: usize| std::array::from_fn(|k| (pts[j].chroma[k] + pts[j + 1].chroma[k]) * 0.5);
+        let (u, v) = (avg(i - 2), avg(i));
+        pts[i].hchg = 1.0 - dot(&u, &v) / ((dot(&u, &u).sqrt() + EPS) * (dot(&v, &v).sqrt() + EPS));
+    }
+    (pulse, pts, triple)
+}
+
+type Features = [f64; 5];
+
+fn normalize(points: &[Point]) -> Vec<Features> {
+    let mut x: Vec<_> = points
+        .iter()
+        .map(|p| [p.kick, p.snare, p.odf, p.hat, p.hchg])
+        .collect();
+    for k in 0..5 {
+        let v: Vec<_> = x.iter().map(|row| row[k]).collect();
+        let floor = 0.12 * std(&v) + EPS;
+        let mean = uniform_filter1d(&v, 24);
+        let var = uniform_filter1d(
+            &v.iter()
+                .zip(&mean)
+                .map(|(a, b)| (a - b).powi(2))
+                .collect::<Vec<_>>(),
+            24,
+        );
+        for ((row, m), s) in x.iter_mut().zip(mean).zip(var) {
+            // Round-off in rolling sums over silent samples may make s negative.
+            row[k] = ((row[k] - m) / (s.max(0.0).sqrt() + floor)).clamp(-3.5, 3.5);
+        }
+    }
+    x
+}
+
+// For each grid lag, prefix sums of combined and rhythm-only similarity.
+// The first lag slots in a segment have no corresponding earlier slot.
+struct Similarity {
+    sums: [Vec<[f64; 2]>; 43],
+}
+
+impl Similarity {
+    fn new(points: &[Point], x: &[Features]) -> Self {
+        let inner = |a: &Features, b: &Features| {
+            a.iter()
+                .zip(b)
+                .zip([1.2, 1.1, 1.0, 0.4, 0.8])
+                .map(|((a, b), w)| a * b * w)
+                .sum::<f64>()
+                / 4.5
+        };
+        let norms: Vec<_> = x.iter().map(|v| inner(v, v).sqrt() + 0.3).collect();
+        let baseline: Vec<_> = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                (5..=i.min(24))
+                    .map(|lag| dot(&p.chroma, &points[i - lag].chroma))
+                    .sum::<f64>()
+                    / 20.0
+            })
+            .collect();
+        let mut sums = std::array::from_fn(|_| Vec::new());
+        for &lag in &MODELS[2..] {
+            let row = &mut sums[lag];
+            row.resize(points.len() + 1, [0.0; 2]);
+            for i in lag..points.len() {
+                let j = i - lag;
+                row[i + 1] = row[i];
+                if points[i].pulsed && points[j].pulsed {
+                    let rhythm = inner(&x[i], &x[j]) / (norms[i] * norms[j]);
+                    let chord = 2.0 * (dot(&points[i].chroma, &points[j].chroma) - baseline[i]);
+                    row[i + 1][0] += 0.82 * rhythm + 0.18 * chord.clamp(-0.5, 0.5);
+                    row[i + 1][1] += rhythm;
+                }
+            }
+        }
+        Self { sums }
+    }
+
+    fn score(&self, lag: usize, a: usize, b: usize) -> [f64; 2] {
+        if b - a < 2 * lag {
+            return [-1.0; 2];
+        }
+        let s = &self.sums[lag];
+        std::array::from_fn(|i| (s[b][i] - s[a + lag][i]) / (b - a - lag) as f64)
+    }
+
+    // Separate a repeating drum pattern from its longer harmonic phrase.
+    fn fundamental(&self, mut lag: usize, a: usize, b: usize) -> usize {
+        while lag >= 10 {
+            let [full, rhythm] = self.score(lag, a, b);
+            let shorter = [4, 3, 2].into_iter().find_map(|m| {
+                let d = lag / m;
+                if !lag.is_multiple_of(m) || self.sums[d].is_empty() {
+                    return None;
+                }
+                let [s, r] = self.score(d, a, b);
+                let combined = s >= 0.16 && s >= 0.65 * full;
+                let drums = r >= 0.18 && r >= 0.72 * rhythm && s >= 0.10;
+                let common = lag == 16
+                    && d == 8
+                    && ((s >= 0.12 && s >= 0.45 * full)
+                        || (r >= 0.15 && r >= 0.55 * rhythm && s >= 0.10));
+                (combined || drums || common).then_some(d)
+            });
+            let Some(d) = shorter else { break };
+            lag = d;
+        }
+        lag
+    }
+
+    // Leave-one-out variance explained by phase in the most coherent six bars.
+    fn local_r2(&self, x: &[Features], a: usize, b: usize, lag: usize) -> f64 {
+        if lag == 0 || b - a < 2 * lag {
+            return 0.0;
+        }
+        let n = (b - a).min(6 * lag);
+        let start = (a..=b - n)
+            .step_by(lag / 2)
+            .max_by(|&i, &j| self.score(lag, i, i + n)[0].total_cmp(&self.score(lag, j, j + n)[0]))
+            .unwrap();
+        let sub = &x[start..start + n];
+        let error = |step: usize| {
+            let mut total = 0.0;
+            for phase in 0..step {
+                let samples = sub[phase..].iter().step_by(step);
+                let k = samples.len() as f64;
+                for channel in 0..5 {
+                    let mean = samples.clone().map(|v| v[channel]).sum::<f64>() / k;
+                    total += samples
+                        .clone()
+                        .map(|v| (v[channel] - mean).powi(2))
+                        .sum::<f64>()
+                        * (k / (k - 1.0)).powi(2);
+                }
+            }
+            total
+        };
+        let base = error(1);
+        if base < 1e-5 {
+            0.0
+        } else {
+            (1.0 - error(lag) / base).max(0.0)
+        }
+    }
+}
+
+struct Segment {
+    start: usize,
+    end: usize,
+    model: usize,
+    cycles: Vec<usize>,
+}
+
+// A candidate can continue its own state at no cost or follow the best state
+// at the previous cut. Only the latter pays the switch penalty.
+fn partition(points: &[Point], sim: &Similarity, penalty: f64, baseline: f64) -> Vec<Segment> {
+    let n = points.len();
+    let step = if n <= 1500 { 2 } else { 4 };
+    let min_span = (10 / step).min(n.div_ceil(step));
+    let max_span = (200 / step).max(55);
+    let cuts: Vec<_> = (0..n).step_by(step).chain([n]).collect();
+    let mut count = vec![0; n + 1];
+    for (i, p) in points.iter().enumerate() {
+        count[i + 1] = count[i] + usize::from(p.pulsed);
+    }
+    let mut changing = vec![0usize; n + 1];
+    for run in form::variable_bars(points) {
+        changing[run[0] + 1..=run[run.len() - 1]].fill(1);
+    }
+    for i in 0..n {
+        changing[i + 1] += changing[i];
+    }
+    let prior = MODELS.map(|lag| 0.010 * (lag.max(6) as f64 / 6.0).log2());
+    let mut scores = vec![[f64::NEG_INFINITY; MODELS.len()]; cuts.len()];
+    let mut back = vec![[(0, 0); MODELS.len()]; cuts.len()];
+    let mut best = vec![0; cuts.len()];
+    scores[0].fill(0.0);
+    for j in min_span..cuts.len() {
+        let b = cuts[j];
+        for i in j.saturating_sub(max_span)..=j - min_span {
+            let a = cuts[i];
+            let active = (count[b] - count[a]) as f64;
+            let silent = (b - a) as f64 - active;
+            // Strong, irregular bar starts argue against an accidental long
+            // lag assembled from fragments of differently sized bars.
+            let changing_slots = (changing[b] - changing[a]) as f64;
+            let alternative = scores[i][best[i]] - penalty;
+            for (k, &lag) in MODELS.iter().enumerate() {
+                let evidence = match lag {
+                    FREE => 0.22 * silent - 0.45 * active,
+                    SHIFTING => baseline * active - 0.30 * silent,
+                    _ => {
+                        if b - a < 2 * lag || active < 0.55 * (b - a) as f64 {
+                            continue;
+                        }
+                        let s = sim.score(lag, a, b)[0];
+                        if s <= 0.10 {
+                            continue;
+                        }
+                        active * (s - prior[k]) - 0.25 * silent - changing_slots
+                    }
+                };
+                let same = scores[i][k];
+                let value = same.max(alternative) + evidence;
+                if value > scores[j][k] {
+                    scores[j][k] = value;
+                    back[j][k] = (i, if same >= alternative { k } else { best[i] });
+                }
+            }
+        }
+        best[j] = argmax(&scores[j]);
+    }
+    let mut segments: Vec<Segment> = vec![];
+    let mut j = cuts.len() - 1;
+    let mut k = best[j];
+    while j > 0 {
+        let (i, state) = back[j][k];
+        let (start, end) = (cuts[i], cuts[j]);
+        let lag = MODELS[k];
+        let model = sim.fundamental(lag, start, end);
+        if let Some(last) = segments.last_mut().filter(|s| s.model == model) {
+            last.start = start;
+            if !last.cycles.contains(&lag) {
+                last.cycles.push(lag);
+            }
+        } else {
+            segments.push(Segment {
+                start,
+                end,
+                model,
+                cycles: vec![lag],
+            });
+        }
+        (j, k) = (i, state);
+    }
+    segments.reverse();
+    segments
+}
+
+// Split at jumps between tempo plateaus only where both parts can
+// independently support at least two repetitions of the selected meter.
+fn tempo_cuts(points: &[Point], pulse: &Pulse, model: usize, t0: f64, t1: f64) -> Vec<usize> {
+    let mut cuts = vec![0];
+    if model != FREE {
+        let min_slots = (2 * model).max(4);
+        let start = searchsorted(&pulse.times, t0 + 3.0).max(2);
+        let mut last = t0;
+        for i in start..pulse.times.len() {
+            let t = pulse.times[i];
+            if t >= t1 - 3.0 {
+                break;
+            }
+            if t - last > 3.0 && (pulse.periods[i - 2] / pulse.periods[i] - 1.0).abs() > 0.10 {
+                let cut = points.partition_point(|p| p.t < t);
+                if cut - cuts.last().unwrap() >= min_slots && points.len() - cut >= min_slots {
+                    cuts.push(cut);
+                    last = t;
+                }
+            }
+        }
+    }
+    cuts.push(points.len());
+    cuts
+}
+
+fn cross_rhythm(pulse: &Pulse, windows: Range<usize>, triple: bool) -> String {
+    if windows.len() < 2 {
+        return String::new();
+    }
+    let p = median(&pulse.periods[windows.clone()]);
+    let acfs = &pulse.acfs[windows];
+    let at = |ratio: f64| {
+        let i = (p * ratio).round_ties_even() as usize;
+        (i - 2..=i + 2)
+            .map(|lag| acfs.iter().map(|row| row[lag] as f64).sum::<f64>() / acfs.len() as f64)
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let beat = at(1.0);
+    let mut hints = vec![];
+    if beat > 0.15 {
+        let threshold = (0.78 * beat).max(0.25);
+        if !triple && at(2.0 / 3.0).max(at(4.0 / 3.0)) > threshold {
+            hints.push("2:3");
+        }
+        if at(5.0 / 6.0).max(at(6.0 / 5.0)) > threshold {
+            hints.push("5:6");
+        }
+    }
+    hints.join(",")
+}
+
+fn tempo(points: &[Point], slots: f64, periods: &[f64]) -> (f64, f64, f64, &'static str) {
+    if points.len() < 3 {
+        return (0.0, 0.0, 0.0, "steady");
+    }
+    let n = points.len() - 1;
+    let speed =
+        |a: usize, b: usize| 60.0 * (b - a) as f64 / (slots * (points[b].t - points[a].t) + EPS);
+    let bpm = speed(0, n);
+    if n < 12 {
+        return (bpm, bpm, bpm, "steady");
+    }
+    let k = (n / 4).max(4);
+    let (start, end) = (speed(0, k), speed(n - k, n));
+    let delta = end - start;
+    let kind = if delta.abs() <= 0.06 * start {
+        "steady"
+    } else {
+        let jump = periods
+            .windows(2)
+            .map(|p| 60.0 * FPS * (p[1].recip() - p[0].recip()).abs())
+            .fold(0.0, f64::max);
+        if jump > 0.55 * delta.abs() && delta.abs() > 8.0 {
+            "step_change"
+        } else if delta > 0.0 {
+            "accelerando"
+        } else {
+            "ritardando"
+        }
+    };
+    (start, end, bpm, kind)
+}
+
+/// Track pulse and meter, keeping only grid features and window correlations
+/// after the streamed front end has supplied the onset curves.
+pub(super) fn analyze(
+    front: Front,
+    switch_penalty: f64,
+    shifting_baseline: f64,
+    include_curve: bool,
+) -> (Value, Vec<Value>) {
+    let duration = front.samples as f64 / SR as f64;
+    let (pulse, points, triple) = features(front);
+    let mut segments = vec![];
+    let mut compound = vec![];
+    let edge = |i: usize| {
+        if i == 0 {
+            0.0
+        } else {
+            points.get(i).map_or(duration, |p| p.t)
+        }
+    };
+    // Never compare lags across a change of grid scale.
+    let mut offset = 0;
+    while offset < points.len() {
+        let ternary = triple[offset];
+        let size = triple[offset..]
+            .iter()
+            .take_while(|&&t| t == ternary)
+            .count();
+        let region = &points[offset..offset + size];
+        let x = normalize(region);
+        let sim = Similarity::new(region, &x);
+        for block in partition(region, &sim, switch_penalty, shifting_baseline) {
+            let cuts = tempo_cuts(
+                &region[block.start..block.end],
+                &pulse,
+                block.model,
+                edge(offset + block.start),
+                edge(offset + block.end),
+            );
+            for cut in cuts.windows(2) {
+                let (a, b) = (block.start + cut[0], block.start + cut[1]);
+                let (t0, t1) = (edge(offset + a), edge(offset + b));
+                let local = &region[a..b];
+                let meter = block.model > SHIFTING;
+                let length = if meter { block.model } else { 0 };
+                let (mut cycle, mut score) = (0, 0.0);
+                if meter {
+                    cycle = length;
+                    score = sim.score(length, a, b)[0];
+                    for &lag in &block.cycles {
+                        let s = sim.score(lag, a, b)[0];
+                        if s > score || (s == score && lag < cycle) {
+                            (cycle, score) = (lag, s);
+                        }
+                    }
+                }
+                let (state, desc) = match block.model {
+                    FREE => (
+                        "free",
+                        form::Description {
+                            meter: "FREE".into(),
+                            tree: "FREE".into(),
+                            rest: 0.0,
+                            sync: 0.0,
+                            length: 0,
+                            compound: false,
+                        },
+                    ),
+                    SHIFTING => ("shifting", form::describe(local, 0, 0, ternary)),
+                    _ => ("meter", form::describe(local, length, cycle, ternary)),
+                };
+                let fundamental = desc.length;
+                let phrase = if fundamental > 0 && cycle > fundamental {
+                    format!("{}bar", cycle / fundamental)
+                } else {
+                    String::new()
+                };
+                let windows = searchsorted(&pulse.times, t0)..searchsorted(&pulse.times, t1);
+                let (start, end, bpm, kind, subdivision, hints) = if block.model == FREE {
+                    (0.0, 0.0, 0.0, "unpulsed", "", String::new())
+                } else {
+                    let grouped = ternary || desc.compound;
+                    if grouped {
+                        compound.push((t0, t1, if ternary { 1.0 } else { 2.0 / 3.0 }));
+                    }
+                    let (start, end, bpm, kind) = tempo(
+                        local,
+                        if grouped { 3.0 } else { 2.0 },
+                        &pulse.periods[windows.clone()],
+                    );
+                    (
+                        start,
+                        end,
+                        bpm,
+                        kind,
+                        if grouped { "triple" } else { "duple" },
+                        cross_rhythm(&pulse, windows, grouped),
+                    )
+                };
+                segments.push(json!({
+                    "t0": round_to(t0, 2),
+                    "t1": round_to(t1, 2),
+                    "state": state,
+                    "meter": desc.meter,
+                    "tree": desc.tree,
+                    "subdivision": subdivision,
+                    "polyrhythm": hints,
+                    "cycle_eighths": cycle,
+                    "fundamental_eighths": fundamental,
+                    "phrase": phrase,
+                    "bpm_start": round_to(start, 1),
+                    "bpm_end": round_to(end, 1),
+                    "bpm_median": round_to(bpm, 1),
+                    "tempo_kind": kind,
+                    "sim": round_to(score, 3),
+                    "r2_local": round_to(sim.local_r2(&x, a, b, fundamental), 2),
+                    "syncopation": round_to(desc.sync, 2),
+                    "rest_ratio": round_to(desc.rest, 2),
+                }));
+            }
+        }
+        offset += size;
+    }
+    (
+        pulse::report(&pulse, duration, include_curve, &compound),
+        segments,
+    )
+}
+
+#[test]
+fn changing_bars_on_both_sides_of_a_steady_groove() {
+    use chart_analyzer::front::front;
+    // A bass drum on each downbeat, snare on the third eighth and a hat
+    // marking each subdivision. The two irregular phrases surround 4/4.
+    let mixed = [5, 7, 9, 5, 11, 7, 5, 8, 9, 5, 7, 11];
+    let mut audio = Vec::new();
+    for length in mixed.into_iter().chain([8; 12]).chain(mixed) {
+        for slot in 0..length {
+            audio.extend((0..SR / 5).map(|i| {
+                let t = i as f64 / SR as f64;
+                let hit = |hz: f64, rate: f64| (TAU * hz * t).sin() * (-rate * t).exp();
+                let drum = match slot {
+                    0 => 0.8 * hit(61.0, 16.0) + 0.2 * hit(131.0, 7.0),
+                    2 => 0.2 * hit(212.0, 18.0),
+                    _ => 0.0,
+                };
+                (drum + 0.08 * hit(7000.0, 65.0)) as f32
+            }));
+        }
+    }
+    let (_, segments) = analyze(front(&audio), 3.6, 0.13, false);
+    let at = |t| {
+        segments
+            .iter()
+            .find(|s| s["t0"].as_f64().unwrap() <= t && s["t1"].as_f64().unwrap() > t)
+            .unwrap()["meter"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(
+        [at(9.0), at(27.0), at(45.0)],
+        ["SHIFTING", "4/4", "SHIFTING"]
+    );
+}
