@@ -93,6 +93,9 @@ pub struct Stepper {
     /// How many steps it took: it decided the frames at song times 0, [`STEP`], … up to
     /// `steps - 1` steps.
     steps: u32,
+    /// Last position displayed while paused. The player's reported stop can
+    /// be a few steps behind the last frame already played.
+    paused_at: Option<u32>,
     /// Snapshots in song step order.
     snapshots: Vec<Snapshot>,
     /// What the snapshots are of: the song, what a lab or the user set on the decider, and the
@@ -151,12 +154,12 @@ impl Stepper {
         self.check_snapshots(decider, song, runtime);
         let target = steps_until(time);
         let on_screen = self.on.as_ref().is_some_and(|on| on.is(song));
-        // A paused position change is a seek even when it spans only a few
-        // steps. Repainting the same paused step keeps the current decision.
+        let paused_seek = !playing && self.paused_at.is_some_and(|last| last != target);
+        self.paused_at = (!playing).then_some(target);
         let mut stepped = if !on_screen && !first && playing {
             self.follow(decider, manifest, song, target, time, forced)?
         } else if !on_screen
-            || (!playing && target != self.steps)
+            || paused_seek
             || target + BEHIND < self.steps
             || target > self.steps + AHEAD
         {
@@ -165,6 +168,20 @@ impl Stepper {
             self.restore(decider, manifest, song, target);
             self.jump(decider, time)
         } else {
+            // On pause, align the input counters to the final player report
+            // without replacing a manual shot or queuing skipped decisions.
+            // A small pullback waits for the last played step on resume.
+            if !playing {
+                // A manual cut is already visible; do not dress it again on resume.
+                *forced = None;
+                if target > self.steps {
+                    let state = song.chart.at(time);
+                    let rhythm = crate::chart::trusted_rhythm(Rhythm::default(), Some(&state));
+                    decider.hear(&rhythm, Some(&state), Levels::default(), (time, false), 0.0);
+                    self.steps = target;
+                    self.pure = false;
+                }
+            }
             let (decision, events) = self.run(decider, song, target, forced);
             Stepped {
                 decision,
@@ -181,6 +198,7 @@ impl Stepper {
     /// The song has no chart (or a lab holds the music without one): the caller decides frame by
     /// frame. The snapshots stay, for the chart that may come back.
     pub fn off(&mut self) {
+        self.paused_at = None;
         self.on = None;
         self.shadow = None;
     }
@@ -787,6 +805,61 @@ mod tests {
         let stepped = frame(&mut stepper, &mut decider, next_time, 1.0, false);
         assert!(!stepped.jumped);
         assert_eq!(stepped.decision.lens, next.decision.lens);
+    }
+
+    #[test]
+    fn a_pause_preserves_the_manual_shot_when_the_player_clock_settles() {
+        let song = song();
+        let manifest = fixtures::manifest();
+        for (last, stopped) in [(20.1, 20.15), (20.1, 20.05), (29.95, 30.05)] {
+            let mut decider = fixtures::decider();
+            let mut stepper = Stepper::default();
+            stepper.record(true);
+            stepper.frame(
+                &mut decider,
+                &manifest,
+                &song,
+                (last, true),
+                &mut None,
+                1.0,
+                true,
+                0,
+            );
+            let automatic = decider.shot_index();
+            let cut = decider
+                .director_mut()
+                .unwrap()
+                .force_cut(&MusicValues::default());
+            let mut pending = Some(CutInfo {
+                size: cut.size,
+                motion: cut.motion,
+                cue: 0.0,
+                fill: 0,
+                dress: None,
+                strong: cut.strong,
+            });
+            stepper.taint();
+            let manual = decider.shot_index();
+            assert_ne!(automatic, manual);
+
+            for playback in [(stopped, false), (stopped, false), (stopped + 0.1, true)] {
+                let frame = stepper
+                    .frame(
+                        &mut decider,
+                        &manifest,
+                        &song,
+                        playback,
+                        &mut pending,
+                        1.0,
+                        false,
+                        0,
+                    )
+                    .unwrap();
+                assert_eq!(frame.decision.shot, manual);
+                assert!(!frame.jumped && frame.decision.cut.is_none());
+                assert!(frame.events.is_empty(), "{:?}", frame.events);
+            }
+        }
     }
 
     #[test]
