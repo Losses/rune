@@ -210,19 +210,19 @@ float bandCov(float r, float a, float b, float f) {
   return smoothstep(a - f * 0.5, a + f * 0.5, r) * (1.0 - smoothstep(b - f * 0.5, b + f * 0.5, r));
 }
 
-vec3 shadeBadge(int i, vec3 d, float t, vec3 nl, vec3 q, float pixel, float turnState) {
+vec3 shadeBadge(int i, vec3 d, float t, vec3 nl, vec3 q, float pixel) {
   vec4 rx = stRx(i);
   vec4 ry = stRy(i);
   vec4 rz = stRz(i);
-  float sz = stPos(i).w;
   vec3 body = lacquerColour(mod(ry.w, 8.0));
-  vec3 gold = leafColour(floor(ry.w / 8.0));
   mat3 toWorld = mat3(rx.xyz, ry.xyz, rz.xyz);
   if (abs(nl.z) < 0.5) {
     float z = q.z / THICK;
     float bend = sign(z) * smoothstep(0.4, 1.0, abs(z)) * 1.2;
     return shadeMaterial(body, normalize(toWorld * normalize(nl + vec3(0.0, 0.0, bend))), d, 0.0);
   }
+  vec3 gold = leafColour(floor(ry.w / 8.0));
+  float sz = stPos(i).w;
   vec3 reach = faceReach(q.xy, 6.0);
   float edge = smoothstep(0.93, 1.0, reach.x);
   vec3 n = normalize(toWorld * normalize(vec3(q.xy * 0.12 + reach.yz * edge * 1.4, nl.z)));
@@ -231,7 +231,7 @@ vec3 shadeBadge(int i, vec3 d, float t, vec3 nl, vec3 q, float pixel, float turn
   float k = mod(floor(rz.w + 0.5), 16.0);
   int ki = int(clamp(floor(k + 0.1), 0.0, 11.0));
   float way = (rz.w >= 16.0) ? 1.0 : -1.0;
-  float a = turnState * crestTurn(ki) * way;
+  float a = uHead[0].y * crestTurn(ki) * way;
   vec2 cq = q.xy / CREST_R;
   if (nl.z > 0.0) {
     cq.x = -cq.x;
@@ -366,7 +366,9 @@ vec4 shadeEmoji(int i, vec3 d, vec3 nl, vec3 q, float foot) {
   return vec4(c, smoothstep(0.18, 0.78, e.a));
 }
 
-vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
+vec3 backdrop(vec3 d, float pixel, float focal) {
+  vec3 o = uHead[1].xyz;
+  float phase = uHead[0].x;
   float ahead = max(d.z, 0.0);
   vec3 c = mix(stCol(0), stCol(1), smoothstep(0.0, 1.0, d.z));
   float inputEnergy = rvReadInput(4.0);
@@ -444,18 +446,19 @@ vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
   return c;
 }
 
-vec3 sparkle(int i, vec2 at, float phase) {
+vec3 sparkle(int i, vec2 at) {
   vec4 sc = stScr(i);
   vec2 q = (at - sc.xy) / max(sc.z, 1e-4);
   float rays = exp(-abs(q.y) * 30.0) * max(1.0 - abs(q.x), 0.0) + exp(-abs(q.x) * 30.0) * max(1.0 - abs(q.y), 0.0);
   float core = exp(-dot(q, q) * 40.0);
-  float twinkle = 0.6 + 0.4 * sin(phase * mix(3.0, 7.0, etHash(vec2(float(i), 3.3))) + float(i));
+  float twinkle = 0.6 + 0.4 * sin(uHead[0].x * mix(3.0, 7.0, etHash(vec2(float(i), 3.3))) + float(i));
   float fade = exp(-sc.w * 0.02);
   return stCol(11) * (rays * 1.2 + core * 3.0) * twinkle * fade * 0.9;
 }
 
-vec3 drawLight(int i, vec2 at, float focal) {
+vec3 drawLight(int i, vec2 at) {
   vec4 sc = stScr(i);
+  float focal = max(uHead[0].w, 0.1);
   float d = length(at - sc.xy) / max(sc.z, 1e-4);
   float trueGlow = focal * stPos(i).w / max(sc.w, 1e-4);
   float area = min(1.0, trueGlow * trueGlow / max(sc.z * sc.z, 1e-8));
@@ -476,46 +479,31 @@ vec3 rampCol(float t, vec3 r0, vec3 r1, vec3 r2, vec3 r3) {
   return mix(r2, r3, x - 2.0);
 }
 
-vec3 grade(vec3 c, float colour, vec3 r0, vec3 r1, vec3 r2, vec3 r3) {
+vec3 grade(vec3 c, float colour) {
   float l = rv_luma(c);
   vec3 outCol = vec3(0.0);
   if (colour < 0.999) {
+    vec3 r2 = stRamp(2);
     vec3 tint = r2 / max(rv_luma(r2), 1e-3);
     outCol = atLightness(mix(vec3(1.0), tint, GREY_TINT), l * GREY_DIM) * (1.0 - colour);
   }
   if (colour > 0.001) {
-    outCol += atLightness(rampCol(l / (l + TONE_KEY), r0, r1, r2, r3), l) * colour;
+    outCol += atLightness(rampCol(l / (l + TONE_KEY), stRamp(0), stRamp(1), stRamp(2), stRamp(3)), l) * colour;
   }
   return outCol;
 }
 
 void main() {
   vec2 invSize = 1.0 / max(uSize, vec2(1.0));
-  vec2 uv = FlutterFragCoord().xy * invSize;
-  vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
-  float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  vec2 uvInit = FlutterFragCoord().xy * invSize;
+  vec2 pxP = vec2(uvInit.x - 0.5, 0.5 - uvInit.y) * vec2(uSize.x * invSize.y, 1.0);
 
-  float phase = uHead[0].x;
-  float turnVal = uHead[0].y;
-  float colour = uHead[0].z;
   float focal = max(uHead[0].w, 0.1);
-  vec3 o = uHead[1].xyz;
-  vec3 camFwd = uHead[2].xyz;
-  vec3 camRight = uHead[3].xyz;
-  vec3 camUp = uHead[4].xyz;
-  float quality = rvReadCore(24.0);
-
-  vec3 r0 = stRamp(0);
-  vec3 r1 = stRamp(1);
-  vec3 r2 = stRamp(2);
-  vec3 r3 = stRamp(3);
-
-  vec3 d = normalize(camFwd * focal + camRight * pxP.x + camUp * pxP.y);
+  vec3 d = normalize(uHead[2].xyz * focal + uHead[3].xyz * pxP.x + uHead[4].xyz * pxP.y);
   float pixel = 1.0 / (focal * max(uSize.y, 1.0));
-  vec3 bg = backdrop(o, d, pixel, phase, focal);
 
-  int tx = int(clamp(floor(uv.x * 16.0), 0.0, 15.0));
-  int ty = int(clamp(floor(uv.y * 9.0), 0.0, 8.0));
+  int tx = int(clamp(floor(uvInit.x * 16.0), 0.0, 15.0));
+  int ty = int(clamp(floor(uvInit.y * 9.0), 0.0, 8.0));
   vec2 meta = stTileMeta(ty * 16 + tx);
   float csrOff = meta.x;
   int count = int(clamp(floor(meta.y + 0.5), 0.0, 32.0));
@@ -530,6 +518,7 @@ void main() {
     if (dot(off, off) > sc.z * sc.z) {
       continue;
     }
+    float scW = sc.w;
     vec4 rx = stRx(i);
     float kind = floor(rx.w / 10.0);
     if (kind == SPARK || kind == LIGHT) {
@@ -538,14 +527,14 @@ void main() {
     vec4 pos = stPos(i);
     vec4 ry = stRy(i);
     vec4 rz = stRz(i);
-    vec3 rel = o - pos.xyz;
+    vec3 rel = uHead[1].xyz - pos.xyz;
     vec3 ro = vec3(dot(rel, rx.xyz), dot(rel, ry.xyz), dot(rel, rz.xyz)) / max(pos.w, 1e-4);
     vec3 rd = vec3(dot(d, rx.xyz), dot(d, ry.xyz), dot(d, rz.xyz)) / max(pos.w, 1e-4);
     vec4 h;
     if (kind == BADGE) {
       h = badgeHit(ro, rd, rx.w - BADGE * 10.0);
     } else if (kind == EMOJI) {
-      h = emojiHit(ro, rd, rz.w, quality, emojiFoot(sc.w, pixel, pos.w));
+      h = emojiHit(ro, rd, rz.w, rvReadCore(24.0), emojiFoot(scW, pixel, pos.w));
     } else {
       h = flakeHit(ro, rd);
     }
@@ -555,13 +544,14 @@ void main() {
     }
   }
 
+  vec3 bg = backdrop(d, pixel, focal);
   vec3 rest = bg;
   vec3 emojiCol = vec3(0.0);
   if (best.x < 1e8) {
     int i = who;
     float kind = floor(stRx(i).w / 10.0);
     vec4 pos = stPos(i);
-    vec3 rel = o + d * best.x - pos.xyz;
+    vec3 rel = uHead[1].xyz + d * best.x - pos.xyz;
     vec3 q = vec3(dot(rel, stRx(i).xyz), dot(rel, stRy(i).xyz), dot(rel, stRz(i).xyz)) / max(pos.w, 1e-4);
     float far = smoothstep(55.0, 95.0, best.x);
     if (kind == EMOJI) {
@@ -570,12 +560,12 @@ void main() {
       emojiCol = e.rgb * k;
       rest = bg * (1.0 - k);
     } else {
-      vec3 c = (kind == BADGE) ? shadeBadge(i, d, best.x, best.yzw, q, pixel, turnVal) : shadeFlake(i, d, best.yzw);
+      vec3 c = (kind == BADGE) ? shadeBadge(i, d, best.x, best.yzw, q, pixel) : shadeFlake(i, d, best.yzw);
       rest = mix(c, bg, far);
     }
   }
 
-  float depth = best.x * dot(d, camFwd);
+  float depth = best.x * dot(d, uHead[2].xyz);
   for (int j = 0; j < 32; j++) {
     if (j >= count) break;
     int i = stTileItem(csrOff, j);
@@ -585,13 +575,15 @@ void main() {
       vec2 off = pxP - sc.xy;
       if (dot(off, off) < sc.z * sc.z) {
         if (what == LIGHT) {
-          rest += drawLight(i, pxP, focal);
+          rest += drawLight(i, pxP);
         } else {
-          rest += sparkle(i, pxP, phase);
+          rest += sparkle(i, pxP);
         }
       }
     }
   }
 
-  fragColor = rvFinishScene(grade(rest, colour, r0, r1, r2, r3) + emojiCol + keepUniforms, uv);
+  float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  vec2 uv = FlutterFragCoord().xy / max(uSize, vec2(1.0));
+  fragColor = rvFinishScene(grade(rest, uHead[0].z) + emojiCol + keepUniforms, uv);
 }
