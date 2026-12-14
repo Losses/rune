@@ -82,6 +82,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         )),
         "noise_tex.glsl" => Some(include_str!("../../lib/shaders/visualizer/noise_tex.glsl")),
         "armillary.frag" => Some(include_str!("../../lib/shaders/visualizer/armillary.frag")),
+        "armillary_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary_lite.frag"
+        )),
         "armillary_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/armillary_body.glsl"
         )),
@@ -104,11 +107,20 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "crt_wall_view.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall_view.frag"
         )),
+        "crt_wall_view_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_view_lite.frag"
+        )),
+        "crt_wall_view_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_view_t0.frag"
+        )),
         "crt_wall_view_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall_view_body.glsl"
         )),
         "emoji_tunnel.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel.frag"
+        )),
+        "emoji_tunnel_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel_lite.frag"
         )),
         "emoji_tunnel_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel_body.glsl"
@@ -122,6 +134,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "growth_view.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/growth_view.frag"
         )),
+        "growth_view_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_view_lite.frag"
+        )),
         "growth_depth.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/growth_depth.frag"
         )),
@@ -134,6 +149,12 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         )),
         "neon_street_street.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_street.frag"
+        )),
+        "neon_street_street_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_street_lite.frag"
+        )),
+        "neon_street_street_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_street_t0.frag"
         )),
         "neon_street_street_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_street_body.glsl"
@@ -157,6 +178,12 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
             "../../lib/shaders/visualizer/paperclip_pixel.frag"
         )),
         "torii_sea.frag" => Some(include_str!("../../lib/shaders/visualizer/torii_sea.frag")),
+        "torii_sea_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea_lite.frag"
+        )),
+        "torii_sea_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea_t0.frag"
+        )),
         "torii_sea_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/torii_sea_body.glsl"
         )),
@@ -550,22 +577,31 @@ mod tests {
 
     const ALL_PRODUCTION_SHADERS: &[&str] = &[
         "armillary.frag",
+        "armillary_lite.frag",
         "bellamy.frag",
         "crt_wall_scope.frag",
         "crt_wall_view.frag",
+        "crt_wall_view_lite.frag",
+        "crt_wall_view_t0.frag",
         "emoji_tunnel.frag",
+        "emoji_tunnel_lite.frag",
         "growth_view.frag",
+        "growth_view_lite.frag",
         "growth_depth.frag",
         "growth_dof.frag",
         "neon_street_ground.frag",
         "neon_street_arch.frag",
         "neon_street_street.frag",
+        "neon_street_street_lite.frag",
+        "neon_street_street_t0.frag",
         "neon_street_depth.frag",
         "neon_street_compose.frag",
         "neon_street_grade.frag",
         "paperclip_view.frag",
         "paperclip_pixel.frag",
         "torii_sea.frag",
+        "torii_sea_lite.frag",
+        "torii_sea_t0.frag",
         "bloom_pass.frag",
         "bloom_up.frag",
         "composite.frag",

@@ -1,12 +1,24 @@
-//! Growth scene pipeline (`growth_view.frag` -> `growth_depth.frag` -> `growth_dof.frag`).
+//! Growth scene pipeline:
+//! - T0/T1: 1 pass only (`growth_view_lite.frag` at 0.67x, skipping depth + DoF)
+//! - T2/T3: 3 passes (`growth_view.frag` at 0.67x -> `growth_depth.frag` at
+//!   0.35x -> `growth_dof.frag` at 1.0x)
+//! - Followed by tier-aware bloom + composite (or SDR bypass on T0/T1).
 
 use anyhow::Result;
+use visualizer::DeviceTier;
 
 use crate::fbo::TextureSampling;
 use crate::renderer::{RenderDestination, ScenePassContext};
 use crate::scenes::{bind_scene_uniforms, pass_size};
 
-/// Render the 3-pass Growth scene followed by Dual Kawase bloom and composite.
+pub(crate) fn view_shader_for_tier(tier: DeviceTier) -> &'static str {
+    match tier {
+        DeviceTier::T0 | DeviceTier::T1 => "growth_view_lite.frag",
+        DeviceTier::T2 | DeviceTier::T3 => "growth_view.frag",
+    }
+}
+
+/// Render the Growth scene followed by tier-aware bloom and composite.
 pub(crate) fn render(
     ctx: &mut ScenePassContext<'_>,
     width: u32,
@@ -14,20 +26,61 @@ pub(crate) fn render(
     destination: RenderDestination,
 ) -> Result<u32> {
     let prep = ctx.prepare_scene_frame(width, height, "Growth");
+    let use_dof = prep.profile.enable_dof;
 
-    let prog_view = ctx.get_or_compile_program("growth_view.frag")?;
-    let prog_depth = ctx.get_or_compile_program("growth_depth.frag")?;
-    let prog_dof = ctx.get_or_compile_program("growth_dof.frag")?;
-
+    let prog_view = ctx.get_or_compile_program(view_shader_for_tier(prep.profile.tier))?;
     let surface_tex =
         ctx.get_or_load_asset_texture("growth/surface.png", TextureSampling::linear_repeat());
     let surface_tone_tex =
         ctx.get_or_load_asset_texture("growth/surface_tone.png", TextureSampling::linear_repeat());
 
     let (lit_w, lit_h) = pass_size(width, height, 0.67);
-    let (depth_w, depth_h) = pass_size(width, height, 0.35);
-
     let (lit_fbo, lit_tex) = ctx.ensure_target("growth:lit", lit_w, lit_h)?;
+
+    if !use_dof {
+        // T0/T1: 1 pass only (`growth_view_lite.frag` finishes with `rvFinishScene`).
+        let handles = ctx.gl_handles();
+        {
+            let ops = ctx.ops();
+            let packed = ctx.packed_frame();
+
+            ops.bind_framebuffer(Some(lit_fbo));
+            ops.viewport(lit_w, lit_h);
+            ops.use_program(prog_view);
+            bind_scene_uniforms(
+                ops,
+                prog_view,
+                &prep.snapshot,
+                packed,
+                lit_w,
+                lit_h,
+                prep.profile,
+                prep.state_height,
+            );
+            ops.bind_sampler_2d(prog_view, "uState", 0, handles.state_tex);
+            ops.bind_sampler_2d(prog_view, "uSurface", 1, surface_tex);
+            ops.bind_sampler_2d(prog_view, "uSurfaceTone", 2, surface_tone_tex);
+            ops.draw_fullscreen_triangle(handles.vao);
+        }
+
+        return ctx.finish_hdr_post(
+            &prep.snapshot,
+            prep.profile,
+            lit_fbo,
+            lit_tex,
+            lit_w,
+            lit_h,
+            width,
+            height,
+            1.0,
+            destination,
+        );
+    }
+
+    let prog_depth = ctx.get_or_compile_program("growth_depth.frag")?;
+    let prog_dof = ctx.get_or_compile_program("growth_dof.frag")?;
+
+    let (depth_w, depth_h) = pass_size(width, height, 0.35);
     let (depth_fbo, depth_tex) = ctx.ensure_target("growth:depth", depth_w, depth_h)?;
     let (out_fbo, out_tex) = ctx.ensure_target("growth:out", width, height)?;
 
@@ -47,9 +100,7 @@ pub(crate) fn render(
             packed,
             lit_w,
             lit_h,
-            prep.tier_number,
-            prep.max_raymarch_steps,
-            prep.render_scale,
+            prep.profile,
             prep.state_height,
         );
         ops.bind_sampler_2d(prog_view, "uState", 0, handles.state_tex);
@@ -68,9 +119,7 @@ pub(crate) fn render(
             packed,
             depth_w,
             depth_h,
-            prep.tier_number,
-            prep.max_raymarch_steps,
-            prep.render_scale,
+            prep.profile,
             prep.state_height,
         );
         ops.bind_sampler_2d(prog_depth, "uState", 0, handles.state_tex);
@@ -87,9 +136,7 @@ pub(crate) fn render(
             packed,
             width,
             height,
-            prep.tier_number,
-            prep.max_raymarch_steps,
-            prep.render_scale,
+            prep.profile,
             prep.state_height,
         );
         ops.bind_sampler_2d(prog_dof, "uLit", 0, lit_tex);
@@ -99,6 +146,8 @@ pub(crate) fn render(
 
     ctx.finish_hdr_post(
         &prep.snapshot,
+        prep.profile,
+        out_fbo,
         out_tex,
         width,
         height,

@@ -14,7 +14,7 @@ pub mod torii_sea;
 use glow::Program;
 use visualizer::FrameSnapshot;
 
-use crate::renderer::GlOps;
+use crate::renderer::{GlOps, TierRenderProfile};
 use crate::state::PackedFrameData;
 
 /// Active scene identifier supported by the native GL renderer.
@@ -91,9 +91,7 @@ pub(crate) fn bind_scene_uniforms(
     packed: &PackedFrameData,
     pass_w: u32,
     pass_h: u32,
-    tier_number: f32,
-    max_raymarch_steps: f32,
-    render_scale: f32,
+    profile: TierRenderProfile,
     state_height: u32,
 ) {
     let seed_norm = f32::from((snapshot.seed & 0xFFFF) as u16) / 65535.0;
@@ -126,9 +124,9 @@ pub(crate) fn bind_scene_uniforms(
     ops.set_uniform_4f(
         prog,
         "uTierInfo",
-        tier_number,
-        max_raymarch_steps,
-        render_scale,
+        profile.tier_number,
+        profile.max_raymarch_steps,
+        profile.render_scale,
         state_height as f32,
     );
     ops.set_uniform_4f(
@@ -224,5 +222,100 @@ mod tests {
         assert_eq!(pass_size(1280, 720, 0.30), (384, 216));
         assert_eq!(pass_size(64, 64, 0.25), (32, 32));
         assert_eq!(pass_size(16, 16, 0.5), (16, 16));
+    }
+
+    #[test]
+    fn scene_tier_shader_routing_matches_585f547ea() {
+        use visualizer::DeviceTier;
+
+        assert_eq!(
+            armillary::shader_for_tier(DeviceTier::T0),
+            "armillary_lite.frag"
+        );
+        assert_eq!(
+            armillary::shader_for_tier(DeviceTier::T1),
+            "armillary_lite.frag"
+        );
+        assert_eq!(armillary::shader_for_tier(DeviceTier::T2), "armillary.frag");
+        assert_eq!(armillary::shader_for_tier(DeviceTier::T3), "armillary.frag");
+
+        assert_eq!(
+            crt_wall::view_shader_and_scale(DeviceTier::T0),
+            ("crt_wall_view_t0.frag", 0.75)
+        );
+        assert_eq!(
+            crt_wall::view_shader_and_scale(DeviceTier::T1),
+            ("crt_wall_view_lite.frag", 1.0)
+        );
+        assert_eq!(
+            crt_wall::view_shader_and_scale(DeviceTier::T2),
+            ("crt_wall_view.frag", 1.0)
+        );
+        assert_eq!(
+            crt_wall::view_shader_and_scale(DeviceTier::T3),
+            ("crt_wall_view.frag", 1.0)
+        );
+
+        assert_eq!(
+            emoji_tunnel::shader_and_scale(DeviceTier::T0),
+            ("emoji_tunnel_lite.frag", 0.75)
+        );
+        assert_eq!(
+            emoji_tunnel::shader_and_scale(DeviceTier::T1),
+            ("emoji_tunnel_lite.frag", 1.0)
+        );
+        assert_eq!(
+            emoji_tunnel::shader_and_scale(DeviceTier::T2),
+            ("emoji_tunnel.frag", 1.0)
+        );
+        assert_eq!(
+            emoji_tunnel::shader_and_scale(DeviceTier::T3),
+            ("emoji_tunnel.frag", 1.0)
+        );
+
+        assert_eq!(
+            growth::view_shader_for_tier(DeviceTier::T0),
+            "growth_view_lite.frag"
+        );
+        assert_eq!(
+            growth::view_shader_for_tier(DeviceTier::T1),
+            "growth_view_lite.frag"
+        );
+        assert_eq!(
+            growth::view_shader_for_tier(DeviceTier::T2),
+            "growth_view.frag"
+        );
+        assert_eq!(
+            growth::view_shader_for_tier(DeviceTier::T3),
+            "growth_view.frag"
+        );
+
+        assert_eq!(
+            neon_street::street_shader_for_tier(DeviceTier::T0),
+            "neon_street_street_t0.frag"
+        );
+        assert_eq!(
+            neon_street::street_shader_for_tier(DeviceTier::T1),
+            "neon_street_street_lite.frag"
+        );
+        assert_eq!(
+            neon_street::street_shader_for_tier(DeviceTier::T2),
+            "neon_street_street.frag"
+        );
+        assert_eq!(
+            neon_street::street_shader_for_tier(DeviceTier::T3),
+            "neon_street_street.frag"
+        );
+
+        assert_eq!(
+            torii_sea::shader_for_tier(DeviceTier::T0),
+            "torii_sea_t0.frag"
+        );
+        assert_eq!(
+            torii_sea::shader_for_tier(DeviceTier::T1),
+            "torii_sea_lite.frag"
+        );
+        assert_eq!(torii_sea::shader_for_tier(DeviceTier::T2), "torii_sea.frag");
+        assert_eq!(torii_sea::shader_for_tier(DeviceTier::T3), "torii_sea.frag");
     }
 }

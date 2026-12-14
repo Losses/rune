@@ -17,7 +17,7 @@ use glow::{
     NativeTexture, NativeVertexArray, PixelUnpackData, Program, Sampler, Texture, VertexArray,
 };
 use log::{debug, info, warn};
-use visualizer::FrameSnapshot;
+use visualizer::{DeviceTier, FrameSnapshot, TransitionUniforms};
 
 use crate::cache::ProgramCache;
 use crate::covers::CoverAtlasGpu;
@@ -631,6 +631,8 @@ impl<'a> ScenePassContext<'a> {
     pub(crate) fn finish_hdr_post(
         &mut self,
         snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        out_fbo: Framebuffer,
         out_tex: Texture,
         out_w: u32,
         out_h: u32,
@@ -644,12 +646,15 @@ impl<'a> ScenePassContext<'a> {
             self.renderer.finish_post(
                 self.gl,
                 snapshot,
+                profile,
+                out_fbo,
                 out_tex,
                 out_w,
                 out_h,
                 width,
                 height,
                 bloom_scale,
+                false,
                 false,
                 destination,
             )
@@ -660,11 +665,14 @@ impl<'a> ScenePassContext<'a> {
     pub(crate) fn finish_sdr_post(
         &mut self,
         snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        out_fbo: Framebuffer,
         out_tex: Texture,
         out_w: u32,
         out_h: u32,
         width: u32,
         height: u32,
+        nearest_blit: bool,
         destination: RenderDestination,
     ) -> Result<u32> {
         // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
@@ -672,6 +680,8 @@ impl<'a> ScenePassContext<'a> {
             self.renderer.finish_post(
                 self.gl,
                 snapshot,
+                profile,
+                out_fbo,
                 out_tex,
                 out_w,
                 out_h,
@@ -679,9 +689,98 @@ impl<'a> ScenePassContext<'a> {
                 height,
                 0.0,
                 true,
+                nearest_blit,
                 destination,
             )
         }
+    }
+}
+
+/// Per-tier GPU rendering budget matching `TierProfile` in
+/// `lib/providers/visualizer_tier.dart`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TierRenderProfile {
+    pub tier: DeviceTier,
+    pub tier_number: f32,
+    pub max_raymarch_steps: f32,
+    pub render_scale: f32,
+    pub enable_hdr: bool,
+    pub bloom_levels: u32,
+    pub rcas_strength: f32,
+    pub enable_dof: bool,
+    pub enable_trail_passes: bool,
+}
+
+impl TierRenderProfile {
+    pub const fn from_tier(tier: DeviceTier) -> Self {
+        match tier {
+            DeviceTier::T0 => Self {
+                tier,
+                tier_number: 0.0,
+                max_raymarch_steps: 16.0,
+                render_scale: 0.35,
+                enable_hdr: false,
+                bloom_levels: 0,
+                rcas_strength: 0.25,
+                enable_dof: false,
+                enable_trail_passes: false,
+            },
+            DeviceTier::T1 => Self {
+                tier,
+                tier_number: 1.0,
+                max_raymarch_steps: 28.0,
+                render_scale: 0.55,
+                enable_hdr: false,
+                bloom_levels: 0,
+                rcas_strength: 0.20,
+                enable_dof: false,
+                enable_trail_passes: true,
+            },
+            DeviceTier::T2 => Self {
+                tier,
+                tier_number: 2.0,
+                max_raymarch_steps: 48.0,
+                render_scale: 0.85,
+                enable_hdr: true,
+                bloom_levels: 2,
+                rcas_strength: 0.15,
+                enable_dof: true,
+                enable_trail_passes: true,
+            },
+            DeviceTier::T3 => Self {
+                tier,
+                tier_number: 3.0,
+                max_raymarch_steps: 64.0,
+                render_scale: 1.00,
+                enable_hdr: true,
+                bloom_levels: 3,
+                rcas_strength: 0.0,
+                enable_dof: true,
+                enable_trail_passes: true,
+            },
+        }
+    }
+}
+
+/// Transition kind for a plain fade (`KIND_FADE` in `visualizer/src/transition.rs`).
+const TRANSITION_KIND_FADE: u32 = 0;
+
+/// Returns whether `composite.frag` is needed for this frame, or whether the
+/// scene's already-SDR output can bypass `composite.frag` directly.
+///
+/// Matches `compositePassNeeded` from `shader_graph_renderer.dart`: a fade with
+/// `progress == 0.0` (`Plan::Keep` between cuts) changes nothing and does not
+/// force `composite.frag`.
+pub(crate) fn composite_pass_needed(
+    scene_already_sdr: bool,
+    transition: Option<&TransitionUniforms>,
+) -> bool {
+    if !scene_already_sdr {
+        return true;
+    }
+    match transition {
+        None => false,
+        Some(t) => t.kind != TRANSITION_KIND_FADE || t.progress > 0.0,
     }
 }
 
@@ -689,9 +788,7 @@ impl<'a> ScenePassContext<'a> {
 pub(crate) struct SceneFramePrep {
     pub snapshot: Arc<FrameSnapshot>,
     pub state_height: u32,
-    pub tier_number: f32,
-    pub max_raymarch_steps: f32,
-    pub render_scale: f32,
+    pub profile: TierRenderProfile,
 }
 
 /// Output destination for the final render pass.
@@ -726,9 +823,10 @@ pub struct GlVisualizerRenderer {
     hot_reload_enabled: bool,
     last_hot_reload_check: Instant,
     active_scene: ActiveScene,
+    tier_override: Option<DeviceTier>,
     pending_ping_pong_clear: bool,
     start_instant: Instant,
-    cached_packed: Option<(u64, u32, u32, PackedFrameData)>,
+    cached_packed: Option<(u64, u32, u32, DeviceTier, PackedFrameData)>,
     gl_res: Option<GlResources>,
 }
 
@@ -743,11 +841,26 @@ impl GlVisualizerRenderer {
             hot_reload_enabled,
             last_hot_reload_check: now,
             active_scene: ActiveScene::Growth,
+            tier_override: None,
             pending_ping_pong_clear: false,
             start_instant: now,
             cached_packed: None,
             gl_res: None,
         }
+    }
+
+    /// Override the device tier used for shader routing and post-processing
+    /// (primarily for tests and benchmarks). `None` follows `snapshot.tier`.
+    pub fn set_tier_override(&mut self, tier: Option<DeviceTier>) {
+        if self.tier_override != tier {
+            self.tier_override = tier;
+            self.cached_packed = None;
+        }
+    }
+
+    /// Returns the active manual tier override, if set.
+    pub fn tier_override(&self) -> Option<DeviceTier> {
+        self.tier_override
     }
 
     /// Check all loaded on-disk shaders (and their transitive `#include`
@@ -1064,32 +1177,32 @@ impl GlVisualizerRenderer {
             ),
         };
 
-        let tier_number = 2.0_f32;
-        let max_raymarch_steps = 90.0_f32;
-        let render_scale = 1.0_f32;
+        let effective_tier = self.tier_override.unwrap_or(snapshot.tier);
+        let profile = TierRenderProfile::from_tier(effective_tier);
         let aspect = width as f32 / height.max(1) as f32;
 
         let need_repack = !matches!(
             &self.cached_packed,
-            Some((cached_gen, cached_w, cached_h, _))
+            Some((cached_gen, cached_w, cached_h, cached_tier, _))
                 if generation != 0
                     && *cached_gen == generation
                     && *cached_w == width
                     && *cached_h == height
+                    && *cached_tier == effective_tier
         );
         if need_repack {
             let packed = pack_frame_snapshot(
                 &snapshot,
-                tier_number,
-                max_raymarch_steps,
-                render_scale,
+                profile.tier_number,
+                profile.max_raymarch_steps,
+                profile.render_scale,
                 aspect,
             );
-            self.cached_packed = Some((generation, width, height, packed));
+            self.cached_packed = Some((generation, width, height, effective_tier, packed));
         }
 
         let state_height = {
-            let packed = &self.cached_packed.as_ref().expect("packed").3;
+            let packed = &self.cached_packed.as_ref().expect("packed").4;
             let state_height = packed.state_height as u32;
             let res = self.gl_res.as_mut().expect("gl_res");
             unsafe {
@@ -1103,14 +1216,12 @@ impl GlVisualizerRenderer {
         SceneFramePrep {
             snapshot,
             state_height,
-            tier_number,
-            max_raymarch_steps,
-            render_scale,
+            profile,
         }
     }
 
     pub(crate) fn packed_frame(&self) -> &PackedFrameData {
-        &self.cached_packed.as_ref().expect("packed frame").3
+        &self.cached_packed.as_ref().expect("packed frame").4
     }
 
     pub(crate) fn gl_handles(&self) -> GlHandles {
@@ -1256,19 +1367,17 @@ impl GlVisualizerRenderer {
         res.fallback_tex
     }
 
-    /// Shared post-processing pipeline: optional Dual Kawase Bloom (3 levels,
-    /// quarter-res start) + `composite.frag` final pass.
-    ///
-    /// HDR scenes (`growth`, `armillary`, `crt_wall`, `emoji_tunnel`,
-    /// `neon_street`, `torii_sea`) run with `bypass_tone_map = false`.
-    /// SDR scenes (`bellamy`, `paperclip`) run with `bypass_tone_map = true`
-    /// and `bloom_scale = 0.0`, skipping bloom and AgX tone mapping while
-    /// preserving transitions and `uFlipYHeight`.
+    /// Shared post-processing pipeline: optional Dual Kawase Bloom (0 levels on
+    /// T0/T1, 2 levels on T2, 3 levels on T3) + `composite.frag` final pass,
+    /// with a zero-shader SDR bypass when the scene already output display sRGB
+    /// and no transition is active.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn finish_post(
         &mut self,
         gl: &glow::Context,
         snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        out_fbo: Framebuffer,
         out_tex: Texture,
         out_w: u32,
         out_h: u32,
@@ -1276,8 +1385,94 @@ impl GlVisualizerRenderer {
         height: u32,
         bloom_scale: f32,
         bypass_tone_map: bool,
+        nearest_blit: bool,
         destination: RenderDestination,
     ) -> Result<u32> {
+        let scene_already_sdr = bypass_tone_map || !profile.enable_hdr;
+
+        if !composite_pass_needed(scene_already_sdr, snapshot.transition.as_ref()) {
+            let filter = if nearest_blit {
+                glow::NEAREST
+            } else {
+                glow::LINEAR
+            };
+            return match destination {
+                RenderDestination::InternalTexture => {
+                    if out_w == width && out_h == height {
+                        Ok(out_tex.0.get())
+                    } else {
+                        let (final_fbo, final_tex) =
+                            unsafe { self.ensure_target(gl, "final", width, height) }?;
+                        unsafe {
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(final_fbo));
+                            gl.blit_framebuffer(
+                                0,
+                                0,
+                                out_w as i32,
+                                out_h as i32,
+                                0,
+                                0,
+                                width as i32,
+                                height as i32,
+                                glow::COLOR_BUFFER_BIT,
+                                filter,
+                            );
+                        }
+                        Ok(final_tex.0.get())
+                    }
+                }
+                RenderDestination::BoundSurface { flip_y } => {
+                    let (dst_y0, dst_y1) = if flip_y {
+                        (height as i32, 0)
+                    } else {
+                        (0, height as i32)
+                    };
+                    unsafe {
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                        gl.blit_framebuffer(
+                            0,
+                            0,
+                            out_w as i32,
+                            out_h as i32,
+                            0,
+                            dst_y0,
+                            width as i32,
+                            dst_y1,
+                            glow::COLOR_BUFFER_BIT,
+                            filter,
+                        );
+                    }
+                    Ok(0)
+                }
+                RenderDestination::ExternalFbo { fbo, flip_y } => {
+                    let (dst_y0, dst_y1) = if flip_y {
+                        (height as i32, 0)
+                    } else {
+                        (0, height as i32)
+                    };
+                    unsafe {
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, fbo);
+                        gl.blit_framebuffer(
+                            0,
+                            0,
+                            out_w as i32,
+                            out_h as i32,
+                            0,
+                            dst_y0,
+                            width as i32,
+                            dst_y1,
+                            glow::COLOR_BUFFER_BIT,
+                            filter,
+                        );
+                    }
+                    Ok(0)
+                }
+            };
+        }
+
         let prog_composite = unsafe { self.get_or_compile_program(gl, "composite.frag", None) }?;
 
         let (final_fbo, final_tex_id, final_flip_y_height) = match destination {
@@ -1296,13 +1491,13 @@ impl GlVisualizerRenderer {
         let handles = self.gl_handles();
         let post = self.packed_frame().normalized_post;
         let exposure = post[0];
-        let bloom_intensity = if bypass_tone_map {
+        let bloom_intensity = if scene_already_sdr {
             0.0
         } else {
             post[1] * bloom_scale
         };
         let bloom_threshold = post[2];
-        let chromatic = post[4];
+        let chromatic = if profile.enable_dof { post[4] } else { 0.0 };
         let vignette = post[5];
         let grain = post[6];
         let contrast = post[7];
@@ -1312,16 +1507,26 @@ impl GlVisualizerRenderer {
         let leak_x = post[13];
         let leak_y = post[14];
 
-        let bloom_tex = if bloom_intensity > 0.01 {
+        let bloom_levels = if !scene_already_sdr && bloom_intensity > 0.01 {
+            profile.bloom_levels
+        } else {
+            0
+        };
+
+        let bloom_tex = if bloom_levels > 0 {
             let prog_bloom_down =
                 unsafe { self.get_or_compile_program(gl, "bloom_pass.frag", None) }?;
-            let prog_bloom_up = unsafe { self.get_or_compile_program(gl, "bloom_up.frag", None) }?;
-            let mut down_mips: Vec<(Texture, u32, u32)> = Vec::with_capacity(3);
+            let prog_bloom_up = if bloom_levels > 1 {
+                Some(unsafe { self.get_or_compile_program(gl, "bloom_up.frag", None) }?)
+            } else {
+                None
+            };
+            let mut down_mips: Vec<(Texture, u32, u32)> = Vec::with_capacity(bloom_levels as usize);
             let mut prev_tex = out_tex;
             let mut bw = (width / 4).clamp(32, 480);
             let mut bh = (height / 4).clamp(32, 270);
 
-            for lvl in 0..3_u32 {
+            for lvl in 0..bloom_levels {
                 let key = format!("bloom:down:{lvl}");
                 let (bfbo, btex) = unsafe { self.ensure_target(gl, &key, bw, bh) }?;
                 let ops =
@@ -1345,25 +1550,31 @@ impl GlVisualizerRenderer {
                 bh = (bh / 2).clamp(16, 135);
             }
 
-            let mut cur_higher = down_mips[2].0;
-            for lvl in (0..2).rev() {
-                let (lower_tex, lw, lh) = down_mips[lvl];
-                let key = format!("bloom:up:{lvl}");
-                let (ufbo, utex) = unsafe { self.ensure_target(gl, &key, lw, lh) }?;
-                let ops =
-                    unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
-                ops.bind_framebuffer(Some(ufbo));
-                ops.viewport(lw, lh);
-                ops.use_program(prog_bloom_up);
-                ops.set_uniform_1f(prog_bloom_up, "uFlipYHeight", 0.0);
-                ops.set_uniform_2f(prog_bloom_up, "uSize", lw as f32, lh as f32);
-                ops.set_uniform_2f(prog_bloom_up, "uParams", 1.0, 0.85);
-                ops.bind_sampler_2d(prog_bloom_up, "uHigher", 0, cur_higher);
-                ops.bind_sampler_2d(prog_bloom_up, "uLower", 1, lower_tex);
-                ops.draw_fullscreen_triangle(handles.vao);
-                cur_higher = utex;
+            if let Some(prog_bloom_up) = prog_bloom_up
+                && down_mips.len() > 1
+            {
+                let mut cur_higher = down_mips[down_mips.len() - 1].0;
+                for lvl in (0..down_mips.len() - 1).rev() {
+                    let (lower_tex, lw, lh) = down_mips[lvl];
+                    let key = format!("bloom:up:{lvl}");
+                    let (ufbo, utex) = unsafe { self.ensure_target(gl, &key, lw, lh) }?;
+                    let ops =
+                        unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
+                    ops.bind_framebuffer(Some(ufbo));
+                    ops.viewport(lw, lh);
+                    ops.use_program(prog_bloom_up);
+                    ops.set_uniform_1f(prog_bloom_up, "uFlipYHeight", 0.0);
+                    ops.set_uniform_2f(prog_bloom_up, "uSize", lw as f32, lh as f32);
+                    ops.set_uniform_2f(prog_bloom_up, "uParams", 1.0, 0.85);
+                    ops.bind_sampler_2d(prog_bloom_up, "uHigher", 0, cur_higher);
+                    ops.bind_sampler_2d(prog_bloom_up, "uLower", 1, lower_tex);
+                    ops.draw_fullscreen_triangle(handles.vao);
+                    cur_higher = utex;
+                }
+                cur_higher
+            } else {
+                down_mips[0].0
             }
-            cur_higher
         } else {
             handles.fallback_tex
         };
@@ -1392,7 +1603,7 @@ impl GlVisualizerRenderer {
             prog_composite,
             "uPostA",
             exposure,
-            if bloom_intensity > 0.01 {
+            if bloom_levels > 0 {
                 bloom_intensity
             } else {
                 0.0
@@ -1400,7 +1611,14 @@ impl GlVisualizerRenderer {
             vignette,
             saturation,
         );
-        ops.set_uniform_4f(prog_composite, "uPostB", contrast, grain, 0.2, chromatic);
+        ops.set_uniform_4f(
+            prog_composite,
+            "uPostB",
+            contrast,
+            grain,
+            profile.rcas_strength,
+            chromatic,
+        );
         ops.set_uniform_4f(
             prog_composite,
             "uTransA",
@@ -1437,7 +1655,7 @@ impl GlVisualizerRenderer {
         ops.set_uniform_1f(
             prog_composite,
             "uBypassToneMap",
-            if bypass_tone_map { 1.0 } else { 0.0 },
+            if scene_already_sdr { 1.0 } else { 0.0 },
         );
 
         ops.bind_sampler_2d(prog_composite, "uScene", 0, out_tex);
@@ -1725,22 +1943,31 @@ mod tests {
         let provider = FallbackShaderProvider::new(PathBuf::new());
         let prod_shaders = [
             "armillary.frag",
+            "armillary_lite.frag",
             "bellamy.frag",
             "crt_wall_scope.frag",
             "crt_wall_view.frag",
+            "crt_wall_view_lite.frag",
+            "crt_wall_view_t0.frag",
             "emoji_tunnel.frag",
+            "emoji_tunnel_lite.frag",
             "growth_view.frag",
+            "growth_view_lite.frag",
             "growth_depth.frag",
             "growth_dof.frag",
             "neon_street_ground.frag",
             "neon_street_arch.frag",
             "neon_street_street.frag",
+            "neon_street_street_lite.frag",
+            "neon_street_street_t0.frag",
             "neon_street_depth.frag",
             "neon_street_compose.frag",
             "neon_street_grade.frag",
             "paperclip_view.frag",
             "paperclip_pixel.frag",
             "torii_sea.frag",
+            "torii_sea_lite.frag",
+            "torii_sea_t0.frag",
             "bloom_pass.frag",
             "bloom_up.frag",
             "composite.frag",
@@ -1852,5 +2079,90 @@ mod tests {
         }
 
         assert!(renderer.set_scene("nonexistent_scene").is_err());
+    }
+
+    #[test]
+    fn tier_render_profiles_match_visualizer_tier_dart() {
+        let t0 = TierRenderProfile::from_tier(DeviceTier::T0);
+        assert_eq!(t0.tier_number, 0.0);
+        assert_eq!(t0.max_raymarch_steps, 16.0);
+        assert_eq!(t0.render_scale, 0.35);
+        assert!(!t0.enable_hdr);
+        assert_eq!(t0.bloom_levels, 0);
+        assert_eq!(t0.rcas_strength, 0.25);
+        assert!(!t0.enable_dof);
+        assert!(!t0.enable_trail_passes);
+
+        let t1 = TierRenderProfile::from_tier(DeviceTier::T1);
+        assert_eq!(t1.tier_number, 1.0);
+        assert_eq!(t1.max_raymarch_steps, 28.0);
+        assert_eq!(t1.render_scale, 0.55);
+        assert!(!t1.enable_hdr);
+        assert_eq!(t1.bloom_levels, 0);
+        assert_eq!(t1.rcas_strength, 0.20);
+        assert!(!t1.enable_dof);
+        assert!(t1.enable_trail_passes);
+
+        let t2 = TierRenderProfile::from_tier(DeviceTier::T2);
+        assert_eq!(t2.tier_number, 2.0);
+        assert_eq!(t2.max_raymarch_steps, 48.0);
+        assert_eq!(t2.render_scale, 0.85);
+        assert!(t2.enable_hdr);
+        assert_eq!(t2.bloom_levels, 2);
+        assert_eq!(t2.rcas_strength, 0.15);
+        assert!(t2.enable_dof);
+        assert!(t2.enable_trail_passes);
+
+        let t3 = TierRenderProfile::from_tier(DeviceTier::T3);
+        assert_eq!(t3.tier_number, 3.0);
+        assert_eq!(t3.max_raymarch_steps, 64.0);
+        assert_eq!(t3.render_scale, 1.00);
+        assert!(t3.enable_hdr);
+        assert_eq!(t3.bloom_levels, 3);
+        assert_eq!(t3.rcas_strength, 0.0);
+        assert!(t3.enable_dof);
+        assert!(t3.enable_trail_passes);
+    }
+
+    #[test]
+    fn composite_pass_needed_bypasses_sdr_when_no_active_transition() {
+        // HDR scenes always need composite.frag.
+        assert!(composite_pass_needed(false, None));
+
+        // SDR scenes skip composite.frag with no transition or zero-progress fade.
+        assert!(!composite_pass_needed(true, None));
+        let keep_fade = TransitionUniforms {
+            kind: 0,
+            progress: 0.0,
+            seed: 0,
+            color: [0.0; 4],
+            cutin: [0.0; 4],
+            extra: [0.0; 4],
+        };
+        assert!(!composite_pass_needed(true, Some(&keep_fade)));
+
+        // Active fade or non-fade transitions still run composite.frag.
+        let active_fade = TransitionUniforms {
+            progress: 0.25,
+            ..keep_fade
+        };
+        assert!(composite_pass_needed(true, Some(&active_fade)));
+
+        let dissolve = TransitionUniforms {
+            kind: 1,
+            progress: 0.0,
+            ..keep_fade
+        };
+        assert!(composite_pass_needed(true, Some(&dissolve)));
+    }
+
+    #[test]
+    fn tier_override_updates_and_resets() {
+        let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+        assert_eq!(renderer.tier_override(), None);
+        renderer.set_tier_override(Some(DeviceTier::T0));
+        assert_eq!(renderer.tier_override(), Some(DeviceTier::T0));
+        renderer.set_tier_override(None);
+        assert_eq!(renderer.tier_override(), None);
     }
 }

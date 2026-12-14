@@ -487,13 +487,31 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     }
   }
 
+  (int, int)? _resolveNativeRenderSize(
+    SceneSpec spec,
+    Size size,
+    double pixelRatio,
+    TierProfile profile,
+  ) {
+    if (size.width < 2 || size.height < 2 || !size.isFinite) return null;
+    if (spec.pixelArt) {
+      // Paperclip uses `scaleOfScreen: true`: cap at 1920x1080 without tier
+      // downscaling so its 0.25x passes keep sharp 4-pixel-wide art cells.
+      return visualizerRenderSize(size, pixelRatio);
+    }
+    return profile.resolveRenderSize(size, pixelRatio);
+  }
+
   void _syncViewport(Size size, double pixelRatio, VisualizerTier tier) {
     // CPU-rasterized pixel-art scenes rasterize for the true physical canvas
-    // so their art scales by whole physical pixels; GPU scenes keep the tier's
-    // render-scale budget.
+    // so their art scales by whole physical pixels; Paperclip uses the
+    // 1920x1080-capped screen render size (`scaleOfScreen: true`); all other
+    // GPU scenes keep the tier's render-scale budget.
     final spec = SceneRegistry.byName(_latestFrame?.sceneName ?? '');
     final (width, height) = spec.rendersAtPhysicalSize
         ? visualizerPhysicalSize(size, pixelRatio)
+        : spec.pixelArt
+        ? visualizerRenderSize(size, pixelRatio)
         : TierProfile.forTier(tier).resolveRenderSize(size, pixelRatio);
     final quality = tier.frameQuality;
     if (_sentWidth == width &&
@@ -705,6 +723,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   @override
   Widget build(BuildContext context) {
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
+    final refreshRate = screenRefreshRate(context);
     final tier = context.watch<VisualizerTierProvider>().effectiveTier;
     _syncAccent(FluentTheme.of(context).accentColor);
 
@@ -723,23 +742,44 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           }
         }
 
-        return _buildOutput();
+        return _buildOutput(tier, refreshRate);
       },
     );
   }
 
-  Widget _buildOutput() {
+  Widget _buildOutput(VisualizerTier tier, double refreshRate) {
     if (_latestFrame?.isCoverWall == true) {
       return const SizedBox.expand();
     }
     final nativeScene = resolveNativeGlSceneId(_preparedSceneId);
     if (nativeScene != null) {
+      final profile = TierProfile.forTier(tier);
+      final spec = SceneRegistry.byName(nativeScene);
+      final renderSize = _resolveNativeRenderSize(
+        spec,
+        _viewportSize,
+        _pixelRatio,
+        profile,
+      );
       return ColoredBox(
         key: const ValueKey('visualizer_native_gl'),
         color: Colors.black,
         child: RuneGlTextureView(
           sceneId: nativeScene,
           active: _visible != false,
+          targetWidth: renderSize?.$1,
+          targetHeight: renderSize?.$2,
+          filterQuality: spec.pixelArt ? FilterQuality.none : FilterQuality.low,
+          shouldRenderFrame: profile.targetFps < 60
+              ? (frameTime) =>
+                    TierFramePace.shared.due(frameTime, profile.targetFps)
+              : null,
+          sleepAfterTick: profile.tier.number <= 1
+              ? () => TierFramePace.shared.sleep(
+                  profile.targetFps,
+                  refreshRate,
+                )
+              : null,
           onTextureReady: _handleNativeGlReady,
           onTextureIdChanged: _handleNativeGlTextureIdChanged,
           onFrameRendered: _handleNativeGlFrameRendered,

@@ -1,8 +1,8 @@
 //! Paperclip scene pipeline:
 //! - Pass 1 (`lo`, 0.25x, nearest): `paperclip_view.frag` with `uState`
 //! - Pass 2 (`out`, 0.25x, nearest): `paperclip_pixel.frag` with `uLo`
-//! - Followed by SDR composite (`uBypassToneMap = 1.0`, zero bloom) sampling
-//!   `out` with `GL_NEAREST` so pixel-art cells stay sharp.
+//! - Followed by nearest SDR blit (or nearest bypass-tonemap composite during
+//!   active transitions) so pixel-art cells stay sharp.
 
 use anyhow::Result;
 
@@ -10,7 +10,7 @@ use crate::fbo::TextureSampling;
 use crate::renderer::{RenderDestination, ScenePassContext};
 use crate::scenes::{bind_scene_uniforms, pass_size};
 
-/// Render the 2-pass pixel-art Paperclip scene followed by nearest SDR composite.
+/// Render the 2-pass pixel-art Paperclip scene followed by nearest SDR output.
 pub(crate) fn render(
     ctx: &mut ScenePassContext<'_>,
     width: u32,
@@ -52,9 +52,7 @@ pub(crate) fn render(
             packed,
             lo_w,
             lo_h,
-            prep.tier_number,
-            prep.max_raymarch_steps,
-            prep.render_scale,
+            prep.profile,
             prep.state_height,
         );
         ops.bind_sampler_2d(prog_view, "uState", 0, handles.state_tex);
@@ -71,9 +69,7 @@ pub(crate) fn render(
             packed,
             lo_w,
             lo_h,
-            prep.tier_number,
-            prep.max_raymarch_steps,
-            prep.render_scale,
+            prep.profile,
             prep.state_height,
         );
         ops.bind_sampler_2d(prog_pixel, "uLo", 0, lo_tex);
@@ -82,11 +78,14 @@ pub(crate) fn render(
 
     ctx.finish_sdr_post(
         &prep.snapshot,
+        prep.profile,
+        out_fbo,
         out_tex,
         lo_w,
         lo_h,
         width,
         height,
+        true,
         destination,
     )
 }

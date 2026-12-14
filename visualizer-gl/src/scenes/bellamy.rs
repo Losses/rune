@@ -1,12 +1,12 @@
-//! Bellamy scene pipeline (`bellamy.frag` at 1.0x -> SDR composite with
-//! `uBypassToneMap = 1.0` and zero bloom).
+//! Bellamy scene pipeline (`bellamy.frag` at 1.0x -> SDR bypass or
+//! bypass-tonemap composite during active transitions).
 
 use anyhow::Result;
 
 use crate::renderer::{RenderDestination, ScenePassContext};
 use crate::scenes::bind_scene_uniforms;
 
-/// Render the single-pass SDR Bellamy scene followed by bypass-tonemap composite.
+/// Render the single-pass SDR Bellamy scene.
 pub(crate) fn render(
     ctx: &mut ScenePassContext<'_>,
     width: u32,
@@ -34,9 +34,7 @@ pub(crate) fn render(
             packed,
             width,
             height,
-            prep.tier_number,
-            prep.max_raymarch_steps,
-            prep.render_scale,
+            prep.profile,
             prep.state_height,
         );
         ops.bind_sampler_2d(prog_out, "uState", 0, handles.state_tex);
@@ -45,11 +43,14 @@ pub(crate) fn render(
 
     ctx.finish_sdr_post(
         &prep.snapshot,
+        prep.profile,
+        out_fbo,
         out_tex,
         width,
         height,
         width,
         height,
+        false,
         destination,
     )
 }

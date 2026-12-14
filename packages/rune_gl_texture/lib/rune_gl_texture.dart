@@ -113,6 +113,11 @@ class RuneGlTextureView extends StatefulWidget {
     this.assetDir,
     this.cacheDir,
     this.active = true,
+    this.targetWidth,
+    this.targetHeight,
+    this.filterQuality = FilterQuality.low,
+    this.shouldRenderFrame,
+    this.sleepAfterTick,
     this.onTextureReady,
     this.onTextureIdChanged,
     this.onFrameRendered,
@@ -133,6 +138,30 @@ class RuneGlTextureView extends StatefulWidget {
 
   /// Whether the ticker should request new frames.
   final bool active;
+
+  /// Optional explicit physical render width in pixels (clamped to `2..=8192`).
+  /// When both [targetWidth] and [targetHeight] are provided, they override
+  /// the raw `size * devicePixelRatio` calculation so the caller can enforce
+  /// tier render scaling and resolution caps.
+  final int? targetWidth;
+
+  /// Optional explicit physical render height in pixels (clamped to `2..=8192`).
+  final int? targetHeight;
+
+  /// Sampling quality used by Flutter's [Texture] widget when scaling the
+  /// native GL output onto the display (e.g., [FilterQuality.none] for pixel
+  /// art scenes like Paperclip, [FilterQuality.low] for downscaled tiers).
+  final FilterQuality filterQuality;
+
+  /// Optional frame-pacing predicate invoked with the current VSync frame
+  /// timestamp (`SchedulerBinding.instance.currentFrameTimeStamp`). When it
+  /// returns `false`, `markFrameAvailable` is skipped for this tick.
+  final bool Function(Duration frameTime)? shouldRenderFrame;
+
+  /// Optional ticker-sleep callback invoked after each tick. When it returns a
+  /// non-null duration, the ticker stops and restarts after that wait so
+  /// lower-FPS tiers avoid waking Flutter on intermediate refreshes.
+  final Duration? Function()? sleepAfterTick;
 
   /// Optional callback invoked once the native GL texture is created and ready.
   final VoidCallback? onTextureReady;
@@ -155,6 +184,7 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     with SingleTickerProviderStateMixin {
   final RuneGlTextureController _controller = RuneGlTextureController();
   late final Ticker _ticker;
+  Timer? _wakeTimer;
 
   int? _textureId;
   bool _creating = false;
@@ -168,6 +198,11 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
   void initState() {
     super.initState();
     _ticker = createTicker(_onTick);
+  }
+
+  void _cancelWakeTimer() {
+    _wakeTimer?.cancel();
+    _wakeTimer = null;
   }
 
   void _applyScene(String targetScene) {
@@ -205,11 +240,15 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     if (oldWidget.sceneId != widget.sceneId && _textureId != null) {
       _applyScene(widget.sceneId);
     }
+    if (widget.sleepAfterTick == null || !widget.active) {
+      _cancelWakeTimer();
+    }
     _syncTicker();
   }
 
   @override
   void dispose() {
+    _cancelWakeTimer();
     _ticker.stop();
     _ticker.dispose();
     final hadTexture = _textureId != null;
@@ -227,30 +266,53 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
 
   void _syncTicker() {
     final shouldRun = widget.active && _textureId != null && _error == null;
-    if (shouldRun && !_ticker.isActive) {
+    if (shouldRun && !_ticker.isActive && _wakeTimer == null) {
       unawaited(_ticker.start());
-    } else if (!shouldRun && _ticker.isActive) {
-      _ticker.stop();
+    } else if (!shouldRun) {
+      _cancelWakeTimer();
+      if (_ticker.isActive) {
+        _ticker.stop();
+      }
     }
   }
 
   void _onTick(Duration _) {
-    if (!widget.active || _textureId == null || _frameInFlight) return;
-    _frameInFlight = true;
-    unawaited(
-      _controller
-          .markFrameAvailable()
-          .then((_) {
-            if (!mounted || _controller.isDisposed) return;
-            widget.onFrameRendered?.call();
-          })
-          .catchError((Object err) {
-            debugPrint('RuneGlTextureView: markFrameAvailable failed: $err');
-          })
-          .whenComplete(() {
-            _frameInFlight = false;
-          }),
-    );
+    if (!widget.active || _textureId == null) return;
+    final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
+    final due = widget.shouldRenderFrame?.call(frameTime) ?? true;
+    if (due && !_frameInFlight) {
+      _frameInFlight = true;
+      unawaited(
+        _controller
+            .markFrameAvailable()
+            .then((_) {
+              if (!mounted || _controller.isDisposed) return;
+              widget.onFrameRendered?.call();
+            })
+            .catchError((Object err) {
+              debugPrint('RuneGlTextureView: markFrameAvailable failed: $err');
+            })
+            .whenComplete(() {
+              _frameInFlight = false;
+            }),
+      );
+    }
+
+    final wait = widget.sleepAfterTick?.call();
+    if (wait != null) {
+      _ticker.stop();
+      _wakeTimer?.cancel();
+      _wakeTimer = Timer(wait, () {
+        _wakeTimer = null;
+        if (!mounted || _controller.isDisposed) return;
+        if (widget.active &&
+            _textureId != null &&
+            _error == null &&
+            !_ticker.isActive) {
+          unawaited(_ticker.start());
+        }
+      });
+    }
   }
 
   String _resolveShaderDir() {
@@ -397,8 +459,10 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
       builder: (context, constraints) {
         final size = constraints.biggest;
         if (size.width > 0 && size.height > 0 && size.isFinite) {
-          final physW = (size.width * dpr).round().clamp(2, 8192);
-          final physH = (size.height * dpr).round().clamp(2, 8192);
+          final physW = (widget.targetWidth ?? (size.width * dpr).round())
+              .clamp(2, 8192);
+          final physH = (widget.targetHeight ?? (size.height * dpr).round())
+              .clamp(2, 8192);
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted) return;
             _ensureSize(physW, physH);
@@ -411,7 +475,7 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
         }
         return Texture(
           textureId: id,
-          filterQuality: FilterQuality.low,
+          filterQuality: widget.filterQuality,
         );
       },
     );
