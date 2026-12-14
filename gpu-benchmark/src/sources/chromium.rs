@@ -28,6 +28,8 @@ struct ChromiumEntry {
     #[serde(default)]
     vendor_id: Option<String>,
     #[serde(default)]
+    device_id: Vec<String>,
+    #[serde(default)]
     gl_vendor: Option<String>,
     #[serde(default)]
     gl_renderer: Option<String>,
@@ -48,10 +50,18 @@ struct QuirkRule {
     renderer_regex: Option<Regex>,
 }
 
+#[derive(Debug, Clone)]
+struct PciQuirkRule {
+    quirk: GpuQuirks,
+    vendor_id: u16,
+    device_ids: Vec<u16>,
+}
+
 /// Loaded Chromium driver bug and blocklist rules mapping canonical GPUs to [`GpuQuirks`].
 #[derive(Debug, Clone)]
 pub struct ChromiumQuirksDb {
     rules: Vec<QuirkRule>,
+    pci_rules: Vec<PciQuirkRule>,
 }
 
 impl Default for ChromiumQuirksDb {
@@ -69,20 +79,21 @@ impl ChromiumQuirksDb {
         let sw_path = dir.join("software_rendering_list.json");
 
         let mut rules = Vec::new();
+        let mut pci_rules = Vec::new();
         let mut loaded_any = false;
 
         if let Ok(raw) = fs::read_to_string(&bug_path)
             && let Ok(parsed) = parse_chromium_json(&raw)
         {
             loaded_any = true;
-            extract_driver_bug_rules(&parsed.entries, &mut rules);
+            extract_driver_bug_rules(&parsed.entries, &mut rules, &mut pci_rules);
         }
 
         if let Ok(raw) = fs::read_to_string(&sw_path)
             && let Ok(parsed) = parse_chromium_json(&raw)
         {
             loaded_any = true;
-            extract_software_rendering_rules(&parsed.entries, &mut rules);
+            extract_software_rendering_rules(&parsed.entries, &mut rules, &mut pci_rules);
         }
 
         if !loaded_any {
@@ -93,7 +104,7 @@ impl ChromiumQuirksDb {
         // which live outside the JSON lists in Chromium's C++ source.
         append_vulkan_unreliable_rules(&mut rules);
 
-        Self { rules }
+        Self { rules, pci_rules }
     }
 
     /// Built-in offline fallback rules mirroring key Chromium driver bug & blocklist entries.
@@ -140,7 +151,12 @@ impl ChromiumQuirksDb {
             },
         ];
         append_vulkan_unreliable_rules(&mut rules);
-        Self { rules }
+        let pci_rules = vec![PciQuirkRule {
+            quirk: GpuQuirks::MSAA_IS_SLOW,
+            vendor_id: 0x8086,
+            device_ids: Vec::new(),
+        }];
+        Self { rules, pci_rules }
     }
 
     /// Evaluates all loaded Chromium rules for `(vendor, canonical_key)` and returns the combined bitflags.
@@ -156,6 +172,21 @@ impl ChromiumQuirksDb {
             if let Some(re) = &rule.renderer_regex
                 && !candidates.iter().any(|cand| re.is_match(cand))
             {
+                continue;
+            }
+            quirks.insert(rule.quirk);
+        }
+        quirks
+    }
+
+    /// Evaluates Chromium PCI-scoped rules for `(vendor_id, device_id)`.
+    pub fn quirks_for_pci(&self, vendor_id: u16, device_id: u16) -> GpuQuirks {
+        let mut quirks = GpuQuirks::NONE;
+        for rule in &self.pci_rules {
+            if rule.vendor_id != vendor_id {
+                continue;
+            }
+            if !rule.device_ids.is_empty() && !rule.device_ids.contains(&device_id) {
                 continue;
             }
             quirks.insert(rule.quirk);
@@ -198,7 +229,20 @@ fn parse_chromium_json(raw: &str) -> Result<ChromiumListFile> {
     Ok(serde_json::from_str(&stripped)?)
 }
 
-fn extract_driver_bug_rules(entries: &[ChromiumEntry], rules: &mut Vec<QuirkRule>) {
+fn parse_hex_u16(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u16::from_str_radix(hex, 16).ok()
+}
+
+fn extract_driver_bug_rules(
+    entries: &[ChromiumEntry],
+    rules: &mut Vec<QuirkRule>,
+    pci_rules: &mut Vec<PciQuirkRule>,
+) {
     for entry in entries {
         let os_type = entry
             .os
@@ -234,6 +278,21 @@ fn extract_driver_bug_rules(entries: &[ChromiumEntry], rules: &mut Vec<QuirkRule
             continue;
         }
 
+        if let Some(vendor_id) = entry.vendor_id.as_deref().and_then(parse_hex_u16) {
+            let device_ids: Vec<u16> = entry
+                .device_id
+                .iter()
+                .filter_map(|d| parse_hex_u16(d))
+                .collect();
+            if !device_ids.is_empty() || entry.gl_renderer.is_none() {
+                pci_rules.push(PciQuirkRule {
+                    quirk,
+                    vendor_id,
+                    device_ids,
+                });
+            }
+        }
+
         let vendor_filter = infer_entry_vendor(entry);
         let renderer_regex = entry
             .gl_renderer
@@ -254,7 +313,11 @@ fn extract_driver_bug_rules(entries: &[ChromiumEntry], rules: &mut Vec<QuirkRule
     }
 }
 
-fn extract_software_rendering_rules(entries: &[ChromiumEntry], rules: &mut Vec<QuirkRule>) {
+fn extract_software_rendering_rules(
+    entries: &[ChromiumEntry],
+    rules: &mut Vec<QuirkRule>,
+    pci_rules: &mut Vec<PciQuirkRule>,
+) {
     for entry in entries {
         let blocks_gpu = entry.features.iter().any(|feat| {
             matches!(
@@ -271,6 +334,22 @@ fn extract_software_rendering_rules(entries: &[ChromiumEntry], rules: &mut Vec<Q
         if !blocks_gpu {
             continue;
         }
+
+        if let Some(vendor_id) = entry.vendor_id.as_deref().and_then(parse_hex_u16) {
+            let device_ids: Vec<u16> = entry
+                .device_id
+                .iter()
+                .filter_map(|d| parse_hex_u16(d))
+                .collect();
+            if !device_ids.is_empty() {
+                pci_rules.push(PciQuirkRule {
+                    quirk: GpuQuirks::WEBGPU_BLOCKLISTED,
+                    vendor_id,
+                    device_ids,
+                });
+            }
+        }
+
         // Only apply software_rendering_list rules that explicitly narrow by gl_renderer so we
         // do not blanket-blocklist entire vendors for old OS/driver versions.
         let Some(pat) = entry.gl_renderer.as_deref() else {

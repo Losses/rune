@@ -34,6 +34,7 @@ use crate::sources::geekbench::{
     query_latest_wayback_gb7_timestamps,
 };
 use crate::sources::gfxbench::{GfxFileStats, fetch_all_gfxbench_csvs, load_all_gfxbench_rows};
+use crate::sources::pci_ids::{export_pci_ids_tsv, fetch_pci_id_tables};
 
 #[derive(Parser)]
 #[command(name = "gpu-benchmark")]
@@ -49,6 +50,8 @@ struct Cli {
     state_path: PathBuf,
     #[arg(long, default_value = "gpu-catalog/data/gpus.tsv")]
     catalog_tsv: PathBuf,
+    #[arg(long, default_value = "gpu-catalog/data/pci_ids.tsv")]
+    pci_tsv: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -62,6 +65,8 @@ enum Command {
     },
     /// Audit canonical GPU entity normalization and cross-source overlap.
     MatchAudit,
+    /// Rebuild `gpu-catalog/data/pci_ids.tsv` from cached PCI ID tables and `gpus.tsv`.
+    BuildPci,
     /// Evaluate 5-fold cross-validation on overlapping Geekbench + GFXBench GPUs.
     Eval {
         #[arg(long, default_value_t = 200)]
@@ -133,6 +138,17 @@ async fn main() -> Result<()> {
             let records = merge_sources(&gfx_rows, &gb_rows);
             let audit = build_match_audit(&records);
             print_source_and_audit(&gfx_stats, &gb_stats, &audit);
+        }
+        Command::BuildPci => {
+            let raw_tsv = fs::read_to_string(&cli.catalog_tsv)?;
+            let entries = gpu_catalog::parse_tsv(&raw_tsv)?;
+            let catalog = gpu_catalog::GpuCatalog::from_entries(entries);
+            let quirks_db = ChromiumQuirksDb::load(&cli.raw_dir);
+            let count = export_pci_ids_tsv(&cli.raw_dir, &catalog, &quirks_db, &cli.pci_tsv)?;
+            eprintln!(
+                "[pci] exported {count} PCI ID records to {}",
+                cli.pci_tsv.display()
+            );
         }
         Command::Eval {
             epochs,
@@ -333,6 +349,12 @@ fn save_outputs_and_assets(
     let quirks_db = ChromiumQuirksDb::load(&cli.raw_dir);
     export_imputed_outputs(&cli.out_dir, &trained.rows, records)?;
     export_catalog_tsv(&cli.catalog_tsv, &trained.rows, &quirks_db)?;
+    if let Ok(raw_tsv) = fs::read_to_string(&cli.catalog_tsv)
+        && let Ok(entries) = gpu_catalog::parse_tsv(&raw_tsv)
+    {
+        let catalog = gpu_catalog::GpuCatalog::from_entries(entries);
+        let _ = export_pci_ids_tsv(&cli.raw_dir, &catalog, &quirks_db, &cli.pci_tsv);
+    }
 
     let mut gb_counts: BTreeMap<String, usize> = BTreeMap::new();
     for r in gb_rows {
@@ -417,6 +439,7 @@ async fn run_fetch(raw_dir: &Path, discover_cdx: bool) -> Result<()> {
     fetch_all_gfxbench_csvs(&client, raw_dir).await?;
     fetch_all_geekbench_snapshots(&client, raw_dir, discover_cdx).await?;
     fetch_chromium_lists(&client, raw_dir).await?;
+    fetch_pci_id_tables(&client, raw_dir).await?;
     Ok(())
 }
 

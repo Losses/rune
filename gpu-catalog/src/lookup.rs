@@ -9,11 +9,19 @@ use regex::Regex;
 
 use crate::format::{CatalogEntry, GpuQuirks, decode_rgpu_deflate};
 use crate::normalize::{Vendor, is_non_gpu_device, normalize_gpu_name};
+use crate::pci_codec::{
+    PCI_ARCH_TIER_NONE, PCI_CATALOG_NONE, PCI_REV_WILDCARD, PciCatalogEntry,
+    decode_rpci_deflate_raw,
+};
 
 static EMBEDDED_RGPU_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/catalog.rgpu.zlib"));
+static EMBEDDED_PCI_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pci_ids.rgpu.zlib"));
 static EMBEDDED_CATALOG: LazyLock<GpuCatalog> = LazyLock::new(|| {
+    let pci_entries = decode_rpci_deflate_raw(EMBEDDED_PCI_BYTES)
+        .expect("embedded RPCI v1 PCI catalog must decode cleanly");
     GpuCatalog::from_rgpu_deflate(EMBEDDED_RGPU_BYTES)
         .expect("embedded RGPU v2 GPU catalog must decode cleanly")
+        .with_pci_entries(pci_entries)
 });
 
 /// GPU blocklist inherited from `pmndrs/detect-gpu` plus software renderers.
@@ -79,9 +87,11 @@ const QUALIFIERS: &[&str] = &[
     "le", "se", "gre",
 ];
 
-/// How [`GpuCatalog::lookup`] resolved the queried renderer string.
+/// How [`GpuCatalog::lookup`] or [`GpuCatalog::lookup_with_hint`] resolved the queried GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookupMatchKind {
+    PciExact,
+    PciArchFallback,
     Exact,
     FuzzyVersion,
     Substring,
@@ -90,12 +100,13 @@ pub enum LookupMatchKind {
     NotFound,
 }
 
-/// Optional hardware adapter metadata (e.g., from `wgpu::AdapterInfo`) to aid
-/// vendor disambiguation and driver quirk detection during lookup.
+/// Optional hardware adapter metadata (e.g., from DXGI, DRM sysfs, or `wgpu::AdapterInfo`)
+/// to enable PCI ID ground-truth resolution, vendor disambiguation, and driver quirk detection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdapterHint<'a> {
     pub vendor_id: Option<u32>,
     pub device_id: Option<u32>,
+    pub revision_id: Option<u32>,
     pub driver_info: Option<&'a str>,
 }
 
@@ -124,6 +135,7 @@ struct IndexedEntry {
 #[derive(Debug, Clone)]
 pub struct GpuCatalog {
     items: Vec<IndexedEntry>,
+    pci_entries: Vec<PciCatalogEntry>,
 }
 
 impl GpuCatalog {
@@ -132,7 +144,7 @@ impl GpuCatalog {
         &EMBEDDED_CATALOG
     }
 
-    /// Builds a [`GpuCatalog`] from a compressed `RGPU` v1 byte slice.
+    /// Builds a [`GpuCatalog`] from a compressed `RGPU` v1/v2 byte slice.
     pub fn from_rgpu_deflate(bytes: &[u8]) -> anyhow::Result<Self> {
         let entries = decode_rgpu_deflate(bytes)?;
         Ok(Self::from_entries(entries))
@@ -153,7 +165,17 @@ impl GpuCatalog {
                 }
             })
             .collect();
-        Self { items }
+        Self {
+            items,
+            pci_entries: Vec::new(),
+        }
+    }
+
+    /// Attaches a sorted PCI ID ground-truth table to this catalog.
+    pub fn with_pci_entries(mut self, mut pci_entries: Vec<PciCatalogEntry>) -> Self {
+        pci_entries.sort_by_key(|e| (e.vendor_id, e.device_id, e.revision_id));
+        self.pci_entries = pci_entries;
+        self
     }
 
     /// Returns the number of entries in the catalog.
@@ -161,9 +183,51 @@ impl GpuCatalog {
         self.items.len()
     }
 
+    /// Returns the number of embedded PCI ID ground-truth records.
+    pub fn pci_len(&self) -> usize {
+        self.pci_entries.len()
+    }
+
     /// Returns `true` if the catalog has zero entries.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    fn lookup_pci_entry(
+        &self,
+        vendor_id: u16,
+        device_id: u16,
+        revision_id: Option<u8>,
+    ) -> Option<PciCatalogEntry> {
+        if self.pci_entries.is_empty() {
+            return None;
+        }
+        let start = self
+            .pci_entries
+            .partition_point(|e| (e.vendor_id, e.device_id) < (vendor_id, device_id));
+        if start >= self.pci_entries.len() {
+            return None;
+        }
+        let mut wildcard_match = None;
+        let mut first_device_match = None;
+        for entry in &self.pci_entries[start..] {
+            if entry.vendor_id != vendor_id || entry.device_id != device_id {
+                break;
+            }
+            if first_device_match.is_none() {
+                first_device_match = Some(*entry);
+            }
+            if let Some(rev) = revision_id
+                && rev != PCI_REV_WILDCARD
+                && entry.revision_id == rev
+            {
+                return Some(*entry);
+            }
+            if entry.revision_id == PCI_REV_WILDCARD {
+                wildcard_match = Some(*entry);
+            }
+        }
+        wildcard_match.or(first_device_match)
     }
 
     /// Looks up a raw GPU renderer string (e.g., from `wgpu::AdapterInfo::name` or `GL_RENDERER`)
@@ -188,7 +252,7 @@ impl GpuCatalog {
         if BLOCKLISTED_GPUS
             .iter()
             .any(|b| cleaned_for_blocklist.contains(b))
-            || is_non_gpu_device(raw_renderer)
+            || (!lower.is_empty() && is_non_gpu_device(raw_renderer))
             || driver_is_software
         {
             return LookupResult {
@@ -222,123 +286,164 @@ impl GpuCatalog {
         let hint_vendor = hint.and_then(|h| h.vendor_id).and_then(vendor_from_pci_id);
         let hint_quirks = hint.map_or(GpuQuirks::NONE, quirks_from_adapter_hint);
 
-        let (mut vendor, mut canonical_key) = normalize_gpu_name(raw_renderer);
-        if canonical_key.is_empty() {
-            return LookupResult::not_found();
-        }
-        if vendor == Vendor::Other
-            && let Some(hv) = hint_vendor
-        {
-            vendor = hv;
-            let prefix = hv.as_str();
-            if !canonical_key.starts_with(prefix) {
-                let prefixed = format!("{prefix} {canonical_key}");
-                if self
-                    .items
-                    .binary_search_by(|item| item.entry.key.cmp(&prefixed))
-                    .is_ok()
-                {
-                    canonical_key = prefixed;
-                }
-            }
-        }
+        let pci_entry = hint.and_then(|h| {
+            let vid = u16::try_from(h.vendor_id?).ok()?;
+            let did = u16::try_from(h.device_id?).ok()?;
+            let rev = h.revision_id.and_then(|r| u8::try_from(r).ok());
+            self.lookup_pci_entry(vid, did, rev)
+        });
+        let pci_quirks =
+            pci_entry.map_or(GpuQuirks::NONE, |e| GpuQuirks::from_bits_truncate(e.quirks));
+        let combined_quirks = hint_quirks | pci_quirks;
 
-        // 1. Exact binary search on canonical_key.
-        if let Ok(idx) = self
-            .items
-            .binary_search_by(|item| item.entry.key.cmp(&canonical_key))
+        // L1: Exact PCI ID ground-truth resolution.
+        if let Some(pci) = pci_entry
+            && pci.catalog_idx != PCI_CATALOG_NONE
+            && let Some(item) = self.items.get(pci.catalog_idx as usize)
         {
             return LookupResult::from_entry(
-                LookupMatchKind::Exact,
-                &self.items[idx].entry,
+                LookupMatchKind::PciExact,
+                &item.entry,
                 0,
-                hint_quirks,
+                combined_quirks,
             );
         }
 
-        // 2. Version-scoped tokenized Levenshtein match (matching detect-gpu's core design,
-        //    tightened with vendor filter, qualifier mismatch penalty, and distance gate).
-        let query_ver = get_gpu_version(&canonical_key);
-        let query_tok = tokenize_for_levenshtein(&canonical_key);
-        if !query_ver.is_empty() {
-            let mut best: Option<(usize, usize, usize)> = None; // (penalized_score, raw_dist, idx)
+        let (mut vendor, mut canonical_key) = normalize_gpu_name(raw_renderer);
+        if !canonical_key.is_empty() {
+            if vendor == Vendor::Other
+                && let Some(hv) = hint_vendor
+            {
+                vendor = hv;
+                let prefix = hv.as_str();
+                if !canonical_key.starts_with(prefix) {
+                    let prefixed = format!("{prefix} {canonical_key}");
+                    if self
+                        .items
+                        .binary_search_by(|item| item.entry.key.cmp(&prefixed))
+                        .is_ok()
+                    {
+                        canonical_key = prefixed;
+                    }
+                }
+            }
 
+            // L4a: Exact binary search on canonical_key.
+            if let Ok(idx) = self
+                .items
+                .binary_search_by(|item| item.entry.key.cmp(&canonical_key))
+            {
+                return LookupResult::from_entry(
+                    LookupMatchKind::Exact,
+                    &self.items[idx].entry,
+                    0,
+                    combined_quirks,
+                );
+            }
+
+            // L4b: Version-scoped tokenized Levenshtein match (matching detect-gpu's core design,
+            //      tightened with vendor filter, qualifier mismatch penalty, and distance gate).
+            let query_ver = get_gpu_version(&canonical_key);
+            let query_tok = tokenize_for_levenshtein(&canonical_key);
+            if !query_ver.is_empty() {
+                let mut best: Option<(usize, usize, usize)> = None; // (penalized_score, raw_dist, idx)
+
+                for (idx, item) in self.items.iter().enumerate() {
+                    if vendor != Vendor::Other && item.entry.vendor != vendor {
+                        continue;
+                    }
+                    if item.gpu_version != query_ver {
+                        continue;
+                    }
+                    let raw_dist = levenshtein_distance(&query_tok, &item.tokenized);
+                    let max_len = query_tok.len().max(item.tokenized.len());
+                    if raw_dist > 10 || raw_dist * 2 > max_len {
+                        continue;
+                    }
+                    let mobile_penalty = match is_mobile_hint {
+                        Some(m) if item.entry.is_mobile != m => 4,
+                        _ => 0,
+                    };
+                    let qual_penalty =
+                        qualifier_mismatch_count(&canonical_key, &item.entry.key) * 20;
+                    let score = raw_dist + mobile_penalty + qual_penalty;
+
+                    let is_better = match best {
+                        None => true,
+                        Some((best_score, _, best_idx)) => {
+                            score < best_score
+                                || (score == best_score
+                                    && item.entry.fps < self.items[best_idx].entry.fps)
+                        }
+                    };
+                    if is_better {
+                        best = Some((score, raw_dist, idx));
+                    }
+                }
+
+                if let Some((score, raw_dist, idx)) = best
+                    && score < 20
+                {
+                    return LookupResult::from_entry(
+                        LookupMatchKind::FuzzyVersion,
+                        &self.items[idx].entry,
+                        raw_dist,
+                        combined_quirks,
+                    );
+                }
+            }
+
+            // L4c: Conservative substring fallback (handles AIB vendor prefixes like "msi geforce rtx 3060 ventus").
+            let mut best_sub: Option<(usize, usize)> = None; // (key_len, idx)
             for (idx, item) in self.items.iter().enumerate() {
                 if vendor != Vendor::Other && item.entry.vendor != vendor {
                     continue;
                 }
-                if item.gpu_version != query_ver {
+                if !query_ver.is_empty() && item.gpu_version != query_ver {
                     continue;
                 }
-                let raw_dist = levenshtein_distance(&query_tok, &item.tokenized);
-                let max_len = query_tok.len().max(item.tokenized.len());
-                if raw_dist > 10 || raw_dist * 2 > max_len {
+                let key = &item.entry.key;
+                if key.len() < 6 {
                     continue;
                 }
-                let mobile_penalty = match is_mobile_hint {
-                    Some(m) if item.entry.is_mobile != m => 4,
-                    _ => 0,
-                };
-                let qual_penalty = qualifier_mismatch_count(&canonical_key, &item.entry.key) * 20;
-                let score = raw_dist + mobile_penalty + qual_penalty;
-
-                let is_better = match best {
-                    None => true,
-                    Some((best_score, _, best_idx)) => {
-                        score < best_score
-                            || (score == best_score
-                                && item.entry.fps < self.items[best_idx].entry.fps)
+                if (canonical_key.contains(key.as_str()) || key.contains(canonical_key.as_str()))
+                    && qualifier_mismatch_count(&canonical_key, key) == 0
+                {
+                    let score = key.len();
+                    if best_sub.is_none_or(|(b_len, _)| score > b_len) {
+                        best_sub = Some((score, idx));
                     }
-                };
-                if is_better {
-                    best = Some((score, raw_dist, idx));
                 }
             }
 
-            if let Some((score, raw_dist, idx)) = best
-                && score < 20
-            {
+            if let Some((_, idx)) = best_sub {
+                let item = &self.items[idx];
+                let dist = levenshtein_distance(&query_tok, &item.tokenized);
                 return LookupResult::from_entry(
-                    LookupMatchKind::FuzzyVersion,
-                    &self.items[idx].entry,
-                    raw_dist,
-                    hint_quirks,
+                    LookupMatchKind::Substring,
+                    &item.entry,
+                    dist,
+                    combined_quirks,
                 );
             }
         }
 
-        // 3. Conservative substring fallback (handles AIB vendor prefixes like "msi geforce rtx 3060 ventus").
-        let mut best_sub: Option<(usize, usize)> = None; // (key_len, idx)
-        for (idx, item) in self.items.iter().enumerate() {
-            if vendor != Vendor::Other && item.entry.vendor != vendor {
-                continue;
-            }
-            if !query_ver.is_empty() && item.gpu_version != query_ver {
-                continue;
-            }
-            let key = &item.entry.key;
-            if key.len() < 6 {
-                continue;
-            }
-            if (canonical_key.contains(key.as_str()) || key.contains(canonical_key.as_str()))
-                && qualifier_mismatch_count(&canonical_key, key) == 0
-            {
-                let score = key.len();
-                if best_sub.is_none_or(|(b_len, _)| score > b_len) {
-                    best_sub = Some((score, idx));
-                }
-            }
-        }
-
-        if let Some((_, idx)) = best_sub {
-            let item = &self.items[idx];
-            let dist = levenshtein_distance(&query_tok, &item.tokenized);
-            return LookupResult::from_entry(
-                LookupMatchKind::Substring,
-                &item.entry,
-                dist,
-                hint_quirks,
-            );
+        // L2: PCI architecture / core-family fallback for new or unlisted SKUs.
+        if let Some(pci) = pci_entry
+            && pci.arch_fps > 0
+            && pci.arch_tier != PCI_ARCH_TIER_NONE
+        {
+            return LookupResult {
+                status: LookupMatchKind::PciArchFallback,
+                matched_key: Some(format!("pci:{:04x}:{:04x}", pci.vendor_id, pci.device_id)),
+                tier: Some(pci.arch_tier),
+                fps: Some(pci.arch_fps),
+                fps_545: None,
+                confidence_pct: Some(50),
+                is_imputed: true,
+                quirks: combined_quirks,
+                distance: 0,
+            };
         }
 
         LookupResult::not_found()
@@ -699,6 +804,7 @@ mod tests {
         let sw_hint = AdapterHint {
             vendor_id: Some(0x10de),
             device_id: None,
+            revision_id: None,
             driver_info: Some("Mesa llvmpipe 24.0"),
         };
         let sw = cat.lookup_with_hint("NVIDIA GeForce RTX 3060", Some(false), Some(&sw_hint));
@@ -709,11 +815,104 @@ mod tests {
         let nouveau_hint = AdapterHint {
             vendor_id: Some(0x10de),
             device_id: Some(0x2504),
+            revision_id: None,
             driver_info: Some("nouveau Mesa 24.1"),
         };
         let nv = cat.lookup_with_hint("NVIDIA GeForce RTX 3060", Some(false), Some(&nouveau_hint));
         assert_eq!(nv.status, LookupMatchKind::Exact);
         assert!(nv.quirks.contains(GpuQuirks::VULKAN_UNRELIABLE));
         assert!(nv.quirks.contains(GpuQuirks::WEBGPU_BLOCKLISTED));
+    }
+
+    #[test]
+    fn embedded_pci_id_ground_truth_and_arch_fallback() {
+        let cat = GpuCatalog::embedded();
+        assert!(
+            cat.pci_len() >= 2000,
+            "expected >= 2000 PCI ID records, got {}",
+            cat.pci_len()
+        );
+
+        // Intel UHD Graphics 600 (0x8086:0x3185) resolves via L1 PCI exact match + MSAA_IS_SLOW quirk,
+        // even with an empty or generic renderer string.
+        let uhd600_hint = AdapterHint {
+            vendor_id: Some(0x8086),
+            device_id: Some(0x3185),
+            revision_id: None,
+            driver_info: None,
+        };
+        let uhd600 = cat.lookup_with_hint("", Some(false), Some(&uhd600_hint));
+        assert_eq!(uhd600.status, LookupMatchKind::PciExact);
+        assert_eq!(uhd600.matched_key.as_deref(), Some("intel uhd 600"));
+        assert_eq!(uhd600.tier, Some(1));
+        assert!(uhd600.quirks.contains(GpuQuirks::MSAA_IS_SLOW));
+
+        // NVIDIA GeForce RTX 4090 (0x10de:0x2684) resolves via L1 PCI exact match.
+        let rtx4090_hint = AdapterHint {
+            vendor_id: Some(0x10de),
+            device_id: Some(0x2684),
+            revision_id: None,
+            driver_info: None,
+        };
+        let rtx4090 = cat.lookup_with_hint("Generic GPU", Some(false), Some(&rtx4090_hint));
+        assert_eq!(rtx4090.status, LookupMatchKind::PciExact);
+        assert_eq!(
+            rtx4090.matched_key.as_deref(),
+            Some("nvidia geforce rtx 4090")
+        );
+        assert_eq!(rtx4090.tier, Some(3));
+
+        // AMD revision differentiation: 0x1002:0x1114 rev 0xC2 vs 0xC3.
+        let amd_c2 = cat.lookup_with_hint(
+            "",
+            Some(false),
+            Some(&AdapterHint {
+                vendor_id: Some(0x1002),
+                device_id: Some(0x1114),
+                revision_id: Some(0xC2),
+                driver_info: None,
+            }),
+        );
+        let amd_c3 = cat.lookup_with_hint(
+            "",
+            Some(false),
+            Some(&AdapterHint {
+                vendor_id: Some(0x1002),
+                device_id: Some(0x1114),
+                revision_id: Some(0xC3),
+                driver_info: None,
+            }),
+        );
+        assert_eq!(amd_c2.status, LookupMatchKind::PciExact);
+        assert_eq!(amd_c3.status, LookupMatchKind::PciExact);
+        assert_eq!(amd_c2.matched_key.as_deref(), Some("amd radeon 860 m"));
+        assert_eq!(amd_c3.matched_key.as_deref(), Some("amd radeon 840 m"));
+
+        // Synthetic unknown SKU architecture fallback (L2) + exact PCI quirk attachment (L3).
+        let custom = sample_catalog().with_pci_entries(vec![PciCatalogEntry {
+            vendor_id: 0x1002,
+            device_id: 0x9999,
+            revision_id: PCI_REV_WILDCARD,
+            catalog_idx: PCI_CATALOG_NONE,
+            arch_fps: 48,
+            arch_tier: 2,
+            quirks: GpuQuirks::NO_GPU_TIMER_QUERY.bits(),
+        }]);
+        let fallback = custom.lookup_with_hint(
+            "AMD Radeon RX 9999 Prototype",
+            Some(false),
+            Some(&AdapterHint {
+                vendor_id: Some(0x1002),
+                device_id: Some(0x9999),
+                revision_id: Some(0x01),
+                driver_info: None,
+            }),
+        );
+        assert_eq!(fallback.status, LookupMatchKind::PciArchFallback);
+        assert_eq!(fallback.matched_key.as_deref(), Some("pci:1002:9999"));
+        assert_eq!(fallback.fps, Some(48));
+        assert_eq!(fallback.tier, Some(2));
+        assert!(fallback.is_imputed);
+        assert!(fallback.quirks.contains(GpuQuirks::NO_GPU_TIMER_QUERY));
     }
 }
