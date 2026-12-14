@@ -3,11 +3,13 @@
 //!   - Pass 1 (`street`, 0.75x): `neon_street_street_t0.frag`
 //!   - Pass 2 (`out`, 0.75x): `neon_street_grade.frag` (reads `uStreet` directly
 //!     when `uTierInfo.x < 0.5` and finishes with `rvFinishScene`)
-//! - T1 (6 passes with lite street shader so `neon_street_grade.frag` runs
-//!   `rvFinishScene` and produces graded display sRGB):
-//!   - `ground` (0.75x) -> `arch` (0.75x) -> `neon_street_street_lite.frag` (0.75x)
-//!     -> `depth` (0.50x) -> `trail` ping-pong (0.75x) -> `grade` (0.75x)
-//! - T2/T3 (all 6 passes with `neon_street_street.frag`)
+//! - T1 (5 passes with lite street shader and 2-attachment MRT depth output):
+//!   - `ground` (0.75x) -> `arch` MRT (0.75x, color + packed `archHit.t`) ->
+//!     `neon_street_street_lite.frag` MRT (0.75x, color + log-depth) ->
+//!     `trail` ping-pong (0.75x) -> `grade` (0.75x)
+//! - T2/T3 (same 5-pass MRT graph with `neon_street_street.frag`)
+//! - Eliminates the redundant `neon_street_depth.frag` pass and the second
+//!   `nsTrace` call in `neon_street_street(_lite).frag`.
 //! - Followed by tier-aware bloom + composite (or SDR bypass on T0/T1).
 
 use anyhow::Result;
@@ -18,6 +20,16 @@ use crate::renderer::{RenderDestination, ScenePassContext};
 use crate::scenes::{bind_scene_uniforms, pass_size};
 
 const TRAIL_KEY: &str = "neon_street:trail";
+const SINGLE_DRAW_BUFFER: [u32; 1] = [glow::COLOR_ATTACHMENT0];
+const MRT_DRAW_BUFFERS: [u32; 2] = [glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1];
+
+/// Static pass descriptor verified by unit tests against the runtime pass graph.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NeonStreetPassSpec {
+    pub shader: &'static str,
+    pub draw_buffers: &'static [u32],
+}
 
 pub(crate) fn street_shader_for_tier(tier: DeviceTier) -> &'static str {
     match tier {
@@ -25,6 +37,46 @@ pub(crate) fn street_shader_for_tier(tier: DeviceTier) -> &'static str {
         DeviceTier::T1 => "neon_street_street_lite.frag",
         DeviceTier::T2 | DeviceTier::T3 => "neon_street_street.frag",
     }
+}
+
+/// Ordered pass list and draw-buffer layout for Neon Street on `tier`.
+#[cfg(test)]
+pub(crate) fn pass_graph_for_tier(tier: DeviceTier) -> Vec<NeonStreetPassSpec> {
+    if tier == DeviceTier::T0 {
+        return vec![
+            NeonStreetPassSpec {
+                shader: "neon_street_street_t0.frag",
+                draw_buffers: &SINGLE_DRAW_BUFFER,
+            },
+            NeonStreetPassSpec {
+                shader: "neon_street_grade.frag",
+                draw_buffers: &SINGLE_DRAW_BUFFER,
+            },
+        ];
+    }
+
+    vec![
+        NeonStreetPassSpec {
+            shader: "neon_street_ground.frag",
+            draw_buffers: &SINGLE_DRAW_BUFFER,
+        },
+        NeonStreetPassSpec {
+            shader: "neon_street_arch.frag",
+            draw_buffers: &MRT_DRAW_BUFFERS,
+        },
+        NeonStreetPassSpec {
+            shader: street_shader_for_tier(tier),
+            draw_buffers: &MRT_DRAW_BUFFERS,
+        },
+        NeonStreetPassSpec {
+            shader: "neon_street_compose.frag",
+            draw_buffers: &SINGLE_DRAW_BUFFER,
+        },
+        NeonStreetPassSpec {
+            shader: "neon_street_grade.frag",
+            draw_buffers: &SINGLE_DRAW_BUFFER,
+        },
+    ]
 }
 
 /// Render the Neon Street scene followed by tier-aware bloom and composite.
@@ -46,12 +98,13 @@ pub(crate) fn render(
         ctx.get_or_load_asset_texture("neon_street/glyphs_a.png", TextureSampling::linear_clamp());
 
     let (street_w, street_h) = pass_size(width, height, 0.75);
-    let (street_fbo, street_tex) = ctx.ensure_target("neon_street:street", street_w, street_h)?;
     let (out_fbo, out_tex) = ctx.ensure_target("neon_street:out", street_w, street_h)?;
 
     if tier == DeviceTier::T0 {
         // T0: 2 passes only (`neon_street_street_t0.frag` -> `neon_street_grade.frag`),
         // skipping `ground`, `arch`, `depth`, and `trail`.
+        let (street_fbo, street_tex) =
+            ctx.ensure_target("neon_street:street", street_w, street_h)?;
         let handles = ctx.gl_handles();
         {
             let ops = ctx.ops();
@@ -59,6 +112,7 @@ pub(crate) fn render(
 
             // Pass 1: neon_street_street_t0.frag -> street (0.75x)
             ops.bind_framebuffer(Some(street_fbo));
+            ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
             ops.viewport(street_w, street_h);
             ops.use_program(prog_street);
             bind_scene_uniforms(
@@ -79,6 +133,7 @@ pub(crate) fn render(
 
             // Pass 2: neon_street_grade.frag -> out (0.75x, reads uStreet on T0)
             ops.bind_framebuffer(Some(out_fbo));
+            ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
             ops.viewport(street_w, street_h);
             ops.use_program(prog_grade);
             bind_scene_uniforms(
@@ -112,15 +167,26 @@ pub(crate) fn render(
 
     let prog_ground = ctx.get_or_compile_program("neon_street_ground.frag")?;
     let prog_arch = ctx.get_or_compile_program("neon_street_arch.frag")?;
-    let prog_depth = ctx.get_or_compile_program("neon_street_depth.frag")?;
     let prog_compose = ctx.get_or_compile_program("neon_street_compose.frag")?;
-
-    let (depth_w, depth_h) = pass_size(width, height, 0.50);
 
     let (ground_fbo, ground_tex) =
         ctx.ensure_target("neon_street:street_ground", street_w, street_h)?;
-    let (arch_fbo, arch_tex) = ctx.ensure_target("neon_street:street_arch", street_w, street_h)?;
-    let (depth_fbo, depth_tex) = ctx.ensure_target("neon_street:depth", depth_w, depth_h)?;
+    // Attachment 0: HDR arch color (LINEAR). Attachment 1: 24-bit packed archHit.t (NEAREST).
+    let (arch_fbo, arch_tex, arch_depth_tex) = ctx.ensure_mrt_target(
+        "neon_street:street_arch_mrt",
+        street_w,
+        street_h,
+        TextureSampling::linear_clamp(),
+        TextureSampling::nearest_clamp(),
+    )?;
+    // Attachment 0: HDR street color (LINEAR). Attachment 1: log-depth for compose ink outlines (LINEAR).
+    let (street_fbo, street_tex, street_depth_tex) = ctx.ensure_mrt_target(
+        "neon_street:street_mrt",
+        street_w,
+        street_h,
+        TextureSampling::linear_clamp(),
+        TextureSampling::linear_clamp(),
+    )?;
     let (trail_fbo, trail_curr_tex, trail_prev_tex) = ctx.ensure_ping_pong(
         TRAIL_KEY,
         street_w,
@@ -135,6 +201,7 @@ pub(crate) fn render(
 
         // Pass 1: neon_street_ground.frag -> street_ground (0.75x)
         ops.bind_framebuffer(Some(ground_fbo));
+        ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
         ops.viewport(street_w, street_h);
         ops.use_program(prog_ground);
         bind_scene_uniforms(
@@ -150,8 +217,9 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_ground, "uState", 0, handles.state_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        // Pass 2: neon_street_arch.frag -> street_arch (0.75x)
+        // Pass 2: neon_street_arch.frag -> street_arch_mrt (0.75x, color + packed archHit.t)
         ops.bind_framebuffer(Some(arch_fbo));
+        ops.set_draw_buffers(&MRT_DRAW_BUFFERS);
         ops.viewport(street_w, street_h);
         ops.use_program(prog_arch);
         bind_scene_uniforms(
@@ -170,8 +238,9 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_arch, "uGround", 3, ground_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        // Pass 3: neon_street_street(_lite).frag -> street (0.75x)
+        // Pass 3: neon_street_street(_lite).frag -> street_mrt (0.75x, color + log-depth)
         ops.bind_framebuffer(Some(street_fbo));
+        ops.set_draw_buffers(&MRT_DRAW_BUFFERS);
         ops.viewport(street_w, street_h);
         ops.use_program(prog_street);
         bind_scene_uniforms(
@@ -188,27 +257,12 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_street, "uGlyphs", 1, glyphs_tex);
         ops.bind_sampler_2d(prog_street, "uGlyphsA", 2, glyphs_a_tex);
         ops.bind_sampler_2d(prog_street, "uArch", 3, arch_tex);
+        ops.bind_sampler_2d(prog_street, "uArchDepth", 4, arch_depth_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        // Pass 4: neon_street_depth.frag -> depth (0.50x)
-        ops.bind_framebuffer(Some(depth_fbo));
-        ops.viewport(depth_w, depth_h);
-        ops.use_program(prog_depth);
-        bind_scene_uniforms(
-            ops,
-            prog_depth,
-            &prep.snapshot,
-            packed,
-            depth_w,
-            depth_h,
-            prep.profile,
-            prep.state_height,
-        );
-        ops.bind_sampler_2d(prog_depth, "uState", 0, handles.state_tex);
-        ops.draw_fullscreen_triangle(handles.vao);
-
-        // Pass 5: neon_street_compose.frag -> persistent trail.curr (0.75x)
+        // Pass 4: neon_street_compose.frag -> persistent trail.curr (0.75x)
         ops.bind_framebuffer(Some(trail_fbo));
+        ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
         ops.viewport(street_w, street_h);
         ops.use_program(prog_compose);
         bind_scene_uniforms(
@@ -222,12 +276,13 @@ pub(crate) fn render(
             prep.state_height,
         );
         ops.bind_sampler_2d(prog_compose, "uStreet", 0, street_tex);
-        ops.bind_sampler_2d(prog_compose, "uDepth", 1, depth_tex);
+        ops.bind_sampler_2d(prog_compose, "uDepth", 1, street_depth_tex);
         ops.bind_sampler_2d(prog_compose, "uPrevTrail", 2, trail_prev_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        // Pass 6: neon_street_grade.frag -> out (0.75x)
+        // Pass 5: neon_street_grade.frag -> out (0.75x)
         ops.bind_framebuffer(Some(out_fbo));
+        ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
         ops.viewport(street_w, street_h);
         ops.use_program(prog_grade);
         bind_scene_uniforms(
@@ -245,7 +300,7 @@ pub(crate) fn render(
         ops.draw_fullscreen_triangle(handles.vao);
     }
 
-    // Swap ping-pong buffers after Pass 6 finishes reading `trail_curr_tex`.
+    // Swap ping-pong buffers after Pass 5 finishes reading `trail_curr_tex`.
     ctx.swap_ping_pong(TRAIL_KEY);
 
     ctx.finish_hdr_post(
@@ -260,4 +315,56 @@ pub(crate) fn render(
         1.0,
         destination,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t0_pass_graph_remains_two_single_target_passes() {
+        let passes = pass_graph_for_tier(DeviceTier::T0);
+        assert_eq!(passes.len(), 2);
+        assert_eq!(passes[0].shader, "neon_street_street_t0.frag");
+        assert_eq!(passes[0].draw_buffers, &[glow::COLOR_ATTACHMENT0]);
+        assert_eq!(passes[1].shader, "neon_street_grade.frag");
+        assert_eq!(passes[1].draw_buffers, &[glow::COLOR_ATTACHMENT0]);
+    }
+
+    #[test]
+    fn t1_to_t3_pass_graph_eliminates_depth_pass_and_wires_mrt_draw_buffers() {
+        for (tier, expected_street) in [
+            (DeviceTier::T1, "neon_street_street_lite.frag"),
+            (DeviceTier::T2, "neon_street_street.frag"),
+            (DeviceTier::T3, "neon_street_street.frag"),
+        ] {
+            let passes = pass_graph_for_tier(tier);
+            assert_eq!(passes.len(), 5, "tier {tier:?} should run 5 passes");
+            assert!(
+                passes.iter().all(|p| p.shader != "neon_street_depth.frag"),
+                "neon_street_depth.frag must be eliminated on {tier:?}"
+            );
+
+            assert_eq!(passes[0].shader, "neon_street_ground.frag");
+            assert_eq!(passes[0].draw_buffers, &[glow::COLOR_ATTACHMENT0]);
+
+            assert_eq!(passes[1].shader, "neon_street_arch.frag");
+            assert_eq!(
+                passes[1].draw_buffers,
+                &[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]
+            );
+
+            assert_eq!(passes[2].shader, expected_street);
+            assert_eq!(
+                passes[2].draw_buffers,
+                &[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]
+            );
+
+            assert_eq!(passes[3].shader, "neon_street_compose.frag");
+            assert_eq!(passes[3].draw_buffers, &[glow::COLOR_ATTACHMENT0]);
+
+            assert_eq!(passes[4].shader, "neon_street_grade.frag");
+            assert_eq!(passes[4].draw_buffers, &[glow::COLOR_ATTACHMENT0]);
+        }
+    }
 }

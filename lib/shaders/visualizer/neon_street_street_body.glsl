@@ -11,6 +11,9 @@ uniform sampler2D uGlyphsA;
 uniform sampler2D uGround;
 #elif !defined(NS_PASS_GROUND)
 uniform sampler2D uArch;
+#ifdef NS_PASS_PROPS
+uniform sampler2D uArchDepth;
+#endif
 #endif
 
 const float KONBINI = 0.0;
@@ -166,7 +169,7 @@ vec4 nsSignAt(float n, float s, float stRow0, vec4 stHero) {
   float i = n - stRow0;
   if (i >= 0.0 && i < float(ROWS)) {
     int idx = int(floor(i)) * 2 + (s > 0.0 ? 1 : 0);
-    return stRowSign(idx);
+    return uHead[10 + idx];
   }
   if (nsStreetTorii(n, stHero) || nsHeroRow(n, stHero)) {
     return vec4(0.0);
@@ -190,7 +193,7 @@ float nsWallAt(float n, float s, float stRow0) {
   float i = n - stRow0;
   if (i >= 0.0 && i < float(ROWS)) {
     int idx = int(floor(i)) * 2 + (s > 0.0 ? 1 : 0);
-    return stRowShop(idx).x;
+    return uHead[66 + idx].x;
   }
   return nsWallX(n, s);
 }
@@ -307,10 +310,10 @@ float nsGlyphInk(float face, float w, float ci, vec2 g, bool vertical, float aa,
   vec2 uv = (cell + q) * GLYPH_CELL / GLYPH_TEX_SIZE;
   float d = 0.0;
   if (ch < 3) {
-    vec3 rgb = texture(uGlyphs, uv).rgb;
+    vec3 rgb = textureLod(uGlyphs, uv, 0.0).rgb;
     d = (ch == 0) ? rgb.r : ((ch == 1) ? rgb.g : rgb.b);
   } else {
-    d = texture(uGlyphsA, uv).r;
+    d = textureLod(uGlyphsA, uv, 0.0).r;
   }
   float per = 1.0 / (2.0 * GLYPH_SPREAD);
   float soft = max(aa * GLYPH_CELL * per * 0.7, 0.008);
@@ -582,6 +585,7 @@ vec3 nsAlbedoOf(vec2 id) {
   return vec3(0.4, 0.17, 0.13);
 }
 
+#ifndef NS_PASS_PROPS
 vec3 nsStoreys(vec2 id, float k, float u, float y, float hb, vec3 light, float aa) {
   vec3 albedo = nsAlbedoOf(id);
   vec3 c = albedo * light;
@@ -800,6 +804,7 @@ vec3 nsShopFront(float n, float s, float u, float along, float y, vec3 light, fl
   float paint = smoothstep(0.35, 0.6, rv_fbm(vec2(u + n * 7.0, y) * 1.3, 3)) * step(y, 1.9);
   return mix(c, nsHsv(nsH21(id + 6.6), 0.7, 0.4) * light * 3.0 + vec3(0.004), paint * 0.6);
 }
+#endif // !NS_PASS_PROPS
 
 vec3 nsStackFace(float b, float s, float x, float y, float width, float height, float aa, float stDistrict, float stDark) {
   float count = max(floor(height / 1.7), 1.0);
@@ -838,6 +843,7 @@ vec4 nsBigFace(vec2 id, float x, float y, vec2 sz, float aa, float stDistrict, f
   return vec4(mix(col * 0.03 + vec3(0.01), col, nsSignLit(id, stDark)), cover);
 }
 
+#ifndef NS_PASS_PROPS
 vec3 nsFacade(float n, float s, float u, float y, float aa, float stRow0, float stChanges, float stRingTime, float stRingGap, float stScroll, float stDistrict, float stDark, vec4 stHero) {
   vec2 id = vec2(n, s);
   float hb = nsHeightOf(int(s), n);
@@ -943,8 +949,10 @@ vec3 nsCityWall(int i, float n, vec3 p, float kind, float aa) {
   vec3 light = rvReadParam(30.0) * vec3(0.9, 0.95, 1.1) + vec3(0.025, 0.018, 0.012) * exp(-p.y * 0.08);
   return nsStoreys(id, nsH21(id + 3.1), u, p.y, hb, light, aa);
 }
+#endif // !NS_PASS_PROPS
 
 // ---- Detail object faces ----
+#ifndef NS_PASS_ARCH
 
 vec3 nsSignalFace(float part, float s, float zp, vec3 p, float aa, float stSignal, float stRow0, float stDistrict, float stDark, vec4 stHero, float quality, vec3 street) {
   vec3 light = street * 0.3 * exp(-p.y * 0.15) + rvReadParam(30.0) * vec3(0.9, 0.95, 1.1) * 3.0;
@@ -1217,10 +1225,12 @@ vec3 nsBikeFace(float n, float s, float k, vec3 p, float stRow0, float stDistric
   vec3 paint = (nsH21(vec2(n * 3.0 + k, s) + 7.7) < 0.3) ? vec3(0.35, 0.06, 0.05) : vec3(0.3, 0.3, 0.32);
   return paint * light * 0.8;
 }
+#endif // !NS_PASS_ARCH
 #endif
 
 // ---- Sky, fog, wires, strings & wet ground ----
 
+#if !defined(NS_PASS_ARCH) && !defined(NS_PASS_PROPS)
 vec3 nsSky(vec3 d, float quality) {
   float up = d.y;
   vec3 c = mix(vec3(0.06, 0.047, 0.038), vec3(0.007, 0.009, 0.016), smoothstep(-0.02, 0.5, up));
@@ -1231,12 +1241,14 @@ vec3 nsSky(vec3 d, float quality) {
   c += vec3(0.05, 0.04, 0.032) * cloud * smoothstep(0.6, 0.05, up) * step(0.0, up);
   return c;
 }
+#endif
 
 vec3 nsFogged(vec3 c, float dist, vec3 d) {
   vec3 haze = mix(vec3(0.055, 0.045, 0.04), vec3(0.02, 0.022, 0.03), smoothstep(0.0, 0.4, d.y));
   return mix(c, haze, 1.0 - exp(-dist * 0.012 * rvReadParam(40.0)));
 }
 
+#if !defined(NS_PASS_GROUND) && !defined(NS_PASS_ARCH)
 float nsWires(vec3 o, vec3 d, float tmax, float pix) {
   float len = length(d);
   vec2 dxy = d.xy;
@@ -1312,7 +1324,9 @@ vec4 nsStrings(vec3 o, vec3 d, float tmax, float pix, float stSway) {
   }
   return vec4(0.0);
 }
+#endif // !NS_PASS_GROUND && !NS_PASS_ARCH
 
+#if !defined(NS_PASS_ARCH) && !defined(NS_PASS_PROPS)
 vec4 nsPaving(vec3 p, float n, float aa) {
   float ax = abs(p.x);
   float far = smoothstep(0.01, 0.06, aa);
@@ -1372,25 +1386,27 @@ vec4 nsPaving(vec3 p, float n, float aa) {
   return vec4(mix(col, block * 0.88, far), hv + row * 0.37);
 }
 
-vec3 nsShopSpill(vec3 p, float stDistrict) {
+vec3 nsShopSpill(vec3 p, float stDistrict, float stRow0) {
   vec3 e = vec3(0.0);
   float n0 = floor(p.z / UNIT);
   for (int ii = -1; ii <= 1; ii++) {
     float n = n0 + float(ii);
     for (int k = 0; k < 2; k++) {
       float s = float(k) * 2.0 - 1.0;
-      float dx = nsWallX(n, s) - s * p.x;
+      float dx = nsWallAt(n, s, stRow0) - s * p.x;
       if (dx < 0.0) continue;
       float outD = max(max(n * UNIT + 0.3 - p.z, p.z - (n * UNIT + UNIT - 0.3)), 0.0);
       float side = 1.0 - smoothstep(0.0, 0.2 + 0.6 * dx, outD);
-      e += nsShopColour(n, s, stDistrict) * side / (1.0 + 0.3 * dx * dx);
+      if (side > 1e-4) {
+        e += nsShopColour(n, s, stDistrict) * side / (1.0 + 0.3 * dx * dx);
+      }
     }
   }
   return e;
 }
 
-vec3 nsGroundLight(vec3 p, float stDistrict, vec4 stHero) {
-  return rvReadParam(30.0) * vec3(0.9, 0.95, 1.1) + nsShopSpill(p, stDistrict) * rvReadParam(37.0) + nsLanternLight(p) * 0.5 + nsHeroLight(p, stHero);
+vec3 nsGroundLight(vec3 p, float stDistrict, vec4 stHero, float stRow0) {
+  return rvReadParam(30.0) * vec3(0.9, 0.95, 1.1) + nsShopSpill(p, stDistrict, stRow0) * rvReadParam(37.0) + nsLanternLight(p) * 0.5 + nsHeroLight(p, stHero);
 }
 
 struct Blur {
@@ -1429,34 +1445,45 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stDi
   vec3 e = vec3(0.0);
   float z0 = p.z - UNIT;
   float z1 = p.z + b.r.z / max(b.r.y, 0.04) * 14.0 + UNIT;
-  float first = floor(min(z0, z1) / UNIT);
-  float last = min(floor(max(z0, z1) / UNIT), first + 11.0);
+  float zMin = min(z0, z1);
+  float zMax = max(z0, z1);
+  float first = floor(zMin / UNIT);
+  float last = min(floor(zMax / UNIT), first + 11.0);
   for (int nni = 0; nni < 12; nni++) {
     float nn = first + float(nni);
     if (nn > last) break;
     float mid = nn * UNIT + 0.5 * UNIT;
-    float fade = sat((mid - min(z0, z1)) / UNIT + 0.5) * sat((max(z0, z1) - mid) / UNIT + 0.5);
+    float fade = sat((mid - zMin) / UNIT + 0.5) * sat((zMax - mid) / UNIT + 0.5);
     vec3 row = vec3(0.0);
     for (int k = 0; k < 2; k++) {
       float s = float(k) * 2.0 - 1.0;
-      float w = nsWallX(nn, s);
+      float w = nsWallAt(nn, s, stRow0);
       float window = nsFacingX(b, s * w, nn * UNIT + 0.3, nn * UNIT + UNIT - 0.3, 0.2, 2.4);
-      row += nsShopColour(nn, s, stDistrict) * 0.8 * window;
+      if (window > 1e-4) {
+        row += nsShopColour(nn, s, stDistrict) * 0.8 * window;
+      }
       vec4 sg = nsSignAt(nn, s, stRow0, stHero);
       if (sg.y > 0.0) {
         float x0 = s * (w - 0.12);
         float seen = nsFacingZ(b, sg.x, x0, x0 - s * sg.y, sg.z, sg.w);
-        row += nsSignColour(nn, s, stDistrict, stDark) * 0.8 * seen;
+        if (seen > 1e-4) {
+          row += nsSignColour(nn, s, stDistrict, stDark) * 0.8 * seen;
+        }
       }
     }
     e += row * fade;
   }
-  float m0 = floor((min(z0, z1) - 2.1) / (2.0 * UNIT));
+  float m0 = floor((zMin - 2.1) / (2.0 * UNIT));
   for (int mi = 0; mi < 7; mi++) {
     float m = m0 + float(mi);
-    if (nsStringOn(m) && nsStringZ(m) < max(z0, z1) + UNIT) {
+    float sz = nsStringZ(m);
+    if (sz >= zMax + UNIT) break;
+    if (nsStringOn(m)) {
       float y = nsStringY(m, 0.0) - 0.24;
-      e += nsLanternColour(m) * 0.45 * nsFacingZ(b, nsStringZ(m), -HALF, HALF, y - 0.25, y + 0.25);
+      float seen = nsFacingZ(b, sz, -HALF, HALF, y - 0.25, y + 0.25);
+      if (seen > 1e-4) {
+        e += nsLanternColour(m) * 0.45 * seen;
+      }
     }
   }
   float fresnel = 0.02 + 0.98 * pow(max(1.0 - max(dot(n, v), 0.0), 1e-6), 5.0);
@@ -1496,8 +1523,9 @@ void nsGround(vec3 p, float aa, vec4 stHero, out vec3 albedoOut, out vec3 infoOu
   albedoOut = albedo;
   infoOut = vec3(tilt, wet);
 }
+#endif // !NS_PASS_ARCH && !NS_PASS_PROPS
 
-#ifndef NS_PASS_GROUND
+#if !defined(NS_PASS_GROUND) && !defined(NS_PASS_ARCH)
 vec3 nsSceneShade(
   vec3 d, vec3 dn, vec3 p, float dist, float pix, vec4 things, Hit hit,
   float stRow0, float stChanges, float stRingTime, float stRingGap, float stSway, float stScroll, float stDistrict, float stDark, float stSignal, vec4 stHero, float quality
@@ -1597,7 +1625,9 @@ vec3 nsSceneShade(
   return nsCityWall(hit.i, hit.n, p, hit.kind, aa);
 #endif
 }
+#endif // !NS_PASS_GROUND && !NS_PASS_ARCH
 
+#ifdef NS_PASS_ARCH
 vec3 nsArchShade(
   vec3 d, vec3 dn, vec3 p, float dist, float pix, Hit hit,
   float stRow0, float stChanges, float stRingTime, float stRingGap, float stScroll, float stDistrict, float stDark, vec4 stHero
@@ -1635,7 +1665,9 @@ vec3 nsArchShade(
   }
   return nsCityWall(hit.i, hit.n, p, hit.kind, aa);
 }
+#endif // NS_PASS_ARCH
 
+#if !defined(NS_PASS_GROUND) && !defined(NS_PASS_ARCH) && !defined(NS_PASS_PROPS)
 vec4 nsScene(
   vec3 o, vec3 d, float pix, float tmax, vec4 met,
   float stRow0, float stChanges, float stRingTime, float stRingGap, float stSway, float stScroll, float stDistrict, float stDark, float stSignal, vec4 stHero, float quality
@@ -1719,7 +1751,7 @@ void main() {
       vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
       gloss = nsStreetSheen(p, -dn, normal, rough, s4.z, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
     }
-    col = gAlb * nsGroundLight(p, s3.w, stHero) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
+    col = gAlb * nsGroundLight(p, s3.w, stHero, s4.z) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
     col = nsFogged(col, dist, dn);
   } else {
     col = nsSky(dn, quality);
@@ -1727,7 +1759,8 @@ void main() {
   fragColor = rvEncodeHdr(col + keepUniforms);
 #elif defined(NS_PASS_ARCH)
   // Pass 1 (buildings, billboards, roofs, and rooftop torii composited over uGround).
-  // Leaves out ground/sheen/sky (precomputed in street_ground) and street props.
+  // Outputs HDR color to attachment 0 and 24-bit packed archHit.t to attachment 1
+  // so NS_PASS_PROPS skips re-running nsTrace.
   Hit archHit = nsTrace(o, d, gridSteps, archMax);
   if (archHit.kind > 0.5 && !(d.y < 0.0 && tg <= archHit.t)) {
     vec3 p = o + d * archHit.t;
@@ -1736,12 +1769,15 @@ void main() {
     col = nsFogged(col, dist, dn);
     fragColor = rvEncodeHdr(col + keepUniforms);
   } else {
-    fragColor = texture(uGround, uv) + vec4(keepUniforms);
+    fragColor = textureLod(uGround, uv, 0.0) + vec4(keepUniforms);
   }
+  fragDepth = nsPackArchT(archHit.t);
 #elif defined(NS_PASS_PROPS)
   // Pass 2 (street props, overhead lanterns, and wires composited over uArch).
-  Hit archHit = nsTrace(o, d, gridSteps, archMax);
-  vec4 things = nsHitStreet(o, d, archHit.t, streetSteps, pix, dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
+  // Reads precomputed archHit.t from uArchDepth (no second nsTrace) and outputs
+  // final combined log-depth to attachment 1 (eliminating neon_street_depth.frag).
+  float archT = nsUnpackArchT(textureLod(uArchDepth, uv, 0.0));
+  vec4 things = nsHitStreet(o, d, archT, streetSteps, pix, dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
   vec3 col;
   float tmax;
   bool propHit = things.y > 0.5 && !(d.y < 0.0 && tg <= things.x);
@@ -1758,17 +1794,17 @@ void main() {
     col = nsSceneShade(d, dn, p, dist, pix, things, emptyHit, s4.z, s3.z, s2.x, s2.y, s2.z, s2.w, s3.w, s3.y, s4.x, stHero, quality);
     col = nsFogged(col, dist, dn);
   } else {
-    float archW = (archHit.kind > 0.5) ? archHit.t : ((archMax < FAR) ? archMax : FAR);
-    tmax = (d.y < 0.0 && tg <= archW) ? tg : archW;
-    col = rvDecodeHdr(texture(uArch, uv));
+    tmax = (d.y < 0.0 && tg <= archT) ? tg : archT;
+    col = rvDecodeHdr(textureLod(uArch, uv, 0.0));
   }
   vec4 lanterns = nsStrings(o, d, tmax, pix, s2.z);
   col = mix(col, lanterns.rgb + vec3(0.01, 0.008, 0.012), lanterns.a);
   col *= 1.0 - 0.9 * nsWires(o, d, tmax, pix);
   fragColor = rvEncodeHdr(col + keepUniforms);
+  fragDepth = vec4(nsEncodeLogDepth(tmax * len), 0.0, 0.0, 1.0);
 #else
   // Single-pass T0 path (keeps T0 within its 2-pass budget).
-  keepUniforms += texture(uArch, vec2(0.0)).r * 0.0;
+  keepUniforms += textureLod(uArch, vec2(0.0), 0.0).r * 0.0;
   vec4 met = nsFind(o, d, pix, gridSteps, streetSteps, archMax, dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
   vec4 hit = nsScene(o, d, pix, archMax, met, s4.z, s3.z, s2.x, s2.y, s2.z, s2.w, s3.w, s3.y, s4.x, stHero, quality);
   vec3 col = hit.rgb;
@@ -1789,7 +1825,7 @@ void main() {
       vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
       gloss = nsStreetSheen(p, -dn, normal, rough, s4.z, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
     }
-    col = gAlb * nsGroundLight(p, s3.w, stHero) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
+    col = gAlb * nsGroundLight(p, s3.w, stHero, s4.z) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
     col = nsFogged(col, dist, dn);
   }
 

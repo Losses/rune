@@ -435,6 +435,11 @@ impl<'a> GlOps<'a> {
         unsafe { self.gl.bind_framebuffer(glow::FRAMEBUFFER, fbo) };
     }
 
+    pub(crate) fn set_draw_buffers(&self, buffers: &[u32]) {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { self.gl.draw_buffers(buffers) };
+    }
+
     pub(crate) fn viewport(&self, width: u32, height: u32) {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe { self.gl.viewport(0, 0, width as i32, height as i32) };
@@ -594,6 +599,21 @@ impl<'a> ScenePassContext<'a> {
         unsafe {
             self.renderer
                 .ensure_target_with_sampling(self.gl, key, width, height, sampling)
+        }
+    }
+
+    pub(crate) fn ensure_mrt_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling0: TextureSampling,
+        sampling1: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .ensure_mrt_target(self.gl, key, width, height, sampling0, sampling1)
         }
     }
 
@@ -1322,6 +1342,22 @@ impl GlVisualizerRenderer {
         }
     }
 
+    pub(crate) unsafe fn ensure_mrt_target(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling0: TextureSampling,
+        sampling1: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        unsafe {
+            res.fbo_pool
+                .ensure_mrt_target(gl, key, width, height, sampling0, sampling1)
+        }
+    }
+
     pub(crate) unsafe fn ensure_ping_pong(
         &mut self,
         gl: &glow::Context,
@@ -1980,7 +2016,6 @@ mod tests {
             "neon_street_street.frag",
             "neon_street_street_lite.frag",
             "neon_street_street_t0.frag",
-            "neon_street_depth.frag",
             "neon_street_compose.frag",
             "neon_street_grade.frag",
             "paperclip_view.frag",

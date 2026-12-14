@@ -162,9 +162,6 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street_hit.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_hit.glsl"
         )),
-        "neon_street_depth.frag" => Some(include_str!(
-            "../../lib/shaders/visualizer/neon_street_depth.frag"
-        )),
         "neon_street_compose.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_compose.frag"
         )),
@@ -594,7 +591,6 @@ mod tests {
         "neon_street_street.frag",
         "neon_street_street_lite.frag",
         "neon_street_street_t0.frag",
-        "neon_street_depth.frag",
         "neon_street_compose.frag",
         "neon_street_grade.frag",
         "paperclip_view.frag",
@@ -730,6 +726,45 @@ mod tests {
         assert!(out.contains("uniform vec2 uSize;"));
         assert!(!out.contains("layout(location = 1)"));
         assert!(out.contains("#define noise2 rv_noise2_fn\n"));
+    }
+
+    #[test]
+    fn preserves_mrt_output_locations_for_neon_street_passes() {
+        let provider = FallbackShaderProvider::new(PathBuf::new());
+        for dialect in [GlslDialect::Es300, GlslDialect::Core330] {
+            for (shader, expected_macro) in [
+                ("neon_street_arch.frag", "#define NS_PASS_ARCH"),
+                ("neon_street_street.frag", "#define NS_PASS_PROPS"),
+                ("neon_street_street_lite.frag", "#define NS_PASS_PROPS"),
+            ] {
+                let out = preprocess_fragment_shader(&provider, shader, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {shader} ({dialect:?}): {e}"));
+                assert!(
+                    out.contains(expected_macro),
+                    "{shader} ({dialect:?}) missing {expected_macro}"
+                );
+                assert!(
+                    out.contains("layout(location = 0) out vec4 fragColor;"),
+                    "{shader} ({dialect:?}) missing location 0 output"
+                );
+                assert!(
+                    out.contains("layout(location = 1) out vec4 fragDepth;"),
+                    "{shader} ({dialect:?}) missing MRT location 1 depth output"
+                );
+            }
+            for shader in ["neon_street_ground.frag", "neon_street_street_t0.frag"] {
+                let out = preprocess_fragment_shader(&provider, shader, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {shader} ({dialect:?}): {e}"));
+                assert!(
+                    out.contains("layout(location = 0) out vec4 fragColor;"),
+                    "{shader} ({dialect:?}) missing location 0 output"
+                );
+                assert!(
+                    !out.contains("#define NS_PASS_ARCH") && !out.contains("#define NS_PASS_PROPS"),
+                    "{shader} ({dialect:?}) should not enable MRT depth output macros"
+                );
+            }
+        }
     }
 
     #[test]

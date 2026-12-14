@@ -51,7 +51,7 @@ float rvReadTexelFn(float col, float row) {
     (floor(col + 0.001) + 0.5) / 256.0,
     (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0)
   );
-  return rvUnpackFloat24(texture(uState, uv));
+  return rvUnpackFloat24(textureLod(uState, uv, 0.0));
 }
 
 float rvReadStateF(float idx) {

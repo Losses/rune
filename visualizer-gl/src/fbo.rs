@@ -43,6 +43,52 @@ impl TextureSampling {
     }
 }
 
+/// Allocate an `RGBA8` texture with the requested sampling parameters.
+unsafe fn create_rgba8_texture(
+    gl: &glow::Context,
+    width: u32,
+    height: u32,
+    sampling: TextureSampling,
+) -> Result<Texture> {
+    let texture = unsafe { gl.create_texture() }
+        .map_err(|e| anyhow::anyhow!("glCreateTexture failed: {e}"))?;
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            sampling.min_filter as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            sampling.mag_filter as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            sampling.wrap_s as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            sampling.wrap_t as i32,
+        );
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            width as i32,
+            height as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            PixelUnpackData::Slice(None),
+        );
+    }
+    Ok(texture)
+}
+
 /// Single offscreen RGBA8 framebuffer + color texture attachment.
 pub struct RenderTarget {
     pub fbo: Framebuffer,
@@ -63,45 +109,15 @@ impl RenderTarget {
         height: u32,
         sampling: TextureSampling,
     ) -> Result<Self> {
-        let texture = unsafe { gl.create_texture() }
-            .map_err(|e| anyhow::anyhow!("glCreateTexture failed: {e}"))?;
-        unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                sampling.min_filter as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                sampling.mag_filter as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                sampling.wrap_s as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                sampling.wrap_t as i32,
-            );
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                width as i32,
-                height as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                PixelUnpackData::Slice(None),
-            );
-        }
+        let texture = unsafe { create_rgba8_texture(gl, width, height, sampling) }?;
 
-        let fbo = unsafe { gl.create_framebuffer() }
-            .map_err(|e| anyhow::anyhow!("glCreateFramebuffer failed: {e}"))?;
+        let fbo = match unsafe { gl.create_framebuffer() } {
+            Ok(fbo) => fbo,
+            Err(e) => {
+                unsafe { gl.delete_texture(texture) };
+                bail!("glCreateFramebuffer failed: {e}");
+            }
+        };
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
@@ -111,6 +127,7 @@ impl RenderTarget {
                 Some(texture),
                 0,
             );
+            gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             if status != glow::FRAMEBUFFER_COMPLETE {
                 gl.delete_framebuffer(fbo);
@@ -239,10 +256,108 @@ impl PingPongTarget {
     }
 }
 
-/// Shared pool of named single-frame and persistent ping-pong offscreen FBOs.
+/// Dual-attachment (MRT) offscreen RGBA8 framebuffer (`COLOR_ATTACHMENT0` +
+/// `COLOR_ATTACHMENT1`). Uses universally color-renderable `RGBA8` attachments
+/// so it works identically on GL 3.3, GLES 3.0+, ANGLE D3D11, Panfrost, Mali,
+/// and Apple GL without extensions.
+pub struct MrtRenderTarget {
+    pub fbo: Framebuffer,
+    pub texture0: Texture,
+    pub texture1: Texture,
+    pub width: u32,
+    pub height: u32,
+    pub sampling0: TextureSampling,
+    pub sampling1: TextureSampling,
+}
+
+impl MrtRenderTarget {
+    /// Allocate two `RGBA8` textures and attach them to `COLOR_ATTACHMENT0`
+    /// and `COLOR_ATTACHMENT1` of a new FBO with both draw buffers enabled.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn create(
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        sampling0: TextureSampling,
+        sampling1: TextureSampling,
+    ) -> Result<Self> {
+        let texture0 = unsafe { create_rgba8_texture(gl, width, height, sampling0) }?;
+        let texture1 = match unsafe { create_rgba8_texture(gl, width, height, sampling1) } {
+            Ok(tex) => tex,
+            Err(err) => {
+                unsafe { gl.delete_texture(texture0) };
+                return Err(err);
+            }
+        };
+
+        let fbo = match unsafe { gl.create_framebuffer() } {
+            Ok(fbo) => fbo,
+            Err(e) => {
+                unsafe {
+                    gl.delete_texture(texture0);
+                    gl.delete_texture(texture1);
+                }
+                bail!("glCreateFramebuffer (MRT) failed: {e}");
+            }
+        };
+
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture0),
+                0,
+            );
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT1,
+                glow::TEXTURE_2D,
+                Some(texture1),
+                0,
+            );
+            gl.draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(texture0);
+                gl.delete_texture(texture1);
+                bail!("Incomplete MRT FBO ({width}x{height}): status=0x{status:x}");
+            }
+        }
+
+        Ok(Self {
+            fbo,
+            texture0,
+            texture1,
+            width,
+            height,
+            sampling0,
+            sampling1,
+        })
+    }
+
+    /// Release the underlying framebuffer and both color attachment textures.
+    ///
+    /// # Safety
+    /// Must be called with the owning OpenGL / OpenGL ES context current.
+    pub unsafe fn destroy(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_framebuffer(self.fbo);
+            gl.delete_texture(self.texture0);
+            gl.delete_texture(self.texture1);
+        }
+    }
+}
+
+/// Shared pool of named single-frame, MRT, and persistent ping-pong offscreen FBOs.
 #[derive(Default)]
 pub struct FboPool {
     targets: HashMap<String, RenderTarget>,
+    mrt_targets: HashMap<String, MrtRenderTarget>,
     ping_pong: HashMap<String, PingPongTarget>,
 }
 
@@ -302,6 +417,38 @@ impl FboPool {
         }
     }
 
+    /// Ensure a 2-attachment MRT offscreen FBO exists at `width x height` with
+    /// per-attachment sampling parameters, recreating it if dimensions or
+    /// sampling changed. Returns `(fbo, texture0, texture1)`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn ensure_mrt_target(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling0: TextureSampling,
+        sampling1: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        if let Some(existing) = self.mrt_targets.get(key)
+            && existing.width == width
+            && existing.height == height
+            && existing.sampling0 == sampling0
+            && existing.sampling1 == sampling1
+        {
+            return Ok((existing.fbo, existing.texture0, existing.texture1));
+        }
+        if let Some(old) = self.mrt_targets.remove(key) {
+            unsafe { old.destroy(gl) };
+        }
+        let target = unsafe { MrtRenderTarget::create(gl, width, height, sampling0, sampling1) }?;
+        let triple = (target.fbo, target.texture0, target.texture1);
+        self.mrt_targets.insert(key.to_string(), target);
+        Ok(triple)
+    }
+
     /// Ensure a persistent ping-pong pair exists at `width x height` with
     /// `sampling`, clearing both buffers to `(0, 0, 0, 0)` on initial creation
     /// or resize. Returns `(curr_fbo, curr_texture, prev_texture)`.
@@ -353,7 +500,7 @@ impl FboPool {
         }
     }
 
-    /// Destroy every single-frame and ping-pong target in the pool.
+    /// Destroy every single-frame, MRT, and ping-pong target in the pool.
     ///
     /// # Safety
     /// Must be called with the owning OpenGL / OpenGL ES context current.
@@ -362,6 +509,10 @@ impl FboPool {
             unsafe { target.destroy(gl) };
         }
         self.targets.clear();
+        for target in self.mrt_targets.values() {
+            unsafe { target.destroy(gl) };
+        }
+        self.mrt_targets.clear();
         for pp in self.ping_pong.values() {
             unsafe { pp.destroy(gl) };
         }
