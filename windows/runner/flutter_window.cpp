@@ -28,7 +28,15 @@ std::string WideToUtf8(const wchar_t* wide) {
   return utf8;
 }
 
-std::string QueryRendererGpu(flutter::FlutterEngine* engine) {
+struct RendererGpuInfo {
+  std::string name;
+  std::optional<uint32_t> vendor_id;
+  std::optional<uint32_t> device_id;
+  std::optional<uint32_t> revision;
+};
+
+RendererGpuInfo QueryRendererGpuInfo(flutter::FlutterEngine* engine) {
+  RendererGpuInfo info;
   if (engine) {
     IDXGIAdapter* adapter = nullptr;
     if (FlutterDesktopPluginRegistrarGetGraphicsAdapter(
@@ -38,9 +46,16 @@ std::string QueryRendererGpu(flutter::FlutterEngine* engine) {
       HRESULT hr = adapter->GetDesc(&desc);
       adapter->Release();
       if (SUCCEEDED(hr)) {
-        std::string name = WideToUtf8(desc.Description);
-        if (!name.empty()) {
-          return name;
+        info.name = WideToUtf8(desc.Description);
+        if (desc.VendorId != 0) {
+          info.vendor_id = desc.VendorId;
+        }
+        if (desc.DeviceId != 0) {
+          info.device_id = desc.DeviceId;
+        }
+        info.revision = desc.Revision;
+        if (!info.name.empty() || info.vendor_id.has_value()) {
+          return info;
         }
       }
     }
@@ -57,14 +72,26 @@ std::string QueryRendererGpu(flutter::FlutterEngine* engine) {
       adapter->Release();
       factory->Release();
       if (SUCCEEDED(hr)) {
-        return WideToUtf8(desc.Description);
+        info.name = WideToUtf8(desc.Description);
+        if (desc.VendorId != 0) {
+          info.vendor_id = desc.VendorId;
+        }
+        if (desc.DeviceId != 0) {
+          info.device_id = desc.DeviceId;
+        }
+        info.revision = desc.Revision;
+        return info;
       }
     } else {
       factory->Release();
     }
   }
 
-  return "";
+  return info;
+}
+
+std::string QueryRendererGpu(flutter::FlutterEngine* engine) {
+  return QueryRendererGpuInfo(engine).name;
 }
 
 // One monitor's geometry in physical pixels plus its DPI scale.
@@ -178,6 +205,34 @@ bool FlutterWindow::OnCreate() {
             result->Success(flutter::EncodableValue());
           } else {
             result->Success(flutter::EncodableValue(gpu));
+          }
+        } else if (call.method_name() == "getRendererGpuInfo") {
+          RendererGpuInfo info =
+              QueryRendererGpuInfo(flutter_controller_->engine());
+          if (info.name.empty() && !info.vendor_id.has_value() &&
+              !info.device_id.has_value()) {
+            result->Success(flutter::EncodableValue());
+          } else {
+            flutter::EncodableMap map;
+            map[flutter::EncodableValue("name")] =
+                info.name.empty() ? flutter::EncodableValue()
+                                  : flutter::EncodableValue(info.name);
+            map[flutter::EncodableValue("vendorId")] =
+                info.vendor_id.has_value()
+                    ? flutter::EncodableValue(
+                          static_cast<int32_t>(*info.vendor_id))
+                    : flutter::EncodableValue();
+            map[flutter::EncodableValue("deviceId")] =
+                info.device_id.has_value()
+                    ? flutter::EncodableValue(
+                          static_cast<int32_t>(*info.device_id))
+                    : flutter::EncodableValue();
+            map[flutter::EncodableValue("revision")] =
+                info.revision.has_value()
+                    ? flutter::EncodableValue(
+                          static_cast<int32_t>(*info.revision))
+                    : flutter::EncodableValue();
+            result->Success(flutter::EncodableValue(map));
           }
         } else {
           result->NotImplemented();

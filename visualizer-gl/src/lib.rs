@@ -9,6 +9,7 @@ pub mod covers;
 pub mod fbo;
 pub mod ffi;
 pub mod glsl;
+mod meadow_gl;
 pub mod renderer;
 pub mod scenes;
 pub mod state;

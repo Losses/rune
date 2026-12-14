@@ -4,6 +4,8 @@
 
 mod assets;
 mod export;
+mod features;
+mod gbdt;
 mod imputation;
 mod matching;
 mod sources;
@@ -22,17 +24,20 @@ use crate::assets::{
     refresh_catalog_from_html_pages, save_json,
 };
 use crate::export::{export_catalog_tsv, export_imputed_outputs, export_report, write_catalog_tsv};
+use crate::features::PciArchIndex;
 use crate::imputation::{
     BenchmarkMatrix, ImputeHyperparams, TrainedImputation, build_benchmark_matrix, evaluate_cv,
     train_and_impute,
 };
 use crate::matching::{CanonicalGpuRecord, MatchAuditReport, build_match_audit, merge_sources};
+use crate::sources::chromium::{ChromiumQuirksDb, fetch_chromium_lists};
 use crate::sources::geekbench::{
     ACTIVE_GB7_CHARTS, GeekbenchRow, GeekbenchSnapshotStats, fetch_all_geekbench_snapshots,
     fetch_wayback_gb7_snapshots_by_timestamps, initial_gb7_timestamps, load_all_geekbench_rows,
-    query_latest_wayback_gb7_timestamps,
+    load_cached_gb7_snapshot, query_latest_wayback_gb7_timestamps,
 };
 use crate::sources::gfxbench::{GfxFileStats, fetch_all_gfxbench_csvs, load_all_gfxbench_rows};
+use crate::sources::pci_ids::{export_pci_ids_tsv, fetch_pci_id_tables};
 
 #[derive(Parser)]
 #[command(name = "gpu-benchmark")]
@@ -48,6 +53,8 @@ struct Cli {
     state_path: PathBuf,
     #[arg(long, default_value = "gpu-catalog/data/gpus.tsv")]
     catalog_tsv: PathBuf,
+    #[arg(long, default_value = "gpu-catalog/data/pci_ids.tsv")]
+    pci_tsv: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -61,6 +68,8 @@ enum Command {
     },
     /// Audit canonical GPU entity normalization and cross-source overlap.
     MatchAudit,
+    /// Rebuild `gpu-catalog/data/pci_ids.tsv` from cached PCI ID tables and `gpus.tsv`.
+    BuildPci,
     /// Evaluate 5-fold cross-validation on overlapping Geekbench + GFXBench GPUs.
     Eval {
         #[arg(long, default_value_t = 200)]
@@ -133,6 +142,17 @@ async fn main() -> Result<()> {
             let audit = build_match_audit(&records);
             print_source_and_audit(&gfx_stats, &gb_stats, &audit);
         }
+        Command::BuildPci => {
+            let raw_tsv = fs::read_to_string(&cli.catalog_tsv)?;
+            let entries = gpu_catalog::parse_tsv(&raw_tsv)?;
+            let catalog = gpu_catalog::GpuCatalog::from_entries(entries);
+            let quirks_db = ChromiumQuirksDb::load(&cli.raw_dir);
+            let count = export_pci_ids_tsv(&cli.raw_dir, &catalog, &quirks_db, &cli.pci_tsv)?;
+            eprintln!(
+                "[pci] exported {count} PCI ID records to {}",
+                cli.pci_tsv.display()
+            );
+        }
         Command::Eval {
             epochs,
             m,
@@ -157,7 +177,8 @@ async fn main() -> Result<()> {
                 lr,
                 corrupt_rate,
             };
-            let cv = evaluate_cv(&mat, &params)?;
+            let pci_arch = PciArchIndex::load(&cli.raw_dir);
+            let cv = evaluate_cv(&mat, &params, Some(&pci_arch))?;
             println!("{}", serde_json::to_string_pretty(&cv)?);
         }
         Command::Train {
@@ -180,8 +201,9 @@ async fn main() -> Result<()> {
                 lr,
                 corrupt_rate,
             };
-            let trained = train_and_impute(&records, &mat, &params)?;
-            save_outputs_and_assets(&cli, &records, &mat, &gb_rows, &trained)?;
+            let pci_arch = PciArchIndex::load(&cli.raw_dir);
+            let trained = train_and_impute(&records, &mat, &params, Some(&pci_arch))?;
+            save_outputs_and_assets(&cli, &records, &mat, &gb_rows, &trained, &pci_arch, m)?;
             let report = export_report(
                 &cli.out_dir,
                 gfx_stats,
@@ -238,13 +260,35 @@ async fn main() -> Result<()> {
                 Vec::new()
             };
 
-            let (entries, summary) =
-                refresh_catalog_from_html_pages(&bundle, &existing_entries, &pages, m)?;
+            let quirks_db = ChromiumQuirksDb::load(&cli.raw_dir);
+            let pci_arch = PciArchIndex::load(&cli.raw_dir);
+            let (entries, summary) = refresh_catalog_from_html_pages(
+                &bundle,
+                &existing_entries,
+                &pages,
+                &quirks_db,
+                Some(&pci_arch),
+                m,
+            )?;
             write_catalog_tsv(&cli.catalog_tsv, &entries)?;
+            let catalog = gpu_catalog::GpuCatalog::from_entries(entries);
+            let pci_count = export_pci_ids_tsv(&cli.raw_dir, &catalog, &quirks_db, &cli.pci_tsv)?;
+            if pci_count > 0 {
+                eprintln!(
+                    "[refresh] exported {pci_count} PCI ID records to {}",
+                    cli.pci_tsv.display()
+                );
+            }
 
             if !updated_timestamps.is_empty() {
                 for (col, ts) in updated_timestamps {
-                    state.timestamps.insert(col, ts);
+                    let should_update = state
+                        .timestamps
+                        .get(&col)
+                        .is_none_or(|prev| ts.as_str() >= prev.as_str());
+                    if should_update {
+                        state.timestamps.insert(col, ts);
+                    }
                 }
                 save_json(&cli.state_path, &state)?;
             }
@@ -287,14 +331,15 @@ async fn main() -> Result<()> {
                 lr,
                 corrupt_rate,
             };
-            let cv = evaluate_cv(&mat, &params)?;
+            let pci_arch = PciArchIndex::load(&cli.raw_dir);
+            let cv = evaluate_cv(&mat, &params, Some(&pci_arch))?;
             println!(
                 "\n=== 5-FOLD CROSS-VALIDATION ===\n{}",
                 serde_json::to_string_pretty(&cv)?
             );
 
-            let trained = train_and_impute(&records, &mat, &params)?;
-            save_outputs_and_assets(&cli, &records, &mat, &gb_rows, &trained)?;
+            let trained = train_and_impute(&records, &mat, &params, Some(&pci_arch))?;
+            save_outputs_and_assets(&cli, &records, &mat, &gb_rows, &trained, &pci_arch, m)?;
             let report = export_report(
                 &cli.out_dir,
                 gfx_stats,
@@ -327,9 +372,12 @@ fn save_outputs_and_assets(
     mat: &BenchmarkMatrix,
     gb_rows: &[GeekbenchRow],
     trained: &TrainedImputation,
+    pci_arch: &PciArchIndex,
+    m_imputations: usize,
 ) -> Result<()> {
+    let quirks_db = ChromiumQuirksDb::load(&cli.raw_dir);
     export_imputed_outputs(&cli.out_dir, &trained.rows, records)?;
-    export_catalog_tsv(&cli.catalog_tsv, &trained.rows)?;
+    export_catalog_tsv(&cli.catalog_tsv, &trained.rows, &quirks_db)?;
 
     let mut gb_counts: BTreeMap<String, usize> = BTreeMap::new();
     for r in gb_rows {
@@ -339,14 +387,79 @@ fn save_outputs_and_assets(
         mat,
         trained.model.clone(),
         trained.scalers.clone(),
-        trained.onscreen_calibrator,
+        trained.frame_time_calibrator,
+        trained.residual_calibrator.clone(),
+        trained.geekbench_bridge.clone(),
+        trained.gbdt_ensemble.clone(),
+        trained.gbdt_weight,
         &gb_counts,
     );
     save_json(&cli.model_path, &bundle)?;
+
+    // Preserve any newer cached Wayback GB7 refresh snapshots so `train` does not roll back
+    // `wayback_state.json` or drop post-train GB7 GPUs from `gpus.tsv`.
+    let mut final_timestamps = initial_gb7_timestamps();
+    let mut cached_refresh_pages: Vec<(String, String)> = Vec::new();
+    let mut preserved_timestamps: Vec<(String, String)> = Vec::new();
+
+    if cli.state_path.exists()
+        && let Ok(prev_state) = load_json::<WaybackRefreshState>(&cli.state_path)
+    {
+        for (col, prev_ts) in prev_state.timestamps {
+            let is_newer = final_timestamps
+                .get(&col)
+                .is_none_or(|init_ts| prev_ts.as_str() > init_ts.as_str());
+            if !is_newer {
+                continue;
+            }
+            if let Some(html) = load_cached_gb7_snapshot(&cli.raw_dir, &col, &prev_ts)? {
+                cached_refresh_pages.push((col.clone(), html));
+                preserved_timestamps.push((col, prev_ts));
+            } else {
+                eprintln!(
+                    "[train] note: cached snapshot for {col} ts={prev_ts} not found locally; \
+                     run `gpu-benchmark refresh` to re-apply newer Wayback captures"
+                );
+            }
+        }
+    }
+
+    if !cached_refresh_pages.is_empty() {
+        let raw_tsv = fs::read_to_string(&cli.catalog_tsv)?;
+        let existing_entries = gpu_catalog::parse_tsv(&raw_tsv)?;
+        let (entries, summary) = refresh_catalog_from_html_pages(
+            &bundle,
+            &existing_entries,
+            &cached_refresh_pages,
+            &quirks_db,
+            Some(pci_arch),
+            m_imputations,
+        )?;
+        write_catalog_tsv(&cli.catalog_tsv, &entries)?;
+        for (col, ts) in preserved_timestamps {
+            final_timestamps.insert(col, ts);
+        }
+        eprintln!(
+            "[train] re-applied cached post-train GB7 refresh: catalog={} entries \
+             (added={}, updated_imputed={}, preserved_observed={})",
+            summary.total_entries,
+            summary.added_gpus,
+            summary.updated_imputed_gpus,
+            summary.preserved_observed_gpus
+        );
+    }
+
+    if let Ok(raw_tsv) = fs::read_to_string(&cli.catalog_tsv)
+        && let Ok(entries) = gpu_catalog::parse_tsv(&raw_tsv)
+    {
+        let catalog = gpu_catalog::GpuCatalog::from_entries(entries);
+        let _ = export_pci_ids_tsv(&cli.raw_dir, &catalog, &quirks_db, &cli.pci_tsv);
+    }
+
     save_json(
         &cli.state_path,
         &WaybackRefreshState {
-            timestamps: initial_gb7_timestamps(),
+            timestamps: final_timestamps,
         },
     )?;
     Ok(())
@@ -413,6 +526,8 @@ async fn run_fetch(raw_dir: &Path, discover_cdx: bool) -> Result<()> {
     let client = build_http_client()?;
     fetch_all_gfxbench_csvs(&client, raw_dir).await?;
     fetch_all_geekbench_snapshots(&client, raw_dir, discover_cdx).await?;
+    fetch_chromium_lists(&client, raw_dir).await?;
+    fetch_pci_id_tables(&client, raw_dir).await?;
     Ok(())
 }
 

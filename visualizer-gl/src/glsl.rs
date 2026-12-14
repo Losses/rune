@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
+use glow::HasContext;
 
 /// Target GLSL shading language dialect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -275,6 +276,232 @@ pub fn fullscreen_vertex_shader(dialect: GlslDialect) -> &'static str {
                gl_Position = vec4(pos, 0.0, 1.0);\n\
              }\n"
         }
+    }
+}
+
+/// Adapt a raw GLSL ES 3.00 (`#version 300 es`) shader source to `dialect`.
+///
+/// For `GlslDialect::Es300`, `#version 300 es` and precision qualifiers are kept
+/// intact. For `GlslDialect::Core330`, `#version 300 es` is replaced with
+/// `#version 330 core` and standalone `precision ...;` lines are stripped.
+pub fn preprocess_raw_glsl_es300(source: &str, dialect: GlslDialect) -> String {
+    match dialect {
+        GlslDialect::Es300 => source.to_string(),
+        GlslDialect::Core330 => {
+            let mut out = String::with_capacity(source.len());
+            for line in source.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("#version 300 es") {
+                    out.push_str("#version 330 core\n");
+                    continue;
+                }
+                if is_precision_statement(trimmed) {
+                    continue;
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            if !source.ends_with('\n') && out.ends_with('\n') {
+                out.pop();
+            }
+            out
+        }
+    }
+}
+
+unsafe fn compile_shader_stage(
+    gl: &glow::Context,
+    stage: u32,
+    stage_label: &str,
+    name: &str,
+    source: &str,
+) -> Result<glow::Shader> {
+    let shader = unsafe { gl.create_shader(stage) }
+        .map_err(|e| anyhow::anyhow!("glCreateShader ({name} {stage_label}) failed: {e}"))?;
+    unsafe {
+        gl.shader_source(shader, source);
+        gl.compile_shader(shader);
+    }
+    if !unsafe { gl.get_shader_compile_status(shader) } {
+        let log = unsafe { gl.get_shader_info_log(shader) };
+        unsafe { gl.delete_shader(shader) };
+        bail!("GLSL compile error in {name} ({stage_label}): {log}");
+    }
+    Ok(shader)
+}
+
+/// Compile and link a custom vertex/fragment shader pair written in GLSL ES 3.00
+/// (`#version 300 es`), adapting both stages to `dialect` and optionally
+/// binding `attrib_zero_name` to attribute location `0` before linking.
+pub fn compile_program_pair(
+    gl: &glow::Context,
+    dialect: GlslDialect,
+    name: &str,
+    vs_source: &str,
+    fs_source: &str,
+    attrib_zero_name: Option<&str>,
+) -> Result<glow::Program> {
+    let vs_src = preprocess_raw_glsl_es300(vs_source, dialect);
+    let fs_src = preprocess_raw_glsl_es300(fs_source, dialect);
+
+    let vs = unsafe { compile_shader_stage(gl, glow::VERTEX_SHADER, "vertex", name, &vs_src) }?;
+    let fs =
+        match unsafe { compile_shader_stage(gl, glow::FRAGMENT_SHADER, "fragment", name, &fs_src) }
+        {
+            Ok(shader) => shader,
+            Err(err) => {
+                unsafe { gl.delete_shader(vs) };
+                return Err(err);
+            }
+        };
+
+    let program = match unsafe { gl.create_program() } {
+        Ok(prog) => prog,
+        Err(e) => {
+            unsafe {
+                gl.delete_shader(vs);
+                gl.delete_shader(fs);
+            }
+            bail!("glCreateProgram ({name}) failed: {e}");
+        }
+    };
+
+    unsafe {
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        if let Some(attr_name) = attrib_zero_name {
+            gl.bind_attrib_location(program, 0, attr_name);
+        }
+        gl.link_program(program);
+        gl.detach_shader(program, vs);
+        gl.detach_shader(program, fs);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+    }
+
+    if !unsafe { gl.get_program_link_status(program) } {
+        let log = unsafe { gl.get_program_info_log(program) };
+        unsafe { gl.delete_program(program) };
+        bail!("GLSL link error in {name}: {log}");
+    }
+
+    Ok(program)
+}
+
+macro_rules! meadow_file {
+    ($file:literal) => {
+        include_str!(concat!("../../lib/shaders/visualizer/meadow/", $file))
+    };
+}
+
+macro_rules! meadow_assemble {
+    ($($file:literal),+ $(,)?) => {
+        concat!($(meadow_file!($file), "\n"),+)
+    };
+}
+
+/// Assembled `(vert_raw, frag_raw)` GLSL ES 3.00 source pairs for all 13
+/// Meadow rendering passes, ready for [`compile_program_pair`] or
+/// [`preprocess_raw_glsl_es300`].
+#[derive(Clone, Copy, Debug)]
+pub struct MeadowShaders {
+    pub hm: (&'static str, &'static str),
+    pub ground: (&'static str, &'static str),
+    pub grass: (&'static str, &'static str),
+    pub tree: (&'static str, &'static str),
+    pub flower: (&'static str, &'static str),
+    pub blob: (&'static str, &'static str),
+    pub shadow: (&'static str, &'static str),
+    pub part: (&'static str, &'static str),
+    pub sky: (&'static str, &'static str),
+    pub bright: (&'static str, &'static str),
+    pub blur: (&'static str, &'static str),
+    pub rays: (&'static str, &'static str),
+    pub post: (&'static str, &'static str),
+}
+
+impl MeadowShaders {
+    /// Returns all 13 `(name, vert_raw, frag_raw)` program entries in pipeline order.
+    pub const fn all(&self) -> [(&'static str, &'static str, &'static str); 13] {
+        [
+            ("hm", self.hm.0, self.hm.1),
+            ("ground", self.ground.0, self.ground.1),
+            ("grass", self.grass.0, self.grass.1),
+            ("tree", self.tree.0, self.tree.1),
+            ("flower", self.flower.0, self.flower.1),
+            ("blob", self.blob.0, self.blob.1),
+            ("shadow", self.shadow.0, self.shadow.1),
+            ("part", self.part.0, self.part.1),
+            ("sky", self.sky.0, self.sky.1),
+            ("bright", self.bright.0, self.bright.1),
+            ("blur", self.blur.0, self.blur.1),
+            ("rays", self.rays.0, self.rays.1),
+            ("post", self.post.0, self.post.1),
+        ]
+    }
+}
+
+/// Returns the compile-time embedded `(vert_raw, frag_raw)` shader pairs for
+/// all 13 Meadow programs.
+pub const fn meadow_shader_sources() -> MeadowShaders {
+    MeadowShaders {
+        hm: (
+            meadow_assemble!("glsl_head.glsl", "hm.vert"),
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "hm.frag"),
+        ),
+        ground: (
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "ground.vert"),
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "ground.frag"),
+        ),
+        grass: (
+            meadow_assemble!(
+                "glsl_head.glsl",
+                "common.glsl",
+                "grass_common.glsl",
+                "grass.vert"
+            ),
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "grass.frag"),
+        ),
+        tree: (
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "tree.vert"),
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "tree.frag"),
+        ),
+        flower: (
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "flower.vert"),
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "flower.frag"),
+        ),
+        blob: (
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "blob.vert"),
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "blob.frag"),
+        ),
+        shadow: (
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "shadow.vert"),
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "shadow.frag"),
+        ),
+        part: (
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "part.vert"),
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "part.frag"),
+        ),
+        sky: (
+            meadow_assemble!("glsl_head.glsl", "fs.vert"),
+            meadow_assemble!("glsl_head.glsl", "common.glsl", "sky.frag"),
+        ),
+        bright: (
+            meadow_assemble!("glsl_head.glsl", "fs.vert"),
+            meadow_assemble!("glsl_head.glsl", "bright.frag"),
+        ),
+        blur: (
+            meadow_assemble!("glsl_head.glsl", "fs.vert"),
+            meadow_assemble!("glsl_head.glsl", "blur.frag"),
+        ),
+        rays: (
+            meadow_assemble!("glsl_head.glsl", "fs.vert"),
+            meadow_assemble!("glsl_head.glsl", "rays.frag"),
+        ),
+        post: (
+            meadow_assemble!("glsl_head.glsl", "fs.vert"),
+            meadow_assemble!("glsl_head.glsl", "post.frag"),
+        ),
     }
 }
 
@@ -863,5 +1090,149 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn preprocess_raw_glsl_es300_preserves_es300_and_converts_core330() {
+        let raw = "\
+#version 300 es
+precision highp float;
+precision mediump int;
+precision highp sampler2D;
+
+in vec3 aPos;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(aPos, 1.0);
+}
+";
+
+        let es_out = preprocess_raw_glsl_es300(raw, GlslDialect::Es300);
+        assert_eq!(es_out, raw);
+        assert!(es_out.starts_with("#version 300 es\n"));
+        assert!(es_out.contains("precision highp float;"));
+
+        let core_out = preprocess_raw_glsl_es300(raw, GlslDialect::Core330);
+        assert!(core_out.starts_with("#version 330 core\n"));
+        assert!(!core_out.contains("#version 300 es"));
+        assert!(!core_out.contains("precision highp float;"));
+        assert!(!core_out.contains("precision mediump int;"));
+        assert!(!core_out.contains("precision highp sampler2D;"));
+        assert!(core_out.contains("in vec3 aPos;"));
+        assert!(core_out.contains("fragColor = vec4(aPos, 1.0);"));
+    }
+
+    #[test]
+    fn meadow_all_files_embedded_and_non_empty() {
+        let meadow_dir = workspace_shader_dir().join("meadow");
+        let shaders = meadow_shader_sources();
+        let pairs = shaders.all();
+        assert_eq!(pairs.len(), 13);
+
+        let mut disk_stage_files: Vec<String> = fs::read_dir(&meadow_dir)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", meadow_dir.display()))
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let ext = path.extension()?.to_str()?;
+                if ext == "vert" || ext == "frag" {
+                    path.file_name()?.to_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        disk_stage_files.sort();
+        assert_eq!(
+            disk_stage_files.len(),
+            22,
+            "Expected 22 .vert/.frag files in {}",
+            meadow_dir.display()
+        );
+
+        let expected_stage_map: [(&str, &str, &str); 13] = [
+            ("hm", "hm.vert", "hm.frag"),
+            ("ground", "ground.vert", "ground.frag"),
+            ("grass", "grass.vert", "grass.frag"),
+            ("tree", "tree.vert", "tree.frag"),
+            ("flower", "flower.vert", "flower.frag"),
+            ("blob", "blob.vert", "blob.frag"),
+            ("shadow", "shadow.vert", "shadow.frag"),
+            ("part", "part.vert", "part.frag"),
+            ("sky", "fs.vert", "sky.frag"),
+            ("bright", "fs.vert", "bright.frag"),
+            ("blur", "fs.vert", "blur.frag"),
+            ("rays", "fs.vert", "rays.frag"),
+            ("post", "fs.vert", "post.frag"),
+        ];
+
+        for (i, ((name, vert_src, frag_src), (exp_name, vert_file, frag_file))) in
+            pairs.iter().zip(expected_stage_map.iter()).enumerate()
+        {
+            assert_eq!(name, exp_name, "Program order mismatch at index {i}");
+            assert!(!vert_src.is_empty(), "{name} vertex source is empty");
+            assert!(!frag_src.is_empty(), "{name} fragment source is empty");
+
+            let disk_vert = fs::read_to_string(meadow_dir.join(vert_file))
+                .unwrap_or_else(|e| panic!("Failed to read {vert_file}: {e}"));
+            let disk_frag = fs::read_to_string(meadow_dir.join(frag_file))
+                .unwrap_or_else(|e| panic!("Failed to read {frag_file}: {e}"));
+
+            assert!(
+                vert_src.contains(disk_vert.trim()),
+                "{name} vertex source missing content from {vert_file}"
+            );
+            assert!(
+                frag_src.contains(disk_frag.trim()),
+                "{name} fragment source missing content from {frag_file}"
+            );
+        }
+
+        for file in &disk_stage_files {
+            let covered = expected_stage_map
+                .iter()
+                .any(|(_, v, f)| v == file || f == file);
+            assert!(
+                covered,
+                "meadow file '{file}' is not covered by any of the 13 shader pairs"
+            );
+        }
+    }
+
+    #[test]
+    fn meadow_all_thirteen_pairs_preprocess_for_es300_and_core330() {
+        let shaders = meadow_shader_sources();
+        for (name, vert_raw, frag_raw) in shaders.all() {
+            for (stage, raw) in [("vertex", vert_raw), ("fragment", frag_raw)] {
+                let es_out = preprocess_raw_glsl_es300(raw, GlslDialect::Es300);
+                assert!(
+                    es_out.contains("#version 300 es"),
+                    "{name} ({stage}) Es300 missing #version 300 es"
+                );
+                assert!(
+                    es_out.starts_with("#version 300 es\n"),
+                    "{name} ({stage}) Es300 must start with #version 300 es"
+                );
+
+                let core_out = preprocess_raw_glsl_es300(raw, GlslDialect::Core330);
+                assert!(
+                    core_out.contains("#version 330 core"),
+                    "{name} ({stage}) Core330 missing #version 330 core"
+                );
+                assert!(
+                    core_out.starts_with("#version 330 core\n"),
+                    "{name} ({stage}) Core330 must start with #version 330 core"
+                );
+                assert!(
+                    !core_out.contains("#version 300 es"),
+                    "{name} ({stage}) Core330 still contains #version 300 es"
+                );
+                assert!(
+                    !core_out
+                        .lines()
+                        .any(|line| line.trim().starts_with("precision highp")),
+                    "{name} ({stage}) Core330 still contains a precision highp line"
+                );
+            }
+        }
     }
 }

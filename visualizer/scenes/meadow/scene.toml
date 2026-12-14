@@ -1,0 +1,136 @@
+format = 1
+name = "Meadow"
+inputs_required = "spectrum_and_chart"
+covers = false
+license = "MPL-2.0"
+description = "An endless pixel-art walk across shifting seasons and realms, with beat-reactive wind gusts, weather systems, day-night cycles, and procedural terrain"
+
+[state]
+file = "state.wgsl"
+update = "update.wgsl"
+
+[[pass]]
+shader = "view.wgsl"
+target = "out"
+
+[post]
+exposure = 0.0
+bloom = { intensity = 0.0, threshold = 1.0, radius = 0.5 }
+tonemap = "none"
+grain = 0.0
+chromatic = 0.0
+vignette = 0.0
+contrast = 1.0
+saturation = 1.0
+
+# ---- Music & clock inputs ----
+
+[[input]]
+id = "energy"
+label = "Overall musical energy"
+rest = 0.5
+
+[[input]]
+id = "low"
+label = "Kick / low-end pulse"
+
+[[input]]
+id = "mid"
+label = "Snare / mid-range pulse"
+
+[[input]]
+id = "high"
+label = "Hi-hat / high-end shimmer"
+
+[[input]]
+id = "impact"
+label = "Strong accent that triggers wind gusts and weather shifts"
+
+[[input]]
+id = "local_time"
+label = "The time of day on the device's clock (hours)"
+range = [-1.0, 24.0]
+
+[[bind]]
+target = "energy"
+source = "intensity"
+how = "follow"
+when = { from = [0.2, 0.85], smooth = 0.5 }
+
+[[bind]]
+target = "low"
+source = "low"
+how = "follow"
+
+[[bind]]
+target = "mid"
+source = "mid"
+how = "follow"
+
+[[bind]]
+target = "high"
+source = "high"
+how = "follow"
+
+[[bind]]
+target = "impact"
+source = "impacts"
+how = "trigger"
+when = { scale = false, release = 0.0 }
+
+[[bind]]
+target = "local_time"
+source = "local_time"
+how = "follow"
+when = { clamp = false, to = [0.0, 1.0] }
+
+# ---- World ----
+
+[[param]]
+id = "world"
+type = "choice"
+group = "World"
+label = "World theme (Auto shifts as you walk)"
+default = 0
+options = ["Auto", "Spring", "Summer", "Autumn", "Winter", "Hell", "Otherworld", "Desert", "Heaven", "Dark"]
+
+# ---- Atmosphere ----
+
+[[param]]
+id = "time_of_day"
+type = "choice"
+group = "Atmosphere"
+label = "Time of day (Auto follows local clock)"
+default = 0
+options = ["Auto", "Morning", "Day", "Evening", "Night"]
+
+[[param]]
+id = "weather"
+type = "choice"
+group = "Atmosphere"
+label = "Weather"
+default = 0
+options = ["Auto", "Clear", "Cloudy", "Overcast", "Drizzle", "Rain", "Downpour", "Sunshower", "Storm", "Thunder", "Light Snow", "Snow", "Blizzard", "Fog", "Mist", "Sandstorm", "Ashfall", "Rainbow"]
+
+# ---- Camera ----
+
+[[param]]
+id = "walk_speed"
+group = "Camera"
+label = "Walking pace"
+default = 1.0
+min = 0.6
+max = 1.6
+step = 0.1
+
+# ---- Display ----
+
+[[param]]
+id = "px_scale"
+type = "int"
+group = "Display"
+label = "Pixel scale"
+default = 3
+min = 2
+max = 5
+step = 1

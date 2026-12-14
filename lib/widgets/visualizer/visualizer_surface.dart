@@ -37,6 +37,7 @@ const Set<String> _kSupportedNativeGlScenes = {
   'crt_wall',
   'emoji_tunnel',
   'growth',
+  'meadow',
   'neon_street',
   'paperclip',
   'torii_sea',
