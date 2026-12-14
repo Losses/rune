@@ -52,7 +52,7 @@ void main() {
   // `pxScale` is a whole number, so the half pixel keeps the division off
   // the boundaries without moving them.
   vec2 a = clamp(floor((p + off + 0.5) / pxScale), vec2(0.0), art - 1.0);
-  vec3 col = texture(uSurface, (a + 0.5) / art).rgb;
+  vec3 col = textureLod(uSurface, (a + 0.5) / art, 0.0).rgb;
 
   fragColor = vec4(col + keepUniforms, 1.0);
 }

@@ -167,7 +167,7 @@ vec3 faceReach(vec2 q, float n) {
 vec3 envMap(vec3 r) {
   float ahead = max(r.z, 0.0);
   vec3 e = mix(stCol(17), stCol(18), smoothstep(-0.6, 0.8, r.y));
-  e += stCol(19) * (pow(ahead, 10.0) * 4.0 + pow(ahead, 2.0) * 0.25);
+  e += stCol(19) * (pow(ahead, 10.0) * 4.0 + ahead * ahead * 0.25);
   e += stCol(20) * smoothstep(0.3, 1.0, -r.z) * smoothstep(-0.4, 0.6, r.y) * 0.35;
   float a = dot(r, vec3(0.64, -0.36, 0.68));
   float b = dot(r, vec3(-0.5, -0.66, 0.56));
@@ -177,7 +177,9 @@ vec3 envMap(vec3 r) {
 }
 
 float fresnel(float cosv, float f0) {
-  return f0 + (1.0 - f0) * pow(1.0 - sat(cosv), 5.0);
+  float u = 1.0 - sat(cosv);
+  float u2 = u * u;
+  return f0 + (1.0 - f0) * (u2 * u2 * u);
 }
 
 // The two materials (lacquer, leaf) share one body: the environment reflection
@@ -241,7 +243,7 @@ vec3 shadeBadge(int i, vec3 d, float t, vec3 nl, vec3 q, float pixel) {
     vec2 cell = vec2(mod(k, 4.0), floor(k / 4.0));
     vec2 uv = clamp(vec2(0.5 + cq.x * 0.43, 0.5 - cq.y * 0.43), vec2(0.002), vec2(0.998));
     float px = max(f / CREST_R * 0.43 * 256.0, 1.0);
-    float v = texture(uCrests, (cell + uv) / 4.0).r;
+    float v = textureLod(uCrests, (cell + uv) / 4.0, 0.0).r;
     cover = max(cover, smoothstep(-0.5 * px, 0.5 * px, (v - 0.5) * 32.0));
   }
   return mix(shadeMaterial(body, n, d, 0.0), shadeMaterial(gold, n, d, 1.0), cover);
@@ -265,7 +267,7 @@ vec4 emojiTexel(vec2 q, float k) {
   uv = clamp(uv, vec2(0.002), vec2(0.998));
   float kf = floor(k + 0.5);
   vec2 cell = vec2(mod(kf, 8.0), floor(kf / 8.0));
-  return texture(uEmoji, (cell + uv) / 8.0);
+  return textureLod(uEmoji, (cell + uv) / 8.0, 0.0);
 }
 
 float emojiFoot(float z, float pixel, float size) {
@@ -321,30 +323,42 @@ vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality, float foot) {
     return vec4(t0, 0.0, 0.0, -sign(rd.z));
   }
   float last = t0;
+  float hitT = t0;
+  bool found = false;
   int steps = 2 + int(floor(4.0 * quality + 0.5));
   for (int s = 1; s <= 6; s++) {
     if (s > steps) break;
     float t = mix(t0, t1, float(s) / float(steps));
     if (insideEmoji(ro.xy + rd.xy * t, k, foot * 0.5)) {
-      float mid = 0.5 * (last + t);
-      float th = insideEmoji(ro.xy + rd.xy * mid, k, foot * 0.5) ? mid : t;
-      vec2 q = ro.xy + rd.xy * th;
-      float e = max(0.02, foot * 0.5);
-      // The four gradient taps share one emojiTexelFiltered call site, so it is
-      // inlined once: +x, -x, +y, -y.
-      vec4 taps = vec4(0.0);
-      for (int ti = 0; ti < 4; ti++) {
-        vec2 step = (ti < 2) ? vec2(e, 0.0) : vec2(0.0, e);
-        float a = emojiTexelFiltered(q + ((ti == 0 || ti == 2) ? step : -step), k, foot * 0.5).a;
-        taps = (ti == 0) ? vec4(a, taps.yzw) : ((ti == 1) ? vec4(taps.x, a, taps.zw) : ((ti == 2) ? vec4(taps.xy, a, taps.w) : vec4(taps.xyz, a)));
-      }
-      float gx = taps.x - taps.y;
-      float gy = taps.z - taps.w;
-      vec2 g = vec2(gx, -gy);
-      vec2 n2 = (dot(g, g) > 1e-8) ? -normalize(g) : -normalize(rd.xy);
-      return vec4(th, n2, 0.0);
+      hitT = t;
+      found = true;
+      break;
     }
     last = t;
+  }
+  if (found) {
+    float mid = 0.5 * (last + hitT);
+    float th = insideEmoji(ro.xy + rd.xy * mid, k, foot * 0.5) ? mid : hitT;
+    vec2 q = ro.xy + rd.xy * th;
+    float e = max(0.02, foot * 0.5);
+    // The four gradient taps share one emojiTexelFiltered call site, so it is
+    // inlined once: +x, -x, +y, -y.
+    vec2 g = vec2(0.0);
+    for (int ti = 0; ti < 4; ti++) {
+      vec2 step = (ti < 2) ? vec2(e, 0.0) : vec2(0.0, e);
+      float tap = emojiTexelFiltered(q + ((ti == 0 || ti == 2) ? step : -step), k, foot * 0.5).a;
+      if (ti == 0) {
+        g.x += tap;
+      } else if (ti == 1) {
+        g.x -= tap;
+      } else if (ti == 2) {
+        g.y -= tap;
+      } else {
+        g.y += tap;
+      }
+    }
+    vec2 n2 = (dot(g, g) > 1e-8) ? -normalize(g) : -normalize(rd.xy);
+    return vec4(th, n2, 0.0);
   }
   return miss;
 }
@@ -379,7 +393,8 @@ vec3 backdrop(vec3 d, float pixel, float focal) {
   float pFocal = max(rvReadParam(26.0), 0.1);
 
   float core = pCore * mix(0.75, 1.25, inputEnergy);
-  float zoom = pow(focal / pFocal, 2.0);
+  float zf = focal / pFocal;
+  float zoom = zf * zf;
   c += stCol(2) * core * (pow(ahead, 1500.0 * zoom) * 8.0 + pow(ahead, 150.0 * zoom) * 1.0 + pow(ahead, 14.0 * zoom) * 0.15);
   c += stCol(3) * core * pow(ahead, 8.0 * zoom) * 0.04;
   vec2 roundDir = normalize(d.xy + vec2(1e-6, 0.0));
@@ -549,10 +564,11 @@ void main() {
   vec3 emojiCol = vec3(0.0);
   if (best.x < 1e8) {
     int i = who;
-    float kind = floor(stRx(i).w / 10.0);
+    vec4 rx = stRx(i);
+    float kind = floor(rx.w / 10.0);
     vec4 pos = stPos(i);
     vec3 rel = uHead[1].xyz + d * best.x - pos.xyz;
-    vec3 q = vec3(dot(rel, stRx(i).xyz), dot(rel, stRy(i).xyz), dot(rel, stRz(i).xyz)) / max(pos.w, 1e-4);
+    vec3 q = vec3(dot(rel, rx.xyz), dot(rel, stRy(i).xyz), dot(rel, stRz(i).xyz)) / max(pos.w, 1e-4);
     float far = smoothstep(55.0, 95.0, best.x);
     if (kind == EMOJI) {
       vec4 e = shadeEmoji(i, d, best.yzw, q, emojiFoot(stScr(i).w, pixel, pos.w));
@@ -569,15 +585,17 @@ void main() {
   for (int j = 0; j < 32; j++) {
     if (j >= count) break;
     int i = stTileItem(csrOff, j);
-    float what = floor(stRx(i).w / 10.0);
-    if ((what == SPARK || what == LIGHT) && stScr(i).w < depth) {
+    float what = floor(rvReadStateF(904.0 + float(i) * 4.0 + 3.0) / 10.0);
+    if (what == SPARK || what == LIGHT) {
       vec4 sc = stScr(i);
-      vec2 off = pxP - sc.xy;
-      if (dot(off, off) < sc.z * sc.z) {
-        if (what == LIGHT) {
-          rest += drawLight(i, pxP);
-        } else {
-          rest += sparkle(i, pxP);
+      if (sc.w < depth) {
+        vec2 off = pxP - sc.xy;
+        if (dot(off, off) < sc.z * sc.z) {
+          if (what == LIGHT) {
+            rest += drawLight(i, pxP);
+          } else {
+            rest += sparkle(i, pxP);
+          }
         }
       }
     }

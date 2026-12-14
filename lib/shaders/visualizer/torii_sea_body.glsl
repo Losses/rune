@@ -54,10 +54,10 @@ vec4 tsStateV4(float idx) {
   vec4 ux = (floor(col + 0.001) + 0.5) / 256.0;
   vec4 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
   return tsStateDecode(
-    texture(uState, vec2(ux.x, uy.x)),
-    texture(uState, vec2(ux.y, uy.y)),
-    texture(uState, vec2(ux.z, uy.z)),
-    texture(uState, vec2(ux.w, uy.w)));
+    textureLod(uState, vec2(ux.x, uy.x), 0.0),
+    textureLod(uState, vec2(ux.y, uy.y), 0.0),
+    textureLod(uState, vec2(ux.z, uy.z), 0.0),
+    textureLod(uState, vec2(ux.w, uy.w), 0.0));
 }
 
 vec3 tsStateV3(float idx) {
@@ -67,18 +67,12 @@ vec3 tsStateV3(float idx) {
   vec3 row = 4.0 + r;
   vec3 ux = (floor(col + 0.001) + 0.5) / 256.0;
   vec3 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
-  vec3 rr = floor(vec3(
-    texture(uState, vec2(ux.x, uy.x)).r,
-    texture(uState, vec2(ux.y, uy.y)).r,
-    texture(uState, vec2(ux.z, uy.z)).r) * 255.0 + 0.5);
-  vec3 gg = floor(vec3(
-    texture(uState, vec2(ux.x, uy.x)).g,
-    texture(uState, vec2(ux.y, uy.y)).g,
-    texture(uState, vec2(ux.z, uy.z)).g) * 255.0 + 0.5);
-  vec3 bb = floor(vec3(
-    texture(uState, vec2(ux.x, uy.x)).b,
-    texture(uState, vec2(ux.y, uy.y)).b,
-    texture(uState, vec2(ux.z, uy.z)).b) * 255.0 + 0.5);
+  vec4 t0 = textureLod(uState, vec2(ux.x, uy.x), 0.0);
+  vec4 t1 = textureLod(uState, vec2(ux.y, uy.y), 0.0);
+  vec4 t2 = textureLod(uState, vec2(ux.z, uy.z), 0.0);
+  vec3 rr = floor(vec3(t0.r, t1.r, t2.r) * 255.0 + 0.5);
+  vec3 gg = floor(vec3(t0.g, t1.g, t2.g) * 255.0 + 0.5);
+  vec3 bb = floor(vec3(t0.b, t1.b, t2.b) * 255.0 + 0.5);
   vec3 neg = step(vec3(128.0), rr);
   vec3 expBiased = rr - 128.0 * neg;
   vec3 nz = step(vec3(0.5), expBiased);
@@ -315,44 +309,81 @@ bool meetsBall(vec3 ro, vec3 rd, vec3 c, float r) {
   return cc <= 0.0 || (b <= 0.0 && b * b - cc * dot(rd, rd) >= 0.0);
 }
 
-vec4 pillarHit(vec3 ro, vec3 rd, float cx, float r, float y0, float y1) {
-  vec3 o = ro - vec3(cx, 0.0, 0.0);
+vec4 lanternHexHit(vec3 o, vec3 rd) {
   float nearT = -1e9;
   float farT = 1e9;
   vec3 nn = vec3(0.0, 1.0, 0.0);
-  for (int k = 0; k < 4; k++) {
-    vec3 n = vec3(0.0, 1.0, 0.0);
-    float lo = y0;
-    float hi = y1;
-    if (k < 3) {
-      float a = float(k) * 1.0471976 + 0.5235988;
-      n = vec3(cos(a), 0.0, sin(a));
-      lo = -r;
-      hi = r;
+
+  if (abs(rd.y) < 1e-7) {
+    if (abs(o.y) > 0.32) return vec4(1e9, 0.0, 1.0, 0.0);
+  } else {
+    float inv = 1.0 / rd.y;
+    float t0 = (-0.32 - o.y) * inv;
+    float t1 = (0.32 - o.y) * inv;
+    float tn = min(t0, t1);
+    float tf = max(t0, t1);
+    if (tn > nearT) {
+      nearT = tn;
+      nn = vec3(0.0, -sign(rd.y), 0.0);
     }
+    farT = min(farT, tf);
+  }
+
+  if (abs(rd.z) < 1e-7) {
+    if (abs(o.z) > 0.22) return vec4(1e9, 0.0, 1.0, 0.0);
+  } else {
+    float inv = 1.0 / rd.z;
+    float t0 = (-0.22 - o.z) * inv;
+    float t1 = (0.22 - o.z) * inv;
+    float tn = min(t0, t1);
+    float tf = max(t0, t1);
+    if (tn > nearT) {
+      nearT = tn;
+      nn = vec3(0.0, 0.0, -sign(rd.z));
+    }
+    farT = min(farT, tf);
+  }
+
+  {
+    vec3 n = vec3(0.8660254, 0.0, 0.5);
     float den = dot(n, rd);
     float at = dot(n, o);
     if (abs(den) < 1e-7) {
-      if (at < lo || at > hi) {
-        return vec4(1e9, 0.0, 1.0, 0.0);
+      if (abs(at) > 0.22) return vec4(1e9, 0.0, 1.0, 0.0);
+    } else {
+      float inv = 1.0 / den;
+      float t0 = (-0.22 - at) * inv;
+      float t1 = (0.22 - at) * inv;
+      float tn = min(t0, t1);
+      float tf = max(t0, t1);
+      if (tn > nearT) {
+        nearT = tn;
+        nn = -n * sign(den);
       }
-      continue;
+      farT = min(farT, tf);
     }
-    float t0 = (lo - at) / den;
-    float t1 = (hi - at) / den;
-    vec3 n0 = -n;
-    if (t0 > t1) {
-      float tt = t0;
-      t0 = t1;
-      t1 = tt;
-      n0 = n;
-    }
-    if (t0 > nearT) {
-      nearT = t0;
-      nn = n0;
-    }
-    farT = min(farT, t1);
   }
+
+  {
+    vec3 n = vec3(-0.8660254, 0.0, 0.5);
+    float den = dot(n, rd);
+    float at = dot(n, o);
+    if (abs(den) < 1e-7) {
+      if (abs(at) > 0.22) return vec4(1e9, 0.0, 1.0, 0.0);
+    } else {
+      float inv = 1.0 / den;
+      float t0 = (-0.22 - at) * inv;
+      float t1 = (0.22 - at) * inv;
+      float tn = min(t0, t1);
+      float tf = max(t0, t1);
+      if (tn > nearT) {
+        nearT = tn;
+        nn = -n * sign(den);
+      }
+      farT = min(farT, tf);
+    }
+  }
+
   if (nearT > farT || farT < 0.0 || nearT < 0.0) {
     return vec4(1e9, 0.0, 1.0, 0.0);
   }
@@ -581,32 +612,6 @@ Hit gateHit(vec3 o, vec3 d, Gate g, float i, float slot) {
   vec4 best = vec4(1e9, 0.0, 1.0, 0.0);
   float part = -1.0;
   partHits(ro, rd, g, i, best, part);
-
-  float lanterns = rvReadParam(3.0);
-  float lanternSwing = rvReadParam(4.0);
-  float songTime = uTimeInfo.z;
-  if (slot >= 0.0 && lanterns > 0.0 && g.broken < 0.5 && g.lod < 0.9) {
-    float sk = g.askew;
-    float csk = cos(sk);
-    float ssk = sin(sk);
-    vec3 rk = vec3(ro.x * csk + (ro.y - 5.86) * ssk, -ro.x * ssk + (ro.y - 5.86) * csk + 5.86, ro.z);
-    vec3 dk = vec3(rd.x * csk + rd.y * ssk, -rd.x * ssk + rd.y * csk, rd.z);
-    for (int ki = 0; ki < 2; ki++) {
-      float k = (ki == 0) ? -1.0 : 1.0;
-      if (!meetsBall(rk, dk, vec3(3.1 * k, 5.66, 0.0), 1.15)) {
-        continue;
-      }
-      float sw = lanternSwing * sin(songTime * (0.5 + 0.25 * tsHash(vec2(i, k + 3.0))) + i * 1.3 + k * 0.9);
-      float cs = cos(sw);
-      float sn = sin(sw);
-      vec3 q = rk - vec3(3.1 * k, 5.66, 0.0);
-      vec3 qo = vec3(q.x, q.y * cs + q.z * sn, -q.y * sn + q.z * cs);
-      vec3 qd = vec3(dk.x, dk.y * cs + dk.z * sn, -dk.y * sn + dk.z * cs);
-      vec4 lh = pillarHit(qo - vec3(0.0, -0.71, 0.0), qd, 0.0, 0.22, -0.32, 0.32);
-      vec3 sn1 = vec3(lh.y, lh.z * cs - lh.w * sn, lh.z * sn + lh.w * cs);
-      keepHit(best, part, vec4(lh.x, sn1.x * csk - sn1.y * ssk, sn1.x * ssk + sn1.y * csk, sn1.z), 4.0);
-    }
-  }
   if (best.x > 1e8) {
     return h;
   }
@@ -658,6 +663,76 @@ Hit toriiSeen(vec3 d, float tmax, vec2 uv) {
     Hit h = gateHit(uHead[0].xyz, d, g, (c.w >= 0.0) ? c.w : (-1.0 - c.w), c.w);
     if (h.t < best.t) {
       best = h;
+    }
+  }
+  if (rvReadParam(3.0) > 0.0) {
+    float lanternSwing = rvReadParam(4.0);
+    float songTime = uTimeInfo.z;
+    for (int j = 0; j < 96; j++) {
+      if (j >= count) break;
+      int id = stTileItem(csrOff, j);
+      vec4 b = stToriiB(id);
+      if (b.w > min(best.t, tmax)) {
+        continue;
+      }
+      vec4 c = stToriiC(id);
+      if (c.w < 0.0 || c.z >= 0.9) {
+        continue;
+      }
+      vec4 a = stToriiA(id);
+      if (a.y >= 0.5) {
+        continue;
+      }
+      vec3 oc = uHead[0].xyz - vec3(a.w, b.y + 3.0 * a.z, b.x);
+      float rr = 5.0 * a.z;
+      float bb = dot(oc, d);
+      float cc = dot(oc, oc) - rr * rr;
+      if (cc > 0.0 && (bb > 0.0 || bb * bb - cc * dot(d, d) < 0.0)) {
+        continue;
+      }
+      float ya = atan(pathDx(b.x)) + c.x;
+      float cya = cos(ya);
+      float sya = sin(ya);
+      vec3 rel = (uHead[0].xyz - vec3(a.w, b.y, b.x)) / max(a.z, 1e-4);
+      vec3 ro = vec3(rel.x * cya - rel.z * sya, rel.y, rel.x * sya + rel.z * cya);
+      vec3 rd = vec3(d.x * cya - d.z * sya, d.y, d.x * sya + d.z * cya);
+      float la = b.z;
+      float cla = cos(la);
+      float sla = sin(la);
+      ro = vec3(ro.x * cla - ro.y * sla, ro.x * sla + ro.y * cla, ro.z);
+      rd = vec3(rd.x * cla - rd.y * sla, rd.x * sla + rd.y * cla, rd.z);
+      float sk = c.y;
+      float csk = cos(sk);
+      float ssk = sin(sk);
+      vec3 rk = vec3(ro.x * csk + (ro.y - 5.86) * ssk, -ro.x * ssk + (ro.y - 5.86) * csk + 5.86, ro.z);
+      vec3 dk = vec3(rd.x * csk + rd.y * ssk, -rd.x * ssk + rd.y * csk, rd.z);
+      vec4 lBest = vec4(1e9, 0.0, 1.0, 0.0);
+      for (int ki = 0; ki < 2; ki++) {
+        float kk = (ki == 0) ? -1.0 : 1.0;
+        if (!meetsBall(rk, dk, vec3(3.1 * kk, 5.66, 0.0), 1.15)) {
+          continue;
+        }
+        float sw = lanternSwing * sin(songTime * (0.5 + 0.25 * tsHash(vec2(c.w, kk + 3.0))) + c.w * 1.3 + kk * 0.9);
+        float cs = cos(sw);
+        float sn = sin(sw);
+        vec3 q = rk - vec3(3.1 * kk, 5.66, 0.0);
+        vec3 qo = vec3(q.x, q.y * cs + q.z * sn, -q.y * sn + q.z * cs);
+        vec3 qd = vec3(dk.x, dk.y * cs + dk.z * sn, -dk.y * sn + dk.z * cs);
+        vec4 lh = lanternHexHit(qo - vec3(0.0, -0.71, 0.0), qd);
+        if (lh.x < lBest.x) {
+          vec3 sn1 = vec3(lh.y, lh.z * cs - lh.w * sn, lh.z * sn + lh.w * cs);
+          lBest = vec4(lh.x, sn1.x * csk - sn1.y * ssk, sn1.x * ssk + sn1.y * csk, sn1.z);
+        }
+      }
+      if (lBest.x < 1e8 && lBest.x * a.z < best.t) {
+        vec3 n = lBest.yzw;
+        n = vec3(n.x * cla + n.y * sla, -n.x * sla + n.y * cla, n.z);
+        n = vec3(n.x * cya + n.z * sya, n.y, -n.x * sya + n.z * cya);
+        best.t = lBest.x * a.z;
+        best.n = normalize(n);
+        best.part = 4.0;
+        best.slot = c.w;
+      }
     }
   }
   if (best.t > tmax) {
@@ -910,13 +985,15 @@ vec3 sky(vec3 d) {
   vec3 c = mix(LIGHT_HORIZON, LIGHT_ZENITH, pow(up, 0.55));
   c = mix(c, LIGHT_HORIZON * 0.8, smoothstep(0.0, -0.05, d.y));
   float s = max(dot(d, LIGHT_SKY_SUN), 0.0);
-  c += LIGHT_SKY_COLOUR * (smoothstep(0.9993, 0.9997, s) * 6.0 * LIGHT_DISC + pow(s, 64.0) * 0.35 + pow(s, 6.0) * 0.08);
+  float s2 = s * s;
+  float s3 = s2 * s;
+  c += LIGHT_SKY_COLOUR * (smoothstep(0.9993, 0.9997, s) * 6.0 * LIGHT_DISC + pow(s, 64.0) * 0.35 + (s3 * s3) * 0.08);
   if (d.y > 0.01) {
     vec2 uv = d.xz / (d.y + 0.08) * 0.7 + vec2(uTimeInfo.z * 0.004, 0.0);
     int dropOct = int(clamp(floor((1.0 - quality) * 4.0 + 0.5), 0.0, 3.0));
     float n = rv_fbm(uv * 1.3, 5 - dropOct);
     float cover = smoothstep(0.35 - 0.55 * LIGHT_CLOUDS, 0.6, n + 0.25);
-    vec3 lit = mix(LIGHT_HORIZON * 0.9, LIGHT_SKY_COLOUR * 0.35 + LIGHT_HORIZON * 0.5, pow(s, 3.0));
+    vec3 lit = mix(LIGHT_HORIZON * 0.9, LIGHT_SKY_COLOUR * 0.35 + LIGHT_HORIZON * 0.5, s3);
     c = mix(c, lit * (0.75 + 0.35 * n), cover * smoothstep(0.01, 0.15, d.y) * min(LIGHT_CLOUDS + 0.3, 1.0));
   }
   if (LIGHT_NIGHT > 0.0 && d.y > 0.0) {
@@ -1056,7 +1133,8 @@ float markAt(vec2 at, vec3 p, float size, float px1, float key) {
   float focal = 1.0 / (max(uHead[1].w, 0.05) * 0.8);
   float trueRad = focal * size / q.z;
   float rad = max(trueRad, px1 * 0.7);
-  float dim = min(pow(trueRad / rad, 2.0), 1.0);
+  float tr = trueRad / rad;
+  float dim = min(tr * tr, 1.0);
   vec2 off = at - q.xy;
   float far = smoothstep(60.0, 160.0, q.z);
   if (far > 0.0) {

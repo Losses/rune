@@ -422,7 +422,8 @@ vec3 nsLettered(vec2 id, vec3 bg, float w, float face, bool vertical, float x, f
   vec3 col;
   if (style < 1.0) {
     float across = vertical ? (x / width) : (y / height);
-    vec3 fill = bg * 1.2 * (0.75 + 0.35 * (1.0 - pow(2.0 * across - 1.0, 2.0)));
+    float centered = 2.0 * across - 1.0;
+    vec3 fill = bg * 1.2 * (0.75 + 0.35 * (1.0 - centered * centered));
     col = mix(mix(fill, (rv_luma(bg) > 0.4) ? vec3(0.02) : white, ink), white, line);
   } else if (style < 2.0) {
     col = vec3(0.012) + bg * 2.6 * max(ink, line);
@@ -758,7 +759,8 @@ vec3 nsShopFront(float n, float s, float u, float along, float y, vec3 light, fl
     vec3 c = shop * 0.05;
     for (int ki = 0; ki < 3; ki++) {
       float x = 0.9 + float(ki) * 1.35;
-      float cone = exp(-pow((u - x) / (0.25 + 0.3 * (2.4 - y) / 2.4), 2.0));
+      float coneU = (u - x) / (0.25 + 0.3 * (2.4 - y) / 2.4);
+      float cone = exp(-(coneU * coneU));
       c += shop * 0.8 * cone * smoothstep(0.0, 0.5, y);
       float body = rv_sd_round_box(vec2(u - x, y - 1.0), vec2(0.17, 0.75), 0.15);
       float head = length(vec2(u - x, y - 1.95)) - 0.12;
@@ -1486,7 +1488,9 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stDi
       }
     }
   }
-  float fresnel = 0.02 + 0.98 * pow(max(1.0 - max(dot(n, v), 0.0), 1e-6), 5.0);
+  float f1 = max(1.0 - max(dot(n, v), 0.0), 1e-6);
+  float f2 = f1 * f1;
+  float fresnel = 0.02 + 0.98 * (f2 * f2 * f1);
   return e * fresnel;
 }
 

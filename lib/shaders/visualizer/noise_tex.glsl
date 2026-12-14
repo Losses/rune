@@ -10,7 +10,7 @@
 
 float rvNoiseTex(vec2 p) {
   vec2 uv = (fract(p * (1.0 / 16.0)) * 256.0 + 0.5) * (1.0 / 257.0);
-  return (texture(uNoise, uv).r - 0.5) * 1.5;
+  return (textureLod(uNoise, uv, 0.0).r - 0.5) * 1.5;
 }
 
 // rv_fbm over rvNoiseTex.

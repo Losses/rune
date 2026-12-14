@@ -1,14 +1,14 @@
 //! Growth scene pipeline:
 //! - T0: 1 pass only (`growth_view_lite.frag` at 0.50x, skipping depth + DoF)
 //! - T1: 1 pass only (`growth_view_lite.frag` at 0.67x, skipping depth + DoF)
-//! - T2/T3: 3 passes (`growth_view.frag` at 0.67x -> `growth_depth.frag` at
-//!   0.35x -> `growth_dof.frag` at 1.0x)
+//! - T2/T3: 2 passes (`growth_view.frag` MRT at 0.67x -> `growth_dof.frag` at
+//!   1.0x, eliminating the separate `growth_depth.frag` pass)
 //! - Followed by tier-aware bloom + composite (or SDR bypass on T0/T1).
 
 use anyhow::Result;
 use visualizer::DeviceTier;
 
-use crate::fbo::TextureSampling;
+use crate::fbo::{TextureFormat, TextureSampling};
 use crate::renderer::{RenderDestination, ScenePassContext};
 use crate::scenes::{bind_scene_uniforms, pass_size};
 
@@ -43,10 +43,10 @@ pub(crate) fn render(
         ctx.get_or_load_asset_texture("growth/surface_tone.png", TextureSampling::linear_repeat());
 
     let (lit_w, lit_h) = pass_size(width, height, view_scale_for_tier(prep.profile.tier));
-    let (lit_fbo, lit_tex) = ctx.ensure_target("growth:lit", lit_w, lit_h)?;
 
     if !use_dof {
         // T0/T1: 1 pass only (`growth_view_lite.frag` finishes with `rvFinishScene`).
+        let (lit_fbo, lit_tex) = ctx.ensure_target("growth:lit", lit_w, lit_h)?;
         let handles = ctx.gl_handles();
         {
             let ops = ctx.ops();
@@ -86,11 +86,19 @@ pub(crate) fn render(
         );
     }
 
-    let prog_depth = ctx.get_or_compile_program("growth_depth.frag")?;
     let prog_dof = ctx.get_or_compile_program("growth_dof.frag")?;
 
-    let (depth_w, depth_h) = pass_size(width, height, 0.35);
-    let (depth_fbo, depth_tex) = ctx.ensure_target("growth:depth", depth_w, depth_h)?;
+    // Attachment 0: HDR lit color (RGBA8, LINEAR).
+    // Attachment 1: R-only log-depth for DoF (R8, LINEAR).
+    let (lit_fbo, lit_tex, depth_tex) = ctx.ensure_mrt_target_with_formats(
+        "growth:lit_mrt",
+        lit_w,
+        lit_h,
+        TextureFormat::Rgba8,
+        TextureSampling::linear_clamp(),
+        TextureFormat::R8,
+        TextureSampling::linear_clamp(),
+    )?;
     let (out_fbo, out_tex) = ctx.ensure_target("growth:out", width, height)?;
 
     let handles = ctx.gl_handles();
@@ -98,9 +106,9 @@ pub(crate) fn render(
         let ops = ctx.ops();
         let packed = ctx.packed_frame();
 
-        // Pass 1: growth_view.frag -> lit (0.67x)
+        // Pass 1: growth_view.frag -> lit_mrt (0.67x, color + R8 log-depth)
         ops.bind_framebuffer(Some(lit_fbo));
-        ops.invalidate_current_fbo(1);
+        ops.invalidate_current_fbo(2);
         ops.viewport(lit_w, lit_h);
         ops.use_program(prog_view);
         bind_scene_uniforms(
@@ -118,25 +126,7 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_view, "uSurfaceTone", 2, surface_tone_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        // Pass 2: growth_depth.frag -> depth (0.35x)
-        ops.bind_framebuffer(Some(depth_fbo));
-        ops.invalidate_current_fbo(1);
-        ops.viewport(depth_w, depth_h);
-        ops.use_program(prog_depth);
-        bind_scene_uniforms(
-            ops,
-            prog_depth,
-            &prep.snapshot,
-            packed,
-            depth_w,
-            depth_h,
-            prep.profile,
-            prep.state_height,
-        );
-        ops.bind_sampler_2d(prog_depth, "uState", 0, handles.state_tex);
-        ops.draw_fullscreen_triangle(handles.vao);
-
-        // Pass 3: growth_dof.frag -> out (1.0x)
+        // Pass 2: growth_dof.frag -> out (1.0x)
         ops.bind_framebuffer(Some(out_fbo));
         ops.invalidate_current_fbo(1);
         ops.viewport(width, height);
@@ -155,9 +145,8 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_dof, "uDepth", 1, depth_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        // Invalidate transient intermediate FBOs after Pass 3 finishes reading them.
-        ops.invalidate_fbo(lit_fbo, 1);
-        ops.invalidate_fbo(depth_fbo, 1);
+        // Invalidate transient MRT FBO (color + R8 depth) after Pass 2 finishes reading it.
+        ops.invalidate_fbo(lit_fbo, 2);
     }
 
     ctx.finish_hdr_post(

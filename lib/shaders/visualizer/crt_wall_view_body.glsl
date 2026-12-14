@@ -351,10 +351,10 @@ vec4 rvStateV4(float idx) {
   vec4 ux = (floor(col + 0.001) + 0.5) / 256.0;
   vec4 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
   return rvStateDecode(
-    texture(uState, vec2(ux.x, uy.x)),
-    texture(uState, vec2(ux.y, uy.y)),
-    texture(uState, vec2(ux.z, uy.z)),
-    texture(uState, vec2(ux.w, uy.w)));
+    textureLod(uState, vec2(ux.x, uy.x), 0.0),
+    textureLod(uState, vec2(ux.y, uy.y), 0.0),
+    textureLod(uState, vec2(ux.z, uy.z), 0.0),
+    textureLod(uState, vec2(ux.w, uy.w), 0.0));
 }
 
 vec2 rvStateV2(float idx) {
@@ -364,8 +364,8 @@ vec2 rvStateV2(float idx) {
   vec2 row = 4.0 + r;
   vec2 ux = (floor(col + 0.001) + 0.5) / 256.0;
   vec2 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
-  vec4 t0 = texture(uState, vec2(ux.x, uy.x));
-  vec4 t1 = texture(uState, vec2(ux.y, uy.y));
+  vec4 t0 = textureLod(uState, vec2(ux.x, uy.x), 0.0);
+  vec4 t1 = textureLod(uState, vec2(ux.y, uy.y), 0.0);
   vec2 rr = floor(vec2(t0.r, t1.r) * 255.0 + 0.5);
   vec2 gg = floor(vec2(t0.g, t1.g) * 255.0 + 0.5);
   vec2 bb = floor(vec2(t0.b, t1.b) * 255.0 + 0.5);
@@ -719,10 +719,10 @@ vec3 channelGlow(int chan, float seed) {
     float k = coverCell(seed);
     float kx = mod(k, 8.0);
     float ky = floor(k / 8.0);
-    vec3 c0 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.3, 0.3)) / 8.0).rgb);
-    vec3 c1 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.7, 0.3)) / 8.0).rgb);
-    vec3 c2 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.3, 0.7)) / 8.0).rgb);
-    vec3 c3 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.7, 0.7)) / 8.0).rgb);
+    vec3 c0 = rv_srgb_to_linear(textureLod(uCovers, (vec2(kx, ky) + vec2(0.3, 0.3)) / 8.0, 0.0).rgb);
+    vec3 c1 = rv_srgb_to_linear(textureLod(uCovers, (vec2(kx, ky) + vec2(0.7, 0.3)) / 8.0, 0.0).rgb);
+    vec3 c2 = rv_srgb_to_linear(textureLod(uCovers, (vec2(kx, ky) + vec2(0.3, 0.7)) / 8.0, 0.0).rgb);
+    vec3 c3 = rv_srgb_to_linear(textureLod(uCovers, (vec2(kx, ky) + vec2(0.7, 0.7)) / 8.0, 0.0).rgb);
     return (c0 + c1 + c2 + c3) * 0.25 * 0.35 * rvReadParam(8.0);
   }
   return vec3(0.0);
@@ -763,10 +763,10 @@ float drawScope(vec2 s, float asp, float seed, float fade) {
   if (fract(seed) < 0.5) {
     vec2 q = vec2((s.x - 0.5) * asp, s.y - 0.5) * 2.1;
     if (abs(q.x) < 1.0 && abs(q.y) < 1.0) {
-      v = texture(uScopeBuf, vec2(0.25 + q.x * 0.25, 0.5 - q.y * 0.5)).r;
+      v = textureLod(uScopeBuf, vec2(0.25 + q.x * 0.25, 0.5 - q.y * 0.5), 0.0).r;
     }
   } else {
-    v = texture(uScopeBuf, vec2(0.5 + clamp(s.x, 0.001, 0.999) * 0.5, 1.0 - s.y)).r;
+    v = textureLod(uScopeBuf, vec2(0.5 + clamp(s.x, 0.001, 0.999) * 0.5, 1.0 - s.y), 0.0).r;
   }
   vec2 g = abs(fract(s * vec2(10.0, 8.0)) - 0.5);
   float line = smoothstep(0.47, 0.49, max(g.x, g.y)) * (1.0 - fade);
@@ -786,7 +786,7 @@ vec3 drawCover(vec2 s, float asp, float seed, float foot) {
   float kx = mod(k, 8.0);
   float ky = floor(k / 8.0);
   vec2 uv = (vec2(kx, ky) + clamp(vec2(f.x, 1.0 - f.y), vec2(0.01), vec2(0.99))) / 8.0;
-  vec3 c = rv_srgb_to_linear(texture(uCovers, uv).rgb) * rvReadParam(8.0);
+  vec3 c = rv_srgb_to_linear(textureLod(uCovers, uv, 0.0).rgb) * rvReadParam(8.0);
   float triad = fract(s.x * asp * LINES * 1.3) * 3.0;
   vec3 mask = vec3(triad < 1.0 ? 1.0 : 0.0, (triad >= 1.0 && triad < 2.0) ? 1.0 : 0.0, triad >= 2.0 ? 1.0 : 0.0);
   float fine = 1.0 - smoothstep(0.15, 0.4, foot * LINES * 1.3 * 3.0);
@@ -1105,8 +1105,8 @@ void faceAxes(vec3 n, out vec3 ax0, out vec3 ax1) {
 vec4 samplePlastic(vec3 p, vec3 ax0, vec3 ax1, vec2 seed) {
   float surfaceP = rvReadParam(19.0);
   vec2 uv = fract(vec2(dot(p, ax0), dot(p, ax1)) / 0.4 + seed);
-  vec3 rgb = texture(uPlastic, uv).rgb;
-  float tone = texture(uPlasticTone, uv).r;
+  vec3 rgb = textureLod(uPlastic, uv, 0.0).rgb;
+  float tone = textureLod(uPlasticTone, uv, 0.0).r;
   return vec4((rgb.xy * 2.0 - 1.0) * surfaceP, mix(1.0, rgb.z, surfaceP), mix(0.5, tone, surfaceP));
 }
 
@@ -1118,7 +1118,7 @@ vec2 sampleWood(vec3 p, vec3 ax0, vec3 ax1, float foot, float seed, float qualit
 #else
   float v = dot(p, ax1) + 0.012 * rv_noise(vec2(u * 3.0, seed));
 #endif
-  if (quality > 0.875) {
+  if (!rvLowOnly && quality > 0.875) {
     v += 0.004 * rv_noise(vec2(u * 20.0, seed + 5.0));
   }
   float ring = fract(v * 70.0 + seed);
@@ -1171,7 +1171,7 @@ Skin getSkin(vec3 p, vec3 n0, vec3 ax0, vec3 ax1, Set s, Finish fin, float foot,
     float dust = fin.age * 0.74;
 #else
   float g = rv_noise(at * 7.0) * 0.6;
-  if (quality > 0.875) {
+  if (!rvLowOnly && quality > 0.875) {
     g += rv_noise(at * 26.0) * 0.4;
   }
   k.albedo *= 1.0 - 0.6 * fin.age * smoothstep(-0.15, 0.5, g);
@@ -1186,7 +1186,7 @@ Skin getSkin(vec3 p, vec3 n0, vec3 ax0, vec3 ax1, Set s, Finish fin, float foot,
   if (edge < 0.027 && fin.age > 0.0) {
     float wobble = 0.0;
     float blot = 0.0;
-    if (quality > 0.625) {
+    if (!rvLowOnly && quality > 0.625) {
       wobble = rv_noise(at * 40.0);
       blot = rv_noise(at * 9.0 + 3.0);
     }
@@ -1264,8 +1264,8 @@ float samplePool(vec3 p) {
       } else {
         c = poolOf(base + vec2(float(ii), float(ji)));
       }
-      float r = length(p.xy - c.xy);
-      sum += c.z * exp(-r * r / 1.8);
+      vec2 d = p.xy - c.xy;
+      sum += c.z * exp(-dot(d, d) / 1.8);
     }
   }
   return mix(1.0, 0.45 + 0.7 * min(sum, 1.2), rvReadParam(24.0));
@@ -1286,20 +1286,13 @@ float rrect(vec2 p, vec2 b, float r) {
   return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
-vec3 shadeFront(
-  vec3 p, vec3 d, Set s, Finish fin, float foot, float key, inout vec3 coverLight
+vec3 shadeSetUnified(
+  vec3 p, vec3 d, vec3 n0, Set s, float foot, float key, inout vec3 coverLight
 ) {
   float quality = rvReadCore(24.0);
+  bool isFront = n0.z < -0.5;
   vec3 low = s.centre - s.halfSz;
   vec2 u = p.xy - low.xy - vec2(0.0, s.plinth);
-  vec3 ax0;
-  vec3 ax1;
-  faceAxes(vec3(0.0, 0.0, -1.0), ax0, ax1);
-  vec3 q = p - s.centre;
-  vec3 n = vec3(0.0, 0.0, -1.0);
-  Screen sc = screenOf(s);
-  vec3 glow = screenGlow(sc);
-
   // The model's parts are looked up where they are used, so they are not held
   // in registers across the screen and the skin.
   vec4 screen = modelScreen(s.model);
@@ -1307,211 +1300,232 @@ vec3 shadeFront(
   vec2 sp = u - 0.5 * (screen.xy + screen.zw);
   float corner = modelRound(s.model) * min(sh.x, sh.y);
   float sd = rrect(sp, sh, corner);
-  if (sd < 0.0) {
-    vec2 g = sp / sh;
-    vec3 gn = normalize(vec3(g * 0.2, -1.0));
-    Pic pic = screenLight(sc, sp / (2.0 * sh) + 0.5, sh.x / sh.y, foot / (2.0 * sh.y));
-    vec3 c = pic.rest;
-    coverLight = pic.cover;
-    float stop = mix(0.15, 1.0, smoothstep(0.0, 0.025 * min(sh.x, sh.y) / 0.15, -sd));
-    c *= stop;
-    coverLight *= stop;
-    float cosv = max(dot(gn, -d), 0.0);
-    float fres = 0.04 + 0.96 * pow(1.0 - cosv, 5.0);
-    vec3 r = reflect(d, gn);
-    vec3 room = vec3(0.006, 0.007, 0.009) * (0.5 + 0.5 * r.y);
-    float toward = max(dot(r, KEY_DIR), 0.0);
-    vec3 stKey = uHead[7].xyz;
-    vec3 glare = stKey * pow(toward, 900.0) * 6.0 * key;
-    float fillP = rvReadParam(25.0);
-    float glassP = rvReadParam(20.0);
-    c += vec3(0.018, 0.021, 0.02) * (stKey * max(dot(gn, KEY_DIR), 0.0) * key + vec3(fillP));
-    c += (room + glare) * mix(fres, 1.0, 0.08) * glassP;
-    c += stKey * pow(toward, 6.0) * 0.25 * (0.25 + fres) * key * glassP;
-    float smudge = (quality > 0.625) ? rv_noise(sp * 18.0 + s.id) : 0.0;
-    float film = fin.age * (0.4 + 0.6 * smoothstep(-0.2, 0.6, smudge));
-    c = c * (1.0 - 0.12 * film) + film * 0.02 * (stKey * key + vec3(fillP * 4.0));
-    coverLight *= 1.0 - 0.12 * film;
-    float wearP = rvReadParam(17.0);
-    float tag = cwHash(s.id + 0.29);
-    if (tag < wearP * 0.45) {
-      float cx = (cwHash(s.id + 0.31) < 0.5) ? -1.0 : 1.0;
-      float cy = (cwHash(s.id + 0.37) < 0.5) ? -1.0 : 1.0;
-      vec2 at = sh - vec2(0.05, 0.04) - corner * 0.3;
-      vec2 local = (sp - vec2(cx, cy) * at) * vec2(cx, cy);
-      if (tag < wearP * 0.28) {
-        vec2 sz = vec2(0.03, 0.019);
-        float rr = rrect(local, sz, 0.002);
-        if (rr < 0.0) {
-          float lines = step(0.5, fract((local.y + sz.y) / 0.006)) * step(abs(local.x), sz.x * 0.75) * step(abs(local.y), sz.y * 0.7);
-          float fine = 1.0 - smoothstep(0.001, 0.003, foot);
-          vec3 paper = mix(vec3(0.62, 0.6, 0.52), vec3(0.6, 0.5, 0.3), fin.age) * (1.0 - 0.6 * lines * fine);
-          coverLight = vec3(0.0);
-          return lit(paper, gn, d, key, 1.0, 0.1, 12.0, glow * 0.3);
+
+  vec3 glow = vec3(0.0);
+  if (isFront) {
+    Screen sc = screenOf(s);
+    glow = screenGlow(sc);
+    if (sd < 0.0) {
+      float finAge = ageOf(s);
+      vec2 g = sp / sh;
+      vec3 gn = normalize(vec3(g * 0.2, -1.0));
+      Pic pic = screenLight(sc, sp / (2.0 * sh) + 0.5, sh.x / sh.y, foot / (2.0 * sh.y));
+      vec3 c = pic.rest;
+      coverLight = pic.cover;
+      float stop = mix(0.15, 1.0, smoothstep(0.0, 0.025 * min(sh.x, sh.y) / 0.15, -sd));
+      c *= stop;
+      coverLight *= stop;
+      float cosv = max(dot(gn, -d), 0.0);
+      float fc = 1.0 - cosv;
+      float fc2 = fc * fc;
+      float fres = 0.04 + 0.96 * (fc2 * fc2 * fc);
+      vec3 r = reflect(d, gn);
+      vec3 room = vec3(0.006, 0.007, 0.009) * (0.5 + 0.5 * r.y);
+      float toward = max(dot(r, KEY_DIR), 0.0);
+      vec3 stKey = uHead[7].xyz;
+      vec3 glare = stKey * pow(toward, 900.0) * 6.0 * key;
+      float fillP = rvReadParam(25.0);
+      float glassP = rvReadParam(20.0);
+      float tw2 = toward * toward;
+      c += vec3(0.018, 0.021, 0.02) * (stKey * max(dot(gn, KEY_DIR), 0.0) * key + vec3(fillP));
+      c += (room + glare) * mix(fres, 1.0, 0.08) * glassP;
+      c += stKey * (tw2 * tw2 * tw2) * 0.25 * (0.25 + fres) * key * glassP;
+      float smudge = (!rvLowOnly && quality > 0.625) ? rv_noise(sp * 18.0 + s.id) : 0.0;
+      float film = finAge * (0.4 + 0.6 * smoothstep(-0.2, 0.6, smudge));
+      c = c * (1.0 - 0.12 * film) + film * 0.02 * (stKey * key + vec3(fillP * 4.0));
+      coverLight *= 1.0 - 0.12 * film;
+      float wearP = rvReadParam(17.0);
+      float tag = cwHash(s.id + 0.29);
+      if (tag < wearP * 0.45) {
+        float cx = (cwHash(s.id + 0.31) < 0.5) ? -1.0 : 1.0;
+        float cy = (cwHash(s.id + 0.37) < 0.5) ? -1.0 : 1.0;
+        vec2 at = sh - vec2(0.05, 0.04) - corner * 0.3;
+        vec2 local = (sp - vec2(cx, cy) * at) * vec2(cx, cy);
+        if (tag < wearP * 0.28) {
+          vec2 sz = vec2(0.03, 0.019);
+          float rr = rrect(local, sz, 0.002);
+          if (rr < 0.0) {
+            float lines = step(0.5, fract((local.y + sz.y) / 0.006)) * step(abs(local.x), sz.x * 0.75) * step(abs(local.y), sz.y * 0.7);
+            float fine = 1.0 - smoothstep(0.001, 0.003, foot);
+            vec3 paper = mix(vec3(0.62, 0.6, 0.52), vec3(0.6, 0.5, 0.3), finAge) * (1.0 - 0.6 * lines * fine);
+            coverLight = vec3(0.0);
+            c = lit(paper, gn, d, key, 1.0, 0.1, 12.0, glow * 0.3);
+          }
+        } else {
+          float along = (local.x + local.y) * 0.7071;
+          float across = (local.x - local.y) * 0.7071;
+          if (abs(across) < 0.011 && along > -0.06 + 0.004 * rv_noise(vec2(across * 300.0, 1.0)) && along < 0.05) {
+            vec3 tape = vec3(0.42, 0.37, 0.24) * (1.0 + 0.3 * finAge);
+            coverLight *= 0.15;
+            c = mix(c, lit(tape, gn, d, key, 1.0, 0.3, 20.0, glow * 0.4), 0.85);
+          }
         }
-      } else {
-        float along = (local.x + local.y) * 0.7071;
-        float across = (local.x - local.y) * 0.7071;
-        if (abs(across) < 0.011 && along > -0.06 + 0.004 * rv_noise(vec2(across * 300.0, 1.0)) && along < 0.05) {
-          vec3 tape = vec3(0.42, 0.37, 0.24) * (1.0 + 0.3 * fin.age);
-          coverLight *= 0.15;
-          return mix(c, lit(tape, gn, d, key, 1.0, 0.3, 20.0, glow * 0.4), 0.85);
-        }
       }
-    }
-    return c;
-  }
-
-  Skin k0 = getSkin(p, n, ax0, ax1, s, fin, foot, quality);
-  vec3 albedo = k0.albedo;
-  float open = k0.open;
-  vec3 bent = k0.n - n;
-  float shine = fin.shine * k0.dull;
-  float sharp = fin.sharp;
-  bool plain = true;
-
-  float ring = 0.016;
-  vec3 extra = glow * 0.7 * exp(-sd / 0.02);
-  if (sd < ring) {
-    float e = 0.002;
-    vec2 grad = normalize(vec2(
-      rrect(sp + vec2(e, 0.0), sh, corner) - rrect(sp - vec2(e, 0.0), sh, corner),
-      rrect(sp + vec2(0.0, e), sh, corner) - rrect(sp - vec2(0.0, e), sh, corner)
-    ));
-    float lean = 0.9 * sat(ring / max(foot * 1.5, ring));
-    n = normalize(vec3(-grad * lean, -1.0));
-    open *= 0.75;
-    extra = glow * 1.6 * (1.0 - sd / ring);
-    albedo = min(albedo, vec3(0.03));
-  }
-
-  vec4 panel = modelPanel(s.model);
-  vec2 ph = 0.5 * (panel.zw - panel.xy);
-  vec2 pp = u - 0.5 * (panel.xy + panel.zw);
-  bool alongX = ph.x > ph.y;
-  float pd = rrect(pp, ph, 0.004);
-  if (pd < 0.0 && sd >= ring) {
-    plain = false;
-    if (modelWeave(s.model)) {
-      float fine = 1.0 - smoothstep(0.0008, 0.003, foot);
-      vec2 wv = abs(fract(u / 0.0025) - 0.5) + abs(fract(u.yx / 0.0025) - 0.5);
-      float weave = mix(0.5, 0.5 + 0.5 * sin((wv.x - wv.y) * 6.28), fine);
-      albedo = (!fin.wood ? vec3(0.2, 0.18, 0.14) : vec3(0.11, 0.085, 0.06)) * (0.8 + 0.3 * weave);
-      bent = vec3(0.0);
-      n = normalize(vec3((weave - 0.5) * 0.3 * fine, 0.0, -1.0));
-      open *= 0.8 * mix(0.6, 1.0, smoothstep(0.0, 0.008, -pd));
-      shine = 0.03;
-      sharp = 8.0;
-    } else {
-      float across = alongX ? u.y : u.x;
-      float streak = cwHash(vec2(floor(across * 2400.0), s.id.x)) - 0.5;
-      float fine = 1.0 - smoothstep(0.0003, 0.0012, foot);
-      float b = streak * 0.25 * fine;
-      bent = vec3(0.0);
-      n = normalize(vec3(alongX ? 0.0 : b, alongX ? b : 0.0, -1.0));
-      float edge = sat(1.0 + pd / max(0.003, foot * 1.5));
-      if (pd > -0.003) {
-        n = normalize(n + vec3(normalize(pp) * edge * 0.5, 0.0));
-      }
-      albedo = vec3(0.3, 0.31, 0.32) * (0.92 + 0.16 * streak * fine);
-      float spots = (quality > 0.625) ? rv_noise(u * 40.0 + s.id) : 0.1;
-      albedo *= 1.0 - 0.45 * fin.age * smoothstep(0.0, 0.5, spots);
-      shine = 1.4 * (1.0 - 0.6 * fin.age);
-      sharp = 60.0;
-      open = 1.0;
-    }
-    extra *= 0.4;
-  }
-
-  vec4 grille = modelGrille(s.model);
-  vec2 gh = 0.5 * (grille.zw - grille.xy);
-  vec2 gp = u - 0.5 * (grille.xy + grille.zw);
-  if (rrect(gp, gh, 0.003) < 0.0) {
-    float pitch = 0.0075;
-    vec2 cell = vec2(pitch, pitch * 0.866);
-    float row = floor(gp.y / cell.y);
-    float gx = gp.x + (fract(row * 0.5) > 0.25 ? 0.5 * pitch : 0.0);
-    vec2 local = vec2(fract(gx / pitch) - 0.5, fract(gp.y / cell.y) - 0.5) * cell;
-    float hole = length(local) - 0.0024;
-    float nearF = 1.0 - smoothstep(pitch * 0.25, pitch * 0.6, foot);
-    float insideF = smoothstep(foot * 0.5, -foot * 0.5, hole) * nearF;
-    float rim = smoothstep(0.0012, 0.0, abs(hole)) * nearF;
-    if (hole < 0.0012) {
-      n = normalize(n + vec3(-normalize(local + 1e-5) * rim * 0.6, 0.0));
-    }
-    open *= (1.0 - 0.45 * (1.0 - nearF)) * (1.0 - 0.92 * insideF);
-    albedo *= mix(0.55, 1.0, nearF);
-  }
-
-  float wearP = rvReadParam(17.0);
-  for (int k = 0; k < 2; k++) {
-    vec3 kb = modelKnob(s.model, k);
-    vec2 kp = u - kb.xy;
-    float kr = length(kp) / kb.z;
-    if (kr < 1.0 && cwHash(s.id + float(k) * 5.9) < wearP * 0.08) {
-      bent = vec3(0.0);
-      plain = false;
-      bool shaft = kr < 0.18;
-      albedo = shaft ? vec3(0.25) : vec3(0.005);
-      shine = shaft ? 0.8 : 0.0;
-      n = vec3(0.0, 0.0, -1.0);
-      open = shaft ? 1.0 : 0.3;
-      extra = vec3(0.0);
-    } else if (kr < 1.0) {
-      vec2 outD = kp / max(length(kp), 1e-5);
-      float edge = smoothstep(0.78, 1.0, kr);
-      float a = atan(kp.y, kp.x);
-      float knurl = sin(a * 36.0) * smoothstep(0.84, 0.9, kr) * (1.0 - smoothstep(0.0005, 0.002, foot));
-      vec2 tangent = vec2(-outD.y, outD.x);
-      n = normalize(vec3(outD * edge * 1.6 + tangent * knurl * 0.3, -1.0));
-      bent = vec3(0.0);
-      albedo = fin.wood ? vec3(0.4, 0.37, 0.3) : vec3(0.03);
-      shine = 0.9;
-      sharp = 40.0;
-      open = 1.0;
-      plain = false;
-      extra = glow * 0.6;
-      float turn = cwHash(s.id + float(k) * 3.3) * 5.0 - 2.5;
-      vec2 pointer = vec2(sin(turn), cos(turn));
-      float along = dot(kp, pointer);
-      float side = abs(dot(kp, vec2(-pointer.y, pointer.x)));
-      if (along > kb.z * 0.25 && along < kb.z * 0.8 && side < kb.z * 0.06 + foot * 0.5) {
-        albedo = fin.wood ? vec3(0.03) : vec3(0.6);
-      }
+      return c;
     }
   }
 
-  if (plain) {
-    n = normalize(n + bent);
-  }
-  open *= mix(0.45, 1.0, smoothstep(0.0, 0.3, (p.y - low.y) / (2.0 * s.halfSz.y)));
-  n = normalize(roundedNormal(n, q, s.halfSz, ax0, ax1, 0.012, foot));
-  return lit(albedo, n, d, key, open, shine, sharp, extra) * open;
-}
-
-vec3 shadeSide(
-  vec3 p, vec3 d, vec3 n0, Set s, Finish fin, float foot, float key
-) {
-  float quality = rvReadCore(24.0);
+  Finish fin = finishOf(s);
+  vec3 faceN = isFront ? vec3(0.0, 0.0, -1.0) : n0;
   vec3 ax0;
   vec3 ax1;
-  faceAxes(n0, ax0, ax1);
+  faceAxes(faceN, ax0, ax1);
   vec3 q = p - s.centre;
-  Skin k = getSkin(p, n0, ax0, ax1, s, fin, foot, quality);
-  float open = k.open;
-  float behind = p.z - (s.centre.z - s.halfSz.z);
-  float seam = 1.0 - smoothstep(0.0, max(0.0015, foot), abs(behind - 0.035));
-  open *= 1.0 - 0.7 * seam * (fin.wood ? 0.0 : 1.0);
-  vec3 n = normalize(roundedNormal(k.n, q, s.halfSz, ax0, ax1, 0.012, foot));
-  float deep = sat(-p.z / (2.0 * s.halfSz.z));
-  open *= mix(0.35, 1.0, 1.0 - deep);
+  Skin k0 = getSkin(p, faceN, ax0, ax1, s, fin, foot, quality);
+  vec3 n = faceN;
+  vec3 albedo = k0.albedo;
+  float open = k0.open;
+  float shine = fin.shine * k0.dull;
+  float sharp = fin.sharp;
   vec3 extra = vec3(0.0);
-  // T0/T1 leave out the light a neighbouring screen spills on a set's side,
-  // as a spill strength of 0 does.
-  if (abs(n0.x) > 0.5 && !rvLowQuality(quality)) {
-    extra = calcSpill(p, n0, s);
+
+  if (isFront) {
+    vec3 bent = k0.n - faceN;
+    bool plain = true;
+
+    float ring = 0.016;
+    extra = glow * 0.7 * exp(-sd / 0.02);
+    if (sd < ring) {
+      float e = 0.002;
+      vec2 grad = normalize(vec2(
+        rrect(sp + vec2(e, 0.0), sh, corner) - rrect(sp - vec2(e, 0.0), sh, corner),
+        rrect(sp + vec2(0.0, e), sh, corner) - rrect(sp - vec2(0.0, e), sh, corner)
+      ));
+      float lean = 0.9 * sat(ring / max(foot * 1.5, ring));
+      n = normalize(vec3(-grad * lean, -1.0));
+      open *= 0.75;
+      extra = glow * 1.6 * (1.0 - sd / ring);
+      albedo = min(albedo, vec3(0.03));
+    }
+
+    vec4 panel = modelPanel(s.model);
+    vec2 ph = 0.5 * (panel.zw - panel.xy);
+    vec2 pp = u - 0.5 * (panel.xy + panel.zw);
+    bool alongX = ph.x > ph.y;
+    float pd = rrect(pp, ph, 0.004);
+    if (pd < 0.0 && sd >= ring) {
+      plain = false;
+      if (modelWeave(s.model)) {
+        float fine = 1.0 - smoothstep(0.0008, 0.003, foot);
+        vec2 wv = abs(fract(u / 0.0025) - 0.5) + abs(fract(u.yx / 0.0025) - 0.5);
+        float weave = mix(0.5, 0.5 + 0.5 * sin((wv.x - wv.y) * 6.28), fine);
+        albedo = (!fin.wood ? vec3(0.2, 0.18, 0.14) : vec3(0.11, 0.085, 0.06)) * (0.8 + 0.3 * weave);
+        bent = vec3(0.0);
+        n = normalize(vec3((weave - 0.5) * 0.3 * fine, 0.0, -1.0));
+        open *= 0.8 * mix(0.6, 1.0, smoothstep(0.0, 0.008, -pd));
+        shine = 0.03;
+        sharp = 8.0;
+      } else {
+        float across = alongX ? u.y : u.x;
+        float streak = cwHash(vec2(floor(across * 2400.0), s.id.x)) - 0.5;
+        float fine = 1.0 - smoothstep(0.0003, 0.0012, foot);
+        float b = streak * 0.25 * fine;
+        bent = vec3(0.0);
+        n = normalize(vec3(alongX ? 0.0 : b, alongX ? b : 0.0, -1.0));
+        float edge = sat(1.0 + pd / max(0.003, foot * 1.5));
+        if (pd > -0.003) {
+          n = normalize(n + vec3(normalize(pp) * edge * 0.5, 0.0));
+        }
+        albedo = vec3(0.3, 0.31, 0.32) * (0.92 + 0.16 * streak * fine);
+        float spots = (!rvLowOnly && quality > 0.625) ? rv_noise(u * 40.0 + s.id) : 0.1;
+        albedo *= 1.0 - 0.45 * fin.age * smoothstep(0.0, 0.5, spots);
+        shine = 1.4 * (1.0 - 0.6 * fin.age);
+        sharp = 60.0;
+        open = 1.0;
+      }
+      extra *= 0.4;
+    }
+
+    vec4 grille = modelGrille(s.model);
+    vec2 gh = 0.5 * (grille.zw - grille.xy);
+    vec2 gp = u - 0.5 * (grille.xy + grille.zw);
+    if (rrect(gp, gh, 0.003) < 0.0) {
+      float pitch = 0.0075;
+      vec2 cell = vec2(pitch, pitch * 0.866);
+      float row = floor(gp.y / cell.y);
+      float gx = gp.x + (fract(row * 0.5) > 0.25 ? 0.5 * pitch : 0.0);
+      vec2 local = vec2(fract(gx / pitch) - 0.5, fract(gp.y / cell.y) - 0.5) * cell;
+      float hole = length(local) - 0.0024;
+      float nearF = 1.0 - smoothstep(pitch * 0.25, pitch * 0.6, foot);
+      float insideF = smoothstep(foot * 0.5, -foot * 0.5, hole) * nearF;
+      float rim = smoothstep(0.0012, 0.0, abs(hole)) * nearF;
+      if (hole < 0.0012) {
+        n = normalize(n + vec3(-normalize(local + 1e-5) * rim * 0.6, 0.0));
+      }
+      open *= (1.0 - 0.45 * (1.0 - nearF)) * (1.0 - 0.92 * insideF);
+      albedo *= mix(0.55, 1.0, nearF);
+    }
+
+    float wearP = rvReadParam(17.0);
+    int hitK = -1;
+    vec3 hitKb = vec3(0.0);
+    vec2 hitKp = vec2(0.0);
+    float hitKr = 1.0;
+    for (int k = 0; k < 2; k++) {
+      vec3 kb = modelKnob(s.model, k);
+      vec2 kp = u - kb.xy;
+      float kr = length(kp) / kb.z;
+      if (kr < 1.0) {
+        hitK = k;
+        hitKb = kb;
+        hitKp = kp;
+        hitKr = kr;
+      }
+    }
+    if (hitK >= 0) {
+      if (cwHash(s.id + float(hitK) * 5.9) < wearP * 0.08) {
+        bent = vec3(0.0);
+        plain = false;
+        bool shaft = hitKr < 0.18;
+        albedo = shaft ? vec3(0.25) : vec3(0.005);
+        shine = shaft ? 0.8 : 0.0;
+        n = vec3(0.0, 0.0, -1.0);
+        open = shaft ? 1.0 : 0.3;
+        extra = vec3(0.0);
+      } else {
+        vec2 outD = hitKp / max(length(hitKp), 1e-5);
+        float edge = smoothstep(0.78, 1.0, hitKr);
+        float a = atan(hitKp.y, hitKp.x);
+        float knurl = sin(a * 36.0) * smoothstep(0.84, 0.9, hitKr) * (1.0 - smoothstep(0.0005, 0.002, foot));
+        vec2 tangent = vec2(-outD.y, outD.x);
+        n = normalize(vec3(outD * edge * 1.6 + tangent * knurl * 0.3, -1.0));
+        bent = vec3(0.0);
+        albedo = fin.wood ? vec3(0.4, 0.37, 0.3) : vec3(0.03);
+        shine = 0.9;
+        sharp = 40.0;
+        open = 1.0;
+        plain = false;
+        extra = glow * 0.6;
+        float turn = cwHash(s.id + float(hitK) * 3.3) * 5.0 - 2.5;
+        vec2 pointer = vec2(sin(turn), cos(turn));
+        float along = dot(hitKp, pointer);
+        float side = abs(dot(hitKp, vec2(-pointer.y, pointer.x)));
+        if (along > hitKb.z * 0.25 && along < hitKb.z * 0.8 && side < hitKb.z * 0.06 + foot * 0.5) {
+          albedo = fin.wood ? vec3(0.03) : vec3(0.6);
+        }
+      }
+    }
+
+    if (plain) {
+      n = normalize(n + bent);
+    }
+    open *= mix(0.45, 1.0, smoothstep(0.0, 0.3, (p.y - low.y) / (2.0 * s.halfSz.y)));
+  } else {
+    n = k0.n;
+    float behind = p.z - (s.centre.z - s.halfSz.z);
+    float seam = 1.0 - smoothstep(0.0, max(0.0015, foot), abs(behind - 0.035));
+    open *= 1.0 - 0.7 * seam * (fin.wood ? 0.0 : 1.0);
+    float deep = sat(-p.z / (2.0 * s.halfSz.z));
+    open *= mix(0.35, 1.0, 1.0 - deep);
+    // T0/T1 leave out the light a neighbouring screen spills on a set's side,
+    // as a spill strength of 0 does.
+    if (abs(n0.x) > 0.5 && !rvLowQuality(quality)) {
+      extra = calcSpill(p, n0, s);
+    }
   }
-  return lit(k.albedo, n, d, key, open, fin.shine * k.dull, fin.sharp, extra) * open;
+
+  n = normalize(roundedNormal(n, q, s.halfSz, ax0, ax1, 0.012, foot));
+  return lit(albedo, n, d, key, open, shine, sharp, extra) * open;
 }
 
 vec3 atLightness(vec3 c, float l) {
@@ -1574,14 +1588,8 @@ void main() {
       vec4 slot;
       Set tv = setFromPlan(h.cellP.x, h.cellP.y, slot);
       float key = keylit(p, h.n, h.kind, slot) * samplePool(p);
-      coversPlaying = texture(uCovers, vec2(0.0625)).a > 0.5;
-      // Both faces wear the same finish, so it is built once for either branch.
-      Finish fin = finishOf(tv);
-      if (h.n.z < -0.5) {
-        c = shadeFront(p, rd, tv, fin, foot, key, coverLight);
-      } else {
-        c = shadeSide(p, rd, h.n, tv, fin, foot, key);
-      }
+      coversPlaying = textureLod(uCovers, vec2(0.0625), 0.0).a > 0.5;
+      c = shadeSetUnified(p, rd, h.n, tv, foot, key, coverLight);
     }
     float view = uHead[1].z;
     if (view > 2.5 && view < 3.5) {

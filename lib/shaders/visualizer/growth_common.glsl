@@ -4,6 +4,9 @@
 // Included by growth/view.frag and growth/depth.frag.
 
 layout(location = 0) out vec4 fragColor;
+#ifdef RV_GROWTH_MRT
+layout(location = 1) out vec4 fragDepth;
+#endif
 
 uniform vec2 uSize;
 uniform vec4 uTimeInfo;
@@ -265,12 +268,35 @@ PlateBox grPlateBox(vec3 c, int slot, float rMax) {
 
   // The first of the layer's squares that holds the cell.
   float slab = -1.0;
-  for (int k = 0; k < 5; k++) {
-    if (grInSquare(c.xz, grTableSquare(slot, c.y, float(k), rMax))) {
-      slab = float(k);
-      break;
+  if (slot >= 0) {
+    float rowBase = 328.0 + float(slot) * 24.0 + 4.0;
+    for (int k = 0; k < 5; k++) {
+      float b = rowBase + 4.0 * float(k);
+      if (rvReadStateF(b + 3.0) > 0.5) {
+        float sx = c.x - rvReadStateF(b);
+        if (sx >= 0.0) {
+          float sz = rvReadStateF(b + 2.0);
+          if (sx < sz) {
+            float sy = c.z - rvReadStateF(b + 1.0);
+            if (sy >= 0.0 && sy < sz) {
+              slab = float(k);
+              break;
+            }
+          }
+        }
+      }
     }
   }
+#ifndef RV_LITE
+  else {
+    for (int k = 0; k < 5; k++) {
+      if (grInSquare(c.xz, grSquareFn(c.y, float(k), rMax))) {
+        slab = float(k);
+        break;
+      }
+    }
+  }
+#endif
 
   vec3 halfSz;
   vec3 centre = mid;
@@ -348,10 +374,9 @@ bool grArriving(vec3 c) {
   return due > grTopPrev() && due <= grTopTo() && grSinceBeat() < rvReadParam(7.0) + 0.1;
 }
 
-vec2 grBoxHit(vec3 ro, vec3 rd, vec3 c, vec3 s) {
-  vec3 m = 1.0 / rd;
-  vec3 n = m * (ro - c);
-  vec3 k = abs(m) * s;
+vec2 grBoxHitInv(vec3 ro, vec3 invD, vec3 c, vec3 s) {
+  vec3 n = invD * (ro - c);
+  vec3 k = abs(invD) * s;
   vec3 t1 = -n - k;
   vec3 t2 = -n + k;
   float near = max(max(t1.x, t1.y), t1.z);
@@ -361,13 +386,17 @@ vec2 grBoxHit(vec3 ro, vec3 rd, vec3 c, vec3 s) {
   }
   float face;
   if (t1.x >= t1.y && t1.x >= t1.z) {
-    face = (rd.x > 0.0) ? -1.0 : 1.0;
+    face = (invD.x > 0.0) ? -1.0 : 1.0;
   } else if (t1.y >= t1.z) {
-    face = (rd.y > 0.0) ? -2.0 : 2.0;
+    face = (invD.y > 0.0) ? -2.0 : 2.0;
   } else {
-    face = (rd.z > 0.0) ? -3.0 : 3.0;
+    face = (invD.z > 0.0) ? -3.0 : 3.0;
   }
   return vec2(max(near, 0.0), face);
+}
+
+vec2 grBoxHit(vec3 ro, vec3 rd, vec3 c, vec3 s) {
+  return grBoxHitInv(ro, 1.0 / rd, c, s);
 }
 
 Hit grTrace(vec3 o, vec3 d0, int steps) {
@@ -381,6 +410,7 @@ Hit grTrace(vec3 o, vec3 d0, int steps) {
     abs(d0.y) < 1e-6 ? 1e-6 : d0.y,
     abs(d0.z) < 1e-6 ? 1e-6 : d0.z
   );
+  vec3 invD = 1.0 / d;
   float pGirth = rvReadParam(10.0);
   float pTaper = rvReadParam(12.0);
   float reach = pGirth * 1.4 * 1.6 * FILL_GIRTH.y * 1.4 + 3.0 + CELL.x;
@@ -391,7 +421,7 @@ Hit grTrace(vec3 o, vec3 d0, int steps) {
   float t0 = 0.0;
   vec3 distMid = abs(o - mid);
   if (distMid.x > sz.x || distMid.y > sz.y || distMid.z > sz.z) {
-    vec2 b = grBoxHit(o, d, mid, sz);
+    vec2 b = grBoxHitInv(o, invD, mid, sz);
     if (b.x > 1e8) {
       return hit;
     }
@@ -427,49 +457,53 @@ Hit grTrace(vec3 o, vec3 d0, int steps) {
   vec3 first = floor((o + d * t0) / CELL);
   vec3 p = o + d * tIn;
   vec3 cell = floor(p / CELL);
-  vec3 delta = abs(CELL / d);
-  vec3 next = ((cell + step(vec3(0.0), d)) * CELL - o) / d;
-  float layer = 1e9;
-  int slot = -1;
-  float rMax = 0.0;
+  vec3 next = ((cell + step(vec3(0.0), invD)) * CELL - o) * invD;
   vec3 passed = abs(cell - first);
   int maxK = steps - int(floor(passed.x + passed.y + passed.z));
-#ifdef RV_LITE
   // Where the ray leaves the tower's box grown by a cell, so each step
   // compares one distance instead of keeping the box in registers.
   vec3 lim = sz + CELL;
-  vec3 tA = (mid - lim - o) / d;
-  vec3 tB = (mid + lim - o) / d;
+  vec3 tA = (mid - lim - o) * invD;
+  vec3 tB = (mid + lim - o) * invD;
   vec3 tFar = max(tA, tB);
   float tStop = min(tOut, min(min(tFar.x, tFar.y), tFar.z));
-#endif
 
   for (int k = 0; k < 90; k++) {
     if (k >= maxK) break;
     vec3 here = (cell + 0.5) * CELL;
     if (grTopTo() >= grAppearsAt(here)) {
-      if (cell.y != layer) {
-        layer = cell.y;
-        slot = grTableSlot(layer);
-        rMax = grTableGirth(slot, layer);
-      }
+      int slot = grTableSlot(cell.y);
+      float rMax = grTableGirth(slot, cell.y);
       if (max(abs(here.x), abs(here.z)) - CELL.x - 0.01 <= rMax * 1.4 + 2.0) {
         int others = grArriving(cell) ? 1 : 0;
+        float stepBack = 0.0;
         for (int j = 0; j < 2; j++) {
           if (j > others) break;
-          vec3 owner = cell;
           if (j == 1) {
             vec2 back = grWayOut(cell);
-            owner -= vec3(back.x, 0.0, back.y);
+            if (abs(back.x) > 0.5) {
+              stepBack = back.x;
+              cell.x -= back.x;
+            } else {
+              stepBack = back.y * 2.0;
+              cell.z -= back.y;
+            }
           }
-          PlateBox pl = grPlateBox(owner, slot, rMax);
+          PlateBox pl = grPlateBox(cell, slot, rMax);
           if (pl.on > 0.5) {
-            vec2 b = grBoxHit(o, d, pl.centre, pl.halfSz);
+            vec2 b = grBoxHitInv(o, invD, pl.centre, pl.halfSz);
             if (b.x < hit.t) {
               hit.t = b.x;
               hit.face = b.y;
-              hit.cell = owner;
+              hit.cell = cell;
             }
+          }
+        }
+        if (stepBack != 0.0) {
+          if (abs(stepBack) < 1.5) {
+            cell.x += stepBack;
+          } else {
+            cell.z += stepBack * 0.5;
           }
         }
       }
@@ -479,27 +513,18 @@ Hit grTrace(vec3 o, vec3 d0, int steps) {
       break;
     }
     if (next.x < next.y && next.x < next.z) {
-      cell.x += (d.x > 0.0) ? 1.0 : -1.0;
-      next.x += delta.x;
+      cell.x += (invD.x > 0.0) ? 1.0 : -1.0;
+      next.x += abs(CELL.x * invD.x);
     } else if (next.y < next.z) {
-      cell.y += (d.y > 0.0) ? 1.0 : -1.0;
-      next.y += delta.y;
+      cell.y += (invD.y > 0.0) ? 1.0 : -1.0;
+      next.y += abs(CELL.y * invD.y);
     } else {
-      cell.z += (d.z > 0.0) ? 1.0 : -1.0;
-      next.z += delta.z;
+      cell.z += (invD.z > 0.0) ? 1.0 : -1.0;
+      next.z += abs(CELL.z * invD.z);
     }
-#ifdef RV_LITE
     if (tNext > tStop) {
       break;
     }
-#else
-    vec3 at = o + d * tNext;
-    vec3 dm = abs(at - mid);
-    vec3 lim = sz + CELL;
-    if (dm.x > lim.x || dm.y > lim.y || dm.z > lim.z || tNext > tOut) {
-      break;
-    }
-#endif
   }
   return hit;
 }

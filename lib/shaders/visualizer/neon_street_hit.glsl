@@ -867,7 +867,8 @@ vec3 nsBannerHit(vec3 o, vec3 d, float n, float s, float j, float stSway) {
   if (dd > 1e-6) {
     float t = dot(pole.xz - o.xz, d.xz) / dd;
     vec3 p = o + d * t;
-    if (t > 0.0 && t < best.x && length(p.xz - pole.xz) < 0.025 && p.y < 2.2) {
+    vec2 dp = p.xz - pole.xz;
+    if (t > 0.0 && t < best.x && dot(dp, dp) < 0.000625 && p.y < 2.2) {
       best = vec3(t, 1.0, 0.0);
     }
   }

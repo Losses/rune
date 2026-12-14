@@ -101,7 +101,9 @@ vec3 starsLayer(vec3 d, float pixel, float cells, float share, float bright) {
   float glow = exp(-off * off / (sz * sz)) * 0.3 * pixel * pixel / (sz * sz);
   vec3 tint = mix(stPalette(6), stPalette(7), armHash(key + 0.4));
   float twinkle = 0.92 + 0.08 * sin(uTimeInfo.z * mix(0.3, 0.8, armHash(key + 0.5)) + armHash(key + 0.6) * 6.28);
-  return tint * glow * bright * mix(0.25, 1.0, pow(armHash(key + 0.7), 4.0)) * twinkle;
+  float h7 = armHash(key + 0.7);
+  float h7_2 = h7 * h7;
+  return tint * glow * bright * mix(0.25, 1.0, h7_2 * h7_2) * twinkle;
 }
 
 vec3 sky(vec3 d, float pixel) {
@@ -149,10 +151,16 @@ vec3 asciiPlanet(vec2 at, float px1) {
   float rs = focal * big / zc;
   vec2 cell = vec2(0.6, 1.0) * 2.0 * (focal * planetParam / zc) / textRows;
   vec2 rel = at - s0;
-  if (length(rel) > rs + cell.y * 2.0) {
+  float maxR = rs + cell.y * 2.0;
+  if (dot(rel, rel) > maxR * maxR) {
     return vec3(0.0);
   }
-  vec2 idx = floor(rel / cell);
+  vec2 relCell = rel / cell;
+  vec2 idx = floor(relCell);
+  vec2 f = (relCell - idx - vec2(0.12, 0.1)) / vec2(0.76, 0.8);
+  if (f.x < 0.0 || f.y < 0.0 || f.x >= 1.0 || f.y >= 1.0) {
+    return vec3(0.0);
+  }
   vec4 hit = sphereHit(o, viewRay(s0 + (idx + 0.5) * cell), CENTRE, big);
   if (hit.x > 1e8) {
     return vec3(0.0);
@@ -166,10 +174,6 @@ vec3 asciiPlanet(vec2 at, float px1) {
               + rv_noise(nr.xy * 2.2 + 7.7) * w.z;
   float lit = 0.24 + 0.76 * max(dot(n, lightDir), 0.0);
   float bright = clamp(lit * (0.75 + 0.6 * marks), 0.0, 0.999);
-  vec2 f = (rel / cell - idx - vec2(0.12, 0.1)) / vec2(0.76, 0.8);
-  if (f.x < 0.0 || f.y < 0.0 || f.x >= 1.0 || f.y >= 1.0) {
-    return vec3(0.0);
-  }
   float glyph = asciiGlyph(int(floor(bright * 10.0)));
   int gx = int(floor(f.x * 3.0));
   int gy = int(floor((1.0 - f.y) * 5.0));
@@ -204,29 +208,27 @@ vec2 offCircle(vec3 o, vec3 d, vec3 ax, float r) {
 }
 
 struct RingAt {
-  vec2 off;
+  float offX;
   float k;
   vec2 nodes;
 };
 
-RingAt offRing(vec3 o, vec3 d, vec3 rx, vec3 ry, vec3 rz, float r, float amp, RingAt near) {
+RingAt offRing2D(vec2 q2, float hx, float amp, RingAt near) {
   RingAt atRing;
   atRing.k = -1.0;
   atRing.nodes = vec2(0.0);
-  vec2 h = offCircle(o, d, rz, r);
-  if (amp < 0.001 || h.y < 0.0) {
-    atRing.off = h;
+  if (amp < 0.001) {
+    atRing.offX = hx;
     return atRing;
   }
-  vec3 q = o + d * h.y - CENTRE;
-  float at = fract(rv_atan2(dot(q, ry), dot(q, rx)) / 6.2831853) * 96.0;
+  float at = fract(rv_atan2(q2.y, q2.x) / 6.2831853) * 96.0;
   float k = floor(at);
   vec2 nodes = near.nodes;
   if (abs(k - near.k) > 0.5) {
     nodes = vec2(roundSpectrum(k / 96.0), roundSpectrum((k + 1.0) / 96.0));
   }
   float outVal = mix(nodes.x, nodes.y, at - k);
-  atRing.off = vec2(h.x - amp * outVal, h.y);
+  atRing.offX = hx - amp * outVal;
   atRing.k = k;
   atRing.nodes = nodes;
   return atRing;
@@ -258,8 +260,10 @@ vec2 lineAt(
     return vec2(0.0);
   }
   vec3 p = o + d * hc.y - CENTRE;
-  float sr = length(o + dx * hr.y - CENTRE - p);
-  float sa = length(o + dy * ha.y - CENTRE - p);
+  vec3 pr = o + dx * hr.y - CENTRE;
+  vec3 pa = o + dy * ha.y - CENTRE;
+  float sr = length(pr - p);
+  float sa = length(pa - p);
   float inner = length(p) - max(sr, sa);
   if (inner > 1e-3) {
     float steep = (1.0 + pushed * 15.3 / inner) * length(vec2(sr, sa));
@@ -268,21 +272,24 @@ vec2 lineAt(
       return vec2(0.0);
     }
   }
+  // Project to 2D and compute side before spectrum fetches so 3D vectors can die.
+  vec2 qc = vec2(dot(p, rx), dot(p, ry));
+  vec2 qr = vec2(dot(pr, rx), dot(pr, ry));
+  vec2 qa = vec2(dot(pa, rx), dot(pa, ry));
+  float side = clamp(dot(p, -CAM_FWD) / r, -1.0, 1.0);
   RingAt none;
-  none.off = vec2(0.0);
+  none.offX = 0.0;
   none.k = -1.0;
   none.nodes = vec2(0.0);
-  RingAt here = offRing(o, d, rx, ry, rz, r, amp, none);
-  if (!(abs(here.off.x) < 1.0)) {
+  RingAt here = offRing2D(qc, hc.x, amp, none);
+  if (!(abs(here.offX) < 1.0)) {
     return vec2(0.0);
   }
-  vec2 right = offRing(o, dx, rx, ry, rz, r, amp, here).off;
-  vec2 above = offRing(o, dy, rx, ry, rz, r, amp, here).off;
-  float gap = abs(here.off.x) / max(length(vec2(right.x - here.off.x, above.x - here.off.x)), 1e-6);
+  float rightX = offRing2D(qr, hr.x, amp, here).offX;
+  float aboveX = offRing2D(qa, ha.x, amp, here).offX;
+  float gap = abs(here.offX) / max(length(vec2(rightX - here.offX, aboveX - here.offX)), 1e-6);
   float w = max(width, 1.0);
   float ink = (1.0 - smoothstep(w * 0.5, w * 0.5 + 1.0, gap)) * width / w + exp(-gap / (2.0 + 2.0 * lit)) * lit * 0.12;
-  vec3 q = o + d * here.off.y - CENTRE;
-  float side = clamp(dot(q, -CAM_FWD) / r, -1.0, 1.0);
   return vec2(ink, side * 0.5 + 0.5);
 }
 
@@ -296,14 +303,15 @@ float drawMark(
 ) {
   vec3 v = b - CAM_POS;
   float zc = dot(v, CAM_FWD);
-  if (zc < 0.3 || length(v) > limit) {
+  if (zc < 0.3 || dot(v, v) > limit * limit) {
     return 0.0;
   }
   float focal = CAM_FOCAL;
   vec2 s = focal * vec2(dot(v, CAM_RIGHT), dot(v, CAM_UP)) / zc;
   float trueRad = focal * size / zc;
   float rad = min(max(trueRad, px1 * 0.6), 0.02);
-  float dim = min(pow(trueRad / max(rad, 1e-6), 2.0), 1.0);
+  float radRatio = trueRad / max(rad, 1e-6);
+  float dim = min(radRatio * radRatio, 1.0);
   vec2 q = at - s;
   float ink;
   if (plus) {
@@ -368,6 +376,8 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
     }
   }
 
+  // Pass 2a: dots for all 5 rings.
+  vec3 ring2Best = vec3(0.0);
   for (int i = 0; i < 5; i++) {
     float r = stRingX(i).w - stRingY(i).w * 0.5;
     float gap = max(rvReadParam(15.0), 0.05) * pow(r / 2.2, rvReadParam(16.0));
@@ -379,28 +389,24 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
     float biggest = rvReadParam(17.0) * 1.15 * (1.0 + 0.6 * max(stRingOn(i).y, 0.0));
     bool plus = (i == 1 || i == 3);
     float reach = markReach(CAM_POS, hi, biggest, px1 / CAM_FOCAL, plus);
-    bool dots = couldMark(CAM_POS, d, stRingZ(i).xyz, lo, hi, reach);
-    bool ticks = false;
-    if (i == 2) {
-      ticks = couldMark(CAM_POS, d, stRingZ(i).xyz, r - 3.6 * gap, r - 0.9 * gap, markReach(CAM_POS, r, rvReadParam(17.0) * 0.945, px1 / CAM_FOCAL, false));
-    }
-    if (!dots && !ticks) {
+    if (!couldMark(CAM_POS, d, stRingZ(i).xyz, lo, hi, reach)) {
       continue;
     }
 
-    float lowest = ticks ? min(lo, r - 3.6 * gap) : lo;
     float angleX = -10.0;
     float angleY = -10.0;
     float den = dot(d, stRingZ(i).xyz);
     bool again = true;
     float crossing = 0.0;
+    float reachLim = reach * 1.01;
+    float reachLim2 = reachLim * reachLim;
     if (abs(den) > 1e-4) {
       float tp = dot(CENTRE - CAM_POS, stRingZ(i).xyz) / den;
       if (tp > 0.0) {
         vec3 q = CAM_POS + d * tp - CENTRE;
         crossing = length(q);
         angleX = rv_atan2(dot(q, stRingY(i).xyz), dot(q, stRingX(i).xyz));
-        again = 2.0 * sqrt(crossing * max(lowest, 0.0)) * sin(4.712389 / n) * abs(den) < reach * 1.01;
+        again = 2.0 * sqrt(crossing * max(lo, 0.0)) * sin(4.712389 / n) * abs(den) < reachLim;
       }
     }
     if (again) {
@@ -414,7 +420,6 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
     // test's factors are taken out of the loop in the order it multiplies.
     float kcX = (angleX > -9.0) ? floor(angleX / 6.2831853 * n + 0.5) : 0.0;
     float spanLo = 2.0 * sqrt(crossing * max(lo, 0.0));
-    float spanLowest = 2.0 * sqrt(crossing * max(lowest, 0.0));
     float absDen = abs(den);
     for (int a = 0; a < 2; a++) {
       float angA = (a == 0) ? angleX : angleY;
@@ -428,41 +433,26 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
         if (a == 1 && angleX > -9.0 && mod(k - kcX + 1.0 + n, n) < 2.5) {
           continue;
         }
-        float k6 = mod(floor(k + 0.5), 6.0);
-        bool hasTicks = (i == 2) && (k6 < 0.5 || k6 > 5.5);
-        if (!dots && !(ticks && hasTicks)) {
-          continue;
-        }
         if (angleX > -9.0) {
           float roundOff = abs(fract(k / n - angleX / 6.2831853 + 0.5) - 0.5) * 6.2831853;
-          if ((hasTicks ? spanLowest : spanLo) * sin(roundOff * 0.5) * absDen >= reach * 1.01) {
+          if (spanLo * sin(roundOff * 0.5) * absDen >= reachLim) {
             continue;
           }
         }
         float u = k / n;
         float ang = u * 6.2831853;
         vec3 outVec = stRingX(i).xyz * cos(ang) + stRingY(i).xyz * sin(ang);
-        bool nearDot = dots && length(cross(CENTRE + outVec * r - CAM_POS, d)) - max(amp, 0.0) * 1.0001 < reach * 1.01;
-        bool nearTicks = false;
-        if (ticks && hasTicks) {
-          for (int j = 1; j <= 4; j++) {
-            if (length(cross(CENTRE + outVec * (r - float(j) * gap * 0.9) - CAM_POS, d)) < reach * 1.01) {
-              nearTicks = true;
-            }
-          }
-        }
-        if (!nearDot && !nearTicks) {
+        if (length(cross(CENTRE + outVec * r - CAM_POS, d)) - max(amp, 0.0) * 1.0001 >= reachLim) {
           continue;
         }
         float lift = 0.0;
-        float loud = -1.0;
         if (amp >= r * 2.9802322e-8) {
-          loud = roundSpectrum(u);
-          lift = amp * loud;
+          lift = amp * roundSpectrum(u);
         }
         vec3 b = CENTRE + outVec * (r + lift);
-        float side = clamp(dot(b - CENTRE, -CAM_FWD) / r, -1.0, 1.0) * 0.5 + 0.5;
-        if (nearDot && length(cross(b - CAM_POS, d)) < reach * 1.01) {
+        vec3 cb = cross(b - CAM_POS, d);
+        if (dot(cb, cb) < reachLim2) {
+          float side = clamp(dot(b - CENTRE, -CAM_FWD) / r, -1.0, 1.0) * 0.5 + 0.5;
           vec4 on = stRingOn(i);
           float fromStart = min(fract(u - on.x), fract(on.x - u));
           float glow = on.y * ((fromStart <= on.w + 0.5 / n) ? 1.0 : 0.0);
@@ -474,17 +464,97 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
             best = max(best, ink * m);
           }
         }
-        if (nearTicks) {
-          if (loud < 0.0) {
-            loud = roundSpectrum(u);
+      }
+    }
+    if (i == 2) {
+      ring2Best = best;
+    } else {
+      col += best;
+    }
+  }
+
+  // Pass 2b: radial ticks for ring 2 only (constant index keeps Pass 2a lean).
+  {
+    float r = stRingX(2).w - stRingY(2).w * 0.5;
+    float gap = max(rvReadParam(15.0), 0.05) * pow(r / 2.2, rvReadParam(16.0));
+    float n = max(floor(6.2831853 * r / gap + 0.5), 12.0);
+    float loTick = r - 3.6 * gap;
+    float hiTick = r - 0.9 * gap;
+    float reach = markReach(CAM_POS, r, rvReadParam(17.0) * 0.945, px1 / CAM_FOCAL, false);
+    if (couldMark(CAM_POS, d, stRingZ(2).xyz, loTick, hiTick, reach)) {
+      float angleX = -10.0;
+      float angleY = -10.0;
+      float den = dot(d, stRingZ(2).xyz);
+      bool again = true;
+      float crossing = 0.0;
+      float reachLim = reach * 1.01;
+      float reachLim2 = reachLim * reachLim;
+      if (abs(den) > 1e-4) {
+        float tp = dot(CENTRE - CAM_POS, stRingZ(2).xyz) / den;
+        if (tp > 0.0) {
+          vec3 q = CAM_POS + d * tp - CENTRE;
+          crossing = length(q);
+          angleX = rv_atan2(dot(q, stRingY(2).xyz), dot(q, stRingX(2).xyz));
+          again = 2.0 * sqrt(crossing * max(loTick, 0.0)) * sin(4.712389 / n) * abs(den) < reachLim;
+        }
+      }
+      if (again) {
+        vec4 near = nearestOnCircle(CAM_POS, d, stRingZ(2).xyz, r);
+        vec3 qn = near.yzw - CENTRE;
+        angleY = rv_atan2(dot(qn, stRingY(2).xyz), dot(qn, stRingX(2).xyz));
+      }
+
+      vec3 best = vec3(0.0);
+      float kcX = (angleX > -9.0) ? floor(angleX / 6.2831853 * n + 0.5) : 0.0;
+      float spanLowest = 2.0 * sqrt(crossing * max(loTick, 0.0));
+      float absDen = abs(den);
+      float amp = stRingSpec(2) * rvReadParam(14.0);
+      for (int a = 0; a < 2; a++) {
+        float angA = (a == 0) ? angleX : angleY;
+        if (angA < -9.0) {
+          continue;
+        }
+        float kc = floor(angA / 6.2831853 * n + 0.5);
+        for (int dkIdx = 0; dkIdx < 3; dkIdx++) {
+          float dk = float(dkIdx - 1);
+          float k = mod(kc + dk + n, n);
+          if (a == 1 && angleX > -9.0 && mod(k - kcX + 1.0 + n, n) < 2.5) {
+            continue;
           }
+          float k6 = mod(floor(k + 0.5), 6.0);
+          if (!(k6 < 0.5 || k6 > 5.5)) {
+            continue;
+          }
+          if (angleX > -9.0) {
+            float roundOff = abs(fract(k / n - angleX / 6.2831853 + 0.5) - 0.5) * 6.2831853;
+            if (spanLowest * sin(roundOff * 0.5) * absDen >= reachLim) {
+              continue;
+            }
+          }
+          float u = k / n;
+          float ang = u * 6.2831853;
+          vec3 outVec = stRingX(2).xyz * cos(ang) + stRingY(2).xyz * sin(ang);
+          bool nearTicks = false;
+          for (int j = 1; j <= 4; j++) {
+            vec3 ct = cross(CENTRE + outVec * (r - float(j) * gap * 0.9) - CAM_POS, d);
+            if (dot(ct, ct) < reachLim2) {
+              nearTicks = true;
+            }
+          }
+          if (!nearTicks) {
+            continue;
+          }
+          float loud = roundSpectrum(u);
+          float lift = (amp >= r * 2.9802322e-8) ? (amp * loud) : 0.0;
+          float side = clamp(dot(outVec * (r + lift), -CAM_FWD) / r, -1.0, 1.0) * 0.5 + 0.5;
           float count = floor(1.0 + loud * 4.0 * rvReadParam(13.0) / 0.4);
-          float rest = ((i == 2) ? 0.12 : 0.075) * mix(1.0, 0.3, uHead[0].y) * rvReadParam(24.0) * LIGHT_ENERGY;
-          vec3 tickCol = stRingTint(i) * rest * mix(0.3, 1.0, side) * (0.6 + loud);
+          float rest = 0.12 * mix(1.0, 0.3, uHead[0].y) * rvReadParam(24.0) * LIGHT_ENERGY;
+          vec3 tickCol = stRingTint(2) * rest * mix(0.3, 1.0, side) * (0.6 + loud);
           for (int j = 1; j <= 4; j++) {
             if (float(j) > count) break;
             vec3 bt = CENTRE + outVec * (r - float(j) * gap * 0.9);
-            if (length(cross(bt - CAM_POS, d)) >= reach * 1.01) {
+            vec3 ct = cross(bt - CAM_POS, d);
+            if (dot(ct, ct) >= reachLim2) {
               continue;
             }
             float mt = drawMark(at, bt, rvReadParam(17.0) * 0.7 * mix(0.75, 1.35, side), false, px1, limit);
@@ -492,8 +562,10 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
           }
         }
       }
+      col += max(ring2Best, best);
+    } else {
+      col += ring2Best;
     }
-    col += best;
   }
 }
 
