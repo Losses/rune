@@ -840,43 +840,36 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
         );
     }
 
-    // Read-only legacy PR #1062 fallback applies default station threshold (0.52 for night)
-    // unless an explicit `,min_prob` override is supplied.
-    let legacy_night: Vec<i32> = query_mix_media_files(
-        &db,
-        &recommend_db,
-        vec![
-            ("pipe::semantic_tone".into(), "night".into()),
-            ("filter::tone".into(), "bpm:80..115".into()),
-            ("filter::tag".into(), "instrument:piano".into()),
-        ],
-        0,
-        10,
-        &[],
-    )
-    .await?
-    .into_iter()
-    .map(|f| f.id)
-    .collect();
-    assert_eq!(legacy_night, vec![1]);
-
-    let legacy_night_override: Vec<i32> = query_mix_media_files(
-        &db,
-        &recommend_db,
-        vec![
-            ("pipe::semantic_tone".into(), "night,0.2".into()),
-            ("filter::tone".into(), "bpm:80..115".into()),
-            ("filter::tag".into(), "instrument:piano".into()),
-        ],
-        0,
-        10,
-        &[],
-    )
-    .await?
-    .into_iter()
-    .map(|f| f.id)
-    .collect();
-    assert_eq!(legacy_night_override, vec![1, 3]);
+    // Legacy PR #1062 operators are no longer accepted and must fail as UnknownOperator / InvalidInput.
+    for (operator, parameter) in [
+        ("pipe::semantic_tone", "night"),
+        ("pipe::semantic_tone", "night,0.2"),
+        ("filter::tone", "bpm:80..115"),
+    ] {
+        assert_eq!(
+            QueryOperator::parse(operator, parameter),
+            Err(QueryParseError::UnknownOperator(UnknownOperator(
+                operator.into()
+            )))
+        );
+        let error = query_mix_media_files(
+            &db,
+            &recommend_db,
+            vec![(operator.into(), parameter.into())],
+            0,
+            10,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        let expected_detail = UnknownOperator(operator.into()).to_string();
+        assert!(
+            error.downcast_ref::<ExpectedError>().is_some_and(|err| {
+                matches!(err, ExpectedError::InvalidInput { detail } if detail == &expected_detail)
+            }),
+            "expected ExpectedError::InvalidInput({expected_detail:?}) for ({operator}, {parameter}), got {error:#}"
+        );
+    }
 
     Ok(())
 }
