@@ -670,7 +670,12 @@ vec3 pillarNear(vec2 xz) {
   vec3 best = vec3(1e9, 0.0, 0.0);
   for (int wi = 0; wi < 3; wi++) {
     float w = float(wi);
-    Gate g = (wi > 0) ? getStray(2.0 * i + w - 1.0) : getGate(i);
+    Gate g;
+    if (wi > 0) {
+      g = getStray(2.0 * i + w - 1.0);
+    } else {
+      g = getGate(i);
+    }
     if (g.here < 0.5) {
       continue;
     }

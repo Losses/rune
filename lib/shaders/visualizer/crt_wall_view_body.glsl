@@ -871,7 +871,11 @@ int collapsePic(Screen sc, vec2 s, float foot, out PicTap a) {
     return 0;
   }
   vec2 at = vec2(s.x, 0.5 + (s.y - 0.5) / k);
-  a = closing ? PicTap(sc.old_chan, sc.old_seed, at, foot / k) : PicTap(sc.chan, sc.seed, at, foot / k);
+  if (closing) {
+    a = PicTap(sc.old_chan, sc.old_seed, at, foot / k);
+  } else {
+    a = PicTap(sc.chan, sc.seed, at, foot / k);
+  }
   return 1;
 }
 
@@ -927,7 +931,12 @@ Pic screenPicture(Screen sc, vec2 s, float asp, float foot, float stBar, float s
     if (k >= taps) {
       break;
     }
-    PicTap t = (k == 0) ? a : b;
+    PicTap t;
+    if (k == 0) {
+      t = a;
+    } else {
+      t = b;
+    }
     Pic pk = pictureAt(t.chan, t.seed, t.at, asp, t.foot, stBar, stPhosphor, coversCount);
     if (k == 0) {
       first = pk;
@@ -935,7 +944,10 @@ Pic screenPicture(Screen sc, vec2 s, float asp, float foot, float stBar, float s
       second = pk;
     }
   }
-  return (taps == 2) ? picMix(first, second, g) : first;
+  if (taps == 2) {
+    return picMix(first, second, g);
+  }
+  return first;
 }
 
 Pic screenLight(Screen sc, vec2 s0, float asp, float foot, float stBar, float stWay, vec3 stPhosphor, float coversCount) {
