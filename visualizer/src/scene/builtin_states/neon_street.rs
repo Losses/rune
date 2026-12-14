@@ -840,7 +840,7 @@ impl NeonStreetState {
     }
 
     fn to_state_vec(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity(1839);
+        let mut out = Vec::with_capacity(1748);
         // 0..24: scalars + hero
         out.extend_from_slice(&[self.pos.0, self.pos.1, self.pos.2, self.yaw]);
         out.extend_from_slice(&[self.pitch, self.roll, self.lens, self.view]);
@@ -871,19 +871,15 @@ impl NeonStreetState {
         for v in &self.row_people {
             out.extend_from_slice(&[v.0, v.1, v.2, v.3]);
         }
-        // 1384..1839: word_table[91] (c0, c1, c2, c3, len)
+        // 1384..1748: word_table[91] (c0, c1, c2, c3)
         for &code in &WORD_CODES {
             let c0 = code & 0xff;
             let c1 = (code >> 8) & 0xff;
             let c2 = (code >> 16) & 0xff;
             let c3 = (code >> 24) & 0xff;
-            let len = u32::from(c0 != 0xff)
-                + u32::from(c1 != 0xff)
-                + u32::from(c2 != 0xff)
-                + u32::from(c3 != 0xff);
-            out.extend_from_slice(&[c0 as f32, c1 as f32, c2 as f32, c3 as f32, len as f32]);
+            out.extend_from_slice(&[c0 as f32, c1 as f32, c2 as f32, c3 as f32]);
         }
-        debug_assert_eq!(out.len(), 1839);
+        debug_assert_eq!(out.len(), 1748);
         out
     }
 }
@@ -931,7 +927,7 @@ mod tests {
             );
             assert_eq!(
                 step.state.len(),
-                1839,
+                1748,
                 "unexpected neon-street state float count"
             );
             assert!(

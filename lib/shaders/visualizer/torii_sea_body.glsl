@@ -35,14 +35,17 @@ const vec3 LANTERN = vec3(1.0, 0.52, 0.2);
 
 vec4 stRibbon(int idx) { return rvReadStateV4Aligned(260 + idx * 4); }
 vec4 stRibbonZ(int idx) { return rvReadStateV4Aligned(1060 + idx * 4); }
-vec3 stRibbonN(int idx) { return rvReadStateV3(1860.0 + float(idx) * 3.0); }
-vec4 stFlake(int idx) { return rvReadStateV4Aligned(3060 + idx * 4); }
-vec4 stFlakeN(int idx) { return rvReadStateV4Aligned(3860 + idx * 4); }
-vec4 stToriiA(int id) { return rvReadStateV4Aligned(4660 + id * 4); }
-vec4 stToriiB(int id) { return rvReadStateV4Aligned(6196 + id * 4); }
-vec4 stToriiC(int id) { return rvReadStateV4Aligned(7732 + id * 4); }
-vec2 stTileMeta(int k) { return rvReadStateV2(9268.0 + float(k) * 2.0); }
-int stTileItem(float csrOff, int j) { return int(floor(rvReadStateF(10420.0 + csrOff + float(j)) + 0.5)); }
+vec3 stRibbonN(int idx) { return rvReadStateV4Aligned(1860 + idx * 4).xyz; }
+vec4 stFlake(int idx) { return rvReadStateV4Aligned(3460 + idx * 4); }
+vec4 stFlakeN(int idx) { return rvReadStateV4Aligned(4260 + idx * 4); }
+vec4 stToriiA(int id) { return rvReadStateV4Aligned(5060 + id * 4); }
+vec4 stToriiB(int id) { return rvReadStateV4Aligned(6596 + id * 4); }
+vec4 stToriiC(int id) { return rvReadStateV4Aligned(8132 + id * 4); }
+vec2 stTileMeta(int k) {
+  vec4 t = rvReadStateV4Aligned(9668 + (k & ~1) * 2);
+  return ((k & 1) == 0) ? t.xy : t.zw;
+}
+int stTileItem(float csrOff, int j) { return int(floor(rvReadStateF(10820.0 + csrOff + float(j)) + 0.5)); }
 
 // ---- Shared state helpers (state.wgsl) ----
 

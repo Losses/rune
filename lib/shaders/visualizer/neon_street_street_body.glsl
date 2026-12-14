@@ -53,13 +53,15 @@ const float FACE_DOT = 7.0;
 
 float stWordLen(float w) {
   int wi = int(clamp(floor(w + 0.5), 0.0, 90.0));
-  return rvReadStateF(1384.0 + float(wi) * 5.0 + 4.0);
+  vec4 v = rvReadStateV4Aligned(1384 + wi * 4);
+  return dot(step(v, vec4(254.5)), vec4(1.0));
 }
 
 float stWordChar(float w, float ci) {
   int wi = int(clamp(floor(w + 0.5), 0.0, 90.0));
   int cii = int(clamp(floor(ci + 0.5), 0.0, 3.0));
-  return rvReadStateF(1384.0 + float(wi) * 5.0 + float(cii));
+  vec4 v = rvReadStateV4Aligned(1384 + wi * 4);
+  return (cii == 0) ? v.x : ((cii == 1) ? v.y : ((cii == 2) ? v.z : v.w));
 }
 
 float nsIzakayaWord(int i) {

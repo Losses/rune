@@ -422,21 +422,32 @@ impl GrowthState {
         for idx in 0..count {
             let y = first + idx as f32;
             let r_max = self.layer_girth(ctx, y);
-            self.layer_table.extend_from_slice(&[r_max, y, 0.0, 0.0]);
             let fill_val = self.fills[fill_slot(y)];
             let fc = fill_count(fill_val);
+            let thresh = (density * fc).min(1.0);
+            let mut active = [[0.0f32; 4]; 5];
+            let mut active_count = 0usize;
             for k in 0..5 {
                 let id = v3(0.0, y, k as f32);
-                let n = 1.0 + (hash3(id + V3::splat(1.5)).powf(1.4) * 4.0).floor();
-                let room = (r_max / CELL.0 - n * 0.5).max(0.0);
-                let cx = ((hash3(id + V3::splat(3.5)) * 2.0 - 1.0) * room - n * 0.5 + 0.5).floor();
-                let cy = ((hash3(id + V3::splat(4.5)) * 2.0 - 1.0) * room - n * 0.5 + 0.5).floor();
-                let on = if hash3(id + V3::splat(0.5)) <= (density * fc).min(1.0) {
-                    1.0
-                } else {
-                    0.0
-                };
-                self.layer_table.extend_from_slice(&[cx, cy, n, on]);
+                if hash3(id + V3::splat(0.5)) <= thresh {
+                    let n = 1.0 + (hash3(id + V3::splat(1.5)).powf(1.4) * 4.0).floor();
+                    let room = (r_max / CELL.0 - n * 0.5).max(0.0);
+                    let cx =
+                        ((hash3(id + V3::splat(3.5)) * 2.0 - 1.0) * room - n * 0.5 + 0.5).floor();
+                    let cy =
+                        ((hash3(id + V3::splat(4.5)) * 2.0 - 1.0) * room - n * 0.5 + 0.5).floor();
+                    active[active_count] = [cx, cy, n, k as f32];
+                    active_count += 1;
+                }
+            }
+            self.layer_table.extend_from_slice(&[
+                r_max,
+                fc,
+                r_max * 1.4 + 2.0,
+                active_count as f32,
+            ]);
+            for sq in &active {
+                self.layer_table.extend_from_slice(sq);
             }
         }
     }
@@ -670,5 +681,33 @@ mod tests {
             }
         }
         assert!(last_state.iter().any(|&v| v != 0.0));
+
+        // Verify compacted layer table layout: 328 + layer_count * 24.
+        let first_layer = last_state[17];
+        let layer_count = last_state[18].round() as usize;
+        assert_eq!(last_state.len(), 328 + layer_count * 24);
+        for slot in 0..layer_count {
+            let base = 328 + slot * 24;
+            let r_max = last_state[base];
+            let fc = last_state[base + 1];
+            let bound = last_state[base + 2];
+            let active_count = last_state[base + 3].round() as usize;
+            let y = first_layer + slot as f32;
+            let fill_val = last_state[72 + super::fill_slot(y)];
+            assert!((fc - super::fill_count(fill_val)).abs() < 1e-6);
+            assert!((bound - (r_max * 1.4 + 2.0)).abs() < 1e-5);
+            assert!(active_count <= 5);
+            let mut prev_k = -1.0f32;
+            for idx in 0..active_count {
+                let sq = &last_state[base + 4 + idx * 4..base + 4 + (idx + 1) * 4];
+                assert!(sq[2] >= 1.0 && sq[2] <= 5.0);
+                assert!(sq[3] > prev_k && sq[3] <= 4.0);
+                prev_k = sq[3];
+            }
+            for idx in active_count..5 {
+                let sq = &last_state[base + 4 + idx * 4..base + 4 + (idx + 1) * 4];
+                assert_eq!(sq, &[0.0, 0.0, 0.0, 0.0]);
+            }
+        }
     }
 }

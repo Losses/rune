@@ -33,9 +33,9 @@ const float DEEPEST = 0.95;
 const int PLAN_BAYS = 8;
 const int PLAN_BLOCKS = 8;
 const int PLAN_POOLS = 8;
-// crt_wall.rs plan rows: floats per row and per pile.
-const float PLAN_STRIDE = 65.0;
-const float PILE_STRIDE = 11.0;
+// crt_wall.rs plan rows: floats per row and per pile (4-float aligned).
+const int PLAN_STRIDE = 72;
+const int PILE_STRIDE = 12;
 const vec2 POOL_CELL = vec2(3.2, 2.8);
 
 const float LINES = 96.0;
@@ -149,6 +149,8 @@ struct Bay {
   vec2 xB;
   // widest rank of columns 0..4, then the column count
   float w;
+  // precomputed kb * BLOCK + bayLift(b)
+  float y0;
 };
 
 // One-hot column selector. GLES has no dynamic indexing, and a branch chain
@@ -179,7 +181,7 @@ struct Column {
   float push;
 };
 
-Column columnIn(Bay bay, float b, float kb, float x) {
+Column columnIn(Bay bay, float b, float kb, float x, int row) {
   int cnt = bayCount(bay);
   // Boundaries rise with index, so the columns left of x form a prefix and
   // counting them locates the column without a four-step search.
@@ -198,9 +200,13 @@ Column columnIn(Bay bay, float b, float kb, float x) {
   }
   c.j = j;
   c.id = b * 8.0 + float(j) + kb * 1009.0;
-  c.y0 = kb * BLOCK + bayLift(b);
-  float h = cwHash(vec2(c.id, 5.1));
-  c.push = (h > 0.8) ? 0.25 : ((h > 0.45) ? 0.1 : 0.0);
+  c.y0 = bay.y0;
+  if (row < 0) {
+    float h = cwHash(vec2(c.id, 5.1));
+    c.push = (h > 0.8) ? 0.25 : ((h > 0.45) ? 0.1 : 0.0);
+  } else {
+    c.push = 0.0;
+  }
   return c;
 }
 
@@ -210,6 +216,7 @@ struct Pile {
   // models of sets 0..6, then the set count
   float m;
   float plinth;
+  float push;
 };
 
 // One-hot set selector, for the same reason as baySel.
@@ -255,6 +262,11 @@ Set setAt(Column c, Pile pile, float y) {
   if (cnt == 0 || y < pile.yA.x) {
     return s;
   }
+  float end = pileY(pile, cnt);
+  if (y >= end) {
+    s.y0 = end;
+    return s;
+  }
   // Boundaries rise with index, so the sets below y form a prefix and counting
   // them locates the set without a six-step search. Lane L of gA is set L, and
   // lane L of gB is set L + 4; set 0 is the fallback and set 7 is never a step.
@@ -265,11 +277,6 @@ Set setAt(Column c, Pile pile, float y) {
   float y0 = pileY(pile, j);
   float y1 = pileY(pile, j + 1);
   int model = pileModel(pile, j);
-  float end = pileY(pile, cnt);
-  if (y >= end) {
-    s.y0 = end;
-    return s;
-  }
   s.y0 = y0;
   s.y1 = y1;
   s.model = model;
@@ -279,7 +286,7 @@ Set setAt(Column c, Pile pile, float y) {
   float room = c.x1 - c.x0 - SIDE_GAP - m.x;
   float side = floor(cwHash(s.id + 0.71) * 3.0) * 0.5;
   float x = c.x0 + 0.5 * SIDE_GAP + room * side + 0.5 * m.x;
-  float depth = m.z + c.push + 0.08 * cwHash(s.id + 0.93);
+  float depth = m.z + pile.push + 0.08 * cwHash(s.id + 0.93);
   float height = m.y + pile.plinth;
   s.plinth = pile.plinth;
   s.centre = vec3(x, s.y0 + 0.5 * height, -0.5 * depth);
@@ -298,6 +305,11 @@ bool setBoxAt(Column c, Pile pile, float y, float gaps, out vec3 centre, out vec
   if (cnt == 0 || y < pile.yA.x) {
     return false;
   }
+  float end = pileY(pile, cnt);
+  if (y >= end) {
+    sy0 = end;
+    return false;
+  }
   float fc = float(cnt);
   vec4 gA = step(pile.yA, vec4(y)) * step(vec4(1.0, 2.0, 3.0, 4.0), vec4(fc)) * vec4(0.0, 1.0, 1.0, 1.0);
   vec4 gB = step(pile.yB, vec4(y)) * step(vec4(5.0, 6.0, 7.0, 8.0), vec4(fc)) * vec4(1.0, 1.0, 1.0, 0.0);
@@ -305,11 +317,6 @@ bool setBoxAt(Column c, Pile pile, float y, float gaps, out vec3 centre, out vec
   float y0 = pileY(pile, j);
   float y1 = pileY(pile, j + 1);
   int model = pileModel(pile, j);
-  float end = pileY(pile, cnt);
-  if (y >= end) {
-    sy0 = end;
-    return false;
-  }
   sy0 = y0;
   sy1 = y1;
   vec2 id = vec2(c.id, floor(y0 * 7.0));
@@ -320,7 +327,7 @@ bool setBoxAt(Column c, Pile pile, float y, float gaps, out vec3 centre, out vec
   float room = c.x1 - c.x0 - SIDE_GAP - m.x;
   float side = floor(cwHash(id + 0.71) * 3.0) * 0.5;
   float x = c.x0 + 0.5 * SIDE_GAP + room * side + 0.5 * m.x;
-  float depth = m.z + c.push + 0.08 * cwHash(id + 0.93);
+  float depth = m.z + pile.push + 0.08 * cwHash(id + 0.93);
   float height = m.y + pile.plinth;
   centre = vec3(x, y0 + 0.5 * height, -0.5 * depth);
   halfSz = vec3(0.5 * m.x, 0.5 * height, 0.5 * depth);
@@ -343,26 +350,17 @@ Bay plannedBay(float b, float kb, float lift, out int rowOut) {
   rowOut = -1;
   int r = planRow(b, kb, lift);
   if (r >= 0) {
-    float rBase = 676.0 + float(r) * PLAN_STRIDE;
-    vec2 key = rvReadStateV2(rBase);
-    if (abs(key.x - b) < 0.25 && abs(key.y - kb) < 0.25) {
+    int rBase = 676 + r * PLAN_STRIDE;
+    vec4 hdr = rvReadStateV4Aligned(rBase);
+    if (abs(hdr.x - b) < 0.25 && abs(hdr.y - kb) < 0.25) {
       rowOut = r;
       Bay bay;
-      bay.xA = vec4(0.0);
-      bay.xB = vec2(0.0);
-      bay.w = 0.0;
-      // Boundaries 0..5 and the two packed widest words are two vectors back to
-      // back, so they share one call site.
-      for (int gk = 0; gk < 2; gk++) {
-        vec4 v4 = rvReadStateV4(rBase + 2.0 + float(gk) * 4.0);
-        if (gk == 0) {
-          bay.xA = v4;
-        } else {
-          bay.xB = v4.xy;
-          vec2 w = floor(v4.zw + 0.5);
-          bay.w = w.x + 32768.0 * w.y;
-        }
-      }
+      bay.xA = rvReadStateV4Aligned(rBase + 4);
+      vec4 v8 = rvReadStateV4Aligned(rBase + 8);
+      bay.xB = v8.xy;
+      vec2 w = floor(v8.zw + 0.5);
+      bay.w = w.x + 32768.0 * w.y;
+      bay.y0 = hdr.z;
       return bay;
     }
   }
@@ -375,6 +373,7 @@ Bay plannedBay(float b, float kb, float lift, out int rowOut) {
   empty.xA = vec4(b * BAY, e1, e1, e1);
   empty.xB = vec2(e1, e1);
   empty.w = 0.0;
+  empty.y0 = kb * BLOCK + lift;
   return empty;
 }
 
@@ -384,25 +383,19 @@ Pile plannedPile(int row, Column c) {
   p.yB = vec4(0.0);
   p.m = 0.0;
   p.plinth = 0.0;
+  p.push = c.push;
   if (row < 0) {
     return p;
   }
-  float pBase = 676.0 + float(row) * PLAN_STRIDE + 10.0 + float(c.j) * PILE_STRIDE;
-  // The pile's two boundary words are consecutive vec4 reads, followed by its
-  // 3-float model/plinth tail (PILE_STRIDE = 11).
-  for (int gk = 0; gk < 2; gk++) {
-    vec4 v4 = rvReadStateV4(pBase + float(gk) * 4.0);
-    if (gk == 0) {
-      p.yA = v4;
-    } else {
-      p.yB = v4;
-    }
-  }
-  // Models 0..3, then 4..6 with the set count, three bits each, then plinth.
-  vec3 tail = rvReadStateV3(pBase + 8.0);
+  int pBase = 676 + row * PLAN_STRIDE + 12 + c.j * PILE_STRIDE;
+  p.yA = rvReadStateV4Aligned(pBase);
+  p.yB = rvReadStateV4Aligned(pBase + 4);
+  // Models 0..3, then 4..6 with the set count, three bits each, then plinth and push.
+  vec4 tail = rvReadStateV4Aligned(pBase + 8);
   vec2 m = floor(tail.xy + 0.5);
   p.m = m.x + 4096.0 * m.y;
   p.plinth = tail.z;
+  p.push = tail.w;
   return p;
 }
 
@@ -412,16 +405,15 @@ Set setFromPlan(float x, float y, out vec4 slotOut) {
   float kb = floor((y - lift) / BLOCK);
   int row = -1;
   Bay bay = plannedBay(b, kb, lift, row);
-  Column c = columnIn(bay, b, kb, x);
+  Column c = columnIn(bay, b, kb, x, row);
   Set s = setAt(c, plannedPile(row, c), y);
   slotOut = vec4(c.x0, c.x1, s.y0, s.y1);
   return s;
 }
 
-vec4 boxHit(vec3 ro, vec3 rd, vec3 c, vec3 s) {
-  vec3 m = 1.0 / rd;
-  vec3 n = m * (ro - c);
-  vec3 k = abs(m) * s;
+vec4 boxHitInv(vec3 ro, vec3 rd, vec3 invRd, vec3 c, vec3 s) {
+  vec3 n = invRd * (ro - c);
+  vec3 k = abs(invRd) * s;
   vec3 t1 = -n - k;
   vec3 t2 = -n + k;
   float nearT = max(max(t1.x, t1.y), t1.z);
@@ -454,8 +446,9 @@ TraceHit traceWith(vec3 d0, int steps, float start) {
     abs(d0.y) < 1e-6 ? 1e-6 : d0.y,
     abs(d0.z) < 1e-6 ? 1e-6 : d0.z
   );
-  float ta = (-DEEPEST - o.z) / d.z;
-  float tb = -o.z / d.z;
+  vec3 invD = 1.0 / d;
+  float ta = (-DEEPEST - o.z) * invD.z;
+  float tb = -o.z * invD.z;
   float t = max(max(min(ta, tb), 0.0), start);
   float tEnd = max(ta, tb);
   if (tEnd <= 0.0) {
@@ -467,8 +460,6 @@ TraceHit traceWith(vec3 d0, int steps, float start) {
     return miss;
   }
   float gaps = rvReadParam(15.0);
-  float invDx = 1.0 / d.x;
-  float invDy = 1.0 / d.y;
   for (int k = 0; k < 24; k++) {
     if (k >= steps || t >= tEnd) {
       break;
@@ -479,25 +470,27 @@ TraceHit traceWith(vec3 d0, int steps, float start) {
     float kb = floor((pxy.y - lift) / BLOCK);
     int row;
     Bay bay = plannedBay(b, kb, lift, row);
-    Column col = columnIn(bay, b, kb, pxy.x);
-    Pile pile = plannedPile(row, col);
-    vec3 centre;
-    vec3 halfSz;
-    float sy0;
-    float sy1;
-    if (setBoxAt(col, pile, pxy.y, gaps, centre, halfSz, sy0, sy1)) {
-      vec4 h = boxHit(o, d, centre, halfSz);
-      if (h.x < 1e8) {
-        TraceHit hit;
-        hit.t = h.x;
-        hit.n = h.yzw;
-        hit.kind = 1;
-        hit.cellP = pxy;
-        return hit;
+    Column col = columnIn(bay, b, kb, pxy.x, row);
+    float sy0 = col.y0;
+    float sy1 = col.y0 + BLOCK;
+    if (row >= 0) {
+      Pile pile = plannedPile(row, col);
+      vec3 centre;
+      vec3 halfSz;
+      if (setBoxAt(col, pile, pxy.y, gaps, centre, halfSz, sy0, sy1)) {
+        vec4 h = boxHitInv(o, d, invD, centre, halfSz);
+        if (h.x < 1e8) {
+          TraceHit hit;
+          hit.t = h.x;
+          hit.n = h.yzw;
+          hit.kind = 1;
+          hit.cellP = pxy;
+          return hit;
+        }
       }
     }
-    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) * invDx;
-    float ty = ((d.y > 0.0 ? sy1 : sy0) - o.y) * invDy;
+    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) * invD.x;
+    float ty = ((d.y > 0.0 ? sy1 : sy0) - o.y) * invD.y;
     t = max(min(tx, ty), t + 1e-4);
   }
   TraceHit res;
@@ -512,10 +505,9 @@ TraceHit traceWith(vec3 d0, int steps, float start) {
   return res;
 }
 
-bool boxHits(vec3 ro, vec3 rd, vec3 c, vec3 s) {
-  vec3 m = 1.0 / rd;
-  vec3 n = m * (ro - c);
-  vec3 k = abs(m) * s;
+bool boxHitsInv(vec3 ro, vec3 invRd, vec3 c, vec3 s) {
+  vec3 n = invRd * (ro - c);
+  vec3 k = abs(invRd) * s;
   vec3 t1 = -n - k;
   vec3 t2 = -n + k;
   float nearT = max(max(t1.x, t1.y), t1.z);
@@ -532,16 +524,15 @@ bool traceShadow(vec3 o, vec3 d0, int steps, float start) {
     abs(d0.y) < 1e-6 ? 1e-6 : d0.y,
     abs(d0.z) < 1e-6 ? 1e-6 : d0.z
   );
-  float ta = (-DEEPEST - o.z) / d.z;
-  float tb = -o.z / d.z;
+  vec3 invD = 1.0 / d;
+  float ta = (-DEEPEST - o.z) * invD.z;
+  float tb = -o.z * invD.z;
   float t = max(max(min(ta, tb), 0.0), start);
   float tEnd = max(ta, tb);
   if (tEnd <= 0.0) {
     return false;
   }
   float gaps = rvReadParam(15.0);
-  float invDx = 1.0 / d.x;
-  float invDy = 1.0 / d.y;
   for (int k = 0; k < 10; k++) {
     if (k >= steps || t >= tEnd) {
       break;
@@ -552,17 +543,19 @@ bool traceShadow(vec3 o, vec3 d0, int steps, float start) {
     float kb = floor((pxy.y - lift) / BLOCK);
     int row;
     Bay bay = plannedBay(b, kb, lift, row);
-    Column col = columnIn(bay, b, kb, pxy.x);
-    Pile pile = plannedPile(row, col);
-    vec3 centre;
-    vec3 halfSz;
-    float sy0;
-    float sy1;
-    if (setBoxAt(col, pile, pxy.y, gaps, centre, halfSz, sy0, sy1) && boxHits(o, d, centre, halfSz)) {
-      return true;
+    Column col = columnIn(bay, b, kb, pxy.x, row);
+    float sy0 = col.y0;
+    float sy1 = col.y0 + BLOCK;
+    if (row >= 0) {
+      Pile pile = plannedPile(row, col);
+      vec3 centre;
+      vec3 halfSz;
+      if (setBoxAt(col, pile, pxy.y, gaps, centre, halfSz, sy0, sy1) && boxHitsInv(o, invD, centre, halfSz)) {
+        return true;
+      }
     }
-    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) * invDx;
-    float ty = ((d.y > 0.0 ? sy1 : sy0) - o.y) * invDy;
+    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) * invD.x;
+    float ty = ((d.y > 0.0 ? sy1 : sy0) - o.y) * invD.y;
     t = max(min(tx, ty), t + 1e-4);
   }
   return false;
@@ -1206,6 +1199,10 @@ float samplePool(vec3 p) {
   // does: reading nine pools was about a fifth of the frame on the Mali-G52.
   return 1.0;
 #else
+  float poolsP = rvReadParam(24.0);
+  if (poolsP <= 0.0) {
+    return 1.0;
+  }
   vec2 base = floor(p.xy / POOL_CELL);
   float sum = 0.0;
   for (int ji = -1; ji <= 1; ji++) {
@@ -1215,7 +1212,7 @@ float samplePool(vec3 p) {
       sum += c.z * exp(-dot(d, d) / 1.8);
     }
   }
-  return mix(1.0, 0.45 + 0.7 * min(sum, 1.2), rvReadParam(24.0));
+  return mix(1.0, 0.45 + 0.7 * min(sum, 1.2), poolsP);
 #endif
 }
 

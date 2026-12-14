@@ -51,14 +51,18 @@ vec4 rvFetchStateTexel(int t) {
   return texelFetch(uState, ivec2(t & 63, 1 + (t >> 6)), 0);
 }
 
+float rvSelect4(vec4 v, int c) {
+  return (c == 0) ? v.x : ((c == 1) ? v.y : ((c == 2) ? v.z : v.w));
+}
+
 float rvReadRow0F(int col) {
   vec4 v = texelFetch(uState, ivec2(col >> 2, 0), 0);
-  return v[col & 3];
+  return rvSelect4(v, col & 3);
 }
 
 float rvReadStateF(float idx) {
   int k = int(floor(idx + 0.001));
-  return rvFetchStateTexel(k >> 2)[k & 3];
+  return rvSelect4(rvFetchStateTexel(k >> 2), k & 3);
 }
 
 vec2 rvReadStateV2(float idx) {

@@ -1378,7 +1378,7 @@ impl ToriiSeaState {
     }
 
     fn to_state_vec(&self) -> Vec<f32> {
-        let base_len = 10_420;
+        let base_len = 10_820;
         let raw_csr_len: usize = self.tile_n.iter().map(|&n| n as usize).sum();
         let csr_budget = MAX_STATE_FLOATS.saturating_sub(base_len);
         let mut out = Vec::with_capacity(base_len + raw_csr_len.min(csr_budget));
@@ -1417,32 +1417,32 @@ impl ToriiSeaState {
         for z in &self.ribbon_z {
             out.extend_from_slice(&[z.0, z.1, z.2, z.3]);
         }
-        // 1860..3060: ribbon_n[400] (vec3 xyz)
+        // 1860..3460: ribbon_n[400] (vec4 xyz0)
         for n in &self.ribbon_n {
-            out.extend_from_slice(&[n.0, n.1, n.2]);
+            out.extend_from_slice(&[n.0, n.1, n.2, n.3]);
         }
-        // 3060..3860: flake[200]
+        // 3460..4260: flake[200]
         for f in &self.flake {
             out.extend_from_slice(&[f.0, f.1, f.2, f.3]);
         }
-        // 3860..4660: flake_n[200]
+        // 4260..5060: flake_n[200]
         for f in &self.flake_n {
             out.extend_from_slice(&[f.0, f.1, f.2, f.3]);
         }
-        // 4660..6196: torii_a[384]
+        // 5060..6596: torii_a[384]
         for a in &self.torii_a {
             out.extend_from_slice(&[a.0, a.1, a.2, a.3]);
         }
-        // 6196..7732: torii_b[384]
+        // 6596..8132: torii_b[384]
         for b in &self.torii_b {
             out.extend_from_slice(&[b.0, b.1, b.2, b.3]);
         }
-        // 7732..9268: torii_c[384]
+        // 8132..9668: torii_c[384]
         for c in &self.torii_c {
             out.extend_from_slice(&[c.0, c.1, c.2, c.3]);
         }
 
-        // 9268..10420: tile_meta[576] = (csr_offset, count), capped to MAX_STATE_FLOATS
+        // 9668..10820: tile_meta[576] = (csr_offset, count), capped to MAX_STATE_FLOATS
         let mut cursor = 0usize;
         let mut capped_counts = [0usize; TILES];
         for (k, &cnt_u32) in self.tile_n.iter().enumerate() {
@@ -1455,7 +1455,7 @@ impl ToriiSeaState {
         }
         debug_assert_eq!(out.len(), base_len);
 
-        // 10420..: CSR tile_ids
+        // 10820..: CSR tile_ids
         for (k, &cnt) in capped_counts.iter().enumerate() {
             let row_start = k * LIST;
             for j in 0..cnt {
@@ -1766,7 +1766,7 @@ mod tests {
             assert!(listed < 72, "frame {f} lists {listed} gates");
             for n in 0..listed {
                 // torii_c[n].w: the gate's number, or -1 - j for stray j.
-                let slot = s[7732 + 4 * n + 3];
+                let slot = s[8132 + 4 * n + 3];
                 assert!(slot >= 0.0, "frame {f}: T0 lists stray {slot}");
                 let number = slot as i64;
                 assert_eq!(
@@ -1813,7 +1813,7 @@ mod tests {
                 "unexpected torii-sea param float count"
             );
             assert!(
-                step.state.len() >= 10_380 && step.state.len() <= 64_512,
+                step.state.len() >= 10_820 && step.state.len() <= 64_512,
                 "frame {i} state len out of range: {}",
                 step.state.len()
             );

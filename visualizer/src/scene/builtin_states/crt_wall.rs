@@ -40,10 +40,10 @@ const STACK_GAP: f32 = 0.012;
 const PLAN_BAYS: usize = 8;
 const PLAN_BLOCKS: usize = 8;
 const PLAN_ROWS: usize = 64;
-/// Floats per pile in a plan row: y[8], two floats of packed models, plinth.
-const PILE_STRIDE: usize = 11;
-/// Floats per plan row: key, x[6], packed widths, count, five piles.
-const PLAN_STRIDE: usize = 10 + 5 * PILE_STRIDE;
+/// Floats per pile in a plan row: y[8], two floats of packed models, plinth, push.
+const PILE_STRIDE: usize = 12;
+/// Floats per plan row: 12-float bay header (key, y0, pad, x[6], packed widths, count), five piles.
+const PLAN_STRIDE: usize = 12 + 5 * PILE_STRIDE;
 const PLAN_POOLS: usize = 8;
 const POOL_CELL: V2 = V2(3.2, 2.8);
 const SCOPE_POINTS: usize = 96;
@@ -893,40 +893,40 @@ impl CrtWallState {
             out.push(0.5 * (s.0 + s.1) * self.gain);
         }
 
-        // 676..4836: plan_rows[64] (stride 65). A row is the bay's key (b, kb),
-        // its x[6], its five widest ranks three bits each, its column count,
-        // then five columns of y[8], models 0..3, models 4..6 with the set
-        // count (three bits each), and plinth. The small whole numbers share
-        // floats so the shader's walk reads fewer texels; each stays below
-        // 2^15, which Float24 holds exactly.
+        // 676..5284: plan_rows[64] (stride 72, 4-float aligned). Each row starts
+        // with a 12-float (3x vec4) bay header: [b, kb, kb*BLOCK_H + bay_lift(b), 0.0],
+        // x[0..4], [x[4], x[5], widest_bits, count]. Then five 12-float (3x vec4)
+        // piles: y[0..4], y[4..8], [models 0..3, models 4..6 + count, plinth, push].
+        // The small whole numbers share floats so the shader's walk reads fewer
+        // texels; each stays below 2^15, which Float24 holds exactly.
         for row in 0..PLAN_ROWS {
             let b = corner.0 + (row % PLAN_BAYS) as f32;
-            let kb = ((corner.1 - bay_lift(b)) / BLOCK_H).floor() - (PLAN_BLOCKS / 2) as f32
+            let lift = bay_lift(b);
+            let kb = ((corner.1 - lift) / BLOCK_H).floor() - (PLAN_BLOCKS / 2) as f32
                 + (row / PLAN_BAYS) as f32;
             let bay = bay_of(b, kb);
 
-            out.push(b);
-            out.push(kb);
-            for &bx in &bay.x {
-                out.push(bx);
-            }
-            out.push(three_bits(&bay.widest));
-            out.push(bay.count as f32);
+            out.extend_from_slice(&[b, kb, kb * BLOCK_H + lift, 0.0]);
+            out.extend_from_slice(&bay.x[0..4]);
+            out.extend_from_slice(&[
+                bay.x[4],
+                bay.x[5],
+                three_bits(&bay.widest),
+                bay.count as f32,
+            ]);
 
             for j in 0..5usize {
                 if j < bay.count {
-                    let pile = pile_of(&column_j(&bay, b, kb, j));
-                    for &py in &pile.y {
-                        out.push(py);
-                    }
-                    out.push(three_bits(&pile.model[..4]));
-                    out.push(three_bits(&[
-                        pile.model[4],
-                        pile.model[5],
-                        pile.model[6],
-                        pile.count,
-                    ]));
-                    out.push(pile.plinth);
+                    let col = column_j(&bay, b, kb, j);
+                    let pile = pile_of(&col);
+                    out.extend_from_slice(&pile.y[0..4]);
+                    out.extend_from_slice(&pile.y[4..8]);
+                    out.extend_from_slice(&[
+                        three_bits(&pile.model[..4]),
+                        three_bits(&[pile.model[4], pile.model[5], pile.model[6], pile.count]),
+                        pile.plinth,
+                        col.push,
+                    ]);
                 } else {
                     out.extend_from_slice(&[0.0; PILE_STRIDE]);
                 }
@@ -988,7 +988,7 @@ mod tests {
             );
             assert_eq!(
                 step.state.len(),
-                4836,
+                5284,
                 "unexpected crt-wall state float count"
             );
             assert!(

@@ -121,44 +121,33 @@ int grTableSlot(float y) {
   return s;
 }
 
-float grTableGirth(int slot, float y) {
+vec4 grTableHeader(int slot, float y) {
+  if (slot >= 0) {
+    return rvReadStateV4Aligned(328 + slot * 24);
+  }
 #ifdef RV_LITE
-  if (slot < 0) {
-    return 0.0;
-  }
-  return rvReadStateF(328.0 + float(slot) * 24.0);
+  return vec4(0.0, grFillCount(grLayerFill(y)), 2.0, 0.0);
 #else
-  if (slot < 0) {
-    return grGirthAt((y + 0.5) * CELL.y);
-  }
-  return rvReadStateF(328.0 + float(slot) * 24.0);
+  float rMax = grGirthAt((y + 0.5) * CELL.y);
+  return vec4(rMax, grFillCount(grLayerFill(y)), rMax * 1.4 + 2.0, 5.0);
 #endif
 }
 
-// Square k (0..4) of layer y: from the table when the layer is in it, else
-// worked out as the table would have it. Squares are read one at a time where
-// they are tested, so a step of the trace never holds all five.
-vec4 grTableSquare(int slot, float y, int k, float rMax) {
-#ifdef RV_LITE
-  if (slot < 0) {
-    return vec4(0.0);
-  }
-  return rvReadStateV4Aligned(328 + slot * 24 + 4 + k * 4);
-#else
-  if (slot < 0) {
-    return grSquareFn(y, float(k), rMax);
-  }
-  return rvReadStateV4Aligned(328 + slot * 24 + 4 + k * 4);
-#endif
+float grTableGirth(int slot, float y) {
+  return grTableHeader(slot, y).x;
 }
 
 float grKeptFrom() {
   return min(grCamPos().y - rvReadParam(17.0), grTop() - max(4.0, grDeep()));
 }
 
-bool grInSquare(vec2 c, vec4 sq) {
+bool grInActiveSquare(vec2 c, vec4 sq) {
   vec2 rel = c - sq.xy;
-  return sq.w > 0.5 && rel.x >= 0.0 && rel.y >= 0.0 && rel.x < sq.z && rel.y < sq.z;
+  return rel.x >= 0.0 && rel.y >= 0.0 && rel.x < sq.z && rel.y < sq.z;
+}
+
+bool grInSquare(vec2 c, vec4 sq) {
+  return sq.w > 0.5 && grInActiveSquare(c, sq);
 }
 
 float grTier(float h, vec3 sizes) {
@@ -167,7 +156,7 @@ float grTier(float h, vec3 sizes) {
   return sizes.x;
 }
 
-Plate grPlateAtRest(vec3 c, int slot, float rMax) {
+Plate grPlateAtRest(vec3 c, int slot, vec4 layerHdr) {
   Plate p;
   p.on = 0.0;
   p.centre = vec3(0.0);
@@ -177,24 +166,42 @@ Plate grPlateAtRest(vec3 c, int slot, float rMax) {
   p.key = vec3(0.0);
   p.shade = 0.0;
 
+  float rMax = layerHdr.x;
   vec3 mid = (c + 0.5) * CELL;
   float ring = max(abs(mid.x), abs(mid.z));
   float pCore = rvReadParam(15.0);
-  if (ring > rMax * 1.4 + 2.0 || (ring < pCore && rMax > pCore * 3.0)) {
+  if (ring > layerHdr.z || (ring < pCore && rMax > pCore * 3.0)) {
     return p;
   }
 
   // The first of the layer's squares that holds the cell.
   float slab = -1.0;
   vec4 sq = vec4(0.0);
-  for (int k = 0; k < 5; k++) {
-    vec4 square = grTableSquare(slot, c.y, k, rMax);
-    if (grInSquare(c.xz, square)) {
-      slab = float(k);
-      sq = square;
-      break;
+  if (slot >= 0) {
+    int activeCount = int(layerHdr.w + 0.5);
+    int rowBase = 328 + slot * 24 + 4;
+    for (int idx = 0; idx < 5; idx++) {
+      if (idx >= activeCount) break;
+      vec4 square = rvReadStateV4Aligned(rowBase + idx * 4);
+      if (grInActiveSquare(c.xz, square)) {
+        slab = square.w;
+        sq = square;
+        break;
+      }
     }
   }
+#ifndef RV_LITE
+  else {
+    for (int k = 0; k < 5; k++) {
+      vec4 square = grSquareFn(c.y, float(k), rMax);
+      if (grInSquare(c.xz, square)) {
+        slab = float(k);
+        sq = square;
+        break;
+      }
+    }
+  }
+#endif
 
   vec3 halfSz;
   vec3 centre = mid;
@@ -209,7 +216,7 @@ Plate grPlateAtRest(vec3 c, int slot, float rMax) {
     float pScatter = rvReadParam(9.0);
     float pLoose = rvReadParam(14.0);
     float h = grHash3(c);
-    bool inside = ring < rMax && h < pScatter * grFillCount(grLayerFill(c.y));
+    bool inside = ring < rMax && h < pScatter * layerHdr.y;
     bool loose = ring >= rMax && h > 1.0 - pLoose * 0.04;
     if (!inside && !loose) {
       return p;
@@ -249,7 +256,7 @@ vec2 grWayOut(vec3 c) {
   return (abs(mid.y) > abs(mid.x)) ? vec2(0.0, sign(mid.y)) : vec2(sign(mid.x), 0.0);
 }
 
-PlateBox grPlateBox(vec3 c, int slot, float rMax) {
+PlateBox grPlateBox(vec3 c, int slot, vec4 layerHdr) {
   PlateBox p;
   p.on = 0.0;
   p.centre = vec3(0.0);
@@ -260,19 +267,23 @@ PlateBox grPlateBox(vec3 c, int slot, float rMax) {
   if (grTopTo() < due) {
     return p;
   }
+  float rMax = layerHdr.x;
   float ring = max(abs(mid.x), abs(mid.z));
   float pCore = rvReadParam(15.0);
-  if (ring > rMax * 1.4 + 2.0 || (ring < pCore && rMax > pCore * 3.0)) {
+  if (ring > layerHdr.z || (ring < pCore && rMax > pCore * 3.0)) {
     return p;
   }
 
   // The first of the layer's squares that holds the cell.
   float slab = -1.0;
   if (slot >= 0) {
+    int activeCount = int(layerHdr.w + 0.5);
     int rowBase = 328 + slot * 24 + 4;
-    for (int k = 0; k < 5; k++) {
-      if (grInSquare(c.xz, rvReadStateV4Aligned(rowBase + k * 4))) {
-        slab = float(k);
+    for (int idx = 0; idx < 5; idx++) {
+      if (idx >= activeCount) break;
+      vec4 sq = rvReadStateV4Aligned(rowBase + idx * 4);
+      if (grInActiveSquare(c.xz, sq)) {
+        slab = sq.w;
         break;
       }
     }
@@ -297,7 +308,7 @@ PlateBox grPlateBox(vec3 c, int slot, float rMax) {
     float pScatter = rvReadParam(9.0);
     float pLoose = rvReadParam(14.0);
     float h = grHash3(c);
-    bool inside = ring < rMax && h < pScatter * grFillCount(grLayerFill(c.y));
+    bool inside = ring < rMax && h < pScatter * layerHdr.y;
     bool loose = ring >= rMax && h > 1.0 - pLoose * 0.04;
     if (!inside && !loose) {
       return p;
@@ -327,7 +338,7 @@ PlateBox grPlateBox(vec3 c, int slot, float rMax) {
   return p;
 }
 
-Plate grPlate(vec3 c, int slot, float rMax) {
+Plate grPlate(vec3 c, int slot, vec4 layerHdr) {
   vec3 mid = (c + 0.5) * CELL;
   float due = grAppearsAt(mid);
   Plate p;
@@ -341,7 +352,7 @@ Plate grPlate(vec3 c, int slot, float rMax) {
   if (grTopTo() < due) {
     return p;
   }
-  p = grPlateAtRest(c, slot, rMax);
+  p = grPlateAtRest(c, slot, layerHdr);
   if (p.on < 0.5) {
     return p;
   }
@@ -357,6 +368,20 @@ Plate grPlate(vec3 c, int slot, float rMax) {
     p.wholeC += shift;
   }
   return p;
+}
+
+Plate grPlate(vec3 c, int slot, float rMax) {
+  vec4 layerHdr;
+  if (slot >= 0) {
+    layerHdr = grTableHeader(slot, c.y);
+  } else {
+#ifdef RV_LITE
+    layerHdr = vec4(0.0, grFillCount(grLayerFill(c.y)), 2.0, 0.0);
+#else
+    layerHdr = vec4(rMax, grFillCount(grLayerFill(c.y)), rMax * 1.4 + 2.0, 5.0);
+#endif
+  }
+  return grPlate(c, slot, layerHdr);
 }
 
 bool grArriving(vec3 c) {
@@ -463,8 +488,8 @@ Hit grTrace(vec3 o, vec3 d0, int steps) {
     vec3 here = (cell + 0.5) * CELL;
     if (grTopTo() >= grAppearsAt(here)) {
       int slot = grTableSlot(cell.y);
-      float rMax = grTableGirth(slot, cell.y);
-      if (max(abs(here.x), abs(here.z)) - CELL.x - 0.01 <= rMax * 1.4 + 2.0) {
+      vec4 layerHdr = grTableHeader(slot, cell.y);
+      if (max(abs(here.x), abs(here.z)) - CELL.x - 0.01 <= layerHdr.z) {
         int others = grArriving(cell) ? 1 : 0;
         float stepBack = 0.0;
         for (int j = 0; j < 2; j++) {
@@ -479,7 +504,7 @@ Hit grTrace(vec3 o, vec3 d0, int steps) {
               cell.z -= back.y;
             }
           }
-          PlateBox pl = grPlateBox(cell, slot, rMax);
+          PlateBox pl = grPlateBox(cell, slot, layerHdr);
           if (pl.on > 0.5) {
             vec2 b = grBoxHitInv(o, invD, pl.centre, pl.halfSz);
             if (b.x < hit.t) {

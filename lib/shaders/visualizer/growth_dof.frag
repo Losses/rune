@@ -47,7 +47,8 @@ void main() {
       float weight = 1.0;
       int taps = (quality >= 1.0) ? 24 : ((quality >= 0.75) ? 16 : ((quality >= 0.5) ? 12 : 8));
       float invTaps = 1.0 / float(taps);
-      vec2 turn = vec2(cos(2.39996), sin(2.39996));
+      const vec2 TURN = vec2(-0.7373667, 0.6754927);
+      float ownHalf = own * 0.5;
       vec2 dir = vec2(1.0, 0.0);
 
       for (int i = 0; i < 24; i++) {
@@ -56,10 +57,10 @@ void main() {
         vec2 at = sat2(uv + dir * r * invSize);
         vec3 sCol = rvDecodeHdr(textureLod(uLit, at, 0.0));
         float sDepth = decodeDepth(textureLod(uDepth, at, 0.0));
-        float w = smoothstep(r - 1.5, r, max(blurOf(sDepth, focus, pDof), own * 0.5));
+        float w = smoothstep(r - 1.5, r, max(blurOf(sDepth, focus, pDof), ownHalf));
         sum += sCol * w;
         weight += w;
-        dir = vec2(dir.x * turn.x - dir.y * turn.y, dir.x * turn.y + dir.y * turn.x);
+        dir = vec2(dir.x * TURN.x - dir.y * TURN.y, dir.x * TURN.y + dir.y * TURN.x);
       }
       result = sum / weight;
     }
