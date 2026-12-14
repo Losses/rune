@@ -600,6 +600,38 @@ impl SemanticToneClapProjector {
         Ok(())
     }
 
+    /// Verify `sae_bytes` against `paired_sae_sha256` if the sibling `.meta.json` sidecar
+    /// declares that field.
+    ///
+    /// Returns `Ok(true)` when `paired_sae_sha256` is present and matches `sae_bytes`,
+    /// `Ok(false)` when the sidecar omits `paired_sae_sha256` (or sets it to `null`),
+    /// and `Err(SaeError)` if the sidecar cannot be read/parsed, if `paired_sae_sha256` is
+    /// malformed, or if its digest does not match `sae_bytes`.
+    pub fn verify_optional_paired_sae_bytes<P: AsRef<Path>>(
+        projector_bin_path: P,
+        sae_bytes: &[u8],
+    ) -> Result<bool, SaeError> {
+        let meta_path = meta_path_for(projector_bin_path.as_ref());
+        let meta_text = fs::read_to_string(&meta_path).map_err(|e| {
+            SaeError::Io(format!(
+                "Failed to read sidecar metadata '{}': {e}",
+                meta_path.display()
+            ))
+        })?;
+        let Some(expected_sha) = parse_optional_meta_sha256_field(&meta_text, "paired_sae_sha256")?
+        else {
+            return Ok(false);
+        };
+        let actual_sha = sha256_hex(sae_bytes);
+        if !expected_sha.eq_ignore_ascii_case(&actual_sha) {
+            return Err(SaeError::ChecksumMismatch {
+                expected: expected_sha,
+                actual: actual_sha,
+            });
+        }
+        Ok(true)
+    }
+
     /// Parse a `RNPJ0001` binary artifact from memory.
     pub fn from_bytes(bytes: &[u8], expected_sha256: Option<&str>) -> Result<Self, SaeError> {
         let actual_sha = sha256_hex(bytes);
@@ -1487,7 +1519,10 @@ fn meta_path_for(bin_path: &Path) -> PathBuf {
     }
 }
 
-fn parse_meta_sha256_field(meta_text: &str, field: &str) -> Result<String, SaeError> {
+fn parse_optional_meta_sha256_field(
+    meta_text: &str,
+    field: &str,
+) -> Result<Option<String>, SaeError> {
     let root = parse_json_value(meta_text)?;
     let obj = match root {
         JsonValue::Object(map) => map,
@@ -1498,10 +1533,11 @@ fn parse_meta_sha256_field(meta_text: &str, field: &str) -> Result<String, SaeEr
         }
     };
     let sha = match obj.get(field) {
+        None | Some(JsonValue::Null) => return Ok(None),
         Some(JsonValue::Str(s)) => s,
         _ => {
             return Err(SaeError::InvalidFormat(format!(
-                "Sidecar .meta.json is missing a string '{field}' field"
+                "Sidecar .meta.json has non-string '{field}' field"
             )));
         }
     };
@@ -1510,7 +1546,15 @@ fn parse_meta_sha256_field(meta_text: &str, field: &str) -> Result<String, SaeEr
             "Sidecar .meta.json contains invalid '{field}' digest: '{sha}'"
         )));
     }
-    Ok(sha.to_ascii_lowercase())
+    Ok(Some(sha.to_ascii_lowercase()))
+}
+
+fn parse_meta_sha256_field(meta_text: &str, field: &str) -> Result<String, SaeError> {
+    parse_optional_meta_sha256_field(meta_text, field)?.ok_or_else(|| {
+        SaeError::InvalidFormat(format!(
+            "Sidecar .meta.json is missing a string '{field}' field"
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------

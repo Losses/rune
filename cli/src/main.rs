@@ -716,6 +716,16 @@ fn run_sae_steer(
         if let Some(proj_path) = projector_path {
             let proj = SemanticToneClapProjector::load_from_file(proj_path, true)
                 .map_err(|e| anyhow::anyhow!("Failed to load RNPJ0001 projector: {e}"))?;
+            // Enforce paired_sae_sha256 whenever the projector's sibling .meta.json declares it,
+            // while allowing standalone/custom projectors without a paired_sae_sha256 field.
+            SemanticToneClapProjector::verify_optional_paired_sae_bytes(proj_path, &sae_bytes)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Projector '{}' paired_sae_sha256 verification failed against SAE '{}': {e}",
+                    proj_path.display(),
+                    sae_path.display()
+                )
+            })?;
             if proj.output_dim() != model.act_size() {
                 anyhow::bail!(
                     "Projector output_dim {} does not match SAE act_size {}",
@@ -883,6 +893,15 @@ mod tests {
     }
 
     fn write_synthetic_projector(bin_path: &Path, input_dim: usize, output_dim: usize) {
+        write_synthetic_projector_with_paired_sae(bin_path, input_dim, output_dim, None);
+    }
+
+    fn write_synthetic_projector_with_paired_sae(
+        bin_path: &Path,
+        input_dim: usize,
+        output_dim: usize,
+        paired_sae_sha256: Option<&str>,
+    ) {
         let mut buf = Vec::new();
         buf.extend_from_slice(PROJECTOR_MAGIC);
         buf.extend_from_slice(&PROJECTOR_SCHEMA_VERSION.to_le_bytes());
@@ -924,7 +943,11 @@ mod tests {
         let sha = sha256_hex(&buf);
         fs::write(bin_path, &buf).unwrap();
         let meta_path = bin_path.with_extension("meta.json");
-        fs::write(&meta_path, format!(r#"{{"sha256":"{sha}"}}"#)).unwrap();
+        let meta_json = match paired_sae_sha256 {
+            Some(paired) => format!(r#"{{"sha256":"{sha}","paired_sae_sha256":"{paired}"}}"#),
+            None => format!(r#"{{"sha256":"{sha}"}}"#),
+        };
+        fs::write(&meta_path, meta_json).unwrap();
     }
 
     #[test]
@@ -1149,5 +1172,62 @@ mod tests {
         )
         .expect_err("mismatched namespace must return an error");
         assert!(err_ns.to_string().contains("mood:game"));
+    }
+
+    #[test]
+    fn sae_steer_rejects_mismatched_paired_sae_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let sae_a_path = dir.path().join("sae_a.safetensors");
+        let sae_b_path = dir.path().join("sae_b.safetensors");
+        let proj_path = dir.path().join("proj.bin");
+        // Both SAEs are valid 512-D models with matching output_dim, but distinct bytes/digests.
+        write_synthetic_sae_safetensors(&sae_a_path, 512, 8, 0.05);
+        write_synthetic_sae_safetensors(&sae_b_path, 512, 8, 0.15);
+        let sae_a_sha = sha256_hex(&fs::read(&sae_a_path).unwrap());
+        write_synthetic_projector_with_paired_sae(&proj_path, 8, 512, Some(&sae_a_sha));
+
+        let err = run_sae_steer(
+            &sae_b_path,
+            Some(&proj_path),
+            None,
+            "2:0.4",
+            &[],
+            None,
+            None,
+            true,
+            false,
+        )
+        .expect_err("projector paired_sae_sha256 must reject a mismatched valid 512-D SAE");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("paired_sae_sha256"),
+            "error should mention paired_sae_sha256, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn sae_steer_accepts_matching_paired_sae_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let sae_path = dir.path().join("sae_a.safetensors");
+        let proj_path = dir.path().join("proj.bin");
+        write_synthetic_sae_safetensors(&sae_path, 512, 8, 0.05);
+        let sae_sha = sha256_hex(&fs::read(&sae_path).unwrap());
+        write_synthetic_projector_with_paired_sae(&proj_path, 8, 512, Some(&sae_sha));
+
+        let out = run_sae_steer(
+            &sae_path,
+            Some(&proj_path),
+            None,
+            "2:0.4",
+            &[],
+            None,
+            None,
+            true,
+            false,
+        )
+        .expect("projector with matching paired_sae_sha256 should succeed");
+        assert_eq!(out["act_size"], 512);
+        assert_eq!(out["projector_input_dim"], 8);
+        assert!(out["projector_sha256"].is_string());
     }
 }
