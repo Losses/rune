@@ -296,15 +296,17 @@ impl PingPongTarget {
         format: TextureFormat,
         sampling: TextureSampling,
     ) -> Result<Self> {
-        let prev = unsafe { RenderTarget::create_with_format(gl, width, height, format, sampling) }?;
-        let curr =
-            match unsafe { RenderTarget::create_with_format(gl, width, height, format, sampling) } {
-                Ok(target) => target,
-                Err(err) => {
-                    unsafe { prev.destroy(gl) };
-                    return Err(err);
-                }
-            };
+        let prev =
+            unsafe { RenderTarget::create_with_format(gl, width, height, format, sampling) }?;
+        let curr = match unsafe {
+            RenderTarget::create_with_format(gl, width, height, format, sampling)
+        } {
+            Ok(target) => target,
+            Err(err) => {
+                unsafe { prev.destroy(gl) };
+                return Err(err);
+            }
+        };
         let mut target = Self {
             prev,
             curr,
@@ -553,7 +555,8 @@ impl FboPool {
         if let Some(old) = self.targets.remove(key) {
             unsafe { old.destroy(gl) };
         }
-        let target = unsafe { RenderTarget::create_with_format(gl, width, height, format, sampling) }?;
+        let target =
+            unsafe { RenderTarget::create_with_format(gl, width, height, format, sampling) }?;
         let pair = (target.fbo, target.texture);
         self.targets.insert(key.to_string(), target);
         Ok(pair)

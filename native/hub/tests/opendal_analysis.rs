@@ -746,7 +746,7 @@ async fn scanned_remote_library_lists_its_track_on_both_backends() -> Result<()>
             // The tracks page fetches the catalog from a request handler, on the runtime that
             // serves requests.
             let summaries =
-                get_metadata_summary_by_files(&db, get_media_files(&db, 0, 10).await?).await?;
+                get_metadata_summary_by_files(&db, &get_media_files(&db, 0, 10).await?).await?;
             let tracks = parse_media_files(
                 &fs,
                 &db,

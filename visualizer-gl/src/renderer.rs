@@ -581,7 +581,8 @@ impl<'a> GlOps<'a> {
                 self.gl.uniform_1_f32(Some(&loc), 0.0);
             }
             if let Some(loc) = cu.size {
-                self.gl.uniform_2_f32(Some(&loc), pass_w as f32, pass_h as f32);
+                self.gl
+                    .uniform_2_f32(Some(&loc), pass_w as f32, pass_h as f32);
             }
             if let Some(loc) = cu.time_info {
                 self.gl.uniform_4_f32(
@@ -1919,12 +1920,18 @@ impl GlVisualizerRenderer {
                 let (fbo, tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
                 (Some(fbo), tex.0.get(), 0.0_f32, true)
             }
-            RenderDestination::BoundSurface { flip_y } => {
-                (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 }, false)
-            }
-            RenderDestination::ExternalFbo { fbo, flip_y } => {
-                (fbo, 0_u32, if flip_y { height as f32 } else { 0.0_f32 }, false)
-            }
+            RenderDestination::BoundSurface { flip_y } => (
+                None,
+                0_u32,
+                if flip_y { height as f32 } else { 0.0_f32 },
+                false,
+            ),
+            RenderDestination::ExternalFbo { fbo, flip_y } => (
+                fbo,
+                0_u32,
+                if flip_y { height as f32 } else { 0.0_f32 },
+                false,
+            ),
         };
 
         let handles = self.gl_handles();
@@ -2136,12 +2143,18 @@ impl GlVisualizerRenderer {
                 let (fbo, out_tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
                 (Some(fbo), out_tex.0.get(), 0.0_f32, true)
             }
-            RenderDestination::BoundSurface { flip_y } => {
-                (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 }, false)
-            }
-            RenderDestination::ExternalFbo { fbo, flip_y } => {
-                (fbo, 0_u32, if flip_y { height as f32 } else { 0.0_f32 }, false)
-            }
+            RenderDestination::BoundSurface { flip_y } => (
+                None,
+                0_u32,
+                if flip_y { height as f32 } else { 0.0_f32 },
+                false,
+            ),
+            RenderDestination::ExternalFbo { fbo, flip_y } => (
+                fbo,
+                0_u32,
+                if flip_y { height as f32 } else { 0.0_f32 },
+                false,
+            ),
         };
         let vao = self.gl_res.as_ref().expect("gl_res").empty_vao;
 

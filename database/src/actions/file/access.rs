@@ -104,7 +104,9 @@ fn resolve_local_row_path(
                 "local path escapes library root"
             );
         }
-        Ok(Some(node.path))
+        // Keep the scanned path (symlinks included); canonicalization only
+        // proves existence and guards the managed-directory escape check.
+        Ok(Some(path))
     }
 }
 
