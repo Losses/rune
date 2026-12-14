@@ -7,7 +7,7 @@ use sea_orm::{
 };
 use std::iter;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     marker::PhantomData,
 };
 
@@ -265,12 +265,13 @@ impl<E: EntityTrait, M: OwnedListMapping<E>> OwnedListPolicy<E, M> {
             ));
         }
         let columns = M::owners();
-        let mut unique: Vec<Vec<Value>> = Vec::new();
+        let mut seen_owners: HashSet<&[Value]> = HashSet::with_capacity(owners.len());
+        let mut unique: Vec<Vec<Value>> = Vec::with_capacity(owners.len());
         for owner in owners {
             if owner.len() != columns.len() {
                 return Err(DbErr::Custom("owner value count mismatch".into()));
             }
-            if !unique.contains(owner) {
+            if seen_owners.insert(owner.as_slice()) {
                 unique.push(owner.clone());
             }
         }
@@ -309,14 +310,15 @@ impl<E: EntityTrait, M: OwnedListMapping<E>> OwnedListPolicy<E, M> {
                 ));
             }
             let sample = chunk[0][0].clone();
+            let chunk_owners: HashMap<&Value, &Vec<Value>> =
+                chunk.iter().map(|owner| (&owner[0], owner)).collect();
             let mut grouped: HashMap<Vec<Value>, Vec<M::Item>> = HashMap::new();
             for row in rows {
                 let value = crate::row_policy::column_value(&row, column.as_str(), sample.clone())?;
-                let owner = chunk
-                    .iter()
-                    .find(|owner| owner[0] == value)
-                    .ok_or_else(|| DbErr::Custom("owned-list owner mismatch in bulk read".into()))?
-                    .clone();
+                let owner = (*chunk_owners.get(&value).ok_or_else(|| {
+                    DbErr::Custom("owned-list owner mismatch in bulk read".into())
+                })?)
+                .clone();
                 let item = M::encode(&RowView::new(row))?;
                 grouped.entry(owner).or_default().push(item);
             }

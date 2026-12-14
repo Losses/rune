@@ -20,8 +20,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::buffered::{RuneBuffered, rune_buffered};
-use crate::decoder::RuneDecoder;
+use crate::decoder::{OggLayoutMode, RuneDecoder};
 use crate::hosted::{
     FROZEN_GAP, HostAction, HostBridge, HostCommand, HostEvent, HostedTrack, RUN_LIMIT,
 };
@@ -36,7 +35,6 @@ use crate::player::{
     TakeBackBlockResult, UnavailableReason,
 };
 use crate::realtime_fft::RealTimeFFT;
-use crate::shared_source::SharedSource;
 use crate::strategies::{
     AddMode, PlaybackStrategy, RepeatAllStrategy, RepeatOneStrategy, SequentialStrategy,
     ShuffleStrategy, UpdateReason,
@@ -85,12 +83,13 @@ async fn probe_decoder<R>(
     reader: R,
     extension: Option<String>,
     known_len: Option<u64>,
+    ogg_layout_mode: OggLayoutMode,
 ) -> Result<RuneDecoder<R>>
 where
     R: io::Read + io::Seek + Send + Sync + 'static,
 {
     task::spawn_blocking(move || {
-        RuneDecoder::new_with_length(reader, extension.as_deref(), known_len)
+        RuneDecoder::new_with_options(reader, extension.as_deref(), known_len, ogg_layout_mode)
     })
     .await
     .context("decoder probe task failed")?
@@ -124,33 +123,44 @@ async fn open_local_source(fsio: Arc<FsIo>, path: PathBuf) -> Result<AnySource> 
         stream
     };
     let extension = path.extension().and_then(|value| value.to_str());
-    let mut decoder =
-        match probe_decoder(BufReader::new(stream), extension.map(str::to_owned), None).await {
-            Ok(decoder) => decoder,
-            Err(error) => {
-                if let Some(reason) = failure.lock().ok().and_then(|value| *value) {
-                    return Err(match reason {
-                        UnavailableReason::AccessRevoked => {
-                            anyhow!(RemoteAudioError::AccessRevoked)
-                        }
-                        UnavailableReason::SourceUnreachable => {
-                            anyhow!(RemoteAudioError::unreachable(error))
-                        }
-                        UnavailableReason::LibraryUnavailable => {
-                            anyhow!(RemoteAudioError::LibraryUnavailable)
-                        }
-                        UnavailableReason::Unreadable => error,
-                        UnavailableReason::CredentialsRejected => {
-                            anyhow!(RemoteAudioError::CredentialsRejected)
-                        }
-                        UnavailableReason::TrackGone => anyhow!(RemoteAudioError::TrackGone),
-                    });
-                }
-                return Err(error);
+    let ogg_layout_mode = if remote {
+        OggLayoutMode::AssumeChained
+    } else {
+        OggLayoutMode::LazyProbe
+    };
+    let mut decoder = match probe_decoder(
+        BufReader::new(stream),
+        extension.map(str::to_owned),
+        None,
+        ogg_layout_mode,
+    )
+    .await
+    {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            if let Some(reason) = failure.lock().ok().and_then(|value| *value) {
+                return Err(match reason {
+                    UnavailableReason::AccessRevoked => {
+                        anyhow!(RemoteAudioError::AccessRevoked)
+                    }
+                    UnavailableReason::SourceUnreachable => {
+                        anyhow!(RemoteAudioError::unreachable(error))
+                    }
+                    UnavailableReason::LibraryUnavailable => {
+                        anyhow!(RemoteAudioError::LibraryUnavailable)
+                    }
+                    UnavailableReason::Unreadable => error,
+                    UnavailableReason::CredentialsRejected => {
+                        anyhow!(RemoteAudioError::CredentialsRejected)
+                    }
+                    UnavailableReason::TrackGone => anyhow!(RemoteAudioError::TrackGone),
+                });
             }
-        };
+            return Err(error);
+        }
+    };
     decoder.set_failure_sink(failure.clone());
-    Ok(AnySource::Local(rune_buffered(decoder), Some(failure)))
+    Ok(AnySource::Local(decoder, Some(failure)))
 }
 
 struct FailureTrackingFile {
@@ -209,18 +219,18 @@ impl FileStream for FailureTrackingFile {
 
 pub enum AnySource {
     Local(
-        RuneBuffered<RuneDecoder<BufReader<Box<dyn FileStream>>>>,
+        RuneDecoder<BufReader<Box<dyn FileStream>>>,
         Option<Arc<Mutex<Option<UnavailableReason>>>>,
     ),
     /// A stream, with the audio its download keeps for readers other than the player, if any.
     Online(
-        RuneBuffered<RuneDecoder<ManagedStream>>,
+        RuneDecoder<ManagedStream>,
         Arc<Mutex<Option<UnavailableReason>>>,
         Option<StreamAudio>,
     ),
     /// A track buffered whole, with its audio for readers other than the player.
     Buffered(
-        RuneBuffered<RuneDecoder<Cursor<Bytes>>>,
+        RuneDecoder<Cursor<Bytes>>,
         AudioPlaybackNote,
         Arc<Mutex<Option<UnavailableReason>>>,
         StreamAudio,
@@ -244,7 +254,13 @@ async fn open_library_stream(
     debug!("Probing decoder for library track {id}");
     // A transport failure boxes its typed cause away, so the failure slot of the source is what
     // keeps why the audio ended; the probe error is retyped from it before it is classified.
-    let probed = probe_decoder(reader, Some(remote.extension), Some(size)).await;
+    let probed = probe_decoder(
+        reader,
+        Some(remote.extension),
+        Some(size),
+        OggLayoutMode::AssumeChained,
+    )
+    .await;
     let probed = match probed {
         Err(error) => {
             let reason = failed.lock().ok().and_then(|reason| *reason);
@@ -271,10 +287,7 @@ async fn open_library_stream(
     decoder.set_failure_sink(failed.clone());
     guard.disarm();
     debug!("Decoder ready for library track {id}");
-    Ok((
-        AnySource::Online(rune_buffered(decoder), failed, audio),
-        PathBuf::new(),
-    ))
+    Ok((AnySource::Online(decoder, failed, audio), PathBuf::new()))
 }
 
 async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, PathBuf)> {
@@ -287,12 +300,17 @@ async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, Pa
             // Shared, not copied, with the audio kept for other readers.
             let bytes = Bytes::from(bytes);
             let audio = StreamAudio::buffered(bytes.clone(), Some(remote.extension.clone()));
-            let mut decoder =
-                probe_decoder(Cursor::new(bytes), Some(remote.extension), size).await?;
+            let mut decoder = probe_decoder(
+                Cursor::new(bytes),
+                Some(remote.extension),
+                size,
+                OggLayoutMode::LazyProbe,
+            )
+            .await?;
             decoder.set_failure_sink(failed.clone());
             guard.disarm();
             return Ok((
-                AnySource::Buffered(rune_buffered(decoder), note, failed, audio),
+                AnySource::Buffered(decoder, note, failed, audio),
                 PathBuf::new(),
             ));
         }
@@ -320,14 +338,16 @@ async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, Pa
     };
     let audio = storage.audio(&reader, failed.clone(), Some(remote.extension.clone()));
     let reader = ManagedStream::new_with_failure(reader, remote.cancellation, failed.clone());
-    let mut decoder =
-        probe_decoder(reader, Some(remote.extension), (size != 0).then_some(size)).await?;
+    let mut decoder = probe_decoder(
+        reader,
+        Some(remote.extension),
+        (size != 0).then_some(size),
+        OggLayoutMode::AssumeChained,
+    )
+    .await?;
     decoder.set_failure_sink(failed.clone());
     guard.disarm();
-    Ok((
-        AnySource::Online(rune_buffered(decoder), failed, audio),
-        PathBuf::new(),
-    ))
+    Ok((AnySource::Online(decoder, failed, audio), PathBuf::new()))
 }
 
 /// What a load brings: audio this player decodes, or a track that a platform host plays.
@@ -395,16 +415,6 @@ impl Debug for AnySource {
             AnySource::Buffered(_, note, ..) => {
                 f.debug_tuple("AnySource::Buffered").field(note).finish()
             }
-        }
-    }
-}
-
-impl AnySource {
-    fn current_samples(&self) -> Option<Vec<Sample>> {
-        match self {
-            AnySource::Local(s, _) => s.current_samples(),
-            AnySource::Online(s, ..) => s.current_samples(),
-            AnySource::Buffered(s, ..) => s.current_samples(),
         }
     }
 }
@@ -987,11 +997,6 @@ fn seek_position(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds.max(0.0)).ok()
 }
 
-/// A frame of samples on the 16-bit scale that the spectrum is computed on.
-fn spectrum_frame(frame: Vec<Sample>) -> Vec<i16> {
-    frame.into_iter().map(cpal::Sample::from_sample).collect()
-}
-
 fn try_new_sink(stream: &RuneOutputStreamHandle) -> Result<Player, PlayError> {
     let (sink, queue_rx) = Player::new();
     stream.play_raw(queue_rx)?;
@@ -1018,39 +1023,13 @@ pub struct InternalLog {
     pub chain_continuation: bool,
 }
 
-impl<S> Source for SharedSource<S>
-where
-    S: Source,
-{
-    fn current_span_len(&self) -> Option<usize> {
-        self.inner.lock().unwrap().current_span_len()
-    }
-
-    fn channels(&self) -> ChannelCount {
-        self.inner.lock().unwrap().channels()
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.inner.lock().unwrap().sample_rate()
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        self.inner.lock().unwrap().total_duration()
-    }
-
-    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.inner.lock().unwrap().try_seek(pos)
-    }
-}
-
 pub(crate) struct PlayerInternal {
     commands: mpsc::UnboundedReceiver<PlayerCommand>,
     commands_sender: mpsc::UnboundedSender<PlayerCommand>,
     event_sender: mpsc::UnboundedSender<PlayerEvent>,
     fsio: Arc<FsIo>,
     source_resolver: Arc<RwLock<Option<Arc<dyn PlaybackSourceResolver>>>>,
-    realtime_fft: Arc<Mutex<RealTimeFFT>>,
-    fft_enabled: Arc<Mutex<bool>>,
+    realtime_fft: RealTimeFFT,
     pcm_tap: Arc<PcmTap>,
     /// The audio of the streamed tracks the player plays, for readers other than the player.
     stream_audios: Arc<StreamAudios>,
@@ -1067,6 +1046,7 @@ pub(crate) struct PlayerInternal {
     active_stream_failure: Option<Arc<Mutex<Option<UnavailableReason>>>>,
     sink: Option<Player>,
     _stream: Option<RuneOutputStream>,
+    output_handle: Option<RuneOutputStreamHandle>,
     state: InternalPlaybackState,
     pending_load: Option<PendingLoad>,
     active_load_completions: Vec<CommandCompletion>,
@@ -1166,6 +1146,8 @@ impl PlayerInternal {
         outputs: Arc<dyn Outputs>,
     ) -> Self {
         let (stream_error_sender, stream_error_receiver) = mpsc::unbounded_channel();
+        let realtime_fft = RealTimeFFT::new();
+        realtime_fft.set_playback_active(false);
         Self {
             commands,
             commands_sender,
@@ -1181,7 +1163,8 @@ impl PlayerInternal {
             active_stream_failure: None,
             sink: None,
             _stream: None,
-            realtime_fft: Arc::new(Mutex::new(RealTimeFFT::new(512))),
+            output_handle: None,
+            realtime_fft,
             state: InternalPlaybackState::Stopped,
             pending_load: None,
             active_load_completions: Vec::new(),
@@ -1194,7 +1177,6 @@ impl PlayerInternal {
             playback_mode: PlaybackMode::Sequential,
             playback_strategy: Box::new(SequentialStrategy),
             volume: 1.0,
-            fft_enabled: Arc::new(Mutex::new(false)),
             pcm_tap,
             stream_audios: StreamAudios::new(),
             stream_error_sender,
@@ -1246,16 +1228,29 @@ impl PlayerInternal {
         progress_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut last_run = Instant::now();
 
-        let fft_receiver = match self.realtime_fft.lock() {
-            Ok(fft) => fft.subscribe(),
-            Err(e) => {
-                bail!("Failed to lock realtime FFT: {e:?}");
-            }
-        };
+        let fft_receiver = self.realtime_fft.subscribe();
+        let mut was_paused_or_stopped = matches!(
+            self.state,
+            InternalPlaybackState::Paused | InternalPlaybackState::Stopped
+        );
+        let mut buffered_command: Option<PlayerCommand> = None;
 
         loop {
+            if was_paused_or_stopped && self.state == InternalPlaybackState::Playing {
+                progress_interval.reset();
+            }
+            was_paused_or_stopped = matches!(
+                self.state,
+                InternalPlaybackState::Paused | InternalPlaybackState::Stopped
+            );
             tokio::select! {
-                Some(cmd) = self.commands.recv() => {
+                Some(cmd) = async {
+                    if let Some(cmd) = buffered_command.take() {
+                        Some(cmd)
+                    } else {
+                        self.commands.recv().await
+                    }
+                } => {
                     if self.cancellation_token.is_cancelled() {
                         debug!("Cancellation token triggered, exiting run loop");
                         self.stop()?;
@@ -1300,12 +1295,7 @@ impl PlayerInternal {
                     // command that leaves the playlist as it is stamps nothing: its edit bumps
                     // no revision either.
                     let queue_tag = cmd.queue_tag();
-                    let playlist_before = queue_tag.map(|_| {
-                        self.playlist
-                            .iter()
-                            .map(|entry| (entry.item.clone(), entry.block))
-                            .collect::<Vec<_>>()
-                    });
+                    let mut playlist_mutated = false;
                     match cmd {
                         PlayerCommand::WithCompletion { .. } => unreachable!(),
                         PlayerCommand::Restore { tracks, index, position, mode } => {
@@ -1422,12 +1412,27 @@ impl PlayerInternal {
                                     error!("Failed to load track: {e:?}");
                                     self.restore_position = None;
                                     let reason = UnavailableReason::classify(&e);
+                                    // A library-level failure affects every track from the same
+                                    // library; do not cascade across sibling tracks in that
+                                    // library and poison the queue with unavailable marks.
+                                    let skip_library = match &item {
+                                        PlayingItem::LibraryTrack { library_id, .. }
+                                            if reason == UnavailableReason::LibraryUnavailable
+                                                && refused_by.is_none() =>
+                                        {
+                                            Some(*library_id)
+                                        }
+                                        _ => None,
+                                    };
                                     // The failed track leaves the scan first, or a wrap of RepeatAll
                                     // or Shuffle can name it as its own successor.
                                     self.mark_unavailable(&item, reason, refused_by);
                                     // The failure of one track of a queue advances playback to
                                     // the next, so the scan answers whether playback still stops.
-                                    let next = self.find_available_after(playlist_index);
+                                    let next = self.find_available_after_excluding_library(
+                                        playlist_index,
+                                        skip_library,
+                                    );
                                     // Discarded completions (restore at startup) count as
                                     // unanswered: nobody waits on them, so their failure must
                                     // still reach the listeners. One chain of failures tells the
@@ -1523,16 +1528,47 @@ impl PlayerInternal {
                                 self.switch(index)?;
                             }
                         }
-                        PlayerCommand::Seek(position) => {
+                        PlayerCommand::Seek(mut position) => {
+                            let mut extra_completions = Vec::new();
+                            while let Ok(next) = self.commands.try_recv() {
+                                match next {
+                                    PlayerCommand::Seek(next_pos) => position = next_pos,
+                                    PlayerCommand::WithCompletion { command, response }
+                                        if matches!(command.as_ref(), PlayerCommand::Seek(_)) =>
+                                    {
+                                        if let PlayerCommand::Seek(next_pos) = *command {
+                                            position = next_pos;
+                                        }
+                                        extra_completions.push(CommandCompletion {
+                                            response,
+                                            requires_playing: false,
+                                        });
+                                    }
+                                    other => {
+                                        buffered_command = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
                             match self.seek(position)? {
-                                SeekOutcome::Applied => {}
-                                SeekOutcome::Deferred => self.attach_current_to_active_load(),
+                                SeekOutcome::Applied => {
+                                    Self::complete_completions(extra_completions, Ok(()));
+                                }
+                                SeekOutcome::Deferred => {
+                                    self.attach_current_to_active_load();
+                                    self.active_load_completions.extend(extra_completions);
+                                }
                                 SeekOutcome::CannotApply => {
                                     self.complete_current(Err(PlayerCommandError::CannotApply));
+                                    Self::complete_completions(
+                                        extra_completions,
+                                        Err(PlayerCommandError::CannotApply),
+                                    );
                                 }
                             }
                         }
                         PlayerCommand::AddToPlaylist { tracks, mode, .. } => {
+                            playlist_mutated = !tracks.is_empty();
                             self.add_to_playlist(tracks, mode);
                         },
                         PlayerCommand::EditPlaylist(edit, _) => {
@@ -1542,6 +1578,7 @@ impl PlayerInternal {
                                 }
                                 PlaylistPlacement::PlayNext => AddMode::PlayNext,
                             };
+                            let had_items = !self.playlist.is_empty();
                             let insertion = match edit.placement {
                                 PlaylistPlacement::Replace => {
                                     self.clear_playlist()?;
@@ -1552,6 +1589,8 @@ impl PlayerInternal {
                                     .map_or(self.playlist.len(), |index| index + 1),
                             };
                             let added = !edit.tracks.is_empty();
+                            playlist_mutated =
+                                (edit.placement == PlaylistPlacement::Replace && had_items) || added;
                             if added {
                                 self.add_to_playlist_tagged(edit.tracks, add_mode, edit.block);
                             }
@@ -1604,6 +1643,7 @@ impl PlayerInternal {
                                 self.current_track_index = Some(index);
                                 self.current_track_mapped = false;
                             }
+                            playlist_mutated = !tracks.is_empty();
                             self.add_to_playlist_tagged(tracks, AddMode::PlayNext, Some(block));
                             if let Some(mode) = playback_mode {
                                 self.set_playback_mode(mode)?;
@@ -1649,9 +1689,28 @@ impl PlayerInternal {
                                     let removed_before = indices.partition_point(|&removed| removed < index);
                                     (indices.get(removed_before) != Some(&index)).then_some(index - removed_before)
                                 });
-                            for index in indices.iter().copied().rev() {
-                                self.remove_from_playlist(index)?;
+                            let current_position = self.resolved_current_position();
+                            self.playlist.retain(|item| item.block != Some(block));
+                            for entry in &block_items {
+                                self.clear_unavailable(Some(entry.item.clone()))?;
                             }
+                            self.playback_strategy.on_playlist_updated(
+                                self.playlist.len(),
+                                UpdateReason::RemoveFromPlaylist { index: indices[0] },
+                            );
+                            if self.playlist.is_empty() {
+                                self.current_track_index = None;
+                                self.stop()?;
+                            } else {
+                                self.relocate_queue_positions(current_position, true, |position| {
+                                    let removed_before =
+                                        indices.partition_point(|&removed| removed < position);
+                                    (indices.get(removed_before) != Some(&position))
+                                        .then_some(position - removed_before)
+                                });
+                            }
+                            self.schedule_playlist_update();
+                            playlist_mutated = true;
                             // A rollback undoes the handoff wherever the failure recovery left
                             // the player: the interrupted state replaces whatever plays now. An
                             // ordinary handback restores it only while the player is still
@@ -1715,18 +1774,57 @@ impl PlayerInternal {
                             if changed {
                                 self.schedule_playlist_update();
                             }
+                            playlist_mutated = changed;
                             let _ = response.send(ClearHandoffBlocksResult {
                                 changed,
                                 items: self.playlist.iter().map(queue_entry).collect(),
                             });
                         },
-                        PlayerCommand::RemoveFromPlaylist { index, .. } => self.remove_from_playlist(index)?,
-                        PlayerCommand::ClearPlaylist { .. } => self.clear_playlist()?,
+                        PlayerCommand::RemoveFromPlaylist { index, .. } => {
+                            self.remove_from_playlist(index)?;
+                            playlist_mutated = true;
+                        },
+                        PlayerCommand::ClearPlaylist { .. } => {
+                            playlist_mutated = !self.playlist.is_empty();
+                            self.clear_playlist()?;
+                        },
                         PlayerCommand::MovePlayListItem { old_index, new_index, .. } => {
+                            playlist_mutated = old_index < self.playlist.len()
+                                && new_index < self.playlist.len()
+                                && old_index != new_index;
                             self.move_playlist_item(old_index, new_index);
                         },
                         PlayerCommand::SetPlaybackMode(mode) => self.set_playback_mode(mode)?,
-                        PlayerCommand::SetVolume(volume) => self.set_volume(volume)?,
+                        PlayerCommand::SetVolume(mut volume) => {
+                            let mut extra_completions = Vec::new();
+                            if self.hosted.is_none() {
+                                while let Ok(next) = self.commands.try_recv() {
+                                    match next {
+                                        PlayerCommand::SetVolume(next_vol) => volume = next_vol,
+                                        PlayerCommand::WithCompletion { command, response }
+                                            if matches!(
+                                                command.as_ref(),
+                                                PlayerCommand::SetVolume(_)
+                                            ) =>
+                                        {
+                                            if let PlayerCommand::SetVolume(next_vol) = *command {
+                                                volume = next_vol;
+                                            }
+                                            extra_completions.push(CommandCompletion {
+                                                response,
+                                                requires_playing: false,
+                                            });
+                                        }
+                                        other => {
+                                            buffered_command = Some(other);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            self.set_volume(volume)?;
+                            Self::complete_completions(extra_completions, Ok(()));
+                        },
                         PlayerCommand::SetRealtimeFFTEnabled(enabled) => self.set_realtime_fft_enabled(enabled)?,
                         PlayerCommand::SetAdaptiveSwitchingEnabled(enabled) => self.set_adaptive_switching(enabled)?,
                         PlayerCommand::SetMixWithOthers(enabled) => self.set_mix_with_others(enabled)?,
@@ -1744,30 +1842,30 @@ impl PlayerInternal {
                             self.host_run_resolved(request, track);
                         }
                     };
-                    if let (Some(revision), Some(before)) = (queue_tag, playlist_before) {
-                        let after = self
-                            .playlist
-                            .iter()
-                            .map(|entry| (entry.item.clone(), entry.block))
-                            .collect::<Vec<_>>();
-                        if after != before {
-                            self.queue_revision = revision;
-                        }
+                    if let Some(revision) = queue_tag
+                        && playlist_mutated
+                    {
+                        self.queue_revision = revision;
                     }
                     // Whatever the command changed, the host holds the tracks that follow.
                     self.sync_host_run();
+                    if self.state == InternalPlaybackState::Paused {
+                        self.send_progress()?;
+                    }
                     self.complete_current(Ok(()));
                 },
-                Ok(fft_data) = fft_receiver.recv() => {
-                    if let Err(e) = self.event_sender.send(PlayerEvent::RealtimeFFT(fft_data)) {
+                Ok(fft_frame) = fft_receiver.recv() => {
+                    if self.realtime_fft.is_current_epoch(fft_frame.epoch)
+                        && let Err(e) = self.event_sender.send(PlayerEvent::RealtimeFFT(fft_frame.values))
+                    {
                         error!("Failed to send FFT data: {e:?}");
                     }
                 },
-                _ = progress_interval.tick() => {
+                _ = progress_interval.tick(), if matches!(self.state, InternalPlaybackState::Playing | InternalPlaybackState::Loading) => {
                     self.note_run(&mut last_run);
                     // Only the tick judges a host's deadline, once it left out a time the process
                     // did not run: a command taken before it may report progress too.
-                    if self.state != InternalPlaybackState::Stopped && !self.fail_overdue_host()? {
+                    if !self.fail_overdue_host()? {
                         self.send_progress()?;
                     }
                 },
@@ -2035,11 +2133,16 @@ impl PlayerInternal {
                                 CancellationToken::new(),
                                 failed.clone(),
                             );
-                            let mut decoder =
-                                probe_decoder(reader, ext.map(str::to_owned), None).await?;
+                            let mut decoder = probe_decoder(
+                                reader,
+                                ext.map(str::to_owned),
+                                None,
+                                OggLayoutMode::AssumeChained,
+                            )
+                            .await?;
                             decoder.set_failure_sink(failed.clone());
                             Ok((
-                                AnySource::Online(rune_buffered(decoder), failed, audio).into(),
+                                AnySource::Online(decoder, failed, audio).into(),
                                 PathBuf::new(),
                                 resolved_item.clone(),
                             ))
@@ -2159,16 +2262,44 @@ impl PlayerInternal {
         track: LoadedTrack,
         start: Option<Duration>,
     ) -> Result<()> {
-        let output = self.open_output().and_then(|(stream, stream_handle)| {
-            let sink = try_new_sink(&stream_handle).context("Failed to create sink")?;
-            Ok((stream, sink))
-        });
-        let (stream, sink) = match output {
-            Ok(output) => output,
-            Err(e) => {
-                self.output_failed(e, track, start.unwrap_or_default())?;
-                self.complete_output_failure();
-                return Ok(());
+        // Reuse the existing healthy output stream across track transitions to avoid tearing down
+        // and reopening the OS audio device on every track load.
+        let reused_sink = if !self.output_stale
+            && self._stream.is_some()
+            && let Some(handle) = self.output_handle.as_ref()
+        {
+            let resumed = if self
+                ._stream
+                .as_ref()
+                .is_some_and(RuneOutputStream::is_suspended)
+            {
+                self.resume_output().is_ok()
+            } else {
+                true
+            };
+            if resumed {
+                try_new_sink(handle).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (new_output, sink) = if let Some(sink) = reused_sink {
+            (None, sink)
+        } else {
+            let output = self.open_output().and_then(|(stream, stream_handle)| {
+                let sink = try_new_sink(&stream_handle).context("Failed to create sink")?;
+                Ok((stream, stream_handle, sink))
+            });
+            match output {
+                Ok((stream, stream_handle, sink)) => (Some((stream, stream_handle)), sink),
+                Err(e) => {
+                    self.output_failed(e, track, start.unwrap_or_default())?;
+                    self.complete_output_failure();
+                    return Ok(());
+                }
             }
         };
         self.output_stale = false;
@@ -2181,51 +2312,27 @@ impl PlayerInternal {
         if let Some(audio) = source.stream_audio() {
             self.stream_audios.note(&track.item, audio);
         }
-        let source = SharedSource::new(source);
-        let source_for_fft = Arc::clone(&source.inner);
-
-        let (fft_tx, mut fft_rx) = mpsc::unbounded_channel();
-
-        let realtime_fft = Arc::clone(&self.realtime_fft);
-        let fft_enabled = Arc::clone(&self.fft_enabled);
-        tokio::spawn(async move {
-            while let Some(data) = fft_rx.recv().await {
-                if let Ok(enabled) = fft_enabled.lock()
-                    && *enabled
-                    && let Ok(fft) = realtime_fft.lock()
-                {
-                    fft.add_data(data);
-                }
-            }
-        });
-
         sink.set_volume(self.volume);
-        let source = source.periodic_access(
-            Duration::from_millis(12),
-            move |_sample: &mut SharedSource<_>| {
-                if let Ok(guard) = source_for_fft.lock() {
-                    let data: Option<Vec<i16>> = guard.current_samples().map(spectrum_frame);
-                    if let Some(data) = data
-                        && fft_tx.send(data).is_err()
-                    {
-                        error!("Failed to send FFT data");
-                    }
-                }
-            },
-        );
         // Hold the track until it stands where it starts, so that nothing before that is heard.
         sink.pause();
-        sink.append(self.pcm_tap.wrap(source));
+        sink.append(self.pcm_tap.wrap(self.realtime_fft.wrap_source(source)));
         if let Some(start) = start
             && let Err(e) = sink.try_seek(start)
         {
             error!("Failed to seek to the start position {start:?}: {e:#?}");
         }
+        // Drop the previous track's sink before starting the new one so both never overlap when
+        // sharing the reused output mixer.
+        self.sink = None;
         sink.play();
+        self.realtime_fft.set_playback_active(true);
         let position = sink.get_pos();
 
         self.sink = Some(sink);
-        self._stream = Some(stream);
+        if let Some((stream, stream_handle)) = new_output {
+            self._stream = Some(stream);
+            self.output_handle = Some(stream_handle);
+        }
         let LoadedTrack {
             item,
             index,
@@ -2304,6 +2411,7 @@ impl PlayerInternal {
     ) {
         self.sink = None;
         self._stream = None;
+        self.output_handle = None;
         self.active_stream_failure = None;
         self.output_stale = true;
         self.restore_position = Some(position);
@@ -2313,6 +2421,7 @@ impl PlayerInternal {
         self.current_item = Some(item);
         self.current_track_path = Some(path);
         self.state = InternalPlaybackState::Stopped;
+        self.realtime_fft.set_playback_active(false);
     }
 
     fn play(&mut self) -> Result<()> {
@@ -2361,6 +2470,7 @@ impl PlayerInternal {
             error!("Failed to seek to {position:?}: {e:#?}");
         }
         sink.play();
+        self.realtime_fft.set_playback_active(true);
         info!("Playback started");
 
         if self.current_track_index.is_some() {
@@ -2393,6 +2503,7 @@ impl PlayerInternal {
 
         if let Some(sink) = &self.sink {
             sink.pause();
+            self.realtime_fft.set_playback_active(false);
             self.suspend_output();
             info!("Playback paused");
 
@@ -2533,6 +2644,7 @@ impl PlayerInternal {
             self.output_lost()?;
         }
         self._stream = None;
+        self.output_handle = None;
         Ok(())
     }
 
@@ -2696,6 +2808,8 @@ impl PlayerInternal {
         } else {
             warn!("Stop command received but no track is loaded");
         }
+        self._stream = None;
+        self.output_handle = None;
         self.current_item = None;
         self.current_track_path = None;
         self.active_stream_failure = None;
@@ -2705,6 +2819,8 @@ impl PlayerInternal {
         self.pending_seek = None;
         self.listen_continues = false;
         self.listen.reset(Duration::ZERO, false, Instant::now());
+        self.realtime_fft.set_playback_active(false);
+        self.realtime_fft.reset();
         Ok(())
     }
 
@@ -2934,16 +3050,14 @@ impl PlayerInternal {
         let block = requested_block.or(inherited_block);
 
         if let Some(index) = insert_index {
-            for (i, track) in tracks.into_iter().enumerate() {
-                self.playlist.insert(
-                    index + i,
-                    PlaylistItem {
-                        item: track.0,
-                        source: track.1,
-                        block,
-                    },
-                );
-            }
+            self.playlist.splice(
+                index..index,
+                tracks.into_iter().map(|track| PlaylistItem {
+                    item: track.0,
+                    source: track.1,
+                    block,
+                }),
+            );
         } else {
             self.playlist
                 .extend(tracks.into_iter().map(|track| PlaylistItem {
@@ -3098,6 +3212,7 @@ impl PlayerInternal {
         self.resume_after_interruption = false;
         self.sink = None;
         self._stream = None;
+        self.output_handle = None;
         self.release_host()?;
         info!("Playlist cleared");
         self.event_sender
@@ -3106,6 +3221,8 @@ impl PlayerInternal {
         self.schedule_playlist_update();
         self.state = InternalPlaybackState::Stopped;
         self.listen.reset(Duration::ZERO, false, Instant::now());
+        self.realtime_fft.set_playback_active(false);
+        self.realtime_fft.reset();
 
         Ok(())
     }
@@ -3138,8 +3255,9 @@ impl PlayerInternal {
         if self.playback_mode != PlaybackMode::Shuffle {
             return (position, mapped);
         }
-        if let Some(cursor) =
-            (0..self.playlist.len()).find(|&cursor| self.get_mapped_track_index(cursor) == position)
+        if let Some(cursor) = self
+            .playback_strategy
+            .get_cursor_for_position(position, self.playlist.len())
         {
             (cursor, true)
         } else {
@@ -3159,12 +3277,21 @@ impl PlayerInternal {
     }
 
     fn find_available_after(&self, failed_playlist_index: usize) -> Option<usize> {
+        self.find_available_after_excluding_library(failed_playlist_index, None)
+    }
+
+    fn find_available_after_excluding_library(
+        &self,
+        failed_playlist_index: usize,
+        excluded_library: Option<uuid::Uuid>,
+    ) -> Option<usize> {
         let playlist_len = self.playlist.len();
         if playlist_len == 0 {
             return None;
         }
-        let strategy_index = (0..playlist_len)
-            .find(|index| self.get_mapped_track_index(*index) == failed_playlist_index)?;
+        let strategy_index = self
+            .playback_strategy
+            .get_cursor_for_position(failed_playlist_index, playlist_len)?;
         let repeat = matches!(
             self.playback_mode,
             PlaybackMode::RepeatAll | PlaybackMode::Shuffle
@@ -3175,7 +3302,16 @@ impl PlayerInternal {
             }
             let candidate = (strategy_index + offset) % playlist_len;
             let mapped = self.get_mapped_track_index(candidate);
-            if !self.unavailable.contains_key(&self.playlist[mapped].item) {
+            let candidate_item = &self.playlist[mapped].item;
+            if let Some(excluded) = excluded_library
+                && matches!(
+                    candidate_item,
+                    PlayingItem::LibraryTrack { library_id, .. } if *library_id == excluded
+                )
+            {
+                continue;
+            }
+            if !self.unavailable.contains_key(candidate_item) {
                 return Some(candidate);
             }
         }
@@ -3349,8 +3485,10 @@ impl PlayerInternal {
     }
 
     fn report_progress(&mut self, report: ProgressReport) -> Result<()> {
-        if self.state == InternalPlaybackState::Paused
-            && self.last_progress.as_ref() == Some(&report)
+        if matches!(
+            self.state,
+            InternalPlaybackState::Paused | InternalPlaybackState::Loading
+        ) && self.last_progress.as_ref() == Some(&report)
         {
             return Ok(());
         }
@@ -3449,8 +3587,9 @@ impl PlayerInternal {
     }
 
     fn set_realtime_fft_enabled(&mut self, x: bool) -> Result<()> {
-        if let Ok(mut enabled) = self.fft_enabled.lock() {
-            *enabled = x;
+        if let Err(error) = self.realtime_fft.set_enabled(x) {
+            error!("Failed to toggle realtime FFT: {error:#}");
+            self.complete_current(Err(PlayerCommandError::CannotApply));
         }
 
         Ok(())
@@ -3650,6 +3789,7 @@ impl PlayerInternal {
             sink.stop();
         }
         self._stream = None;
+        self.output_handle = None;
         self.active_stream_failure = None;
         self.output_stale = false;
         self.restore_position = None;
@@ -3705,6 +3845,7 @@ impl PlayerInternal {
         self.current_track_mapped = mapped;
         self.current_item = Some(item.clone());
         self.current_track_path = Some(path.clone());
+        self.realtime_fft.set_playback_active(false);
         self.state = InternalPlaybackState::Playing;
         self.event_sender
             .send(PlayerEvent::Playing {
@@ -4757,7 +4898,12 @@ mod stream_open_tests {
             TEST_DEADLINE,
             bound_source_start(
                 Duration::from_millis(25),
-                probe_decoder(reader, Some("ogg".to_owned()), None),
+                probe_decoder(
+                    reader,
+                    Some("ogg".to_owned()),
+                    None,
+                    OggLayoutMode::AssumeChained,
+                ),
             ),
         )
         .await?;
@@ -6973,8 +7119,10 @@ mod playback_state_tests {
 
                     commands_sender.send(PlayerCommand::Switch(1))?;
                     expect_playing(&mut events, &tracks[1]).await?;
+                    // Track 1 reuses output 1; late errors from failed output 0 still must not
+                    // interrupt playback.
+                    assert_eq!(opens.load(Ordering::SeqCst), 2);
                     outputs.fail(0);
-                    outputs.fail(1);
                     plays_on_to(&mut events, Duration::from_millis(500)).await?;
 
                     runner.abort();
@@ -6992,6 +7140,7 @@ mod playback_state_tests {
     -> Result<()> {
         let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
         let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let opens = internal.test_outputs().opens.clone();
         let failing_opens = internal.test_outputs().failing_opens.clone();
         let outputs = internal.test_outputs().opened.clone();
         let local = LocalSet::new();
@@ -7032,8 +7181,10 @@ mod playback_state_tests {
 
                     commands_sender.send(PlayerCommand::Switch(1))?;
                     expect_playing(&mut events, &tracks[1]).await?;
+                    // Track 1 reuses the healthy output (open #3); late errors from failed output 0
+                    // still must not interrupt playback.
+                    assert_eq!(opens.load(Ordering::SeqCst), 3);
                     outputs.fail(0);
-                    outputs.fail(1);
                     plays_on_to(&mut events, Duration::from_millis(500)).await?;
 
                     runner.abort();
@@ -8151,7 +8302,7 @@ mod playback_state_tests {
 
                     release.notify_one();
                     expect_playing(&mut events, &expected).await?;
-                    assert_eq!(opens.load(Ordering::SeqCst), 2);
+                    assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
                     let _ = fs::remove_file(wav_path);
@@ -9301,19 +9452,126 @@ mod playback_state_tests {
         assert_eq!(seek_position(f64::INFINITY), None);
     }
 
-    #[test]
-    fn the_spectrum_takes_samples_on_the_16_bit_scale() {
-        assert_eq!(
-            spectrum_frame(vec![-1.0, -0.5, 0.0, 0.5, 1.0]),
-            vec![i16::MIN, -16384, 0, 16384, i16::MAX]
-        );
-        // A 16-bit track reaches the spectrum with the values it was decoded from.
-        let sixteen_bit = vec![i16::MIN, -1000, -1, 0, 1, 1000, i16::MAX];
-        let decoded = sixteen_bit
-            .iter()
-            .map(|&sample| f32::from(sample) / 32768.0)
-            .collect();
-        assert_eq!(spectrum_frame(decoded), sixteen_bit);
+    #[tokio::test]
+    async fn realtime_fft_tracks_played_tone_and_stops_when_disabled_or_paused() -> Result<()> {
+        use crate::realtime_fft::SPECTRUM_BANDS;
+        use std::f32::consts::TAU;
+
+        let file_uuid = Uuid::new_v4();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
+        let sample_rate = 48_000_u32;
+        let channels = 2_u16;
+        let frames = sample_rate as usize * 5;
+        let hz = 440.0_f32;
+        let data_len = (frames * usize::from(channels) * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let s = ((TAU * hz * i as f32 / sample_rate as f32).sin() * 16_000.0) as i16;
+            let bytes = s.to_le_bytes();
+            for _ in 0..channels {
+                wav.extend_from_slice(&bytes);
+            }
+        }
+        fs::write(&wav_path, wav)?;
+        let local = LocalSet::new();
+        let result = local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let track = library_item(library_id, file_uuid);
+                    commands_sender.send(add_library_tracks(library_id, &[file_uuid]))?;
+                    commands_sender.send(PlayerCommand::Switch(0))?;
+                    expect_playing(&mut events, &track).await?;
+
+                    // While disabled (default), playing emits no RealtimeFFT events.
+                    let deadline = Instant::now() + Duration::from_millis(120);
+                    while let Ok(Some(event)) =
+                        tokio_time::timeout_at(deadline, events.recv()).await
+                    {
+                        assert!(
+                            !matches!(event, PlayerEvent::RealtimeFFT(_)),
+                            "unexpected RealtimeFFT while disabled"
+                        );
+                    }
+
+                    // Enable realtime FFT and confirm a 512-bin flame_visualization frame arrives
+                    // with a normalized peak of 1.0 and Nuttall-tapered edges.
+                    commands_sender.send(PlayerCommand::SetRealtimeFFTEnabled(true))?;
+                    let spectrum = tokio_time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::RealtimeFFT(bins)) => {
+                                    let val = bins.iter().copied().fold(0.0_f32, f32::max);
+                                    if val > 0.99 {
+                                        return Ok(bins);
+                                    }
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                    })
+                    .await??;
+                    assert_eq!(spectrum.len(), SPECTRUM_BANDS);
+                    assert!(spectrum[0] < 1e-6 && spectrum[SPECTRUM_BANDS - 1] < 1e-6);
+                    assert!(
+                        spectrum
+                            .iter()
+                            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    );
+
+                    // Pausing stops emitting new spectra once any in-flight frame drains.
+                    commands_sender.send(PlayerCommand::Pause)?;
+                    expect_paused(&mut events, &track).await?;
+                    tokio_time::sleep(Duration::from_millis(60)).await;
+                    while events.try_recv().is_ok() {}
+                    let quiet_deadline = Instant::now() + Duration::from_millis(120);
+                    while let Ok(Some(event)) =
+                        tokio_time::timeout_at(quiet_deadline, events.recv()).await
+                    {
+                        assert!(
+                            !matches!(event, PlayerEvent::RealtimeFFT(_)),
+                            "unexpected RealtimeFFT while paused"
+                        );
+                    }
+
+                    // Resuming and then disabling also stops emitting spectra.
+                    commands_sender.send(PlayerCommand::Play)?;
+                    expect_playing(&mut events, &track).await?;
+                    commands_sender.send(PlayerCommand::SetRealtimeFFTEnabled(false))?;
+                    tokio_time::sleep(Duration::from_millis(60)).await;
+                    while events.try_recv().is_ok() {}
+                    let off_deadline = Instant::now() + Duration::from_millis(120);
+                    while let Ok(Some(event)) =
+                        tokio_time::timeout_at(off_deadline, events.recv()).await
+                    {
+                        assert!(
+                            !matches!(event, PlayerEvent::RealtimeFFT(_)),
+                            "unexpected RealtimeFFT after disabling"
+                        );
+                    }
+
+                    runner.abort();
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await;
+        let _ = fs::remove_file(wav_path);
+        result
     }
 
     #[tokio::test]
@@ -10027,6 +10285,87 @@ mod playback_state_tests {
     #[tokio::test]
     async fn a_rolled_back_handoff_restores_the_interrupted_paused_state() -> Result<()> {
         check_rolled_back_handoff(false).await
+    }
+
+    #[tokio::test]
+    async fn library_unavailable_does_not_cascade_across_same_library_tracks() -> Result<()> {
+        struct UnavailableLibraryResolver {
+            resolve_calls: Arc<AtomicUsize>,
+        }
+
+        impl PlaybackSourceResolver for UnavailableLibraryResolver {
+            fn resolve_track(
+                &self,
+                _library_id: String,
+                _track: String,
+            ) -> futures::future::BoxFuture<'static, Result<LibraryTrackKey>> {
+                self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(anyhow::Error::new(RemoteAudioError::LibraryUnavailable)
+                        .context("Permission denied accessing media folder"))
+                })
+            }
+
+            fn resolve(
+                &self,
+                _: i32,
+            ) -> futures::future::BoxFuture<'static, Result<RemoteAudioSource>> {
+                Box::pin(async { Err(RemoteAudioError::LibraryUnavailable.into()) })
+            }
+        }
+
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[]);
+        *internal.source_resolver.write().unwrap() = Some(Arc::new(UnavailableLibraryResolver {
+            resolve_calls: Arc::clone(&resolve_calls),
+        }));
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let tracks = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+                    let first = library_item(library_id, tracks[0]);
+                    commands_sender.send(restore(
+                        library_id,
+                        &tracks,
+                        0,
+                        12.0,
+                        PlaybackMode::RepeatAll,
+                    ))?;
+
+                    let mut unavailable_items = Vec::new();
+                    let mut saw_end = false;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    while !saw_end {
+                        let event = tokio::time::timeout_at(deadline, events.recv())
+                            .await
+                            .context("timed out waiting for EndOfPlaylist")?
+                            .context("event channel closed")?;
+                        match event {
+                            PlayerEvent::Unavailable(item, reason) => {
+                                assert_eq!(reason, UnavailableReason::LibraryUnavailable);
+                                unavailable_items.push(item);
+                            }
+                            PlayerEvent::EndOfPlaylist => {
+                                saw_end = true;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    assert_eq!(unavailable_items, vec![first]);
+                    assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
     }
 
     // Hosted tracks, which a platform host plays. The fake host records the batches it is sent

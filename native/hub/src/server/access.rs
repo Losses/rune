@@ -78,14 +78,22 @@ pub(super) async fn guarded_response(
         (body.into_data_stream(), node, peer, action, grants, trust),
         |(mut body, node, peer, action, mut grants, mut trust)| async move {
             loop {
-                if !allowed(&node, &peer, &action).await {
-                    return None;
-                }
                 tokio::select! {
-                    chunk = body.next() => return chunk.map(|chunk| (chunk, (body, node, peer, action, grants, trust))),
-                    result = grants.changed() => if result.is_err() { return None; },
-                    result = trust.changed() => if result.is_err() { return None; },
+                    biased;
                     _ = node.token.cancelled() => return None,
+                    result = grants.changed() => {
+                        if result.is_err() || !allowed(&node, &peer, &action).await {
+                            return None;
+                        }
+                    }
+                    result = trust.changed() => {
+                        if result.is_err() || !allowed(&node, &peer, &action).await {
+                            return None;
+                        }
+                    }
+                    chunk = body.next() => {
+                        return chunk.map(|chunk| (chunk, (body, node, peer, action, grants, trust)));
+                    }
                 }
             }
         },

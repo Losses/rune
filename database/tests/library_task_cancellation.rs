@@ -2,15 +2,17 @@ use anyhow::Result;
 use database::{
     actions::{
         fingerprint::{
-            ComputedFingerprint, ComputedSimilarity, assign_computed_fingerprint,
-            assign_computed_similarity, default_similarity_configuration, get_duplicate_files,
-            mark_duplicate_files,
+            ComputedFingerprint, assign_computed_fingerprint, compare_fingerprints,
+            get_duplicate_files, mark_duplicate_files,
         },
         metadata::{MissingHostFilePolicy, ScanOptions, scan_audio_library},
     },
     entities::{media_file_fingerprint, media_files},
     sync::model::{Collection, ObjectKey},
-    test_fixtures::fixtures,
+    test_fixtures::{
+        fingerprints::{fingerprint, noisy_copy},
+        fixtures,
+    },
 };
 use fsio::FsIo;
 use fsio::slow_walk::slow_walks;
@@ -147,8 +149,15 @@ async fn duplicate_mark_cancellation_preserves_the_previous_result_and_audio() -
     let files = media_files::Entity::find().all(&db).await?;
     assert_eq!(files.len(), 4);
 
-    let fingerprint = vec![1, 0, 0, 0, 2, 0, 0, 0];
-    for file in &files {
+    // Two unrelated pairs of an original and its re-encode, similar enough for 0.85 only.
+    let (first, second) = (fingerprint(1, 64), fingerprint(2, 64));
+    let fingerprints = [
+        noisy_copy(&first, 2, 4),
+        first,
+        noisy_copy(&second, 2, 4),
+        second,
+    ];
+    for (file, fingerprint) in files.iter().zip(fingerprints) {
         assign_computed_fingerprint(
             &db,
             &store,
@@ -157,32 +166,17 @@ async fn duplicate_mark_cancellation_preserves_the_previous_result_and_audio() -
                 algorithm: "chromaprint".into(),
                 configuration: "rusty-chromaprint-0.3.0/default".into(),
                 format_version: 1,
-                bytes: fingerprint.clone(),
+                bytes: fingerprint.into_iter().flat_map(u32::to_le_bytes).collect(),
                 is_duplicated: 0,
             },
         )
         .await?;
     }
-    for pair in files.as_chunks::<2>().0 {
-        assign_computed_similarity(
-            &db,
-            &store,
-            &pair[0],
-            &pair[1],
-            ComputedSimilarity {
-                first_fingerprint: &fingerprint,
-                second_fingerprint: &fingerprint,
-                algorithm: "chromaprint-match".into(),
-                configuration: default_similarity_configuration(),
-                format_version: 1,
-                score: 0.9,
-            },
-        )
-        .await?;
-    }
-
+    let groups = compare_fingerprints(&db, 0.85, |_, _| {}, None)
+        .await?
+        .expect("comparison was not cancelled");
     assert_eq!(
-        mark_duplicate_files(&db, 0.85, |_, _| {}, None, &store).await?,
+        mark_duplicate_files(&db, &groups, |_, _| {}, None, &store).await?,
         2
     );
     let before = media_file_fingerprint::Entity::find()
@@ -195,7 +189,10 @@ async fn duplicate_mark_cancellation_preserves_the_previous_result_and_audio() -
     let token = CancellationToken::new();
     let publications =
         cancel_on_write(&db, "sync_journal", SqliteOperation::Insert, token.clone()).await?;
-    mark_duplicate_files(&db, 0.95, |_, _| {}, Some(&token), &store).await?;
+    let groups = compare_fingerprints(&db, 0.95, |_, _| {}, None)
+        .await?
+        .expect("comparison was not cancelled");
+    mark_duplicate_files(&db, &groups, |_, _| {}, Some(&token), &store).await?;
 
     assert!(
         token.is_cancelled(),

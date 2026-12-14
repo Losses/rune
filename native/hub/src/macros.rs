@@ -7,8 +7,8 @@ macro_rules! implement_rinf_rust_signal_trait {
                     self
                 }
 
-                fn name(&self) -> String {
-                    stringify!($t).to_string()
+                fn name(&self) -> &'static str {
+                    stringify!($t)
                 }
 
                 fn encode_to_vec(&self) -> anyhow::Result<Vec<u8>> {
@@ -41,7 +41,7 @@ macro_rules! declare_remote_events {
     };
 }
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc};
 
 use anyhow::{Error, Result};
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
@@ -58,7 +58,6 @@ use crate::rpc::{RequestTranslationFuture, Slot, TargetRequest, UnsupportedReaso
 use crate::server::server_request::serve_remote;
 use crate::utils::{GlobalParams, RinfRustSignal};
 use crate::{RequestCallId, ResponseCallId, Session, TypedRequest};
-use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::messages::*;
@@ -235,6 +234,16 @@ mod node_request_loop_tests {
         error_handler!(
             handle_set_mix_with_others_request,
             SetMixWithOthersRequest,
+            ()
+        );
+        error_handler!(
+            handle_set_roaming_config_request,
+            SetRoamingConfigRequest,
+            ()
+        );
+        error_handler!(
+            handle_set_mix_visibility_config_request,
+            SetMixVisibilityConfigRequest,
             ()
         );
         error_handler!(
@@ -466,6 +475,8 @@ mod node_request_loop_tests {
         let (paired_servers_tx, paired_servers_rx) = signal_channel();
         let (library_test_tx, library_test_rx) = signal_channel();
         let (mix_with_others_tx, mix_with_others_rx) = signal_channel();
+        let (roaming_config_tx, roaming_config_rx) = signal_channel();
+        let (mix_visibility_config_tx, mix_visibility_config_rx) = signal_channel();
         let (sync_settings_tx, sync_settings_rx) = signal_channel();
         let (set_sync_settings_tx, set_sync_settings_rx) = signal_channel();
         let (system_info_tx, system_info_rx) = signal_channel();
@@ -507,7 +518,7 @@ mod node_request_loop_tests {
         let (output_tx, mut output_rx) = mpsc::unbounded_channel();
         let emit = move |signal: &dyn RinfRustSignal| {
             output_tx
-                .send((signal.name(), signal.encode_to_vec().unwrap()))
+                .send((signal.name().to_owned(), signal.encode_to_vec().unwrap()))
                 .unwrap();
         };
         let node = NodeSlot::new();
@@ -536,6 +547,8 @@ mod node_request_loop_tests {
                 list_paired_servers_request_receiver: paired_servers_rx,
                 test_library_initialized_request_receiver: library_test_rx,
                 set_mix_with_others_request_receiver: mix_with_others_rx,
+                set_roaming_config_request_receiver: roaming_config_rx,
+                set_mix_visibility_config_request_receiver: mix_visibility_config_rx,
                 get_sync_settings_request_receiver: sync_settings_rx,
                 set_sync_settings_request_receiver: set_sync_settings_rx,
                 system_info_request_receiver: system_info_rx,
@@ -799,6 +812,35 @@ mod node_request_loop_tests {
         mix_with_others_tx.send(DartSignalPack {
             message: SetMixWithOthersRequest {
                 enabled: false,
+                call_id: None,
+            },
+            binary: Vec::new(),
+        });
+        assert_eq!(
+            response_or_loop_exit(&mut loop_future, &mut output_rx)
+                .await
+                .0,
+            "RequestFailedResponse"
+        );
+        roaming_config_tx.send(DartSignalPack {
+            message: SetRoamingConfigRequest {
+                engine: "auto".to_owned(),
+                artist_spacing: 3,
+                call_id: None,
+            },
+            binary: Vec::new(),
+        });
+        assert_eq!(
+            response_or_loop_exit(&mut loop_future, &mut output_rx)
+                .await
+                .0,
+            "RequestFailedResponse"
+        );
+        mix_visibility_config_tx.send(DartSignalPack {
+            message: SetMixVisibilityConfigRequest {
+                show_semantic_stations: true,
+                show_legacy_acoustic_mixes: true,
+                hide_sparse_stations: true,
                 call_id: None,
             },
             binary: Vec::new(),

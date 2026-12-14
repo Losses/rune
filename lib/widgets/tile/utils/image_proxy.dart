@@ -5,13 +5,28 @@ import 'image_memory_manager.dart';
 class ImageProxy {
   final ImageMemoryManager manager;
   final Set<ImageKey> requestedImages = {};
+  ImageDecodePriority _pendingPriority = ImageDecodePriority.normal;
 
   ImageProxy({required this.manager});
 
   Future<ui.Image> requestImage(String path, int size) {
     final key = ImageKey(path, size);
     requestedImages.add(key);
-    return manager.loadImage(key, this);
+    return manager.loadImage(key, this, priority: _pendingPriority);
+  }
+
+  Future<ui.Image> requestImageWithPriority(
+    String path,
+    int size,
+    ImageDecodePriority priority,
+  ) {
+    final previous = _pendingPriority;
+    _pendingPriority = priority;
+    try {
+      return requestImage(path, size);
+    } finally {
+      _pendingPriority = previous;
+    }
   }
 
   ui.Image? getCachedImage(String path, int size) {

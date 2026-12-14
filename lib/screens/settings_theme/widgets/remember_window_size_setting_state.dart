@@ -26,6 +26,7 @@ class RememberWindowSizeSettingState extends State<RememberWindowSizeSetting> {
   Future<void> _loadRememberWindowSizeSetting() async {
     final storedRememberWindowSize =
         await $settingsManager.getValue<bool>(kRememberWindowSizeKey);
+    if (!mounted) return;
     setState(() {
       rememberWindowSize = storedRememberWindowSize ?? false;
     });

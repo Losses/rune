@@ -15,7 +15,7 @@ pub struct GetCoverArtIdsByMixQueriesRequestUnit {
     pub queries: Vec<MixQuery>,
 }
 
-#[derive(Serialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, DartSignal, NamedLibraries)]
 pub struct GetCoverArtIdsByMixQueriesRequest {
     pub requests: Vec<GetCoverArtIdsByMixQueriesRequestUnit>,
     pub n: i32,
@@ -69,7 +69,7 @@ pub struct GetCoverArtIdsByMixQueriesResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct GetPrimaryColorByTrackIdRequest {
     pub item: Option<PlayingItemRef>,
     #[serde(default)]

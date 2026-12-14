@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use std::{fmt, thread};
-use tokio::runtime::Runtime;
 use uuid::Uuid;
 
 use fsio::FsIo;
@@ -143,9 +142,9 @@ pub struct PlayerStatus {
     pub path: Option<PathBuf>,
     pub position: Duration,
     pub state: PlaybackState,
-    pub playlist: Vec<QueueEntry>,
-    pub unavailable: Vec<PlayingItem>,
-    pub unavailable_reasons: HashMap<PlayingItem, UnavailableReason>,
+    pub playlist: Arc<[QueueEntry]>,
+    pub unavailable: Arc<[PlayingItem]>,
+    pub unavailable_reasons: Arc<HashMap<PlayingItem, UnavailableReason>>,
     pub playback_mode: PlaybackMode,
     pub ready: bool,
     pub volume: f32,
@@ -496,7 +495,7 @@ pub struct PlaylistStatus {
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
     Playing,
     Paused,
@@ -580,11 +579,11 @@ pub trait Playable: Send {
         if let Some(load) = edit.load {
             let insertion = match edit.placement {
                 PlaylistPlacement::Replace => 0,
-                PlaylistPlacement::AppendToEnd => self.get_playlist().len() - added_count,
+                PlaylistPlacement::AppendToEnd => self.playlist_len() - added_count,
                 PlaylistPlacement::PlayNext => self
                     .get_status()
                     .index
-                    .map_or(self.get_playlist().len() - added_count, |index| index + 1),
+                    .map_or(self.playlist_len() - added_count, |index| index + 1),
             };
             self.load_at_position(insertion + load.start_index, load.position, load.play);
         }
@@ -659,6 +658,12 @@ pub trait Playable: Send {
     /// Return status after the player has applied commands already in its queue.
     fn status_after_pending(&self) -> BoxFuture<'static, PlayerStatus>;
     fn get_playlist(&self) -> Vec<PlayingItem>;
+    fn get_playlist_item(&self, index: usize) -> Option<PlayingItem> {
+        self.get_playlist().into_iter().nth(index)
+    }
+    fn playlist_len(&self) -> usize {
+        self.get_playlist().len()
+    }
     fn subscribe_status(&self) -> SimpleReceiver<PlayerStatus>;
     fn subscribe_played_through(&self) -> SimpleReceiver<PlayedThrough>;
     /// The statuses and completions of the player's playback in the order it produced them.
@@ -748,6 +753,15 @@ impl Default for Player {
 }
 
 impl Player {
+    pub fn get_playlist_item(&self, index: usize) -> Option<PlayingItem> {
+        self.current_status
+            .lock()
+            .unwrap()
+            .playlist
+            .get(index)
+            .map(|entry| entry.item.clone())
+    }
+
     // Create a new Player instance and return the Player and the event receiver
     pub fn new(fsio: Arc<FsIo>, cancellation_token: Option<CancellationToken>) -> Self {
         // Create an unbounded channel for sending commands
@@ -779,9 +793,9 @@ impl Player {
             position: Duration::new(0, 0),
             state: PlaybackState::Stopped,
             playback_mode: PlaybackMode::Sequential,
-            playlist: Vec::new(),
-            unavailable: Vec::new(),
-            unavailable_reasons: HashMap::new(),
+            playlist: Arc::from([]),
+            unavailable: Arc::from([]),
+            unavailable_reasons: Arc::new(HashMap::new()),
             ready: false,
             volume: 1.0,
             hosted_by: None,
@@ -836,8 +850,14 @@ impl Player {
             )
             .with_host_bridge(host_bridge)
             .with_stream_audios(stream_audios);
-            // Create a new Tokio runtime for asynchronous tasks
-            let runtime = Runtime::new().expect("Failed to create Tokio runtime");
+            // Create a single-thread Tokio runtime for PlayerInternal to avoid spawning an idle
+            // multi-thread worker pool per player instance.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .thread_name("rune-player-blocking")
+                .max_blocking_threads(4)
+                .build()
+                .expect("Failed to create Tokio runtime");
             // Run the main loop of PlayerInternal within the Tokio runtime
             if let Err(e) = runtime.block_on(internal.run()) {
                 error!("PlayerInternal runtime error: {e:?}");
@@ -863,106 +883,14 @@ impl Player {
                 host.is_some_and(|host| !hosts_unshown.contains(host))
             };
             while let Some(event) = event_receiver.blocking_recv() {
-                let mut status = status_clone.lock().unwrap();
                 match event {
-                    PlayerEvent::Loaded {
-                        item,
-                        index,
-                        path,
-                        playback_mode,
-                        position,
-                    } => {
-                        status.item = Some(item);
-                        status.index = Some(index);
-                        status.path = Some(path);
-                        status.playback_mode = playback_mode;
-                        status.position = position;
-                        status.ready = true;
-                        status.state = PlaybackState::Paused;
-                        status.host_buffering = false;
+                    PlayerEvent::RealtimeFFT(data) => {
+                        realtime_fft_sender_clone.send(data);
+                        continue;
                     }
-                    PlayerEvent::Playing {
-                        item,
-                        index,
-                        path,
-                        playback_mode,
-                        position,
-                    } => {
-                        status.item = Some(item);
-                        status.index = Some(index);
-                        status.path = Some(path);
-                        status.playback_mode = playback_mode;
-                        status.position = position;
-                        status.state = PlaybackState::Playing;
-                        status.host_buffering = false;
-                    }
-                    PlayerEvent::Paused {
-                        item,
-                        index,
-                        path,
-                        playback_mode,
-                        position,
-                    } => {
-                        status.item = Some(item);
-                        status.index = Some(index);
-                        status.path = Some(path);
-                        status.playback_mode = playback_mode;
-                        status.position = position;
-                        status.state = PlaybackState::Paused;
-                        status.host_buffering = false;
-                    }
-                    PlayerEvent::Stopped => {
-                        status.item = None;
-                        status.index = None;
-                        status.path = None;
-                        status.position = Duration::new(0, 0);
-                        status.state = PlaybackState::Stopped;
-                        status.host_buffering = false;
-                    }
-                    PlayerEvent::Progress {
-                        item,
-                        index,
-                        path,
-                        playback_mode,
-                        position,
-                        ready,
-                        buffering,
-                    } => {
-                        status.item = item;
-                        status.index = index;
-                        status.path = path;
-                        status.playback_mode = playback_mode;
-                        status.position = position;
-                        status.ready = ready;
-                        status.host_buffering = buffering;
-                    }
-                    PlayerEvent::EndOfPlaylist => {
-                        status.item = None;
-                        status.index = None;
-                        status.path = None;
-                        status.position = Duration::new(0, 0);
-                        status.state = PlaybackState::Stopped;
-                        status.host_buffering = false;
-                    }
-                    PlayerEvent::EndOfTrack {
-                        item,
-                        index,
-                        path,
-                        playback_mode,
-                        listened,
-                        started_at,
-                    } => {
-                        status.item = Some(item.clone());
-                        status.index = Some(index);
-                        status.path = Some(path);
-                        status.playback_mode = playback_mode;
-                        let played = PlayedThrough {
-                            item,
-                            listened,
-                            started_at,
-                        };
-                        played_through_sender.send(played.clone());
-                        playback_events_sender_clone.send(PlaybackEvent::Played(played));
+                    PlayerEvent::Log(log) => {
+                        log_sender.send(log);
+                        continue;
                     }
                     PlayerEvent::Error {
                         item,
@@ -971,89 +899,240 @@ impl Player {
                         error,
                     } => {
                         error!("Error at index {index}({item:?}): {path:?} - {error}");
+                        continue;
                     }
-                    PlayerEvent::Unavailable(item, reason) => {
-                        if !status.unavailable.contains(&item) {
-                            status.unavailable.push(item.clone());
+                    event => {
+                        let mut status = status_clone.lock().unwrap();
+                        match event {
+                            PlayerEvent::Loaded {
+                                item,
+                                index,
+                                path,
+                                playback_mode,
+                                position,
+                            } => {
+                                status.item = Some(item);
+                                status.index = Some(index);
+                                status.path = Some(path);
+                                status.playback_mode = playback_mode;
+                                status.position = position;
+                                status.ready = true;
+                                status.state = PlaybackState::Paused;
+                                status.host_buffering = false;
+                            }
+                            PlayerEvent::Playing {
+                                item,
+                                index,
+                                path,
+                                playback_mode,
+                                position,
+                            } => {
+                                status.item = Some(item);
+                                status.index = Some(index);
+                                status.path = Some(path);
+                                status.playback_mode = playback_mode;
+                                status.position = position;
+                                status.state = PlaybackState::Playing;
+                                status.host_buffering = false;
+                            }
+                            PlayerEvent::Paused {
+                                item,
+                                index,
+                                path,
+                                playback_mode,
+                                position,
+                            } => {
+                                status.item = Some(item);
+                                status.index = Some(index);
+                                status.path = Some(path);
+                                status.playback_mode = playback_mode;
+                                status.position = position;
+                                status.state = PlaybackState::Paused;
+                                status.host_buffering = false;
+                            }
+                            PlayerEvent::Stopped => {
+                                status.item = None;
+                                status.index = None;
+                                status.path = None;
+                                status.position = Duration::new(0, 0);
+                                status.state = PlaybackState::Stopped;
+                                status.host_buffering = false;
+                            }
+                            PlayerEvent::Progress {
+                                item,
+                                index,
+                                path,
+                                playback_mode,
+                                position,
+                                ready,
+                                buffering,
+                            } => {
+                                status.item = item;
+                                status.index = index;
+                                status.path = path;
+                                status.playback_mode = playback_mode;
+                                status.position = position;
+                                status.ready = ready;
+                                status.host_buffering = buffering;
+                            }
+                            PlayerEvent::EndOfPlaylist => {
+                                status.item = None;
+                                status.index = None;
+                                status.path = None;
+                                status.position = Duration::new(0, 0);
+                                status.state = PlaybackState::Stopped;
+                                status.host_buffering = false;
+                            }
+                            PlayerEvent::EndOfTrack {
+                                item,
+                                index,
+                                path,
+                                playback_mode,
+                                listened,
+                                started_at,
+                            } => {
+                                status.item = Some(item.clone());
+                                status.index = Some(index);
+                                status.path = Some(path);
+                                status.playback_mode = playback_mode;
+                                let played = PlayedThrough {
+                                    item,
+                                    listened,
+                                    started_at,
+                                };
+                                if played_through_sender.has_receivers() {
+                                    played_through_sender.send(played.clone());
+                                }
+                                if playback_events_sender_clone.has_receivers() {
+                                    playback_events_sender_clone
+                                        .send(PlaybackEvent::Played(played));
+                                }
+                            }
+                            PlayerEvent::Unavailable(item, reason) => {
+                                if !status.unavailable.contains(&item) {
+                                    let mut next = status.unavailable.to_vec();
+                                    next.push(item.clone());
+                                    status.unavailable = Arc::from(next);
+                                }
+                                Arc::make_mut(&mut status.unavailable_reasons).insert(item, reason);
+                                if playlist_sender_clone.has_receivers() {
+                                    playlist_sender_clone.send(PlaylistStatus {
+                                        items: status.playlist.to_vec(),
+                                        unavailable: (*status.unavailable_reasons).clone(),
+                                        revision: queue_revision,
+                                    });
+                                }
+                            }
+                            PlayerEvent::UnavailableCleared(item) => {
+                                if let Some(item) = item {
+                                    if status.unavailable.contains(&item) {
+                                        let next: Vec<PlayingItem> = status
+                                            .unavailable
+                                            .iter()
+                                            .filter(|unavailable| *unavailable != &item)
+                                            .cloned()
+                                            .collect();
+                                        status.unavailable = Arc::from(next);
+                                    }
+                                    if status.unavailable_reasons.contains_key(&item) {
+                                        Arc::make_mut(&mut status.unavailable_reasons)
+                                            .remove(&item);
+                                    }
+                                } else {
+                                    if !status.unavailable.is_empty() {
+                                        status.unavailable = Arc::from([]);
+                                    }
+                                    if !status.unavailable_reasons.is_empty() {
+                                        status.unavailable_reasons = Arc::new(HashMap::new());
+                                    }
+                                }
+                                if playlist_sender_clone.has_receivers() {
+                                    playlist_sender_clone.send(PlaylistStatus {
+                                        items: status.playlist.to_vec(),
+                                        unavailable: (*status.unavailable_reasons).clone(),
+                                        revision: queue_revision,
+                                    });
+                                }
+                            }
+                            PlayerEvent::PlaylistUpdated(playlist, revision) => {
+                                queue_revision = revision;
+                                if !status.unavailable.is_empty()
+                                    || !status.unavailable_reasons.is_empty()
+                                {
+                                    let items: HashSet<&PlayingItem> =
+                                        playlist.iter().map(|entry| &entry.item).collect();
+                                    if !status.unavailable.is_empty() {
+                                        let retained: Vec<PlayingItem> = status
+                                            .unavailable
+                                            .iter()
+                                            .filter(|item| items.contains(*item))
+                                            .cloned()
+                                            .collect();
+                                        if retained.len() != status.unavailable.len() {
+                                            status.unavailable = Arc::from(retained);
+                                        }
+                                    }
+                                    if !status.unavailable_reasons.is_empty() {
+                                        Arc::make_mut(&mut status.unavailable_reasons)
+                                            .retain(|item, _| items.contains(item));
+                                    }
+                                }
+                                status.playlist = Arc::from(
+                                    playlist
+                                        .into_iter()
+                                        .map(|entry| QueueEntry {
+                                            item: entry.item,
+                                            block: entry.block,
+                                        })
+                                        .collect::<Vec<_>>(),
+                                );
+                                if playlist_sender_clone.has_receivers() {
+                                    debug!("Sending playlist status");
+                                    playlist_sender_clone.send(PlaylistStatus {
+                                        items: status.playlist.to_vec(),
+                                        unavailable: (*status.unavailable_reasons).clone(),
+                                        revision: queue_revision,
+                                    });
+                                }
+                            }
+                            PlayerEvent::VolumeUpdate(value) => {
+                                status.volume = value;
+                            }
+                            PlayerEvent::HostedChanged(host) => {
+                                status.host_shows_in_media_controls =
+                                    host_shows(&hosts_unshown, host.as_ref());
+                                status.hosted_by = host;
+                                status.host_buffering = false;
+                            }
+                            PlayerEvent::HostMediaControls {
+                                host,
+                                shows_in_media_controls,
+                            } => {
+                                if shows_in_media_controls {
+                                    hosts_unshown.remove(&host);
+                                } else {
+                                    hosts_unshown.insert(host);
+                                }
+                                status.host_shows_in_media_controls =
+                                    host_shows(&hosts_unshown, status.hosted_by.as_ref());
+                            }
+                            PlayerEvent::StatusAfterPending(response) => {
+                                let _ = response.send(status.clone());
+                                continue;
+                            }
+                            PlayerEvent::RealtimeFFT(_)
+                            | PlayerEvent::Log(_)
+                            | PlayerEvent::Error { .. } => unreachable!(),
                         }
-                        status.unavailable_reasons.insert(item, reason);
-                        playlist_sender_clone.send(PlaylistStatus {
-                            items: status.playlist.clone(),
-                            unavailable: status.unavailable_reasons.clone(),
-                            revision: queue_revision,
-                        });
-                    }
-                    PlayerEvent::UnavailableCleared(item) => {
-                        if let Some(item) = item {
-                            status
-                                .unavailable
-                                .retain(|unavailable| unavailable != &item);
-                            status.unavailable_reasons.remove(&item);
-                        } else {
-                            status.unavailable.clear();
-                            status.unavailable_reasons.clear();
+                        if status_sender_clone.has_receivers() {
+                            status_sender_clone.send(status.clone());
                         }
-                        playlist_sender_clone.send(PlaylistStatus {
-                            items: status.playlist.clone(),
-                            unavailable: status.unavailable_reasons.clone(),
-                            revision: queue_revision,
-                        });
-                    }
-                    PlayerEvent::PlaylistUpdated(playlist, revision) => {
-                        queue_revision = revision;
-                        let items: Vec<PlayingItem> =
-                            playlist.iter().map(|entry| entry.item.clone()).collect();
-                        status.unavailable.retain(|item| items.contains(item));
-                        status
-                            .unavailable_reasons
-                            .retain(|item, _| items.contains(item));
-                        status.playlist = playlist
-                            .iter()
-                            .map(|entry| QueueEntry {
-                                item: entry.item.clone(),
-                                block: entry.block,
-                            })
-                            .collect();
-                        debug!("Sending playlist status");
-                        playlist_sender_clone.send(PlaylistStatus {
-                            items: status.playlist.clone(),
-                            unavailable: status.unavailable_reasons.clone(),
-                            revision: queue_revision,
-                        });
-                    }
-                    PlayerEvent::RealtimeFFT(data) => {
-                        realtime_fft_sender_clone.send(data);
-                    }
-                    PlayerEvent::VolumeUpdate(value) => {
-                        status.volume = value;
-                    }
-                    PlayerEvent::HostedChanged(host) => {
-                        status.host_shows_in_media_controls =
-                            host_shows(&hosts_unshown, host.as_ref());
-                        status.hosted_by = host;
-                        status.host_buffering = false;
-                    }
-                    PlayerEvent::HostMediaControls {
-                        host,
-                        shows_in_media_controls,
-                    } => {
-                        if shows_in_media_controls {
-                            hosts_unshown.remove(&host);
-                        } else {
-                            hosts_unshown.insert(host);
+                        if playback_events_sender_clone.has_receivers() {
+                            playback_events_sender_clone
+                                .send(PlaybackEvent::Status(status.clone()));
                         }
-                        status.host_shows_in_media_controls =
-                            host_shows(&hosts_unshown, status.hosted_by.as_ref());
-                    }
-                    PlayerEvent::StatusAfterPending(response) => {
-                        let _ = response.send(status.clone());
-                    }
-                    PlayerEvent::Log(log) => {
-                        log_sender.send(log);
                     }
                 }
-                status_sender_clone.send(status.clone());
-                playback_events_sender_clone.send(PlaybackEvent::Status(status.clone()));
             }
         });
 
@@ -1411,6 +1490,19 @@ impl Playable for Player {
             .collect()
     }
 
+    fn get_playlist_item(&self, index: usize) -> Option<PlayingItem> {
+        self.current_status
+            .lock()
+            .unwrap()
+            .playlist
+            .get(index)
+            .map(|entry| entry.item.clone())
+    }
+
+    fn playlist_len(&self) -> usize {
+        self.current_status.lock().unwrap().playlist.len()
+    }
+
     fn subscribe_status(&self) -> SimpleReceiver<PlayerStatus> {
         self.status_sender.subscribe()
     }
@@ -1540,9 +1632,9 @@ impl Playable for MockPlayer {
             path: None,
             position: Duration::new(0, 0),
             state: PlaybackState::Stopped,
-            playlist: Vec::new(),
-            unavailable: Vec::new(),
-            unavailable_reasons: HashMap::new(),
+            playlist: Arc::from([]),
+            unavailable: Arc::from([]),
+            unavailable_reasons: Arc::new(HashMap::new()),
             playback_mode: PlaybackMode::Sequential,
             ready: false,
             volume: 1.0,
@@ -1556,6 +1648,12 @@ impl Playable for MockPlayer {
     }
     fn get_playlist(&self) -> Vec<PlayingItem> {
         Vec::new()
+    }
+    fn get_playlist_item(&self, _index: usize) -> Option<PlayingItem> {
+        None
+    }
+    fn playlist_len(&self) -> usize {
+        0
     }
     fn subscribe_status(&self) -> SimpleReceiver<PlayerStatus> {
         SimpleChannel::channel(1).1

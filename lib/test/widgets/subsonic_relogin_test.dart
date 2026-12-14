@@ -87,12 +87,12 @@ void main() {
 
     await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
-    expect(find.text('Retry Login'), findsOneWidget);
+    expect(find.text('Try again'), findsOneWidget);
     expect(find.text('Username'), findsOneWidget);
     expect(find.text('Password'), findsOneWidget);
     await tester.enterText(find.byType(TextBox).first, 'alice');
     await tester.enterText(find.byType(TextBox).last, 'new-password');
-    await tester.tap(find.text('Login'));
+    await tester.tap(find.text('Sign in'));
     await tester.pumpAndSettle();
 
     expect(registry.openRecordId, 'subsonic-record');
@@ -122,10 +122,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextBox).first, 'alice');
     await tester.enterText(find.byType(TextBox).last, 'wrong-password');
-    await tester.tap(find.text('Login'));
+    await tester.tap(find.text('Sign in'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Login Failed'), findsOneWidget);
+    expect(find.text('Sign-in failed'), findsOneWidget);
     expect(find.text('Check the username and password.'), findsOneWidget);
     expect(registry.openRecordId, isNull);
   });

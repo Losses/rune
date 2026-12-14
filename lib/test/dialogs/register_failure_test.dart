@@ -51,7 +51,10 @@ void main() {
       ),
     );
     expect(find.text(s.registerFailed), findsOneWidget);
-    expect(find.text(s.requestUnavailable), findsOneWidget);
+    expect(
+      find.text('${s.requestUnavailable}: license file unavailable'),
+      findsOneWidget,
+    );
     expect(find.text(s.registerInvalid), findsNothing);
   });
 }

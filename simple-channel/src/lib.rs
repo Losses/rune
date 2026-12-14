@@ -1,38 +1,78 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::TryRecvError;
 
+struct ChannelInner<T> {
+    queue: Mutex<VecDeque<T>>,
+    len: AtomicUsize,
+    notify: Notify,
+    receivers: AtomicUsize,
+}
+
 pub struct SimpleChannel<T> {
-    _queue: Arc<Mutex<VecDeque<T>>>,
+    _inner: Arc<ChannelInner<T>>,
     _capacity: usize,
-    _notify: Arc<Notify>,
 }
 
-#[derive(Clone)]
 pub struct SimpleSender<T> {
-    queue: Arc<Mutex<VecDeque<T>>>,
+    inner: Arc<ChannelInner<T>>,
     capacity: usize,
-    notify: Arc<Notify>,
 }
 
-#[derive(Clone)]
+impl<T> Clone for SimpleSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            capacity: self.capacity,
+        }
+    }
+}
+
 pub struct SimpleReceiver<T> {
-    queue: Arc<Mutex<VecDeque<T>>>,
-    notify: Arc<Notify>,
+    inner: Arc<ChannelInner<T>>,
+}
+
+impl<T> Clone for SimpleReceiver<T> {
+    fn clone(&self) -> Self {
+        self.inner.receivers.fetch_add(1, Ordering::AcqRel);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> Drop for SimpleReceiver<T> {
+    fn drop(&mut self) {
+        if self.inner.receivers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut queue = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.inner.receivers.load(Ordering::Acquire) == 0 {
+                queue.clear();
+                self.inner.len.store(0, Ordering::Release);
+            }
+        }
+    }
 }
 
 impl<T> SimpleChannel<T> {
     pub fn channel(capacity: usize) -> (SimpleSender<T>, SimpleReceiver<T>) {
-        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(capacity)));
-        let notify = Arc::new(Notify::new());
+        let inner = Arc::new(ChannelInner {
+            queue: Mutex::new(VecDeque::with_capacity(capacity)),
+            len: AtomicUsize::new(0),
+            notify: Notify::new(),
+            receivers: AtomicUsize::new(1),
+        });
         let sender = SimpleSender {
-            queue: queue.clone(),
+            inner: Arc::clone(&inner),
             capacity,
-            notify: notify.clone(),
         };
-        let receiver = SimpleReceiver { queue, notify };
+        let receiver = SimpleReceiver { inner };
         (sender, receiver)
     }
 
@@ -40,26 +80,36 @@ impl<T> SimpleChannel<T> {
     /// each be handled rather than replaced by a newer snapshot.
     pub fn unbounded() -> (SimpleSender<T>, SimpleReceiver<T>) {
         let (mut sender, receiver) = Self::channel(0);
-        // A queue never holds this many messages, so it is never cleared.
+        // A queue never holds this many messages, so it is never evicted.
         sender.capacity = usize::MAX;
         (sender, receiver)
     }
 }
 
 impl<T> SimpleSender<T> {
+    pub fn has_receivers(&self) -> bool {
+        self.inner.receivers.load(Ordering::Acquire) > 0
+    }
+
     pub fn send(&self, msg: T) {
-        let mut queue = self.queue.lock().unwrap();
-        if queue.len() == self.capacity {
-            queue.clear(); // Clear the queue if full
+        if !self.has_receivers() || self.capacity == 0 {
+            return;
         }
-        queue.push_back(msg);
-        self.notify.notify_one();
+        {
+            let mut queue = self.inner.queue.lock().unwrap();
+            if queue.len() >= self.capacity {
+                queue.pop_front();
+            }
+            queue.push_back(msg);
+            self.inner.len.store(queue.len(), Ordering::SeqCst);
+        }
+        self.inner.notify.notify_one();
     }
 
     pub fn subscribe(&self) -> SimpleReceiver<T> {
+        self.inner.receivers.fetch_add(1, Ordering::AcqRel);
         SimpleReceiver {
-            queue: self.queue.clone(),
-            notify: self.notify.clone(),
+            inner: Arc::clone(&self.inner),
         }
     }
 }
@@ -67,13 +117,168 @@ impl<T> SimpleSender<T> {
 impl<T> SimpleReceiver<T> {
     pub async fn recv(&self) -> Result<T, TryRecvError> {
         loop {
-            {
-                let mut queue = self.queue.lock().unwrap();
+            if self.inner.len.load(Ordering::Acquire) > 0 {
+                let mut queue = self.inner.queue.lock().unwrap();
                 if let Some(msg) = queue.pop_front() {
+                    self.inner.len.store(queue.len(), Ordering::SeqCst);
                     return Ok(msg);
                 }
             }
-            self.notify.notified().await;
+            let mut notified = std::pin::pin!(self.inner.notify.notified());
+            notified.as_mut().enable();
+            if self.inner.len.load(Ordering::SeqCst) > 0 {
+                let mut queue = self.inner.queue.lock().unwrap();
+                if let Some(msg) = queue.pop_front() {
+                    self.inner.len.store(queue.len(), Ordering::SeqCst);
+                    return Ok(msg);
+                }
+            }
+            notified.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+    use std::time::{Duration, Instant};
+
+    struct ThreadWaker(Thread);
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    fn block_on_timeout<F: Future>(future: F, timeout: Duration) -> F::Output {
+        let mut future = pin!(future);
+        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => {
+                    let now = Instant::now();
+                    assert!(now < deadline, "future timed out (possible lost wakeup)");
+                    thread::park_timeout(deadline - now);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn receiver_count_tracks_create_subscribe_clone_and_drop() {
+        let (tx, rx1) = SimpleChannel::<u32>::channel(4);
+        assert!(tx.has_receivers());
+
+        let rx2 = tx.subscribe();
+        let rx3 = rx1.clone();
+        assert!(tx.has_receivers());
+
+        drop(rx1);
+        assert!(tx.has_receivers());
+        drop(rx2);
+        assert!(tx.has_receivers());
+        drop(rx3);
+        assert!(!tx.has_receivers());
+
+        let rx4 = tx.subscribe();
+        assert!(tx.has_receivers());
+        drop(rx4);
+        assert!(!tx.has_receivers());
+    }
+
+    #[test]
+    fn send_without_receivers_drops_immediately() {
+        let (tx, rx) = SimpleChannel::<u32>::channel(4);
+        drop(rx);
+        assert!(!tx.has_receivers());
+
+        tx.send(1);
+        tx.send(2);
+
+        let rx = tx.subscribe();
+        tx.send(3);
+        assert_eq!(
+            block_on_timeout(rx.recv(), Duration::from_secs(2)).unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn bounded_channel_overflow_drops_oldest_only() {
+        let (tx, rx) = SimpleChannel::<u32>::channel(3);
+        tx.send(1);
+        tx.send(2);
+        tx.send(3);
+        tx.send(4);
+        tx.send(5);
+
+        assert_eq!(
+            block_on_timeout(rx.recv(), Duration::from_secs(2)).unwrap(),
+            3
+        );
+        assert_eq!(
+            block_on_timeout(rx.recv(), Duration::from_secs(2)).unwrap(),
+            4
+        );
+        assert_eq!(
+            block_on_timeout(rx.recv(), Duration::from_secs(2)).unwrap(),
+            5
+        );
+    }
+
+    #[test]
+    fn dropping_last_receiver_clears_retained_queue() {
+        let (tx, rx1) = SimpleChannel::<Arc<()>>::channel(4);
+        let rx2 = rx1.clone();
+        let token = Arc::new(());
+        tx.send(Arc::clone(&token));
+        tx.send(Arc::clone(&token));
+        assert_eq!(Arc::strong_count(&token), 3);
+
+        // Dropping one of two receivers keeps queued items intact.
+        drop(rx1);
+        assert_eq!(Arc::strong_count(&token), 3);
+
+        // Dropping the last receiver clears the queue immediately.
+        drop(rx2);
+        assert_eq!(Arc::strong_count(&token), 1);
+
+        // A later subscriber does not see stale items from before disconnect.
+        let rx3 = tx.subscribe();
+        let fresh = Arc::new(());
+        tx.send(Arc::clone(&fresh));
+        let received = block_on_timeout(rx3.recv(), Duration::from_secs(2)).unwrap();
+        assert!(Arc::ptr_eq(&received, &fresh));
+    }
+
+    #[test]
+    fn concurrent_send_and_recv_does_not_lose_wakeups() {
+        let (tx, rx) = SimpleChannel::<usize>::unbounded();
+        let count = 2_000;
+        let producer = thread::spawn(move || {
+            for i in 0..count {
+                tx.send(i);
+                if i % 64 == 0 {
+                    thread::yield_now();
+                }
+            }
+        });
+        for expected in 0..count {
+            let value = block_on_timeout(rx.recv(), Duration::from_secs(5)).unwrap();
+            assert_eq!(value, expected);
+        }
+        producer.join().unwrap();
     }
 }

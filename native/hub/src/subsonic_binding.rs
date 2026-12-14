@@ -758,51 +758,84 @@ impl SubsonicBinding {
         let covers = Arc::clone(&self.covers);
         let binding_state = Arc::clone(&self.jukebox_state);
         tokio::spawn(async move {
-            let mut interval = tokio_time::interval(Duration::from_secs(3));
+            const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+            const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(15);
+            const ERROR_BACKOFF_SECS: [u64; 4] = [3, 6, 12, 30];
+
+            let mut consecutive_errors: usize = 0;
             loop {
-                tokio::select! {
+                let result = tokio::select! {
                     _ = cancellation.cancelled() => break,
-                    _ = interval.tick() => {
-                        let result = tokio::select! {
-                            _ = cancellation.cancelled() => break,
-                            result = async {
-                                let status = client.jukebox_status().await?;
-                                let mut jukebox = client.jukebox_get().await?;
-                                jukebox.status = status;
-                                Ok::<_, subsonic::SubsonicError>(jukebox)
-                            } => result,
+                    result = async {
+                        let status = client.jukebox_status().await?;
+                        let cached = binding_state
+                            .lock()
+                            .ok()
+                            .and_then(|state| state.as_ref().map(|entry| entry.jukebox.clone()));
+                        let needs_playlist_refresh = match cached.as_ref() {
+                            None => true,
+                            Some(previous) => {
+                                previous.status.current_index != status.current_index
+                                    || previous.status.playing != status.playing
+                                    || status.current_index.is_some_and(|index| {
+                                        index as usize >= previous.playlist.songs.len()
+                                    })
+                            }
                         };
-                        match result {
-                            Ok(jukebox) => {
-                                let cover_id = current_cover_id(&jukebox);
-                                let cover = match cover_id {
-                                    Some(id) => covers.cached_path(id).await.ok().flatten(),
-                                    None => None,
-                                };
-                                let Some((revision, Some(change))) =
-                                    record_jukebox(&binding_state, &jukebox, cover.clone())
-                                else {
-                                    continue;
-                                };
-                                if change == JukeboxChange::Queue {
-                                    let uncached = cover_id.filter(|_| cover.is_none());
-                                    covers.schedule_playing(
-                                        Arc::clone(&client),
-                                        uncached.map(str::to_owned),
-                                    );
-                                }
-                                broadcast_jukebox(
-                                    &*broadcaster,
-                                    library_id,
-                                    &jukebox,
-                                    revision,
-                                    cover,
-                                    change,
+                        let mut jukebox = if needs_playlist_refresh {
+                            client.jukebox_get().await?
+                        } else {
+                            cached.expect("cached jukebox present when refresh not needed")
+                        };
+                        jukebox.status = status;
+                        Ok::<_, subsonic::SubsonicError>(jukebox)
+                    } => result,
+                };
+                let next_sleep = match result {
+                    Ok(jukebox) => {
+                        consecutive_errors = 0;
+                        let sleep_duration = if jukebox.status.playing {
+                            ACTIVE_POLL_INTERVAL
+                        } else {
+                            IDLE_POLL_INTERVAL
+                        };
+                        let cover_id = current_cover_id(&jukebox);
+                        let cover = match cover_id {
+                            Some(id) => covers.cached_path(id).await.ok().flatten(),
+                            None => None,
+                        };
+                        if let Some((revision, Some(change))) =
+                            record_jukebox(&binding_state, &jukebox, cover.clone())
+                        {
+                            if change == JukeboxChange::Queue {
+                                let uncached = cover_id.filter(|_| cover.is_none());
+                                covers.schedule_playing(
+                                    Arc::clone(&client),
+                                    uncached.map(str::to_owned),
                                 );
                             }
-                            Err(error) => log::debug!("Subsonic jukebox status poll failed: {error}"),
+                            broadcast_jukebox(
+                                &*broadcaster,
+                                library_id,
+                                &jukebox,
+                                revision,
+                                cover,
+                                change,
+                            );
                         }
+                        sleep_duration
                     }
+                    Err(error) => {
+                        log::debug!("Subsonic jukebox status poll failed: {error}");
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        let backoff_index =
+                            (consecutive_errors - 1).min(ERROR_BACKOFF_SECS.len() - 1);
+                        Duration::from_secs(ERROR_BACKOFF_SECS[backoff_index])
+                    }
+                };
+                tokio::select! {
+                    _ = cancellation.cancelled() => break,
+                    _ = tokio_time::sleep(next_sleep) => {}
                 }
             }
         });
@@ -1594,7 +1627,7 @@ mod visualizer_feed_tests {
 
     impl Broadcaster for Signals {
         fn broadcast(&self, message: &dyn RinfRustSignal) {
-            self.names.lock().unwrap().push(message.name());
+            self.names.lock().unwrap().push(message.name().to_owned());
             if let Some(status) = message.as_any().downcast_ref::<PlaybackStatus>() {
                 self.playback_states.lock().unwrap().push(status.state);
                 self.playback_statuses.lock().unwrap().push(status.clone());

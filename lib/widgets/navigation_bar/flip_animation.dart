@@ -9,16 +9,8 @@ class FlipAnimationContext extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
-      alignment: Alignment.center,
-      children: [
-        SizedBox.expand(
-          child: FlipAnimationManager(child: child),
-        ),
-        const Overlay(
-          initialEntries: [],
-        ),
-      ],
+    return SizedBox.expand(
+      child: FlipAnimationManager(child: child),
     );
   }
 }

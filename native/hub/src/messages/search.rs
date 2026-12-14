@@ -49,7 +49,7 @@ impl From<SearchField> for CollectionQueryType {
     }
 }
 
-#[derive(Serialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, DartSignal, NamedLibraries)]
 pub struct SearchForRequest {
     #[serde(default)]
     pub call_id: Option<u64>,

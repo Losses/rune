@@ -457,7 +457,7 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
             let files = media_files::Entity::find().all(db).await?;
             assert_eq!(files.len(), 2);
             assert!(files.iter().all(|file| file.cover_art_checked_at.is_some()));
-            let baked = bake_cover_art_by_media_files(fs, db, files.clone()).await?;
+            let baked = bake_cover_art_by_media_files(fs, db, &files).await?;
             let mut matches = true;
             for file in files {
                 let path = &baked[&file.id];
@@ -751,7 +751,7 @@ async fn oversized_tag_stays_in_catalog_without_exceeding_sync_limit() -> Result
 
     // Keep the complete title in the catalog while bounding the portable payload.
     let files = media_files::Entity::find().all(&db).await?;
-    let summaries = get_metadata_summary_by_files(&db, files).await?;
+    let summaries = get_metadata_summary_by_files(&db, &files).await?;
     let oversized = summaries
         .iter()
         .find(|file| file.file_name == "oversized.wav")

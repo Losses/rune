@@ -1,9 +1,8 @@
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../utils/l10n.dart';
 import '../../../utils/add_library_flows.dart';
-import '../../../widgets/settings/settings_button.dart';
+import '../../../widgets/settings/settings_action_block.dart';
 
 class SearchRemoteDeviceSettingButton extends StatelessWidget {
   const SearchRemoteDeviceSettingButton({
@@ -19,10 +18,10 @@ class SearchRemoteDeviceSettingButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = S.of(context);
 
-    return SettingsButton(
-      icon: Symbols.search,
+    return SettingsActionBlock(
       title: s.searchNeighbors,
       subtitle: s.searchNeighborsSubtitle,
+      buttonLabel: s.search,
       onPressed: () => pairRuneDevice(context),
     );
   }

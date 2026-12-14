@@ -9,7 +9,8 @@ use crate::server::{
     generate_or_load_certificates, get_or_generate_alias,
     libraries::list_paired_servers,
     sync_worker::{
-        SyncTokenStore, obtain_or_reuse_token, peer_base, tls_config, trusted_fingerprint,
+        PeerHttpProfile, SyncTokenStore, obtain_or_reuse_token, obtain_or_reuse_token_with_key,
+        peer_base, tls_config, trusted_fingerprint,
     },
     utils::device::RunMode,
 };
@@ -32,9 +33,7 @@ use uuid::Uuid;
 use ::database::actions::cover_art::COVER_TEMP_DIR;
 use ::database::error::ExpectedError;
 use ::discovery::{
-    client::{
-        CertValidator, CertValidatorError, fetch_server_certificate, select_best_host, try_connect,
-    },
+    client::{CertValidator, CertValidatorError, fetch_server_certificate, select_best_host},
     endpoint::{DEFAULT_DEVICE_PORT, DeviceAddress, DeviceScheme},
     protocol::DiscoveryService,
     server::{PermissionError, PermissionManager, UserStatus},
@@ -789,39 +788,21 @@ impl Signal for ConnectRequest {
         _session: Option<Session>,
         req: &Self,
     ) -> Result<Option<Self::Response>> {
-        let tasks = req.hosts.iter().map(|host| {
-            let validator = Arc::clone(&validator);
-            let host = host.clone();
-            tokio::spawn(async move {
-                try_connect(
-                    &host,
-                    Arc::new(validator.read().await.clone()).into_client_config(),
-                )
-                .await
-            })
-        });
-
-        let mut last_err = None;
-        for task in tasks {
-            match task.await {
-                Ok(Ok(host)) => {
-                    return Ok(Some(ConnectResponse {
-                        call_id: None,
-                        connected_host: host,
-                    }));
-                }
-                Ok(Err(e)) => last_err = Some(e),
-                Err(e) => last_err = Some(anyhow!(e)),
-            }
+        if req.hosts.is_empty() {
+            return Err(ExpectedRequestError::invalid_input("No host to connect to").into());
         }
 
-        let unreachable = anyhow::Error::new(ExpectedRequestError::Unavailable {
-            what: "remote device",
-        });
-        Err(match last_err {
-            Some(error) => unreachable.context(error),
-            None => ExpectedRequestError::invalid_input("No host to connect to").into(),
-        })
+        let config = Arc::new(validator.read().await.clone()).into_client_config();
+        match select_best_host(req.hosts.clone(), Arc::new(config)).await {
+            Ok(host) => Ok(Some(ConnectResponse {
+                call_id: None,
+                connected_host: host,
+            })),
+            Err(error) => Err(anyhow::Error::new(ExpectedRequestError::Unavailable {
+                what: "remote device",
+            })
+            .context(error)),
+        }
     }
 }
 
@@ -855,9 +836,7 @@ impl Signal for FetchServerCertificateRequest {
 }
 
 pub struct FetchRemoteFileParams {
-    validator: Arc<RwLock<CertValidator>>,
-    config_path: Arc<String>,
-    sync_tokens: SyncTokenStore,
+    node: Arc<NodeContext>,
 }
 
 impl ParamsExtractor for FetchRemoteFileRequest {
@@ -865,14 +844,56 @@ impl ParamsExtractor for FetchRemoteFileRequest {
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
         FetchRemoteFileParams {
-            validator: Arc::clone(&all_params.cert_validator),
-            config_path: Arc::clone(&all_params.config_path),
-            sync_tokens: all_params.node.sync_tokens.clone(),
+            node: Arc::clone(&all_params.node),
         }
     }
 }
 
+/// Fetches `url` from a trusted peer using the node's pooled peer HTTP client
+/// and cached local identity, attaching a proof-of-key bearer token per request.
+pub(crate) async fn authorized_get_on_node(
+    node: &NodeContext,
+    validator: CertValidator,
+    host: &str,
+    port: u16,
+    url: Url,
+) -> Result<reqwest::Response> {
+    let server_fingerprint = trusted_fingerprint(&validator, host, port).await?;
+    let identity = node.local_identity().await?;
+    let client = node.peer_http_clients.get_or_create(
+        &server_fingerprint,
+        PeerHttpProfile::RemoteFile,
+        validator,
+    )?;
+    let base = peer_base(host, port)?;
+    let token = obtain_or_reuse_token_with_key(
+        &node.sync_tokens,
+        &client,
+        &base,
+        &identity.fingerprint,
+        &identity.parsed_key,
+        &server_fingerprint,
+    )
+    .await?;
+    let response = client.get(url.clone()).bearer_auth(&token).send().await?;
+    if response.status() != StatusCode::UNAUTHORIZED {
+        return Ok(response);
+    }
+    node.sync_tokens.invalidate(&server_fingerprint, &base);
+    let refreshed = obtain_or_reuse_token_with_key(
+        &node.sync_tokens,
+        &client,
+        &base,
+        &identity.fingerprint,
+        &identity.parsed_key,
+        &server_fingerprint,
+    )
+    .await?;
+    Ok(client.get(url).bearer_auth(refreshed).send().await?)
+}
+
 /// Fetches `url` from a trusted peer with a proof-of-key bearer token.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn authorized_get(
     config_path: &str,
     validator: CertValidator,
@@ -957,7 +978,7 @@ impl Signal for FetchRemoteFileRequest {
         _session: Option<Session>,
         req: &Self,
     ) -> Result<Option<Self::Response>> {
-        let validator = params.validator.read().await.clone();
+        let validator = params.node.cert_validator.read().await.clone();
         let invalid =
             |detail: &str| anyhow::Error::new(ExpectedRequestError::invalid_input(detail));
         let unavailable = |error: anyhow::Error| {
@@ -1010,35 +1031,41 @@ impl Signal for FetchRemoteFileRequest {
             remote_file_cache_path(&COVER_TEMP_DIR, &server_fingerprint, library_id, &file_name);
         let cache_dir = local_path
             .parent()
-            .context("remote file cache path has no parent")?;
-        fs::create_dir_all(cache_dir).context("Failed to create the remote file cache")?;
+            .context("remote file cache path has no parent")?
+            .to_path_buf();
 
         // The host is a trusted peer (checked above) and the name is content-addressed
         // within that peer and library, so a cached copy needs no new download.
-        if local_path.exists() {
+        let check_dir = cache_dir.clone();
+        let check_path = local_path.clone();
+        let already_cached = tokio::task::spawn_blocking(move || -> Result<bool> {
+            fs::create_dir_all(&check_dir).context("Failed to create the remote file cache")?;
+            Ok(check_path.exists())
+        })
+        .await
+        .context("Remote file cache check task failed")??;
+        if already_cached {
             return Ok(Some(FetchRemoteFileResponse {
                 call_id: None,
                 local_path: local_path.to_string_lossy().into_owned(),
             }));
         }
 
-        let res = authorized_get(
-            &params.config_path,
-            validator,
-            &params.sync_tokens,
-            &host,
-            port,
-            url,
-        )
-        .await
-        .map_err(unavailable)?;
+        let res = authorized_get_on_node(&params.node, validator, &host, port, url)
+            .await
+            .map_err(unavailable)?;
         remote_file_status(res.status())?;
         let body = res
             .bytes()
             .await
             .map_err(|error| unavailable(error.into()))?;
-        let published_path =
-            publish_verified_remote_file(cache_dir, &file_name, &body).map_err(unavailable)?;
+        let publish_name = file_name.clone();
+        let published_path = tokio::task::spawn_blocking(move || {
+            publish_verified_remote_file(&cache_dir, &publish_name, &body)
+        })
+        .await
+        .map_err(|error| unavailable(error.into()))?
+        .map_err(unavailable)?;
 
         Ok(Some(FetchRemoteFileResponse {
             call_id: None,

@@ -60,9 +60,7 @@ class _DirectorySectionState extends State<DirectorySection> {
               child: Text(
                 value == null || value.isEmpty
                     ? S.of(context).allDirectories
-                    : value.length == 1
-                        ? S.of(context).oneDirectory
-                        : S.of(context).manyDirectories(value.length),
+                    : S.of(context).directoryCount(value.length),
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.start,
               ),

@@ -31,20 +31,20 @@ pub struct PlaybackStatus {
     pub lib_path: String,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct LoadRequest {
     pub index: i32,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct PlayRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct PauseRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -52,7 +52,7 @@ pub struct PauseRequest {
 
 /// Pauses, and answers what the pause stopped: playback that was playing or about to start,
 /// as a track reopening to play is, or nothing.
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct PauseReportingRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -83,26 +83,26 @@ pub struct PauseReportingResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct NextRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct PreviousRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct SetPlaybackModeRequest {
     pub mode: PlaybackMode,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct SwitchRequest {
     pub index: u32,
     #[serde(default)]
@@ -111,14 +111,14 @@ pub struct SwitchRequest {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct SeekRequest {
     pub position_seconds: f64,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct RemoveRequest {
     pub index: u32,
     #[serde(default)]
@@ -127,7 +127,7 @@ pub struct RemoveRequest {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct MovePlaylistItemRequest {
     pub old_index: u32,
     pub new_index: u32,
@@ -191,14 +191,14 @@ pub struct PlaylistUpdate {
     pub revision: u64,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct SetRealtimeFFTEnabledRequest {
     pub enabled: bool,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct SetAdaptiveSwitchingEnabledRequest {
     pub enabled: bool,
     #[serde(default)]
@@ -206,9 +206,28 @@ pub struct SetAdaptiveSwitchingEnabledRequest {
 }
 
 /// Lets other apps keep playing while this device plays (iOS only; other platforms ignore it).
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetMixWithOthersRequest {
     pub enabled: bool,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Configures the anchored similarity roaming engine and artist-spacing deduplication.
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct SetRoamingConfigRequest {
+    pub engine: String,
+    pub artist_spacing: u32,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Configures device-local visibility preferences for built-in mixes and semantic stations.
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct SetMixVisibilityConfigRequest {
+    pub show_semantic_stations: bool,
+    pub show_legacy_acoustic_mixes: bool,
+    pub hide_sparse_stations: bool,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -233,7 +252,7 @@ pub struct VisualizerFeedCovers {
     pub random: Vec<Vec<u8>>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct VolumeRequest {
     pub volume: f32,
     #[serde(default)]
@@ -311,7 +330,7 @@ pub enum CastLibraryState {
     Unreachable,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct CastPreflightRequest {
     pub library_ids: Vec<String>,
     #[serde(default)]
@@ -329,7 +348,7 @@ impl crate::rpc::NamedLibraries for CastPreflightRequest {
     }
 }
 
-#[derive(Deserialize, Serialize, SignalPiece)]
+#[derive(Clone, Deserialize, Serialize, SignalPiece)]
 pub struct CastLibraryStatus {
     pub library_id: String,
     pub state: CastLibraryState,
@@ -342,14 +361,14 @@ pub struct CastPreflightResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct SessionSnapshotRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
 /// Re-send the renderer's current player bar and queue after attachment.
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct RefreshSessionRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -383,7 +402,7 @@ impl crate::rpc::NamedLibraries for ControllingDevice {
     fn visit_libraries<'a>(&'a self, _visit: &mut dyn FnMut(&'a str)) {}
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct PlaylistRevisionRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -393,7 +412,7 @@ pub struct PlaylistRevisionRequest {
 /// answers only after it checks the named controller holds Control on the target itself, so
 /// control cannot pass through an intermediary. Devices older than this request's protocol
 /// minor do not know it and never answer it, so relaying to them fails closed.
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct RelayedPlaylistRevisionRequest {
     /// The controller the relay authenticated for this call, or no one when the relayed call
     /// is the relay's own.
@@ -402,7 +421,7 @@ pub struct RelayedPlaylistRevisionRequest {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct RemotePlaylistRevisionRequest {
     pub fingerprint: String,
     #[serde(default)]
@@ -423,7 +442,7 @@ pub struct PlaylistRevisionResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct PrepareHandoffRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -436,7 +455,7 @@ pub struct PrepareHandoffResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct CancelHandoffRequest {
     pub ticket: String,
     #[serde(default)]
@@ -449,7 +468,7 @@ pub struct CancelHandoffResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct HandoffRequest {
     pub target: Option<String>,
     #[serde(default)]

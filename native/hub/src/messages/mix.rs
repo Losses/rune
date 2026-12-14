@@ -65,7 +65,7 @@ impl crate::rpc::NamedLibraries for CallerQueue {
     }
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct ResolveMixQueryRequest {
     pub queries: Vec<MixQuery>,
     pub hint_position: i32,
@@ -86,7 +86,7 @@ pub struct ResolveMixQueryResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct MixQueryRequest {
     pub queries: Vec<MixQuery>,
     pub cursor: i32,
@@ -118,7 +118,7 @@ pub struct Mix {
     pub mode: Option<PlaybackMode>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct FetchAllMixesRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -131,7 +131,7 @@ pub struct FetchAllMixesResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct CreateMixRequest {
     pub name: String,
     pub group: String,
@@ -148,7 +148,7 @@ pub struct CreateMixResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct UpdateMixRequest {
     pub mix_id: i32,
     pub name: String,
@@ -166,7 +166,7 @@ pub struct UpdateMixResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct RemoveMixRequest {
     pub mix_id: i32,
     #[serde(default)]
@@ -180,7 +180,7 @@ pub struct RemoveMixResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct AddItemToMixRequest {
     pub mix_id: i32,
     pub operator: String,
@@ -195,7 +195,7 @@ pub struct AddItemToMixResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct GetMixByIdRequest {
     pub mix_id: i32,
     #[serde(default)]
@@ -209,7 +209,7 @@ pub struct GetMixByIdResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct FetchMixQueriesRequest {
     pub mix_id: i32,
     #[serde(default)]
@@ -228,6 +228,26 @@ pub struct StoredMixQuery {
 #[derive(Deserialize, Serialize, RustSignal)]
 pub struct FetchMixQueriesResponse {
     pub result: Vec<StoredMixQuery>,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
+pub struct ListSemanticTagsRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, Serialize, SignalPiece)]
+pub struct SemanticTagFrequency {
+    pub kind: String,
+    pub term: String,
+    pub count: u32,
+}
+
+#[derive(Deserialize, Serialize, RustSignal)]
+pub struct ListSemanticTagsResponse {
+    pub tags: Vec<SemanticTagFrequency>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }

@@ -284,8 +284,7 @@ pub struct Director {
     bars_in_section: u32,
     /// Seconds since the last cut.
     seconds_since_cut: f32,
-    /// Which beat of the bar the last beat was (0 on the downbeat); none before the first
-    /// downbeat.
+    /// Current action within the bar, zero on the downbeat and unknown without a bar.
     beat_in_bar: Option<u32>,
     /// The position of the last cut in a burst, 0 when the last cut was not in one.
     last_fill: u32,
@@ -657,7 +656,9 @@ impl Director {
         self.state.age += dt;
         self.seconds_since_cut += dt;
         self.bars_in_section += music.bars;
-        if music.bars > 0 {
+        if music.has_chart != 0 {
+            self.beat_in_bar = music.has_meter().then(|| music.beat_in_bar());
+        } else if music.bars > 0 {
             self.beat_in_bar = Some(0);
         } else if music.beats > 0 {
             self.beat_in_bar = self.beat_in_bar.map(|beat| beat + music.beats);
@@ -736,7 +737,18 @@ impl Director {
             } else if fill == 1 {
                 self.burst_taken = true;
             }
-            return Some(self.burst_cut(fill, music, tier));
+            let cut = self.burst_cut(fill, music, tier);
+            if kind == Burst::Lift && self.measured_burst(music) {
+                // Starts are stored last first. The last shot ends at the
+                // section boundary, which may fall between two actions.
+                let remaining = self.bursts() - fill;
+                self.state.length = if remaining == 0 {
+                    music.cue_in
+                } else {
+                    music.burst_in[remaining as usize - 1].unwrap_or(self.state.length)
+                };
+            }
+            return Some(cut);
         }
         // The cadence of the section: its seconds since the last cut, landing on the event of
         // `director.cut`, and not close to a section start or the burst before it, which cut
@@ -843,8 +855,20 @@ impl Director {
         {
             return false;
         }
-        let burst = self.bursts() as f32 * 60.0 / music.tempo;
-        ahead.cue_in - burst < self.min_gap()
+        if self.measured_burst(music) {
+            return music.burst_in[self.bursts() as usize - 1]
+                .is_some_and(|time| time < self.min_gap());
+        }
+        let duration = self.bursts() as f32 * 60.0 / music.tempo;
+        ahead.cue_in - duration < self.min_gap()
+    }
+
+    /// The chart knows the exact beats before a section start. Custom
+    /// sources can describe a different cue or pulse.
+    fn measured_burst(&self, music: &MusicValues) -> bool {
+        music.action_clock.is_some()
+            && self.binds.burst.source().name == "cue_in"
+            && self.binds.on.source().name == "beats"
     }
 
     /// Whether the burst before the next section start, if that lifts the energy, will be taken.
@@ -886,12 +910,20 @@ impl Director {
                 .contains(&left)
                 .then(|| count - left as u32 + 1)
         };
-        if ahead.cue_in >= 0.0
-            && ahead.lifts
-            && self.will_burst(music)
-            && let Some(fill) = position(ahead.cue_in * music.tempo / 60.0)
-        {
-            return Some((Burst::Lift, fill));
+        if ahead.cue_in >= 0.0 && ahead.lifts && self.will_burst(music) {
+            let fill = if self.measured_burst(music) {
+                // The first elapsed action in reverse order is the current
+                // one, even if the next section starts between beats.
+                music.burst_in[..count as usize]
+                    .iter()
+                    .position(|t| t.is_some_and(|dt| dt <= 0.0))
+                    .map(|i| count - i as u32)
+            } else {
+                position(ahead.cue_in * music.tempo / 60.0)
+            };
+            if let Some(fill) = fill {
+                return Some((Burst::Lift, fill));
+            }
         }
         if self.phrase_bursts
             && tier == Tier::High
@@ -1266,6 +1298,10 @@ mod tests {
         (from..from + count)
             .filter_map(|beat| {
                 let frame = MusicValues {
+                    bpm: base.tempo,
+                    beats_per_bar: base.meter,
+                    beat: beat as f32,
+                    bar: beat as f32 / base.meter,
                     beats: 1,
                     bars: u32::from(beat % 4 == 0),
                     ..*base
@@ -2156,6 +2192,53 @@ mod tests {
         assert_eq!((*beat, last.size, last.fill), (24, Wide, 0));
         // Ten seconds: the section is a high one.
         assert_eq!(director.state().length, 10.0);
+    }
+
+    #[test]
+    fn a_lift_burst_uses_the_last_four_measured_groups() {
+        let mut director = bursting(camera(0.3));
+        director.tick(0.0, &start(0.0, song(0.2)));
+        // 7/8 grouped 2+2+3 with a lift between beats. Rounding seconds
+        // at the mean tempo gives 5,3,2,2,0 and skips the first cut.
+        let mut cuts = Vec::new();
+        let mut last = 0.0;
+        for t in [12.0, 12.6, 13.0, 13.4, 14.0] {
+            let music = MusicValues {
+                tempo: 180.0 / 1.4,
+                beats: 1,
+                cue_in: 14.15 - t,
+                action_clock: Some(0.0),
+                burst_in: [14.0, 13.4, 13.0, 12.6].map(|at| Some(at - t)),
+                next_energy: 0.9,
+                ..song(0.2)
+            };
+            if let Some(cut) = director.tick(t - last, &music) {
+                cuts.push((t, cut.fill));
+                let expected = [0.4, 0.4, 0.6, 0.15][cuts.len() - 1];
+                assert!((director.state().length - expected).abs() < 1e-5);
+            }
+            last = t;
+        }
+        assert_eq!(cuts, [(12.6, 1), (13.0, 2), (13.4, 3), (14.0, 4)]);
+    }
+
+    #[test]
+    fn a_cadence_cut_leaves_room_for_the_first_measured_burst_action() {
+        let mut director = bursting(camera(0.0));
+        director.tick(0.0, &start(0.0, song(0.5)));
+        // The first of the last four actions is inside the six-second gap,
+        // even though subtracting four mean beats puts it outside.
+        let music = MusicValues {
+            tempo: 180.0 / 1.645,
+            bars: 1,
+            beats: 1,
+            cue_in: 8.205,
+            action_clock: Some(30.0),
+            burst_in: [7.52, 7.05, 6.58, 5.875].map(Some),
+            next_energy: 0.9,
+            ..song(0.5)
+        };
+        assert!(director.tick(16.45, &music).is_none());
     }
 
     #[test]

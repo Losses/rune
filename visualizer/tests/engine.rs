@@ -117,7 +117,7 @@ fn frame_listener_receives_changing_snapshots() {
     );
     let first = frames.first().unwrap();
     let last = frames.last().unwrap();
-    assert_eq!(first.scene_name, "Armillary");
+    assert_eq!(first.scene_name, "Aquarium");
     assert_eq!(first.spectrum.len(), 64);
     assert_eq!(first.waveform.len(), 64);
     assert!(last.time > first.time);
@@ -228,7 +228,7 @@ fn missing_builtin_scene_keeps_running_and_reports_error() {
     );
     let status = visualizer.status();
     assert!(status.running);
-    assert_eq!(status.preset_name, "Armillary");
+    assert_eq!(status.preset_name, "Aquarium");
     let _ = visualizer.stop();
 }
 
@@ -237,11 +237,13 @@ fn every_builtin_scene_steps_cleanly() {
     let (visualizer, mut feeder, snapshots) = start();
     wait_for_frames(&mut feeder, &snapshots, 2);
     let names = [
+        "Aquarium",
         "Armillary",
         "Bellamy",
         "CRT Wall",
         "City Craft",
         "Emoji Tunnel",
+        "Endless Subway",
         "Growth",
         "Neon Street",
         "Paperclip",
@@ -274,6 +276,11 @@ fn every_builtin_scene_steps_cleanly() {
 #[test]
 fn the_device_tier_paces_frames_and_changes_without_a_restart() {
     let (visualizer, mut feeder, snapshots) = start();
+    // Use a lightweight GPU scene so unoptimized debug-build CPU rasterization
+    // does not cap the worker below 60 fps while verifying tier pacing.
+    visualizer
+        .load_preset(Location::Builtin("Armillary".into()))
+        .unwrap();
     wait_for_frames(&mut feeder, &snapshots, 3);
 
     let count_over = |feeder: &mut Feeder, window: Duration| {
@@ -312,7 +319,7 @@ fn runtime_bindings_and_inspect_work() {
     wait_for_frames(&mut feeder, &snapshots, 4);
 
     let inspect = visualizer.inspect().expect("inspect data");
-    assert_eq!(inspect.scene, "Armillary");
+    assert_eq!(inspect.scene, "Aquarium");
 
     visualizer
         .lab(LabCommand::RuntimeBindings(RUNTIME_TOML.to_string()))

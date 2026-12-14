@@ -1,9 +1,9 @@
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use fsio::FsIo;
-use futures::future::join_all;
 use log::info;
 use paste::paste;
 use rust_decimal::prelude::FromPrimitive;
@@ -11,7 +11,8 @@ use rust_decimal::prelude::ToPrimitive;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Condition, Expr};
 use sea_orm::{
-    ActiveValue, ExprTrait, JoinType, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
+    ActiveValue, ConnectionTrait, ExprTrait, JoinType, QueryOrder, QuerySelect, QueryTrait,
+    TransactionTrait,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use seq_macro::seq;
@@ -20,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use analysis::analysis::{NormalizedAnalysisResult, analyze_audio, normalize_analysis_result};
 use uuid::Uuid;
 
-use crate::actions::file::hash_file;
+use crate::actions::file::run_with_verified_content;
+use crate::actions::semantic_tone::persist_semantic_tone_from_normalized;
 use crate::actions::utils::ParallelMediaFilesResult as BatchResult;
 use crate::entities::{media_analysis, media_files};
 use crate::parallel_media_files_processing;
@@ -173,35 +175,27 @@ fn analysis_file(
     };
 
     // The file row can be older than the bytes at the path. Only analyze the
-    // content the row describes, as fingerprint computation does.
-    if hash_file(fsio, &file_path)? != expected {
+    // content the row describes, using the shared snapshot + hash guard.
+    let Some(analysis_result) = run_with_verified_content(fsio, &file_path, &expected, || {
+        analyze_audio(
+            fsio,
+            file_path.to_str().expect("Unable to convert file path"),
+            1024, // Example window size
+            512,  // Example overlap size
+            cancel_token,
+        )
+    })?
+    else {
         info!(
-            "Discarding analysis for file {} because its source changed before analysis",
+            "Discarding analysis for file {} because its source changed before or during analysis",
             file.id
         );
         return Ok(None);
-    }
-
-    // Perform audio analysis
-    let analysis_result = analyze_audio(
-        fsio,
-        file_path.to_str().expect("Unable to convert file path"),
-        1024, // Example window size
-        512,  // Example overlap size
-        cancel_token,
-    )?;
+    };
 
     let Some(analysis_result) = analysis_result else {
         return Ok(None);
     };
-
-    if hash_file(fsio, &file_path)? != expected {
-        info!(
-            "Discarding analysis for file {} because its source changed during analysis",
-            file.id
-        );
-        return Ok(None);
-    }
 
     // Normalize the analysis result
     Ok(Some(normalize_analysis_result(&analysis_result)))
@@ -307,6 +301,7 @@ async fn insert_analysis_result(
     media_analysis::Entity::insert(new_analysis)
         .exec(&txn)
         .await?;
+    persist_semantic_tone_from_normalized(&txn, &current, &result).await?;
     txn.commit().await?;
 
     Ok(())
@@ -334,27 +329,29 @@ pub struct AggregatedAnalysisResult {
 
 impl From<AggregatedAnalysisResult> for [f32; 61] {
     fn from(val: AggregatedAnalysisResult) -> Self {
-        [
-            val.rms,
-            val.zcr,
-            val.energy,
-            val.spectral_centroid,
-            val.spectral_flatness,
-            val.spectral_slope,
-            val.spectral_rolloff,
-            val.spectral_spread,
-            val.spectral_skewness,
-            val.spectral_kurtosis,
-        ]
-        .iter()
-        .chain(&val.chroma)
-        .chain(&vec![val.perceptual_spread, val.perceptual_sharpness])
-        .chain(&val.perceptual_loudness)
-        .chain(&val.mfcc)
-        .map(|x| *x as f32)
-        .collect::<Vec<f32>>()
-        .try_into()
-        .expect("Expected a Vec of length 61")
+        let mut out = [0.0f32; 61];
+        out[0] = val.rms as f32;
+        out[1] = val.zcr as f32;
+        out[2] = val.energy as f32;
+        out[3] = val.spectral_centroid as f32;
+        out[4] = val.spectral_flatness as f32;
+        out[5] = val.spectral_slope as f32;
+        out[6] = val.spectral_rolloff as f32;
+        out[7] = val.spectral_spread as f32;
+        out[8] = val.spectral_skewness as f32;
+        out[9] = val.spectral_kurtosis as f32;
+        for (dst, src) in out[10..22].iter_mut().zip(val.chroma.iter()) {
+            *dst = *src as f32;
+        }
+        out[22] = val.perceptual_spread as f32;
+        out[23] = val.perceptual_sharpness as f32;
+        for (dst, src) in out[24..48].iter_mut().zip(val.perceptual_loudness.iter()) {
+            *dst = *src as f32;
+        }
+        for (dst, src) in out[48..61].iter_mut().zip(val.mfcc.iter()) {
+            *dst = *src as f32;
+        }
+        out
     }
 }
 
@@ -683,30 +680,51 @@ pub async fn get_percentile_analysis_result(
     ]}))
     .collect();
 
-    let total_files = get_analyze_count(main_db).await? as usize;
+    let stmt = media_analysis::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis::Relation::MediaFiles.def(),
+        )
+        .filter(current_analysis_condition())
+        .select_only()
+        .columns(columns)
+        .build(main_db.get_database_backend());
 
-    let futures = columns
-        .iter()
-        .map(|column| get_percentile(main_db, total_files, *column, percentile));
-
-    let percentiles = join_all(futures).await;
-
-    let mut virtual_point = Vec::new();
-    for percentile in percentiles {
-        virtual_point.push(percentile.with_context(|| "Unable to calculate percentiles")?);
+    let rows = main_db.query_all_raw(stmt).await?;
+    let n = rows.len();
+    if n == 0 {
+        return Ok([0.0; 61]);
     }
 
-    if virtual_point.len() != 61 {
-        bail!(
-            "Failed to convert virtual_point to array: incorrect length (got {}, expected {})",
-            virtual_point.len(),
-            61
-        );
+    let index = (percentile * (n as f64 - 1.0)).round() as usize;
+    if index >= n {
+        return Ok([0.0; 61]);
     }
 
-    let virtual_point: [f32; 61] = virtual_point
-        .try_into()
-        .expect("Length checked above, this should never fail");
+    let mut buckets: [Vec<Option<f64>>; 61] = std::array::from_fn(|_| Vec::with_capacity(n));
+    for row in &rows {
+        for (i, col) in buckets.iter_mut().enumerate() {
+            let value = row
+                .try_get_by_index::<Option<f64>>(i)
+                .or_else(|_| {
+                    row.try_get_by_index::<Option<Decimal>>(i)
+                        .map(|d| d.and_then(|v| v.to_f64()))
+                })
+                .with_context(|| format!("Unable to decode analysis column {i}"))?;
+            col.push(value);
+        }
+    }
+
+    let mut virtual_point = [0.0f32; 61];
+    for (col_idx, col) in buckets.iter_mut().enumerate() {
+        let (_, nth, _) = col.select_nth_unstable_by(index, |a, b| match (a, b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => x.total_cmp(y),
+        });
+        virtual_point[col_idx] = nth.unwrap_or(0.0) as f32;
+    }
 
     Ok(virtual_point)
 }
@@ -714,6 +732,7 @@ pub async fn get_percentile_analysis_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::file::hash_file;
     use crate::test_fixtures::fixtures::{audio_fixture, audio_fixture_at};
     use analysis::analysis::{AnalysisParameter, AnalysisResult, AudioStat};
     use migration::{Migrator, MigratorTrait};

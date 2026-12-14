@@ -128,8 +128,8 @@ class _RowState extends State<_Row> {
       builder: (context) => MenuFlyout(
         items: [
           for (final (label, route, arguments) in [
-            ('Go to Album', _album, QueryTracksParameter(9, 'Nine')),
-            ('Go to Artist', _artist, QueryTracksParameter(7, 'EGOIST')),
+            ('Go to album', _album, QueryTracksParameter(9, 'Nine')),
+            ('Go to artist', _artist, QueryTracksParameter(7, 'EGOIST')),
           ])
             MenuFlyoutItem(
               text: Text(label),
@@ -409,9 +409,9 @@ void main() {
       _close = close;
 
       for (var round = 0; round < 4; round++) {
-        await _goFromMenu(tester, 'Go to Album');
+        await _goFromMenu(tester, 'Go to album');
         expected.opened(_album);
-        await _goFromMenu(tester, 'Go to Artist');
+        await _goFromMenu(tester, 'Go to artist');
         expected.opened(_artist);
 
         expect($pop(), isTrue);
@@ -431,9 +431,9 @@ void main() {
       _close = close;
 
       for (var round = 0; round < 3; round++) {
-        await _goFromMenu(tester, 'Go to Artist');
+        await _goFromMenu(tester, 'Go to artist');
         expected.opened(_artist);
-        await _goFromMenu(tester, 'Go to Album');
+        await _goFromMenu(tester, 'Go to album');
         expected.opened(_album);
 
         expect($pop(), isTrue);
@@ -443,11 +443,11 @@ void main() {
         await tester.pumpAndSettle();
         expected.closed();
 
-        await _goFromMenu(tester, 'Go to Album');
+        await _goFromMenu(tester, 'Go to album');
         expected.opened(_album);
-        await _goFromMenu(tester, 'Go to Artist');
+        await _goFromMenu(tester, 'Go to artist');
         expected.opened(_artist);
-        await _goFromMenu(tester, 'Go to Album');
+        await _goFromMenu(tester, 'Go to album');
         expected.opened(_album);
 
         // As the search button opens it.
@@ -464,7 +464,7 @@ void main() {
 
     for (var round = 0; round < 3; round++) {
       await _openMenu(tester);
-      await tester.tap(find.text('Go to Album'));
+      await tester.tap(find.text('Go to album'));
       await tester.pump();
       await tester.pump();
       expect(_names(), ['/library', _search, _album]);
@@ -477,7 +477,7 @@ void main() {
       );
       await tester.pump();
       await tester.pump();
-      await tester.tap(find.text('Go to Artist').last);
+      await tester.tap(find.text('Go to artist').last);
       await tester.pump();
       await tester.pump();
       expect(_names(), ['/library', _search, _album, _artist]);
@@ -495,7 +495,7 @@ void main() {
     final expected = await _start(tester);
 
     for (var round = 0; round < 2; round++) {
-      await _goFromMenu(tester, 'Go to Album');
+      await _goFromMenu(tester, 'Go to album');
       expected.opened(_album);
 
       // As the mouse's back button and the edge swipe go back.
@@ -516,7 +516,7 @@ void main() {
     final expected = await _start(tester);
 
     for (var round = 0; round < 2; round++) {
-      await _goFromMenu(tester, 'Go to Album');
+      await _goFromMenu(tester, 'Go to album');
       expected.opened(_album);
 
       // Pressed twice while its data loads, the song opens two menus from
@@ -537,7 +537,7 @@ void main() {
       await tester.pumpAndSettle();
       expected.check(menus: 1);
 
-      await tester.tap(find.text('Go to Artist'));
+      await tester.tap(find.text('Go to artist'));
       await tester.pumpAndSettle();
       expected.opened(_artist);
 
@@ -553,7 +553,7 @@ void main() {
   testWidgets('a song that goes while its menu is open takes its menu and '
       'its entry with it', (tester) async {
     final expected = await _start(tester);
-    await _goFromMenu(tester, 'Go to Album');
+    await _goFromMenu(tester, 'Go to album');
     expected.opened(_album);
 
     for (var round = 0; round < 2; round++) {
@@ -634,20 +634,20 @@ void main() {
       _navigate = $goTo;
       final search = _shownPage(tester);
 
-      await _goFromMenu(tester, 'Go to Album');
+      await _goFromMenu(tester, 'Go to album');
       expected.opened(_album);
       expect(_parent(tester), 'Search');
 
       // The artist replaces the album, directly above search.
-      await _goFromMenu(tester, 'Go to Artist');
+      await _goFromMenu(tester, 'Go to artist');
       expect(_names(), ['/library', _search, _artist]);
       expect(_routes.names, ['/library', _search, _artist]);
       expect($router.path, _artist);
       expect(_parent(tester), 'Search');
 
-      await _goFromMenu(tester, 'Go to Album');
-      await _goFromMenu(tester, 'Go to Artist');
-      await _goFromMenu(tester, 'Go to Album');
+      await _goFromMenu(tester, 'Go to album');
+      await _goFromMenu(tester, 'Go to artist');
+      await _goFromMenu(tester, 'Go to album');
       expect(_names(), ['/library', _search, _album]);
       expect(_routes.names, ['/library', _search, _album]);
       expect(_parent(tester), 'Search');
@@ -671,7 +671,7 @@ void main() {
     await tester.pumpAndSettle();
     final album = _shownPage(tester);
 
-    await _goFromMenu(tester, 'Go to Artist');
+    await _goFromMenu(tester, 'Go to artist');
     expect(_names(), ['/library', _album, _artist]);
     expect(_routes.names, ['/library', _album, _artist]);
     expect(_parent(tester), 'Artists');
@@ -688,9 +688,9 @@ void main() {
     final expected = await _start(tester);
     _trackMenu = true;
 
-    await _goFromMenu(tester, 'Go to Album');
+    await _goFromMenu(tester, 'Go to album');
     expected.opened(_album);
-    await _goFromMenu(tester, 'Go to Artist');
+    await _goFromMenu(tester, 'Go to artist');
     expected.replaced(_artist);
 
     navigateBackwardWithPop();

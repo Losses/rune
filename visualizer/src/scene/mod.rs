@@ -216,6 +216,8 @@ pub struct FrameInput<'a> {
     /// The hours since local midnight on the device's clock: the bind source `local_time`. The
     /// frame has them once the app has said how to read them.
     pub local_time: Option<f32>,
+    /// Optional encoded album cover bytes for CPU scenes that decode covers directly.
+    pub cover_bytes: Option<&'a rv::CoverBytes>,
 }
 
 /// Pure-CPU per-frame state exported for the Flutter shader graph renderer.
@@ -666,7 +668,7 @@ impl Scene {
                 &mut self.decider,
                 &self.files.manifest,
                 song,
-                input.song.0,
+                input.song,
                 &mut self.forced_cut,
                 quality,
                 self.first || rebuilt,
@@ -728,7 +730,14 @@ impl Scene {
         };
         let inputs = self
             .bindings
-            .tick_frame(dt, &music, &bind_params, seed, self.bound)
+            .tick_with_chart(
+                dt,
+                &music,
+                &bind_params,
+                seed,
+                self.bound,
+                input.song_chart.map(|song| song.chart.as_ref()),
+            )
             .to_vec();
 
         let shot = self.shot_floats(since_step);
@@ -799,6 +808,7 @@ impl Scene {
             post: &mut post,
             chart: input.song_chart.map(|sc| sc.chart.as_ref()),
             surface: None,
+            cover_bytes: input.cover_bytes,
         };
         let state = self
             .builtin_state

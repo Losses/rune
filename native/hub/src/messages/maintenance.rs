@@ -2,7 +2,7 @@ use requests::NamedLibraries;
 use rinf::{DartSignal, RustSignal};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct CompactLibraryDatabaseRequest {
     #[serde(default)]
     pub call_id: Option<u64>,

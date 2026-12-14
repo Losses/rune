@@ -568,12 +568,7 @@ impl<P: StorageProvider> StreamDownload<P> {
                 .output_reader
                 .stream_position()?
                 .saturating_add(max_capacity as u64);
-            if absolute_seek_position
-                > self
-                    .output_reader
-                    .stream_position()?
-                    .saturating_add(max_capacity as u64)
-            {
+            if absolute_seek_position > max_possible_seek_position {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
@@ -677,6 +672,10 @@ impl<P: StorageProvider> Seek for StreamDownload<P> {
     #[instrument(skip(self))]
     fn seek(&mut self, relative_position: SeekFrom) -> io::Result<u64> {
         self.check_for_failure()?;
+
+        if relative_position == SeekFrom::Current(0) {
+            return self.output_reader.stream_position();
+        }
 
         let absolute_seek_position = self.get_absolute_seek_position(relative_position)?;
         let absolute_seek_position = self.normalize_requested_position(absolute_seek_position);

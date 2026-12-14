@@ -39,9 +39,7 @@ Future<void> _pumpCard(
       child: FluentApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
-        home: ScaffoldPage(
-          content: DatabaseMaintenanceSettings(run: run),
-        ),
+        home: ScaffoldPage(content: DatabaseMaintenanceSettings(run: run)),
       ),
     ),
   );
@@ -86,7 +84,7 @@ void main() {
     expect(find.textContaining('Covers optimized: 3'), findsOneWidget);
     expect(find.textContaining('Metadata rows slimmed: 7'), findsOneWidget);
     expect(
-      find.textContaining('Database size: 2.0 MiB → 1.0 MiB'),
+      find.textContaining('Database size: 2.0 MiB to 1.0 MiB'),
       findsOneWidget,
     );
     expect(
@@ -118,7 +116,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.textContaining('Covers optimized: 0'), findsOneWidget);
-    expect(find.textContaining('Database size: 512 B → 512 B'), findsOneWidget);
+    expect(find.textContaining('Database size: 512 B to 512 B'), findsOneWidget);
     expect(
       find.textContaining(_strings.databaseMaintenanceVacuumSkipped),
       findsOneWidget,
@@ -142,7 +140,12 @@ void main() {
     await tester.tap(find.text(_strings.databaseMaintenanceRun));
     await tester.pumpAndSettle();
 
-    expect(find.text(_strings.requestUnavailable), findsOneWidget);
+    expect(
+      find.text(
+        '${_strings.requestUnavailable}: no library is open on this device',
+      ),
+      findsOneWidget,
+    );
     expect(find.byType(FilledButton), findsOneWidget);
 
     await tester.tap(find.text(_strings.close));

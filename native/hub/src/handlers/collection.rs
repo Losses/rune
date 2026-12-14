@@ -1,14 +1,23 @@
+use crate::node::NodeContext;
 use crate::request_error::ExpectedRequestError;
+use crate::service::station_covers::StationCoverCache;
 use crate::utils::CollectionCoverOptions;
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
-use futures::future::join_all;
+use chrono::{Local, Timelike};
+use futures::stream::{self, StreamExt};
 
 use crate::library_pool::LibraryHandle;
 use ::database::{
-    actions::collection::{
-        CollectionQuery, CollectionQueryListMode, CollectionQueryType, UnifiedCollection,
+    actions::{
+        collection::{
+            CollectionQuery, CollectionQueryListMode, CollectionQueryType, UnifiedCollection,
+        },
+        mixes::{
+            MixVisibilityOptions, count_station_matching_tracks, filter_and_order_mixes,
+            visible_mix_group_summaries,
+        },
     },
     connection::{MainDbConnection, RecommendationDbConnection},
     entities::{
@@ -46,10 +55,118 @@ pub struct CollectionActionParams {
     bake_cover_arts: bool,
 }
 
+const COLLECTION_CONCURRENCY: usize = 8;
+
 struct CollectionCoverContext<'a> {
     library_id: Uuid,
     session: Option<&'a Session>,
-    playback_queue: Vec<i32>,
+    playback_queue: Arc<[i32]>,
+    station_covers: &'a Arc<StationCoverCache>,
+}
+
+async fn handle_fetch_mix_group_summary(
+    main_db: &Arc<MainDbConnection>,
+    visibility: MixVisibilityOptions,
+) -> Result<Option<CollectionGroupSummaryResponse>> {
+    let entry = visible_mix_group_summaries(main_db, visibility).await?;
+    let mut collection_groups: Vec<_> = entry
+        .into_iter()
+        .map(|x| CollectionGroupSummary {
+            group_title: x.0,
+            count: i32::try_from(x.1).unwrap_or(i32::MAX),
+        })
+        .collect();
+
+    let (mut special, mut others): (Vec<_>, Vec<_>) = collection_groups
+        .into_iter()
+        .partition(|x| x.group_title == "\u{200B}Rune");
+    special.append(&mut others);
+    collection_groups = special;
+
+    Ok(Some(CollectionGroupSummaryResponse {
+        call_id: None,
+        collection_type: CollectionType::Mix,
+        groups: collection_groups,
+        reserved_groups: Vec::new(),
+    }))
+}
+
+async fn handle_fetch_mix_groups(
+    fsio: &Arc<FsIo>,
+    main_db: &Arc<MainDbConnection>,
+    recommend_db: &Arc<RecommendationDbConnection>,
+    params: CollectionActionParams,
+    cover_context: CollectionCoverContext<'_>,
+    visibility: MixVisibilityOptions,
+) -> Result<Option<FetchCollectionGroupsResponse>> {
+    let entry = mixes::Model::get_groups(
+        main_db,
+        params
+            .group_titles
+            .ok_or_else(|| ExpectedRequestError::invalid_input("Group title is None"))?,
+    )
+    .await?;
+    let station_counts = count_station_matching_tracks(main_db).await?;
+    let local_hour = Local::now().hour();
+
+    let collection_groups: Vec<CollectionGroup> =
+        stream::iter(entry.into_iter().map(|(group_title, items)| {
+            let filtered_models = filter_and_order_mixes(
+                items.into_iter().map(|(model, _)| model).collect(),
+                visibility,
+                &station_counts,
+                local_hour,
+            );
+            let group_playback_queue = Arc::clone(&cover_context.playback_queue);
+            let library_id = cover_context.library_id;
+            let session = cover_context.session;
+            let station_covers = cover_context.station_covers;
+            async move {
+                let collections_result: Result<Vec<Collection>> =
+                    stream::iter(filtered_models.into_iter().map(|model| {
+                        let main_db = Arc::clone(main_db);
+                        let recommend_db = Arc::clone(recommend_db);
+                        let playback_queue = Arc::clone(&group_playback_queue);
+
+                        async move {
+                            Collection::from_model_bakeable(
+                                fsio,
+                                &main_db,
+                                recommend_db,
+                                model,
+                                CollectionCoverOptions {
+                                    bake: params.bake_cover_arts,
+                                    library_id,
+                                    session,
+                                    playback_queue: &playback_queue,
+                                    station_covers: Some(station_covers),
+                                },
+                            )
+                            .await
+                        }
+                    }))
+                    .buffered(COLLECTION_CONCURRENCY)
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect();
+
+                collections_result.map(|collections| CollectionGroup {
+                    group_title,
+                    collections,
+                })
+            }
+        }))
+        .buffered(COLLECTION_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(Some(FetchCollectionGroupsResponse {
+        call_id: None,
+        groups: collection_groups,
+    }))
 }
 
 async fn handle_fetch_group_summary<T: CollectionQuery>(
@@ -95,37 +212,49 @@ async fn handle_fetch_groups<T: CollectionQuery + clone::Clone>(
             .ok_or_else(|| ExpectedRequestError::invalid_input("Group title is None"))?,
     )
     .await?;
-    let collection_groups: Vec<CollectionGroup> = join_all(entry.into_iter().map(|x| async {
-        let collections_result: Result<Vec<Collection>> = join_all(x.1.into_iter().map(|x| {
-            let main_db = Arc::clone(main_db);
-            let recommend_db = Arc::clone(recommend_db);
-            let playback_queue = cover_context.playback_queue.clone();
+    let collection_groups: Vec<CollectionGroup> = stream::iter(entry.into_iter().map(|x| {
+        let group_playback_queue = Arc::clone(&cover_context.playback_queue);
+        let library_id = cover_context.library_id;
+        let session = cover_context.session;
+        let station_covers = cover_context.station_covers;
+        async move {
+            let collections_result: Result<Vec<Collection>> =
+                stream::iter(x.1.into_iter().map(|x| {
+                    let main_db = Arc::clone(main_db);
+                    let recommend_db = Arc::clone(recommend_db);
+                    let playback_queue = Arc::clone(&group_playback_queue);
 
-            async move {
-                Collection::from_model_bakeable(
-                    fsio,
-                    &main_db,
-                    recommend_db,
-                    x.0.clone(),
-                    CollectionCoverOptions {
-                        bake: params.bake_cover_arts,
-                        library_id: cover_context.library_id,
-                        session: cover_context.session,
-                        playback_queue: &playback_queue,
-                    },
-                )
+                    async move {
+                        Collection::from_model_bakeable(
+                            fsio,
+                            &main_db,
+                            recommend_db,
+                            x.0.clone(),
+                            CollectionCoverOptions {
+                                bake: params.bake_cover_arts,
+                                library_id,
+                                session,
+                                playback_queue: &playback_queue,
+                                station_covers: Some(station_covers),
+                            },
+                        )
+                        .await
+                    }
+                }))
+                .buffered(COLLECTION_CONCURRENCY)
+                .collect::<Vec<_>>()
                 .await
-            }
-        }))
-        .await
-        .into_iter()
-        .collect();
+                .into_iter()
+                .collect();
 
-        collections_result.map(|collections| CollectionGroup {
-            group_title: x.0,
-            collections,
-        })
+            collections_result.map(|collections| CollectionGroup {
+                group_title: x.0,
+                collections,
+            })
+        }
     }))
+    .buffered(COLLECTION_CONCURRENCY)
+    .collect::<Vec<_>>()
     .await
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;
@@ -151,7 +280,7 @@ async fn handle_fetch_by_id<T: CollectionQuery + clone::Clone>(
     )
     .await?;
     let futures = items.into_iter().map(|item| {
-        let playback_queue = cover_context.playback_queue.clone();
+        let playback_queue = Arc::clone(&cover_context.playback_queue);
         async move {
             Collection::from_model_bakeable(
                 fsio,
@@ -163,13 +292,16 @@ async fn handle_fetch_by_id<T: CollectionQuery + clone::Clone>(
                     library_id: cover_context.library_id,
                     session: cover_context.session,
                     playback_queue: &playback_queue,
+                    station_covers: Some(cover_context.station_covers),
                 },
             )
             .await
         }
     });
 
-    let collections: Vec<_> = join_all(futures)
+    let collections: Vec<_> = stream::iter(futures)
+        .buffered(COLLECTION_CONCURRENCY)
+        .collect::<Vec<_>>()
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
@@ -197,7 +329,10 @@ async fn handle_search<T: CollectionQuery>(
     let futures = items
         .into_iter()
         .map(|x| async move { Collection::from_model(main_db, &x).await });
-    let results = join_all(futures).await;
+    let results = stream::iter(futures)
+        .buffered(COLLECTION_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
     let results: Result<Vec<_>, _> = results.into_iter().collect();
     let results = results?;
 
@@ -297,20 +432,20 @@ impl Collection {
 }
 
 impl ParamsExtractor for FetchCollectionGroupSummaryRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (all_params.library.clone(),)
+        (all_params.library.clone(), Arc::clone(&all_params.node))
     }
 }
 
 impl Signal for FetchCollectionGroupSummaryRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
     type Response = CollectionGroupSummaryResponse;
 
     async fn handle(
         &self,
-        (library,): Self::Params,
+        (library, node): Self::Params,
         _session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
@@ -326,7 +461,8 @@ impl Signal for FetchCollectionGroupSummaryRequest {
                 handle_fetch_group_summary::<playlists::Model>(&library.main_db).await
             }
             CollectionType::Mix => {
-                handle_fetch_group_summary::<mixes::Model>(&library.main_db).await
+                handle_fetch_mix_group_summary(&library.main_db, node.mix_visibility_options())
+                    .await
             }
             CollectionType::Genre => {
                 handle_fetch_group_summary::<genres::Model>(&library.main_db).await
@@ -337,20 +473,20 @@ impl Signal for FetchCollectionGroupSummaryRequest {
 }
 
 impl ParamsExtractor for FetchCollectionGroupsRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (all_params.library.clone(),)
+        (all_params.library.clone(), Arc::clone(&all_params.node))
     }
 }
 
 impl Signal for FetchCollectionGroupsRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
     type Response = FetchCollectionGroupsResponse;
 
     async fn handle(
         &self,
-        (library,): Self::Params,
+        (library, node): Self::Params,
         session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
@@ -358,7 +494,10 @@ impl Signal for FetchCollectionGroupsRequest {
         let fsio = &library.fsio;
         let main_db = &library.main_db;
         let recommend_db = &library.recommend_db;
-        let queue = queue_file_ids(&dart_signal.queue.items, &library).await?;
+        let station_covers = node.station_covers();
+        let queue: Arc<[i32]> = queue_file_ids(&dart_signal.queue.items, &library)
+            .await?
+            .into();
         let params = CollectionActionParams {
             group_titles: Some(dart_signal.group_titles.clone()),
             bake_cover_arts: dart_signal.bake_cover_arts,
@@ -377,7 +516,8 @@ impl Signal for FetchCollectionGroupsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
                 )
                 .await
@@ -391,7 +531,8 @@ impl Signal for FetchCollectionGroupsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
                 )
                 .await
@@ -405,13 +546,14 @@ impl Signal for FetchCollectionGroupsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
                 )
                 .await
             }
             CollectionType::Mix => {
-                handle_fetch_groups::<mixes::Model>(
+                handle_fetch_mix_groups(
                     fsio,
                     main_db,
                     recommend_db,
@@ -419,8 +561,10 @@ impl Signal for FetchCollectionGroupsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
+                    node.mix_visibility_options(),
                 )
                 .await
             }
@@ -433,7 +577,8 @@ impl Signal for FetchCollectionGroupsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
                 )
                 .await
@@ -444,20 +589,20 @@ impl Signal for FetchCollectionGroupsRequest {
 }
 
 impl ParamsExtractor for FetchCollectionByIdsRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (all_params.library.clone(),)
+        (all_params.library.clone(), Arc::clone(&all_params.node))
     }
 }
 
 impl Signal for FetchCollectionByIdsRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
     type Response = FetchCollectionByIdsResponse;
 
     async fn handle(
         &self,
-        (library,): Self::Params,
+        (library, node): Self::Params,
         session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
@@ -465,7 +610,10 @@ impl Signal for FetchCollectionByIdsRequest {
         let fsio = &library.fsio;
         let main_db = &library.main_db;
         let recommend_db = &library.recommend_db;
-        let queue = queue_file_ids(&dart_signal.queue.items, &library).await?;
+        let station_covers = node.station_covers();
+        let queue: Arc<[i32]> = queue_file_ids(&dart_signal.queue.items, &library)
+            .await?
+            .into();
         let params = CollectionActionParams {
             ids: Some(dart_signal.ids.clone()),
             bake_cover_arts: dart_signal.bake_cover_arts,
@@ -484,7 +632,8 @@ impl Signal for FetchCollectionByIdsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
                 )
                 .await
@@ -498,7 +647,8 @@ impl Signal for FetchCollectionByIdsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
                 )
                 .await
@@ -512,7 +662,8 @@ impl Signal for FetchCollectionByIdsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
                 )
                 .await
@@ -526,7 +677,8 @@ impl Signal for FetchCollectionByIdsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
                 )
                 .await
@@ -540,7 +692,8 @@ impl Signal for FetchCollectionByIdsRequest {
                     CollectionCoverContext {
                         library_id: library.library_id,
                         session,
-                        playback_queue: queue.clone(),
+                        playback_queue: queue,
+                        station_covers,
                     },
                 )
                 .await

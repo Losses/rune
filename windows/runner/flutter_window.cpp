@@ -3,8 +3,12 @@
 #include <dxgi.h>
 #include <flutter/standard_method_codec.h>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <memory>
 #include <optional>
+#include <thread>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -101,10 +105,10 @@ std::vector<double> AssistantDoubleArgs(const flutter::EncodableValue* args) {
     for (const auto& value : *list) {
       if (auto* d = std::get_if<double>(&value)) {
         values.push_back(*d);
-      } else if (auto* i = std::get_if<int32_t>(&value)) {
-        values.push_back(*i);
-      } else if (auto* i = std::get_if<int64_t>(&value)) {
-        values.push_back(static_cast<double>(*i));
+      } else if (auto* i32 = std::get_if<int32_t>(&value)) {
+        values.push_back(*i32);
+      } else if (auto* i64 = std::get_if<int64_t>(&value)) {
+        values.push_back(static_cast<double>(*i64));
       }
     }
   }
@@ -308,7 +312,23 @@ void FlutterWindow::OnDestroy() {
   gpu_info_channel_ = nullptr;
   assistant_window_channel_ = nullptr;
   if (flutter_controller_) {
+    std::shared_ptr<std::atomic<bool>> destroy_done;
+    if (!assistant_mode_) {
+      // Guard against a stuck Raster/FXC thread hanging engine teardown and
+      // leaving a zombie process playing audio after the main window closes.
+      destroy_done = std::make_shared<std::atomic<bool>>(false);
+      std::thread([destroy_done]() {
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        if (!destroy_done->load(std::memory_order_acquire)) {
+          TerminateProcess(GetCurrentProcess(), 0);
+        }
+      }).detach();
+    }
+
     flutter_controller_ = nullptr;
+    if (destroy_done) {
+      destroy_done->store(true, std::memory_order_release);
+    }
   }
 
   Win32Window::OnDestroy();

@@ -524,14 +524,14 @@ void main() {
       tester,
       (context) => showAddRemoteDeviceDialog(false, context),
       controls: [
-        find.widgetWithText(FilledButton, 'Add Connection'),
+        find.widgetWithText(FilledButton, 'Add connection'),
         find.widgetWithText(Button, 'Cancel'),
       ],
       retainedTexts: const ['7863'],
       afterRestore: (tester) async {
         await tester.tap(find.widgetWithText(Button, 'Cancel'));
         await tester.pumpAndSettle();
-        expect(find.text('Add Connection'), findsNothing);
+        expect(find.text('Add connection'), findsNothing);
       },
     );
   });
@@ -810,7 +810,7 @@ void main() {
         find.widgetWithText(FilledButton, 'Confirm'),
         find.widgetWithText(Button, 'Cancel'),
       ],
-      retainedTexts: const ['Delete Unneeded Downloads'],
+      retainedTexts: const ['Delete unneeded downloads'],
       afterOpen: (tester) async {
         await tester.tap(find.byType(Checkbox));
         await tester.pump();

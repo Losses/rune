@@ -156,7 +156,7 @@ pub async fn step_on(
             .map_err(|_| err("invalid retained manifest digest"))?;
         let previous = last;
         last = Some(digest);
-        match collect_incremental_on(tx, namespace, digest, max_rows, max_bytes).await? {
+        match collect_incremental_locked_on(tx, namespace, digest, max_rows, max_bytes).await? {
             IncrementalReclaim::LiveOrMissing => {}
             IncrementalReclaim::More => {
                 return Ok(GcStep {
@@ -202,6 +202,19 @@ pub async fn collect_incremental_on(
         return Err(err("invalid incremental reclamation budget"));
     }
     lock_on(tx, namespace).await?;
+    collect_incremental_locked_on(tx, namespace, digest, max_rows, max_bytes).await
+}
+
+async fn collect_incremental_locked_on(
+    tx: &DatabaseTransaction,
+    namespace: Uuid,
+    digest: [u8; 32],
+    max_rows: u64,
+    max_bytes: u64,
+) -> Result<IncrementalReclaim, DbErr> {
+    if namespace.is_nil() || max_rows == 0 || max_rows > 1024 || max_bytes == 0 {
+        return Err(err("invalid incremental reclamation budget"));
+    }
     let ns = namespace.as_bytes().to_vec();
     let value = digest.to_vec();
     let q = Query::select()
@@ -251,21 +264,22 @@ pub async fn collect_incremental_on(
             return Ok(IncrementalReclaim::More);
         }
     }
-    loop {
-        let q = Query::select()
-            .column(Alias::new("ordinal"))
-            .expr_as(
-                Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("bytes"))),
-                Alias::new("size"),
-            )
-            .from(Alias::new("sync_chunks"))
-            .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
-            .and_where(Expr::col(Alias::new("manifest")).eq(value.clone()))
-            .limit(1)
-            .to_owned();
-        let Some(row) = tx.query_one(&q).await? else {
-            break;
-        };
+    let chunk_query = Query::select()
+        .column(Alias::new("ordinal"))
+        .expr_as(
+            Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("bytes"))),
+            Alias::new("size"),
+        )
+        .from(Alias::new("sync_chunks"))
+        .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
+        .and_where(Expr::col(Alias::new("manifest")).eq(value.clone()))
+        .order_by(Alias::new("ordinal"), Order::Asc)
+        .limit(remaining)
+        .to_owned();
+    let chunk_rows = tx.query_all(&chunk_query).await?;
+    let mut ordinals_to_delete = Vec::with_capacity(chunk_rows.len());
+    let mut hit_byte_limit = false;
+    for row in &chunk_rows {
         let ordinal: i64 = row.try_get_by_index(0)?;
         let size = u64::try_from(row.try_get_by_index::<i64>(1)?)
             .map_err(|_| err("invalid chunk size"))?
@@ -275,55 +289,65 @@ pub async fn collect_incremental_on(
             if remaining == max_rows {
                 return Err(err("reclamation byte budget too small"));
             }
-            return Ok(IncrementalReclaim::More);
+            hit_byte_limit = true;
+            break;
         }
+        used_bytes += size;
+        remaining -= 1;
+        ordinals_to_delete.push(ordinal);
+    }
+    for chunk in ordinals_to_delete.chunks(64) {
         let q = Query::delete()
             .from_table(Alias::new("sync_chunks"))
             .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
             .and_where(Expr::col(Alias::new("manifest")).eq(value.clone()))
-            .and_where(Expr::col(Alias::new("ordinal")).eq(ordinal))
+            .and_where(Expr::col(Alias::new("ordinal")).is_in(chunk.iter().copied()))
             .to_owned();
-        if tx.execute(&q).await?.rows_affected() != 1 {
+        if tx.execute(&q).await?.rows_affected() != chunk.len() as u64 {
             return Err(err("reclaim chunk changed"));
         }
-        used_bytes += size;
-        remaining -= 1;
-        if remaining == 0 {
-            return Ok(IncrementalReclaim::More);
-        }
     }
-    loop {
-        let q = Query::select()
-            .column(Alias::new("child_manifest"))
-            .from(Alias::new("sync_manifest_edges"))
-            .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
-            .and_where(Expr::col(Alias::new("parent_manifest")).eq(value.clone()))
-            .limit(1)
-            .to_owned();
-        let Some(row) = tx.query_one(&q).await? else {
-            break;
-        };
+    if hit_byte_limit || remaining == 0 {
+        return Ok(IncrementalReclaim::More);
+    }
+
+    let edge_query = Query::select()
+        .column(Alias::new("child_manifest"))
+        .from(Alias::new("sync_manifest_edges"))
+        .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
+        .and_where(Expr::col(Alias::new("parent_manifest")).eq(value.clone()))
+        .order_by(Alias::new("child_manifest"), Order::Asc)
+        .limit(remaining)
+        .to_owned();
+    let edge_rows = tx.query_all(&edge_query).await?;
+    let mut children_to_delete = Vec::with_capacity(edge_rows.len());
+    let mut hit_edge_byte_limit = false;
+    for row in &edge_rows {
         if used_bytes.checked_add(80).is_none_or(|n| n > max_bytes) {
             if remaining == max_rows {
                 return Err(err("reclamation byte budget too small"));
             }
-            return Ok(IncrementalReclaim::More);
+            hit_edge_byte_limit = true;
+            break;
         }
         let child: Vec<u8> = row.try_get_by_index(0)?;
+        used_bytes += 80;
+        remaining -= 1;
+        children_to_delete.push(child);
+    }
+    for chunk in children_to_delete.chunks(64) {
         let q = Query::delete()
             .from_table(Alias::new("sync_manifest_edges"))
             .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
             .and_where(Expr::col(Alias::new("parent_manifest")).eq(value.clone()))
-            .and_where(Expr::col(Alias::new("child_manifest")).eq(child))
+            .and_where(Expr::col(Alias::new("child_manifest")).is_in(chunk.iter().cloned()))
             .to_owned();
-        if tx.execute(&q).await?.rows_affected() != 1 {
+        if tx.execute(&q).await?.rows_affected() != chunk.len() as u64 {
             return Err(err("reclaim edge changed"));
         }
-        used_bytes += 80;
-        remaining -= 1;
-        if remaining == 0 {
-            return Ok(IncrementalReclaim::More);
-        }
+    }
+    if hit_edge_byte_limit || remaining == 0 {
+        return Ok(IncrementalReclaim::More);
     }
     let q = Query::select()
         .expr_as(

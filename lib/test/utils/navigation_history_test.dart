@@ -116,4 +116,16 @@ void main() {
     expect(history.popTo('/search'), isNull);
     expect(names(history), ['/library', '/search', '/albums/detail', 'modal']);
   });
+
+  test('replace updates the top page without clobbering an active modal', () {
+    final modal = ModalRouteEntry(name: 'modal', pop: () {});
+    final history = NavigationHistory()
+      ..push(const RouteSettings(name: '/albums'))
+      ..pushModal(modal)
+      ..replace(const RouteSettings(name: '/library'));
+
+    expect(names(history), ['/library', '/library', 'modal']);
+    expect(history.current, same(modal));
+    expect(history.currentPage?.name, '/library');
+  });
 }

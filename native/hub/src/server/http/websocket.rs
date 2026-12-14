@@ -5,6 +5,7 @@ use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Extension,
+    body::Bytes,
     extract::{
         ConnectInfo, State,
         ws::{
@@ -19,21 +20,19 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use log::{debug, error, info, warn};
 use tokio::{
-    sync::{Mutex, broadcast::Receiver, broadcast::error::RecvError, mpsc},
-    task::JoinHandle,
+    sync::{Mutex, Semaphore, broadcast::Receiver, broadcast::error::RecvError, mpsc, watch},
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     Session,
-    backends::remote::{decode_message, decode_message_with_library_id, encode_message},
-    macros::capability_snapshot,
-    messages::{
-        LibraryTaskStateChanged, RemoteRequestFailed, RequestCapabilities, RequestCapability,
-    },
+    backends::remote::{decode_message_with_library_id, encode_message},
+    macros::{RequestScope, capability_snapshot, request_scope},
+    messages::{RemoteRequestFailed, RequestCapabilities, RequestCapability},
     node::NodeContext,
     request_error::{FailedCall, classify, request_failure_cause},
-    server::{ServerManager, ServerState, sync_auth::AuthenticatedFingerprint},
+    server::{BroadcastEnvelope, ServerManager, ServerState, sync_auth::AuthenticatedFingerprint},
 };
 use discovery::endpoint::{DeviceAddress, DeviceScheme};
 use discovery::protocol_version::{
@@ -57,25 +56,50 @@ async fn capabilities_for_peer(
     Some(node.capabilities_for_peer(capabilities, peer, library_id))
 }
 
-fn tailor_capability_message(
-    message: Vec<u8>,
-    capabilities: Option<&RequestCapabilities>,
-) -> Vec<u8> {
-    let Some(capabilities) = capabilities else {
-        return message;
-    };
-    let Some((name, _, request_id)) = decode_message(&message) else {
-        return message;
-    };
-    if name != "RequestCapabilities" {
-        return message;
+const ORDERED_RPC_QUEUE_CAPACITY: usize = 64;
+const CONCURRENT_RPC_LIMIT: usize = 16;
+
+fn is_ordered_rpc(msg_type: &str) -> bool {
+    request_scope(msg_type) == Some(RequestScope::Session)
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
+}
+
+fn tailor_capability_envelope(
+    envelope: &BroadcastEnvelope,
+    capabilities: &RequestCapabilities,
+) -> Bytes {
     match rinf::serialize(capabilities) {
-        Ok(payload) => encode_message(&name, &payload, Some(request_id)),
+        Ok(payload) => Bytes::from(encode_message(
+            envelope.name,
+            &payload,
+            Some(envelope.request_id),
+        )),
         Err(error) => {
             error!("Could not encode controller capabilities: {error}");
-            message
+            envelope.wire_frame.clone()
         }
+    }
+}
+
+/// Whether a pre-parsed broadcast envelope must be withheld from paired devices because it
+/// references a library kept only on this device. Runs in O(1) without decoding the wire frame.
+pub(crate) fn withheld_envelope(
+    access_policy: &RuneAccessPolicy,
+    envelope: &BroadcastEnvelope,
+) -> bool {
+    if envelope.name != "LibraryTaskStateChanged" {
+        return false;
+    }
+    match envelope.record_id {
+        Some(record) => access_policy.is_device_only(record),
+        None => envelope.withhold_on_unknown,
     }
 }
 
@@ -83,6 +107,7 @@ fn tailor_capability_message(
 /// this device. Only the task state names its library, by record. Content changes name none:
 /// the bindings of such libraries broadcast to this device's own UI only, so they never get here.
 /// A message that cannot be read is withheld.
+#[cfg(test)]
 pub(crate) fn withheld_library_event(
     access_policy: &RuneAccessPolicy,
     name: &str,
@@ -91,7 +116,7 @@ pub(crate) fn withheld_library_event(
     if name != "LibraryTaskStateChanged" {
         return false;
     }
-    let Ok(changed) = rinf::deserialize::<LibraryTaskStateChanged>(payload) else {
+    let Ok(changed) = rinf::deserialize::<crate::messages::LibraryTaskStateChanged>(payload) else {
         return true;
     };
     uuid::Uuid::parse_str(changed.state.record_id())
@@ -172,6 +197,9 @@ pub async fn websocket_handler(
                 return StatusCode::BAD_REQUEST.into_response();
             };
             let broadcast_rx = state.websocket_service.broadcast_tx.subscribe();
+            let mut fft_rx = state.websocket_service.fft_tx.subscribe();
+            // Skip any stale FFT frame sent before this client connected.
+            fft_rx.borrow_and_update();
             (
                 response_headers,
                 ws.on_upgrade(move |socket| {
@@ -181,6 +209,7 @@ pub async fn websocket_handler(
                         user,
                         base_url,
                         broadcast_rx,
+                        fft_rx,
                         remote_control_cancel,
                     )
                 }),
@@ -199,7 +228,8 @@ pub async fn handle_socket(
     state: Arc<ServerState>,
     user: User,
     base_url: url::Url,
-    mut broadcast_rx: Receiver<Vec<u8>>,
+    mut broadcast_rx: Receiver<Arc<BroadcastEnvelope>>,
+    mut fft_rx: watch::Receiver<Option<Bytes>>,
     remote_control_cancel: CancellationToken,
 ) {
     let mut changes = state.permission_manager.read().await.changes();
@@ -284,8 +314,87 @@ pub async fn handle_socket(
         PeerClose(Option<CloseFrame>),
         Ended,
     }
+    struct IncomingRpc {
+        msg_type: String,
+        msg_payload: Vec<u8>,
+        uuid: uuid::Uuid,
+        library_id: Option<uuid::Uuid>,
+    }
+
+    async fn dispatch_incoming_rpc(
+        state: &ServerState,
+        rpc: IncomingRpc,
+        session: Session,
+        alias: &str,
+        tx: &mpsc::Sender<WsMessage>,
+    ) {
+        let Some(node) = state.node.upgrade() else {
+            return;
+        };
+        let IncomingRpc {
+            msg_type,
+            msg_payload,
+            uuid,
+            library_id,
+        } = rpc;
+        let result = state
+            .websocket_service
+            .handle_addressed_message(&msg_type, msg_payload, Some(session), library_id, &node)
+            .await;
+        if let Some((resp_type, response)) = result {
+            let (response_type, response) = match response {
+                Ok(response) => (resp_type, response),
+                Err(e) => {
+                    error!("[{alias}] Failed to handle {msg_type}: {e:#}");
+                    let failure = remote_failure(msg_type, &e);
+                    match rinf::serialize(&failure) {
+                        Ok(payload) => ("RemoteRequestFailed".to_owned(), payload),
+                        Err(error) => {
+                            error!("[{alias}] Failed to encode request failure: {error}");
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let response_payload = encode_message(&response_type, &response, Some(uuid));
+            if let Err(e) = tx.send(WsMessage::Binary(response_payload.into())).await {
+                error!("[{alias}] Failed to queue response: {e}");
+            }
+        }
+    }
+
     let incoming = async move {
+        let (ordered_tx, mut ordered_rx) = mpsc::channel::<IncomingRpc>(ORDERED_RPC_QUEUE_CAPACITY);
+        let ordered_state = Arc::clone(&state);
+        let ordered_tx_resp = incoming_tx.clone();
+        let ordered_alias = incoming_alias.clone();
+        let ordered_fingerprint = fingerprint.clone();
+        let ordered_public_key = incoming_public_key.clone();
+        let ordered_base_url = base_url.clone();
+        let _ordered_worker = AbortOnDrop(tokio::spawn(async move {
+            while let Some(rpc) = ordered_rx.recv().await {
+                let session = Session {
+                    fingerprint: ordered_fingerprint.clone(),
+                    public_key: ordered_public_key.clone(),
+                    base_url: ordered_base_url.clone(),
+                };
+                dispatch_incoming_rpc(
+                    &ordered_state,
+                    rpc,
+                    session,
+                    &ordered_alias,
+                    &ordered_tx_resp,
+                )
+                .await;
+            }
+        }));
+
+        let concurrent_permits = Arc::new(Semaphore::new(CONCURRENT_RPC_LIMIT));
+        let mut concurrent_tasks = JoinSet::new();
+
         loop {
+            while concurrent_tasks.try_join_next().is_some() {}
             let message = incoming_receiver.lock().await.next().await;
             let msg = match message {
                 Some(Ok(msg)) => msg,
@@ -304,51 +413,34 @@ pub async fn handle_socket(
                         decode_message_with_library_id(&payload) =>
                 {
                     debug!("[{incoming_alias}] Received: {msg_type}");
-
-                    let Some(node) = state.node.upgrade() else {
-                        break;
+                    let rpc = IncomingRpc {
+                        msg_type,
+                        msg_payload,
+                        uuid,
+                        library_id,
                     };
-                    let result = state
-                        .websocket_service
-                        .handle_addressed_message(
-                            &msg_type,
-                            msg_payload,
-                            Some(Session {
-                                fingerprint: fingerprint.to_owned(),
-                                public_key: incoming_public_key.clone(),
-                                base_url: base_url.clone(),
-                            }),
-                            library_id,
-                            &node,
-                        )
-                        .await;
-                    if let Some((resp_type, response)) = result {
-                        let (response_type, response) = match response {
-                            Ok(response) => (resp_type, response),
-                            Err(e) => {
-                                error!("[{incoming_alias}] Failed to handle {msg_type}: {e:#}");
-                                let failure = remote_failure(msg_type, &e);
-                                match rinf::serialize(&failure) {
-                                    Ok(payload) => ("RemoteRequestFailed".to_owned(), payload),
-                                    Err(error) => {
-                                        error!(
-                                            "[{incoming_alias}] Failed to encode request failure: {error}"
-                                        );
-                                        continue;
-                                    }
-                                }
-                            }
-                        };
-
-                        let response_payload =
-                            encode_message(&response_type, &response, Some(uuid));
-                        if let Err(e) = incoming_tx
-                            .send(WsMessage::Binary(response_payload.into()))
-                            .await
-                        {
-                            error!("[{incoming_alias}] Failed to queue response: {e}");
-                            continue;
+                    if is_ordered_rpc(&rpc.msg_type) {
+                        if ordered_tx.send(rpc).await.is_err() {
+                            break;
                         }
+                    } else {
+                        let Ok(permit) = Arc::clone(&concurrent_permits).acquire_owned().await
+                        else {
+                            break;
+                        };
+                        let task_state = Arc::clone(&state);
+                        let task_tx = incoming_tx.clone();
+                        let task_alias = incoming_alias.clone();
+                        let session = Session {
+                            fingerprint: fingerprint.clone(),
+                            public_key: incoming_public_key.clone(),
+                            base_url: base_url.clone(),
+                        };
+                        concurrent_tasks.spawn(async move {
+                            let _permit = permit;
+                            dispatch_incoming_rpc(&task_state, rpc, session, &task_alias, &task_tx)
+                                .await;
+                        });
                     }
                 }
                 _ => {}
@@ -365,6 +457,12 @@ pub async fn handle_socket(
     let outgoing_policy = policy.clone();
     let outgoing_peer = peer.clone();
     let outgoing = async move {
+        enum OutgoingFrame {
+            Envelope(Arc<BroadcastEnvelope>),
+            Capabilities(Bytes),
+            Fft(Bytes),
+        }
+
         let mut grant_changes = outgoing_policy.changes();
         if is_controller
             && let Some(node) = outgoing_node.upgrade()
@@ -382,11 +480,40 @@ pub async fn handle_socket(
             }
         }
         loop {
-            let message = tokio::select! {
+            let next = tokio::select! {
                 message = broadcast_rx.recv() => match message {
-                    Ok(message) => Some(message),
-                    Err(RecvError::Lagged(_)) => continue,
+                    Ok(envelope) => Some(OutgoingFrame::Envelope(envelope)),
+                    Err(RecvError::Lagged(skipped)) => {
+                        warn!(
+                            "[{outgoing_alias}] Broadcast receiver lagged by {skipped} messages; pushing fresh capabilities"
+                        );
+                        let Some(node) = outgoing_node.upgrade() else {
+                            break;
+                        };
+                        if outgoing_policy
+                            .check(&outgoing_peer, &Action::Control)
+                            .is_ok()
+                            && let Some(capabilities) =
+                                capabilities_for_peer(&node, &outgoing_peer).await
+                            && let Ok(payload) = rinf::serialize(&capabilities)
+                        {
+                            Some(OutgoingFrame::Capabilities(Bytes::from(encode_message(
+                                "RequestCapabilities",
+                                &payload,
+                                None,
+                            ))))
+                        } else {
+                            None
+                        }
+                    }
                     Err(RecvError::Closed) => break,
+                },
+                changed = fft_rx.changed() => {
+                    if changed.is_err() {
+                        None
+                    } else {
+                        fft_rx.borrow_and_update().clone().map(OutgoingFrame::Fft)
+                    }
                 },
                 changed = grant_changes.changed() => {
                     if changed.is_err() {
@@ -398,13 +525,17 @@ pub async fn handle_socket(
                     if let Some(capabilities) = capabilities_for_peer(&node, &outgoing_peer).await
                         && let Ok(payload) = rinf::serialize(&capabilities)
                     {
-                        Some(encode_message("RequestCapabilities", &payload, None))
+                        Some(OutgoingFrame::Capabilities(Bytes::from(encode_message(
+                            "RequestCapabilities",
+                            &payload,
+                            None,
+                        ))))
                     } else {
                         None
                     }
                 }
             };
-            let Some(message) = message else {
+            let Some(next) = next else {
                 continue;
             };
             if outgoing_policy
@@ -413,30 +544,40 @@ pub async fn handle_socket(
             {
                 continue;
             }
-            let (is_capability, withheld) = match decode_message(&message) {
-                Some((name, payload, _)) => (
-                    name == "RequestCapabilities",
-                    withheld_library_event(&outgoing_policy, &name, &payload),
-                ),
-                None => (false, false),
-            };
-            if withheld {
-                continue;
-            }
-            let Some(node) = outgoing_node.upgrade() else {
-                break;
-            };
-            let message = if is_capability {
-                let Some(capabilities) = capabilities_for_peer(&node, &outgoing_peer).await else {
-                    continue;
-                };
-                tailor_capability_message(message, Some(&capabilities))
-            } else {
-                message
-            };
-            if let Err(error) = broadcast_tx.send(WsMessage::Binary(message.into())).await {
-                error!("[{outgoing_alias}] Failed to queue broadcast: {error}");
-                break;
+            match next {
+                OutgoingFrame::Fft(frame) => {
+                    match broadcast_tx.try_send(WsMessage::Binary(frame)) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+                OutgoingFrame::Capabilities(frame) => {
+                    if let Err(error) = broadcast_tx.send(WsMessage::Binary(frame)).await {
+                        error!("[{outgoing_alias}] Failed to queue broadcast: {error}");
+                        break;
+                    }
+                }
+                OutgoingFrame::Envelope(envelope) => {
+                    if withheld_envelope(&outgoing_policy, &envelope) {
+                        continue;
+                    }
+                    let frame = if envelope.name == "RequestCapabilities" {
+                        let Some(node) = outgoing_node.upgrade() else {
+                            break;
+                        };
+                        let Some(capabilities) = capabilities_for_peer(&node, &outgoing_peer).await
+                        else {
+                            continue;
+                        };
+                        tailor_capability_envelope(&envelope, &capabilities)
+                    } else {
+                        envelope.wire_frame.clone()
+                    };
+                    if let Err(error) = broadcast_tx.send(WsMessage::Binary(frame)).await {
+                        error!("[{outgoing_alias}] Failed to queue broadcast: {error}");
+                        break;
+                    }
+                }
             }
         }
 
@@ -578,5 +719,128 @@ mod failure_tests {
         timeout(Duration::from_secs(3), wait_for_send_task(send_task))
             .await
             .expect("send task shutdown must be bounded");
+    }
+
+    #[test]
+    fn broadcast_envelope_preserves_metadata_and_shares_wire_frame() {
+        use crate::backends::remote::decode_message;
+        use crate::messages::{LibraryTaskState, LibraryTaskStateChanged, ScanTaskPhase};
+        use crate::server::WebSocketService;
+        use crate::utils::Broadcaster;
+        use uuid::Uuid;
+
+        let service = WebSocketService::new();
+        let mut rx_a = service.broadcast_tx.subscribe();
+        let mut rx_b = service.broadcast_tx.subscribe();
+        let record_id = Uuid::new_v4();
+        service.broadcast(&LibraryTaskStateChanged {
+            state: LibraryTaskState::ScanRunning {
+                record_id: record_id.to_string(),
+                run_id: "run-1".into(),
+                progress: 1,
+                total: 5,
+                phase: ScanTaskPhase::IndexFiles,
+            },
+        });
+
+        let env_a = rx_a.try_recv().expect("subscriber A receives envelope");
+        let env_b = rx_b.try_recv().expect("subscriber B receives envelope");
+        assert!(std::sync::Arc::ptr_eq(&env_a, &env_b));
+        assert_eq!(env_a.name, "LibraryTaskStateChanged");
+        assert_eq!(env_a.record_id, Some(record_id));
+        assert!(!env_a.withhold_on_unknown);
+        let (decoded_name, _, decoded_req_id) =
+            decode_message(&env_a.wire_frame).expect("valid wire frame");
+        assert_eq!(decoded_name, "LibraryTaskStateChanged");
+        assert_eq!(decoded_req_id, env_a.request_id);
+    }
+
+    #[test]
+    fn realtime_fft_uses_dedicated_watch_channel_without_flooding_broadcast() {
+        use crate::backends::remote::decode_message;
+        use crate::messages::RealtimeFFT;
+        use crate::server::WebSocketService;
+        use crate::utils::Broadcaster;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let service = WebSocketService::new();
+        let mut broadcast_rx = service.broadcast_tx.subscribe();
+        let mut fft_rx = service.fft_tx.subscribe();
+        fft_rx.borrow_and_update();
+
+        for i in 0..512 {
+            service.broadcast(&RealtimeFFT {
+                value: vec![i as f32],
+            });
+        }
+
+        // Reliable broadcast channel stayed completely empty and never lagged.
+        assert!(matches!(broadcast_rx.try_recv(), Err(TryRecvError::Empty)));
+        // Watch channel holds the latest encoded FFT frame.
+        assert!(fft_rx.has_changed().unwrap());
+        let frame = fft_rx
+            .borrow_and_update()
+            .clone()
+            .expect("latest FFT frame present");
+        let (name, _, _) = decode_message(&frame).expect("valid FFT wire frame");
+        assert_eq!(name, "RealtimeFFT");
+    }
+
+    #[test]
+    fn withheld_envelope_fails_closed_for_unknown_task_events() {
+        use crate::access_policy::RuneAccessPolicy;
+        use crate::server::BroadcastEnvelope;
+        use axum::body::Bytes;
+        use tempfile::TempDir;
+        use uuid::Uuid;
+
+        let dir = TempDir::new().unwrap();
+        let policy = RuneAccessPolicy::load(dir.path(), &[]).unwrap();
+        let kept_id = Uuid::new_v4();
+        policy.keep_on_this_device(kept_id);
+
+        let unknown_task = BroadcastEnvelope {
+            name: "LibraryTaskStateChanged",
+            record_id: None,
+            withhold_on_unknown: true,
+            request_id: Uuid::new_v4(),
+            wire_frame: Bytes::new(),
+        };
+        assert!(super::withheld_envelope(&policy, &unknown_task));
+
+        let kept_task = BroadcastEnvelope {
+            name: "LibraryTaskStateChanged",
+            record_id: Some(kept_id),
+            withhold_on_unknown: false,
+            request_id: Uuid::new_v4(),
+            wire_frame: Bytes::new(),
+        };
+        assert!(super::withheld_envelope(&policy, &kept_task));
+
+        let other_task = BroadcastEnvelope {
+            name: "LibraryTaskStateChanged",
+            record_id: Some(Uuid::new_v4()),
+            withhold_on_unknown: false,
+            request_id: Uuid::new_v4(),
+            wire_frame: Bytes::new(),
+        };
+        assert!(!super::withheld_envelope(&policy, &other_task));
+
+        let non_task = BroadcastEnvelope {
+            name: "PlaybackStatus",
+            record_id: None,
+            withhold_on_unknown: false,
+            request_id: Uuid::new_v4(),
+            wire_frame: Bytes::new(),
+        };
+        assert!(!super::withheld_envelope(&policy, &non_task));
+    }
+
+    #[test]
+    fn ordered_lane_matches_session_requests_only() {
+        assert!(super::is_ordered_rpc("PlayRequest"));
+        assert!(super::is_ordered_rpc("PauseRequest"));
+        assert!(!super::is_ordered_rpc("SearchForRequest"));
+        assert!(!super::is_ordered_rpc("FetchMediaFilesRequest"));
     }
 }

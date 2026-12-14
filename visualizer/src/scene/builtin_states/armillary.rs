@@ -19,12 +19,10 @@ const DRIVE: f32 = 0.25;
 const TURN: f32 = 6.4;
 
 pub struct ArmillaryState {
-    count: f32,
     beat_age: f32,
     phase: f32,
     colour: f32,
-    bars: f32,
-    phrases: f32,
+    bars: usize,
     sections: f32,
     beat_in_bar: f32,
     lits: f32,
@@ -77,12 +75,10 @@ pub struct ArmillaryState {
 impl Default for ArmillaryState {
     fn default() -> Self {
         Self {
-            count: 0.0,
             beat_age: 1000.0,
             phase: 0.0,
             colour: 0.0,
-            bars: 0.0,
-            phrases: 0.0,
+            bars: 0,
             sections: 0.0,
             beat_in_bar: 0.0,
             lits: 0.0,
@@ -756,26 +752,27 @@ impl ArmillaryState {
         let heard = audible > 0.3;
 
         self.beat_age = (self.beat_age + dt).min(1000.0);
-        let beat = inp(ctx, IN_HIT) > 0.5 && heard && self.beat_age >= 0.5 * beat_time;
+        let beat = inp(ctx, IN_HIT) > 0.5
+            && heard
+            && (ctx.music.beats > 0 || self.beat_age >= 0.5 * beat_time);
         if beat {
-            self.count += 1.0;
             self.beat_age = 0.0;
-            self.core_vel += prm(ctx, PM_CORE_KICK);
+            self.core_vel += prm(ctx, PM_CORE_KICK) * ctx.music.beat_weight();
         }
 
         let followed = inp(ctx, IN_FOLLOWED) > 0.5;
-        let barred = if followed {
+        let barred = if ctx.chart.is_some() || followed {
             inp(ctx, IN_BAR_LINE) > 0.5 && heard
         } else {
             beat && self.beat_in_bar + 1.0 >= 4.0
         };
 
         let section = inp(ctx, IN_SECTION) > 0.5 && !ctx.frame.first && heard;
+        let before = self.bars;
         if barred {
-            self.bars += 1.0;
-            let bar = self.bars as usize;
-            if bar.is_multiple_of(4) {
-                self.phrases += 1.0;
+            self.bars += ctx.music.bars.max(1) as usize;
+            let bar = self.bars;
+            if bar / 4 != before / 4 {
                 const OTHERS: [usize; 4] = [0, 1, 3, 4];
                 let mut pick = OTHERS[(Self::random(ctx, 60) * 4.0) as usize % 4];
                 if pick as f32 == self.spec_ring {
@@ -785,7 +782,7 @@ impl ArmillaryState {
                 self.spec_ring = pick as f32;
                 if !section {
                     const ORDER: [usize; 5] = [4, 2, 0, 3, 1];
-                    let phr = self.phrases as usize;
+                    let phr = bar / 4;
                     let way = if phr.is_multiple_of(2) { 1.0 } else { -1.0 };
                     self.whirl_one(ctx, ORDER[phr % 5], way, Self::random(ctx, 4) * TAU);
                 }
@@ -818,14 +815,16 @@ impl ArmillaryState {
             }
         }
 
-        if barred {
+        if ctx.music.has_meter() {
+            self.beat_in_bar = ctx.music.beat_in_bar() as f32;
+        } else if barred {
             self.beat_in_bar = 0.0;
         } else if beat {
-            self.beat_in_bar += 1.0;
+            self.beat_in_bar += ctx.music.beats.max(1) as f32;
         }
 
         let layer_bars = prm(ctx, PM_LAYER_BARS).max(1.0) as usize;
-        if barred && (self.bars as usize).is_multiple_of(layer_bars) {
+        if (self.bars / layer_bars) % 2 != (before / layer_bars) % 2 {
             self.layer = 1.0 - self.layer;
         }
         self.layer_mix += (self.layer - self.layer_mix) * (1.0 - (-dt / 0.4).exp());
@@ -847,10 +846,11 @@ impl ArmillaryState {
         let view = self.view;
 
         if beat {
-            let at = (self.beat_in_bar as usize) % 4;
-            let weight = if at == 0 {
+            let weight = if ctx.music.beats > 0 {
+                ctx.music.beat_weight()
+            } else if self.beat_in_bar == 0.0 {
                 1.0
-            } else if at == 2 {
+            } else if self.beat_in_bar == 2.0 {
                 0.75
             } else {
                 0.5
@@ -907,12 +907,14 @@ impl ArmillaryState {
         let round = s * held;
         let up = v3(0.0, 1.0, 0.0);
         let mut upward = up;
-        let push =
-            0.04 * smoothstep(
-                0.0,
-                1.0,
-                (ctx.shot.age / ctx.shot.length.max(0.25)).clamp(0.0, 1.0),
-            ) * audible;
+        // A lift may cut the final group short at the section boundary.
+        let length =
+            if ctx.music.action_clock.is_some() && ctx.shot.fill > 0 && ctx.shot.length > 0.0 {
+                ctx.shot.length
+            } else {
+                ctx.shot.length.max(0.25)
+            };
+        let push = 0.04 * smoothstep(0.0, 1.0, (ctx.shot.age / length).clamp(0.0, 1.0)) * audible;
 
         let (mut cam, aim, mut focal) = if view < 0.5 {
             let aim = c + v3(0.0, 0.3, 0.0);
@@ -1135,6 +1137,7 @@ mod tests {
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time: None,
+                    cover_bytes: None,
                     tier: DeviceTier::T3,
                 },
                 1.0,
@@ -1156,5 +1159,81 @@ mod tests {
             }
         }
         assert!(last_state.iter().any(|&v| v != 0.0));
+    }
+
+    #[test]
+    fn armillary_spin_and_planet_turn_wrap_over_long_playback() {
+        use crate::bind::{Bindings, Frame};
+        use crate::scene::{Files, MusicValues};
+
+        const WRAP: f32 = super::TAU;
+        const IN_PLANET_TURN: usize = 15;
+
+        let b = builtin::find("Armillary").expect("Armillary scene");
+        let files = Files::read(&b.source).unwrap();
+        let manifest = &files.manifest;
+        let params = files.param_numbers();
+        let mut bindings =
+            Bindings::with_scope(&manifest.inputs, &manifest.params, &manifest.binds).unwrap();
+
+        let music = MusicValues {
+            playing: 1,
+            bpm: 120.0,
+            tempo: 120.0,
+            loudness: 0.7,
+            energy: 0.7,
+            intensity: 0.6,
+            ..MusicValues::default()
+        };
+
+        // Simulate >11 hours of continuous playback (40,000 s).
+        for step in 0..40_000 {
+            let values = bindings.tick_frame(1.0, &music, &params, 1, Frame::default());
+            let spin = values[super::IN_SPIN];
+            let planet_turn = values[IN_PLANET_TURN];
+            assert!(
+                (0.0..WRAP).contains(&spin),
+                "spin out of [0, 2pi) at t={step}s: {spin}"
+            );
+            assert!(
+                (0.0..WRAP).contains(&planet_turn),
+                "planet_turn out of [0, 2pi) at t={step}s: {planet_turn}"
+            );
+        }
+
+        // At 60 fps after 11+ hours, both angles must keep advancing in the positive
+        // direction at their expected per-frame rate without f32 precision stall.
+        const IN_SPIN_PACE: usize = 9;
+        const IN_PLANET_PACE: usize = 11;
+        const IN_HEARD_TEMPO: usize = 14;
+        let dt = 1.0 / 60.0;
+        let baseline = bindings.tick_frame(dt, &music, &params, 1, Frame::default());
+        let expected_spin_step = baseline[IN_SPIN_PACE] * baseline[super::IN_AUDIBLE] * 0.06 * dt;
+        let expected_planet_step =
+            baseline[IN_PLANET_PACE] * baseline[IN_HEARD_TEMPO] * (super::TAU / 1440.0) * dt;
+        assert!(expected_spin_step > 1e-4 && expected_spin_step < 0.05);
+        assert!(expected_planet_step > 1e-3 && expected_planet_step < 0.05);
+
+        let mut prev_spin = baseline[super::IN_SPIN];
+        let mut prev_planet = baseline[IN_PLANET_TURN];
+        for frame in 0..120 {
+            let values = bindings.tick_frame(dt, &music, &params, 1, Frame::default());
+            let spin = values[super::IN_SPIN];
+            let planet_turn = values[IN_PLANET_TURN];
+            assert!((0.0..WRAP).contains(&spin));
+            assert!((0.0..WRAP).contains(&planet_turn));
+            let spin_delta = (spin - prev_spin).rem_euclid(WRAP);
+            let planet_delta = (planet_turn - prev_planet).rem_euclid(WRAP);
+            assert!(
+                (spin_delta - expected_spin_step).abs() < 1e-4,
+                "spin delta mismatch on frame {frame}: prev={prev_spin} cur={spin} delta={spin_delta} expected={expected_spin_step}"
+            );
+            assert!(
+                (planet_delta - expected_planet_step).abs() < 1e-4,
+                "planet_turn delta mismatch on frame {frame}: prev={prev_planet} cur={planet_turn} delta={planet_delta} expected={expected_planet_step}"
+            );
+            prev_spin = spin;
+            prev_planet = planet_turn;
+        }
     }
 }

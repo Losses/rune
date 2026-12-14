@@ -607,7 +607,14 @@ pub fn draw_temple(
         }
         if f == F_LEFT && fc.0 >= 4 && fc.0 <= 7 && fc.1 < 5 {
             return if ctx.night > 0.3 {
-                p_col(R_LIGHT, 3)
+                p_col(
+                    R_LIGHT,
+                    if (fc.0 == 5 || fc.0 == 6) && (1..=3).contains(&fc.1) {
+                        4
+                    } else {
+                        3
+                    },
+                )
             } else {
                 p_col(R_WOOD, 1)
             };
@@ -1028,7 +1035,7 @@ pub fn draw_ctower(
             return p_col(R_METAL, cyl_shade(nx));
         }
         if ctx.night > 0.3 {
-            return p_col(R_NEONG, if seg == 3 { 2 } else { 1 });
+            return p_col(R_NEONG, if seg == 3 { 3 } else { 2 });
         }
         return p_col(R_GLASSD, if cyl_shade(nx) >= 3 { 3 } else { 2 });
     }
@@ -1424,7 +1431,7 @@ fn w_pagoda(
         if f != 0 {
             if f != F_TOP && fc.1 >= 1 && fc.1 <= 3 && (fc.0 % 4) == 2 {
                 return if ctx.night > 0.45 {
-                    p_col(R_LIGHT, 3)
+                    p_col(R_LIGHT, if fc.1 == 2 { 4 } else { 3 })
                 } else {
                     p_col(R_OUT, 1)
                 };

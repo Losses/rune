@@ -1,3 +1,6 @@
 assets/source/lotus.blend filter=lfs diff=lfs merge=lfs -text
 assets/source/lotus.png filter=lfs diff=lfs merge=lfs -text
 android/apple_music/libs/*.aar filter=lfs diff=lfs merge=lfs -text
+semantic-tone/weights/*.bin filter=lfs diff=lfs merge=lfs -text
+semantic-tone/weights/*.safetensors filter=lfs diff=lfs merge=lfs -text
+semantic-tone/weights/*.onnx filter=lfs diff=lfs merge=lfs -text

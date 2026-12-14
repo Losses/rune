@@ -73,7 +73,7 @@ void main() {
           RequestFailureCauseReconnecting(alias: 'Bedroom'),
         ),
       ),
-      'Reconnecting to Bedroom…',
+      'Reconnecting to Bedroom...',
     );
   });
 }

@@ -11,7 +11,6 @@ import '../../utils/query_list.dart';
 import '../../utils/settings_manager.dart';
 import '../../utils/nearest_power_of_two.dart';
 import '../../utils/load_and_resize_image.dart';
-import '../../utils/process_cover_art_path.dart';
 import '../../utils/api/query_mix_tracks.dart';
 import '../../constants/configurations.dart';
 
@@ -29,7 +28,7 @@ const maxConcurrentDecodes = 4;
 /// Upper bound for one cover's decode size. The largest tile on the wall is
 /// [maxRandomGridConfigSize] grid cells wide, so this only trims decodes on
 /// very large or high-DPR walls, where the extra pixels are never visible.
-const maxDecodeSize = 1024;
+const maxDecodeSize = 512;
 
 /// Decoded covers are published in one setState per this many images, or
 /// per [flushInterval], plus a final setState when every load has settled —
@@ -187,8 +186,7 @@ class _CoverWallBackgroundState extends State<CoverWallBackground> {
         if (widget.loadImage != null) {
           image = await widget.loadImage!(path, nextSize);
         } else {
-          final processedPath = await processCoverArtPath(path);
-          image = await loadAndResizeImage(processedPath, nextSize);
+          image = await loadAndResizeImage(path, nextSize);
         }
         if (!mounted || generation != _loadGeneration) {
           image.dispose();

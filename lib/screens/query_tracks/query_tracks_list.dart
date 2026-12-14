@@ -40,6 +40,11 @@ typedef PlaylistPageLoader =
     );
 
 class QueryTrackListView extends StatefulWidget {
+  /// Number of tracks requested per page. Matches [TrackListView] so a single
+  /// initial fetch fills a desktop viewport and stays within playlist backend
+  /// limits (1..=128).
+  static const int pageSize = 100;
+
   final QueryList queries;
   final StartScreenLayoutManager layoutManager;
   final PlaybackMode? mode;
@@ -88,11 +93,11 @@ class QueryTrackListView extends StatefulWidget {
 }
 
 class QueryTrackListViewState extends State<QueryTrackListView> {
-  static const _pageSize = 20;
+  static const _pageSize = QueryTrackListView.pageSize;
 
   // How many tracks beyond one the list builds are loaded ahead of it, so a
   // track has arrived before its place scrolls into view.
-  static const _loadAhead = 3 * _pageSize;
+  static const _loadAhead = _pageSize;
 
   int _totalCount = 0;
   final Map<int, InternalMediaFile> _loadedItems = {};
@@ -115,6 +120,7 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
   Object? _failure;
   bool _reachedEnd = false;
   int _generation = 0;
+  Timer? _animationTimer;
   StreamSubscription? _contentSubscription;
 
   @override
@@ -134,6 +140,8 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
   // Starts the listing over from an empty page, for the page's own refresh.
   void _restartListing() {
     _generation++;
+    _animationTimer?.cancel();
+    _animationTimer = null;
     _reloading = false;
     _loadedItems.clear();
     _playlistCursors
@@ -155,6 +163,8 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.queries == widget.queries) return;
     _generation++;
+    _animationTimer?.cancel();
+    _animationTimer = null;
     _reloading = false;
     _loadedItems.clear();
     _loadingIndices.clear();
@@ -277,10 +287,9 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
       _reloading = false;
       _failure = null;
     });
-    Timer(
-      Duration(milliseconds: gridAnimationDelay),
-      () => widget.layoutManager.playAnimations(),
-    );
+    if (_loadedItems.isNotEmpty) {
+      _schedulePlayAnimations();
+    }
   }
 
   // Decides what a failed load shows. Tracks already on the page stay and the
@@ -303,6 +312,25 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
     ).whenComplete(() => _showingFailure = false);
   }
 
+  void _schedulePlayAnimations() {
+    _animationTimer?.cancel();
+    final generation = _generation;
+    // Wait until the frame that builds the grid has mounted and registered its
+    // visible items before starting the entrance animation wave.
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _generation) return;
+      _animationTimer?.cancel();
+      _animationTimer = Timer(
+        Duration(milliseconds: gridAnimationDelay),
+        () {
+          if (!mounted || generation != _generation) return;
+          widget.layoutManager.playAnimations();
+        },
+      );
+    });
+    SchedulerBinding.instance.ensureVisualUpdate();
+  }
+
   Future<void> _initializeData() async {
     final generation = _generation;
     // Pre-load first page before marking as initialized
@@ -311,6 +339,9 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
     setState(() {
       _isInitialized = true;
     });
+    if (_loadedItems.isNotEmpty) {
+      _schedulePlayAnimations();
+    }
   }
 
   Future<void> _loadPageForInitialization(int cursor) async {
@@ -339,11 +370,6 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
         final loadedCount = cursor + newItems.length;
         _totalCount = loadedCount + _pageSize;
       }
-
-      Timer(
-        Duration(milliseconds: gridAnimationDelay),
-        () => widget.layoutManager.playAnimations(),
-      );
     } catch (error) {
       if (!mounted || generation != _generation) return;
       _loadingIndices.remove(cursor);
@@ -357,12 +383,6 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
 
     // Immediately mark as loading to prevent duplicate requests
     _loadingIndices.add(cursor);
-
-    // Schedule setState for after the current build phase to update UI
-    SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || generation != _generation) return;
-      setState(() {});
-    });
 
     try {
       final newItems = await _fetchPage(cursor);
@@ -394,11 +414,6 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
       // Nothing moves on the page while it waits, so the frame that applies
       // what arrived is asked for.
       SchedulerBinding.instance.ensureVisualUpdate();
-
-      Timer(
-        Duration(milliseconds: gridAnimationDelay),
-        () => widget.layoutManager.playAnimations(),
-      );
     } catch (error) {
       if (!mounted || generation != _generation) return;
 
@@ -549,6 +564,7 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
 
   @override
   void dispose() {
+    _animationTimer?.cancel();
     _contentSubscription?.cancel();
     super.dispose();
   }

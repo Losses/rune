@@ -22,7 +22,8 @@ pub mod player;
 pub mod sync_settings;
 
 use database::actions::file::{
-    AudioAvailability, audio_availability, audio_origin, remote_content_ids,
+    AudioAvailability, AudioOrigin, audio_availability, get_files_by_ids, remote_content_ids,
+    resolve_files_access,
 };
 use std::{
     any::{Any, TypeId},
@@ -97,7 +98,6 @@ use url::Url;
 
 #[cfg(target_os = "android")]
 use tracing_logcat::{LogcatMakeWriter, LogcatTag};
-#[cfg(not(target_os = "android"))]
 use tracing_subscriber::EnvFilter;
 #[cfg(target_os = "android")]
 use tracing_subscriber::fmt::format::Format;
@@ -281,7 +281,7 @@ pub trait ParamsExtractor {
 pub trait RinfRustSignal: 'static {
     fn as_any(&self) -> &dyn Any;
 
-    fn name(&self) -> String;
+    fn name(&self) -> &'static str;
 
     fn remote_event(&self) -> Option<RemoteEventScope> {
         let type_id = TypeId::of::<Self>();
@@ -659,6 +659,28 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
             request
                 .handle((Arc::clone(&session.player),), None, request)
                 .await
+        }
+    }
+
+    fn handle_set_roaming_config_request(
+        &self,
+        node: &NodeSlot,
+        request: &SetRoamingConfigRequest,
+    ) -> impl Future<Output = Result<Option<()>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
+        }
+    }
+
+    fn handle_set_mix_visibility_config_request(
+        &self,
+        node: &NodeSlot,
+        request: &SetMixVisibilityConfigRequest,
+    ) -> impl Future<Output = Result<Option<()>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
         }
     }
 
@@ -2349,7 +2371,7 @@ pub(crate) async fn open_library_by_record_on_node(
                 )
                 .await
                 {
-                    Ok((_, generation)) => Ok(generation),
+                    Ok((params, generation)) => Ok((generation, Arc::clone(&params.main_token))),
                     Err(error) => Err((remote_open_failure(&error), error)),
                 }
             }
@@ -2380,15 +2402,7 @@ pub(crate) async fn open_library_by_record_on_node(
         }
     };
     match result {
-        Ok(generation) => {
-            // The binding this open installed is the current one until another open replaces
-            // it, and its token is what `close_ui` matches, so the rollback below closes only
-            // this open's binding, never the one a later open installed meanwhile.
-            let installed_token = node
-                .current_ui()
-                .await
-                .ok()
-                .map(|params| params.main_token.clone());
+        Ok((generation, installed_token)) => {
             if let Err(error) = LibraryRegistry::update(Path::new(&*node.config_path), |registry| {
                 registry.last_open_record = Some(record_id);
                 Ok(())
@@ -2397,9 +2411,9 @@ pub(crate) async fn open_library_by_record_on_node(
             {
                 // An open that its selection does not survive is not the open it reports, so
                 // the binding this one installed closes with it, matching the reported failure.
-                if let Some(token) = installed_token {
-                    node.close_ui(&token).await;
-                }
+                // `installed_token` is the exact token this open installed, so `close_ui`
+                // closes only this open's binding, never one a later open installed meanwhile.
+                node.close_ui(&installed_token).await;
                 return failed(
                     OpenLibraryFailureKind::Storage,
                     error.context("Could not save the library as the last selection"),
@@ -2422,7 +2436,7 @@ async fn open_subsonic_record(
     endpoint: &str,
     credential_ref: CredentialRef,
     play_on_this_device: bool,
-) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+) -> StdResult<(u64, Arc<CancellationToken>), (OpenLibraryFailureKind, anyhow::Error)> {
     let read_credential = || async {
         node.credentials
             .get(credential_ref)
@@ -2541,7 +2555,7 @@ async fn open_subsonic_record(
     if kept_probe.is_some() {
         check_subsonic_server(node, &binding);
     }
-    Ok(generation)
+    Ok((generation, Arc::clone(&params.main_token)))
 }
 
 /// Checks the server of a Subsonic library opened from what it kept, in the background. The
@@ -2588,7 +2602,7 @@ async fn open_held_service_record(
     node: &Arc<NodeContext>,
     record_id: LibraryRecordId,
     protocol: &ProtocolAdapter,
-) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+) -> StdResult<(u64, Arc<CancellationToken>), (OpenLibraryFailureKind, anyhow::Error)> {
     let binding = protocol
         .service()
         .and_then(|service| node.services.hold(record_id, service));
@@ -2609,7 +2623,7 @@ async fn open_held_service_record(
             anyhow::anyhow!("The record was removed while it opened"),
         ));
     }
-    node.open_service_catalog(Some(record_id), binding)
+    node.open_service_catalog_with_token(Some(record_id), binding)
         .await
         .map_err(|error| (OpenLibraryFailureKind::Storage, error))
 }
@@ -2626,7 +2640,9 @@ pub(crate) async fn service_binding_for_library(
     let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
     let record = registry
         .record(LibraryRecordId(library_id))
-        .map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?;
+        .map_err(|error| {
+            Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+        })?;
     // A library whose sign-in lives in its binding, neither opened nor signed in since the app
     // started, has none: a request about one of its items waits for the sign-in the platform
     // makes, a typed failure the UI takes as such, never an internal one.
@@ -2663,7 +2679,10 @@ pub(crate) async fn service_binding_for_library(
         .await?),
         ProtocolAdapter::Native
         | ProtocolAdapter::RuneForward { .. }
-        | ProtocolAdapter::AppleMusic => Err(Error::new(RemoteAudioError::LibraryUnavailable)),
+        | ProtocolAdapter::AppleMusic => Err(Error::new(RemoteAudioError::LibraryUnavailable)
+            .context(format!(
+                "Library {library_id} does not use a server-backed streaming service"
+            ))),
     }
 }
 
@@ -2705,15 +2724,16 @@ async fn build_peer_service_binding(
 }
 
 pub(crate) fn peer_service_audio_error(error: anyhow::Error) -> anyhow::Error {
+    let detail = format!("{error:#}");
     match error.downcast_ref::<RemoteConnectError>() {
         Some(RemoteConnectError::UntrustedEndpoint | RemoteConnectError::NotAuthorized) => {
-            Error::new(RemoteAudioError::AccessRevoked)
+            Error::new(RemoteAudioError::AccessRevoked).context(detail)
         }
-        Some(RemoteConnectError::Unreachable) => {
-            Error::new(RemoteAudioError::unreachable("Remote service unreachable"))
-        }
+        Some(RemoteConnectError::Unreachable) => Error::new(RemoteAudioError::unreachable(
+            format!("Remote service unreachable: {detail}"),
+        )),
         Some(RemoteConnectError::PeerNeedsUpdate { .. } | RemoteConnectError::Protocol(_))
-        | None => Error::new(RemoteAudioError::LibraryUnavailable),
+        | None => Error::new(RemoteAudioError::LibraryUnavailable).context(detail),
     }
 }
 
@@ -2738,7 +2758,7 @@ async fn open_peer_service_record(
     record_id: LibraryRecordId,
     owner_fingerprint: &str,
     remote_library_id: Uuid,
-) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+) -> StdResult<(u64, Arc<CancellationToken>), (OpenLibraryFailureKind, anyhow::Error)> {
     let hosts = node
         .cert_validator
         .read()
@@ -2780,7 +2800,7 @@ async fn open_peer_service_record(
         }
     };
     listen_local_gui(&params, &params.main_token);
-    Ok(generation)
+    Ok((generation, Arc::clone(&params.main_token)))
 }
 
 /// The library records of this node, as they are on disk now.
@@ -2808,15 +2828,15 @@ async fn subsonic_binding_from_record(
     credential: CredentialRef,
     mode: SubsonicOpenMode,
 ) -> Result<Arc<SubsonicBinding>> {
-    let credential = node
-        .credentials
-        .get(credential)
-        .await
-        .map_err(|_| Error::new(RemoteAudioError::CredentialsRejected))?;
-    let password = String::from_utf8(credential.secret.as_bytes().to_vec())
-        .map_err(|_| Error::new(RemoteAudioError::CredentialsRejected))?;
-    let endpoint =
-        Url::parse(endpoint).map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?;
+    let credential = node.credentials.get(credential).await.map_err(|error| {
+        Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
+    })?;
+    let password = String::from_utf8(credential.secret.as_bytes().to_vec()).map_err(|error| {
+        Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
+    })?;
+    let endpoint = Url::parse(endpoint).map_err(|error| {
+        Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+    })?;
     let client = SubsonicClient::new(
         endpoint,
         SubsonicCredentials::Password {
@@ -2827,23 +2847,29 @@ async fn subsonic_binding_from_record(
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()
-            .map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?,
+            .map_err(|error| {
+                Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+            })?,
     );
     let probe = tokio_time::timeout(Duration::from_secs(10), client.probe())
         .await
-        .map_err(|_| Error::new(RemoteAudioError::unreachable("Subsonic server timeout")))?
+        .map_err(|error| {
+            Error::new(RemoteAudioError::unreachable(format!(
+                "Subsonic server timeout: {error:#}"
+            )))
+        })?
         .map_err(|error| match error {
-            SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => {
-                Error::new(RemoteAudioError::unreachable("Subsonic server unreachable"))
-            }
+            SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => Error::new(
+                RemoteAudioError::unreachable(format!("Subsonic server unreachable: {error:#}")),
+            ),
             SubsonicError::Server {
                 kind:
                     SubsonicServerError::WrongCredentials
                     | SubsonicServerError::NotAuthorized
                     | SubsonicServerError::InvalidApiKey,
                 ..
-            } => Error::new(RemoteAudioError::CredentialsRejected),
-            _ => Error::new(RemoteAudioError::LibraryUnavailable),
+            } => Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}")),
+            _ => Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}")),
         })?;
     let binding = Arc::new(SubsonicBinding::new(
         client,
@@ -2906,6 +2932,45 @@ pub(crate) async fn library_item_metadata(
         .await
 }
 
+fn group_unique_library_items(items: &[PlayingItem]) -> HashMap<Uuid, Vec<PlayingItem>> {
+    let mut grouped: HashMap<Uuid, Vec<PlayingItem>> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let PlayingItem::LibraryTrack { library_id, .. } = item else {
+            continue;
+        };
+        if seen.insert(item.clone()) {
+            grouped.entry(*library_id).or_default().push(item.clone());
+        }
+    }
+    grouped
+}
+
+pub(crate) async fn library_items_metadata(
+    node: &NodeContext,
+    items: &[PlayingItem],
+    with_cover: bool,
+) -> HashMap<PlayingItem, (PlayingItemMetadataSummary, Option<String>)> {
+    let grouped = group_unique_library_items(items);
+    let total_unique = grouped.values().map(Vec::len).sum();
+    let mut result = HashMap::with_capacity(total_unique);
+    for (library_id, lib_items) in grouped {
+        let Ok(library) = node.library_pool.acquire(library_id).await else {
+            continue;
+        };
+        let Ok(implementation) = playback_implementation_for_library(node, &library).await else {
+            continue;
+        };
+        if let Ok(entries) = implementation
+            .items_metadata(&lib_items, with_cover, &library)
+            .await
+        {
+            result.extend(entries);
+        }
+    }
+    result
+}
+
 pub(crate) async fn record_library_item_played(
     node: &NodeContext,
     item: &PlayingItem,
@@ -2946,7 +3011,7 @@ async fn open_catalog_record(
     library_id: Uuid,
     path: Option<&str>,
     scrobbler: Arc<Mutex<ScrobblingManager>>,
-) -> result::Result<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+) -> result::Result<(u64, Arc<CancellationToken>), (OpenLibraryFailureKind, anyhow::Error)> {
     if let Some(path) = path {
         #[cfg(not(target_os = "android"))]
         let fsio = FsIo::new();
@@ -2954,8 +3019,14 @@ async fn open_catalog_record(
         let fsio = FsIo::new(Path::new(".rune/.android-fs.db"), path)
             .map_err(Error::new)
             .map_err(|error| (local_open_failure(&error), error))?;
-        if let Some(missing) = MediaFolderMissing::of(record) {
-            return Err((OpenLibraryFailureKind::MediaFolderMissing, missing.into()));
+        match MediaFolderMissing::of(record) {
+            Ok(Some(missing)) => {
+                return Err((OpenLibraryFailureKind::MediaFolderMissing, missing.into()));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err((local_open_failure(&error), error));
+            }
         }
         check_library_state(&fsio, path).map_err(|error| (local_open_failure(&error), error))?;
     }
@@ -2964,10 +3035,9 @@ async fn open_catalog_record(
         .acquire_ui(library_id)
         .await
         .map_err(|error| (local_open_failure(&error), error))?;
-    let generation = run_local_open(Ok(opened), Some(record.record_id), node, &scrobbler)
+    run_local_open(Ok(opened), Some(record.record_id), node, &scrobbler)
         .await
-        .map_err(|error| (OpenLibraryFailureKind::Storage, error))?;
-    Ok(generation)
+        .map_err(|error| (OpenLibraryFailureKind::Storage, error))
 }
 
 /// Why the pool did not open a library on this device.
@@ -3001,19 +3071,25 @@ async fn run_local_open(
     record_id: Option<LibraryRecordId>,
     node: &Arc<NodeContext>,
     scrobbler: &Arc<Mutex<ScrobblingManager>>,
-) -> Result<u64> {
+) -> Result<(u64, Arc<CancellationToken>)> {
     let library = opened?;
     let library_id = library.library_id;
     info!("Resolved library id: {library_id}");
-    local_player_loop(library, node.clone(), Arc::clone(scrobbler)).await?;
-    node.set_open_local_catalog(record_id, library_id).await
+    let installed_token = local_player_loop(library, node.clone(), Arc::clone(scrobbler)).await?;
+    let generation = node.set_open_local_catalog(record_id, library_id).await?;
+    Ok((generation, installed_token))
 }
+
+use crate::service::station_covers::{
+    DEFAULT_STATION_COVER_SIZE, StationCoverCache, StationCoverRequest,
+};
 
 pub struct CollectionCoverOptions<'a> {
     pub bake: bool,
     pub library_id: uuid::Uuid,
     pub session: Option<&'a crate::Session>,
     pub playback_queue: &'a [i32],
+    pub station_covers: Option<&'a Arc<StationCoverCache>>,
 }
 
 pub async fn inject_cover_art_map(
@@ -3024,6 +3100,34 @@ pub async fn inject_cover_art_map(
     n: Option<i32>,
     options: CollectionCoverOptions<'_>,
 ) -> Result<Collection> {
+    if collection.collection_type == CollectionType::Mix
+        && let Some(cache) = options.station_covers
+        && let Some(station_slug) = collection
+            .queries
+            .iter()
+            .find(|q| q.operator == "pipe::station")
+            .map(|q| q.parameter.as_str())
+    {
+        let request = StationCoverRequest::for_station(station_slug, DEFAULT_STATION_COVER_SIZE);
+        if let Some(path) = cache.get_or_render(request).await? {
+            let processed = process_cover_art_path(
+                &path.to_string_lossy(),
+                options.library_id,
+                options.session,
+            );
+            let mut cover_art_map = HashMap::new();
+            cover_art_map.insert(0, processed);
+            return Ok(Collection {
+                id: collection.id,
+                name: collection.name,
+                queries: collection.queries,
+                collection_type: collection.collection_type,
+                cover_art_map,
+                readonly: collection.readonly,
+            });
+        }
+    }
+
     let files = query_cover_arts(
         main_db,
         recommend_db,
@@ -3042,7 +3146,7 @@ pub async fn inject_cover_art_map(
     .await?;
 
     // Get the base cover art paths
-    let raw_cover_art_map = bake_cover_art_by_media_files(fsio, main_db, files).await?;
+    let raw_cover_art_map = bake_cover_art_by_media_files(fsio, main_db, &files).await?;
 
     // Process cover art paths for this request's caller.
     let cover_art_map =
@@ -3134,62 +3238,80 @@ pub fn process_cover_art_path(
 pub async fn parse_media_files(
     fsio: &FsIo,
     db: &MainDbConnection,
-    _node_id: &str,
+    node_id: &str,
     library_id: &str,
     media_summaries: Vec<MetadataSummary>,
     lib_path: Arc<String>,
 ) -> Result<Vec<MediaFile>> {
     let ids: Vec<_> = media_summaries.iter().map(|file| file.id).collect();
-    let availability = audio_availability(db, fsio, Path::new(&*lib_path), &ids).await?;
-    let remote_content = remote_content_ids(db, &ids).await?;
+    let files = get_files_by_ids(db, &ids).await?;
+    parse_media_files_with_models(
+        fsio,
+        db,
+        node_id,
+        library_id,
+        &files,
+        media_summaries,
+        lib_path,
+    )
+    .await
+}
+
+pub async fn parse_media_files_with_models(
+    fsio: &FsIo,
+    db: &MainDbConnection,
+    _node_id: &str,
+    library_id: &str,
+    files: &[media_files::Model],
+    media_summaries: Vec<MetadataSummary>,
+    lib_path: Arc<String>,
+) -> Result<Vec<MediaFile>> {
+    use crate::messages::AudioAvailability as ApiState;
+    use database::actions::file::AudioAvailability as LocalState;
+
+    let access_map = resolve_files_access(db, fsio, Path::new(&*lib_path), files).await?;
     let mut media_files = Vec::with_capacity(media_summaries.len());
 
     for file in media_summaries {
+        let access = access_map.get(&file.id);
+        let state = access
+            .map(|entry| entry.availability)
+            .unwrap_or(LocalState::Unavailable);
+        let has_remote_content = access.is_some_and(|entry| entry.has_remote_content);
+
         // On Android the path stays relative to the SAF tree root and is
         // opened through FsIo at playback time; canonicalizing it would
         // produce a /mnt/user/... path that is not directly readable.
         #[cfg(target_os = "android")]
-        let media_path: Result<PathBuf, fsio::FileIoError> = {
-            let _ = &lib_path;
-            let _ = &fsio;
-            Ok(Path::new(&file.directory).join(&file.file_name))
-        };
-        // Canonicalizing asks the library's storage, which blocks on a remote
-        // library, so it runs off the runtime.
-        #[cfg(not(target_os = "android"))]
-        let media_path = {
-            let fsio = fsio.clone();
-            let path = Path::new(lib_path.as_ref())
-                .join(&file.directory)
-                .join(&file.file_name);
-            task::spawn_blocking(move || fsio.canonicalize_path(&path))
-                .await
-                .context("media path task failed")?
+        let (media_path, state) = {
+            if state == LocalState::Local {
+                (
+                    Path::new(&file.directory).join(&file.file_name),
+                    ApiState::Local,
+                )
+            } else {
+                let state = ApiState::from_local(state, has_remote_content);
+                (PathBuf::new(), state)
+            }
         };
 
-        use crate::messages::AudioAvailability as ApiState;
-        use database::actions::file::AudioAvailability as LocalState;
-        let state = availability
-            .get(&file.id)
-            .copied()
-            .unwrap_or(LocalState::Unavailable);
+        #[cfg(not(target_os = "android"))]
         let (media_path, state) = if state == LocalState::Local {
-            match media_path {
-                Ok(path) => (path, ApiState::Local),
-                Err(_) => (PathBuf::new(), ApiState::Unavailable),
+            match access.and_then(|entry| entry.local_path.clone()) {
+                Some(path) => (path, ApiState::Local),
+                None => (PathBuf::new(), ApiState::Unavailable),
             }
         } else {
-            let state = ApiState::from_local(state, remote_content.contains(&file.id));
+            let state = ApiState::from_local(state, has_remote_content);
             (PathBuf::new(), state)
         };
-        let origin = audio_origin(
-            if state == ApiState::Local {
-                LocalState::Local
-            } else {
-                LocalState::Unavailable
-            },
-            &file.directory,
-        );
+        let origin = if state == ApiState::Local {
+            access
+                .map(|entry| entry.origin)
+                .unwrap_or(AudioOrigin::Remote)
+        } else {
+            AudioOrigin::Remote
+        };
         let media_file = MediaFile {
             id: file.id,
             library_id: library_id.to_owned(),
@@ -3596,9 +3718,14 @@ pub fn init_logging() {
         }
     };
 
+    let filter = EnvFilter::new(
+        "symphonia_format_ogg=off,symphonia_core=off,symphonia_bundle_mp3::demuxer=off,sea_orm_migration::migrator=off,info",
+    );
+
     // JNI_OnLoad (playback::android_utils) may have already installed a global
     // subscriber; a second .init() would panic and kill the Rust main thread.
     let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
         .event_format(Format::default().with_level(false).without_time())
         .with_writer(writer)
         .with_ansi(false)
@@ -3702,6 +3829,42 @@ mod opendal_share_data_detection_tests {
             ),
             Err(RegisterLibraryFailureKind::OpenDalUnreachable),
         );
+    }
+}
+
+#[cfg(test)]
+mod library_items_metadata_tests {
+    use super::{PlayingItem, group_unique_library_items};
+    use uuid::Uuid;
+
+    #[test]
+    fn groups_unique_library_tracks_by_library_and_skips_independent_files() {
+        let lib_a = Uuid::new_v4();
+        let lib_b = Uuid::new_v4();
+        let track_a1 = PlayingItem::LibraryTrack {
+            library_id: lib_a,
+            track: "track-1".into(),
+        };
+        let track_a2 = PlayingItem::LibraryTrack {
+            library_id: lib_a,
+            track: "track-2".into(),
+        };
+        let track_b1 = PlayingItem::LibraryTrack {
+            library_id: lib_b,
+            track: "track-9".into(),
+        };
+        let items = vec![
+            track_a1.clone(),
+            PlayingItem::IndependentFile("/tmp/example.flac".into()),
+            track_b1.clone(),
+            track_a1.clone(),
+            track_a2.clone(),
+        ];
+
+        let grouped = group_unique_library_items(&items);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped.get(&lib_a), Some(&vec![track_a1, track_a2]));
+        assert_eq!(grouped.get(&lib_b), Some(&vec![track_b1]));
     }
 }
 

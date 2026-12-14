@@ -1,7 +1,36 @@
+use std::sync::OnceLock;
+
 use async_trait::async_trait;
 use deunicode::deunicode;
 use sea_orm::prelude::*;
 use sea_orm::{DatabaseConnection, DatabaseTransaction, EntityTrait};
+
+/// Maximum concurrency for background CPU/decode workers so background indexing
+/// and analysis never saturate UI/audio threads.
+pub(crate) fn background_compute_concurrency() -> usize {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        2
+    } else {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        (cores / 2).clamp(1, 4)
+    }
+}
+
+/// Shared bounded Rayon pool for background CPU-heavy tasks (semantic tone
+/// backfill, fingerprint candidate matching).
+pub(crate) fn background_compute_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = background_compute_concurrency();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("rune-bg-compute-{idx}"))
+            .build()
+            .expect("failed to build background compute rayon thread pool")
+    })
+}
 
 pub trait DatabaseExecutor: Send + Sync {}
 
@@ -270,7 +299,9 @@ macro_rules! parallel_media_files_processing {
         };
 
         let consumer_cancel_token = processor_cancel_token.clone();
-        let semaphore = Arc::new(Semaphore::new($batch_size));
+        let max_decode_concurrency =
+            ($batch_size).min($crate::actions::utils::background_compute_concurrency());
+        let semaphore = Arc::new(Semaphore::new(max_decode_concurrency));
         let consumer = {
             let processed_count = Arc::clone(&processed_count);
             let progress_callback = Arc::clone(&$progress_callback);

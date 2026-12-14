@@ -1198,9 +1198,9 @@ fn gather_row<const NIGHT: bool>(rf: &RowFrame<'_>, py: usize, rb: &mut RowBuf) 
             let win_on = win_i > 0.02 && (lamp_lv == 0 || win_lv > lamp_lv);
             rb.win_k[px] = if win_on {
                 (match win_lv {
-                    2 => 0.58,
-                    1 => 0.36,
-                    _ => 0.16 * win_i / 0.36,
+                    2 => 0.76,
+                    1 => 0.48,
+                    _ => 0.20 * win_i / 0.36,
                 }) * rf.lamp_k
             } else {
                 0.0
@@ -1283,7 +1283,14 @@ fn shade_composite_row<S: Simd, const NIGHT: bool>(
             c = rgb!(k => c[k] + (lit[k] - c[k]) * lk);
             let wk = ld(&rb.win_k);
             let wc = rgb!(k => ld(&rb.win_rgb[k]));
-            let lit = rgb!(k => (c[k] * wc[k] * v(1.6) + wc[k] * v(0.035)).min(one));
+            // Mix surface colour toward its luminance before tinting so cool night
+            // ramps (blue/teal glass with near-zero red) reflect warm window light
+            // cleanly while preserving pixel-art surface texture.
+            let lum = c[0] * v(0.299) + c[1] * v(0.587) + c[2] * v(0.114);
+            let lit = rgb!(k => {
+                let base = c[k] + (lum - c[k]) * v(0.82);
+                (base * wc[k] * v(1.55) + wc[k] * v(0.06)).min(one)
+            });
             c = rgb!(k => c[k] + (lit[k] - c[k]) * wk);
         }
         let rk = ld(&rb.refl_k);

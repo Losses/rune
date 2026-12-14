@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_boring_avatars/flutter_boring_avatars.dart';
 
 import '../utils/playing_item.dart';
+import '../utils/format_mix_name.dart';
 import '../utils/execute_middle_click_action.dart';
 import '../utils/api/operate_playback_with_mix_query.dart';
 import '../utils/router/navigation.dart';
@@ -68,6 +69,12 @@ class _CollectionItemState extends State<CollectionItem> {
 
   @override
   Widget build(BuildContext context) {
+    final displayName = formatCollectionDisplayName(
+      context,
+      widget.collection.name,
+      collectionType: widget.collectionType,
+    );
+
     return AxPressure(
       child: AxReveal0(
         child: ContextMenuWrapper(
@@ -89,7 +96,7 @@ class _CollectionItemState extends State<CollectionItem> {
                 _contextController,
                 widget.collectionType,
                 widget.collection.id,
-                widget.collection.name,
+                displayName,
                 widget.refreshList,
                 widget.collection.readonly,
               );
@@ -107,7 +114,7 @@ class _CollectionItemState extends State<CollectionItem> {
             }
           },
           child: FlipTile(
-            name: widget.collection.name,
+            name: displayName,
             paths: filterDuplicates(
               sortedCoverArtPaths(widget.collection.coverArtMap),
             ),
@@ -118,7 +125,7 @@ class _CollectionItemState extends State<CollectionItem> {
                   '/${collectionTypeToRouterName(widget.collectionType)}/detail',
                   arguments: QueryTracksParameter(
                     widget.collection.id,
-                    widget.collection.name,
+                    displayName,
                   ),
                 );
               } else {

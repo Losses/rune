@@ -62,15 +62,25 @@ class MacSecureManager {
       // cannot be resolved. Skip it so that it does not stop Rune from
       // starting, and keep the bookmark in case the folder comes back.
       try {
+        final bookmark = _storage.read(dir);
+        if (bookmark is! String || bookmark.isEmpty) {
+          warn$("Skipping invalid secure bookmark for $dir: missing bookmark data");
+          continue;
+        }
         final resolvedFile = await secureBookmarks.resolveBookmark(
-          _storage.read(dir),
+          bookmark,
           isDirectory: true,
         );
-        await secureBookmarks.startAccessingSecurityScopedResource(
-          resolvedFile,
-        );
-      } catch (e) {
-        warn$("Skipping secure bookmark for $dir: $e");
+        final started = await secureBookmarks
+            .startAccessingSecurityScopedResource(resolvedFile);
+        if (!started) {
+          warn$(
+            "Could not start accessing security-scoped resource for $dir "
+            "(resolved: ${resolvedFile.path})",
+          );
+        }
+      } catch (e, stack) {
+        warn$("Skipping secure bookmark for $dir: $e\n$stack");
       }
     }
   }

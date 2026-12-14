@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use mimetype_detector::detect_file;
+use mimetype_detector::detect;
 use serde::Serialize;
 
 use crate::{
@@ -109,21 +109,16 @@ pub async fn get_cover_art_handler(
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
-        detect_file(&cover_path)
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to parse mime type: {e}"),
-                )
-            })?
-            .to_string()
-            .parse()
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to parse mime resovling result: {e}"),
-                )
-            })?,
+        detect(&cover_data).to_string().parse().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to parse mime resolving result: {e}"),
+            )
+        })?,
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=3600"),
     );
     Ok((headers, cover_data).into_response())
 }

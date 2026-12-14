@@ -1,0 +1,103 @@
+format = 1
+name = "Endless Subway"
+inputs_required = "spectrum_and_chart"
+covers = true
+license = "MPL-2.0"
+description = "An endless first-person pixel-art subway passage where kicks send light waves down the corridor, accents black out the station and swap album posters, and stations shift through rusted, overgrown, otherworld, void, and retro themes"
+
+[state]
+file = "state.wgsl"
+update = "update.wgsl"
+
+[[pass]]
+shader = "view.wgsl"
+target = "out"
+
+[post]
+exposure = 0.0
+bloom = { intensity = 0.0, threshold = 1.0, radius = 0.5 }
+tonemap = "none"
+grain = 0.0
+chromatic = 0.0
+vignette = 0.0
+contrast = 1.0
+saturation = 1.0
+
+# ---- Music inputs ----
+
+[[input]]
+id = "energy"
+label = "Overall musical energy"
+rest = 0.5
+
+[[input]]
+id = "low"
+label = "Kick / low-end pulse"
+
+[[input]]
+id = "mid"
+label = "Snare / mid-range pulse"
+
+[[input]]
+id = "high"
+label = "Hi-hat / high-end shimmer"
+
+[[input]]
+id = "impact"
+label = "Strong accent that blacks out the station and swaps posters"
+
+[[bind]]
+target = "energy"
+source = "intensity"
+how = "follow"
+when = { from = [0.2, 0.85], smooth = 0.5 }
+
+[[bind]]
+target = "low"
+source = "low"
+how = "follow"
+
+[[bind]]
+target = "mid"
+source = "mid"
+how = "follow"
+
+[[bind]]
+target = "high"
+source = "high"
+how = "follow"
+
+[[bind]]
+target = "impact"
+source = "impacts"
+how = "trigger"
+when = { scale = false, release = 0.0 }
+
+# ---- Station ----
+
+[[param]]
+id = "skin"
+type = "choice"
+group = "Station"
+label = "Station theme (Auto shifts as you walk)"
+default = 0
+options = ["Auto", "Kept", "Rusted", "Abandoned", "Otherworld", "Void", "Old Days"]
+
+[[param]]
+id = "walk_speed"
+group = "Station"
+label = "Walking pace"
+default = 1.0
+min = 0.5
+max = 1.6
+step = 0.1
+
+# ---- Weather ----
+
+[[param]]
+id = "weather"
+type = "choice"
+group = "Weather"
+label = "Weather events (Auto triggers occasionally on accents)"
+default = 0
+options = ["Auto", "Clear", "Rain", "Flood"]

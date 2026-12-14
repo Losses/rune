@@ -1,7 +1,7 @@
 use rinf::{DartSignal, RustSignal};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RegisterLicenseRequest {
     pub path: String,
     #[serde(default)]
@@ -15,7 +15,7 @@ pub struct RegisterLicenseResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ValidateLicenseRequest {
     pub license: Option<String>,
     #[serde(default)]

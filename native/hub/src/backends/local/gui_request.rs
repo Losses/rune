@@ -28,7 +28,8 @@ where
         + Signal<Response = <R as TypedRequest>::Response, Params = <R as ParamsExtractor>::Params>
         + ParamsExtractor
         + DartSignal
-        + Serialize,
+        + Serialize
+        + Clone,
     <R as TypedRequest>::Response: DeserializeOwned,
 {
     listen_gui_with_io::<R>(params, cancel, R::get_dart_signal_receiver(), |signal| {
@@ -49,7 +50,8 @@ pub(crate) async fn listen_gui_with_io<R>(
         + Signal<Response = <R as TypedRequest>::Response, Params = <R as ParamsExtractor>::Params>
         + ParamsExtractor
         + DartSignal
-        + Serialize,
+        + Serialize
+        + Clone,
     <R as TypedRequest>::Response: DeserializeOwned,
 {
     tokio::select! {

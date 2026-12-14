@@ -17,11 +17,11 @@ import 'package:rune/utils/settings_manager.dart';
 import 'package:rune/utils/storage_key_manager.dart';
 import 'package:rune/widgets/settings/settings_box_toggle.dart';
 
-const _mediaServer = 'Media Server';
-const _broadcast = 'Enable Broadcast';
-const _remoteControl = 'Allow Remote Control';
-const _sync = 'Allow Paired Sync';
-const _autoDeviceSync = 'Sync with Devices Automatically';
+const _mediaServer = 'Media server';
+const _broadcast = 'Broadcast device';
+const _remoteControl = 'Allow remote control';
+const _sync = 'Allow paired sync';
+const _autoDeviceSync = 'Sync with devices automatically';
 
 class _Broadcast extends ChangeNotifier implements BroadcastProvider {
   @override

@@ -79,7 +79,7 @@ void main() {
   testWidgets('compact setting exposes scale choices', (tester) async {
     final scale = AppScaleProvider(read: () async => 100, write: (_) async {});
     await tester.pumpWidget(_app(scale, compact: true));
-    await tester.tap(find.text('Interface Scale'));
+    await tester.tap(find.byType(ComboBox<int>));
     await tester.pumpAndSettle();
     expect(find.text('200%'), findsOneWidget);
     await tester.tap(find.text('200%'));
@@ -101,7 +101,7 @@ void main() {
     );
     setting.onChanged!(125);
     await tester.pumpAndSettle();
-    expect(find.text('Could not save interface scale'), findsOneWidget);
+    expect(find.text('Couldn\'t save interface scale.'), findsOneWidget);
     expect(find.textContaining('storage failed'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());

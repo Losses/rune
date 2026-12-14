@@ -1,6 +1,6 @@
 use super::{
     BaseManifest, BucketSummary, CollectionSummary, FormatError, SharePeer, StoreError, base_key,
-    chunk_key, decode_chunk, decode_manifest,
+    chunk_key, decode_chunk_candidates, decode_manifest,
 };
 use crate::protocol::{
     BoxFuture, Candidate, CandidateCursor, CollectionContext, ContextRef, Fragment, KeyRange,
@@ -11,11 +11,11 @@ use crate::protocol::{
     WorkLimits, WorkOutcome, canonical_candidate, content_digest, context_digest, decode_context,
     fragment_bounds, fragment_digest, fragment_response_bytes, manifest_digest, scope_id,
 };
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::read::GzDecoder;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::MutexGuard,
     time::SystemTime,
@@ -569,17 +569,37 @@ impl<M: SyncModel> SnapshotSource<M> for SharePeer<M> {
                     } > *cursor
                 });
             }
+            let empty_page = LeafPage::<M> {
+                snapshot_id: snapshot,
+                range: range.clone(),
+                after: after.clone(),
+                next: None,
+                done: false,
+                candidates: Vec::new(),
+            };
+            let base_bytes = super::peer::serialized_json_len(&empty_page)
+                .map_err(|error| SyncError::Storage(error.to_string()))?;
             let mut selected = Vec::new();
+            let mut items_bytes = 0u64;
             let remaining = candidates.len();
             for candidate in candidates.into_iter().take(limits.max_scanned as usize) {
                 canonical_candidate(&candidate)?;
-                selected.push(candidate);
-                let proposed = leaf_page(snapshot, range.clone(), after.clone(), &selected);
-                let response_bytes = serde_json::to_vec(&proposed)
-                    .map_err(|error| SyncError::Storage(error.to_string()))?
-                    .len() as u64;
+                let item_bytes = super::peer::serialized_json_len(&candidate)
+                    .map_err(|error| SyncError::Storage(error.to_string()))?;
+                let cursor = CandidateCursor {
+                    key: candidate.key.clone(),
+                    dot: candidate.dot,
+                };
+                let next_bytes = super::peer::serialized_json_len(&cursor)
+                    .map_err(|error| SyncError::Storage(error.to_string()))?;
+                let added = if selected.is_empty() {
+                    item_bytes
+                } else {
+                    1 + item_bytes
+                };
+                // Replace `"next":null` (4 bytes) with the serialized cursor and append the item.
+                let response_bytes = base_bytes - 4 + next_bytes + items_bytes + added;
                 if response_bytes > limits.max_bytes {
-                    selected.pop();
                     if selected.is_empty() {
                         return Err(SyncError::LimitTooSmall {
                             required: response_bytes,
@@ -587,20 +607,28 @@ impl<M: SyncModel> SnapshotSource<M> for SharePeer<M> {
                     }
                     break;
                 }
+                items_bytes += added;
+                selected.push(candidate);
             }
             let next = selected.last().map(|candidate| CandidateCursor {
                 key: candidate.key.clone(),
                 dot: candidate.dot,
             });
             let done = selected.len() == remaining;
-            Ok(LeafPage {
+            let page = LeafPage {
                 snapshot_id: snapshot,
                 range,
                 after,
                 next,
                 done,
                 candidates: selected,
-            })
+            };
+            debug_assert!(
+                page.candidates.is_empty()
+                    || super::peer::serialized_json_len(&page)
+                        .is_ok_and(|len| len <= limits.max_bytes)
+            );
+            Ok(page)
         })
     }
 
@@ -718,12 +746,8 @@ impl<M: SyncModel> SharePeer<M> {
         // a reader asks this immutable source for only one collection.
         let scope = full_model_scope::<M>();
         let bytes = self.load_object(prefix, &bucket.chunk).await?;
-        let value = decode_chunk(&bucket.chunk, &gzip_bytes(&bytes)?)
+        let rows = decode_chunk_candidates::<M>(&bucket.chunk, &bytes)
             .map_err(|_| SyncError::SnapshotSourceUnavailable)?;
-        let wire: serde_json::Value = serde_json::from_slice(&value.canonical_bytes)
-            .map_err(|error| SyncError::Storage(error.to_string()))?;
-        let rows: Vec<Candidate<M>> = serde_json::from_value(wire["candidates"].clone())
-            .map_err(|error| SyncError::Storage(error.to_string()))?;
         let mut candidate_bytes = 0u64;
         let mut hasher = RangeHasher::new(
             &scope,
@@ -732,7 +756,7 @@ impl<M: SyncModel> SharePeer<M> {
             bucket.candidate_bytes,
         )?;
         for (index, candidate) in rows.iter().enumerate() {
-            canonical_candidate(candidate)?;
+            let canonical_len = canonical_candidate(candidate)?.len() as u64;
             let cursor = CandidateCursor {
                 key: candidate.key.clone(),
                 dot: candidate.dot,
@@ -756,7 +780,7 @@ impl<M: SyncModel> SharePeer<M> {
                 return Err(SyncError::SnapshotSourceUnavailable);
             }
             candidate_bytes = candidate_bytes
-                .checked_add(canonical_candidate(candidate)?.len() as u64)
+                .checked_add(canonical_len)
                 .ok_or(SyncError::LogicalLimit)?;
             hasher.push_candidate(candidate)?;
         }
@@ -951,25 +975,6 @@ fn validate_range<M: SyncModel>(scope: &Scope<M>, range: &KeyRange<M>) -> Protoc
     }
 }
 
-fn leaf_page<M: SyncModel>(
-    snapshot_id: Uuid,
-    range: KeyRange<M>,
-    after: Option<CandidateCursor<M>>,
-    candidates: &[Candidate<M>],
-) -> LeafPage<M> {
-    LeafPage {
-        snapshot_id,
-        range,
-        after,
-        next: candidates.last().map(|candidate| CandidateCursor {
-            key: candidate.key.clone(),
-            dot: candidate.dot,
-        }),
-        done: false,
-        candidates: candidates.to_vec(),
-    }
-}
-
 fn ranges_intersect<M: SyncModel>(left: &KeyRange<M>, right: &KeyRange<M>) -> bool {
     left.collection == right.collection
         && !left
@@ -993,14 +998,6 @@ fn decode_content(digest: &str, gzip: &[u8]) -> ProtocolResult<Vec<u8>> {
         return Err(SyncError::SnapshotSourceUnavailable);
     }
     Ok(bytes)
-}
-
-fn gzip_bytes(bytes: &[u8]) -> ProtocolResult<Vec<u8>> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(bytes)
-        .and_then(|_| encoder.finish())
-        .map_err(|error| SyncError::Storage(error.to_string()))
 }
 
 fn cache_path(directory: &Path, digest: &str) -> PathBuf {

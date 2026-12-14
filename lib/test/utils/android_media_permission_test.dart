@@ -177,7 +177,7 @@ void main() {
       final result = requestAndroidPermission();
       await tester.pumpAndSettle();
 
-      expect(find.text('Permission Needed'), findsOneWidget);
+      expect(find.text('Permission needed'), findsOneWidget);
       await tester.tap(find.widgetWithText(FilledButton, 'Settings'));
       await tester.pumpAndSettle();
 
@@ -199,7 +199,7 @@ void main() {
     final result = requestAndroidPermission();
     await tester.pumpAndSettle();
 
-    expect(find.text('Permission Needed'), findsOneWidget);
+    expect(find.text('Permission needed'), findsOneWidget);
     await tester.tap(find.widgetWithText(Button, 'Cancel'));
     await tester.pumpAndSettle();
 
@@ -222,7 +222,7 @@ void main() {
       final result = requestAndroidPermission();
       await tester.pumpAndSettle();
 
-      expect(find.text('Permission Needed'), findsOneWidget);
+      expect(find.text('Permission needed'), findsOneWidget);
       await tester.tap(find.widgetWithText(FilledButton, 'Settings'));
       await tester.pumpAndSettle();
 
@@ -252,7 +252,7 @@ void main() {
     final result = requestAndroidPermission();
     await tester.pumpAndSettle();
 
-    expect(find.text('Permission Needed'), findsOneWidget);
+    expect(find.text('Permission needed'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, 'Settings'));
     await tester.pumpAndSettle();
 

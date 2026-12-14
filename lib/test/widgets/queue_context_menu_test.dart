@@ -110,8 +110,8 @@ void _testQueueDismissal(_Dismissal dismissal) {
     await tester.tap(find.text('Queue track'), buttons: kSecondaryMouseButton);
     await tester.pumpAndSettle();
 
-    expect(find.text('Remove from Playlist'), findsOneWidget);
-    await tester.tap(find.text('Remove from Playlist'));
+    expect(find.text('Remove from playlist'), findsOneWidget);
+    await tester.tap(find.text('Remove from playlist'));
     await tester.pumpAndSettle();
 
     expect(removed, hasLength(1));

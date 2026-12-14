@@ -55,6 +55,10 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
         items: &[PlayingItem],
     ) -> Result<Vec<MediaFileHandle>> {
         let in_library_ids = extract_in_library_ids(main_db, items).await?;
+        let id_to_item: HashMap<i32, &PlayingItem> = in_library_ids
+            .iter()
+            .map(|(item, item_id)| (*item_id, item))
+            .collect();
 
         Ok(get_files_by_ids(
             main_db,
@@ -65,10 +69,7 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
         .map(|x| {
             let id = x.id;
             let mut handle: MediaFileHandle = x.into();
-            if let Some(item) = in_library_ids
-                .iter()
-                .find_map(|(item, item_id)| (*item_id == id).then_some(item))
-            {
+            if let Some(&item) = id_to_item.get(&id) {
                 handle.item = item.clone();
             }
             handle
@@ -125,6 +126,10 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
         items: &[PlayingItem],
     ) -> Result<Vec<PlayingItemMetadataSummary>> {
         let in_library_ids = extract_in_library_ids(main_db, items).await?;
+        let id_to_item: HashMap<i32, &PlayingItem> = in_library_ids
+            .iter()
+            .map(|(item, item_id)| (*item_id, item))
+            .collect();
 
         let result: Vec<PlayingItemMetadataSummary> =
             get_metadata_summary_by_file_ids(main_db, in_library_ids.values().copied().collect())
@@ -133,10 +138,7 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
                 .map(|x| {
                     let id = x.id;
                     let mut summary: PlayingItemMetadataSummary = x.into();
-                    if let Some(item) = in_library_ids
-                        .iter()
-                        .find_map(|(item, item_id)| (*item_id == id).then_some(item))
-                    {
+                    if let Some(&item) = id_to_item.get(&id) {
                         summary.item = item.clone();
                     }
                     summary
@@ -154,18 +156,22 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
         items: &[PlayingItem],
     ) -> Result<HashMap<PlayingItem, String>> {
         let in_library_ids = extract_in_library_ids(main_db, items).await?;
+        let id_to_item: HashMap<i32, &PlayingItem> = in_library_ids
+            .iter()
+            .map(|(item, item_id)| (*item_id, item))
+            .collect();
 
         let result: HashMap<i32, String> =
             bake_cover_art_by_file_ids(fsio, main_db, in_library_ids.values().copied().collect())
                 .await?;
 
-        let mut converted_result = HashMap::new();
+        let mut converted_result = HashMap::with_capacity(result.len());
 
         for (id, cover_art) in result {
             converted_result.insert(
-                in_library_ids
-                    .iter()
-                    .find_map(|(item, item_id)| (*item_id == id).then_some(item.clone()))
+                id_to_item
+                    .get(&id)
+                    .map(|item| (*item).clone())
                     .unwrap_or(PlayingItem::Unknown),
                 cover_art,
             );

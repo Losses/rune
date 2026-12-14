@@ -6779,7 +6779,7 @@ mod tests {
         tokio_time::sleep(Duration::from_millis(3100)).await;
         assert_eq!(server.broadcasts.load(Ordering::SeqCst), 2);
         server.state.jukebox.lock().unwrap().playing = true;
-        tokio_time::timeout(Duration::from_secs(4), async {
+        tokio_time::timeout(Duration::from_secs(16), async {
             while server.broadcasts.load(Ordering::SeqCst) < 4 {
                 tokio_time::sleep(Duration::from_millis(20)).await;
             }

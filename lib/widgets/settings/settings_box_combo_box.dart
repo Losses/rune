@@ -33,30 +33,9 @@ class SettingsBoxComboBox<T> extends StatelessWidget {
   final List<SettingsBoxComboBoxItem<T>> items;
   final Function(T?)? onChanged;
 
-  Widget buildExpanderContent(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: items
-          .map(
-            (x) => Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: RadioButton(
-                checked: value == x.value,
-                content: Text(x.title),
-                onChanged: (isChecked) {
-                  if (isChecked && onChanged != null) {
-                    onChanged!(x.value);
-                  }
-                },
-              ),
-            ),
-          )
-          .toList(),
-    );
-  }
-
   Widget buildDefaultContent(BuildContext context) {
     return ComboBox<T>(
+      isExpanded: true,
       value: value,
       items: items
           .map(
@@ -73,9 +52,10 @@ class SettingsBoxComboBox<T> extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SettingsBoxBase(
+      icon: icon,
+      iconColor: iconColor,
       title: title,
       subtitle: subtitle,
-      buildExpanderContent: buildExpanderContent,
       buildDefaultContent: buildDefaultContent,
     );
   }

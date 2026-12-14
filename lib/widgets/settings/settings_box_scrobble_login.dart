@@ -32,58 +32,6 @@ class SettingsBoxScrobbleLogin extends StatefulWidget {
 class _SettingsBoxScrobbleLoginState extends State<SettingsBoxScrobbleLogin> {
   final _menuController = RouterAwareFlyoutController();
 
-  Widget buildExpanderContent(BuildContext context) {
-    final s = S.of(context);
-    final scrobbleProvider = Provider.of<ScrobbleProvider>(context);
-
-    final serviceStatus = scrobbleProvider.serviceStatuses.firstWhereOrNull(
-      (status) => status.serviceId == widget.serviceId,
-    );
-
-    bool isLoggedIn = serviceStatus != null && serviceStatus.isAvailable;
-    bool hasError = serviceStatus != null && serviceStatus.error.isNotEmpty;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: isLoggedIn
-          ? (hasError)
-                ? [
-                    Button(
-                      child: Text(s.retryLogin),
-                      onPressed: () => _retryLogin(context),
-                    ),
-                    Button(
-                      child: Text(s.logout),
-                      onPressed: () => _showLogoutConfirmation(context),
-                    ),
-                    Button(
-                      child: Text(s.edit),
-                      onPressed: () => showScrobbleLoginDialog(
-                        context,
-                        widget.serviceId,
-                        widget.title,
-                      ),
-                    ),
-                  ]
-                : [
-                    Button(
-                      child: Text(s.logout),
-                      onPressed: () => _showLogoutConfirmation(context),
-                    ),
-                  ]
-          : [
-              Button(
-                child: Text(s.login),
-                onPressed: () => showScrobbleLoginDialog(
-                  context,
-                  widget.serviceId,
-                  widget.title,
-                ),
-              ),
-            ],
-    );
-  }
-
   Widget buildDefaultContent(BuildContext context) {
     final s = S.of(context);
     final scrobbleProvider = Provider.of<ScrobbleProvider>(context);
@@ -208,7 +156,6 @@ class _SettingsBoxScrobbleLoginState extends State<SettingsBoxScrobbleLogin> {
     return SettingsBoxBase(
       title: widget.title,
       subtitle: widget.subtitle,
-      buildExpanderContent: buildExpanderContent,
       buildDefaultContent: buildDefaultContent,
     );
   }

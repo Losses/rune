@@ -66,7 +66,17 @@ Future<void> pairRuneDevice(
   Future<void> Function(List<String>, String)? registerDevice,
 }) async {
   final s = S.of(context);
-  final response = await (showSearch ?? showSearchRemoteDeviceDialog)(context);
+  final register = registerDevice ?? registerDeviceOnServer;
+  var preQuizRegistered = false;
+  final response =
+      await (showSearch ??
+          (ctx) => showSearchRemoteDeviceDialog(
+            ctx,
+            registerDevice: (hosts, fingerprint) async {
+              await register(hosts, fingerprint);
+              preQuizRegistered = true;
+            },
+          ))(context);
   if (response == null) return;
   final (device, correct) = response;
   if (correct == null) return;
@@ -93,19 +103,18 @@ Future<void> pairRuneDevice(
     return;
   }
 
-  try {
-    await (registerDevice ?? registerDeviceOnServer)(
-      device.addresses,
-      device.fingerprint,
-    );
-  } catch (error) {
-    if (!context.mounted) return;
-    showErrorDialog(
-      context: context,
-      title: s.unknownError,
-      errorMessage: requestErrorText(S.of(context), error),
-    );
-    return;
+  if (!preQuizRegistered) {
+    try {
+      await register(device.addresses, device.fingerprint);
+    } catch (error) {
+      if (!context.mounted) return;
+      showErrorDialog(
+        context: context,
+        title: s.unknownError,
+        errorMessage: requestErrorText(S.of(context), error),
+      );
+      return;
+    }
   }
 }
 

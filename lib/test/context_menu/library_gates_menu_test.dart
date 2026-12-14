@@ -12,9 +12,9 @@ import '../../widgets/context_menu_wrapper.dart';
 import '../widgets/capability_gate_test.dart' show snapshot;
 import 'context_menu_test_harness.dart';
 
-const _roaming = 'Start Roaming';
-const _playOn = 'Play On';
-const _playlistFile = 'Playlist File';
+const _roaming = 'Start roaming';
+const _playOn = 'Play on';
+const _playlistFile = 'Playlist file';
 
 const _targetKey = Key('target');
 
@@ -192,11 +192,11 @@ class _BandMenus extends StatelessWidget {
 /// The entries the tests look for that the open menus show.
 Set<String> _shown() => {
   for (final label in [
-    'Start Playing',
+    'Start playing',
     _roaming,
     _playOn,
     _playlistFile,
-    'Cover Art Wall',
+    'Cover art wall',
   ])
     if (find.text(label).evaluate().isNotEmpty) label,
 };
@@ -273,7 +273,7 @@ Future<Set<String>> _exportEntries(
     capabilities: capabilities,
     target: const _MenuTarget.collection(),
   );
-  await tester.tap(find.text('Export As'));
+  await tester.tap(find.text('Export as'));
   await tester.pumpAndSettle();
   final shown = _shown();
   await _closeMenus(tester);
@@ -299,7 +299,7 @@ void main() {
         record: _appleMusicRecord,
         capabilities: _declared(_appleMusicRecord, capabilities),
       );
-      expect(entries, containsAll([_playlistFile, 'Cover Art Wall']));
+      expect(entries, containsAll([_playlistFile, 'Cover art wall']));
     },
     skip: !_desktop,
   );
@@ -314,7 +314,7 @@ void main() {
         capabilities: _declared(subsonicRecord, _subsonic),
         target: const _MenuTarget.collection(),
       );
-      expect(entries, containsAll(['Start Playing', _playOn]));
+      expect(entries, containsAll(['Start playing', _playOn]));
       expect(entries, isNot(contains(_roaming)));
     });
 
@@ -328,7 +328,7 @@ void main() {
       );
       expect(entries, isNot(contains(_playlistFile)));
       // The cover wall needs no files.
-      expect(entries, contains('Cover Art Wall'));
+      expect(entries, contains('Cover art wall'));
     }, skip: !_desktop);
 
     testWidgets('leaves roaming out of a track menu and keeps Play On', (
@@ -340,7 +340,7 @@ void main() {
         capabilities: _declared(subsonicRecord, _subsonic),
         target: const _MenuTarget.track(),
       );
-      expect(entries, containsAll(['Start Playing', _playOn]));
+      expect(entries, containsAll(['Start playing', _playOn]));
       expect(entries, isNot(contains(_roaming)));
     });
 
@@ -352,7 +352,7 @@ void main() {
         record: subsonicRecord,
         capabilities: _declared(subsonicRecord, _subsonic),
       );
-      expect(entries, containsAll(['Start Playing', _playOn]));
+      expect(entries, containsAll(['Start playing', _playOn]));
       expect(entries, isNot(contains(_roaming)));
     });
   });
@@ -401,7 +401,7 @@ void main() {
           record: folderRecord,
           capabilities: _declared(folderRecord, _files),
         ),
-        containsAll([_playlistFile, 'Cover Art Wall']),
+        containsAll([_playlistFile, 'Cover art wall']),
       );
     }, skip: !_desktop);
   });
@@ -513,7 +513,7 @@ void main() {
           capabilities: _declared(subsonicRecord, _keptHere),
           target: const _MenuTarget.track(),
         );
-        expect(large, contains('Start Playing'));
+        expect(large, contains('Start playing'));
         expect(large, isNot(contains(_playOn)));
         final band = await _bandEntries(
           tester,

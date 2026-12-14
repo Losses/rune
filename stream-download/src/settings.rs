@@ -63,7 +63,7 @@ impl<S> Default for Settings<S> {
     fn default() -> Self {
         Self {
             prefetch_bytes: 256 * 1024,
-            batch_write_size: 4096,
+            batch_write_size: 64 * 1024,
             retry_timeout: Duration::from_secs(5),
             cancel_on_drop: true,
             on_progress: None,
@@ -91,7 +91,7 @@ impl<S> Settings<S> {
     /// prevents large writes from performing long blocking operations without giving the scheduler
     /// a chance to schedule other tasks.
     ///
-    /// The default value is 4096.
+    /// The default value is 64 kilobytes.
     pub fn batch_write_size(self, batch_write_size: NonZeroUsize) -> Self {
         Self {
             batch_write_size: batch_write_size.get(),

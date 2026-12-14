@@ -15,11 +15,11 @@ void main() {
   test('device status describes each state and badge', () {
     final strings = AppLocalizationsEn();
     expect(deviceStatusPresentation(ClientStatus.approved, strings), (
-      subtitle: 'My Device',
+      subtitle: 'My device',
       showBadge: true,
     ));
     expect(deviceStatusPresentation(ClientStatus.pending, strings), (
-      subtitle: 'Waiting for Approval',
+      subtitle: 'Waiting for approval',
       showBadge: true,
     ));
     expect(deviceStatusPresentation(ClientStatus.blocked, strings), (

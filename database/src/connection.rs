@@ -502,9 +502,16 @@ async fn connect_main_db_from_storage_info(
     if wal_enabled {
         // WAL is crash-safe with synchronous=NORMAL; checkpoint every ~64MB
         // (16000 pages) instead of SQLite's 1000-page (~4MB) default.
+        // Memory-map hot catalog reads (64 MiB desktop, 16 MiB mobile).
+        let mmap_size = if cfg!(any(target_os = "ios", target_os = "android")) {
+            "16777216"
+        } else {
+            "67108864"
+        };
         connection_options = connection_options
             .synchronous(SqliteSynchronous::Normal)
-            .pragma("wal_autocheckpoint", "16000");
+            .pragma("wal_autocheckpoint", "16000")
+            .pragma("mmap_size", mmap_size);
     }
 
     let pool = SqlitePoolOptions::new()

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
@@ -42,10 +43,20 @@ void main() {
     ) async {
       final taps = await _pumpFrame(tester, brandingDisabled: false);
 
+      // During the opening phase (0-3200ms) the heavy main content is not yet
+      // mounted, so taps on its region cannot reach it.
+      expect(find.text(_contentLabel), findsNothing);
+      await tester.tapAt(const Offset(50, 50));
+      expect(taps(), 0);
+
+      // At 3300ms the main content mounts hidden behind ScaleFadeContainer,
+      // still ignoring pointer events until the reveal handoff (3850ms).
+      await tester.pump(const Duration(milliseconds: 3300));
+      expect(find.text(_contentLabel), findsOneWidget);
       await tester.tap(find.text(_contentLabel), warnIfMissed: false);
       expect(taps(), 0);
 
-      await tester.pump(_revealDelay);
+      await tester.pump(const Duration(milliseconds: 1100));
 
       await tester.tap(find.text(_contentLabel));
       expect(taps(), 1);
@@ -269,6 +280,11 @@ Future<int Function()> _pumpFrame(
   required bool brandingDisabled,
   Widget? content,
 }) async {
+  // These exercise the desktop router frame. Widget tests default to Android,
+  // where the navigation header keeps no -44 pull-up and would sit over the
+  // top-left content, intercepting its taps.
+  debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+  addTearDown(() => debugDefaultTargetPlatformOverride = null);
   disableBrandingAnimation = brandingDisabled;
   cafeMode = false;
   $router.update('/playlists/detail', null);

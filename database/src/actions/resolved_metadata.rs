@@ -198,6 +198,7 @@ pub(super) fn scalar(query: SelectStatement) -> Expr {
     Expr::SubQuery(None, Box::new(query.into()))
 }
 
+#[allow(dead_code)]
 pub(super) async fn contains(db: &impl ConnectionTrait, file_id: i32) -> Result<bool> {
     use crate::entities::music_metadata::native_audio;
     Ok(db
@@ -209,6 +210,29 @@ pub(super) async fn contains(db: &impl ConnectionTrait, file_id: i32) -> Result<
         )
         .await?
         .is_some())
+}
+
+pub(super) async fn batch_contains(
+    db: &impl ConnectionTrait,
+    file_ids: &[i32],
+) -> Result<HashSet<i32>> {
+    use crate::entities::music_metadata::native_audio;
+    use sea_orm::{EntityTrait, QueryFilter, QuerySelect};
+    if file_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut present = HashSet::with_capacity(file_ids.len());
+    for chunk in file_ids.chunks(500) {
+        let rows: Vec<i32> = native_audio::Entity::find()
+            .select_only()
+            .column(native_audio::Column::FileId)
+            .filter(native_audio::Column::FileId.is_in(chunk.iter().copied()))
+            .into_tuple()
+            .all(db)
+            .await?;
+        present.extend(rows);
+    }
+    Ok(present)
 }
 
 /// Rows per multi-row INSERT statement issued while reconciling a batch.

@@ -445,7 +445,7 @@ class VisualizerScenesProvider extends ChangeNotifier {
     );
   }
 
-  /// Moves a scene, with the semantics of `ReorderableColumn.onReorder`.
+  /// Moves a scene, with the semantics of `ReorderableList.onReorderItem`.
   ///
   /// The list on screen is [arrangedScenes], which may leave out the scenes
   /// the current input cannot run, so the indexes are of it. [placeArranged]

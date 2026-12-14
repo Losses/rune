@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -19,6 +20,8 @@ use crate::{
     utils::Broadcaster,
 };
 
+const PROGRESS_BROADCAST_INTERVAL: Duration = Duration::from_millis(100);
+
 #[derive(Default)]
 pub struct LibraryTaskOwner {
     tasks: HashMap<(String, LibraryTaskKind), TaskEntry>,
@@ -29,6 +32,8 @@ struct TaskEntry {
     worker: RunningWorker,
     empty_cleanup_deferred: bool,
     empty_cleanup_committing: bool,
+    last_broadcast_at: Option<Instant>,
+    last_broadcast_progress: Option<(i32, i32)>,
 }
 
 struct RunningWorker {
@@ -83,6 +88,8 @@ impl LibraryTaskOwner {
                 state: state.clone(),
                 empty_cleanup_deferred: false,
                 empty_cleanup_committing: false,
+                last_broadcast_at: None,
+                last_broadcast_progress: None,
                 worker: RunningWorker {
                     token: token.clone(),
                     attach: Some(attach),
@@ -175,31 +182,56 @@ impl LibraryTaskOwner {
         progress: i32,
         total: i32,
     ) -> Option<LibraryTaskState> {
+        self.progress_at(record_id, task, run_id, progress, total, Instant::now())
+    }
+
+    pub fn progress_at(
+        &mut self,
+        record_id: &str,
+        task: LibraryTaskKind,
+        run_id: &str,
+        progress: i32,
+        total: i32,
+        now: Instant,
+    ) -> Option<LibraryTaskState> {
         let entry = self.tasks.get_mut(&(record_id.to_owned(), task))?;
         if entry.state.run_id() != Some(run_id) {
             return None;
         }
         match &mut entry.state {
             LibraryTaskState::ScanRunning {
-                progress: now,
+                progress: current,
                 total: all,
                 ..
             }
             | LibraryTaskState::AnalysisRunning {
-                progress: now,
+                progress: current,
                 total: all,
                 ..
             }
             | LibraryTaskState::DeduplicationRunning {
-                progress: now,
+                progress: current,
                 total: all,
                 ..
             } => {
-                *now = progress;
+                *current = progress;
                 *all = total;
             }
             _ => return None,
         }
+        if entry.last_broadcast_progress == Some((progress, total)) {
+            return None;
+        }
+        let should_emit = entry.last_broadcast_at.is_none()
+            || (total > 0 && progress >= total)
+            || entry.last_broadcast_at.is_some_and(|last| {
+                now.saturating_duration_since(last) >= PROGRESS_BROADCAST_INTERVAL
+            });
+        if !should_emit {
+            return None;
+        }
+        entry.last_broadcast_at = Some(now);
+        entry.last_broadcast_progress = Some((progress, total));
         Some(entry.state.clone())
     }
 
@@ -219,6 +251,8 @@ impl LibraryTaskOwner {
             return None;
         };
         *phase = scan_phase;
+        entry.last_broadcast_at = None;
+        entry.last_broadcast_progress = None;
         Some(entry.state.clone())
     }
 
@@ -235,6 +269,8 @@ impl LibraryTaskOwner {
             return None;
         }
         entry.state = entry.state.clone().ended(end, Some((progress, total)));
+        entry.last_broadcast_at = None;
+        entry.last_broadcast_progress = None;
         Some(entry.state.clone())
     }
 
@@ -253,6 +289,8 @@ impl LibraryTaskOwner {
             if entry.state.is_running() && !entry.empty_cleanup_committing {
                 entry.worker.token.cancel();
                 entry.state = entry.state.clone().cancelled();
+                entry.last_broadcast_at = None;
+                entry.last_broadcast_progress = None;
             }
             (entry.state.run_id()?.to_owned(), entry.worker.done.clone())
         };
@@ -281,6 +319,8 @@ impl LibraryTaskOwner {
                 if entry.state.is_running() && !entry.empty_cleanup_committing {
                     entry.worker.token.cancel();
                     entry.state = entry.state.clone().cancelled();
+                    entry.last_broadcast_at = None;
+                    entry.last_broadcast_progress = None;
                     states.push(entry.state.clone());
                 }
                 if !*entry.worker.done.borrow() {
@@ -742,5 +782,163 @@ mod tests {
     struct NoopBroadcaster;
     impl Broadcaster for NoopBroadcaster {
         fn broadcast(&self, _message: &dyn RinfRustSignal) {}
+    }
+
+    #[tokio::test]
+    async fn progress_deduplicates_throttles_emits_completion_and_resets_on_phase() {
+        let mut owner = LibraryTaskOwner::default();
+        let (state, _) = owner.start("library", LibraryTaskKind::Scan).unwrap();
+        let (_, run_id) = running(state);
+        let t0 = Instant::now();
+
+        // First progress emits immediately.
+        let first = owner.progress_at("library", LibraryTaskKind::Scan, &run_id, 1, 10, t0);
+        assert!(matches!(
+            first,
+            Some(LibraryTaskState::ScanRunning {
+                progress: 1,
+                total: 10,
+                ..
+            })
+        ));
+
+        // Exact duplicate is suppressed even after the throttle interval.
+        assert!(
+            owner
+                .progress_at(
+                    "library",
+                    LibraryTaskKind::Scan,
+                    &run_id,
+                    1,
+                    10,
+                    t0 + Duration::from_millis(200),
+                )
+                .is_none()
+        );
+
+        // Update within 100ms is throttled, but internal state still reflects the new count.
+        assert!(
+            owner
+                .progress_at(
+                    "library",
+                    LibraryTaskKind::Scan,
+                    &run_id,
+                    2,
+                    10,
+                    t0 + Duration::from_millis(50),
+                )
+                .is_none()
+        );
+        assert!(matches!(
+            owner.current("library", LibraryTaskKind::Scan),
+            LibraryTaskState::ScanRunning {
+                progress: 2,
+                total: 10,
+                ..
+            }
+        ));
+
+        // Once 100ms has elapsed, progress emits again.
+        let after_interval = owner.progress_at(
+            "library",
+            LibraryTaskKind::Scan,
+            &run_id,
+            3,
+            10,
+            t0 + Duration::from_millis(100),
+        );
+        assert!(matches!(
+            after_interval,
+            Some(LibraryTaskState::ScanRunning {
+                progress: 3,
+                total: 10,
+                ..
+            })
+        ));
+
+        // Completion (total > 0 && progress >= total) emits immediately even within 100ms.
+        let completed = owner.progress_at(
+            "library",
+            LibraryTaskKind::Scan,
+            &run_id,
+            10,
+            10,
+            t0 + Duration::from_millis(110),
+        );
+        assert!(matches!(
+            completed,
+            Some(LibraryTaskState::ScanRunning {
+                progress: 10,
+                total: 10,
+                ..
+            })
+        ));
+
+        // Changing scan phase emits immediately and resets the throttle window.
+        let phase_changed = owner.set_scan_phase("library", &run_id, ScanTaskPhase::ScanCoverArts);
+        assert!(matches!(
+            phase_changed,
+            Some(LibraryTaskState::ScanRunning {
+                phase: ScanTaskPhase::ScanCoverArts,
+                ..
+            })
+        ));
+        let post_phase = owner.progress_at(
+            "library",
+            LibraryTaskKind::Scan,
+            &run_id,
+            1,
+            5,
+            t0 + Duration::from_millis(115),
+        );
+        assert!(matches!(
+            post_phase,
+            Some(LibraryTaskState::ScanRunning {
+                progress: 1,
+                total: 5,
+                phase: ScanTaskPhase::ScanCoverArts,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn progress_with_zero_total_does_not_bypass_throttle() {
+        let mut owner = LibraryTaskOwner::default();
+        let (state, _) = owner.start("library", LibraryTaskKind::Analyze).unwrap();
+        let (_, run_id) = running(state);
+        let t0 = Instant::now();
+
+        assert!(
+            owner
+                .progress_at("library", LibraryTaskKind::Analyze, &run_id, 0, 0, t0)
+                .is_some()
+        );
+        // total == 0 must not be treated as completion, so +20ms is throttled.
+        assert!(
+            owner
+                .progress_at(
+                    "library",
+                    LibraryTaskKind::Analyze,
+                    &run_id,
+                    1,
+                    0,
+                    t0 + Duration::from_millis(20),
+                )
+                .is_none()
+        );
+        // After 100ms, it emits normally.
+        assert!(
+            owner
+                .progress_at(
+                    "library",
+                    LibraryTaskKind::Analyze,
+                    &run_id,
+                    2,
+                    0,
+                    t0 + Duration::from_millis(100),
+                )
+                .is_some()
+        );
     }
 }

@@ -21,6 +21,9 @@ use std::{io::Error, mem::MaybeUninit};
 use uuid::Uuid;
 
 use anyhow::{Context, Result, ensure};
+use database::actions::cover_art::COVER_TEMP_DIR;
+use database::actions::mixes::MixVisibilityOptions;
+use database::actions::roaming::RoamingOptions;
 use database::credentials::CredentialStore;
 use database::error::ExpectedError;
 use discovery::{
@@ -36,27 +39,30 @@ use rinf::DartSignal;
 #[cfg(target_os = "linux")]
 use tokio::sync::watch;
 use tokio::{
-    sync::{Mutex, RwLock, RwLockReadGuard, broadcast},
+    sync::{Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast},
     task::JoinHandle,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::access_policy::{Action, Denial, RuneAccessPolicy};
 use crate::backends::remote::{RemoteConnectError, RendererLink, RendererLinkUse};
 use crate::macros::{
-    RequestAccess, RequestScope, StandaloneRequestReceiver, answer_node_request,
+    RequestAccess, RequestScope, RequestSlots, StandaloneRequestReceiver, answer_node_request,
     capability_snapshot, listen_local_gui, request_access, request_scope,
 };
 use crate::request_error::{ExpectedRequestError, player_command_error};
 use crate::request_owner::{CurrentPlayer, Implementation, OpenLibrary};
-use crate::rpc::{Slot, TargetRequest};
-use crate::server::sync_worker::{ShareSyncRequests, SyncTokenStore};
+#[cfg(test)]
+use crate::rpc::Slot;
+use crate::rpc::TargetRequest;
+use crate::server::sync_worker::{PeerHttpClientPool, ShareSyncRequests, SyncTokenStore};
 use crate::service::ServicePlayer;
 use crate::service::{
     ServiceBinding,
     covers::ServiceCoverCache,
     lrclib::OnlineLyrics,
     registry::{ServiceRegistry, ServiceSetup, keep_service_records_on_this_device},
+    station_covers::StationCoverCache,
 };
 use crate::session::PlayerWrap;
 use crate::visualizer::NodeVisualizer;
@@ -127,6 +133,7 @@ struct OpenLibraryState {
     generation: u64,
     library_id: Option<Uuid>,
     catalog: LibraryBinding,
+    _cancel_guard: DropGuard,
 }
 
 enum LibraryBinding {
@@ -231,6 +238,18 @@ pub(crate) enum HandoffPause {
     Unreported,
 }
 
+/// Cached local TLS/RSA node identity so authenticated peer requests do not
+/// re-read PEM files from disk or re-parse the RSA private key per call.
+#[derive(Clone)]
+pub(crate) struct CachedLocalIdentity {
+    pub(crate) fingerprint: String,
+    #[allow(dead_code)]
+    pub(crate) cert: String,
+    #[allow(dead_code)]
+    pub(crate) private_key: String,
+    pub(crate) parsed_key: Arc<rsa::RsaPrivateKey>,
+}
+
 /// Process services shared by every local library and remote controller.
 pub struct NodeContext {
     protocol_version: StdMutex<ProtocolVersion>,
@@ -258,6 +277,12 @@ pub struct NodeContext {
     pub(crate) online_lyrics: Arc<OnlineLyrics>,
     /// Serialises consent writes and resets for `online_lyrics`.
     pub(crate) online_lyrics_update: Mutex<()>,
+    /// Device-local anchored roaming engine and artist-spacing preferences.
+    pub(crate) roaming_options: StdMutex<RoamingOptions>,
+    /// Device-local built-in mix visibility preferences.
+    pub(crate) mix_visibility: StdMutex<MixVisibilityOptions>,
+    /// Deterministic generative cover art cache for semantic stations.
+    pub(crate) station_covers: Arc<StationCoverCache>,
     pub broadcaster: Arc<dyn Broadcaster>,
     pub websocket_service: Arc<WebSocketService>,
     pub gui_broadcaster: Arc<dyn Broadcaster>,
@@ -269,7 +294,7 @@ pub struct NodeContext {
     ui_library: Arc<StdMutex<UiLibrary>>,
     current_player: Arc<StdMutex<CurrentPlayer>>,
     #[cfg(target_os = "linux")]
-    pub(crate) mpris_status: Option<watch::Sender<Option<PlaybackStatus>>>,
+    pub(crate) mpris_status: Option<MprisStatusChannel>,
     /// Ends when another player takes over from the local player, which cancels the UI
     /// requests to the local player that are still running. The ended tenure stays here until
     /// the local player's departure has queued its pause.
@@ -305,6 +330,8 @@ pub struct NodeContext {
     visualizer: NodeVisualizer,
     pub token: Arc<CancellationToken>,
     pub(crate) sync_tokens: SyncTokenStore,
+    pub(crate) peer_http_clients: PeerHttpClientPool,
+    local_identity: OnceCell<Arc<CachedLocalIdentity>>,
     /// Requests for a manual share sync, taken by whichever sync worker is running.
     pub(crate) share_sync_requests: ShareSyncRequests,
     pub library_tasks: Arc<StdMutex<LibraryTaskOwner>>,
@@ -363,10 +390,85 @@ impl Debug for NodeContext {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct MprisStatusChannel {
+    sender: watch::Sender<Option<PlaybackStatus>>,
+    last_sent: Arc<StdMutex<Option<(std::time::Instant, f32)>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl MprisStatusChannel {
+    fn new() -> Self {
+        Self {
+            sender: watch::Sender::new(None),
+            last_sent: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<PlaybackStatus>> {
+        self.sender.subscribe()
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut last) = self.last_sent.lock() {
+            *last = None;
+        }
+        self.sender.send_replace(None);
+    }
+
+    /// Publishes a status update to MPRIS only when track identity, metadata, playback state,
+    /// or a seek/scrub changes, avoiding 10 Hz D-Bus wakeups on pure position ticks.
+    pub(crate) fn publish(&self, status: &PlaybackStatus) {
+        use crate::messages::PlaybackState;
+
+        let needs_update = {
+            let prev = self.sender.borrow();
+            match prev.as_ref() {
+                None => true,
+                Some(prev) => {
+                    if prev.state != status.state
+                        || prev.index != status.index
+                        || prev.title != status.title
+                        || prev.artist != status.artist
+                        || prev.album != status.album
+                        || prev.cover_art_path != status.cover_art_path
+                        || prev.duration != status.duration
+                        || prev.item_request != status.item_request
+                    {
+                        true
+                    } else if let Ok(last) = self.last_sent.lock() {
+                        match *last {
+                            None => true,
+                            Some((instant, pos)) => {
+                                if status.state == PlaybackState::Playing {
+                                    let expected = pos + instant.elapsed().as_secs_f32();
+                                    (status.progress_seconds - expected).abs() > 1.5
+                                } else {
+                                    (status.progress_seconds - pos).abs() > 0.5
+                                }
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                }
+            }
+        };
+        if !needs_update {
+            return;
+        }
+        if let Ok(mut last) = self.last_sent.lock() {
+            *last = Some((std::time::Instant::now(), status.progress_seconds));
+        }
+        self.sender.send_replace(Some(status.clone()));
+    }
+}
+
 struct NodeBroadcaster {
     current_player: Arc<StdMutex<CurrentPlayer>>,
     #[cfg(target_os = "linux")]
-    mpris_status: Option<watch::Sender<Option<PlaybackStatus>>>,
+    mpris_status: Option<MprisStatusChannel>,
     local_session_hidden: Arc<AtomicUsize>,
     local: Arc<dyn Broadcaster>,
     remote: Arc<WebSocketService>,
@@ -422,13 +524,13 @@ impl Broadcaster for NodeBroadcaster {
                 .as_ref()
                 .is_ok_and(|player| matches!(**player, CurrentPlayer::Local))
         {
-            sender.send_replace(Some(status.clone()));
+            sender.publish(status);
         }
         drop(current);
         if !suppress_local_status {
             self.local.broadcast(message);
         }
-        if self.remote.broadcast_tx.receiver_count() > 0 && remote_event.is_some() {
+        if self.remote.has_subscribers() && remote_event.is_some() {
             self.remote.broadcast(message);
         }
     }
@@ -437,7 +539,7 @@ impl Broadcaster for NodeBroadcaster {
 #[cfg(target_os = "linux")]
 struct ServiceMprisBroadcaster {
     current_player: Weak<StdMutex<CurrentPlayer>>,
-    sender: watch::Sender<Option<PlaybackStatus>>,
+    sender: MprisStatusChannel,
     gui: Arc<dyn Broadcaster>,
     service: Weak<dyn ServicePlayer>,
 }
@@ -451,7 +553,7 @@ impl Broadcaster for ServiceMprisBroadcaster {
             && let CurrentPlayer::ServicePlayer(player) = &*current
             && self.service.ptr_eq(&Arc::downgrade(player))
         {
-            self.sender.send_replace(Some(status.clone()));
+            self.sender.publish(status);
         }
         self.gui.broadcast(message);
     }
@@ -485,8 +587,12 @@ impl NodeContext {
             } = &*current
             && link.id() == id
         {
-            sender.send_replace(Some(status.clone()));
+            sender.publish(status);
         }
+    }
+
+    pub(crate) fn has_handoff_playback_subscribers(&self) -> bool {
+        self.handoff_playback_events.receiver_count() > 0
     }
 
     pub(crate) fn subscribe_handoff_playback_events(
@@ -594,7 +700,7 @@ impl NodeContext {
         let ui_library = Arc::new(StdMutex::new(UiLibrary::Closed));
         let current_player = Arc::new(StdMutex::new(CurrentPlayer::Local));
         #[cfg(target_os = "linux")]
-        let mpris_status = os_media_controls.then(|| watch::Sender::new(None));
+        let mpris_status = os_media_controls.then(MprisStatusChannel::new);
         let local_session_hidden = Arc::new(AtomicUsize::new(0));
         let sync_tokens = SyncTokenStore::default();
         let credentials = Arc::new(CredentialStore::open(Path::new(config_path)));
@@ -642,6 +748,9 @@ impl NodeContext {
             sync_settings_update: Mutex::new(()),
             online_lyrics,
             online_lyrics_update: Mutex::new(()),
+            roaming_options: StdMutex::new(RoamingOptions::default()),
+            mix_visibility: StdMutex::new(MixVisibilityOptions::default()),
+            station_covers: Arc::new(StationCoverCache::new(COVER_TEMP_DIR.clone())),
             broadcaster: Arc::new(NodeBroadcaster {
                 current_player: current_player.clone(),
                 #[cfg(target_os = "linux")]
@@ -673,6 +782,8 @@ impl NodeContext {
             visualizer: NodeVisualizer::new(visualizer),
             token: Arc::new(CancellationToken::new()),
             sync_tokens,
+            peer_http_clients: PeerHttpClientPool::default(),
+            local_identity: OnceCell::new(),
             share_sync_requests: ShareSyncRequests::default(),
             library_tasks: Arc::new(StdMutex::new(LibraryTaskOwner::default())),
             sync_library_tokens: Mutex::new(HashMap::new()),
@@ -854,6 +965,43 @@ impl NodeContext {
         self.gui_broadcaster
             .broadcast(&crate::messages::OnlineLyricsSettingsUpdated { enabled: false });
         result
+    }
+
+    /// Returns the device-local anchored roaming configuration.
+    pub(crate) fn roaming_options(&self) -> RoamingOptions {
+        *self
+            .roaming_options
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Updates the device-local anchored roaming configuration.
+    pub(crate) fn set_roaming_options(&self, options: RoamingOptions) {
+        *self
+            .roaming_options
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = options;
+    }
+
+    /// Returns the device-local built-in mix visibility configuration.
+    pub(crate) fn mix_visibility_options(&self) -> MixVisibilityOptions {
+        *self
+            .mix_visibility
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Updates the device-local built-in mix visibility configuration.
+    pub(crate) fn set_mix_visibility_options(&self, options: MixVisibilityOptions) {
+        *self
+            .mix_visibility
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = options;
+    }
+
+    /// Returns the shared deterministic generative station cover cache.
+    pub(crate) fn station_covers(&self) -> &Arc<StationCoverCache> {
+        &self.station_covers
     }
 
     /// Starts a handoff. Any pause retry left by an earlier handoff stops at its
@@ -1271,7 +1419,31 @@ impl NodeContext {
         }
     }
 
+    pub(crate) async fn local_identity(&self) -> Result<Arc<CachedLocalIdentity>> {
+        self.local_identity
+            .get_or_try_init(|| async {
+                use rsa::pkcs8::DecodePrivateKey;
+                let config_path = Path::new(&*self.config_path);
+                let alias = crate::server::get_or_generate_alias(config_path).await?;
+                let (fingerprint, cert, private_key) =
+                    crate::server::generate_or_load_certificates(config_path, &alias).await?;
+                let parsed_key = Arc::new(
+                    rsa::RsaPrivateKey::from_pkcs8_pem(&private_key)
+                        .context("Failed to parse local node private key")?,
+                );
+                Ok(Arc::new(CachedLocalIdentity {
+                    fingerprint,
+                    cert,
+                    private_key,
+                    parsed_key,
+                }))
+            })
+            .await
+            .map(Arc::clone)
+    }
+
     pub(crate) async fn revoke_outgoing_for(self: &Arc<Self>, fingerprint: &str) {
+        self.peer_http_clients.remove_peer(fingerprint);
         let link = self
             .renderer_link()
             .ok()
@@ -1343,8 +1515,67 @@ impl NodeContext {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn request_slot<R: TargetRequest>(&self) -> Result<Slot> {
         Ok(R::slot(&self.implementation_for_scope::<R>()?.slots()))
+    }
+
+    /// Snapshots `renderer_link` and `ui_library` once (2 mutex locks total) and computes
+    /// the three scope slot tables `(Node, Library, Session)` once for O(1) capability reads.
+    pub(crate) fn request_slot_tables(&self) -> Result<(RequestSlots, RequestSlots, RequestSlots)> {
+        let renderer_link = self.renderer_link()?;
+        let (open_library, current_player) = {
+            let ui = self
+                .ui_library
+                .lock()
+                .map_err(|_| anyhow::anyhow!("UI library lock poisoned"))?;
+            let open_library = match &*ui {
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::Local,
+                    ..
+                }) => OpenLibrary::Local,
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::RemotePeer { reconnect, .. },
+                    ..
+                }) => OpenLibrary::RunePeer {
+                    reconnecting: reconnect.as_ref().map(|task| task.alias.clone()),
+                    link: renderer_link.clone(),
+                },
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::Service(binding),
+                    ..
+                }) => OpenLibrary::Service(Arc::clone(binding)),
+                UiLibrary::Closed => OpenLibrary::Closed,
+            };
+            let current_player = match &*ui {
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::RemotePeer { reconnect, .. },
+                    ..
+                }) => CurrentPlayer::RunePeer {
+                    link: renderer_link,
+                    reconnecting: reconnect.as_ref().map(|task| task.alias.clone()),
+                },
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::Service(binding),
+                    ..
+                }) => Arc::clone(binding)
+                    .own_player()
+                    .map_or(CurrentPlayer::Local, CurrentPlayer::ServicePlayer),
+                _ => match renderer_link {
+                    Some(link) => CurrentPlayer::RunePeer {
+                        link: Some(link),
+                        reconnecting: None,
+                    },
+                    None => CurrentPlayer::Local,
+                },
+            };
+            (open_library, current_player)
+        };
+        Ok((
+            open_library.node_implementation().slots(),
+            open_library.implementation().slots(),
+            current_player.implementation().slots(),
+        ))
     }
 
     /// What this device's own UI may ask of the open library. Besides what the slots say, it
@@ -1456,7 +1687,7 @@ impl NodeContext {
                 _ => false,
             }
         {
-            sender.send_replace(None);
+            sender.clear();
         }
         *current = player;
         // This device's player owns the visualizer again, so its session's reports are the
@@ -1721,8 +1952,8 @@ impl NodeContext {
             .own_player()
             .map(|player| player.visualizer_input_changes());
         let library_id = binding.library_id();
-        let generation = self
-            .set_open_catalog(
+        let (generation, cancel) = self
+            .set_open_catalog_with_cancel(
                 record_id,
                 Some(library_id),
                 LibraryBinding::Service(binding),
@@ -1730,11 +1961,20 @@ impl NodeContext {
             .await?;
         // The visualizer inputs are published only from the current player. What the service's
         // own player gives the visualizer may change, as when its feed drops or returns, which
-        // publishes them again. The task ends when the binding is dropped.
+        // publishes them again. The task ends when the UI library is replaced, closed, or the
+        // node shuts down.
         if let Some(mut input_changes) = input_changes {
             let node = Arc::downgrade(self);
             tokio::spawn(async move {
-                while input_changes.changed().await.is_ok() {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        changed = input_changes.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     let Some(node) = node.upgrade() else {
                         break;
                     };
@@ -1750,11 +1990,23 @@ impl NodeContext {
     /// Opens a service library whose binding this device holds in the UI. Like any other
     /// library, it gets UI params of its own and the request listeners, so its requests are
     /// answered even when it is the first library opened since Rune started.
+    #[cfg(test)]
     pub(crate) async fn open_service_catalog(
         self: &Arc<Self>,
         record_id: Option<LibraryRecordId>,
         binding: Arc<dyn ServiceBinding>,
     ) -> Result<u64> {
+        let (generation, _) = self
+            .open_service_catalog_with_token(record_id, binding)
+            .await?;
+        Ok(generation)
+    }
+
+    pub(crate) async fn open_service_catalog_with_token(
+        self: &Arc<Self>,
+        record_id: Option<LibraryRecordId>,
+        binding: Arc<dyn ServiceBinding>,
+    ) -> Result<(u64, Arc<CancellationToken>)> {
         let mut params = self.params_for_ui()?;
         params.library_id = Some(binding.library_id());
         let params = Arc::new(params);
@@ -1764,7 +2016,7 @@ impl NodeContext {
             .await?;
         listen_local_gui(&params, &params.main_token);
         binding.opened();
-        Ok(generation)
+        Ok((generation, Arc::clone(&params.main_token)))
     }
 
     /// The binding of the service library `library_id` when it is the UI's open library.
@@ -1819,11 +2071,24 @@ impl NodeContext {
         library_id: Option<Uuid>,
         catalog: LibraryBinding,
     ) -> Result<u64> {
+        let (generation, _) = self
+            .set_open_catalog_with_cancel(record_id, library_id, catalog)
+            .await?;
+        Ok(generation)
+    }
+
+    async fn set_open_catalog_with_cancel(
+        &self,
+        record_id: Option<LibraryRecordId>,
+        library_id: Option<Uuid>,
+        catalog: LibraryBinding,
+    ) -> Result<(u64, CancellationToken)> {
         let previous_player = self.current_player_snapshot()?;
         let own_player = match &catalog {
             LibraryBinding::Service(binding) => Arc::clone(binding).own_player(),
             _ => None,
         };
+        let cancel = self.token.child_token();
         let generation = {
             let mut ui = self
                 .ui_library
@@ -1835,6 +2100,7 @@ impl NodeContext {
                 generation,
                 library_id,
                 catalog,
+                _cancel_guard: cancel.clone().drop_guard(),
             });
             generation
         };
@@ -1844,7 +2110,7 @@ impl NodeContext {
             player.follow();
         }
         self.publish_capabilities()?;
-        Ok(generation)
+        Ok((generation, cancel))
     }
 
     pub(crate) fn capability_library_identity(
@@ -2375,8 +2641,16 @@ impl Drop for NodeContext {
     }
 }
 
+struct NodeSlotEntry {
+    generation: u64,
+    node: Arc<NodeContext>,
+}
+
 /// Serializes first initialization, including legacy library-open callers.
-pub(crate) struct NodeSlot(Mutex<Option<Arc<NodeContext>>>);
+pub(crate) struct NodeSlot {
+    generation: AtomicU64,
+    entry: Mutex<Option<NodeSlotEntry>>,
+}
 impl Default for NodeSlot {
     fn default() -> Self {
         Self::new()
@@ -2384,14 +2658,20 @@ impl Default for NodeSlot {
 }
 impl NodeSlot {
     pub const fn new() -> Self {
-        Self(Mutex::const_new(None))
+        Self {
+            generation: AtomicU64::new(0),
+            entry: Mutex::const_new(None),
+        }
+    }
+    pub fn begin_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
     pub async fn current(&self) -> Result<Arc<NodeContext>> {
-        self.0
+        self.entry
             .lock()
             .await
             .as_ref()
-            .cloned()
+            .map(|entry| entry.node.clone())
             .context("Node is not initialized")
     }
     pub async fn handle(
@@ -2411,15 +2691,23 @@ impl NodeSlot {
         broadcaster: Arc<dyn Broadcaster>,
         run_mode: RunMode,
     ) -> Result<Arc<NodeContext>> {
-        let mut slot = self.0.lock().await;
-        if let Some(node) = slot.as_ref() {
-            ensure!(
-                Path::new(node.config_path.as_str()) == Path::new(config_path),
-                ExpectedRequestError::invalid_input(
-                    "Node configuration path cannot change while the node exists"
-                )
-            );
-            return Ok(node.clone());
+        let mut slot = self.entry.lock().await;
+        let current_generation = self.generation.load(Ordering::Acquire);
+        if let Some(existing) = slot.as_ref() {
+            if existing.generation == current_generation && !existing.node.token.is_cancelled() {
+                ensure!(
+                    Path::new(existing.node.config_path.as_str()) == Path::new(config_path),
+                    ExpectedRequestError::invalid_input(
+                        "Node configuration path cannot change while the node exists"
+                    )
+                );
+                return Ok(existing.node.clone());
+            }
+            if let Some(stale) = slot.take()
+                && let Err(error) = stale.node.shutdown().await
+            {
+                log::error!("Stale node shutdown failed during reinitialization: {error:#}");
+            }
         }
         let node = NodeContext::new(
             config_path,
@@ -2430,9 +2718,27 @@ impl NodeSlot {
             Arc::clone(&crate::visualizer::VISUALIZER),
         )
         .await?;
-        *slot = Some(node.clone());
+        *slot = Some(NodeSlotEntry {
+            generation: current_generation,
+            node: node.clone(),
+        });
         Ok(node)
     }
+    pub async fn shutdown_for_generation(&self, generation: u64) -> Result<()> {
+        let mut slot = self.entry.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|entry| entry.generation <= generation)
+            && let Some(entry) = slot.take()
+        {
+            entry.node.shutdown().await?;
+        }
+        Ok(())
+    }
+}
+
+pub fn begin_hub_generation() -> u64 {
+    NODE.begin_generation()
 }
 
 pub async fn initialize_node(
@@ -2474,9 +2780,14 @@ pub(crate) fn node_slot() -> &'static NodeSlot {
     &NODE
 }
 
+pub async fn shutdown_node_for_generation(generation: u64) -> Result<()> {
+    NODE.shutdown_for_generation(generation).await
+}
+
 pub async fn shutdown_node() -> Result<()> {
-    if let Some(node) = NODE.0.lock().await.as_ref() {
-        node.shutdown().await?;
+    let mut slot = NODE.entry.lock().await;
+    if let Some(entry) = slot.take() {
+        entry.node.shutdown().await?;
     }
     Ok(())
 }
@@ -2507,7 +2818,7 @@ mod tests {
     impl Broadcaster for Quiet {
         fn broadcast(&self, message: &dyn RinfRustSignal) {
             if let Some(sender) = &self.0 {
-                let _ = sender.send(message.name());
+                let _ = sender.send(message.name().to_owned());
             }
         }
     }
@@ -2874,6 +3185,43 @@ mod tests {
             error.downcast_ref::<ExpectedRequestError>(),
             Some(ExpectedRequestError::PlayerChanged)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn node_slot_reinitializes_after_shutdown_and_ignores_stale_generation_shutdown()
+    -> anyhow::Result<()> {
+        use super::NodeSlot;
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let slot = NodeSlot::new();
+
+        let gen1 = slot.begin_generation();
+        let first = slot
+            .initialize(&path, &path, Arc::new(Quiet(None)), RunMode::App)
+            .await?;
+        assert!(!first.token.is_cancelled());
+
+        slot.shutdown_for_generation(gen1).await?;
+        assert!(first.token.is_cancelled());
+        assert!(slot.current().await.is_err());
+
+        let gen2 = slot.begin_generation();
+        let second = slot
+            .initialize(&path, &path, Arc::new(Quiet(None)), RunMode::App)
+            .await?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!second.token.is_cancelled());
+
+        // A delayed shutdown from the previous generation must not tear down the restarted node.
+        slot.shutdown_for_generation(gen1).await?;
+        assert!(!second.token.is_cancelled());
+        assert!(Arc::ptr_eq(&slot.current().await?, &second));
+
+        slot.shutdown_for_generation(gen2).await?;
+        assert!(second.token.is_cancelled());
         Ok(())
     }
 }

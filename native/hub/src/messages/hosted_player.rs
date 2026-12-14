@@ -9,7 +9,7 @@ pub struct HostedPlayerCommand {
 }
 
 /// What the platform host on this device reports, as the JSON of a `HostEvent`.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct HostedPlayerEvent {
     pub payload: String,
 }

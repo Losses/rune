@@ -25,6 +25,7 @@ class BrandingAnimationSettingState extends State<BrandingAnimationSetting> {
   Future<void> _loadBrandingAnimationSetting() async {
     final storedDisableBrandingAnimation =
         await $settingsManager.getValue<bool>(kDisableBrandingAnimationKey);
+    if (!mounted) return;
     setState(() {
       disableBrandingAnimation = storedDisableBrandingAnimation ?? false;
     });

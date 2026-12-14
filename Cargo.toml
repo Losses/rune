@@ -4,7 +4,7 @@
 # various Rust configurations.
 
 [workspace]
-members = ["native/hub", "native/requests", "cli", "tag-editor", "discovery", "sync", "sync-orm", "fsio", "fsio-browse", "fsio-media-source", "playback", "http-request", "visualizer", "chart-analyzer", "subsonic", "apple-music", "midas2", "gpu-catalog", "gpu-benchmark"]
+members = ["native/hub", "native/requests", "cli", "tag-editor", "discovery", "sync", "sync-orm", "fsio", "fsio-browse", "fsio-media-source", "playback", "http-request", "visualizer", "chart-analyzer", "subsonic", "apple-music", "midas2", "gpu-catalog", "gpu-benchmark", "semantic-tone", "generative-art"]
 resolver = "2"
 exclude = ["stream-download"]
 
@@ -17,7 +17,8 @@ absolute_paths = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+debug = "line-tables-only"
+strip = false
 
 # Hub tests create RSA device identities when pairing fresh nodes.
 [profile.test.package.num-bigint-dig]

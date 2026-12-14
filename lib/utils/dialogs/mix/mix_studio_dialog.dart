@@ -257,7 +257,7 @@ class _MixStudioDialogImplementationState
       final data = await queryToMixEditorData(mix, queries);
       if (!mounted) return;
       if (!sameRead()) return;
-      _controller.setData(data);
+      _controller.setData(data, l10n: S.of(context));
       _hasDraft = true;
       await _resetAndLoadTracks();
     } catch (error) {

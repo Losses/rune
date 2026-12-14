@@ -51,7 +51,7 @@ use crate::dummy_souvlaki::MediaControlEvent;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use souvlaki::MediaControlEvent;
 
-use crate::ios_now_playing::ShownPlayback;
+use crate::shown_playback::ShownPlayback;
 use crate::{MediaMetadata, MediaPlayback, MediaPosition};
 
 // The commands of the service, `PlaybackService.COMMAND_*`.

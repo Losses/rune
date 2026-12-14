@@ -1,4 +1,4 @@
-use crate::actions::file::hash_file;
+use crate::actions::file::{get_files_by_ids, hash_file, run_with_verified_content};
 use crate::error::ExpectedError;
 use crate::sync::SeaOrmSyncStore;
 use crate::sync::accepted as crate_sync_accepted;
@@ -14,8 +14,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use once_cell::sync::Lazy;
 use sea_orm::{
-    ActiveValue, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect,
+    ActiveValue, ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -146,7 +146,7 @@ fn bake_cover_arts_to_temp_dir(
 
 /// Write `bytes` via a unique temp file in the same directory and rename it
 /// into place, so concurrent readers never observe a half-written cover file.
-fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp_path = path.with_file_name(format!(
         "{}.{}.tmp",
         path.file_name()
@@ -173,40 +173,134 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
+#[derive(FromQueryResult)]
+struct CoverArtBakeMeta {
+    id: i32,
+    source_uuid: String,
+    content_hash: Option<String>,
+    content_size: Option<i64>,
+    local_available: bool,
+}
+
+/// Resolve cached temp-dir paths from lightweight metadata without loading the
+/// `binary` BLOB, then fall back to loading `binary` + BLAKE3 verification only
+/// for cache-miss rows.
+async fn bake_cover_art_by_metadata(
+    fsio: &FsIo,
+    main_db: &DatabaseConnection,
+    rows: Vec<CoverArtBakeMeta>,
+) -> Result<HashMap<i32, String>> {
+    if rows.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let (mut baked, miss_ids) = task::spawn_blocking(move || -> Result<_> {
+        fs::create_dir_all(&*COVER_TEMP_DIR)?;
+        let mut hits: HashMap<i32, String> = HashMap::new();
+        let mut misses: Vec<i32> = Vec::new();
+
+        for row in rows {
+            if !row.local_available {
+                continue;
+            }
+            let Some(digest) = row.content_hash.as_deref().filter(|h| !h.is_empty()) else {
+                continue;
+            };
+            let Some(expected_size) = row.content_size.filter(|&size| size > 0) else {
+                continue;
+            };
+            if catalog_identity::artwork(digest).to_string() != row.source_uuid {
+                continue;
+            }
+
+            let path = COVER_TEMP_DIR.join(digest);
+            let already_baked = fs::metadata(&path)
+                .ok()
+                .is_some_and(|meta| meta.is_file() && meta.len() == expected_size as u64);
+            if already_baked {
+                hits.insert(row.id, path.to_str().unwrap_or_default().to_string());
+            } else {
+                misses.push(row.id);
+            }
+        }
+
+        Ok((hits, misses))
+    })
+    .await??;
+
+    for chunk in miss_ids.chunks(4) {
+        let cover_arts: Vec<media_cover_art::Model> = media_cover_art::Entity::find()
+            .filter(media_cover_art::Column::Id.is_in(chunk.iter().copied()))
+            .all(main_db)
+            .await?;
+        let chunk_baked = bake_cover_art_by_cover_arts(fsio, cover_arts).await?;
+        baked.extend(chunk_baked);
+    }
+
+    Ok(baked)
+}
+
 pub async fn bake_cover_art_by_cover_art_ids(
     fsio: &FsIo,
     main_db: &DatabaseConnection,
     cover_art_ids: Vec<i32>,
 ) -> Result<HashMap<i32, String>> {
-    let cover_arts: Vec<media_cover_art::Model> = media_cover_art::Entity::find()
-        .filter(media_cover_art::Column::Id.is_in(cover_art_ids))
-        .all(main_db)
-        .await?;
+    if cover_art_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
 
-    bake_cover_art_by_cover_arts(fsio, cover_arts).await
+    let mut rows: Vec<CoverArtBakeMeta> = Vec::new();
+    for chunk in cover_art_ids.chunks(500) {
+        let mut chunk_rows: Vec<CoverArtBakeMeta> = media_cover_art::Entity::find()
+            .select_only()
+            .columns([
+                media_cover_art::Column::Id,
+                media_cover_art::Column::SourceUuid,
+                media_cover_art::Column::ContentHash,
+                media_cover_art::Column::ContentSize,
+                media_cover_art::Column::LocalAvailable,
+            ])
+            .filter(media_cover_art::Column::Id.is_in(chunk.iter().copied()))
+            .filter(media_cover_art::Column::LocalAvailable.eq(true))
+            .into_model::<CoverArtBakeMeta>()
+            .all(main_db)
+            .await?;
+        rows.append(&mut chunk_rows);
+    }
+
+    bake_cover_art_by_metadata(fsio, main_db, rows).await
 }
 
 pub async fn bake_cover_art_by_media_files(
     fsio: &FsIo,
     main_db: &DatabaseConnection,
-    files: Vec<media_files::Model>,
+    files: &[media_files::Model],
 ) -> Result<HashMap<i32, String>> {
     let ids: collections::BTreeSet<_> = files
         .iter()
         .filter_map(|file| file.cover_art_uuid.as_deref())
         .collect();
     let mut paths = HashMap::new();
-    for ids in ids.into_iter().collect::<Vec<_>>().chunks(4) {
-        let artwork = media_cover_art::Entity::find()
+    for ids in ids.into_iter().collect::<Vec<_>>().chunks(64) {
+        let rows: Vec<CoverArtBakeMeta> = media_cover_art::Entity::find()
+            .select_only()
+            .columns([
+                media_cover_art::Column::Id,
+                media_cover_art::Column::SourceUuid,
+                media_cover_art::Column::ContentHash,
+                media_cover_art::Column::ContentSize,
+                media_cover_art::Column::LocalAvailable,
+            ])
             .filter(media_cover_art::Column::SourceUuid.is_in(ids.iter().copied()))
             .filter(media_cover_art::Column::LocalAvailable.eq(true))
+            .into_model::<CoverArtBakeMeta>()
             .all(main_db)
             .await?;
-        let identity: Vec<_> = artwork
+        let identity: Vec<_> = rows
             .iter()
             .map(|row| (row.id, row.source_uuid.clone()))
             .collect();
-        let baked = bake_cover_art_by_cover_arts(fsio, artwork).await?;
+        let baked = bake_cover_art_by_metadata(fsio, main_db, rows).await?;
         for (id, uuid) in identity {
             if let Some(path) = baked.get(&id) {
                 paths.insert(uuid, path.clone());
@@ -214,7 +308,7 @@ pub async fn bake_cover_art_by_media_files(
         }
     }
     Ok(files
-        .into_iter()
+        .iter()
         .map(|file| {
             let path = file
                 .cover_art_uuid
@@ -232,12 +326,9 @@ pub async fn bake_cover_art_by_file_ids(
     main_db: &DatabaseConnection,
     file_ids: Vec<i32>,
 ) -> Result<HashMap<i32, String>> {
-    let files = media_files::Entity::find()
-        .filter(media_files::Column::Id.is_in(file_ids))
-        .all(main_db)
-        .await?;
+    let files = get_files_by_ids(main_db, &file_ids).await?;
 
-    bake_cover_art_by_media_files(fsio, main_db, files).await
+    bake_cover_art_by_media_files(fsio, main_db, &files).await
 }
 
 pub fn extract_cover_art_by_file_id(
@@ -309,29 +400,23 @@ where
                 let path = root.join(&file.directory).join(&file.file_name);
                 let expected = file_reference(&file);
                 let inspected = task::spawn_blocking(move || {
-                    let before = if expected.is_some() {
-                        file_version_snapshot(&fs, &path)
-                    } else {
-                        None
-                    };
-                    if let Some(expected) = &expected
-                        && hash_file(&fs, &path).ok().as_ref() != Some(expected)
-                    {
-                        return None;
-                    }
-                    let art = cover_art::extract_cover_art_binary_checked(&fs, Some(&root), &path);
                     if let Some(expected) = &expected {
-                        // The pre-extraction hash already proved the body matches the
-                        // indexed digest. An unchanged size and modification time across
-                        // the extraction means no new version landed, so a second full
-                        // read is only needed when that cheap proof is unavailable.
-                        let unchanged =
-                            before.is_some() && file_version_snapshot(&fs, &path) == before;
-                        if !unchanged && hash_file(&fs, &path).ok().as_ref() != Some(expected) {
-                            return None;
-                        }
+                        run_with_verified_content(&fs, &path, expected, || {
+                            Ok(cover_art::extract_cover_art_binary_checked(
+                                &fs,
+                                Some(&root),
+                                &path,
+                            ))
+                        })
+                        .ok()
+                        .flatten()
+                    } else {
+                        Some(cover_art::extract_cover_art_binary_checked(
+                            &fs,
+                            Some(&root),
+                            &path,
+                        ))
                     }
-                    Some(art)
                 })
                 .await?;
                 Ok::<_, anyhow::Error>((file, inspected))
@@ -612,16 +697,6 @@ fn file_reference(file: &media_files::Model) -> Option<BlobRef> {
     })
 }
 
-/// Cheap (size, modification time) identity of a file, used to detect a new
-/// version landing during artwork inspection without re-reading the body.
-/// `None` when the backend cannot report both, so the caller falls back to a
-/// full re-hash rather than trusting an incomplete proof.
-fn file_version_snapshot(fsio: &FsIo, path: &Path) -> Option<(u64, u64)> {
-    let node = fsio.canonicalize(path).ok()?;
-    let modified = fsio.modified_time(path).ok()?;
-    Some((node.size, modified))
-}
-
 fn artwork_inspection_is_current(file: &media_files::Model) -> bool {
     inspection_timestamp_is_current(&file.last_modified, file.cover_art_checked_at.as_deref())
 }
@@ -759,19 +834,34 @@ pub async fn get_primary_color_by_cover_art_id(
     main_db: &DatabaseConnection,
     cover_art_id: i32,
 ) -> Result<i32> {
-    // Step 1: Retrieve the cover art record from the database
-    let cover_art = media_cover_art::Entity::find_by_id(cover_art_id)
+    // Step 1: Retrieve only the primary color column without fetching the artwork BLOB.
+    let (_, primary_color): (i32, Option<i32>) = media_cover_art::Entity::find_by_id(cover_art_id)
+        .select_only()
+        .columns([
+            media_cover_art::Column::Id,
+            media_cover_art::Column::PrimaryColor,
+        ])
+        .into_tuple()
         .one(main_db)
         .await?
         .ok_or(ExpectedError::NotFound { what: "cover art" })?;
 
-    // Step 2: Check if the primary color is null
-    if let Some(primary_color) = cover_art.primary_color {
+    // Step 2: Return cached primary color when present.
+    if let Some(primary_color) = primary_color {
         return Ok(primary_color);
     }
 
+    // Step 3: Fallback to fetching the binary BLOB only when primary color is missing.
+    let binary: Vec<u8> = media_cover_art::Entity::find_by_id(cover_art_id)
+        .select_only()
+        .column(media_cover_art::Column::Binary)
+        .into_tuple()
+        .one(main_db)
+        .await?
+        .ok_or(ExpectedError::NotFound { what: "cover art" })?;
+
     // Reads may compute a missing value but do not author a source change.
-    get_primary_color(&cover_art.binary).ok_or_else(|| anyhow::anyhow!("No primary color found"))
+    get_primary_color(&binary).ok_or_else(|| anyhow::anyhow!("No primary color found"))
 }
 
 #[cfg(test)]
@@ -934,46 +1024,75 @@ async fn attach_verified_body_on(
     primary_color: Option<i32>,
 ) -> Result<i32> {
     use crate::entities::media_cover_art;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
-    let rows = media_cover_art::Entity::find()
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
+    type ArtworkMetaRow = (i32, Option<i32>, bool, Option<String>, Option<i64>);
+    let rows: Vec<ArtworkMetaRow> = media_cover_art::Entity::find()
+        .select_only()
+        .columns([
+            media_cover_art::Column::Id,
+            media_cover_art::Column::PrimaryColor,
+            media_cover_art::Column::LocalAvailable,
+            media_cover_art::Column::ContentHash,
+            media_cover_art::Column::ContentSize,
+        ])
         .filter(media_cover_art::Column::SourceUuid.eq(id.to_string()))
+        .into_tuple()
         .all(tx)
         .await?;
     ensure!(rows.len() <= 1, "duplicate artwork identity");
-    if let Some(row) = rows.into_iter().next() {
-        if row.binary != body {
+    if let Some((row_id, row_primary_color, local_available, content_hash, content_size)) =
+        rows.into_iter().next()
+    {
+        if local_available
+            && content_hash.as_deref() == Some(digest)
+            && content_size == Some(size as i64)
+        {
+            if row_primary_color != primary_color {
+                use sea_orm::sea_query::Expr;
+                media_cover_art::Entity::update_many()
+                    .col_expr(
+                        media_cover_art::Column::PrimaryColor,
+                        Expr::value(primary_color),
+                    )
+                    .filter(media_cover_art::Column::Id.eq(row_id))
+                    .exec(tx)
+                    .await?;
+            }
+            return Ok(row_id);
+        }
+        let existing_binary: Option<Vec<u8>> = media_cover_art::Entity::find_by_id(row_id)
+            .select_only()
+            .column(media_cover_art::Column::Binary)
+            .into_tuple()
+            .one(tx)
+            .await?;
+        let row_binary = existing_binary.unwrap_or_default();
+        if row_binary != body {
             ensure!(
-                verify_body(id, digest, size, &row.binary).is_err(),
+                verify_body(id, digest, size, &row_binary).is_err(),
                 "artwork identity collision"
             );
         }
-        if row.binary != body
-            || row.primary_color != primary_color
-            || !row.local_available
-            || row.content_hash.as_deref() != Some(digest)
-            || row.content_size != Some(size as i64)
-        {
-            use sea_orm::sea_query::Expr;
-            media_cover_art::Entity::update_many()
-                .col_expr(media_cover_art::Column::Binary, Expr::value(body))
-                .col_expr(
-                    media_cover_art::Column::ContentHash,
-                    Expr::value(Some(digest.to_owned())),
-                )
-                .col_expr(
-                    media_cover_art::Column::ContentSize,
-                    Expr::value(Some(size as i64)),
-                )
-                .col_expr(media_cover_art::Column::LocalAvailable, Expr::value(true))
-                .col_expr(
-                    media_cover_art::Column::PrimaryColor,
-                    Expr::value(primary_color),
-                )
-                .filter(media_cover_art::Column::Id.eq(row.id))
-                .exec(tx)
-                .await?;
-        }
-        return Ok(row.id);
+        use sea_orm::sea_query::Expr;
+        media_cover_art::Entity::update_many()
+            .col_expr(media_cover_art::Column::Binary, Expr::value(body))
+            .col_expr(
+                media_cover_art::Column::ContentHash,
+                Expr::value(Some(digest.to_owned())),
+            )
+            .col_expr(
+                media_cover_art::Column::ContentSize,
+                Expr::value(Some(size as i64)),
+            )
+            .col_expr(media_cover_art::Column::LocalAvailable, Expr::value(true))
+            .col_expr(
+                media_cover_art::Column::PrimaryColor,
+                Expr::value(primary_color),
+            )
+            .filter(media_cover_art::Column::Id.eq(row_id))
+            .exec(tx)
+            .await?;
+        return Ok(row_id);
     }
     Ok(
         media_cover_art::Entity::insert(media_cover_art::ActiveModel {
@@ -1754,4 +1873,87 @@ pub async fn fetch_missing(
     }
 
     Ok((total_attached, total_pending))
+}
+
+#[cfg(test)]
+mod bake_cache_tests {
+    use super::*;
+    use crate::connection::initialize_db;
+    use sea_orm::{ActiveModelTrait, Database, Set};
+
+    #[tokio::test]
+    async fn bake_cover_art_cache_hit_skips_blob_read_and_hash() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        initialize_db(&db, "cover-art-bake-cache-test").await?;
+        let fsio = FsIo::new();
+
+        // Unique payload per test run so concurrent runs do not collide in COVER_TEMP_DIR.
+        let body = format!("cover-art-cache-hit-test-{}", Uuid::new_v4()).into_bytes();
+        let digest = blake3::hash(&body).to_hex().to_string();
+        let source_uuid = catalog_identity::artwork(&digest).to_string();
+        let expected_path = COVER_TEMP_DIR.join(&digest);
+        let _ = fs::remove_file(&expected_path);
+
+        let inserted = media_cover_art::ActiveModel {
+            id: ActiveValue::NotSet,
+            file_hash: Set(format!("file-hash-{digest}")),
+            binary: Set(body.clone()),
+            primary_color: Set(Some(0x112233)),
+            content_hash: Set(Some(digest.clone())),
+            content_size: Set(Some(body.len() as i64)),
+            local_available: Set(true),
+            source_uuid: Set(source_uuid.clone()),
+        }
+        .insert(&db)
+        .await?;
+
+        // First call is a cache miss: fetches binary, verifies BLAKE3, and writes file.
+        let first = bake_cover_art_by_cover_art_ids(&fsio, &db, vec![inserted.id]).await?;
+        let expected_str = expected_path.to_string_lossy().to_string();
+        assert_eq!(first.get(&inserted.id), Some(&expected_str));
+        assert_eq!(fs::read(&expected_path)?, body);
+
+        // Corrupt the DB binary column while leaving lightweight metadata intact.
+        // If the cache-hit path loaded binary and re-hashed it, verification would fail
+        // and the row would be omitted.
+        let mut active: media_cover_art::ActiveModel = inserted.clone().into();
+        active.binary = Set(Vec::new());
+        active.update(&db).await?;
+
+        let by_ids_hit = bake_cover_art_by_cover_art_ids(&fsio, &db, vec![inserted.id]).await?;
+        assert_eq!(by_ids_hit.get(&inserted.id), Some(&expected_str));
+
+        let dummy_file = media_files::Model {
+            id: 42,
+            file_name: "track.flac".to_owned(),
+            directory: "album".to_owned(),
+            extension: "flac".to_owned(),
+            file_hash: "dummy".to_owned(),
+            last_modified: "0".to_owned(),
+            change_token: None,
+            cover_art_uuid: Some(source_uuid.clone()),
+            cover_art_checked_at: None,
+            sample_rate: 44100,
+            duration: sea_orm::prelude::Decimal::from(120),
+            local_available: true,
+            content_hash: None,
+            content_size: None,
+            source_uuid: "track-uuid-42".to_owned(),
+        };
+        let by_files_hit = bake_cover_art_by_media_files(&fsio, &db, &[dummy_file]).await?;
+        assert_eq!(by_files_hit.get(&42), Some(&expected_str));
+
+        // Removing the cached file triggers a cache miss; restoring binary re-bakes it.
+        fs::remove_file(&expected_path)?;
+        let mut restore: media_cover_art::ActiveModel = inserted.clone().into();
+        restore.binary = Set(body.clone());
+        restore.update(&db).await?;
+
+        let rebaked = bake_cover_art_by_cover_art_ids(&fsio, &db, vec![inserted.id]).await?;
+        assert_eq!(rebaked.get(&inserted.id), Some(&expected_str));
+        assert_eq!(fs::read(&expected_path)?, body);
+
+        let _ = fs::remove_file(&expected_path);
+        Ok(())
+    }
 }

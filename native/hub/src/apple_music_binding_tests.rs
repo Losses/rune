@@ -39,7 +39,7 @@ struct Counted(Mutex<Vec<String>>);
 
 impl Broadcaster for Counted {
     fn broadcast(&self, signal: &dyn RinfRustSignal) {
-        self.0.lock().unwrap().push(signal.name());
+        self.0.lock().unwrap().push(signal.name().to_owned());
     }
 }
 

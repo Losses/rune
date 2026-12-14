@@ -7,20 +7,20 @@ import 'package:material_symbols_icons/symbols.dart';
 import '../../utils/apple_music_sign_in.dart';
 import '../../utils/apple_music_sync_messages.dart';
 import '../../utils/device_sign_in.dart';
+import '../../utils/dialogs/add_library/add_library_guide.dart';
 import '../../utils/dialogs/device_sign_in/device_sign_in_dialog.dart';
 import '../../utils/dialogs/failed_to_initialize_library.dart';
 import '../../utils/library_sign_in.dart';
 import '../../utils/l10n.dart';
-import '../../utils/settings_page_padding.dart';
-import '../../utils/settings_body_padding.dart';
 import '../../utils/router/navigation.dart';
 import '../../widgets/library_task_button.dart';
-import '../../widgets/settings/settings_button.dart';
+import '../../widgets/settings/settings_action_block.dart';
 import '../../widgets/settings/settings_box_toggle.dart';
+import '../../widgets/settings/settings_group.dart';
+import '../../widgets/settings/settings_scroll_view.dart';
 import '../../widgets/settings/settings_tile_title.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
-import '../../screens/settings_library/widgets/add_library_setting_button.dart';
 import '../../providers/library_registry.dart';
 import '../../providers/library_manager.dart';
 import '../../providers/broadcast.dart';
@@ -333,350 +333,340 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
       listen: false,
     );
 
+    final s = S.of(context);
+    final aliases = {
+      for (final user in Provider.of<BroadcastProvider>(context).users)
+        if (user.status == ClientStatus.approved)
+          user.fingerprint: user.alias,
+    };
+
+    final libraryItems = <Widget>[
+      for (final record in allRecords)
+        _buildValidLibraryItem(
+          context: context,
+          registry: registry,
+          libraryManager: libraryManager,
+          record: record,
+          aliases: aliases,
+        ),
+      for (final record in invalidRecords)
+        _buildInvalidLibraryItem(
+          context: context,
+          registry: registry,
+          record: record,
+        ),
+    ];
+
     return PageContentFrame(
       builder: (context) => UnavailablePageOnBand(
-        child: SettingsPagePadding(
-          child: SingleChildScrollView(
-            padding: getScrollContainerPadding(context),
-            child: SettingsBodyPadding(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const AddLibrarySettingButton(
-                    tryClose: true,
-                    navigateIfFailed: true,
-                  ),
-                  SettingsButton(
-                    icon: Symbols.refresh,
-                    title: S.of(context).factoryReset,
-                    subtitle: S.of(context).factoryResetSubtitle,
-                    onPressed: () async {
-                      final result = await showResetLibraryDialog(context);
+        child: SettingsScrollView(
+          children: [
+            SettingsGroup(
+              title: s.library,
+              children: [
+                SettingsActionBlock(
+                  title: s.addLibrary,
+                  subtitle: s.addLibrarySubtitle,
+                  buttonLabel: s.addLibrary,
+                  onPressed: () =>
+                      showAddLibraryGuide(context, navigateIfFailed: true),
+                ),
+                SettingsActionBlock(
+                  title: s.factoryReset,
+                  subtitle: s.factoryResetSubtitle,
+                  buttonLabel: s.resetLibrary,
+                  onPressed: () async {
+                    final result = await showResetLibraryDialog(context);
 
+                    if (!context.mounted) return;
+                    if (result != true) return;
+
+                    try {
+                      await widget.onResetOnlineLyrics();
+                    } catch (error) {
                       if (!context.mounted) return;
-                      if (result != true) return;
+                      await showErrorDialog(
+                        context: context,
+                        title: S.of(context).onlineLyrics,
+                        errorMessage: requestErrorText(S.of(context), error),
+                      );
+                      return;
+                    }
+                    for (final record in registry.records.toList()) {
+                      await registry.remove(
+                        record.recordId,
+                        deleteDeviceData: true,
+                      );
+                    }
+                    $$replace("/");
+                  },
+                ),
+                if (syncSettings case final settings?
+                    when allRecords.any((record) => record.shareSync))
+                  SettingsBoxToggle(
+                    title: s.autoShareSync,
+                    subtitle: s.autoShareSyncDescription,
+                    value: settings.autoShareSync,
+                    // Two saves in flight could finish out of order and
+                    // leave the earlier value shown.
+                    onChanged: savingAutoShareSync ? null : _setAutoShareSync,
+                  ),
+              ],
+            ),
+            if (libraryItems.isNotEmpty)
+              SettingsGroup(
+                title: s.deviceLibraries,
+                children: libraryItems,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 
+  Widget _buildInvalidLibraryItem({
+    required BuildContext context,
+    required LibraryRegistryProvider registry,
+    required InvalidLibraryRecordSummary record,
+  }) {
+    final isSelected = record.recordId == selectedItem;
+    final icon = switch (record.kind) {
+      LibraryRecordKindSummaryLocal() => Symbols.folder,
+      LibraryRecordKindSummaryReplica() => Symbols.cloud_sync,
+      LibraryRecordKindSummaryRemoteControl() => Symbols.devices,
+      LibraryRecordKindSummarySubsonic() => Symbols.folder,
+      _ => Symbols.folder,
+    };
+    return ListTile.selectable(
+      title: SettingsTileTitle(
+        icon: icon,
+        badgeContent: Icon(
+          Symbols.block,
+          size: 12,
+          color: Colors.white,
+        ),
+        badgeColor: Colors.red,
+        title: record.alias,
+        subtitle: S.of(context).invalidLibrarySettingsSubtitle,
+        showActions: isSelected,
+        actionsBuilder: (context) => Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          children: [
+            Button(
+              onPressed: () async {
+                try {
+                  await registry.remove(record.recordId);
+                } catch (error) {
+                  if (!context.mounted) return;
+                  await showErrorDialog(
+                    context: context,
+                    title: S.of(context).unknownError,
+                    errorMessage: libraryFailureMessage(
+                      S.of(context),
+                      error,
+                    ),
+                  );
+                }
+              },
+              child: Text(S.of(context).removeLibrary),
+            ),
+          ],
+        ),
+      ),
+      selected: isSelected,
+      onSelectionChange: (selected) => setState(
+        () => selectedItem = selected ? record.recordId : '',
+      ),
+    );
+  }
+
+  Widget _buildValidLibraryItem({
+    required BuildContext context,
+    required LibraryRegistryProvider registry,
+    required LibraryManagerProvider libraryManager,
+    required LibraryRecordSummary record,
+    required Map<String, String> aliases,
+  }) {
+    final itemPath = switch (record.kind) {
+      LibraryRecordKindSummaryLocal(:final path) => path,
+      _ => '',
+    };
+    final row = switch (record.kind) {
+      // A Subsonic library keeps no catalog on this
+      // device, so no local library belongs to its row.
+      LibraryRecordKindSummarySubsonic(:final endpoint) =>
+        LibraryRowState(null, endpoint),
+      // A WebDAV or S3 library has no folder on this
+      // device, so its local library cannot be found by
+      // path.
+      LibraryRecordKindSummaryOpenDal(:final endpoint) =>
+        LibraryRowState(null, endpoint),
+      // An Apple Music library keeps no catalog on this
+      // device either. Its row says where it plays.
+      LibraryRecordKindSummaryAppleMusic() => LibraryRowState(
+        null,
+        appleMusicSubtitleText(S.of(context)),
+      ),
+      LibraryRecordKindSummaryRunePeerService(
+        :final ownerAlias,
+        :final ownerFingerprint,
+      ) =>
+        LibraryRowState(
+          null,
+          ownerAlias ??
+              aliases[ownerFingerprint] ??
+              S.of(context).runeDevice,
+        ),
+      _ => libraryRowState(
+        itemPath,
+        registeredLibraries,
+        aliases,
+        S.of(context).libraryFromDevice,
+        S.of(context).readOnly,
+        describePath: (path) => describeLibraryPath(S.of(context), path),
+      ),
+    };
+    final owner = row.library?.ownerFingerprint;
+    final shared = owner != null && owner.isNotEmpty;
+    final isCurrentLibrary = record.recordId == registry.openRecordId;
+    final isSelectedLibrary = record.recordId == selectedItem;
+
+    final scanProgress = libraryManager.getScanTaskProgress(record.recordId);
+    final analyzeProgress = libraryManager.getAnalyzeTaskProgress(
+      record.recordId,
+    );
+
+    final scanWorking = scanProgress?.status == TaskStatus.working;
+    final analyzeWorking = analyzeProgress?.status == TaskStatus.working;
+
+    final initializing =
+        (scanProgress?.initialize ?? false) ||
+        (analyzeProgress?.isInitializeTask ?? false);
+
+    final fileName = switch (record.kind) {
+      LibraryRecordKindSummaryReplica() ||
+      LibraryRecordKindSummarySubsonic() ||
+      LibraryRecordKindSummaryOpenDal() ||
+      LibraryRecordKindSummaryAppleMusic() ||
+      LibraryRecordKindSummaryRunePeerService() => record.alias,
+      _ => localFolderName(itemPath),
+    };
+
+    void Function()? whileWorking(void Function() x) {
+      return isCurrentLibrary ||
+              (initializing && (scanWorking || analyzeWorking))
+          ? null
+          : x;
+    }
+
+    final subtitle = row.subtitle;
+
+    return ListTile.selectable(
+      title: SettingsTileTitle(
+        icon: switch (record.kind) {
+          LibraryRecordKindSummarySubsonic() ||
+          LibraryRecordKindSummaryAppleMusic() ||
+          LibraryRecordKindSummaryRunePeerService() => Symbols.music_note,
+          LibraryRecordKindSummaryOpenDal() => Symbols.cloud,
+          _ when shared => Symbols.cloud_sync,
+          _ => Symbols.folder,
+        },
+        title: shared ? row.library!.alias : fileName,
+        subtitle: subtitle,
+        showActions: isSelectedLibrary,
+        actionsBuilder: (context) => Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          children: [
+            Button(
+              onPressed: whileWorking(() async {
+                try {
+                  // A sign-in the user was told about
+                  // and closed leaves them here.
+                  if (!await openLibraryWithSignIn(
+                    context,
+                    registry,
+                    record.recordId,
+                  )) {
+                    return;
+                  }
+                } catch (error) {
+                  if (!context.mounted) return;
+                  await showFailedToInitializeLibrary(
+                    context,
+                    libraryFailureMessage(S.of(context), error),
+                  );
+                  $$replace('/');
+                  return;
+                }
+
+                if (!context.mounted) return;
+                $push('/library');
+              }),
+              child: Text(S.of(context).switchTo),
+            ),
+            Button(
+              onPressed: (initializing && (scanWorking || analyzeWorking))
+                  ? null
+                  : () async {
+                      // Removing the open library closes it, so leave the
+                      // library pages as Factory Reset does.
+                      final wasOpen = isCurrentLibrary;
                       try {
-                        await widget.onResetOnlineLyrics();
+                        await registry.remove(record.recordId);
+                        if (wasOpen) $$replace("/");
                       } catch (error) {
                         if (!context.mounted) return;
                         await showErrorDialog(
                           context: context,
-                          title: S.of(context).onlineLyrics,
-                          errorMessage: requestErrorText(S.of(context), error),
-                        );
-                        return;
-                      }
-                      for (final record in registry.records.toList()) {
-                        await registry.remove(
-                          record.recordId,
-                          deleteDeviceData: true,
+                          title: S.of(context).unknownError,
+                          errorMessage: libraryFailureMessage(
+                            S.of(context),
+                            error,
+                          ),
                         );
                       }
-                      $$replace("/");
                     },
-                  ),
-                  if (syncSettings case final settings?
-                      when allRecords.any((record) => record.shareSync))
-                    SettingsBoxToggle(
-                      title: S.of(context).autoShareSync,
-                      subtitle: S.of(context).autoShareSyncDescription,
-                      value: settings.autoShareSync,
-                      // Two saves in flight could finish out of order and
-                      // leave the earlier value shown.
-                      onChanged: savingAutoShareSync ? null : _setAutoShareSync,
-                    ),
-                  const SizedBox(height: 2),
-                  SizedBox(
-                    width: double.maxFinite,
-                    child: ListView.builder(
-                      shrinkWrap: true,
-                      itemCount: allRecords.length + invalidRecords.length,
-                      itemBuilder: (context, index) {
-                        if (index >= allRecords.length) {
-                          final record =
-                              invalidRecords[index - allRecords.length];
-                          final isSelected = record.recordId == selectedItem;
-                          final icon = switch (record.kind) {
-                            LibraryRecordKindSummaryLocal() => Symbols.folder,
-                            LibraryRecordKindSummaryReplica() =>
-                              Symbols.cloud_sync,
-                            LibraryRecordKindSummaryRemoteControl() =>
-                              Symbols.devices,
-                            LibraryRecordKindSummarySubsonic() =>
-                              Symbols.folder,
-                            _ => Symbols.folder,
-                          };
-                          return ListTile.selectable(
-                            title: SettingsTileTitle(
-                              icon: icon,
-                              badgeContent: Icon(
-                                Symbols.block,
-                                size: 12,
-                                color: Colors.white,
-                              ),
-                              badgeColor: Colors.red,
-                              title: record.alias,
-                              subtitle: S
-                                  .of(context)
-                                  .invalidLibrarySettingsSubtitle,
-                              showActions: isSelected,
-                              actionsBuilder: (context) => Wrap(
-                                spacing: 12,
-                                runSpacing: 8,
-                                children: [
-                                  Button(
-                                    onPressed: () async {
-                                      try {
-                                        await registry.remove(record.recordId);
-                                      } catch (error) {
-                                        if (!context.mounted) return;
-                                        await showErrorDialog(
-                                          context: context,
-                                          title: S.of(context).unknownError,
-                                          errorMessage: libraryFailureMessage(
-                                            S.of(context),
-                                            error,
-                                          ),
-                                        );
-                                      }
-                                    },
-                                    child: Text(S.of(context).removeLibrary),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            onSelectionChange: (selected) => setState(
-                              () => selectedItem = selected
-                                  ? record.recordId
-                                  : '',
-                            ),
-                          );
-                        }
-                        final record = allRecords[index];
-                        final itemPath = switch (record.kind) {
-                          LibraryRecordKindSummaryLocal(:final path) => path,
-                          _ => '',
-                        };
-                        final aliases = {
-                          for (final user in Provider.of<BroadcastProvider>(
-                            context,
-                          ).users)
-                            if (user.status == ClientStatus.approved)
-                              user.fingerprint: user.alias,
-                        };
-                        final row = switch (record.kind) {
-                          // A Subsonic library keeps no catalog on this
-                          // device, so no local library belongs to its row.
-                          LibraryRecordKindSummarySubsonic(:final endpoint) =>
-                            LibraryRowState(null, endpoint),
-                          // A WebDAV or S3 library has no folder on this
-                          // device, so its local library cannot be found by
-                          // path.
-                          LibraryRecordKindSummaryOpenDal(:final endpoint) =>
-                            LibraryRowState(null, endpoint),
-                          // An Apple Music library keeps no catalog on this
-                          // device either. Its row says where it plays.
-                          LibraryRecordKindSummaryAppleMusic() =>
-                            LibraryRowState(
-                              null,
-                              appleMusicSubtitleText(S.of(context)),
-                            ),
-                          LibraryRecordKindSummaryRunePeerService(
-                            :final ownerAlias,
-                            :final ownerFingerprint,
-                          ) =>
-                            LibraryRowState(
-                              null,
-                              ownerAlias ??
-                                  aliases[ownerFingerprint] ??
-                                  S.of(context).runeDevice,
-                            ),
-                          _ => libraryRowState(
-                            itemPath,
-                            registeredLibraries,
-                            aliases,
-                            S.of(context).libraryFromDevice,
-                            S.of(context).readOnly,
-                            describePath: (path) =>
-                                describeLibraryPath(S.of(context), path),
-                          ),
-                        };
-                        final owner = row.library?.ownerFingerprint;
-                        final shared = owner != null && owner.isNotEmpty;
-                        final isCurrentLibrary =
-                            record.recordId == registry.openRecordId;
-                        final isSelectedLibrary =
-                            record.recordId == selectedItem;
-
-                        final scanProgress = libraryManager.getScanTaskProgress(
-                          record.recordId,
-                        );
-                        final analyzeProgress = libraryManager
-                            .getAnalyzeTaskProgress(record.recordId);
-
-                        final scanWorking =
-                            scanProgress?.status == TaskStatus.working;
-                        final analyzeWorking =
-                            analyzeProgress?.status == TaskStatus.working;
-
-                        final initializing =
-                            (scanProgress?.initialize ?? false) ||
-                            (analyzeProgress?.isInitializeTask ?? false);
-
-                        String fileName = switch (record.kind) {
-                          LibraryRecordKindSummaryReplica() ||
-                          LibraryRecordKindSummarySubsonic() ||
-                          LibraryRecordKindSummaryOpenDal() ||
-                          LibraryRecordKindSummaryAppleMusic() ||
-                          LibraryRecordKindSummaryRunePeerService() =>
-                            record.alias,
-                          _ => localFolderName(itemPath),
-                        };
-
-                        void Function()? whileWorking(void Function() x) {
-                          return isCurrentLibrary ||
-                                  (initializing &&
-                                      (scanWorking || analyzeWorking))
-                              ? null
-                              : x;
-                        }
-
-                        final subtitle = row.subtitle;
-
-                        return ListTile.selectable(
-                          title: SettingsTileTitle(
-                            icon: switch (record.kind) {
-                              LibraryRecordKindSummarySubsonic() ||
-                              LibraryRecordKindSummaryAppleMusic() ||
-                              LibraryRecordKindSummaryRunePeerService() =>
-                                Symbols.music_note,
-                              LibraryRecordKindSummaryOpenDal() =>
-                                Symbols.cloud,
-                              _ when shared => Symbols.cloud_sync,
-                              _ => Symbols.folder,
-                            },
-                            title: shared ? row.library!.alias : fileName,
-                            subtitle: subtitle,
-                            showActions: isSelectedLibrary,
-                            actionsBuilder: (context) => Wrap(
-                              spacing: 12,
-                              runSpacing: 8,
-                              children: [
-                                Button(
-                                  onPressed: whileWorking(() async {
-                                    try {
-                                      // A sign-in the user was told about
-                                      // and closed leaves them here.
-                                      if (!await openLibraryWithSignIn(
-                                        context,
-                                        registry,
-                                        record.recordId,
-                                      )) {
-                                        return;
-                                      }
-                                    } catch (error) {
-                                      if (!context.mounted) return;
-                                      await showFailedToInitializeLibrary(
-                                        context,
-                                        libraryFailureMessage(
-                                          S.of(context),
-                                          error,
-                                        ),
-                                      );
-                                      $$replace('/');
-                                      return;
-                                    }
-
-                                    if (!context.mounted) return;
-                                    $push('/library');
-                                  }),
-                                  child: Text(S.of(context).switchTo),
-                                ),
-                                Button(
-                                  onPressed:
-                                      (initializing &&
-                                          (scanWorking || analyzeWorking))
-                                      ? null
-                                      : () async {
-                                          // Removing the open library closes it, so leave the
-                                          // library pages as Factory Reset does.
-                                          final wasOpen = isCurrentLibrary;
-                                          try {
-                                            await registry.remove(
-                                              record.recordId,
-                                            );
-                                            if (wasOpen) $$replace("/");
-                                          } catch (error) {
-                                            if (!context.mounted) return;
-                                            await showErrorDialog(
-                                              context: context,
-                                              title: S.of(context).unknownError,
-                                              errorMessage:
-                                                  libraryFailureMessage(
-                                                    S.of(context),
-                                                    error,
-                                                  ),
-                                            );
-                                          }
-                                        },
-                                  child: Text(S.of(context).removeLibrary),
-                                ),
-                                if (record.kind
-                                    case LibraryRecordKindSummaryReplica(
-                                      :final libraryId,
-                                    ))
-                                  PeerSyncButton(libraryId: libraryId),
-                                if (record case LibraryRecordSummary(
-                                  shareSync: true,
-                                  kind: LibraryRecordKindSummaryOpenDal(
-                                    :final libraryId,
-                                  ),
-                                ))
-                                  ShareSyncButton(
-                                    libraryId: libraryId,
-                                    onPressed: () =>
-                                        _syncShareLibrary(libraryId),
-                                  ),
-                                if (record.kind
-                                    is LibraryRecordKindSummaryAppleMusic) ...[
-                                  AppleMusicSyncButton(
-                                    libraryId: record.recordId,
-                                    onPressed: () =>
-                                        _syncAppleMusicLibrary(record.recordId),
-                                  ),
-                                  AppleMusicSyncMixesToggle(
-                                    libraryId: record.recordId,
-                                    recorded: record.syncMixes,
-                                    onChanged: (enabled) =>
-                                        _setAppleMusicSyncMixes(
-                                          record.recordId,
-                                          enabled,
-                                          record.syncMixes,
-                                        ),
-                                  ),
-                                ],
-                                if (isCurrentLibrary) ...[
-                                  const ScanLibraryButton(),
-                                  const AnalyzeLibraryButton(),
-                                  const DeduplicateLibraryButton(),
-                                ],
-                              ],
-                            ),
-                          ),
-                          selected: isSelectedLibrary,
-                          onSelectionChange: (v) =>
-                              setState(() => selectedItem = record.recordId),
-                        );
-                      },
-                    ),
-                  ),
-                ],
-              ),
+              child: Text(S.of(context).removeLibrary),
             ),
-          ),
+            if (record.kind case LibraryRecordKindSummaryReplica(
+              :final libraryId,
+            ))
+              PeerSyncButton(libraryId: libraryId),
+            if (record case LibraryRecordSummary(
+              shareSync: true,
+              kind: LibraryRecordKindSummaryOpenDal(:final libraryId),
+            ))
+              ShareSyncButton(
+                libraryId: libraryId,
+                onPressed: () => _syncShareLibrary(libraryId),
+              ),
+            if (record.kind is LibraryRecordKindSummaryAppleMusic) ...[
+              AppleMusicSyncButton(
+                libraryId: record.recordId,
+                onPressed: () => _syncAppleMusicLibrary(record.recordId),
+              ),
+              AppleMusicSyncMixesToggle(
+                libraryId: record.recordId,
+                recorded: record.syncMixes,
+                onChanged: (enabled) => _setAppleMusicSyncMixes(
+                  record.recordId,
+                  enabled,
+                  record.syncMixes,
+                ),
+              ),
+            ],
+            if (isCurrentLibrary) ...[
+              const ScanLibraryButton(),
+              const AnalyzeLibraryButton(),
+              const DeduplicateLibraryButton(),
+            ],
+          ],
         ),
       ),
+      selected: isSelectedLibrary,
+      onSelectionChange: (v) => setState(() => selectedItem = record.recordId),
     );
   }
 }

@@ -162,7 +162,8 @@ where
         + Signal<Response = <R as TypedRequest>::Response, Params = <R as ParamsExtractor>::Params>
         + ParamsExtractor
         + DartSignal
-        + Serialize,
+        + Serialize
+        + Clone,
     <R as TypedRequest>::Response: DeserializeOwned,
 {
     // A player change chooses the new player before it ends the local player's tenure, so

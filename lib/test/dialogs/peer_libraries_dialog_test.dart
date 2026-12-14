@@ -39,7 +39,10 @@ void main() {
       await tester.tap(find.text('Add'));
       await tester.pumpAndSettle();
       expect(find.byType(ContentDialog), findsNWidgets(2));
-      expect(find.text('The request is invalid.'), findsOneWidget);
+      expect(
+        find.text('The request is invalid.: Invalid library id'),
+        findsOneWidget,
+      );
     },
   );
 
@@ -71,7 +74,7 @@ void main() {
 
       await tester.tap(find.text('Unshared Music'));
       await tester.pumpAndSettle();
-      expect(find.text('Not Shared'), findsOneWidget);
+      expect(find.text('Not shared'), findsOneWidget);
 
       final addButton = find.widgetWithText(Button, 'Add');
       expect(tester.widget<Button>(addButton).onPressed, isNull);

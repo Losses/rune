@@ -230,7 +230,7 @@ Future<T?>? $$replace<T extends Object?>(
 }) {
   final navigation = $$state();
 
-  $history.reset();
-  $router.update("/library", null);
-  return navigation.pushReplacementNamed(routeName);
+  $history.reset(routeName);
+  $router.update(routeName, arguments);
+  return navigation.pushReplacementNamed(routeName, arguments: arguments);
 }

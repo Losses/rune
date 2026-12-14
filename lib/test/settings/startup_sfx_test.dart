@@ -1,8 +1,8 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/screens/settings_laboratory/widgets/settings/branding_animation_settings.dart';
-import 'package:rune/screens/settings_laboratory/widgets/settings_combo_box.dart';
 import 'package:rune/widgets/banding_animation/branding_animation.dart';
+import 'package:rune/widgets/settings/settings_box_combo_box.dart';
 
 void main() {
   for (final platform in TargetPlatform.values) {
@@ -25,8 +25,8 @@ void main() {
             home: ScaffoldPage(content: BrandingAnimationSettings()),
           ),
         );
-        final setting = tester.widget<SettingsComboBox<String>>(
-          find.byType(SettingsComboBox<String>),
+        final setting = tester.widget<SettingsBoxComboBox<String>>(
+          find.byType(SettingsBoxComboBox<String>),
         );
         expect(setting.value, iOS ? 'mute' : 'tech');
         expect(startUpSfxAsset(setting.value), startUpSfxAsset(null));

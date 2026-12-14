@@ -70,54 +70,74 @@ fn probe_format(
     }
 }
 
-/// Scans the Ogg page headers to tell an ordinary single-stream Ogg from a chained one.
-/// Symphonia 0.5.5 does not expose the physical-stream count. A BOS page after the first non-BOS
-/// page starts another physical stream; all BOS pages of a multiplexed single stream come first.
-fn detect_ogg_layout(mss: &mut MediaSourceStream) -> Result<bool> {
-    mss.seek(SeekFrom::Start(0))?;
-    let mut is_ogg = false;
-    let mut saw_bos = false;
-    let mut saw_non_bos = false;
-    let mut single_stream = true;
-    loop {
-        let mut header = [0u8; 27];
-        match mss.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => break,
-            Err(_) => {
+/// Controls whether an Ogg container's physical-stream layout may be probed lazily
+/// when an end-bound seek occurs before EOF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OggLayoutMode {
+    /// Assume a chained Ogg layout until EOF confirms the final stream; never scan the source.
+    AssumeChained,
+    /// Defer Ogg page-header scanning until an end-bound seek needs to know whether the
+    /// container is single-stream, then cache the result.
+    LazyProbe,
+}
+
+/// Scans the Ogg page headers of `reader` to tell an ordinary single-stream Ogg from a chained
+/// one, restoring the original stream position before returning. Symphonia 0.5.5 does not expose
+/// the physical-stream count. A BOS page after the first non-BOS page starts another physical
+/// stream; all BOS pages of a multiplexed single stream come first.
+fn detect_ogg_layout_reader<R: Read + Seek>(reader: &mut R) -> bool {
+    let saved_pos = reader.stream_position().ok();
+    let result = (|| -> bool {
+        if reader.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        let mut is_ogg = false;
+        let mut saw_bos = false;
+        let mut saw_non_bos = false;
+        let mut single_stream = true;
+        loop {
+            let mut header = [0u8; 27];
+            match reader.read_exact(&mut header) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => break,
+                Err(_) => {
+                    single_stream = false;
+                    break;
+                }
+            }
+            if &header[0..4] != b"OggS" {
+                single_stream = false;
+                break;
+            }
+            is_ogg = true;
+            let header_type = header[5];
+            let segments = header[26] as usize;
+            let mut table = [0u8; 255];
+            if reader.read_exact(&mut table[..segments]).is_err() {
+                single_stream = false;
+                break;
+            }
+            let data_len: usize = table[..segments].iter().map(|&size| size as usize).sum();
+            if header_type & 0x02 != 0 {
+                if saw_non_bos {
+                    single_stream = false;
+                    break;
+                }
+                saw_bos = true;
+            } else {
+                saw_non_bos = true;
+            }
+            if reader.seek(SeekFrom::Current(data_len as i64)).is_err() {
                 single_stream = false;
                 break;
             }
         }
-        if &header[0..4] != b"OggS" {
-            single_stream = false;
-            break;
-        }
-        is_ogg = true;
-        let header_type = header[5];
-        let segments = header[26] as usize;
-        let mut table = vec![0u8; segments];
-        if mss.read_exact(&mut table).is_err() {
-            single_stream = false;
-            break;
-        }
-        let data_len: usize = table.iter().map(|&size| size as usize).sum();
-        if header_type & 0x02 != 0 {
-            if saw_non_bos {
-                single_stream = false;
-                break;
-            }
-            saw_bos = true;
-        } else {
-            saw_non_bos = true;
-        }
-        if mss.seek(SeekFrom::Current(data_len as i64)).is_err() {
-            single_stream = false;
-            break;
-        }
+        is_ogg && saw_bos && single_stream
+    })();
+    if let Some(pos) = saved_pos {
+        let _ = reader.seek(SeekFrom::Start(pos));
     }
-    mss.seek(SeekFrom::Start(0))?;
-    Ok(is_ogg && saw_bos && single_stream)
+    result
 }
 
 struct SharedSourceMedia<R> {
@@ -207,9 +227,12 @@ pub struct SymphoniaDecoder {
     /// Whether the container is Ogg, where a reset starts a new physical stream whose duration
     /// adds to the file's duration. Other containers may report a changed track list instead.
     is_ogg: bool,
-    /// Whether the Ogg container has one physical stream. Its end is a confirmed file end even
-    /// before the decoder reaches EOF, so an end-bound seek keeps the old clamping behavior.
-    single_ogg: bool,
+    /// Whether the Ogg container has one physical stream, resolved lazily on an end-bound seek
+    /// before EOF. `None` means the layout has not been probed yet.
+    single_ogg: Option<bool>,
+    /// Optional lazy layout probe invoked at most once if an end-bound seek hits an Ogg stream
+    /// boundary before EOF.
+    ogg_layout_probe: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     /// Whether the container has reported ordinary EOF. For Ogg, this confirms that the current
     /// physical stream is the last one, so a seek at its end can be clamped instead of rejected.
     at_end: bool,
@@ -224,17 +247,30 @@ pub struct SymphoniaDecoder {
 }
 
 impl SymphoniaDecoder {
-    pub fn new(mss: MediaSourceStream, _extension: Option<&str>) -> Result<Self> {
+    pub fn new(mss: MediaSourceStream, extension: Option<&str>) -> Result<Self> {
+        Self::new_with_ogg_layout(mss, extension, None)
+    }
+
+    fn new_with_ogg_layout(
+        mss: MediaSourceStream,
+        _extension: Option<&str>,
+        ogg_layout_probe: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<Self> {
         let format_opts = FormatOptions {
             enable_gapless: true,
             ..Default::default()
         };
         let metadata_opts = MetadataOptions::default();
 
-        let mut mss = mss;
-        let single_stream = detect_ogg_layout(&mut mss)?;
         let (mut format, is_ogg) = probe_format(mss, &format_opts, &metadata_opts)?;
-        let single_ogg = is_ogg && single_stream;
+        let (single_ogg, ogg_layout_probe) = if is_ogg {
+            match ogg_layout_probe {
+                Some(probe) => (None, Some(probe)),
+                None => (Some(false), None),
+            }
+        } else {
+            (Some(false), None)
+        };
 
         let track = format
             .tracks()
@@ -296,6 +332,7 @@ impl SymphoniaDecoder {
             stream_index: 0,
             is_ogg,
             single_ogg,
+            ogg_layout_probe,
             at_end: false,
             broken: false,
             buffer,
@@ -318,6 +355,22 @@ impl SymphoniaDecoder {
         let mut buffer = SampleBuffer::<Sample>::new(duration, *spec);
         buffer.copy_interleaved_ref(decoded);
         buffer
+    }
+
+    #[inline]
+    fn fill_buffer(
+        buffer: &mut SampleBuffer<Sample>,
+        spec: &mut SignalSpec,
+        decoded: AudioBufferRef,
+    ) {
+        let new_spec = *decoded.spec();
+        let required_samples = decoded.frames() * new_spec.channels.count();
+        if *spec == new_spec && required_samples <= buffer.capacity() {
+            buffer.copy_interleaved_ref(decoded);
+        } else {
+            *spec = new_spec;
+            *buffer = Self::get_buffer(decoded, spec);
+        }
     }
 
     fn refine_position(&mut self, seek_res: SeekedTo) -> Result<(), source::SeekError> {
@@ -370,8 +423,7 @@ impl SymphoniaDecoder {
         }
 
         let decoded = decoded.map_err(|e| source::SeekError::Other(Arc::new(e)))?;
-        decoded.spec().clone_into(&mut self.spec);
-        self.buffer = Self::get_buffer(decoded, &self.spec);
+        Self::fill_buffer(&mut self.buffer, &mut self.spec, decoded);
         self.current_frame_offset = samples_to_pass as usize * self.channels().get() as usize;
         // Some codecs (e.g. Vorbis) emit an empty first packet after a reset. Mid-track, a seek
         // that stops on it would report success with an empty buffer, which consumers treat as
@@ -389,7 +441,7 @@ impl SymphoniaDecoder {
 
     /// The position within the current physical stream for a file-relative `pos`. A position in
     /// another physical stream is an explicit error: this decoder cannot select that stream.
-    fn seek_position(&self, pos: Duration) -> Result<Duration, source::SeekError> {
+    fn seek_position(&mut self, pos: Duration) -> Result<Duration, source::SeekError> {
         if self.broken {
             return Err(unsupported_seek());
         }
@@ -418,9 +470,24 @@ impl SymphoniaDecoder {
         if pos >= end {
             // For Ogg, the current stream may be followed by another physical stream, so its
             // end is a boundary this decoder cannot resolve until the container has reported
-            // EOF. Once EOF confirms the final stream, clamp a seek at or past its end.
-            if self.is_ogg && !self.single_ogg && !self.at_end {
-                return Err(unresolved_ogg_seek());
+            // EOF or a lazy layout probe confirms a single physical stream.
+            if self.is_ogg && !self.at_end {
+                let is_single = match self.single_ogg {
+                    Some(cached) => cached,
+                    None => {
+                        let probed = self
+                            .ogg_layout_probe
+                            .as_mut()
+                            .map(|probe| probe())
+                            .unwrap_or(false);
+                        self.single_ogg = Some(probed);
+                        self.ogg_layout_probe = None;
+                        probed
+                    }
+                };
+                if !is_single {
+                    return Err(unresolved_ogg_seek());
+                }
             }
             if self.total_duration.map(Duration::from) != Some(end) {
                 return Err(unsupported_seek());
@@ -555,8 +622,7 @@ impl SymphoniaDecoder {
                     if decoded.frames() == 0 {
                         continue;
                     }
-                    decoded.spec().clone_into(&mut self.spec);
-                    self.buffer = Self::get_buffer(decoded, &self.spec);
+                    Self::fill_buffer(&mut self.buffer, &mut self.spec, decoded);
                     self.current_frame_offset = 0;
                     return FillOutcome::Filled;
                 }
@@ -687,8 +753,7 @@ impl Iterator for SymphoniaDecoder {
         self.current_frame_offset += 1;
 
         // Refill eagerly so `current_span_len` never reports `Some(0)` at a
-        // packet boundary, which consumers (e.g. `RuneBuffered`) treat as the
-        // end of the stream.
+        // packet boundary, which downstream consumers treat as end of stream.
         if self.current_frame_offset >= self.buffer.len() {
             self.decode_next_buffer();
         }
@@ -708,22 +773,43 @@ enum DecoderInner<R: Read + Seek + Send + Sync + 'static> {
 
 impl<R: Read + Seek + Send + Sync + 'static> RuneDecoder<R> {
     pub fn new(reader: R, extension: Option<&str>) -> Result<Self> {
-        Self::new_with_length(reader, extension, None)
+        Self::new_with_options(reader, extension, None, OggLayoutMode::LazyProbe)
     }
 
     /// Creates a decoder while preserving streaming reads when the container
-    /// length is already known by the remote source.
+    /// length is already known by the remote source. Remote/streamed sources
+    /// default to `OggLayoutMode::AssumeChained` so startup never scans to EOF.
     pub fn new_with_length(
         reader: R,
         extension: Option<&str>,
         known_len: Option<u64>,
     ) -> Result<Self> {
+        Self::new_with_options(reader, extension, known_len, OggLayoutMode::AssumeChained)
+    }
+
+    /// Creates a decoder with explicit known length and Ogg layout probing policy.
+    pub fn new_with_options(
+        reader: R,
+        extension: Option<&str>,
+        known_len: Option<u64>,
+        ogg_layout_mode: OggLayoutMode,
+    ) -> Result<Self> {
         let shared = Arc::new(Mutex::new(reader));
         let io_error = Arc::new(Mutex::new(None));
         let media_source = SharedSourceMedia::new(shared.clone(), io_error.clone(), known_len);
         let mss = MediaSourceStream::new(Box::new(media_source), Default::default());
+        let ogg_probe: Option<Box<dyn Fn() -> bool + Send + Sync>> = match ogg_layout_mode {
+            OggLayoutMode::AssumeChained => None,
+            OggLayoutMode::LazyProbe => {
+                let probe_reader = shared.clone();
+                Some(Box::new(move || {
+                    let mut guard = probe_reader.lock().unwrap();
+                    detect_ogg_layout_reader(&mut *guard)
+                }))
+            }
+        };
 
-        match SymphoniaDecoder::new(mss, extension) {
+        match SymphoniaDecoder::new_with_ogg_layout(mss, extension, ogg_probe) {
             Ok(decoder) => Ok(Self {
                 inner: DecoderInner::Symphonia(decoder),
             }),
@@ -820,7 +906,6 @@ impl<R: Read + Seek + Send + Sync + 'static> Source for RuneDecoder<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffered::rune_buffered;
     use crate::player::UnavailableReason;
     use std::borrow::Cow;
     use std::fs::File;
@@ -1025,40 +1110,35 @@ mod tests {
         }
 
         let file = File::open(path).expect("open opus file");
-        let decoder = RuneDecoder::new(BufReader::new(file), Some("opus"))
+        let mut decoder = RuneDecoder::new(BufReader::new(file), Some("opus"))
             .expect("create rune decoder for opus");
 
         assert_eq!(decoder.channels().get(), 2);
         assert_eq!(decoder.sample_rate().get(), 48000);
         assert!(decoder.total_duration().is_some());
 
-        let mut buffered = rune_buffered(decoder);
-
-        // Read initial samples and check current_samples
+        // Read initial samples
         for _ in 0..10 {
-            assert!(buffered.next().is_some());
+            assert!(decoder.next().is_some());
         }
-        let samples = buffered.current_samples();
-        assert!(samples.is_some(), "Current samples should be available");
-        assert_eq!(samples.unwrap().len(), 2);
 
         // Read more samples
         let mut count = 10;
         for _ in 0..990 {
-            if buffered.next().is_some() {
+            if decoder.next().is_some() {
                 count += 1;
             }
         }
         assert_eq!(count, 1000);
 
         // Test seek
-        let seek_res = buffered.try_seek(Duration::from_secs(2));
+        let seek_res = decoder.try_seek(Duration::from_secs(2));
         assert!(seek_res.is_ok(), "Opus seek failed: {:?}", seek_res.err());
 
         // Read after seek
         let mut count_after = 0;
         for _ in 0..1000 {
-            if buffered.next().is_some() {
+            if decoder.next().is_some() {
                 count_after += 1;
             }
         }
@@ -1073,40 +1153,35 @@ mod tests {
         }
 
         let file = File::open(path).expect("open m4a file");
-        let decoder = RuneDecoder::new(BufReader::new(file), Some("m4a"))
+        let mut decoder = RuneDecoder::new(BufReader::new(file), Some("m4a"))
             .expect("create rune decoder for aac");
 
         assert_eq!(decoder.channels().get(), 2);
         assert_eq!(decoder.sample_rate().get(), 44100);
         assert!(decoder.total_duration().is_some());
 
-        let mut buffered = rune_buffered(decoder);
-
-        // Read initial samples and check current_samples
+        // Read initial samples
         for _ in 0..10 {
-            assert!(buffered.next().is_some());
+            assert!(decoder.next().is_some());
         }
-        let samples = buffered.current_samples();
-        assert!(samples.is_some(), "Current samples should be available");
-        assert_eq!(samples.unwrap().len(), 2);
 
         // Read more samples
         let mut count = 10;
         for _ in 0..990 {
-            if buffered.next().is_some() {
+            if decoder.next().is_some() {
                 count += 1;
             }
         }
         assert_eq!(count, 1000);
 
         // Test seek
-        let seek_res = buffered.try_seek(Duration::from_secs(2));
+        let seek_res = decoder.try_seek(Duration::from_secs(2));
         assert!(seek_res.is_ok(), "AAC seek failed: {:?}", seek_res.err());
 
         // Read after seek
         let mut count_after = 0;
         for _ in 0..1000 {
-            if buffered.next().is_some() {
+            if decoder.next().is_some() {
                 count_after += 1;
             }
         }
@@ -1114,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn test_buffered_decodes_past_first_packet() {
+    fn test_decoder_decodes_past_first_packet() {
         let path = "../assets/startup_0.ogg";
         if !Path::new(path).exists() {
             return;
@@ -1127,7 +1202,7 @@ mod tests {
             * decoder.sample_rate().get() as f64
             * decoder.channels().get() as f64;
 
-        let decoded = rune_buffered(decoder).count() as f64;
+        let decoded = decoder.count() as f64;
         assert!(
             (decoded - expected).abs() / expected < 0.01,
             "decoded {decoded} samples, expected about {expected}"
@@ -1157,9 +1232,8 @@ mod tests {
             &["tone_440_44100.ogg", "tone_660_44100.ogg"],
         );
         let file = File::open(&path).expect("open chained ogg");
-        let decoder =
+        let mut source =
             RuneDecoder::new(BufReader::new(file), Some("ogg")).expect("create chained decoder");
-        let mut source = rune_buffered(decoder);
         let samples: Vec<f32> = source.by_ref().collect();
         assert_eq!(source.next(), None, "the chained file must end at EOF");
         remove(&path);
@@ -1185,9 +1259,8 @@ mod tests {
     fn a_single_stream_ogg_ends_at_eof() {
         let path = fixture("tone_440_44100.ogg");
         let file = File::open(&path).expect("open single-stream ogg");
-        let decoder =
+        let mut source =
             RuneDecoder::new(BufReader::new(file), Some("ogg")).expect("create single decoder");
-        let mut source = rune_buffered(decoder);
         let samples: Vec<f32> = source.by_ref().collect();
         assert_eq!(source.next(), None, "a single stream must end at EOF");
 
@@ -1208,10 +1281,9 @@ mod tests {
         );
         let file = File::open(&path).expect("open rate-changing chained ogg");
         let failure = Arc::new(Mutex::new(None));
-        let mut decoder =
+        let mut source =
             RuneDecoder::new(BufReader::new(file), Some("ogg")).expect("create chained decoder");
-        decoder.set_failure_sink(failure.clone());
-        let mut source = rune_buffered(decoder);
+        source.set_failure_sink(failure.clone());
         let samples: Vec<f32> = source.by_ref().collect();
         assert_eq!(source.next(), None, "the unsupported file must end");
         remove(&path);
@@ -1279,9 +1351,8 @@ mod tests {
     fn a_single_stream_ogg_clamps_an_end_bound_seek() {
         let path = fixture("tone_440_44100.ogg");
         let file = File::open(&path).expect("open single-stream ogg");
-        let decoder =
+        let mut source =
             RuneDecoder::new(BufReader::new(file), Some("ogg")).expect("create single decoder");
-        let mut source = rune_buffered(decoder);
         let duration = source.total_duration().expect("single stream duration");
 
         source
@@ -1349,9 +1420,8 @@ mod tests {
             &["tone_440_44100.ogg", "tone_660_44100.ogg"],
         );
         let file = File::open(&path).expect("open chained ogg");
-        let decoder =
+        let mut source =
             RuneDecoder::new(BufReader::new(file), Some("ogg")).expect("create chained decoder");
-        let mut source = rune_buffered(decoder);
         let samples: Vec<f32> = source.by_ref().collect();
         remove(&path);
 
@@ -1405,9 +1475,8 @@ mod tests {
             &["tone_440_44100.ogg", "tone_660_44100.ogg"],
         );
         let file = File::open(&path).expect("open chained ogg");
-        let decoder =
+        let mut source =
             RuneDecoder::new(BufReader::new(file), Some("ogg")).expect("create chained decoder");
-        let mut source = rune_buffered(decoder);
         let samples: Vec<f32> = source.by_ref().collect();
         assert!(
             samples.len() > 150_000,
@@ -1655,5 +1724,99 @@ mod tests {
             None,
             "samples after a near-end seek",
         );
+    }
+
+    #[test]
+    fn stereo_mid_frame_seek_preserves_channel_phase() {
+        // Stereo PCM WAV where left is always +16000 and right is always -16000.
+        let sample_rate = 1_000_u32;
+        let channels = 2_u16;
+        let frames = 2_000_usize;
+        let mut samples = Vec::with_capacity(frames * usize::from(channels));
+        for _ in 0..frames {
+            samples.push(16_000_i16);
+            samples.push(-16_000_i16);
+        }
+        let sample_bytes = channels * 2;
+        let data_len = (samples.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(sample_bytes)).to_le_bytes());
+        wav.extend_from_slice(&sample_bytes.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+
+        let mut decoder =
+            RuneDecoder::new(Cursor::new(wav), Some("wav")).expect("create stereo wav decoder");
+
+        // Consume an odd number of samples so we are mid-frame (between L and R).
+        let first = decoder.next().expect("left sample");
+        assert!(first > 0.0, "expected positive left sample, got {first}");
+
+        // Seek mid-frame: phase-preserving RuneDecoder should resume on the right channel next.
+        decoder.try_seek(Duration::from_secs(1)).expect("seek");
+        let after_seek_right = decoder.next().expect("right sample after mid-frame seek");
+        let after_seek_left = decoder.next().expect("left sample after mid-frame seek");
+        assert!(
+            after_seek_right < 0.0 && after_seek_left > 0.0,
+            "channel phase flipped after mid-frame seek: right={after_seek_right}, left={after_seek_left}"
+        );
+    }
+
+    #[test]
+    fn ogg_layout_is_probed_lazily_and_skipped_for_assume_chained() {
+        let bytes = std::fs::read(fixture("tone_440_44100.ogg")).expect("read ogg fixture");
+        let known_len = bytes.len() as u64;
+
+        // LazyProbe must not scan at open time; single_ogg remains None until an end-bound seek.
+        let mut lazy = RuneDecoder::new_with_options(
+            Cursor::new(bytes.clone()),
+            Some("ogg"),
+            Some(known_len),
+            OggLayoutMode::LazyProbe,
+        )
+        .expect("open lazy ogg");
+        {
+            let DecoderInner::Symphonia(s) = &lazy.inner else {
+                panic!("expected Symphonia decoder");
+            };
+            assert_eq!(
+                s.single_ogg, None,
+                "LazyProbe must not eagerly scan Ogg layout during open"
+            );
+            assert!(s.ogg_layout_probe.is_some());
+        }
+
+        let duration = lazy.total_duration().expect("single stream duration");
+        lazy.try_seek(duration)
+            .expect("lazy probe should detect single-stream Ogg and clamp end-bound seek");
+        {
+            let DecoderInner::Symphonia(s) = &lazy.inner else {
+                panic!("expected Symphonia decoder");
+            };
+            assert_eq!(s.single_ogg, Some(true));
+            assert!(
+                s.ogg_layout_probe.is_none(),
+                "probe closure should be dropped once cached"
+            );
+        }
+
+        // AssumeChained (used for remote/streamed sources) never scans and rejects end-bound
+        // seeks before EOF.
+        let mut streamed =
+            RuneDecoder::new_with_length(Cursor::new(bytes), Some("ogg"), Some(known_len))
+                .expect("open streamed ogg");
+        let err = streamed
+            .try_seek(duration)
+            .expect_err("AssumeChained must not scan remote streams on end-bound seek before EOF");
+        assert!(matches!(err, SeekError::NotSupported { .. }));
     }
 }

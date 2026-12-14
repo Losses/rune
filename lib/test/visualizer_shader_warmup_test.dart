@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
@@ -123,16 +124,21 @@ void main() {
         const {},
       );
       final slowAssets = <String>{
-        for (final spec in [SceneRegistry.crtWall, SceneRegistry.paperclip])
+        for (final spec in [
+          SceneRegistry.crtWall,
+          SceneRegistry.neonStreet,
+          SceneRegistry.paperclip,
+        ])
           for (final pass in spec.passes)
             pass.shaderAssetForTier(VisualizerTier.t3),
       };
-      // Every CRT Wall and Paperclip pass sits at the tail of the list.
+      // Every CRT Wall, Neon Street, and Paperclip pass sits at the tail of the list.
       expect(
         assets.sublist(assets.length - slowAssets.length).toSet(),
         slowAssets,
       );
       const crtWallView = 'lib/shaders/visualizer/crt_wall_view.frag';
+      const neonStreetGrade = 'lib/shaders/visualizer/neon_street_grade.frag';
       const paperclipView = 'lib/shaders/visualizer/paperclip_view.frag';
       const fastAssets = [
         kCompositeShaderAsset,
@@ -142,12 +148,16 @@ void main() {
         'lib/shaders/visualizer/emoji_tunnel.frag',
         'lib/shaders/visualizer/torii_sea.frag',
         'lib/shaders/visualizer/growth_view.frag',
-        'lib/shaders/visualizer/neon_street_grade.frag',
       ];
       for (final fast in fastAssets) {
         expect(
           assets.indexOf(fast),
           lessThan(assets.indexOf(crtWallView)),
+          reason: fast,
+        );
+        expect(
+          assets.indexOf(fast),
+          lessThan(assets.indexOf(neonStreetGrade)),
           reason: fast,
         );
         expect(
@@ -485,5 +495,212 @@ void main() {
         );
       }
     });
+  });
+
+  group('isolated FileShaderWarmupStateStore', () {
+    test(
+      'persists to shader_warmup_state.json without touching SettingsManager and supports fresh cross-instance reads',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'rune_warmup_state_test_',
+        );
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final settings = _InMemorySettings();
+        final writerStore = FileShaderWarmupStateStore(
+          directoryPathProvider: () async => tempDir.path,
+        );
+        final readerStore = FileShaderWarmupStateStore(
+          directoryPathProvider: () async => tempDir.path,
+        );
+
+        expect(
+          await VisualizerShaderWarmup.isWarmedFor(
+            tier: VisualizerTier.t0,
+            disabledScenePaths: const {},
+            buildSignature: 'build-disk',
+            settings: settings,
+            stateStore: readerStore,
+          ),
+          isFalse,
+        );
+
+        final compiled = <String>[];
+        final warmup = VisualizerShaderWarmup.forTesting(
+          settings,
+          stateStore: writerStore,
+        );
+        warmup.pauseBetweenShaders = Duration.zero;
+        warmup.compileAssetOverride = (asset, samplerCount, fallback) async {
+          compiled.add(asset);
+        };
+
+        await warmup.start(
+          tier: VisualizerTier.t0,
+          disabledScenePaths: const {},
+          buildSignature: 'build-disk',
+        );
+
+        expect(compiled, isNotEmpty);
+        // SettingsManager (rune.gs) must never be written to for warmup state.
+        expect(
+          await settings.getValue<String>(kVisualizerShadersWarmedKey),
+          isNull,
+        );
+        final stateFile = File(
+          '${tempDir.path}${Platform.pathSeparator}$kShaderWarmupStateFileName',
+        );
+        expect(await stateFile.exists(), isTrue);
+
+        // A completely separate reader instance immediately observes fresh
+        // disk state without any in-memory sharing.
+        expect(
+          await VisualizerShaderWarmup.isWarmedFor(
+            tier: VisualizerTier.t0,
+            disabledScenePaths: const {},
+            buildSignature: 'build-disk',
+            settings: settings,
+            stateStore: readerStore,
+          ),
+          isTrue,
+        );
+
+        final secondCompiled = <String>[];
+        final secondWarmup = VisualizerShaderWarmup.forTesting(
+          settings,
+          stateStore: readerStore,
+        );
+        secondWarmup.pauseBetweenShaders = Duration.zero;
+        secondWarmup.compileAssetOverride =
+            (asset, samplerCount, fallback) async {
+              secondCompiled.add(asset);
+            };
+        await secondWarmup.start(
+          tier: VisualizerTier.t0,
+          disabledScenePaths: const {},
+          buildSignature: 'build-disk',
+        );
+        expect(secondCompiled, isEmpty);
+      },
+    );
+
+    test(
+      'targeted worker mode compiles only listed assets in order and never writes state file',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'rune_warmup_worker_test_',
+        );
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final settings = _InMemorySettings();
+        final store = FileShaderWarmupStateStore(
+          directoryPathProvider: () async => tempDir.path,
+        );
+        final compiled = <String>[];
+        final progressEvents = <(int, int, String)>[];
+
+        final warmup = VisualizerShaderWarmup.forTesting(
+          settings,
+          stateStore: store,
+        );
+        warmup.pauseBetweenShaders = Duration.zero;
+        warmup.compileAssetOverride = (asset, samplerCount, fallback) async {
+          compiled.add(asset);
+        };
+
+        final targetAssets = <String>[
+          'lib/shaders/visualizer/armillary.frag',
+          'lib/shaders/visualizer/torii_sea.frag',
+        ];
+        await warmup.start(
+          tier: VisualizerTier.t2,
+          disabledScenePaths: const {},
+          buildSignature: 'build-worker',
+          assets: targetAssets,
+          onProgress: (completed, total, asset) {
+            progressEvents.add((completed, total, asset));
+          },
+        );
+
+        expect(compiled, targetAssets);
+        expect(progressEvents, [
+          (1, 2, 'lib/shaders/visualizer/armillary.frag'),
+          (2, 2, 'lib/shaders/visualizer/torii_sea.frag'),
+        ]);
+        final stateFile = File(
+          '${tempDir.path}${Platform.pathSeparator}$kShaderWarmupStateFileName',
+        );
+        expect(await stateFile.exists(), isFalse);
+      },
+    );
+
+    test(
+      'markAssetsWarmed merges persisted assets and areAssetsWarmedFor checks subsets',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'rune_warmup_mark_test_',
+        );
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final store = FileShaderWarmupStateStore(
+          directoryPathProvider: () async => tempDir.path,
+        );
+        final requiredArmillary = VisualizerShaderWarmup.requiredAssetsForScene(
+          SceneRegistry.armillary,
+          tier: VisualizerTier.t2,
+        );
+        expect(requiredArmillary, contains(kCompositeShaderAsset));
+        expect(
+          requiredArmillary,
+          contains(
+            SceneRegistry.armillary.passes.first.shaderAssetForTier(
+              VisualizerTier.t2,
+            ),
+          ),
+        );
+
+        expect(
+          await VisualizerShaderWarmup.areAssetsWarmedFor(
+            assets: requiredArmillary,
+            tier: VisualizerTier.t2,
+            buildSignature: 'build-mark',
+            stateStore: store,
+          ),
+          isFalse,
+        );
+
+        await Future.wait([
+          for (final asset in requiredArmillary)
+            VisualizerShaderWarmup.markAssetsWarmed(
+              tier: VisualizerTier.t2,
+              buildSignature: 'build-mark',
+              assets: [asset],
+              stateStore: store,
+            ),
+        ]);
+
+        expect(
+          await VisualizerShaderWarmup.areAssetsWarmedFor(
+            assets: requiredArmillary,
+            tier: VisualizerTier.t2,
+            buildSignature: 'build-mark',
+            stateStore: store,
+          ),
+          isTrue,
+        );
+      },
+    );
   });
 }

@@ -39,7 +39,7 @@ void main() {
               ..['empty'] = of('')
               ..['own recent'] = of(recentlyPlayedGroupKey)
               ..['own untitled'] = of(untitledGroupKey)
-              ..['english recent'] = of('Recently Played');
+              ..['english recent'] = of('Recently played');
             return const SizedBox();
           },
         ),
@@ -52,13 +52,13 @@ void main() {
     'a group a library fills under a key is named in the app language',
     (tester) async {
       expect(await titlesIn(tester, const Locale('en')), {
-        'untitled': 'For You',
-        'recent': 'Recently Played',
+        'untitled': 'For you',
+        'recent': 'Recently played',
         'service': 'Made for You',
         'empty': '',
         'own recent': recentlyPlayedGroupKey,
         'own untitled': untitledGroupKey,
-        'english recent': 'Recently Played',
+        'english recent': 'Recently played',
       });
       final german = await titlesIn(tester, const Locale('de'));
       expect(german['untitled'], 'Für Sie');

@@ -34,7 +34,7 @@ mod glow;
 mod ground;
 mod light;
 mod palette;
-mod parallel;
+use super::parallel;
 mod picture;
 mod raster;
 mod schedule;
@@ -395,7 +395,7 @@ impl PixelCityState {
             },
         ));
 
-        // State floats read by `pixel_city_post.frag` via `uHead`:
+        // State floats read by `pixel_surface_post.frag` via `uHead`:
         // [0] artW, [1] artH, [2] fracX, [3] fracY, [4] pxScale,
         // [5] screenW, [6] screenH.
         //
@@ -480,6 +480,7 @@ mod tests {
                 post: &mut post,
                 chart: None,
                 surface: None,
+                cover_bytes: None,
             };
             let floats = st.update(&mut ctx);
             let surf = ctx.surface.expect("City Craft must emit CpuSurface");

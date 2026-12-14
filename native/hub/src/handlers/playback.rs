@@ -14,7 +14,8 @@ use uuid::Uuid;
 use ::database::{
     actions::{
         file::{file_ids_by_uuid, files_by_uuid},
-        mixes::query_mix_media_files,
+        mixes::{MixVisibilityOptions, query_mix_media_files_with_roaming},
+        roaming::{RoamingEngine, RoamingOptions},
         stats::increase_skipped,
     },
     error::ExpectedError,
@@ -332,8 +333,8 @@ fn edit_playlist(
                 LoadPlay::Auto => position.is_none() || playback_mode.is_some(),
             },
         });
-    let changed = (mode == PlaylistOperateMode::Replace && !player.get_playlist().is_empty())
-        || !prepared.is_empty();
+    let changed =
+        (mode == PlaylistOperateMode::Replace && player.playlist_len() > 0) || !prepared.is_empty();
     // A commanded load always displaces the track that plays, and replacing the playlist
     // clears it outright; inserting behind or next to it does not. Whatever plays the
     // displaced track later is no longer the playback the current owner started.
@@ -410,6 +411,7 @@ async fn resolve_mix_query(
     request: &ResolveMixQueryRequest,
     library: &LibraryHandle,
     pool: &Arc<LibraryPool>,
+    roaming_options: RoamingOptions,
 ) -> Result<ResolvedMixQuery> {
     let fallback_items =
         playing_items_from_requests(&request.fallback_playing_items, Some(library)).await?;
@@ -421,7 +423,7 @@ async fn resolve_mix_query(
     } else {
         let queue = queue_file_ids(&request.excluded.items, library).await?;
         let excluded_tracks = queue.iter().copied().collect::<HashSet<_>>();
-        query_mix_media_files(
+        query_mix_media_files_with_roaming(
             &library.main_db,
             &library.recommend_db,
             request
@@ -432,6 +434,8 @@ async fn resolve_mix_query(
             0,
             RESOLVED_TRACK_LIMIT,
             &queue,
+            None,
+            roaming_options,
         )
         .await
         .with_context(|| format!("Failed to query tracks: {:?}", request.queries))?
@@ -713,13 +717,12 @@ impl Signal for SwitchRequest {
         let mut completion = None;
         node.session()?
             .edit_queue(dart_signal.expected_revision, |player| {
-                let playlist = player.get_playlist();
-                if index >= playlist.len() {
+                let Some(item) = player.get_playlist_item(index) else {
                     invalid_index = true;
                     return false;
-                }
+                };
                 previous_item = player.get_status().item;
-                selected_item = Some(playlist[index].clone());
+                selected_item = Some(item);
                 completion = Some(player.command_with_completion(PlayerCommand::Switch(index)));
                 false
             })
@@ -784,7 +787,7 @@ impl Signal for RemoveRequest {
     ) -> Result<Option<Self::Response>> {
         node.session()?
             .edit_queue(dart_signal.expected_revision, |player| {
-                let changed = (dart_signal.index as usize) < player.get_playlist().len();
+                let changed = (dart_signal.index as usize) < player.playlist_len();
                 player.remove_from_playlist(dart_signal.index as usize);
                 changed
             })
@@ -850,7 +853,7 @@ impl Signal for MovePlaylistItemRequest {
         })?;
         node.session()?
             .edit_queue(dart_signal.expected_revision, |player| {
-                let len = player.get_playlist().len();
+                let len = player.playlist_len();
                 let changed = old_index != new_index && old_index < len && new_index < len;
                 player.move_playlist_item(old_index, new_index);
                 changed
@@ -935,21 +938,78 @@ impl Signal for SetMixWithOthersRequest {
     }
 }
 
-impl ParamsExtractor for ResolveMixQueryRequest {
-    type Params = (Option<LibraryHandle>, Arc<LibraryPool>);
+impl ParamsExtractor for SetRoamingConfigRequest {
+    type Params = Arc<NodeContext>;
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (all_params.library.clone(), all_params.library_pool.clone())
+        Arc::clone(&all_params.node)
+    }
+}
+
+impl Signal for SetRoamingConfigRequest {
+    type Params = Arc<NodeContext>;
+    type Response = ();
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        dart_signal: &Self,
+    ) -> Result<Option<Self::Response>> {
+        node.set_roaming_options(RoamingOptions {
+            engine: RoamingEngine::from_str_lossy(&dart_signal.engine),
+            artist_spacing: dart_signal.artist_spacing as usize,
+        });
+        Ok(Some(()))
+    }
+}
+
+impl ParamsExtractor for SetMixVisibilityConfigRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        Arc::clone(&all_params.node)
+    }
+}
+
+impl Signal for SetMixVisibilityConfigRequest {
+    type Params = Arc<NodeContext>;
+    type Response = ();
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        dart_signal: &Self,
+    ) -> Result<Option<Self::Response>> {
+        node.set_mix_visibility_options(MixVisibilityOptions {
+            show_semantic_stations: dart_signal.show_semantic_stations,
+            show_legacy_acoustic_mixes: dart_signal.show_legacy_acoustic_mixes,
+            hide_sparse_stations: dart_signal.hide_sparse_stations,
+        });
+        Ok(Some(()))
+    }
+}
+
+impl ParamsExtractor for ResolveMixQueryRequest {
+    type Params = (Option<LibraryHandle>, Arc<LibraryPool>, Arc<NodeContext>);
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        (
+            all_params.library.clone(),
+            all_params.library_pool.clone(),
+            Arc::clone(&all_params.node),
+        )
     }
 }
 
 impl Signal for ResolveMixQueryRequest {
-    type Params = (Option<LibraryHandle>, Arc<LibraryPool>);
+    type Params = (Option<LibraryHandle>, Arc<LibraryPool>, Arc<NodeContext>);
     type Response = ResolveMixQueryResponse;
 
     async fn handle(
         &self,
-        (library, pool): Self::Params,
+        (library, pool, node): Self::Params,
         session: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
@@ -960,7 +1020,7 @@ impl Signal for ResolveMixQueryRequest {
             reject_remote_independent_item(session.as_ref(), item)?;
         }
         let library = require_library(library)?;
-        let resolved = resolve_mix_query(request, &library, &pool).await?;
+        let resolved = resolve_mix_query(request, &library, &pool, node.roaming_options()).await?;
         let start_index = resolved
             .start_index
             .map(u32::try_from)
@@ -1153,22 +1213,31 @@ impl Signal for LoadResolvedItemsRequest {
             }
             let library = require_library(library)?;
             let items = playing_items_from_requests(&request.items, Some(&library)).await?;
+            use std::collections::hash_map::Entry;
             let mut items_by_library: HashMap<Uuid, Vec<PlayingItem>> = HashMap::new();
             let mut local_items = Vec::new();
             let mut prepared_by_item = HashMap::new();
+            let mut acquired_libraries: HashMap<Uuid, crate::library_pool::LibraryHandle> =
+                HashMap::new();
             for item in &items {
                 match item {
                     PlayingItem::LibraryTrack { library_id, .. } => {
-                        let item_library = node
-                            .library_pool
-                            .acquire_for_request(*library_id)
-                            .await
-                            .map_err(|error| {
-                                Error::new(ExpectedRequestError::Unavailable {
-                                    what: "resolved library item",
-                                })
-                                .context(error)
-                            })?;
+                        let item_library = match acquired_libraries.entry(*library_id) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let handle = node
+                                    .library_pool
+                                    .acquire_for_request(*library_id)
+                                    .await
+                                    .map_err(|error| {
+                                        Error::new(ExpectedRequestError::Unavailable {
+                                            what: "resolved library item",
+                                        })
+                                        .context(error)
+                                    })?;
+                                entry.insert(handle)
+                            }
+                        };
                         if item_library.descriptor.protocol.service().is_some() {
                             prepared_by_item.insert(
                                 item.clone(),
@@ -1186,16 +1255,9 @@ impl Signal for LoadResolvedItemsRequest {
             }
             let dispatcher = PlayingItemActionDispatcher::new();
             for (library_id, library_tracks) in items_by_library {
-                let item_library = node
-                    .library_pool
-                    .acquire_for_request(library_id)
-                    .await
-                    .map_err(|error| {
-                        Error::new(ExpectedRequestError::Unavailable {
-                            what: "resolved library item",
-                        })
-                        .context(error)
-                    })?;
+                let item_library = acquired_libraries
+                    .get(&library_id)
+                    .expect("library handle cached during item classification");
                 let handles = dispatcher
                     .get_file_handle(&item_library.fsio, &item_library.main_db, &library_tracks)
                     .await?;
@@ -1985,14 +2047,14 @@ pub(crate) fn session_snapshot_from_status(
 ) -> Result<SessionSnapshotResponse> {
     let items = status
         .playlist
-        .into_iter()
-        .map(|entry| match entry.item {
+        .iter()
+        .map(|entry| match &entry.item {
             PlayingItem::LibraryTrack { library_id, track }
-                if !service_library_ids.contains(&library_id) =>
+                if !service_library_ids.contains(library_id) =>
             {
                 Ok(PlayingItemRef::LibraryTrack {
                     library_id: library_id.to_string(),
-                    track,
+                    track: track.clone(),
                 })
             }
             PlayingItem::LibraryTrack { .. } => {

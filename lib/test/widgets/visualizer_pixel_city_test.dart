@@ -243,7 +243,7 @@ void main() {
     for (final tier in VisualizerTier.values) {
       expect(
         pass.shaderAssetForTier(tier),
-        'lib/shaders/visualizer/pixel_city_post.frag',
+        'lib/shaders/visualizer/pixel_surface_post.frag',
       );
     }
   });

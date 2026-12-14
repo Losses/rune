@@ -67,7 +67,7 @@ void main() {
           home: ScaffoldPage(
             content: LibraryTaskButton(
               title: 'Scan',
-              progressTitle: 'Scanning',
+              progressTitle: 'Scanning...',
               progress: null,
               onPressedStart: (manager, recordId, callId) =>
                   manager.scanLibrary(recordId, callId: callId),
@@ -87,7 +87,7 @@ void main() {
     failures.add(_scanFailure(Uint64.fromBigInt(BigInt.zero)));
     await tester.pump();
     expect(
-      find.text('Scanning: This is not available right now.'),
+      find.text("Scanning...: This action isn't available."),
       findsNothing,
     );
 
@@ -96,7 +96,7 @@ void main() {
     await matchingFailureProcessed;
     await tester.pumpAndSettle();
     expect(
-      find.text('Scanning: This is not available right now.'),
+      find.text("Scanning...: This action isn't available."),
       findsOneWidget,
     );
   });

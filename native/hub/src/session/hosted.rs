@@ -2,12 +2,8 @@
 //! app (Dart). Nothing here leaves the device.
 
 use log::{debug, warn};
-use playback::{
-    hosted::{HostBridge, HostCommand, HostEvent},
-    player::Playable,
-};
+use playback::hosted::{HostBridge, HostCommand, HostEvent};
 use rinf::{DartSignal, RustSignal};
-use tokio::sync::Mutex;
 
 use crate::messages::{HostedPlayerCommand, HostedPlayerEvent};
 use crate::node::NodeSlot;
@@ -40,14 +36,6 @@ impl HostBridge for JsonHostBridge {
     }
 }
 
-/// Hands what a host reported to the player. Bad JSON and types this version does not know are
-/// logged and dropped.
-async fn deliver_host_event(player: &Mutex<dyn Playable>, payload: &str) {
-    if let Some(event) = HostEvent::parse(payload) {
-        player.lock().await.deliver_host_event(event);
-    }
-}
-
 /// What a platform host reports of this device's network. It is for the library of the service
 /// on that host rather than the player, which has no use for it.
 #[derive(serde::Deserialize)]
@@ -68,6 +56,7 @@ enum ReachabilityEvent {
 }
 
 /// The host and the reach a `networkState` event reports. None for any other payload.
+#[cfg(test)]
 fn reachability(payload: &str) -> Option<(String, Reach)> {
     let ReachabilityEvent::NetworkState {
         host,
@@ -84,6 +73,7 @@ fn reachability(payload: &str) -> Option<(String, Reach)> {
 
 /// What a platform host's `hostReady` says of its volume. It is for the UI here rather than the
 /// player, which sends the gain either way.
+#[cfg(test)]
 #[derive(serde::Deserialize)]
 #[serde(
     tag = "type",
@@ -101,6 +91,7 @@ enum HostVolumeEvent {
 
 /// The host and whether it has a volume of its own, as a `hostReady` event says. None for any
 /// other payload.
+#[cfg(test)]
 fn host_volume(payload: &str) -> Option<(String, bool)> {
     let HostVolumeEvent::HostReady { host, own_volume } = serde_json::from_str(payload).ok()?;
     Some((host, own_volume))
@@ -112,31 +103,63 @@ fn host_volume(payload: &str) -> Option<(String, bool)> {
 pub async fn receive_hosted_player_events(node: &'static NodeSlot) {
     let receiver = HostedPlayerEvent::get_dart_signal_receiver();
     while let Some(signal) = receiver.recv().await {
-        if let Some((host, own_volume)) = host_volume(&signal.message.payload)
-            && let Ok(node) = node.current().await
-            && let Err(error) = node.note_host_volume(&host, own_volume)
-        {
-            warn!("Could not note the volume of host {host}: {error:#}");
-        }
-        if let Some((host, reach)) = reachability(&signal.message.payload) {
-            match node.current().await {
-                // A report from a host no service plays through is the player's to ignore.
-                Ok(node) if !node.services.reach_changed(&host, reach) => {}
-                Ok(_) => continue,
-                Err(error) => {
-                    debug!("Dropping a network report before the node is ready: {error:#}");
-                    continue;
-                }
+        let value: serde_json::Value = match serde_json::from_str(&signal.message.payload) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!("Could not decode a host event: {error}");
+                continue;
             }
-        }
-        let session = match node.current().await.and_then(|node| node.session()) {
-            Ok(session) => session,
+        };
+        let current_node = match node.current().await {
+            Ok(current_node) => current_node,
             Err(error) => {
                 debug!("Dropping a host event before the node is ready: {error:#}");
                 continue;
             }
         };
-        deliver_host_event(&session.player, &signal.message.payload).await;
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("networkState") => {
+                if let Ok(ReachabilityEvent::NetworkState {
+                    host,
+                    online,
+                    downloaded,
+                }) = serde_json::from_value::<ReachabilityEvent>(value)
+                {
+                    let reach = match downloaded {
+                        _ if online => Reach::default(),
+                        Some(downloaded) => Reach::offline(downloaded.into_iter().collect()),
+                        None => Reach::offline_unread(),
+                    };
+                    let _ = current_node.services.reach_changed(&host, reach);
+                }
+                continue;
+            }
+            Some("hostReady") => {
+                if let Some(host) = value.get("host").and_then(serde_json::Value::as_str) {
+                    let own_volume = value
+                        .get("ownVolume")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if let Err(error) = current_node.note_host_volume(host, own_volume) {
+                        warn!("Could not note the volume of host {host}: {error:#}");
+                    }
+                }
+            }
+            _ => {}
+        }
+        let session = match current_node.session() {
+            Ok(session) => session,
+            Err(error) => {
+                debug!("Dropping a host event before the session is ready: {error:#}");
+                continue;
+            }
+        };
+        match serde_json::from_value::<HostEvent>(value) {
+            Ok(event) => session.player.lock().await.deliver_host_event(event),
+            Err(error) => {
+                debug!("Ignoring unrecognized host event: {error}");
+            }
+        }
     }
 }
 

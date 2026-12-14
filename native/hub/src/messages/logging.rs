@@ -30,7 +30,7 @@ pub struct LogDetail {
     pub date: i64,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListLogRequest {
     pub cursor: i32,
     pub page_size: i32,
@@ -45,7 +45,7 @@ pub struct ListLogResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ClearLogRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -57,7 +57,7 @@ pub struct ClearLogResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RemoveLogRequest {
     pub id: i32,
     #[serde(default)]

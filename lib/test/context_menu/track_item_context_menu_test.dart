@@ -100,9 +100,9 @@ void main() {
 
     expect(find.byType(ContentDialog), findsNothing);
     expect(find.byType(MenuFlyout), findsOneWidget);
-    expect(find.text('Start Playing'), findsOneWidget);
-    expect(find.text('Add to Playlist'), findsOneWidget);
-    expect(find.text('Add to Mix'), findsNothing);
+    expect(find.text('Start playing'), findsOneWidget);
+    expect(find.text('Add to playlist'), findsOneWidget);
+    expect(find.text('Add to mix'), findsNothing);
     expect(mixLoads, 0);
   });
 
@@ -126,11 +126,11 @@ void main() {
     );
 
     expect(find.byType(MenuFlyout), findsOneWidget);
-    expect(find.text('Add to Playlist'), findsOneWidget);
-    expect(find.text('Add to Mix'), findsOneWidget);
+    expect(find.text('Add to playlist'), findsOneWidget);
+    expect(find.text('Add to mix'), findsOneWidget);
     expect(mixLoads, 1);
 
-    await tester.tap(find.text('Add to Mix'));
+    await tester.tap(find.text('Add to mix'));
     await tester.pumpAndSettle();
     expect(find.text('Evening'), findsOneWidget);
   });

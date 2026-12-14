@@ -153,7 +153,7 @@ void main() {
   ) async {
     final library = await pumpDialog(tester);
 
-    expect(find.text('Adding to Playlist'), findsOneWidget);
+    expect(find.text('Adding to playlist'), findsOneWidget);
     expect(find.text('0 of 3'), findsOneWidget);
     expect(ring(tester), 0);
 

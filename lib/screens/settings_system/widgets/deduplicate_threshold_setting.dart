@@ -52,7 +52,7 @@ class DeduplicateThresholdSettingState
         ),
         SettingsBoxComboBoxItem(
           value: "0.85",
-          title: s.highlySimiar,
+          title: s.highlySimilar,
         ),
         SettingsBoxComboBoxItem(
           value: "0.75",

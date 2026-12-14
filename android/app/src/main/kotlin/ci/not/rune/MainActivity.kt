@@ -6,12 +6,18 @@ import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.GLES20
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity: FlutterActivity() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var gpuInfoExecutor: ExecutorService? = null
     private var popChannel: MethodChannel? = null
     private var gpuInfoChannel: MethodChannel? = null
     private var systemVolume: SystemVolume? = null
@@ -41,6 +47,14 @@ class MainActivity: FlutterActivity() {
         // Apple Music, in a build that includes it.
         appleMusicPlugin()?.let { flutterEngine.plugins.add(it) }
         popChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ci.not.rune/pop")
+        popChannel?.setMethodCallHandler { call, result ->
+            if (call.method == "moveTaskToBack") {
+                moveTaskToBack(true)
+                result.success(null)
+            } else {
+                result.notImplemented()
+            }
+        }
 
         // The system volume, which Rune's volume control stands for while a platform host plays.
         systemVolume = SystemVolume(applicationContext).also {
@@ -52,10 +66,25 @@ class MainActivity: FlutterActivity() {
             it.attach(flutterEngine.dartExecutor.binaryMessenger)
         }
 
+        gpuInfoExecutor?.shutdownNow()
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "rune-gpu-info").apply { isDaemon = true }
+        }
+        gpuInfoExecutor = executor
+
         gpuInfoChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ci.not.rune/gpu_info")
         gpuInfoChannel?.setMethodCallHandler { call, result ->
             if (call.method == "getRendererGpu") {
-                result.success(queryRendererGpu())
+                executor.execute {
+                    try {
+                        val renderer = queryRendererGpu()
+                        mainHandler.post { result.success(renderer) }
+                    } catch (e: Throwable) {
+                        mainHandler.post {
+                            result.error("GPU_INFO_ERROR", e.message, null)
+                        }
+                    }
+                }
             } else {
                 result.notImplemented()
             }
@@ -118,6 +147,12 @@ class MainActivity: FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        popChannel?.setMethodCallHandler(null)
+        popChannel = null
+        gpuInfoChannel?.setMethodCallHandler(null)
+        gpuInfoChannel = null
+        gpuInfoExecutor?.shutdownNow()
+        gpuInfoExecutor = null
         peerSyncNotification?.detach()
         peerSyncNotification = null
         mediaPermissions?.detach()

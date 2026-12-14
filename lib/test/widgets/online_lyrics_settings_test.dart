@@ -113,7 +113,7 @@ void main() {
 
       expect(find.text(_strings.onlineLyrics), findsOneWidget);
       expect(find.text(_strings.onlineLyricsSubtitle), findsOneWidget);
-      expect(_strings.onlineLyrics, 'Online Lyrics');
+      expect(_strings.onlineLyrics, 'Online lyrics');
       expect(_strings.onlineLyricsSubtitle, contains('LRCLIB'));
       expect(_strings.onlineLyricsSubtitle.endsWith('.'), isTrue);
       expect(_switchChecked(tester), isFalse);
@@ -376,7 +376,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text(_strings.factoryReset));
+      await tester.tap(find.widgetWithText(Button, _strings.resetLibrary));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, _strings.resetLibrary));
       await tester.pumpAndSettle();
@@ -440,7 +440,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text(_strings.factoryReset));
+      await tester.tap(find.widgetWithText(Button, _strings.resetLibrary));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, _strings.resetLibrary));
       await tester.pumpAndSettle();

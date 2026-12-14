@@ -20,8 +20,8 @@ import '../../widgets/context_menu_wrapper.dart';
 import '../widgets/capability_gate_test.dart' show snapshot;
 
 const like = 'Liked';
-const addToPlaylist = 'Add to Playlist';
-const addToMix = 'Add to Mix';
+const addToPlaylist = 'Add to playlist';
+const addToMix = 'Add to mix';
 
 const parsed = FetchParsedMediaFileResponse(
   file: MediaFile(
@@ -48,7 +48,7 @@ const nightDrive = Playlist(id: 4, name: 'Night Drive', group: 'Mood');
 
 const morning = Mix(id: 5, name: 'Morning', group: 'Mood', locked: false);
 const evening = Mix(id: 6, name: 'Evening', group: 'Mood', locked: false);
-const recommended = Mix(id: 8, name: 'For You', group: 'Rune', locked: true);
+const recommended = Mix(id: 8, name: 'For you', group: 'Rune', locked: true);
 
 /// A replica the owner shares for reading only.
 const readOnlyReplica = LibraryRecordSummary(
@@ -439,7 +439,7 @@ void main() {
         final adds = await openCollectionMenu(tester, type);
 
         await openSubmenu(tester, addToPlaylist);
-        expect(find.text('New Playlist'), findsOneWidget);
+        expect(find.text('New playlist'), findsOneWidget);
         await tester.tap(find.text(roadTrip.name));
         await tester.pumpAndSettle();
 
@@ -469,7 +469,7 @@ void main() {
       final adds = await openCollectionMenu(tester, CollectionType.mix);
 
       await openSubmenu(tester, addToMix);
-      expect(find.text('New Mix'), findsOneWidget);
+      expect(find.text('New mix'), findsOneWidget);
       await tester.tap(find.text(morning.name));
       await tester.pumpAndSettle();
 

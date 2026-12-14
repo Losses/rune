@@ -149,6 +149,7 @@ async fn record_summaries(
 }
 
 pub(crate) async fn publish_library_records_changed(node: &NodeContext) -> Result<()> {
+    node.library_pool.invalidate_registry();
     let (records, invalid_records, open) = record_summaries(node).await?;
     node.gui_broadcaster.broadcast(&LibraryRecordsChanged {
         records,

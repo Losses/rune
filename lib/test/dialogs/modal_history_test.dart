@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../l10n/app_localizations.dart';
+import '../../main.dart' as app;
 import '../../providers/scrobble.dart';
 import '../../utils/dialogs/scrobble/scrobble_login_dialog.dart';
 import '../../utils/dialogs/scrobble/show_scrobble_login_dialog.dart';
@@ -29,6 +30,10 @@ Widget _app(WidgetBuilder home) => FluentApp(
 );
 
 void main() {
+  setUpAll(() {
+    app.cafeMode = false;
+  });
+
   setUp($history.reset);
 
   for (final globalBack in [true, false]) {
@@ -54,9 +59,9 @@ void main() {
         await tester.tap(find.text('Connect'));
         await tester.pumpAndSettle();
         final loginEntry = $history.current;
-        await tester.tap(find.widgetWithText(FilledButton, 'Login'));
+        await tester.tap(find.widgetWithText(FilledButton, 'Sign in'));
         await tester.pumpAndSettle();
-        expect(find.text('Login Failed'), findsOneWidget);
+        expect(find.text('Sign-in failed'), findsOneWidget);
         expect($history.history, hasLength(3));
 
         if (globalBack) {
@@ -65,7 +70,7 @@ void main() {
           await tester.tap(find.widgetWithText(FilledButton, 'Close'));
         }
         await tester.pumpAndSettle();
-        expect(find.text('Login Failed'), findsNothing);
+        expect(find.text('Sign-in failed'), findsNothing);
         expect(find.byType(ScrobbleLoginDialog), findsOneWidget);
         expect(
           $history.current,
@@ -131,4 +136,71 @@ void main() {
     expect(result, isTrue);
     expect($history.history, [initial]);
   });
+
+  for (final mutation in ['replace', 'push']) {
+    for (final action in ['Allow', 'Cancel']) {
+      testWidgets(
+        'root confirm dialog $action closes after nested \$$mutation(\'/library\')',
+        (tester) async {
+          bool? result;
+          await tester.pumpWidget(
+            FluentApp(
+              locale: const Locale('en'),
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: Navigator(
+                key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
+                initialRoute: '/albums',
+                onGenerateRoute: (settings) => FluentPageRoute<void>(
+                  settings: settings,
+                  builder: (context) => Button(
+                    onPressed: () async {
+                      result = await $showModal<bool>(
+                        context,
+                        (context, close) => ContentDialog(
+                          title: const Text('Confirm'),
+                          actions: [
+                            Button(
+                              onPressed: () => close(false),
+                              child: const Text('Cancel'),
+                            ),
+                            FilledButton(
+                              onPressed: () => close(true),
+                              child: const Text('Allow'),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          await tester.tap(find.text('Open'));
+          await tester.pumpAndSettle();
+          expect(find.text('Confirm'), findsOneWidget);
+          final modalEntry = $history.current;
+
+          if (mutation == 'replace') {
+            $replace('/library');
+          } else {
+            $push('/library');
+          }
+          await tester.pumpAndSettle();
+
+          expect(find.text('Confirm'), findsOneWidget);
+
+          await tester.tap(find.text(action));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Confirm'), findsNothing);
+          expect(result, action == 'Allow');
+          expect($history.history.contains(modalEntry), isFalse);
+        },
+      );
+    }
+  }
 }

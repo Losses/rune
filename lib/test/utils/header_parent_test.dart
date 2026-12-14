@@ -266,7 +266,7 @@ void main() {
 
       final row = headerRow('/artists/albums', history, false);
       final titles = row.links!.map((x) => x.titleBuilder(_NoContext()));
-      expect(titles, ['Albums', 'Singles & EPs', 'Appears On']);
+      expect(titles, ['Albums', 'Singles & EPs', 'Appears on']);
       expect(row.links!.indexOf(row.current!), 1);
       expect(row.current!.titleBuilder(_NoContext()), 'Singles & EPs');
       expect(row.links!.where((x) => x.hidden), isEmpty);

@@ -86,12 +86,19 @@ use tokio::fs as tokio_fs;
 use tokio::time as tokio_time;
 use uuid::Uuid;
 
+const ANNOUNCE_BURST_INTERVAL: Duration = Duration::from_secs(3);
+const ANNOUNCE_BURST_DURATION: Duration = Duration::from_secs(30);
+const ANNOUNCE_STEADY_INTERVAL: Duration = Duration::from_secs(30);
+const ACCESS_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+const ACCESS_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
 /// Asks the serving peer once per `interval` whether this device still has access to a remote
 /// audio track, and ends playback only when the peer says the access was revoked. A peer that
-/// cannot be reached (a network drop, a restart, a 5xx answer) is asked again at the next
-/// interval, so audio that is already buffered keeps playing; a revocation that happens during
-/// such an outage is caught by the first check that gets through. Returns when `cancel` is
-/// cancelled, by this probe or by the check itself.
+/// cannot be reached (a network drop, a restart, a 5xx answer) is asked again with exponential
+/// backoff up to 60 seconds, resetting to `interval` on recovery, so audio that is already
+/// buffered keeps playing; a revocation that happens during such an outage is caught by the
+/// first check that gets through. Returns when `cancel` is cancelled, by this probe or by the
+/// check itself.
 async fn run_access_probe<Check, Fut>(
     interval: Duration,
     mut check: Check,
@@ -101,11 +108,14 @@ async fn run_access_probe<Check, Fut>(
     Check: FnMut() -> Fut,
     Fut: future::Future<Output = Result<()>>,
 {
+    let max_interval = ACCESS_PROBE_MAX_BACKOFF.max(interval);
+    let mut current_interval = interval;
     let mut unreachable = false;
     loop {
-        tokio_time::sleep(interval).await;
+        tokio_time::sleep(current_interval).await;
         match check().await {
             Ok(()) => {
+                current_interval = interval;
                 if mem::take(&mut unreachable) {
                     info!("Audio peer answers access checks again");
                 }
@@ -122,6 +132,7 @@ async fn run_access_probe<Check, Fut>(
                     log::debug!("Audio library access revoked: {error:#}");
                     return;
                 }
+                current_interval = current_interval.saturating_mul(2).min(max_interval);
                 if mem::replace(&mut unreachable, true) {
                     log::debug!("Audio library access check failed: {error:#}");
                 } else {
@@ -587,7 +598,13 @@ impl ServerManager {
             && !node.device_scanner.is_announcing().await
             && let Err(error) = node
                 .device_scanner
-                .start_announcements(device_info, Duration::from_secs(3), None)
+                .start_adaptive_announcements(
+                    device_info,
+                    ANNOUNCE_BURST_INTERVAL,
+                    ANNOUNCE_BURST_DURATION,
+                    ANNOUNCE_STEADY_INTERVAL,
+                    None,
+                )
                 .await
         {
             log::warn!("Could not announce paired-device service: {error}");
@@ -797,7 +814,7 @@ impl ServerManager {
                         // keeps no connection to the peer, and the peer has no push for its own
                         // revocation, so asking it is the only way to stop such a track.
                         let access_probe = run_access_probe(
-                            Duration::from_secs(1),
+                            ACCESS_PROBE_INTERVAL,
                             || watch_request.check_library_access(),
                             &watch_cancel,
                             &watcher_failure_reason,
@@ -908,7 +925,13 @@ impl ServerManager {
                 *info_lock.write().await = device_info.clone();
             }
             node.device_scanner
-                .start_announcements(device_info, Duration::from_secs(3), None)
+                .start_adaptive_announcements(
+                    device_info,
+                    ANNOUNCE_BURST_INTERVAL,
+                    ANNOUNCE_BURST_DURATION,
+                    ANNOUNCE_STEADY_INTERVAL,
+                    None,
+                )
                 .await?;
             self.set_status(self.status(), true, None);
         }
@@ -1034,7 +1057,12 @@ pub async fn generate_or_load_certificates<P: AsRef<Path>>(
         let (_, fingerprint) = parse_certificate(&cert)?;
         Ok((fingerprint, cert, private_key))
     } else {
-        let cert = generate_self_signed_cert(certificate_id, "Rune Player", "NET", 3650)?;
+        let cert_id = certificate_id.to_owned();
+        let cert = tokio::task::spawn_blocking(move || {
+            generate_self_signed_cert(&cert_id, "Rune Player", "NET", 3650)
+        })
+        .await
+        .context("Certificate generation task failed")??;
 
         tokio_fs::write(&cert_path, &cert.certificate)
             .await
@@ -1082,7 +1110,11 @@ pub async fn update_root_password<P: AsRef<Path>>(config_path: P, password: &str
         return Err(anyhow::anyhow!("Root password already initialized"));
     }
 
-    let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST).context("Failed to hash password")?;
+    let password = password.to_owned();
+    let hash = tokio::task::spawn_blocking(move || bcrypt::hash(password, bcrypt::DEFAULT_COST))
+        .await
+        .context("Password hashing task failed")?
+        .context("Failed to hash password")?;
 
     tokio_fs::write(&password_path, &hash)
         .await
@@ -1176,6 +1208,58 @@ mod lifecycle_tests {
             Some(UnavailableReason::AccessRevoked)
         );
         assert_eq!(checks.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn access_probe_backs_off_up_to_cap_and_resets_on_recovery() {
+        use playback::player::{RemoteAudioError, UnavailableReason};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+        let outcomes: Vec<fn() -> anyhow::Result<()>> = vec![
+            || Err(RemoteAudioError::unreachable("drop 1").into()), // at 15s -> next 30s
+            || Err(RemoteAudioError::unreachable("drop 2").into()), // at 45s -> next 60s
+            || Err(RemoteAudioError::unreachable("drop 3").into()), // at 105s -> next 60s (capped)
+            || Ok(()),                                              // at 165s -> reset to 15s
+            || Err(RemoteAudioError::AccessRevoked.into()),         // at 180s -> stops
+        ];
+        let start = tokio_time::Instant::now();
+        let timestamps = Arc::new(Mutex::new(Vec::new()));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let reason = Arc::new(Mutex::new(None));
+        let probe = super::run_access_probe(
+            super::ACCESS_PROBE_INTERVAL,
+            || {
+                let elapsed = start.elapsed();
+                timestamps.lock().unwrap().push(elapsed);
+                let index = checks.fetch_add(1, Ordering::SeqCst);
+                let outcome = outcomes[index]();
+                async move { outcome }
+            },
+            &cancel,
+            &reason,
+        );
+        tokio_time::timeout(Duration::from_secs(300), probe)
+            .await
+            .expect("probe must finish");
+        assert!(cancel.is_cancelled());
+        assert_eq!(
+            *reason.lock().unwrap(),
+            Some(UnavailableReason::AccessRevoked)
+        );
+        assert_eq!(
+            *timestamps.lock().unwrap(),
+            vec![
+                Duration::from_secs(15),
+                Duration::from_secs(45),
+                Duration::from_secs(105),
+                Duration::from_secs(165),
+                Duration::from_secs(180),
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -8523,7 +8607,7 @@ mod lifecycle_tests {
         );
         let summaries = get_metadata_summary_by_files(
             params.test_library().main_db.as_ref(),
-            vec![file.clone()],
+            std::slice::from_ref(&file),
         )
         .await?;
         let parsed = crate::utils::parse_media_files(

@@ -1,9 +1,42 @@
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
+
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use fsio::FsIo;
 
 use crate::{analyzer::core_analyzer::Analyzer, measure_time, utils::features::*};
+
+struct FeatureFilterBanks {
+    chroma_filter_bank: Vec<Vec<f32>>,
+    bark_scale: Vec<f32>,
+    mel_filter_bank: Vec<Vec<f32>>,
+}
+
+fn cached_filter_banks(window_size: usize) -> Arc<FeatureFilterBanks> {
+    static CACHE: OnceLock<RwLock<HashMap<usize, Arc<FeatureFilterBanks>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(banks) = cache.read().unwrap().get(&window_size) {
+        return Arc::clone(banks);
+    }
+    let sr = crate::ANALYSIS_SAMPLE_RATE as f32;
+    let banks = Arc::new(FeatureFilterBanks {
+        chroma_filter_bank: create_chroma_filter_bank(
+            12, // Number of chroma bins
+            sr,
+            window_size,
+            5.0,   // Center octave
+            2.0,   // Octave width
+            true,  // Base C
+            440.0, // A440
+        ),
+        bark_scale: create_bark_scale(window_size / 2, sr, window_size),
+        mel_filter_bank: create_mel_filter_bank(13, sr, window_size),
+    });
+    let mut guard = cache.write().unwrap();
+    Arc::clone(guard.entry(window_size).or_insert(banks))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct AudioStat {
@@ -91,33 +124,22 @@ pub fn analyze_audio(
     // Calculate spectral features
     let spectral_centroid = spectral_centroid(&amp_spectrum);
     let spectral_flatness = spectral_flatness(&amp_spectrum);
-    let spectral_flux = spectral_flux(&amp_spectrum, &vec![0.0; amp_spectrum.len()], window_size);
+    let spectral_flux = spectral_flux_from_zero(&amp_spectrum, window_size);
     let spectral_slope = spectral_slope(
         &amp_spectrum,
         crate::ANALYSIS_SAMPLE_RATE as f32,
         window_size,
     );
     let spectral_rolloff = spectral_rolloff(&amp_spectrum, crate::ANALYSIS_SAMPLE_RATE as f32);
-    let spectral_spread = spectral_spread(&amp_spectrum);
-    let spectral_skewness = spectral_skewness(&amp_spectrum);
-    let spectral_kurtosis = spectral_kurtosis(&amp_spectrum);
+    let (spectral_spread, spectral_skewness, spectral_kurtosis) =
+        spectral_shape_moments(&amp_spectrum);
 
-    // Generate chroma filter bank and calculate chromagram
-    let chroma_filter_bank = create_chroma_filter_bank(
-        12,      // Number of chroma bins
-        11025.0, // Sample Rate
-        window_size,
-        5.0,   // Center octave
-        2.0,   // Octave width
-        true,  // Base C
-        440.0, // A440
-    );
-    let chromagram: [f32; 12] = chroma(&amp_spectrum, &chroma_filter_bank)
+    let banks = cached_filter_banks(window_size);
+    let chromagram: [f32; 12] = chroma(&amp_spectrum, &banks.chroma_filter_bank)
         .try_into()
         .expect("Expected a Vec of length 12");
 
-    let bark_scale = create_bark_scale(amp_spectrum.len(), 11025.0, window_size);
-    let loudness = loudness(&amp_spectrum, &bark_scale, None)?;
+    let loudness = loudness(&amp_spectrum, &banks.bark_scale, None)?;
     let perceptual_spread = perceptual_spread_from_loudness(&loudness)?;
     let perceptual_sharpness = perceptual_sharpness_from_loudness(&loudness)?;
     let perceptual_loudness: [f32; 24] = loudness
@@ -125,8 +147,7 @@ pub fn analyze_audio(
         .try_into()
         .expect("Expected a Vec of length 24");
 
-    let mel_filter_bank = create_mel_filter_bank(13, 11025.0, window_size);
-    let mfcc: [f32; 13] = mfcc(&amp_spectrum, &mel_filter_bank, 13, window_size)?
+    let mfcc: [f32; 13] = mfcc(&amp_spectrum, &banks.mel_filter_bank, 13, window_size)?
         .try_into()
         .expect("Expected a Vec of length 13");
 

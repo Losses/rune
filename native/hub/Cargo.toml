@@ -29,6 +29,9 @@ tokio = { version = "1.44.2", features = ["sync", "time", "rt-multi-thread"] }
 sea-orm = "2.0.4"
 lyric = { path = "../../lyric" }
 database = { path = "../../database" }
+generative_art = { path = "../../generative-art" }
+semantic-tone = { path = "../../semantic-tone" }
+png = "0.17.14"
 sync = { path = "../../sync" }
 sync-orm = { path = "../../sync-orm" }
 analysis = { path = "../../analysis" }

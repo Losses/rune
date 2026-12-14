@@ -2,11 +2,11 @@ import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../chip_input/chip_input.dart';
 
-class SearchChipInputSection extends StatefulWidget {
+class SearchChipInputSection<T> extends StatefulWidget {
   final String title;
-  final Future<List<AutoSuggestBoxItem<int>>> Function() getInitResult;
-  final Future<List<AutoSuggestBoxItem<int>>> Function(String) searchForItems;
-  final ChipInputController<int>? controller;
+  final Future<List<AutoSuggestBoxItem<T>>> Function() getInitResult;
+  final Future<List<AutoSuggestBoxItem<T>>> Function(String) searchForItems;
+  final ChipInputController<T>? controller;
 
   const SearchChipInputSection({
     super.key,
@@ -17,10 +17,11 @@ class SearchChipInputSection extends StatefulWidget {
   });
 
   @override
-  State<SearchChipInputSection> createState() => _SearchChipInputSectionState();
+  State<SearchChipInputSection<T>> createState() =>
+      _SearchChipInputSectionState<T>();
 }
 
-class _SearchChipInputSectionState extends State<SearchChipInputSection> {
+class _SearchChipInputSectionState<T> extends State<SearchChipInputSection<T>> {
   @override
   Widget build(BuildContext context) {
     return Column(
@@ -28,7 +29,7 @@ class _SearchChipInputSectionState extends State<SearchChipInputSection> {
       children: [
         Text(widget.title),
         const SizedBox(height: 4),
-        ChipInput(
+        ChipInput<T>(
           controller: widget.controller,
           getInitResult: widget.getInitResult,
           searchFor: widget.searchForItems,

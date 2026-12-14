@@ -9,7 +9,7 @@ use std::future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::result;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -42,12 +42,21 @@ const MAX_WAITING_SCHEDULED: usize = 512;
 /// How long finished covers are gathered into one announcement.
 const CHANGE_WINDOW: Duration = Duration::from_millis(500);
 
+/// Minimum age before a cached cover's mtime is touched on read.
+const COVER_MTIME_TOUCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
 /// The largest cover a service may send.
 pub(crate) const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 
 /// Where the cover cache of one service library lives: in the library's own folder.
 pub(crate) fn cover_cache_root(config_dir: &Path, library_id: Uuid) -> PathBuf {
     service_library_folder(config_dir, library_id).join("covers")
+}
+
+/// Where deterministic rendered covers for semantic radio stations are cached on disk.
+#[allow(dead_code)]
+pub(crate) fn station_cover_cache_root(config_dir: &Path) -> PathBuf {
+    config_dir.join("station-covers")
 }
 
 /// The covers of one service library, downloaded once and kept on disk.
@@ -61,6 +70,14 @@ pub(crate) struct ServiceCoverCache {
     change_pending: Arc<AtomicBool>,
     /// The request that waits for the cover of what plays now, with that cover's id.
     playing: Mutex<Option<(String, task::AbortHandle)>>,
+    /// Whether `file_count` and `total_bytes` have been seeded from disk.
+    usage_initialized: Arc<AtomicBool>,
+    /// Approximate count of cached `.img` files on disk.
+    file_count: Arc<AtomicUsize>,
+    /// Approximate total size in bytes of cached `.img` files on disk.
+    total_bytes: Arc<AtomicU64>,
+    /// Ensures at most one eviction scan runs at a time.
+    evicting: Arc<AtomicBool>,
 }
 
 /// A download in flight or waiting for its turn, which requests for the same cover join.
@@ -379,6 +396,10 @@ impl ServiceCoverCache {
             broadcaster,
             change_pending: Arc::new(AtomicBool::new(false)),
             playing: Mutex::new(None),
+            usage_initialized: Arc::new(AtomicBool::new(false)),
+            file_count: Arc::new(AtomicUsize::new(0)),
+            total_bytes: Arc::new(AtomicU64::new(0)),
+            evicting: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -423,7 +444,13 @@ impl ServiceCoverCache {
             if !metadata.is_file() || metadata.len() == 0 {
                 return Ok(None);
             }
-            if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+            let should_touch = match metadata.modified() {
+                Ok(modified) => SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= COVER_MTIME_TOUCH_INTERVAL),
+                Err(_) => true,
+            };
+            if should_touch && let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
                 let _ = file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()));
             }
             Ok(path.to_str().map(str::to_owned))
@@ -623,6 +650,7 @@ impl ServiceCoverCache {
         if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
             return Ok(Finished::Done(None));
         }
+        let byte_len = bytes.len() as u64;
         let path = self.path_for(cover_id);
         tokio_fs::create_dir_all(&self.root).await?;
         // Each download writes a file of its own, as another cache of the same library may
@@ -636,13 +664,44 @@ impl ServiceCoverCache {
             let _ = tokio_fs::remove_file(&temporary).await;
             return Err(error.into());
         }
-        let root = self.root.clone();
-        let newest = path.clone();
-        task::spawn_blocking(move || evict_cover_cache(&root, &newest, COVER_CACHE_LIMITS))
+        let initialized = self.usage_initialized.load(Ordering::Acquire);
+        let approx_files = self.file_count.fetch_add(1, Ordering::AcqRel) + 1;
+        let approx_bytes = self.total_bytes.fetch_add(byte_len, Ordering::AcqRel) + byte_len;
+        let should_evict = !initialized
+            || approx_files > COVER_CACHE_LIMITS.max_files
+            || approx_bytes > COVER_CACHE_LIMITS.max_bytes;
+        if should_evict
+            && self
+                .evicting
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let root = self.root.clone();
+            let newest = path.clone();
+            let evicting = Arc::clone(&self.evicting);
+            let usage_initialized = Arc::clone(&self.usage_initialized);
+            let file_count = Arc::clone(&self.file_count);
+            let total_bytes = Arc::clone(&self.total_bytes);
+            task::spawn_blocking(move || {
+                struct EvictionGuard(Arc<AtomicBool>);
+                impl Drop for EvictionGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = EvictionGuard(evicting);
+                let (remaining_files, remaining_bytes) =
+                    evict_cover_cache_with_stats(&root, &newest, COVER_CACHE_LIMITS)?;
+                file_count.store(remaining_files, Ordering::Release);
+                total_bytes.store(remaining_bytes, Ordering::Release);
+                usage_initialized.store(true, Ordering::Release);
+                Ok::<(), io::Error>(())
+            })
             .await??;
+        }
         self.announce_change();
         drop(slot);
-        Ok(Finished::Done(self.cached_path(cover_id).await?))
+        Ok(Finished::Done(path.to_str().map(str::to_owned)))
     }
 }
 
@@ -715,7 +774,16 @@ const COVER_CACHE_LIMITS: CoverCacheLimits = CoverCacheLimits {
     max_bytes: 256 * 1024 * 1024,
 };
 
+#[cfg(test)]
 fn evict_cover_cache(root: &Path, newest: &Path, limits: CoverCacheLimits) -> io::Result<()> {
+    evict_cover_cache_with_stats(root, newest, limits).map(|_| ())
+}
+
+fn evict_cover_cache_with_stats(
+    root: &Path,
+    newest: &Path,
+    limits: CoverCacheLimits,
+) -> io::Result<(usize, u64)> {
     let mut entries = fs::read_dir(root)?
         .filter_map(result::Result::ok)
         .filter_map(|entry| {
@@ -731,23 +799,29 @@ fn evict_cover_cache(root: &Path, newest: &Path, limits: CoverCacheLimits) -> io
             )
         })
         .collect::<Vec<_>>();
+    let mut count = entries.len();
     let mut bytes = entries.iter().map(|(_, size, _)| *size).sum::<u64>();
-    while entries.len() > limits.max_files || bytes > limits.max_bytes {
-        let Some((oldest_index, _)) = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, (path, _, _))| path != newest)
-            .min_by_key(|(_, (_, _, modified))| *modified)
-        else {
-            break;
-        };
-        let (path, size, _) = entries.swap_remove(oldest_index);
-        fs::remove_file(&path)?;
-        // The color kept beside the cover goes with it, so a cover fetched again is read afresh.
-        let _ = fs::remove_file(color_path(&path));
-        bytes = bytes.saturating_sub(size);
+    if count > limits.max_files || bytes > limits.max_bytes {
+        entries.sort_unstable_by_key(|(_, _, modified)| *modified);
+        for (path, size, _) in entries {
+            if count <= limits.max_files && bytes <= limits.max_bytes {
+                break;
+            }
+            if path == newest {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            // The color kept beside the cover goes with it, so a cover fetched again is read afresh.
+            let _ = fs::remove_file(color_path(&path));
+            count = count.saturating_sub(1);
+            bytes = bytes.saturating_sub(size);
+        }
     }
-    Ok(())
+    Ok((count, bytes))
 }
 
 #[cfg(test)]
@@ -767,8 +841,8 @@ mod tests {
     use tokio::time as tokio_time;
 
     use super::{
-        CoverCacheLimits, CoverSource, MAX_WAITING_SCHEDULED, ServiceCoverCache, Turn,
-        evict_cover_cache, keep_primary_color,
+        COVER_MTIME_TOUCH_INTERVAL, CoverCacheLimits, CoverSource, MAX_WAITING_SCHEDULED,
+        ServiceCoverCache, Turn, evict_cover_cache, keep_primary_color,
     };
     use crate::test_wait::wait_until;
     use crate::utils::{Broadcaster, RinfRustSignal};
@@ -1324,6 +1398,47 @@ mod tests {
         assert_eq!(
             fs::read_to_string(cached.with_extension("color")).unwrap(),
             "digest 7"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_path_skips_mtime_touch_for_recent_files_and_touches_stale_files() {
+        let root = TempDir::new().unwrap();
+        let cache = ServiceCoverCache::new(root.path().to_path_buf(), Arc::new(Quiet));
+        let path = cache.path_for("cover-fresh");
+        fs::write(&path, b"fresh-bytes").unwrap();
+        let recent = SystemTime::now() - Duration::from_secs(60);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(recent))
+            .unwrap();
+        let before_fresh = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let hit = cache.cached_path("cover-fresh").await.unwrap();
+        assert_eq!(hit.as_deref(), path.to_str());
+        let after_fresh = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(
+            before_fresh, after_fresh,
+            "fresh cached cover must not have its mtime rewritten on read"
+        );
+
+        let stale = SystemTime::now() - (COVER_MTIME_TOUCH_INTERVAL + Duration::from_secs(120));
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(stale))
+            .unwrap();
+        let before_stale = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let hit = cache.cached_path("cover-fresh").await.unwrap();
+        assert_eq!(hit.as_deref(), path.to_str());
+        let after_stale = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            after_stale > before_stale,
+            "stale cached cover older than 1 hour must refresh its mtime on read"
         );
     }
 }

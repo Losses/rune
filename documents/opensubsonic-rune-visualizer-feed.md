@@ -120,9 +120,9 @@ Each image is PNG or JPEG. `random` holds at most 63 images, and all images in o
 
 `RealtimeFFT` carries one spectrum frame:
 
-- `value: Vec<f32>`: amplitudes scaled so the largest is 1
+- `value: Vec<f32>`: normalized `flame_visualization` levels in `0..=1`
 
-Rune sends 512 values per frame (all bins of a 512-point FFT of the mono mix) as the jukebox plays. The client ignores an empty frame and one with more than 4096 values.
+Rune sends 512 values per frame (all bins of a 512-point FFT of the 12 ms sub-sampled mono mix, weighted in the frequency domain by a symmetric Nuttall window and peak-normalized) as the jukebox plays. The client ignores an empty frame and one with more than 4096 values.
 
 ### Order
 

@@ -33,8 +33,10 @@ fn invalid(detail: &str) -> anyhow::Error {
 }
 
 pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
-    use crate::actions::mixes::QueryOperator;
+    use crate::actions::mixes::{QueryOperator, SemanticMixPlan};
     let mut selects = false;
+    let mut has_recommend = false;
+    let mut semantic_plan = SemanticMixPlan::default();
     for (operator, parameter) in queries {
         match QueryOperator::parse(operator, parameter).map_err(ExpectedError::from)? {
             QueryOperator::LibAll(value) | QueryOperator::LibQueue(value) => selects |= value,
@@ -73,8 +75,27 @@ pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
             }
             QueryOperator::FilterLiked(_)
             | QueryOperator::FilterAnalyzed(_)
-            | QueryOperator::FilterWithCoverArt(_)
-            | QueryOperator::PipeRecommend(_) => selects = true,
+            | QueryOperator::FilterWithCoverArt(_) => selects = true,
+            QueryOperator::PipeRecommend(_) => {
+                selects = true;
+                has_recommend = true;
+            }
+            QueryOperator::FilterTone { axis, mode, value } => {
+                semantic_plan.push_tone(axis, mode, value);
+                selects = true;
+            }
+            QueryOperator::FilterTag {
+                kind,
+                negated,
+                term,
+            } => {
+                semantic_plan.push_tag(kind, negated, term, None);
+                selects = true;
+            }
+            QueryOperator::PipeStation(slug) => {
+                semantic_plan.push_station(slug, None);
+                selects = true;
+            }
             QueryOperator::SortTrackNumber(_)
             | QueryOperator::SortLastModified(_)
             | QueryOperator::SortDuration(_)
@@ -83,6 +104,12 @@ pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
             | QueryOperator::PipeLimit(_) => {}
         }
     }
+    if has_recommend && !semantic_plan.is_empty() {
+        return Err(invalid(
+            "pipe::recommend cannot be combined with Semantic Tone clauses",
+        ));
+    }
+    semantic_plan.validate()?;
     if !selects {
         return Err(invalid("offline query has no selection"));
     }
@@ -463,24 +490,41 @@ pub async fn release_obsolete_reservations(db: &DatabaseConnection) -> Result<()
         if jobs.is_empty() {
             return Ok(());
         }
-        for job in jobs {
-            after = job.id.clone();
-            let tx = db.begin().await?;
-            let file = media_files::Entity::find()
-                .filter(media_files::Column::SourceUuid.eq(&job.file_uuid))
-                .one(&tx)
+        after = jobs.last().unwrap().id.clone();
+
+        let tx = db.begin().await?;
+        let file_uuids: Vec<String> = jobs
+            .iter()
+            .map(|job| job.file_uuid.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let files: HashMap<String, media_files::Model> = media_files::Entity::find()
+            .filter(media_files::Column::SourceUuid.is_in(file_uuids))
+            .all(&tx)
+            .await?
+            .into_iter()
+            .map(|file| (file.source_uuid.clone(), file))
+            .collect();
+
+        let obsolete_ids: Vec<String> = jobs
+            .into_iter()
+            .filter(|job| {
+                !files.get(&job.file_uuid).is_some_and(|file| {
+                    file.content_hash.as_deref() == Some(job.digest.as_str())
+                        && file.content_size == Some(job.size)
+                })
+            })
+            .map(|job| job.id)
+            .collect();
+
+        if !obsolete_ids.is_empty() {
+            sync_download_jobs::Entity::delete_many()
+                .filter(sync_download_jobs::Column::Id.is_in(obsolete_ids))
+                .exec(&tx)
                 .await?;
-            let current = file.is_some_and(|file| {
-                file.content_hash.as_deref() == Some(job.digest.as_str())
-                    && file.content_size == Some(job.size)
-            });
-            if !current {
-                sync_download_jobs::Entity::delete_by_id(job.id)
-                    .exec(&tx)
-                    .await?;
-            }
-            tx.commit().await?;
         }
+        tx.commit().await?;
     }
 }
 

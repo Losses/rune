@@ -82,7 +82,7 @@ pub(crate) async fn update_media_controls_metadata(
         duration: Some(Duration::from_secs_f64(status.duration)),
     };
 
-    match manager.controls.set_metadata(metadata) {
+    match manager.set_metadata(metadata) {
         Ok(x) => x,
         Err(e) => bail!(Error::msg(format!("Failed to set media metadata: {e:?}"))),
     };

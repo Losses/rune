@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::slice::from_ref;
 use std::sync::Arc;
 
@@ -103,17 +104,17 @@ fn names_only_libraries_kept_here<R: TargetRequest>(node: &NodeContext, request:
 /// A copy of `request` without the items it lists of libraries kept on this device, when it
 /// lists any: it names them only to skip or select them, and the other device has no use for
 /// them. None when it lists none, so the request goes as it is.
-fn without_items_kept_here<R>(node: &NodeContext, request: &R) -> Result<Option<R>>
+fn without_items_kept_here<R>(node: &NodeContext, request: &R) -> Option<R>
 where
-    R: TargetRequest + DartSignal + Serialize,
+    R: TargetRequest + Clone,
 {
     let kept = |library_id: &str| library_kept_here(node, library_id);
     if !request.forwarded_lists_kept(&kept) {
-        return Ok(None);
+        return None;
     }
-    let mut copy: R = rinf::deserialize(&rinf::serialize(request)?)?;
+    let mut copy = request.clone();
     copy.leave_kept_out_of_forwarded(&kept);
-    Ok(Some(copy))
+    Some(copy)
 }
 
 /// Executes requests for one concrete library or player implementation.
@@ -165,7 +166,7 @@ impl Implementation {
                 .await?;
                 let ids = files.iter().map(|file| file.id).collect::<Vec<_>>();
                 let paths =
-                    bake_cover_art_by_media_files(&library.fsio, &library.main_db, files).await?;
+                    bake_cover_art_by_media_files(&library.fsio, &library.main_db, &files).await?;
                 Ok((
                     playing,
                     ids.into_iter()
@@ -209,6 +210,51 @@ impl Implementation {
                     None
                 };
                 Ok((metadata, cover))
+            }
+        }
+    }
+
+    pub(crate) async fn items_metadata(
+        &self,
+        items: &[PlayingItem],
+        with_cover: bool,
+        library: &LibraryHandle,
+    ) -> Result<HashMap<PlayingItem, (PlayingItemMetadataSummary, Option<String>)>> {
+        if items.is_empty() {
+            return Ok(HashMap::new());
+        }
+        match self {
+            Self::Service(binding) => {
+                let mut result = HashMap::with_capacity(items.len());
+                for item in items {
+                    let PlayingItem::LibraryTrack { track, .. } = item else {
+                        continue;
+                    };
+                    if let Ok(entry) = binding.item_metadata(track, with_cover).await {
+                        result.insert(item.clone(), entry);
+                    }
+                }
+                Ok(result)
+            }
+            _ => {
+                let dispatcher = PlayingItemActionDispatcher::new();
+                let summaries = dispatcher
+                    .get_metadata_summary(&library.fsio, &library.main_db, items)
+                    .await?;
+                let mut covers = if with_cover {
+                    dispatcher
+                        .bake_cover_art(&library.fsio, &library.media_root, &library.main_db, items)
+                        .await?
+                } else {
+                    HashMap::new()
+                };
+                let mut result = HashMap::with_capacity(summaries.len());
+                for summary in summaries {
+                    let item = summary.item.clone();
+                    let cover = covers.remove(&item);
+                    result.insert(item, (summary, cover));
+                }
+                Ok(result)
             }
         }
     }
@@ -290,7 +336,8 @@ impl Implementation {
                 Params = <R as ParamsExtractor>::Params,
             > + ParamsExtractor
             + DartSignal
-            + Serialize,
+            + Serialize
+            + Clone,
         <R as TypedRequest>::Response: DeserializeOwned,
     {
         let mut slot = R::slot(&self.slots());
@@ -344,7 +391,7 @@ impl Implementation {
                 refuse_libraries_kept_here(&params.node, loads_player, |visit| {
                     request.visit_forwarded_libraries(visit)
                 })?;
-                let copy = without_items_kept_here(&params.node, request)?;
+                let copy = without_items_kept_here(&params.node, request);
                 let request = copy.as_ref().unwrap_or(request);
                 let response = if R::SCOPE == RequestScope::Library {
                     link.call_for_current_library(request).await?

@@ -649,6 +649,14 @@ pub struct CpuSurface {
     pub rgba: Vec<u8>,
 }
 
+/// Encoded album cover bytes forwarded from the visualizer engine to CPU scenes.
+#[derive(Clone, Debug, Default)]
+pub struct CoverBytes {
+    pub version: u64,
+    pub playing: Option<std::sync::Arc<Vec<u8>>>,
+    pub random: std::sync::Arc<[std::sync::Arc<Vec<u8>>]>,
+}
+
 /// Shared CPU update context passed to each built-in scene's 1:1 `update()`.
 pub struct UpdateContext<'a> {
     pub frame: FrameInfo,
@@ -664,6 +672,8 @@ pub struct UpdateContext<'a> {
     pub chart: Option<&'a crate::chart::Chart>,
     /// Optional CPU-rendered RGBA8 surface emitted by the scene for this frame.
     pub surface: Option<CpuSurface>,
+    /// Optional encoded album cover bytes for CPU scenes that decode covers directly.
+    pub cover_bytes: Option<&'a CoverBytes>,
 }
 
 impl UpdateContext<'_> {

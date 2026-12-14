@@ -7,6 +7,10 @@ bool navigationBackward() {
 
   if (!canPop) {
     final path = $router.path;
+    if (path == '/cover_wall') {
+      $replace('/library');
+      return true;
+    }
     final parent = navigationQuery.getParent(path, false);
     if (parent != null && parent.path != '/' && parent.path != '/home') {
       $replace(parent.path);

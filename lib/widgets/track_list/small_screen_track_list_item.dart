@@ -166,23 +166,23 @@ class _SmallScreenTrackListItemState extends State<SmallScreenTrackListItem> {
                         Container(
                           width: 40,
                           height: 40,
-                          decoration: BoxDecoration(
-                            border: Border.all(
-                              color: focusValue == 0.0
-                                  ? Colors.transparent
-                                  : theme.accentColor,
-                              width: focusValue * 2,
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: theme.accentColor.withValues(
-                                  alpha: 0.5 * focusValue,
+                          decoration: focusValue == 0.0
+                              ? null
+                              : BoxDecoration(
+                                  border: Border.all(
+                                    color: theme.accentColor,
+                                    width: focusValue * 2,
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: theme.accentColor.withValues(
+                                        alpha: 0.5 * focusValue,
+                                      ),
+                                      blurRadius: focusValue * 4,
+                                      spreadRadius: focusValue * 2,
+                                    ),
+                                  ],
                                 ),
-                                blurRadius: focusValue * 4,
-                                spreadRadius: focusValue * 2,
-                              ),
-                            ],
-                          ),
                           child: AxReveal0(
                             child: ClipRRect(
                               borderRadius: BorderRadius.circular(4),

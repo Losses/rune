@@ -1,0 +1,260 @@
+{
+  "schema_version": 1,
+  "format": "semantic_tone_bin_v1",
+  "magic": "RNST0001",
+  "dtype": "float16",
+  "sha256": "5bd74a8b3148c5cb6f4cfb1a7e203f8fb65d7e07a705dc3fff80fa073061cdd0",
+  "size_bytes": 875770,
+  "size_mb": 0.8352,
+  "max_budget_bytes": 1048576,
+  "param_count": 437429,
+  "tone_axes": [
+    "valence",
+    "arousal",
+    "energy",
+    "danceability",
+    "acousticness",
+    "instrumentalness"
+  ],
+  "channel_names": [
+    "Morning",
+    "Daytime",
+    "Evening",
+    "Night",
+    "Midnight",
+    "Energetic",
+    "Relax",
+    "Upbeat",
+    "Mellow",
+    "Lounge",
+    "Emotional",
+    "Dance",
+    "Extreme"
+  ],
+  "config": {
+    "input_dim": 285,
+    "hidden_dim_1": 512,
+    "hidden_dim_2": 384,
+    "dropout": 0.25,
+    "num_tone_axes": 6,
+    "num_channels": 13,
+    "num_mtg_tags": 59,
+    "num_genres": 64,
+    "num_instruments": 32,
+    "embedding_dim": 64
+  },
+  "tensors": [
+    {
+      "name": "input_mean",
+      "shape": [
+        285
+      ],
+      "offset": 912,
+      "nbytes": 570
+    },
+    {
+      "name": "input_std",
+      "shape": [
+        285
+      ],
+      "offset": 1482,
+      "nbytes": 570
+    },
+    {
+      "name": "fc1.weight",
+      "shape": [
+        512,
+        285
+      ],
+      "offset": 2052,
+      "nbytes": 291840
+    },
+    {
+      "name": "fc1.bias",
+      "shape": [
+        512
+      ],
+      "offset": 293892,
+      "nbytes": 1024
+    },
+    {
+      "name": "ln1.weight",
+      "shape": [
+        512
+      ],
+      "offset": 294916,
+      "nbytes": 1024
+    },
+    {
+      "name": "ln1.bias",
+      "shape": [
+        512
+      ],
+      "offset": 295940,
+      "nbytes": 1024
+    },
+    {
+      "name": "fc2.weight",
+      "shape": [
+        384,
+        512
+      ],
+      "offset": 296964,
+      "nbytes": 393216
+    },
+    {
+      "name": "fc2.bias",
+      "shape": [
+        384
+      ],
+      "offset": 690180,
+      "nbytes": 768
+    },
+    {
+      "name": "ln2.weight",
+      "shape": [
+        384
+      ],
+      "offset": 690948,
+      "nbytes": 768
+    },
+    {
+      "name": "ln2.bias",
+      "shape": [
+        384
+      ],
+      "offset": 691716,
+      "nbytes": 768
+    },
+    {
+      "name": "tone_head.weight",
+      "shape": [
+        6,
+        384
+      ],
+      "offset": 692484,
+      "nbytes": 4608
+    },
+    {
+      "name": "tone_head.bias",
+      "shape": [
+        6
+      ],
+      "offset": 697092,
+      "nbytes": 12
+    },
+    {
+      "name": "channel_head.weight",
+      "shape": [
+        13,
+        384
+      ],
+      "offset": 697104,
+      "nbytes": 9984
+    },
+    {
+      "name": "channel_head.bias",
+      "shape": [
+        13
+      ],
+      "offset": 707088,
+      "nbytes": 26
+    },
+    {
+      "name": "channel_temperatures",
+      "shape": [
+        13
+      ],
+      "offset": 707114,
+      "nbytes": 26
+    },
+    {
+      "name": "mtg_tag_head.weight",
+      "shape": [
+        59,
+        384
+      ],
+      "offset": 707140,
+      "nbytes": 45312
+    },
+    {
+      "name": "mtg_tag_head.bias",
+      "shape": [
+        59
+      ],
+      "offset": 752452,
+      "nbytes": 118
+    },
+    {
+      "name": "genre_head.weight",
+      "shape": [
+        64,
+        384
+      ],
+      "offset": 752570,
+      "nbytes": 49152
+    },
+    {
+      "name": "genre_head.bias",
+      "shape": [
+        64
+      ],
+      "offset": 801722,
+      "nbytes": 128
+    },
+    {
+      "name": "instrument_head.weight",
+      "shape": [
+        32,
+        384
+      ],
+      "offset": 801850,
+      "nbytes": 24576
+    },
+    {
+      "name": "instrument_head.bias",
+      "shape": [
+        32
+      ],
+      "offset": 826426,
+      "nbytes": 64
+    },
+    {
+      "name": "embedding_head.weight",
+      "shape": [
+        64,
+        384
+      ],
+      "offset": 826490,
+      "nbytes": 49152
+    },
+    {
+      "name": "embedding_head.bias",
+      "shape": [
+        64
+      ],
+      "offset": 875642,
+      "nbytes": 128
+    }
+  ],
+  "extra": {
+    "version": "v1_native_rust_fp16",
+    "dual_teacher": true
+  },
+  "version": "v1_native_rust_fp16",
+  "channel_slugs": [
+    "morning",
+    "daytime",
+    "evening",
+    "night",
+    "midnight",
+    "energetic",
+    "relax",
+    "upbeat",
+    "mellow",
+    "lounge",
+    "emotional",
+    "dance",
+    "extreme"
+  ]
+}

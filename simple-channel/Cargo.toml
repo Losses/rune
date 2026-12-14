@@ -9,7 +9,7 @@ name = "simple_channel"
 path = "src/lib.rs"
 
 [dependencies]
-tokio = { version = "1.42.0" }
+tokio = { version = "1.42.0", features = ["sync"] }
 
 [lints]
 workspace = true

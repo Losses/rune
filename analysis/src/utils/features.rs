@@ -104,6 +104,15 @@ pub fn spectral_flux(signal: &[f32], previous_signal: &[f32], buffer_size: usize
     sf
 }
 
+pub fn spectral_flux_from_zero(signal: &[f32], buffer_size: usize) -> f32 {
+    let mut sf = 0.0;
+    for &amp in &signal[..buffer_size / 2] {
+        let x = amp.abs();
+        sf += (x + x.abs()) / 2.0;
+    }
+    sf
+}
+
 pub fn spectral_slope(amp_spectrum: &[f32], sample_rate: f32, buffer_size: usize) -> f32 {
     let (mut amp_sum, mut freq_sum, mut pow_freq_sum, mut amp_freq_sum) = (0.0, 0.0, 0.0, 0.0);
     let mut freqs = vec![0.0; amp_spectrum.len()];
@@ -161,6 +170,18 @@ fn central_moments(spectrum: &[f32]) -> (f64, f64, f64) {
         moments.2 += x as f64 * d.powi(4);
     }
     (moments.0 / weight, moments.1 / weight, moments.2 / weight)
+}
+
+pub fn spectral_shape_moments(spectrum: &[f32]) -> (f32, f32, f32) {
+    let (variance, third, fourth) = central_moments(spectrum);
+    let spread = variance.sqrt() as f32;
+    if variance > 0.0 {
+        let skewness = (third / variance.powf(1.5)) as f32;
+        let kurtosis = (fourth / variance.powi(2)) as f32;
+        (spread, skewness, kurtosis)
+    } else {
+        (spread, 0.0, 0.0)
+    }
 }
 
 pub fn spectral_spread(spectrum: &[f32]) -> f32 {

@@ -143,9 +143,11 @@ void main() {
       await tester.pump();
       await tester.pump();
       final lowKey = requests.keys.single;
+      expect(lowKey, lessThan(maxDecodeSize));
       await tester.pumpWidget(wall(2, 400));
       await tester.pump();
       final highKey = requests.keys.singleWhere((size) => size != lowKey);
+      expect(highKey, maxDecodeSize);
       final low = await _image();
       final high = await _image();
       requests[highKey]!.complete(high);
@@ -154,11 +156,22 @@ void main() {
       requests[lowKey]!.complete(low);
       await tester.pump();
       expect(painter().images.single, same(high));
+      // Growing the layout further at DPR 2 stays capped at maxDecodeSize.
       await tester.pumpWidget(wall(2, 4000));
       await tester.pump();
-      final resizedKey = requests.keys.singleWhere(
-        (size) => size != lowKey && size != highKey,
-      );
+      expect(requests.keys.toSet(), {lowKey, highKey});
+      // Returning to a small DPR 1 layout then growing width reloads on layout change.
+      requests.clear();
+      await tester.pumpWidget(wall(1, 400));
+      await tester.pump();
+      final smallLayout = await _image();
+      requests[lowKey]!.complete(smallLayout);
+      await tester.pump();
+      expect(painter().images.single, same(smallLayout));
+      await tester.pumpWidget(wall(1, 4000));
+      await tester.pump();
+      final resizedKey = requests.keys.singleWhere((size) => size != lowKey);
+      expect(resizedKey, maxDecodeSize);
       final resized = await _image();
       requests[resizedKey]!.complete(resized);
       await tester.pump();

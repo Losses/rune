@@ -1,15 +1,11 @@
-import 'dart:ui';
-
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:reorderables/reorderables.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../utils/l10n.dart';
 import '../../utils/settings_page_padding.dart';
 import '../../utils/settings_body_padding.dart';
-import '../../utils/build_draggable_feedback.dart';
-import '../../widgets/pointer_type.dart';
+import '../../widgets/pointer_adaptive_reorderable_list.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 import '../../widgets/settings/settings_button.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
@@ -45,70 +41,65 @@ class _SettingsMediaControllerPageState
                 children: [
                   SizedBox(
                     width: double.maxFinite,
-                    child: PointerTypeBuilder(
-                      builder: (kind) {
-                        return ReorderableColumn(
-                          needsLongPressDraggable:
-                              kind == PointerDeviceKind.touch,
-                          onReorder: (oldIndex, newIndex) =>
-                              playbackController.reorderShown(
-                                  entries, oldIndex, newIndex),
-                          buildDraggableFeedback: buildDraggableFeedback,
-                          children: entries
-                              .map(
-                                (item) => item.id == 'hidden'
-                                    ? Padding(
-                                        key: const ValueKey("hidden"),
-                                        padding: const EdgeInsets.symmetric(
-                                          vertical: 12,
-                                          horizontal: 8,
+                    child: PointerAdaptiveReorderableList(
+                      onReorder: (oldIndex, newIndex) =>
+                          playbackController.reorderShown(
+                            entries,
+                            oldIndex,
+                            newIndex,
+                          ),
+                      children: entries
+                          .map(
+                            (item) => item.id == 'hidden'
+                                ? Padding(
+                                    key: const ValueKey("hidden"),
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 12,
+                                      horizontal: 8,
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Container(
+                                            height: 1,
+                                            width: double.infinity,
+                                            color: theme.inactiveColor
+                                                .withAlpha(40),
+                                          ),
                                         ),
-                                        child: Row(
-                                          children: [
-                                            Expanded(
-                                              child: Container(
-                                                height: 1,
-                                                width: double.infinity,
-                                                color: theme.inactiveColor
-                                                    .withAlpha(40),
-                                              ),
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 24,
+                                          ),
+                                          child: Text(
+                                            S.of(context).actionMenu,
+                                            style: TextStyle(
+                                              color: theme.inactiveColor
+                                                  .withAlpha(160),
                                             ),
-                                            Padding(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                horizontal: 24,
-                                              ),
-                                              child: Text(
-                                                S.of(context).actionMenu,
-                                                style: TextStyle(
-                                                  color: theme.inactiveColor
-                                                      .withAlpha(160),
-                                                ),
-                                              ),
-                                            ),
-                                            Expanded(
-                                              child: Container(
-                                                height: 1,
-                                                width: double.infinity,
-                                                color: theme.inactiveColor
-                                                    .withAlpha(40),
-                                              ),
-                                            ),
-                                          ],
+                                          ),
                                         ),
-                                      )
-                                    : SettingsButton(
-                                        key: ValueKey(item.id),
-                                        icon: item.icon(context),
-                                        suffixIcon: Symbols.drag_indicator,
-                                        title: item.titleBuilder(context),
-                                        subtitle: item.subtitleBuilder(context),
-                                        onPressed: () {},
-                                      ),
-                              )
-                              .toList(),
-                        );
-                      },
+                                        Expanded(
+                                          child: Container(
+                                            height: 1,
+                                            width: double.infinity,
+                                            color: theme.inactiveColor
+                                                .withAlpha(40),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                : SettingsButton(
+                                    key: ValueKey(item.id),
+                                    icon: item.icon(context),
+                                    suffixIcon: Symbols.drag_indicator,
+                                    title: item.titleBuilder(context),
+                                    subtitle: item.subtitleBuilder(context),
+                                    onPressed: () {},
+                                  ),
+                          )
+                          .toList(),
                     ),
                   ),
                 ],

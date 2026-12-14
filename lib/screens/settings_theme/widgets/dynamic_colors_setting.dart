@@ -25,6 +25,7 @@ class DynamicColorsSettingState extends State<DynamicColorsSetting> {
   Future<void> _loadDynamicColorsSetting() async {
     final storedEnableDynamicColors =
         await $settingsManager.getValue<bool>(kEnableDynamicColorsKey);
+    if (!mounted) return;
     setState(() {
       enableDynamicColors = storedEnableDynamicColors ?? false;
     });

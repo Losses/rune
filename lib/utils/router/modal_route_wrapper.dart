@@ -47,7 +47,8 @@ class _ModalRouteWrapperState extends State<ModalRouteWrapper> {
   }
 
   void _handleClose(dynamic result, {bool fromBack = false}) {
-    if (!mounted || !identical($history.current, _entry)) return;
+    if (!mounted) return;
+    if (fromBack && !identical($history.current, _entry)) return;
     final route = ModalRoute.of(context);
     if (route == null || !route.isCurrent) return;
     if (fromBack && route.popDisposition == RoutePopDisposition.doNotPop) return;

@@ -26,12 +26,12 @@ class NavigationHistory {
     history.add(entry);
   }
 
-  reset() {
+  void reset([String initialRoute = "/library"]) {
     history.clear();
     history.add(
       RouteEntry(
-        name: "/library",
-        arguments: RouterTransitionParameter("/library", "/library"),
+        name: initialRoute,
+        arguments: RouterTransitionParameter(initialRoute, initialRoute),
       ),
     );
   }
@@ -69,10 +69,13 @@ class NavigationHistory {
   }
 
   void replace(RouteSettings settings) {
-    if (history.isNotEmpty) {
-      history.removeLast();
+    final replacement = RouteEntry.fromSettings(settings);
+    final lastPageIndex = history.lastIndexWhere((entry) => entry is RouteEntry);
+    if (lastPageIndex >= 0) {
+      history[lastPageIndex] = replacement;
+    } else {
+      history.add(replacement);
     }
-    history.add(RouteEntry.fromSettings(settings));
   }
 
   /// Whether the page under the current one is [name], with nothing open over

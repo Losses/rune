@@ -14,7 +14,7 @@ use crate::inspect::{InspectInput, LabEvent, LabLens, LabOverrides, LabPace, Lab
 use crate::lab::LabScene;
 use crate::moments::Chances;
 use crate::rhythm::Rhythm;
-use crate::scene::rv::CpuSurface;
+use crate::scene::rv::{CoverBytes, CpuSurface};
 use crate::scene::{
     Decider, DeciderSettings, DeviceTier, DirectorView, Effects, FrameInput, LensView, LooksView,
     MusicValues, Scene, SongChart, Source, argb_to_linear,
@@ -138,6 +138,7 @@ pub struct Engine {
     quality: f32,
     tier: DeviceTier,
     covers_count: u32,
+    cover_bytes: Option<CoverBytes>,
     lab: LabOverrides,
     transitions: Transitions,
     cover_wall: bool,
@@ -167,6 +168,7 @@ impl Engine {
             quality: 1.0,
             tier: DeviceTier::default(),
             covers_count: 0,
+            cover_bytes: None,
             lab: LabOverrides::default(),
             transitions: Transitions::new(),
             cover_wall: false,
@@ -223,6 +225,10 @@ impl Engine {
 
     pub fn set_cover_count(&mut self, count: u32) {
         self.covers_count = count;
+    }
+
+    pub fn set_cover_bytes(&mut self, bytes: CoverBytes) {
+        self.cover_bytes = Some(bytes);
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
@@ -293,19 +299,14 @@ impl Engine {
     /// Switch to `next` using `transition` and `durations`.
     pub fn switch_to(
         &mut self,
-        mut next: Scene,
+        next: Scene,
         transition: Transition,
         durations: Durations,
     ) -> Result<()> {
-        next.take_music_from(&mut self.scene);
-        next.set_runtime(&self.runtime);
-        next.set_effect_chances(self.chances);
-        next.set_bursts(self.lab.bursts);
-        next.set_lens_forced(self.lab.lens);
         self.cover_wall = false;
         if durations.is_instant(transition) {
             self.transitions.end();
-            self.scene = next;
+            self.install_scene(next);
             return Ok(());
         }
         self.transitions.running = Some(Running {
@@ -317,11 +318,21 @@ impl Engine {
         Ok(())
     }
 
+    fn install_scene(&mut self, mut next: Scene) {
+        next.set_sample_rate(self.sample_rate);
+        next.take_music_from(&mut self.scene);
+        next.set_runtime(&self.runtime);
+        next.set_effect_chances(self.chances);
+        next.set_bursts(self.lab.bursts);
+        next.set_lens_forced(self.lab.lens);
+        self.scene = next;
+    }
+
     fn install_pending(&mut self) {
         if let Some(running) = &mut self.transitions.running
             && let Some(next) = running.pending.take()
         {
-            self.scene = next;
+            self.install_scene(next);
         }
     }
 
@@ -343,6 +354,7 @@ impl Engine {
                 covers_count: self.covers_count,
                 wall: Instant::now(),
                 local_time: self.local_time,
+                cover_bytes: self.cover_bytes.as_ref(),
             },
             quality,
         );
@@ -710,5 +722,285 @@ impl Engine {
             };
         let progress = (seconds / whole.max(f64::EPSILON)).clamp(0.0, 1.0) as f32;
         Some((running.kind, progress))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    fn push_tone(engine: &mut Engine, sample_rate: u32, start_sample: &mut u64, seconds: f64) {
+        let frames = (seconds * f64::from(sample_rate)) as usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            let t = *start_sample as f32 / sample_rate as f32;
+            let s = 0.6 * (t * 110.0 * TAU).sin() + 0.3 * (t * 440.0 * TAU).sin();
+            pcm.push(s);
+            pcm.push(s);
+            *start_sample += 1;
+        }
+        engine.push_pcm(&pcm, 2);
+    }
+
+    fn warm_up(engine: &mut Engine, sample_rate: u32, start_sample: &mut u64, time: &mut f64) {
+        for _ in 0..200 {
+            push_tone(engine, sample_rate, start_sample, 0.05);
+            engine.set_song(*time, true);
+            let _ = engine.step(*time).unwrap();
+            *time += 0.05;
+        }
+    }
+
+    #[test]
+    fn seven_eighths_survives_the_feed_as_three_uneven_scene_hits() {
+        use crate::chart::{Chart, trusted_rhythm};
+        use chart_analyzer::front::SR;
+
+        // Each eighth lasts 200 ms. A kick and two higher taps mark 2+2+3.
+        let mut pcm = Vec::new();
+        for slot in 0..7 * 10 {
+            pcm.extend((0..SR / 5).map(|i| {
+                let t = i as f32 / SR as f32;
+                let hit = |hz: f32, decay: f32| (TAU * hz * t).sin() * (-decay * t).exp();
+                let drum = match slot % 7 {
+                    0 => 0.8 * hit(61.0, 16.0) + 0.2 * hit(131.0, 7.0),
+                    2 | 4 => 0.3 * hit(700.0, 18.0),
+                    _ => 0.0,
+                };
+                drum + 0.08 * hit(7000.0, 65.0)
+            }));
+        }
+        let bytes = Chart::from_analysis(chart_analyzer::analyze(&pcm))
+            .encode()
+            .unwrap();
+        let chart = Arc::new(Chart::decode(&bytes).unwrap());
+        let mut engine = Engine::new(SR as u32).unwrap();
+        engine.set_song_chart(Some(SongChart {
+            chart: Arc::clone(&chart),
+            seed: 1,
+        }));
+        engine.set_song_seed(Some(1));
+
+        // Observe one full bar through the next downbeat at 60 frames per second.
+        let mut hits = Vec::new();
+        for frame in 78..=174 {
+            let t = frame as f64 / 60.0;
+            let state = chart.at(t);
+            engine.set_song(t, true);
+            engine.set_rhythm(&trusted_rhythm(Rhythm::default(), Some(&state)));
+            engine.set_chart(Some(&state));
+            let music = engine.step(t).unwrap().music;
+            if music.hits > 0 {
+                hits.push((t, music.bars, music.hit));
+            }
+        }
+        assert_eq!(hits.len(), 4, "{hits:?}");
+        for ((t, bars, _), (expected, downbeat)) in
+            hits.iter()
+                .zip([(1.4, true), (1.8, false), (2.2, false), (2.8, true)])
+        {
+            assert!((t - expected).abs() < 0.03, "{hits:?}");
+            assert_eq!(*bars, u32::from(downbeat));
+        }
+        let downbeat = hits[0].2.min(hits[3].2);
+        for &(_, _, strength) in &hits[1..3] {
+            assert!(strength > 0.0 && strength < downbeat, "{hits:?}");
+        }
+    }
+
+    #[test]
+    fn non_instant_switch_keeps_outgoing_analyzer_during_fade_out_and_transfers_on_install() {
+        let sr = 48_000;
+        let mut engine = Engine::new(sr).unwrap();
+        let mut sample = 0u64;
+        let mut time = 0.0;
+        warm_up(&mut engine, sr, &mut sample, &mut time);
+
+        let before = engine.step(time).unwrap();
+        assert_eq!(before.scene_name, "Armillary");
+        assert!(before.music.bass > 0.5 && before.music.bass < 1.5);
+        assert!(before.music.mids > 0.5 && before.music.mids < 1.5);
+
+        let next = engine
+            .scene_build_builtin("Torii Sea")
+            .unwrap()
+            .run()
+            .unwrap();
+        engine
+            .switch_to(
+                next,
+                Transition::Fade,
+                Durations {
+                    out: 0.4,
+                    into: 0.4,
+                },
+            )
+            .unwrap();
+
+        // Fade-out frames: outgoing scene keeps its live analyzer and does not clamp to 4.0.
+        for _ in 0..18 {
+            time += 1.0 / 60.0;
+            push_tone(&mut engine, sr, &mut sample, 1.0 / 60.0);
+            engine.set_song(time, true);
+            let snap = engine.step(time).unwrap();
+            assert_eq!(snap.scene_name, "Armillary");
+            assert!(
+                snap.music.bass > 0.5 && snap.music.bass < 2.0,
+                "outgoing scene analyzer reset during fade-out (bass={})",
+                snap.music.bass
+            );
+            assert!(
+                snap.music.mids > 0.5 && snap.music.mids < 2.0,
+                "outgoing scene analyzer reset during fade-out (mids={})",
+                snap.music.mids
+            );
+            assert!(snap.spectrum.iter().any(|&v| v > 0.0));
+        }
+
+        // Advance past fade-out (0.4 s) into fade-in so install_pending installs Torii Sea.
+        for _ in 0..10 {
+            time += 1.0 / 60.0;
+            push_tone(&mut engine, sr, &mut sample, 1.0 / 60.0);
+            engine.set_song(time, true);
+            let _ = engine.step(time).unwrap();
+        }
+        let installed = engine.step(time).unwrap();
+        assert_eq!(installed.scene_name, "Torii Sea");
+        assert!(
+            installed.music.bass > 0.5 && installed.music.bass < 2.0,
+            "incoming scene did not inherit warmed analyzer (bass={})",
+            installed.music.bass
+        );
+        assert!(installed.music.mids > 0.5 && installed.music.mids < 2.0);
+        assert!(installed.spectrum.iter().any(|&v| v > 0.0));
+    }
+
+    #[test]
+    fn pending_scene_receives_analyzer_after_sample_rate_change_during_transition() {
+        let mut engine = Engine::new(48_000).unwrap();
+        let mut sample = 0u64;
+        let mut time = 0.0;
+        warm_up(&mut engine, 48_000, &mut sample, &mut time);
+
+        // Built at 48 kHz before the sample rate changes mid-transition.
+        let next = engine
+            .scene_build_builtin("Torii Sea")
+            .unwrap()
+            .run()
+            .unwrap();
+        engine
+            .switch_to(
+                next,
+                Transition::Fade,
+                Durations {
+                    out: 0.4,
+                    into: 0.4,
+                },
+            )
+            .unwrap();
+
+        // Start fade-out at 48 kHz, then switch engine sample rate to 44.1 kHz while pending waits.
+        time += 1.0 / 60.0;
+        push_tone(&mut engine, 48_000, &mut sample, 1.0 / 60.0);
+        engine.set_song(time, true);
+        let first_out = engine.step(time).unwrap();
+        assert_eq!(first_out.scene_name, "Armillary");
+
+        engine.set_sample_rate(44_100);
+        // Pump 44.1 kHz PCM through the remaining fade-out so outgoing scene is warm at 44.1 kHz.
+        for _ in 0..20 {
+            time += 1.0 / 60.0;
+            push_tone(&mut engine, 44_100, &mut sample, 1.0 / 60.0);
+            engine.set_song(time, true);
+            let snap = engine.step(time).unwrap();
+            assert_eq!(snap.scene_name, "Armillary");
+        }
+
+        // Cross into fade-in without pushing extra PCM on this exact frame so spectrum and levels
+        // must come from the transferred analyzer rather than fresh samples.
+        time += 0.2;
+        engine.set_song(time, true);
+        let installed = engine.step(time).unwrap();
+        assert_eq!(installed.scene_name, "Torii Sea");
+        assert!(
+            installed.spectrum.iter().any(|&v| v > 0.0),
+            "incoming scene did not inherit analyzer after sample-rate change"
+        );
+        assert!(
+            installed.music.bass > 0.5 && installed.music.bass < 2.0,
+            "incoming scene bass after sample-rate change was {}",
+            installed.music.bass
+        );
+        assert!(installed.music.mids > 0.5 && installed.music.mids < 2.0);
+    }
+
+    #[test]
+    fn replacing_pending_scene_mid_transition_preserves_live_analyzer() {
+        let sr = 48_000;
+        let mut engine = Engine::new(sr).unwrap();
+        let mut sample = 0u64;
+        let mut time = 0.0;
+        warm_up(&mut engine, sr, &mut sample, &mut time);
+
+        let first_pending = engine
+            .scene_build_builtin("Torii Sea")
+            .unwrap()
+            .run()
+            .unwrap();
+        engine
+            .switch_to(
+                first_pending,
+                Transition::Fade,
+                Durations {
+                    out: 0.4,
+                    into: 0.4,
+                },
+            )
+            .unwrap();
+
+        // Step part-way through fade-out.
+        for _ in 0..10 {
+            time += 1.0 / 60.0;
+            push_tone(&mut engine, sr, &mut sample, 1.0 / 60.0);
+            engine.set_song(time, true);
+            let snap = engine.step(time).unwrap();
+            assert_eq!(snap.scene_name, "Armillary");
+            assert!(snap.music.bass > 0.5 && snap.music.bass < 2.0);
+        }
+
+        // Replace pending scene before fade-out completes.
+        let second_pending = engine.scene_build_builtin("Growth").unwrap().run().unwrap();
+        engine
+            .switch_to(
+                second_pending,
+                Transition::Fade,
+                Durations {
+                    out: 0.4,
+                    into: 0.4,
+                },
+            )
+            .unwrap();
+
+        // Remaining fade-out stays on Armillary with the intact analyzer.
+        for _ in 0..15 {
+            time += 1.0 / 60.0;
+            push_tone(&mut engine, sr, &mut sample, 1.0 / 60.0);
+            engine.set_song(time, true);
+            let snap = engine.step(time).unwrap();
+            assert_eq!(snap.scene_name, "Armillary");
+            assert!(snap.music.bass > 0.5 && snap.music.bass < 2.0);
+            assert!(snap.music.mids > 0.5 && snap.music.mids < 2.0);
+        }
+
+        // Cross into fade-in: Growth should be installed with the live analyzer.
+        time += 0.25;
+        push_tone(&mut engine, sr, &mut sample, 1.0 / 60.0);
+        engine.set_song(time, true);
+        let installed = engine.step(time).unwrap();
+        assert_eq!(installed.scene_name, "Growth");
+        assert!(installed.music.bass > 0.5 && installed.music.bass < 2.0);
+        assert!(installed.music.mids > 0.5 && installed.music.mids < 2.0);
+        assert!(installed.spectrum.iter().any(|&v| v > 0.0));
     }
 }

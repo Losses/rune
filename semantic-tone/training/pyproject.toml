@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "semantic-tone-training"
+version = "0.1.0"
+description = "Reproducible offline teacher-probe, knowledge-distillation, evaluation, and Rust/ONNX export toolkit for Rune Semantic Tone."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "pyarrow>=16.0",
+    "scikit-learn>=1.5",
+    "safetensors>=0.4.3",
+]
+
+[project.optional-dependencies]
+ml = [
+    "torch>=2.4",
+    "onnx>=1.16",
+    "onnxruntime>=1.18",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+semantic-tone-train = "semantic_tone_train.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

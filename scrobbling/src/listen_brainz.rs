@@ -4,7 +4,7 @@ use reqwest::{Client, header::HeaderValue};
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{ScrobblingAuthFailure, ScrobblingClient, ScrobblingTrack};
@@ -62,7 +62,10 @@ impl ListenBrainzClient {
 
 impl ListenBrainzClient {
     pub fn new() -> Result<Self> {
-        let client = Client::builder().build()?;
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()?;
         Ok(ListenBrainzClient {
             client,
             base_url: "https://api.listenbrainz.org".to_string(),

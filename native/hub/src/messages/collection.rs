@@ -23,7 +23,7 @@ pub enum CollectionType {
     Directory,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct FetchCollectionGroupSummaryRequest {
     pub collection_type: CollectionType,
     #[serde(default)]
@@ -77,7 +77,7 @@ impl<'de> Deserialize<'de> for CollectionGroupSummaryResponse {
     }
 }
 
-#[derive(Serialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, DartSignal, NamedLibraries)]
 pub struct FetchCollectionGroupsRequest {
     pub collection_type: CollectionType,
     pub bake_cover_arts: bool,
@@ -149,7 +149,7 @@ pub struct FetchCollectionGroupsResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, DartSignal, NamedLibraries)]
 pub struct FetchCollectionByIdsRequest {
     pub collection_type: CollectionType,
     pub bake_cover_arts: bool,
@@ -206,7 +206,7 @@ pub struct FetchCollectionByIdsResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct SearchCollectionSummaryRequest {
     pub collection_type: Option<CollectionType>,
     pub bake_cover_arts: Option<bool>,

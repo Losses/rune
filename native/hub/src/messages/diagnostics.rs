@@ -1,7 +1,7 @@
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RunFsSelfTestRequest {
     pub path: String,
     pub db_path: String,
@@ -40,7 +40,7 @@ pub struct RunFsSelfTestResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Deserialize, Serialize, RustSignal, SignalPiece)]
+#[derive(Clone, Deserialize, Serialize, RustSignal, SignalPiece)]
 pub struct WalSelfTestResult {
     pub supported: bool,
     pub detail: Option<String>,

@@ -755,9 +755,11 @@ impl CrtWallState {
         let beat_len = 60.0 / (90.0 * pace.max(1e-3));
         self.step_age = (self.step_age + dt).min(1000.0);
         let heard = audible > 0.3;
-        let stepped = i_at(ctx.inputs, IN_BEAT) > 0.5 && heard && self.step_age >= 0.5 * beat_len;
+        let stepped = i_at(ctx.inputs, IN_BEAT) > 0.5
+            && heard
+            && (ctx.music.beats > 0 || self.step_age >= 0.5 * beat_len);
         if stepped {
-            self.count += 1.0;
+            self.count += ctx.music.beats.max(1) as f32;
             self.step_age = 0.0;
         }
 
@@ -774,9 +776,12 @@ impl CrtWallState {
             * (1.0 + p_at(ctx.params, P_ENERGY_SPEED) * (mix(0.6, 1.4, energy) - 1.0))
             * audible;
         let ease = p_at(ctx.params, P_EASE).max(0.05);
-        self.vtgt = cruise
-            + (self.vtgt - cruise) * (-dt / ease).exp()
-            + if stepped { 1.0 } else { 0.0 } * p_at(ctx.params, P_PUSH) * cruise;
+        let push = if stepped {
+            ctx.music.beat_weight() * p_at(ctx.params, P_PUSH) * cruise
+        } else {
+            0.0
+        };
+        self.vtgt = cruise + (self.vtgt - cruise) * (-dt / ease).exp() + push;
         if fresh {
             self.vel = self.vtgt;
         }
@@ -971,6 +976,7 @@ mod tests {
                     covers_count: 4,
                     wall: Instant::now(),
                     local_time: None,
+                    cover_bytes: None,
                     tier: DeviceTier::T3,
                 },
                 1.0,

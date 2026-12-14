@@ -1,0 +1,22 @@
+[package]
+name = "semantic-tone"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "Native-Rust Semantic Tone inference, 187-D / 285-D feature assemblers, Tone+Operator DSL, 13 Semantic Tone channels, Rune Migration 44 bridge, fearless_simd kernels, and calibrated k-NN."
+license = "MPL-2.0"
+
+[features]
+default = ["simd"]
+simd = ["dep:fearless_simd"]
+
+[dependencies]
+fearless_simd = { version = "1.2.0", optional = true }
+
+[lib]
+name = "semantic_tone"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

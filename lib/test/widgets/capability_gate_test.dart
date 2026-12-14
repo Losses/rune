@@ -75,6 +75,8 @@ RequestCapabilities snapshot({
     setRealtimeFFTEnabledRequest: capability,
     setAdaptiveSwitchingEnabledRequest: capability,
     setMixWithOthersRequest: capability,
+    setRoamingConfigRequest: capability,
+    setMixVisibilityConfigRequest: capability,
     startVisualizerRequest: capability,
     stopVisualizerRequest: capability,
     setVisualizerAccentRequest: capability,
@@ -126,6 +128,7 @@ RequestCapabilities snapshot({
     getMixByIdRequest: capability,
     mixQueryRequest: capability,
     fetchMixQueriesRequest: capability,
+    listSemanticTagsRequest: capability,
     resolveMixQueryRequest: capability,
     loadResolvedItemsRequest: capability,
     castResolvedItemsRequest: capability,
@@ -520,13 +523,13 @@ void main() {
 
     expect(texts, {
       CapabilityReason.notImplemented:
-          'This device does not support this control.',
+          'This device doesn\'t support this control.',
       CapabilityReason.ownerOnly: 'Only the device owner can do this.',
       CapabilityReason.peerTooOld:
           'Update Rune on the other device to use this feature.',
       CapabilityReason.accountRoleMissing:
-          'Your account is not allowed to do this.',
-      CapabilityReason.notAllowed: 'This device is not allowed to do that.',
+          'Your account isn\'t allowed to do this.',
+      CapabilityReason.notAllowed: 'This device isn\'t allowed to do that.',
       CapabilityReason.deviceOnly:
           'This library stays on this device, so no other device can play it.',
     });

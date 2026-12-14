@@ -12,7 +12,7 @@ use std::fmt;
 use std::result;
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     path::PathBuf,
     str::FromStr,
     sync::Arc,
@@ -784,6 +784,14 @@ pub(crate) async fn collect_own_prefix(
         });
     }
 
+    let mut latest_segments: HashMap<(u64, u64, &str), &SegmentRef> =
+        HashMap::with_capacity(latest.segments.len());
+    for reference in &latest.segments {
+        latest_segments
+            .entry((reference.first, reference.last, reference.name.as_str()))
+            .or_insert(reference);
+    }
+
     let mut segments = Vec::new();
     for key in &listed {
         let ObjectKey::Segment {
@@ -809,49 +817,48 @@ pub(crate) async fn collect_own_prefix(
             .get(&parsed)
             .map(|observed| Ord::max(observed.last_change_ms, 0) as u64)
             .unwrap_or(now_ms);
-        let reference = if let Some(reference) = latest.segments.iter().find(|reference| {
-            reference.first == first && reference.last == last && reference.name == hash16
-        }) {
-            // A segment of the head, whose reference the head holds. Bytes the listing downloaded
-            // are recorded all the same, so that the segment is not downloaded again once it
-            // leaves the head. Bytes that do not decode get no record: that later read reports
-            // them, as before.
-            if let Some(OwnObjectRead::Downloaded(value)) = listed_reads.remove(&parsed)
-                && let Ok(contents) = OwnContents::decode::<RuneModel>(&parsed, &value.bytes)
-            {
-                state.record(parsed.clone(), value.tag, contents);
-            }
-            reference.clone()
-        } else {
-            // A segment that left the head, after a roll-up or a base cut.
-            match own_contents::<RuneModel>(
-                store,
-                state,
-                &parsed,
-                key,
-                listed_reads.remove(&parsed),
-                capabilities,
-                now_ms as i64,
-            )
-            .await?
-            {
-                Some(OwnContents::Segment {
-                    prev_anchor,
-                    last_anchor,
-                    bytes,
-                }) => SegmentRef {
-                    level: 0,
-                    first,
-                    last,
-                    prev_anchor,
-                    last_anchor,
-                    name: hash16,
-                    bytes,
-                },
-                // Gone since the listing.
-                _ => continue,
-            }
-        };
+        let reference =
+            if let Some(&reference) = latest_segments.get(&(first, last, hash16.as_str())) {
+                // A segment of the head, whose reference the head holds. Bytes the listing downloaded
+                // are recorded all the same, so that the segment is not downloaded again once it
+                // leaves the head. Bytes that do not decode get no record: that later read reports
+                // them, as before.
+                if let Some(OwnObjectRead::Downloaded(value)) = listed_reads.remove(&parsed)
+                    && let Ok(contents) = OwnContents::decode::<RuneModel>(&parsed, &value.bytes)
+                {
+                    state.record(parsed.clone(), value.tag, contents);
+                }
+                reference.clone()
+            } else {
+                // A segment that left the head, after a roll-up or a base cut.
+                match own_contents::<RuneModel>(
+                    store,
+                    state,
+                    &parsed,
+                    key,
+                    listed_reads.remove(&parsed),
+                    capabilities,
+                    now_ms as i64,
+                )
+                .await?
+                {
+                    Some(OwnContents::Segment {
+                        prev_anchor,
+                        last_anchor,
+                        bytes,
+                    }) => SegmentRef {
+                        level: 0,
+                        first,
+                        last,
+                        prev_anchor,
+                        last_anchor,
+                        name: hash16,
+                        bytes,
+                    },
+                    // Gone since the listing.
+                    _ => continue,
+                }
+            };
         segments.push(OwnSegment {
             reference,
             last_changed_ms,

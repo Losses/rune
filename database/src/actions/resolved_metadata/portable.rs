@@ -402,6 +402,7 @@ async fn parent_for_tags(
     Ok(resolved)
 }
 
+#[allow(dead_code)]
 pub(in crate::actions) async fn publish_track(
     txn: &DatabaseTransaction,
     file_id: i32,

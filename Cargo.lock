@@ -1851,6 +1851,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "blake3",
+ "chart_analyzer",
  "chrono",
  "database",
  "deunicode",
@@ -1878,6 +1879,7 @@ dependencies = [
  "rust_decimal_macros",
  "sea-orm",
  "sea-orm-migration",
+ "semantic-tone",
  "seq-macro",
  "serde",
  "serde_json",
@@ -2891,6 +2893,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "generative_art"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+ "png",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tiny-skia",
+ "ttf-parser",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3282,6 +3297,7 @@ dependencies = [
  "futures",
  "futures-channel",
  "futures-util",
+ "generative_art",
  "gpu_catalog",
  "http-request",
  "humantime",
@@ -3298,6 +3314,7 @@ dependencies = [
  "num_cpus",
  "pem",
  "playback",
+ "png",
  "portpicker",
  "radix_trie",
  "rand 0.10.3",
@@ -3315,6 +3332,7 @@ dependencies = [
  "rustyline-derive",
  "scrobbling",
  "sea-orm",
+ "semantic-tone",
  "serde",
  "serde_json",
  "sha2 0.10.8",
@@ -6598,6 +6616,7 @@ dependencies = [
  "rodio",
  "rust_decimal",
  "sea-orm",
+ "semantic-tone",
  "serde",
  "serde_json",
  "sync",
@@ -7149,6 +7168,13 @@ checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "semantic-tone"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
 ]
 
 [[package]]
@@ -7718,6 +7744,12 @@ name = "strength_reduce"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
+
+[[package]]
+name = "strict-num"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
 
 [[package]]
 name = "stringprep"
@@ -8373,6 +8405,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiny-skia"
+version = "0.11.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83d13394d44dae3207b52a326c0c85a8bf87f1541f23b0d143811088497b09ab"
+dependencies = [
+ "arrayref",
+ "arrayvec",
+ "bytemuck",
+ "cfg-if",
+ "log",
+ "tiny-skia-path",
+]
+
+[[package]]
+name = "tiny-skia-path"
+version = "0.11.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c9e7fc0c2e86a30b117d0462aa261b72b7a99b7ebd7deb3a14ceda95c5bdc93"
+dependencies = [
+ "arrayref",
+ "bytemuck",
+ "strict-num",
+]
+
+[[package]]
 name = "tinystr"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8753,6 +8810,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
 name = "tungstenite"
 version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8990,6 +9053,7 @@ dependencies = [
  "chart_analyzer",
  "fearless_simd",
  "fsio",
+ "image",
  "log",
  "playback",
  "rand 0.10.3",

@@ -1,7 +1,7 @@
 import '../../../../providers/visualizer_tier.dart';
 import '../scene_spec.dart';
 
-/// Declarative catalogue of all 9 built-in GLSL scenes matching the Rust
+/// Declarative catalogue of all 10 built-in GLSL scenes matching the Rust
 /// `visualizer` crate preset names and `assets/visualizer/` textures.
 class SceneRegistry {
   static const SceneSpec armillary = SceneSpec(
@@ -45,7 +45,7 @@ class SceneRegistry {
       // It reads only uHead and the surface, so no state texture is packed.
       PassSpec(
         id: 'out',
-        shaderAsset: 'lib/shaders/visualizer/pixel_city_post.frag',
+        shaderAsset: 'lib/shaders/visualizer/pixel_surface_post.frag',
         scale: 1.0,
         inputs: [PassInput.cpuSurface()],
       ),
@@ -110,6 +110,25 @@ class SceneRegistry {
     ],
   );
 
+  static const SceneSpec endlessSubway = SceneSpec(
+    id: 'endless_subway',
+    displayName: 'Endless Subway',
+    bloomScale: 0.0,
+    bypassToneMap: true,
+    pixelArt: true,
+    usesCovers: false,
+    passes: [
+      // The CPU finishes the frame at art resolution; this pass scales it up.
+      // Rust reads cover bytes directly, so no GPU cover atlas is needed.
+      PassSpec(
+        id: 'out',
+        shaderAsset: 'lib/shaders/visualizer/pixel_surface_post.frag',
+        scale: 1.0,
+        inputs: [PassInput.cpuSurface()],
+      ),
+    ],
+  );
+
   static const SceneSpec growth = SceneSpec(
     id: 'growth',
     displayName: 'Growth',
@@ -138,7 +157,6 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/growth_dof.frag',
         minTier: VisualizerTier.t2,
         inputs: [
-          PassInput.state(),
           PassInput.buffer('lit'),
           PassInput.buffer('depth'),
         ],
@@ -156,11 +174,23 @@ class SceneRegistry {
     ],
     passes: [
       PassSpec(
+        id: 'street_ground',
+        shaderAsset: 'lib/shaders/visualizer/neon_street_ground.frag',
+        scale: 0.75,
+        minTier: VisualizerTier.t1,
+        inputs: [PassInput.state()],
+      ),
+      PassSpec(
         id: 'street_arch',
         shaderAsset: 'lib/shaders/visualizer/neon_street_arch.frag',
         scale: 0.75,
         minTier: VisualizerTier.t1,
-        inputs: [PassInput.state(), PassInput.asset(0), PassInput.asset(1)],
+        inputs: [
+          PassInput.state(),
+          PassInput.asset(0),
+          PassInput.asset(1),
+          PassInput.buffer('street_ground'),
+        ],
       ),
       PassSpec(
         id: 'street',
@@ -189,7 +219,6 @@ class SceneRegistry {
         minTier: VisualizerTier.t1,
         persistent: true,
         inputs: [
-          PassInput.state(),
           PassInput.buffer('street'),
           PassInput.buffer('depth'),
           PassInput.prev('trail'),
@@ -200,7 +229,6 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/neon_street_grade.frag',
         scale: 0.75,
         inputs: [
-          PassInput.state(),
           PassInput.buffer('trail'),
           PassInput.buffer('street'),
         ],
@@ -232,7 +260,23 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/paperclip_pixel.frag',
         scale: 0.25,
         scaleOfScreen: true,
-        inputs: [PassInput.state(), PassInput.buffer('lo')],
+        inputs: [PassInput.buffer('lo')],
+      ),
+    ],
+  );
+
+  static const SceneSpec aquarium = SceneSpec(
+    id: 'aquarium',
+    displayName: 'Aquarium',
+    bloomScale: 0.0,
+    bypassToneMap: true,
+    pixelArt: true,
+    passes: [
+      PassSpec(
+        id: 'out',
+        shaderAsset: 'lib/shaders/visualizer/pixel_surface_post.frag',
+        scale: 1.0,
+        inputs: [PassInput.cpuSurface()],
       ),
     ],
   );
@@ -254,11 +298,13 @@ class SceneRegistry {
   );
 
   static const List<SceneSpec> all = [
+    aquarium,
     armillary,
     bellamy,
     cityCraft,
     crtWall,
     emojiTunnel,
+    endlessSubway,
     growth,
     neonStreet,
     paperclip,

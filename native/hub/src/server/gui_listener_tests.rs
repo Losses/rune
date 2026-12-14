@@ -79,6 +79,7 @@ where
         + RequestCallId
         + DartSignal
         + Serialize
+        + Clone
         + Send
         + Sync
         + 'static,
@@ -93,7 +94,7 @@ where
         receiver,
         move |signal| {
             output
-                .send((signal.name(), signal.encode_to_vec().unwrap()))
+                .send((signal.name().to_owned(), signal.encode_to_vec().unwrap()))
                 .unwrap();
         },
     ));
@@ -105,7 +106,7 @@ where
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct DelayedRequest {
     value: f32,
     delay_ms: u64,

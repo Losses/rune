@@ -106,7 +106,9 @@ impl Phrase {
             return;
         }
         self.bars += music.bars;
-        if music.bars > 0 {
+        if music.has_meter() {
+            self.beats = music.beat_in_bar();
+        } else if music.bars > 0 {
             self.beats = 0;
         } else {
             self.beats += music.beats;
@@ -177,7 +179,7 @@ impl Course {
     }
 
     /// Advance by a frame of `dt` seconds with the music of the frame. While the beat is
-    /// followed its beat time runs at the tempo, and a push comes as it passes a whole beat;
+    /// followed a chart supplies the measured beat phase and count, including unequal groups;
     /// without, a hit pushes it on to the next whole beat, which it runs to at a beat of
     /// [`UNFOLLOWED_BEAT_SECONDS`] (faster if hits come faster), so that it eases as a beat does.
     /// A push is as strong as the music's `hit` then, at least [`PUSH_LEAST`].
@@ -196,10 +198,20 @@ impl Course {
         let push_least = self.binds.push_least;
         let strength = push_least + (1.0 - push_least) * music.hit.clamp(0.0, 1.0);
         if followed {
-            let before = self.beat;
-            self.beat += dt / beat;
+            let pushed = if music.has_chart != 0 && self.binds.motion.source().name == "beats" {
+                // Only counted actions start a new step. A seek changes the
+                // phase but must not replay the beats it crossed.
+                let phase = self.binds.phase(music);
+                let next = self.beat.floor() + motion.count() as f32 + phase;
+                self.beat = self.beat.max(next);
+                motion.count() > 0
+            } else {
+                let before = self.beat;
+                self.beat += dt / beat;
+                self.beat.floor() > before.floor()
+            };
             self.target = self.beat;
-            if self.beat.floor() > before.floor() {
+            if pushed {
                 self.push = strength;
                 self.since_push = self.beat.fract();
             }
@@ -465,6 +477,42 @@ pub(crate) mod tests {
         assert!((quick.motion() - 4.0).abs() < 0.01);
         let again = course.restarted(Course::new(&Phrase::default(), &m), 0.2);
         assert_eq!(again.motion(), course.motion());
+    }
+
+    #[test]
+    fn chart_motion_follows_unequal_groups_without_replaying_a_seek() {
+        let m = MusicValues {
+            has_chart: 1,
+            bpm: 180.0 / 1.4,
+            tempo: 180.0 / 1.4,
+            beats_per_bar: 3.0,
+            meter: 3.0,
+            ..music(1.0)
+        };
+        let mut course = Course::new(&Phrase::default(), &m);
+        let mut step = |dt, clock, beats, hit| {
+            course.tick(
+                dt,
+                &MusicValues {
+                    clock,
+                    beats,
+                    hit,
+                    ..m
+                },
+            );
+            (course.motion(), course.accent())
+        };
+        // 7/8 at 200 ms per eighth: two short groups then a long one.
+        assert_eq!(step(0.4, 1.0, 1, 0.6).0, 1.0);
+        let weak = step(0.04, 1.1, 0, 0.0).1;
+        assert_eq!(step(0.36, 2.0, 1, 0.6).0, 2.0);
+        let held = step(0.5, 2.0 + 5.0 / 6.0, 0, 0.0);
+        assert!(held.0 < 3.0 && held.1 < 0.01);
+        assert_eq!(step(0.1, 3.0, 1, 1.0).0, 3.0);
+        let strong = step(0.04, 3.1, 0, 0.0).1;
+        assert!(strong > weak && weak > 0.0);
+        let before = step(0.3, 3.85, 0, 0.0);
+        assert_eq!(step(0.01, 40.2, 0, 0.0).0, before.0);
     }
 
     /// Every beat gives an accent as strong as its hit, at least [`PUSH_LEAST`]: up within two

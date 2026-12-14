@@ -109,6 +109,17 @@ List<String> _samplersOf(File shader, [Set<String>? seen, Set<String>? defines])
       conds.add([live() && taken, taken]);
       continue;
     }
+    final elif = RegExp(r'^#elif\s+(!)?defined\((\w+)\)').firstMatch(line);
+    if (elif != null && conds.isNotEmpty) {
+      final c = conds.last;
+      final parentLive = conds.length < 2 || conds[conds.length - 2][0];
+      final defined = macros.contains(elif.group(2)!);
+      final matched = elif.group(1) == '!' ? !defined : defined;
+      final taken = !c[1] && matched;
+      c[0] = parentLive && taken;
+      c[1] = c[1] || taken;
+      continue;
+    }
     if (line.startsWith('#else') && conds.isNotEmpty) {
       final c = conds.last;
       final parentLive = conds.length < 2 || conds[conds.length - 2][0];

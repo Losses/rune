@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use super::declared;
 use super::level::Level;
 use super::sources::{self, Frame, Reading, Source};
+use crate::chart::Chart;
 use crate::course;
 use crate::scene::{Bind, FallbackDecl, InputDecl, MusicValues, Param, ParamKind};
 use crate::switching::pick_by_label;
@@ -168,6 +169,7 @@ pub struct Env<'a> {
     /// shot in it (what the event source `cut` counts; the runtime's own bindings have no scene
     /// and never see one), and the time of day (`local_time`).
     pub frame: Frame,
+    chart: Option<&'a Chart>,
     inputs: &'a [f32],
 }
 
@@ -361,9 +363,9 @@ impl Default for Tick {
     }
 }
 
-/// What a frame's output comes from; the flag says whether the source counts events.
+/// What a frame's output comes from.
 enum Means {
-    Source(bool, Reading),
+    Source,
     Fallback(&'static Source, Reading),
     Value(f32),
     Hold,
@@ -930,8 +932,8 @@ impl Evaluator {
     pub fn tick_in(&mut self, dt: f32, music: &MusicValues, level: Level, env: &Env) -> Tick {
         let own = self.modulated(self.source.read(music, env), music, env);
         let means = match self.fallback {
-            Fallback::None => Means::Source(self.source.event(), own),
-            _ if self.source.meaningful_at(level) => Means::Source(self.source.event(), own),
+            Fallback::None => Means::Source,
+            _ if self.source.meaningful_at(level) => Means::Source,
             Fallback::Source(other) => Means::Fallback(
                 other,
                 self.modulated(other.read_in(music, &env.frame), music, env),
@@ -941,12 +943,10 @@ impl Evaluator {
             Fallback::Rest => Means::Rest,
         };
         let (used, output) = match means {
-            Means::Source(event, reading) => {
-                (Used::Source, self.advance(dt, music, env, event, reading))
-            }
+            Means::Source => (Used::Source, self.advance(dt, music, env, self.source, own)),
             Means::Fallback(source, reading) => (
                 Used::Fallback(source.name),
-                self.advance(dt, music, env, source.event, reading),
+                self.advance(dt, music, env, Src::Source(source), reading),
             ),
             Means::Value(value) => (Used::Value, value),
             Means::Hold => (Used::Hold, self.last),
@@ -969,25 +969,27 @@ impl Evaluator {
         self.tick
     }
 
+    fn multiplier(&self, music: &MusicValues, env: &Env) -> f32 {
+        match self.mul {
+            None => 1.0,
+            Some(Mul::Source(source)) => source.read(music, env).value,
+            Some(Mul::Num(num)) => env.num(num),
+        }
+    }
+
     /// A reading as `mul` and `add` make it.
     fn modulated(&self, mut reading: Reading, music: &MusicValues, env: &Env) -> Reading {
-        match self.mul {
-            None => {}
-            Some(Mul::Source(source)) => reading.value *= source.read(music, env).value,
-            Some(Mul::Num(num)) => reading.value *= env.num(num),
-        }
-        reading.value += env.num(self.add);
+        reading.value = reading.value * self.multiplier(music, env) + env.num(self.add);
         reading
     }
 
-    /// Move the state on a frame with what a source said (`event`: it counts events), and give
-    /// the output.
+    /// Move the state on a frame with what the active source said, and give the output.
     fn advance(
         &mut self,
         dt: f32,
         music: &MusicValues,
         env: &Env,
-        event: bool,
+        source: Src,
         reading: Reading,
     ) -> f32 {
         let beats = beats_in(dt, music);
@@ -1087,9 +1089,36 @@ impl Evaluator {
                 power,
                 wrap,
             } => {
-                let unit = if *bars { music.meter.max(1.0) } else { 1.0 };
-                let every = env.num(*every).max(1e-6) * unit;
-                let t = (reading.value + env.num(*offset)).max(0.0) / every;
+                let offset = env.num(*offset);
+                let every = env.num(*every).max(1e-6);
+                let mut held = false;
+                let value = if !*bars {
+                    reading.value + offset
+                } else if matches!(source, Src::Source(s) if matches!(s.name, "clock" | "beat"))
+                    && (music.has_meter() || music.action_clock.is_some())
+                {
+                    let mul = self.multiplier(music, env);
+                    let delta = f64::from(env.num(self.add)) + f64::from(offset);
+                    if let Some((chart, beat)) = env.chart.zip(music.action_clock) {
+                        // During a rest the chart holds just below the next action.
+                        // Carry that open endpoint through the conversion: rounding
+                        // the action or the bar first can advance a fractional step.
+                        held = mul > 0.0 && beat == beat.ceil().next_down();
+                        if !held && mul == 1.0 && delta == 0.0 {
+                            music.bar_clock()
+                        } else {
+                            let action = if held { beat.ceil() } else { beat };
+                            let shifted = action * f64::from(mul) + delta;
+                            chart.bar_at_beat(shifted).unwrap_or_default() as f32
+                        }
+                    } else {
+                        music.bar_clock() * mul + delta as f32 / music.meter.max(1.0)
+                    }
+                } else {
+                    (reading.value + offset) / music.meter.max(1.0)
+                };
+                let t = value.max(0.0) / every;
+                let t = if held && t > 0.0 { t.next_down() } else { t };
                 let counted = match ease {
                     Ease::None => t.floor(),
                     _ => ease.apply(t, power.map(|p| env.num(p))),
@@ -1106,7 +1135,7 @@ impl Evaluator {
                 jump,
             } => {
                 let len = options.len().max(1) as u32;
-                if event {
+                if source.event() {
                     if !self.state.started {
                         self.state.started = true;
                         self.state.index = match start {
@@ -1375,6 +1404,19 @@ impl Bindings {
         seed: u32,
         frame: Frame,
     ) -> &[f32] {
+        self.tick_with_chart(dt, music, params, seed, frame, None)
+    }
+
+    /// Evaluate with the song timeline for offsets that cross bar lines.
+    pub(crate) fn tick_with_chart(
+        &mut self,
+        dt: f32,
+        music: &MusicValues,
+        params: &[f32],
+        seed: u32,
+        frame: Frame,
+        chart: Option<&Chart>,
+    ) -> &[f32] {
         let level = Level::of(music);
         for &i in &self.order {
             let (slot, evaluator) = &mut self.evaluators[i];
@@ -1382,6 +1424,7 @@ impl Bindings {
                 params,
                 seed,
                 frame,
+                chart,
                 inputs: &self.values,
             };
             let output = evaluator.tick_in(dt, music, level, &env).output;
@@ -1977,6 +2020,7 @@ mod tests {
             params,
             seed,
             frame: Frame::default(),
+            chart: None,
             inputs: &[],
         }
     }
@@ -2318,6 +2362,112 @@ mod tests {
             error("source = \"clock\"\nhow = \"step\"\nwhen = { unit = \"year\" }")
                 .contains("no `when.unit`")
         );
+    }
+
+    #[test]
+    fn bar_steps_follow_measured_downbeats_across_a_meter_change() {
+        let at = |beat, bar, meter| MusicValues {
+            clock: beat,
+            beat,
+            bar,
+            meter,
+            beats_per_bar: meter,
+            bpm: 120.0,
+            ..a()
+        };
+        // Three bars of four, then a 7/8 bar with three actions (2+2+3).
+        let frames = [
+            at(11.5, 2.875, 4.0),
+            at(12.0, 3.0, 3.0),
+            at(14.0, 3.0 + 2.0 / 3.0, 3.0),
+            at(15.0, 4.0, 3.0),
+        ];
+        let mut step = evaluator(
+            "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = { every = 4, unit = \"bar\", wrap = 2 }",
+        );
+        assert_eq!(run(&mut step, &frames), [0.0, 0.0, 0.0, 1.0]);
+        let mut early = evaluator(
+            "source = \"beat\"\nhow = \"step\"\nease = \"none\"\nwhen = { every = 4, unit = \"bar\", offset = 1 }",
+        );
+        assert_eq!(run(&mut early, &frames), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_bar_offset_counts_actions_across_short_and_long_bars() {
+        use chart_analyzer::meter_tree::{MeterAction, MeterSpan, MeterState, MeterTimeline};
+
+        // Three bars of two, then two bars of four. Beat 6 starts bar 3.
+        let mut timeline = MeterTimeline::default();
+        for (bar, beats_per_bar) in [2, 2, 2, 4, 4].into_iter().enumerate() {
+            let t0 = timeline.actions.len() as f64;
+            for pos in 0..beats_per_bar {
+                let t = t0 + pos as f64;
+                timeline.actions.push(MeterAction {
+                    t,
+                    end: t + 1.0,
+                    bar: bar as i64,
+                    pos,
+                    beats_per_bar,
+                    strength: 1.0,
+                    confidence: 1.0,
+                    bpm: 60.0,
+                });
+            }
+            timeline.spans.push(MeterSpan {
+                t0,
+                t1: t0 + beats_per_bar as f64,
+                state: MeterState::Meter,
+                ..Default::default()
+            });
+        }
+        // Hold before beat 8 through a free passage, then resume mid-bar.
+        timeline.actions[7].end = 7.5;
+        timeline.spans[3].t1 = 7.5;
+        timeline.spans.splice(
+            4..4,
+            [
+                MeterSpan {
+                    t0: 7.5,
+                    t1: 8.0,
+                    ..Default::default()
+                },
+                MeterSpan {
+                    t0: 8.0,
+                    t1: 10.0,
+                    state: MeterState::Meter,
+                    ..Default::default()
+                },
+            ],
+        );
+        let mut analysis = chart_analyzer::Chart::empty(14.0);
+        analysis.meter_tree = Some(timeline);
+        let chart = Chart::from_analysis(analysis);
+        let steps = |every: f32, mul: f32, offset, times: [f64; 3]| {
+            let bind = bind(&format!(
+                "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = {{ every = {every}, unit = \"bar\", mul = {mul}, offset = {offset} }}"
+            ));
+            let mut bindings = Bindings::new(&[input([0.0, 10.0], None)], &[bind]).unwrap();
+            times.map(|t| {
+                let state = chart.at(t);
+                let music = MusicValues {
+                    bpm: state.bpm as f32,
+                    clock: t as f32,
+                    bar: state.bar as f32,
+                    meter: state.beats_per_bar as f32,
+                    beats_per_bar: state.beats_per_bar as f32,
+                    action_clock: Some(state.beat),
+                    ..a()
+                };
+                bindings.tick_with_chart(0.1, &music, &[], 0, Frame::default(), Some(&chart))[0]
+            })
+        };
+        assert_eq!(steps(4.0, 1.0, 3, [5.99, 6.0, 7.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(steps(1.0, 1.0, -3, [5.99, 6.0, 7.0]), [1.0, 1.0, 2.0]);
+        assert_eq!(steps(4.0, 1.0, 2, [7.49, 7.99, 8.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(steps(1.0, 0.1, 2, [4.0, 5.5, 6.0]), [1.0, 1.0, 1.0]);
+        assert_eq!(steps(1.0, 2.0, 0, [7.0, 10.0, 12.0]), [5.0, 6.0, 7.0]);
+        assert_eq!(steps(1.0, 2.0, 2, [7.49, 7.99, 8.0]), [5.0, 5.0, 6.0]);
+        assert_eq!(steps(0.5, 1.0, 4, [7.49, 7.99, 8.0]), [8.0, 8.0, 9.0]);
     }
 
     #[test]

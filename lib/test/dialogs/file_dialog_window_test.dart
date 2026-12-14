@@ -433,7 +433,7 @@ void main() {
         kind: PointerDeviceKind.mouse,
       );
       await tester.pumpAndSettle();
-      expect(_text('Copy as Path'), findsOneWidget);
+      expect(_text('Copy as path'), findsOneWidget);
       await pressAppShortcuts(tester);
       expect(harness.recorder.reached, isEmpty);
     });
@@ -452,7 +452,7 @@ void main() {
       harness.controller(tester).fileName.text = 'missing.flac';
       unawaited(harness.controller(tester).submit());
       await tester.pumpAndSettle();
-      expect(find.textContaining('Cannot find the file'), findsOneWidget);
+      expect(find.textContaining("Can't find the file"), findsOneWidget);
     }
 
     testWidgets('reaches none of them while a notice is open', (tester) async {
@@ -492,7 +492,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
-      expect(_text('Copy as Path'), findsNothing);
+      expect(_text('Copy as path'), findsNothing);
       expect(harness.closed, isEmpty);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
@@ -773,18 +773,18 @@ void main() {
       }
 
       final newFolder = pixel(
-        fillOf(find.widgetWithText(Button, 'New Folder')),
+        fillOf(find.widgetWithText(Button, 'New folder')),
       );
-      final view = pixel(fillOf(_tooltip('Change Your View')));
+      final view = pixel(fillOf(_tooltip('Change view')));
       final arrow = pixel(
-        tester.getRect(_tooltip('More Options')).centerLeft +
+        tester.getRect(_tooltip('More options')).centerLeft +
             const Offset(4, 0),
       );
       // The dialog behind them, between the two buttons.
       final behind = pixel(
         Offset(
-          tester.getRect(find.widgetWithText(Button, 'New Folder')).right + 40,
-          tester.getRect(_tooltip('Change Your View')).center.dy,
+          tester.getRect(find.widgetWithText(Button, 'New folder')).right + 40,
+          tester.getRect(_tooltip('Change view')).center.dy,
         ),
       );
       image.dispose();
@@ -800,9 +800,9 @@ void main() {
       await harness.pump(tester, const Size(1280, 800));
       final controller = harness.controller(tester);
       expect(controller.showHidden, isFalse);
-      await click(tester, _tooltip('More Options'));
+      await click(tester, _tooltip('More options'));
       await tester.pumpAndSettle();
-      final hidden = _text('Hidden Items');
+      final hidden = _text('Hidden items');
       expect(hidden, findsOneWidget);
       // Below the last view.
       expect(
@@ -814,7 +814,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(controller.showHidden, isTrue);
       expect(hidden, findsNothing);
-      await click(tester, _tooltip('More Options'));
+      await click(tester, _tooltip('More options'));
       await tester.pumpAndSettle();
       expect(find.byIcon(Symbols.check), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -827,13 +827,13 @@ void main() {
       final harness = _Harness();
       await harness.pump(tester, const Size(1280, 800));
       final controller = harness.controller(tester);
-      expect(_text('Sort By'), findsNothing);
-      await click(tester, _tooltip('Change Your View'));
+      expect(_text('Sort by'), findsNothing);
+      await click(tester, _tooltip('Change view'));
       await tester.pumpAndSettle();
       expect(controller.view, FileDialogView.tiles);
-      await click(tester, _tooltip('More Options'));
+      await click(tester, _tooltip('More options'));
       await tester.pumpAndSettle();
-      expect(_text('Extra Large Icons'), findsOneWidget);
+      expect(_text('Extra large icons'), findsOneWidget);
       // No dot marks the current view; the slider's thumb does.
       expect(find.byIcon(Symbols.fiber_manual_record), findsNothing);
       final track = find.byWidgetPredicate(
@@ -856,7 +856,7 @@ void main() {
       await click(tester, _text('List'));
       await tester.pumpAndSettle();
       expect(controller.view, FileDialogView.list);
-      expect(_text('Extra Large Icons'), findsNothing);
+      expect(_text('Extra large icons'), findsNothing);
     });
 
     testWidgets('the folder menu marks the current view before its name', (
@@ -928,15 +928,15 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      await rightClick(tester.getCenter(_text('Date Modified')));
-      expect(_text('Size Column to Fit'), findsOneWidget);
-      expect(_text('Size All Columns to Fit'), findsOneWidget);
+      await rightClick(tester.getCenter(_text('Date modified')));
+      expect(_text('Size column to fit'), findsOneWidget);
+      expect(_text('Size all columns to fit'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       // Off the columns, only fitting them all is offered.
       await rightClick(tester.getTopLeft(items) + const Offset(4, 14));
-      expect(_text('Size Column to Fit'), findsNothing);
-      expect(_text('Size All Columns to Fit'), findsOneWidget);
+      expect(_text('Size column to fit'), findsNothing);
+      expect(_text('Size all columns to fit'), findsOneWidget);
       // The name cannot be switched off; the type can.
       await click(tester, _text('Name').last);
       await tester.pumpAndSettle();
@@ -960,12 +960,12 @@ void main() {
       // The name's divider is on its end, just before the next header's
       // padding. Dragging it resizes the name; the next column keeps its width.
       Offset divider() =>
-          tester.getTopLeft(_text('Date Modified')) + const Offset(-11, 14);
-      final date = tester.getSize(_text('Date Modified'));
+          tester.getTopLeft(_text('Date modified')) + const Offset(-11, 14);
+      final date = tester.getSize(_text('Date modified'));
       await tester.dragFrom(divider(), const Offset(60, 0));
       await tester.pumpAndSettle();
       expect(controller.columnWidths[FileDialogColumn.name], 260);
-      expect(tester.getSize(_text('Date Modified')), date);
+      expect(tester.getSize(_text('Date modified')), date);
       // Double-clicking it fits the name to its longest value.
       await tester.tapAt(divider(), kind: PointerDeviceKind.mouse);
       await tester.pump(const Duration(milliseconds: 50));
@@ -982,7 +982,7 @@ void main() {
         kind: PointerDeviceKind.mouse,
       );
       await tester.pumpAndSettle();
-      await click(tester, _text('Size Column to Fit'));
+      await click(tester, _text('Size column to fit'));
       await tester.pumpAndSettle();
       expect(controller.columnWidths[FileDialogColumn.name], fitted);
       expect(cut(), isFalse);

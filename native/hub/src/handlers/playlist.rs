@@ -502,13 +502,14 @@ impl Signal for FetchPlaylistOccurrencesRequest {
             .filter_map(|entry| entry.file.clone())
             .collect::<Vec<_>>();
         let summaries =
-            get_metadata_summary_by_files(library.main_db.as_ref(), source_files.clone()).await?;
+            get_metadata_summary_by_files(library.main_db.as_ref(), &source_files).await?;
         let root = Arc::new(library.media_root.clone());
-        let files = crate::utils::parse_media_files(
+        let files = crate::utils::parse_media_files_with_models(
             &library.fsio,
             &library.main_db,
             &node,
             &library.library_id.to_string(),
+            &source_files,
             summaries,
             root,
         )
@@ -516,7 +517,7 @@ impl Signal for FetchPlaylistOccurrencesRequest {
         let files: collections::HashMap<_, _> =
             files.into_iter().map(|file| (file.id, file)).collect();
         let cover_art_map = if request.bake_cover_arts {
-            bake_cover_art_by_media_files(&library.fsio, &library.main_db, source_files).await?
+            bake_cover_art_by_media_files(&library.fsio, &library.main_db, &source_files).await?
         } else {
             HashMap::new()
         };

@@ -21,7 +21,7 @@ use std::{
 pub struct RuneOutputStream {
     mixer: Arc<Mixer>,
     _stream: Option<cpal::Stream>,
-    // The stream is stopped while nothing plays. Only iOS stops it.
+    // The stream is stopped while nothing plays.
     suspended: Cell<bool>,
     #[cfg(any(feature = "test-output", test))]
     test_stop: Option<Arc<AtomicBool>>,
@@ -91,15 +91,13 @@ impl RuneOutputStream {
         Ok((out, handle))
     }
 
-    /// Stops the stream while nothing plays. iOS takes an app's play state, which the lock screen
-    /// and Control Center show, from whether the app's audio output runs, so a stream that runs on
-    /// with silence shows a paused player as playing. No other platform reads the play state from
-    /// the output, so elsewhere the stream runs on as it always has. A fake output made with
-    /// [`FakeSuspend::Stops`] stops too, so that tests see what iOS does.
+    /// Stops the stream while nothing plays so the audio hardware and backend can idle instead of
+    /// pulling silence. On iOS this also lets the lock screen and Control Center reflect the
+    /// paused state. A fake output made with [`FakeSuspend::Stops`] stops too, so that tests
+    /// exercise the suspended path.
     ///
     /// Nothing pulls samples from a stopped stream, so a sink on it takes no seek until it runs.
     pub fn suspend(&self) -> Result<(), cpal::Error> {
-        #[cfg(target_os = "ios")]
         if let Some(stream) = &self._stream {
             stream.pause()?;
             self.suspended.set(true);

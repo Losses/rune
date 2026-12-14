@@ -5,7 +5,6 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
-import 'package:reorderables/reorderables.dart';
 import 'package:rinf/rinf.dart';
 
 import '../../bindings/bindings.dart';
@@ -48,7 +47,7 @@ const _scenes = VisualizerScenesChanged(
       inputs: VisualizerSceneInputs.spectrum,
     ),
     VisualizerPresetEntry(
-      name: 'Cover Wall',
+      name: 'Cover wall',
       path: kCoverWallScenePath,
       group: '',
       builtin: false,
@@ -143,29 +142,26 @@ void main() {
         ),
       ),
     );
-    await tester.tap(find.text('Scenes'));
+    await tester.tap(find.text('Customize'));
     await tester.pumpAndSettle();
     List<String> rows() => [
       for (final checkbox in tester.widgetList<Checkbox>(find.byType(Checkbox)))
-        ((checkbox.content as Text).textSpan! as TextSpan).children!
-            .cast<TextSpan>()
-            .single
-            .text!,
+        (checkbox.content as Text).data!,
     ];
 
-    expect(rows(), ['Cover Wall', 'Chart', 'Spectrum']);
+    expect(rows(), ['Cover wall', 'Chart', 'Spectrum']);
 
     // A drag moves the scene in the row dragged.
     tester
-        .widget<ReorderableColumn>(find.byType(ReorderableColumn))
-        .onReorder(1, 2);
+        .widget<ReorderableList>(find.byType(ReorderableList))
+        .onReorderItem!(1, 2);
     await tester.pump();
-    expect(rows(), ['Cover Wall', 'Spectrum', 'Chart']);
+    expect(rows(), ['Cover wall', 'Spectrum', 'Chart']);
 
     // A file plays again, and every scene can run in the new order.
     inputs.add(const VisualizerInputsChanged(inputs: VisualizerInputs.full));
     await tester.pumpAndSettle();
-    expect(rows(), ['Cover Wall', 'Spectrum', 'Chart']);
+    expect(rows(), ['Cover wall', 'Spectrum', 'Chart']);
   });
 
   testWidgets('a pushed source outweighs what the visualizer reported', (

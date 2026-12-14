@@ -3,6 +3,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../../utils/api/fetch_collection_by_ids.dart';
 import '../../../../utils/api/fetch_media_file_by_ids.dart';
+import '../../../../utils/api/list_semantic_tags.dart';
 import '../../../../utils/api/search_collection_summary.dart';
 import '../../../../utils/api/search_for.dart';
 import '../../../../utils/api/fetch_collection_group_summary_title.dart';
@@ -16,9 +17,11 @@ import '../../../dialogs/mix/widgets/editable_combo_box_section.dart';
 
 import '../config/liked_items.dart';
 import '../config/mode_select_items.dart';
+import '../config/semantic_tag_vocab.dart';
 import '../config/sort_order_items.dart';
 import '../config/sort_select_items.dart';
 import '../config/recommend_select_items.dart';
+import '../utils/mix_editor_data.dart';
 
 import 'number_section.dart';
 import 'slider_section.dart';
@@ -27,6 +30,7 @@ import 'select_input_section.dart';
 import 'mix_editor_controller.dart';
 import 'select_buttons_section.dart';
 import 'search_chip_input_section.dart';
+import 'tone_range_section.dart';
 
 class MixEditor extends StatefulWidget {
   final MixEditorController? controller;
@@ -37,11 +41,15 @@ class MixEditor extends StatefulWidget {
   initialSuggestions;
   @visibleForTesting
   final Future<List<String>> Function()? groupSuggestions;
+  @visibleForTesting
+  final Future<List<SemanticTagFrequency>> Function()? semanticTagFrequencies;
+
   const MixEditor({
     super.key,
     this.controller,
     this.initialSuggestions,
     this.groupSuggestions,
+    this.semanticTagFrequencies,
   });
 
   @override
@@ -51,6 +59,7 @@ class MixEditor extends StatefulWidget {
 class _MixEditorState extends State<MixEditor> {
   late MixEditorController _controller;
   late bool _ownsController;
+  Future<List<SemanticTagFrequency>>? _semanticTagFrequenciesFuture;
 
   @override
   void initState() {
@@ -68,6 +77,9 @@ class _MixEditorState extends State<MixEditor> {
       _ownsController = widget.controller == null;
       _controller = widget.controller ?? MixEditorController();
     }
+    if (oldWidget.semanticTagFrequencies != widget.semanticTagFrequencies) {
+      _semanticTagFrequenciesFuture = null;
+    }
   }
 
   @override
@@ -76,6 +88,31 @@ class _MixEditorState extends State<MixEditor> {
       _controller.dispose();
     }
     super.dispose();
+  }
+
+  Future<List<AutoSuggestBoxItem<SemanticTagSelection>>>
+  _getSemanticTagSuggestions(BuildContext context, {String query = ''}) async {
+    _semanticTagFrequenciesFuture ??=
+        (widget.semanticTagFrequencies ?? listSemanticTags)();
+    final freqs = await _semanticTagFrequenciesFuture!;
+    if (!context.mounted) return const [];
+    final s = S.of(context);
+    final selected = _controller.semanticTagsController.selectedItems
+        .map((item) => item.value)
+        .whereType<SemanticTagSelection>();
+    final tags = buildSemanticTagSuggestions(
+      libraryFrequencies: freqs,
+      selectedTags: selected,
+      query: query,
+    );
+    return tags
+        .map(
+          (tag) => AutoSuggestBoxItem<SemanticTagSelection>(
+            value: tag,
+            label: formatSemanticTagLabel(s, tag),
+          ),
+        )
+        .toList();
   }
 
   @override
@@ -100,7 +137,7 @@ class _MixEditorState extends State<MixEditor> {
                     widget.groupSuggestions ??
                     () => fetchCollectionGroupSummaryTitle(CollectionType.mix),
               ),
-              SearchChipInputSection(
+              SearchChipInputSection<int>(
                 controller: _controller.artistsController,
                 title: S.of(context).artists,
                 getInitResult: () =>
@@ -115,7 +152,7 @@ class _MixEditorState extends State<MixEditor> {
                       )).map((x) => (x.id, x.name)).toList();
                     }),
               ),
-              SearchChipInputSection(
+              SearchChipInputSection<int>(
                 controller: _controller.albumsController,
                 title: S.of(context).albums,
                 getInitResult: () =>
@@ -130,7 +167,7 @@ class _MixEditorState extends State<MixEditor> {
                       )).map((x) => (x.id, x.name)).toList();
                     }),
               ),
-              SearchChipInputSection(
+              SearchChipInputSection<int>(
                 controller: _controller.genresController,
                 title: S.of(context).genres,
                 getInitResult: () =>
@@ -145,7 +182,7 @@ class _MixEditorState extends State<MixEditor> {
                       )).map((x) => (x.id, x.name)).toList();
                     }),
               ),
-              SearchChipInputSection(
+              SearchChipInputSection<int>(
                 controller: _controller.playlistsController,
                 title: S.of(context).playlists,
                 getInitResult: () =>
@@ -160,7 +197,7 @@ class _MixEditorState extends State<MixEditor> {
                       )).map((x) => (x.id, x.name)).toList();
                     }),
               ),
-              SearchChipInputSection(
+              SearchChipInputSection<int>(
                 controller: _controller.tracksController,
                 title: S.of(context).tracks,
                 getInitResult: () async {
@@ -180,6 +217,13 @@ class _MixEditorState extends State<MixEditor> {
                       if (!context.mounted) return <(int, String)>[];
                       return files.map((x) => (x.id, x.title)).toList();
                     }),
+              ),
+              SearchChipInputSection<SemanticTagSelection>(
+                controller: _controller.semanticTagsController,
+                title: S.of(context).semanticTags,
+                getInitResult: () => _getSemanticTagSuggestions(context),
+                searchForItems: (query) =>
+                    _getSemanticTagSuggestions(context, query: query),
               ),
               NumberSection(
                 controller: _controller.randomTrackController,
@@ -224,6 +268,10 @@ class _MixEditorState extends State<MixEditor> {
                 title: S.of(context).liked,
                 items: likedItems,
                 defaultValue: 'false',
+              ),
+              ToneRangeSection(
+                controller: _controller.toneRangeController,
+                isMini: isMini,
               ),
             ],
           ),

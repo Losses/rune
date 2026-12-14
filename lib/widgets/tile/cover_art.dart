@@ -65,7 +65,11 @@ class CoverArt extends StatefulWidget {
 }
 
 class _CoverArtState extends State<CoverArt> {
-  late Future<String> _processedPathFuture;
+  Future<String>? _processedPathFuture;
+
+  bool _isRemotePath(String path) {
+    return path.startsWith('http://') || path.startsWith('https://');
+  }
 
   @override
   void initState() {
@@ -82,9 +86,18 @@ class _CoverArtState extends State<CoverArt> {
   }
 
   void _processPath() {
-    _processedPathFuture = widget.path != null && widget.path!.isNotEmpty
-        ? processCoverArtPath(widget.path!)
-        : Future.value(widget.path ?? '');
+    final path = widget.path;
+    _processedPathFuture =
+        path != null && path.isNotEmpty && _isRemotePath(path)
+        ? processCoverArtPath(path)
+        : null;
+  }
+
+  Widget _buildFallback() {
+    final size = widget.size ?? double.infinity;
+    return widget.hint == null
+        ? EmptyCoverArt(size: size, index: widget.hash)
+        : FancyCover(size: size, texts: widget.hint!);
   }
 
   @override
@@ -106,16 +119,23 @@ class _CoverArtState extends State<CoverArt> {
       );
     }
 
-    if (widget.path == '' || widget.path == null) {
-      return widget.hint == null
-          ? EmptyCoverArt(
-              size: widget.size ?? double.infinity,
-              index: widget.hash,
-            )
-          : FancyCover(
-              size: widget.size ?? double.infinity,
-              texts: widget.hint!,
-            );
+    final path = widget.path;
+    if (path == null || path.isEmpty) {
+      return _buildFallback();
+    }
+
+    // Local paths need no remote fetch: render Image.file synchronously to
+    // avoid a 1-frame EmptyCoverArt flash through FutureBuilder.
+    if (!_isRemotePath(path)) {
+      return Image.file(
+        File(path),
+        width: widget.size ?? double.infinity,
+        height: widget.size ?? double.infinity,
+        fit: BoxFit.cover,
+        cacheHeight: cachedSize,
+        filterQuality: FilterQuality.medium,
+        errorBuilder: (_, _, _) => _buildFallback(),
+      );
     }
 
     return FutureBuilder<String>(
@@ -129,11 +149,7 @@ class _CoverArtState extends State<CoverArt> {
         }
 
         if (snapshot.hasError || !snapshot.hasData) {
-          // If there's an error, show empty cover art
-          return EmptyCoverArt(
-            size: widget.size ?? double.infinity,
-            index: widget.hash,
-          );
+          return _buildFallback();
         }
 
         final processedPath = snapshot.data!;
@@ -146,6 +162,7 @@ class _CoverArtState extends State<CoverArt> {
           fit: BoxFit.cover,
           cacheHeight: cachedSize,
           filterQuality: FilterQuality.medium,
+          errorBuilder: (_, _, _) => _buildFallback(),
         );
       },
     );

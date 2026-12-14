@@ -14,7 +14,7 @@ pub struct Artist {
 
 /// Asks for the page of an artist: the artist's releases in sections, and the artist's tracks.
 /// A library that does not answer it keeps the artist page it has.
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct FetchArtistPageRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -115,7 +115,7 @@ pub enum ArtistSectionOpens {
 }
 
 /// Asks for a page of the albums of a section of an artist's page that opens as albums.
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct FetchArtistSectionAlbumsRequest {
     #[serde(default)]
     pub call_id: Option<u64>,

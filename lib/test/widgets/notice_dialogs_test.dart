@@ -129,11 +129,17 @@ void main() {
     expect(find.byType(ContentDialog), findsNothing);
   });
 
-  for (final (kind, message) in [
-    (RequestErrorKind.notFound, _s.requestItemMissing),
-    (RequestErrorKind.invalidInput, _s.requestInvalid),
+  for (final (kind, title, message) in [
+    (RequestErrorKind.notFound, _s.registerFailed, _s.requestItemMissing),
+    (RequestErrorKind.invalidInput, _s.registerFailed, _s.requestInvalid),
+    (RequestErrorKind.unavailable, _s.unavailable, _s.requestUnavailable),
+    (
+      RequestErrorKind.permissionDenied,
+      _s.storagePermissionTitle,
+      _s.requestPermissionDenied,
+    ),
   ]) {
-    testWidgets('a $kind failure dialog shows its localized message', (
+    testWidgets('a $kind failure dialog shows its localized title and detail', (
       tester,
     ) async {
       await _pumpPage(tester);
@@ -146,8 +152,9 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byType(ContentDialog), findsOneWidget);
-      expect(find.text(_s.unknownError), findsOneWidget);
-      expect(find.text(message), findsOneWidget);
+      expect(find.text(title), findsOneWidget);
+      expect(find.text(_s.unknownError), findsNothing);
+      expect(find.text('$message: refused'), findsOneWidget);
 
       await _close(tester);
       expect(find.byType(ContentDialog), findsNothing);
@@ -168,7 +175,12 @@ void main() {
       );
       await _showNotice(tester);
       expect(find.byType(ContentDialog), findsOneWidget);
-      expect(find.text(_s.requestUnavailable), findsOneWidget);
+      expect(find.text(_s.unavailable), findsOneWidget);
+      expect(find.text(_s.unknownError), findsNothing);
+      expect(
+        find.text('${_s.requestUnavailable}: not running'),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
 
       await _close(tester);
@@ -328,11 +340,11 @@ void main() {
     fail(RequestErrorKind.notFound);
     await _showNotice(tester);
     expect(find.byType(ContentDialog), findsOneWidget);
-    expect(find.text(_s.requestUnavailable), findsOneWidget);
+    expect(find.text('${_s.requestUnavailable}: refused'), findsOneWidget);
 
     await _close(tester);
     expect(find.byType(ContentDialog), findsOneWidget);
-    expect(find.text(_s.requestItemMissing), findsOneWidget);
+    expect(find.text('${_s.requestItemMissing}: refused'), findsOneWidget);
 
     await _close(tester);
     expect(find.byType(ContentDialog), findsNothing);
@@ -340,7 +352,7 @@ void main() {
     // A failure that was closed shows again when it happens again.
     fail(RequestErrorKind.unavailable);
     await _showNotice(tester);
-    expect(find.text(_s.requestUnavailable), findsOneWidget);
+    expect(find.text('${_s.requestUnavailable}: refused'), findsOneWidget);
   });
 
   testWidgets('the reconnecting dialog closes once the library is back', (

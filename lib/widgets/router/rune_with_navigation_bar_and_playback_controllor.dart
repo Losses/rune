@@ -1,8 +1,12 @@
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart';
 
 import '../../config/routes.dart';
+import '../../providers/router_path.dart';
+import '../../utils/navigation/utils/navigation_backward.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../widgets/router/router_animation.dart';
+import '../../widgets/shortcuts/router_actions_manager.dart';
 
 import '../../providers/visualizer_lab.dart';
 
@@ -50,6 +54,16 @@ class RuneWithNavigationBarAndPlaybackControllorState
       canPop: false,
       onPopInvokedWithResult: (didPop, _) async {
         if (didPop) return;
+        final previousPath = $router.path;
+        final handled = navigationBackward();
+        if (!handled &&
+            $router.path == previousPath &&
+            !kIsWeb &&
+            defaultTargetPlatform == TargetPlatform.android) {
+          await NavigationShortcutManager.popChannel.invokeMethod<void>(
+            'moveTaskToBack',
+          );
+        }
       },
       child: RuneRouterFrameImplementation(
         child: EdgeSwipeBack(

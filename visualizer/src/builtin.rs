@@ -73,11 +73,13 @@ mod tests {
         assert_eq!(
             names,
             [
+                "Aquarium",
                 "Armillary",
                 "Bellamy",
                 "CRT Wall",
                 "City Craft",
                 "Emoji Tunnel",
+                "Endless Subway",
                 "Growth",
                 "Neon Street",
                 "Paperclip",

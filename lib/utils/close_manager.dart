@@ -7,8 +7,10 @@ import 'package:bitsdojo_window/bitsdojo_window.dart';
 import 'package:flutter_window_close/flutter_window_close.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../bindings/bindings.dart';
 import '../constants/configurations.dart';
 import '../widgets/assistant/assistant_window.dart';
+import '../widgets/visualizer/engine/windows_shader_warmup_process.dart';
 import 'platform.dart';
 import 'settings_manager.dart';
 
@@ -40,12 +42,24 @@ class CloseManager {
   }
 
   Future<bool> _shouldExit() async {
-    if (forceClose) return true;
+    if (forceClose) {
+      if (Platform.isWindows) {
+        WindowsShaderWarmupProcess.instance.cancel();
+      }
+      await settingsManager.flush();
+      return true;
+    }
 
     final behavior = await settingsManager.getValue<String>(
       kClosingWindowBehaviorKey,
     );
-    if (behavior == 'exit') return true;
+    if (behavior == 'exit') {
+      if (Platform.isWindows) {
+        WindowsShaderWarmupProcess.instance.cancel();
+      }
+      await settingsManager.flush();
+      return true;
+    }
 
     appWindow.hide();
 
@@ -62,10 +76,15 @@ class CloseManager {
     return false;
   }
 
-  close() {
+  Future<void> close() async {
     if (!kIsWeb &&
         (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       forceClose = true;
+      PauseRequest().sendSignalToRust();
+      await settingsManager.flush();
+      if (Platform.isWindows) {
+        WindowsShaderWarmupProcess.instance.cancel();
+      }
       unawaited($assistantWindow?.dispose());
       appWindow.close();
     }

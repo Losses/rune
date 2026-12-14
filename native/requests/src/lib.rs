@@ -623,6 +623,28 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             receiver: RequestReceiver::NodeLoop,
             routing: RequestRouting::OpenLibrary,
         },
+        // Device-local roaming engine and artist-spacing preference.
+        RequestResponse {
+            request: "SetRoamingConfigRequest".to_string(),
+            response: None,
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        // Device-local built-in mix visibility preference.
+        RequestResponse {
+            request: "SetMixVisibilityConfigRequest".to_string(),
+            response: None,
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
         // Visualizer (the GPU and the frame buffer live in this process)
         RequestResponse {
             request: "StartVisualizerRequest".to_string(),
@@ -1170,6 +1192,16 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             response: Some("FetchMixQueriesResponse".to_string()),
             scope: RequestScope::Library,
             access: RequestAccess::ConnectionView,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "ListSemanticTagsRequest".to_string(),
+            response: Some("ListSemanticTagsResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
@@ -2009,8 +2041,12 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
                 quote! { visit(#access, &mut self.#field); }
             });
     let capability_snapshot_fields = types.iter().zip(&slot_fields).map(|(entry, field)| {
-        let request = format_ident!("{}", entry.request);
-        quote! { #field: node.request_slot::<#request>()?.into(), }
+        let table = match entry.scope {
+            RequestScope::Node => quote! { node_slots },
+            RequestScope::Library => quote! { library_slots },
+            RequestScope::Session => quote! { session_slots },
+        };
+        quote! { #field: #table.#field.into(), }
     });
     let item_capability_fields = types
         .iter()
@@ -2189,11 +2225,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             let mut request_tasks: FuturesUnordered<BoxFuture<'_, ()>> =
                 FuturesUnordered::new();
             #(#node_receiver_tasks)*
-            loop {
-                if request_tasks.next().await.is_none() {
-                    sleep(Duration::from_secs(1)).await;
-                }
-            }
+            while request_tasks.next().await.is_some() {}
         }
 
         /// Answer one request outside the GUI listeners: its reply or its typed failure,
@@ -2293,6 +2325,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
 
         pub(crate) fn capability_snapshot(node: &NodeContext) -> Result<RequestCapabilities> {
             let (record_id, generation, library_id) = node.capability_library_identity()?;
+            let (node_slots, library_slots, session_slots) = node.request_slot_tables()?;
             Ok(RequestCapabilities { record_id, generation, library_id: library_id.map(|id| id.to_string()), #(#capability_snapshot_fields)* })
         }
 

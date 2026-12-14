@@ -14,9 +14,9 @@ import 'package:rune/screens/settings_library/widgets/progress_button.dart';
 import 'package:rune/utils/api/set_sync_settings.dart';
 import 'package:rune/widgets/settings/settings_box_toggle.dart';
 
-const _syncNow = 'Sync Now';
+const _syncNow = 'Sync now';
 const _syncing = 'Syncing';
-const _autoShareSync = 'Sync Shared Libraries Automatically';
+const _autoShareSync = 'Sync shared libraries automatically';
 
 const _shareLibraryId = 'library-share';
 

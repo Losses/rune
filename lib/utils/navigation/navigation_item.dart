@@ -6,6 +6,7 @@ class NavigationItem {
   final bool hidden;
   final void Function(BuildContext)? onTap;
   final bool zuneOnly;
+  final bool mysteriousOnly;
   final List<NavigationItem>? children;
   final List<SingleActivator>? shortcuts;
 
@@ -21,6 +22,7 @@ class NavigationItem {
     this.onTap,
     this.children = const [],
     this.zuneOnly = false,
+    this.mysteriousOnly = false,
     this.shortcuts,
     this.linkKey,
   });

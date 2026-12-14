@@ -81,24 +81,23 @@ void main() {
             failedItems: 4,
           ),
         ),
-        'Apple Music does not let apps remove songs from playlists, or '
-        'reorder, rename, move or delete playlists, so these changes stay in '
+        "Apple Music doesn't let apps remove tracks from playlists, or "
+        'reorder, rename, move, or delete playlists, so these changes stay in '
         'Rune only.\n'
         '\n'
-        '2 songs you removed from playlists in Rune are still on Apple Music.\n'
-        '1 playlist you reordered in Rune keeps its old order on Apple Music.\n'
-        '1 playlist you renamed in Rune keeps its old name on Apple Music.\n'
-        '2 playlists you moved to other groups in Rune stay in their old '
+        '2 tracks you removed from playlists in Rune are still on Apple Music.\n'
+        '1 playlist you reordered in Rune keeps its previous order on Apple Music.\n'
+        '1 playlist you renamed in Rune keeps its previous name on Apple Music.\n'
+        '2 playlists you moved to other groups in Rune stay in their previous '
         'folders on Apple Music.\n'
         '1 playlist you deleted in Rune is still on Apple Music.\n'
-        '1 playlist deleted on Apple Music was kept in Rune because you '
+        'Rune kept 1 playlist deleted on Apple Music because you '
         'changed it.\n'
-        '3 songs added in Rune to playlists Apple Music does not let you '
-        'change were kept in Rune only.\n'
-        '1 song is not in the Apple Music catalog, so it could not be added '
+        "Rune kept 3 tracks in Rune only because Apple Music doesn't let you "
+        'edit those playlists.\n'
+        "1 track isn't in the Apple Music catalog, so Rune couldn't add it "
         'to Apple Music.\n'
-        '4 items could not be synced and will be tried again at the next '
-        'sync.',
+        "Rune couldn't sync 4 items and will try again on the next sync.",
       );
     });
 
@@ -107,7 +106,7 @@ void main() {
         appleMusicSyncReport(_en, _summary(localOnlyRenames: 3)),
         '${_en.appleMusicSyncLocalOnlyIntro}\n'
         '\n'
-        '3 playlists you renamed in Rune keep their old names on Apple Music.',
+        '3 playlists you renamed in Rune keep their previous names on Apple Music.',
       );
     });
 
@@ -118,9 +117,9 @@ void main() {
           _en,
           _summary(changed: 2, failedItems: 1, unsyncedTracks: 2),
         ),
-        '2 songs are not in the Apple Music catalog, so they could not be '
-        'added to Apple Music.\n'
-        '1 item could not be synced and will be tried again at the next sync.',
+        "2 tracks aren't in the Apple Music catalog, so Rune couldn't add "
+        'them to Apple Music.\n'
+        "Rune couldn't sync 1 item and will try again on the next sync.",
       );
     });
 
@@ -132,7 +131,7 @@ void main() {
         ),
         '${_en.appleMusicSyncAccountChanged}\n'
         '\n'
-        '2 songs you like in Rune are disliked on Apple Music, so their likes '
+        '2 tracks you like in Rune are disliked on Apple Music, so their likes '
         'stay in Rune only.',
       );
       expect(
@@ -144,7 +143,7 @@ void main() {
     test('tells of songs Apple did not show once sent', () {
       expect(
         appleMusicSyncReport(_en, _summary(unconfirmedTracks: 2)),
-        '2 songs were sent to Apple Music, but Apple Music does not show '
+        "Rune sent 2 tracks to Apple Music, but Apple Music doesn't show "
         'them, so they stay in Rune only.',
       );
     });
@@ -155,20 +154,14 @@ void main() {
           _en,
           _summary(waitingPlaylists: ['Road Trip', 'Gym']),
         ),
-        'Rune asked Apple Music to make these playlists, but Apple Music has '
-        'not shown them yet, so they are not synced: Road Trip, Gym. They '
-        'sync once Apple Music shows them. To stop waiting, rename them in '
-        'Rune or move them to another group: Rune then makes them again, and '
-        'if Apple Music shows the first ones later, they come into Rune as '
-        'separate playlists.',
+        'Waiting for Apple Music to show these new playlists before syncing: '
+        'Road Trip, Gym. Rename them or move them to another group in Rune to '
+        'retry.',
       );
       expect(
         appleMusicSyncReport(_en, _summary(waitingPlaylists: ['Gym'])),
-        'Rune asked Apple Music to make this playlist, but Apple Music has '
-        'not shown it yet, so it is not synced: Gym. It syncs once Apple '
-        'Music shows it. To stop waiting, rename it in Rune or move it to '
-        'another group: Rune then makes it again, and if Apple Music shows the '
-        'first one later, it comes into Rune as a separate playlist.',
+        'Waiting for Apple Music to show this new playlist before syncing: '
+        'Gym. Rename it or move it to another group in Rune to retry.',
       );
       final zhHans = lookupAppLocalizations(
         const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
@@ -185,26 +178,18 @@ void main() {
     test('tells the playlists asked for whose name Apple holds other songs', () {
       expect(
         appleMusicSyncReport(_en, _summary(mismatchedPlaylists: ['Gym'])),
-        'Apple Music lists a playlist with the same name as this playlist that '
-        'Rune asked it to make, but Rune cannot confirm that it holds exactly '
-        'the songs Rune asked for, so this playlist is not synced: Gym. It '
-        'syncs once Apple Music shows a playlist of this name with exactly '
-        'those songs. To stop waiting, rename it in Rune or move it to another '
-        'group: Rune then makes it again, and the playlist on Apple Music '
-        'comes into Rune as a separate playlist.',
+        "Apple Music has a playlist with the same name, but Rune can't "
+        'confirm its tracks match: Gym. Rename or move it in Rune to create '
+        'a new copy.',
       );
       expect(
         appleMusicSyncReport(
           _en,
           _summary(mismatchedPlaylists: ['Road Trip', 'Gym']),
         ),
-        'Apple Music lists playlists with the same names as these playlists '
-        'that Rune asked it to make, but Rune cannot confirm that they hold '
-        'exactly the songs Rune asked for, so these playlists are not synced: '
-        'Road Trip, Gym. They sync once Apple Music shows playlists of these '
-        'names with exactly those songs. To stop waiting, rename them in Rune '
-        'or move them to another group: Rune then makes them again, and the '
-        'playlists on Apple Music come into Rune as separate playlists.',
+        "Apple Music has playlists with the same names, but Rune can't "
+        'confirm their tracks match: Road Trip, Gym. Rename or move them in '
+        'Rune to create new copies.',
       );
       final zhHans = lookupAppLocalizations(
         const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
@@ -221,20 +206,18 @@ void main() {
     test('names the folders asked of Apple that it does not show yet', () {
       expect(
         appleMusicSyncReport(_en, _summary(waitingFolders: ['Work'])),
-        'Rune asked Apple Music to make this folder, but Apple Music has not '
-        'shown it yet, so the playlists in it are not made on Apple Music: '
-        'Work. They are made once Apple Music shows it. To stop waiting, move '
-        'them to another group in Rune.',
+        'Waiting for Apple Music to show this new folder before syncing its '
+        'playlists: Work. Move those playlists to another group in Rune to '
+        'stop waiting.',
       );
       expect(
         appleMusicSyncReport(
           _en,
           _summary(waitingFolders: ['Work', 'Work / Focus']),
         ),
-        'Rune asked Apple Music to make these folders, but Apple Music has not '
-        'shown them yet, so the playlists in them are not made on Apple '
-        'Music: Work, Work / Focus. They are made once Apple Music shows '
-        'them. To stop waiting, move them to another group in Rune.',
+        'Waiting for Apple Music to show these new folders before syncing '
+        'their playlists: Work, Work / Focus. Move those playlists to another '
+        'group in Rune to stop waiting.',
       );
       final zhHans = lookupAppLocalizations(
         const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
@@ -272,10 +255,9 @@ void main() {
         'show yet, and how to stop waiting', () {
       expect(
         appleMusicSyncReport(_en, _summary(waitingMixesPlaylist: true)),
-        'Rune asked Apple Music to make the Rune Mixes playlist, but Apple '
-        'Music has not shown it yet, so the songs of your mixes are not '
-        'synced. They sync once Apple Music shows it. To stop waiting, turn '
-        'off Sync Mixes to Apple Music.',
+        'Waiting for Apple Music to show the Rune Mixes playlist before '
+        'syncing your mixes. Turn off Sync mixes to Apple Music to stop '
+        'waiting.',
       );
       final zh = lookupAppLocalizations(const Locale('zh'));
       expect(

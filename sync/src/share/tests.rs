@@ -2246,6 +2246,61 @@ fn verification_distinguishes_parse_version_checksum_digest_and_chain_failures()
 }
 
 #[test]
+fn decode_chunk_canonical_and_candidates_enforce_format_and_canonicality() {
+    let (empty_name, empty_gzip) = encode_chunk(b"[]".to_vec()).unwrap();
+    let decoded = decode_chunk(&empty_name, &empty_gzip).unwrap();
+    assert_eq!(
+        decode_chunk_canonical(&empty_name, &decoded.canonical_bytes).unwrap(),
+        decoded
+    );
+    assert_eq!(
+        decode_chunk_candidates::<Model>(&empty_name, &decoded.canonical_bytes).unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        decode_chunk_canonical("not-a-hash", &decoded.canonical_bytes),
+        Err(FormatError::Invalid("invalid chunk name".into()))
+    );
+    assert_eq!(
+        decode_chunk_candidates::<Model>(&"0".repeat(64), &decoded.canonical_bytes),
+        Err(FormatError::Digest)
+    );
+
+    let unknown_field = br#"{"candidates":[],"extra":1,"format":1}"#;
+    let unknown_name = blake3::hash(unknown_field).to_hex().to_string();
+    assert!(matches!(
+        decode_chunk_canonical(&unknown_name, unknown_field),
+        Err(FormatError::Parse(_))
+    ));
+    assert!(matches!(
+        decode_chunk_candidates::<Model>(&unknown_name, unknown_field),
+        Err(FormatError::Parse(_))
+    ));
+
+    let non_canonical = br#"{"format":1,"candidates":[]}"#;
+    let non_canonical_name = blake3::hash(non_canonical).to_hex().to_string();
+    assert!(matches!(
+        decode_chunk_canonical(&non_canonical_name, non_canonical),
+        Err(FormatError::Parse(_))
+    ));
+    assert!(matches!(
+        decode_chunk_candidates::<Model>(&non_canonical_name, non_canonical),
+        Err(FormatError::Parse(_))
+    ));
+
+    let not_array = br#"{"candidates":{},"format":1}"#;
+    let not_array_name = blake3::hash(not_array).to_hex().to_string();
+    assert!(matches!(
+        decode_chunk_canonical(&not_array_name, not_array),
+        Err(FormatError::Parse(_))
+    ));
+    assert!(matches!(
+        decode_chunk_candidates::<Model>(&not_array_name, not_array),
+        Err(FormatError::Parse(_))
+    ));
+}
+
+#[test]
 fn keys_round_trip_and_foreign_names_are_rejected() {
     let prefix = format!("{}.{}", Uuid::from_u128(2), Uuid::from_u128(3));
     let examples = [

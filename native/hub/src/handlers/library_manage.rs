@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex as StdMutex, PoisonError},
 };
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::Handle;
 
 use anyhow::{Context, Result};
 use log::{info, warn};
@@ -22,11 +22,10 @@ use tokio_util::sync::CancellationToken;
 use ::database::actions::{
     analysis::analysis_audio_library,
     cover_art::scan_cover_arts,
-    fingerprint::{
-        Configuration, compare_all_pairs, compute_file_fingerprints, mark_duplicate_files,
-    },
+    fingerprint::{compare_fingerprints, compute_file_fingerprints, mark_duplicate_files},
     metadata::scan_audio_library_with_reconcile_callback,
     recommendation::sync_recommendation,
+    semantic_tone::backfill_semantic_tone_from_media_analysis,
 };
 
 use crate::{
@@ -570,34 +569,41 @@ impl Signal for AnalyzeAudioLibraryRequest {
         let worker_broadcaster = broadcaster.clone();
         let worker_record = record_id.clone();
         let worker_run = run_id.clone();
+        let analysis_runtime = Handle::current();
         let worker = task::spawn(async move {
             let callback_owner = worker_owner.clone();
             let callback_broadcaster = worker_broadcaster.clone();
             let callback_record = worker_record.clone();
             let callback_run = worker_run.clone();
             let joined = task::spawn_blocking(move || {
-                let runtime = Runtime::new().map_err(|_| AnalysisFailure::WorkerFailed)?;
-                runtime.block_on(async move {
-                    let total = analysis_audio_library(
-                        Arc::clone(&library.fsio),
-                        &library.main_db,
-                        Path::new(&analysis_path),
-                        batch_size,
-                        move |progress, total| {
-                            let state = callback_owner
+                analysis_runtime.block_on(async move {
+                    let report_progress = {
+                        let owner = callback_owner.clone();
+                        let broadcaster = callback_broadcaster.clone();
+                        let record = callback_record.clone();
+                        let run = callback_run.clone();
+                        move |progress: usize, total: usize| {
+                            let state = owner
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .progress(
-                                    &callback_record,
+                                    &record,
                                     LibraryTaskKind::Analyze,
-                                    &callback_run,
+                                    &run,
                                     progress as i32,
                                     total as i32,
                                 );
                             if let Some(state) = state {
-                                callback_broadcaster.broadcast(&LibraryTaskStateChanged { state });
+                                broadcaster.broadcast(&LibraryTaskStateChanged { state });
                             }
-                        },
+                        }
+                    };
+                    let acoustic_total = analysis_audio_library(
+                        Arc::clone(&library.fsio),
+                        &library.main_db,
+                        Path::new(&analysis_path),
+                        batch_size,
+                        report_progress.clone(),
                         Some(token.clone()),
                     )
                     .await
@@ -605,13 +611,30 @@ impl Signal for AnalyzeAudioLibraryRequest {
                         log::error!("Audio library analysis failed: {error:#}");
                         AnalysisFailure::AnalysisFailed
                     })?;
-                    sync_recommendation(&library.main_db, &library.recommend_db)
+                    let semantic_backfill_total = if token.is_cancelled() {
+                        0
+                    } else {
+                        backfill_semantic_tone_from_media_analysis(
+                            &library.main_db,
+                            batch_size,
+                            report_progress,
+                            Some(token.clone()),
+                        )
                         .await
                         .map_err(|error| {
-                            log::error!("Recommendation sync after analysis failed: {error:#}");
-                            AnalysisFailure::RecommendationSyncFailed
-                        })?;
-                    Ok(total as i32)
+                            log::error!("Semantic tone backfill after analysis failed: {error:#}");
+                            AnalysisFailure::AnalysisFailed
+                        })?
+                    };
+                    if !token.is_cancelled() {
+                        sync_recommendation(&library.main_db, &library.recommend_db)
+                            .await
+                            .map_err(|error| {
+                                log::error!("Recommendation sync after analysis failed: {error:#}");
+                                AnalysisFailure::RecommendationSyncFailed
+                            })?;
+                    }
+                    Ok((acoustic_total + semantic_backfill_total) as i32)
                 })
             })
             .await;
@@ -696,20 +719,19 @@ impl Signal for DeduplicateAudioLibraryRequest {
         let deduplicate_path = fs_path;
         let batch_size = determine_batch_size(dart_signal.workload_factor);
         let similarity_threshold = dart_signal.similarity_threshold;
-        let config = Configuration::default();
         let record_store = library.library_sync.record_store();
         let worker_owner = owner.clone();
         let worker_broadcaster = broadcaster.clone();
         let worker_record = record_id.clone();
         let worker_run = run_id.clone();
+        let deduplicate_runtime = Handle::current();
         let worker = task::spawn(async move {
             let worker_owner_progress = worker_owner.clone();
             let worker_broadcaster_progress = worker_broadcaster.clone();
             let record_progress = worker_record.clone();
             let run_progress = worker_run.clone();
             let result = task::spawn_blocking(move || {
-                let runtime = Runtime::new().map_err(|_| DeduplicationFailure::WorkerFailed)?;
-                runtime.block_on(async move {
+                deduplicate_runtime.block_on(async move {
                     let progress_owner = worker_owner_progress;
                     let progress_broadcaster = worker_broadcaster_progress;
                     let progress_record = record_progress;
@@ -743,23 +765,25 @@ impl Signal for DeduplicateAudioLibraryRequest {
                     )
                     .await
                     .map_err(|_| DeduplicationFailure::FingerprintingFailed)?;
-                    compare_all_pairs(
+                    let Some(groups) = compare_fingerprints(
                         &library.main_db,
+                        similarity_threshold,
                         {
                             let progress = progress.clone();
                             move |cur, total| {
                                 progress(33 + (cur as f32 / total as f32 * 33.0) as i32)
                             }
                         },
-                        &config,
-                        Some(Arc::new(token.clone())),
-                        &record_store,
+                        Some(&token),
                     )
                     .await
-                    .map_err(|_| DeduplicationFailure::ComparisonFailed)?;
+                    .map_err(|_| DeduplicationFailure::ComparisonFailed)?
+                    else {
+                        return Ok(());
+                    };
                     mark_duplicate_files(
                         &library.main_db,
-                        similarity_threshold,
+                        &groups,
                         move |cur, total| progress(66 + (cur as f32 / total as f32 * 34.0) as i32),
                         Some(&token),
                         &record_store,
@@ -1586,7 +1610,7 @@ mod scan_task_tests {
         )
         .await??
         .expect("cancel response");
-        let (_, bytes, _) = decode_message(&broadcasts.try_recv()?).expect("broadcast");
+        let (_, bytes, _) = decode_message(&broadcasts.try_recv()?.wire_frame).expect("broadcast");
         let event = rinf::deserialize::<LibraryTaskStateChanged>(&bytes)?;
         assert_eq!(event.state, response.state);
         assert!(matches!(

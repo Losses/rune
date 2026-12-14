@@ -2532,6 +2532,7 @@ mod tests {
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time,
+                    cover_bytes: None,
                     tier: DeviceTier::T3,
                 },
                 1.0,
@@ -2692,6 +2693,7 @@ mod tests {
                 post: &mut post,
                 chart: None,
                 surface: None,
+                cover_bytes: None,
             };
             state.update(&mut ctx);
             seen.insert(state.last_prop);
@@ -2780,6 +2782,7 @@ mod tests {
                 post: &mut post,
                 chart: None,
                 surface: None,
+                cover_bytes: None,
             };
             let out = state.update(&mut ctx);
             let half_w = 0.5 * out[0];
@@ -2846,6 +2849,7 @@ mod tests {
                 post: &mut post,
                 chart: None,
                 surface: None,
+                cover_bytes: None,
             };
             let out = state.update(&mut ctx);
             if !started && state.crest_step < 3 {
@@ -2917,6 +2921,7 @@ mod tests {
                 post: &mut post,
                 chart: None,
                 surface: None,
+                cover_bytes: None,
             };
             state.update(&mut ctx);
             let active = [

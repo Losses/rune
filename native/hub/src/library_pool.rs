@@ -4,11 +4,12 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
 use database::{
+    actions::mixes::ensure_builtin_semantic_stations,
     connection::{MainDbConnection, RecommendationDbConnection, StorageMode, check_storage_mode},
     credentials::{CredentialRef, CredentialStore},
     error::ExpectedError,
@@ -20,7 +21,13 @@ use database::{
 use fsio::{FsIo, OpenDalConfig};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use sync_orm::causal_store::CommitPermit;
-use tokio::{runtime::Handle, sync::Mutex, time::Instant};
+use tokio::{
+    runtime::Handle,
+    sync::{Mutex, Notify, RwLock, watch},
+    task,
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -44,17 +51,34 @@ impl MediaFolderMissing {
     /// The folder of `record`'s library, when it is one the user chose and it is not a
     /// directory. A replica keeps its files in the app's own folder, which is made on first
     /// use, and an Android document tree is not a path to look up.
-    pub fn of(record: &LibraryRecord) -> Option<Self> {
+    ///
+    /// Returns `Err` when the folder metadata cannot be read due to `PermissionDenied`,
+    /// preserving the underlying OS error instead of misclassifying it as a missing folder.
+    pub fn of(record: &LibraryRecord) -> Result<Option<Self>> {
         let folder = match record.catalog {
             CatalogPlacement::InMediaRoot | CatalogPlacement::Redirected(_) => {
-                record.local_folder_path()?
+                let Some(folder) = record.local_folder_path() else {
+                    return Ok(None);
+                };
+                folder
             }
             CatalogPlacement::None
             | CatalogPlacement::InShare(_)
-            | CatalogPlacement::ConfigReplica => return None,
+            | CatalogPlacement::ConfigReplica => return Ok(None),
         };
-        (!folder.starts_with("content://") && !Path::new(folder).is_dir())
-            .then(|| Self(folder.to_owned()))
+        if folder.starts_with("content://") {
+            return Ok(None);
+        }
+        match fs::metadata(folder) {
+            Ok(metadata) if metadata.is_dir() => Ok(None),
+            Ok(_) => Ok(Some(Self(folder.to_owned()))),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(Error::new(error).context(format!(
+                    "Permission denied accessing media folder: {folder}"
+                )))
+            }
+            Err(_) => Ok(Some(Self(folder.to_owned()))),
+        }
     }
 }
 
@@ -91,6 +115,15 @@ enum LibraryUse {
     Background,
 }
 
+#[derive(Clone)]
+struct PoolHandle(Arc<LibraryPool>);
+
+impl Drop for PoolHandle {
+    fn drop(&mut self) {
+        self.0.idle_notify.notify_one();
+    }
+}
+
 /// A lease which prevents idle closure until all its clones have been dropped.
 #[derive(Clone)]
 pub struct LibraryHandle {
@@ -98,16 +131,18 @@ pub struct LibraryHandle {
     /// The pool's own resources when `resources` is one request's copy of them, which keeps
     /// the library counted as in use.
     pooled: Option<Arc<LibraryResources>>,
-    pool: Arc<LibraryPool>,
     pub(crate) download_rules: Arc<Mutex<DownloadRuleState>>,
     last_released: Arc<StdMutex<Instant>>,
     library_use: LibraryUse,
+    /// Dropped last so `resources` and `pooled` release their strong counts before waking the
+    /// idle reaper.
+    pool: PoolHandle,
 }
 
 impl LibraryHandle {
     /// The node-level pool owning this connection.
     pub fn pool(&self) -> Arc<LibraryPool> {
-        self.pool.clone()
+        self.pool.0.clone()
     }
 
     /// The same library for one request whose writes need `permit`: each write through its
@@ -124,10 +159,10 @@ impl LibraryHandle {
                     .clone()
                     .unwrap_or_else(|| self.resources.clone()),
             ),
-            pool: self.pool.clone(),
             download_rules: self.download_rules.clone(),
             last_released: self.last_released.clone(),
             library_use: self.library_use,
+            pool: self.pool.clone(),
         }
     }
 }
@@ -151,6 +186,28 @@ impl Drop for LibraryHandle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RegistryFileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl RegistryFileStamp {
+    fn of(config_dir: &Path) -> Option<Self> {
+        let meta = fs::metadata(config_dir.join("libraries.json")).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+struct CachedRegistry {
+    stamp: Option<RegistryFileStamp>,
+    generation: u64,
+    registry: Arc<LibraryRegistry>,
+}
+
 /// One connection manager per node configuration, shared across library switches.
 pub struct LibraryPool {
     config_dir: PathBuf,
@@ -159,6 +216,17 @@ pub struct LibraryPool {
     credentials: Option<Arc<CredentialStore>>,
     idle_timeout: Duration,
     entries: Mutex<HashMap<Uuid, Entry>>,
+    idle_notify: Arc<Notify>,
+    library_opened: Arc<Notify>,
+    registry_cache: Arc<RwLock<Option<CachedRegistry>>>,
+    registry_changes_tx: watch::Sender<u64>,
+    shutdown: CancellationToken,
+}
+
+impl Drop for LibraryPool {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 
 impl LibraryPool {
@@ -178,11 +246,13 @@ impl LibraryPool {
         let credential = credentials
             .get(credential)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| Error::new(unavailable()).context(format!("{error:#}")))?;
         if credential.username != expected_username {
-            return Err(unavailable().into());
+            return Err(Error::new(unavailable())
+                .context("Stored credential username does not match expected OpenDAL account"));
         }
-        String::from_utf8(credential.secret.as_bytes().to_vec()).map_err(|_| unavailable().into())
+        String::from_utf8(credential.secret.as_bytes().to_vec())
+            .map_err(|error| Error::new(unavailable()).context(format!("{error:#}")))
     }
 
     /// Get this node's process-wide pool, with a five-minute idle timeout.
@@ -253,6 +323,7 @@ impl LibraryPool {
             );
             return Ok(pool);
         }
+        let (registry_changes_tx, _) = watch::channel(0u64);
         let pool = Arc::new(Self {
             config_dir: config_dir.clone(),
             db_path,
@@ -260,16 +331,51 @@ impl LibraryPool {
             credentials,
             idle_timeout,
             entries: Mutex::new(HashMap::new()),
+            idle_notify: Arc::new(Notify::new()),
+            library_opened: Arc::new(Notify::new()),
+            registry_cache: Arc::new(RwLock::new(None)),
+            registry_changes_tx,
+            shutdown: CancellationToken::new(),
         });
         pools.insert(config_dir, Arc::downgrade(&pool));
         let weak = Arc::downgrade(&pool);
-        let interval = idle_timeout.clamp(Duration::from_millis(1), Duration::from_secs(30));
+        let notify = Arc::clone(&pool.idle_notify);
+        let shutdown = pool.shutdown.clone();
         tokio::spawn(async move {
             loop {
-                tokio_time::sleep(interval).await;
-                let Some(pool) = weak.upgrade() else { return };
-                if let Err(error) = pool.close_idle().await {
-                    log::warn!("Could not close an idle library: {error:#}");
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let next_deadline = {
+                    let Some(pool) = weak.upgrade() else { return };
+                    pool.next_idle_deadline().await
+                };
+
+                match next_deadline {
+                    Some(deadline) => {
+                        let min_delay = idle_timeout.min(Duration::from_millis(50));
+                        let wake_at = deadline.max(Instant::now() + min_delay);
+                        tokio::select! {
+                            _ = tokio_time::sleep_until(wake_at) => {
+                                let Some(pool) = weak.upgrade() else { return };
+                                if let Err(error) = pool.close_idle().await {
+                                    log::warn!("Could not close an idle library: {error:#}");
+                                    tokio::select! {
+                                        _ = tokio_time::sleep(Duration::from_secs(1)) => {}
+                                        _ = shutdown.cancelled() => return,
+                                    }
+                                }
+                            }
+                            _ = shutdown.cancelled() => return,
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = shutdown.cancelled() => return,
+                        }
+                    }
                 }
             }
         });
@@ -284,17 +390,61 @@ impl LibraryPool {
         LibraryHandle {
             resources: entry.resources.clone(),
             pooled: None,
-            pool: self.clone(),
             download_rules: entry.download_rules.clone(),
             last_released: entry.last_released.clone(),
             library_use,
+            pool: PoolHandle(self.clone()),
         }
+    }
+
+    /// Returns a cached snapshot of this node's `LibraryRegistry`, reloading it on a
+    /// blocking worker thread only when `libraries.json` changes or `invalidate_registry()`
+    /// has been called.
+    pub async fn registry(&self) -> Result<Arc<LibraryRegistry>> {
+        let generation = *self.registry_changes_tx.borrow();
+        let stamp = RegistryFileStamp::of(&self.config_dir);
+        if let Some(cached) = self.registry_cache.read().await.as_ref()
+            && cached.generation == generation
+            && cached.stamp == stamp
+        {
+            return Ok(Arc::clone(&cached.registry));
+        }
+        let config_dir = self.config_dir.clone();
+        let loaded = task::spawn_blocking(move || LibraryRegistry::load(&config_dir))
+            .await
+            .context("Library registry loader task failed")??;
+        let registry = Arc::new(loaded);
+        *self.registry_cache.write().await = Some(CachedRegistry {
+            stamp,
+            generation,
+            registry: Arc::clone(&registry),
+        });
+        Ok(registry)
+    }
+
+    /// Marks the cached `LibraryRegistry` stale and notifies background watchers.
+    pub fn invalidate_registry(&self) {
+        self.registry_changes_tx.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    /// Subscribes to registry invalidation notifications.
+    pub fn subscribe_registry_changes(&self) -> watch::Receiver<u64> {
+        self.registry_changes_tx.subscribe()
+    }
+
+    /// Notifier woken whenever a library connection is opened in this pool.
+    pub fn library_opened_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.library_opened)
     }
 
     /// The libraries this node serves: every catalog in the registry, and any library
     /// registered by the UI.
     pub async fn served_library_ids(&self) -> Result<Vec<Uuid>> {
-        let mut ids: Vec<_> = LibraryRegistry::load(&self.config_dir)?
+        let mut ids: Vec<_> = self
+            .registry()
+            .await?
             .catalogs()
             .filter_map(LibraryRecord::catalog_library_id)
             .collect();
@@ -369,10 +519,7 @@ impl LibraryPool {
                 .await
                 .map(Some);
         }
-        let descriptor = LibraryRegistry::load(&self.config_dir)?
-            .catalog(library_id)
-            .ok()
-            .cloned();
+        let descriptor = self.registry().await?.catalog(library_id).ok().cloned();
         let Some(descriptor) = descriptor else {
             return Ok(None);
         };
@@ -422,7 +569,9 @@ impl LibraryPool {
 
     /// Acquire a library for a WebSocket request with request-boundary errors.
     pub async fn acquire_for_request(self: &Arc<Self>, library_id: Uuid) -> Result<LibraryHandle> {
-        let descriptor = LibraryRegistry::load(&self.config_dir)
+        let descriptor = self
+            .registry()
+            .await
             .context("Could not read the library registry")?
             .catalog(library_id)
             .ok()
@@ -460,9 +609,7 @@ impl LibraryPool {
         }
         let descriptor = match descriptor {
             Some(descriptor) => descriptor,
-            None => LibraryRegistry::load(&self.config_dir)?
-                .catalog(library_id)?
-                .clone(),
+            None => self.registry().await?.catalog(library_id)?.clone(),
         };
         ensure!(
             descriptor.access_level() != Some(LibraryAccess::NotShared),
@@ -477,7 +624,7 @@ impl LibraryPool {
             .to_owned();
         // Opening creates the database and the folders above it, so a folder that is unplugged
         // or was moved would come back as an empty library.
-        if let Some(missing) = MediaFolderMissing::of(&descriptor) {
+        if let Some(missing) = MediaFolderMissing::of(&descriptor)? {
             return Err(missing.into());
         }
         let fsio = Arc::new(match descriptor.fs.first() {
@@ -578,6 +725,13 @@ impl LibraryPool {
             &self.config_dir,
         )
         .await?;
+        if let Err(err) =
+            ensure_builtin_semantic_stations(&databases.main_db, &library_sync.record_store()).await
+        {
+            log::warn!(
+                "Failed to ensure built-in semantic stations for library {library_id}: {err:?}"
+            );
+        }
         let entry = Entry {
             resources: Arc::new(LibraryResources {
                 library_id,
@@ -597,6 +751,7 @@ impl LibraryPool {
         };
         let handle = self.handle_with_use(&entry, library_use);
         entries.insert(library_id, entry);
+        self.library_opened.notify_waiters();
         Ok(handle)
     }
 
@@ -616,7 +771,9 @@ impl LibraryPool {
     /// the UI gets storage under the path it opened (a portable library on a
     /// drive mounted elsewhere). Holders of the old handle keep it until dropped.
     async fn forget_moved(&self, library_id: Uuid) -> Result<()> {
-        let registered = LibraryRegistry::load(&self.config_dir)
+        let registered = self
+            .registry()
+            .await
             .ok()
             .and_then(|registry| registry.catalog(library_id).ok().cloned());
         let Some(descriptor) = registered else {
@@ -658,17 +815,27 @@ impl LibraryPool {
         };
         let handle = self.handle(&entry);
         entries.insert(id, entry);
+        self.library_opened.notify_waiters();
         Ok(handle)
     }
 
     /// Release the UI's registration after its listeners and workers have stopped.
     pub async fn unregister_ui(&self, library_id: Uuid) {
-        if let Some(entry) = self.entries.lock().await.get_mut(&library_id) {
-            entry.ui_users = entry.ui_users.saturating_sub(1);
-            *entry
-                .last_released
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        let became_idle_eligible = {
+            let mut entries = self.entries.lock().await;
+            if let Some(entry) = entries.get_mut(&library_id) {
+                entry.ui_users = entry.ui_users.saturating_sub(1);
+                *entry
+                    .last_released
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                entry.ui_users == 0
+            } else {
+                false
+            }
+        };
+        if became_idle_eligible {
+            self.idle_notify.notify_one();
         }
     }
 
@@ -681,6 +848,21 @@ impl LibraryPool {
         {
             entries.remove(&library_id);
         }
+    }
+
+    async fn next_idle_deadline(&self) -> Option<Instant> {
+        let entries = self.entries.lock().await;
+        entries
+            .values()
+            .filter(|entry| entry.ui_users == 0 && Arc::strong_count(&entry.resources) == 1)
+            .map(|entry| {
+                *entry
+                    .last_released
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    + self.idle_timeout
+            })
+            .min()
     }
 
     pub(crate) async fn close_idle(&self) -> Result<()> {
@@ -932,6 +1114,38 @@ mod tests {
         assert_eq!(fs::read(aside.join(".rune/.0.db"))?, database);
         fs::rename(&aside, &f.root)?;
         assert_eq!(f.pool.acquire_ui(id).await?.media_root, f.root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_permission_denied_media_folder_is_not_misclassified_as_missing() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new(false).await?;
+        let blocked_parent = f.dir.path().join("blocked");
+        let child_media = blocked_parent.join("media");
+        fs::create_dir_all(&child_media)?;
+        let mut record = f.descriptor.clone();
+        record.fs = vec![FsAdapter::Local {
+            path: child_media.to_string_lossy().into_owned(),
+        }];
+
+        fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o000))?;
+        let check = MediaFolderMissing::of(&record);
+        let _ = fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o755));
+
+        // Root ignores mode 000 permissions, so only assert when metadata actually failed.
+        if let Err(error) = check {
+            assert!(
+                error.downcast_ref::<MediaFolderMissing>().is_none(),
+                "permission denied must not be misclassified as MediaFolderMissing: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains("Permission denied accessing media folder"),
+                "missing permission-denied context: {error:#}"
+            );
+        }
         Ok(())
     }
 
@@ -1404,6 +1618,25 @@ mod tests {
         tokio_time::timeout(TEST_DEADLINE, closing).await???;
         let reopened = tokio_time::timeout(TEST_DEADLINE, reopening).await???;
         assert_eq!(reopened.library_id, id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registry_cache_reuses_loaded_registry_and_reloads_on_invalidation() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let mut changes = f.pool.subscribe_registry_changes();
+        let initial_gen = *changes.borrow();
+
+        let first = f.pool.registry().await?;
+        let second = f.pool.registry().await?;
+        assert!(Arc::ptr_eq(&first, &second));
+
+        f.pool.invalidate_registry();
+        tokio_time::timeout(TEST_DEADLINE, changes.changed()).await??;
+        assert_eq!(*changes.borrow(), initial_gen + 1);
+
+        let reloaded = f.pool.registry().await?;
+        assert!(!Arc::ptr_eq(&first, &reloaded));
         Ok(())
     }
 }

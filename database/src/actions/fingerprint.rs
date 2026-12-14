@@ -1,11 +1,13 @@
+mod candidates;
 mod source;
 
-use crate::actions::file::hash_file;
+use crate::actions::file::run_with_verified_content;
+use crate::actions::utils::background_compute_concurrency;
 use crate::sync::model::{BlobRef, MAX_PORTABLE_FINGERPRINT_BYTES};
 use migration::catalog_identity;
 pub use source::{
-    ComputedFingerprint, ComputedSimilarity, SourceStatus, assign_computed_fingerprint,
-    assign_computed_similarity, assign_duplicate_mark, current_fingerprint,
+    ComputedFingerprint, SourceStatus, assign_computed_fingerprint,
+    assign_computed_fingerprints_batch, assign_duplicate_mark, current_fingerprint,
     default_similarity_configuration, fingerprint_status, similarity_status,
     unavailable_fingerprints, unavailable_similarities,
 };
@@ -26,14 +28,12 @@ use sea_orm::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use tag_editor::music_brainz::fingerprint::calc_fingerprint;
 pub use tag_editor::music_brainz::fingerprint::{Configuration, Segment};
-use tag_editor::music_brainz::fingerprint::{
-    calc_fingerprint, calculate_similarity_score, get_track_duration_in_secs, match_fingerprints,
-};
 
 use crate::entities::{
-    media_file_fingerprint, media_file_similarity, media_files,
-    prelude::{MediaFileFingerprint, MediaFileSimilarity, MediaFiles},
+    media_file_fingerprint, media_files,
+    prelude::{MediaFileFingerprint, MediaFiles},
 };
 
 fn compute_single_fingerprint(
@@ -42,7 +42,7 @@ fn compute_single_fingerprint(
     file: &media_files::Model,
     config: &Configuration,
     cancel_token: Option<CancellationToken>,
-) -> Result<(Vec<u32>, Duration)> {
+) -> Result<Option<(Vec<u32>, Duration)>> {
     let file_path = lib_path.join(&file.directory).join(&file.file_name);
 
     info!("Computing fingerprint for: {}", file.file_name);
@@ -64,17 +64,10 @@ fn compute_single_fingerprint(
         },
         _ => bail!("fingerprint source has no verified content identity"),
     };
-    anyhow::ensure!(
-        hash_file(fsio, &file_path)? == expected,
-        "fingerprint source changed before computation"
-    );
-    let result = calc_fingerprint(fsio, &file_path, config)
-        .with_context(|| format!("compute fingerprint for: {}", file_path.display()))?;
-    anyhow::ensure!(
-        hash_file(fsio, &file_path)? == expected,
-        "fingerprint source changed during computation"
-    );
-    Ok(result)
+    run_with_verified_content(fsio, &file_path, &expected, || {
+        calc_fingerprint(fsio, &file_path, config)
+            .with_context(|| format!("compute fingerprint for: {}", file_path.display()))
+    })
 }
 
 pub async fn has_fingerprint(main_db: &DatabaseConnection, file_id: i32) -> Result<bool> {
@@ -117,101 +110,100 @@ pub fn bytes_to_u32s(bytes: Vec<u8>) -> Result<Vec<u32>> {
     Ok(u32s)
 }
 
-fn group_similar_files(
-    similarities: &[media_file_similarity::Model],
-    zero_score_files: &[String],
-    cancelled: impl Fn() -> bool,
-) -> Option<Vec<Vec<String>>> {
-    let mut adjacency_list: HashMap<String, Vec<String>> = HashMap::new();
-
-    // Build an adjacency list for our similarity graph
-    for similarity in similarities {
-        if cancelled() {
-            return None;
-        }
-        adjacency_list
-            .entry(similarity.first_track_uuid.clone())
-            .or_default()
-            .push(similarity.second_track_uuid.clone());
-        adjacency_list
-            .entry(similarity.second_track_uuid.clone())
-            .or_default()
-            .push(similarity.first_track_uuid.clone());
-    }
-    for pair in zero_score_files.windows(2) {
-        if cancelled() {
-            return None;
-        }
-        adjacency_list
-            .entry(pair[0].clone())
-            .or_default()
-            .push(pair[1].clone());
-        adjacency_list
-            .entry(pair[1].clone())
-            .or_default()
-            .push(pair[0].clone());
-    }
-
-    // Use a set to track visited nodes during our search
-    let mut visited = HashSet::new();
-    let mut groups = Vec::new();
-
-    // Perform a depth-first search to find connected components (groups)
-    for file_id in adjacency_list.keys().cloned() {
-        if cancelled() {
-            return None;
-        }
-        if visited.contains(&file_id) {
-            continue;
-        }
-
-        let mut group = Vec::new();
-        let mut stack = vec![file_id.clone()];
-        visited.insert(file_id);
-
-        while let Some(current_id) = stack.pop() {
-            group.push(current_id.clone());
-
-            if let Some(neighbors) = adjacency_list.get(&current_id) {
-                for neighbor in neighbors.iter().cloned() {
-                    if cancelled() {
-                        return None;
-                    }
-                    if !visited.contains(&neighbor) {
-                        visited.insert(neighbor.clone());
-                        stack.push(neighbor);
-                    }
-                }
-            }
-        }
-
-        if group.len() > 1 {
-            groups.push(group);
-        }
-    }
-
-    Some(groups)
-}
-
 // Function to get all duplicated files
 pub async fn get_duplicate_files<C: ConnectionTrait>(db: &C) -> Result<Vec<media_files::Model>> {
-    collect_duplicate_files(db, None).await
+    Ok(collect_duplicate_files(db, None)
+        .await?
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect())
 }
 
+const FINGERPRINT_CHUNK_SIZE: usize = 500;
+
+/// Batch-load the supported current fingerprint row for each file in `files`,
+/// preserving the exact identity and duplicate-row checks of [`current_fingerprint`].
+async fn batch_current_fingerprints<C: ConnectionTrait>(
+    db: &C,
+    files: &[media_files::Model],
+) -> Result<HashMap<String, media_file_fingerprint::Model>> {
+    if files.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut expected_pairs: Vec<(&str, String)> = Vec::with_capacity(files.len());
+    let mut unique_fp_uuids: Vec<String> = Vec::with_capacity(files.len());
+    let mut seen_fp_uuids: HashSet<String> = HashSet::with_capacity(files.len());
+
+    for file in files {
+        let file_id: Uuid = file.source_uuid.parse()?;
+        let fp_uuid = catalog_identity::fingerprint(
+            file_id,
+            Some("chromaprint"),
+            Some("rusty-chromaprint-0.3.0/default"),
+            Some(1),
+        )
+        .to_string();
+        if seen_fp_uuids.insert(fp_uuid.clone()) {
+            unique_fp_uuids.push(fp_uuid.clone());
+        }
+        expected_pairs.push((file.source_uuid.as_str(), fp_uuid));
+    }
+
+    let mut by_fp_uuid: HashMap<String, media_file_fingerprint::Model> =
+        HashMap::with_capacity(unique_fp_uuids.len());
+    for chunk in unique_fp_uuids.chunks(FINGERPRINT_CHUNK_SIZE) {
+        let rows = media_file_fingerprint::Entity::find()
+            .filter(media_file_fingerprint::Column::SourceUuid.is_in(chunk.iter().cloned()))
+            .all(db)
+            .await?;
+        for row in rows {
+            anyhow::ensure!(
+                by_fp_uuid.insert(row.source_uuid.clone(), row).is_none(),
+                "duplicate current fingerprint identity"
+            );
+        }
+    }
+
+    let mut by_track_uuid: HashMap<String, media_file_fingerprint::Model> =
+        HashMap::with_capacity(by_fp_uuid.len());
+    for (track_uuid, fp_uuid) in expected_pairs {
+        if let Some(row) = by_fp_uuid.get(&fp_uuid) {
+            anyhow::ensure!(
+                row.track_uuid == track_uuid,
+                "fingerprint identity points to different file"
+            );
+            by_track_uuid
+                .entry(track_uuid.to_owned())
+                .or_insert_with(|| row.clone());
+        }
+    }
+
+    Ok(by_track_uuid)
+}
+
+/// Files whose verified fingerprint is marked as a duplicate, with the hash of that fingerprint.
 async fn collect_duplicate_files<C: ConnectionTrait>(
     db: &C,
     cancel_token: Option<&CancellationToken>,
-) -> Result<Vec<media_files::Model>> {
+) -> Result<Vec<(media_files::Model, blake3::Hash)>> {
+    let files = MediaFiles::find().all(db).await?;
     let mut duplicates = Vec::new();
-    for file in MediaFiles::find().all(db).await? {
+    for chunk in files.chunks(FINGERPRINT_CHUNK_SIZE) {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
-        if let Some(row) = current_fingerprint(db, &file).await?
-            && row.is_duplicated == 1
-            && fingerprint_status(&row, &file) == SourceStatus::Verified
-        {
-            duplicates.push(file);
+        let fps = batch_current_fingerprints(db, chunk).await?;
+        for file in chunk {
+            if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(duplicates);
+            }
+            if let Some(row) = fps.get(&file.source_uuid)
+                && row.is_duplicated == 1
+                && fingerprint_status(row, file) == SourceStatus::Verified
+            {
+                duplicates.push((file.clone(), blake3::hash(&row.fingerprint)));
+            }
         }
     }
     Ok(duplicates)
@@ -231,12 +223,18 @@ pub async fn compute_file_fingerprints<F>(
 where
     F: Fn(usize, usize) + Send + Sync + 'static,
 {
+    use futures::{StreamExt, stream};
+
     anyhow::ensure!(batch_size > 0, "batch size must be positive");
     let query = MediaFiles::find().filter(media_files::Column::LocalAvailable.eq(true));
     let total = query.clone().count(db).await? as usize;
+    let concurrency = background_compute_concurrency().min(batch_size);
     let mut cursor = 0;
     let mut processed = 0;
     loop {
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Ok(processed);
+        }
         let rows = query
             .clone()
             .filter(media_files::Column::Id.gt(cursor))
@@ -247,86 +245,69 @@ where
         if rows.is_empty() {
             break;
         }
+        cursor = rows.last().unwrap().id;
+
+        let existing = batch_current_fingerprints(db, &rows).await?;
+        let mut to_compute = Vec::with_capacity(rows.len());
         for file in rows {
-            cursor = file.id;
             if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 return Ok(processed);
             }
-            if let Some(current) = current_fingerprint(db, &file).await?
-                && fingerprint_status(&current, &file) == SourceStatus::Verified
+            if let Some(current) = existing.get(&file.source_uuid)
+                && fingerprint_status(current, &file) == SourceStatus::Verified
             {
                 processed += 1;
                 progress(processed, total);
                 continue;
             }
-            let path_for_hash = root.join(&file.directory).join(&file.file_name);
-            let expected = match (&file.content_hash, file.content_size) {
-                (Some(hash), Some(size)) if size >= 0 => BlobRef {
-                    digest: hash.clone(),
-                    size: size as u64,
-                },
-                _ => {
-                    log::warn!("fingerprint source identity unavailable: {}", file.id);
-                    processed += 1;
-                    progress(processed, total);
-                    continue;
-                }
-            };
-            if hash_file(&fsio, &path_for_hash).ok().as_ref() != Some(&expected) {
-                log::warn!(
-                    "fingerprint source content changed before computation: {}",
-                    file.id
-                );
+            let has_identity = matches!(
+                (&file.content_hash, file.content_size),
+                (Some(_), Some(size)) if size >= 0
+            );
+            if !has_identity {
+                log::warn!("fingerprint source identity unavailable: {}", file.id);
                 processed += 1;
                 progress(processed, total);
                 continue;
             }
+            to_compute.push(file);
+        }
+
+        let mut work = stream::iter(to_compute.into_iter().map(|file| {
             let fs = fsio.clone();
             let path = root.to_path_buf();
-            let observed = file.clone();
             let token = cancel.clone();
-            let result = task::spawn_blocking(move || {
-                compute_single_fingerprint(
-                    fs.as_ref(),
-                    &path,
-                    &observed,
-                    &Configuration::default(),
-                    token,
-                )
-            })
-            .await;
-            let result = match result {
-                Ok(result) => result,
-                Err(error) => {
-                    log::warn!(
-                        "Fingerprint computation failed for {}: {error}",
-                        file.file_name
-                    );
-                    processed += 1;
-                    progress(processed, total);
-                    continue;
+            async move {
+                if token.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    return (file, None);
                 }
+                let observed = file.clone();
+                let res = task::spawn_blocking(move || {
+                    compute_single_fingerprint(
+                        fs.as_ref(),
+                        &path,
+                        &observed,
+                        &Configuration::default(),
+                        token,
+                    )
+                })
+                .await;
+                (file, Some(res))
+            }
+        }))
+        .buffer_unordered(concurrency);
+
+        let mut computed_batch: Vec<(media_files::Model, ComputedFingerprint)> = Vec::new();
+        while let Some((file, outcome)) = work.next().await {
+            let Some(result) = outcome else {
+                continue;
             };
             match result {
-                Ok((fingerprint, _)) => {
-                    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                        return Ok(processed);
-                    }
-                    if hash_file(&fsio, &path_for_hash).ok().as_ref() != Some(&expected) {
-                        log::warn!(
-                            "fingerprint source content changed during computation: {}",
-                            file.id
-                        );
-                        processed += 1;
-                        progress(processed, total);
-                        continue;
-                    }
+                Ok(Ok(Some((fingerprint, _)))) => {
                     let bytes: Vec<u8> =
                         fingerprint.into_iter().flat_map(u32::to_le_bytes).collect();
-                    if let Err(error) = assign_computed_fingerprint(
-                        db,
-                        store,
-                        &file,
+                    computed_batch.push((
+                        file,
                         ComputedFingerprint {
                             algorithm: "chromaprint".into(),
                             configuration: "rusty-chromaprint-0.3.0/default".into(),
@@ -334,112 +315,217 @@ where
                             bytes,
                             is_duplicated: 0,
                         },
-                    )
-                    .await
-                    {
-                        return Err(error)
-                            .with_context(|| format!("assign fingerprint for {}", file.file_name));
-                    }
+                    ));
+                }
+                Ok(Ok(None)) => {
+                    log::warn!(
+                        "fingerprint source content changed before or during computation: {}",
+                        file.id
+                    );
+                    processed += 1;
+                    progress(processed, total);
+                }
+                Ok(Err(error)) => {
+                    log::warn!("Fingerprint computation failed for {}: {error:#}", file.id);
+                    processed += 1;
+                    progress(processed, total);
                 }
                 Err(error) => {
-                    log::warn!("Fingerprint computation failed for {}: {error:#}", file.id)
+                    log::warn!(
+                        "Fingerprint computation failed for {}: {error}",
+                        file.file_name
+                    );
+                    processed += 1;
+                    progress(processed, total);
                 }
             }
+        }
+
+        // Commit work already completed in this chunk in one transaction before reporting progress.
+        let committed_count = computed_batch.len();
+        assign_computed_fingerprints_batch(db, store, computed_batch)
+            .await
+            .context("assign computed fingerprints batch")?;
+        for _ in 0..committed_count {
             processed += 1;
             progress(processed, total);
+        }
+
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Ok(processed);
         }
     }
     Ok(processed)
 }
 
-/// Compare verified fingerprints and author ordered similarity assignments.
-pub async fn compare_all_pairs<F>(
-    db: &DatabaseConnection,
-    progress: F,
-    config: &Configuration,
-    cancel: Option<Arc<CancellationToken>>,
-    store: &crate::sync::SeaOrmSyncStore,
-) -> Result<()>
-where
-    F: Fn(usize, usize) + Send + Sync + 'static,
-{
-    use crate::actions::fingerprint::{SourceStatus, fingerprint_status};
-    let files = MediaFiles::find()
-        .filter(media_files::Column::LocalAvailable.eq(true))
-        .all(db)
-        .await?;
-    let mut eligible = Vec::new();
-    for file in files {
-        let Some(row) = current_fingerprint(db, &file).await? else {
-            continue;
-        };
-        if fingerprint_status(&row, &file) == SourceStatus::Verified {
-            eligible.push((file, bytes_to_u32s(row.fingerprint)?));
-        }
-    }
-    eligible.sort_by_key(|(file, _)| file.source_uuid.clone());
-    let total = eligible
-        .len()
-        .saturating_mul(eligible.len().saturating_sub(1))
-        / 2;
-    let mut done = 0;
-    let configuration = format!(
-        "rusty-chromaprint-0.3.0/{}",
-        blake3::hash(format!("{config:?}").as_bytes()).to_hex()
-    );
-    for first in 0..eligible.len() {
-        for second in first + 1..eligible.len() {
-            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                return Ok(());
-            }
-            let (file1, fp1) = &eligible[first];
-            let (file2, fp2) = &eligible[second];
-            let segments = match_fingerprints(fp1, fp2, config)?;
-            let score = calculate_similarity_score(
-                &segments,
-                get_track_duration_in_secs(fp1, config)
-                    .max(get_track_duration_in_secs(fp2, config)),
-                config,
-            );
-            assign_computed_similarity(
-                db,
-                store,
-                file1,
-                file2,
-                ComputedSimilarity {
-                    first_fingerprint: &fp1
-                        .iter()
-                        .flat_map(|v| v.to_le_bytes())
-                        .collect::<Vec<_>>(),
-                    second_fingerprint: &fp2
-                        .iter()
-                        .flat_map(|v| v.to_le_bytes())
-                        .collect::<Vec<_>>(),
-                    algorithm: "chromaprint-match".into(),
-                    configuration: configuration.clone(),
-                    format_version: 1,
-                    score,
-                },
-            )
-            .await?;
-            done += 1;
-            progress(done, total);
-        }
-    }
-    Ok(())
+/// A track whose verified fingerprint took part in a comparison.
+#[derive(Debug, Clone)]
+struct ComparedTrack {
+    source_uuid: String,
+    fingerprint: blake3::Hash,
 }
 
-/// Replace shared duplicate marks with the groups formed by verified similarity rows at
-/// `threshold`.
+/// Tracks whose fingerprints matched at one similarity threshold, grouped by connected matches.
+#[derive(Debug, Default)]
+pub struct DuplicateGroups {
+    /// Every track that took part in the comparison.
+    tracks: Vec<ComparedTrack>,
+    /// Indices into `tracks`.
+    groups: Vec<Vec<usize>>,
+}
+
+/// Group the tracks whose verified fingerprints match at `threshold`, without writing anything.
 ///
-/// In each group the file with the highest sample rate (then the smallest source identity) is
-/// kept and the others are marked. Verified marks on files outside every group are cleared. All
-/// mark changes are committed in one transaction. Failure or cancellation before commit leaves
-/// the previous marks and audio files intact. Returns the number of files marked, or zero on
-/// cancellation.
-pub async fn mark_duplicate_files<F>(
+/// Every track with a verified fingerprint takes part, whether or not its file is available
+/// locally. A fingerprint whose bytes are not a whole number of items is skipped. Pairs whose
+/// fingerprint lengths cannot reach the threshold, or that share too few fingerprint values, are
+/// not matched. At a threshold at or below 0 every such track joins one group. Returns `None` when
+/// cancelled.
+pub async fn compare_fingerprints<F>(
     db: &DatabaseConnection,
     threshold: f32,
+    progress: F,
+    cancel_token: Option<&CancellationToken>,
+) -> Result<Option<DuplicateGroups>>
+where
+    F: Fn(usize, usize) + Send + 'static,
+{
+    let files = MediaFiles::find()
+        .order_by_asc(media_files::Column::SourceUuid)
+        .all(db)
+        .await?;
+    let mut tracks = Vec::new();
+    let mut fingerprints = Vec::new();
+    for chunk in files.chunks(FINGERPRINT_CHUNK_SIZE) {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(None);
+        }
+        let mut fps = batch_current_fingerprints(db, chunk).await?;
+        for file in chunk {
+            if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(None);
+            }
+            let Some(row) = fps.remove(&file.source_uuid) else {
+                continue;
+            };
+            if fingerprint_status(&row, file) != SourceStatus::Verified {
+                continue;
+            }
+            let hash = blake3::hash(&row.fingerprint);
+            let values = match bytes_to_u32s(row.fingerprint) {
+                Ok(values) => values,
+                Err(error) => {
+                    log::warn!(
+                        "Skipping the fingerprint of {} in comparison: {error}",
+                        file.id
+                    );
+                    continue;
+                }
+            };
+            tracks.push(ComparedTrack {
+                source_uuid: file.source_uuid.clone(),
+                fingerprint: hash,
+            });
+            fingerprints.push(values);
+        }
+    }
+    let token = cancel_token.cloned();
+    let groups = task::spawn_blocking(move || {
+        let cancelled = || token.as_ref().is_some_and(CancellationToken::is_cancelled);
+        candidates::duplicate_groups(
+            &fingerprints,
+            threshold,
+            &Configuration::default(),
+            &cancelled,
+            &progress,
+        )
+    })
+    .await??;
+    Ok(groups.map(|groups| DuplicateGroups { tracks, groups }))
+}
+
+/// The files of `group` if each still has the verified fingerprint it was compared with.
+///
+/// Returns `None` for a changed group and when cancelled; the caller tells them apart by checking
+/// cancellation again.
+async fn unchanged_group_files<C: ConnectionTrait>(
+    db: &C,
+    tracks: &[ComparedTrack],
+    group: &[usize],
+    cancel_token: Option<&CancellationToken>,
+) -> Result<Option<Vec<media_files::Model>>> {
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(None);
+    }
+    if group.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+
+    let mut unique_uuids: Vec<String> = Vec::with_capacity(group.len());
+    let mut seen_uuids: HashSet<&str> = HashSet::with_capacity(group.len());
+    for &index in group {
+        let uuid = tracks[index].source_uuid.as_str();
+        if seen_uuids.insert(uuid) {
+            unique_uuids.push(uuid.to_owned());
+        }
+    }
+
+    let mut files_by_uuid: HashMap<String, media_files::Model> =
+        HashMap::with_capacity(unique_uuids.len());
+    for chunk in unique_uuids.chunks(FINGERPRINT_CHUNK_SIZE) {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(None);
+        }
+        let rows = MediaFiles::find()
+            .filter(media_files::Column::SourceUuid.is_in(chunk.iter().cloned()))
+            .all(db)
+            .await?;
+        for file in rows {
+            files_by_uuid.insert(file.source_uuid.clone(), file);
+        }
+    }
+
+    let mut files = Vec::with_capacity(group.len());
+    for &index in group {
+        let Some(file) = files_by_uuid.get(&tracks[index].source_uuid) else {
+            return Ok(None);
+        };
+        files.push(file.clone());
+    }
+
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(None);
+    }
+
+    let fps = batch_current_fingerprints(db, &files).await?;
+    for (&index, file) in group.iter().zip(&files) {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(None);
+        }
+        let track = &tracks[index];
+        let Some(row) = fps.get(&file.source_uuid) else {
+            return Ok(None);
+        };
+        if fingerprint_status(row, file) != SourceStatus::Verified
+            || blake3::hash(&row.fingerprint) != track.fingerprint
+        {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(files))
+}
+
+/// Replace shared duplicate marks with `groups`, keeping the highest sample rate in each group.
+///
+/// Runs in one transaction under the store lock. A group containing a track whose fingerprint
+/// changed since the comparison is not marked. A previous mark is cleared only on a fingerprint
+/// that took part in the comparison, so a track synced or changed since then keeps its mark.
+/// Returns the number of marked tracks, or 0 when cancelled, in which case the previous marks
+/// stay in place.
+pub async fn mark_duplicate_files<F>(
+    db: &DatabaseConnection,
+    groups: &DuplicateGroups,
     progress: F,
     cancel_token: Option<&CancellationToken>,
     store: &crate::sync::SeaOrmSyncStore,
@@ -452,114 +538,57 @@ where
     if cancelled() {
         return Ok(0);
     }
-    let rows = MediaFileSimilarity::find()
-        .filter(media_file_similarity::Column::Similarity.gte(threshold))
-        .all(db)
-        .await?;
-    let mut verified = Vec::new();
-    for row in rows {
-        if cancelled() {
-            return Ok(0);
-        }
-        let Some(first) = MediaFiles::find()
-            .filter(media_files::Column::SourceUuid.eq(row.first_track_uuid.clone()))
-            .one(db)
-            .await?
-        else {
-            continue;
-        };
-        let Some(second) = MediaFiles::find()
-            .filter(media_files::Column::SourceUuid.eq(row.second_track_uuid.clone()))
-            .one(db)
-            .await?
-        else {
-            continue;
-        };
-        if similarity_status(&row, &first, &second) != SourceStatus::Verified {
-            continue;
-        }
-        let first_fingerprint = current_fingerprint(db, &first).await?;
-        let second_fingerprint = current_fingerprint(db, &second).await?;
-        let (Some(first_fingerprint), Some(second_fingerprint)) =
-            (first_fingerprint, second_fingerprint)
-        else {
-            continue;
-        };
-        if fingerprint_status(&first_fingerprint, &first) != SourceStatus::Verified
-            || fingerprint_status(&second_fingerprint, &second) != SourceStatus::Verified
-        {
-            continue;
-        }
-        verified.push(row);
-    }
-    let mut zero_score_files = Vec::new();
-    if threshold <= 0.0 {
-        let files = MediaFiles::find()
-            .filter(media_files::Column::LocalAvailable.eq(true))
-            .all(db)
-            .await?;
-        for file in files {
-            if cancelled() {
-                return Ok(0);
-            }
-            let Some(fingerprint) = current_fingerprint(db, &file).await? else {
-                continue;
-            };
-            if fingerprint_status(&fingerprint, &file) == SourceStatus::Verified {
-                zero_score_files.push(file.source_uuid);
-            }
-        }
-    }
-    let Some(groups) = group_similar_files(&verified, &zero_score_files, cancelled) else {
-        return Ok(0);
-    };
-    let total = groups.len();
+    let tx = db.begin().await?;
+    store.lock(&tx).await?;
+    let total = groups.groups.len();
     let mut marks = HashMap::new();
-    for (index, group) in groups.into_iter().enumerate() {
+    for (index, group) in groups.groups.iter().enumerate() {
+        let files = unchanged_group_files(&tx, &groups.tracks, group, cancel_token).await?;
         if cancelled() {
+            tx.rollback().await?;
             return Ok(0);
         }
-        let files = MediaFiles::find()
-            .filter(media_files::Column::SourceUuid.is_in(group))
-            .all(db)
-            .await?;
-        let mut identities = HashSet::new();
-        for file in &files {
-            let id = Uuid::parse_str(&file.source_uuid)?;
-            anyhow::ensure!(
-                !id.is_nil() && identities.insert(id),
-                "ambiguous source identities in duplicate group"
-            );
-        }
-        let keep = files
-            .iter()
-            .max_by(|a, b| {
-                a.sample_rate
-                    .cmp(&b.sample_rate)
-                    .then_with(|| b.source_uuid.cmp(&a.source_uuid))
-            })
-            .context("empty duplicate group")?
-            .id;
-        for file in files {
-            marks.insert(file.id, i32::from(file.id != keep));
+        if let Some(files) = files {
+            let mut identities = HashSet::new();
+            for file in &files {
+                let id = Uuid::parse_str(&file.source_uuid)?;
+                anyhow::ensure!(
+                    !id.is_nil() && identities.insert(id),
+                    "ambiguous source identities in duplicate group"
+                );
+            }
+            let keep = files
+                .iter()
+                .max_by(|a, b| {
+                    a.sample_rate
+                        .cmp(&b.sample_rate)
+                        .then_with(|| b.source_uuid.cmp(&a.source_uuid))
+                })
+                .context("empty duplicate group")?
+                .id;
+            for file in files {
+                marks.insert(file.id, i32::from(file.id != keep));
+            }
         }
         progress(index + 1, total);
     }
     if cancelled() {
-        return Ok(0);
-    }
-
-    let tx = db.begin().await?;
-    store.lock(&tx).await?;
-    if cancelled() {
         tx.rollback().await?;
         return Ok(0);
     }
+    let compared: HashMap<&str, blake3::Hash> = groups
+        .tracks
+        .iter()
+        .map(|track| (track.source_uuid.as_str(), track.fingerprint))
+        .collect();
     let previous = collect_duplicate_files(&tx, cancel_token).await?;
     let clear = previous
         .into_iter()
-        .filter(|file| !marks.contains_key(&file.id))
-        .map(|file| (file.id, 0));
+        .filter(|(file, fingerprint)| {
+            !marks.contains_key(&file.id)
+                && compared.get(file.source_uuid.as_str()) == Some(fingerprint)
+        })
+        .map(|(file, _)| (file.id, 0));
     let changes = clear.chain(marks.iter().map(|(&file_id, &mark)| (file_id, mark)));
     for (file_id, mark) in changes.take_while(|_| !cancelled()) {
         source::assign_duplicate_mark_on(&tx, store, file_id, mark).await?;

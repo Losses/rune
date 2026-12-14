@@ -54,6 +54,8 @@ import 'utils/theme_color_manager.dart';
 import 'utils/storage_key_manager.dart';
 import 'utils/api/set_adaptive_switching_enabled.dart';
 import 'utils/api/set_mix_with_others.dart';
+import 'utils/api/set_mix_visibility_config.dart';
+import 'utils/api/set_roaming_config.dart';
 import 'utils/api/operate_playback_with_mix_query.dart';
 import 'utils/start_cafe_playback_after_open.dart';
 import 'utils/recover_failed_startup_open.dart';
@@ -72,6 +74,7 @@ import 'widgets/assistant/assistant_window.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
 import 'widgets/visualizer/engine/shader_warmup.dart';
+import 'widgets/visualizer/engine/windows_shader_warmup_process.dart';
 import 'widgets/router/discovery_frame.dart';
 import 'widgets/router/no_effect_page_route.dart';
 import 'widgets/title_bar/window_frame.dart';
@@ -127,6 +130,7 @@ late final LibraryRegistryProvider libraryRegistry;
 late bool hasStartupLibrary;
 bool isWindows11 = false;
 late bool cafeMode;
+String? _launchProfile;
 
 void main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -177,6 +181,9 @@ void main(List<String> arguments) async {
       _noticeMediaServerStartupFailure(failure);
     }
   });
+  // Activate macOS security-scoped bookmarks before InitializeNodeRequest so
+  // Rust startup (PlayerSession::new / restore_tagged) can access library paths.
+  await MacSecureManager().completed;
   // Start device-level sharing and sync before any library is open. A
   // failure here is not fatal: opening a library retries and reports it.
   try {
@@ -211,14 +218,14 @@ void main(List<String> arguments) async {
   }
 
   final SettingsManager settingsManager = SettingsManager();
-  StorageKeyManager.initialize(profileAtLaunch(arguments));
+  _launchProfile = profileAtLaunch(arguments);
+  StorageKeyManager.initialize(_launchProfile);
   await detectIosDevice();
   final appScale = AppScaleProvider(
     supportsAutomatic: supportsAutomaticScale(iosDevice),
     isIPad: iosDevice == IosDevice.iPad,
   );
   await appScale.initialize();
-  await MacSecureManager().completed;
 
   final licenseProvider = LicenseProvider();
   await licenseProvider.initialized.future;
@@ -252,6 +259,15 @@ void main(List<String> arguments) async {
 
   updateColorMode(colorMode);
 
+  // Resolve the system accent before initializing theme color state.
+  if (!kIsWeb &&
+      [
+        TargetPlatform.windows,
+        TargetPlatform.android,
+      ].contains(defaultTargetPlatform)) {
+    await SystemTheme.accentColor.load();
+  }
+
   await ThemeColorManager().initialize();
 
   final int? themeColor = await settingsManager.getValue<int>(kThemeColorKey);
@@ -278,15 +294,6 @@ void main(List<String> arguments) async {
         false;
   } else {
     linuxCustomWindowControls = false;
-  }
-
-  // Resolve the system accent before building the first theme.
-  if (!kIsWeb &&
-      [
-        TargetPlatform.windows,
-        TargetPlatform.android,
-      ].contains(defaultTargetPlatform)) {
-    await SystemTheme.accentColor.load();
   }
 
   if (isDesktop && !Platform.isLinux) {
@@ -390,6 +397,8 @@ void main(List<String> arguments) async {
 
   setAdaptiveSwitchingEnabled();
   setMixWithOthers();
+  unawaited(setRoamingConfig());
+  unawaited(setMixVisibilityConfig());
 
   // The assistant window shares these so it reads the same track and declares the
   // same cover-color capability, without a second provider's side effects.
@@ -505,7 +514,9 @@ Future<void> _warmupShadersAndExit(List<String> arguments) async {
   await WidgetsBinding.instance.endOfFrame;
   await runShaderWarmupMode(
     start: VisualizerShaderWarmup.instance.start,
-    resolveTier: () => resolveWarmupTier(SettingsManager()),
+    resolveTier: () =>
+        resolveWarmupTier(SettingsManager(), arguments: arguments),
+    arguments: arguments,
     buildSignature: executableBuildSignature(),
     exitProcess: exit,
   );
@@ -626,6 +637,10 @@ MediaServerFailure? _pendingMediaServerStartupFailure;
 /// Shows a failure nobody waits for. Failures that read the same are shown
 /// once.
 void _noticeRequestFailure(RequestFailure failure) {
+  error$(
+    'Request failed: request=${failure.request}, kind=${failure.kind}, '
+    'cause=${failure.cause}, detail=${failure.detail}',
+  );
   final context = rootNavigatorKey.currentContext;
   if (context == null) return;
   _notices?.add(
@@ -819,7 +834,8 @@ class RuneLifecycle extends StatefulWidget {
   RuneLifecycleState createState() => RuneLifecycleState();
 }
 
-class RuneLifecycleState extends State<RuneLifecycle> {
+class RuneLifecycleState extends State<RuneLifecycle>
+    with WidgetsBindingObserver {
   late PlaybackStatusProvider status;
   late LicenseProvider license;
   Timer? _throttleTimer;
@@ -844,6 +860,7 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
 
     _notices = NoticeQueue(
       () => mounted ? rootNavigatorKey.currentState?.overlay?.context : null,
@@ -1019,10 +1036,10 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   }
 
   /// MSIX/Store builds cannot run a post-install warmup executable, so the
-  /// first launch of each build warms the shaders at idle instead. The run
-  /// yields between shaders and is a no-op once the build's signature is
-  /// stored; a library scan starting or ending takes the run over or cancels
-  /// it, and the next launch tries again.
+  /// first launch of each build warms the shaders in a background helper
+  /// process instead. The run is a no-op once the build's signature is stored;
+  /// a library scan starting or ending takes the run over or cancels it, and
+  /// the next launch tries again.
   Future<void> _warmupMsixShaders() async {
     try {
       // Let the GPU tier resolve before choosing which shaders to compile.
@@ -1040,11 +1057,12 @@ class RuneLifecycleState extends State<RuneLifecycle> {
       context,
       listen: false,
     );
-    await VisualizerShaderWarmup.instance.start(
+    await WindowsShaderWarmupProcess.instance.start(
       tier: tierProvider.effectiveTier,
       disabledScenePaths:
           scenesProvider?.disabledScenePaths ?? const <String>{},
       buildSignature: executableBuildSignature(),
+      profile: _launchProfile,
     );
   }
 
@@ -1148,7 +1166,19 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(SettingsManager().flush());
+    }
+    if (state == AppLifecycleState.detached && Platform.isWindows) {
+      WindowsShaderWarmupProcess.instance.cancel();
+    }
+  }
+
+  @override
   dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
 
     _notices = null;
@@ -1163,7 +1193,10 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     _libraryState?.removeListener(_libraryChanged);
     _libraryManager?.removeListener(_updateShaderWarmup);
     _libraryManager?.removeListener(_updateSyncForeground);
-    if (_warmupActive) {
+    if (Platform.isWindows) {
+      WindowsShaderWarmupProcess.instance.cancel();
+      _warmupActive = false;
+    } else if (_warmupActive) {
       VisualizerShaderWarmup.instance.cancel();
       _warmupActive = false;
     }
@@ -1198,14 +1231,30 @@ class RuneLifecycleState extends State<RuneLifecycle> {
         listen: false,
       );
       if (tierProvider == null) return;
-      unawaited(
-        VisualizerShaderWarmup.instance.start(
-          tier: tierProvider.effectiveTier,
-          disabledScenePaths:
-              scenesProvider?.disabledScenePaths ?? const <String>{},
-          buildSignature: executableBuildSignature(),
-        ),
-      );
+      if (Platform.isWindows) {
+        // Never compile shaders in-process on Windows: ANGLE/FXC compilation
+        // blocks the main Raster thread and freezes the UI during scans.
+        unawaited(
+          WindowsShaderWarmupProcess.instance.start(
+            tier: tierProvider.effectiveTier,
+            disabledScenePaths:
+                scenesProvider?.disabledScenePaths ?? const <String>{},
+            buildSignature: executableBuildSignature(),
+            profile: _launchProfile,
+          ),
+        );
+      } else {
+        unawaited(
+          VisualizerShaderWarmup.instance.start(
+            tier: tierProvider.effectiveTier,
+            disabledScenePaths:
+                scenesProvider?.disabledScenePaths ?? const <String>{},
+            buildSignature: executableBuildSignature(),
+          ),
+        );
+      }
+    } else if (Platform.isWindows) {
+      WindowsShaderWarmupProcess.instance.cancel();
     } else {
       VisualizerShaderWarmup.instance.cancel();
     }

@@ -69,7 +69,9 @@ class SettingsManager {
   }
 
   Future<T?> getValue<T>(String key) async {
-    await _initFuture;
+    if (!_initialized) {
+      await _initFuture;
+    }
     String storageKey = StorageKeyManager.getStorageKey(key);
     return castSetting<T>(storageKey, _storage.read(storageKey));
   }
@@ -94,6 +96,12 @@ class SettingsManager {
     if (_controllers.containsKey(storageKey)) {
       _controllers[storageKey]!.add(null);
     }
+  }
+
+  /// Waits for all pending settings writes to be flushed to disk.
+  Future<void> flush() async {
+    await _initFuture;
+    await _storage.flush();
   }
 
   StreamSubscription listenValue<T>(

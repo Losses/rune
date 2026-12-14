@@ -1,4 +1,4 @@
-use hyper::{Uri, body::Bytes, client::conn::http1, http::Error as HttpError};
+use hyper::{Uri, http::Error as HttpError};
 use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
@@ -9,8 +9,6 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 use futures::{StreamExt, stream::FuturesUnordered};
-use http_body_util::Empty;
-use hyper_util::rt::TokioIo;
 use log::warn;
 use pem::Pem;
 use rustls::{
@@ -37,7 +35,6 @@ use crate::{
     utils::server_name_to_string,
 };
 use futures::future;
-use hyper::Request;
 use rustls::crypto;
 use std::time as std_time;
 
@@ -610,33 +607,32 @@ pub async fn fetch_server_certificate(url: &str) -> Result<ServerCert, CertValid
 
     let connector = TlsConnector::from(Arc::new(config)); // Create TLS connector with custom config
 
-    let tcp_stream = TcpStream::connect((address.host(), address.port())).await?;
+    let tcp_stream = timeout(
+        CONNECT_ATTEMPT_TIMEOUT,
+        TcpStream::connect((address.host(), address.port())),
+    )
+    .await
+    .map_err(|_| {
+        CertValidatorError::Io(IoError::new(
+            std::io::ErrorKind::TimedOut,
+            format!("TCP connection timed out after {CONNECT_ATTEMPT_TIMEOUT:?}"),
+        ))
+    })??;
 
     let server_name = server_name_for_host(&host)?; // Create ServerName from host
 
-    let tls_stream = connector
-        .connect(server_name, tcp_stream)
-        .await
-        .map_err(|e| CertValidatorError::TlsError(RustlsError::General(e.to_string())))?; // Establish TLS connection
-
-    let io = TokioIo::new(tls_stream); // Convert TLS stream to TokioIo for Hyper
-
-    let (mut sender, connection) = http1::handshake(io)
-        .await
-        .map_err(|e| CertValidatorError::TlsError(RustlsError::General(e.to_string())))?; // Perform HTTP/1 handshake
-
-    tokio::spawn(async move {
-        if let Err(err) = connection.await {
-            eprintln!("Connection error: {}", { err }); // Spawn task to handle connection errors
-        }
-    });
-
-    let request = Request::builder()
-        .uri(uri) // Build GET request to the target URI
-        .method("GET")
-        .body(Empty::<Bytes>::new())?; // Empty body for GET request
-
-    let _ = sender.send_request(request).await; // Send the request (response not needed for cert fetch)
+    let _tls_stream = timeout(
+        CONNECT_ATTEMPT_TIMEOUT,
+        connector.connect(server_name, tcp_stream),
+    )
+    .await
+    .map_err(|_| {
+        CertValidatorError::Io(IoError::new(
+            std::io::ErrorKind::TimedOut,
+            format!("TLS handshake timed out after {CONNECT_ATTEMPT_TIMEOUT:?}"),
+        ))
+    })?
+    .map_err(|e| CertValidatorError::TlsError(RustlsError::General(e.to_string())))?; // Establish TLS connection
 
     let guard = cert_info.lock().unwrap(); // Lock and access the captured certificate info
     guard

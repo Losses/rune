@@ -31,7 +31,7 @@ InternalMediaFile _track(int i, {String title = 'Track'}) => InternalMediaFile(
 );
 
 List<InternalMediaFile> _page(int cursor) => [
-  for (var i = cursor; i < cursor + 20; i++) _track(i),
+  for (var i = cursor; i < cursor + QueryTrackListView.pageSize; i++) _track(i),
 ];
 
 Widget _list(
@@ -95,8 +95,8 @@ class _OpenLibrary extends ChangeNotifier implements LibraryOpenStateProvider {
 }
 
 const _secondPageCursor = PlaylistOccurrenceCursor(
-  position: 19,
-  occurrenceId: '19@0123456789abcdef',
+  position: QueryTrackListView.pageSize - 1,
+  occurrenceId: '99@0123456789abcdef',
 );
 
 void main() {
@@ -143,7 +143,7 @@ void main() {
         await tester.pump();
         expect(find.text('No tracks found'), findsOneWidget);
 
-        await tester.tap(find.text('Scan Library'));
+        await tester.tap(find.text('Scan library'));
         await tester.pump();
         expect(scans, hasLength(1));
         indexed = [_track(0)];
@@ -192,11 +192,11 @@ void main() {
     for (var i = 0; i < 5; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
-    expect(cursors, contains(20));
+    expect(cursors, contains(QueryTrackListView.pageSize));
     expect(find.text('Track 0'), findsOneWidget);
     expect(find.textContaining('TimeoutException'), findsOneWidget);
     expect(find.byType(ContentDialog), findsOneWidget);
-    expect(find.text('Unknown Error'), findsWidgets);
+    expect(find.text('Unknown error'), findsWidgets);
   });
 
   testWidgets('a later page failing again keeps one dialog', (
@@ -219,14 +219,18 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
     }
     expect(find.byType(ContentDialog), findsOneWidget);
-    final failures = cursors.where((c) => c == 20).length;
+    final failures =
+        cursors.where((c) => c == QueryTrackListView.pageSize).length;
 
     // The library changed, so the failed page is requested and fails again.
     changes.add(null);
     for (var i = 0; i < 5; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
-    expect(cursors.where((c) => c == 20).length, greaterThan(failures));
+    expect(
+      cursors.where((c) => c == QueryTrackListView.pageSize).length,
+      greaterThan(failures),
+    );
     expect(find.byType(ContentDialog), findsOneWidget);
     expect(find.text('Track 0'), findsOneWidget);
   });
@@ -252,10 +256,13 @@ void main() {
     for (var i = 0; i < 20; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
-    expect(cursors.where((c) => c == 20), hasLength(1));
+    expect(
+      cursors.where((c) => c == QueryTrackListView.pageSize),
+      hasLength(1),
+    );
     expect(find.text('Track 0'), findsOneWidget);
     expect(find.byType(ContentDialog), findsOneWidget);
-    expect(find.text('Unknown Error'), findsWidgets);
+    expect(find.text('Unknown error'), findsWidgets);
   });
 
   testWidgets(
@@ -289,7 +296,7 @@ void main() {
       for (var i = 0; i < 20; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
-      expect(afters, [null, '19@0123456789abcdef', null]);
+      expect(afters, [null, '99@0123456789abcdef', null]);
       expect(find.text('New 0'), findsOneWidget);
       expect(find.text('Track 0'), findsNothing);
       final s = S.of(tester.element(find.byType(QueryTrackListView)));
@@ -320,7 +327,55 @@ void main() {
       for (var i = 0; i < 20; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
-      expect(afters, [null, '19@0123456789abcdef']);
+      expect(afters, [null, '99@0123456789abcdef']);
+      expect(find.text('Track 0'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a mix smaller than one page loads in a single request without cascading',
+    (tester) async {
+      tester.view.physicalSize = const Size(4800, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final cursors = <int>[];
+      await tester.pumpWidget(
+        _list((_, cursor, pageSize) async {
+          cursors.add(cursor);
+          if (cursor > 0) return const [];
+          return [for (var i = 0; i < 50; i++) _track(i)];
+        }),
+      );
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(cursors, [0]);
+      expect(find.text('Track 0'), findsOneWidget);
+      expect(find.text('Track 49'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a large mix prefetches at most one page ahead on mount without cascading',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final cursors = <int>[];
+      await tester.pumpWidget(
+        _list((_, cursor, pageSize) async {
+          cursors.add(cursor);
+          if (cursor >= 300) return const [];
+          return [
+            for (var i = cursor; i < cursor + pageSize && i < 300; i++)
+              _track(i),
+          ];
+        }),
+      );
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(cursors, [0, QueryTrackListView.pageSize]);
       expect(find.text('Track 0'), findsOneWidget);
     },
   );

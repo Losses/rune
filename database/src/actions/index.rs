@@ -1,30 +1,23 @@
-use std::mem;
+use std::collections::{BTreeSet, HashSet};
 
-use anyhow::{Context, Error, Result};
-use log::{error, info};
-use sea_orm::{DatabaseConnection, TransactionTrait, prelude::*};
+use anyhow::{Context, Result};
+use log::info;
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::entities::media_files;
+use crate::sync::model::{ObjectKey, PendingAuthor, author_sources_on};
 
-use super::resolved_metadata::portable::publish_track;
+use super::resolved_metadata::portable::{ParentCache, publish_track_in_batch};
 
 /// Indexes media files by processing their metadata and updating database records for artists, albums, and genres.
 ///
-/// This function processes a list of media file IDs, retrieves metadata summaries for each file,
-/// and then iterates through each summary to update artist, album, and genre information in the database.
-/// Each file is processed within its own database transaction to ensure atomicity.
-/// It also supports cancellation via a `CancellationToken`.
-///
-/// # Arguments
-///
-/// * `main_db`: A reference to the database connection.
-/// * `file_ids`: A vector of media file IDs to index.
-/// * `cancel_token`: An optional cancellation token to stop the operation prematurely.
-///
-/// # Returns
-///
-/// Returns `Ok(())` if the indexing process is successful, or an `Err(Error)` if any error occurs.
+/// Deduplicates `file_ids` while preserving order and processes the entire batch
+/// inside a single database transaction and sync-store lock, authoring all derived
+/// source records once before commit. Supports cancellation via a `CancellationToken`.
 pub async fn index_media_files(
     main_db: &DatabaseConnection,
     _node_id: &str,
@@ -32,7 +25,14 @@ pub async fn index_media_files(
     cancel_token: Option<&CancellationToken>,
     store: &crate::sync::SeaOrmSyncStore,
 ) -> Result<()> {
-    info!("Indexing media: {file_ids:?}");
+    let mut seen = HashSet::with_capacity(file_ids.len());
+    let unique_ids: Vec<i32> = file_ids.into_iter().filter(|id| seen.insert(*id)).collect();
+
+    if unique_ids.is_empty() {
+        return Ok(());
+    }
+
+    info!("Indexing media: {unique_ids:?}");
 
     // Check for cancellation before starting any processing.
     if let Some(token) = &cancel_token
@@ -42,17 +42,14 @@ pub async fn index_media_files(
         return Ok(());
     }
 
-    for file_id in file_ids {
-        // Start a new transaction for each file to ensure individual processing atomicity.
-        let txn = match main_db.begin().await {
-            Ok(txn) => txn,
-            Err(e) => {
-                error!("Failed to start transaction: {e}");
-                continue; // Proceed to the next file if transaction start fails.
-            }
-        };
+    let txn = main_db.begin().await?;
+    store.lock(&txn).await?;
 
-        // Check for cancellation during processing of each file.
+    let mut authored_parents = BTreeSet::<ObjectKey>::new();
+    let mut parent_cache = ParentCache::new();
+    let mut pending_authors = Vec::<PendingAuthor>::new();
+
+    for file_id in unique_ids {
         if let Some(token) = &cancel_token
             && token.is_cancelled()
         {
@@ -61,11 +58,28 @@ pub async fn index_media_files(
             return Ok(());
         }
 
-        // Derive relationships from the current source inside the writer transaction.
-        store.lock(&txn).await?;
-        match publish_track(&txn, file_id, cancel_token, store, None).await {
-            Ok(true) => txn.commit().await?,
-            Ok(false) => txn.rollback().await?,
+        let mut newly_authored = Vec::new();
+        let mut new_parent_cache = Vec::new();
+        match publish_track_in_batch(
+            &txn,
+            file_id,
+            None,
+            false,
+            cancel_token,
+            None,
+            &authored_parents,
+            &mut newly_authored,
+            &parent_cache,
+            &mut new_parent_cache,
+            &mut pending_authors,
+        )
+        .await
+        {
+            Ok(true) => {
+                authored_parents.extend(newly_authored);
+                parent_cache.extend(new_parent_cache);
+            }
+            Ok(false) => {}
             Err(e) => {
                 txn.rollback().await.with_context(|| {
                     format!("Failed to roll back indexing file {file_id} after {e:#}")
@@ -74,25 +88,29 @@ pub async fn index_media_files(
             }
         }
     }
+
+    if let Some(token) = &cancel_token
+        && token.is_cancelled()
+    {
+        info!("Operation cancelled before commit.");
+        txn.rollback().await?;
+        return Ok(());
+    }
+
+    if !pending_authors.is_empty()
+        && let Err(e) = author_sources_on(&txn, store, &pending_authors).await
+    {
+        txn.rollback()
+            .await
+            .with_context(|| format!("Failed to roll back batch authoring after {e:#}"))?;
+        return Err(e);
+    }
+
+    txn.commit().await?;
     Ok(())
 }
 
-/// Indexes the entire audio library in batches, processing media files in parallel.
-///
-/// This function fetches media files in batches from the database and processes them
-/// using `index_media_files`. It utilizes an asynchronous channel to pass files from
-/// a producer task (fetching files) to a consumer task (indexing files), allowing for
-/// concurrent processing. After indexing is complete, it performs library maintenance.
-///
-/// # Arguments
-///
-/// * `main_db`: A reference to the database connection.
-/// * `batch_size`: The number of media files to process in each batch.
-/// * `cancel_token`: An optional cancellation token to stop the operation prematurely.
-///
-/// # Returns
-///
-/// Returns `Ok(())` if the library indexing is successful, or an `Err(Error)` if any error occurs.
+/// Indexes the entire audio library in batches using keyset pagination on `media_files.id`.
 pub async fn index_audio_library(
     main_db: &DatabaseConnection,
     node_id: &str,
@@ -101,92 +119,176 @@ pub async fn index_audio_library(
     store: &crate::sync::SeaOrmSyncStore,
 ) -> Result<()> {
     anyhow::ensure!(batch_size > 0, "index batch size must be positive");
-    let mut cursor = media_files::Entity::find().cursor_by(media_files::Column::Id); // Create a cursor for batch fetching.
-    let (tx, rx) = async_channel::bounded(batch_size); // Create an async channel for file batching.
+    let limit: u64 = batch_size.try_into()?;
+    let mut last_id = 0i32;
 
-    // Producer task: Fetches media files in batches from the database and sends them to the channel.
-    let producer = async {
-        loop {
-            // Fetch the next batch of files from the database using the cursor.
-            let files: Vec<media_files::Model> =
-                cursor.first(batch_size.try_into()?).all(main_db).await?;
-
-            if files.is_empty() {
-                info!("No more files to process. Exiting loop.");
-                break; // Exit loop if no more files are found.
-            }
-
-            // Send each file to the consumer via the channel.
-            for file in &files {
-                tx.send(file.clone()).await?;
-            }
-
-            // Move the cursor to the next batch based on the last file's ID.
-            if let Some(last_file) = files.last() {
-                info!("Moving cursor after file ID: {}", last_file.id);
-                cursor.after(last_file.id);
-            } else {
-                break; // Exit loop if there was an issue getting the last file.
-            }
+    loop {
+        if let Some(token) = &cancel_token
+            && token.is_cancelled()
+        {
+            info!("Operation cancelled during library indexing.");
+            return Ok(());
         }
 
-        drop(tx); // Close the channel to signal consumers to stop after all files are sent.
-        Ok::<(), Error>(())
-    };
+        let file_ids: Vec<i32> = media_files::Entity::find()
+            .select_only()
+            .column(media_files::Column::Id)
+            .filter(media_files::Column::Id.gt(last_id))
+            .order_by_asc(media_files::Column::Id)
+            .limit(limit)
+            .into_tuple()
+            .all(main_db)
+            .await?;
 
-    // Consumer task: Receives media files from the channel and processes them in batches.
-    let consumer = async move {
-        let mut file_ids = Vec::with_capacity(batch_size); // Initialize vector to hold file IDs for batch processing.
-
-        // Receive files from the channel until the channel is closed.
-        while let Ok(file) = rx.recv().await {
-            file_ids.push(file.id); // Add file ID to the current batch.
-
-            // Process the batch when it reaches the specified batch size.
-            if file_ids.len() >= batch_size {
-                process_batch(main_db, node_id, &mut file_ids, cancel_token, store).await?; // Process the current batch.
-            }
+        if file_ids.is_empty() {
+            info!("No more files to process. Exiting loop.");
+            break;
         }
 
-        // Process any remaining files in the last batch after the channel is closed.
-        if !file_ids.is_empty() {
-            process_batch(main_db, node_id, &mut file_ids, cancel_token, store).await?; // Process the last batch.
-        }
-
-        Ok::<(), Error>(())
-    };
-
-    // Run the producer and consumer tasks concurrently.
-    let (producer_result, consumer_result) = futures::join!(producer, consumer);
-    producer_result?; // Propagate errors from producer task.
-    consumer_result?; // Propagate errors from consumer task.
+        last_id = *file_ids.last().unwrap();
+        index_media_files(main_db, node_id, file_ids, cancel_token, store).await?;
+    }
 
     info!("Audio indexing analysis completed.");
 
     Ok(())
 }
 
-/// Processes a batch of file IDs by calling `index_media_files`.
-///
-/// This is a helper function to handle batch processing of media files. It takes a mutable
-/// vector of file IDs, processes them using `index_media_files`, and clears the vector.
-///
-/// # Arguments
-///
-/// * `db`: A reference to the database connection.
-/// * `file_ids`: A mutable vector of file IDs to process.
-/// * `cancel_token`: An optional cancellation token to stop the operation prematurely.
-///
-/// # Returns
-///
-/// Returns `Ok(())` if batch processing is successful, or an `Err(Error)` if any error occurs.
-async fn process_batch(
-    db: &DatabaseConnection,
-    node_id: &str,
-    file_ids: &mut Vec<i32>,
-    cancel_token: Option<&CancellationToken>,
-    store: &crate::sync::SeaOrmSyncStore,
-) -> Result<()> {
-    let batch = mem::take(file_ids);
-    index_media_files(db, node_id, batch, cancel_token, store).await
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::resolved_metadata;
+    use crate::entities::{audio_artists, portable_albums, portable_artists};
+    use crate::sync::SeaOrmSyncStore;
+    use metadata::model::{
+        AlbumMetadata, AlbumSource, AudioMetadata, Credit, DiscMetadata, FieldSource, MetadataBase,
+        MetadataSourceKind,
+    };
+    use metadata::resolve::{LocalMetadata, ParseDiagnostics};
+    use migration::{Migrator, MigratorTrait};
+    use sea_orm::{ActiveModelTrait, Database, PaginatorTrait, Set};
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    fn sample_metadata(idx: u32) -> LocalMetadata {
+        let credit = Credit {
+            credited_as: "Shared Artist".to_owned(),
+            role: "Primary Artist".to_owned(),
+            artist_id: None,
+            instrument: None,
+            source: FieldSource {
+                kind: MetadataSourceKind::AudioTag,
+                key: Some("ARTIST".to_owned()),
+                path: None,
+                pattern: None,
+                entity_id: None,
+                confidence: None,
+            },
+            source_provider: None,
+        };
+        let album = AlbumMetadata {
+            base: MetadataBase {
+                credits: Some(vec![credit.clone()]),
+                genres: Some(vec!["Electronic".to_owned()]),
+                ..Default::default()
+            },
+            title: "Shared Album".to_owned(),
+            needs_review: false,
+            source: AlbumSource::Local {
+                directory_path: "album_dir".to_owned(),
+            },
+            extra_resources: None,
+            barcode: None,
+            catalog_number: None,
+            labels: None,
+            release_country: None,
+            release_type: None,
+            release_secondary_types: BTreeMap::new(),
+            release_status: None,
+            disc_count: None,
+            total_tracks: None,
+            declared_track_count: None,
+            replaygain_album_gain_db: None,
+            replaygain_album_peak: None,
+            replaygain_reference_lufs: None,
+        };
+        let disc = DiscMetadata {
+            disc_number: 1,
+            ..Default::default()
+        };
+        let audio = AudioMetadata {
+            base: MetadataBase {
+                credits: Some(vec![credit]),
+                genres: Some(vec!["Electronic".to_owned()]),
+                duration_ms: Some(180_000),
+                ..Default::default()
+            },
+            title: format!("Song {idx}"),
+            track_number: Some(idx),
+            disc_number: Some(1),
+            ..Default::default()
+        };
+        LocalMetadata {
+            album,
+            disc,
+            audio,
+            diagnostics: ParseDiagnostics {
+                raw_tags: BTreeMap::from([("ALBUM".to_owned(), vec!["Shared Album".to_owned()])]),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn index_media_files_batches_transaction_and_deduplicates_ids() -> Result<()> {
+        let _ = migration::initialize_node_id("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let store = SeaOrmSyncStore::create_empty(
+            db.clone(),
+            Uuid::new_v4(),
+            Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")?,
+        )
+        .await?;
+
+        let mut inserted_ids = Vec::new();
+        for idx in 1..=3u32 {
+            let file = media_files::ActiveModel {
+                file_name: Set(format!("track_{idx}.flac")),
+                directory: Set("album_dir".to_owned()),
+                extension: Set("flac".to_owned()),
+                file_hash: Set(format!("hash_{idx}")),
+                last_modified: Set("1704067200".to_owned()),
+                sample_rate: Set(44100),
+                duration: Set(180.into()),
+                local_available: Set(true),
+                source_uuid: Set(Uuid::new_v4().to_string()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?;
+
+            let tx = db.begin().await?;
+            resolved_metadata::store(&tx, &file, &sample_metadata(idx), None).await?;
+            tx.commit().await?;
+
+            inserted_ids.push(file.id);
+        }
+
+        // Pass duplicate IDs to verify deduplication and single-txn batch publishing.
+        let ids_with_dups = vec![
+            inserted_ids[0],
+            inserted_ids[1],
+            inserted_ids[0],
+            inserted_ids[2],
+            inserted_ids[1],
+        ];
+        index_media_files(&db, "test-node", ids_with_dups, None, &store).await?;
+
+        assert_eq!(portable_artists::Entity::find().count(&db).await?, 1);
+        assert_eq!(portable_albums::Entity::find().count(&db).await?, 1);
+        assert_eq!(audio_artists::Entity::find().count(&db).await?, 3);
+
+        Ok(())
+    }
 }

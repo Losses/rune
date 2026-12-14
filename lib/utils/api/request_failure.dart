@@ -143,12 +143,14 @@ String requestFailureMessage(AppLocalizations s, RequestFailure failure) {
       s.requestRegistrationConflict,
     RequestFailureCausePeerNeedsUpdate(:final updateSide, :final peerAlias) =>
       switch (updateSide) {
-        ProtocolUpdateSide.peer => s.requestPeerNeedsUpdatePeer(
-          peerAlias ?? s.requestOtherDeviceName,
-        ),
-        ProtocolUpdateSide.thisDevice => s.requestPeerNeedsUpdateThisDevice(
-          peerAlias ?? s.requestOtherDeviceName,
-        ),
+        ProtocolUpdateSide.peer =>
+          peerAlias != null && peerAlias.isNotEmpty
+              ? s.requestPeerNeedsUpdatePeer(peerAlias)
+              : s.requestPeerNeedsUpdateOtherDevice,
+        ProtocolUpdateSide.thisDevice =>
+          peerAlias != null && peerAlias.isNotEmpty
+              ? s.requestPeerNeedsUpdateThisDevice(peerAlias)
+              : s.requestPeerNeedsUpdateThisDeviceFallback,
       },
     _ => switch (failure.kind) {
       RequestErrorKind.notFound => s.requestItemMissing,
@@ -160,22 +162,47 @@ String requestFailureMessage(AppLocalizations s, RequestFailure failure) {
       RequestErrorKind.internal => s.unknownError,
     },
   };
+  final detail = failure.detail.trim();
   // A generic mapping leaves the user nothing to report; keep the hub's reason.
-  if (message == s.unknownError && failure.detail.trim().isNotEmpty) {
-    return '${s.unknownError}: ${failure.detail}';
+  if (detail.isNotEmpty &&
+      (failure.cause == null || message == s.unknownError)) {
+    return '$message: $detail';
   }
   return message;
 }
+
+/// Dialog title for a [RequestFailure], reserving [AppLocalizations.unknownError]
+/// for internal failures.
+String requestFailureTitle(AppLocalizations s, RequestFailure failure) =>
+    switch (failure.cause) {
+      RequestFailureCauseMediaServerFailed(:final failure) =>
+        mediaServerFailureTitle(s, failure),
+      RequestFailureCauseLibraryOpenFailed() ||
+      RequestFailureCauseRemoteOpenFailed() => s.unableToOpenLibrary,
+      RequestFailureCauseLicenseInvalid() => s.registerInvalid,
+      _ => switch (failure.kind) {
+        RequestErrorKind.unavailable => s.unavailable,
+        RequestErrorKind.permissionDenied => s.storagePermissionTitle,
+        RequestErrorKind.notFound ||
+        RequestErrorKind.invalidInput ||
+        RequestErrorKind.conflict ||
+        RequestErrorKind.peerNeedsUpdate => s.registerFailed,
+        RequestErrorKind.internal => s.unknownError,
+      },
+    };
 
 /// Show a request failure in an error dialog.
 Future<void> showRequestFailureDialog(
   BuildContext context,
   RequestFailure failure,
-) => showErrorDialog(
-  context: context,
-  title: S.of(context).unknownError,
-  errorMessage: requestFailureMessage(S.of(context), failure),
-);
+) {
+  final s = S.of(context);
+  return showErrorDialog(
+    context: context,
+    title: requestFailureTitle(s, failure),
+    errorMessage: requestFailureMessage(s, failure),
+  );
+}
 
 String requestErrorText(AppLocalizations s, Object error) =>
     error is RequestFailure ? requestFailureMessage(s, error) : 'Error: $error';

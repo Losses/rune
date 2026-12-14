@@ -1,13 +1,16 @@
 //! 1:1 CPU state simulation ports of the built-in scenes' `state.wgsl` + `update.wgsl` + any
 //! table compute passes (`growth/layers.wgsl`, `crt-wall/plan.wgsl`).
 
+mod aquarium;
 mod armillary;
 pub(crate) mod bellamy;
 mod crt_wall;
 mod emoji_tunnel;
+pub mod endless_subway;
 mod growth;
 mod neon_street;
 mod paperclip;
+pub(crate) mod parallel;
 mod pixel_city;
 mod torii_sea;
 
@@ -18,10 +21,12 @@ pub enum BuiltinSceneState {
     Armillary(Box<armillary::ArmillaryState>),
     Bellamy(Box<bellamy::BellamyState>),
     EmojiTunnel(Box<emoji_tunnel::EmojiTunnelState>),
+    EndlessSubway(Box<endless_subway::EndlessSubwayState>),
     Growth(Box<growth::GrowthState>),
     ToriiSea(Box<torii_sea::ToriiSeaState>),
     CrtWall(Box<crt_wall::CrtWallState>),
     NeonStreet(Box<neon_street::NeonStreetState>),
+    Aquarium(Box<aquarium::AquariumState>),
     PixelCity(Box<pixel_city::PixelCityState>),
 }
 
@@ -33,10 +38,12 @@ impl BuiltinSceneState {
             "Armillary" => Some(Self::Armillary(Box::default())),
             "Bellamy" => Some(Self::Bellamy(Box::default())),
             "Emoji Tunnel" => Some(Self::EmojiTunnel(Box::default())),
+            "Endless Subway" => Some(Self::EndlessSubway(Box::default())),
             "Growth" => Some(Self::Growth(Box::default())),
             "Torii Sea" => Some(Self::ToriiSea(Box::default())),
             "CRT Wall" => Some(Self::CrtWall(Box::default())),
             "Neon Street" => Some(Self::NeonStreet(Box::default())),
+            "Aquarium" => Some(Self::Aquarium(Box::default())),
             "City Craft" => Some(Self::PixelCity(Box::default())),
             _ => None,
         }
@@ -49,10 +56,12 @@ impl BuiltinSceneState {
             Self::Armillary(st) => st.update(ctx),
             Self::Bellamy(st) => st.update(ctx),
             Self::EmojiTunnel(st) => st.update(ctx),
+            Self::EndlessSubway(st) => st.update(ctx),
             Self::Growth(st) => st.update(ctx),
             Self::ToriiSea(st) => st.update(ctx),
             Self::CrtWall(st) => st.update(ctx),
             Self::NeonStreet(st) => st.update(ctx),
+            Self::Aquarium(st) => st.update(ctx),
             Self::PixelCity(st) => st.update(ctx),
         }
     }

@@ -145,21 +145,21 @@ pub enum VisualizerSceneInputs {
     SpectrumAndChart,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct StartVisualizerRequest {
     pub fps: u32,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct StopVisualizerRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
 /// The app's accent colour as 0xAARRGGBB, for scenes that draw in it.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerAccentRequest {
     pub argb: u32,
     #[serde(default)]
@@ -167,7 +167,7 @@ pub struct SetVisualizerAccentRequest {
 }
 
 /// Whether the app's window can be seen. While it cannot, the visualizer stands still.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerVisibleRequest {
     pub visible: bool,
     #[serde(default)]
@@ -210,7 +210,7 @@ impl From<VisualizerDeviceTier> for DeviceTier {
 /// Updates viewport pixel dimensions, tier quality (`0.0..=1.0`) and the device tier for
 /// visualizer scenes. The engine draws at the tier's target fps and picks up a new tier
 /// without restarting.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerViewportRequest {
     pub width: u32,
     pub height: u32,
@@ -222,26 +222,26 @@ pub struct SetVisualizerViewportRequest {
 
 /// Shows the scene at `path`: a scene folder, or `builtin:<name>` for a built-in scene (as the
 /// scenes of [`ListVisualizerPresetsResponse`] say).
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct LoadVisualizerPresetRequest {
     pub path: String,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct NextVisualizerPresetRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct PreviousVisualizerPresetRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct RandomVisualizerPresetRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -251,7 +251,7 @@ pub struct RandomVisualizerPresetRequest {
 /// was set before. "Next" goes through the scenes in `order`, and the visualizer begins with its
 /// first one when there is no scene to resume; scenes not in it come after it. `disabled` are left out, but can
 /// still be loaded by path; turning every scene off counts as turning none off.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerScenesRequest {
     pub order: Vec<String>,
     pub disabled: Vec<String>,
@@ -265,7 +265,7 @@ pub struct SetVisualizerScenesRequest {
 /// Whether the visualizer's diagnostics (the GPU it runs on, how frames reach the screen) go to the
 /// Log page; its errors always do. The app sends its setting at start and whenever it changes,
 /// and the Log page's entries are written from the first one on.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerLogRequest {
     pub enabled: bool,
     #[serde(default)]
@@ -273,7 +273,7 @@ pub struct SetVisualizerLogRequest {
 }
 
 /// Whether this machine can run the visualizer, asked before starting it.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct VisualizerSupportRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -296,7 +296,7 @@ pub enum VisualizerSupport {
     Unsupported { problem: String },
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct VisualizerStatusRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -344,20 +344,20 @@ impl From<visualizer::Transport> for VisualizerTransport {
     }
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListVisualizerPresetsRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListVisualizerCreditsRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 
 /// What the assets of one built-in scene owe their makers.
-#[derive(Serialize, Deserialize, SignalPiece)]
+#[derive(Clone, Serialize, Deserialize, SignalPiece)]
 pub struct VisualizerCredit {
     /// The scene's name.
     pub scene: String,
@@ -374,7 +374,7 @@ pub struct ListVisualizerCreditsResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, SignalPiece)]
+#[derive(Clone, Serialize, Deserialize, SignalPiece)]
 pub struct VisualizerPresetEntry {
     pub name: String,
     pub path: String,
@@ -416,7 +416,7 @@ pub struct VisualizerInputsChanged {
 /// its setting is on (the progress bars show the plan even with the panel closed) and off when
 /// the setting is turned off, and the app pays nothing for it otherwise. Turning it off drops what
 /// the lab had collected, and the plan.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerLabRequest {
     pub enabled: bool,
     #[serde(default)]
@@ -473,7 +473,7 @@ pub enum VisualizerLabCommand {
 
 /// Tell the visualizer to do something now, for the lab. The command is dropped (and logged) when
 /// the visualizer is not running.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct VisualizerLabCommandRequest {
     pub command: VisualizerLabCommand,
     #[serde(default)]
@@ -570,7 +570,7 @@ pub struct VisualizerLabNow {
 /// keep recording, and for the plan's marks on the player's slider). `columns_version` is the
 /// version of the catalogue of columns the app has (0 for none): the response carries the
 /// catalogue only when it is another.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct VisualizerLabRequest {
     pub columns_version: u64,
     #[serde(default)]
@@ -640,7 +640,7 @@ pub struct VisualizerLabSample {
 }
 
 /// Asked for when the `plan_version` of the lab's response changes.
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct VisualizerPlanRequest {
     #[serde(default)]
     pub call_id: Option<u64>,

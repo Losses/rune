@@ -67,15 +67,14 @@ use ::discovery::{
 use ::visualizer::Visualizer;
 
 pub fn encode_message(type_name: &str, payload: &[u8], uuid: Option<Uuid>) -> Vec<u8> {
-    let type_len = type_name.len() as u8;
-    let mut message_data = vec![type_len];
-    message_data.extend_from_slice(type_name.as_bytes());
+    let type_bytes = type_name.as_bytes();
+    let type_len = type_bytes.len() as u8;
+    let mut message_data = Vec::with_capacity(1 + type_bytes.len() + payload.len() + 16);
+    message_data.push(type_len);
+    message_data.extend_from_slice(type_bytes);
     message_data.extend_from_slice(payload);
 
-    let request_id = match uuid {
-        Some(x) => x,
-        None => Uuid::new_v4(),
-    };
+    let request_id = uuid.unwrap_or_else(Uuid::new_v4);
     message_data.extend_from_slice(request_id.as_bytes());
 
     message_data
@@ -88,9 +87,12 @@ pub fn encode_request(
     request_id: Uuid,
     library_id: Uuid,
 ) -> Vec<u8> {
-    let type_len = type_name.len() as u8;
-    let mut message_data = vec![0, type_len];
-    message_data.extend_from_slice(type_name.as_bytes());
+    let type_bytes = type_name.as_bytes();
+    let type_len = type_bytes.len() as u8;
+    let mut message_data = Vec::with_capacity(2 + type_bytes.len() + 16 + payload.len() + 16);
+    message_data.push(0);
+    message_data.push(type_len);
+    message_data.extend_from_slice(type_bytes);
     message_data.extend_from_slice(library_id.as_bytes());
     message_data.extend_from_slice(payload);
     message_data.extend_from_slice(request_id.as_bytes());
@@ -669,12 +671,15 @@ async fn register_session_handlers(
                         if let Some(status) = message.as_any().downcast_ref::<PlaybackStatus>() {
                             #[cfg(target_os = "linux")]
                             node.publish_renderer_mpris_status(id, status);
-                            node.publish_handoff_playback_event(HandoffPlaybackEvent {
-                                link: id,
-                                report: HandoffPlaybackReport::Status(Box::new(status.clone())),
-                            });
+                            if node.has_handoff_playback_subscribers() {
+                                node.publish_handoff_playback_event(HandoffPlaybackEvent {
+                                    link: id,
+                                    report: HandoffPlaybackReport::Status(Box::new(status.clone())),
+                                });
+                            }
                         } else if let Some(playlist) =
                             message.as_any().downcast_ref::<PlaylistUpdate>()
+                            && node.has_handoff_playback_subscribers()
                         {
                             node.publish_handoff_playback_event(HandoffPlaybackEvent {
                                 link: id,

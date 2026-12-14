@@ -155,9 +155,9 @@ void main() {
 
     expect(find.text('GPU'), findsOneWidget);
     expect(find.text('AMD Radeon RX 7900 XTX'), findsOneWidget);
-    expect(find.text('GPU Score'), findsOneWidget);
+    expect(find.text('GPU score'), findsOneWidget);
     expect(find.text('1683 FPS'), findsOneWidget);
-    expect(find.text('GPU Tier'), findsOneWidget);
+    expect(find.text('GPU tier'), findsOneWidget);
     expect(find.text('Tier 3'), findsOneWidget);
   });
 }

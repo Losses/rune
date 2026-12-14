@@ -2,7 +2,7 @@ use super::playback::CastLibraryState;
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct AttachRendererRequest {
     pub fingerprint: String,
     #[serde(default)]
@@ -15,7 +15,7 @@ pub struct AttachRendererResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct DetachRendererRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -38,7 +38,7 @@ pub struct RendererLinkLost {
     pub alias: String,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
+#[derive(Clone, Serialize, Deserialize, DartSignal)]
 pub struct ListRenderersRequest {
     pub library_ids: Vec<String>,
     #[serde(default)]

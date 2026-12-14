@@ -1,7 +1,8 @@
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
-use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
 use serde::Serialize;
 
 use crate::shazam::ring::Ring;
@@ -87,13 +88,19 @@ pub fn compute_signature(sample_rate: i32, samples: &[f64]) -> Signature {
         }
     };
 
-    let mut planner = FftPlanner::new();
-    let fft = planner.plan_fft_forward(2048);
+    static SHAZAM_FFT: OnceLock<Arc<dyn Fft<f64>>> = OnceLock::new();
+    let fft = SHAZAM_FFT.get_or_init(|| {
+        let mut planner = FftPlanner::new();
+        planner.plan_fft_forward(2048)
+    });
 
     let mut samples_ring = Ring::<f64>::new(2048);
     let mut fft_outputs = Ring::<F64Array1025>::new(256);
     let mut spread_outputs = Ring::<F64Array1025>::new(256);
     let mut peaks_by_band: [Vec<FrequencyPeak>; 5] = Default::default();
+    let mut reordered_samples = vec![Complex::new(0.0f64, 0.0f64); 2048];
+    let mut temp = vec![0.0f64; 2048];
+    let mut fft_scratch = vec![Complex::new(0.0f64, 0.0f64); fft.get_inplace_scratch_len()];
 
     for i in 0..((samples.len() as i32) / 128) {
         let start = i * 128;
@@ -102,8 +109,6 @@ pub fn compute_signature(sample_rate: i32, samples: &[f64]) -> Signature {
         if end <= samples.len() as i32 {
             samples_ring.append(&samples[start as usize..end as usize]);
 
-            let mut reordered_samples = vec![Complex::new(0.0f64, 0.0f64); 2048];
-            let mut temp = vec![0.0f64; 2048];
             samples_ring.slice(&mut temp, 0);
 
             // Apply Hanning window and prepare complex input
@@ -113,7 +118,7 @@ pub fn compute_signature(sample_rate: i32, samples: &[f64]) -> Signature {
             }
 
             // Perform FFT
-            fft.process(&mut reordered_samples);
+            fft.process_with_scratch(&mut reordered_samples, &mut fft_scratch);
 
             let mut outputs = [0.0f64; 1025];
             for j in 0..1025 {
@@ -134,11 +139,10 @@ pub fn compute_signature(sample_rate: i32, samples: &[f64]) -> Signature {
             spread_outputs.append(&[F64Array1025(spread)]);
             for &off in &[-2, -4, -7] {
                 let idx = spread_outputs.mod_index(spread_outputs.index as i32 + off);
-                let mut prev = spread_outputs.buf[idx].0;
+                let prev = &mut spread_outputs.buf[idx].0;
                 for j in 0..outputs.len() {
                     prev[j] = prev[j].max(spread[j]);
                 }
-                spread_outputs.buf[idx] = F64Array1025(prev);
             }
 
             // Skip until we have enough samples

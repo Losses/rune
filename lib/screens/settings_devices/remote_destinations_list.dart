@@ -11,6 +11,107 @@ import '../../bindings/bindings.dart';
 
 import '../settings_neighbors/widgets/settings_tile_title.dart';
 
+List<Widget> buildRemoteDestinationItems(
+  BuildContext context, {
+  required String selectedItem,
+  required ValueChanged<String> onSelect,
+}) {
+  final s = S.of(context);
+  final registry = Provider.of<LibraryRegistryProvider>(context);
+  final allRecords = registry.records
+      .where(
+        (record) => switch (record.kind) {
+          LibraryRecordKindSummaryReplica() ||
+          LibraryRecordKindSummaryRemoteControl() => true,
+          _ => false,
+        },
+      )
+      .toList();
+
+  return [
+    for (final item in allRecords)
+      _buildRemoteDestinationTile(
+        context: context,
+        s: s,
+        registry: registry,
+        item: item,
+        isSelectedLibrary: item.recordId == selectedItem,
+        onSelect: () => onSelect(item.recordId),
+      ),
+  ];
+}
+
+Widget _buildRemoteDestinationTile({
+  required BuildContext context,
+  required dynamic s,
+  required LibraryRegistryProvider registry,
+  required LibraryRecordSummary item,
+  required bool isSelectedLibrary,
+  required VoidCallback onSelect,
+}) {
+  final path = switch (item.kind) {
+    LibraryRecordKindSummaryReplica() => item.alias,
+    LibraryRecordKindSummaryRemoteControl(:final endpoint) => endpoint ?? '',
+    _ => '',
+  };
+  final isCurrentLibrary = item.recordId == registry.openRecordId;
+
+  return ListTile.selectable(
+    title: SettingsTileTitle(
+      icon: Symbols.devices,
+      title: item.alias,
+      subtitle: path,
+      showActions: isSelectedLibrary,
+      actionsBuilder: (context) => Wrap(
+        spacing: 12,
+        runSpacing: 8,
+        children: [
+          Button(
+            onPressed: () async {
+              try {
+                await openLibraryWithSubsonicRelogin(
+                  context,
+                  registry,
+                  item.recordId,
+                );
+              } catch (error) {
+                if (!context.mounted) return;
+                await showFailedToInitializeLibrary(
+                  context,
+                  libraryFailureMessage(s, error),
+                );
+                return;
+              }
+
+              if (!context.mounted) return;
+              $push('/library');
+            },
+            child: Text(s.switchTo),
+          ),
+          Button(
+            onPressed: isCurrentLibrary
+                ? null
+                : () async {
+                    try {
+                      await registry.remove(item.recordId);
+                    } catch (error) {
+                      if (!context.mounted) return;
+                      await showFailedToInitializeLibrary(
+                        context,
+                        libraryFailureMessage(s, error),
+                      );
+                    }
+                  },
+            child: Text(s.removeLibrary),
+          ),
+        ],
+      ),
+    ),
+    selected: isSelectedLibrary,
+    onSelectionChange: (_) => onSelect(),
+  );
+}
+
 class RemoteDestinationsList extends StatefulWidget {
   const RemoteDestinationsList({super.key});
 
@@ -23,90 +124,13 @@ class _RemoteDestinationsListState extends State<RemoteDestinationsList> {
 
   @override
   Widget build(BuildContext context) {
-    final s = S.of(context);
-    final registry = Provider.of<LibraryRegistryProvider>(context);
-    final allRecords = registry.records
-        .where(
-          (record) => switch (record.kind) {
-            LibraryRecordKindSummaryReplica() ||
-            LibraryRecordKindSummaryRemoteControl() => true,
-            _ => false,
-          },
-        )
-        .toList();
-
-    return SizedBox(
-      width: double.maxFinite,
-      child: ListView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        itemCount: allRecords.length,
-        itemBuilder: (context, index) {
-          final item = allRecords[index];
-          final path = switch (item.kind) {
-            LibraryRecordKindSummaryReplica() => item.alias,
-            LibraryRecordKindSummaryRemoteControl(:final endpoint) =>
-              endpoint ?? '',
-            _ => '',
-          };
-          final isCurrentLibrary = item.recordId == registry.openRecordId;
-          final isSelectedLibrary = item.recordId == selectedItem;
-
-          return ListTile.selectable(
-            title: SettingsTileTitle(
-              icon: Symbols.devices,
-              title: item.alias,
-              subtitle: path,
-              showActions: isSelectedLibrary,
-              actionsBuilder: (context) => Row(
-                children: [
-                  Button(
-                    onPressed: () async {
-                      try {
-                        await openLibraryWithSubsonicRelogin(
-                          context,
-                          registry,
-                          item.recordId,
-                        );
-                      } catch (error) {
-                        if (!context.mounted) return;
-                        await showFailedToInitializeLibrary(
-                          context,
-                          libraryFailureMessage(s, error),
-                        );
-                        return;
-                      }
-
-                      if (!context.mounted) return;
-                      $push('/library');
-                    },
-                    child: Text(s.switchTo),
-                  ),
-                  const SizedBox(width: 12),
-                  Button(
-                    onPressed: isCurrentLibrary
-                        ? null
-                        : () async {
-                            try {
-                              await registry.remove(item.recordId);
-                            } catch (error) {
-                              if (!context.mounted) return;
-                              await showFailedToInitializeLibrary(
-                                context,
-                                libraryFailureMessage(s, error),
-                              );
-                            }
-                          },
-                    child: Text(s.removeLibrary),
-                  ),
-                ],
-              ),
-            ),
-            selected: isSelectedLibrary,
-            onSelectionChange: (v) =>
-                setState(() => selectedItem = item.recordId),
-          );
-        },
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: buildRemoteDestinationItems(
+        context,
+        selectedItem: selectedItem,
+        onSelect: (id) => setState(() => selectedItem = id),
       ),
     );
   }
