@@ -38,9 +38,10 @@ pub use rune_bridge::{
     pack_f32_blob, unpack_f32_blob,
 };
 pub use sae::{
-    BatchTopKSae, MAX_JSON_DEPTH, PROJECTOR_MAGIC, PROJECTOR_SCHEMA_VERSION, ParsedTensor,
-    SaeError, SaeOutput, SaeSteerOutput, SafetensorsArchive, SemanticToneClapProjector,
-    parse_safetensors,
+    BatchTopKSae, DEFAULT_SAE_CONCEPTS_ENCODER, DEFAULT_SAE_SHA256, MAX_JSON_DEPTH,
+    MAX_SAE_CONCEPTS_JSON_BYTES, PROJECTOR_MAGIC, PROJECTOR_SCHEMA_VERSION, ParsedTensor,
+    SaeConceptAtom, SaeConceptCatalog, SaeConceptEntry, SaeError, SaeOutput, SaeSteerOutput,
+    SafetensorsArchive, SemanticToneClapProjector, parse_safetensors,
 };
 pub use sha256::{sha256, sha256_hex};
 pub use simd_kernels::{

@@ -16,7 +16,7 @@ use database::{
 };
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
-use semantic_tone::{BatchTopKSae, SemanticToneClapProjector};
+use semantic_tone::{BatchTopKSae, SaeConceptCatalog, SemanticToneClapProjector, sha256_hex};
 use std::time::{Duration, Instant};
 use std::{
     fs,
@@ -210,6 +210,13 @@ enum SemanticToneCommands {
         /// Optional comma-separated concept slider edits `atom_idx:delta` (e.g. `123:0.5,456:-0.2`)
         #[arg(long, default_value = "")]
         steer: String,
+        /// Repeatable calibrated semantic concept edit `slug:delta` or `namespace:slug:delta`
+        /// (e.g. `--concept genre:game:1.5 --concept piano:0.8`)
+        #[arg(long = "concept")]
+        concepts: Vec<String>,
+        /// Optional path to `semantic_tone_sae_concepts.json` (defaults to bundled catalog)
+        #[arg(long = "concepts")]
+        concepts_path: Option<PathBuf>,
         /// Optional `TopK` sparsity (defaults to safetensors metadata `top_k`)
         #[arg(long)]
         top_k: Option<usize>,
@@ -640,6 +647,8 @@ async fn main() {
                 projector,
                 embedding_f32,
                 steer,
+                concepts,
+                concepts_path,
                 top_k,
                 jumprelu,
                 emit_vector,
@@ -649,6 +658,8 @@ async fn main() {
                     projector.as_deref(),
                     embedding_f32.as_deref(),
                     steer,
+                    concepts,
+                    concepts_path.as_deref(),
                     *top_k,
                     *jumprelu,
                     *emit_vector,
@@ -683,22 +694,38 @@ fn read_f32_vector(path: &Path, expected_dim: usize) -> Result<Vec<f32>> {
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_sae_steer(
     sae_path: &Path,
     projector_path: Option<&Path>,
     embedding_f32: Option<&Path>,
     steer: &str,
+    concept_specs: &[String],
+    concepts_path: Option<&Path>,
     top_k: Option<usize>,
     jumprelu: bool,
     emit_vector: bool,
 ) -> Result<serde_json::Value> {
-    let model = BatchTopKSae::load_from_safetensors(sae_path)
+    let sae_bytes = fs::read(sae_path)
+        .with_context(|| format!("Failed to read SAE file {}", sae_path.display()))?;
+    let sae_sha256 = sha256_hex(&sae_bytes);
+    let model = BatchTopKSae::from_safetensors_bytes(&sae_bytes)
         .map_err(|e| anyhow::anyhow!("Failed to load BatchTopK SAE: {e}"))?;
 
     let (x_raw, projector_meta): (Vec<f32>, Option<(String, usize)>) =
         if let Some(proj_path) = projector_path {
             let proj = SemanticToneClapProjector::load_from_file(proj_path, true)
                 .map_err(|e| anyhow::anyhow!("Failed to load RNPJ0001 projector: {e}"))?;
+            // Enforce paired_sae_sha256 whenever the projector's sibling .meta.json declares it,
+            // while allowing standalone/custom projectors without a paired_sae_sha256 field.
+            SemanticToneClapProjector::verify_optional_paired_sae_bytes(proj_path, &sae_bytes)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Projector '{}' paired_sae_sha256 verification failed against SAE '{}': {e}",
+                    proj_path.display(),
+                    sae_path.display()
+                )
+            })?;
             if proj.output_dim() != model.act_size() {
                 anyhow::bail!(
                     "Projector output_dim {} does not match SAE act_size {}",
@@ -761,6 +788,25 @@ fn run_sae_steer(
         edits.push((idx, delta));
     }
 
+    let concept_edits: Vec<(usize, f32)> = if !concept_specs.is_empty() || concepts_path.is_some() {
+        let catalog = match concepts_path {
+            Some(path) => SaeConceptCatalog::load_from_file(path)
+                .map_err(|e| anyhow::anyhow!("Failed to load SAE concept catalog: {e}"))?,
+            None => SaeConceptCatalog::bundled()
+                .map_err(|e| anyhow::anyhow!("Failed to load bundled SAE concept catalog: {e}"))?,
+        };
+        catalog
+            .validate_against_sae(&model, Some(&sae_sha256))
+            .map_err(|e| anyhow::anyhow!("SAE concept catalog validation failed: {e}"))?;
+        let expanded = catalog
+            .resolve_concept_specs(concept_specs)
+            .map_err(|e| anyhow::anyhow!("Failed to resolve --concept edit: {e}"))?;
+        edits.extend_from_slice(&expanded);
+        expanded
+    } else {
+        Vec::new()
+    };
+
     let t_steer = Instant::now();
     let steered = if jumprelu {
         model.steer_sparse_concepts_jumprelu(&x_raw, &edits, None)
@@ -785,6 +831,9 @@ fn run_sae_steer(
     if let Some((proj_sha, proj_in_dim)) = projector_meta {
         payload["projector_sha256"] = serde_json::json!(proj_sha);
         payload["projector_input_dim"] = serde_json::json!(proj_in_dim);
+    }
+    if !concept_edits.is_empty() {
+        payload["concept_edits"] = serde_json::json!(concept_edits);
     }
     if emit_vector {
         payload["x_hat"] = serde_json::json!(fwd.x_hat);
@@ -844,6 +893,15 @@ mod tests {
     }
 
     fn write_synthetic_projector(bin_path: &Path, input_dim: usize, output_dim: usize) {
+        write_synthetic_projector_with_paired_sae(bin_path, input_dim, output_dim, None);
+    }
+
+    fn write_synthetic_projector_with_paired_sae(
+        bin_path: &Path,
+        input_dim: usize,
+        output_dim: usize,
+        paired_sae_sha256: Option<&str>,
+    ) {
         let mut buf = Vec::new();
         buf.extend_from_slice(PROJECTOR_MAGIC);
         buf.extend_from_slice(&PROJECTOR_SCHEMA_VERSION.to_le_bytes());
@@ -885,7 +943,11 @@ mod tests {
         let sha = sha256_hex(&buf);
         fs::write(bin_path, &buf).unwrap();
         let meta_path = bin_path.with_extension("meta.json");
-        fs::write(&meta_path, format!(r#"{{"sha256":"{sha}"}}"#)).unwrap();
+        let meta_json = match paired_sae_sha256 {
+            Some(paired) => format!(r#"{{"sha256":"{sha}","paired_sae_sha256":"{paired}"}}"#),
+            None => format!(r#"{{"sha256":"{sha}"}}"#),
+        };
+        fs::write(&meta_path, meta_json).unwrap();
     }
 
     #[test]
@@ -905,13 +967,25 @@ mod tests {
             None,
             Some(&emb_path),
             "3:0.5",
+            &[],
+            None,
             None,
             false,
             false,
         )
         .unwrap();
-        let jr_out =
-            run_sae_steer(&sae_path, None, Some(&emb_path), "3:0.5", None, true, false).unwrap();
+        let jr_out = run_sae_steer(
+            &sae_path,
+            None,
+            Some(&emb_path),
+            "3:0.5",
+            &[],
+            None,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(topk_out["mode"], "topk");
         assert_eq!(jr_out["mode"], "jumprelu");
@@ -951,6 +1025,8 @@ mod tests {
             Some(&proj_path),
             Some(&dsp_path),
             "2:0.4",
+            &[],
+            None,
             None,
             true,
             true,
@@ -961,5 +1037,197 @@ mod tests {
         assert_eq!(out["projector_input_dim"], 8);
         assert!(out["projector_sha256"].as_str().is_some());
         assert_eq!(out["steered_embedding"].as_array().unwrap().len(), 4);
+    }
+
+    fn write_synthetic_concepts_json(path: &Path, sae_sha256: &str, total_atoms: usize) {
+        let vocab_sha = "e".repeat(64);
+        let payload = serde_json::json!({
+            "schema_version": "rune_sae_concepts_v1",
+            "sae_sha256": sae_sha256,
+            "sae_run_id": "test-run",
+            "encoder": "laion/clap-htsat-unfused",
+            "vocab_sha256": vocab_sha,
+            "total_atoms": total_atoms,
+            "dead_atom_count": 2,
+            "active_atom_count": total_atoms - 2,
+            "active_calibrated_atom_count": 2,
+            "exposed_concept_count": 2,
+            "exposed_unique_atom_count": 2,
+            "concepts": {
+                "game": {
+                    "namespace": "genre",
+                    "primary_atom": 3,
+                    "recommended_delta": 0.5,
+                    "atoms": [
+                        {
+                            "atom_id": 3,
+                            "polarity": 1,
+                            "weight": 1.0,
+                            "act_count": 120,
+                            "mean_act": 0.25,
+                            "support": 90,
+                            "precision": 0.85,
+                            "lift": 25.0
+                        }
+                    ]
+                },
+                "piano": {
+                    "namespace": "instrument",
+                    "primary_atom": 2,
+                    "recommended_delta": 0.5,
+                    "atoms": [
+                        {
+                            "atom_id": 2,
+                            "polarity": 1,
+                            "weight": 0.75,
+                            "act_count": 200,
+                            "mean_act": 0.30,
+                            "support": 150,
+                            "precision": 0.78,
+                            "lift": 18.0
+                        }
+                    ]
+                }
+            }
+        });
+        fs::write(path, serde_json::to_string(&payload).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sae_steer_concept_expands_and_works_with_jumprelu_and_projector() {
+        let dir = tempfile::tempdir().unwrap();
+        let sae_path = dir.path().join("test.safetensors");
+        let proj_path = dir.path().join("proj.bin");
+        let concepts_path = dir.path().join("concepts.json");
+        write_synthetic_sae_safetensors(&sae_path, 4, 6, 0.05);
+        write_synthetic_projector(&proj_path, 8, 4);
+        let sae_sha = sha256_hex(&fs::read(&sae_path).unwrap());
+        write_synthetic_concepts_json(&concepts_path, &sae_sha, 6);
+
+        let dsp_path = dir.path().join("dsp.f32");
+        let dsp = [1.0f32, 0.5, -0.4, -0.8, 0.2, 0.1, -0.3, 0.7];
+        let dsp_bytes: Vec<u8> = dsp.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::write(&dsp_path, dsp_bytes).unwrap();
+
+        let concept_specs = vec!["genre:game:1.5".to_owned(), "piano:0.8".to_owned()];
+        let out = run_sae_steer(
+            &sae_path,
+            Some(&proj_path),
+            Some(&dsp_path),
+            "",
+            &concept_specs,
+            Some(&concepts_path),
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(out["mode"], "jumprelu");
+        assert!(out["projector_sha256"].is_string());
+        let edits = out["concept_edits"].as_array().unwrap();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0][0], 3);
+        assert!((edits[0][1].as_f64().unwrap() - 1.5).abs() < 1e-5);
+        assert_eq!(edits[1][0], 2);
+        assert!((edits[1][1].as_f64().unwrap() - 0.6).abs() < 1e-5);
+        let steered = out["steered_atoms"].as_array().unwrap();
+        assert!(steered.iter().any(|pair| pair[0] == 3));
+        assert!(steered.iter().any(|pair| pair[0] == 2));
+    }
+
+    #[test]
+    fn sae_steer_rejects_unknown_or_dead_concept_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let sae_path = dir.path().join("test.safetensors");
+        let concepts_path = dir.path().join("concepts.json");
+        write_synthetic_sae_safetensors(&sae_path, 4, 6, 0.05);
+        let sae_sha = sha256_hex(&fs::read(&sae_path).unwrap());
+        write_synthetic_concepts_json(&concepts_path, &sae_sha, 6);
+
+        let err_unknown = run_sae_steer(
+            &sae_path,
+            None,
+            None,
+            "",
+            &["dead_fabricated_concept:1.0".to_owned()],
+            Some(&concepts_path),
+            None,
+            false,
+            false,
+        )
+        .expect_err("unknown/dead concept slug must return an error");
+        assert!(err_unknown.to_string().contains("dead_fabricated_concept"));
+
+        let err_ns = run_sae_steer(
+            &sae_path,
+            None,
+            None,
+            "",
+            &["mood:game:1.0".to_owned()],
+            Some(&concepts_path),
+            None,
+            false,
+            false,
+        )
+        .expect_err("mismatched namespace must return an error");
+        assert!(err_ns.to_string().contains("mood:game"));
+    }
+
+    #[test]
+    fn sae_steer_rejects_mismatched_paired_sae_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let sae_a_path = dir.path().join("sae_a.safetensors");
+        let sae_b_path = dir.path().join("sae_b.safetensors");
+        let proj_path = dir.path().join("proj.bin");
+        // Both SAEs are valid 512-D models with matching output_dim, but distinct bytes/digests.
+        write_synthetic_sae_safetensors(&sae_a_path, 512, 8, 0.05);
+        write_synthetic_sae_safetensors(&sae_b_path, 512, 8, 0.15);
+        let sae_a_sha = sha256_hex(&fs::read(&sae_a_path).unwrap());
+        write_synthetic_projector_with_paired_sae(&proj_path, 8, 512, Some(&sae_a_sha));
+
+        let err = run_sae_steer(
+            &sae_b_path,
+            Some(&proj_path),
+            None,
+            "2:0.4",
+            &[],
+            None,
+            None,
+            true,
+            false,
+        )
+        .expect_err("projector paired_sae_sha256 must reject a mismatched valid 512-D SAE");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("paired_sae_sha256"),
+            "error should mention paired_sae_sha256, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn sae_steer_accepts_matching_paired_sae_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let sae_path = dir.path().join("sae_a.safetensors");
+        let proj_path = dir.path().join("proj.bin");
+        write_synthetic_sae_safetensors(&sae_path, 512, 8, 0.05);
+        let sae_sha = sha256_hex(&fs::read(&sae_path).unwrap());
+        write_synthetic_projector_with_paired_sae(&proj_path, 8, 512, Some(&sae_sha));
+
+        let out = run_sae_steer(
+            &sae_path,
+            Some(&proj_path),
+            None,
+            "2:0.4",
+            &[],
+            None,
+            None,
+            true,
+            false,
+        )
+        .expect("projector with matching paired_sae_sha256 should succeed");
+        assert_eq!(out["act_size"], 512);
+        assert_eq!(out["projector_input_dim"], 8);
+        assert!(out["projector_sha256"].is_string());
     }
 }
