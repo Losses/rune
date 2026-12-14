@@ -26,7 +26,7 @@ pub trait TrackContextRef {
     fn prototype(&self, target: &str) -> Option<&[f32]>;
 }
 
-fn lookup_tag(tags: &HashMap<String, f64>, term: &str, kind: Option<&str>) -> f64 {
+fn lookup_tag_direct(tags: &HashMap<String, f64>, term: &str, kind: Option<&str>) -> f64 {
     let t = term.to_lowercase();
     if let Some(k) = kind {
         let qualified = format!("{}:{t}", k.to_lowercase());
@@ -38,6 +38,14 @@ fn lookup_tag(tags: &HashMap<String, f64>, term: &str, kind: Option<&str>) -> f6
         if let Some(&v) = tags.get(&qualified) {
             best = best.max(v);
         }
+    }
+    best.clamp(0.0, 1.0)
+}
+
+fn lookup_tag(tags: &HashMap<String, f64>, term: &str, kind: Option<&str>) -> f64 {
+    let mut best = lookup_tag_direct(tags, term, kind);
+    if let Some((alias_kind, alias_term)) = crate::vocab::resolve_legacy_tag_alias(term, kind) {
+        best = best.max(lookup_tag_direct(tags, alias_term, alias_kind));
     }
     best.clamp(0.0, 1.0)
 }
@@ -1041,5 +1049,30 @@ mod tests {
             let b = evaluate_dsl(&expr, &borrowed).unwrap();
             assert_eq!(a.to_bits(), b.to_bits(), "expr {expr_str} diverged");
         }
+    }
+
+    #[test]
+    fn track_context_resolves_legacy_v1_tag_aliases() {
+        let mut tags = HashMap::new();
+        tags.insert("mood:film".to_owned(), 0.82);
+        tags.insert("genre:ambient".to_owned(), 0.77);
+        tags.insert("genre:game".to_owned(), 0.91);
+        tags.insert("genre:hip_hop".to_owned(), 0.68);
+        tags.insert("mood:dramatic".to_owned(), 0.95);
+
+        let ctx = TrackContext {
+            tags: tags.clone(),
+            ..Default::default()
+        };
+        assert!((ctx.get_tag("movie", Some("mood")) - 0.82).abs() < 1e-12);
+        assert!((ctx.get_tag("movie", None) - 0.82).abs() < 1e-12);
+        assert!((ctx.get_tag("ambiental", Some("mood")) - 0.77).abs() < 1e-12);
+        assert!((ctx.get_tag("ambiental", None) - 0.77).abs() < 1e-12);
+        assert!((ctx.get_tag("game", Some("mood")) - 0.91).abs() < 1e-12);
+        assert!((ctx.get_tag("hip-hop", Some("genre")) - 0.68).abs() < 1e-12);
+        // drama must NOT resolve to dramatic
+        assert_eq!(ctx.get_tag("drama", Some("mood")), 0.0);
+        // deleted stock tags must NOT resolve to anything
+        assert_eq!(ctx.get_tag("corporate", Some("mood")), 0.0);
     }
 }

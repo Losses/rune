@@ -93,13 +93,16 @@ pub struct Front {
     pub timbre: Vec<[f64; TIMBRE_COEFFS]>,
     pub loud: Vec<f64>,
     pub cent: Vec<f64>,
-    /// Per fine frame: the energy of the percussive and harmonic parts, and of the percussive
-    /// one below 160 Hz, from 160 Hz to 4 kHz and from 5 kHz.
+    /// Per fine frame: the energy of the percussive and harmonic parts, and of both
+    /// below 160 Hz, from 160 Hz to 4 kHz and from 5 kHz.
     pub energy_p: Vec<f64>,
     pub energy_h: Vec<f64>,
     pub share_low: Vec<f64>,
     pub share_mid: Vec<f64>,
     pub share_high: Vec<f64>,
+    pub harm_low: Vec<f64>,
+    pub harm_mid: Vec<f64>,
+    pub harm_high: Vec<f64>,
 }
 
 /// A windowed spectrum made as the samples come: `Stft` is `stft(x, n, hop)` of the Python, one
@@ -221,9 +224,9 @@ pub(crate) fn mean_f32(values: &[f32]) -> f64 {
 }
 
 /// The sums `hpss` takes of a frame's percussive and harmonic energies per bin (`np.sum` of a
-/// `float32` row, pairwise in `f32`): the percussive and harmonic ones in all, and the
-/// percussive one below 160 Hz, from 160 Hz to 4 kHz and from 5 kHz.
-pub(crate) fn energy_sums(p: &[f32], h: &[f32]) -> [f64; 5] {
+/// `float32` row, pairwise in `f32`): the percussive and harmonic ones in all, and both
+/// percussive and harmonic energies below 160 Hz, from 160 Hz to 4 kHz and from 5 kHz.
+pub(crate) fn energy_sums(p: &[f32], h: &[f32]) -> [f64; 8] {
     let (low_end, mid_end, high_start) = (hz_bin(160.0, N), hz_bin(4000.0, N), hz_bin(5000.0, N));
     [
         pairwise_sum(p),
@@ -231,6 +234,9 @@ pub(crate) fn energy_sums(p: &[f32], h: &[f32]) -> [f64; 5] {
         pairwise_sum(&p[..low_end]),
         pairwise_sum(&p[low_end..mid_end]),
         pairwise_sum(&p[high_start..]),
+        pairwise_sum(&h[..low_end]),
+        pairwise_sum(&h[low_end..mid_end]),
+        pairwise_sum(&h[high_start..]),
     ]
     .map(f64::from)
 }
@@ -350,6 +356,9 @@ struct Energies {
     low: Vec<f64>,
     mid: Vec<f64>,
     high: Vec<f64>,
+    harm_low: Vec<f64>,
+    harm_mid: Vec<f64>,
+    harm_high: Vec<f64>,
 }
 
 /// Reusable scratch buffers for `Hpss::make`.
@@ -525,12 +534,15 @@ impl Hpss {
                 }
             }
             if FULL {
-                let [p, h, low, mid, high] = energy_sums(energy_p, energy_h);
+                let [p, h, low, mid, high, h_low, h_mid, h_high] = energy_sums(energy_p, energy_h);
                 self.e.p.push(p);
                 self.e.h.push(h);
                 self.e.low.push(low);
                 self.e.mid.push(mid);
                 self.e.high.push(high);
+                self.e.harm_low.push(h_low);
+                self.e.harm_mid.push(h_mid);
+                self.e.harm_high.push(h_high);
             }
         }
         let s = &mut self.scratch;
@@ -750,23 +762,56 @@ impl FrontBuilder {
         self.ingest::<true>(x);
     }
 
-    fn ingest<const FULL: bool>(&mut self, x: &[f32]) {
-        self.samples += x.len();
-        self.fine.push(x, &mut |row| self.hpss.push::<FULL>(row));
-        self.coarse.push(x, &mut |row| self.timbre.push(row));
+    /// Like [`Self::push`], also invoking `on_coarse` for each completed 4096-pt coarse STFT
+    /// magnitude frame so callers can reuse the coarse STFT without recomputing it.
+    pub fn push_with_coarse(&mut self, x: &[f32], on_coarse: &mut impl FnMut(&[f32])) {
+        self.ingest_with_coarse::<true>(x, on_coarse);
     }
 
-    fn flush<const FULL: bool>(mut self) -> (Hpss, ChromaTimbre) {
+    fn ingest<const FULL: bool>(&mut self, x: &[f32]) {
+        self.ingest_with_coarse::<FULL>(x, &mut |_| {});
+    }
+
+    fn ingest_with_coarse<const FULL: bool>(
+        &mut self,
+        x: &[f32],
+        on_coarse: &mut impl FnMut(&[f32]),
+    ) {
+        self.samples += x.len();
+        self.fine.push(x, &mut |row| self.hpss.push::<FULL>(row));
+        self.coarse.push(x, &mut |row| {
+            self.timbre.push(row);
+            on_coarse(row);
+        });
+    }
+
+    fn flush<const FULL: bool>(self) -> (Hpss, ChromaTimbre) {
+        self.flush_with_coarse::<FULL>(&mut |_| {})
+    }
+
+    fn flush_with_coarse<const FULL: bool>(
+        mut self,
+        on_coarse: &mut impl FnMut(&[f32]),
+    ) -> (Hpss, ChromaTimbre) {
         self.fine.finish(&mut |row| self.hpss.push::<FULL>(row));
-        self.coarse.finish(&mut |row| self.timbre.push(row));
+        self.coarse.finish(&mut |row| {
+            self.timbre.push(row);
+            on_coarse(row);
+        });
         self.hpss.run::<FULL>(true);
         (self.hpss, self.timbre.out)
     }
 
     /// The song is over: its `Front`.
     pub fn finish(self) -> Front {
+        self.finish_with_coarse(&mut |_| {})
+    }
+
+    /// Like [`Self::finish`], also invoking `on_coarse` for each trailing 4096-pt coarse STFT
+    /// magnitude frame.
+    pub fn finish_with_coarse(self, on_coarse: &mut impl FnMut(&[f32])) -> Front {
         let samples = self.samples;
-        let (h, c) = self.flush::<true>();
+        let (h, c) = self.flush_with_coarse::<true>(on_coarse);
         Front {
             samples,
             raw_low: h.raw_low.out,
@@ -786,6 +831,9 @@ impl FrontBuilder {
             share_low: h.e.low,
             share_mid: h.e.mid,
             share_high: h.e.high,
+            harm_low: h.e.harm_low,
+            harm_mid: h.e.harm_mid,
+            harm_high: h.e.harm_high,
         }
     }
 }
@@ -906,6 +954,9 @@ mod tests {
                 &f.share_low,
                 &f.share_mid,
                 &f.share_high,
+                &f.harm_low,
+                &f.harm_mid,
+                &f.harm_high,
             ]
         }
         for (i, (x, y)) in curves(a).into_iter().zip(curves(b)).enumerate() {

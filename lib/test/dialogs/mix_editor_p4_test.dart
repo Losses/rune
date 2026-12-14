@@ -189,7 +189,9 @@ void main() {
 
     test('shows noisy MTG tags when explicitly searched or already selected', () {
       final searched = buildSemanticTagSuggestions(
-        libraryFrequencies: const [],
+        libraryFrequencies: [
+          SemanticTagFrequency(kind: 'mood', term: 'corporate', count: 5),
+        ],
         query: 'corp',
       );
       expect(
@@ -207,6 +209,48 @@ void main() {
         withSelected.any((tag) => tag.term == 'trailer'),
         isTrue,
       );
+    });
+
+    test('V2 semantic tag vocab has exact (59, 64, 32) head sizes and V2 moods', () {
+      expect(kSemanticMoodTags.length, 59);
+      expect(kSemanticGenreTags.length, 64);
+      expect(kSemanticInstrumentTags.length, 32);
+
+      for (final removed in [
+        'corporate',
+        'advertising',
+        'commercial',
+        'trailer',
+        'documentary',
+        'background',
+        'movie',
+        'ambiental',
+        'game',
+      ]) {
+        expect(
+          kSemanticMoodTags.contains(removed),
+          isFalse,
+          reason: 'Legacy V1 mood "$removed" must not be in V2 kSemanticMoodTags',
+        );
+      }
+
+      for (final added in [
+        'atmospheric',
+        'peaceful',
+        'acoustic',
+        'minimal',
+        'abstract',
+        'horror',
+        'comedy',
+        'spiritual',
+        'nostalgic',
+      ]) {
+        expect(
+          kSemanticMoodTags.contains(added),
+          isTrue,
+          reason: 'V2 mood "$added" must be present in kSemanticMoodTags',
+        );
+      }
     });
   });
 

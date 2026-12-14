@@ -3,11 +3,14 @@
   "format": "semantic_tone_bin_v1",
   "magic": "RNST0001",
   "dtype": "float16",
-  "sha256": "5bd74a8b3148c5cb6f4cfb1a7e203f8fb65d7e07a705dc3fff80fa073061cdd0",
-  "size_bytes": 875770,
-  "size_mb": 0.8352,
-  "max_budget_bytes": 1048576,
-  "param_count": 437429,
+  "version": "v2_native_rust_fp16",
+  "sha256": "fc1346aee9cd736ca2c15635873b49617c2cec250cf28e21a1cfdf6c04db10b2",
+  "size_bytes": 703738,
+  "size_mb": 0.6711,
+  "input_dim": 285,
+  "hidden_dim_1": 384,
+  "hidden_dim_2": 384,
+  "embedding_dim": 64,
   "tone_axes": [
     "valence",
     "arousal",
@@ -31,217 +34,6 @@
     "Dance",
     "Extreme"
   ],
-  "config": {
-    "input_dim": 285,
-    "hidden_dim_1": 512,
-    "hidden_dim_2": 384,
-    "dropout": 0.25,
-    "num_tone_axes": 6,
-    "num_channels": 13,
-    "num_mtg_tags": 59,
-    "num_genres": 64,
-    "num_instruments": 32,
-    "embedding_dim": 64
-  },
-  "tensors": [
-    {
-      "name": "input_mean",
-      "shape": [
-        285
-      ],
-      "offset": 912,
-      "nbytes": 570
-    },
-    {
-      "name": "input_std",
-      "shape": [
-        285
-      ],
-      "offset": 1482,
-      "nbytes": 570
-    },
-    {
-      "name": "fc1.weight",
-      "shape": [
-        512,
-        285
-      ],
-      "offset": 2052,
-      "nbytes": 291840
-    },
-    {
-      "name": "fc1.bias",
-      "shape": [
-        512
-      ],
-      "offset": 293892,
-      "nbytes": 1024
-    },
-    {
-      "name": "ln1.weight",
-      "shape": [
-        512
-      ],
-      "offset": 294916,
-      "nbytes": 1024
-    },
-    {
-      "name": "ln1.bias",
-      "shape": [
-        512
-      ],
-      "offset": 295940,
-      "nbytes": 1024
-    },
-    {
-      "name": "fc2.weight",
-      "shape": [
-        384,
-        512
-      ],
-      "offset": 296964,
-      "nbytes": 393216
-    },
-    {
-      "name": "fc2.bias",
-      "shape": [
-        384
-      ],
-      "offset": 690180,
-      "nbytes": 768
-    },
-    {
-      "name": "ln2.weight",
-      "shape": [
-        384
-      ],
-      "offset": 690948,
-      "nbytes": 768
-    },
-    {
-      "name": "ln2.bias",
-      "shape": [
-        384
-      ],
-      "offset": 691716,
-      "nbytes": 768
-    },
-    {
-      "name": "tone_head.weight",
-      "shape": [
-        6,
-        384
-      ],
-      "offset": 692484,
-      "nbytes": 4608
-    },
-    {
-      "name": "tone_head.bias",
-      "shape": [
-        6
-      ],
-      "offset": 697092,
-      "nbytes": 12
-    },
-    {
-      "name": "channel_head.weight",
-      "shape": [
-        13,
-        384
-      ],
-      "offset": 697104,
-      "nbytes": 9984
-    },
-    {
-      "name": "channel_head.bias",
-      "shape": [
-        13
-      ],
-      "offset": 707088,
-      "nbytes": 26
-    },
-    {
-      "name": "channel_temperatures",
-      "shape": [
-        13
-      ],
-      "offset": 707114,
-      "nbytes": 26
-    },
-    {
-      "name": "mtg_tag_head.weight",
-      "shape": [
-        59,
-        384
-      ],
-      "offset": 707140,
-      "nbytes": 45312
-    },
-    {
-      "name": "mtg_tag_head.bias",
-      "shape": [
-        59
-      ],
-      "offset": 752452,
-      "nbytes": 118
-    },
-    {
-      "name": "genre_head.weight",
-      "shape": [
-        64,
-        384
-      ],
-      "offset": 752570,
-      "nbytes": 49152
-    },
-    {
-      "name": "genre_head.bias",
-      "shape": [
-        64
-      ],
-      "offset": 801722,
-      "nbytes": 128
-    },
-    {
-      "name": "instrument_head.weight",
-      "shape": [
-        32,
-        384
-      ],
-      "offset": 801850,
-      "nbytes": 24576
-    },
-    {
-      "name": "instrument_head.bias",
-      "shape": [
-        32
-      ],
-      "offset": 826426,
-      "nbytes": 64
-    },
-    {
-      "name": "embedding_head.weight",
-      "shape": [
-        64,
-        384
-      ],
-      "offset": 826490,
-      "nbytes": 49152
-    },
-    {
-      "name": "embedding_head.bias",
-      "shape": [
-        64
-      ],
-      "offset": 875642,
-      "nbytes": 128
-    }
-  ],
-  "extra": {
-    "version": "v1_native_rust_fp16",
-    "dual_teacher": true
-  },
-  "version": "v1_native_rust_fp16",
   "channel_slugs": [
     "morning",
     "daytime",
@@ -256,5 +48,27 @@
     "emotional",
     "dance",
     "extreme"
-  ]
+  ],
+  "vocab_file_sha256": "e1a880eb8792c8d3508798fd17b8b949db6453e09aeb9789686ed6e322c8f4c6",
+  "vocab_fingerprint": "a651a20833e5d9211f45bfe6c9c5f40d5acebb37fca7b6b3205b99b6682954eb",
+  "best_val_loss": 0.77763,
+  "channel_temps": [
+    0.8906,
+    0.9175,
+    0.9927,
+    0.7866,
+    0.9077,
+    1.0889,
+    0.9482,
+    0.9204,
+    0.7798,
+    0.9893,
+    0.7827,
+    1.1553,
+    1.042
+  ],
+  "modality_dropout_prob": 0.175,
+  "fallback_kl_temp": 2.0,
+  "tag_logit_hinge_bound": 4.5,
+  "fp16_snapped_stats": true
 }

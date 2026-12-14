@@ -1,0 +1,321 @@
+{
+  "schema_version": "v2_stage1_synonym_hierarchy_final_v1",
+  "description": "Frozen Stage 1 pure acyclic DAG (parent_family -> [canonical_leaf_slugs], zero floats, zero stock-music noise tags) aligned to V2 (59, 64, 32) semantic_tone_vocab.json for Positive-Only Binary Unknown-Masking.",
+  "families": {
+    "relaxation_cluster": [
+      "calm",
+      "relaxing",
+      "mellow",
+      "meditative",
+      "soft",
+      "peaceful",
+      "serene",
+      "tranquil"
+    ],
+    "sadness_melancholy_cluster": [
+      "sad",
+      "melancholic",
+      "ballad",
+      "nostalgic",
+      "bittersweet",
+      "lonely"
+    ],
+    "dark_tension_cluster": [
+      "dark",
+      "heavy",
+      "dramatic",
+      "drama",
+      "epic",
+      "powerful",
+      "intense",
+      "suspense"
+    ],
+    "joy_uplifting_cluster": [
+      "happy",
+      "upbeat",
+      "uplifting",
+      "positive",
+      "inspiring",
+      "hopeful",
+      "fun",
+      "funny",
+      "bright"
+    ],
+    "energy_drive_cluster": [
+      "energetic",
+      "fast",
+      "action",
+      "sport",
+      "party",
+      "groovy",
+      "motivational"
+    ],
+    "romance_warmth_cluster": [
+      "love",
+      "romantic",
+      "warm",
+      "sexy",
+      "emotional",
+      "dream",
+      "melodic"
+    ],
+    "atmospheric_space_cluster": [
+      "space",
+      "soundscape",
+      "deep",
+      "atmospheric",
+      "ethereal",
+      "nature"
+    ],
+    "seasonal_theme_cluster": [
+      "christmas",
+      "holiday",
+      "summer",
+      "travel",
+      "adventure",
+      "children",
+      "retro",
+      "cool",
+      "film"
+    ],
+    "electronic_dance_cluster": [
+      "electronic",
+      "edm",
+      "house",
+      "techno",
+      "trance",
+      "dubstep",
+      "drum_and_bass",
+      "dance",
+      "disco",
+      "garage"
+    ],
+    "downtempo_chill_cluster": [
+      "chillout",
+      "downtempo",
+      "lounge",
+      "trip_hop",
+      "lo_fi",
+      "easy_listening",
+      "acid_jazz"
+    ],
+    "ambient_experimental_cluster": [
+      "ambient",
+      "dark_ambient",
+      "drone",
+      "new_age",
+      "experimental",
+      "avant_garde",
+      "noise",
+      "glitch",
+      "idm",
+      "electroacoustic",
+      "minimalism"
+    ],
+    "rock_alternative_cluster": [
+      "rock",
+      "indie",
+      "indie_rock",
+      "post_rock",
+      "post_punk",
+      "math_rock",
+      "shoegaze",
+      "psychedelic",
+      "punk",
+      "hardcore",
+      "metal",
+      "industrial"
+    ],
+    "hip_hop_urban_cluster": [
+      "hip_hop",
+      "trap",
+      "phonk",
+      "rnb",
+      "soul",
+      "funk"
+    ],
+    "pop_vocal_cluster": [
+      "pop",
+      "synthwave",
+      "synthpop",
+      "kpop",
+      "jpop",
+      "anime"
+    ],
+    "folk_roots_cluster": [
+      "folk",
+      "country",
+      "blues",
+      "singer_songwriter",
+      "americana",
+      "world",
+      "latin",
+      "bossa_nova",
+      "reggae",
+      "ska"
+    ],
+    "classical_cinematic_cluster": [
+      "classical",
+      "cinematic",
+      "soundtrack",
+      "instrumental",
+      "opera"
+    ],
+    "retro_game_cluster": [
+      "chiptune",
+      "game",
+      "cyberpunk",
+      "vaporwave"
+    ],
+    "guitar_family": [
+      "guitar",
+      "electric_guitar",
+      "acoustic_guitar",
+      "classical_guitar"
+    ],
+    "bass_family": [
+      "bass",
+      "acoustic_bass"
+    ],
+    "keyboard_family": [
+      "piano",
+      "electric_piano",
+      "keyboard",
+      "organ",
+      "synthesizer",
+      "accordion"
+    ],
+    "percussion_family": [
+      "drums",
+      "percussion",
+      "drum_machine",
+      "808",
+      "bells",
+      "sampler"
+    ],
+    "strings_family": [
+      "strings",
+      "violin",
+      "viola",
+      "cello",
+      "harp"
+    ],
+    "wind_brass_family": [
+      "brass",
+      "trumpet",
+      "saxophone",
+      "flute"
+    ],
+    "vocal_family": [
+      "vocals",
+      "female_vocals",
+      "male_vocals",
+      "choir"
+    ],
+    "ensemble_family": [
+      "orchestra"
+    ],
+    "japanese_traditional": [
+      "japanese",
+      "flute",
+      "percussion",
+      "strings"
+    ],
+    "dova_healing_calm": [
+      "calm",
+      "gentle",
+      "healing",
+      "modest",
+      "warm",
+      "relaxing"
+    ],
+    "dova_melancholy_nostalgia": [
+      "melancholic",
+      "sad",
+      "nostalgic",
+      "drama",
+      "emotional"
+    ],
+    "dova_bright_daily": [
+      "warm",
+      "fun",
+      "bright",
+      "light",
+      "daily-life",
+      "refreshing",
+      "hope",
+      "lovely"
+    ],
+    "dova_tension_dark": [
+      "dark",
+      "tense",
+      "suspicious",
+      "scary",
+      "malice",
+      "despair",
+      "serious"
+    ],
+    "dova_intense_action": [
+      "fast",
+      "energetic",
+      "action",
+      "powerful",
+      "intense",
+      "strong",
+      "angry"
+    ],
+    "dova_electronic_synth": [
+      "electronic",
+      "synthesizer",
+      "edm",
+      "digital",
+      "cyber"
+    ],
+    "dova_orchestral_sections": [
+      "orchestra",
+      "strings",
+      "brass",
+      "flute",
+      "violin",
+      "cello",
+      "trumpet"
+    ],
+    "acg_vocaloid_anime": [
+      "anime",
+      "jpop",
+      "game",
+      "chiptune"
+    ],
+    "ambient_soundscape_cluster": [
+      "atmospheric"
+    ],
+    "melancholy_sad_cluster": [
+      "nostalgic"
+    ],
+    "dark_tense_cluster": [
+      "horror"
+    ],
+    "playful_fun_cluster": [
+      "comedy"
+    ],
+    "meditative_spiritual_cluster": [
+      "meditative",
+      "spiritual",
+      "calm",
+      "peaceful"
+    ],
+    "experimental_minimal_cluster": [
+      "minimal",
+      "abstract",
+      "experimental",
+      "ambient",
+      "drone"
+    ],
+    "acoustic_organic_cluster": [
+      "acoustic",
+      "folk",
+      "soft",
+      "warm"
+    ]
+  }
+}

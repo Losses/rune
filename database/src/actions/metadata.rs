@@ -1517,6 +1517,7 @@ async fn clean_up_database(
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
+        let mut confirmed_ids: Vec<i32> = Vec::new();
         let result: Result<()> = async {
             let tx = main_db.begin().await?;
             let removal: Result<bool> = async {
@@ -1555,7 +1556,8 @@ async fn clean_up_database(
                 }
 
                 // A file can return while cleanup waits for the database. Confirm
-                // absence before committing. Cancellation stops the next chunk.
+                // absence before committing. Cancellation stops at the next row,
+                // keeping the already-removed prefix.
                 let fsio = fsio.clone();
                 let confirmed_missing_ids: Vec<i32> = task::spawn_blocking(move || {
                     candidates
@@ -1574,7 +1576,11 @@ async fn clean_up_database(
                     return Ok(false);
                 }
 
-                for file_id in confirmed_missing_ids {
+                confirmed_ids = confirmed_missing_ids;
+                for &file_id in &confirmed_ids {
+                    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                        break;
+                    }
                     remove_track(&tx, store, file_id).await?;
                 }
                 Ok(true)
@@ -1589,7 +1595,41 @@ async fn clean_up_database(
                             "Failed to roll back cleanup batch: {rollback_error:#}"
                         )));
                     }
-                    return Err(error);
+                    // One rejected row must not block the rest of the batch:
+                    // retry each confirmed removal in its own transaction and
+                    // report failures per file. Errors before any removal was
+                    // confirmed stay batch-level.
+                    if confirmed_ids.is_empty() {
+                        return Err(error);
+                    }
+                    for &file_id in &confirmed_ids {
+                        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                            break;
+                        }
+                        let row_result: Result<()> = async {
+                            let tx = main_db.begin().await?;
+                            store.lock(&tx).await?;
+                            remove_track(&tx, store, file_id).await?;
+                            tx.commit().await?;
+                            Ok(())
+                        }
+                        .await;
+                        if let Err(row_error) = row_result {
+                            let detail =
+                                format!("Failed to clean up missing file {file_id}: {row_error:#}");
+                            error!("{detail}");
+                            if let Err(log_error) = insert_log(
+                                main_db,
+                                LogLevel::Warning,
+                                "actions::metadata::clean_up_database".to_string(),
+                                detail,
+                            )
+                            .await
+                            {
+                                error!("Failed to log cleanup failure: {log_error:#}");
+                            }
+                        }
+                    }
                 }
             }
             Ok(())

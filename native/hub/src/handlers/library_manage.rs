@@ -25,7 +25,7 @@ use ::database::actions::{
     fingerprint::{compare_fingerprints, compute_file_fingerprints, mark_duplicate_files},
     metadata::scan_audio_library_with_reconcile_callback,
     recommendation::sync_recommendation,
-    semantic_tone::backfill_semantic_tone_from_media_analysis,
+    semantic_tone::analyze_pending_library_semantic_tone,
 };
 
 use crate::{
@@ -614,15 +614,19 @@ impl Signal for AnalyzeAudioLibraryRequest {
                     let semantic_backfill_total = if token.is_cancelled() {
                         0
                     } else {
-                        backfill_semantic_tone_from_media_analysis(
+                        analyze_pending_library_semantic_tone(
+                            Arc::clone(&library.fsio),
                             &library.main_db,
+                            Path::new(&analysis_path),
                             batch_size,
                             report_progress,
                             Some(token.clone()),
                         )
                         .await
                         .map_err(|error| {
-                            log::error!("Semantic tone backfill after analysis failed: {error:#}");
+                            log::error!(
+                                "Semantic tone single-pass analysis after acoustic analysis failed: {error:#}"
+                            );
                             AnalysisFailure::AnalysisFailed
                         })?
                     };
