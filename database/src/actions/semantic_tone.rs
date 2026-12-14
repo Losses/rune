@@ -192,6 +192,239 @@ pub struct SemanticToneFilePrediction {
     pub embedding: Vec<f32>,
 }
 
+/// Full single-pass V4 `285-D` feature extraction output (exact GUI pipeline prior to student inference).
+#[derive(Debug, Clone)]
+pub struct ExtractedSemanticToneV4Features {
+    pub normalized: NormalizedAnalysisResult,
+    pub features_285: [f32; 285],
+    pub bpm: f64,
+    pub bpm_confidence: f64,
+    pub feel_hz: f64,
+    pub key_id: i32,
+    pub duration_sec: f64,
+}
+
+fn slice_pcm_chunk<'a>(
+    chunk: &'a [f32],
+    pos: &mut u64,
+    sr: f64,
+    start_sec: f64,
+    end_sec: Option<f64>,
+) -> (&'a [f32], bool) {
+    let start_idx = (start_sec * sr).round() as u64;
+    let end_idx = end_sec.map(|e| (e * sr).round() as u64);
+    let chunk_start = *pos;
+    let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
+    *pos = chunk_end;
+
+    let done = end_idx.is_some_and(|e| chunk_end >= e);
+    let lo = std::cmp::max(chunk_start, start_idx);
+    let hi = std::cmp::min(chunk_end, end_idx.unwrap_or(u64::MAX));
+    if lo < hi {
+        let rel_lo = (lo - chunk_start) as usize;
+        let rel_hi = (hi - chunk_start) as usize;
+        (&chunk[rel_lo..rel_hi], done)
+    } else {
+        (&[], done)
+    }
+}
+
+/// Decode an audio file once and extract the exact GUI V4 `285-D` feature vector, normalized
+/// 61-D Rune acoustic analysis, tempo (`bpm`, `bpm_confidence`, `feel_hz`), estimated `key_id`,
+/// and analyzed `duration_sec`.
+///
+/// When both `clip_start_sec` and `clip_duration_sec` are `None`, this runs the exact full-track
+/// single-pass decode and DSP pipeline used by [`analyze_audio_and_semantic_tone_single_pass`].
+pub fn extract_semantic_tone_v4_features_single_pass(
+    fsio: &FsIo,
+    audio_path: &Path,
+    window_size: usize,
+    overlap_size: usize,
+    clip_start_sec: Option<f64>,
+    clip_duration_sec: Option<f64>,
+    cancel_token: Option<CancellationToken>,
+) -> Result<Option<ExtractedSemanticToneV4Features>> {
+    if let Some(start) = clip_start_sec {
+        ensure!(
+            start.is_finite() && start >= 0.0,
+            "clip_start_sec must be finite and >= 0.0, got {start}"
+        );
+    }
+    if let Some(dur) = clip_duration_sec {
+        ensure!(
+            dur.is_finite() && dur > 0.0,
+            "clip_duration_sec must be finite and > 0.0, got {dur}"
+        );
+    }
+    if cancel_token
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return Ok(None);
+    }
+
+    let slicing = clip_start_sec.is_some() || clip_duration_sec.is_some();
+    let start_sec = clip_start_sec.unwrap_or(0.0);
+    let end_sec = clip_duration_sec.map(|d| start_sec + d);
+
+    let cancel_flag = AtomicBool::new(false);
+    let mut streaming_analyzer =
+        StreamingAnalyzer::new(window_size, overlap_size, cancel_token.clone())?;
+    let mut front_builder = front::FrontBuilder::new();
+    let mut coarse_mag_owned: Vec<Vec<f32>> = Vec::new();
+    let mut pcm_22k: Vec<f32> = Vec::new();
+    let mut raw_pos: u64 = 0;
+    let mut resampled_pos: u64 = 0;
+    let raw_done = AtomicBool::new(false);
+    let resampled_done = AtomicBool::new(false);
+    let early_stop = AtomicBool::new(false);
+
+    let decode_res = decode::decode_with_raw_and_resampled(
+        fsio,
+        audio_path,
+        &cancel_flag,
+        &mut |sr, raw_mono| {
+            if cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                cancel_flag.store(true, Ordering::Relaxed);
+                return;
+            }
+            if !slicing {
+                streaming_analyzer.push_mono_samples(sr, raw_mono);
+            } else {
+                let (slice, done) =
+                    slice_pcm_chunk(raw_mono, &mut raw_pos, sr as f64, start_sec, end_sec);
+                if !slice.is_empty() {
+                    streaming_analyzer.push_mono_samples(sr, slice);
+                }
+                if done {
+                    raw_done.store(true, Ordering::Relaxed);
+                    if resampled_done.load(Ordering::Relaxed) {
+                        early_stop.store(true, Ordering::Relaxed);
+                        cancel_flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        },
+        &mut |samples_22k| {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            let slice = if !slicing {
+                samples_22k
+            } else {
+                let (s, done) = slice_pcm_chunk(
+                    samples_22k,
+                    &mut resampled_pos,
+                    front::SR as f64,
+                    start_sec,
+                    end_sec,
+                );
+                if done {
+                    resampled_done.store(true, Ordering::Relaxed);
+                    if raw_done.load(Ordering::Relaxed) {
+                        early_stop.store(true, Ordering::Relaxed);
+                        cancel_flag.store(true, Ordering::Relaxed);
+                    }
+                }
+                s
+            };
+            if !slice.is_empty() {
+                pcm_22k.extend_from_slice(slice);
+                front_builder.push_with_coarse(slice, &mut |row| {
+                    coarse_mag_owned.push(row.to_vec());
+                });
+            }
+        },
+    );
+    if let Err(err) = decode_res {
+        let user_cancelled = cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
+        if user_cancelled {
+            return Ok(None);
+        }
+        if err.downcast_ref::<decode::Cancelled>().is_some() {
+            if !early_stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        } else {
+            return Err(err);
+        }
+    }
+
+    let Some(raw_res) = streaming_analyzer.finish()? else {
+        return Ok(None);
+    };
+    let norm_res = normalize_analysis_result(&raw_res);
+    let rune_61 = to_rune_61(&norm_res);
+
+    let f = front_builder.finish_with_coarse(&mut |row| coarse_mag_owned.push(row.to_vec()));
+    let (tempo, odf) = back::tempo_and_onset(&f);
+
+    let v1_inputs = ChartFeatureInputs {
+        bpm: tempo.bpm,
+        bpm_confidence: tempo.confidence,
+        feel_hz: tempo.feel,
+        energy_p: &f.energy_p,
+        energy_h: &f.energy_h,
+        share_low: &f.share_low,
+        share_mid: &f.share_mid,
+        share_high: &f.share_high,
+        loudness_db: &f.loud,
+        centroid_hz: &f.cent,
+        flux: &f.flux,
+        onset_strength: &odf,
+        raw_low: &f.raw_low,
+        raw_mid: &f.raw_mid,
+        raw_high: &f.raw_high,
+        raw_harmonic: &f.raw_harmonic,
+        chroma: &f.chroma,
+        timbre: &f.timbre,
+    };
+
+    let coarse_refs: Vec<&[f32]> = coarse_mag_owned.iter().map(Vec::as_slice).collect();
+    let perc_band_sums = [
+        f.share_low.iter().sum::<f64>(),
+        f.share_mid.iter().sum::<f64>(),
+        f.share_high.iter().sum::<f64>(),
+    ];
+    // True HPSS harmonic sub-band energy sums (low <160 Hz, mid 160..4000 Hz, high >=5000 Hz).
+    let harm_band_sums = [
+        f.harm_low.iter().sum::<f64>(),
+        f.harm_mid.iter().sum::<f64>(),
+        f.harm_high.iter().sum::<f64>(),
+    ];
+    let v2_inputs = ChartFeatureInputsV2 {
+        v1: v1_inputs,
+        pcm_22k: &pcm_22k,
+        coarse_mag: &coarse_refs,
+        perc_band_sums,
+        harm_band_sums,
+    };
+    let v2_out = assemble_semantic_tone_285(&rune_61, &v2_inputs);
+    ensure!(is_finite_285(&v2_out.vector), "Non-finite 285-D vector");
+    let key_id = (v2_out.estimated_key_index as i32)
+        + if v2_out.estimated_mode == "minor" {
+            12
+        } else {
+            0
+        };
+    let duration_sec = pcm_22k.len() as f64 / front::SR as f64;
+
+    Ok(Some(ExtractedSemanticToneV4Features {
+        normalized: norm_res,
+        features_285: v2_out.vector,
+        bpm: tempo.bpm,
+        bpm_confidence: tempo.confidence,
+        feel_hz: tempo.feel,
+        key_id,
+        duration_sec,
+    }))
+}
+
 /// Decode an audio file once and compute both `NormalizedAnalysisResult` (61-D Rune acoustic
 /// analysis) and, when `model` is provided, the full Semantic Tone `285-D` (or `187-D`)
 /// prediction using a single decode pass, reused 4096-pt coarse STFT, and lightweight
@@ -219,6 +452,36 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
         }));
     };
 
+    if model.input_dim != SEMANTIC_TONE_FEATURE_DIM {
+        let Some(extracted) = extract_semantic_tone_v4_features_single_pass(
+            fsio,
+            audio_path,
+            window_size,
+            overlap_size,
+            None,
+            None,
+            cancel_token,
+        )?
+        else {
+            return Ok(None);
+        };
+        let pred = model
+            .predict(&extracted.features_285)
+            .map_err(|e| anyhow::anyhow!("semantic-tone predict failed: {e}"))?;
+        let prediction = prediction_from_student(
+            pred,
+            vocab,
+            extracted.bpm,
+            extracted.bpm_confidence,
+            extracted.feel_hz,
+            extracted.key_id,
+        );
+        return Ok(Some(SinglePassAnalysisOutput {
+            normalized: extracted.normalized,
+            semantic_tone: Some((model.sha256.clone(), prediction)),
+        }));
+    }
+
     if cancel_token
         .as_ref()
         .is_some_and(CancellationToken::is_cancelled)
@@ -226,13 +489,11 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
         return Ok(None);
     }
 
+    // 187-D short-circuit: skip 285-D-only coarse STFT, modulation, contrast & Tonnetz work.
     let cancel_flag = AtomicBool::new(false);
     let mut streaming_analyzer =
         StreamingAnalyzer::new(window_size, overlap_size, cancel_token.clone())?;
     let mut front_builder = front::FrontBuilder::new();
-    let need_v2 = model.input_dim != SEMANTIC_TONE_FEATURE_DIM;
-    let mut coarse_mag_owned: Vec<Vec<f32>> = Vec::new();
-    let mut pcm_22k: Vec<f32> = Vec::new();
 
     let decode_res = decode::decode_with_raw_and_resampled(
         fsio,
@@ -252,14 +513,7 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
             }
-            if need_v2 {
-                pcm_22k.extend_from_slice(samples_22k);
-                front_builder.push_with_coarse(samples_22k, &mut |row| {
-                    coarse_mag_owned.push(row.to_vec());
-                });
-            } else {
-                front_builder.push(samples_22k);
-            }
+            front_builder.push(samples_22k);
         },
     );
     if let Err(err) = decode_res {
@@ -279,11 +533,7 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
     let norm_res = normalize_analysis_result(&raw_res);
     let rune_61 = to_rune_61(&norm_res);
 
-    let f = if need_v2 {
-        front_builder.finish_with_coarse(&mut |row| coarse_mag_owned.push(row.to_vec()))
-    } else {
-        front_builder.finish()
-    };
+    let f = front_builder.finish();
     let (tempo, odf) = back::tempo_and_onset(&f);
 
     let v1_inputs = ChartFeatureInputs {
@@ -307,51 +557,15 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
         timbre: &f.timbre,
     };
 
-    let (pred, key_id) = if !need_v2 {
-        // 187-D short-circuit: skip 285-D-only coarse STFT, modulation, contrast & Tonnetz work.
-        let vec_187 = assemble_semantic_tone_187(&rune_61, &v1_inputs);
-        ensure!(is_finite_187(&vec_187), "Non-finite 187-D vector");
-        let pred = model
-            .predict(&vec_187)
-            .map_err(|e| anyhow::anyhow!("semantic-tone 187-D predict failed: {e}"))?;
-        let mut chroma = [0.0f32; 12];
-        chroma.copy_from_slice(&rune_61[10..22]);
-        let (key_idx, mode) = estimate_key_from_chroma(&chroma);
-        let key_id = (key_idx as i32) + if mode == "minor" { 12 } else { 0 };
-        (pred, key_id)
-    } else {
-        let coarse_refs: Vec<&[f32]> = coarse_mag_owned.iter().map(Vec::as_slice).collect();
-        let perc_band_sums = [
-            f.share_low.iter().sum::<f64>(),
-            f.share_mid.iter().sum::<f64>(),
-            f.share_high.iter().sum::<f64>(),
-        ];
-        // True HPSS harmonic sub-band energy sums (low <160 Hz, mid 160..4000 Hz, high >=5000 Hz).
-        let harm_band_sums = [
-            f.harm_low.iter().sum::<f64>(),
-            f.harm_mid.iter().sum::<f64>(),
-            f.harm_high.iter().sum::<f64>(),
-        ];
-        let v2_inputs = ChartFeatureInputsV2 {
-            v1: v1_inputs,
-            pcm_22k: &pcm_22k,
-            coarse_mag: &coarse_refs,
-            perc_band_sums,
-            harm_band_sums,
-        };
-        let v2_out = assemble_semantic_tone_285(&rune_61, &v2_inputs);
-        ensure!(is_finite_285(&v2_out.vector), "Non-finite 285-D vector");
-        let pred = model
-            .predict(&v2_out.vector)
-            .map_err(|e| anyhow::anyhow!("semantic-tone predict failed: {e}"))?;
-        let key_id = (v2_out.estimated_key_index as i32)
-            + if v2_out.estimated_mode == "minor" {
-                12
-            } else {
-                0
-            };
-        (pred, key_id)
-    };
+    let vec_187 = assemble_semantic_tone_187(&rune_61, &v1_inputs);
+    ensure!(is_finite_187(&vec_187), "Non-finite 187-D vector");
+    let pred = model
+        .predict(&vec_187)
+        .map_err(|e| anyhow::anyhow!("semantic-tone 187-D predict failed: {e}"))?;
+    let mut chroma = [0.0f32; 12];
+    chroma.copy_from_slice(&rune_61[10..22]);
+    let (key_idx, mode) = estimate_key_from_chroma(&chroma);
+    let key_id = (key_idx as i32) + if mode == "minor" { 12 } else { 0 };
 
     let prediction =
         prediction_from_student(pred, vocab, tempo.bpm, tempo.confidence, tempo.feel, key_id);

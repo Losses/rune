@@ -763,3 +763,115 @@ async fn gui_single_pass_285d_writes_real_bpm_and_matches_mix_studio_bpm_filter(
 
     Ok(())
 }
+
+#[test]
+fn v4_batch_feature_extractor_matches_gui_single_pass_bit_for_bit() -> Result<()> {
+    use database::actions::semantic_tone::{
+        analyze_file_semantic_tone_with_vocab, extract_semantic_tone_v4_features_single_pass,
+    };
+    use fsio::FsIo;
+    use semantic_tone::{SEMANTIC_TONE_CHANNELS, default_vocab, is_finite_285};
+
+    let tmp = tempfile::tempdir()?;
+    let wav_path = tmp.path().join("parity_120bpm.wav");
+    let samples = synthetic_beat_signal(22_050, 12.0, 120.0);
+    write_wav_pcm16_mono(&wav_path, 22_050, &samples)?;
+
+    let fsio = FsIo::new();
+    let extracted = extract_semantic_tone_v4_features_single_pass(
+        &fsio, &wav_path, 1024, 512, None, None, None,
+    )?
+    .expect("full-track V4 feature extraction must succeed");
+
+    assert!(is_finite_285(&extracted.features_285));
+    assert!(
+        extracted.features_285.iter().any(|&v| v.abs() > 1e-6),
+        "extracted 285-D vector must be non-trivial"
+    );
+    assert!(
+        (extracted.duration_sec - 12.0).abs() < 0.1,
+        "expected ~12.0s duration, got {}",
+        extracted.duration_sec
+    );
+    assert!(
+        extracted.bpm > 100.0 && extracted.bpm < 140.0,
+        "expected detected BPM near 120, got {}",
+        extracted.bpm
+    );
+
+    // Verify optional clip slicing produces the requested clip duration and finite 285-D features.
+    let clipped = extract_semantic_tone_v4_features_single_pass(
+        &fsio,
+        &wav_path,
+        1024,
+        512,
+        Some(2.0),
+        Some(5.0),
+        None,
+    )?
+    .expect("clipped V4 feature extraction must succeed");
+    assert!(is_finite_285(&clipped.features_285));
+    assert!(
+        (clipped.duration_sec - 5.0).abs() < 0.25,
+        "expected ~5.0s clipped duration, got {}",
+        clipped.duration_sec
+    );
+
+    // When the embedded 285-D student model is materialized, verify bit-for-bit parity with
+    // GUI `analyze_file_semantic_tone_with_vocab`.
+    if let Ok(model) = default_model() {
+        let vocab = default_vocab();
+        let gui_pred = analyze_file_semantic_tone_with_vocab(&fsio, &wav_path, model, vocab)?;
+        let direct_pred = model
+            .predict(&extracted.features_285)
+            .map_err(|e| anyhow::anyhow!("direct predict failed: {e}"))?;
+
+        assert_eq!(extracted.bpm, gui_pred.bpm);
+        assert_eq!(extracted.bpm_confidence, gui_pred.bpm_confidence);
+        assert_eq!(extracted.feel_hz, gui_pred.feel_hz);
+        assert_eq!(extracted.key_id, gui_pred.key_id);
+
+        assert_eq!(direct_pred.embedding.len(), gui_pred.embedding.len());
+        let max_emb_diff = direct_pred
+            .embedding
+            .iter()
+            .zip(&gui_pred.embedding)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_emb_diff < 1e-6,
+            "embedding parity diff {max_emb_diff} >= 1e-6"
+        );
+
+        let tone_names = [
+            "valence",
+            "arousal",
+            "energy",
+            "danceability",
+            "acousticness",
+            "instrumentalness",
+        ];
+        for (name, &val) in tone_names.iter().zip(&direct_pred.tones) {
+            let gui_val = gui_pred.tones[*name] as f32;
+            assert!(
+                (val - gui_val).abs() < 1e-6,
+                "tone {name} parity diff {} >= 1e-6",
+                (val - gui_val).abs()
+            );
+        }
+        for (spec, &prob) in SEMANTIC_TONE_CHANNELS
+            .iter()
+            .zip(&direct_pred.channel_probs)
+        {
+            let gui_prob = gui_pred.channels[spec.slug] as f32;
+            assert!(
+                (prob - gui_prob).abs() < 1e-6,
+                "channel {} parity diff {} >= 1e-6",
+                spec.slug,
+                (prob - gui_prob).abs()
+            );
+        }
+    }
+
+    Ok(())
+}
