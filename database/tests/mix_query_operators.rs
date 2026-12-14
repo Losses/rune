@@ -481,8 +481,6 @@ fn flat_semantic_operators_parse_and_reject_invalid_inputs() {
         QueryOperator::PipeStation("midnight".into())
     );
     assert!(QueryOperator::parse("pipe::station", "invalid_channel").is_err());
-    assert!(QueryOperator::parse("pipe::semantic_dsl", "CHANNEL(\"night\")").is_err());
-    assert!(QueryOperator::parse("pipe::semantic_tone", "night").is_err());
 
     assert_eq!(
         QueryOperator::parse("filter::tag.mood.not", "melancholic").unwrap(),
@@ -652,17 +650,14 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
     .collect();
     assert_eq!(energetic_ranked, vec![5]);
 
-    // LEGACY_V1_TAG_ALIASES deterministic resolution in Mix Studio queries:
-    // mood:movie -> mood:film, mood:ambiental -> genre:ambient, mood:game -> genre:game,
-    // genre:hip-hop -> genre:hip_hop; drama does NOT alias to dramatic; deleted stock tags return empty.
+    // Generic slug normalization in Mix Studio tag queries (hyphens, spaces, case):
     for (op, param, expected) in [
-        ("filter::tag.mood", "movie", vec![5]),
-        ("filter::tag", "movie", vec![5]),
-        ("filter::tag.mood", "ambiental", vec![5]),
-        ("filter::tag.mood", "game", vec![5]),
         ("filter::tag.genre", "hip-hop", vec![5]),
-        ("filter::tag.mood", "drama", vec![]),
-        ("filter::tag.mood", "corporate", vec![]),
+        ("filter::tag.genre", "Hip Hop", vec![5]),
+        ("filter::tag", "HIP - HOP", vec![5]),
+        ("filter::tag.genre", "lo-fi", vec![1, 3]),
+        ("filter::tag.genre", "Lo Fi", vec![1, 3]),
+        ("filter::tag.mood", "FILM", vec![5]),
     ] {
         let ids: Vec<i32> = query_mix_media_files(
             &db,
@@ -676,7 +671,10 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
         .into_iter()
         .map(|f| f.id)
         .collect();
-        assert_eq!(ids, expected, "alias check failed for {op}={param}");
+        assert_eq!(
+            ids, expected,
+            "tag slug normalization check failed for {op}={param}"
+        );
     }
 
     // Tag inclusion & .not exclusion (1.0 - score):
@@ -837,37 +835,6 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
             validate_queries(&query).is_err(),
             "expected downloads::validate_queries mutual exclusion for {}",
             semantic_clause.0
-        );
-    }
-
-    // Legacy PR #1062 operators are no longer accepted and must fail as UnknownOperator / InvalidInput.
-    for (operator, parameter) in [
-        ("pipe::semantic_tone", "night"),
-        ("pipe::semantic_tone", "night,0.2"),
-        ("filter::tone", "bpm:80..115"),
-    ] {
-        assert_eq!(
-            QueryOperator::parse(operator, parameter),
-            Err(QueryParseError::UnknownOperator(UnknownOperator(
-                operator.into()
-            )))
-        );
-        let error = query_mix_media_files(
-            &db,
-            &recommend_db,
-            vec![(operator.into(), parameter.into())],
-            0,
-            10,
-            &[],
-        )
-        .await
-        .unwrap_err();
-        let expected_detail = UnknownOperator(operator.into()).to_string();
-        assert!(
-            error.downcast_ref::<ExpectedError>().is_some_and(|err| {
-                matches!(err, ExpectedError::InvalidInput { detail } if detail == &expected_detail)
-            }),
-            "expected ExpectedError::InvalidInput({expected_detail:?}) for ({operator}, {parameter}), got {error:#}"
         );
     }
 

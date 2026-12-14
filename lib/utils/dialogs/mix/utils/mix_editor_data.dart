@@ -287,13 +287,6 @@ MixEditorData queryToMixEditorDataSync(
           recommendation = 'station:$slug';
         }
         break;
-      case 'pipe::semantic_tone':
-        // Read-only compatibility fallback for legacy semantic station clauses.
-        final slug = param.split(',').first.trim().toLowerCase();
-        if (slug.isNotEmpty) {
-          recommendation = 'station:$slug';
-        }
-        break;
       case 'filter::tag.mood':
         final term = param.trim().toLowerCase();
         if (term.isNotEmpty) {
@@ -315,19 +308,9 @@ MixEditorData queryToMixEditorDataSync(
         }
         break;
       case 'filter::tag':
-        final raw = param.split(',').first.trim().toLowerCase();
-        if (raw.isNotEmpty) {
-          final colonIdx = raw.indexOf(':');
-          if (colonIdx > 0) {
-            final kind = raw.substring(0, colonIdx);
-            final term = raw.substring(colonIdx + 1).trim();
-            if ((kind == 'mood' || kind == 'genre' || kind == 'instrument') &&
-                term.isNotEmpty) {
-              semanticTags.add(SemanticTagSelection(kind: kind, term: term));
-              break;
-            }
-          }
-          semanticTags.add(SemanticTagSelection(term: raw));
+        final term = param.trim().toLowerCase();
+        if (term.isNotEmpty) {
+          semanticTags.add(SemanticTagSelection(term: term));
         }
         break;
       case 'filter::tone.energy.min':

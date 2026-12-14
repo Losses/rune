@@ -33,7 +33,6 @@ from .schema import (
 from .taxonomy import (
     CONCENTRATION_MARGIN_DELTA,
     HARD_MERGE_CENTERED_COS_THRESHOLD,
-    LEGACY_V1_TAG_ALIASES,
     MIN_ACOUSTIC_GATE_N,
     STOCK_MUSIC_NOISE_TAGS,
     BucketStats,
@@ -96,7 +95,6 @@ __all__ = [
     "verify_disjoint_splits",
     "CONCENTRATION_MARGIN_DELTA",
     "HARD_MERGE_CENTERED_COS_THRESHOLD",
-    "LEGACY_V1_TAG_ALIASES",
     "MIN_ACOUSTIC_GATE_N",
     "STOCK_MUSIC_NOISE_TAGS",
     "BucketStats",

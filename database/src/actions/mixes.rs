@@ -1223,14 +1223,14 @@ fn default_station_threshold(slug: &str) -> Option<f64> {
         .map(|spec| spec.threshold)
 }
 
-fn record_tag_score_direct(
+fn record_tag_score(
     rec: &super::semantic_tone::LoadedSemanticToneRecord,
     term: &str,
     kind: Option<TagKind>,
 ) -> f64 {
-    let lower = term.to_lowercase();
+    let slug = semantic_tone::normalize_tag_slug(term);
     if let Some(k) = kind {
-        let qualified = format!("{}:{lower}", k.syntax());
+        let qualified = format!("{}:{slug}", k.syntax());
         return rec
             .tags
             .get(&qualified)
@@ -1238,32 +1238,12 @@ fn record_tag_score_direct(
             .unwrap_or(0.0)
             .clamp(0.0, 1.0);
     }
-    let mut best = rec.tags.get(&lower).copied().unwrap_or(0.0);
+    let mut best = rec.tags.get(&slug).copied().unwrap_or(0.0);
     for k in TagKind::ALL {
-        let qualified = format!("{}:{lower}", k.syntax());
+        let qualified = format!("{}:{slug}", k.syntax());
         if let Some(&v) = rec.tags.get(&qualified) {
             best = best.max(v);
         }
-    }
-    best.clamp(0.0, 1.0)
-}
-
-fn record_tag_score(
-    rec: &super::semantic_tone::LoadedSemanticToneRecord,
-    term: &str,
-    kind: Option<TagKind>,
-) -> f64 {
-    let mut best = record_tag_score_direct(rec, term, kind);
-    if let Some((alias_kind, alias_term)) =
-        semantic_tone::resolve_legacy_tag_alias(term, kind.map(TagKind::syntax))
-    {
-        let mapped_kind = alias_kind.and_then(|k| match k {
-            "mood" => Some(TagKind::Mood),
-            "genre" => Some(TagKind::Genre),
-            "instrument" => Some(TagKind::Instrument),
-            _ => None,
-        });
-        best = best.max(record_tag_score_direct(rec, alias_term, mapped_kind));
     }
     best.clamp(0.0, 1.0)
 }

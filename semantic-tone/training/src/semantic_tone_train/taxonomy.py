@@ -47,14 +47,6 @@ EXPECTED_VOCAB_SLOTS: dict[str, int] = {
     "instruments_32": 32,
 }
 
-LEGACY_V1_TAG_ALIASES: dict[str, str] = {
-    "movie": "film",
-    "mood:movie": "mood:film",
-    "ambiental": "ambient",
-    "mood:ambiental": "genre:ambient",
-    "mood:game": "genre:game",
-}
-
 
 def raw_spherical_concentration(unit_vectors: np.ndarray) -> float:
     """Compute von Mises-Fisher resultant length R = ||mean(e_i)||_2 on UNCENTERED unit vectors."""
