@@ -287,7 +287,7 @@ fn load_resumable_meta(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(rec) = serde_json::from_str::<OutputMetaRow>(trimmed) else {
+        let Ok(mut rec) = serde_json::from_str::<OutputMetaRow>(trimmed) else {
             continue;
         };
         if rec.status != "ok" {
@@ -305,6 +305,7 @@ fn load_resumable_meta(
         {
             match read_row_bytes(&mut features_file, rec.row_index) {
                 Ok(buf) if sha256_hex(&buf) == expected_sha => {
+                    rec.track_id = inp.track_id.clone();
                     completed.insert(rec.row_index, rec);
                 }
                 _ => {
@@ -890,6 +891,68 @@ mod tests {
             !resumed.contains_key(&2),
             "row 2 without feature_sha256 must be re-extracted"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_resumable_meta_refreshes_track_id_when_manifest_changes() {
+        let dir = temp_test_dir("resume_track_id");
+        let feat_path = dir.join("features_285.f32");
+        let meta_path = dir.join("features_meta.jsonl");
+
+        let rows = vec![InputRow {
+            row_index: 0,
+            track_id: "track_B".to_owned(),
+            audio_path: "same_audio.flac".to_owned(),
+            clip_start_sec: Some(5.0),
+            clip_duration_sec: Some(30.0),
+        }];
+
+        let vec0 = [0.42f32; FEATURE_DIM];
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&feat_path)
+            .expect("create features file");
+        write_row_f32_le(&mut f, 0, &vec0).expect("write row 0");
+        f.flush().expect("flush");
+        drop(f);
+
+        let sha0 = sha256_hex(&encode_row_f32_le(&vec0));
+        let stale_rec = OutputMetaRow {
+            row_index: 0,
+            track_id: "track_A".to_owned(),
+            audio_path: "same_audio.flac".to_owned(),
+            status: "ok".to_owned(),
+            error: None,
+            bpm: Some(128.0),
+            bpm_confidence: Some(0.95),
+            feel_hz: Some(2.13),
+            key_id: Some(3),
+            duration: Some(30.0),
+            clip_start_sec: Some(5.0),
+            clip_duration_sec: Some(30.0),
+            feature_sha256: Some(sha0.clone()),
+        };
+        let meta_line = format!(
+            "{}\n",
+            serde_json::to_string(&stale_rec).expect("serialize")
+        );
+        fs::write(&meta_path, meta_line).expect("write meta");
+
+        let resumed = load_resumable_meta(&meta_path, &feat_path, &rows).expect("load resumable");
+        let row = resumed
+            .get(&0)
+            .expect("matching audio path/clip/feature bytes should resume");
+        assert_eq!(
+            row.track_id, "track_B",
+            "resumed metadata must refresh track_id from the current manifest row"
+        );
+        assert_eq!(row.feature_sha256.as_deref(), Some(sha0.as_str()));
+        assert_eq!(row.bpm, Some(128.0));
 
         let _ = fs::remove_dir_all(&dir);
     }
