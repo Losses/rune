@@ -3795,21 +3795,19 @@ mod local_open_failure_tests {
     }
 
     #[test]
-    fn only_an_unavailable_document_root_prompts_to_reselect_the_folder() {
+    fn document_provider_errors_prompt_to_reselect_the_folder() {
         use fsio::FileIoError;
-        let error = Error::new(FileIoError::DocumentRootUnavailable("grant revoked".into()))
-            .context("Could not open library");
-        assert_eq!(
-            local_open_failure(&error),
-            OpenLibraryFailureKind::DocumentFolderUnavailable
-        );
         for error in [
+            FileIoError::DocumentRootUnavailable("grant revoked".into()),
             FileIoError::Saf("file unavailable".into()),
             FileIoError::DocumentListingIncomplete("listing unavailable".into()),
             FileIoError::DocumentRuntime("JNI unavailable".into()),
         ] {
             let error = Error::new(error).context("Could not open library");
-            assert_eq!(local_open_failure(&error), OpenLibraryFailureKind::Storage);
+            assert_eq!(
+                local_open_failure(&error),
+                OpenLibraryFailureKind::DocumentFolderUnavailable
+            );
         }
     }
 }
