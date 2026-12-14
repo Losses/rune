@@ -315,4 +315,74 @@ mod tests {
         assert_eq!(custom.instrument_index("vocals"), Some(2));
         assert_eq!(custom.instrument_index("nonexistent"), None);
     }
+
+    fn extract_dart_string_list(dart: &str, const_name: &str) -> Option<Vec<String>> {
+        let needle = format!("const List<String> {const_name} = [");
+        let start = dart.find(&needle)? + needle.len();
+        let rest = &dart[start..];
+        let end = rest.find("];")?;
+        let body = &rest[..end];
+        let mut out = Vec::new();
+        let mut rest_slice = body;
+        while let Some(open) = rest_slice.find('\'') {
+            let after_open = &rest_slice[open + 1..];
+            let close = after_open.find('\'')?;
+            out.push(after_open[..close].to_owned());
+            rest_slice = &after_open[close + 1..];
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn rust_and_flutter_semantic_tag_vocab_are_1_to_1_aligned() {
+        let dart_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("lib")
+            .join("utils")
+            .join("dialogs")
+            .join("mix")
+            .join("config")
+            .join("semantic_tag_vocab.dart");
+        if !dart_path.is_file() {
+            return;
+        }
+        let dart_src =
+            fs::read_to_string(&dart_path).expect("read Flutter semantic_tag_vocab.dart");
+
+        let dart_moods = extract_dart_string_list(&dart_src, "kSemanticMoodTags")
+            .expect("parse kSemanticMoodTags from semantic_tag_vocab.dart");
+        let dart_genres = extract_dart_string_list(&dart_src, "kSemanticGenreTags")
+            .expect("parse kSemanticGenreTags from semantic_tag_vocab.dart");
+        let dart_instruments = extract_dart_string_list(&dart_src, "kSemanticInstrumentTags")
+            .expect("parse kSemanticInstrumentTags from semantic_tag_vocab.dart");
+
+        let v = default_vocab();
+        assert_eq!(
+            dart_moods.len(),
+            59,
+            "Flutter kSemanticMoodTags must contain exactly 59 moods"
+        );
+        assert_eq!(
+            dart_genres.len(),
+            64,
+            "Flutter kSemanticGenreTags must contain exactly 64 genres"
+        );
+        assert_eq!(
+            dart_instruments.len(),
+            32,
+            "Flutter kSemanticInstrumentTags must contain exactly 32 instruments"
+        );
+        assert_eq!(
+            dart_moods, v.moods,
+            "Flutter kSemanticMoodTags must match Rust semantic_tone_vocab.json mtg_59 1:1"
+        );
+        assert_eq!(
+            dart_genres, v.genres,
+            "Flutter kSemanticGenreTags must match Rust semantic_tone_vocab.json genres_64 1:1"
+        );
+        assert_eq!(
+            dart_instruments, v.instruments,
+            "Flutter kSemanticInstrumentTags must match Rust semantic_tone_vocab.json instruments_32 1:1"
+        );
+    }
 }

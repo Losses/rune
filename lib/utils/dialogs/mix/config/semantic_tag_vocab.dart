@@ -2,8 +2,9 @@ import '../../../../bindings/bindings.dart';
 import '../../../../l10n/app_localizations.dart';
 import '../utils/mix_editor_data.dart';
 
-/// Stock-music MTG tags hidden from default suggestions unless explicitly
-/// searched for or already present in the mix.
+/// Legacy V1 stock-music MTG tags hidden from default suggestions if still
+/// present in an un-reanalyzed library's tag frequencies, unless explicitly
+/// searched for or already selected in a mix.
 const Set<String> kHiddenNoisySemanticTags = {
   'corporate',
   'advertising',
@@ -15,9 +16,6 @@ const Set<String> kHiddenNoisySemanticTags = {
 
 const List<String> kSemanticMoodTags = [
   'film',
-  'ambiental',
-  'movie',
-  'game',
   'mellow',
   'relaxing',
   'emotional',
@@ -46,15 +44,12 @@ const List<String> kSemanticMoodTags = [
   'summer',
   'party',
   'sexy',
-  'corporate',
   'drama',
   'dramatic',
   'soft',
   'soundscape',
   'children',
   'positive',
-  'documentary',
-  'background',
   'powerful',
   'motivational',
   'action',
@@ -64,15 +59,21 @@ const List<String> kSemanticMoodTags = [
   'sport',
   'cool',
   'nature',
-  'trailer',
   'hopeful',
-  'advertising',
   'travel',
   'retro',
   'warm',
-  'commercial',
   'fast',
   'holiday',
+  'atmospheric',
+  'peaceful',
+  'acoustic',
+  'minimal',
+  'abstract',
+  'horror',
+  'comedy',
+  'spiritual',
+  'nostalgic',
 ];
 
 const List<String> kSemanticGenreTags = [
@@ -229,6 +230,11 @@ List<SemanticTagSelection> buildSemanticTagSuggestions({
     final term = freq.term.trim().toLowerCase();
     if (kind.isEmpty || term.isEmpty) continue;
     final tag = SemanticTagSelection(kind: kind, term: term);
+    if (seenKeys.add(tag.key)) {
+      allCandidates.add(tag);
+    }
+  }
+  for (final tag in selectedTags) {
     if (seenKeys.add(tag.key)) {
       allCandidates.add(tag);
     }
