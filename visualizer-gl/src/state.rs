@@ -78,6 +78,9 @@ pub fn increment_active_renderers() -> usize {
 }
 
 /// Decrement the count of active native GL renderer instances (saturating at 0).
+// fetch_update is renamed to try_update on newer stable (CI), but the pinned
+// devshell toolchain predates try_update; allow the deprecation until they align.
+#[allow(deprecated)]
 pub fn decrement_active_renderers() -> usize {
     ACTIVE_RENDERER_COUNT
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
