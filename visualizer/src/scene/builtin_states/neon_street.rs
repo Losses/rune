@@ -1151,13 +1151,13 @@ mod tests {
         let row0 = last_state[18];
         let expected_m0_base = ((row0 - 2.0) * super::UNIT - 2.1).div_euclid(2.0 * super::UNIT);
         assert_eq!(last_state[19], expected_m0_base);
-        for chunk in last_state[1748..2132].chunks_exact(4) {
+        for chunk in last_state[1748..2132].as_chunks::<4>().0 {
             assert!(chunk[3] >= super::HALF, "wall_x must be >= HALF");
         }
-        for chunk in last_state[2132..2516].chunks_exact(4) {
+        for chunk in last_state[2132..2516].as_chunks::<4>().0 {
             assert_eq!(chunk[3], 0.0, "light_sign_col padding must be 0.0");
         }
-        for chunk in last_state[2900..3012].chunks_exact(4) {
+        for chunk in last_state[2900..3012].as_chunks::<4>().0 {
             assert!(
                 chunk[3] == -1.0 || chunk[3] >= 5.2,
                 "light_string w must be -1.0 or y_base >= 5.2, got {}",

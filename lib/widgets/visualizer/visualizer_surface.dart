@@ -193,7 +193,7 @@ class VisualizerProblemCoordinator {
   }
 }
 
-/// The visualizer surface: renders all 8 GPU scenes via the native
+/// The visualizer surface: renders all 9 GPU scenes via the native
 /// `visualizer-gl` (`RuneGlTextureView`) backend by default across Linux,
 /// Windows, macOS, and Android, and renders the 3 CPU pixel-art scenes
 /// (`aquarium`, `city_craft`, `endless_subway`) via [PixelSurfaceRenderer].

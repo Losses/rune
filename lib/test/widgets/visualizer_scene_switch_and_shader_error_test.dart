@@ -86,13 +86,14 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('SceneRegistry backend routing', () {
-    test('routes all 8 GPU scenes to nativeGl by default', () {
+    test('routes all 9 GPU scenes to nativeGl by default', () {
       const gpuScenes = [
         SceneRegistry.armillary,
         SceneRegistry.bellamy,
         SceneRegistry.crtWall,
         SceneRegistry.emojiTunnel,
         SceneRegistry.growth,
+        SceneRegistry.meadow,
         SceneRegistry.neonStreet,
         SceneRegistry.paperclip,
         SceneRegistry.toriiSea,
@@ -120,7 +121,7 @@ void main() {
         expect(spec.rendersAtPhysicalSize, isTrue, reason: spec.id);
         expect(resolveNativeGlSceneId(spec.id), isNull, reason: spec.id);
       }
-      expect(SceneRegistry.all.length, 11);
+      expect(SceneRegistry.all.length, 12);
     });
   });
 

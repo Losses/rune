@@ -6639,7 +6639,8 @@ mod tests {
 
         let level = Level::new();
         let mat_v = [mat::WALL, 1, 0, 0];
-        let cases: &[(&str, [f32; 3], [f32; 3], [f32; 3])] = &[
+        type FaceCase = (&'static str, [f32; 3], [f32; 3], [f32; 3]);
+        let cases: &[FaceCase] = &[
             (
                 "+X exact",
                 [-1.0, 0.0, 0.0],

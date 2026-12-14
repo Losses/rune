@@ -1,9 +1,9 @@
 import '../scene_spec.dart';
 
-/// Declarative catalogue of all 11 built-in visualizer scenes matching the Rust
+/// Declarative catalogue of all 12 built-in visualizer scenes matching the Rust
 /// `visualizer` crate preset names.
 ///
-/// The 8 GPU scenes render via the native `visualizer-gl` backend
+/// The 9 GPU scenes render via the native `visualizer-gl` backend
 /// (`RuneGlTextureView`), while the 3 CPU pixel-art scenes (`aquarium`,
 /// `city_craft`, `endless_subway`) render via `pixel_surface_post.frag`.
 class SceneRegistry {
