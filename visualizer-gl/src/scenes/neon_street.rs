@@ -15,13 +15,29 @@
 use anyhow::Result;
 use visualizer::DeviceTier;
 
-use crate::fbo::TextureSampling;
+use crate::fbo::{TextureFormat, TextureSampling};
 use crate::renderer::{RenderDestination, ScenePassContext};
 use crate::scenes::{bind_scene_uniforms, pass_size};
 
 const TRAIL_KEY: &str = "neon_street:trail";
+/// `rvReadParam(33.0)` (`blurP`) in `neon_street_compose.frag`.
+const PARAM_BLUR_P: usize = 33;
+/// `rvReadParam(45.0)` (`inkP`) in `neon_street_compose.frag`.
+const PARAM_INK_P: usize = 45;
+
+#[cfg(test)]
 const SINGLE_DRAW_BUFFER: [u32; 1] = [glow::COLOR_ATTACHMENT0];
+#[cfg(test)]
 const MRT_DRAW_BUFFERS: [u32; 2] = [glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1];
+
+/// Returns `true` when `neon_street_compose.frag` is a pure identity pass
+/// (`inkP <= 0.0` and `blurP <= 0.0`) so Pass 4 can be skipped and `street_tex`
+/// bound directly to `uTrail` in `neon_street_grade.frag`.
+pub(crate) fn can_bypass_compose(u_frame: &[f32]) -> bool {
+    let ink_p = u_frame.get(PARAM_INK_P).copied().unwrap_or(0.0);
+    let blur_p = u_frame.get(PARAM_BLUR_P).copied().unwrap_or(0.0);
+    ink_p <= 0.0 && blur_p <= 0.0
+}
 
 /// Static pass descriptor verified by unit tests against the runtime pass graph.
 #[cfg(test)]
@@ -112,7 +128,7 @@ pub(crate) fn render(
 
             // Pass 1: neon_street_street_t0.frag -> street (0.75x)
             ops.bind_framebuffer(Some(street_fbo));
-            ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
+            ops.invalidate_current_fbo(1);
             ops.viewport(street_w, street_h);
             ops.use_program(prog_street);
             bind_scene_uniforms(
@@ -133,7 +149,7 @@ pub(crate) fn render(
 
             // Pass 2: neon_street_grade.frag -> out (0.75x, reads uStreet on T0)
             ops.bind_framebuffer(Some(out_fbo));
-            ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
+            ops.invalidate_current_fbo(1);
             ops.viewport(street_w, street_h);
             ops.use_program(prog_grade);
             bind_scene_uniforms(
@@ -149,6 +165,8 @@ pub(crate) fn render(
             ops.bind_sampler_2d(prog_grade, "uTrail", 0, handles.fallback_tex);
             ops.bind_sampler_2d(prog_grade, "uStreet", 1, street_tex);
             ops.draw_fullscreen_triangle(handles.vao);
+
+            ops.invalidate_fbo(street_fbo, 1);
         }
 
         return ctx.finish_hdr_post(
@@ -165,13 +183,15 @@ pub(crate) fn render(
         );
     }
 
+    let bypass_compose = can_bypass_compose(&ctx.packed_frame().u_frame);
+
     let prog_ground = ctx.get_or_compile_program("neon_street_ground.frag")?;
     let prog_arch = ctx.get_or_compile_program("neon_street_arch.frag")?;
-    let prog_compose = ctx.get_or_compile_program("neon_street_compose.frag")?;
 
     let (ground_fbo, ground_tex) =
         ctx.ensure_target("neon_street:street_ground", street_w, street_h)?;
-    // Attachment 0: HDR arch color (LINEAR). Attachment 1: 24-bit packed archHit.t (NEAREST).
+    // Attachment 0: HDR arch color (RGBA8, LINEAR).
+    // Attachment 1: 24-bit packed archHit.t (RGBA8, NEAREST).
     let (arch_fbo, arch_tex, arch_depth_tex) = ctx.ensure_mrt_target(
         "neon_street:street_arch_mrt",
         street_w,
@@ -179,20 +199,33 @@ pub(crate) fn render(
         TextureSampling::linear_clamp(),
         TextureSampling::nearest_clamp(),
     )?;
-    // Attachment 0: HDR street color (LINEAR). Attachment 1: log-depth for compose ink outlines (LINEAR).
-    let (street_fbo, street_tex, street_depth_tex) = ctx.ensure_mrt_target(
+    // Attachment 0: HDR street color (RGBA8, LINEAR).
+    // Attachment 1: R-only log-depth for compose ink outlines (R8, LINEAR).
+    let (street_fbo, street_tex, street_depth_tex) = ctx.ensure_mrt_target_with_formats(
         "neon_street:street_mrt",
         street_w,
         street_h,
+        TextureFormat::Rgba8,
         TextureSampling::linear_clamp(),
-        TextureSampling::linear_clamp(),
-    )?;
-    let (trail_fbo, trail_curr_tex, trail_prev_tex) = ctx.ensure_ping_pong(
-        TRAIL_KEY,
-        street_w,
-        street_h,
+        TextureFormat::R8,
         TextureSampling::linear_clamp(),
     )?;
+
+    let compose_pass = if bypass_compose {
+        // Mark the persistent trail buffer dirty so if `blurP` later becomes > 0,
+        // stale history from before the bypass is cleared before blending.
+        ctx.mark_ping_pong_dirty(TRAIL_KEY);
+        None
+    } else {
+        let prog_compose = ctx.get_or_compile_program("neon_street_compose.frag")?;
+        let (trail_fbo, trail_curr_tex, trail_prev_tex) = ctx.ensure_ping_pong(
+            TRAIL_KEY,
+            street_w,
+            street_h,
+            TextureSampling::linear_clamp(),
+        )?;
+        Some((prog_compose, trail_fbo, trail_curr_tex, trail_prev_tex))
+    };
 
     let handles = ctx.gl_handles();
     {
@@ -201,7 +234,7 @@ pub(crate) fn render(
 
         // Pass 1: neon_street_ground.frag -> street_ground (0.75x)
         ops.bind_framebuffer(Some(ground_fbo));
-        ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
+        ops.invalidate_current_fbo(1);
         ops.viewport(street_w, street_h);
         ops.use_program(prog_ground);
         bind_scene_uniforms(
@@ -219,7 +252,7 @@ pub(crate) fn render(
 
         // Pass 2: neon_street_arch.frag -> street_arch_mrt (0.75x, color + packed archHit.t)
         ops.bind_framebuffer(Some(arch_fbo));
-        ops.set_draw_buffers(&MRT_DRAW_BUFFERS);
+        ops.invalidate_current_fbo(2);
         ops.viewport(street_w, street_h);
         ops.use_program(prog_arch);
         bind_scene_uniforms(
@@ -238,9 +271,12 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_arch, "uGround", 3, ground_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        // Pass 3: neon_street_street(_lite).frag -> street_mrt (0.75x, color + log-depth)
+        // `ground` is consumed only by Pass 2.
+        ops.invalidate_fbo(ground_fbo, 1);
+
+        // Pass 3: neon_street_street(_lite).frag -> street_mrt (0.75x, color + R8 log-depth)
         ops.bind_framebuffer(Some(street_fbo));
-        ops.set_draw_buffers(&MRT_DRAW_BUFFERS);
+        ops.invalidate_current_fbo(2);
         ops.viewport(street_w, street_h);
         ops.use_program(prog_street);
         bind_scene_uniforms(
@@ -260,29 +296,38 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_street, "uArchDepth", 4, arch_depth_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        // Pass 4: neon_street_compose.frag -> persistent trail.curr (0.75x)
-        ops.bind_framebuffer(Some(trail_fbo));
-        ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
-        ops.viewport(street_w, street_h);
-        ops.use_program(prog_compose);
-        bind_scene_uniforms(
-            ops,
-            prog_compose,
-            &prep.snapshot,
-            packed,
-            street_w,
-            street_h,
-            prep.profile,
-            prep.state_height,
-        );
-        ops.bind_sampler_2d(prog_compose, "uStreet", 0, street_tex);
-        ops.bind_sampler_2d(prog_compose, "uDepth", 1, street_depth_tex);
-        ops.bind_sampler_2d(prog_compose, "uPrevTrail", 2, trail_prev_tex);
-        ops.draw_fullscreen_triangle(handles.vao);
+        // `arch_mrt` is consumed only by Pass 3.
+        ops.invalidate_fbo(arch_fbo, 2);
+
+        // Pass 4 (optional): neon_street_compose.frag -> persistent trail.curr (0.75x)
+        let grade_trail_tex = if let Some((prog_compose, trail_fbo, trail_curr_tex, trail_prev_tex)) =
+            compose_pass
+        {
+            ops.bind_framebuffer(Some(trail_fbo));
+            ops.viewport(street_w, street_h);
+            ops.use_program(prog_compose);
+            bind_scene_uniforms(
+                ops,
+                prog_compose,
+                &prep.snapshot,
+                packed,
+                street_w,
+                street_h,
+                prep.profile,
+                prep.state_height,
+            );
+            ops.bind_sampler_2d(prog_compose, "uStreet", 0, street_tex);
+            ops.bind_sampler_2d(prog_compose, "uDepth", 1, street_depth_tex);
+            ops.bind_sampler_2d(prog_compose, "uPrevTrail", 2, trail_prev_tex);
+            ops.draw_fullscreen_triangle(handles.vao);
+            trail_curr_tex
+        } else {
+            street_tex
+        };
 
         // Pass 5: neon_street_grade.frag -> out (0.75x)
         ops.bind_framebuffer(Some(out_fbo));
-        ops.set_draw_buffers(&SINGLE_DRAW_BUFFER);
+        ops.invalidate_current_fbo(1);
         ops.viewport(street_w, street_h);
         ops.use_program(prog_grade);
         bind_scene_uniforms(
@@ -295,13 +340,18 @@ pub(crate) fn render(
             prep.profile,
             prep.state_height,
         );
-        ops.bind_sampler_2d(prog_grade, "uTrail", 0, trail_curr_tex);
+        ops.bind_sampler_2d(prog_grade, "uTrail", 0, grade_trail_tex);
         ops.bind_sampler_2d(prog_grade, "uStreet", 1, street_tex);
         ops.draw_fullscreen_triangle(handles.vao);
+
+        // `street_mrt` (color + R8 depth) is no longer needed after Pass 5.
+        ops.invalidate_fbo(street_fbo, 2);
     }
 
     // Swap ping-pong buffers after Pass 5 finishes reading `trail_curr_tex`.
-    ctx.swap_ping_pong(TRAIL_KEY);
+    if !bypass_compose {
+        ctx.swap_ping_pong(TRAIL_KEY);
+    }
 
     ctx.finish_hdr_post(
         &prep.snapshot,
@@ -366,5 +416,27 @@ mod tests {
             assert_eq!(passes[4].shader, "neon_street_grade.frag");
             assert_eq!(passes[4].draw_buffers, &[glow::COLOR_ATTACHMENT0]);
         }
+    }
+
+    #[test]
+    fn compose_bypass_triggers_only_when_ink_and_blur_are_disabled() {
+        let mut u_frame = [0.0_f32; 64];
+        assert!(can_bypass_compose(&u_frame));
+
+        u_frame[PARAM_INK_P] = -0.1;
+        u_frame[PARAM_BLUR_P] = -0.1;
+        assert!(can_bypass_compose(&u_frame));
+
+        u_frame[PARAM_INK_P] = 0.25;
+        u_frame[PARAM_BLUR_P] = 0.0;
+        assert!(!can_bypass_compose(&u_frame));
+
+        u_frame[PARAM_INK_P] = 0.0;
+        u_frame[PARAM_BLUR_P] = 0.5;
+        assert!(!can_bypass_compose(&u_frame));
+
+        u_frame[PARAM_INK_P] = 0.5;
+        u_frame[PARAM_BLUR_P] = 0.5;
+        assert!(!can_bypass_compose(&u_frame));
     }
 }

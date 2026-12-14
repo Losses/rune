@@ -8,7 +8,7 @@
 use anyhow::Result;
 use visualizer::DeviceTier;
 
-use crate::fbo::TextureSampling;
+use crate::fbo::{TextureFormat, TextureSampling};
 use crate::renderer::{RenderDestination, ScenePassContext};
 use crate::scenes::{bind_scene_uniforms, pass_size};
 
@@ -47,14 +47,21 @@ pub(crate) fn render(
 
     let use_trails = prep.profile.enable_trail_passes;
     let (scope_fbo, scope_curr_tex, scope_prev_tex) = if use_trails {
-        ctx.ensure_ping_pong(
+        ctx.ensure_ping_pong_with_format(
             SCOPE_BUF_KEY,
             scope_w,
             scope_h,
+            TextureFormat::R8,
             TextureSampling::linear_clamp(),
         )?
     } else {
-        let (fbo, tex) = ctx.ensure_target("crt_wall:scope_buf_notrail", scope_w, scope_h)?;
+        let (fbo, tex) = ctx.ensure_target_with_format(
+            "crt_wall:scope_buf_notrail",
+            scope_w,
+            scope_h,
+            TextureFormat::R8,
+            TextureSampling::linear_clamp(),
+        )?;
         (fbo, tex, ctx.gl_handles().fallback_tex)
     };
     let (out_fbo, out_tex) = ctx.ensure_target("crt_wall:out", out_w, out_h)?;
@@ -64,8 +71,11 @@ pub(crate) fn render(
         let ops = ctx.ops();
         let packed = ctx.packed_frame();
 
-        // Pass 1: crt_wall_scope.frag -> scope_buf (0.30x)
+        // Pass 1: crt_wall_scope.frag -> scope_buf (0.30x, R8)
         ops.bind_framebuffer(Some(scope_fbo));
+        if !use_trails {
+            ops.invalidate_current_fbo(1);
+        }
         ops.viewport(scope_w, scope_h);
         ops.use_program(prog_scope);
         bind_scene_uniforms(
@@ -84,6 +94,7 @@ pub(crate) fn render(
 
         // Pass 2: crt_wall_view(_t0|_lite).frag -> out (0.75x on T0, 1.0x on T1-T3)
         ops.bind_framebuffer(Some(out_fbo));
+        ops.invalidate_current_fbo(1);
         ops.viewport(out_w, out_h);
         ops.use_program(prog_view);
         bind_scene_uniforms(
@@ -102,6 +113,11 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_view, "uPlastic", 3, plastic_tex);
         ops.bind_sampler_2d(prog_view, "uPlasticTone", 4, plastic_tone_tex);
         ops.draw_fullscreen_triangle(handles.vao);
+
+        // Invalidate transient non-trail scope buffer after Pass 2 reads it.
+        if !use_trails {
+            ops.invalidate_fbo(scope_fbo, 1);
+        }
     }
 
     if use_trails {

@@ -25,6 +25,7 @@ pub(crate) fn render(
 
         // Pass 1: bellamy.frag -> out (1.0x, already final sRGB)
         ops.bind_framebuffer(Some(out_fbo));
+        ops.invalidate_current_fbo(1);
         ops.viewport(width, height);
         ops.use_program(prog_out);
         bind_scene_uniforms(

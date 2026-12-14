@@ -53,6 +53,7 @@ pub(crate) fn render(
             let packed = ctx.packed_frame();
 
             ops.bind_framebuffer(Some(lit_fbo));
+            ops.invalidate_current_fbo(1);
             ops.viewport(lit_w, lit_h);
             ops.use_program(prog_view);
             bind_scene_uniforms(
@@ -99,6 +100,7 @@ pub(crate) fn render(
 
         // Pass 1: growth_view.frag -> lit (0.67x)
         ops.bind_framebuffer(Some(lit_fbo));
+        ops.invalidate_current_fbo(1);
         ops.viewport(lit_w, lit_h);
         ops.use_program(prog_view);
         bind_scene_uniforms(
@@ -118,6 +120,7 @@ pub(crate) fn render(
 
         // Pass 2: growth_depth.frag -> depth (0.35x)
         ops.bind_framebuffer(Some(depth_fbo));
+        ops.invalidate_current_fbo(1);
         ops.viewport(depth_w, depth_h);
         ops.use_program(prog_depth);
         bind_scene_uniforms(
@@ -135,6 +138,7 @@ pub(crate) fn render(
 
         // Pass 3: growth_dof.frag -> out (1.0x)
         ops.bind_framebuffer(Some(out_fbo));
+        ops.invalidate_current_fbo(1);
         ops.viewport(width, height);
         ops.use_program(prog_dof);
         bind_scene_uniforms(
@@ -150,6 +154,10 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_dof, "uLit", 0, lit_tex);
         ops.bind_sampler_2d(prog_dof, "uDepth", 1, depth_tex);
         ops.draw_fullscreen_triangle(handles.vao);
+
+        // Invalidate transient intermediate FBOs after Pass 3 finishes reading them.
+        ops.invalidate_fbo(lit_fbo, 1);
+        ops.invalidate_fbo(depth_fbo, 1);
     }
 
     ctx.finish_hdr_post(

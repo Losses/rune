@@ -11,10 +11,9 @@ pub mod neon_street;
 pub mod paperclip;
 pub mod torii_sea;
 
-use glow::Program;
 use visualizer::FrameSnapshot;
 
-use crate::renderer::{GlOps, TierRenderProfile};
+use crate::renderer::{GlOps, ProgramId, TierRenderProfile};
 use crate::state::PackedFrameData;
 
 /// Active scene identifier supported by the native GL renderer.
@@ -86,7 +85,7 @@ pub fn pass_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_scene_uniforms(
     ops: GlOps<'_>,
-    prog: Program,
+    prog: ProgramId,
     snapshot: &FrameSnapshot,
     packed: &PackedFrameData,
     pass_w: u32,
@@ -94,51 +93,15 @@ pub(crate) fn bind_scene_uniforms(
     profile: TierRenderProfile,
     state_height: u32,
 ) {
-    let seed_norm = f32::from((snapshot.seed & 0xFFFF) as u16) / 65535.0;
-    ops.set_uniform_1f(prog, "uFlipYHeight", 0.0);
-    ops.set_uniform_2f(prog, "uSize", pass_w as f32, pass_h as f32);
-    ops.set_uniform_4f(
+    ops.bind_common_scene_uniforms(
         prog,
-        "uTimeInfo",
-        snapshot.time,
-        snapshot.dt,
-        snapshot.song_time,
-        seed_norm,
+        snapshot,
+        packed,
+        pass_w,
+        pass_h,
+        profile,
+        state_height,
     );
-    ops.set_uniform_4f(
-        prog,
-        "uAudio",
-        snapshot.music.energy,
-        snapshot.music.bass,
-        snapshot.music.mids,
-        snapshot.music.treble,
-    );
-    ops.set_uniform_4f(
-        prog,
-        "uBeat",
-        snapshot.music.pulse,
-        snapshot.music.beat,
-        snapshot.music.tempo,
-        snapshot.music.hit,
-    );
-    ops.set_uniform_4f(
-        prog,
-        "uTierInfo",
-        profile.tier_number,
-        profile.max_raymarch_steps,
-        profile.render_scale,
-        state_height as f32,
-    );
-    ops.set_uniform_4f(
-        prog,
-        "uAccent",
-        snapshot.accent[0],
-        snapshot.accent[1],
-        snapshot.accent[2],
-        if snapshot.has_accent { 1.0 } else { 0.0 },
-    );
-    ops.set_uniform_4_f32_slice(prog, "uFrame", &packed.u_frame);
-    ops.set_uniform_4_f32_slice(prog, "uHead", &packed.u_head);
 }
 
 #[cfg(test)]

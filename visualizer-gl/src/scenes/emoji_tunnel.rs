@@ -44,6 +44,7 @@ pub(crate) fn render(
 
         // Pass 1: emoji_tunnel(_lite).frag -> out (0.75x on T0, 1.0x on T1-T3)
         ops.bind_framebuffer(Some(out_fbo));
+        ops.invalidate_current_fbo(1);
         ops.viewport(out_w, out_h);
         ops.use_program(prog_out);
         bind_scene_uniforms(

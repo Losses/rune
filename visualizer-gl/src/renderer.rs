@@ -21,16 +21,21 @@ use visualizer::{DeviceTier, FrameSnapshot, TransitionUniforms};
 
 use crate::cache::{ProgramBinaryState, ProgramCache};
 use crate::covers::CoverAtlasGpu;
-use crate::fbo::{FboPool, TextureSampling};
+use crate::fbo::{
+    FboPool, TextureFormat, TextureSampling, invalidate_color_attachments,
+    supports_invalidate_framebuffer,
+};
 use crate::glsl::{
     DirShaderProvider, FallbackShaderProvider, GlslDialect, MemoryShaderProvider, ShaderWatch,
     fullscreen_vertex_shader, preprocess_fragment_shader_with_deps,
 };
 use crate::scenes;
 pub use crate::scenes::ActiveScene;
-use crate::state::{PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot};
+use crate::state::{
+    PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot_into,
+};
 
-const SAVED_TEXTURE_UNITS: usize = 8;
+const SAVED_TEXTURE_UNITS: usize = 5;
 const HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(500);
 
 const VALIDATION_FRAG_SRC: &str = r#"#version 460 core
@@ -80,7 +85,6 @@ struct GlStateGuard<'a> {
     unpack_row_length: i32,
     unpack_skip_pixels: i32,
     unpack_skip_rows: i32,
-    clear_color: [f32; 4],
     color_writemask: [bool; 4],
     blend: bool,
     scissor: bool,
@@ -124,7 +128,7 @@ impl<'a> GlStateGuard<'a> {
             unsafe { gl.bind_sampler(unit as u32, None) };
         }
         // Keep GL_TEXTURE0 active so untargeted texture uploads can never
-        // clobber an unsaved texture unit >= GL_TEXTURE8 (`Drop` restores
+        // clobber an unsaved texture unit >= GL_TEXTURE5 (`Drop` restores
         // `self.active_texture`).
         unsafe { gl.active_texture(glow::TEXTURE0) };
 
@@ -135,9 +139,6 @@ impl<'a> GlStateGuard<'a> {
         let unpack_row_length = unsafe { gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH) };
         let unpack_skip_pixels = unsafe { gl.get_parameter_i32(glow::UNPACK_SKIP_PIXELS) };
         let unpack_skip_rows = unsafe { gl.get_parameter_i32(glow::UNPACK_SKIP_ROWS) };
-
-        let mut clear_color = [0.0_f32; 4];
-        unsafe { gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut clear_color) };
 
         let mut raw_mask = [1_i32; 4];
         unsafe { gl.get_parameter_i32_slice(glow::COLOR_WRITEMASK, &mut raw_mask) };
@@ -188,7 +189,6 @@ impl<'a> GlStateGuard<'a> {
             unpack_row_length,
             unpack_skip_pixels,
             unpack_skip_rows,
-            clear_color,
             color_writemask,
             blend,
             scissor,
@@ -220,12 +220,6 @@ impl Drop for GlStateGuard<'_> {
                 .pixel_store_i32(glow::UNPACK_SKIP_PIXELS, self.unpack_skip_pixels);
             self.gl
                 .pixel_store_i32(glow::UNPACK_SKIP_ROWS, self.unpack_skip_rows);
-            self.gl.clear_color(
-                self.clear_color[0],
-                self.clear_color[1],
-                self.clear_color[2],
-                self.clear_color[3],
-            );
             self.gl.color_mask(
                 self.color_writemask[0],
                 self.color_writemask[1],
@@ -267,6 +261,7 @@ unsafe fn set_cap(gl: &glow::Context, cap: u32, enabled: bool) {
 struct StateTexture {
     texture: Texture,
     height: u32,
+    last_uploaded_rows: u32,
     last_generation: u64,
 }
 
@@ -316,6 +311,7 @@ impl StateTexture {
         Ok(Self {
             texture,
             height: initial_height,
+            last_uploaded_rows: 0,
             last_generation: 0,
         })
     }
@@ -326,10 +322,12 @@ impl StateTexture {
         generation: u64,
         bytes: &[u8],
         height: u32,
+        used_rows: u32,
     ) {
         if generation != 0 && generation == self.last_generation && height == self.height {
             return;
         }
+        let clamped_used_rows = used_rows.clamp(1, height);
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             if height != self.height {
@@ -345,18 +343,24 @@ impl StateTexture {
                     PixelUnpackData::Slice(Some(bytes)),
                 );
                 self.height = height;
+                self.last_uploaded_rows = clamped_used_rows;
             } else {
+                // Upload only the populated rows (and any previously populated
+                // rows that shrank so stale state texels are overwritten with zero).
+                let upload_rows = clamped_used_rows.max(self.last_uploaded_rows).min(height);
+                let upload_len = STATE_TEXTURE_WIDTH * upload_rows as usize * 4;
                 gl.tex_sub_image_2d(
                     glow::TEXTURE_2D,
                     0,
                     0,
                     0,
                     STATE_TEXTURE_WIDTH as i32,
-                    height as i32,
+                    upload_rows as i32,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
-                    PixelUnpackData::Slice(Some(bytes)),
+                    PixelUnpackData::Slice(Some(&bytes[..upload_len])),
                 );
+                self.last_uploaded_rows = clamped_used_rows;
             }
         }
         self.last_generation = generation;
@@ -367,15 +371,56 @@ impl StateTexture {
     }
 }
 
+/// Compact O(1) index into `GlResources::programs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProgramId(usize);
+
+/// Pre-cached uniform locations for the standard scene uniforms so
+/// `bind_scene_uniforms` does zero hash lookups or linear scans per frame.
+#[derive(Clone, Copy, Debug)]
+struct CommonUniforms {
+    flip_y_height: Option<glow::UniformLocation>,
+    size: Option<glow::UniformLocation>,
+    time_info: Option<glow::UniformLocation>,
+    audio: Option<glow::UniformLocation>,
+    beat: Option<glow::UniformLocation>,
+    tier_info: Option<glow::UniformLocation>,
+    accent: Option<glow::UniformLocation>,
+    frame: Option<glow::UniformLocation>,
+    head: Option<glow::UniformLocation>,
+}
+
+impl CommonUniforms {
+    unsafe fn query(gl: &glow::Context, program: Program) -> Self {
+        unsafe {
+            Self {
+                flip_y_height: gl.get_uniform_location(program, "uFlipYHeight"),
+                size: gl.get_uniform_location(program, "uSize"),
+                time_info: gl.get_uniform_location(program, "uTimeInfo"),
+                audio: gl.get_uniform_location(program, "uAudio"),
+                beat: gl.get_uniform_location(program, "uBeat"),
+                tier_info: gl.get_uniform_location(program, "uTierInfo"),
+                accent: gl.get_uniform_location(program, "uAccent"),
+                frame: gl.get_uniform_location(program, "uFrame"),
+                head: gl.get_uniform_location(program, "uHead"),
+            }
+        }
+    }
+}
+
 struct LoadedProgram {
+    key: String,
     program: Program,
     watch: Option<ShaderWatch>,
+    common_uniforms: CommonUniforms,
     uniform_locations: RefCell<HashMap<&'static str, Option<glow::UniformLocation>>>,
+    sampler_units: RefCell<Vec<(&'static str, i32)>>,
     binary_state: RefCell<ProgramBinaryState>,
 }
 
 struct GlResources {
     dialect: GlslDialect,
+    supports_invalidate: bool,
     cache: ProgramCache,
     empty_vao: VertexArray,
     fallback_tex: Texture,
@@ -383,9 +428,20 @@ struct GlResources {
     state_tex: StateTexture,
     covers: CoverAtlasGpu,
     fbo_pool: FboPool,
-    programs: HashMap<String, LoadedProgram>,
-    active_program: Cell<Option<Program>>,
+    programs: Vec<LoadedProgram>,
+    program_indices: HashMap<String, ProgramId>,
+    active_program: Cell<Option<ProgramId>>,
+    active_viewport: Cell<Option<(i32, i32)>>,
+    vao_bound: Cell<bool>,
     assets: HashMap<String, Texture>,
+}
+
+impl GlResources {
+    fn reset_frame_state(&self) {
+        self.active_program.set(None);
+        self.active_viewport.set(None);
+        self.vao_bound.set(false);
+    }
 }
 
 /// Shared GL handles exposed to scene modules for pass binding.
@@ -406,9 +462,12 @@ pub(crate) struct GlHandles {
 #[derive(Clone, Copy)]
 pub(crate) struct GlOps<'a> {
     gl: &'a glow::Context,
+    supports_invalidate: bool,
     cache: &'a ProgramCache,
-    programs: &'a HashMap<String, LoadedProgram>,
-    active_program: &'a Cell<Option<Program>>,
+    programs: &'a [LoadedProgram],
+    active_program: &'a Cell<Option<ProgramId>>,
+    active_viewport: &'a Cell<Option<(i32, i32)>>,
+    vao_bound: &'a Cell<bool>,
 }
 
 impl<'a> GlOps<'a> {
@@ -417,27 +476,39 @@ impl<'a> GlOps<'a> {
     /// OpenGL ES context on the calling thread and that `GlStateGuard` is held
     /// for the lifetime `'a`.
     unsafe fn new(gl: &'a glow::Context, res: &'a GlResources) -> Self {
-        res.active_program.set(None);
         Self {
             gl,
+            supports_invalidate: res.supports_invalidate,
             cache: &res.cache,
             programs: &res.programs,
             active_program: &res.active_program,
+            active_viewport: &res.active_viewport,
+            vao_bound: &res.vao_bound,
         }
     }
 
     fn uniform_location(
         &self,
-        program: Program,
+        program_id: ProgramId,
         name: &'static str,
     ) -> Option<glow::UniformLocation> {
-        if let Some(loaded) = self.programs.values().find(|p| p.program == program) {
-            let mut cache = loaded.uniform_locations.borrow_mut();
-            return *cache
-                .entry(name)
-                .or_insert_with(|| unsafe { self.gl.get_uniform_location(program, name) });
+        let loaded = &self.programs[program_id.0];
+        match name {
+            "uFlipYHeight" => return loaded.common_uniforms.flip_y_height,
+            "uSize" => return loaded.common_uniforms.size,
+            "uTimeInfo" => return loaded.common_uniforms.time_info,
+            "uAudio" => return loaded.common_uniforms.audio,
+            "uBeat" => return loaded.common_uniforms.beat,
+            "uTierInfo" => return loaded.common_uniforms.tier_info,
+            "uAccent" => return loaded.common_uniforms.accent,
+            "uFrame" => return loaded.common_uniforms.frame,
+            "uHead" => return loaded.common_uniforms.head,
+            _ => {}
         }
-        unsafe { self.gl.get_uniform_location(program, name) }
+        let mut cache = loaded.uniform_locations.borrow_mut();
+        *cache
+            .entry(name)
+            .or_insert_with(|| unsafe { self.gl.get_uniform_location(loaded.program, name) })
     }
 
     pub(crate) fn bind_framebuffer(&self, fbo: Option<Framebuffer>) {
@@ -445,35 +516,146 @@ impl<'a> GlOps<'a> {
         unsafe { self.gl.bind_framebuffer(glow::FRAMEBUFFER, fbo) };
     }
 
-    pub(crate) fn set_draw_buffers(&self, buffers: &[u32]) {
+    /// Invalidate `attachment_count` color attachments on the currently bound
+    /// transient FBO when supported (GLES 3.0+ / GL 4.3+).
+    pub(crate) fn invalidate_current_fbo(&self, attachment_count: usize) {
+        if !self.supports_invalidate {
+            return;
+        }
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
-        unsafe { self.gl.draw_buffers(buffers) };
+        unsafe { invalidate_color_attachments(self.gl, attachment_count) };
+    }
+
+    /// Bind and invalidate `attachment_count` color attachments on a transient
+    /// FBO after its final consumer pass finishes reading it (no-op when
+    /// unsupported so we avoid redundant FBO binds on macOS GL 4.1 Core).
+    pub(crate) fn invalidate_fbo(&self, fbo: Framebuffer, attachment_count: usize) {
+        if !self.supports_invalidate {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            invalidate_color_attachments(self.gl, attachment_count);
+        }
     }
 
     pub(crate) fn viewport(&self, width: u32, height: u32) {
+        let dims = (width as i32, height as i32);
+        if self.active_viewport.get() == Some(dims) {
+            return;
+        }
+        self.active_viewport.set(Some(dims));
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
-        unsafe { self.gl.viewport(0, 0, width as i32, height as i32) };
+        unsafe { self.gl.viewport(0, 0, dims.0, dims.1) };
     }
 
-    pub(crate) fn use_program(&self, program: Program) {
-        self.active_program.set(Some(program));
+    pub(crate) fn use_program(&self, program_id: ProgramId) {
+        if self.active_program.get() == Some(program_id) {
+            return;
+        }
+        self.active_program.set(Some(program_id));
+        let program = self.programs[program_id.0].program;
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe { self.gl.use_program(Some(program)) };
     }
 
-    pub(crate) fn set_uniform_1f(&self, program: Program, name: &'static str, v0: f32) {
+    /// Bind the 9 standard scene uniforms directly from pre-cached locations
+    /// with zero hash lookups or string comparisons.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_common_scene_uniforms(
+        &self,
+        program_id: ProgramId,
+        snapshot: &FrameSnapshot,
+        packed: &PackedFrameData,
+        pass_w: u32,
+        pass_h: u32,
+        profile: TierRenderProfile,
+        state_height: u32,
+    ) {
+        let cu = self.programs[program_id.0].common_uniforms;
+        let seed_norm = f32::from((snapshot.seed & 0xFFFF) as u16) / 65535.0;
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe {
-            if let Some(loc) = self.uniform_location(program, name) {
+            if let Some(loc) = cu.flip_y_height {
+                self.gl.uniform_1_f32(Some(&loc), 0.0);
+            }
+            if let Some(loc) = cu.size {
+                self.gl.uniform_2_f32(Some(&loc), pass_w as f32, pass_h as f32);
+            }
+            if let Some(loc) = cu.time_info {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    snapshot.time,
+                    snapshot.dt,
+                    snapshot.song_time,
+                    seed_norm,
+                );
+            }
+            if let Some(loc) = cu.audio {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    snapshot.music.energy,
+                    snapshot.music.bass,
+                    snapshot.music.mids,
+                    snapshot.music.treble,
+                );
+            }
+            if let Some(loc) = cu.beat {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    snapshot.music.pulse,
+                    snapshot.music.beat,
+                    snapshot.music.tempo,
+                    snapshot.music.hit,
+                );
+            }
+            if let Some(loc) = cu.tier_info {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    profile.tier_number,
+                    profile.max_raymarch_steps,
+                    profile.render_scale,
+                    state_height as f32,
+                );
+            }
+            if let Some(loc) = cu.accent {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    snapshot.accent[0],
+                    snapshot.accent[1],
+                    snapshot.accent[2],
+                    if snapshot.has_accent { 1.0 } else { 0.0 },
+                );
+            }
+            if let Some(loc) = cu.frame {
+                self.gl.uniform_4_f32_slice(Some(&loc), &packed.u_frame);
+            }
+            if let Some(loc) = cu.head {
+                self.gl.uniform_4_f32_slice(Some(&loc), &packed.u_head);
+            }
+        }
+    }
+
+    pub(crate) fn set_uniform_1f(&self, program_id: ProgramId, name: &'static str, v0: f32) {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            if let Some(loc) = self.uniform_location(program_id, name) {
                 self.gl.uniform_1_f32(Some(&loc), v0);
             }
         }
     }
 
-    pub(crate) fn set_uniform_2f(&self, program: Program, name: &'static str, v0: f32, v1: f32) {
+    pub(crate) fn set_uniform_2f(
+        &self,
+        program_id: ProgramId,
+        name: &'static str,
+        v0: f32,
+        v1: f32,
+    ) {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe {
-            if let Some(loc) = self.uniform_location(program, name) {
+            if let Some(loc) = self.uniform_location(program_id, name) {
                 self.gl.uniform_2_f32(Some(&loc), v0, v1);
             }
         }
@@ -481,7 +663,7 @@ impl<'a> GlOps<'a> {
 
     pub(crate) fn set_uniform_4f(
         &self,
-        program: Program,
+        program_id: ProgramId,
         name: &'static str,
         v0: f32,
         v1: f32,
@@ -490,29 +672,15 @@ impl<'a> GlOps<'a> {
     ) {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe {
-            if let Some(loc) = self.uniform_location(program, name) {
+            if let Some(loc) = self.uniform_location(program_id, name) {
                 self.gl.uniform_4_f32(Some(&loc), v0, v1, v2, v3);
-            }
-        }
-    }
-
-    pub(crate) fn set_uniform_4_f32_slice(
-        &self,
-        program: Program,
-        name: &'static str,
-        values: &[f32],
-    ) {
-        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
-        unsafe {
-            if let Some(loc) = self.uniform_location(program, name) {
-                self.gl.uniform_4_f32_slice(Some(&loc), values);
             }
         }
     }
 
     pub(crate) fn bind_sampler_2d(
         &self,
-        program: Program,
+        program_id: ProgramId,
         name: &'static str,
         unit: u32,
         texture: Texture,
@@ -525,30 +693,47 @@ impl<'a> GlOps<'a> {
         unsafe {
             self.gl.active_texture(glow::TEXTURE0 + unit);
             self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            if let Some(loc) = self.uniform_location(program, name) {
-                self.gl.uniform_1_i32(Some(&loc), unit as i32);
+        }
+
+        let unit_i32 = unit as i32;
+        let loaded = &self.programs[program_id.0];
+        {
+            let mut bound = loaded.sampler_units.borrow_mut();
+            if let Some((_, prev_unit)) = bound.iter_mut().find(|(k, _)| *k == name) {
+                if *prev_unit == unit_i32 {
+                    return;
+                }
+                *prev_unit = unit_i32;
+            } else {
+                bound.push((name, unit_i32));
             }
+        }
+
+        if let Some(loc) = self.uniform_location(program_id, name) {
+            // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+            unsafe { self.gl.uniform_1_i32(Some(&loc), unit_i32) };
         }
     }
 
     pub(crate) fn draw_fullscreen_triangle(&self, vao: VertexArray) {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe {
-            self.gl.bind_vertex_array(Some(vao));
+            if !self.vao_bound.get() {
+                self.gl.bind_vertex_array(Some(vao));
+                self.vao_bound.set(true);
+            }
             self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
-        if let Some(program) = self.active_program.get() {
-            self.maybe_refresh_program_binary(program);
+        if let Some(program_id) = self.active_program.get() {
+            self.maybe_refresh_program_binary(program_id);
         }
     }
 
-    fn maybe_refresh_program_binary(&self, program: Program) {
+    fn maybe_refresh_program_binary(&self, program_id: ProgramId) {
         if !self.cache.is_enabled() {
             return;
         }
-        let Some(loaded) = self.programs.values().find(|p| p.program == program) else {
-            return;
-        };
+        let loaded = &self.programs[program_id.0];
         let mut state = loaded.binary_state.borrow_mut();
         if state.is_post_draw_checked() {
             return;
@@ -556,7 +741,7 @@ impl<'a> GlOps<'a> {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe {
             self.cache
-                .refresh_program_binary_after_draw(self.gl, program, &mut state);
+                .refresh_program_binary_after_draw(self.gl, loaded.program, &mut state);
         }
     }
 }
@@ -605,7 +790,7 @@ impl<'a> ScenePassContext<'a> {
         self.renderer.gl_handles()
     }
 
-    pub(crate) fn get_or_compile_program(&mut self, key: &str) -> Result<Program> {
+    pub(crate) fn get_or_compile_program(&mut self, key: &str) -> Result<ProgramId> {
         // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
         unsafe { self.renderer.get_or_compile_program(self.gl, key, None) }
     }
@@ -634,6 +819,21 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    pub(crate) fn ensure_target_with_format(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .ensure_target_with_format(self.gl, key, width, height, format, sampling)
+        }
+    }
+
     pub(crate) fn ensure_mrt_target(
         &mut self,
         key: &str,
@@ -649,6 +849,25 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_mrt_target_with_formats(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format0: TextureFormat,
+        sampling0: TextureSampling,
+        format1: TextureFormat,
+        sampling1: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer.ensure_mrt_target_with_formats(
+                self.gl, key, width, height, format0, sampling0, format1, sampling1,
+            )
+        }
+    }
+
     pub(crate) fn ensure_ping_pong(
         &mut self,
         key: &str,
@@ -661,6 +880,25 @@ impl<'a> ScenePassContext<'a> {
             self.renderer
                 .ensure_ping_pong(self.gl, key, width, height, sampling)
         }
+    }
+
+    pub(crate) fn ensure_ping_pong_with_format(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .ensure_ping_pong_with_format(self.gl, key, width, height, format, sampling)
+        }
+    }
+
+    pub(crate) fn mark_ping_pong_dirty(&mut self, key: &str) {
+        self.renderer.mark_ping_pong_dirty(key);
     }
 
     pub(crate) fn swap_ping_pong(&mut self, key: &str) {
@@ -897,7 +1135,8 @@ pub struct GlVisualizerRenderer {
     tier_override: Option<DeviceTier>,
     pending_ping_pong_clear: bool,
     start_instant: Instant,
-    cached_packed: Option<(u64, u32, u32, DeviceTier, PackedFrameData)>,
+    cached_packed_key: Option<(u64, u32, u32, DeviceTier)>,
+    packed_scratch: PackedFrameData,
     gl_res: Option<GlResources>,
 }
 
@@ -915,7 +1154,8 @@ impl GlVisualizerRenderer {
             tier_override: None,
             pending_ping_pong_clear: false,
             start_instant: now,
-            cached_packed: None,
+            cached_packed_key: None,
+            packed_scratch: PackedFrameData::default(),
             gl_res: None,
         }
     }
@@ -925,7 +1165,7 @@ impl GlVisualizerRenderer {
     pub fn set_tier_override(&mut self, tier: Option<DeviceTier>) {
         if self.tier_override != tier {
             self.tier_override = tier;
-            self.cached_packed = None;
+            self.cached_packed_key = None;
         }
     }
 
@@ -956,13 +1196,14 @@ impl GlVisualizerRenderer {
         let Some(res) = self.gl_res.as_mut() else {
             return 0;
         };
-        let changed_keys: Vec<String> = res
+        let changed_indices: Vec<(ProgramId, String)> = res
             .programs
             .iter()
+            .enumerate()
             .filter(|(_, loaded)| loaded.watch.as_ref().is_some_and(ShaderWatch::has_changed))
-            .map(|(key, _)| key.clone())
+            .map(|(idx, loaded)| (ProgramId(idx), loaded.key.clone()))
             .collect();
-        if changed_keys.is_empty() {
+        if changed_indices.is_empty() {
             return 0;
         }
 
@@ -975,7 +1216,7 @@ impl GlVisualizerRenderer {
         let provider = DirShaderProvider::new(&self.shader_dir);
         let mut reloaded = 0_usize;
 
-        for key in changed_keys {
+        for (prog_id, key) in changed_indices {
             let result = preprocess_fragment_shader_with_deps(&provider, &key, dialect).and_then(
                 |preprocessed| {
                     let (prog, binary_state) = unsafe {
@@ -989,29 +1230,26 @@ impl GlVisualizerRenderer {
 
             match result {
                 Ok((new_prog, new_binary_state, deps)) => {
-                    if let Some(loaded) = res.programs.get_mut(&key) {
-                        let old_prog = loaded.program;
-                        loaded.program = new_prog;
-                        loaded.watch = Some(ShaderWatch::capture(&self.shader_dir, &deps));
-                        loaded.uniform_locations.borrow_mut().clear();
-                        *loaded.binary_state.borrow_mut() = new_binary_state;
-                        if res.active_program.get() == Some(old_prog) {
-                            res.active_program.set(None);
-                        }
-                        unsafe { gl.delete_program(old_prog) };
-                        reloaded += 1;
-                        info!("Hot-reloaded GL shader '{key}'");
-                    } else {
-                        unsafe { gl.delete_program(new_prog) };
+                    let loaded = &mut res.programs[prog_id.0];
+                    let old_prog = loaded.program;
+                    loaded.program = new_prog;
+                    loaded.watch = Some(ShaderWatch::capture(&self.shader_dir, &deps));
+                    loaded.common_uniforms = unsafe { CommonUniforms::query(gl, new_prog) };
+                    loaded.uniform_locations.borrow_mut().clear();
+                    loaded.sampler_units.borrow_mut().clear();
+                    *loaded.binary_state.borrow_mut() = new_binary_state;
+                    if res.active_program.get() == Some(prog_id) {
+                        res.active_program.set(None);
                     }
+                    unsafe { gl.delete_program(old_prog) };
+                    reloaded += 1;
+                    info!("Hot-reloaded GL shader '{key}'");
                 }
                 Err(err) => {
                     warn!(
                         "Shader hot-reload failed for '{key}' (keeping previous working program): {err:#}"
                     );
-                    if let Some(loaded) = res.programs.get_mut(&key)
-                        && let Some(watch) = loaded.watch.as_mut()
-                    {
+                    if let Some(watch) = res.programs[prog_id.0].watch.as_mut() {
                         watch.refresh();
                     }
                 }
@@ -1032,7 +1270,7 @@ impl GlVisualizerRenderer {
         if self.active_scene != scene {
             self.active_scene = scene;
             self.pending_ping_pong_clear = true;
-            self.cached_packed = None;
+            self.cached_packed_key = None;
         }
         Ok(())
     }
@@ -1129,11 +1367,13 @@ impl GlVisualizerRenderer {
         }
 
         if self.pending_ping_pong_clear {
-            if let Some(res) = self.gl_res.as_ref() {
+            if let Some(res) = self.gl_res.as_mut() {
                 unsafe { res.fbo_pool.clear_all_ping_pong(gl) };
             }
             self.pending_ping_pong_clear = false;
         }
+
+        self.gl_res.as_ref().expect("gl_res").reset_frame_state();
 
         match self.active_scene {
             ActiveScene::Validation => unsafe {
@@ -1185,7 +1425,7 @@ impl GlVisualizerRenderer {
         let _guard = unsafe { GlStateGuard::capture(gl, res.dialect == GlslDialect::Core330) };
         unsafe {
             res.fbo_pool.destroy_all(gl);
-            for loaded in res.programs.values() {
+            for loaded in &res.programs {
                 gl.delete_program(loaded.program);
             }
             for &tex in res.assets.values() {
@@ -1209,7 +1449,10 @@ impl GlVisualizerRenderer {
         } else {
             GlslDialect::Core330
         };
-        debug!("Initialized visualizer-gl with dialect={dialect:?} (GL version: {version})");
+        let supports_invalidate = supports_invalidate_framebuffer(gl);
+        debug!(
+            "Initialized visualizer-gl with dialect={dialect:?} invalidate_fbo={supports_invalidate} (GL version: {version})"
+        );
 
         let cache = unsafe { ProgramCache::from_gl(gl, self.cache_dir.clone()) };
         let empty_vao = unsafe { gl.create_vertex_array() }
@@ -1220,6 +1463,7 @@ impl GlVisualizerRenderer {
 
         self.gl_res = Some(GlResources {
             dialect,
+            supports_invalidate,
             cache,
             empty_vao,
             fallback_tex,
@@ -1227,8 +1471,11 @@ impl GlVisualizerRenderer {
             state_tex,
             covers: CoverAtlasGpu::new(),
             fbo_pool: FboPool::new(),
-            programs: HashMap::new(),
+            programs: Vec::new(),
+            program_indices: HashMap::new(),
             active_program: Cell::new(None),
+            active_viewport: Cell::new(None),
+            vao_bound: Cell::new(false),
             assets: HashMap::new(),
         });
         Ok(())
@@ -1259,32 +1506,38 @@ impl GlVisualizerRenderer {
         let aspect = width as f32 / height.max(1) as f32;
 
         let need_repack = !matches!(
-            &self.cached_packed,
-            Some((cached_gen, cached_w, cached_h, cached_tier, _))
+            self.cached_packed_key,
+            Some((cached_gen, cached_w, cached_h, cached_tier))
                 if generation != 0
-                    && *cached_gen == generation
-                    && *cached_w == width
-                    && *cached_h == height
-                    && *cached_tier == effective_tier
+                    && cached_gen == generation
+                    && cached_w == width
+                    && cached_h == height
+                    && cached_tier == effective_tier
         );
         if need_repack {
-            let packed = pack_frame_snapshot(
+            pack_frame_snapshot_into(
                 &snapshot,
                 profile.tier_number,
                 profile.max_raymarch_steps,
                 profile.render_scale,
                 aspect,
+                &mut self.packed_scratch,
             );
-            self.cached_packed = Some((generation, width, height, effective_tier, packed));
+            self.cached_packed_key = Some((generation, width, height, effective_tier));
         }
 
         let state_height = {
-            let packed = &self.cached_packed.as_ref().expect("packed").4;
-            let state_height = packed.state_height as u32;
+            let state_height = self.packed_scratch.state_height as u32;
+            let used_rows = self.packed_scratch.used_rows as u32;
             let res = self.gl_res.as_mut().expect("gl_res");
             unsafe {
-                res.state_tex
-                    .upload_if_changed(gl, generation, &packed.state_bytes, state_height);
+                res.state_tex.upload_if_changed(
+                    gl,
+                    generation,
+                    &self.packed_scratch.state_bytes,
+                    state_height,
+                    used_rows,
+                );
                 res.covers.sync_if_changed(gl);
             }
             state_height
@@ -1298,7 +1551,7 @@ impl GlVisualizerRenderer {
     }
 
     pub(crate) fn packed_frame(&self) -> &PackedFrameData {
-        &self.cached_packed.as_ref().expect("packed frame").4
+        &self.packed_scratch
     }
 
     pub(crate) fn gl_handles(&self) -> GlHandles {
@@ -1320,10 +1573,10 @@ impl GlVisualizerRenderer {
         gl: &glow::Context,
         key: &str,
         embedded_source: Option<&str>,
-    ) -> Result<Program> {
+    ) -> Result<ProgramId> {
         let res = self.gl_res.as_mut().expect("gl_res initialized");
-        if let Some(loaded) = res.programs.get(key) {
-            return Ok(loaded.program);
+        if let Some(&prog_id) = res.program_indices.get(key) {
+            return Ok(prog_id);
         }
         let dialect = res.dialect;
         let vert = fullscreen_vertex_shader(dialect);
@@ -1345,16 +1598,19 @@ impl GlVisualizerRenderer {
                 .compile_or_load_program_with_state(gl, vert, &frag)
         }
         .with_context(|| format!("Failed to build program '{key}'"))?;
-        res.programs.insert(
-            key.to_string(),
-            LoadedProgram {
-                program: prog,
-                watch,
-                uniform_locations: RefCell::new(HashMap::new()),
-                binary_state: RefCell::new(binary_state),
-            },
-        );
-        Ok(prog)
+        let common_uniforms = unsafe { CommonUniforms::query(gl, prog) };
+        let prog_id = ProgramId(res.programs.len());
+        res.programs.push(LoadedProgram {
+            key: key.to_string(),
+            program: prog,
+            watch,
+            common_uniforms,
+            uniform_locations: RefCell::new(HashMap::new()),
+            sampler_units: RefCell::new(Vec::new()),
+            binary_state: RefCell::new(binary_state),
+        });
+        res.program_indices.insert(key.to_string(), prog_id);
+        Ok(prog_id)
     }
 
     pub(crate) unsafe fn ensure_target(
@@ -1383,6 +1639,22 @@ impl GlVisualizerRenderer {
         }
     }
 
+    pub(crate) unsafe fn ensure_target_with_format(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        unsafe {
+            res.fbo_pool
+                .ensure_target_with_format(gl, key, width, height, format, sampling)
+        }
+    }
+
     pub(crate) unsafe fn ensure_mrt_target(
         &mut self,
         gl: &glow::Context,
@@ -1399,6 +1671,26 @@ impl GlVisualizerRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn ensure_mrt_target_with_formats(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        format0: TextureFormat,
+        sampling0: TextureSampling,
+        format1: TextureFormat,
+        sampling1: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        unsafe {
+            res.fbo_pool.ensure_mrt_target_with_formats(
+                gl, key, width, height, format0, sampling0, format1, sampling1,
+            )
+        }
+    }
+
     pub(crate) unsafe fn ensure_ping_pong(
         &mut self,
         gl: &glow::Context,
@@ -1407,10 +1699,42 @@ impl GlVisualizerRenderer {
         height: u32,
         sampling: TextureSampling,
     ) -> Result<(Framebuffer, Texture, Texture)> {
-        let res = self.gl_res.as_mut().expect("gl_res initialized");
         unsafe {
+            self.ensure_ping_pong_with_format(
+                gl,
+                key,
+                width,
+                height,
+                TextureFormat::Rgba8,
+                sampling,
+            )
+        }
+    }
+
+    pub(crate) unsafe fn ensure_ping_pong_with_format(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        let (fbo, curr, prev, cleared) = unsafe {
             res.fbo_pool
-                .ensure_ping_pong(gl, key, width, height, sampling)
+                .ensure_ping_pong_with_format(gl, key, width, height, format, sampling)
+        }?;
+        if cleared {
+            // `PingPongTarget::clear` mutates `glViewport`.
+            res.active_viewport.set(None);
+        }
+        Ok((fbo, curr, prev))
+    }
+
+    pub(crate) fn mark_ping_pong_dirty(&mut self, key: &str) {
+        if let Some(res) = self.gl_res.as_mut() {
+            res.fbo_pool.mark_ping_pong_dirty(key);
         }
     }
 
@@ -1493,14 +1817,20 @@ impl GlVisualizerRenderer {
             } else {
                 glow::LINEAR
             };
+            let supports_invalidate = self.gl_res.as_ref().expect("gl_res").supports_invalidate;
             return match destination {
                 RenderDestination::InternalTexture => {
                     if out_w == width && out_h == height {
+                        // `out_tex` is returned directly as the final output texture; never invalidate.
                         Ok(out_tex.0.get())
                     } else {
                         let (final_fbo, final_tex) =
                             unsafe { self.ensure_target(gl, "final", width, height) }?;
                         unsafe {
+                            if supports_invalidate {
+                                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(final_fbo));
+                                invalidate_color_attachments(gl, 1);
+                            }
                             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
                             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(final_fbo));
                             gl.blit_framebuffer(
@@ -1515,6 +1845,10 @@ impl GlVisualizerRenderer {
                                 glow::COLOR_BUFFER_BIT,
                                 filter,
                             );
+                            if supports_invalidate {
+                                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
+                                invalidate_color_attachments(gl, 1);
+                            }
                         }
                         Ok(final_tex.0.get())
                     }
@@ -1540,6 +1874,10 @@ impl GlVisualizerRenderer {
                             glow::COLOR_BUFFER_BIT,
                             filter,
                         );
+                        if supports_invalidate {
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
+                            invalidate_color_attachments(gl, 1);
+                        }
                     }
                     Ok(0)
                 }
@@ -1564,6 +1902,10 @@ impl GlVisualizerRenderer {
                             glow::COLOR_BUFFER_BIT,
                             filter,
                         );
+                        if supports_invalidate {
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
+                            invalidate_color_attachments(gl, 1);
+                        }
                     }
                     Ok(0)
                 }
@@ -1572,16 +1914,16 @@ impl GlVisualizerRenderer {
 
         let prog_composite = unsafe { self.get_or_compile_program(gl, "composite.frag", None) }?;
 
-        let (final_fbo, final_tex_id, final_flip_y_height) = match destination {
+        let (final_fbo, final_tex_id, final_flip_y_height, final_is_internal) = match destination {
             RenderDestination::InternalTexture => {
                 let (fbo, tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
-                (Some(fbo), tex.0.get(), 0.0_f32)
+                (Some(fbo), tex.0.get(), 0.0_f32, true)
             }
             RenderDestination::BoundSurface { flip_y } => {
-                (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
+                (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 }, false)
             }
             RenderDestination::ExternalFbo { fbo, flip_y } => {
-                (fbo, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
+                (fbo, 0_u32, if flip_y { height as f32 } else { 0.0_f32 }, false)
             }
         };
 
@@ -1610,6 +1952,7 @@ impl GlVisualizerRenderer {
             0
         };
 
+        let mut transient_bloom_fbos: Vec<Framebuffer> = Vec::new();
         let bloom_tex = if bloom_levels > 0 {
             let prog_bloom_down =
                 unsafe { self.get_or_compile_program(gl, "bloom_pass.frag", None) }?;
@@ -1618,7 +1961,8 @@ impl GlVisualizerRenderer {
             } else {
                 None
             };
-            let mut down_mips: Vec<(Texture, u32, u32)> = Vec::with_capacity(bloom_levels as usize);
+            let mut down_mips: Vec<(Framebuffer, Texture, u32, u32)> =
+                Vec::with_capacity(bloom_levels as usize);
             let mut prev_tex = out_tex;
             let mut bw = (width / 4).clamp(32, 480);
             let mut bh = (height / 4).clamp(32, 270);
@@ -1628,6 +1972,7 @@ impl GlVisualizerRenderer {
                 let (bfbo, btex) = unsafe { self.ensure_target(gl, &key, bw, bh) }?;
                 let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
                 ops.bind_framebuffer(Some(bfbo));
+                ops.invalidate_current_fbo(1);
                 ops.viewport(bw, bh);
                 ops.use_program(prog_bloom_down);
                 ops.set_uniform_1f(prog_bloom_down, "uFlipYHeight", 0.0);
@@ -1640,7 +1985,8 @@ impl GlVisualizerRenderer {
                 );
                 ops.bind_sampler_2d(prog_bloom_down, "uSource", 0, prev_tex);
                 ops.draw_fullscreen_triangle(handles.vao);
-                down_mips.push((btex, bw, bh));
+                down_mips.push((bfbo, btex, bw, bh));
+                transient_bloom_fbos.push(bfbo);
                 prev_tex = btex;
                 bw = (bw / 2).clamp(16, 240);
                 bh = (bh / 2).clamp(16, 135);
@@ -1649,13 +1995,14 @@ impl GlVisualizerRenderer {
             if let Some(prog_bloom_up) = prog_bloom_up
                 && down_mips.len() > 1
             {
-                let mut cur_higher = down_mips[down_mips.len() - 1].0;
+                let mut cur_higher = down_mips[down_mips.len() - 1].1;
                 for lvl in (0..down_mips.len() - 1).rev() {
-                    let (lower_tex, lw, lh) = down_mips[lvl];
+                    let (_lower_fbo, lower_tex, lw, lh) = down_mips[lvl];
                     let key = format!("bloom:up:{lvl}");
                     let (ufbo, utex) = unsafe { self.ensure_target(gl, &key, lw, lh) }?;
                     let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
                     ops.bind_framebuffer(Some(ufbo));
+                    ops.invalidate_current_fbo(1);
                     ops.viewport(lw, lh);
                     ops.use_program(prog_bloom_up);
                     ops.set_uniform_1f(prog_bloom_up, "uFlipYHeight", 0.0);
@@ -1664,11 +2011,12 @@ impl GlVisualizerRenderer {
                     ops.bind_sampler_2d(prog_bloom_up, "uHigher", 0, cur_higher);
                     ops.bind_sampler_2d(prog_bloom_up, "uLower", 1, lower_tex);
                     ops.draw_fullscreen_triangle(handles.vao);
+                    transient_bloom_fbos.push(ufbo);
                     cur_higher = utex;
                 }
                 cur_higher
             } else {
-                down_mips[0].0
+                down_mips[0].1
             }
         } else {
             handles.fallback_tex
@@ -1689,6 +2037,9 @@ impl GlVisualizerRenderer {
             };
 
         ops.bind_framebuffer(final_fbo);
+        if final_is_internal {
+            ops.invalidate_current_fbo(1);
+        }
         ops.viewport(width, height);
         ops.use_program(prog_composite);
         ops.set_uniform_1f(prog_composite, "uFlipYHeight", final_flip_y_height);
@@ -1760,6 +2111,13 @@ impl GlVisualizerRenderer {
 
         ops.draw_fullscreen_triangle(handles.vao);
 
+        // Invalidate transient scene output and bloom intermediate FBOs after
+        // `composite.frag` finishes consuming them.
+        ops.invalidate_fbo(out_fbo, 1);
+        for bfbo in transient_bloom_fbos {
+            ops.invalidate_fbo(bfbo, 1);
+        }
+
         Ok(final_tex_id)
     }
 
@@ -1773,16 +2131,16 @@ impl GlVisualizerRenderer {
         let prog = unsafe {
             self.get_or_compile_program(gl, "__validation.frag", Some(VALIDATION_FRAG_SRC))
         }?;
-        let (target_fbo, out_tex_id, flip_y_height) = match destination {
+        let (target_fbo, out_tex_id, flip_y_height, target_is_internal) = match destination {
             RenderDestination::InternalTexture => {
                 let (fbo, out_tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
-                (Some(fbo), out_tex.0.get(), 0.0_f32)
+                (Some(fbo), out_tex.0.get(), 0.0_f32, true)
             }
             RenderDestination::BoundSurface { flip_y } => {
-                (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
+                (None, 0_u32, if flip_y { height as f32 } else { 0.0_f32 }, false)
             }
             RenderDestination::ExternalFbo { fbo, flip_y } => {
-                (fbo, 0_u32, if flip_y { height as f32 } else { 0.0_f32 })
+                (fbo, 0_u32, if flip_y { height as f32 } else { 0.0_f32 }, false)
             }
         };
         let vao = self.gl_res.as_ref().expect("gl_res").empty_vao;
@@ -1840,6 +2198,9 @@ impl GlVisualizerRenderer {
 
         let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
         ops.bind_framebuffer(target_fbo);
+        if target_is_internal {
+            ops.invalidate_current_fbo(1);
+        }
         ops.viewport(width, height);
         ops.use_program(prog);
         ops.set_uniform_1f(prog, "uFlipYHeight", flip_y_height);
@@ -2015,6 +2376,7 @@ fn default_scene_snapshot(scene_name: &str, time: f32) -> FrameSnapshot {
 mod tests {
     use super::*;
     use crate::glsl::preprocess_fragment_shader;
+    use crate::state::pack_frame_snapshot;
     use std::fs;
     use std::process::Command;
 

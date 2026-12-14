@@ -34,6 +34,7 @@ pub(crate) fn render(
 
         // Pass 1: armillary(_lite).frag -> out (0.75x)
         ops.bind_framebuffer(Some(out_fbo));
+        ops.invalidate_current_fbo(1);
         ops.viewport(out_w, out_h);
         ops.use_program(prog_out);
         bind_scene_uniforms(

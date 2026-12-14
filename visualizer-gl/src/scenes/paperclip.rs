@@ -43,6 +43,7 @@ pub(crate) fn render(
 
         // Pass 1: paperclip_view.frag -> lo (0.25x, HDR)
         ops.bind_framebuffer(Some(lo_fbo));
+        ops.invalidate_current_fbo(1);
         ops.viewport(lo_w, lo_h);
         ops.use_program(prog_view);
         bind_scene_uniforms(
@@ -60,6 +61,7 @@ pub(crate) fn render(
 
         // Pass 2: paperclip_pixel.frag -> out (0.25x, dithered final sRGB)
         ops.bind_framebuffer(Some(out_fbo));
+        ops.invalidate_current_fbo(1);
         ops.viewport(lo_w, lo_h);
         ops.use_program(prog_pixel);
         bind_scene_uniforms(
@@ -74,6 +76,9 @@ pub(crate) fn render(
         );
         ops.bind_sampler_2d(prog_pixel, "uLo", 0, lo_tex);
         ops.draw_fullscreen_triangle(handles.vao);
+
+        // `lo` is no longer needed after Pass 2 finishes consuming it.
+        ops.invalidate_fbo(lo_fbo, 1);
     }
 
     ctx.finish_sdr_post(

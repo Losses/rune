@@ -239,6 +239,18 @@ pub fn required_state_height(custom_state_len: usize) -> usize {
     }
 }
 
+/// Compute the number of populated rows (`1..=256`) covering row 0 (audio/music
+/// vectors) and all populated custom scene state rows starting at
+/// [`STATE_DATA_START_ROW`].
+pub fn used_state_rows(custom_state_len: usize) -> usize {
+    let clamped = custom_state_len.min(MAX_CUSTOM_STATE_FLOATS);
+    if clamped == 0 {
+        1
+    } else {
+        STATE_DATA_START_ROW + ((clamped + STATE_TEXTURE_WIDTH - 1) >> 8)
+    }
+}
+
 /// Encode a single scalar into custom `Float24` RGBA8 (`R = sign(1) | biasedExp(7)`,
 /// `G:B = 16-bit normalized mantissa`, `A = 255`), matching `StatePacker.packCell`.
 pub fn pack_float24(value: f64) -> [u8; 4] {
@@ -299,9 +311,23 @@ pub fn unpack_float24(rgba: [u8; 4]) -> f64 {
 pub struct PackedFrameData {
     pub state_bytes: Vec<u8>,
     pub state_height: usize,
+    pub used_rows: usize,
     pub u_frame: [f32; SCENE_FRAME_FLOATS],
     pub u_head: [f32; SCENE_HEAD_FLOATS],
     pub normalized_post: [f32; 16],
+}
+
+impl Default for PackedFrameData {
+    fn default() -> Self {
+        Self {
+            state_bytes: Vec::new(),
+            state_height: 0,
+            used_rows: 0,
+            u_frame: [0.0; SCENE_FRAME_FLOATS],
+            u_head: [0.0; SCENE_HEAD_FLOATS],
+            normalized_post: [0.0; 16],
+        }
+    }
 }
 
 fn fill_slice(dst: &mut [f32], src: &[f32]) {
@@ -359,31 +385,40 @@ pub fn normalize_post(raw_post: &[f32]) -> [f32; 16] {
     out
 }
 
-/// Pack a [`FrameSnapshot`] into `uState` RGBA8 bytes and `uFrame`/`uHead`
-/// uniform arrays matching Flutter's `StatePacker` and `SceneUniforms`.
-pub fn pack_frame_snapshot(
+/// Pack a [`FrameSnapshot`] into an existing [`PackedFrameData`] scratch buffer,
+/// reusing `out.state_bytes` to avoid per-frame heap allocations.
+pub fn pack_frame_snapshot_into(
     snapshot: &FrameSnapshot,
     tier_number: f32,
     max_raymarch_steps: f32,
     render_scale: f32,
     aspect: f32,
-) -> PackedFrameData {
-    let normalized_post = normalize_post(&snapshot.post);
+    out: &mut PackedFrameData,
+) {
+    out.normalized_post = normalize_post(&snapshot.post);
     let seed_norm = f32::from((snapshot.seed & 0xFFFF) as u16) / 65535.0;
     let song_seed_norm = f32::from((snapshot.song_seed & 0xFFFF) as u16) / 65535.0;
 
-    let mut u_frame = [0.0_f32; SCENE_FRAME_FLOATS];
     fill_slice(
-        &mut u_frame[PARAMS_AT..PARAMS_AT + PARAMS_LEN],
+        &mut out.u_frame[PARAMS_AT..PARAMS_AT + PARAMS_LEN],
         &snapshot.params,
     );
     fill_slice(
-        &mut u_frame[INPUTS_AT..INPUTS_AT + INPUTS_LEN],
+        &mut out.u_frame[INPUTS_AT..INPUTS_AT + INPUTS_LEN],
         &snapshot.inputs,
     );
-    fill_slice(&mut u_frame[SHOT_AT..SHOT_AT + SHOT_LEN], &snapshot.shot);
-    fill_slice(&mut u_frame[LOOK_AT..LOOK_AT + LOOK_LEN], &snapshot.look);
-    fill_slice(&mut u_frame[POST_AT..POST_AT + POST_LEN], &normalized_post);
+    fill_slice(
+        &mut out.u_frame[SHOT_AT..SHOT_AT + SHOT_LEN],
+        &snapshot.shot,
+    );
+    fill_slice(
+        &mut out.u_frame[LOOK_AT..LOOK_AT + LOOK_LEN],
+        &snapshot.look,
+    );
+    fill_slice(
+        &mut out.u_frame[POST_AT..POST_AT + POST_LEN],
+        &out.normalized_post,
+    );
 
     let core: [f32; 25] = [
         snapshot.time,
@@ -412,36 +447,74 @@ pub fn pack_frame_snapshot(
         snapshot.covers_count as f32,
         snapshot.quality,
     ];
-    fill_slice(&mut u_frame[CORE_AT..CORE_AT + CORE_LEN], &core);
+    fill_slice(&mut out.u_frame[CORE_AT..CORE_AT + CORE_LEN], &core);
 
-    let mut u_head = [0.0_f32; SCENE_HEAD_FLOATS];
-    fill_slice(&mut u_head, &snapshot.state);
+    fill_slice(&mut out.u_head, &snapshot.state);
 
     let state_count = snapshot.state.len().min(MAX_CUSTOM_STATE_FLOATS);
     let state_height = required_state_height(state_count);
-    let mut state_bytes = vec![0_u8; STATE_TEXTURE_WIDTH * state_height * 4];
-    for chunk in state_bytes.as_chunks_mut::<4>().0 {
-        chunk[3] = 255;
+    let used_rows = used_state_rows(state_count);
+    let required_bytes = STATE_TEXTURE_WIDTH * state_height * 4;
+
+    if out.state_bytes.len() != required_bytes {
+        out.state_bytes.clear();
+        out.state_bytes.resize(required_bytes, 0);
+        for chunk in out.state_bytes.as_chunks_mut::<4>().0 {
+            chunk[3] = 255;
+        }
+    } else {
+        // Clear any trailing custom-state texels from the end of the new data
+        // through the previous high-water mark so reused rows never leak stale
+        // values when `snapshot.state.len()` shrinks.
+        let prev_end_row = out.used_rows.max(used_rows).min(state_height);
+        if prev_end_row > STATE_DATA_START_ROW {
+            let start_texel = STATE_DATA_START_ROW * STATE_TEXTURE_WIDTH + state_count;
+            let end_texel = prev_end_row * STATE_TEXTURE_WIDTH;
+            if start_texel < end_texel {
+                for chunk in out.state_bytes[start_texel * 4..end_texel * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                {
+                    *chunk = [0, 0, 0, 255];
+                }
+            }
+        }
     }
 
-    pack_row(&mut state_bytes, 0, &snapshot.spectrum, 0, 64);
-    pack_row(&mut state_bytes, 0, &snapshot.waveform, 64, 64);
-    pack_row(&mut state_bytes, 0, &snapshot.music_floats, 128, 64);
+    pack_row(&mut out.state_bytes, 0, &snapshot.spectrum, 0, 64);
+    pack_row(&mut out.state_bytes, 0, &snapshot.waveform, 64, 64);
+    pack_row(&mut out.state_bytes, 0, &snapshot.music_floats, 128, 64);
 
     for (i, &val) in snapshot.state.iter().take(state_count).enumerate() {
         let col = i & 0xFF;
         let row = STATE_DATA_START_ROW + (i >> 8);
         let offset = (row * STATE_TEXTURE_WIDTH + col) * 4;
-        state_bytes[offset..offset + 4].copy_from_slice(&pack_float24(f64::from(val)));
+        out.state_bytes[offset..offset + 4].copy_from_slice(&pack_float24(f64::from(val)));
     }
 
-    PackedFrameData {
-        state_bytes,
-        state_height,
-        u_frame,
-        u_head,
-        normalized_post,
-    }
+    out.state_height = state_height;
+    out.used_rows = used_rows;
+}
+
+/// Pack a [`FrameSnapshot`] into `uState` RGBA8 bytes and `uFrame`/`uHead`
+/// uniform arrays matching Flutter's `StatePacker` and `SceneUniforms`.
+pub fn pack_frame_snapshot(
+    snapshot: &FrameSnapshot,
+    tier_number: f32,
+    max_raymarch_steps: f32,
+    render_scale: f32,
+    aspect: f32,
+) -> PackedFrameData {
+    let mut out = PackedFrameData::default();
+    pack_frame_snapshot_into(
+        snapshot,
+        tier_number,
+        max_raymarch_steps,
+        render_scale,
+        aspect,
+        &mut out,
+    );
+    out
 }
 
 #[cfg(test)]
@@ -498,6 +571,66 @@ mod tests {
         assert_eq!(required_state_height(60 * 256 + 1), 128);
         assert_eq!(required_state_height(124 * 256), 128);
         assert_eq!(required_state_height(124 * 256 + 1), 256);
+    }
+
+    #[test]
+    fn used_state_rows_tracks_populated_rows_accurately() {
+        assert_eq!(used_state_rows(0), 1);
+        assert_eq!(used_state_rows(1), 5);
+        assert_eq!(used_state_rows(256), 5);
+        assert_eq!(used_state_rows(257), 6);
+        assert_eq!(used_state_rows(MAX_CUSTOM_STATE_FLOATS), 256);
+        assert_eq!(used_state_rows(MAX_CUSTOM_STATE_FLOATS + 100), 256);
+    }
+
+    #[test]
+    fn pack_frame_snapshot_into_reuses_buffer_and_matches_fresh_pack() {
+        let mut scratch = PackedFrameData::default();
+
+        // 1. Initial pack with 600 floats (rows 0..7, height 32)
+        let mut snap = FrameSnapshot::cover_wall();
+        snap.is_cover_wall = false;
+        snap.spectrum = vec![0.1, 0.2, 0.3];
+        snap.state = (0..600).map(|i| i as f32 * 0.5).collect();
+        pack_frame_snapshot_into(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0, &mut scratch);
+        let fresh = pack_frame_snapshot(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0);
+        assert_eq!(scratch.state_height, 32);
+        assert_eq!(scratch.used_rows, 7);
+        assert_eq!(scratch.state_bytes, fresh.state_bytes);
+        let ptr_before = scratch.state_bytes.as_ptr();
+        let cap_before = scratch.state_bytes.capacity();
+
+        // 2. Shrink state within the same height (must reuse allocation and zero stale tail)
+        snap.state = vec![42.0, -7.5];
+        pack_frame_snapshot_into(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0, &mut scratch);
+        let fresh_shrunk = pack_frame_snapshot(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0);
+        assert_eq!(scratch.state_bytes.as_ptr(), ptr_before);
+        assert_eq!(scratch.state_bytes.capacity(), cap_before);
+        assert_eq!(scratch.used_rows, 5);
+        assert_eq!(scratch.state_bytes, fresh_shrunk.state_bytes);
+
+        // 3. Empty state within the same height
+        snap.state.clear();
+        pack_frame_snapshot_into(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0, &mut scratch);
+        let fresh_empty = pack_frame_snapshot(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0);
+        assert_eq!(scratch.state_bytes.as_ptr(), ptr_before);
+        assert_eq!(scratch.used_rows, 1);
+        assert_eq!(scratch.state_bytes, fresh_empty.state_bytes);
+
+        // 4. Grow beyond height 32 -> 64, then shrink back to 32 without reallocating
+        snap.state = vec![1.25; 28 * 256 + 10];
+        pack_frame_snapshot_into(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0, &mut scratch);
+        let fresh_grown = pack_frame_snapshot(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0);
+        assert_eq!(scratch.state_height, 64);
+        assert_eq!(scratch.state_bytes, fresh_grown.state_bytes);
+        let grown_cap = scratch.state_bytes.capacity();
+
+        snap.state = vec![3.5; 10];
+        pack_frame_snapshot_into(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0, &mut scratch);
+        let fresh_back = pack_frame_snapshot(&snap, 2.0, 48.0, 0.85, 16.0 / 9.0);
+        assert_eq!(scratch.state_height, 32);
+        assert_eq!(scratch.state_bytes.capacity(), grown_cap);
+        assert_eq!(scratch.state_bytes, fresh_back.state_bytes);
     }
 
     #[test]
