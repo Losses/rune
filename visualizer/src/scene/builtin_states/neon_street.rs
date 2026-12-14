@@ -723,23 +723,29 @@ impl NeonStreetState {
         }
 
         let beat = i_at(ctx.inputs, IN_BEAT);
+        let weight = ctx.music.beat_weight();
         let audible = i_at(ctx.inputs, IN_AUDIBLE);
         let pace = i_at(ctx.inputs, IN_PACE).max(1e-3);
         let heard = beat > 0.5 && audible > 0.3;
         let beat_s = 0.667 / pace;
         if heard {
-            self.changes += audible;
+            self.changes += audible * ctx.music.hits.max(1) as f32;
             self.ring_gap = (t - self.ring_time).min(2.0);
             self.ring_time = t;
         }
 
         let followed = i_at(ctx.inputs, IN_TICK) > 0.5;
         if followed || (heard && t - self.sway_time > 2.0 * beat_s) {
-            self.sway_n += 1.0;
+            // Push once, but preserve left/right parity across skipped frames.
+            self.sway_n += if followed {
+                ctx.music.beats.max(1) as f32
+            } else {
+                1.0
+            };
             self.sway_time = t;
             self.sway_v += p_at(ctx.params, P_SWING)
                 * 6.0
-                * if followed { 1.0 } else { 0.6 }
+                * if followed { weight } else { 0.6 }
                 * if fract(self.sway_n * 0.5) < 0.25 {
                     1.0
                 } else {
@@ -796,7 +802,7 @@ impl NeonStreetState {
         let push = p_at(ctx.params, P_PUSH) * mix(1.0, 1.0 / 3.0, up) * slow;
         self.vtarget = cruise
             + (self.vtarget - cruise) * (-dt / p_at(ctx.params, P_EASE).max(1e-3)).exp()
-            + beat * push;
+            + beat * push * weight;
         self.vel +=
             (self.vtarget - self.vel) * (1.0 - (-dt / p_at(ctx.params, P_ACCEL).max(1e-3)).exp());
         self.pos.2 += dt * self.vel * if self.hero.3 > 0.5 { 0.2 } else { 1.0 };

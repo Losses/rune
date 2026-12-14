@@ -544,14 +544,14 @@ impl Aquarium {
             if x1 < 0 {
                 continue;
             }
-            for x in x0..=(x1 as usize) {
+            for (x, push) in self.push[..=x1 as usize].iter_mut().enumerate().skip(x0) {
                 let d = (x as f64 - xf) / 28.0;
                 let w_val = if d > 0.0 {
                     (-d * d * 1.3).exp()
                 } else {
                     (-d * d * 0.45).exp()
                 };
-                self.push[x] += (amp * w_val) as f32;
+                *push += (amp * w_val) as f32;
             }
         }
 

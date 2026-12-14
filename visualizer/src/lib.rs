@@ -1496,7 +1496,7 @@ fn run(
         let song_seed = charts.song_name().map(|name| scene::song_seed(&name));
         let song_chart = charts
             .chart()
-            .filter(|_| engine.lab().level.is_none())
+            .filter(|_| uses_song_chart(engine.lab().level))
             .zip(song_seed)
             .map(|((_, chart, _), seed)| scene::SongChart { chart, seed });
         engine.set_song_chart(song_chart);
@@ -1748,6 +1748,12 @@ fn lab(
     }
 }
 
+/// Live bindings and the plan need the same whole-song timeline when a lab
+/// leaves the chart intact. Levels B and C suppress the measured beat.
+fn uses_song_chart(level: Option<Level>) -> bool {
+    matches!(level, None | Some(Level::A))
+}
+
 /// What a plan of the song depends on: when it changes, the song is played through again.
 #[derive(Clone, PartialEq)]
 struct PlanKey {
@@ -1771,9 +1777,9 @@ struct Planner {
 
 impl Planner {
     fn update(&mut self, shared: &Arc<Shared>, engine: &Engine, charts: &ChartFollower) {
-        let chart = charts
-            .chart()
-            .filter(|_| shared.inspecting.load(Ordering::Relaxed) && engine.lab().level.is_none());
+        let chart = charts.chart().filter(|_| {
+            shared.inspecting.load(Ordering::Relaxed) && uses_song_chart(engine.lab().level)
+        });
         let Some((arrival, chart, path)) = chart else {
             if self.key.take().is_some() {
                 shared.clear_plan();

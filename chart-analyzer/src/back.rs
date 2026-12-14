@@ -112,43 +112,52 @@ pub struct Odfs {
     pub harmonic: Vec<f64>,
 }
 
+pub(crate) fn scaled_onset(raw: &[f64]) -> Vec<f64> {
+    let smooth: Vec<f64> = gaussian_filter1d(raw, ODF_SIGMA)
+        .into_iter()
+        .map(|v| f64::from(v as f32))
+        .collect();
+    scale01(&smooth, SCALE_PERCENTILE)
+        .into_iter()
+        .map(|v| v.min(ODF_CEILING))
+        .collect()
+}
+
 /// The onset streams of the first `nf` frames: low, mid, high percussive and harmonic note
 /// onsets, smoothed (a `float32` result), scaled to the song and capped.
 pub fn odf_streams(f: &Front, nf: usize) -> Odfs {
-    let one = |raw: &[f64]| -> Vec<f64> {
-        let smooth: Vec<f64> = gaussian_filter1d(&raw[..nf], ODF_SIGMA)
-            .iter()
-            .map(|&v| f64::from(v as f32))
-            .collect();
-        scale01(&smooth, SCALE_PERCENTILE)
-            .into_iter()
-            .map(|v| v.min(ODF_CEILING))
-            .collect()
-    };
     Odfs {
-        low: one(&f.raw_low),
-        mid: one(&f.raw_mid),
-        high: one(&f.raw_high),
-        harmonic: one(&f.raw_harmonic),
+        low: scaled_onset(&f.raw_low[..nf]),
+        mid: scaled_onset(&f.raw_mid[..nf]),
+        high: scaled_onset(&f.raw_high[..nf]),
+        harmonic: scaled_onset(&f.raw_harmonic[..nf]),
     }
 }
 
 /// The onset strength for the beat: the whole-spectrum bands, each against its local level,
 /// then the square root of their sum, in units of its standard deviation.
 pub fn onset_strength(f: &Front, nf: usize) -> Vec<f64> {
+    band_strength([&f.band_low[..nf], &f.band_mid[..nf], &f.band_high[..nf]])
+}
+
+pub(crate) fn band_strength(bands: [&[f64]; 3]) -> Vec<f64> {
     let size = (LOCAL_SECONDS * FPS) as usize;
-    let mut sum = vec![0.0; nf];
-    for band in [&f.band_low, &f.band_mid, &f.band_high] {
-        let band = &band[..nf];
+    let mut sum = vec![0.0; bands[0].len()];
+    for band in bands {
         let local = uniform_filter1d(band, size);
         let floor = LOCAL_FLOOR * mean(band) + EPS;
         for ((s, b), l) in sum.iter_mut().zip(band).zip(&local) {
             *s += b / l.max(floor);
         }
     }
-    let odf: Vec<f64> = sum.iter().map(|v| v.sqrt()).collect();
-    let s = std(&odf) + EPS;
-    odf.iter().map(|v| v / s).collect()
+    for value in &mut sum {
+        *value = value.sqrt();
+    }
+    let s = std(&sum) + EPS;
+    for value in &mut sum {
+        *value /= s;
+    }
+    sum
 }
 
 /// What the rhythm half of `back()` finds, and 1b's sections, lead and curves need.
@@ -389,14 +398,7 @@ pub fn rhythm(f: &Front, nf: usize, nc: usize) -> Rhythm {
         r.fcenters = fl.centers;
         return r;
     }
-    let act_sum: f64 = fl.act.iter().sum();
-    r.song_feel = fl
-        .values
-        .iter()
-        .zip(&fl.act)
-        .map(|(v, a)| v * a)
-        .sum::<f64>()
-        / (act_sum + EPS);
+    r.song_feel = fl.song_feel();
     r.feels = fl.values;
     r.fcenters = fl.centers;
     let t = tempo(&r.odf, r.song_feel);
@@ -491,6 +493,24 @@ pub fn back(f: &Front, samples: Option<usize>) -> Chart {
     let (samples, nf, nc) = cut(f, samples);
     let duration = samples as f64 / SR as f64;
     let r = rhythm(f, nf, nc);
+    build_chart(f, &r, duration)
+}
+
+/// Analyze the whole song, sharing the same onset curves and song feel with
+/// the meter detector. Short recordings have no reliable tempo window.
+pub(crate) fn playback_chart(f: &Front) -> Chart {
+    let duration = f.samples as f64 / SR as f64;
+    let r = rhythm(f, f.flux.len(), f.loud.len());
+    let mut chart = build_chart(f, &r, duration);
+    if f.flux.len() >= tempo_window() {
+        chart.meter_tree = Some(crate::meter_tree::timeline(f, &r));
+    }
+    chart
+}
+
+fn build_chart(f: &Front, r: &Rhythm, duration: f64) -> Chart {
+    let nf = r.odf.len();
+    let nc = r.ctimes.len();
     let mut chart = Chart::empty(round_to(duration, 3));
     chart.tempo = r.tempo.clone();
     chart.beats = r.beats.clone();

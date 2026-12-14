@@ -2706,8 +2706,8 @@ fn geom_rust(w: &mut Writer<'_>, ctx: &BuildCtx<'_>, c: &Cell) {
     let h = c.ceil;
     let pipe = [mat::METAL, pal::STEEL, 3, 0];
     let brk = [mat::METAL, pal::FRAME, 3, 0];
-    for d in 0..4 {
-        if ctx.edges[d] != 0 || r.next_f32() > 0.6 * a || w.n > SLOT_V - 120 {
+    for (d, &edge) in ctx.edges.iter().enumerate() {
+        if edge != 0 || r.next_f32() > 0.6 * a || w.n > SLOT_V - 120 {
             continue;
         }
         let f = frame_of(c.i, c.j, d);
@@ -2891,10 +2891,8 @@ fn geom_plants(w: &mut Writer<'_>, ctx: &mut BuildCtx<'_>, c: &mut Cell) {
     }
     let indoor = matches!(c.kind, CellKind::Shop | CellKind::Toilet);
     let mut walls = Vec::with_capacity(4);
-    for d in 0..4 {
-        if ctx.edges[d] == 0
-            && !(c.kind == CellKind::Pit && c.plat.is_some_and(|pm| pm.mouth == d as i8))
-        {
+    for (d, &edge) in ctx.edges.iter().enumerate() {
+        if edge == 0 && !(c.kind == CellKind::Pit && c.plat.is_some_and(|pm| pm.mouth == d as i8)) {
             walls.push(d);
         }
     }

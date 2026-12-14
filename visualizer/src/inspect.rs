@@ -142,7 +142,7 @@ pub struct InspectMusic {
     pub meter: f32,
     /// Whether the beat is followed (so that the tempo can be used for durations).
     pub locked: bool,
-    /// The beat in the bar, from 1.
+    /// The beat in the bar, from 1, or 0 in a chart passage without a bar.
     pub beat_in_bar: u32,
     /// The bars since the first one, from 0.
     pub bar: u32,
@@ -533,13 +533,19 @@ pub(crate) fn label_name(label: f64) -> String {
 
 impl InspectMusic {
     pub(crate) fn of(music: &MusicValues) -> Self {
-        let meter = music.meter.max(1.0);
+        let beat_in_bar = if music.has_meter() {
+            music.beat_in_bar() + 1
+        } else if music.has_chart != 0 && music.beats_per_bar == 0.0 {
+            0
+        } else {
+            (music.bar.max(0.0).fract() * music.meter.max(1.0)) as u32 + 1
+        };
         Self {
             time: music.song_time,
             tempo: music.tempo,
             meter: music.meter,
             locked: music.locked > FOLLOWED,
-            beat_in_bar: (music.bar.max(0.0).fract() * meter) as u32 + 1,
+            beat_in_bar,
             bar: music.bar.max(0.0) as u32,
             drive: music.drive,
             section: music.section.max(0.0) as u32,

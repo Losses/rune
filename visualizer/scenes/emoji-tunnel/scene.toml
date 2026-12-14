@@ -158,9 +158,7 @@ saturation = 1.3
 # ---- What the music drives ----
 # Everything the scene hears comes in through these (see "Bindings" in the runtime's docs/music.md).
 
-# A heard hit (at level A each beat followed): the scene counts them itself, at most one in half a
-# beat and only while something is heard (see update.wgsl), since at levels B and C a hit is every
-# onset and can be dense.
+# Every followed beat counts. Onsets without a followed beat are limited to one per half beat.
 [[input]]
 id = "hit"
 label = "A hit, or a beat where one is followed"

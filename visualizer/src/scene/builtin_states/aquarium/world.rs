@@ -174,8 +174,8 @@ impl TerrainColumnCache {
             let sz = COL_RING * h;
             self.g_px.resize(sz, 0);
             self.g_lit.resize(sz, 0);
-            for li in 0..3 {
-                self.r_px[li].resize(sz, 0);
+            for pixels in &mut self.r_px {
+                pixels.resize(sz, 0);
             }
             self.c_px.resize(sz, 0);
         }
@@ -193,8 +193,8 @@ impl TerrainColumnCache {
         for a in &mut self.g_anim {
             a.clear();
         }
-        for li in 0..3 {
-            self.r_key[li].fill(RidgeColKey::default());
+        for keys in &mut self.r_key {
+            keys.fill(RidgeColKey::default());
         }
         self.c_key.fill(i32::MIN);
     }
@@ -1367,8 +1367,8 @@ impl Aquarium {
         self.c_tint_g = vec![0.0f32; w];
         self.c_tint_b = vec![0.0f32; w];
         self.c_cover = vec![0.0f32; w];
-        for r in 0..4 {
-            self.bayer_rows[r] = (0..w).map(|x| bayer(x, r) as f32).collect();
+        for (r, row) in self.bayer_rows.iter_mut().enumerate() {
+            *row = (0..w).map(|x| bayer(x, r) as f32).collect();
         }
 
         self.row_water = vec![0.0f32; h * 3];
@@ -1378,9 +1378,9 @@ impl Aquarium {
         self.wob = vec![0i8; h];
 
         self.vig = vec![0.0f32; w + h];
-        for x in 0..w {
+        for (x, value) in self.vig[..w].iter_mut().enumerate() {
             let u = x as f64 / w as f64 * 2.0 - 1.0;
-            self.vig[x] = (1.0 - 0.18 * u.abs().powi(3)) as f32;
+            *value = (1.0 - 0.18 * u.abs().powi(3)) as f32;
         }
         for y in 0..h {
             let u = y as f64 / h as f64 * 2.0 - 1.0;

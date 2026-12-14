@@ -190,6 +190,18 @@ pub struct Feel {
     pub act: Vec<f64>,
 }
 
+impl Feel {
+    /// Mean modulation frequency, weighted by window activity.
+    pub(crate) fn song_feel(&self) -> f64 {
+        self.values
+            .iter()
+            .zip(&self.act)
+            .map(|(frequency, activity)| frequency * activity)
+            .sum::<f64>()
+            / (self.act.iter().sum::<f64>() + EPS)
+    }
+}
+
 /// `feel(flux)`. How fast the music sounds, every `FEEL_STEP` seconds: the log-frequency
 /// centroid (Hz) of the modulation spectrum (0.5 to 12 Hz) of the spectrum's raw change over
 /// `FEEL_WIN` seconds. Sparse, slow music changes once or twice a second, dense fast music five

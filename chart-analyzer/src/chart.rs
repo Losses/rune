@@ -19,6 +19,9 @@ pub struct Chart {
     pub tempo: Tempo,
     pub beats: Vec<Beat>,
     pub meter: Meter,
+    /// Group accents and the time of each visual action in a complete playback analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meter_tree: Option<crate::meter_tree::MeterTimeline>,
     pub sections: Vec<Section>,
     pub streams: Streams,
     pub lead: Vec<LeadSpan>,
@@ -119,6 +122,7 @@ impl Chart {
                 beats_per_bar: 4,
                 confidence: 0.0,
             },
+            meter_tree: None,
             sections: vec![],
             streams: Streams {
                 low: stream("low hits"),
