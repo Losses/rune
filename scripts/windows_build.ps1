@@ -127,6 +127,20 @@ if (Test-Path $CargokitCmake) {
     Set-Content -Path $CargokitCmake -Value $Content -NoNewline
 } else { throw "CargoKit CMake file missing: $CargokitCmake" }
 
+# Ensure pinned standalone ANGLE DLLs (libEGL.dll, libGLESv2.dll) are available
+# for rune_gl_texture unless the caller explicitly provided RUNE_ANGLE_DLL_DIR.
+if ([string]::IsNullOrWhiteSpace($env:RUNE_ANGLE_DLL_DIR)) {
+    Write-Host "  -> [4d] Fetching pinned ANGLE DLLs ($Arch)..." -ForegroundColor Cyan
+    $AngleDir = & "$ScriptDir\fetch_windows_angle.ps1" -Arch $Arch | Select-Object -Last 1
+    if ([string]::IsNullOrWhiteSpace($AngleDir) -or -not (Test-Path $AngleDir -PathType Container)) {
+        throw "fetch_windows_angle.ps1 did not return a valid directory: $AngleDir"
+    }
+    $env:RUNE_ANGLE_DLL_DIR = $AngleDir
+    Write-Host "  -> [4d] RUNE_ANGLE_DLL_DIR set to $env:RUNE_ANGLE_DLL_DIR" -ForegroundColor Green
+} else {
+    Write-Host "  -> [4d] Using pre-set RUNE_ANGLE_DLL_DIR: $env:RUNE_ANGLE_DLL_DIR" -ForegroundColor Cyan
+}
+
 # Step 5: Build a full native release. Flutter targets the host Dart ABI.
 $OutputDir = Join-Path $ProjectRoot "build\windows\$Arch\runner\Release"
 if (-not $SkipFlutterBuild) {
@@ -149,7 +163,7 @@ function Assert-PeArchitecture([string]$Path) {
         if ($machine -ne $expected) { throw "Wrong PE architecture: $Path (expected $Arch, machine $machine)" }
     } finally { $reader.Dispose() }
 }
-$binaries = @('rune.exe', 'hub.dll', 'flutter_windows.dll')
+$binaries = @('rune.exe', 'hub.dll', 'flutter_windows.dll', 'libEGL.dll', 'libGLESv2.dll')
 foreach ($binary in $binaries) {
     Assert-PeArchitecture (Join-Path $OutputDir $binary)
 }
