@@ -62,6 +62,7 @@ pub use presets::{Location, PresetInfo, PresetLoadError, VisualizerInputs};
 use presets::{Preset, PresetList};
 pub use rhythm::{BeatTracker, Rhythm};
 pub use scene::SceneInputs;
+pub use scene::builtin_states::meadow;
 pub use scene::{DeviceTier, ShotSize, Tier};
 pub use transition::{CutInStyle, TransitionUniforms};
 use transition::{Durations, Transition};

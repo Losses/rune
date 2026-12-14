@@ -81,6 +81,7 @@ mod tests {
                 "Emoji Tunnel",
                 "Endless Subway",
                 "Growth",
+                "Meadow",
                 "Neon Street",
                 "Paperclip",
                 "Torii Sea"
