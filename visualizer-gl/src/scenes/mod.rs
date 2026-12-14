@@ -213,20 +213,44 @@ mod tests {
         assert_eq!(armillary::shader_for_tier(DeviceTier::T3), "armillary.frag");
 
         assert_eq!(
-            crt_wall::view_shader_and_scale(DeviceTier::T0),
-            ("crt_wall_view_t0.frag", 0.75)
+            crt_wall::geom_shader_for_tier(DeviceTier::T0),
+            "crt_wall_geom_t0.frag"
         );
         assert_eq!(
-            crt_wall::view_shader_and_scale(DeviceTier::T1),
-            ("crt_wall_view_lite.frag", 1.0)
+            crt_wall::geom_shader_for_tier(DeviceTier::T1),
+            "crt_wall_geom.frag"
         );
         assert_eq!(
-            crt_wall::view_shader_and_scale(DeviceTier::T2),
-            ("crt_wall_view.frag", 1.0)
+            crt_wall::geom_shader_for_tier(DeviceTier::T2),
+            "crt_wall_geom.frag"
         );
         assert_eq!(
-            crt_wall::view_shader_and_scale(DeviceTier::T3),
-            ("crt_wall_view.frag", 1.0)
+            crt_wall::geom_shader_for_tier(DeviceTier::T3),
+            "crt_wall_geom.frag"
+        );
+
+        assert_eq!(
+            crt_wall::view_shaders_and_scale(DeviceTier::T0),
+            (
+                &[
+                    "crt_wall_sides_t0.frag",
+                    "crt_wall_front_t0.frag",
+                    "crt_wall_screen_t0.frag"
+                ][..],
+                0.75
+            )
+        );
+        assert_eq!(
+            crt_wall::view_shaders_and_scale(DeviceTier::T1),
+            (&["crt_wall_view_lite.frag"][..], 1.0)
+        );
+        assert_eq!(
+            crt_wall::view_shaders_and_scale(DeviceTier::T2),
+            (&["crt_wall_view.frag"][..], 1.0)
+        );
+        assert_eq!(
+            crt_wall::view_shaders_and_scale(DeviceTier::T3),
+            (&["crt_wall_view.frag"][..], 1.0)
         );
 
         assert_eq!(

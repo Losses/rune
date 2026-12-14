@@ -16,26 +16,26 @@ uniform vec4 uAccent;
 
 uniform sampler2D uState;
 #include "state_helpers.glsl"
+#if !defined(CW_PASS_SIDES) && !defined(CW_PASS_FRONT)
 uniform sampler2D uScopeBuf;
+#endif
+#ifndef CW_PASS_SIDES
 uniform sampler2D uCovers;
+#endif
+#ifndef CW_PASS_SCREEN
 uniform sampler2D uPlastic;
 uniform sampler2D uPlasticTone;
+#endif
+uniform sampler2D uGeom;
+
+#include "crt_wall_common.glsl"
 
 // The cover atlas flags whether anything is playing in its first texel. Every
 // reader wants the same answer, so it is fetched once per fragment.
+#ifndef CW_PASS_SIDES
 bool coversPlaying;
+#endif
 
-const float BAY = 2.4;
-const float BLOCK = 1.6;
-const float SIDE_GAP = 0.04;
-const float STACK_GAP = 0.012;
-const float DEEPEST = 0.95;
-const int PLAN_BAYS = 8;
-const int PLAN_BLOCKS = 8;
-const int PLAN_POOLS = 8;
-// crt_wall.rs plan rows: floats per row and per pile (4-float aligned).
-const int PLAN_STRIDE = 72;
-const int PILE_STRIDE = 12;
 const vec2 POOL_CELL = vec2(3.2, 2.8);
 
 const float LINES = 96.0;
@@ -46,27 +46,9 @@ const float LINE_MIN = 0.012;
 const float GHOST = 0.3;
 const float COVER_AT = 1000.0;
 const float TONE_KEY = 0.2;
-const float GREY_DIM = 0.6;
-const float GREY_TINT = 0.07;
 const vec3 KEY_DIR = vec3(-0.42, 0.74, -0.53);
 
 // ---- SkSL-safe table helpers ----
-
-float cwHash(vec2 p) {
-  vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-
-vec3 sizeOf(int m) {
-  if (m == 0) return vec3(0.46, 0.4, 0.4);
-  if (m == 1) return vec3(0.66, 0.54, 0.5);
-  if (m == 2) return vec3(0.86, 0.66, 0.6);
-  if (m == 3) return vec3(0.34, 0.32, 0.34);
-  if (m == 4) return vec3(0.8, 0.56, 0.5);
-  if (m == 5) return vec3(0.58, 0.5, 0.52);
-  return vec3(0.52, 0.7, 0.48);
-}
 
 // Each part is fetched on its own: every call site is inlined, so a caller
 // that needs only the screen must not build the whole model.
@@ -80,6 +62,7 @@ vec4 modelScreen(int m) {
   return vec4(0.05, 0.3, 0.47, 0.66);
 }
 
+#if !defined(CW_PASS_SCREEN) && !defined(CW_PASS_SIDES)
 vec4 modelPanel(int m) {
   if (m == 0) return vec4(0.36, 0.035, 0.435, 0.365);
   if (m == 1) return vec4(0.52, 0.04, 0.625, 0.5);
@@ -107,6 +90,7 @@ vec3 modelKnob(int m, int k) {
   if (m == 5) return (k == 0) ? vec3(0.44, 0.0575, 0.016) : vec3(0.5, 0.0575, 0.016);
   return (k == 0) ? vec3(0.17, 0.25, 0.025) : vec3(0.35, 0.25, 0.025);
 }
+#endif
 
 // Screen corner radius, as a fraction of the screen's short half-axis.
 float modelRound(int m) {
@@ -117,124 +101,14 @@ float modelRound(int m) {
   return 0.16;
 }
 
+#if !defined(CW_PASS_SCREEN) && !defined(CW_PASS_SIDES)
 // Models 4 and 6 wear a woven panel; the rest are brushed metal.
 bool modelWeave(int m) {
   return m == 4 || m == 6;
 }
+#endif
 
-// ---- Bay / Column / Pile / Plan ----
-
-// Small whole numbers (0..7) held three bits each in one float, so a walk
-// keeps a bay's widths and a pile's models in one register each. Every value
-// stays below 2^24, where floats are exact.
-// 8^i from three exact power-of-two factors. Every packed read and write
-// inlines this, so three selects cost far less code than eight returns.
-float p8(int i) {
-  float v = (i >= 4) ? 4096.0 : 1.0;
-  int r = i - (i / 4) * 4;
-  v *= (r >= 2) ? 64.0 : 1.0;
-  v *= ((r - (r / 2) * 2) == 1) ? 8.0 : 1.0;
-  return v;
-}
-
-// Dividing by 8^i is exact, as it only shifts the exponent.
-int packedAt(float bits, int i) {
-  float v = floor(bits / p8(i));
-  return int(v - 8.0 * floor(v * 0.125));
-}
-
-struct Bay {
-  // boundaries 0..3, then 4 and 5
-  vec4 xA;
-  vec2 xB;
-  // widest rank of columns 0..4, then the column count
-  float w;
-  // precomputed kb * BLOCK + bayLift(b)
-  float y0;
-};
-
-// One-hot column selector. GLES has no dynamic indexing, and a branch chain
-// per read and write is inlined into every step of every walk. Multiplying by
-// an exact 0 or 1 and adding an exact 0 leaves every other lane untouched.
-vec4 baySel(int i) {
-  return vec4(float(i == 0), float(i == 1), float(i == 2), float(i == 3));
-}
-
-float bayX(Bay b, int i) {
-  return dot(b.xA, baySel(i)) + ((i == 4) ? b.xB.x : 0.0) + ((i >= 5) ? b.xB.y : 0.0);
-}
-
-int bayCount(Bay b) {
-  return packedAt(b.w, 5);
-}
-
-float bayLift(float b) {
-  return cwHash(vec2(b, 3.7)) * BLOCK;
-}
-
-struct Column {
-  float x0;
-  float x1;
-  int j;
-  float id;
-  float y0;
-  float push;
-};
-
-Column columnIn(Bay bay, float b, float kb, float x, int row) {
-  int cnt = bayCount(bay);
-  // Boundaries rise with index, so the columns left of x form a prefix and
-  // counting them locates the column without a four-step search.
-  vec4 gA = step(bay.xA, vec4(x)) * step(vec4(1.0, 2.0, 3.0, 4.0), vec4(float(cnt))) * vec4(0.0, 1.0, 1.0, 1.0);
-  float g4 = (4 < cnt && x >= bay.xB.x) ? 1.0 : 0.0;
-  int j = int(dot(gA, vec4(1.0)) + g4);
-  Column c;
-  // The column's two boundaries are the same selector read one index apart.
-  for (int gk = 0; gk < 2; gk++) {
-    float bx = bayX(bay, j + gk);
-    if (gk == 0) {
-      c.x0 = bx;
-    } else {
-      c.x1 = bx;
-    }
-  }
-  c.j = j;
-  c.id = b * 8.0 + float(j) + kb * 1009.0;
-  c.y0 = bay.y0;
-  if (row < 0) {
-    float h = cwHash(vec2(c.id, 5.1));
-    c.push = (h > 0.8) ? 0.25 : ((h > 0.45) ? 0.1 : 0.0);
-  } else {
-    c.push = 0.0;
-  }
-  return c;
-}
-
-struct Pile {
-  vec4 yA;
-  vec4 yB;
-  // models of sets 0..6, then the set count
-  float m;
-  float plinth;
-  float push;
-};
-
-// One-hot set selector, for the same reason as baySel.
-vec4 pileSel(int i) {
-  return vec4(float(i == 0), float(i == 1), float(i == 2), float(i == 3));
-}
-
-float pileY(Pile p, int i) {
-  return dot(p.yA, pileSel(i)) + dot(p.yB, pileSel(i - 4));
-}
-
-int pileModel(Pile p, int i) {
-  return packedAt(p.m, i < 6 ? i : 6);
-}
-
-int pileCount(Pile p) {
-  return packedAt(p.m, 7);
-}
+// ---- Set Reconstruction & Full-Tier Shadow/Spill Helpers ----
 
 struct Set {
   vec3 centre;
@@ -247,6 +121,66 @@ struct Set {
   float plinth;
 };
 
+// Reconstruct the hit set and its cell bounds in O(1) from the Pass-1
+// geometry buffer indices (6 aligned vec4 fetches, zero search loops).
+Set setFromIndices(int row, int colJ, int setJ, out vec4 slotOut) {
+  int rBase = 676 + row * PLAN_STRIDE;
+  vec4 hdr = rvReadStateV4Aligned(rBase);
+  Bay bay;
+  bay.xA = rvReadStateV4Aligned(rBase + 4);
+  vec4 v8 = rvReadStateV4Aligned(rBase + 8);
+  bay.xB = v8.xy;
+  bay.w = 0.0;
+  bay.y0 = hdr.z;
+
+  float x0 = bayX(bay, colJ);
+  float x1 = bayX(bay, colJ + 1);
+  float colId = hdr.x * 8.0 + float(colJ) + hdr.y * 1009.0;
+
+  int pBase = rBase + 12 + colJ * PILE_STRIDE;
+  Pile pile;
+  pile.yA = rvReadStateV4Aligned(pBase);
+  pile.yB = rvReadStateV4Aligned(pBase + 4);
+  vec4 tail = rvReadStateV4Aligned(pBase + 8);
+  vec2 mBits = floor(tail.xy + 0.5);
+  pile.m = mBits.x + 4096.0 * mBits.y;
+  pile.plinth = tail.z;
+  pile.push = tail.w;
+
+  float y0 = pileY(pile, setJ);
+  float y1 = pileY(pile, setJ + 1);
+  int model = pileModel(pile, setJ);
+
+  Set s;
+  s.y0 = y0;
+  s.y1 = y1;
+  s.model = model;
+  vec3 m = sizeOf(model);
+  s.id = vec2(colId, floor(y0 * 7.0));
+  s.on = true;
+  float room = x1 - x0 - SIDE_GAP - m.x;
+  float side = floor(cwHash(s.id + 0.71) * 3.0) * 0.5;
+  float x = x0 + 0.5 * SIDE_GAP + room * side + 0.5 * m.x;
+  float depth = m.z + pile.push + 0.08 * cwHash(s.id + 0.93);
+  float height = m.y + pile.plinth;
+  s.plinth = pile.plinth;
+  s.centre = vec3(x, y0 + 0.5 * height, -0.5 * depth);
+  s.halfSz = vec3(0.5 * m.x, 0.5 * height, 0.5 * depth);
+  slotOut = vec4(x0, x1, y0, y1);
+  return s;
+}
+
+vec3 decodeFaceNormal(int face) {
+  if (face == 2) return vec3(0.0, 0.0, -1.0);
+  if (face == 3) return vec3(0.0, 0.0, 1.0);
+  if (face == 4) return vec3(-1.0, 0.0, 0.0);
+  if (face == 5) return vec3(1.0, 0.0, 0.0);
+  if (face == 6) return vec3(0.0, -1.0, 0.0);
+  if (face == 7) return vec3(0.0, 1.0, 0.0);
+  return vec3(0.0, 0.0, -1.0);
+}
+
+#ifndef RV_LITE
 Set setAt(Column c, Pile pile, float y) {
   float gaps = rvReadParam(15.0);
   Set s;
@@ -267,9 +201,6 @@ Set setAt(Column c, Pile pile, float y) {
     s.y0 = end;
     return s;
   }
-  // Boundaries rise with index, so the sets below y form a prefix and counting
-  // them locates the set without a six-step search. Lane L of gA is set L, and
-  // lane L of gB is set L + 4; set 0 is the fallback and set 7 is never a step.
   float fc = float(cnt);
   vec4 gA = step(pile.yA, vec4(y)) * step(vec4(1.0, 2.0, 3.0, 4.0), vec4(fc)) * vec4(0.0, 1.0, 1.0, 1.0);
   vec4 gB = step(pile.yB, vec4(y)) * step(vec4(5.0, 6.0, 7.0, 8.0), vec4(fc)) * vec4(1.0, 1.0, 1.0, 0.0);
@@ -294,111 +225,6 @@ Set setAt(Column c, Pile pile, float y) {
   return s;
 }
 
-// Slim trace-time box lookup: returns only whether the set is present plus its
-// AABB and vertical cell bounds, avoiding live model/id/plinth fields in trace loops.
-bool setBoxAt(Column c, Pile pile, float y, float gaps, out vec3 centre, out vec3 halfSz, out float sy0, out float sy1) {
-  centre = vec3(0.0);
-  halfSz = vec3(0.0);
-  sy0 = c.y0;
-  sy1 = c.y0 + BLOCK;
-  int cnt = pileCount(pile);
-  if (cnt == 0 || y < pile.yA.x) {
-    return false;
-  }
-  float end = pileY(pile, cnt);
-  if (y >= end) {
-    sy0 = end;
-    return false;
-  }
-  float fc = float(cnt);
-  vec4 gA = step(pile.yA, vec4(y)) * step(vec4(1.0, 2.0, 3.0, 4.0), vec4(fc)) * vec4(0.0, 1.0, 1.0, 1.0);
-  vec4 gB = step(pile.yB, vec4(y)) * step(vec4(5.0, 6.0, 7.0, 8.0), vec4(fc)) * vec4(1.0, 1.0, 1.0, 0.0);
-  int j = int(dot(gA, vec4(1.0)) + dot(gB, vec4(1.0)));
-  float y0 = pileY(pile, j);
-  float y1 = pileY(pile, j + 1);
-  int model = pileModel(pile, j);
-  sy0 = y0;
-  sy1 = y1;
-  vec2 id = vec2(c.id, floor(y0 * 7.0));
-  if (cwHash(id + 0.37) < gaps) {
-    return false;
-  }
-  vec3 m = sizeOf(model);
-  float room = c.x1 - c.x0 - SIDE_GAP - m.x;
-  float side = floor(cwHash(id + 0.71) * 3.0) * 0.5;
-  float x = c.x0 + 0.5 * SIDE_GAP + room * side + 0.5 * m.x;
-  float depth = m.z + pile.push + 0.08 * cwHash(id + 0.93);
-  float height = m.y + pile.plinth;
-  centre = vec3(x, y0 + 0.5 * height, -0.5 * depth);
-  halfSz = vec3(0.5 * m.x, 0.5 * height, 0.5 * depth);
-  return true;
-}
-
-// ---- Plan readers from uState (crt_wall.rs layout) ----
-
-int planRow(float b, float kb, float lift) {
-  vec2 corner = uHead[12].xy;
-  float bi = b - corner.x;
-  float ki = kb - (floor((corner.y - lift) / BLOCK) - float(PLAN_BLOCKS / 2));
-  if (bi < 0.0 || bi >= float(PLAN_BAYS) || ki < 0.0 || ki >= float(PLAN_BLOCKS)) {
-    return -1;
-  }
-  return int(bi) + int(ki) * PLAN_BAYS;
-}
-
-Bay plannedBay(float b, float kb, float lift, out int rowOut) {
-  rowOut = -1;
-  int r = planRow(b, kb, lift);
-  if (r >= 0) {
-    int rBase = 676 + r * PLAN_STRIDE;
-    vec4 hdr = rvReadStateV4Aligned(rBase);
-    if (abs(hdr.x - b) < 0.25 && abs(hdr.y - kb) < 0.25) {
-      rowOut = r;
-      Bay bay;
-      bay.xA = rvReadStateV4Aligned(rBase + 4);
-      vec4 v8 = rvReadStateV4Aligned(rBase + 8);
-      bay.xB = v8.xy;
-      vec2 w = floor(v8.zw + 0.5);
-      bay.w = w.x + 32768.0 * w.y;
-      bay.y0 = hdr.z;
-      return bay;
-    }
-  }
-  // Outside the plan window the bay is empty. The procedural generator that
-  // used to fill it (nested loops over packed widths/models) was inlined into
-  // every trace step and blew up the SkSL/ANGLE/FXC compile on Windows; the
-  // plan covers the camera's view, so this only empties far off-screen bays.
-  float e1 = (b + 1.0) * BAY;
-  Bay empty;
-  empty.xA = vec4(b * BAY, e1, e1, e1);
-  empty.xB = vec2(e1, e1);
-  empty.w = 0.0;
-  empty.y0 = kb * BLOCK + lift;
-  return empty;
-}
-
-Pile plannedPile(int row, Column c) {
-  Pile p;
-  p.yA = vec4(0.0);
-  p.yB = vec4(0.0);
-  p.m = 0.0;
-  p.plinth = 0.0;
-  p.push = c.push;
-  if (row < 0) {
-    return p;
-  }
-  int pBase = 676 + row * PLAN_STRIDE + 12 + c.j * PILE_STRIDE;
-  p.yA = rvReadStateV4Aligned(pBase);
-  p.yB = rvReadStateV4Aligned(pBase + 4);
-  // Models 0..3, then 4..6 with the set count, three bits each, then plinth and push.
-  vec4 tail = rvReadStateV4Aligned(pBase + 8);
-  vec2 m = floor(tail.xy + 0.5);
-  p.m = m.x + 4096.0 * m.y;
-  p.plinth = tail.z;
-  p.push = tail.w;
-  return p;
-}
-
 Set setFromPlan(float x, float y, out vec4 slotOut) {
   float b = floor(x / BAY);
   float lift = bayLift(b);
@@ -409,100 +235,6 @@ Set setFromPlan(float x, float y, out vec4 slotOut) {
   Set s = setAt(c, plannedPile(row, c), y);
   slotOut = vec4(c.x0, c.x1, s.y0, s.y1);
   return s;
-}
-
-vec4 boxHitInv(vec3 ro, vec3 rd, vec3 invRd, vec3 c, vec3 s) {
-  vec3 n = invRd * (ro - c);
-  vec3 k = abs(invRd) * s;
-  vec3 t1 = -n - k;
-  vec3 t2 = -n + k;
-  float nearT = max(max(t1.x, t1.y), t1.z);
-  float farT = min(min(t2.x, t2.y), t2.z);
-  if (nearT > farT || farT < 0.0) {
-    return vec4(1e9, 0.0, 0.0, -1.0);
-  }
-  vec3 nrm = -sign(rd) * step(t1.yzx, t1.xyz) * step(t1.zxy, t1.xyz);
-  return vec4(max(nearT, 0.0), nrm);
-}
-
-struct TraceHit {
-  float t;
-  vec3 n;
-  int kind;
-  vec2 cellP;
-};
-
-// The bay and pile readers are pure functions of the step's cell, so each step
-// reads them fresh. Caching them across steps in a carried struct made FXC build
-// a select tree over every plan fetch at every unrolled step (the key guard
-// chooses between the new fetches and the carried ones), which blew up the
-// Windows compile; reading them unconditionally keeps each step's fetches
-// dependent only on that step's ray position and holds no plan state live
-// across iterations.
-TraceHit traceWith(vec3 d0, int steps, float start) {
-  vec3 o = uHead[0].xyz;
-  vec3 d = vec3(
-    abs(d0.x) < 1e-6 ? 1e-6 : d0.x,
-    abs(d0.y) < 1e-6 ? 1e-6 : d0.y,
-    abs(d0.z) < 1e-6 ? 1e-6 : d0.z
-  );
-  vec3 invD = 1.0 / d;
-  float ta = (-DEEPEST - o.z) * invD.z;
-  float tb = -o.z * invD.z;
-  float t = max(max(min(ta, tb), 0.0), start);
-  float tEnd = max(ta, tb);
-  if (tEnd <= 0.0) {
-    TraceHit miss;
-    miss.t = 1e9;
-    miss.n = vec3(0.0, 0.0, -1.0);
-    miss.kind = 0;
-    miss.cellP = vec2(0.0);
-    return miss;
-  }
-  float gaps = rvReadParam(15.0);
-  for (int k = 0; k < 24; k++) {
-    if (k >= steps || t >= tEnd) {
-      break;
-    }
-    vec2 pxy = o.xy + d.xy * (t + 1e-4);
-    float b = floor(pxy.x / BAY);
-    float lift = bayLift(b);
-    float kb = floor((pxy.y - lift) / BLOCK);
-    int row;
-    Bay bay = plannedBay(b, kb, lift, row);
-    Column col = columnIn(bay, b, kb, pxy.x, row);
-    float sy0 = col.y0;
-    float sy1 = col.y0 + BLOCK;
-    if (row >= 0) {
-      Pile pile = plannedPile(row, col);
-      vec3 centre;
-      vec3 halfSz;
-      if (setBoxAt(col, pile, pxy.y, gaps, centre, halfSz, sy0, sy1)) {
-        vec4 h = boxHitInv(o, d, invD, centre, halfSz);
-        if (h.x < 1e8) {
-          TraceHit hit;
-          hit.t = h.x;
-          hit.n = h.yzw;
-          hit.kind = 1;
-          hit.cellP = pxy;
-          return hit;
-        }
-      }
-    }
-    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) * invD.x;
-    float ty = ((d.y > 0.0 ? sy1 : sy0) - o.y) * invD.y;
-    t = max(min(tx, ty), t + 1e-4);
-  }
-  TraceHit res;
-  res.t = 1e9;
-  res.n = vec3(0.0, 0.0, -1.0);
-  res.kind = 0;
-  res.cellP = vec2(0.0);
-  if (d.z > 0.0 && t >= tEnd) {
-    res.t = tb;
-    res.kind = 2;
-  }
-  return res;
 }
 
 bool boxHitsInv(vec3 ro, vec3 invRd, vec3 c, vec3 s) {
@@ -516,14 +248,9 @@ bool boxHitsInv(vec3 ro, vec3 invRd, vec3 c, vec3 s) {
 }
 
 // Occlusion-only shadow walk for keylit(): bounded to 10 steps (the maximum
-// shadow step count) and returning only whether a set blocks the ray, so FXC
-// does not unroll traceWith()'s 24-step loop a second time.
+// shadow step count) and returning only whether a set blocks the ray.
 bool traceShadow(vec3 o, vec3 d0, int steps, float start) {
-  vec3 d = vec3(
-    abs(d0.x) < 1e-6 ? 1e-6 : d0.x,
-    abs(d0.y) < 1e-6 ? 1e-6 : d0.y,
-    abs(d0.z) < 1e-6 ? 1e-6 : d0.z
-  );
+  vec3 d = cwSafeDir(d0);
   vec3 invD = 1.0 / d;
   float ta = (-DEEPEST - o.z) * invD.z;
   float tb = -o.z * invD.z;
@@ -550,7 +277,8 @@ bool traceShadow(vec3 o, vec3 d0, int steps, float start) {
       Pile pile = plannedPile(row, col);
       vec3 centre;
       vec3 halfSz;
-      if (setBoxAt(col, pile, pxy.y, gaps, centre, halfSz, sy0, sy1) && boxHitsInv(o, invD, centre, halfSz)) {
+      int unusedSetJ;
+      if (setBoxAt(col, pile, pxy.y, gaps, centre, halfSz, sy0, sy1, unusedSetJ) && boxHitsInv(o, invD, centre, halfSz)) {
         return true;
       }
     }
@@ -560,9 +288,11 @@ bool traceShadow(vec3 o, vec3 d0, int steps, float start) {
   }
   return false;
 }
+#endif
 
 // ---- Channels & Pictures ----
 
+#ifndef CW_PASS_SIDES
 struct Screen {
   int chan;
   float seed;
@@ -624,9 +354,9 @@ Screen screenOf(Set s) {
   vec2 region = floor(s.centre.xy / vec2(1.8, 1.3));
   bool dark = cwHash(s.id * 1.37 + vec2(stSection, 4.4)) < stDark;
   float regionU = cwHash(region + vec2(stSection * 7.1, 2.3));
-  float snowW = max(rvReadParam(3.0), 0.0);
-  float scopeW = max(rvReadParam(4.0), 0.0);
-  float coverP = max(rvReadParam(5.0) * uHead[5].y * (rvReadCore(23.0) > 0.5 ? 1.0 : 0.0), 0.0);
+  float snowW = uHead[16].z;
+  float scopeW = uHead[16].w;
+  float coverP = (rvReadCore(23.0) > 0.5) ? uHead[17].x : 0.0;
   float wSum = max(snowW + scopeW + coverP, 1e-3);
   sc.chan = chanPick(kk, s.id, dark, groupP, regionU, snowW, scopeW, wSum);
   sc.seed = cwHash(s.id + vec2(kk * 0.61, 0.0)) * 97.0;
@@ -681,7 +411,7 @@ vec3 channelGlow(int chan, float seed) {
 }
 
 float screensLight() {
-  return rvReadParam(12.0) * (1.0 + rvReadParam(13.0) * (0.45 * rvReadInput(6.0) - 0.25));
+  return uHead[16].x;
 }
 
 vec3 screenGlow(Screen sc, float sLight) {
@@ -698,6 +428,7 @@ vec3 screenGlow(Screen sc, float sLight) {
   return c * sLight;
 }
 
+#if !defined(CW_PASS_SIDES) && !defined(CW_PASS_FRONT)
 vec3 phosphorCol(float v) {
   return uHead[6].xyz * v + vec3(max(v - 0.85, 0.0) * 0.7);
 }
@@ -796,11 +527,7 @@ Pic pictureAt(int chan, float seed, vec2 s, float asp, float foot) {
 }
 
 int wayNow() {
-  int cw = int(floor(rvReadParam(2.0) + 0.5));
-  if (cw > 0) {
-    return cw - 1;
-  }
-  return int(clamp(floor(uHead[3].w + 0.5), 0.0, 4.0));
+  return int(floor(uHead[16].y + 0.5));
 }
 
 // One picture a screen shows: its channel, seed, position and footprint.
@@ -887,7 +614,6 @@ int collapsePic(Screen sc, vec2 s, float foot, out PicTap a) {
 // pictureAt call site.
 Pic screenPicture(Screen sc, vec2 s, float asp, float foot) {
   PicTap a = PicTap(sc.chan, sc.seed, s, foot);
-  PicTap b = a;
   float g = 0.0;
   int taps = 1;
   if (sc.roll < 1.0) {
@@ -902,7 +628,6 @@ Pic screenPicture(Screen sc, vec2 s, float asp, float foot) {
       vec2 cell = floor(vec2(s.x * asp * LINES * 2.0, s.y * LINES));
       float n = cwHash(cell + vec2(floor(uTimeInfo.z * 30.0) * 5.3, sc.seed * 3.1));
       PicTap snowy = PicTap(0, sc.seed + 7.0, s, foot);
-      vec2 off = vec2(0.04, 0.0);
       if (sc.roll < 0.5) {
         float t = smoothstep(0.0, 0.5, sc.roll);
         if (n < t) {
@@ -910,7 +635,6 @@ Pic screenPicture(Screen sc, vec2 s, float asp, float foot) {
         } else {
           g = GHOST * smoothstep(0.0, 0.3, sc.roll);
           a = PicTap(sc.old_chan, sc.old_seed, s, foot);
-          b = PicTap(sc.old_chan, sc.old_seed, s + off, foot);
           taps = 2;
         }
       } else {
@@ -920,7 +644,6 @@ Pic screenPicture(Screen sc, vec2 s, float asp, float foot) {
         } else {
           g = GHOST * (1.0 - t);
           a = PicTap(sc.chan, sc.seed, s, foot);
-          b = PicTap(sc.chan, sc.seed, s + off, foot);
           taps = 2;
         }
       }
@@ -928,29 +651,20 @@ Pic screenPicture(Screen sc, vec2 s, float asp, float foot) {
       taps = rollOver(sc, s, foot, false, a);
     }
   }
-  Pic first = noPic();
-  Pic second = noPic();
+  Pic res = noPic();
   for (int k = 0; k < 2; k++) {
     if (k >= taps) {
       break;
     }
-    PicTap t;
+    vec2 tapAt = (k == 0) ? a.at : (a.at + vec2(0.04, 0.0));
+    Pic pk = pictureAt(a.chan, a.seed, tapAt, asp, a.foot);
     if (k == 0) {
-      t = a;
+      res = pk;
     } else {
-      t = b;
-    }
-    Pic pk = pictureAt(t.chan, t.seed, t.at, asp, t.foot);
-    if (k == 0) {
-      first = pk;
-    } else {
-      second = pk;
+      res = picMix(res, pk, g);
     }
   }
-  if (taps == 2) {
-    return picMix(first, second, g);
-  }
-  return first;
+  return res;
 }
 
 Pic screenLight(Screen sc, vec2 s0, float asp, float foot, float sLight) {
@@ -965,9 +679,16 @@ Pic screenLight(Screen sc, vec2 s0, float asp, float foot, float sLight) {
   res.cover = max(v.cover, vec3(0.0));
   return res;
 }
+#endif
+#endif
 
 // ---- Surfaces ----
 
+float ageOf(Set s, float wearP) {
+  return sat(pow(max(cwHash(s.id + 0.47), 0.0), 0.6) * wearP);
+}
+
+#ifndef CW_PASS_SCREEN
 struct Finish {
   vec3 albedo;
   float shine;
@@ -975,10 +696,6 @@ struct Finish {
   bool wood;
   float age;
 };
-
-float ageOf(Set s, float wearP) {
-  return sat(pow(max(cwHash(s.id + 0.47), 0.0), 0.6) * wearP);
-}
 
 Finish baseFinish(Set s) {
   float h = cwHash(s.id + 0.53);
@@ -1148,12 +865,16 @@ Skin getSkin(vec3 p, vec3 n0, vec3 ax0, vec3 ax1, Set s, Finish fin, float foot,
   }
   return k;
 }
+#endif
 
 float keylit(vec3 p, vec3 n, int kind, vec4 slot) {
+  if (dot(n, KEY_DIR) <= 0.0) return 0.0;
+#ifdef RV_LITE
+  // T0/T1 leave out the sets' shadows, as a shadow strength of 0 does.
+  return 1.0;
+#else
   float quality = rvReadCore(24.0);
   float shadowsP = rvReadParam(22.0);
-  if (dot(n, KEY_DIR) <= 0.0) return 0.0;
-  // T0/T1 leave out the sets' shadows, as a shadow strength of 0 does.
   if (shadowsP <= 0.0 || rvLowQuality(quality)) return 1.0;
   int steps = (quality > 0.375) ? 10 : ((quality > 0.125) ? 6 : 4);
   vec3 o = p + n * 0.003;
@@ -1167,8 +888,10 @@ float keylit(vec3 p, vec3 n, int kind, vec4 slot) {
   }
   bool occluded = traceShadow(o, KEY_DIR, left, start);
   return 1.0 - shadowsP * (occluded ? 1.0 : 0.0);
+#endif
 }
 
+#ifndef RV_LITE
 vec3 calcSpill(vec3 p, vec3 n, Set s, float sLight) {
   vec4 unusedSlot;
   Set o = setFromPlan(s.centre.x + sign(n.x) * (s.halfSz.x + 0.08), p.y, unusedSlot);
@@ -1187,6 +910,7 @@ vec3 calcSpill(vec3 p, vec3 n, Set s, float sLight) {
   Screen osc = screenOf(o);
   return screenGlow(osc, sLight) * area * cosIn * cosOut / (PI * r2 + 0.02) * rvReadParam(23.0);
 }
+#endif
 
 vec3 poolOf(vec2 cell) {
   vec2 at = (cell + 0.5 + (vec2(cwHash(cell + 0.17), cwHash(cell + 0.59)) - 0.5) * 0.6) * POOL_CELL;
@@ -1230,20 +954,20 @@ float rrect(vec2 p, vec2 b, float r) {
   return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+#if !defined(CW_PASS_SIDES) && !defined(CW_PASS_FRONT)
 vec3 shadeScreen(
   vec3 d, Set s, float foot, float key, float quality, float wearP, float sLight,
   vec2 sh, vec2 sp, float corner, float sd, inout vec3 coverLight
 ) {
   Screen sc = screenOf(s);
-  float finAge = ageOf(s, wearP);
-  vec2 g = sp / sh;
-  vec3 gn = normalize(vec3(g * 0.2, -1.0));
   Pic pic = screenLight(sc, sp / (2.0 * sh) + 0.5, sh.x / sh.y, foot / (2.0 * sh.y), sLight);
   vec3 c = pic.rest;
   coverLight = pic.cover;
   float stop = mix(0.15, 1.0, smoothstep(0.0, 0.025 * min(sh.x, sh.y) / 0.15, -sd));
   c *= stop;
   coverLight *= stop;
+  vec3 gn = normalize(vec3((sp / sh) * 0.2, -1.0));
+  float finAge = ageOf(s, wearP);
   float cosv = max(dot(gn, -d), 0.0);
   float fc = 1.0 - cosv;
   float fc2 = fc * fc;
@@ -1300,7 +1024,9 @@ vec3 shadeScreen(
   }
   return c;
 }
+#endif
 
+#ifndef CW_PASS_SCREEN
 vec3 shadeCabinet(
   vec3 p, vec3 d, vec3 n0, Set s, float foot, float key, float quality, float wearP, float sLight,
   bool isFront, vec3 low, vec2 u, vec2 sh, vec2 sp, float corner, float sd
@@ -1320,12 +1046,12 @@ vec3 shadeCabinet(
   vec3 extra = vec3(0.0);
 
   if (isFront) {
-    vec3 glow = screenGlow(screenOf(s), sLight);
+#ifndef CW_PASS_SIDES
     vec3 bent = k0.n - faceN;
     bool plain = true;
 
     float ring = 0.016;
-    extra = glow * 0.7 * exp(-sd / 0.02);
+    float glowMul = 0.7 * exp(-sd / 0.02);
     if (sd < ring) {
       float e = 0.002;
       vec2 grad = normalize(vec2(
@@ -1335,7 +1061,7 @@ vec3 shadeCabinet(
       float lean = 0.9 * sat(ring / max(foot * 1.5, ring));
       n = normalize(vec3(-grad * lean, -1.0));
       open *= 0.75;
-      extra = glow * 1.6 * (1.0 - sd / ring);
+      glowMul = 1.6 * (1.0 - sd / ring);
       albedo = min(albedo, vec3(0.03));
     }
 
@@ -1374,7 +1100,7 @@ vec3 shadeCabinet(
         sharp = 60.0;
         open = 1.0;
       }
-      extra *= 0.4;
+      glowMul *= 0.4;
     }
 
     vec4 grille = modelGrille(s.model);
@@ -1423,7 +1149,7 @@ vec3 shadeCabinet(
         shine = shaft ? 0.8 : 0.0;
         n = vec3(0.0, 0.0, -1.0);
         open = shaft ? 1.0 : 0.3;
-        extra = vec3(0.0);
+        glowMul = 0.0;
       } else {
         vec2 outD = hitKp / max(hitLen, 1e-5);
         float edge = smoothstep(0.78, 1.0, hitKr);
@@ -1437,7 +1163,7 @@ vec3 shadeCabinet(
         sharp = 40.0;
         open = 1.0;
         plain = false;
-        extra = glow * 0.6;
+        glowMul = 0.6;
         float turn = cwHash(s.id + float(hitK) * 3.3) * 5.0 - 2.5;
         vec2 pointer = vec2(sin(turn), cos(turn));
         float along = dot(hitKp, pointer);
@@ -1452,7 +1178,12 @@ vec3 shadeCabinet(
       n = normalize(n + bent);
     }
     open *= mix(0.45, 1.0, smoothstep(0.0, 0.3, (p.y - low.y) / (2.0 * s.halfSz.y)));
+    if (glowMul > 0.0) {
+      extra = screenGlow(screenOf(s), sLight) * glowMul;
+    }
+#endif
   } else {
+#ifndef CW_PASS_FRONT
     n = k0.n;
     float behind = p.z - (s.centre.z - s.halfSz.z);
     float seam = 1.0 - smoothstep(0.0, max(0.0015, foot), abs(behind - 0.035));
@@ -1461,15 +1192,20 @@ vec3 shadeCabinet(
     open *= mix(0.35, 1.0, 1.0 - deep);
     // T0/T1 leave out the light a neighbouring screen spills on a set's side,
     // as a spill strength of 0 does.
+#ifndef RV_LITE
     if (abs(n0.x) > 0.5 && !rvLowQuality(quality)) {
       extra = calcSpill(p, n0, s, sLight);
     }
+#endif
+#endif
   }
 
   n = normalize(roundedNormal(n, q, s.halfSz, ax0, ax1, 0.012, foot));
   return lit(albedo, n, d, key, open, shine, sharp, extra) * open;
 }
+#endif
 
+#if !defined(CW_PASS_SIDES) && !defined(CW_PASS_FRONT) && !defined(CW_PASS_SCREEN)
 vec3 shadeSetUnified(
   vec3 p, vec3 d, vec3 n0, Set s, float foot, float key, inout vec3 coverLight
 ) {
@@ -1492,6 +1228,7 @@ vec3 shadeSetUnified(
   }
   return shadeCabinet(p, d, n0, s, foot, key, quality, wearP, sLight, isFront, low, u, sh, sp, corner, sd);
 }
+#endif
 
 vec3 atLightness(vec3 c, float l) {
   return c / max(rv_luma(c), 1e-4) * l;
@@ -1509,9 +1246,7 @@ vec3 grade(vec3 c) {
   float l = rv_luma(c);
   vec3 outCol = vec3(0.0);
   if (colour < 0.999) {
-    vec3 r2 = uHead[10].xyz;
-    vec3 tint = r2 / max(rv_luma(r2), 1e-3);
-    outCol = atLightness(mix(vec3(1.0), tint, GREY_TINT), l * GREY_DIM) * (1.0 - colour);
+    outCol = uHead[18].xyz * (l * (1.0 - colour));
   }
   if (colour > 0.001) {
     outCol += atLightness(rampCol(l / (l + TONE_KEY), uHead[8].xyz, uHead[9].xyz, uHead[10].xyz, uHead[11].xyz), l) * colour;
@@ -1519,53 +1254,224 @@ vec3 grade(vec3 c) {
   return outCol;
 }
 
+#ifdef CW_PASS_SCREEN
 void main() {
-  vec3 rd;
-  {
-    vec2 invSize = 1.0 / max(uSize, vec2(1.0));
-    vec2 uvInit = FlutterFragCoord().xy * invSize;
-    vec2 pxP = vec2(uvInit.x - 0.5, 0.5 - uvInit.y) * vec2(uSize.x * invSize.y, 1.0);
-    float yaw = uHead[0].w;
-    float pitch = uHead[1].x;
-    float lens = uHead[1].y;
-    float roll = uHead[1].w;
-    vec3 f = vec3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch));
-    vec3 right0 = vec3(cos(yaw), 0.0, -sin(yaw));
-    vec3 up0 = cross(f, right0);
-    vec3 right = cos(roll) * right0 + sin(roll) * up0;
-    vec3 up = cos(roll) * up0 - sin(roll) * right0;
-    rd = normalize(f + (right * pxP.x + up * pxP.y) * 2.0 * lens);
+  vec2 fragCoord = FlutterFragCoord().xy;
+  vec4 geom = texelFetch(uGeom, ivec2(fragCoord), 0);
+  int face = int(floor(geom.w * 255.0 + 0.5));
+  if (face != 2) {
+    discard;
+  }
+  int row = int(floor(geom.x * 255.0 + 0.5));
+  int colJ = int(floor(geom.y * 255.0 + 0.5));
+  int setJ = int(floor(geom.z * 255.0 + 0.5));
+
+  vec2 invSize = 1.0 / max(uSize, vec2(1.0));
+  vec2 uv = fragCoord * invSize;
+  vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
+  vec3 rd = cwCameraRay(pxP);
+
+  vec4 slot;
+  Set tv = setFromIndices(row, colJ, setJ, slot);
+  vec3 o = uHead[0].xyz;
+  vec3 dSafe = cwSafeDir(rd);
+  vec3 hN = vec3(0.0, 0.0, -1.0);
+  vec3 facePlane = tv.centre + hN * tv.halfSz;
+  vec3 axisMask = vec3(0.0, 0.0, 1.0);
+  float hT = max(dot(facePlane - o, axisMask) / dot(dSafe, axisMask), 0.0);
+  vec3 p = o + rd * hT;
+
+  vec3 low = tv.centre - tv.halfSz;
+  vec2 u = p.xy - low.xy - vec2(0.0, tv.plinth);
+  vec4 screen = modelScreen(tv.model);
+  vec2 sh = 0.5 * (screen.zw - screen.xy);
+  vec2 sp = u - 0.5 * (screen.xy + screen.zw);
+  float corner = modelRound(tv.model) * min(sh.x, sh.y);
+  float sd = rrect(sp, sh, corner);
+  if (sd >= 0.0) {
+    discard;
   }
 
-  int viewSteps = int(floor(mix(12.0, 24.0, rvReadCore(24.0)) + 0.5));
-  TraceHit h = traceWith(rd, viewSteps, 0.0);
+  float pixel = uHead[13].w / max(uSize.y, 1.0);
+  float foot = hT * pixel / max(abs(dot(hN, rd)), 0.2);
+  float key = keylit(p, hN, 1, slot) * samplePool(p);
+  coversPlaying = textureLod(uCovers, vec2(0.0625), 0.0).a > 0.5;
   vec3 coverLight = vec3(0.0);
+  vec3 c = shadeScreen(
+    rd, tv, foot, key, rvReadCore(24.0), rvReadParam(17.0), screensLight(),
+    sh, sp, corner, sd, coverLight
+  );
+
+  float intoDark = 1.0;
+  float view = uHead[1].z;
+  if (view > 2.5 && view < 3.5) {
+    intoDark = exp(-0.12 * max(hT - 3.0, 0.0));
+  }
+  vec3 outCol = (grade(c) + coverLight) * intoDark;
+  float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  fragColor = rvFinishScene(outCol + keepUniforms, uv);
+}
+#elif defined(CW_PASS_FRONT)
+void main() {
+  vec2 fragCoord = FlutterFragCoord().xy;
+  vec4 geom = texelFetch(uGeom, ivec2(fragCoord), 0);
+  int face = int(floor(geom.w * 255.0 + 0.5));
+  if (face != 2) {
+    discard;
+  }
+  int row = int(floor(geom.x * 255.0 + 0.5));
+  int colJ = int(floor(geom.y * 255.0 + 0.5));
+  int setJ = int(floor(geom.z * 255.0 + 0.5));
+
+  vec2 invSize = 1.0 / max(uSize, vec2(1.0));
+  vec2 uv = fragCoord * invSize;
+  vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
+  vec3 rd = cwCameraRay(pxP);
+
+  vec4 slot;
+  Set tv = setFromIndices(row, colJ, setJ, slot);
+  vec3 o = uHead[0].xyz;
+  vec3 dSafe = cwSafeDir(rd);
+  vec3 hN = vec3(0.0, 0.0, -1.0);
+  vec3 facePlane = tv.centre + hN * tv.halfSz;
+  vec3 axisMask = vec3(0.0, 0.0, 1.0);
+  float hT = max(dot(facePlane - o, axisMask) / dot(dSafe, axisMask), 0.0);
+  vec3 p = o + rd * hT;
+
+  vec3 low = tv.centre - tv.halfSz;
+  vec2 u = p.xy - low.xy - vec2(0.0, tv.plinth);
+  vec4 screen = modelScreen(tv.model);
+  vec2 sh = 0.5 * (screen.zw - screen.xy);
+  vec2 sp = u - 0.5 * (screen.xy + screen.zw);
+  float corner = modelRound(tv.model) * min(sh.x, sh.y);
+  float sd = rrect(sp, sh, corner);
+  if (sd < 0.0) {
+    discard;
+  }
+
+  float pixel = uHead[13].w / max(uSize.y, 1.0);
+  float foot = hT * pixel / max(abs(dot(hN, rd)), 0.2);
+  float key = keylit(p, hN, 1, slot) * samplePool(p);
+  coversPlaying = textureLod(uCovers, vec2(0.0625), 0.0).a > 0.5;
+  vec3 c = shadeCabinet(
+    p, rd, hN, tv, foot, key, rvReadCore(24.0), rvReadParam(17.0), screensLight(),
+    true, low, u, sh, sp, corner, sd
+  );
+
+  float intoDark = 1.0;
+  float view = uHead[1].z;
+  if (view > 2.5 && view < 3.5) {
+    intoDark = exp(-0.12 * max(hT - 3.0, 0.0));
+  }
+  vec3 outCol = grade(c) * intoDark;
+  float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  fragColor = rvFinishScene(outCol + keepUniforms, uv);
+}
+#elif defined(CW_PASS_SIDES)
+void main() {
+  vec2 fragCoord = FlutterFragCoord().xy;
+  vec4 geom = texelFetch(uGeom, ivec2(fragCoord), 0);
+  int face = int(floor(geom.w * 255.0 + 0.5));
+  if (face == 2) {
+    discard;
+  }
+  vec2 invSize = 1.0 / max(uSize, vec2(1.0));
+  vec2 uv = fragCoord * invSize;
+  vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
+  vec3 rd = cwCameraRay(pxP);
+
   vec3 c = vec3(0.0);
   float intoDark = 1.0;
-  if (h.kind != 0) {
-    vec3 p = uHead[0].xyz + rd * h.t;
-    float pixel = 2.0 * uHead[1].y / max(uSize.y, 1.0);
-    float foot = h.t * pixel / max(abs(dot(h.n, rd)), 0.2);
-    if (h.kind == 2) {
-      float key = keylit(p, h.n, h.kind, vec4(0.0)) * samplePool(p);
-      c = lit(vec3(0.025), h.n, rd, key, 0.5, 0.1, 8.0, vec3(0.0)) * 0.5;
+  if (face != 0) {
+    vec3 o = uHead[0].xyz;
+    vec3 dSafe = cwSafeDir(rd);
+    float hT = 0.0;
+    if (face == 1) {
+      vec3 hN = vec3(0.0, 0.0, -1.0);
+      hT = max(-o.z / dSafe.z, 0.0);
+      vec3 p = o + rd * hT;
+      float key = keylit(p, hN, 2, vec4(0.0)) * samplePool(p);
+      c = lit(vec3(0.025), hN, rd, key, 0.5, 0.1, 8.0, vec3(0.0)) * 0.5;
     } else {
+      int row = int(floor(geom.x * 255.0 + 0.5));
+      int colJ = int(floor(geom.y * 255.0 + 0.5));
+      int setJ = int(floor(geom.z * 255.0 + 0.5));
       vec4 slot;
-      Set tv = setFromPlan(h.cellP.x, h.cellP.y, slot);
-      float key = keylit(p, h.n, h.kind, slot) * samplePool(p);
-      coversPlaying = textureLod(uCovers, vec2(0.0625), 0.0).a > 0.5;
-      c = shadeSetUnified(p, rd, h.n, tv, foot, key, coverLight);
+      Set tv = setFromIndices(row, colJ, setJ, slot);
+      vec3 hN = decodeFaceNormal(face);
+      vec3 facePlane = tv.centre + hN * tv.halfSz;
+      vec3 axisMask = abs(hN);
+      hT = max(dot(facePlane - o, axisMask) / dot(dSafe, axisMask), 0.0);
+      vec3 p = o + rd * hT;
+      float pixel = uHead[13].w / max(uSize.y, 1.0);
+      float foot = hT * pixel / max(abs(dot(hN, rd)), 0.2);
+      float key = keylit(p, hN, 1, slot) * samplePool(p);
+      c = shadeCabinet(
+        p, rd, hN, tv, foot, key, rvReadCore(24.0), rvReadParam(17.0), 0.0,
+        false, vec3(0.0), vec2(0.0), vec2(0.0), vec2(0.0), 0.0, 0.0
+      );
     }
     float view = uHead[1].z;
     if (view > 2.5 && view < 3.5) {
-      intoDark = exp(-0.12 * max(h.t - 3.0, 0.0));
+      intoDark = exp(-0.12 * max(hT - 3.0, 0.0));
+    }
+  }
+
+  vec3 outCol = (face == 0) ? vec3(0.0) : grade(c) * intoDark;
+  float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  fragColor = rvFinishScene(outCol + keepUniforms, uv);
+}
+#else
+void main() {
+  vec2 fragCoord = FlutterFragCoord().xy;
+  vec2 invSize = 1.0 / max(uSize, vec2(1.0));
+  vec2 uv = fragCoord * invSize;
+  vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
+  vec3 rd = cwCameraRay(pxP);
+
+  vec4 geom = texelFetch(uGeom, ivec2(fragCoord), 0);
+  int row = int(floor(geom.x * 255.0 + 0.5));
+  int colJ = int(floor(geom.y * 255.0 + 0.5));
+  int setJ = int(floor(geom.z * 255.0 + 0.5));
+  int face = int(floor(geom.w * 255.0 + 0.5));
+
+  vec3 coverLight = vec3(0.0);
+  vec3 c = vec3(0.0);
+  float intoDark = 1.0;
+  if (face != 0) {
+    vec3 o = uHead[0].xyz;
+    vec3 dSafe = cwSafeDir(rd);
+    float hT = 0.0;
+    if (face == 1) {
+      vec3 hN = vec3(0.0, 0.0, -1.0);
+      hT = max(-o.z / dSafe.z, 0.0);
+      vec3 p = o + rd * hT;
+      float key = keylit(p, hN, 2, vec4(0.0)) * samplePool(p);
+      c = lit(vec3(0.025), hN, rd, key, 0.5, 0.1, 8.0, vec3(0.0)) * 0.5;
+    } else {
+      vec4 slot;
+      Set tv = setFromIndices(row, colJ, setJ, slot);
+      vec3 hN = decodeFaceNormal(face);
+      vec3 facePlane = tv.centre + hN * tv.halfSz;
+      vec3 axisMask = abs(hN);
+      hT = max(dot(facePlane - o, axisMask) / dot(dSafe, axisMask), 0.0);
+      vec3 p = o + rd * hT;
+      float pixel = uHead[13].w / max(uSize.y, 1.0);
+      float foot = hT * pixel / max(abs(dot(hN, rd)), 0.2);
+      float key = keylit(p, hN, 1, slot) * samplePool(p);
+      coversPlaying = textureLod(uCovers, vec2(0.0625), 0.0).a > 0.5;
+      c = shadeSetUnified(p, rd, hN, tv, foot, key, coverLight);
+    }
+    float view = uHead[1].z;
+    if (view > 2.5 && view < 3.5) {
+      intoDark = exp(-0.12 * max(hT - 3.0, 0.0));
     }
   }
 
   // One finisher call site. A miss passes black through ungraded, as the early
   // return did.
-  vec3 outCol = (h.kind == 0) ? vec3(0.0) : (grade(c) + coverLight) * intoDark;
+  vec3 outCol = (face == 0) ? vec3(0.0) : (grade(c) + coverLight) * intoDark;
   float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
-  vec2 uv = FlutterFragCoord().xy / max(uSize, vec2(1.0));
   fragColor = rvFinishScene(outCol + keepUniforms, uv);
 }
+#endif

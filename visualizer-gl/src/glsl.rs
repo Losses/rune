@@ -102,6 +102,18 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "bellamy_sheep.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/bellamy_sheep.glsl"
         )),
+        "crt_wall_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_common.glsl"
+        )),
+        "crt_wall_geom.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_geom.frag"
+        )),
+        "crt_wall_geom_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_geom_t0.frag"
+        )),
+        "crt_wall_geom_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_geom_body.glsl"
+        )),
         "crt_wall_scope.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall_scope.frag"
         )),
@@ -111,8 +123,14 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "crt_wall_view_lite.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall_view_lite.frag"
         )),
-        "crt_wall_view_t0.frag" => Some(include_str!(
-            "../../lib/shaders/visualizer/crt_wall_view_t0.frag"
+        "crt_wall_sides_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_sides_t0.frag"
+        )),
+        "crt_wall_front_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_front_t0.frag"
+        )),
+        "crt_wall_screen_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_screen_t0.frag"
         )),
         "crt_wall_view_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall_view_body.glsl"
@@ -809,10 +827,14 @@ mod tests {
         "armillary.frag",
         "armillary_lite.frag",
         "bellamy.frag",
+        "crt_wall_geom.frag",
+        "crt_wall_geom_t0.frag",
         "crt_wall_scope.frag",
         "crt_wall_view.frag",
         "crt_wall_view_lite.frag",
-        "crt_wall_view_t0.frag",
+        "crt_wall_sides_t0.frag",
+        "crt_wall_front_t0.frag",
+        "crt_wall_screen_t0.frag",
         "emoji_tunnel.frag",
         "emoji_tunnel_lite.frag",
         "growth_view.frag",
