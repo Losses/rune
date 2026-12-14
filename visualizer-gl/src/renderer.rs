@@ -4,7 +4,7 @@
 //! preserving and restoring all touched GL state via an RAII guard so Skia's
 //! command state is never corrupted.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use glow::{
 use log::{debug, info, warn};
 use visualizer::{DeviceTier, FrameSnapshot, TransitionUniforms};
 
-use crate::cache::ProgramCache;
+use crate::cache::{ProgramBinaryState, ProgramCache};
 use crate::covers::CoverAtlasGpu;
 use crate::fbo::{FboPool, TextureSampling};
 use crate::glsl::{
@@ -371,6 +371,7 @@ struct LoadedProgram {
     program: Program,
     watch: Option<ShaderWatch>,
     uniform_locations: RefCell<HashMap<&'static str, Option<glow::UniformLocation>>>,
+    binary_state: RefCell<ProgramBinaryState>,
 }
 
 struct GlResources {
@@ -383,6 +384,7 @@ struct GlResources {
     covers: CoverAtlasGpu,
     fbo_pool: FboPool,
     programs: HashMap<String, LoadedProgram>,
+    active_program: Cell<Option<Program>>,
     assets: HashMap<String, Texture>,
 }
 
@@ -404,7 +406,9 @@ pub(crate) struct GlHandles {
 #[derive(Clone, Copy)]
 pub(crate) struct GlOps<'a> {
     gl: &'a glow::Context,
+    cache: &'a ProgramCache,
     programs: &'a HashMap<String, LoadedProgram>,
+    active_program: &'a Cell<Option<Program>>,
 }
 
 impl<'a> GlOps<'a> {
@@ -412,8 +416,14 @@ impl<'a> GlOps<'a> {
     /// Caller must guarantee that `gl` is bound to a valid, current OpenGL /
     /// OpenGL ES context on the calling thread and that `GlStateGuard` is held
     /// for the lifetime `'a`.
-    unsafe fn new(gl: &'a glow::Context, programs: &'a HashMap<String, LoadedProgram>) -> Self {
-        Self { gl, programs }
+    unsafe fn new(gl: &'a glow::Context, res: &'a GlResources) -> Self {
+        res.active_program.set(None);
+        Self {
+            gl,
+            cache: &res.cache,
+            programs: &res.programs,
+            active_program: &res.active_program,
+        }
     }
 
     fn uniform_location(
@@ -446,6 +456,7 @@ impl<'a> GlOps<'a> {
     }
 
     pub(crate) fn use_program(&self, program: Program) {
+        self.active_program.set(Some(program));
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe { self.gl.use_program(Some(program)) };
     }
@@ -526,6 +537,27 @@ impl<'a> GlOps<'a> {
             self.gl.bind_vertex_array(Some(vao));
             self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
+        if let Some(program) = self.active_program.get() {
+            self.maybe_refresh_program_binary(program);
+        }
+    }
+
+    fn maybe_refresh_program_binary(&self, program: Program) {
+        if !self.cache.is_enabled() {
+            return;
+        }
+        let Some(loaded) = self.programs.values().find(|p| p.program == program) else {
+            return;
+        };
+        let mut state = loaded.binary_state.borrow_mut();
+        if state.is_post_draw_checked() {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            self.cache
+                .refresh_program_binary_after_draw(self.gl, program, &mut state);
+        }
     }
 }
 
@@ -547,9 +579,9 @@ impl<'a> ScenePassContext<'a> {
     }
 
     pub(crate) fn ops(&self) -> GlOps<'_> {
-        let programs = &self.renderer.gl_res.as_ref().expect("gl_res").programs;
+        let res = self.renderer.gl_res.as_ref().expect("gl_res");
         // SAFETY: Inherits active GL context & `GlStateGuard` invariant from `ScenePassContext`.
-        unsafe { GlOps::new(self.gl, programs) }
+        unsafe { GlOps::new(self.gl, res) }
     }
 
     pub(crate) fn prepare_scene_frame(
@@ -946,22 +978,26 @@ impl GlVisualizerRenderer {
         for key in changed_keys {
             let result = preprocess_fragment_shader_with_deps(&provider, &key, dialect).and_then(
                 |preprocessed| {
-                    let prog = unsafe {
+                    let (prog, binary_state) = unsafe {
                         res.cache
-                            .compile_or_load_program(gl, vert, &preprocessed.source)
+                            .compile_or_load_program_with_state(gl, vert, &preprocessed.source)
                     }
                     .with_context(|| format!("Failed to compile hot-reloaded shader '{key}'"))?;
-                    Ok((prog, preprocessed.dependencies))
+                    Ok((prog, binary_state, preprocessed.dependencies))
                 },
             );
 
             match result {
-                Ok((new_prog, deps)) => {
+                Ok((new_prog, new_binary_state, deps)) => {
                     if let Some(loaded) = res.programs.get_mut(&key) {
                         let old_prog = loaded.program;
                         loaded.program = new_prog;
                         loaded.watch = Some(ShaderWatch::capture(&self.shader_dir, &deps));
                         loaded.uniform_locations.borrow_mut().clear();
+                        *loaded.binary_state.borrow_mut() = new_binary_state;
+                        if res.active_program.get() == Some(old_prog) {
+                            res.active_program.set(None);
+                        }
                         unsafe { gl.delete_program(old_prog) };
                         reloaded += 1;
                         info!("Hot-reloaded GL shader '{key}'");
@@ -1192,6 +1228,7 @@ impl GlVisualizerRenderer {
             covers: CoverAtlasGpu::new(),
             fbo_pool: FboPool::new(),
             programs: HashMap::new(),
+            active_program: Cell::new(None),
             assets: HashMap::new(),
         });
         Ok(())
@@ -1303,14 +1340,18 @@ impl GlVisualizerRenderer {
                 .then(|| ShaderWatch::capture(&self.shader_dir, &preprocessed.dependencies));
             (preprocessed.source, watch)
         };
-        let prog = unsafe { res.cache.compile_or_load_program(gl, vert, &frag) }
-            .with_context(|| format!("Failed to build program '{key}'"))?;
+        let (prog, binary_state) = unsafe {
+            res.cache
+                .compile_or_load_program_with_state(gl, vert, &frag)
+        }
+        .with_context(|| format!("Failed to build program '{key}'"))?;
         res.programs.insert(
             key.to_string(),
             LoadedProgram {
                 program: prog,
                 watch,
                 uniform_locations: RefCell::new(HashMap::new()),
+                binary_state: RefCell::new(binary_state),
             },
         );
         Ok(prog)
@@ -1585,8 +1626,7 @@ impl GlVisualizerRenderer {
             for lvl in 0..bloom_levels {
                 let key = format!("bloom:down:{lvl}");
                 let (bfbo, btex) = unsafe { self.ensure_target(gl, &key, bw, bh) }?;
-                let ops =
-                    unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
+                let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
                 ops.bind_framebuffer(Some(bfbo));
                 ops.viewport(bw, bh);
                 ops.use_program(prog_bloom_down);
@@ -1614,8 +1654,7 @@ impl GlVisualizerRenderer {
                     let (lower_tex, lw, lh) = down_mips[lvl];
                     let key = format!("bloom:up:{lvl}");
                     let (ufbo, utex) = unsafe { self.ensure_target(gl, &key, lw, lh) }?;
-                    let ops =
-                        unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
+                    let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
                     ops.bind_framebuffer(Some(ufbo));
                     ops.viewport(lw, lh);
                     ops.use_program(prog_bloom_up);
@@ -1635,7 +1674,7 @@ impl GlVisualizerRenderer {
             handles.fallback_tex
         };
 
-        let ops = unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
+        let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
         let (trans_kind, trans_progress, trans_seed, trans_color, trans_cutin, trans_extra) =
             match &snapshot.transition {
                 Some(t) => (
@@ -1799,7 +1838,7 @@ impl GlVisualizerRenderer {
             )
         };
 
-        let ops = unsafe { GlOps::new(gl, &self.gl_res.as_ref().expect("gl_res").programs) };
+        let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
         ops.bind_framebuffer(target_fbo);
         ops.viewport(width, height);
         ops.use_program(prog);
