@@ -218,6 +218,12 @@ void main() {
 
         await tester.pumpWidget(buildTree(Colors.blue));
         await tester.pump();
+        // The startup-sound lookup awaits the settings init future created in
+        // setUpAll's real-async zone; let that cross-zone hop resolve (mute
+        // falls back to the local clock) so the timed pumps below advance the
+        // timeline rather than waiting for audio.
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
         await tester.pump(const Duration(milliseconds: 2000));
 
         // Trigger didChangeDependencies mid-animation with a theme update.

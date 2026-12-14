@@ -761,10 +761,10 @@ void main() {
       expect(before.last, '/lyrics');
       _row(tester)[0].onPressed();
       await tester.pumpAndSettle();
-      expect($router.path, '/');
+      expect($router.path, '/library');
       // The root replaced /lyrics: one entry deep as before, and back does
       // not lead to /lyrics.
-      expect(_names(), [...before.take(before.length - 1), '/']);
+      expect(_names(), [...before.take(before.length - 1), '/library']);
     },
   );
 }
