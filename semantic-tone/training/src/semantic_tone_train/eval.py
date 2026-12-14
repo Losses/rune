@@ -246,3 +246,102 @@ def validate_evaluation_metrics(
         "status": "PASS" if valid else "FAIL",
         "failures": failures,
     }
+
+
+def evaluate_energetic_diagnostics(
+    channel_probs_285: np.ndarray,
+    channel_probs_61: np.ndarray,
+    groups: Sequence[str],
+    *,
+    upbeat_pos_flags: Sequence[bool] | None = None,
+    threshold: float = 0.55,
+    energetic_index: int = 5,
+    upbeat_index: int = 7,
+) -> dict[str, Any]:
+    """Evaluate V2 3-group cross-genre Energetic acoustic-drive diagnostic protocol.
+
+    Groups:
+      - `lighthearted_low_drive`: check Energetic < threshold on both 285-D and 61-D;
+        check Upbeat >= threshold ONLY on rows with independent `upbeat_pos_flags=True`.
+      - `high_drive_positive`: diagnostic recall at Energetic >= threshold.
+      - `co_firing_dual_positive`: diagnostic dual-hit rate (Energetic >= threshold & Upbeat >= threshold).
+    """
+    p285 = np.asarray(channel_probs_285, dtype=np.float32)
+    p61 = np.asarray(channel_probs_61, dtype=np.float32)
+    n = len(groups)
+    if p285.shape[0] != n or p61.shape[0] != n:
+        raise ValueError(f"Row mismatch: groups={n}, p285={p285.shape[0]}, p61={p61.shape[0]}")
+    upbeat_flags = (
+        [bool(x) for x in upbeat_pos_flags]
+        if upbeat_pos_flags is not None
+        else [False] * n
+    )
+    if len(upbeat_flags) != n:
+        raise ValueError(f"upbeat_pos_flags length ({len(upbeat_flags)}) != groups length ({n})")
+
+    g_low = [i for i, g in enumerate(groups) if g == "lighthearted_low_drive"]
+    g_high = [i for i, g in enumerate(groups) if g == "high_drive_positive"]
+    g_dual = [i for i, g in enumerate(groups) if g == "co_firing_dual_positive"]
+
+    def _low_drive_stats(probs: np.ndarray) -> dict[str, Any]:
+        if not g_low:
+            return {
+                "sample_count": 0,
+                "energetic_below_threshold_rate": 0.0,
+                "all_below_threshold": False,
+                "mean_energetic_prob": 0.0,
+                "upbeat_labeled_count": 0,
+                "upbeat_hit_rate": None,
+            }
+        e_vals = probs[g_low, energetic_index]
+        below = e_vals < threshold
+        up_idx = [i for i in g_low if upbeat_flags[i]]
+        up_rate = (
+            round(float(np.mean(probs[up_idx, upbeat_index] >= threshold)), 4)
+            if up_idx
+            else None
+        )
+        return {
+            "sample_count": len(g_low),
+            "energetic_below_threshold_rate": round(float(np.mean(below)), 4),
+            "all_below_threshold": bool(np.all(below)),
+            "mean_energetic_prob": round(float(np.mean(e_vals)), 4),
+            "upbeat_labeled_count": len(up_idx),
+            "upbeat_hit_rate": up_rate,
+        }
+
+    def _high_drive_stats(probs: np.ndarray) -> dict[str, Any]:
+        if not g_high:
+            return {"sample_count": 0, "recall": 0.0, "mean_energetic_prob": 0.0}
+        e_vals = probs[g_high, energetic_index]
+        return {
+            "sample_count": len(g_high),
+            "recall": round(float(np.mean(e_vals >= threshold)), 4),
+            "mean_energetic_prob": round(float(np.mean(e_vals)), 4),
+        }
+
+    def _dual_stats(probs: np.ndarray) -> dict[str, Any]:
+        if not g_dual:
+            return {"sample_count": 0, "dual_hit_rate": 0.0}
+        e_hit = probs[g_dual, energetic_index] >= threshold
+        u_hit = probs[g_dual, upbeat_index] >= threshold
+        return {
+            "sample_count": len(g_dual),
+            "dual_hit_rate": round(float(np.mean(e_hit & u_hit)), 4),
+        }
+
+    return {
+        "threshold": float(threshold),
+        "lighthearted_low_drive": {
+            "path_285d": _low_drive_stats(p285),
+            "path_61d": _low_drive_stats(p61),
+        },
+        "high_drive_positive": {
+            "path_285d": _high_drive_stats(p285),
+            "path_61d": _high_drive_stats(p61),
+        },
+        "co_firing_dual_positive": {
+            "path_285d": _dual_stats(p285),
+            "path_61d": _dual_stats(p61),
+        },
+    }

@@ -236,8 +236,9 @@ def export_projector_bin(
     *,
     dtype: Literal["float32", "float16"] = "float32",
     max_bytes: int | None = 1024 * 1024,
+    extra_metadata: dict[str, Any] | None = None,
 ) -> ExportResult:
-    """Export `ClapProjectorMLP` to `RNPJ0001` compatible with `semantic-tone/src/sae.rs`."""
+    """Export `ClapProjectorMLP` to `RNPJ0001` + companion `.meta.json` compatible with `semantic-tone/src/sae.rs`."""
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     sd = {k: v.detach().cpu().numpy().astype(np.float32) for k, v in model.state_dict().items()}
@@ -251,9 +252,28 @@ def export_projector_bin(
         raise ValueError(f"Projector artifact {len(raw)} B exceeds max_bytes={max_bytes}")
     p.write_bytes(raw)
     sha = hashlib.sha256(raw).hexdigest()
+
+    meta_p = p.with_suffix(".meta.json")
+    meta_doc: dict[str, Any] = {
+        "format": "semantic_tone_clap_projector_v1",
+        "magic": PROJECTOR_MAGIC.decode("ascii"),
+        "schema_version": SCHEMA_VERSION,
+        "dtype": dtype,
+        "input_dim": model.input_dim,
+        "hidden_dim": model.hidden_dim,
+        "output_dim": model.output_dim,
+        "encoder": "laion/clap-htsat-unfused",
+        "preprocessing": "per_sample_mean_center_l2_norm",
+        "size_bytes": len(raw),
+        "sha256": sha,
+    }
+    if extra_metadata:
+        meta_doc.update(extra_metadata)
+    meta_p.write_text(json.dumps(meta_doc, indent=2) + "\n", encoding="utf-8")
+
     return ExportResult(
         path=p,
-        meta_path=None,
+        meta_path=meta_p,
         size_bytes=len(raw),
         size_mb=round(len(raw) / (1024 * 1024), 4),
         sha256=sha,

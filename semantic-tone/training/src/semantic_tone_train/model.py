@@ -18,6 +18,13 @@ from .schema import CHANNEL_SLUGS, TONE_AXES
 
 LAYER_NORM_EPS = 1e-5
 EMBEDDING_NORM_EPS = 1e-8
+PROJECTOR_TARGET_ENCODER = "laion/clap-htsat-unfused"
+CLAP_4_ENCODERS: tuple[str, ...] = (
+    "laion/clap-htsat-unfused",
+    "laion/larger_clap_general",
+    "laion/larger_clap_music_and_speech",
+    "laion_clap:music_audioset_epoch_15_esc_90.14",
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +52,7 @@ class DistillationTargets:
     temperature: float = 2.0
     track_ids: tuple[str, ...] = ()
     vocab_fingerprint: str = ""
+    vocab_file_sha256: str = ""
 
 
 def save_distillation_targets(
@@ -60,6 +68,8 @@ def save_distillation_targets(
         meta["track_ids_json"] = json.dumps(list(targets.track_ids), separators=(",", ":"))
     if targets.vocab_fingerprint:
         meta["vocab_fingerprint"] = targets.vocab_fingerprint
+    if targets.vocab_file_sha256:
+        meta["vocab_file_sha256"] = targets.vocab_file_sha256
     if metadata:
         meta.update({str(k): str(v) for k, v in metadata.items()})
     save_file(
@@ -85,6 +95,7 @@ def load_distillation_targets(path: str | Path) -> DistillationTargets:
     temp = float(meta.get("temperature", 2.0))
     tids = tuple(json.loads(meta["track_ids_json"])) if "track_ids_json" in meta else ()
     vfp = str(meta.get("vocab_fingerprint", ""))
+    vfsha = str(meta.get("vocab_file_sha256", ""))
     return DistillationTargets(
         tones=tones,
         channel_logits=channel_logits,
@@ -93,6 +104,7 @@ def load_distillation_targets(path: str | Path) -> DistillationTargets:
         temperature=temp,
         track_ids=tids,
         vocab_fingerprint=vfp,
+        vocab_file_sha256=vfsha,
     )
 
 
@@ -295,6 +307,72 @@ class MultiTaskTeacherProbe(nn.Module):
         channel_probs = torch.sigmoid(channel_logits / self.channel_temperatures)
         tag_logits = self.tag_head(self._pool(layer_summary, "tag"))
         embedding = F.normalize(self.embedding_head(self._pool(layer_summary, "embedding")), p=2, dim=-1, eps=EMBEDDING_NORM_EPS)
+        return {
+            "tones": tones,
+            "channel_logits": channel_logits,
+            "channel_probs": channel_probs,
+            "tag_logits": tag_logits,
+            "embedding": embedding,
+        }
+
+
+class Clap4SuperTeacherMLP(nn.Module):
+    """Multi-task 4-CLAP SuperTeacher MLP over `[B, 4, 512]` (or `[B, 2048]`) + availability mask."""
+
+    def __init__(
+        self,
+        *,
+        num_encoders: int = 4,
+        encoder_dim: int = 512,
+        hidden_dim: int = 1024,
+        proj_dim: int = 512,
+        embedding_dim: int = 64,
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        self.num_encoders = int(num_encoders)
+        self.encoder_dim = int(encoder_dim)
+        self.input_dim = self.num_encoders * self.encoder_dim
+        self.embedding_dim = int(embedding_dim)
+        self.register_buffer("channel_temperatures", torch.ones(13, dtype=torch.float32))
+
+        self.backbone = nn.Sequential(
+            nn.LayerNorm(self.input_dim),
+            nn.Linear(self.input_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, proj_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.tone_head = nn.Linear(proj_dim, 6)
+        self.channel_head = nn.Linear(proj_dim, 13)
+        self.tag_head = nn.Linear(proj_dim, 155)
+        self.embedding_head = nn.Linear(proj_dim, self.embedding_dim)
+
+    def set_channel_temperatures(self, temps: np.ndarray) -> None:
+        self.channel_temperatures.copy_(torch.from_numpy(np.clip(np.asarray(temps, dtype=np.float32), 0.1, 10.0)))
+
+    def forward(
+        self,
+        clap_embeddings: torch.Tensor,
+        avail_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if clap_embeddings.ndim == 3:
+            x = clap_embeddings
+            if avail_mask is not None:
+                x = x * avail_mask.to(dtype=x.dtype).unsqueeze(-1)
+            x = x.reshape(x.shape[0], -1)
+        elif clap_embeddings.ndim == 2:
+            x = clap_embeddings
+        else:
+            raise ValueError(f"Expected 2-D or 3-D CLAP tensor, got shape {tuple(clap_embeddings.shape)}")
+        h = self.backbone(x)
+        tones = torch.sigmoid(self.tone_head(h))
+        channel_logits = self.channel_head(h)
+        channel_probs = torch.sigmoid(channel_logits / self.channel_temperatures)
+        tag_logits = self.tag_head(h)
+        embedding = F.normalize(self.embedding_head(h), p=2, dim=-1, eps=EMBEDDING_NORM_EPS)
         return {
             "tones": tones,
             "channel_logits": channel_logits,

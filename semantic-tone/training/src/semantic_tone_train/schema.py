@@ -40,6 +40,12 @@ CHANNEL_SLUGS: tuple[str, ...] = (
     "extreme",
 )
 
+ENERGETIC_CHANNEL_INDEX = 5
+UPBEAT_CHANNEL_INDEX = 7
+ENERGETIC_EXCLUDED_TOPICAL_TAGS: frozenset[str] = frozenset(
+    {"children", "funny", "playful", "cute"}
+)
+
 _SEP_RE = re.compile(r"[\s\-/]+")
 
 
@@ -106,6 +112,35 @@ class VocabManifest:
             instruments_32=tuple(data.get("instruments_32", [])),
         )
 
+    @classmethod
+    def load_verified(
+        cls,
+        path: str | Path,
+        *,
+        expected_sha256: str | None = None,
+    ) -> tuple["VocabManifest", str]:
+        """Load frozen vocab JSON with SHA-256 verification and strict (13, 59, 64, 32) slot checks."""
+        p = Path(path)
+        raw = p.read_bytes()
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if expected_sha256 is not None and actual_sha.lower() != expected_sha256.strip().lower():
+            raise ValueError(
+                f"Frozen vocab SHA-256 mismatch for {p}: expected {expected_sha256.strip().lower()}, got {actual_sha}"
+            )
+        vocab = cls.load_json(p)
+        if vocab.channels_13 != CHANNEL_SLUGS:
+            raise ValueError(f"Frozen vocab channels_13 must exactly match CHANNEL_SLUGS; got {vocab.channels_13}")
+        if (len(vocab.mood_tags_59), len(vocab.genres_64), len(vocab.instruments_32)) != (59, 64, 32):
+            raise ValueError(
+                "Frozen vocab must have exact (59, 64, 32) tag slots; got "
+                f"({len(vocab.mood_tags_59)}, {len(vocab.genres_64)}, {len(vocab.instruments_32)})"
+            )
+        return vocab, actual_sha
+
+    def all_tag_names(self) -> tuple[str, ...]:
+        """Return ordered 155 canonical tag names (mood_59 + genre_64 + instrument_32)."""
+        return self.mood_tags_59 + self.genres_64 + self.instruments_32
+
 
 @dataclass
 class ManifestDataset:
@@ -128,6 +163,9 @@ class ManifestDataset:
     mood_rows: list[list[str]]
     genre_rows: list[list[str]]
     instrument_rows: list[list[str]]
+    tag_explicit_neg: np.ndarray | None = None  # [N, 155] float32 explicit negatives only
+    vocab_file_sha256: str = ""
+    hierarchy_file_sha256: str = ""
 
 
 def verify_disjoint_splits(
@@ -203,10 +241,129 @@ def _encode_multihot(
     return y, mask
 
 
+def _encode_explicit_negatives(
+    rows: Sequence[Sequence[str]],
+    vocab: Sequence[str],
+    width: int,
+) -> np.ndarray:
+    """Encode explicit negative tags into a binary [N, width] matrix (never inferred from default masks)."""
+    index = {tok: j for j, tok in enumerate(vocab) if not tok.startswith("__pad_")}
+    n = len(rows)
+    y_neg = np.zeros((n, width), dtype=np.float32)
+    for i, items in enumerate(rows):
+        for t in items:
+            if t in index:
+                y_neg[i, index[t]] = 1.0
+    return y_neg
+
+
+def load_sibling_adjacency(
+    hierarchy_path: str | Path,
+    vocab: VocabManifest,
+) -> tuple[np.ndarray, str]:
+    """Build deterministic binary sibling adjacency A_sib [155, 155] from pure DAG synonym_hierarchy.json."""
+    p = Path(hierarchy_path)
+    raw = p.read_bytes()
+    file_sha = hashlib.sha256(raw).hexdigest()
+    doc = json.loads(raw.decode("utf-8"))
+    families = doc.get("families", doc) if isinstance(doc, dict) else None
+    if not isinstance(families, dict):
+        raise ValueError(f"synonym_hierarchy.json must be a mapping of parent_family -> [leaves]: {p}")
+
+    # Build lookup supporting both namespaced ("mood:calm") and bare ("calm") leaf references
+    ns_map: dict[str, int] = {}
+    bare_map: dict[str, list[int]] = {}
+    offsets = (
+        ("mood", 0, vocab.mood_tags_59),
+        ("genre", 59, vocab.genres_64),
+        ("instrument", 123, vocab.instruments_32),
+    )
+    for ns, base, items in offsets:
+        for local_idx, slug in enumerate(items):
+            if slug.startswith("__pad_"):
+                continue
+            g_idx = base + local_idx
+            norm_slug = normalize_tag(slug)
+            ns_map[f"{ns}:{norm_slug}"] = g_idx
+            bare_map.setdefault(norm_slug, []).append(g_idx)
+
+    width = len(vocab.mood_tags_59) + len(vocab.genres_64) + len(vocab.instruments_32)
+    a_sib = np.zeros((width, width), dtype=np.float32)
+    for parent, leaves in families.items():
+        if not isinstance(leaves, list):
+            raise ValueError(
+                f"synonym_hierarchy.json family {parent!r} must map to a list of canonical leaf slugs (no float weights)"
+            )
+        member_indices: list[int] = []
+        for leaf in leaves:
+            if not isinstance(leaf, str):
+                raise ValueError(f"synonym_hierarchy.json leaf in {parent!r} must be str, got {type(leaf).__name__}")
+            token = leaf.strip().lower()
+            if ":" in token:
+                ns, raw_slug = token.split(":", 1)
+                key = f"{ns.strip()}:{normalize_tag(raw_slug)}"
+                if key in ns_map:
+                    member_indices.append(ns_map[key])
+            else:
+                norm_slug = normalize_tag(token)
+                if norm_slug in bare_map:
+                    member_indices.extend(bare_map[norm_slug])
+        uniq = sorted(set(member_indices))
+        for idx_a in uniq:
+            for idx_b in uniq:
+                if idx_a != idx_b:
+                    a_sib[idx_a, idx_b] = 1.0
+    return a_sib, file_sha
+
+
+def apply_positive_only_unknown_mask(
+    y_pos: np.ndarray,
+    y_explicit_neg: np.ndarray,
+    m_bce: np.ndarray,
+    a_sib: np.ndarray,
+    *,
+    track_ids: Sequence[str] | None = None,
+    tag_names: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Apply V2 Positive-Only Binary Unknown-Masking: M_bce &= ~(((Y_pos @ A_sib) > 0) & U).
+
+    Checks positive vs explicit-negative conflicts first and raises ValueError with details.
+    """
+    yp = np.asarray(y_pos, dtype=np.float32)
+    yn = np.asarray(y_explicit_neg, dtype=np.float32)
+    mb = np.asarray(m_bce, dtype=np.float32)
+    asib = np.asarray(a_sib, dtype=np.float32)
+    if yp.shape != yn.shape or yp.shape != mb.shape:
+        raise ValueError(f"Shape mismatch: y_pos={yp.shape}, y_explicit_neg={yn.shape}, m_bce={mb.shape}")
+    if asib.shape != (yp.shape[1], yp.shape[1]):
+        raise ValueError(f"A_sib shape {asib.shape} does not match C={yp.shape[1]}")
+
+    pos_b = yp > 0.5
+    neg_b = yn > 0.5
+    conflicts = pos_b & neg_b
+    if bool(np.any(conflicts)):
+        rows, cols = np.nonzero(conflicts)
+        details = []
+        for r, c in zip(rows[:10], cols[:10]):
+            tid = track_ids[int(r)] if track_ids is not None else f"row_{int(r)}"
+            tname = tag_names[int(c)] if tag_names is not None else f"slot_{int(c)}"
+            details.append(f"({tid}, slot={int(c)}, tag={tname})")
+        raise ValueError(
+            f"Positive/explicit-negative label conflict detected on {int(conflicts.sum())} entries: {', '.join(details)}"
+        )
+
+    unannotated = ~(pos_b | neg_b)
+    sib_hits = (yp @ asib) > 0.0
+    updated_mask = (mb > 0.5) & ~(sib_hits & unannotated)
+    return updated_mask.astype(np.float32)
+
+
 def load_manifest(
     path: str | Path,
     *,
     vocab: VocabManifest | None = None,
+    vocab_file_sha256: str = "",
+    synonym_hierarchy: str | Path | None = None,
 ) -> ManifestDataset:
     """Load a local Parquet or JSONL manifest and build strictly leak-free targets."""
     p = Path(path)
@@ -254,11 +411,42 @@ def load_manifest(
         )
 
     channel_y, channel_mask = _encode_multihot(channel_rows, vocab.channels_13, 13)
+    # S3-03: Optional explicit acoustic-drive hard-BCE mask for Energetic (index 5).
+    # Topical tags (children/funny/playful/cute) are strictly excluded from modifying channel_y or channel_mask.
+    if "energetic_hard_mask" in data:
+        for i, val in enumerate(data["energetic_hard_mask"]):
+            if val is not None and not bool(val):
+                channel_mask[i, ENERGETIC_CHANNEL_INDEX] = 0.0
+
     mood_y, mood_mask = _encode_multihot(mood_rows, vocab.mood_tags_59, 59)
     genre_y, genre_mask = _encode_multihot(genre_rows, vocab.genres_64, 64)
     inst_y, inst_mask = _encode_multihot(instrument_rows, vocab.instruments_32, 32)
     tag_y = np.concatenate([mood_y, genre_y, inst_y], axis=1)
     tag_mask = np.concatenate([mood_mask, genre_mask, inst_mask], axis=1)
+
+    # S3-02: Explicit negative tags ONLY from independent manifest columns (never inferred from tag_mask).
+    neg_mood_rows = [_normalize_tag_list(x) for x in (data["explicit_neg_mood_tags"] if "explicit_neg_mood_tags" in data else [None] * n)]
+    neg_genre_rows = [_normalize_tag_list(x) for x in (data["explicit_neg_genres"] if "explicit_neg_genres" in data else [None] * n)]
+    neg_inst_rows = [_normalize_tag_list(x) for x in (data["explicit_neg_instruments"] if "explicit_neg_instruments" in data else [None] * n)]
+    tag_explicit_neg = np.concatenate(
+        [
+            _encode_explicit_negatives(neg_mood_rows, vocab.mood_tags_59, 59),
+            _encode_explicit_negatives(neg_genre_rows, vocab.genres_64, 64),
+            _encode_explicit_negatives(neg_inst_rows, vocab.instruments_32, 32),
+        ],
+        axis=1,
+    )
+    hierarchy_sha = ""
+    if synonym_hierarchy is not None:
+        a_sib, hierarchy_sha = load_sibling_adjacency(synonym_hierarchy, vocab)
+        tag_mask = apply_positive_only_unknown_mask(
+            tag_y,
+            tag_explicit_neg,
+            tag_mask,
+            a_sib,
+            track_ids=track_ids,
+            tag_names=vocab.all_tag_names(),
+        )
 
     tone_y = np.zeros((n, 6), dtype=np.float32)
     tone_mask = np.zeros((n, 6), dtype=np.float32)
@@ -290,6 +478,9 @@ def load_manifest(
         mood_rows=mood_rows,
         genre_rows=genre_rows,
         instrument_rows=instrument_rows,
+        tag_explicit_neg=tag_explicit_neg,
+        vocab_file_sha256=vocab_file_sha256,
+        hierarchy_file_sha256=hierarchy_sha,
     )
 
 
