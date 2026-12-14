@@ -62,6 +62,7 @@ void main() {
         tier: 3,
         confidencePct: 100,
         isImputed: false,
+        quirks: 0,
       );
     }
 
@@ -109,6 +110,87 @@ void main() {
     expect(GpuInfo.cachedPerformance, isNull);
     expect(GpuInfo.cachedTier, isNull);
     expect(GpuInfo.cachedScore, isNull);
+  });
+
+  test('getRendererGpuInfo parses PCI IDs and falls back to getRendererGpu',
+      () async {
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      expect(call.method, 'getRendererGpuInfo');
+      return <String, Object?>{
+        'name': '  Intel(R) UHD Graphics 600 ',
+        'vendorId': 0x8086,
+        'deviceId': 0x3185,
+        'revision': 0x03,
+      };
+    });
+
+    final info = await GpuInfo.getRendererGpuInfo();
+    expect(info, isNotNull);
+    expect(info!.name, 'Intel(R) UHD Graphics 600');
+    expect(info.vendorId, 0x8086);
+    expect(info.deviceId, 0x3185);
+    expect(info.revision, 0x03);
+
+    // Fallback when native runner only implements legacy getRendererGpu (e.g. macOS/Android).
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      if (call.method == 'getRendererGpuInfo') {
+        throw MissingPluginException('not implemented');
+      }
+      expect(call.method, 'getRendererGpu');
+      return 'Apple M3 Max';
+    });
+
+    final fallback = await GpuInfo.getRendererGpuInfo();
+    expect(fallback, isNotNull);
+    expect(fallback!.name, 'Apple M3 Max');
+    expect(fallback.vendorId, isNull);
+    expect(fallback.deviceId, isNull);
+    expect(fallback.revision, isNull);
+  });
+
+  test('getPerformance passes PCI IDs and propagates quirks bitmask', () async {
+    int? seenVendor;
+    int? seenDevice;
+    int? seenRevision;
+
+    final perf = await GpuInfo.getPerformance(
+      rendererInfoProvider: () async => const RendererGpuInfo(
+        name: 'Intel(R) UHD Graphics 600',
+        vendorId: 0x8086,
+        deviceId: 0x3185,
+        revision: 0x03,
+      ),
+      benchmarkLookupWithHint: (
+        rendererName, {
+        bool? isMobileHint,
+        int? vendorId,
+        int? deviceId,
+        int? revisionId,
+      }) async {
+        seenVendor = vendorId;
+        seenDevice = deviceId;
+        seenRevision = revisionId;
+        return const LookupGpuBenchmarkResponse(
+          status: GpuMatchStatus.pciExact,
+          matchedKey: 'intel uhd 600',
+          score: 19,
+          onscreenFps: 17,
+          tier: 1,
+          confidencePct: 100,
+          isImputed: false,
+          quirks: 1,
+        );
+      },
+      isMobileHint: false,
+    );
+
+    expect(seenVendor, 0x8086);
+    expect(seenDevice, 0x3185);
+    expect(seenRevision, 0x03);
+    expect(perf, isNotNull);
+    expect(perf!.status, GpuMatchStatus.pciExact);
+    expect(perf.quirks, 1);
+    expect(GpuInfo.cachedQuirks, 1);
   });
 
   testWidgets('SystemInfo renders the GPU row', (tester) async {

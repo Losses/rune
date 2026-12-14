@@ -10,17 +10,24 @@ use midas2::Midas;
 use serde::{Deserialize, Serialize};
 
 use crate::export::row_to_catalog_entry;
+use crate::features::{GeekbenchBridge, PciArchIndex};
+use crate::gbdt::QuantileGbdtEnsemble;
 use crate::imputation::{
-    BenchmarkMatrix, LogZScaler, OnscreenCalibrator, build_benchmark_matrix_with_columns,
-    impute_with_model,
+    BenchmarkMatrix, DEFAULT_GBDT_ENSEMBLE_WEIGHT, FrameTimeCalibrator, LogResidualCalibrator,
+    LogZScaler, V2GbdtContext, build_benchmark_matrix_with_columns, impute_with_model,
 };
 use crate::matching::CanonicalGpuRecord;
+use crate::sources::chromium::ChromiumQuirksDb;
 use crate::sources::geekbench::{GeekbenchRow, detect_geekbench_major, parse_geekbench_html};
 
 const BUNDLE_FORMAT_VERSION: u32 = 1;
 const ACTIVE_GEEKBENCH_MAJOR: u8 = 7;
 
-/// Serialized MIDAS2 weights, scalers, schema, and version circuit breakers.
+fn default_gbdt_weight() -> f64 {
+    DEFAULT_GBDT_ENSEMBLE_WEIGHT
+}
+
+/// Serialized MIDAS2 weights, v2 Quantile GBDT ensemble, scalers, schema, and version circuit breakers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrozenModelBundle {
     pub format_version: u32,
@@ -32,7 +39,15 @@ pub struct FrozenModelBundle {
     pub idx_544_pixels: Option<usize>,
     pub idx_545: Option<usize>,
     #[serde(default)]
-    pub onscreen_calibrator: OnscreenCalibrator,
+    pub frame_time_calibrator: FrameTimeCalibrator,
+    #[serde(default)]
+    pub residual_calibrator: LogResidualCalibrator,
+    #[serde(default)]
+    pub geekbench_bridge: GeekbenchBridge,
+    #[serde(default)]
+    pub gbdt_ensemble: QuantileGbdtEnsemble,
+    #[serde(default = "default_gbdt_weight")]
+    pub gbdt_weight: f64,
     pub model: Midas,
 }
 
@@ -63,11 +78,16 @@ pub struct RefreshSummary {
 }
 
 /// Builds the frozen [`FrozenModelBundle`] after a full `train` / `run-all`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_frozen_bundle(
     mat: &BenchmarkMatrix,
     model: Midas,
     scalers: Vec<LogZScaler>,
-    onscreen_calibrator: OnscreenCalibrator,
+    frame_time_calibrator: FrameTimeCalibrator,
+    residual_calibrator: LogResidualCalibrator,
+    geekbench_bridge: GeekbenchBridge,
+    gbdt_ensemble: QuantileGbdtEnsemble,
+    gbdt_weight: f64,
     gb_counts: &BTreeMap<String, usize>,
 ) -> FrozenModelBundle {
     let mut min_expected_rows = BTreeMap::new();
@@ -86,7 +106,11 @@ pub fn build_frozen_bundle(
         idx_544: mat.idx_544,
         idx_544_pixels: mat.idx_544_pixels,
         idx_545: mat.idx_545,
-        onscreen_calibrator,
+        frame_time_calibrator,
+        residual_calibrator,
+        geekbench_bridge,
+        gbdt_ensemble,
+        gbdt_weight,
         model,
     }
 }
@@ -98,6 +122,8 @@ pub fn refresh_catalog_from_html_pages(
     bundle: &FrozenModelBundle,
     existing_entries: &[CatalogEntry],
     pages: &[(String, String)],
+    quirks_db: &ChromiumQuirksDb,
+    pci_arch: Option<&PciArchIndex>,
     m_imputations: usize,
 ) -> Result<(Vec<CatalogEntry>, RefreshSummary)> {
     if bundle.format_version != BUNDLE_FORMAT_VERSION {
@@ -198,17 +224,26 @@ pub fn refresh_catalog_from_html_pages(
             bundle.idx_544_pixels,
             bundle.idx_545,
         );
+        let v2_ctx = bundle.gbdt_ensemble.is_fitted().then_some(V2GbdtContext {
+            bridge: &bundle.geekbench_bridge,
+            ensemble: &bundle.gbdt_ensemble,
+            pci_arch,
+            weight: bundle.gbdt_weight,
+        });
         let imputed = impute_with_model(
             &batch_records,
             &mat,
             &bundle.model,
             &bundle.scalers,
-            &bundle.onscreen_calibrator,
+            &bundle.frame_time_calibrator,
+            &bundle.residual_calibrator,
+            v2_ctx,
             m_imputations,
         )?;
         for row in imputed {
-            let entry = row_to_catalog_entry(&row);
-            if catalog_map.contains_key(&entry.key) {
+            let mut entry = row_to_catalog_entry(&row, quirks_db);
+            if let Some(existing) = catalog_map.get(&entry.key) {
+                entry.quirks |= existing.quirks;
                 summary.updated_imputed_gpus += 1;
             } else {
                 summary.added_gpus += 1;
@@ -263,7 +298,7 @@ pub fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use gpu_catalog::Vendor;
+    use gpu_catalog::{GpuQuirks, Vendor};
 
     use super::*;
 
@@ -301,10 +336,13 @@ mod tests {
         calculated from <a href="https://www.geekbench.com/">Geekbench 8</a> results.
         <table><tr><td class='name'>NVIDIA GeForce RTX 9090</td><td class='score'>999999</td></tr></table>
         "#;
+        let quirks_db = ChromiumQuirksDb::offline_fallback();
         let err = refresh_catalog_from_html_pages(
             &bundle,
             &[],
             &[("gb7_opencl".to_owned(), wrong_major_html.to_owned())],
+            &quirks_db,
+            None,
             4,
         )
         .expect_err("expected GB8 circuit breaker failure");
@@ -320,6 +358,7 @@ mod tests {
             tier: 3,
             confidence_pct: 100,
             is_imputed: false,
+            quirks: GpuQuirks::NONE,
         };
         let old_imputed = CatalogEntry {
             key: "nvidia geforce rtx 5090 d".to_owned(),
@@ -330,6 +369,7 @@ mod tests {
             tier: 0,
             confidence_pct: 50,
             is_imputed: true,
+            quirks: GpuQuirks::MSAA_IS_SLOW,
         };
         let mut custom_bundle = bundle;
         custom_bundle
@@ -348,6 +388,8 @@ mod tests {
             &custom_bundle,
             &[observed.clone(), old_imputed],
             &[("gb7_opencl".to_owned(), gb7_html.to_owned())],
+            &quirks_db,
+            None,
             6,
         )
         .expect("refresh merge succeeds");
@@ -369,6 +411,7 @@ mod tests {
             .unwrap();
         assert!(rtx5090d.is_imputed);
         assert!(rtx5090d.fps > 10);
+        assert!(rtx5090d.quirks.contains(GpuQuirks::MSAA_IS_SLOW));
 
         assert!(
             merged

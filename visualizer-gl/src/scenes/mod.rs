@@ -7,6 +7,7 @@ pub mod bellamy;
 pub mod crt_wall;
 pub mod emoji_tunnel;
 pub mod growth;
+pub mod meadow;
 pub mod neon_street;
 pub mod paperclip;
 pub mod torii_sea;
@@ -25,6 +26,7 @@ pub enum ActiveScene {
     Bellamy,
     CrtWall,
     EmojiTunnel,
+    Meadow,
     NeonStreet,
     Paperclip,
     ToriiSea,
@@ -47,6 +49,7 @@ impl ActiveScene {
             "bellamy" => Some(Self::Bellamy),
             "crtwall" => Some(Self::CrtWall),
             "emojitunnel" => Some(Self::EmojiTunnel),
+            "meadow" => Some(Self::Meadow),
             "neonstreet" => Some(Self::NeonStreet),
             "paperclip" => Some(Self::Paperclip),
             "toriisea" => Some(Self::ToriiSea),
@@ -62,6 +65,7 @@ impl ActiveScene {
             Self::Bellamy => "Bellamy",
             Self::CrtWall => "CRT Wall",
             Self::EmojiTunnel => "Emoji Tunnel",
+            Self::Meadow => "Meadow",
             Self::NeonStreet => "Neon Street",
             Self::Paperclip => "Paperclip",
             Self::ToriiSea => "Torii Sea",
@@ -149,6 +153,12 @@ mod tests {
         assert_eq!(
             ActiveScene::parse("builtin:emoji-tunnel"),
             Some(ActiveScene::EmojiTunnel)
+        );
+        assert_eq!(ActiveScene::parse("meadow"), Some(ActiveScene::Meadow));
+        assert_eq!(ActiveScene::parse("Meadow"), Some(ActiveScene::Meadow));
+        assert_eq!(
+            ActiveScene::parse("builtin:Meadow"),
+            Some(ActiveScene::Meadow)
         );
         assert_eq!(
             ActiveScene::parse("neon_street"),

@@ -35,7 +35,7 @@ use crate::state::{
     PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot_into,
 };
 
-const SAVED_TEXTURE_UNITS: usize = 5;
+const SAVED_TEXTURE_UNITS: usize = 9;
 const HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(500);
 
 const VALIDATION_FRAG_SRC: &str = r#"#version 460 core
@@ -80,12 +80,19 @@ struct GlStateGuard<'a> {
     active_texture: u32,
     bound_textures: [Option<Texture>; SAVED_TEXTURE_UNITS],
     bound_samplers: [Option<Sampler>; SAVED_TEXTURE_UNITS],
+    array_buffer: Option<Buffer>,
+    element_array_buffer: Option<Buffer>,
+    uniform_buffer: Option<Buffer>,
     pixel_unpack_buffer: Option<Buffer>,
     unpack_alignment: i32,
     unpack_row_length: i32,
     unpack_skip_pixels: i32,
     unpack_skip_rows: i32,
     color_writemask: [bool; 4],
+    depth_writemask: bool,
+    depth_func: u32,
+    cull_face_mode: u32,
+    front_face: u32,
     blend: bool,
     scissor: bool,
     depth_test: bool,
@@ -128,9 +135,18 @@ impl<'a> GlStateGuard<'a> {
             unsafe { gl.bind_sampler(unit as u32, None) };
         }
         // Keep GL_TEXTURE0 active so untargeted texture uploads can never
-        // clobber an unsaved texture unit >= GL_TEXTURE5 (`Drop` restores
+        // clobber an unsaved texture unit >= GL_TEXTURE8 (`Drop` restores
         // `self.active_texture`).
         unsafe { gl.active_texture(glow::TEXTURE0) };
+
+        let ab_id = unsafe { gl.get_parameter_i32(glow::ARRAY_BUFFER_BINDING) } as u32;
+        let array_buffer = NonZeroU32::new(ab_id).map(NativeBuffer);
+
+        let eab_id = unsafe { gl.get_parameter_i32(glow::ELEMENT_ARRAY_BUFFER_BINDING) } as u32;
+        let element_array_buffer = NonZeroU32::new(eab_id).map(NativeBuffer);
+
+        let ubo_id = unsafe { gl.get_parameter_i32(glow::UNIFORM_BUFFER_BINDING) } as u32;
+        let uniform_buffer = NonZeroU32::new(ubo_id).map(NativeBuffer);
 
         let pbo_id = unsafe { gl.get_parameter_i32(glow::PIXEL_UNPACK_BUFFER_BINDING) } as u32;
         let pixel_unpack_buffer = NonZeroU32::new(pbo_id).map(NativeBuffer);
@@ -149,6 +165,11 @@ impl<'a> GlStateGuard<'a> {
             raw_mask[3] != 0,
         ];
 
+        let depth_writemask = unsafe { gl.get_parameter_i32(glow::DEPTH_WRITEMASK) } != 0;
+        let depth_func = unsafe { gl.get_parameter_i32(glow::DEPTH_FUNC) } as u32;
+        let cull_face_mode = unsafe { gl.get_parameter_i32(glow::CULL_FACE_MODE) } as u32;
+        let front_face = unsafe { gl.get_parameter_i32(glow::FRONT_FACE) } as u32;
+
         let blend = unsafe { gl.is_enabled(glow::BLEND) };
         let scissor = unsafe { gl.is_enabled(glow::SCISSOR_TEST) };
         let depth_test = unsafe { gl.is_enabled(glow::DEPTH_TEST) };
@@ -158,12 +179,18 @@ impl<'a> GlStateGuard<'a> {
 
         // Ensure clean fullscreen pass & pixel upload state.
         unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::UNIFORM_BUFFER, None);
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
             gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
             gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
             gl.color_mask(true, true, true, true);
+            gl.depth_mask(true);
+            gl.depth_func(glow::LESS);
+            gl.cull_face(glow::BACK);
+            gl.front_face(glow::CCW);
             gl.disable(glow::BLEND);
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::DEPTH_TEST);
@@ -184,12 +211,19 @@ impl<'a> GlStateGuard<'a> {
             active_texture,
             bound_textures,
             bound_samplers,
+            array_buffer,
+            element_array_buffer,
+            uniform_buffer,
             pixel_unpack_buffer,
             unpack_alignment,
             unpack_row_length,
             unpack_skip_pixels,
             unpack_skip_rows,
             color_writemask,
+            depth_writemask,
+            depth_func,
+            cull_face_mode,
+            front_face,
             blend,
             scissor,
             depth_test,
@@ -210,6 +244,9 @@ impl Drop for GlStateGuard<'_> {
                 self.gl.bind_sampler(unit as u32, self.bound_samplers[unit]);
             }
             self.gl.active_texture(self.active_texture);
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, self.array_buffer);
+            self.gl
+                .bind_buffer(glow::UNIFORM_BUFFER, self.uniform_buffer);
             self.gl
                 .bind_buffer(glow::PIXEL_UNPACK_BUFFER, self.pixel_unpack_buffer);
             self.gl
@@ -226,7 +263,13 @@ impl Drop for GlStateGuard<'_> {
                 self.color_writemask[2],
                 self.color_writemask[3],
             );
+            self.gl.depth_mask(self.depth_writemask);
+            self.gl.depth_func(self.depth_func);
+            self.gl.cull_face(self.cull_face_mode);
+            self.gl.front_face(self.front_face);
             self.gl.bind_vertex_array(self.vao);
+            self.gl
+                .bind_buffer(glow::ELEMENT_ARRAY_BUFFER, self.element_array_buffer);
             self.gl.use_program(self.program);
             self.gl
                 .bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.draw_fbo);
@@ -434,6 +477,7 @@ struct GlResources {
     active_viewport: Cell<Option<(i32, i32)>>,
     vao_bound: Cell<bool>,
     assets: HashMap<String, Texture>,
+    meadow: Option<scenes::meadow::MeadowScene>,
 }
 
 impl GlResources {
@@ -768,6 +812,35 @@ impl<'a> ScenePassContext<'a> {
         let res = self.renderer.gl_res.as_ref().expect("gl_res");
         // SAFETY: Inherits active GL context & `GlStateGuard` invariant from `ScenePassContext`.
         unsafe { GlOps::new(self.gl, res) }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gl(&self) -> &glow::Context {
+        self.gl
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn dialect(&self) -> GlslDialect {
+        self.renderer.gl_res.as_ref().expect("gl_res").dialect
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn tier_profile(&self) -> TierRenderProfile {
+        if let Some(tier) = self.renderer.tier_override {
+            return TierRenderProfile::from_tier(tier);
+        }
+        if let Some(snapshot) = self.renderer.current_snapshot.as_ref() {
+            return TierRenderProfile::from_tier(snapshot.tier);
+        }
+        let tier = latest_snapshot()
+            .map(|p| p.snapshot.tier)
+            .unwrap_or(DeviceTier::T2);
+        TierRenderProfile::from_tier(tier)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn snapshot(&self) -> Option<&Arc<FrameSnapshot>> {
+        self.renderer.current_snapshot.as_ref()
     }
 
     pub(crate) fn prepare_scene_frame(
@@ -1138,6 +1211,7 @@ pub struct GlVisualizerRenderer {
     start_instant: Instant,
     cached_packed_key: Option<(u64, u32, u32, DeviceTier)>,
     packed_scratch: PackedFrameData,
+    current_snapshot: Option<Arc<FrameSnapshot>>,
     gl_res: Option<GlResources>,
 }
 
@@ -1157,6 +1231,7 @@ impl GlVisualizerRenderer {
             start_instant: now,
             cached_packed_key: None,
             packed_scratch: PackedFrameData::default(),
+            current_snapshot: None,
             gl_res: None,
         }
     }
@@ -1262,6 +1337,13 @@ impl GlVisualizerRenderer {
 
     pub fn active_scene(&self) -> ActiveScene {
         self.active_scene
+    }
+
+    pub fn meadow_stats(&self) -> Option<scenes::meadow::MeadowDrawStats> {
+        self.gl_res
+            .as_ref()
+            .and_then(|res| res.meadow.as_ref())
+            .map(scenes::meadow::MeadowScene::last_stats)
     }
 
     pub fn set_scene(&mut self, scene_id: &str) -> Result<()> {
@@ -1375,6 +1457,7 @@ impl GlVisualizerRenderer {
         }
 
         self.gl_res.as_ref().expect("gl_res").reset_frame_state();
+        self.current_snapshot = latest_snapshot().map(|p| p.snapshot);
 
         match self.active_scene {
             ActiveScene::Validation => unsafe {
@@ -1401,6 +1484,21 @@ impl GlVisualizerRenderer {
                     ActiveScene::EmojiTunnel => {
                         scenes::emoji_tunnel::render(&mut ctx, width, height, destination)
                     }
+                    ActiveScene::Meadow => {
+                        let mut meadow =
+                            match ctx.renderer.gl_res.as_mut().expect("gl_res").meadow.take() {
+                                Some(meadow) => meadow,
+                                None => {
+                                    let seed = ctx.snapshot().map(|s| s.seed).unwrap_or(1);
+                                    scenes::meadow::MeadowScene::new(&ctx, seed)?
+                                }
+                            };
+                        let res = meadow.render(&mut ctx, width, height, destination);
+                        if let Some(gl_res) = ctx.renderer.gl_res.as_mut() {
+                            gl_res.meadow = Some(meadow);
+                        }
+                        res
+                    }
                     ActiveScene::NeonStreet => {
                         scenes::neon_street::render(&mut ctx, width, height, destination)
                     }
@@ -1425,6 +1523,9 @@ impl GlVisualizerRenderer {
         };
         let _guard = unsafe { GlStateGuard::capture(gl, res.dialect == GlslDialect::Core330) };
         unsafe {
+            if let Some(mut meadow) = res.meadow.take() {
+                meadow.destroy(gl);
+            }
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -1478,6 +1579,7 @@ impl GlVisualizerRenderer {
             active_viewport: Cell::new(None),
             vao_bound: Cell::new(false),
             assets: HashMap::new(),
+            meadow: None,
         });
         Ok(())
     }
@@ -1504,6 +1606,7 @@ impl GlVisualizerRenderer {
         let effective_tier = self.tier_override.unwrap_or(snapshot.tier);
         let profile = TierRenderProfile::from_tier(effective_tier);
         let snapshot = effective_frame_snapshot(snapshot, self.tier_override, profile);
+        self.current_snapshot = Some(Arc::clone(&snapshot));
         let aspect = width as f32 / height.max(1) as f32;
 
         let need_repack = !matches!(
@@ -2533,6 +2636,7 @@ mod tests {
             ("bellamy", ActiveScene::Bellamy),
             ("crt_wall", ActiveScene::CrtWall),
             ("emoji_tunnel", ActiveScene::EmojiTunnel),
+            ("meadow", ActiveScene::Meadow),
             ("neon_street", ActiveScene::NeonStreet),
             ("paperclip", ActiveScene::Paperclip),
             ("torii_sea", ActiveScene::ToriiSea),

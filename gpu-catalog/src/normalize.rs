@@ -92,6 +92,8 @@ static GLUED_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static GLUED_MALI_MP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(mali[- ][tg][0-9]+)(mp[0-9]+)\b").expect("valid mali mp"));
+static MALI_REV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^r[0-9]+p[0-9]+$").expect("valid mali rev regex"));
 static MULTI_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("valid space regex"));
 static CPU_OPENCL_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -193,6 +195,17 @@ pub fn normalize_gpu_name(raw: &str) -> (Vendor, String) {
     let raw_before_strip = s.clone();
     s = PAREN_RE.replace_all(&s, " ").into_owned();
     s = BRACKET_RE.replace_all(&s, " ").into_owned();
+    // Drop truncated unclosed parenthesized/bracketed driver tails (e.g. "(polaris10 drm ...").
+    if let Some(idx) = s.find('(')
+        && idx > 0
+    {
+        s.truncate(idx);
+    }
+    if let Some(idx) = s.find('[')
+        && idx > 0
+    {
+        s.truncate(idx);
+    }
 
     let (vendor, canonical) = normalize_cleaned_string(&s);
     if is_generic_unidentifiable(&canonical)
@@ -228,7 +241,7 @@ fn normalize_cleaned_string(raw: &str) -> (Vendor, String) {
         }
     }
 
-    s = s.replace(['_', ',', ';', '/'], " ");
+    s = s.replace(['_', ',', ';', '/', '(', ')', '[', ']'], " ");
     s = s.replace('-', " ");
 
     s = GLUED_RTX_A_RE.replace_all(&s, "rtx a$1").into_owned();
@@ -415,7 +428,11 @@ fn is_bare_geforce_mobile(tokens: &[&str]) -> bool {
 }
 
 fn canonicalize_tokens(vendor: Vendor, s: &str) -> String {
-    let mut tokens: Vec<&str> = s.split_whitespace().collect();
+    let mut tokens: Vec<&str> = s
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?')))
+        .filter(|t| !t.is_empty())
+        .collect();
 
     tokens.retain(|&t| {
         !matches!(
@@ -488,7 +505,10 @@ fn canonicalize_tokens(vendor: Vendor, s: &str) -> String {
         }
         Vendor::Arm => {
             deduped.retain(|t| t != "arm");
-            deduped.retain(|t| !matches!(t.as_str(), "hexa" | "octa" | "quad" | "dual" | "core"));
+            deduped.retain(|t| {
+                !matches!(t.as_str(), "hexa" | "octa" | "quad" | "dual" | "core")
+                    && !MALI_REV_RE.is_match(t)
+            });
             deduped.insert(0, "arm".to_owned());
         }
         Vendor::PowerVr => {
@@ -507,4 +527,51 @@ fn canonicalize_tokens(vendor: Vendor, s: &str) -> String {
     }
 
     deduped.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_mali_hardware_revision_suffixes() {
+        assert_eq!(
+            normalize_gpu_name("ARM Mali-G52 MC2 r1p0"),
+            (Vendor::Arm, "arm mali g52 mc2".to_owned())
+        );
+        assert_eq!(
+            normalize_gpu_name("arm mali g57 mc2 r0p1"),
+            (Vendor::Arm, "arm mali g57 mc2".to_owned())
+        );
+        assert_eq!(
+            normalize_gpu_name("Mali-G52-r0p0"),
+            (Vendor::Arm, "arm mali g52".to_owned())
+        );
+        assert_eq!(
+            normalize_gpu_name("ARM Mali-G57 MC3 r0p0"),
+            (Vendor::Arm, "arm mali g57 mc3".to_owned())
+        );
+    }
+
+    #[test]
+    fn cleans_stray_parentheses_and_trailing_punctuation() {
+        assert_eq!(
+            normalize_gpu_name("Collabora Ltd. Zink )"),
+            (Vendor::Other, "collabora ltd zink".to_owned())
+        );
+        assert_eq!(
+            normalize_gpu_name("NVIDIA GeForce RTX 4090 )"),
+            (Vendor::Nvidia, "nvidia geforce rtx 4090".to_owned())
+        );
+        assert_eq!(
+            normalize_gpu_name(
+                "AMD Radeon Pro WX 5100 (POLARIS10, DRM 3.25.0, 3.10.0-957.12.2.el7.x86_64, LLVM 6.0"
+            ),
+            (Vendor::Amd, "amd radeon pro wx 5100".to_owned())
+        );
+        assert_eq!(
+            normalize_gpu_name("AMD 67EF:C5"),
+            (Vendor::Amd, "amd 67ef:c5".to_owned())
+        );
+    }
 }

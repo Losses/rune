@@ -1,0 +1,38 @@
+in vec3 vC;
+in float vE;
+in vec2 vUV;
+in float vS;
+in float vPx;
+in vec4 vFA;
+in vec3 vFB;
+uniform float uGPer;
+out vec4 oCol;
+void main(){
+  float tone = 1.0;
+  vec3 col = vC;
+  if (uGPer > 1.5){
+    float u = vUV.x * uGPer, v = vUV.y;
+    float i0 = floor(u);
+    bool hit = false;
+    for (int d = -1; d <= 1; d++){
+      float i = i0 + float(d);
+      if (i < 0.0 || i >= uGPer) continue;
+      float r1 = h2(vec2(i, vS * 311.0));
+      float r2 = h2(vec2(i + 17.0, vS * 311.0));
+      float hg = 0.5 + 0.5 * r1;
+      if (v > hg) continue;
+      float t = v / hg;
+      float x = i + 0.5 + (r2 - 0.5) * 0.7 + (r1 - 0.5) * 1.4 * t * t;
+      float hw = max(0.48 * (1.0 - t * t * 0.85), vPx * 0.55);
+      float r3 = h2(vec2(i + 41.0, vS * 311.0));
+      bool fl = r3 < vFA.a;
+      if (fl && t > 0.8){
+        vec2 q = vec2((u - x) / 0.9, (t - 0.9) * hg * 6.0);
+        if (dot(q, q) < 1.0){ hit = true; col = fract(r3 * 37.0) < 0.85 ? vFA.rgb : vFB; break; }
+      }
+      if (abs(u - x) < hw){ hit = true; tone = 0.88 + 0.24 * r2; break; }
+    }
+    if (!hit) discard;
+  }
+  oCol = outc(col * tone, vE);
+}
