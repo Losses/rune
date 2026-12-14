@@ -1,4 +1,4 @@
-//! Shared zero-dependency TSV & deflate-compressed `RGPU` v1 wire codec used by both `build.rs` and `format.rs`.
+//! Shared zero-dependency TSV & deflate-compressed `RGPU` v2 wire codec used by both `build.rs` and `format.rs`.
 
 use std::io::{Read, Write};
 
@@ -6,9 +6,9 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 
-pub const TSV_HEADER: &str = "key\tvendor\tmobile\tfps\tfps545\ttier\tconf\timputed\n";
+pub const TSV_HEADER: &str = "key\tvendor\tmobile\tfps\tfps545\ttier\tconf\timputed\tquirks\n";
 const MAGIC: &[u8; 4] = b"RGPU";
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawCatalogRow {
@@ -20,6 +20,7 @@ pub struct RawCatalogRow {
     pub tier: u8,
     pub confidence_pct: u8,
     pub is_imputed: bool,
+    pub quirks: u16,
 }
 
 pub fn vendor_to_code(vendor: &str) -> Result<u8, String> {
@@ -64,9 +65,9 @@ pub fn parse_tsv_raw(tsv: &str) -> Result<Vec<RawCatalogRow>, String> {
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() != 8 {
+        if parts.len() != 8 && parts.len() != 9 {
             return Err(format!(
-                "Invalid TSV column count at line {}: expected 8, got {}",
+                "Invalid TSV column count at line {}: expected 8 or 9, got {}",
                 line_idx + 1,
                 parts.len()
             ));
@@ -87,6 +88,13 @@ pub fn parse_tsv_raw(tsv: &str) -> Result<Vec<RawCatalogRow>, String> {
             .parse::<u8>()
             .map_err(|e| format!("Invalid conf at line {}: {e}", line_idx + 1))?;
         let is_imputed = parse_flag(parts[7])?;
+        let quirks = if parts.len() == 9 {
+            parts[8]
+                .parse::<u16>()
+                .map_err(|e| format!("Invalid quirks at line {}: {e}", line_idx + 1))?
+        } else {
+            0
+        };
 
         rows.push(RawCatalogRow {
             key,
@@ -97,6 +105,7 @@ pub fn parse_tsv_raw(tsv: &str) -> Result<Vec<RawCatalogRow>, String> {
             tier,
             confidence_pct,
             is_imputed,
+            quirks,
         });
     }
     Ok(rows)
@@ -115,7 +124,7 @@ pub fn encode_rgpu_deflate_raw(rows: &[RawCatalogRow]) -> Result<Vec<u8>, String
     sorted.sort_by(|a, b| a.key.cmp(&b.key));
 
     let total_key_bytes: usize = sorted.iter().map(|r| r.key.len()).sum();
-    let mut payload = Vec::with_capacity(10 + sorted.len() * 8 + total_key_bytes);
+    let mut payload = Vec::with_capacity(10 + sorted.len() * 10 + total_key_bytes);
 
     payload.extend_from_slice(MAGIC);
     payload.push(FORMAT_VERSION);
@@ -126,6 +135,7 @@ pub fn encode_rgpu_deflate_raw(rows: &[RawCatalogRow]) -> Result<Vec<u8>, String
     for row in &sorted {
         payload.extend_from_slice(&row.fps.to_le_bytes());
         payload.extend_from_slice(&row.fps_545.to_le_bytes());
+        payload.extend_from_slice(&row.quirks.to_le_bytes());
         let packed_meta = ((row.tier & 0x03) << 6)
             | (u8::from(row.is_mobile) << 5)
             | (u8::from(row.is_imputed) << 4)
@@ -164,11 +174,14 @@ pub fn decode_rgpu_deflate_raw(compressed: &[u8]) -> Result<Vec<RawCatalogRow>, 
     if &payload[0..4] != MAGIC {
         return Err("Invalid RGPU magic header".to_owned());
     }
-    if payload[4] != FORMAT_VERSION {
-        return Err(format!("Unsupported RGPU version {}", payload[4]));
-    }
+    let version = payload[4];
+    let record_size = match version {
+        1 => 8usize,
+        FORMAT_VERSION => 10usize,
+        other => return Err(format!("Unsupported RGPU version {other}")),
+    };
     let count = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]) as usize;
-    let records_end = 10 + count * 8;
+    let records_end = 10 + count * record_size;
     if payload.len() < records_end {
         return Err("RGPU records table truncated".to_owned());
     }
@@ -176,12 +189,24 @@ pub fn decode_rgpu_deflate_raw(compressed: &[u8]) -> Result<Vec<RawCatalogRow>, 
     let mut rows = Vec::with_capacity(count);
     let mut key_cursor = records_end;
     for idx in 0..count {
-        let base = 10 + idx * 8;
+        let base = 10 + idx * record_size;
         let fps = u16::from_le_bytes([payload[base], payload[base + 1]]);
         let fps_545 = u16::from_le_bytes([payload[base + 2], payload[base + 3]]);
-        let packed_meta = payload[base + 4];
-        let confidence_pct = payload[base + 5];
-        let key_len = u16::from_le_bytes([payload[base + 6], payload[base + 7]]) as usize;
+        let (quirks, packed_meta, confidence_pct, key_len) = if version == 1 {
+            (
+                0u16,
+                payload[base + 4],
+                payload[base + 5],
+                u16::from_le_bytes([payload[base + 6], payload[base + 7]]) as usize,
+            )
+        } else {
+            (
+                u16::from_le_bytes([payload[base + 4], payload[base + 5]]),
+                payload[base + 6],
+                payload[base + 7],
+                u16::from_le_bytes([payload[base + 8], payload[base + 9]]) as usize,
+            )
+        };
 
         if key_cursor + key_len > payload.len() {
             return Err("RGPU key pool truncated".to_owned());
@@ -204,6 +229,7 @@ pub fn decode_rgpu_deflate_raw(compressed: &[u8]) -> Result<Vec<RawCatalogRow>, 
             tier,
             confidence_pct,
             is_imputed,
+            quirks,
         });
     }
 

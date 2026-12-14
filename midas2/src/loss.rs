@@ -123,6 +123,19 @@ impl MixedLoss {
         mask: &[bool],
         rows: usize,
     ) -> Result<(f32, Vec<f32>)> {
+        self.masked_loss_and_grad_weighted(pred, target, mask, rows, None)
+    }
+
+    /// Computes the optionally row-weighted masked mean scalar loss and its analytical gradient
+    /// `dL / d_pred`.
+    pub fn masked_loss_and_grad_weighted(
+        &self,
+        pred: &[f32],
+        target: &[f32],
+        mask: &[bool],
+        rows: usize,
+        sample_weights: Option<&[f32]>,
+    ) -> Result<(f32, Vec<f32>)> {
         let expected = rows * self.total_cols;
         if pred.len() != expected || target.len() != expected || mask.len() != expected {
             bail!(
@@ -132,32 +145,60 @@ impl MixedLoss {
                 mask.len()
             );
         }
-
-        let denom_count = mask.iter().filter(|&&m| m).count();
-        if denom_count == 0 {
-            bail!("Mask contains no observed entries; cannot compute masked loss.");
+        if let Some(sw) = sample_weights
+            && sw.len() != rows
+        {
+            bail!(
+                "sample_weights length ({}) must equal rows ({rows}).",
+                sw.len()
+            );
         }
-        let denom = denom_count as f32;
+
+        let mut denom = 0.0f32;
+        for r in 0..rows {
+            let w = sample_weights.map_or(1.0, |sw| sw[r]);
+            if !w.is_finite() || w < 0.0 {
+                bail!("sample_weights[{r}] must be finite and non-negative, got {w}.");
+            }
+            if w == 0.0 {
+                continue;
+            }
+            let base = r * self.total_cols;
+            let row_obs = mask[base..base + self.total_cols]
+                .iter()
+                .filter(|&&m| m)
+                .count();
+            denom += w * (row_obs as f32);
+        }
+        if denom <= 0.0 {
+            bail!(
+                "Mask contains no positively weighted observed entries; cannot compute masked loss."
+            );
+        }
 
         let mut total = 0.0f32;
         let mut grad = vec![0.0f32; expected];
 
         for r in 0..rows {
+            let w = sample_weights.map_or(1.0, |sw| sw[r]);
+            if w == 0.0 {
+                continue;
+            }
             let base = r * self.total_cols;
 
             for &c in &self.num_idx {
                 if mask[base + c] {
                     let d = pred[base + c] - target[base + c];
-                    total += self.weights.num_adj * d * d;
-                    grad[base + c] = 2.0 * self.weights.num_adj * d / denom;
+                    total += w * self.weights.num_adj * d * d;
+                    grad[base + c] = 2.0 * w * self.weights.num_adj * d / denom;
                 }
             }
 
             for &c in &self.pos_idx {
                 if mask[base + c] {
                     let d = pred[base + c] - target[base + c];
-                    total += self.weights.pos_adj * d * d;
-                    grad[base + c] = 2.0 * self.weights.pos_adj * d / denom;
+                    total += w * self.weights.pos_adj * d * d;
+                    grad[base + c] = 2.0 * w * self.weights.pos_adj * d / denom;
                 }
             }
 
@@ -165,8 +206,8 @@ impl MixedLoss {
                 if mask[base + c] {
                     let z = pred[base + c];
                     let t = target[base + c];
-                    total += self.weights.bin_adj * bce_with_logits(z, t);
-                    grad[base + c] = self.weights.bin_adj * (sigmoid(z) - t) / denom;
+                    total += w * self.weights.bin_adj * bce_with_logits(z, t);
+                    grad[base + c] = w * self.weights.bin_adj * (sigmoid(z) - t) / denom;
                 }
             }
 
@@ -188,8 +229,8 @@ impl MixedLoss {
                 let log_sum_exp = max_l + sum_exp.ln();
                 let ce = log_sum_exp - logits[tgt];
 
-                total += self.weights.cat_adj * ce * block_mask_sum;
-                let scale = self.weights.cat_adj * block_mask_sum / denom;
+                total += w * self.weights.cat_adj * ce * block_mask_sum;
+                let scale = w * self.weights.cat_adj * block_mask_sum / denom;
                 for j in 0..k {
                     let prob = (logits[j] - max_l).exp() / sum_exp;
                     let indicator = if j == tgt { 1.0 } else { 0.0 };
@@ -252,4 +293,50 @@ fn cross_entropy_logits(logits: &[f32], tgt: usize) -> f32 {
     let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum_exp: f32 = logits.iter().map(|&l| (l - max_l).exp()).sum();
     max_l + sum_exp.ln() - logits[tgt]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weighted_loss_matches_unweighted_when_all_ones() {
+        let loss = MixedLoss::new(
+            &[ColumnType::Num, ColumnType::Bin, ColumnType::Cat(2)],
+            LossWeights::default(),
+        );
+        let pred = vec![1.5, 0.2, 0.8, -0.4, -0.5, -0.7, 0.1, 0.9];
+        let target = vec![1.0, 1.0, 1.0, 0.0, 0.5, 0.0, 0.0, 1.0];
+        let mask = vec![true, true, true, true, true, false, true, true];
+
+        let (l_none, g_none) = loss.masked_loss_and_grad(&pred, &target, &mask, 2).unwrap();
+        let (l_ones, g_ones) = loss
+            .masked_loss_and_grad_weighted(&pred, &target, &mask, 2, Some(&[1.0, 1.0]))
+            .unwrap();
+        assert!((l_none - l_ones).abs() < 1e-6);
+        for (a, b) in g_none.iter().zip(g_ones.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn weighted_loss_prioritizes_higher_weight_rows() {
+        let loss = MixedLoss::new(&[ColumnType::Num], LossWeights::default());
+        // Row 0 error = 2.0 (sq = 4.0), Row 1 error = 0.0 (sq = 0.0)
+        let pred = vec![2.0, 0.0];
+        let target = vec![0.0, 0.0];
+        let mask = vec![true, true];
+
+        let (l_eq, g_eq) = loss
+            .masked_loss_and_grad_weighted(&pred, &target, &mask, 2, Some(&[1.0, 1.0]))
+            .unwrap();
+        let (l_hi, g_hi) = loss
+            .masked_loss_and_grad_weighted(&pred, &target, &mask, 2, Some(&[3.0, 1.0]))
+            .unwrap();
+        // Equal: (4 + 0) / 2 = 2.0; Weighted: (3*4 + 1*0) / (3 + 1) = 3.0
+        assert!((l_eq - 2.0).abs() < 1e-6);
+        assert!((l_hi - 3.0).abs() < 1e-6);
+        assert!(g_hi[0] > g_eq[0]);
+        assert_eq!(g_hi[1], 0.0);
+    }
 }

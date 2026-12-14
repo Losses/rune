@@ -335,8 +335,25 @@ impl Autoencoder {
         loss_fn: &crate::loss::MixedLoss,
         rng: &mut StdRng,
     ) -> anyhow::Result<ParamGradients> {
+        self.loss_and_param_gradients_weighted(input, target, mask, rows, None, loss_fn, rng)
+    }
+
+    /// Computes forward output, optionally row-weighted masked loss, and parameter gradients
+    /// without mutating weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loss_and_param_gradients_weighted(
+        &self,
+        input: &[f32],
+        target: &[f32],
+        mask: &[bool],
+        rows: usize,
+        sample_weights: Option<&[f32]>,
+        loss_fn: &crate::loss::MixedLoss,
+        rng: &mut StdRng,
+    ) -> anyhow::Result<ParamGradients> {
         let (pred, cache) = self.forward_with_cache(input, rows, rng);
-        let (loss_val, grad_out) = loss_fn.masked_loss_and_grad(&pred, target, mask, rows)?;
+        let (loss_val, grad_out) =
+            loss_fn.masked_loss_and_grad_weighted(&pred, target, mask, rows, sample_weights)?;
 
         let mut grad = self
             .mal
@@ -380,8 +397,31 @@ impl Autoencoder {
         optimizer: &mut AdamW,
         rng: &mut StdRng,
     ) -> anyhow::Result<f32> {
-        let (loss_val, grad_weights, grad_biases) =
-            self.loss_and_param_gradients(input, target, mask, rows, loss_fn, rng)?;
+        self.train_step_weighted(input, target, mask, rows, None, loss_fn, optimizer, rng)
+    }
+
+    /// Computes forward output, optionally row-weighted masked loss, and updates parameters via AdamW.
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_step_weighted(
+        &mut self,
+        input: &[f32],
+        target: &[f32],
+        mask: &[bool],
+        rows: usize,
+        sample_weights: Option<&[f32]>,
+        loss_fn: &crate::loss::MixedLoss,
+        optimizer: &mut AdamW,
+        rng: &mut StdRng,
+    ) -> anyhow::Result<f32> {
+        let (loss_val, grad_weights, grad_biases) = self.loss_and_param_gradients_weighted(
+            input,
+            target,
+            mask,
+            rows,
+            sample_weights,
+            loss_fn,
+            rng,
+        )?;
         optimizer.step(&mut self.layers, &grad_weights, &grad_biases);
         Ok(loss_val)
     }

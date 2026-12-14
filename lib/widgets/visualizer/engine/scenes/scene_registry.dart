@@ -38,6 +38,13 @@ class SceneRegistry {
     backend: SceneBackend.nativeGl,
   );
 
+  static const SceneSpec meadow = SceneSpec(
+    id: 'meadow',
+    displayName: 'Meadow',
+    backend: SceneBackend.nativeGl,
+    pixelArt: true,
+  );
+
   static const SceneSpec endlessSubway = SceneSpec(
     id: 'endless_subway',
     displayName: 'Endless Subway',
@@ -86,6 +93,7 @@ class SceneRegistry {
     emojiTunnel,
     endlessSubway,
     growth,
+    meadow,
     neonStreet,
     paperclip,
     toriiSea,
