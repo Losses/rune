@@ -19,9 +19,10 @@ pub use dsl::{
     serialize_mix_clauses,
 };
 pub use features::{
-    ChartFeatureInputs, ChartFeatureInputsV2, NormalizeMode, SEMANTIC_TONE_FEATURE_DIM,
-    SEMANTIC_TONE_V2_FEATURE_DIM, SemanticToneV2Output, assemble_semantic_tone_187,
-    assemble_semantic_tone_285, estimate_key_from_chroma, is_finite_187, is_finite_285,
+    ChartFeatureInputs, ChartFeatureInputsV2, ChartFeatureInputsV2Streaming, NormalizeMode,
+    SEMANTIC_TONE_FEATURE_DIM, SEMANTIC_TONE_V2_FEATURE_DIM, SemanticToneV2Output,
+    StreamingV2Accumulator, assemble_semantic_tone_187, assemble_semantic_tone_285,
+    assemble_semantic_tone_285_streaming, estimate_key_from_chroma, is_finite_187, is_finite_285,
     op_difference, op_log_axis, op_lpf_1, op_max_index, op_normalize, op_quantile_order,
     op_standardize, summarize_curve,
 };
@@ -46,4 +47,6 @@ pub use simd_kernels::{
     SimdKernels, dot_f32, global_kernels, l2_distance_sq_f32, l2_normalize_f32, matvec_f32,
     zscore_f32,
 };
-pub use vocab::{SemanticToneVocab, default_vocab};
+pub use vocab::{
+    LEGACY_V1_TAG_ALIASES, SemanticToneVocab, default_vocab, resolve_legacy_tag_alias,
+};

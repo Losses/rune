@@ -6,7 +6,11 @@ use tokio_util::sync::CancellationToken;
 
 use fsio::FsIo;
 
-use crate::{analyzer::core_analyzer::Analyzer, measure_time, utils::features::*};
+use crate::{
+    analyzer::core_analyzer::Analyzer,
+    measure_time,
+    utils::{audio_description::AudioDescription, features::*},
+};
 
 struct FeatureFilterBanks {
     chroma_filter_bank: Vec<Vec<f32>>,
@@ -98,27 +102,11 @@ impl AnalysisResult {
     }
 }
 
-pub fn analyze_audio(
-    fsio: &FsIo,
-    file_path: &str,
+fn build_analysis_result(
+    audio_desc: AudioDescription,
     window_size: usize,
     overlap_size: usize,
-    cancel_token: Option<CancellationToken>,
-) -> Result<Option<AnalysisResult>> {
-    anyhow::ensure!(
-        window_size >= 2 && window_size.is_multiple_of(2) && overlap_size < window_size,
-        "Invalid analysis window/overlap"
-    );
-    let mut analyzer = Analyzer::new(window_size, overlap_size, cancel_token);
-
-    let audio_desc = measure_time!("Analyzer", analyzer.process(fsio, file_path))?;
-
-    if audio_desc.is_none() {
-        return Ok(None);
-    };
-
-    let audio_desc = audio_desc.expect("Audio desc should not be none");
-
+) -> Result<AnalysisResult> {
     let amp_spectrum = amp_spectrum(&audio_desc.spectrum, window_size);
 
     // Calculate spectral features
@@ -180,7 +168,77 @@ pub fn analyze_audio(
         mfcc,
     };
     anyhow::ensure!(result.is_finite(), "Analysis produced non-finite features");
-    Ok(Some(result))
+    Ok(result)
+}
+
+/// Streaming single-pass acoustic analyzer that consumes already-decoded mono `f32` PCM
+/// chunks at their native sample rate and produces the exact same 61-D `AnalysisResult`
+/// as [`analyze_audio`].
+pub struct StreamingAnalyzer {
+    analyzer: Analyzer,
+    window_size: usize,
+    overlap_size: usize,
+}
+
+impl StreamingAnalyzer {
+    pub fn new(
+        window_size: usize,
+        overlap_size: usize,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            window_size >= 2 && window_size.is_multiple_of(2) && overlap_size < window_size,
+            "Invalid analysis window/overlap"
+        );
+        Ok(Self {
+            analyzer: Analyzer::new(window_size, overlap_size, cancel_token),
+            window_size,
+            overlap_size,
+        })
+    }
+
+    /// Push a chunk of mono `f32` samples decoded at `sample_rate` Hz.
+    pub fn push_mono_samples(&mut self, sample_rate: u32, mono: &[f32]) {
+        self.analyzer.push_mono_samples(sample_rate, mono);
+    }
+
+    /// Finish streaming and compute the final `AnalysisResult`.
+    pub fn finish(self) -> Result<Option<AnalysisResult>> {
+        let Some(audio_desc) = self.analyzer.finish_mono_stream() else {
+            return Ok(None);
+        };
+        Ok(Some(build_analysis_result(
+            audio_desc,
+            self.window_size,
+            self.overlap_size,
+        )?))
+    }
+}
+
+pub fn analyze_audio(
+    fsio: &FsIo,
+    file_path: &str,
+    window_size: usize,
+    overlap_size: usize,
+    cancel_token: Option<CancellationToken>,
+) -> Result<Option<AnalysisResult>> {
+    anyhow::ensure!(
+        window_size >= 2 && window_size.is_multiple_of(2) && overlap_size < window_size,
+        "Invalid analysis window/overlap"
+    );
+    let mut analyzer = Analyzer::new(window_size, overlap_size, cancel_token);
+
+    let audio_desc = measure_time!("Analyzer", analyzer.process(fsio, file_path))?;
+
+    let Some(audio_desc) = audio_desc else {
+        return Ok(None);
+    };
+
+    Ok(Some(build_analysis_result(
+        audio_desc,
+        window_size,
+        overlap_size,
+    )?))
 }
 
 #[derive(Debug, Clone, Copy)]

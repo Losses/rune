@@ -236,8 +236,9 @@ def export_projector_bin(
     *,
     dtype: Literal["float32", "float16"] = "float32",
     max_bytes: int | None = 1024 * 1024,
+    extra_metadata: dict[str, Any] | None = None,
 ) -> ExportResult:
-    """Export `ClapProjectorMLP` to `RNPJ0001` compatible with `semantic-tone/src/sae.rs`."""
+    """Export `ClapProjectorMLP` to `RNPJ0001` + companion `.meta.json` compatible with `semantic-tone/src/sae.rs`."""
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     sd = {k: v.detach().cpu().numpy().astype(np.float32) for k, v in model.state_dict().items()}
@@ -251,9 +252,28 @@ def export_projector_bin(
         raise ValueError(f"Projector artifact {len(raw)} B exceeds max_bytes={max_bytes}")
     p.write_bytes(raw)
     sha = hashlib.sha256(raw).hexdigest()
+
+    meta_p = p.with_suffix(".meta.json")
+    meta_doc: dict[str, Any] = {
+        "format": "semantic_tone_clap_projector_v1",
+        "magic": PROJECTOR_MAGIC.decode("ascii"),
+        "schema_version": SCHEMA_VERSION,
+        "dtype": dtype,
+        "input_dim": model.input_dim,
+        "hidden_dim": model.hidden_dim,
+        "output_dim": model.output_dim,
+        "encoder": "laion/clap-htsat-unfused",
+        "preprocessing": "per_sample_mean_center_l2_norm",
+        "size_bytes": len(raw),
+        "sha256": sha,
+    }
+    if extra_metadata:
+        meta_doc.update(extra_metadata)
+    meta_p.write_text(json.dumps(meta_doc, indent=2) + "\n", encoding="utf-8")
+
     return ExportResult(
         path=p,
-        meta_path=None,
+        meta_path=meta_p,
         size_bytes=len(raw),
         size_mb=round(len(raw) / (1024 * 1024), 4),
         sha256=sha,
@@ -402,13 +422,26 @@ def verify_fp16_student_parity(
     *,
     atol: float = 2e-3,
 ) -> tuple[float, bool]:
-    """Verify FP16 RNST0001 output finiteness, unit-norm embeddings, and `< atol` diff vs FP32."""
+    """Verify FP16 RNST0001 output finiteness, unit-norm embeddings, and `< atol` diff vs FP32.
+
+    Checks all prediction heads including tones, calibrated channel probabilities,
+    all tag logits (mood/genre/instrument/vocal heads), and L2-normalized embeddings.
+    """
     x = np.asarray(sample_features, dtype=np.float32)
     m32, _ = load_student_bin(fp32_bin_path, verify_checksum=True)
     m16, _ = load_student_bin(fp16_bin_path, verify_checksum=True)
     o32 = m32.predict(x)
     o16 = m16.predict(x)
-    if not _all_finite(o32.tones, o32.channel_probs, o32.embedding, o16.tones, o16.channel_probs, o16.embedding):
+    if not _all_finite(
+        o32.tones,
+        o32.channel_probs,
+        o32.all_tag_logits,
+        o32.embedding,
+        o16.tones,
+        o16.channel_probs,
+        o16.all_tag_logits,
+        o16.embedding,
+    ):
         return float("nan"), False
     norms = np.linalg.norm(o16.embedding, axis=-1)
     if not bool(np.all(np.abs(norms - 1.0) < 1e-3)):
@@ -416,6 +449,7 @@ def verify_fp16_student_parity(
     diff = max(
         float(np.max(np.abs(o32.tones - o16.tones))),
         float(np.max(np.abs(o32.channel_probs - o16.channel_probs))),
+        float(np.max(np.abs(o32.all_tag_logits - o16.all_tag_logits))),
         float(np.max(np.abs(o32.embedding - o16.embedding))),
     )
     return diff, bool(np.isfinite(diff) and diff < atol)

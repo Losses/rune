@@ -435,6 +435,28 @@ impl BatchTopKSae {
         kernels: &SimdKernels,
     ) -> Result<SaeSteerOutput, SaeError> {
         let base_atoms = self.encode_topk_with_kernels(x_raw, k, kernels)?;
+        self.apply_sparse_edits_and_decode(base_atoms, edits, kernels)
+    }
+
+    /// Concept Slider Steering in `JumpReLU` mode: encode `x_raw` via `JumpReLU(threshold)`,
+    /// apply `(atom_idx, delta)` edits with ReLU clamping (`z[i] = max(0, z[i] + delta)`),
+    /// and decode back to unit-norm space.
+    pub fn steer_sparse_concepts_jumprelu(
+        &self,
+        x_raw: &[f32],
+        edits: &[(usize, f32)],
+        threshold: Option<f32>,
+    ) -> Result<SaeSteerOutput, SaeError> {
+        let base_atoms = self.encode_jumprelu(x_raw, threshold)?;
+        self.apply_sparse_edits_and_decode(base_atoms, edits, global_kernels())
+    }
+
+    fn apply_sparse_edits_and_decode(
+        &self,
+        base_atoms: Vec<(usize, f32)>,
+        edits: &[(usize, f32)],
+        kernels: &SimdKernels,
+    ) -> Result<SaeSteerOutput, SaeError> {
         let mut z_map: HashMap<usize, f32> = base_atoms.into_iter().collect();
 
         for &(atom_idx, delta) in edits {

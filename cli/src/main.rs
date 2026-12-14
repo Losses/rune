@@ -16,7 +16,7 @@ use database::{
 };
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
-use semantic_tone::BatchTopKSae;
+use semantic_tone::{BatchTopKSae, SemanticToneClapProjector};
 use std::time::{Duration, Instant};
 use std::{
     fs,
@@ -200,7 +200,11 @@ enum SemanticToneCommands {
         /// Path to BatchTopK SAE `.safetensors` file (FP16 or FP32)
         #[arg(long)]
         sae: PathBuf,
-        /// Optional path to raw little-endian `f32` `512-D` CLAP embedding (uses deterministic test vector if omitted)
+        /// Optional path to `RNPJ0001` CLAP projector (`.bin` with sibling `.meta.json`);
+        /// when supplied, `--embedding-f32` is treated as raw DSP features and projected into CLAP space
+        #[arg(long)]
+        projector: Option<PathBuf>,
+        /// Optional path to raw little-endian `f32` embedding (or DSP features when `--projector` is set)
         #[arg(long)]
         embedding_f32: Option<PathBuf>,
         /// Optional comma-separated concept slider edits `atom_idx:delta` (e.g. `123:0.5,456:-0.2`)
@@ -633,121 +637,329 @@ async fn main() {
             }
             SemanticToneCommands::SaeSteer {
                 sae,
+                projector,
                 embedding_f32,
                 steer,
                 top_k,
                 jumprelu,
                 emit_vector,
             } => {
-                let model = match BatchTopKSae::load_from_safetensors(sae) {
-                    Ok(m) => m,
+                match run_sae_steer(
+                    sae,
+                    projector.as_deref(),
+                    embedding_f32.as_deref(),
+                    steer,
+                    *top_k,
+                    *jumprelu,
+                    *emit_vector,
+                ) {
+                    Ok(payload) => println!("{payload}"),
                     Err(e) => {
-                        error!("Failed to load BatchTopK SAE: {e}");
+                        error!("{e:#}");
                         std_process::exit(1);
                     }
-                };
-
-                let x_raw: Vec<f32> = if let Some(emb_path) = embedding_f32 {
-                    let bytes = match fs::read(emb_path) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            error!("Failed to read embedding file: {e}");
-                            std_process::exit(1);
-                        }
-                    };
-                    if bytes.len() != model.act_size() * 4 {
-                        error!(
-                            "Expected {} bytes ({} f32s), got {} bytes",
-                            model.act_size() * 4,
-                            model.act_size(),
-                            bytes.len()
-                        );
-                        std_process::exit(1);
-                    }
-                    bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&c| f32::from_le_bytes(c))
-                        .collect()
-                } else {
-                    (0..model.act_size())
-                        .map(|i| ((i as f32) * 0.13).sin())
-                        .collect()
-                };
-
-                let t_enc = Instant::now();
-                let fwd = if *jumprelu {
-                    model.forward_jumprelu(&x_raw, None)
-                } else {
-                    model.forward_topk(&x_raw, *top_k)
-                };
-                let enc_us = t_enc.elapsed().as_secs_f64() * 1e6;
-                let fwd = match fwd {
-                    Ok(v) => v,
-                    Err(e) => {
-                        error!("SAE forward failed: {e}");
-                        std_process::exit(1);
-                    }
-                };
-                let recon_cos: f32 = fwd
-                    .x_hat
-                    .iter()
-                    .zip(fwd.x_norm.iter())
-                    .map(|(a, b)| a * b)
-                    .sum();
-
-                let mut edits: Vec<(usize, f32)> = Vec::new();
-                for part in steer.split(',').filter(|s| !s.trim().is_empty()) {
-                    let Some((idx_s, delta_s)) = part.split_once(':') else {
-                        error!("Invalid --steer item '{part}', expected atom_idx:delta");
-                        std_process::exit(1);
-                    };
-                    let idx = match idx_s.trim().parse::<usize>() {
-                        Ok(v) => v,
-                        Err(e) => {
-                            error!("Invalid atom index '{idx_s}': {e}");
-                            std_process::exit(1);
-                        }
-                    };
-                    let delta = match delta_s.trim().parse::<f32>() {
-                        Ok(v) => v,
-                        Err(e) => {
-                            error!("Invalid delta '{delta_s}': {e}");
-                            std_process::exit(1);
-                        }
-                    };
-                    edits.push((idx, delta));
                 }
-
-                let t_steer = Instant::now();
-                let steered = match model.steer_sparse_concepts(&x_raw, &edits, *top_k) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        error!("SAE steering failed: {e}");
-                        std_process::exit(1);
-                    }
-                };
-                let steer_us = t_steer.elapsed().as_secs_f64() * 1e6;
-
-                let mut payload = serde_json::json!({
-                    "run_id": model.run_id,
-                    "encoder_name": model.encoder_name,
-                    "act_size": model.act_size(),
-                    "dict_size": model.dict_size(),
-                    "mode": if *jumprelu { "jumprelu" } else { "topk" },
-                    "recon_cos": recon_cos,
-                    "encode_us": enc_us,
-                    "steer_us": steer_us,
-                    "active_atoms": fwd.active_atoms,
-                    "steered_atoms": steered.active_atoms,
-                });
-                if *emit_vector {
-                    payload["x_hat"] = serde_json::json!(fwd.x_hat);
-                    payload["steered_embedding"] = serde_json::json!(steered.steered_embedding);
-                }
-                println!("{payload}");
             }
         },
+    }
+}
+
+fn read_f32_vector(path: &Path, expected_dim: usize) -> Result<Vec<f32>> {
+    let bytes =
+        fs::read(path).with_context(|| format!("Failed to read f32 file {}", path.display()))?;
+    if bytes.len() != expected_dim * 4 {
+        anyhow::bail!(
+            "Expected {} bytes ({} f32s), got {} bytes",
+            expected_dim * 4,
+            expected_dim,
+            bytes.len()
+        );
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect())
+}
+
+fn run_sae_steer(
+    sae_path: &Path,
+    projector_path: Option<&Path>,
+    embedding_f32: Option<&Path>,
+    steer: &str,
+    top_k: Option<usize>,
+    jumprelu: bool,
+    emit_vector: bool,
+) -> Result<serde_json::Value> {
+    let model = BatchTopKSae::load_from_safetensors(sae_path)
+        .map_err(|e| anyhow::anyhow!("Failed to load BatchTopK SAE: {e}"))?;
+
+    let (x_raw, projector_meta): (Vec<f32>, Option<(String, usize)>) =
+        if let Some(proj_path) = projector_path {
+            let proj = SemanticToneClapProjector::load_from_file(proj_path, true)
+                .map_err(|e| anyhow::anyhow!("Failed to load RNPJ0001 projector: {e}"))?;
+            if proj.output_dim() != model.act_size() {
+                anyhow::bail!(
+                    "Projector output_dim {} does not match SAE act_size {}",
+                    proj.output_dim(),
+                    model.act_size()
+                );
+            }
+            let dsp_vec = if let Some(emb_path) = embedding_f32 {
+                read_f32_vector(emb_path, proj.input_dim())?
+            } else {
+                (0..proj.input_dim())
+                    .map(|i| ((i as f32) * 0.13).sin())
+                    .collect()
+            };
+            let projected = proj
+                .project(&dsp_vec)
+                .map_err(|e| anyhow::anyhow!("Projector forward failed: {e}"))?;
+            let proj_in_dim = proj.input_dim();
+            (projected, Some((proj.sha256, proj_in_dim)))
+        } else {
+            let vec = if let Some(emb_path) = embedding_f32 {
+                read_f32_vector(emb_path, model.act_size())?
+            } else {
+                (0..model.act_size())
+                    .map(|i| ((i as f32) * 0.13).sin())
+                    .collect()
+            };
+            (vec, None)
+        };
+
+    let t_enc = Instant::now();
+    let fwd = if jumprelu {
+        model.forward_jumprelu(&x_raw, None)
+    } else {
+        model.forward_topk(&x_raw, top_k)
+    }
+    .map_err(|e| anyhow::anyhow!("SAE forward failed: {e}"))?;
+    let enc_us = t_enc.elapsed().as_secs_f64() * 1e6;
+
+    let recon_cos: f32 = fwd
+        .x_hat
+        .iter()
+        .zip(fwd.x_norm.iter())
+        .map(|(a, b)| a * b)
+        .sum();
+
+    let mut edits: Vec<(usize, f32)> = Vec::new();
+    for part in steer.split(',').filter(|s| !s.trim().is_empty()) {
+        let Some((idx_s, delta_s)) = part.split_once(':') else {
+            anyhow::bail!("Invalid --steer item '{part}', expected atom_idx:delta");
+        };
+        let idx = idx_s
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("Invalid atom index '{idx_s}'"))?;
+        let delta = delta_s
+            .trim()
+            .parse::<f32>()
+            .with_context(|| format!("Invalid delta '{delta_s}'"))?;
+        edits.push((idx, delta));
+    }
+
+    let t_steer = Instant::now();
+    let steered = if jumprelu {
+        model.steer_sparse_concepts_jumprelu(&x_raw, &edits, None)
+    } else {
+        model.steer_sparse_concepts(&x_raw, &edits, top_k)
+    }
+    .map_err(|e| anyhow::anyhow!("SAE steering failed: {e}"))?;
+    let steer_us = t_steer.elapsed().as_secs_f64() * 1e6;
+
+    let mut payload = serde_json::json!({
+        "run_id": model.run_id,
+        "encoder_name": model.encoder_name,
+        "act_size": model.act_size(),
+        "dict_size": model.dict_size(),
+        "mode": if jumprelu { "jumprelu" } else { "topk" },
+        "recon_cos": recon_cos,
+        "encode_us": enc_us,
+        "steer_us": steer_us,
+        "active_atoms": fwd.active_atoms,
+        "steered_atoms": steered.active_atoms,
+    });
+    if let Some((proj_sha, proj_in_dim)) = projector_meta {
+        payload["projector_sha256"] = serde_json::json!(proj_sha);
+        payload["projector_input_dim"] = serde_json::json!(proj_in_dim);
+    }
+    if emit_vector {
+        payload["x_hat"] = serde_json::json!(fwd.x_hat);
+        payload["steered_embedding"] = serde_json::json!(steered.steered_embedding);
+    }
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use semantic_tone::{PROJECTOR_MAGIC, PROJECTOR_SCHEMA_VERSION, sha256_hex};
+
+    fn write_synthetic_sae_safetensors(path: &Path, act: usize, dict: usize, threshold: f32) {
+        let mut w_enc = vec![0.0f32; act * dict];
+        let mut w_dec = vec![0.0f32; dict * act];
+        for d in 0..dict {
+            w_enc[(d % act) * dict + d] = 1.0 + (d as f32) * 0.25;
+            w_dec[d * act + (d % act)] = 1.0;
+        }
+        let b_enc = vec![0.0f32; dict];
+        let b_dec = vec![0.0f32; act];
+
+        let mut data = Vec::new();
+        let mut append_f32 = |vals: &[f32]| -> (usize, usize) {
+            let start = data.len();
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            (start, data.len())
+        };
+        let (we0, we1) = append_f32(&w_enc);
+        let (be0, be1) = append_f32(&b_enc);
+        let (wd0, wd1) = append_f32(&w_dec);
+        let (bd0, bd1) = append_f32(&b_dec);
+        let (rt0, rt1) = append_f32(&[threshold]);
+
+        let header = serde_json::json!({
+            "__metadata__": {
+                "run_id": "test-run",
+                "encoder_name": "laion/clap-htsat-unfused",
+                "top_k": "1",
+                "running_threshold": format!("{threshold}")
+            },
+            "W_enc": { "dtype": "F32", "shape": [act, dict], "data_offsets": [we0, we1] },
+            "b_enc": { "dtype": "F32", "shape": [dict], "data_offsets": [be0, be1] },
+            "W_dec": { "dtype": "F32", "shape": [dict, act], "data_offsets": [wd0, wd1] },
+            "b_dec": { "dtype": "F32", "shape": [act], "data_offsets": [bd0, bd1] },
+            "running_threshold": { "dtype": "F32", "shape": [1], "data_offsets": [rt0, rt1] }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&data);
+        fs::write(path, out).unwrap();
+    }
+
+    fn write_synthetic_projector(bin_path: &Path, input_dim: usize, output_dim: usize) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(PROJECTOR_MAGIC);
+        buf.extend_from_slice(&PROJECTOR_SCHEMA_VERSION.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+
+        let write_tensor = |buf: &mut Vec<u8>, name: &str, shape: &[u32], vals: &[f32]| {
+            let nb = name.as_bytes();
+            buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            buf.extend_from_slice(nb);
+            buf.push(shape.len() as u8);
+            for &d in shape {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.push(0u8); // F32
+            buf.extend_from_slice(&((vals.len() * 4) as u32).to_le_bytes());
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+
+        let mean = vec![0.0f32; input_dim];
+        let std = vec![1.0f32; input_dim];
+        let mut proj_w = vec![0.0f32; output_dim * input_dim];
+        for o in 0..output_dim {
+            proj_w[o * input_dim + (o % input_dim)] = 1.0;
+        }
+        let proj_b = vec![0.0f32; output_dim];
+
+        write_tensor(&mut buf, "input_mean", &[input_dim as u32], &mean);
+        write_tensor(&mut buf, "input_std", &[input_dim as u32], &std);
+        write_tensor(
+            &mut buf,
+            "proj.weight",
+            &[output_dim as u32, input_dim as u32],
+            &proj_w,
+        );
+        write_tensor(&mut buf, "proj.bias", &[output_dim as u32], &proj_b);
+
+        let sha = sha256_hex(&buf);
+        fs::write(bin_path, &buf).unwrap();
+        let meta_path = bin_path.with_extension("meta.json");
+        fs::write(&meta_path, format!(r#"{{"sha256":"{sha}"}}"#)).unwrap();
+    }
+
+    #[test]
+    fn sae_steer_jumprelu_uses_jumprelu_base_atoms_and_applies_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let sae_path = dir.path().join("test.safetensors");
+        // top_k = 1 in metadata, but running_threshold = 0.05 allows multiple positive atoms.
+        write_synthetic_sae_safetensors(&sae_path, 4, 6, 0.05);
+
+        let emb_path = dir.path().join("emb.f32");
+        let emb = [0.9f32, 0.6, -0.5, -1.0];
+        let emb_bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::write(&emb_path, emb_bytes).unwrap();
+
+        let topk_out = run_sae_steer(
+            &sae_path,
+            None,
+            Some(&emb_path),
+            "3:0.5",
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let jr_out =
+            run_sae_steer(&sae_path, None, Some(&emb_path), "3:0.5", None, true, false).unwrap();
+
+        assert_eq!(topk_out["mode"], "topk");
+        assert_eq!(jr_out["mode"], "jumprelu");
+
+        // In top_k=1 mode, base has 1 active atom + edited atom 3 = 2 steered atoms.
+        // In JumpReLU mode (threshold 0.05), multiple base atoms are active before edit 3:0.5.
+        let topk_base = topk_out["active_atoms"].as_array().unwrap().len();
+        let jr_base = jr_out["active_atoms"].as_array().unwrap().len();
+        assert_eq!(topk_base, 1);
+        assert!(
+            jr_base > topk_base,
+            "JumpReLU should activate more than top_k=1 atoms"
+        );
+        let jr_steered = jr_out["steered_atoms"].as_array().unwrap();
+        assert!(
+            jr_steered.len() >= jr_base,
+            "JumpReLU steering must preserve JumpReLU base atoms rather than falling back to TopK"
+        );
+        assert!(jr_steered.iter().any(|pair| pair[0] == 3));
+    }
+
+    #[test]
+    fn sae_steer_with_optional_projector_projects_dsp_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let sae_path = dir.path().join("test.safetensors");
+        let proj_path = dir.path().join("proj.bin");
+        write_synthetic_sae_safetensors(&sae_path, 4, 6, 0.05);
+        write_synthetic_projector(&proj_path, 8, 4);
+
+        let dsp_path = dir.path().join("dsp.f32");
+        let dsp = [1.0f32, 0.5, -0.4, -0.8, 0.2, 0.1, -0.3, 0.7];
+        let dsp_bytes: Vec<u8> = dsp.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::write(&dsp_path, dsp_bytes).unwrap();
+
+        let out = run_sae_steer(
+            &sae_path,
+            Some(&proj_path),
+            Some(&dsp_path),
+            "2:0.4",
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(out["mode"], "jumprelu");
+        assert_eq!(out["projector_input_dim"], 8);
+        assert!(out["projector_sha256"].as_str().is_some());
+        assert_eq!(out["steered_embedding"].as_array().unwrap().len(), 4);
     }
 }
