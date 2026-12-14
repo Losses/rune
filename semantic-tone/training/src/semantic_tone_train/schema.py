@@ -316,6 +316,29 @@ def load_sibling_adjacency(
     return a_sib, file_sha
 
 
+def _validate_pos_neg_conflicts(
+    y_pos: np.ndarray,
+    y_explicit_neg: np.ndarray,
+    *,
+    track_ids: Sequence[str] | None = None,
+    tag_names: Sequence[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    pos_b = y_pos > 0.5
+    neg_b = y_explicit_neg > 0.5
+    conflicts = pos_b & neg_b
+    if bool(np.any(conflicts)):
+        rows, cols = np.nonzero(conflicts)
+        details = []
+        for r, c in zip(rows[:10], cols[:10]):
+            tid = track_ids[int(r)] if track_ids is not None else f"row_{int(r)}"
+            tname = tag_names[int(c)] if tag_names is not None else f"slot_{int(c)}"
+            details.append(f"({tid}, slot={int(c)}, tag={tname})")
+        raise ValueError(
+            f"Positive/explicit-negative label conflict detected on {int(conflicts.sum())} entries: {', '.join(details)}"
+        )
+    return pos_b, neg_b
+
+
 def apply_positive_only_unknown_mask(
     y_pos: np.ndarray,
     y_explicit_neg: np.ndarray,
@@ -338,19 +361,7 @@ def apply_positive_only_unknown_mask(
     if asib.shape != (yp.shape[1], yp.shape[1]):
         raise ValueError(f"A_sib shape {asib.shape} does not match C={yp.shape[1]}")
 
-    pos_b = yp > 0.5
-    neg_b = yn > 0.5
-    conflicts = pos_b & neg_b
-    if bool(np.any(conflicts)):
-        rows, cols = np.nonzero(conflicts)
-        details = []
-        for r, c in zip(rows[:10], cols[:10]):
-            tid = track_ids[int(r)] if track_ids is not None else f"row_{int(r)}"
-            tname = tag_names[int(c)] if tag_names is not None else f"slot_{int(c)}"
-            details.append(f"({tid}, slot={int(c)}, tag={tname})")
-        raise ValueError(
-            f"Positive/explicit-negative label conflict detected on {int(conflicts.sum())} entries: {', '.join(details)}"
-        )
+    pos_b, neg_b = _validate_pos_neg_conflicts(yp, yn, track_ids=track_ids, tag_names=tag_names)
 
     unannotated = ~(pos_b | neg_b)
     sib_hits = (yp @ asib) > 0.0
@@ -436,6 +447,15 @@ def load_manifest(
         ],
         axis=1,
     )
+    _validate_pos_neg_conflicts(
+        tag_y,
+        tag_explicit_neg,
+        track_ids=track_ids,
+        tag_names=vocab.all_tag_names(),
+    )
+    # Enable supervision mask for explicitly negative slots even when the positive list is empty,
+    # while leaving unrelated unknown slots unchanged.
+    tag_mask = np.where(tag_explicit_neg > 0.5, 1.0, tag_mask).astype(np.float32)
     hierarchy_sha = ""
     if synonym_hierarchy is not None:
         a_sib, hierarchy_sha = load_sibling_adjacency(synonym_hierarchy, vocab)

@@ -8,16 +8,17 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use database::actions::semantic_tone::extract_semantic_tone_v4_features_single_pass;
 use fsio::FsIo;
 use rayon::prelude::*;
+use semantic_tone::sha256_hex;
 use serde::{Deserialize, Serialize};
 
 const FEATURE_DIM: usize = 285;
@@ -61,6 +62,8 @@ struct OutputMetaRow {
     duration: Option<f64>,
     clip_start_sec: Option<f64>,
     clip_duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feature_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -234,6 +237,24 @@ fn load_input_jsonl(
     Ok(rows)
 }
 
+fn encode_row_f32_le(vec: &[f32; FEATURE_DIM]) -> [u8; ROW_BYTES] {
+    let mut buf = [0u8; ROW_BYTES];
+    for (i, &val) in vec.iter().enumerate() {
+        let bytes = val.to_le_bytes();
+        let off = i * 4;
+        buf[off..off + 4].copy_from_slice(&bytes);
+    }
+    buf
+}
+
+fn read_row_bytes(file: &mut File, row_index: usize) -> Result<[u8; ROW_BYTES]> {
+    let mut buf = [0u8; ROW_BYTES];
+    let byte_offset = (row_index as u64) * (ROW_BYTES as u64);
+    file.seek(SeekFrom::Start(byte_offset))?;
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 fn load_resumable_meta(
     meta_path: &Path,
     features_path: &Path,
@@ -251,6 +272,12 @@ fn load_resumable_meta(
         return Ok(HashMap::new());
     }
 
+    let mut features_file = File::open(features_path).with_context(|| {
+        format!(
+            "failed to open existing features {}",
+            features_path.display()
+        )
+    })?;
     let file = File::open(meta_path)
         .with_context(|| format!("failed to open existing meta {}", meta_path.display()))?;
     let reader = BufReader::new(file);
@@ -264,14 +291,26 @@ fn load_resumable_meta(
             continue;
         };
         if rec.status != "ok" {
+            completed.remove(&rec.row_index);
             continue;
         }
+        let Some(expected_sha) = rec.feature_sha256.as_deref() else {
+            completed.remove(&rec.row_index);
+            continue;
+        };
         if let Some(inp) = rows.get(rec.row_index)
             && inp.audio_path == rec.audio_path
             && inp.clip_start_sec == rec.clip_start_sec
             && inp.clip_duration_sec == rec.clip_duration_sec
         {
-            completed.insert(rec.row_index, rec);
+            match read_row_bytes(&mut features_file, rec.row_index) {
+                Ok(buf) if sha256_hex(&buf) == expected_sha => {
+                    completed.insert(rec.row_index, rec);
+                }
+                _ => {
+                    completed.remove(&rec.row_index);
+                }
+            }
         }
     }
     Ok(completed)
@@ -295,23 +334,28 @@ fn extract_one(fsio: &FsIo, row: &InputRow) -> ([f32; FEATURE_DIM], OutputMetaRo
     }));
 
     match outcome {
-        Ok(Ok(Some(extracted))) => (
-            extracted.features_285,
-            OutputMetaRow {
-                row_index: row.row_index,
-                track_id: row.track_id.clone(),
-                audio_path: row.audio_path.clone(),
-                status: "ok".to_owned(),
-                error: None,
-                bpm: sanitize_finite(extracted.bpm),
-                bpm_confidence: sanitize_finite(extracted.bpm_confidence),
-                feel_hz: sanitize_finite(extracted.feel_hz),
-                key_id: Some(extracted.key_id),
-                duration: sanitize_finite(extracted.duration_sec),
-                clip_start_sec: row.clip_start_sec,
-                clip_duration_sec: row.clip_duration_sec,
-            },
-        ),
+        Ok(Ok(Some(extracted))) => {
+            let row_bytes = encode_row_f32_le(&extracted.features_285);
+            let digest = sha256_hex(&row_bytes);
+            (
+                extracted.features_285,
+                OutputMetaRow {
+                    row_index: row.row_index,
+                    track_id: row.track_id.clone(),
+                    audio_path: row.audio_path.clone(),
+                    status: "ok".to_owned(),
+                    error: None,
+                    bpm: sanitize_finite(extracted.bpm),
+                    bpm_confidence: sanitize_finite(extracted.bpm_confidence),
+                    feel_hz: sanitize_finite(extracted.feel_hz),
+                    key_id: Some(extracted.key_id),
+                    duration: sanitize_finite(extracted.duration_sec),
+                    clip_start_sec: row.clip_start_sec,
+                    clip_duration_sec: row.clip_duration_sec,
+                    feature_sha256: Some(digest),
+                },
+            )
+        }
         Ok(Ok(None)) => (
             [0.0f32; FEATURE_DIM],
             OutputMetaRow {
@@ -327,6 +371,7 @@ fn extract_one(fsio: &FsIo, row: &InputRow) -> ([f32; FEATURE_DIM], OutputMetaRo
                 duration: None,
                 clip_start_sec: row.clip_start_sec,
                 clip_duration_sec: row.clip_duration_sec,
+                feature_sha256: None,
             },
         ),
         Ok(Err(err)) => (
@@ -344,6 +389,7 @@ fn extract_one(fsio: &FsIo, row: &InputRow) -> ([f32; FEATURE_DIM], OutputMetaRo
                 duration: None,
                 clip_start_sec: row.clip_start_sec,
                 clip_duration_sec: row.clip_duration_sec,
+                feature_sha256: None,
             },
         ),
         Err(_) => (
@@ -361,22 +407,144 @@ fn extract_one(fsio: &FsIo, row: &InputRow) -> ([f32; FEATURE_DIM], OutputMetaRo
                 duration: None,
                 clip_start_sec: row.clip_start_sec,
                 clip_duration_sec: row.clip_duration_sec,
+                feature_sha256: None,
             },
         ),
     }
 }
 
 fn write_row_f32_le(file: &mut File, row_index: usize, vec: &[f32; FEATURE_DIM]) -> Result<()> {
-    let mut buf = [0u8; ROW_BYTES];
-    for (i, &val) in vec.iter().enumerate() {
-        let bytes = val.to_le_bytes();
-        let off = i * 4;
-        buf[off..off + 4].copy_from_slice(&bytes);
-    }
+    let buf = encode_row_f32_le(vec);
     let byte_offset = (row_index as u64) * (ROW_BYTES as u64);
     file.seek(SeekFrom::Start(byte_offset))?;
     file.write_all(&buf)?;
     Ok(())
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_path_for_alias_check(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("failed to determine current working directory")?
+            .join(path)
+    };
+    let lexical = lexically_normalize(&abs);
+    if lexical.exists() {
+        return fs::canonicalize(&lexical)
+            .with_context(|| format!("failed to canonicalize {}", lexical.display()));
+    }
+
+    let mut tail = Vec::new();
+    let mut cur = lexical.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => break,
+        }
+    }
+    let mut base = if cur.exists() {
+        fs::canonicalize(cur)
+            .with_context(|| format!("failed to canonicalize {}", cur.display()))?
+    } else {
+        cur.to_path_buf()
+    };
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    Ok(base)
+}
+
+fn paths_alias(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn validate_distinct_paths(input: &Path, out_features: &Path, out_meta: &Path) -> Result<()> {
+    let norm_in = normalize_path_for_alias_check(input)?;
+    let norm_feat = normalize_path_for_alias_check(out_features)?;
+    let norm_meta = normalize_path_for_alias_check(out_meta)?;
+
+    ensure!(
+        !paths_alias(&norm_in, &norm_feat),
+        "--input and --out-features resolve to the same path: {}",
+        norm_in.display()
+    );
+    ensure!(
+        !paths_alias(&norm_in, &norm_meta),
+        "--input and --out-meta resolve to the same path: {}",
+        norm_in.display()
+    );
+    ensure!(
+        !paths_alias(&norm_feat, &norm_meta),
+        "--out-features and --out-meta resolve to the same path: {}",
+        norm_feat.display()
+    );
+    Ok(())
+}
+
+fn create_unique_temp_file(target: &Path) -> Result<(PathBuf, File)> {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("meta.jsonl");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    for attempt in 0..1024u32 {
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to create unique temp file {}", candidate.display())
+                });
+            }
+        }
+    }
+    bail!(
+        "failed to allocate unique temp file for {} after 1024 attempts",
+        target.display()
+    );
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<()> {
@@ -391,6 +559,7 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = parse_args()?;
+    validate_distinct_paths(&args.input, &args.out_features, &args.out_meta)?;
     let started = Instant::now();
 
     let rows = load_input_jsonl(&args.input, args.clip_start_sec, args.clip_duration_sec)?;
@@ -500,11 +669,10 @@ fn main() -> Result<()> {
     drop(meta_checkpoint_writer);
     features_file.sync_all()?;
 
-    // Atomically rewrite canonical row-ordered metadata JSONL (exact 0..N order).
-    let tmp_meta_path = args.out_meta.with_extension("jsonl.tmp");
-    {
-        let tmp_file = File::create(&tmp_meta_path)
-            .with_context(|| format!("failed to create {}", tmp_meta_path.display()))?;
+    // Atomically rewrite canonical row-ordered metadata JSONL (exact 0..N order) using a unique
+    // exclusive temp file so it can never collide with --input, --out-features, or --out-meta.
+    let (tmp_meta_path, tmp_file) = create_unique_temp_file(&args.out_meta)?;
+    let write_res: Result<()> = (|| {
         let mut writer = BufWriter::new(tmp_file);
         for row_idx in 0..total {
             let meta = completed_meta
@@ -514,6 +682,11 @@ fn main() -> Result<()> {
             writer.write_all(b"\n")?;
         }
         writer.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_meta_path);
+        return Err(err);
     }
     if args.out_meta.exists() {
         fs::remove_file(&args.out_meta)?;
@@ -538,4 +711,186 @@ fn main() -> Result<()> {
     };
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rune_v4_batch_test_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn validate_distinct_paths_rejects_aliases_and_accepts_distinct() {
+        let dir = temp_test_dir("alias");
+        let input = dir.join("manifest.jsonl");
+        fs::write(&input, "").expect("write input");
+        let out_feat = dir.join("features_285.f32");
+        let out_meta = dir.join("features_meta.jsonl");
+
+        assert!(validate_distinct_paths(&input, &out_feat, &out_meta).is_ok());
+
+        // Direct equality
+        assert!(validate_distinct_paths(&input, &input, &out_meta).is_err());
+        assert!(validate_distinct_paths(&input, &out_feat, &input).is_err());
+        assert!(validate_distinct_paths(&input, &out_feat, &out_feat).is_err());
+
+        // Lexical `..` alias on non-existent output path
+        let alias_feat = dir.join("sub").join("..").join("features_285.f32");
+        assert!(validate_distinct_paths(&input, &out_feat, &alias_feat).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_unique_temp_file_is_exclusive_and_distinct() {
+        let dir = temp_test_dir("uniq_tmp");
+        let target = dir.join("features_meta.jsonl");
+        let (p1, f1) = create_unique_temp_file(&target).expect("first temp file");
+        let (p2, f2) = create_unique_temp_file(&target).expect("second temp file");
+        drop(f1);
+        drop(f2);
+        assert_ne!(p1, p2);
+        assert_ne!(p1, target);
+        assert_ne!(p2, target);
+        assert!(p1.exists() && p2.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_resumable_meta_verifies_feature_row_sha256() {
+        let dir = temp_test_dir("resume_sha");
+        let feat_path = dir.join("features_285.f32");
+        let meta_path = dir.join("features_meta.jsonl");
+
+        let rows = vec![
+            InputRow {
+                row_index: 0,
+                track_id: "t0".to_owned(),
+                audio_path: "a.flac".to_owned(),
+                clip_start_sec: None,
+                clip_duration_sec: None,
+            },
+            InputRow {
+                row_index: 1,
+                track_id: "t1".to_owned(),
+                audio_path: "b.flac".to_owned(),
+                clip_start_sec: None,
+                clip_duration_sec: None,
+            },
+            InputRow {
+                row_index: 2,
+                track_id: "t2".to_owned(),
+                audio_path: "c.flac".to_owned(),
+                clip_start_sec: None,
+                clip_duration_sec: None,
+            },
+        ];
+
+        let vec0 = [0.25f32; FEATURE_DIM];
+        let vec1 = [0.50f32; FEATURE_DIM];
+        let vec1_corrupt = [0.0f32; FEATURE_DIM];
+        let vec2 = [0.75f32; FEATURE_DIM];
+
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&feat_path)
+            .expect("create features file");
+        write_row_f32_le(&mut f, 0, &vec0).expect("write row 0");
+        // Row 1 on disk has corrupted/zeroed bytes different from its checkpoint digest
+        write_row_f32_le(&mut f, 1, &vec1_corrupt).expect("write row 1");
+        write_row_f32_le(&mut f, 2, &vec2).expect("write row 2");
+        f.flush().expect("flush");
+        drop(f);
+
+        let sha0 = sha256_hex(&encode_row_f32_le(&vec0));
+        let sha1 = sha256_hex(&encode_row_f32_le(&vec1));
+
+        let recs = [
+            // Row 0: valid digest matching disk bytes -> MUST resume
+            OutputMetaRow {
+                row_index: 0,
+                track_id: "t0".to_owned(),
+                audio_path: "a.flac".to_owned(),
+                status: "ok".to_owned(),
+                error: None,
+                bpm: Some(120.0),
+                bpm_confidence: Some(0.9),
+                feel_hz: Some(2.0),
+                key_id: Some(0),
+                duration: Some(10.0),
+                clip_start_sec: None,
+                clip_duration_sec: None,
+                feature_sha256: Some(sha0),
+            },
+            // Row 1: digest mismatch against disk bytes -> MUST NOT resume
+            OutputMetaRow {
+                row_index: 1,
+                track_id: "t1".to_owned(),
+                audio_path: "b.flac".to_owned(),
+                status: "ok".to_owned(),
+                error: None,
+                bpm: Some(120.0),
+                bpm_confidence: Some(0.9),
+                feel_hz: Some(2.0),
+                key_id: Some(0),
+                duration: Some(10.0),
+                clip_start_sec: None,
+                clip_duration_sec: None,
+                feature_sha256: Some(sha1),
+            },
+            // Row 2: legacy checkpoint missing feature_sha256 -> MUST NOT resume
+            OutputMetaRow {
+                row_index: 2,
+                track_id: "t2".to_owned(),
+                audio_path: "c.flac".to_owned(),
+                status: "ok".to_owned(),
+                error: None,
+                bpm: Some(120.0),
+                bpm_confidence: Some(0.9),
+                feel_hz: Some(2.0),
+                key_id: Some(0),
+                duration: Some(10.0),
+                clip_start_sec: None,
+                clip_duration_sec: None,
+                feature_sha256: None,
+            },
+        ];
+        let mut meta_lines = String::new();
+        for rec in &recs {
+            meta_lines.push_str(&serde_json::to_string(rec).expect("serialize"));
+            meta_lines.push('\n');
+        }
+        fs::write(&meta_path, meta_lines).expect("write meta");
+
+        let resumed = load_resumable_meta(&meta_path, &feat_path, &rows).expect("load resumable");
+        assert!(
+            resumed.contains_key(&0),
+            "row 0 with matching SHA-256 should resume"
+        );
+        assert!(
+            !resumed.contains_key(&1),
+            "row 1 with mismatched feature bytes must be re-extracted"
+        );
+        assert!(
+            !resumed.contains_key(&2),
+            "row 2 without feature_sha256 must be re-extracted"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

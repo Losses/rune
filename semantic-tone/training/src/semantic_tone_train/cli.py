@@ -279,6 +279,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_e.add_argument("--model-bin", type=Path, required=True)
     p_e.add_argument("--vocab", type=Path, default=None)
+    p_e.add_argument("--synonym-hierarchy", type=Path, default=None, help="V2 synonym_hierarchy.json DAG")
     p_e.add_argument("--split", choices=("test", "val", "train"), default="test")
     p_e.add_argument("--k-values", type=int, nargs="+", default=[5, 10])
     p_e.add_argument("--out-json", type=Path, required=True)
@@ -489,7 +490,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "to prevent rebuilding label column order from evaluation manifest frequencies."
             )
         vocab = VocabManifest.load_json(vocab_path)
-        ds = load_manifest(args.manifest, vocab=vocab)
+        ds = load_manifest(args.manifest, vocab=vocab, synonym_hierarchy=args.synonym_hierarchy)
         split_map = {"test": ds.test_idx, "val": ds.val_idx, "train": ds.train_idx}
         split_idx = split_map[args.split]
         if split_idx.size == 0:

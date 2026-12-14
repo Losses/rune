@@ -23,11 +23,11 @@ use sea_orm::{
 };
 use semantic_tone::{
     BorrowedTrackContext, CURRENT_ANALYSIS_VERSION, CalibratedKnn, ChartFeatureInputs,
-    ChartFeatureInputsV2, SEMANTIC_TONE_CHANNELS, SEMANTIC_TONE_FEATURE_DIM,
-    SemanticToneStudentModel, SemanticToneVocab, StudentPrediction, TrackContext,
-    assemble_semantic_tone_187, assemble_semantic_tone_285, default_model, default_vocab,
-    estimate_key_from_chroma, evaluate_dsl, is_finite_187, is_finite_285, pack_f32_blob, parse_dsl,
-    unpack_f32_blob,
+    ChartFeatureInputsV2Streaming, SEMANTIC_TONE_CHANNELS, SEMANTIC_TONE_FEATURE_DIM,
+    SemanticToneStudentModel, SemanticToneVocab, StreamingV2Accumulator, StudentPrediction,
+    TrackContext, assemble_semantic_tone_187, assemble_semantic_tone_285_streaming, default_model,
+    default_vocab, estimate_key_from_chroma, evaluate_dsl, is_finite_187, is_finite_285,
+    pack_f32_blob, parse_dsl, unpack_f32_blob,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -271,8 +271,7 @@ pub fn extract_semantic_tone_v4_features_single_pass(
     let mut streaming_analyzer =
         StreamingAnalyzer::new(window_size, overlap_size, cancel_token.clone())?;
     let mut front_builder = front::FrontBuilder::new();
-    let mut coarse_mag_owned: Vec<Vec<f32>> = Vec::new();
-    let mut pcm_22k: Vec<f32> = Vec::new();
+    let mut streaming_v2 = StreamingV2Accumulator::new();
     let mut raw_pos: u64 = 0;
     let mut resampled_pos: u64 = 0;
     let raw_done = AtomicBool::new(false);
@@ -332,9 +331,9 @@ pub fn extract_semantic_tone_v4_features_single_pass(
                 s
             };
             if !slice.is_empty() {
-                pcm_22k.extend_from_slice(slice);
+                streaming_v2.push_pcm_22k(slice);
                 front_builder.push_with_coarse(slice, &mut |row| {
-                    coarse_mag_owned.push(row.to_vec());
+                    streaming_v2.push_coarse_frame(row);
                 });
             }
         },
@@ -361,7 +360,7 @@ pub fn extract_semantic_tone_v4_features_single_pass(
     let norm_res = normalize_analysis_result(&raw_res);
     let rune_61 = to_rune_61(&norm_res);
 
-    let f = front_builder.finish_with_coarse(&mut |row| coarse_mag_owned.push(row.to_vec()));
+    let f = front_builder.finish_with_coarse(&mut |row| streaming_v2.push_coarse_frame(row));
     let (tempo, odf) = back::tempo_and_onset(&f);
 
     let v1_inputs = ChartFeatureInputs {
@@ -385,7 +384,6 @@ pub fn extract_semantic_tone_v4_features_single_pass(
         timbre: &f.timbre,
     };
 
-    let coarse_refs: Vec<&[f32]> = coarse_mag_owned.iter().map(Vec::as_slice).collect();
     let perc_band_sums = [
         f.share_low.iter().sum::<f64>(),
         f.share_mid.iter().sum::<f64>(),
@@ -397,14 +395,13 @@ pub fn extract_semantic_tone_v4_features_single_pass(
         f.harm_mid.iter().sum::<f64>(),
         f.harm_high.iter().sum::<f64>(),
     ];
-    let v2_inputs = ChartFeatureInputsV2 {
+    let v2_inputs = ChartFeatureInputsV2Streaming {
         v1: v1_inputs,
-        pcm_22k: &pcm_22k,
-        coarse_mag: &coarse_refs,
+        streaming: &streaming_v2,
         perc_band_sums,
         harm_band_sums,
     };
-    let v2_out = assemble_semantic_tone_285(&rune_61, &v2_inputs);
+    let v2_out = assemble_semantic_tone_285_streaming(&rune_61, &v2_inputs);
     ensure!(is_finite_285(&v2_out.vector), "Non-finite 285-D vector");
     let key_id = (v2_out.estimated_key_index as i32)
         + if v2_out.estimated_mode == "minor" {
@@ -412,7 +409,7 @@ pub fn extract_semantic_tone_v4_features_single_pass(
         } else {
             0
         };
-    let duration_sec = pcm_22k.len() as f64 / front::SR as f64;
+    let duration_sec = streaming_v2.sample_count() as f64 / front::SR as f64;
 
     Ok(Some(ExtractedSemanticToneV4Features {
         normalized: norm_res,

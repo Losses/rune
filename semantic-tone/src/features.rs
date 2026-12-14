@@ -438,6 +438,92 @@ pub struct ChartFeatureInputsV2<'a> {
     pub harm_band_sums: [f64; 3],
 }
 
+/// Streaming accumulator for `ChartFeatureInputsV2` PCM dynamics and 7-band spectral contrast.
+///
+/// Accumulates PCM `peak_abs`, `sum_sq`, and `sample_count` in O(1) memory and reduces each
+/// 2,049-bin coarse STFT frame immediately to its 7 per-band contrast dB values (`[f64; 7]`),
+/// eliminating the ~900+ MB per-hour allocation spike while preserving exact parity with
+/// [`assemble_semantic_tone_285`].
+#[derive(Debug, Clone, Default)]
+pub struct StreamingV2Accumulator {
+    peak_abs: f64,
+    sum_sq: f64,
+    sample_count: u64,
+    contrast_frames: Vec<[f64; 7]>,
+    scratch: Vec<f64>,
+    contrast_invalid: bool,
+}
+
+impl StreamingV2Accumulator {
+    /// Create an empty streaming accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accumulate a chunk of mono 22,050 Hz PCM samples.
+    pub fn push_pcm_22k(&mut self, samples: &[f32]) {
+        for &v in samples {
+            let vf = v as f64;
+            let abs = vf.abs();
+            if abs > self.peak_abs {
+                self.peak_abs = abs;
+            }
+            self.sum_sq += vf * vf;
+        }
+        self.sample_count = self.sample_count.saturating_add(samples.len() as u64);
+    }
+
+    /// Reduce one coarse STFT magnitude frame (`CN=4096`, `2049` bins) into 7-band contrast values.
+    pub fn push_coarse_frame(&mut self, frame: &[f32]) {
+        if self.contrast_invalid {
+            return;
+        }
+        if self.contrast_frames.is_empty() && frame.len() < 3 {
+            self.contrast_invalid = true;
+            return;
+        }
+        if frame.len() < 3 {
+            return;
+        }
+        let bands = compute_spectral_contrast_frame(frame, &mut self.scratch);
+        self.contrast_frames.push(bands);
+    }
+
+    /// Total number of 22,050 Hz PCM samples accumulated so far.
+    pub fn sample_count(&self) -> u64 {
+        self.sample_count
+    }
+
+    /// Finalize accumulated PCM peak amplitude and RMS.
+    pub fn pcm_peak_and_rms(&self) -> (f64, f64) {
+        let rms = if self.sample_count == 0 {
+            0.0
+        } else {
+            (self.sum_sq / (self.sample_count as f64)).sqrt()
+        };
+        (self.peak_abs, rms)
+    }
+
+    /// Finalize 14-D spectral contrast summary (`7 mean + 7 std` in dB).
+    pub fn spectral_contrast_14(&self) -> [f32; 14] {
+        if self.contrast_invalid {
+            return [0.0f32; 14];
+        }
+        finalize_spectral_contrast(&self.contrast_frames)
+    }
+}
+
+/// Streaming variant of [`ChartFeatureInputsV2`] backed by [`StreamingV2Accumulator`].
+#[derive(Debug, Clone, Copy)]
+pub struct ChartFeatureInputsV2Streaming<'a> {
+    pub v1: ChartFeatureInputs<'a>,
+    pub streaming: &'a StreamingV2Accumulator,
+    /// Total percussive energy sums in low (`<160 Hz`), mid (`160..4000 Hz`), high (`>=5000 Hz`).
+    pub perc_band_sums: [f64; 3],
+    /// Total harmonic energy sums in low (`<160 Hz`), mid (`160..4000 Hz`), high (`>=5000 Hz`).
+    pub harm_band_sums: [f64; 3],
+}
+
 /// Output of `assemble_semantic_tone_285`: exact `285-D` vector + estimated key/mode.
 #[derive(Debug, Clone)]
 pub struct SemanticToneV2Output {
@@ -448,43 +534,42 @@ pub struct SemanticToneV2Output {
     pub estimated_mode: &'static str,
 }
 
-/// Assemble the exact `285-D` pure-DSP Feature Bank v2 matching `semantic_tone_features_v2.py` 1:1.
-pub fn assemble_semantic_tone_285(
+fn assemble_semantic_tone_285_inner(
     rune_61: &[f32; 61],
-    inputs: &ChartFeatureInputsV2<'_>,
+    v1: &ChartFeatureInputs<'_>,
+    contrast_14: [f32; 14],
+    perc_band_sums: [f64; 3],
+    harm_band_sums: [f64; 3],
+    peak_abs: f64,
+    rms_val: f64,
 ) -> SemanticToneV2Output {
     let mut out = [0.0f32; SEMANTIC_TONE_V2_FEATURE_DIM];
 
     // [0..187]: Exact v1 187-D prefix
-    let v1_vec = assemble_semantic_tone_187(rune_61, &inputs.v1);
+    let v1_vec = assemble_semantic_tone_187(rune_61, v1);
     out[..187].copy_from_slice(&v1_vec);
 
     // [187..201]: 7-band Spectral Contrast (7 mean + 7 std in dB = 14 dims)
-    let contrast_14 = compute_spectral_contrast(inputs.coarse_mag);
     out[187..201].copy_from_slice(&contrast_14);
 
     // [201..207]: Sub-band HPSS Energy Ratios (6 dims)
-    let hpss_6 = compute_subband_hpss_ratios(inputs.perc_band_sums, inputs.harm_band_sums);
+    let hpss_6 = compute_subband_hpss_ratios(perc_band_sums, harm_band_sums);
     out[201..207].copy_from_slice(&hpss_6);
 
     // [207..223]: Krumhansl-Schmuckler 24 Key Profile (4) + 6-D Tonnetz mean/std (12) = 16 dims
-    let (key_tonnetz_16, key_idx, mode) = compute_key_and_tonnetz(inputs.v1.chroma);
+    let (key_tonnetz_16, key_idx, mode) = compute_key_and_tonnetz(v1.chroma);
     out[207..223].copy_from_slice(&key_tonnetz_16);
 
     // [223..271]: Delta & Delta-Delta Coarse Timbre (36) + Chroma Velocity (12) = 48 dims
-    let deltas_48 = compute_temporal_deltas(inputs.v1.timbre, inputs.v1.chroma);
+    let deltas_48 = compute_temporal_deltas(v1.timbre, v1.chroma);
     out[223..271].copy_from_slice(&deltas_48);
 
     // [271..277]: Dynamic Range / Crest Factor / Loudness Range p95-p10 (6 dims)
-    let dyn_6 = compute_dynamics(
-        inputs.pcm_22k,
-        inputs.v1.loudness_db,
-        inputs.v1.onset_strength,
-    );
+    let dyn_6 = compute_dynamics_from_stats(peak_abs, rms_val, v1.loudness_db, v1.onset_strength);
     out[271..277].copy_from_slice(&dyn_6);
 
     // [277..285]: Modulation Spectrum Envelope (8 log-spaced bins in 0.5..12.0 Hz)
-    let mod_8 = compute_modulation_envelope(inputs.v1.flux);
+    let mod_8 = compute_modulation_envelope(v1.flux);
     out[277..285].copy_from_slice(&mod_8);
 
     SemanticToneV2Output {
@@ -492,6 +577,57 @@ pub fn assemble_semantic_tone_285(
         estimated_key_index: key_idx,
         estimated_mode: mode,
     }
+}
+
+/// Assemble the exact `285-D` pure-DSP Feature Bank v2 matching `semantic_tone_features_v2.py` 1:1.
+pub fn assemble_semantic_tone_285(
+    rune_61: &[f32; 61],
+    inputs: &ChartFeatureInputsV2<'_>,
+) -> SemanticToneV2Output {
+    let contrast_14 = compute_spectral_contrast(inputs.coarse_mag);
+    let peak_abs = inputs
+        .pcm_22k
+        .iter()
+        .map(|v| v.abs() as f64)
+        .fold(0.0f64, f64::max);
+    let rms_val = if inputs.pcm_22k.is_empty() {
+        0.0
+    } else {
+        (inputs
+            .pcm_22k
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            / (inputs.pcm_22k.len() as f64))
+            .sqrt()
+    };
+    assemble_semantic_tone_285_inner(
+        rune_61,
+        &inputs.v1,
+        contrast_14,
+        inputs.perc_band_sums,
+        inputs.harm_band_sums,
+        peak_abs,
+        rms_val,
+    )
+}
+
+/// Assemble the exact `285-D` pure-DSP Feature Bank v2 from a [`StreamingV2Accumulator`].
+pub fn assemble_semantic_tone_285_streaming(
+    rune_61: &[f32; 61],
+    inputs: &ChartFeatureInputsV2Streaming<'_>,
+) -> SemanticToneV2Output {
+    let contrast_14 = inputs.streaming.spectral_contrast_14();
+    let (peak_abs, rms_val) = inputs.streaming.pcm_peak_and_rms();
+    assemble_semantic_tone_285_inner(
+        rune_61,
+        &inputs.v1,
+        contrast_14,
+        inputs.perc_band_sums,
+        inputs.harm_band_sums,
+        peak_abs,
+        rms_val,
+    )
 }
 
 pub fn is_finite_285(vec: &[f32; SEMANTIC_TONE_V2_FEATURE_DIM]) -> bool {
@@ -514,43 +650,41 @@ fn hz_bin_cn(freq_hz: f64) -> usize {
     }
 }
 
-fn compute_spectral_contrast(coarse_mag: &[&[f32]]) -> [f32; 14] {
-    let mut out = [0.0f32; 14];
-    if coarse_mag.is_empty() {
-        return out;
-    }
-    let n_bins = coarse_mag[0].len();
-    if n_bins < 3 {
-        return out;
-    }
-    let n_frames = coarse_mag.len() as f64;
-
-    for b in 0..7 {
+fn compute_spectral_contrast_frame(frame: &[f32], scratch: &mut Vec<f64>) -> [f64; 7] {
+    let n_bins = frame.len();
+    let mut bands = [0.0f64; 7];
+    for (b, slot) in bands.iter_mut().enumerate() {
         let lo = hz_bin_cn(CONTRAST_EDGES_HZ[b]).clamp(1, n_bins - 2);
         let hi = hz_bin_cn(CONTRAST_EDGES_HZ[b + 1]).clamp(lo + 2, n_bins);
         let width = hi - lo;
         let k = ((0.2 * (width as f64)).ceil() as usize).max(1);
 
-        let mut frame_vals = Vec::with_capacity(coarse_mag.len());
-        let mut scratch = Vec::with_capacity(width);
-        for frame in coarse_mag {
-            scratch.clear();
-            for &v in &frame[lo..hi] {
-                scratch.push(v as f64);
-            }
-            scratch.select_nth_unstable_by(k - 1, f64::total_cmp);
-            let valley: f64 = scratch[..k].iter().sum::<f64>() / (k as f64);
-            scratch[k..].select_nth_unstable_by(width - 2 * k, f64::total_cmp);
-            let peak: f64 = scratch[width - k..].iter().sum::<f64>() / (k as f64);
-            let c_db = 20.0 * ((peak + 1e-6) / (valley + 1e-6)).log10();
-            frame_vals.push(c_db);
+        scratch.clear();
+        scratch.reserve(width.saturating_sub(scratch.capacity()));
+        for &v in &frame[lo..hi] {
+            scratch.push(v as f64);
         }
+        scratch.select_nth_unstable_by(k - 1, f64::total_cmp);
+        let valley: f64 = scratch[..k].iter().sum::<f64>() / (k as f64);
+        scratch[k..].select_nth_unstable_by(width - 2 * k, f64::total_cmp);
+        let peak: f64 = scratch[width - k..].iter().sum::<f64>() / (k as f64);
+        *slot = 20.0 * ((peak + 1e-6) / (valley + 1e-6)).log10();
+    }
+    bands
+}
 
-        let mean = frame_vals.iter().sum::<f64>() / n_frames;
-        let var = frame_vals
+fn finalize_spectral_contrast(frames: &[[f64; 7]]) -> [f32; 14] {
+    let mut out = [0.0f32; 14];
+    if frames.is_empty() {
+        return out;
+    }
+    let n_frames = frames.len() as f64;
+    for b in 0..7 {
+        let mean = frames.iter().map(|f| f[b]).sum::<f64>() / n_frames;
+        let var = frames
             .iter()
-            .map(|&v| {
-                let d = v - mean;
+            .map(|f| {
+                let d = f[b] - mean;
                 d * d
             })
             .sum::<f64>()
@@ -559,6 +693,18 @@ fn compute_spectral_contrast(coarse_mag: &[&[f32]]) -> [f32; 14] {
         out[7 + b] = var.sqrt() as f32;
     }
     out
+}
+
+fn compute_spectral_contrast(coarse_mag: &[&[f32]]) -> [f32; 14] {
+    if coarse_mag.is_empty() || coarse_mag[0].len() < 3 {
+        return [0.0f32; 14];
+    }
+    let mut scratch = Vec::new();
+    let mut frames = Vec::with_capacity(coarse_mag.len());
+    for frame in coarse_mag {
+        frames.push(compute_spectral_contrast_frame(frame, &mut scratch));
+    }
+    finalize_spectral_contrast(&frames)
 }
 
 fn compute_subband_hpss_ratios(perc: [f64; 3], harm: [f64; 3]) -> [f32; 6] {
@@ -789,21 +935,12 @@ fn compute_temporal_deltas(coarse_timbre: &[[f64; 12]], coarse_chroma: &[[f64; 1
     out
 }
 
-fn compute_dynamics(pcm_22k: &[f32], loudness_db: &[f64], onset_strength: &[f64]) -> [f32; 6] {
-    let peak_abs = pcm_22k
-        .iter()
-        .map(|v| v.abs() as f64)
-        .fold(0.0f64, f64::max);
-    let rms_val = if pcm_22k.is_empty() {
-        0.0
-    } else {
-        (pcm_22k
-            .iter()
-            .map(|&v| (v as f64) * (v as f64))
-            .sum::<f64>()
-            / (pcm_22k.len() as f64))
-            .sqrt()
-    };
+fn compute_dynamics_from_stats(
+    peak_abs: f64,
+    rms_val: f64,
+    loudness_db: &[f64],
+    onset_strength: &[f64],
+) -> [f32; 6] {
     let crest_db = 20.0 * ((peak_abs + 1e-6) / (rms_val + 1e-6)).log10();
 
     let (lra, l_skew, silence_ratio) = if loudness_db.is_empty() {
@@ -1161,6 +1298,108 @@ mod tests {
         assert_eq!(&v2_out.vector[..187], &vec187[..]);
         assert!(v2_out.estimated_key_index < 12);
         assert!(v2_out.estimated_mode == "major" || v2_out.estimated_mode == "minor");
+    }
+
+    #[test]
+    fn streaming_285_matches_batch_assemble_within_1e_6() {
+        let rune_61: [f32; 61] = std::array::from_fn(|i| ((i as f32) * 0.13).sin());
+        let curve: Vec<f64> = (0..32)
+            .map(|i| 1.0 + 0.5 * ((i as f64) * 0.27).sin() + 0.2 * ((i as f64) * 0.11).cos())
+            .collect();
+        let loudness: Vec<f64> = (0..32)
+            .map(|i| -24.0 + 8.0 * ((i as f64) * 0.19).sin())
+            .collect();
+        let centroid: Vec<f64> = (0..32)
+            .map(|i| 900.0 + 400.0 * ((i as f64) * 0.31).cos())
+            .collect();
+        let chroma: Vec<[f64; 12]> = (0..16)
+            .map(|t| std::array::from_fn(|c| 0.1 + 0.4 * ((t + c) as f64 * 0.37).sin().abs()))
+            .collect();
+        let timbre: Vec<[f64; 12]> = (0..16)
+            .map(|t| std::array::from_fn(|c| ((t * 3 + c) as f64 * 0.23).cos()))
+            .collect();
+
+        let chart = ChartFeatureInputs {
+            bpm: 118.5,
+            bpm_confidence: 0.87,
+            feel_hz: 4.9,
+            energy_p: &curve,
+            energy_h: &curve,
+            share_low: &curve,
+            share_mid: &curve,
+            share_high: &curve,
+            loudness_db: &loudness,
+            centroid_hz: &centroid,
+            flux: &curve,
+            onset_strength: &curve,
+            raw_low: &curve,
+            raw_mid: &curve,
+            raw_high: &curve,
+            raw_harmonic: &curve,
+            chroma: &chroma,
+            timbre: &timbre,
+        };
+
+        let coarse_owned: Vec<Vec<f32>> = (0..12)
+            .map(|f| {
+                (0..2049)
+                    .map(|b| {
+                        let x = (f * 37 + b) as f32 * 0.017;
+                        (x.sin().abs() + 0.05) * (1.0 + (b % 13) as f32 * 0.1)
+                    })
+                    .collect()
+            })
+            .collect();
+        let coarse_refs: Vec<&[f32]> = coarse_owned.iter().map(Vec::as_slice).collect();
+        let pcm: Vec<f32> = (0..44_100)
+            .map(|i| 0.72 * ((i as f32) * 0.031).sin() + 0.18 * ((i as f32) * 0.113).cos())
+            .collect();
+
+        let batch_out = assemble_semantic_tone_285(
+            &rune_61,
+            &ChartFeatureInputsV2 {
+                v1: chart,
+                pcm_22k: &pcm,
+                coarse_mag: &coarse_refs,
+                perc_band_sums: [12.5, 25.0, 8.25],
+                harm_band_sums: [31.0, 42.5, 14.75],
+            },
+        );
+
+        let mut acc = StreamingV2Accumulator::new();
+        for chunk in pcm.chunks(4096) {
+            acc.push_pcm_22k(chunk);
+        }
+        for frame in &coarse_owned {
+            acc.push_coarse_frame(frame);
+        }
+        assert_eq!(acc.sample_count(), pcm.len() as u64);
+
+        let stream_out = assemble_semantic_tone_285_streaming(
+            &rune_61,
+            &ChartFeatureInputsV2Streaming {
+                v1: chart,
+                streaming: &acc,
+                perc_band_sums: [12.5, 25.0, 8.25],
+                harm_band_sums: [31.0, 42.5, 14.75],
+            },
+        );
+
+        assert_eq!(
+            stream_out.estimated_key_index,
+            batch_out.estimated_key_index
+        );
+        assert_eq!(stream_out.estimated_mode, batch_out.estimated_mode);
+        let max_diff = stream_out
+            .vector
+            .iter()
+            .zip(batch_out.vector.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "streaming 285-D diverged from batch by {max_diff:e}"
+        );
     }
 
     #[test]

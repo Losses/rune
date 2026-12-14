@@ -592,8 +592,25 @@ def train_clap_super_teacher(
             arr = arr * m_arr[:, :, None]
         x_flat = arr.reshape(arr.shape[0], num_enc * enc_dim)
     elif arr.ndim == 2:
-        num_enc, enc_dim = 4, arr.shape[1] // 4
-        x_flat = arr
+        if avail_mask is not None:
+            m_arr = np.asarray(avail_mask, dtype=np.float32)
+            if m_arr.ndim != 2 or m_arr.shape[0] != arr.shape[0]:
+                raise ValueError(
+                    f"avail_mask shape {m_arr.shape} incompatible with 2-D clap_embeddings shape {arr.shape}"
+                )
+            num_enc = int(m_arr.shape[1])
+            if num_enc <= 0 or arr.shape[1] % num_enc != 0:
+                raise ValueError(
+                    f"2-D clap_embeddings width {arr.shape[1]} is not divisible by avail_mask num_encoders={num_enc}"
+                )
+            enc_dim = arr.shape[1] // num_enc
+            arr_3d = arr.reshape(arr.shape[0], num_enc, enc_dim)
+            x_flat = (arr_3d * m_arr[:, :, None]).reshape(arr.shape[0], num_enc * enc_dim)
+        else:
+            if arr.shape[1] % 4 != 0:
+                raise ValueError(f"2-D clap_embeddings width {arr.shape[1]} must be divisible by 4")
+            num_enc, enc_dim = 4, arr.shape[1] // 4
+            x_flat = arr
     else:
         raise ValueError(f"Expected 2-D or 3-D clap_embeddings, got shape {arr.shape}")
 

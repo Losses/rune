@@ -365,6 +365,14 @@ class Clap4SuperTeacherMLP(nn.Module):
             x = x.reshape(x.shape[0], -1)
         elif clap_embeddings.ndim == 2:
             x = clap_embeddings
+            if avail_mask is not None:
+                if x.shape[1] != self.num_encoders * self.encoder_dim:
+                    raise ValueError(
+                        f"Expected 2-D CLAP input width {self.num_encoders * self.encoder_dim}, got {x.shape[1]}"
+                    )
+                x = x.reshape(x.shape[0], self.num_encoders, self.encoder_dim)
+                x = x * avail_mask.to(dtype=x.dtype).unsqueeze(-1)
+                x = x.reshape(x.shape[0], -1)
         else:
             raise ValueError(f"Expected 2-D or 3-D CLAP tensor, got shape {tuple(clap_embeddings.shape)}")
         h = self.backbone(x)
