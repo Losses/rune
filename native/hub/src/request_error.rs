@@ -141,11 +141,13 @@ fn registration_failure_kind(kind: RegisterLibraryFailureKind) -> RequestErrorKi
     match kind {
         Kind::InvalidRecord
         | Kind::InvalidSource
+        | Kind::OrphanedRedirect
         | Kind::SubsonicNotSubsonic
         | Kind::OpenDalNotFolder
         | Kind::OpenDalShareInvalid
         | Kind::OpenDalShareChanged => RequestErrorKind::InvalidInput,
         Kind::Untrusted
+        | Kind::PermissionDenied
         | Kind::RemoteUntrusted
         | Kind::RemoteNotAuthorized
         | Kind::SyncNotShared
@@ -153,7 +155,10 @@ fn registration_failure_kind(kind: RegisterLibraryFailureKind) -> RequestErrorKi
         | Kind::SubsonicRoleMissing
         | Kind::OpenDalAuthenticationRejected
         | Kind::OpenDalReadOnly => RequestErrorKind::PermissionDenied,
-        Kind::Storage
+        Kind::NodeNotInitialized
+        | Kind::DocumentFolderUnavailable
+        | Kind::DatabaseMigrationFailed
+        | Kind::Storage
         | Kind::RemoteUnreachable
         | Kind::RemoteProtocol
         | Kind::SubsonicUnreachable
@@ -169,9 +174,13 @@ fn open_failure_kind(kind: OpenLibraryFailureKind) -> RequestErrorKind {
     match kind {
         Kind::InvalidRecord => RequestErrorKind::InvalidInput,
         Kind::RecordNotFound | Kind::MediaFolderMissing => RequestErrorKind::NotFound,
-        Kind::RemoteUntrusted | Kind::RemoteNotAuthorized => RequestErrorKind::PermissionDenied,
+        Kind::PermissionDenied | Kind::RemoteUntrusted | Kind::RemoteNotAuthorized => {
+            RequestErrorKind::PermissionDenied
+        }
         Kind::ProtocolIncompatible => RequestErrorKind::PeerNeedsUpdate,
-        Kind::RemoteUnreachable
+        Kind::NodeNotInitialized
+        | Kind::DatabaseMigrationFailed
+        | Kind::RemoteUnreachable
         | Kind::DocumentFolderUnavailable
         | Kind::RemoteProtocol
         | Kind::NotSupportedYet

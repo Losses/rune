@@ -115,8 +115,8 @@ String mediaServerFailureMessage(
   _ => s.unknownError,
 };
 
-String requestFailureMessage(AppLocalizations s, RequestFailure failure) {
-  final message = switch (failure.cause) {
+String requestFailureSummary(AppLocalizations s, RequestFailure failure) {
+  return switch (failure.cause) {
     RequestFailureCauseMediaServerFailed(:final failure) =>
       mediaServerFailureMessage(s, failure),
     RequestFailureCauseLibraryTaskAlreadyRunning(:final task) =>
@@ -162,9 +162,19 @@ String requestFailureMessage(AppLocalizations s, RequestFailure failure) {
       RequestErrorKind.internal => s.unknownError,
     },
   };
+}
+
+/// Returns the non-empty diagnostic detail attached to [failure], if any.
+String? requestFailureDetail(RequestFailure failure) {
   final detail = failure.detail.trim();
+  return detail.isEmpty ? null : detail;
+}
+
+String requestFailureMessage(AppLocalizations s, RequestFailure failure) {
+  final message = requestFailureSummary(s, failure);
+  final detail = requestFailureDetail(failure);
   // A generic mapping leaves the user nothing to report; keep the hub's reason.
-  if (detail.isNotEmpty &&
+  if (detail != null &&
       (failure.cause == null || message == s.unknownError)) {
     return '$message: $detail';
   }
@@ -197,10 +207,13 @@ Future<void> showRequestFailureDialog(
   RequestFailure failure,
 ) {
   final s = S.of(context);
+  final summary = requestFailureSummary(s, failure);
+  final detail = requestFailureDetail(failure);
   return showErrorDialog(
     context: context,
     title: requestFailureTitle(s, failure),
-    errorMessage: requestFailureMessage(s, failure),
+    errorMessage: summary,
+    technicalDetails: detail != null && detail != summary ? detail : null,
   );
 }
 

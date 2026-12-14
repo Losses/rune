@@ -67,8 +67,11 @@ void main() {
   }
 
   float beam = exp(-d * d / max(w * w, 1e-8));
-  float before = texture(uPrevScopeBuf, uv).r;
-  float persist = max(rvReadParam(14.0), 0.01);
-  float keep = (uTierInfo.x < 0.5) ? 0.0 : exp(-uTimeInfo.y / persist);
-  fragColor = vec4(sat(max(beam, before * keep)) + keepUniforms, 0.0, 0.0, 1.0);
+  float prev = 0.0;
+  if (uTierInfo.x >= 0.5) {
+    float before = textureLod(uPrevScopeBuf, uv, 0.0).r;
+    float persist = max(rvReadParam(14.0), 0.01);
+    prev = before * exp(-uTimeInfo.y / persist);
+  }
+  fragColor = vec4(sat(max(beam, prev)) + keepUniforms, 0.0, 0.0, 1.0);
 }

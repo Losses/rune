@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:bitsdojo_window/bitsdojo_window.dart';
 
@@ -42,11 +40,7 @@ class WindowSizeSettingState extends State<WindowSizeSetting> {
     });
     await $settingsManager.setValue(kWindowSizeKey, newSize);
 
-    final firstView = WidgetsBinding.instance.platformDispatcher.views.first;
-    final size = Platform.isWindows || Platform.isMacOS
-        ? windowSizes[newSize]!
-        : windowSizes[newSize]! / firstView.devicePixelRatio;
-    appWindow.size = size;
+    appWindow.size = windowSizes[newSize]!;
   }
 
   @override

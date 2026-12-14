@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 import 'package:rinf/rinf.dart';
+import 'package:rune_gl_texture/rune_gl_texture.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/visualizer_scenes.dart';
@@ -14,22 +15,56 @@ import '../../providers/visualizer_tier.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/color_brightness.dart';
 import '../../utils/rune_log.dart';
-import '../../utils/warmup_shaders_mode.dart';
+import 'engine/pixel_surface_renderer.dart';
 import 'engine/scene_spec.dart';
 import 'engine/scenes/scene_registry.dart';
-import 'engine/shader_graph_renderer.dart';
-import 'engine/shader_warmup.dart';
 import 'engine/tier_frame_pace.dart';
-import 'engine/windows_shader_warmup_process.dart';
 import 'visualizer_controller.dart';
 import 'visualizer_loading_indicator.dart';
 import 'visualizer_render_size.dart';
 
 const int _engineTickFps = 60;
 
+bool _supportsNativeGlPlatform() =>
+    Platform.isLinux ||
+    Platform.isWindows ||
+    Platform.isMacOS ||
+    Platform.isAndroid;
+
+const Set<String> _kSupportedNativeGlScenes = {
+  'armillary',
+  'bellamy',
+  'crt_wall',
+  'emoji_tunnel',
+  'growth',
+  'neon_street',
+  'paperclip',
+  'torii_sea',
+  'validation',
+};
+
+/// Resolves the native GL scene id for [sceneId], or `null` when [sceneId]
+/// uses the CPU pixel-art surface path (or is not a native GL scene).
+@visibleForTesting
+String? resolveNativeGlSceneId(String? sceneId) {
+  if (!_supportsNativeGlPlatform()) return null;
+  if (sceneId != null && _kSupportedNativeGlScenes.contains(sceneId)) {
+    return sceneId;
+  }
+  final override = Platform.environment['RUNE_NATIVE_GL_SCENE'];
+  if (override != null && _kSupportedNativeGlScenes.contains(override)) {
+    return override;
+  }
+  return null;
+}
+
 /// Number of stable rendered frames required before clearing the startup crash
-/// recovery pending marker for the active scene.
+/// recovery pending marker for a CPU pixel-art scene.
 const int _stableFramesBeforeClearingPending = 20;
+
+/// Number of completed native GL frames required before clearing the startup
+/// crash recovery pending marker for a GPU scene.
+const int _stableNativeFrames = 5;
 
 /// Coordinates whether the Rust visualizer engine should run
 /// (`SetVisualizerVisibleRequest`) across both main-window [VisualizerSurface]s
@@ -96,7 +131,7 @@ class VisualizerVisibilityCoordinator {
   }
 }
 
-/// Reconciles engine status errors and shader load failures onto
+/// Reconciles engine status errors and CPU-surface shader load failures onto
 /// [VisualizerController.problem] so periodic status polls cannot clobber a
 /// shader error and switching to a working scene or Cover Wall clears it.
 class VisualizerProblemCoordinator {
@@ -108,7 +143,6 @@ class VisualizerProblemCoordinator {
   String? _engineError;
   String? _shaderError;
   SceneSpec? _activeSpec;
-  VisualizerTier _activeTier = VisualizerTier.t2;
 
   /// Sets or clears the latest error reported by the Rust visualizer engine.
   void setEngineError(String? error) {
@@ -124,27 +158,24 @@ class VisualizerProblemCoordinator {
     _sync();
   }
 
-  /// Records the active [spec] and [tier] (or `null` [spec] when Cover Wall is
-  /// active) and updates the shader error from [renderer].
+  /// Clears any active CPU or native GL shader error.
+  void clearShaderError() => setShaderError(null);
+
+  /// Records the active [spec] (or `null` when Cover Wall or a native GL scene
+  /// is active) and updates the shader error from [renderer].
   void syncActiveScene(
-    ShaderGraphRenderer renderer, {
+    PixelSurfaceRenderer renderer, {
     required SceneSpec? spec,
-    required VisualizerTier tier,
   }) {
     _activeSpec = spec;
-    _activeTier = tier;
-    setShaderError(
-      spec == null ? null : renderer.sceneError(spec, tier: tier),
-    );
+    setShaderError(spec == null ? null : renderer.sceneError(spec));
   }
 
-  /// Refreshes the shader error from [renderer] for the currently active scene
-  /// and tier, leaving the shader error cleared when no scene is active.
-  void handleShaderError(ShaderGraphRenderer renderer) {
+  /// Refreshes the shader error from [renderer] for the currently active CPU
+  /// scene, leaving the shader error cleared when no CPU scene is active.
+  void handleShaderError(PixelSurfaceRenderer renderer) {
     final spec = _activeSpec;
-    setShaderError(
-      spec == null ? null : renderer.sceneError(spec, tier: _activeTier),
-    );
+    setShaderError(spec == null ? null : renderer.sceneError(spec));
   }
 
   void _sync() {
@@ -161,13 +192,15 @@ class VisualizerProblemCoordinator {
   }
 }
 
-/// The visualizer surface, executing declarative GLSL scene graphs via
-/// Flutter's [FragmentProgram] pipeline inside the active [VisualizerTier].
+/// The visualizer surface: renders all 8 GPU scenes via the native
+/// `visualizer-gl` (`RuneGlTextureView`) backend by default across Linux,
+/// Windows, macOS, and Android, and renders the 3 CPU pixel-art scenes
+/// (`aquarium`, `city_craft`, `endless_subway`) via [PixelSurfaceRenderer].
 class VisualizerSurface extends StatefulWidget {
   final VisualizerController controller;
 
   /// Optional test hook overriding shader asset loading on the internal
-  /// [ShaderGraphRenderer].
+  /// [PixelSurfaceRenderer].
   @visibleForTesting
   final Future<ui.FragmentProgram> Function(String assetPath)? debugLoadProgram;
 
@@ -183,32 +216,9 @@ class VisualizerSurface extends StatefulWidget {
   @visibleForTesting
   final void Function(Object request)? debugSendSignal;
 
-  /// Optional test hook overriding the background shader warmup progress stream
-  /// shown by [VisualizerLoadingIndicator] while awaiting the first frame.
-  @visibleForTesting
-  final ValueListenable<ShaderWarmupProgress>? debugWarmupProgress;
-
-  /// Optional test hook enabling or disabling the Windows scene-ready warmup
-  /// gate deterministically regardless of host OS.
-  @visibleForTesting
-  final bool? debugUseWindowsWarmupGate;
-
-  /// Optional test hook injecting a [WindowsShaderWarmupProcess] coordinator.
-  @visibleForTesting
-  final WindowsShaderWarmupProcess? debugWarmupProcess;
-
-  /// Optional test hook overriding disk warmup state checks for a scene.
-  @visibleForTesting
-  final Future<bool> Function(SceneSpec spec, VisualizerTier tier)?
-  debugAreSceneAssetsWarmed;
-
-  /// Optional test hook overriding [executableBuildSignature].
-  @visibleForTesting
-  final String? debugBuildSignature;
-
   /// The surfaces mounted right now. The visualizer engine has one PCM tap: a
-  /// surface starts and stops it, and the desktop assistant's groove starts it only
-  /// while none is mounted (see `AssistantGroove`).
+  /// surface starts and stops it, and the desktop assistant's groove starts it
+  /// only while none is mounted (see `AssistantGroove`).
   static int active = 0;
 
   const VisualizerSurface({
@@ -218,11 +228,6 @@ class VisualizerSurface extends StatefulWidget {
     @visibleForTesting this.debugFrameStream,
     @visibleForTesting this.debugVisibilityCoordinator,
     @visibleForTesting this.debugSendSignal,
-    @visibleForTesting this.debugWarmupProgress,
-    @visibleForTesting this.debugUseWindowsWarmupGate,
-    @visibleForTesting this.debugWarmupProcess,
-    @visibleForTesting this.debugAreSceneAssetsWarmed,
-    @visibleForTesting this.debugBuildSignature,
   });
 
   @override
@@ -234,12 +239,11 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   late final VisualizerScenesProvider _scenes;
   late final VisualizerTierProvider _tierProvider;
   late final VisualizerVisibilityCoordinator _visibility;
-  late final ShaderGraphRenderer _renderer;
+  late final PixelSurfaceRenderer _renderer;
   late final Ticker _ticker;
   final _sleep = TierTickerSleep();
 
   StreamSubscription<dynamic>? _frameSub;
-  StreamSubscription<dynamic>? _coversSub;
   VisualizerFrameSignal? _latestFrame;
   Uint8List? _latestSurfaceBytes;
 
@@ -257,22 +261,18 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   String? _preparedSceneId;
   String? _preparedScenePath;
   late final VisualizerProblemCoordinator _problems;
-  // Number of frames rendered for the prepared scene this run. Reset on a scene
-  // switch; the startup hang guard clears its pending marker once this reaches
-  // [_stableFramesBeforeClearingPending].
+  // Number of frames rendered for the prepared CPU scene this run. Reset on a
+  // scene switch; the startup hang guard clears its pending marker once this
+  // reaches [_stableFramesBeforeClearingPending].
   int _stableFrameCount = 0;
   bool _sceneRendered = false;
   Timer? _statusTimer;
   final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
-  final ValueNotifier<bool> _sceneGateWaiting = ValueNotifier(false);
-  String? _gatedSceneId;
-  int _sceneGateGeneration = 0;
 
   VisualizerController get _controller => widget.controller;
-  bool get _useWindowsWarmupGate =>
-      widget.debugUseWindowsWarmupGate ?? Platform.isWindows;
-  WindowsShaderWarmupProcess get _warmupProcess =>
-      widget.debugWarmupProcess ?? WindowsShaderWarmupProcess.instance;
+  bool get _isUsingNativeGl =>
+      _latestFrame?.isCoverWall != true &&
+      resolveNativeGlSceneId(_preparedSceneId) != null;
 
   @override
   void initState() {
@@ -285,7 +285,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _problems = VisualizerProblemCoordinator(_controller);
     _controller.attach(resumesScene: _scenes.resumesScene);
 
-    _renderer = ShaderGraphRenderer(
+    _renderer = PixelSurfaceRenderer(
       onFrameReady: (aspect) {
         if (_disposed) return;
         _controller.textureAspect.value = aspect;
@@ -311,7 +311,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       },
       loadProgram: widget.debugLoadProgram,
     );
-    _controller.livePainter = _renderer.paintComposite;
+    _controller.livePainter = _renderer.paint;
 
     _ticker = createTicker(_onTick);
     final frameStream =
@@ -326,23 +326,44 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       _latestSurfaceBytes = signal.binary.isNotEmpty ? signal.binary : null;
       final spec = SceneRegistry.byName(signal.message.sceneName);
       if (_preparedSceneId != spec.id) {
+        final prevNativeScene = resolveNativeGlSceneId(_preparedSceneId);
         _preparedSceneId = spec.id;
+        final nextNativeScene = resolveNativeGlSceneId(_preparedSceneId);
+        final usingNativeGl = nextNativeScene != null;
         final scenePath = 'builtin:${spec.displayName}';
         _preparedScenePath = scenePath;
         _stableFrameCount = 0;
         _sceneRendered = false;
         _problems.syncActiveScene(
           _renderer,
-          spec: spec,
-          tier: _tierProvider.effectiveTier,
+          spec: usingNativeGl ? null : spec,
         );
         _scenes.markScenePending(scenePath);
-        unawaited(
-          _prepareSceneWhenReady(spec, tier: _tierProvider.effectiveTier),
-        );
-        // The viewport resolution depends on the scene (physical for Pixel
-        // City, tier-scaled otherwise), so re-send it on a scene switch even
-        // when the window size has not changed.
+        if (usingNativeGl) {
+          _sleep.cancel();
+          if (_ticker.isActive) {
+            _ticker.stop();
+          }
+          _renderer.clearVisualState();
+          _hasFrame.value = false;
+        } else {
+          if (!_controller.isDisposed) {
+            _controller.nativeTextureId.value = null;
+          }
+          unawaited(_renderer.prepareScene(spec));
+          if (_started &&
+              _visible != false &&
+              !_ticker.isActive &&
+              !_disposed) {
+            unawaited(_ticker.start());
+          }
+        }
+        if (prevNativeScene != nextNativeScene && mounted) {
+          setState(() {});
+        }
+        // The viewport resolution depends on the scene (physical for CPU
+        // pixel-art scenes, tier-scaled otherwise), so re-send it on a scene
+        // switch even when the window size has not changed.
         if (_viewportSize.width >= 2 && _viewportSize.height >= 2) {
           _syncViewport(
             _viewportSize,
@@ -351,7 +372,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           );
         }
       }
-      if (_visible == true &&
+      if (!_isUsingNativeGl &&
+          _visible == true &&
           _viewportSize.width >= 2 &&
           _viewportSize.height >= 2) {
         _renderer.prefetchFrame(
@@ -363,10 +385,6 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           profile: TierProfile.forTier(_tierProvider.effectiveTier),
         );
       }
-    });
-    _coversSub = VisualizerCoversSignal.rustSignalStream.listen((signal) {
-      if (_disposed) return;
-      _renderer.updateCovers(signal.message);
     });
 
     scheduleMicrotask(() {
@@ -388,28 +406,31 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   }
 
   void _clearToCoverWall() {
-    _sceneGateGeneration += 1;
-    _gatedSceneId = null;
-    _sceneGateWaiting.value = false;
+    final wasUsingNativeGl = _isUsingNativeGl;
     _latestFrame = null;
     _latestSurfaceBytes = null;
     _preparedSceneId = null;
     _preparedScenePath = null;
     _stableFrameCount = 0;
     _sceneRendered = false;
-    _problems.syncActiveScene(
-      _renderer,
-      spec: null,
-      tier: _tierProvider.effectiveTier,
-    );
+    _sleep.cancel();
+    if (_ticker.isActive) {
+      _ticker.stop();
+    }
+    _problems.syncActiveScene(_renderer, spec: null);
     _renderer.clearVisualState();
     final changed =
+        wasUsingNativeGl ||
         _hasFrame.value ||
+        _controller.nativeTextureId.value != null ||
         _controller.previewImage.value != null ||
         _controller.frameTick.value != 0;
     _hasFrame.value = false;
-    _controller.previewImage.value = null;
-    _controller.frameTick.value = 0;
+    if (!_controller.isDisposed) {
+      _controller.nativeTextureId.value = null;
+      _controller.previewImage.value = null;
+      _controller.frameTick.value = 0;
+    }
     if (changed && mounted) {
       setState(() {});
     }
@@ -418,6 +439,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   void _onTick(Duration elapsed) {
     if (_disposed || !mounted) return;
     if (_visible == false) return;
+    if (_isUsingNativeGl) return;
     final frame = _latestFrame;
     if (frame == null) return;
 
@@ -427,10 +449,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     }
 
     if (_viewportSize.width < 2 || _viewportSize.height < 2) return;
-    if (_sceneGateWaiting.value) return;
     final spec = SceneRegistry.byName(frame.sceneName);
+    if (!spec.isCpuSurface) return;
     final profile = _tierProvider.profile;
-    _problems.syncActiveScene(_renderer, spec: spec, tier: profile.tier);
+    _problems.syncActiveScene(_renderer, spec: spec);
     final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
     _renderer.renderFrame(
       spec: spec,
@@ -465,13 +487,31 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     }
   }
 
+  (int, int)? _resolveNativeRenderSize(
+    SceneSpec spec,
+    Size size,
+    double pixelRatio,
+    TierProfile profile,
+  ) {
+    if (size.width < 2 || size.height < 2 || !size.isFinite) return null;
+    if (spec.pixelArt) {
+      // Paperclip uses `scaleOfScreen: true`: cap at 1920x1080 without tier
+      // downscaling so its 0.25x passes keep sharp 4-pixel-wide art cells.
+      return visualizerRenderSize(size, pixelRatio);
+    }
+    return profile.resolveRenderSize(size, pixelRatio);
+  }
+
   void _syncViewport(Size size, double pixelRatio, VisualizerTier tier) {
-    // A CPU-rasterized pixel-art scene (City Craft) rasterizes for the true
-    // physical canvas so its art scales by whole physical pixels; every other
-    // scene keeps the tier's render-scale budget.
+    // CPU-rasterized pixel-art scenes rasterize for the true physical canvas
+    // so their art scales by whole physical pixels; Paperclip uses the
+    // 1920x1080-capped screen render size (`scaleOfScreen: true`); all other
+    // GPU scenes keep the tier's render-scale budget.
     final spec = SceneRegistry.byName(_latestFrame?.sceneName ?? '');
     final (width, height) = spec.rendersAtPhysicalSize
         ? visualizerPhysicalSize(size, pixelRatio)
+        : spec.pixelArt
+        ? visualizerRenderSize(size, pixelRatio)
         : TierProfile.forTier(tier).resolveRenderSize(size, pixelRatio);
     final quality = tier.frameQuality;
     if (_sentWidth == width &&
@@ -516,6 +556,21 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (_visible == visible) return;
     _visible = visible;
     _visibility.setMainWindowVisibility(visible);
+    if (!visible) {
+      _sleep.cancel();
+      if (_ticker.isActive) {
+        _ticker.stop();
+      }
+    } else if (_started &&
+        !_disposed &&
+        !_isUsingNativeGl &&
+        _preparedSceneId != null &&
+        !_ticker.isActive) {
+      unawaited(_ticker.start());
+    }
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   @override
@@ -529,18 +584,18 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _ticker.dispose();
     _statusTimer?.cancel();
     _frameSub?.cancel();
-    _coversSub?.cancel();
     _controller.detach();
-    _sceneGateGeneration += 1;
     _hasFrame.dispose();
-    _sceneGateWaiting.dispose();
 
     final controller = _controller;
     final renderer = _renderer;
     final tierProvider = _tierProvider;
     final scenes = _scenes;
     scheduleMicrotask(() {
-      controller.previewImage.value = null;
+      if (!controller.isDisposed) {
+        controller.previewImage.value = null;
+        controller.nativeTextureId.value = null;
+      }
       scenes.sceneShowing = false;
       tierProvider.updatePerfStats(null);
       renderer.dispose();
@@ -567,107 +622,31 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       }
       if (_disposed) return;
       final defaultScene = SceneRegistry.defaultScene;
+      final defaultUsesNativeGl = resolveNativeGlSceneId(defaultScene.id) != null;
       _problems.syncActiveScene(
         _renderer,
-        spec: defaultScene,
-        tier: _tierProvider.effectiveTier,
+        spec: defaultUsesNativeGl ? null : defaultScene,
       );
-      unawaited(
-        _prepareSceneWhenReady(
-          defaultScene,
-          tier: _tierProvider.effectiveTier,
-        ),
-      );
+      if (!defaultUsesNativeGl && defaultScene.isCpuSurface) {
+        unawaited(_renderer.prepareScene(defaultScene));
+      }
       final request = StartVisualizerRequest(fps: _engineTickFps);
       if (widget.debugSendSignal != null) {
         widget.debugSendSignal!(request);
       } else {
         request.sendSignalToRust();
       }
-      if (!_ticker.isActive && !_disposed) {
+      if (_preparedSceneId != null &&
+          !_isUsingNativeGl &&
+          _visible != false &&
+          !_ticker.isActive &&
+          !_disposed) {
         unawaited(_ticker.start());
       }
     } catch (e) {
       error$('Failed to start the visualizer: $e');
       _problems.setEngineError(e.toString());
     }
-  }
-
-  /// On Windows, avoids calling [ShaderGraphRenderer.prepareScene] on the main
-  /// Raster thread while the target scene's shaders are not yet cached in
-  /// `dxbc_cache`. Instead, prioritizes those shaders in the background worker
-  /// queue and holds [VisualizerLoadingIndicator] until they complete.
-  /// Non-Windows platforms bypass this gate completely.
-  Future<void> _prepareSceneWhenReady(
-    SceneSpec spec, {
-    required VisualizerTier tier,
-  }) async {
-    if (!_useWindowsWarmupGate) {
-      _sceneGateGeneration += 1;
-      _gatedSceneId = null;
-      _sceneGateWaiting.value = false;
-      unawaited(_renderer.prepareScene(spec, tier: tier));
-      return;
-    }
-    if (_gatedSceneId == spec.id && _sceneGateWaiting.value) {
-      return;
-    }
-
-    final generation = ++_sceneGateGeneration;
-    final warmup = _warmupProcess;
-    final requiredAssets = VisualizerShaderWarmup.requiredAssetsForScene(
-      spec,
-      tier: tier,
-    );
-    final buildSignature =
-        widget.debugBuildSignature ?? executableBuildSignature();
-    final expectedSignature = VisualizerShaderWarmup.signatureFor(
-      buildSignature,
-      tier,
-    );
-
-    if (warmup.activeSignature == expectedSignature &&
-        warmup.areAssetsReady(requiredAssets)) {
-      _gatedSceneId = null;
-      _sceneGateWaiting.value = false;
-      unawaited(_renderer.prepareScene(spec, tier: tier));
-      return;
-    }
-
-    _gatedSceneId = spec.id;
-    _sceneGateWaiting.value = true;
-
-    final alreadyWarmedOnDisk = widget.debugAreSceneAssetsWarmed != null
-        ? await widget.debugAreSceneAssetsWarmed!(spec, tier)
-        : await VisualizerShaderWarmup.areAssetsWarmedFor(
-            assets: requiredAssets,
-            tier: tier,
-            buildSignature: buildSignature,
-          );
-    if (_disposed || generation != _sceneGateGeneration) return;
-    if (alreadyWarmedOnDisk) {
-      _gatedSceneId = null;
-      _sceneGateWaiting.value = false;
-      unawaited(_renderer.prepareScene(spec, tier: tier));
-      return;
-    }
-
-    await warmup.start(
-      tier: tier,
-      disabledScenePaths: _scenes.disabledScenePaths,
-      buildSignature: buildSignature,
-    );
-    if (_disposed || generation != _sceneGateGeneration) return;
-
-    if (!warmup.areAssetsReady(requiredAssets)) {
-      warmup.prioritizeAssets(requiredAssets);
-      await warmup.waitForAssets(requiredAssets);
-    }
-    if (_disposed || generation != _sceneGateGeneration) return;
-
-    _gatedSceneId = null;
-    _sceneGateWaiting.value = false;
-    unawaited(_renderer.prepareScene(spec, tier: tier));
   }
 
   void _updateLabel(VisualizerStatusResponse status) {
@@ -712,9 +691,39 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     }
   }
 
+  void _handleNativeGlReady() {
+    if (_disposed) return;
+    _problems.clearShaderError();
+    _controller.stopWaiting();
+  }
+
+  void _handleNativeGlTextureIdChanged(int? id) {
+    if (_disposed || _controller.isDisposed) return;
+    _controller.nativeTextureId.value = id;
+  }
+
+  void _handleNativeGlFrameRendered() {
+    if (_disposed || !_isUsingNativeGl) return;
+    _stableFrameCount += 1;
+    if (!_sceneRendered && _stableFrameCount >= _stableNativeFrames) {
+      _sceneRendered = true;
+      final renderedPath = _preparedScenePath ?? _controller.scenePath.value;
+      if (renderedPath != null) {
+        _scenes.markSceneRendered(renderedPath);
+      }
+    }
+  }
+
+  void _handleNativeGlError(Object error) {
+    if (_disposed) return;
+    warn$('Native GL visualizer unavailable for $_preparedSceneId: $error');
+    _problems.setShaderError(error.toString());
+  }
+
   @override
   Widget build(BuildContext context) {
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
+    final refreshRate = screenRefreshRate(context);
     final tier = context.watch<VisualizerTierProvider>().effectiveTier;
     _syncAccent(FluentTheme.of(context).accentColor);
 
@@ -733,25 +742,60 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           }
         }
 
-        return _buildOutput();
+        return _buildOutput(tier, refreshRate);
       },
     );
   }
 
-  Widget _buildOutput() {
+  Widget _buildOutput(VisualizerTier tier, double refreshRate) {
     if (_latestFrame?.isCoverWall == true) {
       return const SizedBox.expand();
+    }
+    final nativeScene = resolveNativeGlSceneId(_preparedSceneId);
+    if (nativeScene != null) {
+      final profile = TierProfile.forTier(tier);
+      final spec = SceneRegistry.byName(nativeScene);
+      final renderSize = _resolveNativeRenderSize(
+        spec,
+        _viewportSize,
+        _pixelRatio,
+        profile,
+      );
+      return ColoredBox(
+        key: const ValueKey('visualizer_native_gl'),
+        color: Colors.black,
+        child: RuneGlTextureView(
+          sceneId: nativeScene,
+          active: _visible != false,
+          targetWidth: renderSize?.$1,
+          targetHeight: renderSize?.$2,
+          filterQuality: spec.pixelArt ? FilterQuality.none : FilterQuality.low,
+          shouldRenderFrame: profile.targetFps < 60
+              ? (frameTime) =>
+                    TierFramePace.shared.due(frameTime, profile.targetFps)
+              : null,
+          sleepAfterTick: profile.tier.number <= 1
+              ? () => TierFramePace.shared.sleep(
+                  profile.targetFps,
+                  refreshRate,
+                )
+              : null,
+          onTextureReady: _handleNativeGlReady,
+          onTextureIdChanged: _handleNativeGlTextureIdChanged,
+          onFrameRendered: _handleNativeGlFrameRendered,
+          onError: _handleNativeGlError,
+        ),
+      );
     }
     return ListenableBuilder(
       listenable: Listenable.merge([
         _hasFrame,
-        _sceneGateWaiting,
         _controller.scenePath,
         _controller.problem,
       ]),
       builder: (context, _) {
         final showLoading =
-            (!_hasFrame.value || _sceneGateWaiting.value) &&
+            !_hasFrame.value &&
             _controller.scenePath.value != kCoverWallScenePath &&
             _controller.problem.value == null;
         final Widget content = _hasFrame.value
@@ -780,10 +824,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           fit: StackFit.expand,
           children: [
             content,
-            VisualizerLoadingOverlay(
-              visible: showLoading,
-              progress: widget.debugWarmupProgress ?? _warmupProcess.progress,
-            ),
+            VisualizerLoadingOverlay(visible: showLoading),
           ],
         );
       },
@@ -791,7 +832,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   }
 }
 
-/// Paints the active visualizer frame directly onto Flutter's [Canvas].
+/// Paints the active CPU-surface visualizer frame directly onto Flutter's
+/// [Canvas].
 class VisualizerCanvasPainter extends CustomPainter {
   VisualizerCanvasPainter({
     required this.controller,

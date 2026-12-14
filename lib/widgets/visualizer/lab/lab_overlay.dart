@@ -567,11 +567,13 @@ class LabScenePreview extends StatelessWidget {
           return ListenableBuilder(
             listenable: Listenable.merge([
               controller.previewImage,
+              controller.nativeTextureId,
               controller.frameTick,
               controller.textureAspect,
             ]),
             builder: (context, _) {
               final image = controller.previewImage.value;
+              final nativeTextureId = controller.nativeTextureId.value;
               final hasLiveFrame =
                   controller.livePainter != null &&
                   controller.frameTick.value > 0;
@@ -593,20 +595,30 @@ class LabScenePreview extends StatelessWidget {
                             ),
                           ),
                         )
-                      : (hasLiveFrame
+                      : (nativeTextureId != null
                             ? Center(
                                 child: AspectRatio(
                                   aspectRatio: shape,
-                                  child: CustomPaint(
-                                    painter: VisualizerCanvasPainter(
-                                      controller: controller,
-                                      preview: true,
-                                    ),
-                                    size: Size.infinite,
+                                  child: Texture(
+                                    textureId: nativeTextureId,
+                                    filterQuality: FilterQuality.low,
                                   ),
                                 ),
                               )
-                            : const SizedBox.expand()),
+                            : (hasLiveFrame
+                                  ? Center(
+                                      child: AspectRatio(
+                                        aspectRatio: shape,
+                                        child: CustomPaint(
+                                          painter: VisualizerCanvasPainter(
+                                            controller: controller,
+                                            preview: true,
+                                          ),
+                                          size: Size.infinite,
+                                        ),
+                                      ),
+                                    )
+                                  : const SizedBox.expand())),
                 ),
               );
             },

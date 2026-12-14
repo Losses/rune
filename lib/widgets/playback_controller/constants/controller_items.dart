@@ -179,7 +179,6 @@ List<ControllerEntry> controllerItems = [
         onPressed: notReady
             ? null
             : () {
-                Navigator.pop(context);
                 playPrevious();
               },
       );
@@ -273,7 +272,6 @@ List<ControllerEntry> controllerItems = [
         onPressed: notReady
             ? null
             : () {
-                Navigator.pop(context);
                 status.state == PlaybackState.playing
                     ? playPause()
                     : playPlay();
@@ -338,7 +336,6 @@ List<ControllerEntry> controllerItems = [
         onPressed: notReady
             ? null
             : () {
-                Navigator.pop(context);
                 playNext();
               },
       );
@@ -504,7 +501,6 @@ List<ControllerEntry> controllerItems = [
             ),
             leading: Icon(modeToIcon(x), color: color),
             onPressed: () {
-              Navigator.pop(context);
               playMode(x);
             },
           );
@@ -531,7 +527,6 @@ List<ControllerEntry> controllerItems = [
         leading: const Icon(Symbols.list_alt),
         text: entry.buildFlyoutLabel(S.of(context).playlist),
         onPressed: () {
-          Navigator.pop(context);
           showPlayQueueDialog(context);
         },
       );
@@ -570,7 +565,6 @@ List<ControllerEntry> controllerItems = [
         onPressed: remotePath
             ? null
             : () {
-                Navigator.pop(context);
                 showPlayOnDialog(context);
               },
       );
@@ -614,7 +608,6 @@ List<ControllerEntry> controllerItems = [
         leading: Icon(visualizer ? Symbols.graphic_eq : Symbols.photo),
         text: entry.buildFlyoutLabel(_coverWallTitle(context, listen: false)),
         onPressed: () {
-          Navigator.pop(context);
           showCoverArtWall();
         },
       );
@@ -643,7 +636,6 @@ List<ControllerEntry> controllerItems = [
         leading: const Icon(Symbols.lyrics),
         text: entry.buildFlyoutLabel(S.of(context).lyrics),
         onPressed: () {
-          Navigator.pop(context);
           showLyrics();
         },
       );
@@ -684,7 +676,6 @@ List<ControllerEntry> controllerItems = [
             : const Icon(Symbols.fullscreen),
         text: entry.buildFlyoutLabel(S.of(context).fullscreen),
         onPressed: () {
-          Navigator.pop(context);
           fullScreen.setFullScreen(!fullScreen.isFullScreen);
         },
       );
@@ -716,7 +707,6 @@ List<ControllerEntry> controllerItems = [
         leading: const Icon(Symbols.science),
         text: entry.buildFlyoutLabel(S.of(context).visualizerLab),
         onPressed: () {
-          Navigator.pop(context);
           toggleVisualizerLab(context);
         },
       );

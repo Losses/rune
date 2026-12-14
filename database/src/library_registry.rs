@@ -1594,11 +1594,9 @@ pub async fn resolve_library_with_db_root(
                     }
                     None => {
                         let path = redirected_db_dir(db_root, key).join(MAIN_DATABASE_FILE);
-                        ensure!(
-                            !path.try_exists()?,
-                            "Redirected catalog at {} has no recorded authority",
-                            path.display()
-                        );
+                        if path.try_exists()? {
+                            return Err(crate::error::OrphanedRedirectCatalog { path }.into());
+                        }
                         Uuid::new_v4()
                     }
                 },

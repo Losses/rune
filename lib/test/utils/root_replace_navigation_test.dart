@@ -5,6 +5,7 @@ import '../../config/navigation.dart';
 import '../../main.dart' show cafeMode, rootNavigatorKey;
 import '../../providers/router_path.dart';
 import '../../utils/navigation/utils/escape_from_cover_art_wall.dart';
+import '../../utils/navigation/utils/escape_from_lyrics.dart';
 import '../../utils/navigation/utils/navigation_backward.dart';
 import '../../utils/router/history.dart';
 import '../../utils/router/navigation.dart';
@@ -106,6 +107,28 @@ void main() {
       expect(navigationBackward(), isTrue);
       await tester.pumpAndSettle();
 
+      expect($router.path, '/library');
+      expect(find.text('route:/library'), findsOneWidget);
+
+      // Shallow-stack /lyrics must also fall back to /library instead of '/'.
+      $$replace('/');
+      await tester.pumpAndSettle();
+      $$replace('/lyrics');
+      await tester.pumpAndSettle();
+      expect($router.path, '/lyrics');
+
+      expect(escapeFromLyrics(), isTrue);
+      await tester.pumpAndSettle();
+      expect($router.path, '/library');
+
+      $$replace('/');
+      await tester.pumpAndSettle();
+      $$replace('/lyrics');
+      await tester.pumpAndSettle();
+      expect($router.path, '/lyrics');
+
+      expect(navigationBackward(), isTrue);
+      await tester.pumpAndSettle();
       expect($router.path, '/library');
       expect(find.text('route:/library'), findsOneWidget);
     },

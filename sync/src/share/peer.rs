@@ -1,5 +1,5 @@
 //! Pull-only SyncPeer adapter for one immutable share device prefix.
-use super::snapshot::{RangeWork, SnapshotBinding};
+use super::snapshot::{CacheBudgetTracker, RangeWork, SnapshotBinding};
 use super::{
     BaseManifest, DevicePrefix, FormatError, Head, ObjectStore, Segment, SegmentRef, StoreError,
     decode_head, decode_library, decode_segment, head_key, library_key, segment_key,
@@ -32,6 +32,7 @@ pub struct SharePeer<M: SyncModel> {
     pub(super) prefix: String,
     pub(super) selected_base: Option<SelectedBase<M>>,
     pub(super) cache_dir: PathBuf,
+    pub(super) cache_tracker: Arc<Mutex<CacheBudgetTracker>>,
     pub(super) snapshots: Mutex<BTreeMap<Uuid, SnapshotBinding<M>>>,
     /// Summaries and splits in progress, keyed by the operation of their work cursor.
     pub(super) works: Mutex<BTreeMap<Uuid, RangeWork<M>>>,
@@ -69,6 +70,7 @@ impl<M: SyncModel> SharePeer<M> {
             prefix,
             selected_base: None,
             cache_dir: cache_dir.into(),
+            cache_tracker: Arc::new(Mutex::new(CacheBudgetTracker::default())),
             snapshots: Mutex::new(BTreeMap::new()),
             works: Mutex::new(BTreeMap::new()),
             marker: marker::PhantomData,

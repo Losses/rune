@@ -60,7 +60,7 @@ class SceneUniforms {
 
   /// Set a block written by [write], [block], on [shader], whose standard
   /// uniforms come first. The renderer binds the block that went with the
-  /// state texture it binds (`StatePacker.uniforms`).
+  /// CPU surface image it binds.
   static void bind(ui.FragmentShader shader, Float32List block) {
     for (var i = 0; i < block.length; i++) {
       shader.setFloat(kSceneFrameUniformOffset + i, block[i]);

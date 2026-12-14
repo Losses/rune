@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use futures::future::join_all;
+use futures::stream::{self, StreamExt};
 use log::warn;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
@@ -171,21 +171,26 @@ pub async fn get_cover_art(host: &str, config: Arc<ClientConfig>, file_id: i64) 
     Ok(body)
 }
 
+const MAX_CONCURRENT_ONLINE_REQUESTS: usize = 8;
+
 pub struct OnlineFileProcessor;
 
-async fn get_summary_for_online_in_library_file(
-    item: &PlayingItem,
-    host: &str,
-    file_id: i32,
-) -> Result<PlayingItemMetadataSummary> {
+async fn build_online_client_config() -> Result<Arc<ClientConfig>> {
     let config_path = get_config_dir()?;
     let cert_validator = Arc::new(
         CertValidator::new(config_path)
             .await
             .with_context(|| "Failed to create the cert validator")?,
     );
-    let client_config = Arc::new(cert_validator.into_client_config());
+    Ok(Arc::new(cert_validator.into_client_config()))
+}
 
+async fn get_summary_for_online_in_library_file(
+    item: &PlayingItem,
+    host: &str,
+    client_config: Arc<ClientConfig>,
+    file_id: i32,
+) -> Result<PlayingItemMetadataSummary> {
     let metadata = get_media_metadata(host, client_config, file_id as i64).await?;
     Ok(PlayingItemMetadataSummary {
         item: item.clone(),
@@ -262,27 +267,51 @@ impl PlayingFileMetadataProvider for OnlineFileProcessor {
         _main_db: &DatabaseConnection,
         items: &[PlayingItem],
     ) -> Result<Vec<PlayingItemMetadataSummary>> {
-        let futures = items.iter().filter_map(|item| {
-            if let PlayingItem::Online(url, online_file_opt) = item {
-                Some(async move {
+        let online_items: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                PlayingItem::Online(url, online_file_opt) => {
+                    Some((item.clone(), url.clone(), online_file_opt.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        if online_items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let client_config = if online_items
+            .iter()
+            .any(|(_, _, online_file_opt)| online_file_opt.is_some())
+        {
+            Some(build_online_client_config().await?)
+        } else {
+            None
+        };
+
+        let results: Vec<_> = stream::iter(online_items)
+            .map(|(item, url, online_file_opt)| {
+                let client_config = client_config.clone();
+                async move {
                     let result = if let Some(online_file) = online_file_opt {
+                        let config = client_config
+                            .expect("client_config initialized when online library files exist");
                         get_summary_for_online_in_library_file(
-                            item,
+                            &item,
                             &online_file.host,
+                            config,
                             online_file.id,
                         )
                         .await
                     } else {
-                        get_summary_for_online_file(item, url).await
+                        get_summary_for_online_file(&item, &url).await
                     };
-                    (item.clone(), result)
-                })
-            } else {
-                None
-            }
-        });
-
-        let results = join_all(futures).await;
+                    (item, result)
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_ONLINE_REQUESTS)
+            .collect()
+            .await;
         let mut summaries = Vec::new();
         for (item, result) in results {
             match result {
@@ -302,32 +331,37 @@ impl PlayingFileMetadataProvider for OnlineFileProcessor {
         items: &[PlayingItem],
     ) -> Result<HashMap<PlayingItem, String>> {
         // Looking up a library track must not fail because online covers need a config directory.
-        if !items
+        let online_items: Vec<_> = items
             .iter()
-            .any(|item| matches!(item, PlayingItem::Online(..)))
-        {
+            .filter_map(|item| match item {
+                PlayingItem::Online(url, online_file_opt) => {
+                    Some((item.clone(), url.clone(), online_file_opt.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        if online_items.is_empty() {
             return Ok(HashMap::new());
         }
 
-        let config_path = get_config_dir()?;
-        let cert_validator = Arc::new(
-            CertValidator::new(config_path)
-                .await
-                .with_context(|| "Failed to create the cert validator")?,
-        );
-        let client_config = Arc::new(cert_validator.into_client_config());
+        let client_config = if online_items
+            .iter()
+            .any(|(_, _, online_file_opt)| online_file_opt.is_some())
+        {
+            Some(build_online_client_config().await?)
+        } else {
+            None
+        };
 
-        let futures = items.iter().filter_map(|item| {
-            if let PlayingItem::Online(url, online_file_opt) = item {
+        let results: Vec<_> = stream::iter(online_items)
+            .map(|(item_clone, url_clone, online_file_opt_clone)| {
                 let lib_path = lib_path.to_path_buf();
-                let item_clone = item.clone();
-                let url_clone = url.clone();
-                let online_file_opt_clone = online_file_opt.clone();
-
-                let client_config = Arc::clone(&client_config);
-                Some(async move {
+                let client_config = client_config.clone();
+                async move {
                     let cover_art_data = if let Some(online_file) = online_file_opt_clone {
-                        get_cover_art(&online_file.host, client_config, online_file.id as i64)
+                        let config = client_config
+                            .expect("client_config initialized when online library files exist");
+                        get_cover_art(&online_file.host, config, online_file.id as i64)
                             .await
                             .map(|bytes| bytes.to_vec())
                     } else {
@@ -354,13 +388,11 @@ impl PlayingFileMetadataProvider for OnlineFileProcessor {
                             e
                         )),
                     }
-                })
-            } else {
-                None
-            }
-        });
-
-        let results = join_all(futures).await;
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_ONLINE_REQUESTS)
+            .collect()
+            .await;
         let mut cover_art_map = HashMap::new();
         for result in results {
             match result {

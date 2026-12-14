@@ -241,13 +241,8 @@ class NavigationBarState extends State<NavigationBar> {
     final currentPath = $router.path;
     if (route.path == currentPath) return;
 
-    final isZune = _snapshot?.isZune ?? false;
-
-    // A link the header made for the page shown, such as one to another
-    // section of an artist, opens as it says. A link to a page of the
-    // navigation replaces this page with it.
     final onTap = route.onTap;
-    if (onTap != null && navigationQuery.getItem(route.path, isZune) == null) {
+    if (onTap != null) {
       onTap(context);
       return;
     }

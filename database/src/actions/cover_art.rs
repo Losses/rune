@@ -373,6 +373,7 @@ where
     let mut cursor = 0;
     let mut processed = 0;
     let mut last_progress_at: Option<std::time::Instant> = None;
+    let external_cache = Arc::new(cover_art::ExternalCoverCache::new());
     progress(0, total);
     loop {
         let rows = media_files::Entity::find()
@@ -390,6 +391,7 @@ where
             let fs = fsio.clone();
             let root = root.to_path_buf();
             let token = cancel.clone();
+            let external_cache = Arc::clone(&external_cache);
             async move {
                 if token.as_ref().is_some_and(|c| c.is_cancelled()) {
                     return Ok((file, None));
@@ -402,19 +404,21 @@ where
                 let inspected = task::spawn_blocking(move || {
                     if let Some(expected) = &expected {
                         run_with_verified_content(&fs, &path, expected, || {
-                            Ok(cover_art::extract_cover_art_binary_checked(
+                            Ok(cover_art::extract_cover_art_binary_checked_with_cache(
                                 &fs,
                                 Some(&root),
                                 &path,
+                                &external_cache,
                             ))
                         })
                         .ok()
                         .flatten()
                     } else {
-                        Some(cover_art::extract_cover_art_binary_checked(
+                        Some(cover_art::extract_cover_art_binary_checked_with_cache(
                             &fs,
                             Some(&root),
                             &path,
+                            &external_cache,
                         ))
                     }
                 })

@@ -451,4 +451,66 @@ mod tests {
         assert_eq!(document.url, document_url("root"));
         assert!(document.is_dir);
     }
+
+    #[test]
+    fn create_failure_preserves_specific_saf_diagnostic() {
+        struct FailingCreateSource {
+            inner: FakeSource,
+        }
+
+        impl SafSource for FailingCreateSource {
+            fn list(&mut self, url: &str, target: SafQuery) -> Result<Vec<SafRow>, FileIoError> {
+                self.inner.list(url, target)
+            }
+
+            fn document_uri(
+                &mut self,
+                url: &str,
+                document_id: &str,
+            ) -> Result<String, FileIoError> {
+                self.inner.document_uri(url, document_id)
+            }
+
+            fn create_file(
+                &mut self,
+                _parent_url: &str,
+                _name: &str,
+            ) -> Result<SafDocument, FileIoError> {
+                Err(FileIoError::Saf(
+                    "create document: SecurityException".into(),
+                ))
+            }
+
+            fn create_directory(
+                &mut self,
+                _parent_url: &str,
+                _name: &str,
+            ) -> Result<SafDocument, FileIoError> {
+                Err(FileIoError::Saf(
+                    "create directory: IllegalArgumentException".into(),
+                ))
+            }
+        }
+
+        let mut source = FailingCreateSource {
+            inner: FakeSource::library(0),
+        };
+        let mut resolver = SafResolver::new(&mut source, ROOT_URI);
+
+        let dir_err = resolver
+            .resolve(Path::new("fresh/new.db"), true)
+            .unwrap_err();
+        assert!(
+            matches!(dir_err, FileIoError::Saf(ref msg) if msg == "create directory: IllegalArgumentException"),
+            "unexpected directory error: {dir_err:?}"
+        );
+
+        let file_err = resolver
+            .resolve(Path::new(".rune/.0.db"), true)
+            .unwrap_err();
+        assert!(
+            matches!(file_err, FileIoError::Saf(ref msg) if msg == "create document: SecurityException"),
+            "unexpected file error: {file_err:?}"
+        );
+    }
 }

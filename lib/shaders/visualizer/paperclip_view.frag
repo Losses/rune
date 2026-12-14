@@ -125,7 +125,8 @@ struct Hit {
 void dancerHit(vec3 roWorld, vec3 rd, int g, vec3 at, inout Hit hit, bool detail) {
   vec3 ro = roWorld - at;
   vec4 bound = stateBound(g);
-  if (sphereHit(ro, rd, bound.xyz, bound.w) < 0.0 && length(ro - bound.xyz) > bound.w) {
+  vec3 boundDelta = ro - bound.xyz;
+  if (sphereHit(ro, rd, bound.xyz, bound.w) < 0.0 && dot(boundDelta, boundDelta) > bound.w * bound.w) {
     return;
   }
   // Carry only the closest distance and its segment index through the wire
@@ -465,6 +466,26 @@ vec3 shadeFloor(
   return mix(bg, col, exp(-max(t - 4.0, 0.0) * fadeParam));
 }
 
+float bayer4x4(int ix, int iy) {
+  int idx = iy * 4 + ix;
+  if (idx == 0) return 0.0;
+  if (idx == 1) return 8.0;
+  if (idx == 2) return 2.0;
+  if (idx == 3) return 10.0;
+  if (idx == 4) return 12.0;
+  if (idx == 5) return 4.0;
+  if (idx == 6) return 14.0;
+  if (idx == 7) return 6.0;
+  if (idx == 8) return 3.0;
+  if (idx == 9) return 11.0;
+  if (idx == 10) return 1.0;
+  if (idx == 11) return 9.0;
+  if (idx == 12) return 15.0;
+  if (idx == 13) return 7.0;
+  if (idx == 14) return 13.0;
+  return 5.0;
+}
+
 void main() {
   vec2 invSize = 1.0 / max(uSize, vec2(1.0));
   vec2 uv = FlutterFragCoord().xy * invSize;
@@ -479,6 +500,8 @@ void main() {
   vec3 bgRgb = vec3(rvReadParam(23.0), rvReadParam(24.0), rvReadParam(25.0));
   float shadowParam = rvReadParam(26.0);
   float fadeParam = rvReadParam(27.0);
+  float levelsParam = rvReadParam(28.0);
+  float exposureParam = rvReadParam(29.0);
 
   float quality = rvReadCore(24.0);
   float songTime = uTimeInfo.z;
@@ -517,5 +540,14 @@ void main() {
     }
   }
 
-  fragColor = rvEncodeHdr(c + keepUniforms);
+  // Inline pixel-art exposure, sRGB conversion, and 4x4 Bayer ordered dithering.
+  vec2 cell = floor(FlutterFragCoord().xy);
+  int ix = int(floor(mod(cell.x + 0.1, 4.0)));
+  int iy = int(floor(mod(cell.y + 0.1, 4.0)));
+  float threshold = (bayer4x4(ix, iy) + 0.5) / 16.0;
+  float qSteps = max(levelsParam - 1.0, 1.0);
+  vec3 srgb = rv_linear_to_srgb(sat3(c * exp2(exposureParam)));
+  vec3 q = floor(srgb * qSteps + threshold) / qSteps;
+
+  fragColor = vec4(sat3(q + keepUniforms), 1.0);
 }

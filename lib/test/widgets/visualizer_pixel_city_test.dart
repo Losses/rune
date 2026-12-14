@@ -4,9 +4,9 @@ import 'dart:ui' as ui;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/providers/visualizer_tier.dart';
+import 'package:rune/widgets/visualizer/engine/pixel_surface_renderer.dart';
 import 'package:rune/widgets/visualizer/engine/scene_spec.dart';
 import 'package:rune/widgets/visualizer/engine/scenes/scene_registry.dart';
-import 'package:rune/widgets/visualizer/engine/shader_graph_renderer.dart';
 import 'package:rune/widgets/visualizer/engine/tier_frame_pace.dart';
 import 'package:rune/widgets/visualizer/visualizer_render_size.dart';
 
@@ -95,16 +95,14 @@ Future<Uint8List> _render(
   List<double> state,
   ui.Size viewSize,
 ) async {
-  final renderer = ShaderGraphRenderer(
+  final renderer = PixelSurfaceRenderer(
     onFrameReady: (_) {},
     onPerfStats: (_) {},
     pace: TierFramePace(),
   );
   addTearDown(renderer.dispose);
 
-  await renderer.prepareScene(SceneRegistry.cityCraft, tier: tier);
-  // Allow async 1x1 warm draw to finish.
-  await Future<void>.delayed(const Duration(milliseconds: 50));
+  await renderer.prepareScene(SceneRegistry.cityCraft);
 
   final profile = TierProfile.forTier(tier);
   final rgba = _artSurface();
@@ -124,7 +122,7 @@ Future<Uint8List> _render(
   final w = viewSize.width.toInt();
   final h = viewSize.height.toInt();
   final recorder = ui.PictureRecorder();
-  renderer.paintComposite(ui.Canvas(recorder), viewSize);
+  renderer.paint(ui.Canvas(recorder), viewSize);
   final picture = recorder.endRecording();
   final img = await picture.toImage(w, h);
   final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
@@ -172,14 +170,13 @@ Future<(Uint8List, int, int)> _renderPhysical({
   required int artW,
   required int artH,
 }) async {
-  final renderer = ShaderGraphRenderer(
+  final renderer = PixelSurfaceRenderer(
     onFrameReady: (_) {},
     onPerfStats: (_) {},
     pace: TierFramePace(),
   );
   addTearDown(renderer.dispose);
-  await renderer.prepareScene(SceneRegistry.cityCraft, tier: tier);
-  await Future<void>.delayed(const Duration(milliseconds: 50));
+  await renderer.prepareScene(SceneRegistry.cityCraft);
 
   final profile = TierProfile.forTier(tier);
   final surface = _artSurfaceOf(artW, artH);
@@ -198,10 +195,7 @@ Future<(Uint8List, int, int)> _renderPhysical({
 
   final (physW, physH) = visualizerPhysicalSize(logicalSize, dpr);
   final recorder = ui.PictureRecorder();
-  // Paint at the physical canvas: the app paints into a logical canvas that
-  // Flutter scales by dpr, whose net transform is physical/sceneOut — the same
-  // 1:1 mapping painting at the physical size gives here.
-  renderer.paintComposite(ui.Canvas(recorder), ui.Size(physW.toDouble(), physH.toDouble()));
+  renderer.paint(ui.Canvas(recorder), ui.Size(physW.toDouble(), physH.toDouble()));
   final picture = recorder.endRecording();
   final img = await picture.toImage(physW, physH);
   final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
@@ -232,41 +226,28 @@ Future<(Uint8List, int, int)> _renderPhysical({
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('City Craft draws the CPU surface in one pass on every tier', () {
+  test('City Craft uses the CPU surface backend at physical size', () {
     final spec = SceneRegistry.cityCraft;
     expect(spec.pixelArt, isTrue);
-    expect(spec.bypassToneMap, isTrue);
-    final pass = spec.passes.single;
-    expect(pass.inputs.whereType<PassInputState>(), isEmpty);
-    expect(pass.inputs.whereType<PassInputCpuSurface>().length, 1);
-    expect(pass.inputs.length, 1);
-    for (final tier in VisualizerTier.values) {
-      expect(
-        pass.shaderAssetForTier(tier),
-        'lib/shaders/visualizer/pixel_surface_post.frag',
-      );
-    }
+    expect(spec.backend, SceneBackend.cpuSurface);
+    expect(spec.isCpuSurface, isTrue);
+    expect(spec.isNativeGl, isFalse);
+    expect(spec.rendersAtPhysicalSize, isTrue);
+    expect(
+      kPixelSurfaceShaderAsset,
+      'lib/shaders/visualizer/pixel_surface_post.frag',
+    );
   });
 
-  // The pass reads only uHead and the CPU surface, so packing the state
-  // texture and decoding/uploading it every frame is pure waste. Count the
-  // packer's work: no frame packed, no state texture uploaded, one surface
-  // per frame, and the pass binds only the art surface.
-  test('City Craft packs and uploads no state texture', () async {
-    final renderer = ShaderGraphRenderer(
+  test('City Craft uploads one CPU surface per frame with no state texture', () async {
+    final renderer = PixelSurfaceRenderer(
       onFrameReady: (_) {},
       onPerfStats: (_) {},
       pace: TierFramePace(),
     );
     addTearDown(renderer.dispose);
     const tier = VisualizerTier.t3;
-    await renderer.prepareScene(SceneRegistry.cityCraft, tier: tier);
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-
-    final boundInputs = <String, List<ui.Image>>{};
-    renderer.debugOnPassInputs = (passId, inputs) {
-      boundInputs[passId] = inputs;
-    };
+    await renderer.prepareScene(SceneRegistry.cityCraft);
 
     final profile = TierProfile.forTier(tier);
     final rgba = _artSurface();
@@ -284,18 +265,12 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 30));
     }
 
-    final packer = renderer.debugStatePacker;
-    expect(packer.debugFramesWritten, 0, reason: 'state bytes were packed');
-    expect(packer.debugStateUploads, 0, reason: 'a state texture was uploaded');
-    expect(packer.debugSurfaceUploads, frames);
-    expect(packer.image, isNull);
-    expect(packer.surfaceImage, isNotNull);
-    expect(packer.uniforms, isNotNull);
-    final inputs = boundInputs['out'];
-    expect(inputs, isNotNull);
-    expect(inputs!.length, 1);
-    expect(inputs.single.width, _artW);
-    expect(inputs.single.height, _artH);
+    expect(renderer.debugSurfaceUploads, frames);
+    expect(renderer.debugSurfaceImage, isNotNull);
+    expect(renderer.debugSurfaceImage!.width, _artW);
+    expect(renderer.debugSurfaceImage!.height, _artH);
+    expect(renderer.debugUniforms, isNotNull);
+    expect(renderer.debugSceneId, SceneRegistry.cityCraft.id);
   });
 
   test(

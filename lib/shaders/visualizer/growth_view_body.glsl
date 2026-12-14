@@ -7,8 +7,10 @@ uniform sampler2D uSurfaceTone;
 
 vec3 haze(vec3 d, vec3 hazeUp, vec3 hazeDown, vec3 glowCol, vec3 sun) {
   float toward = max(dot(d, sun), 0.0);
+  float t2 = toward * toward;
+  float t4 = t2 * t2;
   vec3 base = mix(hazeDown, hazeUp, smoothstep(-0.6, 0.4, d.y));
-  return base + glowCol * (pow(toward, 4.0) * 0.7 + pow(toward, 40.0) * 0.9);
+  return base + glowCol * (t4 * 0.7 + pow(toward, 40.0) * 0.9);
 }
 
 struct Surface {
@@ -20,7 +22,7 @@ struct Surface {
 Surface plateSurface(vec3 p, vec3 d, Hit h, Plate pl) {
   float pSurface = rvReadParam(19.0);
   float pBevel = rvReadParam(20.0);
-  vec3 n = h.n;
+  vec3 n = grFaceNormal(h.face);
   vec3 an = abs(n);
   vec3 tu = vec3(0.0, 0.0, 1.0);
   vec3 tv = vec3(0.0, 1.0, 0.0);
@@ -32,8 +34,8 @@ Surface plateSurface(vec3 p, vec3 d, Hit h, Plate pl) {
   }
   vec2 uv = vec2(dot(p, tu), dot(p, tv)) / CELL.x + vec2(grHash3(pl.key + 21.1), grHash3(pl.key + 22.2));
   vec2 ruv = fract(uv);
-  vec3 texRgb = texture(uSurface, ruv).rgb;
-  float texTone = texture(uSurfaceTone, ruv).r;
+  vec3 texRgb = textureLod(uSurface, ruv, 0.0).rgb;
+  float texTone = textureLod(uSurfaceTone, ruv, 0.0).r;
   vec2 bump = (texRgb.xy * 2.0 - 1.0) * pSurface;
 
   float across = h.t * (grLens() * 0.9 / max(uSize.y, 1.0)) / max(abs(dot(n, d)), 0.15);
@@ -61,24 +63,11 @@ int sunSteps(float quality) {
   return (quality >= 1.0) ? 40 : ((quality >= 0.75) ? 26 : ((quality >= 0.5) ? 18 : ((quality >= 0.25) ? 12 : 8)));
 }
 
-vec3 shadePlate(
-  vec3 p,
-  vec3 d,
-  Hit h,
-  float top,
-  float topTo,
-  float topPrev,
-  float sinceBeat,
-  float rodVal,
-  float firstLayer,
-  int layerCount,
-  float quality,
-  float lit
-) {
+vec3 shadePlate(vec3 p, vec3 d, Hit h, float lit) {
   vec3 sun = grThemeV3(12);
-  int slot = grTableSlot(h.cell.y, firstLayer, layerCount);
+  int slot = grTableSlot(h.cell.y);
   float rMax = grTableGirth(slot, h.cell.y);
-  Plate pl = grPlate(h.cell, slot, rMax, topTo, topPrev, sinceBeat);
+  Plate pl = grPlate(h.cell, slot, rMax);
   Surface s = plateSurface(p, d, h, pl);
   vec3 n = s.n;
 
@@ -104,62 +93,64 @@ vec3 shadePlate(
 
   float rr = max(length(p.xz), 0.05);
   float toRod = max(dot(n, vec3(-p.x, 0.0, -p.z) / rr), 0.0);
-  vec3 rod = rodCol * rvReadParam(22.0) * (0.4 + 1.6 * rodVal) * toRod / (1.0 + 0.2 * rr * rr) * ((p.y < top + 3.0) ? 1.0 : 0.0);
+  vec3 rod = rodCol * rvReadParam(22.0) * (0.4 + 1.6 * grRod()) * toRod / (1.0 + 0.2 * rr * rr) * ((p.y < grTop() + 3.0) ? 1.0 : 0.0);
   float sheen = pow(max(dot(n, normalize(sun - d)), 0.0), 24.0) * 0.08 * lit * s.open;
   return albedo * (keyCol * key + sky + rod) + keyCol * sheen;
 }
 
-void main() {
+vec3 grViewDir() {
   vec2 invSize = 1.0 / max(uSize, vec2(1.0));
-  vec2 uv = FlutterFragCoord().xy * invSize;
-  vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
-  float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
-
-  vec3 o = grCamPos();
-  vec3 lookAt = grLook();
-  float roll = grRoll();
-  float lens = grLens();
-  float deep = grDeep();
-  float top = grTop();
-  float topTo = grTopTo();
-  float topPrev = grTopPrev();
-  float sinceBeat = grSinceBeat();
+  vec2 uv0 = FlutterFragCoord().xy * invSize;
+  vec2 pxP = vec2(uv0.x - 0.5, 0.5 - uv0.y) * vec2(uSize.x * invSize.y, 1.0);
+  vec3 f = normalize(grLook() - grCamPos());
   float azimuth = grAzimuth();
-  float rodVal = grRod();
-  float firstLayer = grFirstLayer();
-  int layerCount = grLayerCount();
-  float quality = rvReadCore(24.0);
-
-  vec3 f = normalize(lookAt - o);
   vec3 right = vec3(-sin(azimuth), 0.0, cos(azimuth));
   vec3 up = normalize(cross(f, right));
-  vec2 p2 = rv_rotate(pxP, roll) * lens * 0.9;
-  vec3 d = normalize(f + right * p2.x + up * p2.y);
+  vec2 p2 = rv_rotate(pxP, grRoll()) * grLens() * 0.9;
+  return normalize(f + right * p2.x + up * p2.y);
+}
 
+void main() {
   // Pass 0 traces the view ray; pass 1 traces the sun ray from the plate it
   // hit, when that face looks at the sun. One grTrace call site serves both,
-  // so the tower's traversal is inlined once.
-  vec3 sun = grThemeV3(12);
-  float pShadows = rvReadParam(21.0);
+  // so the tower's traversal is inlined once. Compute rayO/rayD/raySteps
+  // inside the loop so they are not held live across grTrace.
   float lit = 1.0;
   Hit h;
-  vec3 rayO = o;
-  vec3 rayD = d;
-  int raySteps = 90;
+  h.t = 1e9;
+  h.face = 2.0;
+  h.cell = vec3(0.0);
   for (int pass = 0; pass < 2; pass++) {
-    Hit th = grTrace(rayO, rayD, raySteps, top, topTo, topPrev, sinceBeat, firstLayer, layerCount);
+    vec3 rayO;
+    vec3 rayD;
+    int raySteps;
+    if (pass == 0) {
+      rayO = grCamPos();
+      rayD = grViewDir();
+      raySteps = 90;
+    } else {
+      vec3 hn = grFaceNormal(h.face);
+      rayO = grCamPos() + grViewDir() * h.t + hn * 0.02;
+      rayD = grThemeV3(12);
+      raySteps = sunSteps(rvReadCore(24.0));
+    }
+    Hit th = grTrace(rayO, rayD, raySteps);
     if (pass == 1) {
-      lit = 1.0 - pShadows * ((th.t < 1e8) ? 1.0 : 0.0);
+      lit = 1.0 - rvReadParam(21.0) * ((th.t < 1e8) ? 1.0 : 0.0);
       break;
     }
     h = th;
-    if (!(h.t < 1e8) || pShadows <= 0.0 || dot(h.n, sun) <= 0.0) {
+    if (!(h.t < 1e8) || rvReadParam(21.0) <= 0.0 || dot(grFaceNormal(h.face), grThemeV3(12)) <= 0.0) {
       break;
     }
-    rayO = o + d * h.t + h.n * 0.02;
-    rayD = sun;
-    raySteps = sunSteps(quality);
   }
+
+  // Defer uniform/post locals past the 2-pass trace so they stay out of GPRs.
+  vec3 o = grCamPos();
+  vec3 d = grViewDir();
+  float deep = grDeep();
+  float top = grTop();
+  float rodVal = grRod();
 
   // The haze after the traces, so its colour is not held through them.
   vec3 bg = haze(d, grThemeV3(0), grThemeV3(1), grThemeV3(2), grThemeV3(12));
@@ -168,7 +159,7 @@ void main() {
   float pFog = rvReadParam(25.0);
   if (h.t < 1e8) {
     vec3 p = o + d * h.t;
-    col = mix(shadePlate(p, d, h, top, topTo, topPrev, sinceBeat, rodVal, firstLayer, layerCount, quality, lit), bg, 1.0 - exp(-h.t * 0.007 * pFog));
+    col = mix(shadePlate(p, d, h, lit), bg, 1.0 - exp(-h.t * 0.007 * pFog));
     if (deep > 0.0) {
       col = mix(col, bg, smoothstep(0.55, 0.95, (top - p.y) / deep));
     }
@@ -192,6 +183,11 @@ void main() {
       depth = t;
     }
   }
+#ifdef RV_GROWTH_MRT
+  // Single-channel normalized log-depth in R for DoF, captured before dust.
+  float normD = max(sat((log(clamp(depth, 0.5, 1024.0)) - (-0.6931472)) / 7.6246190), 0.005);
+  fragDepth = vec4(normD, 0.0, 0.0, 1.0);
+#endif
   if (a > 1e-6) {
     float tc = max(-b / a, 0.0);
     float gap = length(o.xz + d.xz * tc);
@@ -219,5 +215,7 @@ void main() {
     }
   }
 
+  vec2 uv = FlutterFragCoord().xy / max(uSize, vec2(1.0));
+  float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
   fragColor = rvFinishScene(col + keepUniforms, uv);
 }

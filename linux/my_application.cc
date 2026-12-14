@@ -455,8 +455,9 @@ static void my_application_activate(GApplication* application) {
     gtk_window_set_title(window, "rune");
   }
 
-  // Initialize bitsdojo window and set initial frame
-  gtk_window_set_default_size(window, 0, 0);
+  // Initialize bitsdojo window with a sane default size matching the "normal"
+  // preset so Wayland/GTK never maps a degenerate 0x0 surface.
+  gtk_window_set_default_size(window, 1280, 720);
   gtk_widget_show(GTK_WIDGET(window));
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();

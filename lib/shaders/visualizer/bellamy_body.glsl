@@ -431,7 +431,9 @@ void main() {
         vec2 tile = vec2(lon * 4.5, lat * 3.8);
         vec2 tileUV = fract(tile);
         float hVal = bHash(floor(tile));
-        float sparkle = pow(0.5 + 0.5 * sin(tick * 0.075 + hVal * 18.0), 4.0);
+        float sp1 = 0.5 + 0.5 * sin(tick * 0.075 + hVal * 18.0);
+        float sp2 = sp1 * sp1;
+        float sparkle = sp2 * sp2;
         vec3 tint = 0.65 + 0.35 * cos(hVal * 6.28 + tick * 0.025 + vec3(0.0, 2.1, 4.2));
         ballCol = mix(vec3(0.74, 0.78, 0.86), tint, 0.42 + 0.38 * energy);
         ballCol += vec3(0.95) * sparkle * (0.45 + 0.45 * treble);

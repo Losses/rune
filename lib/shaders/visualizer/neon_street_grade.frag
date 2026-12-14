@@ -72,8 +72,8 @@ void main() {
   float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uAccent.x) * 0.0;
 
   vec3 c = (uTierInfo.x < 0.5)
-    ? rvDecodeHdr(texture(uStreet, uv))
-    : rvDecodeHdr(texture(uTrail, uv));
+    ? rvDecodeHdr(textureLod(uStreet, uv, 0.0))
+    : rvDecodeHdr(textureLod(uTrail, uv, 0.0));
   float l = rv_luma(c);
 
   int paletteP = int(floor(rvReadParam(42.0) + 0.5));

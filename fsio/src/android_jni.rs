@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use jni::objects::{JObject, JString, JThrowable};
 use jni::{errors::Error as JniError, AttachGuard, JNIEnv};
 
@@ -10,22 +12,32 @@ pub(super) enum Operation {
     RootQuery,
 }
 
-#[derive(Clone, Copy)]
+impl Operation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Item(name) => name,
+            Self::List => "list documents",
+            Self::RootQuery => "query root document",
+        }
+    }
+}
+
+#[derive(Clone)]
 enum Cause {
     AccessDenied,
     Missing,
     NoCursor,
-    Runtime(&'static str),
-    Other(&'static str),
+    Runtime(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 impl Cause {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &str {
         match self {
             Self::AccessDenied => "SecurityException",
             Self::Missing => "FileNotFoundException",
             Self::NoCursor => "provider returned no cursor",
-            Self::Runtime(name) | Self::Other(name) => name,
+            Self::Runtime(name) | Self::Other(name) => name.as_ref(),
         }
     }
 }
@@ -34,7 +46,7 @@ impl Operation {
     fn error(self, cause: Cause) -> FileIoError {
         let description = cause.name();
         if matches!(cause, Cause::Runtime(_)) {
-            return FileIoError::DocumentRuntime(description.into());
+            return FileIoError::DocumentRuntime(description.to_owned());
         }
         match self {
             Self::Item(name) => FileIoError::Saf(format!("{name}: {description}")),
@@ -58,28 +70,72 @@ fn runtime_error(_: JniError) -> FileIoError {
     FileIoError::DocumentRuntime("JNI call failed".into())
 }
 
-/// The provider controls its exceptions, including getMessage and toString. Only
-/// report known platform class names; a message can contain the full granted URI.
-fn exception_kind(env: &mut JNIEnv, exception: &JThrowable) -> jni::errors::Result<Cause> {
+/// Inspect a cleared Java exception to classify its platform class and log its
+/// message for diagnostics. Only the class name is surfaced in `FileIoError` so
+/// provider messages containing granted URIs do not escape into user-facing errors.
+fn exception_kind(
+    env: &mut JNIEnv,
+    operation: Operation,
+    exception: &JThrowable,
+) -> jni::errors::Result<Cause> {
     let class = env.get_object_class(exception)?;
-    let name = JString::from(
+    let name_obj = JString::from(
         env.call_method(class, "getName", "()Ljava/lang/String;", &[])?
             .l()?,
     );
-    let name = env.get_string(&name)?;
-    Ok(match name.to_bytes() {
-        b"java.lang.SecurityException" => Cause::AccessDenied,
-        b"java.io.FileNotFoundException" => Cause::Missing,
-        b"java.lang.IllegalStateException" => Cause::Other("IllegalStateException"),
-        b"java.io.IOException" => Cause::Other("IOException"),
-        b"android.app.AuthenticationRequiredException" => {
-            Cause::Other("AuthenticationRequiredException")
+    let full_name: String = env.get_string(&name_obj)?.into();
+
+    // Best-effort extraction of getMessage() for logcat diagnostics.
+    let message = match env
+        .call_method(exception, "getMessage", "()Ljava/lang/String;", &[])
+        .and_then(|v| v.l())
+    {
+        Ok(msg_obj) if !msg_obj.is_null() => {
+            let msg_str = JString::from(msg_obj);
+            env.get_string(&msg_str).ok().map(String::from)
         }
-        b"android.app.RecoverableSecurityException" => Cause::Other("RecoverableSecurityException"),
-        b"java.lang.OutOfMemoryError" => Cause::Runtime("OutOfMemoryError"),
-        b"java.lang.NoClassDefFoundError" => Cause::Runtime("NoClassDefFoundError"),
-        b"java.lang.NoSuchMethodError" => Cause::Runtime("NoSuchMethodError"),
-        _ => Cause::Other("Java exception"),
+        Ok(_) => None,
+        Err(_) => {
+            let _ = env.exception_clear();
+            None
+        }
+    };
+    match message.as_deref().filter(|m| !m.is_empty()) {
+        Some(msg) => log::error!(
+            "Android SAF JNI exception during {}: {}: {}",
+            operation.label(),
+            full_name,
+            msg
+        ),
+        None => log::error!(
+            "Android SAF JNI exception during {}: {}",
+            operation.label(),
+            full_name
+        ),
+    }
+
+    Ok(match full_name.as_str() {
+        "java.lang.SecurityException" => Cause::AccessDenied,
+        "java.io.FileNotFoundException" => Cause::Missing,
+        "java.lang.IllegalStateException" => Cause::Other(Cow::Borrowed("IllegalStateException")),
+        "java.io.IOException" => Cause::Other(Cow::Borrowed("IOException")),
+        "android.app.AuthenticationRequiredException" => {
+            Cause::Other(Cow::Borrowed("AuthenticationRequiredException"))
+        }
+        "android.app.RecoverableSecurityException" => {
+            Cause::Other(Cow::Borrowed("RecoverableSecurityException"))
+        }
+        "java.lang.OutOfMemoryError" => Cause::Runtime(Cow::Borrowed("OutOfMemoryError")),
+        "java.lang.NoClassDefFoundError" => Cause::Runtime(Cow::Borrowed("NoClassDefFoundError")),
+        "java.lang.NoSuchMethodError" => Cause::Runtime(Cow::Borrowed("NoSuchMethodError")),
+        _ => {
+            let simple = full_name.rsplit('.').next().unwrap_or(&full_name);
+            if simple.is_empty() {
+                Cause::Other(Cow::Borrowed("Java exception"))
+            } else {
+                Cause::Other(Cow::Owned(simple.to_owned()))
+            }
+        }
     })
 }
 
@@ -95,22 +151,33 @@ pub(super) fn checked_result<T>(
         let exception = env.exception_occurred();
         env.exception_clear().map_err(runtime_error)?;
         let exception = env.auto_local(exception.map_err(runtime_error)?);
-        let kind = env.with_local_frame(4, |env| exception_kind(env, &exception));
+        let kind = env.with_local_frame(8, |env| exception_kind(env, operation, &exception));
         if kind.is_err() {
             // Class inspection can itself throw, for example under memory pressure.
             env.exception_clear().map_err(runtime_error)?;
         }
-        return Err(
-            operation.error(kind.unwrap_or(Cause::Runtime("cannot inspect Java exception")))
-        );
+        return Err(operation.error(kind.unwrap_or(Cause::Runtime(Cow::Borrowed(
+            "cannot inspect Java exception",
+        )))));
     }
     result.map_err(|error| match error.downcast::<FileIoError>() {
         Ok(error) => error,
         Err(error) => match error.downcast_ref::<JniError>() {
-            Some(JniError::NullPtr(_) | JniError::JavaException) | None => {
-                operation.error(Cause::Other("document provider call failed"))
+            Some(JniError::NullPtr(msg)) => {
+                operation.error(Cause::Other(Cow::Owned(format!("null pointer ({msg})"))))
             }
-            Some(_) => FileIoError::DocumentRuntime("JNI call failed".into()),
+            Some(JniError::JavaException) => {
+                operation.error(Cause::Other(Cow::Borrowed("Java exception")))
+            }
+            Some(jni_err) => FileIoError::DocumentRuntime(format!("JNI call failed: {jni_err}")),
+            None => {
+                let detail = error.to_string();
+                if detail.is_empty() {
+                    operation.error(Cause::Other(Cow::Borrowed("document provider call failed")))
+                } else {
+                    operation.error(Cause::Other(Cow::Owned(detail)))
+                }
+            }
         },
     })
 }
