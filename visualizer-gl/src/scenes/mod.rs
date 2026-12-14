@@ -264,8 +264,16 @@ mod tests {
         );
 
         assert_eq!(
+            neon_street::arch_shader_for_tier(DeviceTier::T0),
+            "neon_street_arch_t0.frag"
+        );
+        assert_eq!(
+            neon_street::arch_shader_for_tier(DeviceTier::T1),
+            "neon_street_arch.frag"
+        );
+        assert_eq!(
             neon_street::street_shader_for_tier(DeviceTier::T0),
-            "neon_street_street_t0.frag"
+            "neon_street_props_t0.frag"
         );
         assert_eq!(
             neon_street::street_shader_for_tier(DeviceTier::T1),
@@ -278,6 +286,14 @@ mod tests {
         assert_eq!(
             neon_street::street_shader_for_tier(DeviceTier::T3),
             "neon_street_street.frag"
+        );
+        assert_eq!(
+            neon_street::ground_shader_for_tier(DeviceTier::T0),
+            "neon_street_ground_t0.frag"
+        );
+        assert_eq!(
+            neon_street::ground_shader_for_tier(DeviceTier::T1),
+            "neon_street_ground.frag"
         );
 
         assert_eq!(

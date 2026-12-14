@@ -145,8 +145,14 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street_ground.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_ground.frag"
         )),
+        "neon_street_ground_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_ground_t0.frag"
+        )),
         "neon_street_arch.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_arch.frag"
+        )),
+        "neon_street_arch_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_arch_t0.frag"
         )),
         "neon_street_street.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_street.frag"
@@ -154,8 +160,8 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street_street_lite.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_street_lite.frag"
         )),
-        "neon_street_street_t0.frag" => Some(include_str!(
-            "../../lib/shaders/visualizer/neon_street_street_t0.frag"
+        "neon_street_props_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_props_t0.frag"
         )),
         "neon_street_street_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_street_body.glsl"
@@ -814,10 +820,12 @@ mod tests {
         "growth_depth.frag",
         "growth_dof.frag",
         "neon_street_ground.frag",
+        "neon_street_ground_t0.frag",
         "neon_street_arch.frag",
+        "neon_street_arch_t0.frag",
         "neon_street_street.frag",
         "neon_street_street_lite.frag",
-        "neon_street_street_t0.frag",
+        "neon_street_props_t0.frag",
         "neon_street_compose.frag",
         "neon_street_grade.frag",
         "paperclip_view.frag",
@@ -961,8 +969,11 @@ mod tests {
         for dialect in [GlslDialect::Es300, GlslDialect::Core330] {
             for (shader, expected_macro) in [
                 ("neon_street_arch.frag", "#define NS_PASS_ARCH"),
+                ("neon_street_arch_t0.frag", "#define NS_PASS_ARCH"),
                 ("neon_street_street.frag", "#define NS_PASS_PROPS"),
                 ("neon_street_street_lite.frag", "#define NS_PASS_PROPS"),
+                ("neon_street_props_t0.frag", "#define NS_PASS_PROPS"),
+                ("neon_street_ground.frag", "#define NS_PASS_GROUND"),
             ] {
                 let out = preprocess_fragment_shader(&provider, shader, dialect)
                     .unwrap_or_else(|e| panic!("preprocess {shader} ({dialect:?}): {e}"));
@@ -979,18 +990,18 @@ mod tests {
                     "{shader} ({dialect:?}) missing MRT location 1 depth output"
                 );
             }
-            for shader in ["neon_street_ground.frag", "neon_street_street_t0.frag"] {
-                let out = preprocess_fragment_shader(&provider, shader, dialect)
-                    .unwrap_or_else(|e| panic!("preprocess {shader} ({dialect:?}): {e}"));
-                assert!(
-                    out.contains("layout(location = 0) out vec4 fragColor;"),
-                    "{shader} ({dialect:?}) missing location 0 output"
-                );
-                assert!(
-                    !out.contains("#define NS_PASS_ARCH") && !out.contains("#define NS_PASS_PROPS"),
-                    "{shader} ({dialect:?}) should not enable MRT depth output macros"
-                );
-            }
+            let out = preprocess_fragment_shader(&provider, "neon_street_ground_t0.frag", dialect)
+                .unwrap_or_else(|e| {
+                    panic!("preprocess neon_street_ground_t0.frag ({dialect:?}): {e}")
+                });
+            assert!(
+                out.contains("#define NS_PASS_GROUND") && out.contains("#define RV_T0"),
+                "neon_street_ground_t0.frag ({dialect:?}) missing expected T0 ground macros"
+            );
+            assert!(
+                out.contains("layout(location = 0) out vec4 fragColor;"),
+                "neon_street_ground_t0.frag ({dialect:?}) missing location 0 output"
+            );
         }
     }
 

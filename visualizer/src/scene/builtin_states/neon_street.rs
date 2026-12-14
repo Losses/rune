@@ -3,8 +3,8 @@
 use std::f32::consts::TAU;
 
 use crate::scene::rv::{
-    UpdateContext, V2, V3, V4, fract, mix, rv_float24, rv_linear_to_oklab, rv_oklab_to_linear,
-    rv_unit, v2, v3, v4,
+    UpdateContext, V2, V3, V4, fract, mix, mix3, rv_float24, rv_linear_to_oklab, rv_luma,
+    rv_oklab_to_linear, rv_unit, v2, v3, v4,
 };
 
 const HALF: f32 = 3.6;
@@ -13,13 +13,19 @@ const STOREY: f32 = 3.2;
 const BLOCK: f32 = 9.0;
 const ROAD: f32 = 2.9;
 const ROWS: usize = 28;
+const LIGHT_ROWS: usize = 48;
+const LIGHT_STRINGS: usize = 28;
 const DEG: f32 = 0.017_453_3;
 const SCROLL_EASE: f32 = 0.25;
 
 // Shop kinds
+const KONBINI: f32 = 0.0;
+const IZAKAYA: f32 = 1.0;
+const GAMES: f32 = 2.0;
 const BOUTIQUE: f32 = 3.0;
 const DRUGSTORE: f32 = 4.0;
 const CAFE: f32 = 5.0;
+const BAR: f32 = 6.0;
 const VENDING: f32 = 7.0;
 const SHUTTER: f32 = 8.0;
 
@@ -188,10 +194,15 @@ pub struct NeonStreetState {
     colour: f32,
     hero: V4,
     row0: f32,
+    m0_base: f32,
     row_sign: [V4; ROWS * 2],
     row_shop: [V4; ROWS * 2],
     row_front: [V4; ROWS * 2],
     row_people: [V4; ROWS * 6],
+    light_shop: [V4; LIGHT_ROWS * 2],
+    light_sign_col: [V4; LIGHT_ROWS * 2],
+    light_sign_geom: [V4; LIGHT_ROWS * 2],
+    light_string: [V4; LIGHT_STRINGS],
 }
 
 impl Default for NeonStreetState {
@@ -229,10 +240,15 @@ impl Default for NeonStreetState {
             colour: 0.0,
             hero: V4::default(),
             row0: 0.0,
+            m0_base: 0.0,
             row_sign: [V4::default(); ROWS * 2],
             row_shop: [V4::default(); ROWS * 2],
             row_front: [V4::default(); ROWS * 2],
             row_people: [V4::default(); ROWS * 6],
+            light_shop: [V4::default(); LIGHT_ROWS * 2],
+            light_sign_col: [V4::default(); LIGHT_ROWS * 2],
+            light_sign_geom: [V4::default(); LIGHT_ROWS * 2],
+            light_string: [V4::default(); LIGHT_STRINGS],
         }
     }
 }
@@ -336,6 +352,142 @@ fn height_of(i: i32, n: f32) -> f32 {
 #[inline]
 fn shop_kind(n: f32, s: f32) -> f32 {
     (h21(v2(n + 8.3, s + 8.3)) * 9.0).floor()
+}
+
+#[inline]
+fn palette(i: f32) -> V3 {
+    if i < 1.0 {
+        v3(1.0, 0.07, 0.05)
+    } else if i < 2.0 {
+        v3(1.0, 0.68, 0.08)
+    } else if i < 3.0 {
+        v3(1.0, 0.84, 0.6)
+    } else if i < 4.0 {
+        v3(0.84, 0.93, 1.0)
+    } else if i < 5.0 {
+        v3(1.0, 0.33, 0.06)
+    } else if i < 6.0 {
+        v3(0.1, 0.78, 0.3)
+    } else if i < 7.0 {
+        v3(0.12, 0.33, 1.0)
+    } else {
+        v3(1.0, 0.15, 0.42)
+    }
+}
+
+#[inline]
+fn neon(k: f32, district: f32, sign_sat: f32) -> V3 {
+    let r = fract(k);
+    let ring = if r < 0.3 {
+        0.0
+    } else if r < 0.46 {
+        1.0
+    } else if r < 0.62 {
+        2.0
+    } else if r < 0.72 {
+        3.0
+    } else if r < 0.82 {
+        4.0
+    } else if r < 0.9 {
+        5.0
+    } else if r < 0.97 {
+        6.0
+    } else {
+        7.0
+    };
+    let i = if fract(r * 7.31) < 0.3 {
+        if district < 0.25 {
+            0.0
+        } else if district < 0.5 {
+            1.0
+        } else if district < 0.75 {
+            2.0
+        } else {
+            4.0
+        }
+    } else {
+        ring
+    };
+    let c = palette(i);
+    mix3(V3::splat(rv_luma(c)), c, sign_sat)
+}
+
+#[inline]
+fn shop_colour(n: f32, s: f32, district: f32, sign_sat: f32) -> V3 {
+    if crossing(n) {
+        return V3::ZERO;
+    }
+    let id = v2(n, s);
+    let kind = shop_kind(n, s);
+    let nc = neon(h21(v2(id.0 + 5.5, id.1 + 5.5)), district, sign_sat);
+    if kind == KONBINI {
+        v3(0.85, 0.95, 1.0) * 1.1
+    } else if kind == IZAKAYA {
+        v3(1.0, 0.5, 0.2) * 0.8
+    } else if kind == GAMES {
+        mix3(nc, v3(1.0, 1.0, 1.0), 0.5) * 1.2
+    } else if kind == BOUTIQUE {
+        v3(1.0, 0.85, 0.7) * 0.3
+    } else if kind == DRUGSTORE {
+        v3(1.0, 0.95, 0.7) * 1.2
+    } else if kind == CAFE {
+        v3(1.0, 0.65, 0.35) * 0.55
+    } else if kind == BAR {
+        nc * 0.25
+    } else if kind == VENDING {
+        let pick = if h21(v2(id.0 + 2.2, id.1 + 2.2)) >= 0.5 {
+            1.0
+        } else {
+            0.0
+        };
+        mix3(v3(0.9, 0.95, 1.0), v3(1.0, 0.25, 0.2), pick) * 0.5
+    } else {
+        V3::ZERO
+    }
+}
+
+#[inline]
+fn sign_lit(id: V2, dark: f32, section: f32) -> f32 {
+    let h = h21(v2(id.0 * 3.71 + section * 1.37, id.1 * 3.71 + 2.9));
+    if h >= dark { 1.0 } else { 0.0 }
+}
+
+#[inline]
+fn sign_colour(n: f32, s: f32, district: f32, dark: f32, section: f32, sign_sat: f32) -> V3 {
+    let id = v2(n, s);
+    let strength = if h21(v2(id.0 + 6.1, id.1 + 6.1)) > 0.4 {
+        2.2
+    } else {
+        1.2
+    };
+    neon(h21(v2(id.0 + 4.7, id.1 + 4.7)), district, sign_sat)
+        * strength
+        * sign_lit(id, dark, section)
+}
+
+#[inline]
+fn string_z(m: f32) -> f32 {
+    m * 2.0 * UNIT + 2.1
+}
+
+#[inline]
+fn string_on(m: f32) -> bool {
+    let n = (string_z(m) / UNIT).floor();
+    !crossing(n) && lantern_block(n) && h21(v2(m, 31.7)) < 0.85
+}
+
+#[inline]
+fn string_y_base(m: f32) -> f32 {
+    5.2 + 0.9 * h21(v2(m, 2.3))
+}
+
+#[inline]
+fn lantern_colour(m: f32) -> V3 {
+    if h21(v2(m, 5.9)) < 0.35 {
+        v3(1.0, 0.82, 0.58) * 2.2
+    } else {
+        v3(1.0, 0.3, 0.15) * 2.4
+    }
 }
 
 #[inline]
@@ -701,6 +853,33 @@ impl NeonStreetState {
                 }
             }
         }
+
+        let sign_sat = p_at(ctx.params, P_SIGN_SATURATION);
+        let section = i_at(ctx.inputs, IN_SECTION);
+        let light_row0 = r0 - 2.0;
+        self.m0_base = (light_row0 * UNIT - 2.1).div_euclid(2.0 * UNIT);
+
+        for i in 0..LIGHT_ROWS {
+            let n = light_row0 + i as f32;
+            for k in 0..2usize {
+                let s = k as f32 * 2.0 - 1.0;
+                let idx = i * 2 + k;
+                let shop_col = shop_colour(n, s, self.district, sign_sat);
+                self.light_shop[idx] = shop_col.extend(wall_x(n, s));
+                let sign_col = sign_colour(n, s, self.district, self.dark, section, sign_sat);
+                self.light_sign_col[idx] = sign_col.extend(0.0);
+                self.light_sign_geom[idx] = self.sign_of(n, s, ctx.params);
+            }
+        }
+
+        for j in 0..LIGHT_STRINGS {
+            let m = self.m0_base + j as f32;
+            if string_on(m) {
+                self.light_string[j] = lantern_colour(m).extend(string_y_base(m));
+            } else {
+                self.light_string[j] = v4(0.0, 0.0, 0.0, -1.0);
+            }
+        }
     }
 
     pub fn update(&mut self, ctx: &mut UpdateContext) -> Vec<f32> {
@@ -840,13 +1019,13 @@ impl NeonStreetState {
     }
 
     fn to_state_vec(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity(1748);
+        let mut out = Vec::with_capacity(3012);
         // 0..24: scalars + hero
         out.extend_from_slice(&[self.pos.0, self.pos.1, self.pos.2, self.yaw]);
         out.extend_from_slice(&[self.pitch, self.roll, self.lens, self.view]);
         out.extend_from_slice(&[self.ring_time, self.ring_gap, self.sway, self.scroll]);
         out.extend_from_slice(&[self.clear, self.dark, self.changes, self.district]);
-        out.extend_from_slice(&[self.signal, self.colour, self.row0, 0.0]);
+        out.extend_from_slice(&[self.signal, self.colour, self.row0, self.m0_base]);
         out.extend_from_slice(&[self.hero.0, self.hero.1, self.hero.2, self.hero.3]);
         // 24..40: theme_ramp[4]
         for r in &self.theme_ramp {
@@ -879,7 +1058,23 @@ impl NeonStreetState {
             let c3 = (code >> 24) & 0xff;
             out.extend_from_slice(&[c0 as f32, c1 as f32, c2 as f32, c3 as f32]);
         }
-        debug_assert_eq!(out.len(), 1748);
+        // 1748..2132: light_shop[96] = [shopCol.rgb, wall_x]
+        for v in &self.light_shop {
+            out.extend_from_slice(&[v.0, v.1, v.2, v.3]);
+        }
+        // 2132..2516: light_sign_col[96] = [signCol.rgb, 0.0]
+        for v in &self.light_sign_col {
+            out.extend_from_slice(&[v.0, v.1, v.2, v.3]);
+        }
+        // 2516..2900: light_sign_geom[96] = [sg.xyzw]
+        for v in &self.light_sign_geom {
+            out.extend_from_slice(&[v.0, v.1, v.2, v.3]);
+        }
+        // 2900..3012: light_string[28] = [lanternCol.rgb, on ? y_base : -1.0]
+        for v in &self.light_string {
+            out.extend_from_slice(&[v.0, v.1, v.2, v.3]);
+        }
+        debug_assert_eq!(out.len(), 3012);
         out
     }
 }
@@ -927,7 +1122,7 @@ mod tests {
             );
             assert_eq!(
                 step.state.len(),
-                1748,
+                3012,
                 "unexpected neon-street state float count"
             );
             assert!(
@@ -950,6 +1145,24 @@ mod tests {
         assert!(rows.iter().any(|&v| v != v.round()), "rows hold fractions");
         for (i, &v) in rows.iter().enumerate() {
             assert_eq!(rv_float24(v), v, "state float {} is not Float24", 40 + i);
+        }
+
+        // Verify m0_base and the 4-float aligned light/sheen/string tables (1748..3012).
+        let row0 = last_state[18];
+        let expected_m0_base = ((row0 - 2.0) * super::UNIT - 2.1).div_euclid(2.0 * super::UNIT);
+        assert_eq!(last_state[19], expected_m0_base);
+        for chunk in last_state[1748..2132].chunks_exact(4) {
+            assert!(chunk[3] >= super::HALF, "wall_x must be >= HALF");
+        }
+        for chunk in last_state[2132..2516].chunks_exact(4) {
+            assert_eq!(chunk[3], 0.0, "light_sign_col padding must be 0.0");
+        }
+        for chunk in last_state[2900..3012].chunks_exact(4) {
+            assert!(
+                chunk[3] == -1.0 || chunk[3] >= 5.2,
+                "light_string w must be -1.0 or y_base >= 5.2, got {}",
+                chunk[3]
+            );
         }
     }
 }

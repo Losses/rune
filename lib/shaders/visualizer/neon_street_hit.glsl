@@ -2,7 +2,7 @@
 // Must be SkSL-safe (no uint, no bitwise ops, no round(), no dynamic array indexing).
 
 layout(location = 0) out vec4 fragColor;
-#if defined(NS_PASS_ARCH) || defined(NS_PASS_PROPS)
+#if defined(NS_PASS_ARCH) || defined(NS_PASS_PROPS) || (defined(NS_PASS_GROUND) && !defined(RV_T0))
 layout(location = 1) out vec4 fragDepth;
 #endif
 
@@ -57,6 +57,15 @@ float nsEncodeLogDepth(float depth) {
 }
 
 float nsLampPole(float s) { return s * (HALF - 0.4); }
+float nsPoleX(float s) { return s * (HALF - 0.3); }
+
+vec3 nsSafeInv(vec3 d) {
+  // Component-wise select instead of three scalar ternaries: same values, but
+  // the reciprocal is computed once for the vector and the guard folds into an
+  // OpSelect rather than three OpSelectionMerge blocks per inlined copy.
+  vec3 inv = 1.0 / d;
+  return mix(inv, vec3(1e6), vec3(lessThan(abs(d), vec3(1e-6))));
+}
 
 // ---- State accessors matching neon_street.rs ----
 
@@ -244,14 +253,6 @@ vec4 nsToriiOf(int i, float n) {
   return vec4(x, mix(z0 + 1.0, z1 - 1.0, nsH21(id + 73.7)), sz, hb);
 }
 
-vec3 nsSafeInv(vec3 d) {
-  // Component-wise select instead of three scalar ternaries: same values, but
-  // the reciprocal is computed once for the vector and the guard folds into an
-  // OpSelect rather than three OpSelectionMerge blocks per inlined copy.
-  vec3 inv = 1.0 / d;
-  return mix(inv, vec3(1e6), vec3(lessThan(abs(d), vec3(1e-6))));
-}
-
 vec2 nsBoxHit(vec3 o, vec3 inv, vec3 lo, vec3 hi) {
   vec3 t0 = (lo - o) * inv;
   vec3 t1 = (hi - o) * inv;
@@ -355,14 +356,13 @@ struct Hit {
 };
 
 #ifndef NS_PASS_PROPS
-Hit nsTrace(vec3 o, vec3 d, float steps, float tmax) {
+Hit nsTrace(vec3 o, vec3 d, vec3 inv, float steps, float tmax) {
   Hit hit;
   hit.t = tmax;
   hit.kind = 0.0;
   hit.i = 0;
   hit.n = 0.0;
   hit.part = 0.0;
-  vec3 inv = nsSafeInv(d);
   float invDx = inv.x;
   float invDz = inv.z;
   int i = nsColumn(o.x);
@@ -479,8 +479,8 @@ vec2 nsFrontZ(float b, float width, float s, float a0, float a1) {
 }
 
 #ifndef NS_PASS_ARCH
-float nsHitSign(vec3 o, vec3 d, float s, vec4 sg, float wall) {
-  float t = (sg.x - o.z) / d.z;
+float nsHitSign(vec3 o, vec3 d, float invDz, float s, vec4 sg, float wall) {
+  float t = (sg.x - o.z) * invDz;
   vec3 p = o + d * t;
   float a = (wall - 0.12) - s * p.x;
   if (sg.y > 0.0 && t > 0.0 && a > 0.0 && a < sg.y && p.y > sg.z && p.y < sg.w) {
@@ -493,7 +493,7 @@ float nsSignalPole(float s) { return s * (HALF - 0.35); }
 float nsSignalHead(float s) { return s * (HALF - 2.75); }
 float nsSignalSide(float n) { return (nsH21(vec2(n, 81.3)) < 0.5) ? -1.0 : 1.0; }
 
-vec2 nsSignalHit(vec3 o, vec3 d, vec3 inv, float zp, float s, float pix) {
+vec2 nsSignalHit(vec3 o, vec3 inv, float len, vec3 rd, float zp, float s, float pix) {
   float px = nsSignalPole(s);
   float hx = nsSignalHead(s);
   vec2 ends = vec2(px + s * 0.12, px - s * 3.2);
@@ -501,8 +501,6 @@ vec2 nsSignalHit(vec3 o, vec3 d, vec3 inv, float zp, float s, float pix) {
   if (!nsInBox(o, inv, vec3(min(ends.x, ends.y), 0.0, zp - 0.3), vec3(max(ends.x, ends.y), 5.85, zp + 0.2))) {
     return best;
   }
-  float len = length(d);
-  vec3 rd = d / len;
   float fp = 0.5 * pix * length(vec3(px, 3.0, zp) - o);
   float t = -1.0;
   // The post, the arm and the hood, through one nsCapsuleT call site.
@@ -550,16 +548,13 @@ vec2 nsSignalHit(vec3 o, vec3 d, vec3 inv, float zp, float s, float pix) {
   return best;
 }
 
-vec2 nsLampHit(vec3 o, vec3 d, float zp, float s, float pix) {
-  vec3 inv = nsSafeInv(d);
+vec2 nsLampHit(vec3 o, vec3 d, vec3 inv, float len, vec3 rd, float zp, float s, float pix) {
   float px = nsLampPole(s);
   vec2 ends = vec2(px + s * 0.2, px - s * 0.75);
   vec2 best = vec2(FAR, 0.0);
   if (!nsInBox(o, inv, vec3(min(ends.x, ends.y), 0.0, zp - 0.72), vec3(max(ends.x, ends.y), 4.92, zp + 0.72))) {
     return best;
   }
-  float len = length(d);
-  vec3 rd = d / len;
   float fp = 0.5 * pix * length(vec3(px, 3.0, zp) - o);
   vec3 crown = vec3(px, 4.72, zp);
   float t = nsCapsuleT(o, rd, vec3(px, 0.0, zp), crown, 0.075 + fp);
@@ -591,7 +586,7 @@ vec2 nsLampHit(vec3 o, vec3 d, float zp, float s, float pix) {
   if (g > 0.0 && g / len < best.x) {
     best = vec2(g / len, 1.0);
   }
-  float tf = (zp - o.z) / d.z;
+  float tf = (zp - o.z) * inv.z;
   vec3 q = o + d * tf;
   float a = s * (px - q.x);
   if (tf > 0.0 && tf < best.x && a > 0.07 && a < 0.53 && q.y > 2.6 && q.y < 3.9) {
@@ -611,8 +606,7 @@ float nsBikeBox(vec3 o, vec3 inv, vec3 b0, float s, vec3 lo, vec3 hi) {
   return (r.x > 0.0) ? r.x : -1.0;
 }
 
-vec2 nsMamachariHit(vec3 o, vec3 d, float n, float s, float pix) {
-  vec3 inv = nsSafeInv(d);
+vec2 nsMamachariHit(vec3 o, vec3 d, vec3 inv, float len, vec3 rd, float n, float s, float pix) {
   vec3 b0 = vec3(s * (nsWallX(n, s) - 0.55), 0.0, n * UNIT + 2.25);
   vec2 best = vec2(FAR, 0.0);
   vec3 lo = nsBikeAt(b0, s, vec3(-0.4, 0.0, -0.33));
@@ -620,8 +614,6 @@ vec2 nsMamachariHit(vec3 o, vec3 d, float n, float s, float pix) {
   if (!nsInBox(o, inv, min(lo, hi), max(lo, hi))) {
     return best;
   }
-  float len = length(d);
-  vec3 rd = d / len;
   float fp = 0.5 * pix * length(nsBikeAt(b0, s, vec3(0.5, 0.6, 0.0)) - o);
   vec3 rear = nsBikeAt(b0, s, vec3(0.0, 0.33, 0.0));
   vec3 crank = nsBikeAt(b0, s, vec3(0.45, 0.27, 0.0));
@@ -668,7 +660,7 @@ vec2 nsMamachariHit(vec3 o, vec3 d, float n, float s, float pix) {
   if (t > 0.0) best = vec2(t / len, 0.0);
   if (st > 0.0 && st / len < best.x) best = vec2(st / len, 2.0);
 
-  float tw = (b0.z - o.z) / d.z;
+  float tw = (b0.z - o.z) * inv.z;
   if (tw > 0.0 && tw < best.x) {
     vec3 q = o + d * tw;
     float u = s * (b0.x - q.x);
@@ -695,19 +687,17 @@ vec2 nsMamachariHit(vec3 o, vec3 d, float n, float s, float pix) {
   return best;
 }
 
-vec2 nsHeroHit(vec3 o, vec3 d, vec3 inv, float n, float pix, vec4 stHero) {
+vec2 nsHeroHit(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float n, float pix, vec4 stHero) {
   float s = stHero.z;
   float kind = stHero.x;
-  if (kind == HERO_BIKE) return nsMamachariHit(o, d, n, s, pix);
-  if (kind == HERO_SIGNAL) return nsSignalHit(o, d, inv, n * UNIT + 1.2, s, pix);
-  if (kind == HERO_LAMP) return nsLampHit(o, d, n * UNIT + 2.25, s, pix);
+  if (kind == HERO_BIKE) return nsMamachariHit(o, d, inv, len, dn, n, s, pix);
+  if (kind == HERO_SIGNAL) return nsSignalHit(o, inv, len, dn, n * UNIT + 1.2, s, pix);
+  if (kind == HERO_LAMP) return nsLampHit(o, d, inv, len, dn, n * UNIT + 2.25, s, pix);
   return vec2(FAR, 0.0);
 }
 
-float nsPoleX(float s) { return s * (HALF - 0.3); }
-
-float nsHitPole(vec3 o, vec3 d, float n, float s) {
-  float t = (n * UNIT + 0.35 - o.z) / d.z;
+float nsHitPole(vec3 o, vec3 d, float invDz, float n, float s) {
+  float t = (n * UNIT + 0.35 - o.z) * invDz;
   vec3 p = o + d * t;
   float x = p.x - nsPoleX(s);
   bool pole = abs(x) < 0.13 && p.y > 0.0 && p.y < 9.5;
@@ -735,9 +725,9 @@ float nsFigure(vec2 q, float height, float phase, float build) {
   return min(min(min(head, neck), min(coat, shoulders)), min(min(leg1, leg2), min(arm1, arm2)));
 }
 
-float nsHitPerson(vec3 o, vec3 d, float len, vec4 who, float m, float k, float pix) {
+float nsHitPerson(vec3 o, vec3 d, float invDz, float len, vec4 who, float m, float k, float pix) {
   if (who.z <= 0.0) return FAR;
-  float t = (who.y - o.z) / d.z;
+  float t = (who.y - o.z) * invDz;
   if (t <= 0.0) return FAR;
   vec3 p = o + d * t;
   vec2 q = vec2(p.x - who.x, p.y);
@@ -972,8 +962,8 @@ float nsBikeSd(vec2 q) {
   return f;
 }
 
-float nsBikeHit(vec3 o, vec3 d, float len, float n, float s, float k, float pix) {
-  float t = (nsBikeZ(n, k) - o.z) / d.z;
+float nsBikeHit(vec3 o, vec3 d, float invDz, float len, float n, float s, float k, float pix) {
+  float t = (nsBikeZ(n, k) - o.z) * invDz;
   if (t <= 0.0) return FAR;
   vec3 p = o + d * t;
   vec2 q = vec2(s * (s * (HALF - 0.32) - p.x), p.y);
@@ -982,14 +972,12 @@ float nsBikeHit(vec3 o, vec3 d, float len, float n, float s, float k, float pix)
   return FAR;
 }
 
-vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dither, float stRow0, float stSway, vec4 stHero, float quality, float songTime) {
+vec4 nsHitStreet(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float best, float steps, float pix, float dither, float stRow0, float stSway, vec4 stHero, float quality, float songTime) {
   vec4 r = vec4(best, 0.0, 0.0, 0.0);
   if (d.z < 1e-3) {
     return r;
   }
-  vec3 inv = nsSafeInv(d);
   float invDz = inv.z;
-  float len = length(d);
   float n0 = stRow0;
   float detail = rvReadParam(27.0) * mix(0.6, 1.0, quality);
   // T0/T1 leave out the small street props (banners, boards, bikes, shrines,
@@ -1018,7 +1006,7 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
     if (hi >= 1.0 && hi < float(ROWS) && hi < steps && n0 + floor(hi + 0.5) == hn) {
       float hta = (hn * UNIT - o.z) * invDz;
       if (hta <= r.x && !(hta >= clear.x && ((hn + 1.0) * UNIT - o.z) * invDz <= clear.y)) {
-        vec2 th = nsHeroHit(o, d, inv, hn, pix, stHero);
+        vec2 th = nsHeroHit(o, d, inv, len, dn, hn, pix, stHero);
         if (th.x < r.x) r = vec4(th.x, 19.0 + 0.01 * th.y, hn, stHero.z);
       }
     }
@@ -1056,13 +1044,13 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
       // Every probe below only ever replaces `r` when it is nearer, so one
       // branchless write per candidate replaces the compare-and-store.
       if (outD > 1.4 && hi.y > 3.2) {
-        float ts = nsHitSign(o, d, s, stRowSignAt(i, k), wall);
+        float ts = nsHitSign(o, d, invDz, s, stRowSignAt(i, k), wall);
         if (ts < r.x) r = vec4(ts, 4.0, n, s);
       }
       bool crossing = nsCrossing(n);
       if (crossing) {
         if (s == nsSignalSide(n) && lo.y < 5.85) {
-          vec2 tl = nsSignalHit(o, d, inv, n * UNIT + 0.25, s, pix);
+          vec2 tl = nsSignalHit(o, inv, len, dn, n * UNIT + 0.25, s, pix);
           if (tl.x < r.x) r = vec4(tl.x, 5.0 + 0.01 * tl.y, n, s);
         }
       } else if (outD > HALF - 1.0 && lo.y < 2.6 && hi.y > 2.3 && shop.z > 0.5) {
@@ -1087,7 +1075,7 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
           for (int bi = 0; bi < 4; bi++) {
             float b = float(bi);
             if (b >= bkCnt) break;
-            float tb = nsBikeHit(o, d, len, n, s, b, pix);
+            float tb = nsBikeHit(o, d, invDz, len, n, s, b, pix);
             if (tb < r.x) r = vec4(tb, 15.0, n + 0.2 * b, s);
           }
         } else if (what == 4.0 && lo.y < 1.6) {
@@ -1108,7 +1096,7 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
         if (tf.x < r.x) r = vec4(tf.x, 16.0 + 0.1 * tf.y, n, s);
       }
       if (outD > HALF - 1.2 && lo.y < 9.5 && shop.w > 0.5) {
-        float tp = nsHitPole(o, d, n, s);
+        float tp = nsHitPole(o, d, invDz, n, s);
         if (tp < r.x) r = vec4(tp, 9.0, n, s);
       }
     }
@@ -1128,7 +1116,7 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
           vec4 who = stRowPerson(i * 6 + k * 2 + j);
           if (who.z <= 0.0) continue;
           float m = floor((n * UNIT - pace * songTime) / UNIT) + float(j);
-          float tq = nsHitPerson(o, d, len, who, m, float(k), pix);
+          float tq = nsHitPerson(o, d, invDz, len, who, m, float(k), pix);
           if (tq < r.x) r = vec4(tq, 10.0, m, float(k));
         }
       }
@@ -1136,20 +1124,6 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
   }
   return r;
 }
-
-#ifndef NS_PASS_PROPS
-vec4 nsFind(vec3 o, vec3 d, float pix, float gridSteps, float streetSteps, float tmax, float dither, float stRow0, float stSway, vec4 stHero, float quality, float songTime) {
-  Hit hit = nsTrace(o, d, gridSteps, tmax);
-  vec4 things = nsHitStreet(o, d, hit.t, streetSteps, pix, dither, stRow0, stSway, stHero, quality, songTime);
-  if (things.y > 0.5) {
-    return things;
-  }
-  if (hit.kind > 0.5) {
-    return vec4(hit.t, 100.0 + 10.0 * hit.part + hit.kind, float(hit.i), hit.n);
-  }
-  return vec4(hit.t, 0.0, 0.0, 0.0);
-}
-#endif
 #endif // !NS_PASS_ARCH
 #endif // !NS_PASS_GROUND
 
