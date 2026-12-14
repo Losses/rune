@@ -30,6 +30,22 @@ from .schema import (
     load_sibling_adjacency,
     verify_disjoint_splits,
 )
+from .taxonomy import (
+    CONCENTRATION_MARGIN_DELTA,
+    HARD_MERGE_CENTERED_COS_THRESHOLD,
+    LEGACY_V1_TAG_ALIASES,
+    MIN_ACOUSTIC_GATE_N,
+    STOCK_MUSIC_NOISE_TAGS,
+    BucketStats,
+    EquivalenceTable,
+    centered_centroid_cosine,
+    evaluate_taxonomy_gates,
+    fit_zca_whitening,
+    raw_spherical_concentration,
+    validate_synonym_hierarchy,
+    validate_vocab_manifest,
+    whitened_centroid_cosine,
+)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DistillationConfig": (".distill", "DistillationConfig"),
@@ -78,6 +94,20 @@ __all__ = [
     "load_manifest",
     "load_sibling_adjacency",
     "verify_disjoint_splits",
+    "CONCENTRATION_MARGIN_DELTA",
+    "HARD_MERGE_CENTERED_COS_THRESHOLD",
+    "LEGACY_V1_TAG_ALIASES",
+    "MIN_ACOUSTIC_GATE_N",
+    "STOCK_MUSIC_NOISE_TAGS",
+    "BucketStats",
+    "EquivalenceTable",
+    "centered_centroid_cosine",
+    "evaluate_taxonomy_gates",
+    "fit_zca_whitening",
+    "raw_spherical_concentration",
+    "validate_synonym_hierarchy",
+    "validate_vocab_manifest",
+    "whitened_centroid_cosine",
     *_LAZY_EXPORTS.keys(),
 ]
 
