@@ -349,6 +349,12 @@ Future<int Function()> _pumpFrame(
     ),
   );
   await tester.pump();
+  // The startup-sound lookup awaits the settings init future, which was created
+  // in setUpAll's real-async zone; let that cross-zone hop resolve (mute falls
+  // back to the local clock) before the timed pumps below, so the timeline is
+  // not still waiting for audio when the first large step lands.
+  await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+  await tester.pump();
   return () => taps;
 }
 
