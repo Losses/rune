@@ -103,13 +103,7 @@ impl SubwayTimeline {
             let from = self.last_chart_t.max(now - 0.25);
             let to = now + 4.0;
             if to > from + 0.04 {
-                ch.events_in(f64::from(from), f64::from(to), &mut self.scratch);
-                let mut low_times = Vec::new();
-                for ev in &self.scratch {
-                    if ev.kind == ChartEventKind::Low && ev.time > self.last_chart_t {
-                        low_times.push(ev.time);
-                    }
-                }
+                ch.motion_events_in(f64::from(from).next_up(), f64::from(to), &mut self.scratch);
                 let eff_bpm = if (45.0..=220.0).contains(&bpm) {
                     bpm
                 } else {
@@ -118,16 +112,9 @@ impl SubwayTimeline {
                 // Gate mid-band onsets to a 2/4 backbeat cadence so dense vocal/guitar
                 // streams never cause nonstop ceiling-light strobing.
                 let snare_min_gap = (60.0 / eff_bpm).clamp(0.45, 0.75);
-                let mut added = Vec::with_capacity(self.scratch.len());
+                // Chart windows are ordered and disjoint. A quiet onset just before
+                // a downbeat must not displace it through the live debounce.
                 for ev in &self.scratch {
-                    if ev.time <= self.last_chart_t {
-                        continue;
-                    }
-                    if ev.kind == ChartEventKind::Beat
-                        && low_times.iter().any(|&lt| (lt - ev.time).abs() < 0.14)
-                    {
-                        continue;
-                    }
                     if ev.kind == ChartEventKind::Mid {
                         if ev.strength < 0.25 || (ev.time - self.last_chart_snare_t) < snare_min_gap
                         {
@@ -141,10 +128,7 @@ impl SubwayTimeline {
                         ChartEventKind::High => EV_HAT,
                         ChartEventKind::Accent => EV_ACCENT,
                     };
-                    added.push((ev.time, kind, ev.strength));
-                }
-                for (t, kind, s) in added {
-                    self.push_ordered(t, kind, s);
+                    self.events.push((ev.time, kind, ev.strength));
                 }
                 self.last_chart_t = to;
             }
@@ -1468,6 +1452,43 @@ impl FogState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_low_onset_at_the_end_of_a_rest_does_not_displace_the_downbeat() {
+        use chart_analyzer::meter_tree::{MeterAction, MeterSpan, MeterState, MeterTimeline};
+
+        let mut raw = chart_analyzer::Chart::empty(2.0);
+        raw.streams.low.events.push([0.98, 0.5]);
+        raw.meter_tree = Some(MeterTimeline {
+            spans: vec![
+                MeterSpan {
+                    t1: 1.0,
+                    ..Default::default()
+                },
+                MeterSpan {
+                    t0: 1.0,
+                    t1: 2.0,
+                    state: MeterState::Meter,
+                    ..Default::default()
+                },
+            ],
+            actions: vec![MeterAction {
+                t: 1.0,
+                end: 1.5,
+                bar: 0,
+                pos: 0,
+                beats_per_bar: 2,
+                strength: 1.0,
+                confidence: 1.0,
+                bpm: 120.0,
+            }],
+        });
+        let chart = Chart::from_analysis(raw);
+        let mut timeline = SubwayTimeline::new();
+        let mut pump = |t| timeline.pump(t, Some(&chart), 120.0, 0.0, 0.0, 0.0, 0.0, false);
+        pump(0.0);
+        assert_eq!(pump(1.0), [(0.98, EV_KICK, 0.5), (1.0, EV_KICK, 1.0)]);
+    }
 
     #[test]
     fn dense_mid_chart_events_are_rate_limited_to_backbeat_cadence() {

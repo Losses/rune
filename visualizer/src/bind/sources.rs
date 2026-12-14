@@ -215,7 +215,7 @@ pub static SOURCES: &[Source] = &[
         "beats",
         A_ONLY,
         "A beat passed; only while the beat is followed.",
-        |m, _| event(1.0, m.beats),
+        |m, _| event(m.beat_weight(), m.beats),
     ),
     event_source(
         "cues",
@@ -385,6 +385,7 @@ mod tests {
     fn a_source_reads_its_field_and_an_event_its_count() {
         let music = MusicValues {
             tempo: 128.0,
+            beats: 2,
             hits: 2,
             hit: 0.7,
             bars: 1,
@@ -393,6 +394,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(read("tempo", &music), value(128.0));
+        assert_eq!(read("beats", &music), event(0.7, 2));
         assert_eq!(read("hits", &music), event(0.7, 2));
         assert_eq!(read("hit", &music), value(0.7));
         assert_eq!(read("bars", &music), event(1.0, 1));

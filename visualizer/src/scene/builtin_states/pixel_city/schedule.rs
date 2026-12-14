@@ -125,34 +125,24 @@ impl Timeline {
             // always finds its target accent well before entering the viewport.
             let to = now + 12.0;
             if to > from + 0.05 {
-                ch.events_in(f64::from(from), f64::from(to), &mut self.scratch);
-                let mut low_times = Vec::new();
+                ch.motion_events_in(f64::from(from).next_up(), f64::from(to), &mut self.scratch);
+                // Chart events already arrive in order, including distinct low
+                // onsets and downbeats close together across a meter boundary.
+                let mut q = self.events.last().map_or(self.q0, |ev| ev.q);
                 for ev in &self.scratch {
-                    if ev.kind == ChartEventKind::Low && ev.time > self.last_chart_t {
-                        low_times.push(ev.time);
-                    }
-                }
-                let mut added = Vec::with_capacity(self.scratch.len());
-                for ev in &self.scratch {
-                    if ev.time <= self.last_chart_t {
-                        continue;
-                    }
-                    // Avoid double-counting `Beat` + `Low` as two kicks (which ran Q at ~2x speed).
-                    if ev.kind == ChartEventKind::Beat
-                        && low_times.iter().any(|&lt| (lt - ev.time).abs() < 0.14)
-                    {
-                        continue;
-                    }
                     let kind = match ev.kind {
                         ChartEventKind::Beat | ChartEventKind::Low => EV_KICK,
                         ChartEventKind::Mid => EV_SNARE,
                         ChartEventKind::High => EV_HAT,
                         ChartEventKind::Accent => EV_ACCENT,
                     };
-                    added.push((ev.time, kind, ev.strength));
-                }
-                for (t, kind, s) in added {
-                    self.push_ordered(t, kind, s);
+                    q += Self::inc_for(self.rate, kind, ev.strength);
+                    self.events.push(Ev {
+                        t: ev.time,
+                        q,
+                        strength: ev.strength,
+                        kind,
+                    });
                 }
                 self.last_chart_t = to;
             }

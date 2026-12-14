@@ -24,6 +24,7 @@ use std::{
 use chart_analyzer::MediaSource;
 use chart_analyzer::chart::{Beat, Curves};
 use chart_analyzer::decode::Cancelled;
+use chart_analyzer::meter_tree::{MeterAction, MeterState, MeterTimeline};
 use fsio::FsIo;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,8 @@ use bincode::serde as bincode_serde;
 const STREAMS: [&str; 5] = ["low", "mid", "high", "harmonic", "phrase"];
 /// How fast an onset fades in [`ChartState::events`], per stream (seconds).
 const EVENT_DECAY: [f64; 5] = [0.12, 0.12, 0.08, 0.15, 0.6];
+/// The legacy feed starts with a bincode varint (beat count), whose first byte cannot be 255.
+const METER_FEED: [u8; 2] = [0xff, 1];
 
 /// A song time that differs from the shown one by more than this is a seek: jump to it.
 const SEEK_THRESHOLD: f64 = 0.3;
@@ -126,6 +129,9 @@ pub struct Chart {
     lead: Vec<Lead>,
     curves: Curves,
     song_feel: f64,
+    // The versioned feed carries this alongside the original chart layout.
+    #[serde(skip)]
+    meter_tree: Option<MeterTimeline>,
 }
 
 /// Musical event category returned by [`Chart::events_in`].
@@ -162,15 +168,34 @@ pub struct LatestOnset {
     pub strength: f64,
 }
 
+/// The longest run of actions a single frame can count before it is treated as a seek.
+pub(crate) const MAX_ACTIONS_PER_FRAME: usize = 8;
+/// Forward jumps larger than a stepper catch-up cannot deliver action starts.
+pub(crate) const ACTION_WINDOW: f64 = 1.0;
+
 /// The chart at one moment, for the scenes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChartState {
     /// Tempo over the beats around now; 0 without beats.
     pub bpm: f64,
-    /// Beats since the first one, with the phase as the fraction. Grows linearly between beats
-    /// and is extrapolated before the first and after the last.
+    /// Index and phase of the current action. Only legacy charts extrapolate between beats
+    /// outside the analyzed range.
     pub beat: f64,
     pub beat_confidence: f64,
+    /// Strength of the current accent group, zero outside an action; absent without a timeline.
+    pub meter_strength: Option<f64>,
+    /// The actual group in this local meter, independent of the time to the next downbeat.
+    pub action_pos: Option<u32>,
+    /// Strengths of audible action starts, newest first, covering one slow frame.
+    pub action_weights: Option<[f32; MAX_ACTIONS_PER_FRAME]>,
+    /// Bit 0 is the latest action. Muted actions still advance the raw chart clock.
+    pub silent_actions: u8,
+    /// Which of the muted actions also started a bar.
+    pub silent_downbeats: u8,
+    /// Latest onsets in the frame window not covered by an audible action.
+    pub independent_onsets: [LatestOnset; 5],
+    /// Seconds until the last four actions of this section, counted back from its end.
+    pub burst_in: [Option<f32>; 4],
     /// Bars since the first, with the phase within the bar as the fraction.
     pub bar: f64,
     pub beats_per_bar: f64,
@@ -225,13 +250,26 @@ pub struct ChartState {
 impl Chart {
     /// Encode a completed analysis for the renderer feed.
     pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
-        bincode_serde::encode_to_vec(self, config::standard()).map_err(Into::into)
+        match &self.meter_tree {
+            Some(tree) => {
+                bincode_serde::encode_to_vec((METER_FEED, self, tree), config::standard())
+            }
+            None => bincode_serde::encode_to_vec(self, config::standard()),
+        }
+        .map_err(Into::into)
     }
 
     /// Decode a chart supplied by the renderer feed.
     pub fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
-        let (chart, consumed) =
-            bincode_serde::decode_from_slice::<Self, _>(bytes, config::standard())?;
+        let (chart, consumed) = if let Some(payload) = bytes.strip_prefix(&METER_FEED) {
+            let ((mut chart, tree), n): ((Self, MeterTimeline), _) =
+                bincode_serde::decode_from_slice(payload, config::standard())?;
+            validate_meter(&tree)?;
+            chart.meter_tree = Some(tree);
+            (chart, n + METER_FEED.len())
+        } else {
+            bincode_serde::decode_from_slice::<Self, _>(bytes, config::standard())?
+        };
         anyhow::ensure!(consumed == bytes.len(), "chart has trailing bytes");
         // A lead names none (0) or one of the streams, which `Chart::at` indexes with. A
         // decoded chart may hold anything, so refuse what the lookup cannot use.
@@ -301,7 +339,12 @@ impl Chart {
             })
             .collect();
         Self {
-            beats: chart.beats,
+            beats: if chart.meter_tree.is_none() {
+                chart.beats
+            } else {
+                Vec::new()
+            },
+            meter_tree: chart.meter_tree,
             beats_per_bar: f64::from(chart.meter.beats_per_bar.max(1)),
             meter_confidence: chart.meter.confidence,
             sections,
@@ -328,23 +371,46 @@ impl Chart {
 
     /// Collect musical events whose song time lies in `[start, end]`, sorted by time.
     ///
-    /// Used by rhythm-lookahead scenes (e.g. falling buildings that land on the beat).
+    /// All measured onsets are present. Downbeats are strong beats; accents mark sections.
     pub fn events_in(&self, start: f64, end: f64, out: &mut Vec<ChartEvent>) {
+        self.collect_events(start, end, false, out);
+    }
+
+    /// For scenes that map both beats and low onsets to the same motion, follow
+    /// the accent groups where known. Elsewhere, retain independent low onsets.
+    pub(crate) fn motion_events_in(&self, start: f64, end: f64, out: &mut Vec<ChartEvent>) {
+        self.collect_events(start, end, true, out);
+    }
+
+    fn collect_events(&self, start: f64, end: f64, motion: bool, out: &mut Vec<ChartEvent>) {
         out.clear();
         if end < start {
             return;
         }
-        // Beats (primary pulse / kick grid).
-        let b0 = self.beats.partition_point(|b| b.t < start);
-        for b in &self.beats[b0..] {
-            if b.t > end {
-                break;
+        if let Some(tree) = &self.meter_tree {
+            let first = tree.actions.partition_point(|a| a.t < start);
+            for action in tree.actions[first..].iter().take_while(|a| a.t <= end) {
+                if motion && silent(&self.curves.loudness, self.curves.hop, action.t) {
+                    continue;
+                }
+                out.push(ChartEvent {
+                    time: action.t as f32,
+                    strength: action.strength as f32,
+                    kind: ChartEventKind::Beat,
+                });
             }
-            out.push(ChartEvent {
-                time: b.t as f32,
-                strength: b.strength.clamp(0.1, 1.0) as f32,
-                kind: ChartEventKind::Beat,
-            });
+        } else {
+            let first = self.beats.partition_point(|b| b.t < start);
+            for b in self.beats[first..].iter().take_while(|b| b.t <= end) {
+                if motion && near(&self.streams[0], b.t, |&(time, _)| time) {
+                    continue;
+                }
+                out.push(ChartEvent {
+                    time: b.t as f32,
+                    strength: b.strength.clamp(0.1, 1.0) as f32,
+                    kind: ChartEventKind::Beat,
+                });
+            }
         }
         // Percussive onset streams: 0 = low (kick), 1 = mid (snare), 2 = high (hat).
         const STREAM_KINDS: [(usize, ChartEventKind); 3] = [
@@ -358,6 +424,13 @@ impl Chart {
             for &(t, s) in &stream[i0..] {
                 if t > end {
                     break;
+                }
+                if motion
+                    && kind == ChartEventKind::Low
+                    && let Some(tree) = &self.meter_tree
+                    && !independent_low(tree, t)
+                {
+                    continue;
                 }
                 out.push(ChartEvent {
                     time: t as f32,
@@ -381,26 +454,56 @@ impl Chart {
         out.sort_by(|a, b| a.time.total_cmp(&b.time));
     }
 
-    /// How long the song is as the chart knows it, in seconds: where its last section ends, else
-    /// its last beat; 0 for a chart with neither.
+    /// The song length in seconds, including any final passage without a beat.
     pub fn length(&self) -> f64 {
+        if let Some(span) = self.meter_tree.as_ref().and_then(|tree| tree.spans.last()) {
+            return span.t1;
+        }
         let beat = self.beats.last().map_or(0.0, |b| b.t);
         self.sections.last().map_or(beat, |s| s.end)
     }
 
+    /// The action at this absolute index, for motions spanning several groups.
+    pub(crate) fn action_at(&self, index: usize) -> Option<&MeterAction> {
+        self.meter_tree.as_ref()?.actions.get(index)
+    }
+
+    /// Map an action index and phase to bar time. A pickup after a meter
+    /// change can have a different local group number from its index since
+    /// the last downbeat. Give each actual interval in the bar equal weight.
+    pub(crate) fn bar_at_beat(&self, beat: f64) -> Option<f64> {
+        let actions = &self.meter_tree.as_ref()?.actions;
+        if beat < 0.0 || actions.is_empty() {
+            return Some(-1.0);
+        }
+        let i = (beat as usize).min(actions.len() - 1);
+        let bar = actions[i].bar;
+        let first = actions[..i].partition_point(|a| a.bar < bar);
+        let end = i + 1 + actions[i + 1..].partition_point(|a| a.bar == bar);
+        let phase = (beat - first as f64) / (end - first) as f64;
+        // A scaled binding can run beyond the chart at the last bar's rate.
+        // Even there, conversion to f32 must not round a held phase up to
+        // the next bar while the song is resting.
+        let next_bar = bar as f64 + phase.floor() + 1.0;
+        Some((bar as f64 + phase).min(f64::from((next_bar as f32).next_down())))
+    }
+
     /// The chart at song time `t` (seconds).
     pub fn at(&self, t: f64) -> ChartState {
-        let mut state = ChartState {
-            beats_per_bar: self.beats_per_bar,
-            meter_confidence: self.meter_confidence,
-            ..ChartState::default()
-        };
-        self.beats_at(t, &mut state);
-        self.section_at(t, &mut state);
+        let mut state = ChartState::default();
         for (i, events) in self.streams.iter().enumerate() {
             state.events[i] = envelope(events, t, EVENT_DECAY[i]);
             state.latest[i] = latest_onset(events, t);
         }
+        if let Some(tree) = &self.meter_tree {
+            meter_at(tree, self, t, &mut state);
+            state.bar = self.bar_at_beat(state.beat).unwrap();
+        } else {
+            state.beats_per_bar = self.beats_per_bar;
+            state.meter_confidence = self.meter_confidence;
+            self.beats_at(t, &mut state);
+        }
+        self.section_at(t, &mut state);
         if let Some(lead) = span_at(&self.lead, t, |l| (l.start, l.end)) {
             state.lead = lead.stream;
             if lead.stream > 0.0 {
@@ -412,7 +515,11 @@ impl Chart {
         state.silent = silent(&c.loudness, c.hop, t);
         state.brightness = curve(&c.brightness, c.hop, t);
         state.percussive = curve(&c.percussive, c.hop, t);
-        state.pulse = curve(&c.beat_conf, c.hop, t);
+        state.pulse = if self.meter_tree.is_some() {
+            state.beat_confidence
+        } else {
+            curve(&c.beat_conf, c.hop, t)
+        };
         if !c.feel.is_empty() {
             state.feel = curve(&c.feel, c.hop, t);
             state.song_feel = self.song_feel;
@@ -461,8 +568,183 @@ impl Chart {
             .fold(0.0, f64::max);
         state.section_time = (t - s.start).max(0.0);
         state.section_left = (s.end - t).max(0.0);
+        if let Some(tree) = &self.meter_tree {
+            // Section boundaries are rounded to milliseconds. An action
+            // aligned with the end belongs to the next section.
+            let mut until = s.end - 0.0005;
+            let end = tree.actions.partition_point(|a| a.t < until);
+            for (slot, a) in state
+                .burst_in
+                .iter_mut()
+                .zip(tree.actions[..end].iter().rev())
+            {
+                if a.t < s.start - 0.0005 || a.end < until {
+                    break;
+                }
+                *slot = Some((a.t - t) as f32);
+                until = a.t;
+            }
+        }
         state.section_confidence = s.confidence;
         state.song = Some(Arc::clone(&self.song));
+    }
+}
+
+/// Look across scheduling windows, but never discard a free passage's onsets
+/// because of beats from a different passage.
+fn independent_low(tree: &MeterTimeline, t: f64) -> bool {
+    let Some(span) = span_at(&tree.spans, t, |s| (s.t0, s.t1)) else {
+        return true;
+    };
+    match span.state {
+        MeterState::Free => true,
+        MeterState::Meter => false,
+        MeterState::Shifting => {
+            // Changing bars can contain runs of known groups and stretches
+            // with only a pulse. Only the latter need proximity deduplication.
+            let grouped =
+                span_at(&tree.actions, t, |a| (a.t, a.end)).is_some_and(|a| a.beats_per_bar > 0);
+            !grouped && !near(&tree.actions, t, |a| a.t)
+        }
+    }
+}
+
+fn near<T>(events: &[T], t: f64, time: impl Fn(&T) -> f64) -> bool {
+    const KICK_GAP: f64 = 0.14;
+    let i = events.partition_point(|e| time(e) <= t - KICK_GAP);
+    events.get(i).is_some_and(|e| time(e) < t + KICK_GAP)
+}
+
+/// The feed cannot run the action clock on overlapping, unordered or unbounded intervals.
+fn validate_meter(tree: &MeterTimeline) -> anyhow::Result<()> {
+    // The longest phrase the analyzer admits has 42 slots.
+    const MAX_ACTIONS_PER_BAR: usize = 42;
+    let mut end = 0.0;
+    for span in &tree.spans {
+        anyhow::ensure!(
+            end <= span.t0 && span.t0 < span.t1 && span.t1.is_finite(),
+            "chart has an invalid meter span"
+        );
+        // Fixed groups use phrase-relative offsets. Each shifting bar and its
+        // children use the observed downbeat pair on the span's own grid.
+        let mut anchors = span.shifting.iter().flat_map(|run| run.windows(2));
+        let mut bar = None;
+        for group in &span.groups {
+            let stop = group.offset.checked_add(group.length);
+            let valid = match span.state {
+                MeterState::Meter => stop.is_some_and(|n| n <= span.cycle_eighths),
+                MeterState::Shifting if group.depth == 0 => {
+                    bar = anchors.next();
+                    bar.is_some_and(|p| group.offset == p[0] && stop == Some(p[1]))
+                }
+                MeterState::Shifting => {
+                    bar.is_some_and(|p| p[0] <= group.offset && stop.is_some_and(|n| n <= p[1]))
+                }
+                MeterState::Free => false,
+            };
+            anyhow::ensure!(
+                group.length > 0 && valid,
+                "chart has an invalid meter group"
+            );
+        }
+        anyhow::ensure!(
+            anchors.next().is_none(),
+            "chart has an unmatched bar anchor"
+        );
+        end = span.t1;
+    }
+    // An action can last into the next meter until its first group starts.
+    // Only consecutive pulsed spans can share such an interval.
+    let mut actions = tree.actions.iter().peekable();
+    let mut bar = -1;
+    for run in tree
+        .spans
+        .chunk_by(|a, b| a.state != MeterState::Free && b.state != MeterState::Free && a.t1 == b.t0)
+    {
+        if run[0].state == MeterState::Free {
+            continue;
+        }
+        let mut end = run[0].t0;
+        let until = run.last().unwrap().t1;
+        while let Some(action) = actions.next_if(|a| a.t < until) {
+            let bpm = action.bpm as f32;
+            anyhow::ensure!(
+                end <= action.t
+                    && action.t < action.end
+                    && action.end <= until
+                    && action.bar >= bar
+                    && action.beats_per_bar <= MAX_ACTIONS_PER_BAR
+                    && action.pos < action.beats_per_bar.max(1)
+                    && bpm.is_finite()
+                    && bpm > 0.0
+                    && (0.0..=1.0).contains(&action.confidence)
+                    && (0.0..=1.0).contains(&action.strength),
+                "chart has an invalid meter action"
+            );
+            end = action.end;
+            bar = action.bar;
+        }
+    }
+    anyhow::ensure!(
+        actions.next().is_none(),
+        "chart has an action outside the pulse"
+    );
+    Ok(())
+}
+
+/// Count only real group starts. During a rest, hold the last indices so the next
+/// group advances the counters once, no matter how long the rest lasted.
+fn meter_at(tree: &MeterTimeline, chart: &Chart, t: f64, state: &mut ChartState) {
+    let curves = &chart.curves;
+    let count = tree.actions.partition_point(|a| a.t <= t);
+    state.beat = count as f64 - 1.0;
+    state.meter_strength = Some(0.0);
+    state.independent_onsets = state.latest;
+    let Some(i) = count.checked_sub(1) else {
+        return;
+    };
+    let action = &tree.actions[i];
+    let mut weights = [1.0; MAX_ACTIONS_PER_FRAME];
+    let mut audible = 0;
+    // Check at each attack, just as in motion_events_in. The frame can
+    // arrive on the other side of a silence boundary.
+    for offset in 0..count.min(MAX_ACTIONS_PER_FRAME) {
+        let j = i - offset;
+        let a = &tree.actions[j];
+        let overlaps = t - a.end < ACTION_WINDOW;
+        if overlaps && silent(&curves.loudness, curves.hop, a.t) {
+            state.silent_actions |= 1 << offset;
+            if a.bar > j.checked_sub(1).map_or(-1, |k| tree.actions[k].bar) {
+                state.silent_downbeats |= 1 << offset;
+            }
+        } else {
+            weights[audible] = a.strength as f32;
+            audible += 1;
+            // Walk backwards past paired onsets, keeping any earlier onset
+            // in a free passage even when the pulse has already resumed.
+            if overlaps {
+                for (i, onset) in state.independent_onsets.iter_mut().enumerate() {
+                    if onset.count > 0 && (a.t..a.end).contains(&onset.time) {
+                        *onset = latest_onset(&chart.streams[i], a.t.next_down());
+                    }
+                }
+            }
+        }
+    }
+    state.action_weights = Some(weights);
+    if t >= action.end {
+        state.beat = (count as f64).next_down();
+        return;
+    }
+    let phase = (t - action.t) / (action.end - action.t);
+    state.beat += phase;
+    state.bpm = action.bpm;
+    state.beat_confidence = action.confidence;
+    state.meter_strength = Some(action.strength);
+    if action.beats_per_bar > 0 {
+        state.action_pos = Some(action.pos as u32);
+        state.beats_per_bar = action.beats_per_bar as f64;
+        state.meter_confidence = action.confidence;
     }
 }
 
@@ -1054,16 +1336,199 @@ mod tests {
     }
 
     #[test]
-    fn beats_and_bars_follow_the_chart() {
-        let s = chart().at(1.75);
+    fn beats_and_bars_follow_the_legacy_feed() {
+        let bytes = bincode_serde::encode_to_vec(chart(), config::standard()).unwrap();
+        let legacy = Chart::decode(&bytes).unwrap();
+        let s = legacy.at(1.75);
+        assert_eq!(s.meter_strength, None);
         assert!((s.beat - 1.5).abs() < 1e-9);
         assert!((s.bar - 1.5 / 4.0).abs() < 1e-9);
         assert!((s.bpm - 120.0).abs() < 1e-9);
         assert_eq!(s.beat_confidence, 0.8);
         // The downbeat of bar 1 is a whole bar.
-        assert!((chart().at(3.0).bar - 1.0).abs() < 1e-9);
+        assert!((legacy.at(3.0).bar - 1.0).abs() < 1e-9);
         // Before the first beat the grid is extrapolated.
-        assert!((chart().at(0.5).beat + 1.0).abs() < 1e-9);
+        assert!((legacy.at(0.5).beat + 1.0).abs() < 1e-9);
+        let mut events = Vec::new();
+        legacy.motion_events_in(1.0, 1.0, &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, ChartEventKind::Low);
+    }
+
+    #[test]
+    fn renderer_feed_keeps_group_timing_and_does_not_bridge_free_passages() {
+        use chart_analyzer::meter_tree::{MeterAction, MeterSpan};
+
+        let mut analysis: chart_analyzer::Chart = serde_json::from_str(CHART).unwrap();
+        // Off-group drum hits, a coincident attack, and one just inside the free passage.
+        analysis.streams.low.events = vec![[0.25, 0.8], [1.0, 1.0], [1.25, 0.6], [1.875, 0.8]];
+        analysis.curves.loudness.fill(1.0);
+        analysis.meter_tree = Some(MeterTimeline {
+            spans: vec![
+                MeterSpan {
+                    t1: 1.8,
+                    state: MeterState::Meter,
+                    tree: "7/8[2+2+3]".into(),
+                    cycle_eighths: 7,
+                    fundamental_eighths: 7,
+                    slots_per_beat: 2,
+                    ..Default::default()
+                },
+                MeterSpan {
+                    t0: 1.8,
+                    t1: 20.0,
+                    ..Default::default()
+                },
+            ],
+            actions: [0.0, 0.5, 1.0, 1.75, 1.8]
+                .windows(2)
+                .enumerate()
+                .map(|(i, times)| MeterAction {
+                    t: times[0],
+                    end: times[1],
+                    bar: (i / 3) as i64,
+                    pos: i % 3,
+                    beats_per_bar: 3,
+                    strength: if i % 3 == 0 { 1.0 } else { 0.6 },
+                    confidence: 0.9,
+                    bpm: 180.0 / 1.75,
+                })
+                .collect(),
+        });
+        let mut source = Chart::from_analysis(analysis);
+        let mut bytes = source.encode().unwrap();
+        let chart = Chart::decode(&bytes).unwrap();
+        assert_eq!(chart.meter_tree, source.meter_tree);
+        let state = chart.at(1.375);
+        assert_eq!(
+            (state.beat, state.beats_per_bar, state.bar),
+            (2.5, 3.0, 2.5 / 3.0)
+        );
+        assert_eq!(state.meter_strength, Some(0.6));
+        assert_eq!(state.bpm, chart.at(0.25).bpm);
+        assert_eq!(chart.at(1.8).bpm, 0.0);
+        assert_eq!(chart.at(3.0).meter_strength, Some(0.0));
+
+        let mut events = Vec::new();
+        chart.events_in(0.0, 3.0, &mut events);
+        let lows: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == ChartEventKind::Low)
+            .map(|e| e.time)
+            .collect();
+        assert_eq!(lows, [0.25, 1.0, 1.25, 1.875]);
+        chart.motion_events_in(0.0, 3.0, &mut events);
+        let times = |kind| {
+            events
+                .iter()
+                .filter(|e| e.kind == kind)
+                .map(|e| e.time)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(ChartEventKind::Beat), [0.0, 0.5, 1.0, 1.75]);
+        // The second downbeat does not start a new section.
+        assert_eq!(times(ChartEventKind::Accent), [0.0]);
+        assert_eq!(times(ChartEventKind::Low), [1.875]);
+        chart.motion_events_in(1.8, 3.0, &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].time, 1.875);
+
+        source.curves.loudness.fill(0.0);
+        source.events_in(0.5, 0.5, &mut events);
+        assert_eq!(events[0].kind, ChartEventKind::Beat);
+        source.motion_events_in(0.5, 0.5, &mut events);
+        assert!(events.is_empty());
+
+        bytes.push(0);
+        assert!(Chart::decode(&bytes).is_err());
+        source.meter_tree.as_mut().unwrap().actions[3].end = 2.0;
+        assert!(Chart::decode(&source.encode().unwrap()).is_err());
+    }
+
+    #[test]
+    fn meter_feed_follows_observed_bars_across_a_change_of_meter() {
+        use chart_analyzer::meter_tree::{MeterAction, MeterGroup, MeterSpan};
+
+        let action = MeterAction {
+            t: 0.5,
+            end: 1.25,
+            bar: 0,
+            pos: 1,
+            beats_per_bar: 2,
+            strength: 0.7,
+            confidence: 0.9,
+            bpm: 96.0,
+        };
+        let mut chart = chart();
+        chart.meter_tree = Some(MeterTimeline {
+            spans: vec![
+                MeterSpan {
+                    t1: 1.0,
+                    state: MeterState::Meter,
+                    ..Default::default()
+                },
+                MeterSpan {
+                    t0: 1.0,
+                    t1: 2.5,
+                    state: MeterState::Shifting,
+                    shifting: vec![vec![1, 6]],
+                    groups: vec![
+                        MeterGroup {
+                            offset: 1,
+                            length: 5,
+                            depth: 0,
+                        },
+                        MeterGroup {
+                            offset: 1,
+                            length: 3,
+                            depth: 1,
+                        },
+                        MeterGroup {
+                            offset: 4,
+                            length: 2,
+                            depth: 1,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            actions: vec![
+                action,
+                MeterAction {
+                    t: 1.25,
+                    end: 2.0,
+                    bar: 1,
+                    pos: 0,
+                    ..action
+                },
+            ],
+        });
+        let roundtrip = |chart: &Chart| Chart::decode(&chart.encode().unwrap());
+        // The first section extends past the pulse. Even its last two
+        // actions are too early to count towards a burst at the boundary.
+        assert_eq!(chart.at(1.125).burst_in, [None; 4]);
+        chart.sections[0].end = 2.0;
+        chart.sections[1].start = 2.0;
+        let received = roundtrip(&chart).unwrap();
+        assert_eq!(received.at(1.125).meter_strength, Some(0.7));
+        assert_eq!(
+            received.at(1.125).burst_in,
+            [Some(0.125), Some(-0.625), None, None]
+        );
+        assert_eq!(received.at(1.25).bar, 1.0);
+        chart.meter_tree.as_mut().unwrap().actions[0].end = 1.0;
+        assert_eq!(chart.at(1.125).burst_in, [Some(0.125), None, None, None]);
+        chart.meter_tree.as_mut().unwrap().actions[0].beats_per_bar = usize::MAX;
+        assert!(roundtrip(&chart).is_err());
+        chart.meter_tree.as_mut().unwrap().actions[0] = MeterAction {
+            bpm: f64::MAX,
+            ..action
+        };
+        assert!(roundtrip(&chart).is_err());
+        let tree = chart.meter_tree.as_mut().unwrap();
+        tree.actions[0] = action;
+        tree.spans[1].groups[2].length += 1;
+        assert!(roundtrip(&chart).is_err());
     }
 
     #[test]
@@ -1316,9 +1781,10 @@ mod tests {
         assert!(follower.tick(&playback, Instant::now()).is_none());
         let state = wait_for_chart(&mut follower, &playback).expect("no chart in time");
         fs::remove_dir_all(path.parent().unwrap()).ok();
-        // What the analyzer gives for it: the clicks' own 120 beats per minute.
+        // Equal clicks establish a pulse but do not identify a downbeat.
         assert!((state.bpm - 120.0).abs() < 1.0, "{}", state.bpm);
-        assert!(state.beat > 5.0 && state.beats_per_bar >= 1.0);
+        assert!(state.beat > 5.0);
+        assert_eq!(state.beats_per_bar, 0.0);
     }
 
     #[test]

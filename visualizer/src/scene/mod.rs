@@ -668,7 +668,7 @@ impl Scene {
                 &mut self.decider,
                 &self.files.manifest,
                 song,
-                input.song.0,
+                input.song,
                 &mut self.forced_cut,
                 quality,
                 self.first || rebuilt,
@@ -730,7 +730,14 @@ impl Scene {
         };
         let inputs = self
             .bindings
-            .tick_frame(dt, &music, &bind_params, seed, self.bound)
+            .tick_with_chart(
+                dt,
+                &music,
+                &bind_params,
+                seed,
+                self.bound,
+                input.song_chart.map(|song| song.chart.as_ref()),
+            )
             .to_vec();
 
         let shot = self.shot_floats(since_step);

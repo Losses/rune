@@ -143,25 +143,20 @@ id = "energy"
 label = "The energy of the moment, spread over the whole range and eased over a second (0 to 1)"
 rest = 0.5
 
-# A heard hit (at level A each beat followed): the scene counts them itself, at most one in half a
-# beat and only while something is heard (see update.wgsl), since at levels B and C a hit is every
-# onset (the kick, snare and hat) and can be dense.
+# Every followed beat counts. Onsets without a followed beat are limited to one per half beat.
 [[input]]
 id = "hit"
 label = "A hit, or a beat where one is followed"
 
-# A bar line, where the beat is followed (level A). At levels B and C there is none: the scene
-# makes every fourth counted beat one (`followed` says which).
+# A chart supplies its own bar lines. Without a chart every fourth counted hit starts a bar.
 [[input]]
 id = "bar_line"
 label = "A bar line, where the beat is followed"
 
-# Whether the music's bar lines are used (1) or the scene counts them itself (0). `bars` exist only
-# at level A and no bind fallback can make every fourth counted beat of them (a fallback to `hits`
-# would be a bar line on every hit), so the scene reads this and decides.
+# When the beat is followed the kick can also light the rings between beats.
 [[input]]
 id = "followed"
-label = "The beat is followed (1: the music's own bar lines; 0: every fourth counted beat is a bar line)"
+label = "The beat is followed"
 
 # The kick: the percussive low band's onset envelope (it jumps to an onset's strength and
 # decays), times `followed`, so only where the beat is followed (level A) and 0 at B and C: there
@@ -403,7 +398,7 @@ step = 1.0
 [[param]]
 id = "accent"
 group = "Sphere"
-label = "How strong a beat must be to light (the first beat 0.55 to 1, the third 0.41 to 0.75, the others 0.28 to 0.5, stronger with the energy; at the default, only the first and third beats light in a quiet passage)"
+label = "How strong a beat must be to light the rings (bar starts are strongest)"
 default = 0.35
 min = 0.0
 max = 1.0

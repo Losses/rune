@@ -756,6 +756,63 @@ mod tests {
     }
 
     #[test]
+    fn seven_eighths_survives_the_feed_as_three_uneven_scene_hits() {
+        use crate::chart::{Chart, trusted_rhythm};
+        use chart_analyzer::front::SR;
+
+        // Each eighth lasts 200 ms. A kick and two higher taps mark 2+2+3.
+        let mut pcm = Vec::new();
+        for slot in 0..7 * 10 {
+            pcm.extend((0..SR / 5).map(|i| {
+                let t = i as f32 / SR as f32;
+                let hit = |hz: f32, decay: f32| (TAU * hz * t).sin() * (-decay * t).exp();
+                let drum = match slot % 7 {
+                    0 => 0.8 * hit(61.0, 16.0) + 0.2 * hit(131.0, 7.0),
+                    2 | 4 => 0.3 * hit(700.0, 18.0),
+                    _ => 0.0,
+                };
+                drum + 0.08 * hit(7000.0, 65.0)
+            }));
+        }
+        let bytes = Chart::from_analysis(chart_analyzer::analyze(&pcm))
+            .encode()
+            .unwrap();
+        let chart = Arc::new(Chart::decode(&bytes).unwrap());
+        let mut engine = Engine::new(SR as u32).unwrap();
+        engine.set_song_chart(Some(SongChart {
+            chart: Arc::clone(&chart),
+            seed: 1,
+        }));
+        engine.set_song_seed(Some(1));
+
+        // Observe one full bar through the next downbeat at 60 frames per second.
+        let mut hits = Vec::new();
+        for frame in 78..=174 {
+            let t = frame as f64 / 60.0;
+            let state = chart.at(t);
+            engine.set_song(t, true);
+            engine.set_rhythm(&trusted_rhythm(Rhythm::default(), Some(&state)));
+            engine.set_chart(Some(&state));
+            let music = engine.step(t).unwrap().music;
+            if music.hits > 0 {
+                hits.push((t, music.bars, music.hit));
+            }
+        }
+        assert_eq!(hits.len(), 4, "{hits:?}");
+        for ((t, bars, _), (expected, downbeat)) in
+            hits.iter()
+                .zip([(1.4, true), (1.8, false), (2.2, false), (2.8, true)])
+        {
+            assert!((t - expected).abs() < 0.03, "{hits:?}");
+            assert_eq!(*bars, u32::from(downbeat));
+        }
+        let downbeat = hits[0].2.min(hits[3].2);
+        for &(_, _, strength) in &hits[1..3] {
+            assert!(strength > 0.0 && strength < downbeat, "{hits:?}");
+        }
+    }
+
+    #[test]
     fn non_instant_switch_keeps_outgoing_analyzer_during_fade_out_and_transfers_on_install() {
         let sr = 48_000;
         let mut engine = Engine::new(sr).unwrap();
