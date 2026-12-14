@@ -43,6 +43,8 @@ pub struct FitOptions {
     /// rows with observed values outside the block have all block columns masked out with
     /// probability `drop_prob`, preventing block-missing shrinkage at inference time.
     pub block_corrupt: Option<(Vec<usize>, f32)>,
+    /// Optional per-row non-negative sample weights (length must equal `df.nrows()`).
+    pub sample_weights: Option<Vec<f32>>,
     pub verbose: bool,
     pub seed: Option<u64>,
     pub custom_schema: Option<DatasetSchema>,
@@ -59,6 +61,7 @@ impl Default for FitOptions {
             omit_first: false,
             input_mask_indicators: false,
             block_corrupt: None,
+            sample_weights: None,
             verbose: false,
             seed: None,
             custom_schema: None,
@@ -127,6 +130,20 @@ impl Midas {
         if opts.omit_first && input_dim <= 1 {
             bail!("omit_first requires at least 2 expanded columns.");
         }
+        if let Some(ref sw) = opts.sample_weights {
+            if sw.len() != dataset.nrows {
+                bail!(
+                    "sample_weights length ({}) must equal dataset nrows ({}).",
+                    sw.len(),
+                    dataset.nrows
+                );
+            }
+            for (i, &w) in sw.iter().enumerate() {
+                if !w.is_finite() || w < 0.0 {
+                    bail!("sample_weights[{i}] must be finite and non-negative, got {w}.");
+                }
+            }
+        }
 
         let mut model = Autoencoder::with_mask_indicators(
             input_dim,
@@ -163,9 +180,16 @@ impl Midas {
                 let b_rows = batch.len();
                 let mut x_batch = Vec::with_capacity(b_rows * input_dim);
                 let mut m_batch = Vec::with_capacity(b_rows * input_dim);
+                let mut w_batch = opts
+                    .sample_weights
+                    .as_ref()
+                    .map(|_| Vec::with_capacity(b_rows));
                 for &r in batch {
                     x_batch.extend_from_slice(dataset.row_data(r));
                     m_batch.extend_from_slice(dataset.row_mask(r));
+                    if let (Some(sw), Some(wb)) = (opts.sample_weights.as_ref(), w_batch.as_mut()) {
+                        wb.push(sw[r]);
+                    }
                 }
 
                 let mut x_corrupted = Vec::with_capacity(b_rows * input_dim);
@@ -196,11 +220,12 @@ impl Midas {
                     opts.input_mask_indicators,
                 );
 
-                let step_loss = model.train_step(
+                let step_loss = model.train_step_weighted(
                     &enc_input,
                     &x_batch,
                     &m_batch,
                     b_rows,
+                    w_batch.as_deref(),
                     &loss_fn,
                     &mut optimizer,
                     &mut rng,

@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::export::row_to_catalog_entry;
 use crate::imputation::{
-    BenchmarkMatrix, FrameTimeCalibrator, LogZScaler, build_benchmark_matrix_with_columns,
-    impute_with_model,
+    BenchmarkMatrix, FrameTimeCalibrator, LogResidualCalibrator, LogZScaler,
+    build_benchmark_matrix_with_columns, impute_with_model,
 };
 use crate::matching::CanonicalGpuRecord;
 use crate::sources::chromium::ChromiumQuirksDb;
@@ -34,6 +34,8 @@ pub struct FrozenModelBundle {
     pub idx_545: Option<usize>,
     #[serde(default)]
     pub frame_time_calibrator: FrameTimeCalibrator,
+    #[serde(default)]
+    pub residual_calibrator: LogResidualCalibrator,
     pub model: Midas,
 }
 
@@ -69,6 +71,7 @@ pub fn build_frozen_bundle(
     model: Midas,
     scalers: Vec<LogZScaler>,
     frame_time_calibrator: FrameTimeCalibrator,
+    residual_calibrator: LogResidualCalibrator,
     gb_counts: &BTreeMap<String, usize>,
 ) -> FrozenModelBundle {
     let mut min_expected_rows = BTreeMap::new();
@@ -88,6 +91,7 @@ pub fn build_frozen_bundle(
         idx_544_pixels: mat.idx_544_pixels,
         idx_545: mat.idx_545,
         frame_time_calibrator,
+        residual_calibrator,
         model,
     }
 }
@@ -206,6 +210,7 @@ pub fn refresh_catalog_from_html_pages(
             &bundle.model,
             &bundle.scalers,
             &bundle.frame_time_calibrator,
+            &bundle.residual_calibrator,
             m_imputations,
         )?;
         for row in imputed {

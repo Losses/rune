@@ -365,6 +365,7 @@ fn save_outputs_and_assets(
         trained.model.clone(),
         trained.scalers.clone(),
         trained.frame_time_calibrator,
+        trained.residual_calibrator.clone(),
         &gb_counts,
     );
     save_json(&cli.model_path, &bundle)?;
