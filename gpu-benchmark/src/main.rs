@@ -27,6 +27,7 @@ use crate::imputation::{
     train_and_impute,
 };
 use crate::matching::{CanonicalGpuRecord, MatchAuditReport, build_match_audit, merge_sources};
+use crate::sources::chromium::{ChromiumQuirksDb, fetch_chromium_lists};
 use crate::sources::geekbench::{
     ACTIVE_GB7_CHARTS, GeekbenchRow, GeekbenchSnapshotStats, fetch_all_geekbench_snapshots,
     fetch_wayback_gb7_snapshots_by_timestamps, initial_gb7_timestamps, load_all_geekbench_rows,
@@ -238,8 +239,9 @@ async fn main() -> Result<()> {
                 Vec::new()
             };
 
+            let quirks_db = ChromiumQuirksDb::load(&cli.raw_dir);
             let (entries, summary) =
-                refresh_catalog_from_html_pages(&bundle, &existing_entries, &pages, m)?;
+                refresh_catalog_from_html_pages(&bundle, &existing_entries, &pages, &quirks_db, m)?;
             write_catalog_tsv(&cli.catalog_tsv, &entries)?;
 
             if !updated_timestamps.is_empty() {
@@ -328,8 +330,9 @@ fn save_outputs_and_assets(
     gb_rows: &[GeekbenchRow],
     trained: &TrainedImputation,
 ) -> Result<()> {
+    let quirks_db = ChromiumQuirksDb::load(&cli.raw_dir);
     export_imputed_outputs(&cli.out_dir, &trained.rows, records)?;
-    export_catalog_tsv(&cli.catalog_tsv, &trained.rows)?;
+    export_catalog_tsv(&cli.catalog_tsv, &trained.rows, &quirks_db)?;
 
     let mut gb_counts: BTreeMap<String, usize> = BTreeMap::new();
     for r in gb_rows {
@@ -339,7 +342,7 @@ fn save_outputs_and_assets(
         mat,
         trained.model.clone(),
         trained.scalers.clone(),
-        trained.onscreen_calibrator,
+        trained.frame_time_calibrator,
         &gb_counts,
     );
     save_json(&cli.model_path, &bundle)?;
@@ -413,6 +416,7 @@ async fn run_fetch(raw_dir: &Path, discover_cdx: bool) -> Result<()> {
     let client = build_http_client()?;
     fetch_all_gfxbench_csvs(&client, raw_dir).await?;
     fetch_all_geekbench_snapshots(&client, raw_dir, discover_cdx).await?;
+    fetch_chromium_lists(&client, raw_dir).await?;
     Ok(())
 }
 

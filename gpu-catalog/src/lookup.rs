@@ -7,13 +7,13 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::format::{CatalogEntry, decode_rgpu_deflate};
+use crate::format::{CatalogEntry, GpuQuirks, decode_rgpu_deflate};
 use crate::normalize::{Vendor, is_non_gpu_device, normalize_gpu_name};
 
 static EMBEDDED_RGPU_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/catalog.rgpu.zlib"));
 static EMBEDDED_CATALOG: LazyLock<GpuCatalog> = LazyLock::new(|| {
     GpuCatalog::from_rgpu_deflate(EMBEDDED_RGPU_BYTES)
-        .expect("embedded RGPU v1 GPU catalog must decode cleanly")
+        .expect("embedded RGPU v2 GPU catalog must decode cleanly")
 });
 
 /// GPU blocklist inherited from `pmndrs/detect-gpu` plus software renderers.
@@ -90,7 +90,16 @@ pub enum LookupMatchKind {
     NotFound,
 }
 
-/// Result returned by [`GpuCatalog::lookup`].
+/// Optional hardware adapter metadata (e.g., from `wgpu::AdapterInfo`) to aid
+/// vendor disambiguation and driver quirk detection during lookup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdapterHint<'a> {
+    pub vendor_id: Option<u32>,
+    pub device_id: Option<u32>,
+    pub driver_info: Option<&'a str>,
+}
+
+/// Result returned by [`GpuCatalog::lookup`] and [`GpuCatalog::lookup_with_hint`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LookupResult {
     pub status: LookupMatchKind,
@@ -100,6 +109,7 @@ pub struct LookupResult {
     pub fps_545: Option<u16>,
     pub confidence_pct: Option<u8>,
     pub is_imputed: bool,
+    pub quirks: GpuQuirks,
     pub distance: usize,
 }
 
@@ -159,12 +169,27 @@ impl GpuCatalog {
     /// Looks up a raw GPU renderer string (e.g., from `wgpu::AdapterInfo::name` or `GL_RENDERER`)
     /// without touching the GPU.
     pub fn lookup(&self, raw_renderer: &str, is_mobile_hint: Option<bool>) -> LookupResult {
+        self.lookup_with_hint(raw_renderer, is_mobile_hint, None)
+    }
+
+    /// Looks up a raw GPU renderer string using optional hardware adapter metadata
+    /// (`vendor_id`, `device_id`, `driver_info`) for vendor disambiguation and driver quirk detection.
+    pub fn lookup_with_hint(
+        &self,
+        raw_renderer: &str,
+        is_mobile_hint: Option<bool>,
+        hint: Option<&AdapterHint<'_>>,
+    ) -> LookupResult {
         let lower = raw_renderer.trim().to_ascii_lowercase();
         let cleaned_for_blocklist = lower.replace([',', '-'], " ");
+        let driver_is_software = hint
+            .and_then(|h| h.driver_info)
+            .is_some_and(is_software_driver_info);
         if BLOCKLISTED_GPUS
             .iter()
             .any(|b| cleaned_for_blocklist.contains(b))
             || is_non_gpu_device(raw_renderer)
+            || driver_is_software
         {
             return LookupResult {
                 status: LookupMatchKind::Blocklisted,
@@ -174,6 +199,7 @@ impl GpuCatalog {
                 fps_545: None,
                 confidence_pct: Some(100),
                 is_imputed: false,
+                quirks: GpuQuirks::WEBGPU_BLOCKLISTED,
                 distance: 0,
             };
         }
@@ -188,13 +214,33 @@ impl GpuCatalog {
                 fps_545: None,
                 confidence_pct: Some(100),
                 is_imputed: false,
+                quirks: GpuQuirks::NONE,
                 distance: 0,
             };
         }
 
-        let (vendor, canonical_key) = normalize_gpu_name(raw_renderer);
+        let hint_vendor = hint.and_then(|h| h.vendor_id).and_then(vendor_from_pci_id);
+        let hint_quirks = hint.map_or(GpuQuirks::NONE, quirks_from_adapter_hint);
+
+        let (mut vendor, mut canonical_key) = normalize_gpu_name(raw_renderer);
         if canonical_key.is_empty() {
             return LookupResult::not_found();
+        }
+        if vendor == Vendor::Other
+            && let Some(hv) = hint_vendor
+        {
+            vendor = hv;
+            let prefix = hv.as_str();
+            if !canonical_key.starts_with(prefix) {
+                let prefixed = format!("{prefix} {canonical_key}");
+                if self
+                    .items
+                    .binary_search_by(|item| item.entry.key.cmp(&prefixed))
+                    .is_ok()
+                {
+                    canonical_key = prefixed;
+                }
+            }
         }
 
         // 1. Exact binary search on canonical_key.
@@ -202,7 +248,12 @@ impl GpuCatalog {
             .items
             .binary_search_by(|item| item.entry.key.cmp(&canonical_key))
         {
-            return LookupResult::from_entry(LookupMatchKind::Exact, &self.items[idx].entry, 0);
+            return LookupResult::from_entry(
+                LookupMatchKind::Exact,
+                &self.items[idx].entry,
+                0,
+                hint_quirks,
+            );
         }
 
         // 2. Version-scoped tokenized Levenshtein match (matching detect-gpu's core design,
@@ -251,6 +302,7 @@ impl GpuCatalog {
                     LookupMatchKind::FuzzyVersion,
                     &self.items[idx].entry,
                     raw_dist,
+                    hint_quirks,
                 );
             }
         }
@@ -281,11 +333,53 @@ impl GpuCatalog {
         if let Some((_, idx)) = best_sub {
             let item = &self.items[idx];
             let dist = levenshtein_distance(&query_tok, &item.tokenized);
-            return LookupResult::from_entry(LookupMatchKind::Substring, &item.entry, dist);
+            return LookupResult::from_entry(
+                LookupMatchKind::Substring,
+                &item.entry,
+                dist,
+                hint_quirks,
+            );
         }
 
         LookupResult::not_found()
     }
+}
+
+fn vendor_from_pci_id(vendor_id: u32) -> Option<Vendor> {
+    match vendor_id {
+        0x10de => Some(Vendor::Nvidia),
+        0x1002 | 0x1022 => Some(Vendor::Amd),
+        0x8086 => Some(Vendor::Intel),
+        0x106b => Some(Vendor::Apple),
+        0x5143 | 0x4d4f => Some(Vendor::Qualcomm),
+        0x13b5 => Some(Vendor::Arm),
+        0x1010 => Some(Vendor::PowerVr),
+        0x144d => Some(Vendor::Samsung),
+        _ => None,
+    }
+}
+
+fn is_software_driver_info(driver_info: &str) -> bool {
+    let lower = driver_info.to_ascii_lowercase();
+    lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("swiftshader")
+        || lower.contains("softpipe")
+        || lower.contains("microsoft basic render")
+}
+
+fn quirks_from_adapter_hint(hint: &AdapterHint<'_>) -> GpuQuirks {
+    let mut quirks = GpuQuirks::NONE;
+    if hint.vendor_id == Some(0x8086) {
+        quirks.insert(GpuQuirks::MSAA_IS_SLOW);
+    }
+    if let Some(info) = hint.driver_info {
+        let lower = info.to_ascii_lowercase();
+        if lower.contains("nouveau") {
+            quirks.insert(GpuQuirks::VULKAN_UNRELIABLE | GpuQuirks::WEBGPU_BLOCKLISTED);
+        }
+    }
+    quirks
 }
 
 impl LookupResult {
@@ -298,11 +392,17 @@ impl LookupResult {
             fps_545: None,
             confidence_pct: None,
             is_imputed: false,
+            quirks: GpuQuirks::NONE,
             distance: usize::MAX,
         }
     }
 
-    fn from_entry(status: LookupMatchKind, entry: &CatalogEntry, distance: usize) -> Self {
+    fn from_entry(
+        status: LookupMatchKind,
+        entry: &CatalogEntry,
+        distance: usize,
+        extra_quirks: GpuQuirks,
+    ) -> Self {
         Self {
             status,
             matched_key: Some(entry.key.clone()),
@@ -311,6 +411,7 @@ impl LookupResult {
             fps_545: (entry.fps_545 > 0).then_some(entry.fps_545),
             confidence_pct: Some(entry.confidence_pct),
             is_imputed: entry.is_imputed,
+            quirks: entry.quirks | extra_quirks,
             distance,
         }
     }
@@ -399,6 +500,7 @@ mod tests {
                 tier: 3,
                 confidence_pct: 100,
                 is_imputed: false,
+                quirks: GpuQuirks::NONE,
             },
             CatalogEntry {
                 key: "arm mali g78".to_owned(),
@@ -409,6 +511,7 @@ mod tests {
                 tier: 2,
                 confidence_pct: 100,
                 is_imputed: false,
+                quirks: GpuQuirks::NONE,
             },
             CatalogEntry {
                 key: "intel uhd 630".to_owned(),
@@ -419,6 +522,7 @@ mod tests {
                 tier: 3,
                 confidence_pct: 100,
                 is_imputed: false,
+                quirks: GpuQuirks::MSAA_IS_SLOW,
             },
             CatalogEntry {
                 key: "nvidia geforce rtx 3060".to_owned(),
@@ -429,6 +533,7 @@ mod tests {
                 tier: 3,
                 confidence_pct: 100,
                 is_imputed: false,
+                quirks: GpuQuirks::NONE,
             },
             CatalogEntry {
                 key: "nvidia geforce rtx 3080".to_owned(),
@@ -439,6 +544,7 @@ mod tests {
                 tier: 3,
                 confidence_pct: 100,
                 is_imputed: false,
+                quirks: GpuQuirks::NONE,
             },
             CatalogEntry {
                 key: "nvidia geforce rtx 3080 ti".to_owned(),
@@ -449,6 +555,20 @@ mod tests {
                 tier: 3,
                 confidence_pct: 100,
                 is_imputed: false,
+                quirks: GpuQuirks::NONE,
+            },
+            CatalogEntry {
+                key: "qualcomm adreno 506".to_owned(),
+                vendor: Vendor::Qualcomm,
+                is_mobile: true,
+                fps: 10,
+                fps_545: 10,
+                tier: 0,
+                confidence_pct: 100,
+                is_imputed: false,
+                quirks: GpuQuirks::NO_SHADER_DISK_CACHE
+                    | GpuQuirks::NO_GPU_TIMER_QUERY
+                    | GpuQuirks::VULKAN_UNRELIABLE,
             },
             CatalogEntry {
                 key: "qualcomm adreno 650".to_owned(),
@@ -459,6 +579,7 @@ mod tests {
                 tier: 3,
                 confidence_pct: 100,
                 is_imputed: false,
+                quirks: GpuQuirks::NO_GPU_TIMER_QUERY,
             },
         ];
         GpuCatalog::from_entries(entries)
@@ -562,5 +683,37 @@ mod tests {
 
         let unknown = cat.lookup("Future Quantum GPU 9999X", Some(false));
         assert_eq!(unknown.status, LookupMatchKind::NotFound);
+    }
+
+    #[test]
+    fn lookup_with_hint_propagates_quirks_and_disambiguates_adapter() {
+        let cat = sample_catalog();
+
+        let adreno506 = cat.lookup("Adreno (TM) 506", Some(true));
+        assert_eq!(adreno506.status, LookupMatchKind::Exact);
+        assert!(adreno506.quirks.contains(GpuQuirks::NO_SHADER_DISK_CACHE));
+        assert!(adreno506.quirks.contains(GpuQuirks::NO_GPU_TIMER_QUERY));
+        assert!(adreno506.quirks.contains(GpuQuirks::VULKAN_UNRELIABLE));
+
+        // Software driver_info forces blocklist even for an otherwise valid name.
+        let sw_hint = AdapterHint {
+            vendor_id: Some(0x10de),
+            device_id: None,
+            driver_info: Some("Mesa llvmpipe 24.0"),
+        };
+        let sw = cat.lookup_with_hint("NVIDIA GeForce RTX 3060", Some(false), Some(&sw_hint));
+        assert_eq!(sw.status, LookupMatchKind::Blocklisted);
+        assert!(sw.quirks.contains(GpuQuirks::WEBGPU_BLOCKLISTED));
+
+        // Nouveau driver hint adds Vulkan/WebGPU quirks on top of matched GPU.
+        let nouveau_hint = AdapterHint {
+            vendor_id: Some(0x10de),
+            device_id: Some(0x2504),
+            driver_info: Some("nouveau Mesa 24.1"),
+        };
+        let nv = cat.lookup_with_hint("NVIDIA GeForce RTX 3060", Some(false), Some(&nouveau_hint));
+        assert_eq!(nv.status, LookupMatchKind::Exact);
+        assert!(nv.quirks.contains(GpuQuirks::VULKAN_UNRELIABLE));
+        assert!(nv.quirks.contains(GpuQuirks::WEBGPU_BLOCKLISTED));
     }
 }

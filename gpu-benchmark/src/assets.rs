@@ -11,10 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::export::row_to_catalog_entry;
 use crate::imputation::{
-    BenchmarkMatrix, LogZScaler, OnscreenCalibrator, build_benchmark_matrix_with_columns,
+    BenchmarkMatrix, FrameTimeCalibrator, LogZScaler, build_benchmark_matrix_with_columns,
     impute_with_model,
 };
 use crate::matching::CanonicalGpuRecord;
+use crate::sources::chromium::ChromiumQuirksDb;
 use crate::sources::geekbench::{GeekbenchRow, detect_geekbench_major, parse_geekbench_html};
 
 const BUNDLE_FORMAT_VERSION: u32 = 1;
@@ -32,7 +33,7 @@ pub struct FrozenModelBundle {
     pub idx_544_pixels: Option<usize>,
     pub idx_545: Option<usize>,
     #[serde(default)]
-    pub onscreen_calibrator: OnscreenCalibrator,
+    pub frame_time_calibrator: FrameTimeCalibrator,
     pub model: Midas,
 }
 
@@ -67,7 +68,7 @@ pub fn build_frozen_bundle(
     mat: &BenchmarkMatrix,
     model: Midas,
     scalers: Vec<LogZScaler>,
-    onscreen_calibrator: OnscreenCalibrator,
+    frame_time_calibrator: FrameTimeCalibrator,
     gb_counts: &BTreeMap<String, usize>,
 ) -> FrozenModelBundle {
     let mut min_expected_rows = BTreeMap::new();
@@ -86,7 +87,7 @@ pub fn build_frozen_bundle(
         idx_544: mat.idx_544,
         idx_544_pixels: mat.idx_544_pixels,
         idx_545: mat.idx_545,
-        onscreen_calibrator,
+        frame_time_calibrator,
         model,
     }
 }
@@ -98,6 +99,7 @@ pub fn refresh_catalog_from_html_pages(
     bundle: &FrozenModelBundle,
     existing_entries: &[CatalogEntry],
     pages: &[(String, String)],
+    quirks_db: &ChromiumQuirksDb,
     m_imputations: usize,
 ) -> Result<(Vec<CatalogEntry>, RefreshSummary)> {
     if bundle.format_version != BUNDLE_FORMAT_VERSION {
@@ -203,11 +205,11 @@ pub fn refresh_catalog_from_html_pages(
             &mat,
             &bundle.model,
             &bundle.scalers,
-            &bundle.onscreen_calibrator,
+            &bundle.frame_time_calibrator,
             m_imputations,
         )?;
         for row in imputed {
-            let entry = row_to_catalog_entry(&row);
+            let entry = row_to_catalog_entry(&row, quirks_db);
             if catalog_map.contains_key(&entry.key) {
                 summary.updated_imputed_gpus += 1;
             } else {
@@ -263,7 +265,7 @@ pub fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use gpu_catalog::Vendor;
+    use gpu_catalog::{GpuQuirks, Vendor};
 
     use super::*;
 
@@ -301,10 +303,12 @@ mod tests {
         calculated from <a href="https://www.geekbench.com/">Geekbench 8</a> results.
         <table><tr><td class='name'>NVIDIA GeForce RTX 9090</td><td class='score'>999999</td></tr></table>
         "#;
+        let quirks_db = ChromiumQuirksDb::offline_fallback();
         let err = refresh_catalog_from_html_pages(
             &bundle,
             &[],
             &[("gb7_opencl".to_owned(), wrong_major_html.to_owned())],
+            &quirks_db,
             4,
         )
         .expect_err("expected GB8 circuit breaker failure");
@@ -320,6 +324,7 @@ mod tests {
             tier: 3,
             confidence_pct: 100,
             is_imputed: false,
+            quirks: GpuQuirks::NONE,
         };
         let old_imputed = CatalogEntry {
             key: "nvidia geforce rtx 5090 d".to_owned(),
@@ -330,6 +335,7 @@ mod tests {
             tier: 0,
             confidence_pct: 50,
             is_imputed: true,
+            quirks: GpuQuirks::NONE,
         };
         let mut custom_bundle = bundle;
         custom_bundle
@@ -348,6 +354,7 @@ mod tests {
             &custom_bundle,
             &[observed.clone(), old_imputed],
             &[("gb7_opencl".to_owned(), gb7_html.to_owned())],
+            &quirks_db,
             6,
         )
         .expect("refresh merge succeeds");

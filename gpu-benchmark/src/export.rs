@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::imputation::{CvReport, ImputedGpuRow};
 use crate::matching::{CanonicalGpuRecord, MatchAuditReport};
+use crate::sources::chromium::ChromiumQuirksDb;
 use crate::sources::geekbench::GeekbenchSnapshotStats;
 use crate::sources::gfxbench::GfxFileStats;
 
@@ -114,11 +115,13 @@ pub fn export_imputed_outputs(
     Ok(())
 }
 
-/// Converts one [`ImputedGpuRow`] into a compact [`CatalogEntry`].
-pub fn row_to_catalog_entry(row: &ImputedGpuRow) -> CatalogEntry {
+/// Converts one [`ImputedGpuRow`] into a compact [`CatalogEntry`] with Chromium driver quirks.
+pub fn row_to_catalog_entry(row: &ImputedGpuRow, quirks_db: &ChromiumQuirksDb) -> CatalogEntry {
+    let vendor = Vendor::from_slug(&row.vendor).unwrap_or(Vendor::Other);
+    let quirks = quirks_db.quirks_for(vendor, &row.canonical_key);
     CatalogEntry {
         key: row.canonical_key.clone(),
-        vendor: Vendor::from_slug(&row.vendor).unwrap_or(Vendor::Other),
+        vendor,
         is_mobile: row.is_mobile,
         fps: row
             .detect_gpu_aligned_fps
@@ -130,6 +133,7 @@ pub fn row_to_catalog_entry(row: &ImputedGpuRow) -> CatalogEntry {
         tier: row.detect_gpu_tier as u8,
         confidence_pct: (row.tier_confidence * 100.0).round().clamp(0.0, 100.0) as u8,
         is_imputed: row.detect_gpu_is_imputed,
+        quirks,
     }
 }
 
@@ -143,8 +147,15 @@ pub fn write_catalog_tsv(tsv_path: &Path, entries: &[CatalogEntry]) -> Result<()
 }
 
 /// Exports the sorted, minimal-diff `gpu-catalog/data/gpus.tsv` tracked in Git.
-pub fn export_catalog_tsv(tsv_path: &Path, rows: &[ImputedGpuRow]) -> Result<()> {
-    let entries: Vec<CatalogEntry> = rows.iter().map(row_to_catalog_entry).collect();
+pub fn export_catalog_tsv(
+    tsv_path: &Path,
+    rows: &[ImputedGpuRow],
+    quirks_db: &ChromiumQuirksDb,
+) -> Result<()> {
+    let entries: Vec<CatalogEntry> = rows
+        .iter()
+        .map(|row| row_to_catalog_entry(row, quirks_db))
+        .collect();
     write_catalog_tsv(tsv_path, &entries)
 }
 
@@ -226,6 +237,12 @@ pub fn export_report(
     fs::create_dir_all(out_dir)?;
 
     let queries = [
+        "qualcomm adreno 506",
+        "intel uhd 600",
+        "arm mali g52 mc2",
+        "arm mali g57 mc2",
+        "allwinner a23",
+        "actions atm7029",
         "intel uhd 630",
         "nvidia geforce gtx 1060",
         "nvidia geforce rtx 3060",
