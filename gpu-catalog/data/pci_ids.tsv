@@ -76,8 +76,8 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	150e	e4	amd radeon 890 m	133	3	0
 1002	150e	f1	amd radeon 890 m	133	3	0
 1002	150e	f3	amd radeon 890 m	133	3	0
-1002	150e	*	amd radeon 880 m	106	3	0
-1002	154c	*	amd radeon rx 350	38	2	0
+1002	150e	*	amd radeon 880 m	111	3	0
+1002	154c	*	amd radeon rx 350	43	2	0
 1002	1586	c1	amd radeon 8060s	199	3	0
 1002	1586	c2	amd radeon 8050s	199	3	0
 1002	1586	c3	amd radeon 8060s	199	3	0
@@ -221,7 +221,7 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	163f	ae	amd custom 0405	174	3	0
 1002	163f	e1	amd custom 0405	174	3	0
 1002	163f	*	amd custom 0405	174	3	0
-1002	164d	*		75	3	0
+1002	164d	*		72	3	0
 1002	164e	d8	amd radeon 610 m	75	3	0
 1002	164e	d9	amd radeon 610 m	75	3	0
 1002	164e	da	amd radeon 610 m	75	3	0
@@ -236,7 +236,7 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	1681	c7	amd radeon 680 m	139	3	0
 1002	1681	c8	amd radeon 680 m	139	3	0
 1002	1681	c9	amd radeon 660 m	139	3	0
-1002	1681	*	amd radeon 660 m	75	3	0
+1002	1681	*	amd radeon 660 m	72	3	0
 1002	1900	01	amd radeon 780 m	196	3	0
 1002	1900	02	amd radeon 760 m	196	3	0
 1002	1900	03	amd radeon 780 m	196	3	0
@@ -311,24 +311,24 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	1901	*	amd radeon 740 m	34	2	0
 1002	1902	c0	amd radeon 840 m	133	3	0
 1002	1902	c1	amd radeon 840 m	133	3	0
-1002	1902	c2	amd radeon 820 m	55	2	0
+1002	1902	c2	amd radeon 820 m	53	2	0
 1002	1902	c3	amd radeon 840 m	133	3	0
-1002	1902	c6	amd radeon 820 m	55	2	0
+1002	1902	c6	amd radeon 820 m	53	2	0
 1002	1902	c7	amd radeon 840 m	133	3	0
 1002	1902	c8	amd radeon 840 m	133	3	0
-1002	1902	c9	amd radeon 820 m	55	2	0
+1002	1902	c9	amd radeon 820 m	53	2	0
 1002	1902	ca	amd radeon 840 m	133	3	0
 1002	1902	d1	amd radeon 840 m	133	3	0
 1002	1902	d3	amd radeon 840 m	133	3	0
 1002	1902	d7	amd radeon 840 m	133	3	0
 1002	1902	d8	amd radeon 840 m	133	3	0
-1002	1902	*	amd radeon 820 m	55	2	0
+1002	1902	*	amd radeon 820 m	53	2	0
 1002	4242	*		42	2	0
-1002	4c57	*		27	1	0
+1002	4c57	*		26	1	0
 1002	4c59	*		21	1	0
 1002	514c	*	amd radeon hd 8500	42	2	0
 1002	514d	*		42	2	0
-1002	5157	*	amd radeon hd 7500	27	1	0
+1002	5157	*	amd radeon hd 7500	26	1	0
 1002	5159	*	amd radeon hd 7000	21	1	0
 1002	6600	00	amd radeon hd 8600 8700 m	40	2	0
 1002	6600	81	amd radeon r7 m370	40	2	0
@@ -403,16 +403,16 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	6667	*	amd radeon r5 m230	20	1	0
 1002	666f	00	amd radeon hd 8500 m	21	1	0
 1002	666f	*		21	1	0
-1002	66a0	*	amd radeon pro	143	3	0
-1002	66a1	02	amd instinct mi60 mi50	143	3	0
-1002	66a1	06	amd radeon pro vii	143	3	0
-1002	66a1	*	amd radeon pro vii	143	3	0
-1002	66a2	*	amd vega 20	143	3	0
-1002	66a3	*	amd radeon pro vega ii	143	3	0
-1002	66a7	*	amd radeon pro vega 20	143	3	0
-1002	66af	c1	amd radeon vii	143	3	0
-1002	66af	f6	amd radeon vii	143	3	0
-1002	66af	*	amd radeon vii	143	3	0
+1002	66a0	*	amd radeon pro	117	3	0
+1002	66a1	02	amd instinct mi60 mi50	117	3	0
+1002	66a1	06	amd radeon pro vii	117	3	0
+1002	66a1	*	amd radeon pro vii	117	3	0
+1002	66a2	*	amd vega 20	117	3	0
+1002	66a3	*	amd radeon pro vega ii	117	3	0
+1002	66a7	*	amd radeon pro vega 20	117	3	0
+1002	66af	c1	amd radeon vii	117	3	0
+1002	66af	f6	amd radeon vii	117	3	0
+1002	66af	*	amd radeon vii	117	3	0
 1002	6704	*	amd firepro v7900	71	3	0
 1002	6707	*	amd firepro v5900	54	2	0
 1002	6718	*	amd radeon hd 6970	68	3	0
@@ -579,10 +579,10 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	6820	81	amd radeon r9 m375	32	2	0
 1002	6820	83	amd radeon r9 m375x	32	2	0
 1002	6820	*		32	2	0
-1002	6821	00	amd radeon r9 m200x	53	2	0
-1002	6821	83	amd radeon r9 m370x	53	2	0
-1002	6821	87	amd radeon r7 m380	53	2	0
-1002	6821	*	amd radeon hd 8870 m	53	2	0
+1002	6821	00	amd radeon r9 m200x	52	2	0
+1002	6821	83	amd radeon r9 m370x	52	2	0
+1002	6821	87	amd radeon r7 m380	52	2	0
+1002	6821	*	amd radeon hd 8870 m	52	2	0
 1002	6822	00	amd radeon e8860	27	1	0
 1002	6822	*	amd radeon e8860	27	1	0
 1002	6823	00	amd radeon r9 m200x	27	1	0
@@ -608,8 +608,8 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	6831	00	amd radeon hd 7700 m	0	-	0
 1002	6835	00	amd radeon r7e	41	2	0
 1002	6835	*	amd radeon r9 255	41	2	0
-1002	6837	00	amd radeon hd 7700	54	2	0
-1002	6837	*	amd radeon hd 7730	54	2	0
+1002	6837	00	amd radeon hd 7700	51	2	0
+1002	6837	*	amd radeon hd 7730	51	2	0
 1002	683d	00	amd radeon hd 7700	60	3	16
 1002	683d	*	amd radeon hd 7770	60	3	16
 1002	683f	00	amd radeon hd 7700	28	1	16
@@ -659,10 +659,10 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	687f	c4	amd radeon rx vega	47	2	0
 1002	687f	c7	amd radeon rx vega	47	2	0
 1002	687f	*	amd radeon rx vega 56	60	3	0
-1002	6888	*	amd firepro v8800	56	2	0
+1002	6888	*	amd firepro v8800	53	2	0
 1002	6889	*	amd firepro v7800	60	3	0
-1002	688a	*	amd firepro v9800	56	2	0
-1002	6898	*	amd radeon hd 5870	56	2	16
+1002	688a	*	amd firepro v9800	53	2	0
+1002	6898	*	amd radeon hd 5870	53	2	16
 1002	6899	*	amd radeon hd 5850	60	3	16
 1002	689b	*	amd radeon hd 6800	60	3	0
 1002	689c	*	amd radeon hd 5970	59	2	0
@@ -881,9 +881,9 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	7362	c1		100	3	0
 1002	7362	c3		100	3	0
 1002	7362	*		100	3	0
-1002	738c	01	amd instinct mi100	146	3	0
-1002	738c	*	amd instinct mi100	146	3	0
-1002	738e	*	amd instinct mi100	146	3	0
+1002	738c	01	amd instinct mi100	118	3	0
+1002	738c	*	amd instinct mi100	118	3	0
+1002	738e	*	amd instinct mi100	118	3	0
 1002	73a1	00	amd radeon pro v620	102	3	0
 1002	73a1	*	amd radeon pro v620	102	3	0
 1002	73a2	*	amd radeon pro w6900x	60	3	0
@@ -925,7 +925,7 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	73ef	c3	amd radeon rx 6650 m	139	3	0
 1002	73ef	c4	amd radeon rx 6650 m xt	139	3	0
 1002	73ef	*	amd radeon rx 6650 xt	60	3	0
-1002	73f0	*	amd radeon rx 7600 m xt	128	3	0
+1002	73f0	*	amd radeon rx 7600 m xt	127	3	0
 1002	73ff	c1	amd radeon rx 6600 xt	139	3	0
 1002	73ff	c3	amd radeon rx 6600 m	139	3	0
 1002	73ff	c7	amd radeon rx 6600	139	3	0
@@ -952,90 +952,90 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	743f	d3	amd radeon rx 6550 m	139	3	0
 1002	743f	d7	amd radeon rx 6400	139	3	0
 1002	743f	*	amd radeon rx 6400	254	3	0
-1002	7448	00	amd radeon pro w7900	165	3	0
-1002	7448	*	amd radeon pro w7900	165	3	0
-1002	7449	00		165	3	0
-1002	7449	*		165	3	0
-1002	744a	00	amd radeon pro w7900 dual slot	165	3	0
-1002	744a	*	amd radeon pro w7900 dual slot	165	3	0
-1002	744b	00	amd radeon pro w7900	165	3	0
-1002	744b	*	amd radeon pro w7900	165	3	0
+1002	7448	00	amd radeon pro w7900	152	3	0
+1002	7448	*	amd radeon pro w7900	152	3	0
+1002	7449	00		152	3	0
+1002	7449	*		152	3	0
+1002	744a	00	amd radeon pro w7900 dual slot	152	3	0
+1002	744a	*	amd radeon pro w7900 dual slot	152	3	0
+1002	744b	00	amd radeon pro w7900	152	3	0
+1002	744b	*	amd radeon pro w7900	152	3	0
 1002	744c	c8	amd radeon rx 7900 xtx	196	3	0
 1002	744c	cc	amd radeon rx 7900 xt	196	3	0
 1002	744c	ce	amd radeon rx 7900 gre	196	3	0
 1002	744c	cf	amd radeon rx 7900 m	196	3	0
-1002	744c	*	amd radeon rx 7900 xt	165	3	0
-1002	745e	cc	amd radeon pro w7800	165	3	0
-1002	745e	*	amd radeon pro w7800	165	3	0
-1002	7460	00	amd radeon pro v710	153	3	0
-1002	7460	*	amd radeon pro v710	153	3	0
-1002	7461	00	amd radeon pro v710 mxgpu	153	3	0
-1002	7461	*	amd radeon pro v710	153	3	0
-1002	7470	00	amd radeon pro w7700	153	3	0
-1002	7470	*	amd radeon pro w7700	153	3	0
+1002	744c	*	amd radeon rx 7900 xt	152	3	0
+1002	745e	cc	amd radeon pro w7800	152	3	0
+1002	745e	*	amd radeon pro w7800	152	3	0
+1002	7460	00	amd radeon pro v710	132	3	0
+1002	7460	*	amd radeon pro v710	132	3	0
+1002	7461	00	amd radeon pro v710 mxgpu	132	3	0
+1002	7461	*	amd radeon pro v710	132	3	0
+1002	7470	00	amd radeon pro w7700	132	3	0
+1002	7470	*	amd radeon pro w7700	132	3	0
 1002	747e	c8	amd radeon rx 7800 xt	196	3	0
 1002	747e	d8	amd radeon rx 7800 m	196	3	0
 1002	747e	db	amd radeon rx 7700	196	3	0
-1002	747e	*	amd radeon rx 7700 xt	153	3	0
+1002	747e	*	amd radeon rx 7700 xt	132	3	0
 1002	747e	*	amd radeon rx 7700 xt	196	3	0
-1002	7480	00	amd radeon pro w7600	128	3	0
+1002	7480	00	amd radeon pro w7600	127	3	0
 1002	7480	c0	amd radeon rx 7600 xt	196	3	0
 1002	7480	c1	amd radeon rx 7700s	196	3	0
 1002	7480	c2	amd radeon rx 7650 gre	196	3	0
 1002	7480	c3	amd radeon rx 7600s	196	3	0
 1002	7480	c7	amd radeon rx 7600 m xt	196	3	0
 1002	7480	cf	amd radeon rx 7600	196	3	0
-1002	7480	*	amd radeon rx 7600	128	3	0
-1002	7481	c7	amd steam machine	128	3	0
-1002	7481	*	amd steam machine	128	3	0
+1002	7480	*	amd radeon rx 7600	127	3	0
+1002	7481	c7	amd steam machine	127	3	0
+1002	7481	*	amd steam machine	127	3	0
 1002	7483	cf	amd radeon rx 7600 m	196	3	0
-1002	7483	*	amd radeon rx 7600 m	128	3	0
-1002	7487	*		128	3	0
-1002	7489	00	amd radeon pro w7500	128	3	0
-1002	7489	*	amd radeon pro w7500	128	3	0
-1002	748b	*		128	3	0
-1002	7499	00		128	3	0
+1002	7483	*	amd radeon rx 7600 m	127	3	0
+1002	7487	*		127	3	0
+1002	7489	00	amd radeon pro w7500	127	3	0
+1002	7489	*	amd radeon pro w7500	127	3	0
+1002	748b	*		127	3	0
+1002	7499	00		127	3	0
 1002	7499	c0		196	3	0
 1002	7499	c1		196	3	0
-1002	7499	*		128	3	0
-1002	749f	*		128	3	0
-1002	74a0	00	amd instinct mi300x	167	3	0
-1002	74a0	*	amd instinct mi300x	167	3	0
-1002	74a1	00	amd instinct mi300x	167	3	0
-1002	74a1	*	amd instinct mi300x	167	3	0
-1002	74a2	00		167	3	0
-1002	74a2	a1	amd instinct mi300x	167	3	0
-1002	74a2	*		167	3	0
-1002	74a5	00		167	3	0
-1002	74a5	*		167	3	0
-1002	74a9	00	amd instinct mi300x	167	3	0
-1002	74a9	*	amd instinct mi300x	167	3	0
-1002	74b5	00	amd instinct mi300x	167	3	0
-1002	74b5	*	amd instinct mi300x	167	3	0
+1002	7499	*		127	3	0
+1002	749f	*		127	3	0
+1002	74a0	00	amd instinct mi300x	129	3	0
+1002	74a0	*	amd instinct mi300x	129	3	0
+1002	74a1	00	amd instinct mi300x	129	3	0
+1002	74a1	*	amd instinct mi300x	129	3	0
+1002	74a2	00		129	3	0
+1002	74a2	a1	amd instinct mi300x	129	3	0
+1002	74a2	*		129	3	0
+1002	74a5	00		129	3	0
+1002	74a5	*		129	3	0
+1002	74a9	00	amd instinct mi300x	129	3	0
+1002	74a9	*	amd instinct mi300x	129	3	0
+1002	74b5	00	amd instinct mi300x	129	3	0
+1002	74b5	*	amd instinct mi300x	129	3	0
 1002	74b6	a1	amd instinct mi300x	0	-	0
-1002	74b9	00		167	3	0
-1002	74b9	*		167	3	0
-1002	74bd	00	amd instinct mi300x	167	3	0
-1002	74bd	*	amd instinct mi300x	167	3	0
+1002	74b9	00		129	3	0
+1002	74b9	*		129	3	0
+1002	74bd	00	amd instinct mi300x	129	3	0
+1002	74bd	*	amd instinct mi300x	129	3	0
 1002	7550	c0	amd radeon rx 9070 xt	152	3	0
 1002	7550	c2	amd radeon rx 9070 gre	152	3	0
 1002	7550	c3	amd radeon rx 9070	152	3	0
-1002	7550	*	amd radeon rx 9070	166	3	0
-1002	7551	c0	amd radeon ai pro r9700	166	3	0
-1002	7551	c1	amd radeon ai pro r9700	166	3	0
-1002	7551	c8		166	3	0
-1002	7551	*	amd radeon ai pro r9700	166	3	0
+1002	7550	*	amd radeon rx 9070	156	3	0
+1002	7551	c0	amd radeon ai pro r9700	156	3	0
+1002	7551	c1	amd radeon ai pro r9700	156	3	0
+1002	7551	c8		156	3	0
+1002	7551	*	amd radeon ai pro r9700	156	3	0
 1002	7590	c0	amd radeon rx 9060 xt	152	3	0
 1002	7590	c1	amd radeon rx 9060 xt lp	152	3	0
 1002	7590	c7	amd radeon rx 9060	152	3	0
 1002	7590	cf		152	3	0
 1002	7590	df		152	3	0
-1002	75a0	00		167	3	0
-1002	75a0	*		167	3	0
-1002	75a3	00		167	3	0
-1002	75a3	*		167	3	0
-1002	75a8	00		167	3	0
-1002	75a8	*		167	3	0
+1002	75a0	00		129	3	0
+1002	75a0	*		129	3	0
+1002	75a3	00		129	3	0
+1002	75a3	*		129	3	0
+1002	75a8	00		129	3	0
+1002	75a8	*		129	3	0
 1002	7834	*	amd radeon pro wx 9100	60	3	0
 1002	9400	*		48	2	0
 1002	9401	*		48	2	0
@@ -1043,14 +1043,14 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	9405	*	amd radeon hd 2900 gt	48	2	0
 1002	9440	*		0	-	16
 1002	9442	*		0	-	16
-1002	9444	*		54	2	0
-1002	9446	*		54	2	0
+1002	9444	*		51	2	0
+1002	9446	*		51	2	0
 1002	944a	*		0	-	16
 1002	944c	*	amd radeon hd 4830	49	2	0
-1002	9456	*	amd firepro v8700	54	2	0
+1002	9456	*	amd firepro v8700	51	2	0
 1002	9460	*	amd radeon hd 4890	49	2	0
 1002	9462	*	amd radeon hd 4860	49	2	0
-1002	946a	*		54	2	0
+1002	946a	*		51	2	0
 1002	9480	*	amd mobility radeon hd 4650	25	1	0
 1002	9488	*		25	1	16
 1002	9490	*		0	-	16
@@ -1060,8 +1060,8 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 1002	94a0	*		44	2	0
 1002	94a1	*		44	2	0
 1002	94a3	*	amd firepro m7740	44	2	0
-1002	94b3	*	amd radeon hd 4770	49	2	0
-1002	94b4	*		49	2	0
+1002	94b3	*	amd radeon hd 4770	48	2	0
+1002	94b4	*		48	2	0
 1002	94c1	*		4	0	0
 1002	94c3	*		4	0	0
 1002	94c5	*		4	0	0
@@ -1330,11 +1330,11 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	0168	*		5	0	0
 10de	0169	*		5	0	0
 10de	016a	*	nvidia geforce 7100 gs	5	0	0
-10de	0190	*		57	2	0
-10de	0191	*		57	2	16
-10de	0192	*		57	2	0
-10de	0193	*		57	2	16
-10de	0194	*	nvidia geforce 8800 ultra	57	2	16
+10de	0190	*		54	2	0
+10de	0191	*		54	2	16
+10de	0192	*		54	2	0
+10de	0193	*		54	2	16
+10de	0194	*	nvidia geforce 8800 ultra	54	2	16
 10de	019d	*		0	-	16
 10de	019e	*		0	-	16
 10de	01d0	*		4	0	0
@@ -1462,17 +1462,17 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	05e2	*	nvidia geforce gtx 260	44	2	16
 10de	05e3	*		44	2	16
 10de	05e6	*	nvidia geforce gtx 275	44	2	16
-10de	05e7	*	nvidia tesla c1060	48	2	0
+10de	05e7	*	nvidia tesla c1060	40	2	0
 10de	05ea	*	nvidia geforce gtx 260	44	2	0
 10de	05eb	*	nvidia geforce gtx 295	44	2	0
-10de	05ed	*		48	2	0
+10de	05ed	*		40	2	0
 10de	05f1	*	nvidia geforce gtx 280	44	2	0
 10de	05f2	*	nvidia geforce gtx 260	44	2	0
-10de	05f8	*		48	2	0
-10de	05f9	*	nvidia quadro cx	48	2	0
-10de	05fd	*		48	2	0
-10de	05fe	*		48	2	16
-10de	05ff	*	nvidia quadro fx 3800	48	2	16
+10de	05f8	*		40	2	0
+10de	05f9	*	nvidia quadro cx	40	2	0
+10de	05fd	*		40	2	0
+10de	05fe	*		40	2	16
+10de	05ff	*	nvidia quadro fx 3800	40	2	16
 10de	0600	*		46	2	0
 10de	0601	*	nvidia geforce 9800 gt	46	2	16
 10de	0602	*		46	2	16
@@ -1629,58 +1629,58 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	08a2	*		0	-	16
 10de	08a3	*		0	-	16
 10de	08a4	*		0	-	16
-10de	0a20	*	nvidia geforce gt 220	13	0	16
-10de	0a21	*		13	0	0
-10de	0a22	*	nvidia geforce 315	13	0	0
-10de	0a23	*	nvidia geforce 210	13	0	16
-10de	0a24	*	nvidia geforce 405	13	0	0
-10de	0a26	*	nvidia geforce 405	13	0	0
-10de	0a27	*	nvidia geforce 405	13	0	0
-10de	0a28	*	nvidia geforce gt 230 m	13	0	0
-10de	0a29	*		13	0	16
-10de	0a2a	*	nvidia geforce gt 230 m	13	0	0
-10de	0a2b	*		13	0	0
-10de	0a2c	*	nvidia nvs 5100 m	13	0	0
-10de	0a2d	*	nvidia geforce gt 320 m	13	0	16
-10de	0a30	*	nvidia geforce 505	13	0	0
-10de	0a32	*		13	0	0
-10de	0a34	*	nvidia geforce gt 240 m	13	0	0
-10de	0a35	*	nvidia geforce gt 325 m	13	0	0
-10de	0a38	*	nvidia quadro 400	15	1	0
-10de	0a3c	*	nvidia quadro fx 880 m	15	1	0
-10de	0a60	*	nvidia geforce g210	12	0	0
-10de	0a62	*	nvidia geforce g205m	12	0	0
-10de	0a63	*	nvidia geforce 310	12	0	0
-10de	0a65	*	nvidia geforce 210	12	0	16
-10de	0a66	*	nvidia geforce 310	12	0	0
-10de	0a67	*	nvidia geforce 315	12	0	0
-10de	0a68	*	nvidia geforce g 105 m	12	0	0
-10de	0a69	*	nvidia geforce g 105 m	12	0	0
-10de	0a6a	*	nvidia nvs 2100 m	12	0	0
-10de	0a6c	*	nvidia nvs 3100 m	12	0	16
-10de	0a6e	*	nvidia geforce 305 m	12	0	0
-10de	0a70	*	nvidia geforce 310 m	12	0	0
-10de	0a71	*	nvidia geforce 305 m	12	0	0
-10de	0a72	*	nvidia geforce 310 m	12	0	0
-10de	0a73	*	nvidia geforce 305 m	12	0	0
-10de	0a74	*	nvidia geforce g210m	12	0	0
-10de	0a75	*	nvidia geforce 310 m	12	0	16
-10de	0a78	*	nvidia quadro fx 380 lp	10	0	0
-10de	0a7a	*	nvidia geforce 315 m	12	0	0
-10de	0a7b	*	nvidia geforce 505	12	0	0
-10de	0a7c	*	nvidia quadro fx 380 m	10	0	0
-10de	0ca0	*	nvidia geforce gt 330	30	2	0
-10de	0ca2	*	nvidia geforce gt 320	30	2	16
-10de	0ca3	*	nvidia geforce gt 240	30	2	16
-10de	0ca4	*	nvidia geforce gt 340	30	2	0
-10de	0ca5	*	nvidia geforce gt 220	30	2	16
-10de	0ca7	*	nvidia geforce gt 330	30	2	0
-10de	0ca8	*	nvidia geforce gtx 260 m	30	2	0
-10de	0ca9	*	nvidia geforce gts 250 m	30	2	0
-10de	0cac	*	nvidia asus geforce gt 220	30	2	0
-10de	0caf	*	nvidia geforce gt 335 m	30	2	0
-10de	0cb0	*	nvidia geforce gts 350 m	30	2	0
-10de	0cb1	*	nvidia geforce gts 360 m	30	2	16
+10de	0a20	*	nvidia geforce gt 220	12	0	16
+10de	0a21	*		12	0	0
+10de	0a22	*	nvidia geforce 315	12	0	0
+10de	0a23	*	nvidia geforce 210	12	0	16
+10de	0a24	*	nvidia geforce 405	12	0	0
+10de	0a26	*	nvidia geforce 405	12	0	0
+10de	0a27	*	nvidia geforce 405	12	0	0
+10de	0a28	*	nvidia geforce gt 230 m	12	0	0
+10de	0a29	*		12	0	16
+10de	0a2a	*	nvidia geforce gt 230 m	12	0	0
+10de	0a2b	*		12	0	0
+10de	0a2c	*	nvidia nvs 5100 m	12	0	0
+10de	0a2d	*	nvidia geforce gt 320 m	12	0	16
+10de	0a30	*	nvidia geforce 505	12	0	0
+10de	0a32	*		12	0	0
+10de	0a34	*	nvidia geforce gt 240 m	12	0	0
+10de	0a35	*	nvidia geforce gt 325 m	12	0	0
+10de	0a38	*	nvidia quadro 400	13	0	0
+10de	0a3c	*	nvidia quadro fx 880 m	13	0	0
+10de	0a60	*	nvidia geforce g210	10	0	0
+10de	0a62	*	nvidia geforce g205m	10	0	0
+10de	0a63	*	nvidia geforce 310	10	0	0
+10de	0a65	*	nvidia geforce 210	10	0	16
+10de	0a66	*	nvidia geforce 310	10	0	0
+10de	0a67	*	nvidia geforce 315	10	0	0
+10de	0a68	*	nvidia geforce g 105 m	10	0	0
+10de	0a69	*	nvidia geforce g 105 m	10	0	0
+10de	0a6a	*	nvidia nvs 2100 m	10	0	0
+10de	0a6c	*	nvidia nvs 3100 m	10	0	16
+10de	0a6e	*	nvidia geforce 305 m	10	0	0
+10de	0a70	*	nvidia geforce 310 m	10	0	0
+10de	0a71	*	nvidia geforce 305 m	10	0	0
+10de	0a72	*	nvidia geforce 310 m	10	0	0
+10de	0a73	*	nvidia geforce 305 m	10	0	0
+10de	0a74	*	nvidia geforce g210m	10	0	0
+10de	0a75	*	nvidia geforce 310 m	10	0	16
+10de	0a78	*	nvidia quadro fx 380 lp	11	0	0
+10de	0a7a	*	nvidia geforce 315 m	10	0	0
+10de	0a7b	*	nvidia geforce 505	10	0	0
+10de	0a7c	*	nvidia quadro fx 380 m	11	0	0
+10de	0ca0	*	nvidia geforce gt 330	24	1	0
+10de	0ca2	*	nvidia geforce gt 320	24	1	16
+10de	0ca3	*	nvidia geforce gt 240	24	1	16
+10de	0ca4	*	nvidia geforce gt 340	24	1	0
+10de	0ca5	*	nvidia geforce gt 220	24	1	16
+10de	0ca7	*	nvidia geforce gt 330	24	1	0
+10de	0ca8	*	nvidia geforce gtx 260 m	24	1	0
+10de	0ca9	*	nvidia geforce gts 250 m	24	1	0
+10de	0cac	*	nvidia asus geforce gt 220	24	1	0
+10de	0caf	*	nvidia geforce gt 335 m	24	1	0
+10de	0cb0	*	nvidia geforce gts 350 m	24	1	0
+10de	0cb1	*	nvidia geforce gts 360 m	24	1	16
 10de	0cbc	*	nvidia quadro fx 1800 m	15	1	0
 10de	0dc0	*	nvidia geforce gt 440	35	2	16
 10de	0dc4	*	nvidia geforce gts 450	35	2	16
@@ -1805,19 +1805,19 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	1020	*	nvidia tesla k20xm	60	3	0
 10de	1021	*	nvidia tesla k20xm	60	3	0
 10de	1022	*	nvidia tesla k20c	60	3	0
-10de	1023	*	nvidia tesla k40m	110	3	0
-10de	1024	*	nvidia tesla k40c	116	3	0
+10de	1023	*	nvidia tesla k40m	101	3	0
+10de	1024	*	nvidia tesla k40c	102	3	0
 10de	1026	*	nvidia tesla k20m	60	3	0
-10de	1027	*	nvidia tesla k40m	110	3	0
+10de	1027	*	nvidia tesla k40m	101	3	0
 10de	1028	*	nvidia tesla k20m	60	3	0
-10de	1029	*	nvidia tesla k40m	110	3	0
-10de	102a	*	nvidia tesla k40m	110	3	0
+10de	1029	*	nvidia tesla k40m	101	3	0
+10de	102a	*	nvidia tesla k40m	101	3	0
 10de	102d	*	nvidia tesla k80	66	3	0
-10de	102e	*	nvidia tesla k40m	110	3	0
-10de	102f	*		110	3	0
+10de	102e	*	nvidia tesla k40m	101	3	0
+10de	102f	*		101	3	0
 10de	103a	*	nvidia quadro k6000	60	3	16
 10de	103c	*	nvidia quadro k5200	60	3	0
-10de	103f	*		110	3	0
+10de	103f	*		101	3	0
 10de	1040	*	nvidia geforce gt 520	18	1	16
 10de	1042	*	nvidia geforce 510	18	1	16
 10de	1045	*		18	1	0
@@ -1855,10 +1855,10 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	1096	*	nvidia tesla c2050	60	3	0
 10de	109a	*	nvidia quadro 5010 m	60	3	16
 10de	109b	*	nvidia quadro 7000	60	3	16
-10de	10c0	*		12	0	0
-10de	10c3	*	nvidia geforce 8400 gs rev 3	12	0	16
-10de	10c5	*	nvidia geforce 405	12	0	0
-10de	10d8	*	nvidia nvs 300	12	0	0
+10de	10c0	*		10	0	0
+10de	10c3	*	nvidia geforce 8400 gs rev 3	10	0	16
+10de	10c5	*	nvidia geforce 405	10	0	0
+10de	10d8	*	nvidia nvs 300	10	0	0
 10de	1140	*	nvidia geforce 610 m	33	2	16
 10de	1180	*	nvidia geforce gtx 680	60	3	16
 10de	1182	*	nvidia geforce gtx 760 ti	60	3	0
@@ -2087,7 +2087,7 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	17f0	*	nvidia quadro m6000	60	3	0
 10de	17f1	*	nvidia quadro m6000 24gb	60	3	0
 10de	17fd	*	nvidia tesla m40	60	3	0
-10de	1af1	*		75	3	0
+10de	1af1	*		89	3	0
 10de	1b00	*		35	2	0
 10de	1b01	*	nvidia evga geforce gtx 1080 ti	35	2	0
 10de	1b02	*	nvidia titan xp	35	2	0
@@ -2301,34 +2301,34 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	1ff0	*	nvidia t1000 8gb	60	3	0
 10de	1ff2	*	nvidia t400 4gb	60	3	0
 10de	1ff9	*	nvidia quadro t1000 mobile	60	3	0
-10de	2080	*	nvidia gv100	75	3	0
-10de	2081	*	nvidia gv100	75	3	0
-10de	2082	*		75	3	0
-10de	20b0	*	nvidia a100 sxm4 40gb	75	3	0
-10de	20b1	*	nvidia a100 pcie 40gb	75	3	0
-10de	20b2	*	nvidia a100 sxm4 80gb	75	3	0
-10de	20b3	*	nvidia a100 sxm4 80gb	75	3	0
-10de	20b4	*	nvidia gv100	75	3	0
-10de	20b5	*	nvidia a100 pcie 80gb	75	3	0
-10de	20b6	*	nvidia pg506 232	152	3	0
-10de	20b7	*		152	3	0
-10de	20b8	*	nvidia gv100	75	3	0
-10de	20b9	*	nvidia a30	75	3	0
-10de	20bb	*		75	3	0
-10de	20bd	*		75	3	0
-10de	20be	*	nvidia grid a100 4c	75	3	0
-10de	20bf	*	nvidia grid a100 4c	75	3	0
-10de	20c0	*		75	3	0
-10de	20c2	*		75	3	0
-10de	20f0	*		75	3	0
-10de	20f1	*	nvidia a100 pcie 40gb	75	3	0
-10de	20f2	*		75	3	0
-10de	20f3	*	nvidia a800 80gb pcie	75	3	0
-10de	20f5	*	nvidia a800 80gb pcie	75	3	0
-10de	20f6	*	nvidia a800 80gb pcie	75	3	0
-10de	20fd	*		75	3	0
-10de	20fe	*		75	3	0
-10de	20ff	*	nvidia gv100	75	3	0
+10de	2080	*	nvidia gv100	89	3	0
+10de	2081	*	nvidia gv100	89	3	0
+10de	2082	*		89	3	0
+10de	20b0	*	nvidia a100 sxm4 40gb	89	3	0
+10de	20b1	*	nvidia a100 pcie 40gb	89	3	0
+10de	20b2	*	nvidia a100 sxm4 80gb	89	3	0
+10de	20b3	*	nvidia a100 sxm4 40gb	89	3	0
+10de	20b4	*	nvidia gv100	89	3	0
+10de	20b5	*	nvidia a100 pcie 80gb	89	3	0
+10de	20b6	*	nvidia pg506 232	136	3	0
+10de	20b7	*		136	3	0
+10de	20b8	*	nvidia gv100	89	3	0
+10de	20b9	*	nvidia a30	89	3	0
+10de	20bb	*		89	3	0
+10de	20bd	*		89	3	0
+10de	20be	*	nvidia grid a100 4c	89	3	0
+10de	20bf	*	nvidia grid a100 4c	89	3	0
+10de	20c0	*		89	3	0
+10de	20c2	*		89	3	0
+10de	20f0	*		89	3	0
+10de	20f1	*	nvidia a100 pcie 40gb	89	3	0
+10de	20f2	*		89	3	0
+10de	20f3	*	nvidia a800 80gb pcie	89	3	0
+10de	20f5	*	nvidia a800 80gb pcie	89	3	0
+10de	20f6	*	nvidia a800 80gb pcie	89	3	0
+10de	20fd	*		89	3	0
+10de	20fe	*		89	3	0
+10de	20ff	*	nvidia gv100	89	3	0
 10de	2182	*	nvidia geforce gtx 1660 ti	60	3	0
 10de	2183	*		60	3	0
 10de	2184	*	nvidia geforce gtx 1660	60	3	0
@@ -2363,35 +2363,35 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	2237	*	nvidia a10g	60	3	0
 10de	2238	*	nvidia a10m	60	3	0
 10de	223f	*	nvidia gp102	60	3	0
-10de	22a3	*		146	3	0
-10de	2302	*	nvidia gv100	146	3	0
-10de	230c	*		146	3	0
-10de	230e	*		146	3	0
-10de	2313	*	nvidia h100l 47c	146	3	0
-10de	2321	*	nvidia h100l 94c	146	3	0
-10de	2322	*		146	3	0
-10de	2324	*		146	3	0
-10de	2328	*	nvidia l20	146	3	0
-10de	2329	*	nvidia l20	146	3	0
-10de	232c	*		146	3	0
-10de	2330	*	nvidia a100 sxm4 80gb	146	3	0
-10de	2331	*	nvidia h100 pcie	146	3	0
-10de	2335	*		146	3	0
-10de	2336	*	nvidia gv100	146	3	0
-10de	2337	*	nvidia a100 sxm4 80gb	146	3	0
-10de	2338	*	nvidia a100 sxm4 80gb	146	3	0
-10de	2339	*	nvidia a100 sxm4 80gb	146	3	0
-10de	233a	*		146	3	0
-10de	233b	*	nvidia h200 nvl	146	3	0
-10de	233d	*	nvidia h100l 94c	146	3	0
-10de	2342	*		146	3	0
-10de	2343	*	nvidia gv100	146	3	0
-10de	2345	*		146	3	0
-10de	2348	*		146	3	0
-10de	237e	*	nvidia gv100	146	3	0
-10de	237f	*		146	3	0
-10de	23b0	*	nvidia gv100	146	3	0
-10de	23f0	*	nvidia gv100	146	3	0
+10de	22a3	*		126	3	0
+10de	2302	*	nvidia gv100	126	3	0
+10de	230c	*		126	3	0
+10de	230e	*		126	3	0
+10de	2313	*	nvidia h100l 47c	126	3	0
+10de	2321	*	nvidia h100l 94c	126	3	0
+10de	2322	*		126	3	0
+10de	2324	*		126	3	0
+10de	2328	*	nvidia l20	126	3	0
+10de	2329	*	nvidia l20	126	3	0
+10de	232c	*		126	3	0
+10de	2330	*	nvidia a100 sxm4 80gb	126	3	0
+10de	2331	*	nvidia h100 pcie	126	3	0
+10de	2335	*		126	3	0
+10de	2336	*	nvidia gv100	126	3	0
+10de	2337	*	nvidia a100 sxm4 40gb	126	3	0
+10de	2338	*	nvidia a100 sxm4 40gb	126	3	0
+10de	2339	*	nvidia a100 sxm4 40gb	126	3	0
+10de	233a	*		126	3	0
+10de	233b	*	nvidia h200 nvl	126	3	0
+10de	233d	*	nvidia h100l 94c	126	3	0
+10de	2342	*		126	3	0
+10de	2343	*	nvidia gv100	126	3	0
+10de	2345	*		126	3	0
+10de	2348	*		126	3	0
+10de	237e	*	nvidia gv100	126	3	0
+10de	237f	*		126	3	0
+10de	23b0	*	nvidia gv100	126	3	0
+10de	23f0	*	nvidia gv100	126	3	0
 10de	2414	*	nvidia geforce rtx 3060 ti	60	3	0
 10de	2420	*		60	3	0
 10de	2438	*	nvidia rtx a5500 laptop	60	3	0
@@ -2492,16 +2492,16 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	2687	*	nvidia geforce rtx 4080	60	3	0
 10de	2689	*	nvidia geforce rtx 4070 ti super	60	3	0
 10de	26af	*		60	3	0
-10de	26b1	*	nvidia rtx 6000 ada generation	152	3	0
-10de	26b2	*	nvidia rtx 5000 ada generation	152	3	0
-10de	26b3	*	nvidia rtx 5880 ada generation	152	3	0
-10de	26b5	*	nvidia l40	152	3	0
-10de	26b7	*	nvidia l20	152	3	0
-10de	26b8	*	nvidia l40s	152	3	0
-10de	26b9	*	nvidia l40s	152	3	0
-10de	26ba	*	nvidia l20	152	3	0
-10de	26bb	*	nvidia a30	152	3	0
-10de	26f5	*	nvidia l40 1q	152	3	0
+10de	26b1	*	nvidia rtx 6000 ada generation	146	3	0
+10de	26b2	*	nvidia rtx 5000 ada generation	146	3	0
+10de	26b3	*	nvidia rtx 5880 ada generation	146	3	0
+10de	26b5	*	nvidia l40	146	3	0
+10de	26b7	*	nvidia l20	146	3	0
+10de	26b8	*	nvidia l40s	146	3	0
+10de	26b9	*	nvidia l40s	146	3	0
+10de	26ba	*	nvidia l20	146	3	0
+10de	26bb	*	nvidia a30	146	3	0
+10de	26f5	*	nvidia l40 1q	146	3	0
 10de	2702	*	nvidia geforce rtx 4080 super	140	3	0
 10de	2703	*	nvidia geforce rtx 4080 super	140	3	0
 10de	2704	*	nvidia geforce rtx 4080	140	3	0
@@ -2517,25 +2517,25 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	2786	*	nvidia geforce rtx 4070	60	3	0
 10de	2788	*	nvidia geforce rtx 4060 ti	60	3	0
 10de	27a0	*		60	3	0
-10de	27b0	*	nvidia rtx 4000 sff ada generation	120	3	0
-10de	27b1	*	nvidia rtx 4500 ada generation	120	3	0
-10de	27b2	*	nvidia rtx 4000 ada generation	120	3	0
-10de	27b6	*	nvidia a2	120	3	0
-10de	27b7	*	nvidia a16	120	3	0
-10de	27b8	*	nvidia l4	120	3	0
-10de	27ba	*	nvidia rtx 4000 ada generation laptop	120	3	0
-10de	27bb	*	nvidia rtx 3500 ada generation laptop	120	3	0
+10de	27b0	*	nvidia rtx 4000 sff ada generation	116	3	0
+10de	27b1	*	nvidia rtx 4500 ada generation	116	3	0
+10de	27b2	*	nvidia rtx 4000 ada generation	116	3	0
+10de	27b6	*	nvidia a2	116	3	0
+10de	27b7	*	nvidia a16	116	3	0
+10de	27b8	*	nvidia l4	116	3	0
+10de	27ba	*	nvidia rtx 4000 ada generation laptop	116	3	0
+10de	27bb	*	nvidia rtx 3500 ada generation laptop	116	3	0
 10de	27e0	*		60	3	0
-10de	27fa	*		120	3	0
-10de	27fb	*	nvidia rtx 3500 ada generation embedded	120	3	0
+10de	27fa	*		116	3	0
+10de	27fb	*	nvidia rtx 3500 ada generation embedded	116	3	0
 10de	2803	*	nvidia geforce rtx 4060 ti	60	3	0
 10de	2805	*		60	3	0
 10de	2808	*	nvidia geforce rtx 4060	60	3	0
 10de	2820	*		60	3	0
 10de	2822	*	nvidia geforce rtx 3050 a laptop	60	3	0
-10de	2838	*	nvidia rtx 3000 ada generation laptop	147	3	0
+10de	2838	*	nvidia rtx 3000 ada generation laptop	151	3	0
 10de	2860	*		60	3	0
-10de	2878	*		147	3	0
+10de	2878	*		151	3	0
 10de	2882	*	nvidia geforce rtx 4060	60	3	0
 10de	28a0	*		60	3	0
 10de	28a1	*		60	3	0
@@ -2568,68 +2568,68 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 10de	2b85	*	nvidia geforce rtx 5090	160	3	0
 10de	2b87	*	nvidia geforce rtx 5090 d	160	3	0
 10de	2b8c	*	nvidia geforce rtx 5090 d v2	160	3	0
-10de	2bb1	*	nvidia rtx pro 6000 blackwell workstation	157	3	0
-10de	2bb2	*		157	3	0
-10de	2bb3	*	nvidia rtx pro 5000 blackwell	157	3	0
-10de	2bb4	*	nvidia rtx pro 6000 blackwell max q workstation	157	3	0
-10de	2bb5	*	nvidia rtx pro 6000 blackwell server	157	3	0
-10de	2bb9	*	nvidia rtx 6000 d	157	3	0
-10de	2bbc	*		157	3	0
-10de	2bbd	*		157	3	0
+10de	2bb1	*	nvidia rtx pro 6000 blackwell workstation	149	3	0
+10de	2bb2	*		149	3	0
+10de	2bb3	*	nvidia rtx pro 5000 blackwell	149	3	0
+10de	2bb4	*	nvidia rtx pro 6000 blackwell max q workstation	149	3	0
+10de	2bb5	*	nvidia rtx pro 6000 blackwell server	149	3	0
+10de	2bb9	*	nvidia rtx 6000 d	149	3	0
+10de	2bbc	*		149	3	0
+10de	2bbd	*		149	3	0
 10de	2c02	*	nvidia geforce rtx 5080	60	3	0
 10de	2c05	*	nvidia geforce rtx 5070 ti	60	3	0
 10de	2c09	*	nvidia geforce rtx 5070	60	3	0
 10de	2c18	*		60	3	0
 10de	2c19	*		60	3	0
-10de	2c31	*	nvidia rtx pro 4500 blackwell	157	3	0
-10de	2c33	*	nvidia rtx pro 4000 blackwell sff	157	3	0
-10de	2c34	*	nvidia rtx pro 4000 blackwell	157	3	0
-10de	2c38	*	nvidia rtx pro 5000 blackwell generation laptop	157	3	0
-10de	2c39	*	nvidia rtx pro 4000 blackwell generation laptop	157	3	0
-10de	2c3a	*		157	3	0
-10de	2c3b	*		157	3	0
+10de	2c31	*	nvidia rtx pro 4500 blackwell	152	3	0
+10de	2c33	*	nvidia rtx pro 4000 blackwell sff	152	3	0
+10de	2c34	*	nvidia rtx pro 4000 blackwell	152	3	0
+10de	2c38	*	nvidia rtx pro 5000 blackwell generation laptop	152	3	0
+10de	2c39	*	nvidia rtx pro 4000 blackwell generation laptop	152	3	0
+10de	2c3a	*		152	3	0
+10de	2c3b	*		152	3	0
 10de	2c58	*		60	3	0
 10de	2c59	*		60	3	0
-10de	2c77	*	nvidia rtx pro 5000 blackwell embedded	157	3	0
-10de	2c79	*	nvidia rtx pro 4000 blackwell embedded	157	3	0
+10de	2c77	*	nvidia rtx pro 5000 blackwell embedded	152	3	0
+10de	2c79	*	nvidia rtx pro 4000 blackwell embedded	152	3	0
 10de	2d04	*	nvidia geforce rtx 5060 ti	60	3	0
 10de	2d05	*	nvidia geforce rtx 5060	60	3	0
 10de	2d18	*		60	3	0
 10de	2d19	*		60	3	0
-10de	2d30	*	nvidia rtx pro 2000 blackwell	143	3	0
-10de	2d39	*	nvidia rtx pro 2000 blackwell generation laptop	143	3	0
+10de	2d30	*	nvidia rtx pro 2000 blackwell	147	3	0
+10de	2d39	*	nvidia rtx pro 2000 blackwell generation laptop	147	3	0
 10de	2d58	*		60	3	0
 10de	2d59	*		60	3	0
-10de	2d79	*	nvidia rtx pro 2000 blackwell embedded	143	3	0
+10de	2d79	*	nvidia rtx pro 2000 blackwell embedded	147	3	0
 10de	2d83	*	nvidia geforce rtx 5050	60	3	0
 10de	2d98	*		60	3	0
 10de	2db8	*	nvidia rtx pro 1000 blackwell generation laptop	60	3	0
 10de	2db9	*	nvidia rtx pro 500 blackwell generation laptop	60	3	0
 10de	2dd8	*		60	3	0
 10de	2df9	*	nvidia rtx pro 500 blackwell embedded	60	3	0
-10de	2e02	*		156	3	0
-10de	2e03	*		156	3	0
-10de	2e06	*		156	3	0
-10de	2e12	*	nvidia gb10	156	3	0
-10de	2e13	*		156	3	0
-10de	2e2a	*		156	3	0
+10de	2e02	*		153	3	0
+10de	2e03	*		153	3	0
+10de	2e06	*		153	3	0
+10de	2e12	*	nvidia gb10	153	3	0
+10de	2e13	*		153	3	0
+10de	2e2a	*		153	3	0
 10de	2f02	*		144	3	0
 10de	2f04	*	nvidia geforce rtx 5070	144	3	0
 10de	2f06	*	nvidia geforce rtx 5060	144	3	0
 10de	2f18	*		144	3	0
-10de	2f38	*	nvidia rtx pro 3000 blackwell generation laptop	153	3	0
+10de	2f38	*	nvidia rtx pro 3000 blackwell generation laptop	152	3	0
 10de	2f58	*		144	3	0
-10de	3180	*		156	3	0
-10de	3182	*	nvidia b300 sxm6 ac	156	3	0
-10de	3183	*		156	3	0
-10de	3184	*		156	3	0
-10de	31a1	*		156	3	0
-10de	31c0	*		156	3	0
-10de	31c2	*		156	3	0
-10de	31c3	*		156	3	0
-10de	31fe	*		156	3	0
-8086	0042	*	intel hd chv	18	1	1
-8086	0046	*	intel hd chv	18	1	17
+10de	3180	*		140	3	0
+10de	3182	*	nvidia b300 sxm6 ac	140	3	0
+10de	3183	*		140	3	0
+10de	3184	*		140	3	0
+10de	31a1	*		140	3	0
+10de	31c0	*		140	3	0
+10de	31c2	*		140	3	0
+10de	31c3	*		140	3	0
+10de	31fe	*		140	3	0
+8086	0042	*	intel hd chv	15	1	1
+8086	0046	*	intel hd chv	15	1	17
 8086	004a	*		0	-	1
 8086	0102	*	intel hd 2000	15	1	1
 8086	0106	*	intel hd 2000	15	1	1
@@ -2640,49 +2640,49 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 8086	0116	*	intel hd 3000	18	1	17
 8086	0122	*	intel hd 3000	18	1	1
 8086	0126	*	intel hd 3000	18	1	17
-8086	0152	*	intel hd 2500	8	0	1
-8086	0155	*	intel hd chv	18	1	1
-8086	0156	*	intel hd 2500	8	0	1
-8086	0157	*	intel hd chv	18	1	1
-8086	015a	*	intel hd chv	8	0	1
+8086	0152	*	intel hd 2500	9	0	1
+8086	0155	*	intel hd chv	15	1	1
+8086	0156	*	intel hd 2500	9	0	1
+8086	0157	*	intel hd chv	15	1	1
+8086	015a	*	intel hd chv	9	0	1
 8086	015e	*		0	-	1
-8086	0162	*	intel hd 4000	14	0	1
-8086	0166	*	intel hd 4000	14	0	1
-8086	016a	*	intel hd p4000	14	0	1
+8086	0162	*	intel hd 4000	13	0	1
+8086	0166	*	intel hd 4000	13	0	1
+8086	016a	*	intel hd p4000	13	0	1
 8086	0172	*		0	-	1
 8086	0176	*	intel 3rd gen core processor controller	12	0	1
-8086	0402	*	intel hd chv	18	1	1
-8086	0406	*	intel hd chv	18	1	1
-8086	040a	*	intel hd chv	18	1	1
-8086	040b	*	intel hd chv	18	1	1
-8086	040e	*	intel hd chv	18	1	1
-8086	0412	*	intel hd 4600	18	1	1
-8086	0416	*	intel hd 4600	18	1	1
-8086	041a	*	intel hd p4600 p4700	18	1	1
-8086	041b	*	intel hd chv	18	1	1
-8086	041e	*	intel hd 4400	18	1	1
-8086	0422	*	intel hd chv	18	1	1
-8086	0426	*	intel hd chv	18	1	1
-8086	042a	*	intel hd chv	18	1	1
-8086	042b	*	intel hd chv	18	1	1
-8086	042e	*	intel hd chv	18	1	1
+8086	0402	*	intel hd chv	15	1	1
+8086	0406	*	intel hd chv	15	1	1
+8086	040a	*	intel hd chv	15	1	1
+8086	040b	*	intel hd chv	15	1	1
+8086	040e	*	intel hd chv	15	1	1
+8086	0412	*	intel hd 4600	15	1	1
+8086	0416	*	intel hd 4600	15	1	1
+8086	041a	*	intel hd p4600 p4700	15	1	1
+8086	041b	*	intel hd chv	15	1	1
+8086	041e	*	intel hd 4400	15	1	1
+8086	0422	*	intel hd chv	15	1	1
+8086	0426	*	intel hd chv	15	1	1
+8086	042a	*	intel hd chv	15	1	1
+8086	042b	*	intel hd chv	15	1	1
+8086	042e	*	intel hd chv	15	1	1
 8086	08cf	*		0	-	1
-8086	0a02	*	intel hd chv	18	1	1
-8086	0a06	*	intel hd chv	18	1	1
-8086	0a0a	*	intel hd chv	18	1	1
-8086	0a0b	*	intel hd chv	18	1	1
-8086	0a0e	*	intel hd chv	18	1	1
-8086	0a12	*	intel hd chv	18	1	1
-8086	0a16	*	intel hd 4400	18	1	17
-8086	0a1a	*	intel hd chv	18	1	1
-8086	0a1b	*	intel hd chv	18	1	1
-8086	0a1e	*	intel hd 4200	18	1	1
-8086	0a22	*	intel hd chv	18	1	1
-8086	0a26	*	intel hd 5000	18	1	1
-8086	0a2a	*	intel hd chv	18	1	1
-8086	0a2b	*	intel hd chv	18	1	1
-8086	0a2e	*	intel iris 5100	18	1	1
-8086	0a84	*	intel hd chv	17	1	1
+8086	0a02	*	intel hd chv	15	1	1
+8086	0a06	*	intel hd chv	15	1	1
+8086	0a0a	*	intel hd chv	15	1	1
+8086	0a0b	*	intel hd chv	15	1	1
+8086	0a0e	*	intel hd chv	15	1	1
+8086	0a12	*	intel hd chv	15	1	1
+8086	0a16	*	intel hd 4400	15	1	17
+8086	0a1a	*	intel hd chv	15	1	1
+8086	0a1b	*	intel hd chv	15	1	1
+8086	0a1e	*	intel hd 4200	15	1	1
+8086	0a22	*	intel hd chv	15	1	1
+8086	0a26	*	intel hd 5000	15	1	1
+8086	0a2a	*	intel hd chv	15	1	1
+8086	0a2b	*	intel hd chv	15	1	1
+8086	0a2e	*	intel iris 5100	15	1	1
+8086	0a84	*	intel hd chv	15	1	1
 8086	0be0	*		0	-	1
 8086	0be1	*		0	-	1
 8086	0be2	*		0	-	1
@@ -2699,54 +2699,54 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 8086	0bed	*		0	-	1
 8086	0bee	*		0	-	1
 8086	0bef	*		0	-	1
-8086	0c02	*	intel hd chv	18	1	1
-8086	0c06	*	intel hd chv	18	1	1
-8086	0c0a	*	intel hd chv	18	1	1
-8086	0c0b	*	intel hd chv	18	1	1
-8086	0c0e	*	intel hd chv	18	1	1
-8086	0c12	*	intel hd chv	18	1	1
-8086	0c16	*	intel hd chv	18	1	1
-8086	0c1a	*	intel hd chv	18	1	1
-8086	0c1b	*	intel hd chv	18	1	1
-8086	0c1e	*	intel hd chv	18	1	1
-8086	0c22	*	intel hd chv	18	1	1
-8086	0c26	*	intel hd chv	18	1	1
-8086	0c2a	*	intel hd chv	18	1	1
-8086	0c2b	*	intel hd chv	18	1	1
-8086	0c2e	*	intel hd chv	18	1	1
-8086	0d02	*	intel hd chv	18	1	1
-8086	0d06	*	intel hd chv	18	1	1
-8086	0d0a	*	intel hd chv	18	1	1
-8086	0d0b	*	intel hd chv	18	1	1
-8086	0d0e	*	intel hd chv	18	1	1
-8086	0d12	*	intel hd 4600	18	1	1
-8086	0d16	*	intel hd chv	18	1	1
-8086	0d1a	*	intel hd chv	18	1	1
-8086	0d1b	*	intel hd chv	18	1	1
-8086	0d1e	*	intel hd chv	18	1	1
-8086	0d22	*	intel iris pro 5200	18	1	1
-8086	0d26	*	intel iris pro p5200	18	1	1
-8086	0d2a	*	intel hd chv	18	1	1
-8086	0d2b	*	intel hd chv	18	1	1
-8086	0d2e	*	intel hd chv	18	1	1
+8086	0c02	*	intel hd chv	15	1	1
+8086	0c06	*	intel hd chv	15	1	1
+8086	0c0a	*	intel hd chv	15	1	1
+8086	0c0b	*	intel hd chv	15	1	1
+8086	0c0e	*	intel hd chv	15	1	1
+8086	0c12	*	intel hd chv	15	1	1
+8086	0c16	*	intel hd chv	15	1	1
+8086	0c1a	*	intel hd chv	15	1	1
+8086	0c1b	*	intel hd chv	15	1	1
+8086	0c1e	*	intel hd chv	15	1	1
+8086	0c22	*	intel hd chv	15	1	1
+8086	0c26	*	intel hd chv	15	1	1
+8086	0c2a	*	intel hd chv	15	1	1
+8086	0c2b	*	intel hd chv	15	1	1
+8086	0c2e	*	intel hd chv	15	1	1
+8086	0d02	*	intel hd chv	15	1	1
+8086	0d06	*	intel hd chv	15	1	1
+8086	0d0a	*	intel hd chv	15	1	1
+8086	0d0b	*	intel hd chv	15	1	1
+8086	0d0e	*	intel hd chv	15	1	1
+8086	0d12	*	intel hd 4600	15	1	1
+8086	0d16	*	intel hd chv	15	1	1
+8086	0d1a	*	intel hd chv	15	1	1
+8086	0d1b	*	intel hd chv	15	1	1
+8086	0d1e	*	intel hd chv	15	1	1
+8086	0d22	*	intel iris pro 5200	15	1	1
+8086	0d26	*	intel iris pro p5200	15	1	1
+8086	0d2a	*	intel hd chv	15	1	1
+8086	0d2b	*	intel hd chv	15	1	1
+8086	0d2e	*	intel hd chv	15	1	1
 8086	0d36	*		0	-	1
-8086	0f31	*	intel hd chv	18	1	1
-8086	0f32	*	intel hd chv	18	1	1
-8086	0f33	*	intel hd chv	18	1	1
+8086	0f31	*	intel hd chv	15	1	1
+8086	0f32	*	intel hd chv	15	1	1
+8086	0f33	*	intel hd chv	15	1	1
 8086	1132	*		0	-	1
 8086	1240	*		0	-	1
-8086	1602	*	intel hd chv	18	1	1
-8086	1606	*	intel hd chv	18	1	1
-8086	160a	*	intel hd chv	18	1	1
-8086	160b	*	intel hd chv	18	1	1
-8086	160d	*	intel hd chv	18	1	1
-8086	160e	*	intel hd chv	18	1	1
-8086	1612	*	intel hd 5600	18	1	1
-8086	1616	*	intel hd 5500	18	1	1
-8086	161a	*		18	1	1
-8086	161b	*	intel hd chv	18	1	1
-8086	161d	*	intel hd chv	18	1	1
-8086	161e	*	intel hd 5300	18	1	1
+8086	1602	*	intel hd chv	15	1	1
+8086	1606	*	intel hd chv	15	1	1
+8086	160a	*	intel hd chv	15	1	1
+8086	160b	*	intel hd chv	15	1	1
+8086	160d	*	intel hd chv	15	1	1
+8086	160e	*	intel hd chv	15	1	1
+8086	1612	*	intel hd 5600	15	1	1
+8086	1616	*	intel hd 5500	15	1	1
+8086	161a	*		15	1	1
+8086	161b	*	intel hd chv	15	1	1
+8086	161d	*	intel hd chv	15	1	1
+8086	161e	*	intel hd 5300	15	1	1
 8086	1622	*	intel iris pro 6200	26	1	1
 8086	1626	*	intel hd 6000	26	1	1
 8086	162a	*	intel iris pro p6300	26	1	1
@@ -2759,21 +2759,21 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 8086	163b	*		0	-	1
 8086	163d	*		0	-	1
 8086	163e	*		0	-	1
-8086	1902	*	intel hd 510	18	1	1
-8086	1906	*	intel hd 510	18	1	1
-8086	190a	*	intel hd chv	18	1	1
-8086	190b	*	intel hd 510	18	1	1
-8086	190e	*	intel hd chv	18	1	1
-8086	1912	*	intel hd 530	18	1	17
-8086	1913	*	intel hd chv	18	1	1
-8086	1915	*	intel hd chv	18	1	1
-8086	1916	*	intel hd 520	18	1	1
-8086	1917	*	intel hd chv	18	1	1
-8086	191a	*	intel hd chv	18	1	1
-8086	191b	*	intel hd 530	18	1	1
-8086	191d	*	intel hd p530	18	1	1
-8086	191e	*	intel hd 515	18	1	17
-8086	1921	*	intel hd 520	18	1	1
+8086	1902	*	intel hd 510	15	1	1
+8086	1906	*	intel hd 510	15	1	1
+8086	190a	*	intel hd chv	15	1	1
+8086	190b	*	intel hd 510	15	1	1
+8086	190e	*	intel hd chv	15	1	1
+8086	1912	*	intel hd 530	15	1	17
+8086	1913	*	intel hd chv	15	1	1
+8086	1915	*	intel hd chv	15	1	1
+8086	1916	*	intel hd 520	15	1	1
+8086	1917	*	intel hd chv	15	1	1
+8086	191a	*	intel hd chv	15	1	1
+8086	191b	*	intel hd 530	15	1	1
+8086	191d	*	intel hd p530	15	1	1
+8086	191e	*	intel hd 515	15	1	17
+8086	1921	*	intel hd 520	15	1	1
 8086	1923	*		65	3	1
 8086	1926	*	intel iris 540	65	3	1
 8086	1927	*	intel iris 550	65	3	1
@@ -2785,12 +2785,12 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 8086	193b	*	intel iris pro 580	58	2	1
 8086	193d	*	intel iris pro p580	58	2	1
 8086	1a12	*		0	-	1
-8086	1a84	*	intel hd chv	17	1	1
-8086	1a85	*	intel hd chv	16	1	1
-8086	22b0	*	intel hd chv	18	1	1
-8086	22b1	*	intel hd xxx	18	1	1
-8086	22b2	*	intel hd chv	18	1	1
-8086	22b3	*	intel hd chv	18	1	1
+8086	1a84	*	intel hd chv	15	1	1
+8086	1a85	*	intel hd chv	15	1	1
+8086	22b0	*	intel hd chv	15	1	1
+8086	22b1	*	intel hd xxx	15	1	1
+8086	22b2	*	intel hd chv	15	1	1
+8086	22b3	*	intel hd chv	15	1	1
 8086	2562	*		0	-	1
 8086	2572	*		0	-	1
 8086	2582	*		0	-	1
@@ -2971,18 +2971,18 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 8086	56bd	*	intel arc a350m	85	3	1
 8086	56be	*	intel arc a750	60	3	1
 8086	56bf	*	intel arc a580	60	3	1
-8086	56c0	*	intel data center flex 170	134	3	1
+8086	56c0	*	intel data center flex 170	138	3	1
 8086	56c1	*	intel data center flex 140	203	3	1
-8086	56c2	*	intel data center flex 170	134	3	1
-8086	5902	*	intel hd 610	18	1	1
-8086	5906	*	intel hd 610	18	1	1
-8086	5908	*	intel hd chv	18	1	1
-8086	590a	*	intel hd chv	18	1	1
-8086	590b	*	intel hd 610	18	1	1
-8086	590e	*	intel hd chv	18	1	1
+8086	56c2	*	intel data center flex 170	138	3	1
+8086	5902	*	intel hd 610	15	1	1
+8086	5906	*	intel hd 610	15	1	1
+8086	5908	*	intel hd chv	15	1	1
+8086	590a	*	intel hd chv	15	1	1
+8086	590b	*	intel hd 610	15	1	1
+8086	590e	*	intel hd chv	15	1	1
 8086	5912	*	intel hd 630	40	2	1
-8086	5913	*	intel hd chv	18	1	1
-8086	5915	*	intel hd chv	18	1	1
+8086	5913	*	intel hd chv	15	1	1
+8086	5915	*	intel hd chv	15	1	1
 8086	5916	*	intel hd 620	40	2	1
 8086	5917	*	intel uhd 620	40	2	1
 8086	591a	*	intel hd p630	40	2	1
@@ -2994,9 +2994,9 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 8086	5923	*		79	3	1
 8086	5926	*	intel iris plus 640	79	3	1
 8086	5927	*	intel iris plus 650	79	3	1
-8086	593b	*	intel hd chv	18	1	1
-8086	5a84	*	intel hd 505	17	1	1
-8086	5a85	*	intel hd 500	16	1	1
+8086	593b	*	intel hd chv	15	1	1
+8086	5a84	*	intel hd 505	15	1	1
+8086	5a85	*	intel hd 500	15	1	1
 8086	6420	*		0	-	1
 8086	64a0	*		0	-	1
 8086	64b0	*		0	-	1
@@ -3025,16 +3025,16 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 8086	8a51	*	intel iris plus	56	2	1
 8086	8a52	*	intel iris plus	56	2	1
 8086	8a53	*	intel iris plus	56	2	1
-8086	8a54	*	intel iris plus	18	1	1
-8086	8a56	*	intel uhd ri	18	1	1
-8086	8a57	*	intel hd chv	18	1	1
-8086	8a58	*	intel uhd ri	18	1	1
-8086	8a59	*	intel hd chv	18	1	1
-8086	8a5a	*	intel iris plus	18	1	1
-8086	8a5b	*	intel hd chv	18	1	1
-8086	8a5c	*	intel iris plus	18	1	1
-8086	8a5d	*	intel hd chv	18	1	1
-8086	8a71	*	intel hd chv	18	1	1
+8086	8a54	*	intel iris plus	15	1	1
+8086	8a56	*	intel uhd ri	15	1	1
+8086	8a57	*	intel hd chv	15	1	1
+8086	8a58	*	intel uhd ri	15	1	1
+8086	8a59	*	intel hd chv	15	1	1
+8086	8a5a	*	intel iris plus	15	1	1
+8086	8a5b	*	intel hd chv	15	1	1
+8086	8a5c	*	intel iris plus	15	1	1
+8086	8a5d	*	intel hd chv	15	1	1
+8086	8a71	*	intel hd chv	15	1	1
 8086	9840	*	intel uhd ri	37	2	1
 8086	9841	*	intel uhd ri	37	2	1
 8086	9a40	*	intel iris xe	37	2	1
@@ -3091,18 +3091,18 @@ vendor_id	device_id	revision_id	catalog_key	arch_fps	arch_tier	quirks
 8086	a7ab	*		103	3	1
 8086	a7ac	*		103	3	1
 8086	a7ad	*		103	3	1
-8086	b080	*	intel arc b390	103	3	1
-8086	b081	*	intel arc b370	103	3	1
-8086	b082	*	intel arc b390	103	3	1
-8086	b083	*	intel arc b370	103	3	1
-8086	b084	*	intel arc pro b390	103	3	1
-8086	b085	*	intel arc pro b370	103	3	1
-8086	b086	*	intel arc pro b390	103	3	1
-8086	b087	*	intel arc pro b370	103	3	1
-8086	b08f	*		103	3	1
-8086	b090	*		103	3	1
-8086	b0a0	*		103	3	1
-8086	b0b0	*		103	3	1
+8086	b080	*	intel arc b390	108	3	1
+8086	b081	*	intel arc b370	108	3	1
+8086	b082	*	intel arc b390	108	3	1
+8086	b083	*	intel arc b370	108	3	1
+8086	b084	*	intel arc pro b390	108	3	1
+8086	b085	*	intel arc pro b370	108	3	1
+8086	b086	*	intel arc pro b390	108	3	1
+8086	b087	*	intel arc pro b370	108	3	1
+8086	b08f	*		108	3	1
+8086	b090	*		108	3	1
+8086	b0a0	*		108	3	1
+8086	b0b0	*		108	3	1
 8086	b0ff	*		0	-	1
 8086	b640	*		0	-	1
 8086	d740	*		0	-	1

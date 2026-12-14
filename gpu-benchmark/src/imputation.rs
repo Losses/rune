@@ -9,6 +9,8 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
+use crate::features::{GeekbenchBridge, PciArchIndex, collect_gb_scores_for_row, extract_features};
+use crate::gbdt::{GbdtConfig, GbdtLoss, QuantileGbdtEnsemble};
 use crate::matching::{CanonicalGpuRecord, Vendor, median};
 
 const DEFAULT_MIN_TEST_COUNT: usize = 50;
@@ -22,6 +24,8 @@ const CALIBRATOR_SHRINKAGE_PRIOR: f64 = 25.0;
 const MIN_SAMPLE_WEIGHT: f64 = 0.75;
 const MAX_SAMPLE_WEIGHT: f64 = 2.25;
 const TIER_WEIGHT_EXPONENT: f64 = 0.35;
+/// Blend weight for GBDT in the v2 MIDAS2 + GBDT log-FPS ensemble (tuned via 5-fold CV).
+pub const DEFAULT_GBDT_ENSEMBLE_WEIGHT: f64 = 0.65;
 
 /// Monotonic piecewise-linear calibration curve in `ln(FPS)` space fitted via Pool Adjacent
 /// Violators (PAV) isotonic regression, with unit-slope boundary extrapolation so higher raw
@@ -363,6 +367,184 @@ fn fit_residual_calibrator(
         &points,
         MIN_CALIBRATOR_BUCKET_SAMPLES,
     ))
+}
+
+fn default_gbdt_config(seed: u64) -> GbdtConfig {
+    GbdtConfig {
+        n_estimators: 260,
+        learning_rate: 0.035,
+        max_depth: 4,
+        min_child_samples: 6,
+        min_child_weight: 4.0,
+        l2_reg: 5.0,
+        col_subsample: 0.75,
+        row_subsample: 0.85,
+        max_bins: 64,
+        seed,
+        loss: GbdtLoss::Huber { delta: 0.50 },
+    }
+}
+
+/// Boundary-focused GBDT sample weight emphasizing the 15 / 30 / 60 FPS tier transition
+/// zones (`[5, 65]` FPS) over high-FPS tail noise (`> 120` FPS).
+fn compute_gbdt_boundary_weight(fps_onscreen: f64) -> f64 {
+    let fps = fps_onscreen.max(0.5);
+    if fps < 5.0 {
+        1.5
+    } else if fps <= 65.0 {
+        let log_fps = fps.ln();
+        let boundary_bonus = [15.0f64, 30.0, 60.0]
+            .iter()
+            .map(|&b| (-((log_fps - b.ln()) / 0.25).powi(2)).exp())
+            .fold(0.0f64, f64::max);
+        1.5 + 0.6 * boundary_bonus
+    } else if fps <= 120.0 {
+        1.0
+    } else {
+        0.70
+    }
+}
+
+/// Fits a [`QuantileGbdtEnsemble`] strictly on `allowed_rows` predicting `ln(fps_545)` from
+/// inference-time Geekbench, hardware architecture, and cross-API features only.
+fn fit_gbdt_ensemble_on_rows(
+    mat: &BenchmarkMatrix,
+    allowed_rows: &[usize],
+    bridge: &GeekbenchBridge,
+    pci_arch: Option<&PciArchIndex>,
+    ft_calibrator: &FrameTimeCalibrator,
+    seed: u64,
+) -> QuantileGbdtEnsemble {
+    let Some(i545) = mat.idx_545 else {
+        return QuantileGbdtEnsemble::default();
+    };
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    let mut w = Vec::new();
+
+    for &r in allowed_rows {
+        let Some(actual_545) = mat.raw_values[i545][r].filter(|&v| v.is_finite() && v > 0.0) else {
+            continue;
+        };
+        let gb_scores = collect_gb_scores_for_row(&mat.numeric_cols, &mat.raw_values, r);
+        if gb_scores.is_empty() {
+            continue;
+        }
+        let feats = extract_features(
+            &mat.keys[r],
+            mat.vendors[r],
+            mat.is_mobile[r],
+            &gb_scores,
+            bridge,
+            pci_arch,
+        );
+        let fps_on = ft_calibrator.calibrate(actual_545, mat.is_mobile[r]);
+        x.push(feats);
+        y.push(actual_545.ln());
+        w.push(compute_gbdt_boundary_weight(fps_on));
+    }
+
+    if x.len() < 20 {
+        return QuantileGbdtEnsemble::default();
+    }
+    let mean_w = (w.iter().sum::<f64>() / w.len() as f64).max(1e-9);
+    for wi in &mut w {
+        *wi /= mean_w;
+    }
+
+    QuantileGbdtEnsemble::fit(&x, &y, &w, &default_gbdt_config(seed))
+}
+
+/// Standard normal inverse CDF (Beasley-Springer-Moro approximation) for quantile draw mapping.
+fn inv_normal_cdf(p: f64) -> f64 {
+    let p = p.clamp(1e-6, 1.0 - 1e-6);
+    const A: [f64; 4] = [
+        2.50662823884,
+        -18.61500062529,
+        41.39119773534,
+        -25.44106049637,
+    ];
+    const B: [f64; 4] = [
+        -8.47351093090,
+        23.08336743743,
+        -21.06224101826,
+        3.13082909833,
+    ];
+    const C: [f64; 9] = [
+        0.3374754822726147,
+        0.9761690190917186,
+        0.1607979714918209,
+        0.0276438810333863,
+        0.0038405729373609,
+        0.0003951896511919,
+        0.0000321767881768,
+        0.0000002888167364,
+        0.0000003960315187,
+    ];
+    let y = p - 0.5;
+    if y.abs() < 0.42 {
+        let r = y * y;
+        y * (((A[3] * r + A[2]) * r + A[1]) * r + A[0])
+            / ((((B[3] * r + B[2]) * r + B[1]) * r + B[0]) * r + 1.0)
+    } else {
+        let r = if y > 0.0 { 1.0 - p } else { p };
+        let r = (-r.ln()).ln();
+        let mut x = C[8];
+        for &ck in C[..8].iter().rev() {
+            x = x * r + ck;
+        }
+        if y < 0.0 { -x } else { x }
+    }
+}
+
+/// Converts GBDT `(mean, p25, p50, p75)` in `ln(FPS)` space into `m` ordered log-FPS draws
+/// whose median matches `0.5 * (mean + p50)` and whose 25th/75th spreads match `p50-p25` / `p75-p50`.
+fn gbdt_quantile_log_draws(
+    mean_log: f64,
+    p25_log: f64,
+    p50_log: f64,
+    p75_log: f64,
+    m: usize,
+) -> Vec<f64> {
+    let m = m.max(1);
+    let center = 0.5 * (mean_log + p50_log);
+    let half_lo = (p50_log - p25_log).max(0.03);
+    let half_hi = (p75_log - p50_log).max(0.03);
+    const Z75: f64 = 0.6744897501960817;
+
+    (0..m)
+        .map(|k| {
+            let u = (k as f64 + 0.5) / (m as f64);
+            let z = inv_normal_cdf(u);
+            if z < 0.0 {
+                center + (z / Z75) * half_lo
+            } else {
+                center + (z / Z75) * half_hi
+            }
+        })
+        .collect()
+}
+
+/// Blends MIDAS2 FPS draws with GBDT quantile log-FPS predictions in `ln(FPS)` space.
+fn blend_midas_and_gbdt_draws(
+    midas_fps_draws: &[f64],
+    gbdt_quantiles_log: (f64, f64, f64, f64),
+    w_gbdt: f64,
+) -> Vec<f64> {
+    let w = w_gbdt.clamp(0.0, 1.0);
+    let mut midas_sorted = midas_fps_draws.to_vec();
+    midas_sorted.sort_by(f64::total_cmp);
+    let (mean_log, p25_log, p50_log, p75_log) = gbdt_quantiles_log;
+    let gbdt_logs =
+        gbdt_quantile_log_draws(mean_log, p25_log, p50_log, p75_log, midas_sorted.len());
+    midas_sorted
+        .iter()
+        .zip(gbdt_logs.iter())
+        .map(|(&mf, &gl)| {
+            let ml = mf.max(1e-6).ln();
+            ((1.0 - w) * ml + w * gl).clamp(-10.0, 10.0).exp()
+        })
+        .collect()
 }
 
 /// Monotonic additive frame-time calibrator converting uncapped offscreen `545` FPS to
@@ -744,16 +926,23 @@ pub fn build_benchmark_matrix_with_columns(
 }
 
 type TargetPredList = Vec<(f64, Vec<f64>, usize)>;
-type FoldPreds = (
-    TargetPredList,
-    TargetPredList,
-    TargetPredList,
-    TargetPredList,
-);
+struct FoldEvalOutput {
+    f_545: TargetPredList,
+    f_544_aligned: TargetPredList,
+    f_544_ft_cal_midas: TargetPredList,
+    f_544_ft_cal_gbdt: TargetPredList,
+    f_544_ft_cal_ens: TargetPredList,
+    f_544_ft_cal_ablation: Vec<(f64, TargetPredList)>,
+    f_544_raw: TargetPredList,
+}
 
 /// Evaluates 5-fold cross-validation by masking ALL GFXBench/CompuBench columns on each
 /// held-out fold of GPUs that have both Geekbench and GFXBench scores.
-pub fn evaluate_cv(mat: &BenchmarkMatrix, params: &ImputeHyperparams) -> Result<CvReport> {
+pub fn evaluate_cv(
+    mat: &BenchmarkMatrix,
+    params: &ImputeHyperparams,
+    pci_arch: Option<&PciArchIndex>,
+) -> Result<CvReport> {
     let nrows = mat.keys.len();
     let gb_indices: Vec<usize> = mat
         .numeric_cols
@@ -791,16 +980,19 @@ pub fn evaluate_cv(mat: &BenchmarkMatrix, params: &ImputeHyperparams) -> Result<
     let eval_rows_ref = &eval_rows;
     let gb_indices_ref = &gb_indices;
     let gfx_indices_ref = &gfx_indices;
+    let ablation_weights: [f64; 6] = [0.0, 0.50, 0.65, 0.75, 0.85, 1.0];
 
-    let fold_outputs: Vec<Result<FoldPreds>> = std::thread::scope(|s| {
+    let fold_outputs: Vec<Result<FoldEvalOutput>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..folds)
             .map(|fold| {
-                s.spawn(move || -> Result<FoldPreds> {
+                s.spawn(move || -> Result<FoldEvalOutput> {
                     let val_rows: HashSet<usize> = eval_rows_ref
                         .iter()
                         .enumerate()
                         .filter_map(|(idx, &r)| (idx % folds == fold).then_some(r))
                         .collect();
+                    let train_rows: Vec<usize> =
+                        (0..nrows).filter(|r| !val_rows.contains(r)).collect();
 
                     // Mask ALL GFXBench/CompuBench columns on val_rows to simulate pure Geekbench-only GPUs.
                     let mut masked_raw = mat.raw_values.clone();
@@ -823,6 +1015,18 @@ pub fn evaluate_cv(mat: &BenchmarkMatrix, params: &ImputeHyperparams) -> Result<
                         mat.idx_544,
                         mat.idx_545,
                         &fold_calibrator,
+                    );
+
+                    // Fit fold-safe Geekbench bridge & v2 Quantile GBDT strictly on train_rows.
+                    let fold_bridge =
+                        GeekbenchBridge::fit(&mat.numeric_cols, &masked_raw, &train_rows);
+                    let fold_gbdt = fit_gbdt_ensemble_on_rows(
+                        mat,
+                        &train_rows,
+                        &fold_bridge,
+                        pci_arch,
+                        &fold_calibrator,
+                        300 + fold as u64,
                     );
 
                     let scalers: Vec<LogZScaler> =
@@ -890,7 +1094,11 @@ pub fn evaluate_cv(mat: &BenchmarkMatrix, params: &ImputeHyperparams) -> Result<
 
                     let mut f_545 = Vec::new();
                     let mut f_544_aligned = Vec::new();
-                    let mut f_544_ft_cal = Vec::new();
+                    let mut f_544_ft_cal_midas = Vec::new();
+                    let mut f_544_ft_cal_gbdt = Vec::new();
+                    let mut f_544_ft_cal_ens = Vec::new();
+                    let mut f_544_ft_cal_ablation: Vec<(f64, TargetPredList)> =
+                        ablation_weights.iter().map(|&w| (w, Vec::new())).collect();
                     let mut f_544_raw = Vec::new();
 
                     for &r in &val_rows {
@@ -913,7 +1121,7 @@ pub fn evaluate_cv(mat: &BenchmarkMatrix, params: &ImputeHyperparams) -> Result<
                             let col_pos = expand_offset + i545;
                             let vendor = mat.vendors[r];
                             let mob_flag = mat.is_mobile[r];
-                            let ests_545: Vec<f64> = draws
+                            let midas_ests_545: Vec<f64> = draws
                                 .iter()
                                 .map(|d| {
                                     let raw = scalers[i545]
@@ -921,8 +1129,28 @@ pub fn evaluate_cv(mat: &BenchmarkMatrix, params: &ImputeHyperparams) -> Result<
                                     fold_residual_cal.calibrate_fps(raw, vendor, mob_flag)
                                 })
                                 .collect();
+
+                            let gb_scores =
+                                collect_gb_scores_for_row(&mat.numeric_cols, &masked_raw, r);
+                            let feats = extract_features(
+                                &mat.keys[r],
+                                vendor,
+                                mob_flag,
+                                &gb_scores,
+                                &fold_bridge,
+                                pci_arch,
+                            );
+                            let gbdt_q = fold_gbdt.predict_quantiles(&feats);
+                            let gbdt_ests_545 =
+                                blend_midas_and_gbdt_draws(&midas_ests_545, gbdt_q, 1.0);
+                            let ens_ests_545 = blend_midas_and_gbdt_draws(
+                                &midas_ests_545,
+                                gbdt_q,
+                                DEFAULT_GBDT_ENSEMBLE_WEIGHT,
+                            );
+
                             if let Some(actual_545) = mat.raw_values[i545][r] {
-                                f_545.push((actual_545, ests_545.clone(), observed_gb_cols));
+                                f_545.push((actual_545, ens_ests_545.clone(), observed_gb_cols));
                             }
                             // Evaluate detect-gpu tier alignment on near-1080p native 544 devices (VSync-capped at 60 FPS).
                             if let Some(actual_544) = mat.raw_values[mat.idx_544][r] {
@@ -931,40 +1159,119 @@ pub fn evaluate_cv(mat: &BenchmarkMatrix, params: &ImputeHyperparams) -> Result<
                                     .and_then(|ipix| mat.raw_values[ipix][r])
                                     .is_some_and(|px| (1_650_000.0..=2_500_000.0).contains(&px));
                                 if near_1080p {
+                                    let actual_capped = actual_544.min(60.0);
                                     let capped_ests: Vec<f64> =
-                                        ests_545.iter().map(|&v| v.min(60.0)).collect();
-                                    let ft_ests: Vec<f64> = ests_545
+                                        ens_ests_545.iter().map(|&v| v.min(60.0)).collect();
+                                    let ft_midas: Vec<f64> = midas_ests_545
                                         .iter()
                                         .map(|&v| fold_calibrator.calibrate(v, mob_flag).min(60.0))
                                         .collect();
-                                    let actual_capped = actual_544.min(60.0);
+                                    let ft_gbdt: Vec<f64> = gbdt_ests_545
+                                        .iter()
+                                        .map(|&v| fold_calibrator.calibrate(v, mob_flag).min(60.0))
+                                        .collect();
+                                    let ft_ens: Vec<f64> = ens_ests_545
+                                        .iter()
+                                        .map(|&v| fold_calibrator.calibrate(v, mob_flag).min(60.0))
+                                        .collect();
+
                                     f_544_aligned.push((
                                         actual_capped,
                                         capped_ests,
                                         observed_gb_cols,
                                     ));
-                                    f_544_ft_cal.push((actual_capped, ft_ests, observed_gb_cols));
+                                    f_544_ft_cal_midas.push((
+                                        actual_capped,
+                                        ft_midas,
+                                        observed_gb_cols,
+                                    ));
+                                    f_544_ft_cal_gbdt.push((
+                                        actual_capped,
+                                        ft_gbdt,
+                                        observed_gb_cols,
+                                    ));
+                                    f_544_ft_cal_ens.push((
+                                        actual_capped,
+                                        ft_ens,
+                                        observed_gb_cols,
+                                    ));
+
+                                    for (w, list) in &mut f_544_ft_cal_ablation {
+                                        let blended =
+                                            blend_midas_and_gbdt_draws(&midas_ests_545, gbdt_q, *w);
+                                        let ft_b: Vec<f64> = blended
+                                            .iter()
+                                            .map(|&v| {
+                                                fold_calibrator.calibrate(v, mob_flag).min(60.0)
+                                            })
+                                            .collect();
+                                        list.push((actual_capped, ft_b, observed_gb_cols));
+                                    }
                                 }
                             }
                         }
                     }
-                    Ok((f_545, f_544_aligned, f_544_ft_cal, f_544_raw))
+                    Ok(FoldEvalOutput {
+                        f_545,
+                        f_544_aligned,
+                        f_544_ft_cal_midas,
+                        f_544_ft_cal_gbdt,
+                        f_544_ft_cal_ens,
+                        f_544_ft_cal_ablation,
+                        f_544_raw,
+                    })
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
-    let mut preds_545: Vec<(f64, Vec<f64>, usize)> = Vec::new();
-    let mut preds_544_aligned: Vec<(f64, Vec<f64>, usize)> = Vec::new();
-    let mut preds_544_ft_cal: Vec<(f64, Vec<f64>, usize)> = Vec::new();
-    let mut preds_544_raw: Vec<(f64, Vec<f64>, usize)> = Vec::new();
+    let mut preds_545: TargetPredList = Vec::new();
+    let mut preds_544_aligned: TargetPredList = Vec::new();
+    let mut preds_544_ft_midas: TargetPredList = Vec::new();
+    let mut preds_544_ft_gbdt: TargetPredList = Vec::new();
+    let mut preds_544_ft_ens: TargetPredList = Vec::new();
+    let mut preds_ablation: Vec<(f64, TargetPredList)> =
+        ablation_weights.iter().map(|&w| (w, Vec::new())).collect();
+    let mut preds_544_raw: TargetPredList = Vec::new();
     for out in fold_outputs {
-        let (f545, f544a, f544ft, f544r) = out?;
-        preds_545.extend(f545);
-        preds_544_aligned.extend(f544a);
-        preds_544_ft_cal.extend(f544ft);
-        preds_544_raw.extend(f544r);
+        let fo = out?;
+        preds_545.extend(fo.f_545);
+        preds_544_aligned.extend(fo.f_544_aligned);
+        preds_544_ft_midas.extend(fo.f_544_ft_cal_midas);
+        preds_544_ft_gbdt.extend(fo.f_544_ft_cal_gbdt);
+        preds_544_ft_ens.extend(fo.f_544_ft_cal_ens);
+        for ((_, dst), (_, src)) in preds_ablation.iter_mut().zip(fo.f_544_ft_cal_ablation) {
+            dst.extend(src);
+        }
+        preds_544_raw.extend(fo.f_544_raw);
+    }
+
+    eprintln!(
+        "\n=== BATCH 4 5-FOLD CV ENSEMBLE WEIGHT ABLATION (n={}) ===",
+        preds_544_ft_ens.len()
+    );
+    for (w, list) in &preds_ablation {
+        let m = compute_target_metrics("ablation", list, true);
+        let t0 = &m.per_tier[0];
+        let t1 = &m.per_tier[1];
+        let t2 = &m.per_tier[2];
+        let t3 = &m.per_tier[3];
+        eprintln!(
+            "  w_gbdt={:.2}: rmse={:.4} bias={:+.4} exact={:.2}% within1={:.2}% | T0={:.1}%(up {:.1}%) T1={:.1}%(up {:.1}%) T2={:.1}%(up {:.1}%) T3={:.1}%",
+            w,
+            m.log_rmse,
+            m.mean_log_bias,
+            m.tier_exact_accuracy * 100.0,
+            m.tier_within_one_accuracy * 100.0,
+            t0.exact_accuracy * 100.0,
+            t0.upward_misclassification_rate * 100.0,
+            t1.exact_accuracy * 100.0,
+            t1.upward_misclassification_rate * 100.0,
+            t2.exact_accuracy * 100.0,
+            t2.upward_misclassification_rate * 100.0,
+            t3.exact_accuracy * 100.0,
+        );
     }
 
     let mut targets = Vec::new();
@@ -982,10 +1289,24 @@ pub fn evaluate_cv(mat: &BenchmarkMatrix, params: &ImputeHyperparams) -> Result<
             false,
         ));
     }
-    if !preds_544_ft_cal.is_empty() {
+    if !preds_544_ft_ens.is_empty() {
         targets.push(compute_target_metrics(
             "gfx_544_detect_gpu_aligned_1080p_frametime_calibrated",
-            &preds_544_ft_cal,
+            &preds_544_ft_ens,
+            true,
+        ));
+    }
+    if !preds_544_ft_gbdt.is_empty() {
+        targets.push(compute_target_metrics(
+            "gfx_544_detect_gpu_aligned_1080p_gbdt_only",
+            &preds_544_ft_gbdt,
+            true,
+        ));
+    }
+    if !preds_544_ft_midas.is_empty() {
+        targets.push(compute_target_metrics(
+            "gfx_544_detect_gpu_aligned_1080p_midas2_only",
+            &preds_544_ft_midas,
             true,
         ));
     }
@@ -1007,7 +1328,7 @@ pub fn evaluate_cv(mat: &BenchmarkMatrix, params: &ImputeHyperparams) -> Result<
     })
 }
 
-/// Output from full MIDAS2 training + imputation, retaining fitted model & scalers for persistence.
+/// Output from full MIDAS2 + v2 GBDT training and imputation, retaining fitted models & scalers.
 pub struct TrainedImputation {
     pub rows: Vec<ImputedGpuRow>,
     pub losses: Vec<f32>,
@@ -1015,13 +1336,26 @@ pub struct TrainedImputation {
     pub scalers: Vec<LogZScaler>,
     pub frame_time_calibrator: FrameTimeCalibrator,
     pub residual_calibrator: LogResidualCalibrator,
+    pub geekbench_bridge: GeekbenchBridge,
+    pub gbdt_ensemble: QuantileGbdtEnsemble,
+    pub gbdt_weight: f64,
 }
 
-/// Fits MIDAS2 on the full dataset and generates `m_imputations` pooled GPU predictions.
+/// Optional v2 GBDT ensemble bundle passed into [`impute_with_model`].
+#[derive(Debug, Clone, Copy)]
+pub struct V2GbdtContext<'a> {
+    pub bridge: &'a GeekbenchBridge,
+    pub ensemble: &'a QuantileGbdtEnsemble,
+    pub pci_arch: Option<&'a PciArchIndex>,
+    pub weight: f64,
+}
+
+/// Fits MIDAS2 + v2 GBDT on the full dataset and generates `m_imputations` pooled GPU predictions.
 pub fn train_and_impute(
     records: &BTreeMap<String, CanonicalGpuRecord>,
     mat: &BenchmarkMatrix,
     params: &ImputeHyperparams,
+    pci_arch: Option<&PciArchIndex>,
 ) -> Result<TrainedImputation> {
     let frame_time_calibrator = FrameTimeCalibrator::fit(
         &mat.raw_values,
@@ -1037,6 +1371,17 @@ pub fn train_and_impute(
         mat.idx_545,
         &frame_time_calibrator,
     );
+    let all_rows: Vec<usize> = (0..mat.keys.len()).collect();
+    let geekbench_bridge = GeekbenchBridge::fit(&mat.numeric_cols, &mat.raw_values, &all_rows);
+    let gbdt_ensemble = fit_gbdt_ensemble_on_rows(
+        mat,
+        &all_rows,
+        &geekbench_bridge,
+        pci_arch,
+        &frame_time_calibrator,
+        2026,
+    );
+
     let scalers: Vec<LogZScaler> = mat
         .raw_values
         .iter()
@@ -1080,6 +1425,12 @@ pub fn train_and_impute(
         &model,
         params.m_imputations,
     )?;
+    let v2_ctx = gbdt_ensemble.is_fitted().then_some(V2GbdtContext {
+        bridge: &geekbench_bridge,
+        ensemble: &gbdt_ensemble,
+        pci_arch,
+        weight: DEFAULT_GBDT_ENSEMBLE_WEIGHT,
+    });
     let rows = impute_with_model(
         records,
         mat,
@@ -1087,6 +1438,7 @@ pub fn train_and_impute(
         &scalers,
         &frame_time_calibrator,
         &residual_calibrator,
+        v2_ctx,
         params.m_imputations,
     )?;
     Ok(TrainedImputation {
@@ -1096,10 +1448,15 @@ pub fn train_and_impute(
         scalers,
         frame_time_calibrator,
         residual_calibrator,
+        geekbench_bridge,
+        gbdt_ensemble,
+        gbdt_weight: DEFAULT_GBDT_ENSEMBLE_WEIGHT,
     })
 }
 
-/// Runs deterministic MC-Dropout imputation using an already-fitted [`Midas`] model and [`LogZScaler`]s.
+/// Runs deterministic MC-Dropout + optional v2 GBDT ensemble imputation using an already-fitted
+/// [`Midas`] model and [`LogZScaler`]s.
+#[allow(clippy::too_many_arguments)]
 pub fn impute_with_model(
     records: &BTreeMap<String, CanonicalGpuRecord>,
     mat: &BenchmarkMatrix,
@@ -1107,6 +1464,7 @@ pub fn impute_with_model(
     scalers: &[LogZScaler],
     calibrator: &FrameTimeCalibrator,
     residual_calibrator: &LogResidualCalibrator,
+    v2_gbdt: Option<V2GbdtContext<'_>>,
     m_imputations: usize,
 ) -> Result<Vec<ImputedGpuRow>> {
     // Condition missing gfx_544_manhattan rows on reference 1920x1080 screen pixel count.
@@ -1176,14 +1534,14 @@ pub fn impute_with_model(
         };
         let (fps_544, _, _, _) = summarize_log_draws(&samples_544);
 
-        // Offscreen 545 (observed or MIDAS2 imputed + monotonic residual calibrated)
+        // Offscreen 545 (observed or MIDAS2 + v2 GBDT ensemble imputed)
         let (fps_545, is_imp_545, samples_545) = match mat.idx_545 {
             Some(i545) => {
                 if let Some(actual) = mat.raw_values[i545][r] {
                     (Some(actual), false, Some(vec![actual]))
                 } else {
                     let col_pos = expand_offset + i545;
-                    let samples: Vec<f64> = draws
+                    let midas_samples: Vec<f64> = draws
                         .iter()
                         .map(|d| {
                             let raw =
@@ -1191,6 +1549,28 @@ pub fn impute_with_model(
                             residual_calibrator.calibrate_fps(raw, rec.vendor, Some(is_mobile))
                         })
                         .collect();
+                    let samples = if let Some(ctx) = v2_gbdt
+                        && ctx.ensemble.is_fitted()
+                    {
+                        let gb_scores =
+                            collect_gb_scores_for_row(&mat.numeric_cols, &mat.raw_values, r);
+                        if gb_scores.is_empty() {
+                            midas_samples
+                        } else {
+                            let feats = extract_features(
+                                &rec.canonical_key,
+                                rec.vendor,
+                                Some(is_mobile),
+                                &gb_scores,
+                                ctx.bridge,
+                                ctx.pci_arch,
+                            );
+                            let gbdt_q = ctx.ensemble.predict_quantiles(&feats);
+                            blend_midas_and_gbdt_draws(&midas_samples, gbdt_q, ctx.weight)
+                        }
+                    } else {
+                        midas_samples
+                    };
                     let (geom_mean, _, _, _) = summarize_log_draws(&samples);
                     (Some(geom_mean), true, Some(samples))
                 }
@@ -1378,7 +1758,10 @@ fn quantile(samples: &[f64], q: f64) -> f64 {
 fn select_imputed_fps_and_tier(samples: &[f64], observed_cols: usize) -> (f64, usize, f64) {
     let (geom_mean, _, _, _) = summarize_log_draws(samples);
     let (modal_tier, conf) = modal_tier_and_confidence(samples);
-    if geom_mean < 30.0 {
+    if conf < 0.65 || (conf < 0.75 && observed_cols <= 2) {
+        let fps = quantile(samples, 0.25);
+        (fps, tier_for_fps(fps), conf)
+    } else if geom_mean < 30.0 {
         let q = if conf < 0.75 || observed_cols <= 2 {
             0.25
         } else {
@@ -1680,6 +2063,13 @@ mod tests {
         let (fps_dense, _, _) = select_imputed_fps_and_tier(&tight_low, 4);
         assert!(conf_tight >= 0.75);
         assert!(fps_sparse < fps_dense);
+
+        // Sparse low-confidence row with geom_mean >= 30.0 (e.g. allwinner a23, actions atm7029)
+        // must still apply conservative p25 rather than p35.
+        let sparse_mid = vec![12.0, 18.0, 25.0, 35.0, 48.0, 62.0, 80.0, 100.0];
+        let (fps_sparse_mid, _, conf_sparse_mid) = select_imputed_fps_and_tier(&sparse_mid, 2);
+        assert!(conf_sparse_mid < 0.75);
+        assert!((fps_sparse_mid - quantile(&sparse_mid, 0.25)).abs() < 1e-6);
 
         // High-confidence T3 rows are not unnecessarily demoted.
         let t3_draws = vec![62.0, 65.0, 68.0, 70.0, 72.0, 75.0, 78.0, 80.0];

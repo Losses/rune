@@ -4,6 +4,8 @@
 
 mod assets;
 mod export;
+mod features;
+mod gbdt;
 mod imputation;
 mod matching;
 mod sources;
@@ -22,6 +24,7 @@ use crate::assets::{
     refresh_catalog_from_html_pages, save_json,
 };
 use crate::export::{export_catalog_tsv, export_imputed_outputs, export_report, write_catalog_tsv};
+use crate::features::PciArchIndex;
 use crate::imputation::{
     BenchmarkMatrix, ImputeHyperparams, TrainedImputation, build_benchmark_matrix, evaluate_cv,
     train_and_impute,
@@ -174,7 +177,8 @@ async fn main() -> Result<()> {
                 lr,
                 corrupt_rate,
             };
-            let cv = evaluate_cv(&mat, &params)?;
+            let pci_arch = PciArchIndex::load(&cli.raw_dir);
+            let cv = evaluate_cv(&mat, &params, Some(&pci_arch))?;
             println!("{}", serde_json::to_string_pretty(&cv)?);
         }
         Command::Train {
@@ -197,7 +201,8 @@ async fn main() -> Result<()> {
                 lr,
                 corrupt_rate,
             };
-            let trained = train_and_impute(&records, &mat, &params)?;
+            let pci_arch = PciArchIndex::load(&cli.raw_dir);
+            let trained = train_and_impute(&records, &mat, &params, Some(&pci_arch))?;
             save_outputs_and_assets(&cli, &records, &mat, &gb_rows, &trained)?;
             let report = export_report(
                 &cli.out_dir,
@@ -256,8 +261,15 @@ async fn main() -> Result<()> {
             };
 
             let quirks_db = ChromiumQuirksDb::load(&cli.raw_dir);
-            let (entries, summary) =
-                refresh_catalog_from_html_pages(&bundle, &existing_entries, &pages, &quirks_db, m)?;
+            let pci_arch = PciArchIndex::load(&cli.raw_dir);
+            let (entries, summary) = refresh_catalog_from_html_pages(
+                &bundle,
+                &existing_entries,
+                &pages,
+                &quirks_db,
+                Some(&pci_arch),
+                m,
+            )?;
             write_catalog_tsv(&cli.catalog_tsv, &entries)?;
 
             if !updated_timestamps.is_empty() {
@@ -305,13 +317,14 @@ async fn main() -> Result<()> {
                 lr,
                 corrupt_rate,
             };
-            let cv = evaluate_cv(&mat, &params)?;
+            let pci_arch = PciArchIndex::load(&cli.raw_dir);
+            let cv = evaluate_cv(&mat, &params, Some(&pci_arch))?;
             println!(
                 "\n=== 5-FOLD CROSS-VALIDATION ===\n{}",
                 serde_json::to_string_pretty(&cv)?
             );
 
-            let trained = train_and_impute(&records, &mat, &params)?;
+            let trained = train_and_impute(&records, &mat, &params, Some(&pci_arch))?;
             save_outputs_and_assets(&cli, &records, &mat, &gb_rows, &trained)?;
             let report = export_report(
                 &cli.out_dir,
@@ -366,6 +379,9 @@ fn save_outputs_and_assets(
         trained.scalers.clone(),
         trained.frame_time_calibrator,
         trained.residual_calibrator.clone(),
+        trained.geekbench_bridge.clone(),
+        trained.gbdt_ensemble.clone(),
+        trained.gbdt_weight,
         &gb_counts,
     );
     save_json(&cli.model_path, &bundle)?;

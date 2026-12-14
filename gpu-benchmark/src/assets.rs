@@ -10,9 +10,11 @@ use midas2::Midas;
 use serde::{Deserialize, Serialize};
 
 use crate::export::row_to_catalog_entry;
+use crate::features::{GeekbenchBridge, PciArchIndex};
+use crate::gbdt::QuantileGbdtEnsemble;
 use crate::imputation::{
-    BenchmarkMatrix, FrameTimeCalibrator, LogResidualCalibrator, LogZScaler,
-    build_benchmark_matrix_with_columns, impute_with_model,
+    BenchmarkMatrix, DEFAULT_GBDT_ENSEMBLE_WEIGHT, FrameTimeCalibrator, LogResidualCalibrator,
+    LogZScaler, V2GbdtContext, build_benchmark_matrix_with_columns, impute_with_model,
 };
 use crate::matching::CanonicalGpuRecord;
 use crate::sources::chromium::ChromiumQuirksDb;
@@ -21,7 +23,11 @@ use crate::sources::geekbench::{GeekbenchRow, detect_geekbench_major, parse_geek
 const BUNDLE_FORMAT_VERSION: u32 = 1;
 const ACTIVE_GEEKBENCH_MAJOR: u8 = 7;
 
-/// Serialized MIDAS2 weights, scalers, schema, and version circuit breakers.
+fn default_gbdt_weight() -> f64 {
+    DEFAULT_GBDT_ENSEMBLE_WEIGHT
+}
+
+/// Serialized MIDAS2 weights, v2 Quantile GBDT ensemble, scalers, schema, and version circuit breakers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrozenModelBundle {
     pub format_version: u32,
@@ -36,6 +42,12 @@ pub struct FrozenModelBundle {
     pub frame_time_calibrator: FrameTimeCalibrator,
     #[serde(default)]
     pub residual_calibrator: LogResidualCalibrator,
+    #[serde(default)]
+    pub geekbench_bridge: GeekbenchBridge,
+    #[serde(default)]
+    pub gbdt_ensemble: QuantileGbdtEnsemble,
+    #[serde(default = "default_gbdt_weight")]
+    pub gbdt_weight: f64,
     pub model: Midas,
 }
 
@@ -66,12 +78,16 @@ pub struct RefreshSummary {
 }
 
 /// Builds the frozen [`FrozenModelBundle`] after a full `train` / `run-all`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_frozen_bundle(
     mat: &BenchmarkMatrix,
     model: Midas,
     scalers: Vec<LogZScaler>,
     frame_time_calibrator: FrameTimeCalibrator,
     residual_calibrator: LogResidualCalibrator,
+    geekbench_bridge: GeekbenchBridge,
+    gbdt_ensemble: QuantileGbdtEnsemble,
+    gbdt_weight: f64,
     gb_counts: &BTreeMap<String, usize>,
 ) -> FrozenModelBundle {
     let mut min_expected_rows = BTreeMap::new();
@@ -92,6 +108,9 @@ pub fn build_frozen_bundle(
         idx_545: mat.idx_545,
         frame_time_calibrator,
         residual_calibrator,
+        geekbench_bridge,
+        gbdt_ensemble,
+        gbdt_weight,
         model,
     }
 }
@@ -104,6 +123,7 @@ pub fn refresh_catalog_from_html_pages(
     existing_entries: &[CatalogEntry],
     pages: &[(String, String)],
     quirks_db: &ChromiumQuirksDb,
+    pci_arch: Option<&PciArchIndex>,
     m_imputations: usize,
 ) -> Result<(Vec<CatalogEntry>, RefreshSummary)> {
     if bundle.format_version != BUNDLE_FORMAT_VERSION {
@@ -204,6 +224,12 @@ pub fn refresh_catalog_from_html_pages(
             bundle.idx_544_pixels,
             bundle.idx_545,
         );
+        let v2_ctx = bundle.gbdt_ensemble.is_fitted().then_some(V2GbdtContext {
+            bridge: &bundle.geekbench_bridge,
+            ensemble: &bundle.gbdt_ensemble,
+            pci_arch,
+            weight: bundle.gbdt_weight,
+        });
         let imputed = impute_with_model(
             &batch_records,
             &mat,
@@ -211,6 +237,7 @@ pub fn refresh_catalog_from_html_pages(
             &bundle.scalers,
             &bundle.frame_time_calibrator,
             &bundle.residual_calibrator,
+            v2_ctx,
             m_imputations,
         )?;
         for row in imputed {
@@ -314,6 +341,7 @@ mod tests {
             &[],
             &[("gb7_opencl".to_owned(), wrong_major_html.to_owned())],
             &quirks_db,
+            None,
             4,
         )
         .expect_err("expected GB8 circuit breaker failure");
@@ -360,6 +388,7 @@ mod tests {
             &[observed.clone(), old_imputed],
             &[("gb7_opencl".to_owned(), gb7_html.to_owned())],
             &quirks_db,
+            None,
             6,
         )
         .expect("refresh merge succeeds");
