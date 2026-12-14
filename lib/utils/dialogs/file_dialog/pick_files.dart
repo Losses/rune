@@ -5,15 +5,30 @@ import 'package:file_selector/file_selector.dart' show XTypeGroup;
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../bindings/bindings.dart';
+import '../../platform.dart';
 
 import 'file_dialog.dart';
 import 'file_dialog_model.dart';
 
+/// Resolves whether Rune's built-in file dialog should be used on the given
+/// platform environment.
+@visibleForTesting
+bool resolveRuneFileDialogAvailable({
+  required bool isWindows,
+  required bool isLinux,
+  required bool isFlatpak,
+}) => isWindows || (isLinux && !isFlatpak);
+
 /// Whether Rune's own file dialog picks files on this device: on Windows and
-/// Linux, the embedded kiosk included. Macs, iPhones, iPads and Android
-/// devices keep the system's picker, which is what grants Rune access to a
-/// place it has not seen before.
-bool get runeFileDialogAvailable => Platform.isWindows || Platform.isLinux;
+/// non-Flatpak Linux, the embedded kiosk included. macOS, iOS, Android, and
+/// Linux Flatpak keep the system's picker (via `xdg-desktop-portal` on
+/// Flatpak), which is what grants Rune sandbox access to a place it has not
+/// seen before.
+bool get runeFileDialogAvailable => resolveRuneFileDialogAvailable(
+  isWindows: Platform.isWindows,
+  isLinux: Platform.isLinux,
+  isFlatpak: isFlatpak,
+);
 
 List<FileDialogFileType> _fileTypes(List<XTypeGroup> groups) => [
   for (final group in groups)

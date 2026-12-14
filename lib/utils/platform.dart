@@ -70,3 +70,25 @@ bool get isHeadlessLinux {
   final env = Platform.environment;
   return env['DISPLAY'] == null && env['WAYLAND_DISPLAY'] == null;
 }
+
+/// Checks whether the process is running inside a Linux Flatpak sandbox.
+///
+/// Inspects the `FLATPAK_ID` environment variable first, then falls back to
+/// checking whether `/.flatpak-info` exists.
+bool detectFlatpak({
+  required bool isLinux,
+  required Map<String, String> environment,
+  required bool Function() flatpakInfoExists,
+}) {
+  if (!isLinux) return false;
+  final flatpakId = environment['FLATPAK_ID'];
+  if (flatpakId != null && flatpakId.isNotEmpty) return true;
+  return flatpakInfoExists();
+}
+
+/// Whether this process is running inside a Linux Flatpak sandbox.
+bool get isFlatpak => detectFlatpak(
+  isLinux: !kIsWeb && Platform.isLinux,
+  environment: kIsWeb ? const {} : Platform.environment,
+  flatpakInfoExists: () => File('/.flatpak-info').existsSync(),
+);

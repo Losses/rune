@@ -7,6 +7,7 @@ import 'package:rinf/rinf.dart';
 
 import '../bindings/bindings.dart';
 import '../l10n/app_localizations.dart';
+import '../utils/api/ensure_node_initialized.dart';
 import '../utils/api/request_failure.dart';
 import '../utils/api/call_id.dart';
 import '../utils/api/library_registry.dart' as library_api;
@@ -17,7 +18,17 @@ import '../utils/file_storage/mac_secure_manager.dart';
 
 /// What to tell the user about a failed library action.
 String libraryFailureMessage(AppLocalizations s, Object error) =>
-    error is RequestFailure ? requestFailureMessage(s, error) : s.unknownError;
+    error is RequestFailure ? requestFailureSummary(s, error) : s.unknownError;
+
+/// Optional raw diagnostic detail for a failed library action, shown inside
+/// the collapsible technical details section of an error dialog.
+String? libraryFailureDetails(AppLocalizations s, Object error) {
+  if (error is! RequestFailure) return null;
+  final summary = requestFailureSummary(s, error);
+  final detail = requestFailureDetail(error);
+  if (detail == null || detail == summary) return null;
+  return detail;
+}
 
 /// Whether a library could not open because its account was not authorized,
 /// which a new sign-in can fix.
@@ -178,15 +189,17 @@ class LibraryRegistryProvider extends ChangeNotifier {
   }
 
   Future<ListLibraryRecordsResponse> _fetchRecords() async {
-    return _loadRecords == null
-        ? (await awaitResponse(
-            'ListLibraryRecordsRequest',
-            ListLibraryRecordsResponse.rustSignalStream,
-            responseCallId: (response) => response.message.callId?.toInt(),
-            send: (callId) =>
-                ListLibraryRecordsRequest(callId: callId).sendSignalToRust(),
-          )).message
-        : await _loadRecords();
+    if (_loadRecords != null) {
+      return await _loadRecords();
+    }
+    await ensureNodeInitialized();
+    return (await awaitResponse(
+      'ListLibraryRecordsRequest',
+      ListLibraryRecordsResponse.rustSignalStream,
+      responseCallId: (response) => response.message.callId?.toInt(),
+      send: (callId) =>
+          ListLibraryRecordsRequest(callId: callId).sendSignalToRust(),
+    )).message;
   }
 
   Future<void> refresh() async {
@@ -287,17 +300,21 @@ class LibraryRegistryProvider extends ChangeNotifier {
     _pendingOpens++;
     if (!_disposed && _pendingOpens == 1) notifyListeners();
     try {
-      final response = _openRecord == null
-          ? (await awaitResponse(
-              'OpenLibraryRequest',
-              OpenLibraryResponse.rustSignalStream,
-              responseCallId: (response) => response.message.callId?.toInt(),
-              send: (callId) => OpenLibraryRequest(
-                callId: callId,
-                recordId: recordId,
-              ).sendSignalToRust(),
-            )).message
-          : await _openRecord(recordId, nextCallId().toInt());
+      final OpenLibraryResponse response;
+      if (_openRecord == null) {
+        await ensureNodeInitialized();
+        response = (await awaitResponse(
+          'OpenLibraryRequest',
+          OpenLibraryResponse.rustSignalStream,
+          responseCallId: (response) => response.message.callId?.toInt(),
+          send: (callId) => OpenLibraryRequest(
+            callId: callId,
+            recordId: recordId,
+          ).sendSignalToRust(),
+        )).message;
+      } else {
+        response = await _openRecord(recordId, nextCallId().toInt());
+      }
       _openRecordId = response.recordId;
       _openGeneration = response.generation.toInt();
       _lastOpenRecordId = response.recordId;
@@ -409,6 +426,7 @@ class LibraryRegistryProvider extends ChangeNotifier {
     Stream<RustSignalPack<RegisterLibraryResponse>> responses,
     void Function(Uint64 callId) send,
   ) async {
+    await ensureNodeInitialized();
     final signal = await awaitResponse(
       request,
       responses,
@@ -438,6 +456,7 @@ class LibraryRegistryProvider extends ChangeNotifier {
       if (_closeRecord != null) {
         await _closeRecord();
       } else {
+        await ensureNodeInitialized();
         await awaitResponse(
           'CloseLibraryRequest',
           CloseLibraryResponse.rustSignalStream,
@@ -450,6 +469,7 @@ class LibraryRegistryProvider extends ChangeNotifier {
       _openGeneration = null;
     }
     if (_removeRecord == null) {
+      await ensureNodeInitialized();
       await awaitResponse(
         'RemoveLibraryRecordRequest',
         RemoveLibraryRecordResponse.rustSignalStream,

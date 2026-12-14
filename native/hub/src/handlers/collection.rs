@@ -29,7 +29,10 @@ use ::fsio::FsIo;
 use uuid::Uuid;
 
 use super::playback::queue_file_ids;
-use crate::utils::{GlobalParams, ParamsExtractor, inject_cover_art_map, require_library};
+use crate::utils::{
+    GlobalParams, ParamsExtractor, inject_cover_art_map, inject_cover_art_maps_batch,
+    require_library,
+};
 use crate::{Session, Signal, messages::*};
 use std::clone;
 
@@ -55,7 +58,7 @@ pub struct CollectionActionParams {
     bake_cover_arts: bool,
 }
 
-const COLLECTION_CONCURRENCY: usize = 8;
+const COLLECTION_CONCURRENCY: usize = 4;
 
 struct CollectionCoverContext<'a> {
     library_id: Uuid,
@@ -109,59 +112,56 @@ async fn handle_fetch_mix_groups(
     let station_counts = count_station_matching_tracks(main_db).await?;
     let local_hour = Local::now().hour();
 
-    let collection_groups: Vec<CollectionGroup> =
-        stream::iter(entry.into_iter().map(|(group_title, items)| {
-            let filtered_models = filter_and_order_mixes(
-                items.into_iter().map(|(model, _)| model).collect(),
-                visibility,
-                &station_counts,
-                local_hour,
-            );
-            let group_playback_queue = Arc::clone(&cover_context.playback_queue);
-            let library_id = cover_context.library_id;
-            let session = cover_context.session;
-            let station_covers = cover_context.station_covers;
-            async move {
-                let collections_result: Result<Vec<Collection>> =
-                    stream::iter(filtered_models.into_iter().map(|model| {
-                        let main_db = Arc::clone(main_db);
-                        let recommend_db = Arc::clone(recommend_db);
-                        let playback_queue = Arc::clone(&group_playback_queue);
+    let mut group_meta: Vec<(String, usize)> = Vec::with_capacity(entry.len());
+    let mut flat_models = Vec::new();
+    for (group_title, items) in entry {
+        let filtered_models = filter_and_order_mixes(
+            items.into_iter().map(|(model, _)| model).collect(),
+            visibility,
+            &station_counts,
+            local_hour,
+        );
+        group_meta.push((group_title, filtered_models.len()));
+        flat_models.extend(filtered_models);
+    }
 
-                        async move {
-                            Collection::from_model_bakeable(
-                                fsio,
-                                &main_db,
-                                recommend_db,
-                                model,
-                                CollectionCoverOptions {
-                                    bake: params.bake_cover_arts,
-                                    library_id,
-                                    session,
-                                    playback_queue: &playback_queue,
-                                    station_covers: Some(station_covers),
-                                },
-                            )
-                            .await
-                        }
-                    }))
-                    .buffered(COLLECTION_CONCURRENCY)
-                    .collect::<Vec<_>>()
-                    .await
-                    .into_iter()
-                    .collect();
-
-                collections_result.map(|collections| CollectionGroup {
-                    group_title,
-                    collections,
-                })
-            }
+    let mut flat_collections: Vec<Collection> =
+        stream::iter(flat_models.into_iter().map(|model| {
+            let main_db = Arc::clone(main_db);
+            async move { Collection::from_model(&main_db, &model).await }
         }))
         .buffered(COLLECTION_CONCURRENCY)
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
+
+    if params.bake_cover_arts {
+        flat_collections = inject_cover_art_maps_batch(
+            fsio,
+            main_db,
+            Arc::clone(recommend_db),
+            flat_collections,
+            None,
+            CollectionCoverOptions {
+                bake: true,
+                library_id: cover_context.library_id,
+                session: cover_context.session,
+                playback_queue: &cover_context.playback_queue,
+                station_covers: Some(cover_context.station_covers),
+            },
+        )
+        .await?;
+    }
+
+    let mut collections_iter = flat_collections.into_iter();
+    let collection_groups: Vec<CollectionGroup> = group_meta
+        .into_iter()
+        .map(|(group_title, count)| CollectionGroup {
+            group_title,
+            collections: collections_iter.by_ref().take(count).collect(),
+        })
+        .collect();
 
     Ok(Some(FetchCollectionGroupsResponse {
         call_id: None,
@@ -212,52 +212,50 @@ async fn handle_fetch_groups<T: CollectionQuery + clone::Clone>(
             .ok_or_else(|| ExpectedRequestError::invalid_input("Group title is None"))?,
     )
     .await?;
-    let collection_groups: Vec<CollectionGroup> = stream::iter(entry.into_iter().map(|x| {
-        let group_playback_queue = Arc::clone(&cover_context.playback_queue);
-        let library_id = cover_context.library_id;
-        let session = cover_context.session;
-        let station_covers = cover_context.station_covers;
-        async move {
-            let collections_result: Result<Vec<Collection>> =
-                stream::iter(x.1.into_iter().map(|x| {
-                    let main_db = Arc::clone(main_db);
-                    let recommend_db = Arc::clone(recommend_db);
-                    let playback_queue = Arc::clone(&group_playback_queue);
+    let mut group_meta: Vec<(String, usize)> = Vec::with_capacity(entry.len());
+    let mut flat_models = Vec::new();
+    for (group_title, items) in entry {
+        group_meta.push((group_title, items.len()));
+        flat_models.extend(items.into_iter().map(|(model, _)| model));
+    }
 
-                    async move {
-                        Collection::from_model_bakeable(
-                            fsio,
-                            &main_db,
-                            recommend_db,
-                            x.0.clone(),
-                            CollectionCoverOptions {
-                                bake: params.bake_cover_arts,
-                                library_id,
-                                session,
-                                playback_queue: &playback_queue,
-                                station_covers: Some(station_covers),
-                            },
-                        )
-                        .await
-                    }
-                }))
-                .buffered(COLLECTION_CONCURRENCY)
-                .collect::<Vec<_>>()
-                .await
-                .into_iter()
-                .collect();
+    let mut flat_collections: Vec<Collection> =
+        stream::iter(flat_models.into_iter().map(|model| {
+            let main_db = Arc::clone(main_db);
+            async move { Collection::from_model(&main_db, &model).await }
+        }))
+        .buffered(COLLECTION_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
 
-            collections_result.map(|collections| CollectionGroup {
-                group_title: x.0,
-                collections,
-            })
-        }
-    }))
-    .buffered(COLLECTION_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    if params.bake_cover_arts {
+        flat_collections = inject_cover_art_maps_batch(
+            fsio,
+            main_db,
+            Arc::clone(recommend_db),
+            flat_collections,
+            None,
+            CollectionCoverOptions {
+                bake: true,
+                library_id: cover_context.library_id,
+                session: cover_context.session,
+                playback_queue: &cover_context.playback_queue,
+                station_covers: Some(cover_context.station_covers),
+            },
+        )
+        .await?;
+    }
+
+    let mut collections_iter = flat_collections.into_iter();
+    let collection_groups: Vec<CollectionGroup> = group_meta
+        .into_iter()
+        .map(|(group_title, count)| CollectionGroup {
+            group_title,
+            collections: collections_iter.by_ref().take(count).collect(),
+        })
+        .collect();
 
     Ok(Some(FetchCollectionGroupsResponse {
         call_id: None,
@@ -279,32 +277,34 @@ async fn handle_fetch_by_id<T: CollectionQuery + clone::Clone>(
             .ok_or_else(|| ExpectedRequestError::invalid_input("ID parameter is None"))?,
     )
     .await?;
-    let futures = items.into_iter().map(|item| {
-        let playback_queue = Arc::clone(&cover_context.playback_queue);
-        async move {
-            Collection::from_model_bakeable(
-                fsio,
-                main_db,
-                Arc::clone(recommend_db),
-                item.clone(),
-                CollectionCoverOptions {
-                    bake: params.bake_cover_arts,
-                    library_id: cover_context.library_id,
-                    session: cover_context.session,
-                    playback_queue: &playback_queue,
-                    station_covers: Some(cover_context.station_covers),
-                },
-            )
-            .await
-        }
-    });
+    let futures = items
+        .into_iter()
+        .map(|item| async move { Collection::from_model(main_db, &item).await });
 
-    let collections: Vec<_> = stream::iter(futures)
+    let mut collections: Vec<_> = stream::iter(futures)
         .buffered(COLLECTION_CONCURRENCY)
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
+
+    if params.bake_cover_arts {
+        collections = inject_cover_art_maps_batch(
+            fsio,
+            main_db,
+            Arc::clone(recommend_db),
+            collections,
+            None,
+            CollectionCoverOptions {
+                bake: true,
+                library_id: cover_context.library_id,
+                session: cover_context.session,
+                playback_queue: &cover_context.playback_queue,
+                station_covers: Some(cover_context.station_covers),
+            },
+        )
+        .await?;
+    }
 
     Ok(Some(FetchCollectionByIdsResponse {
         call_id: None,

@@ -1,0 +1,867 @@
+//! GLSL preprocessor shim translating Flutter `FragmentProgram` shaders
+//! (`#version 460 core`, `#include "..."`, `#include <flutter/runtime_effect.glsl>`)
+//! into standard OpenGL ES 3.00 (`#version 300 es`) or OpenGL 3.30 Core
+//! (`#version 330 core`) fragment shaders.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result, bail};
+
+/// Target GLSL shading language dialect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GlslDialect {
+    /// OpenGL ES 3.00 (`#version 300 es` with explicit `highp` defaults).
+    Es300,
+    /// Desktop OpenGL 3.30 Core (`#version 330 core`).
+    Core330,
+}
+
+/// Source loader used by the recursive `#include` resolver.
+pub trait ShaderSourceProvider {
+    fn load(&self, relative_path: &str) -> Result<String>;
+}
+
+/// Loads shader sources from a directory on disk.
+#[derive(Clone, Debug)]
+pub struct DirShaderProvider {
+    root: PathBuf,
+}
+
+impl DirShaderProvider {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl ShaderSourceProvider for DirShaderProvider {
+    fn load(&self, relative_path: &str) -> Result<String> {
+        let full = self.root.join(relative_path);
+        fs::read_to_string(&full)
+            .with_context(|| format!("Failed to read shader file {}", full.display()))
+    }
+}
+
+/// In-memory shader map, primarily for unit tests and embedded shaders.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryShaderProvider {
+    files: HashMap<String, String>,
+}
+
+impl MemoryShaderProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, path: impl Into<String>, source: impl Into<String>) {
+        self.files.insert(path.into(), source.into());
+    }
+}
+
+impl ShaderSourceProvider for MemoryShaderProvider {
+    fn load(&self, relative_path: &str) -> Result<String> {
+        self.files
+            .get(relative_path)
+            .cloned()
+            .with_context(|| format!("Missing in-memory shader '{relative_path}'"))
+    }
+}
+
+/// Look up a built-in GLSL shader source embedded at compile time.
+pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
+    match normalize_rel_path(relative_path).as_str() {
+        "prelude.glsl" => Some(include_str!("../../lib/shaders/visualizer/prelude.glsl")),
+        "state_helpers.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/state_helpers.glsl"
+        )),
+        "noise_tex.glsl" => Some(include_str!("../../lib/shaders/visualizer/noise_tex.glsl")),
+        "armillary.frag" => Some(include_str!("../../lib/shaders/visualizer/armillary.frag")),
+        "armillary_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary_lite.frag"
+        )),
+        "armillary_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary_body.glsl"
+        )),
+        "bellamy.frag" => Some(include_str!("../../lib/shaders/visualizer/bellamy.frag")),
+        "bellamy_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/bellamy_body.glsl"
+        )),
+        "bellamy_blocks.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/bellamy_blocks.glsl"
+        )),
+        "bellamy_shapes.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/bellamy_shapes.glsl"
+        )),
+        "bellamy_sheep.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/bellamy_sheep.glsl"
+        )),
+        "crt_wall_scope.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_scope.frag"
+        )),
+        "crt_wall_view.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_view.frag"
+        )),
+        "crt_wall_view_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_view_lite.frag"
+        )),
+        "crt_wall_view_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_view_t0.frag"
+        )),
+        "crt_wall_view_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall_view_body.glsl"
+        )),
+        "emoji_tunnel.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel.frag"
+        )),
+        "emoji_tunnel_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel_lite.frag"
+        )),
+        "emoji_tunnel_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel_body.glsl"
+        )),
+        "growth_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_common.glsl"
+        )),
+        "growth_view_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_view_body.glsl"
+        )),
+        "growth_view.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_view.frag"
+        )),
+        "growth_view_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_view_lite.frag"
+        )),
+        "growth_depth.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_depth.frag"
+        )),
+        "growth_dof.frag" => Some(include_str!("../../lib/shaders/visualizer/growth_dof.frag")),
+        "neon_street_ground.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_ground.frag"
+        )),
+        "neon_street_arch.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_arch.frag"
+        )),
+        "neon_street_street.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_street.frag"
+        )),
+        "neon_street_street_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_street_lite.frag"
+        )),
+        "neon_street_street_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_street_t0.frag"
+        )),
+        "neon_street_street_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_street_body.glsl"
+        )),
+        "neon_street_hit.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_hit.glsl"
+        )),
+        "neon_street_compose.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_compose.frag"
+        )),
+        "neon_street_grade.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade.frag"
+        )),
+        "paperclip_view.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/paperclip_view.frag"
+        )),
+        "paperclip_pixel.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/paperclip_pixel.frag"
+        )),
+        "torii_sea.frag" => Some(include_str!("../../lib/shaders/visualizer/torii_sea.frag")),
+        "torii_sea_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea_lite.frag"
+        )),
+        "torii_sea_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea_t0.frag"
+        )),
+        "torii_sea_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea_body.glsl"
+        )),
+        "bloom_pass.frag" => Some(include_str!("../../lib/shaders/visualizer/bloom_pass.frag")),
+        "bloom_up.frag" => Some(include_str!("../../lib/shaders/visualizer/bloom_up.frag")),
+        "composite.frag" => Some(include_str!("../../lib/shaders/visualizer/composite.frag")),
+        _ => None,
+    }
+}
+
+/// Loads built-in shader sources embedded into the binary at compile time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmbeddedShaderProvider;
+
+impl ShaderSourceProvider for EmbeddedShaderProvider {
+    fn load(&self, relative_path: &str) -> Result<String> {
+        embedded_shader_source(relative_path)
+            .map(str::to_owned)
+            .with_context(|| format!("Missing embedded shader '{relative_path}'"))
+    }
+}
+
+/// Loads raw GLSL text from `root` when present and valid UTF-8 GLSL (not a
+/// compiled Impeller IPLR or SPIR-V binary), falling back cleanly to
+/// [`EmbeddedShaderProvider`] for packaged builds.
+#[derive(Clone, Debug)]
+pub struct FallbackShaderProvider {
+    root: PathBuf,
+}
+
+impl FallbackShaderProvider {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn is_raw_glsl_text(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return false;
+    }
+    // Reject compiled shader binaries (Impeller IPLR flatbuffers, SPIR-V).
+    if bytes.starts_with(b"IPLR")
+        || bytes.starts_with(b"FLTR")
+        || bytes.starts_with(&[0x03, 0x02, 0x23, 0x07])
+        || bytes.starts_with(&[0x07, 0x23, 0x02, 0x03])
+    {
+        return false;
+    }
+    std::str::from_utf8(bytes).is_ok()
+}
+
+impl ShaderSourceProvider for FallbackShaderProvider {
+    fn load(&self, relative_path: &str) -> Result<String> {
+        if !self.root.as_os_str().is_empty() {
+            let full = self.root.join(relative_path);
+            if let Ok(bytes) = fs::read(&full)
+                && is_raw_glsl_text(&bytes)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                return Ok(text);
+            }
+        }
+        EmbeddedShaderProvider.load(relative_path)
+    }
+}
+
+/// Fullscreen triangle vertex shader using `gl_VertexID` (zero VBOs required).
+pub fn fullscreen_vertex_shader(dialect: GlslDialect) -> &'static str {
+    match dialect {
+        GlslDialect::Es300 => {
+            "#version 300 es\n\
+             precision highp float;\n\
+             void main() {\n\
+               vec2 pos = vec2(\n\
+                 (gl_VertexID == 1) ? 3.0 : -1.0,\n\
+                 (gl_VertexID == 2) ? 3.0 : -1.0\n\
+               );\n\
+               gl_Position = vec4(pos, 0.0, 1.0);\n\
+             }\n"
+        }
+        GlslDialect::Core330 => {
+            "#version 330 core\n\
+             void main() {\n\
+               vec2 pos = vec2(\n\
+                 (gl_VertexID == 1) ? 3.0 : -1.0,\n\
+                 (gl_VertexID == 2) ? 3.0 : -1.0\n\
+               );\n\
+               gl_Position = vec4(pos, 0.0, 1.0);\n\
+             }\n"
+        }
+    }
+}
+
+/// Coordinate shim injected in place of `#include <flutter/runtime_effect.glsl>`.
+///
+/// Orientation note:
+/// - `FlTextureGL` wraps the returned `GL_TEXTURE_2D` with top-left origin
+///   (`v = 0.0` at the top of the Flutter `Texture` widget).
+/// - In OpenGL, `gl_FragCoord.y = 0.5` writes to row 0 (`v = 0.0`) of an FBO.
+/// - `growth_view_body.glsl` computes `uv = FlutterFragCoord().xy / uSize` and
+///   `pxP.y = 0.5 - uv.y`, expecting `uv.y = 0.0` at the top of the image.
+/// - Subsequent passes (`growth_dof.frag`, `bloom_pass.frag`, `bloom_up.frag`,
+///   `composite.frag`) sample intermediate FBOs at `uv = FlutterFragCoord().xy / uSize`.
+///
+/// Returning `gl_FragCoord.xy` keeps every intermediate FBO and the final
+/// `FlTextureGL` output aligned with row 0 (`v = 0.0`) at the top with zero
+/// vertical flips across any number of passes.
+///
+/// When rendering the final pass directly into an externally bound default
+/// framebuffer (`FBO 0`) whose host expects top-left row 0 (such as ANGLE D3D11
+/// `EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE` sampled by Flutter's DXGI shared
+/// handle texture), the renderer sets `uFlipYHeight = float(height)` on the
+/// final pass so `FlutterFragCoord().y` flips cleanly from bottom-up to
+/// top-down. For all other passes `uFlipYHeight` remains `0.0`.
+const FLUTTER_FRAG_COORD_SHIM: &str = "\
+uniform float uFlipYHeight;\n\
+vec2 FlutterFragCoord() {\n\
+  return vec2(\n\
+    gl_FragCoord.x,\n\
+    (uFlipYHeight > 0.5) ? (uFlipYHeight - gl_FragCoord.y) : gl_FragCoord.y\n\
+  );\n\
+}\n";
+
+/// Preprocessed GLSL fragment shader source along with every relative file path
+/// (the entry shader plus all transitive `#include` dependencies) read during
+/// expansion.
+#[derive(Clone, Debug)]
+pub struct PreprocessedShader {
+    pub source: String,
+    pub dependencies: Vec<String>,
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Tracks on-disk modification timestamps (`mtime`) for a loaded shader and all
+/// of its transitive `#include` dependencies so hot-reload can detect edits to
+/// either the entry `.frag` or any included `.glsl` file.
+#[derive(Clone, Debug)]
+pub struct ShaderWatch {
+    dependencies: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
+impl ShaderWatch {
+    /// Snapshot the current on-disk `mtime` for every dependency under `shader_dir`.
+    pub fn capture(shader_dir: &Path, dep_rel_paths: &[String]) -> Self {
+        let dependencies = dep_rel_paths
+            .iter()
+            .map(|rel| {
+                let full = shader_dir.join(rel);
+                let mtime = file_mtime(&full);
+                (full, mtime)
+            })
+            .collect();
+        Self { dependencies }
+    }
+
+    /// Returns `true` if any tracked dependency file has a different `mtime` on
+    /// disk than when this watch was captured (or appeared / disappeared).
+    pub fn has_changed(&self) -> bool {
+        self.dependencies
+            .iter()
+            .any(|(path, prev_mtime)| file_mtime(path) != *prev_mtime)
+    }
+
+    /// Refresh all recorded `mtime` snapshots to match current disk state (used
+    /// after a failed hot-reload compile so broken edits are not re-attempted
+    /// every poll interval until the file is saved again).
+    pub fn refresh(&mut self) {
+        for (path, mtime) in &mut self.dependencies {
+            *mtime = file_mtime(path);
+        }
+    }
+
+    /// Tracked filesystem paths (entry shader + transitive `#include`s).
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.dependencies.iter().map(|(p, _)| p.as_path())
+    }
+}
+
+/// Preprocess a Flutter fragment shader into standard GLES 3.00 or GL 3.30 Core,
+/// returning both the expanded GLSL source and the list of transitive `#include`
+/// dependency paths.
+pub fn preprocess_fragment_shader_with_deps(
+    provider: &impl ShaderSourceProvider,
+    entry_path: &str,
+    dialect: GlslDialect,
+) -> Result<PreprocessedShader> {
+    let mut stack = Vec::new();
+    let mut dependencies = Vec::new();
+    let mut injected_frag_coord = false;
+    let body = expand_file(
+        provider,
+        entry_path,
+        &mut stack,
+        &mut dependencies,
+        &mut injected_frag_coord,
+    )?;
+
+    let mut out = String::with_capacity(body.len() + 256);
+    match dialect {
+        GlslDialect::Es300 => {
+            out.push_str("#version 300 es\n");
+            out.push_str("precision highp float;\n");
+            out.push_str("precision highp int;\n");
+            out.push_str("precision highp sampler2D;\n");
+        }
+        GlslDialect::Core330 => {
+            out.push_str("#version 330 core\n");
+            // Avoid colliding with GLSL 3.30's deprecated built-in `vec2 noise2(genType)`.
+            out.push_str("#define noise2 rv_noise2_fn\n");
+        }
+    }
+
+    if !injected_frag_coord {
+        out.push_str(FLUTTER_FRAG_COORD_SHIM);
+    }
+
+    out.push_str(&body);
+    Ok(PreprocessedShader {
+        source: out,
+        dependencies,
+    })
+}
+
+/// Preprocess a Flutter fragment shader into standard GLES 3.00 or GL 3.30 Core.
+pub fn preprocess_fragment_shader(
+    provider: &impl ShaderSourceProvider,
+    entry_path: &str,
+    dialect: GlslDialect,
+) -> Result<String> {
+    preprocess_fragment_shader_with_deps(provider, entry_path, dialect).map(|p| p.source)
+}
+
+fn expand_file(
+    provider: &impl ShaderSourceProvider,
+    current_path: &str,
+    stack: &mut Vec<String>,
+    dependencies: &mut Vec<String>,
+    injected_frag_coord: &mut bool,
+) -> Result<String> {
+    let normalized = normalize_rel_path(current_path);
+    if stack.iter().any(|p| p == &normalized) {
+        let mut cycle = stack.clone();
+        cycle.push(normalized);
+        bail!("Circular #include detected: {}", cycle.join(" -> "));
+    }
+
+    let source = provider.load(&normalized)?;
+    if !dependencies.iter().any(|p| p == &normalized) {
+        dependencies.push(normalized.clone());
+    }
+    stack.push(normalized.clone());
+
+    let parent_dir = Path::new(&normalized)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let mut out = String::with_capacity(source.len());
+    for raw_line in source.lines() {
+        let trimmed = raw_line.trim();
+
+        // Strip `#version ...` directives; the target version header is emitted once at the top.
+        if trimmed.starts_with("#version") {
+            continue;
+        }
+
+        // Strip standalone `precision highp ...;` statements because they are emitted in the
+        // Es300 header and are unnecessary in Core330.
+        if is_precision_statement(trimmed) {
+            continue;
+        }
+
+        // Replace Flutter's runtime effect header with our FlutterFragCoord shim.
+        if let Some(angle_inc) = parse_angle_include(trimmed) {
+            if angle_inc == "flutter/runtime_effect.glsl" {
+                if !*injected_frag_coord {
+                    out.push_str(FLUTTER_FRAG_COORD_SHIM);
+                    *injected_frag_coord = true;
+                }
+                continue;
+            }
+            bail!("Unsupported system include <{angle_inc}> in {normalized}");
+        }
+
+        // Recursively expand local `#include "..."`.
+        if let Some(quoted_inc) = parse_quoted_include(trimmed) {
+            let candidate = if parent_dir.is_empty() {
+                normalize_rel_path(quoted_inc)
+            } else {
+                normalize_rel_path(&format!("{parent_dir}/{quoted_inc}"))
+            };
+            let resolved = match provider.load(&candidate) {
+                Ok(_) => candidate,
+                Err(_) if !parent_dir.is_empty() => normalize_rel_path(quoted_inc),
+                Err(err) => return Err(err),
+            };
+            let included = expand_file(
+                provider,
+                &resolved,
+                stack,
+                dependencies,
+                injected_frag_coord,
+            )?;
+            out.push_str(&included);
+            if !included.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+
+        // Strip `layout(location = N)` qualifiers on uniform declarations if present,
+        // while keeping `layout(location = 0) out vec4 fragColor;` intact.
+        let cleaned = strip_uniform_layout_location(raw_line);
+        out.push_str(&cleaned);
+        out.push('\n');
+    }
+
+    stack.pop();
+    Ok(out)
+}
+
+fn is_precision_statement(trimmed: &str) -> bool {
+    trimmed.starts_with("precision ") && trimmed.ends_with(';')
+}
+
+fn parse_angle_include(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("#include")?.trim();
+    let inner = rest.strip_prefix('<')?.strip_suffix('>')?;
+    Some(inner.trim())
+}
+
+fn parse_quoted_include(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("#include")?.trim();
+    let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.trim())
+}
+
+fn normalize_rel_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Removes `layout(location = N)` prefixes from `uniform` lines (not `out` or `in`).
+fn strip_uniform_layout_location(line: &str) -> String {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("layout") {
+        return line.to_string();
+    }
+    let Some(close_paren) = trimmed.find(')') else {
+        return line.to_string();
+    };
+    let after_layout = trimmed[close_paren + 1..].trim_start();
+    if after_layout.starts_with("uniform ") {
+        let indent_len = line.len() - trimmed.len();
+        let mut result = String::with_capacity(line.len());
+        result.push_str(&line[..indent_len]);
+        result.push_str(after_layout);
+        result
+    } else {
+        line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace_shader_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("lib")
+            .join("shaders")
+            .join("visualizer")
+    }
+
+    const ALL_PRODUCTION_SHADERS: &[&str] = &[
+        "armillary.frag",
+        "armillary_lite.frag",
+        "bellamy.frag",
+        "crt_wall_scope.frag",
+        "crt_wall_view.frag",
+        "crt_wall_view_lite.frag",
+        "crt_wall_view_t0.frag",
+        "emoji_tunnel.frag",
+        "emoji_tunnel_lite.frag",
+        "growth_view.frag",
+        "growth_view_lite.frag",
+        "growth_depth.frag",
+        "growth_dof.frag",
+        "neon_street_ground.frag",
+        "neon_street_arch.frag",
+        "neon_street_street.frag",
+        "neon_street_street_lite.frag",
+        "neon_street_street_t0.frag",
+        "neon_street_compose.frag",
+        "neon_street_grade.frag",
+        "paperclip_view.frag",
+        "paperclip_pixel.frag",
+        "torii_sea.frag",
+        "torii_sea_lite.frag",
+        "torii_sea_t0.frag",
+        "bloom_pass.frag",
+        "bloom_up.frag",
+        "composite.frag",
+    ];
+
+    const FLUTTER_ONLY_SHADERS: &[&str] = &["bellamy_assistant.frag", "pixel_surface_post.frag"];
+
+    #[test]
+    fn all_workspace_visualizer_frag_shaders_are_registered_or_allowlisted() {
+        let dir = workspace_shader_dir();
+        let mut disk_frags: Vec<String> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", dir.display()))
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("frag") {
+                    path.file_name()?.to_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        disk_frags.sort();
+
+        for name in &disk_frags {
+            let in_prod = ALL_PRODUCTION_SHADERS.contains(&name.as_str());
+            let in_flutter_only = FLUTTER_ONLY_SHADERS.contains(&name.as_str());
+            assert!(
+                in_prod ^ in_flutter_only,
+                "Shader '{name}' in {} must be in exactly one of ALL_PRODUCTION_SHADERS or FLUTTER_ONLY_SHADERS",
+                dir.display()
+            );
+            if in_prod {
+                assert!(
+                    embedded_shader_source(name).is_some(),
+                    "Production shader '{name}' is missing from embedded_shader_source"
+                );
+            }
+        }
+
+        for &name in ALL_PRODUCTION_SHADERS {
+            assert!(
+                disk_frags.iter().any(|f| f == name),
+                "ALL_PRODUCTION_SHADERS entry '{name}' does not exist in {}",
+                dir.display()
+            );
+        }
+        for &name in FLUTTER_ONLY_SHADERS {
+            assert!(
+                disk_frags.iter().any(|f| f == name),
+                "FLUTTER_ONLY_SHADERS entry '{name}' does not exist in {}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn preprocesses_all_scene_bloom_and_composite_shaders() {
+        let provider = DirShaderProvider::new(workspace_shader_dir());
+
+        for dialect in [GlslDialect::Es300, GlslDialect::Core330] {
+            let expected_header = match dialect {
+                GlslDialect::Es300 => "#version 300 es\nprecision highp float;\n",
+                GlslDialect::Core330 => "#version 330 core\n",
+            };
+            for &shader in ALL_PRODUCTION_SHADERS {
+                let output = preprocess_fragment_shader(&provider, shader, dialect)
+                    .unwrap_or_else(|e| panic!("Failed to preprocess {shader} ({dialect:?}): {e}"));
+
+                assert!(
+                    output.starts_with(expected_header),
+                    "{shader} ({dialect:?}) missing expected header"
+                );
+                assert!(
+                    !output.contains("#include"),
+                    "{shader} ({dialect:?}) still contains an unresolved #include"
+                );
+                assert!(
+                    !output.contains("flutter/runtime_effect.glsl"),
+                    "{shader} ({dialect:?}) still references flutter/runtime_effect.glsl"
+                );
+                assert!(
+                    !output.contains("#version 460"),
+                    "{shader} ({dialect:?}) still contains #version 460"
+                );
+                assert!(
+                    output.contains("vec2 FlutterFragCoord()"),
+                    "{shader} ({dialect:?}) missing FlutterFragCoord shim"
+                );
+                assert!(
+                    output.contains("layout(location = 0) out vec4 fragColor;"),
+                    "{shader} ({dialect:?}) missing fragColor output"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detects_circular_includes() {
+        let mut provider = MemoryShaderProvider::new();
+        provider.insert("a.frag", "#version 460 core\n#include \"b.glsl\"\n");
+        provider.insert("b.glsl", "#include \"a.frag\"\n");
+
+        let err = preprocess_fragment_shader(&provider, "a.frag", GlslDialect::Es300)
+            .expect_err("Expected circular include error");
+        assert!(
+            err.to_string().contains("Circular #include"),
+            "Unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn strips_uniform_layout_location_but_keeps_output_location() {
+        let mut provider = MemoryShaderProvider::new();
+        provider.insert(
+            "test.frag",
+            "#version 460 core\n\
+             #include <flutter/runtime_effect.glsl>\n\
+             layout(location = 0) out vec4 fragColor;\n\
+             layout(location = 1) uniform vec2 uSize;\n\
+             void main() { fragColor = vec4(FlutterFragCoord() / uSize, 0.0, 1.0); }\n",
+        );
+
+        let out = preprocess_fragment_shader(&provider, "test.frag", GlslDialect::Core330)
+            .expect("Preprocess should succeed");
+        assert!(out.contains("layout(location = 0) out vec4 fragColor;"));
+        assert!(out.contains("uniform vec2 uSize;"));
+        assert!(!out.contains("layout(location = 1)"));
+        assert!(out.contains("#define noise2 rv_noise2_fn\n"));
+    }
+
+    #[test]
+    fn preserves_mrt_output_locations_for_neon_street_passes() {
+        let provider = FallbackShaderProvider::new(PathBuf::new());
+        for dialect in [GlslDialect::Es300, GlslDialect::Core330] {
+            for (shader, expected_macro) in [
+                ("neon_street_arch.frag", "#define NS_PASS_ARCH"),
+                ("neon_street_street.frag", "#define NS_PASS_PROPS"),
+                ("neon_street_street_lite.frag", "#define NS_PASS_PROPS"),
+            ] {
+                let out = preprocess_fragment_shader(&provider, shader, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {shader} ({dialect:?}): {e}"));
+                assert!(
+                    out.contains(expected_macro),
+                    "{shader} ({dialect:?}) missing {expected_macro}"
+                );
+                assert!(
+                    out.contains("layout(location = 0) out vec4 fragColor;"),
+                    "{shader} ({dialect:?}) missing location 0 output"
+                );
+                assert!(
+                    out.contains("layout(location = 1) out vec4 fragDepth;"),
+                    "{shader} ({dialect:?}) missing MRT location 1 depth output"
+                );
+            }
+            for shader in ["neon_street_ground.frag", "neon_street_street_t0.frag"] {
+                let out = preprocess_fragment_shader(&provider, shader, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {shader} ({dialect:?}): {e}"));
+                assert!(
+                    out.contains("layout(location = 0) out vec4 fragColor;"),
+                    "{shader} ({dialect:?}) missing location 0 output"
+                );
+                assert!(
+                    !out.contains("#define NS_PASS_ARCH") && !out.contains("#define NS_PASS_PROPS"),
+                    "{shader} ({dialect:?}) should not enable MRT depth output macros"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_fallback_preprocesses_all_twenty_shaders_for_empty_missing_and_binary_dirs() {
+        let tmp_binary_dir =
+            std::env::temp_dir().join(format!("visualizer_gl_iplr_test_{}", std::process::id()));
+        fs::create_dir_all(&tmp_binary_dir).expect("create temp dir");
+        for &shader in ALL_PRODUCTION_SHADERS {
+            // Simulate a compiled Impeller IPLR binary file at the shader path.
+            fs::write(tmp_binary_dir.join(shader), b"IPLR\x00\x01\x02\x03binary")
+                .expect("write mock binary");
+        }
+
+        let providers = [
+            FallbackShaderProvider::new(PathBuf::new()),
+            FallbackShaderProvider::new("/nonexistent/rune/shader/dir"),
+            FallbackShaderProvider::new(&tmp_binary_dir),
+        ];
+
+        for provider in &providers {
+            for dialect in [GlslDialect::Es300, GlslDialect::Core330] {
+                for &shader in ALL_PRODUCTION_SHADERS {
+                    let output = preprocess_fragment_shader(provider, shader, dialect)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "Fallback failed for {shader} ({dialect:?}) with root {:?}: {e}",
+                                provider.root()
+                            )
+                        });
+                    assert!(
+                        !output.contains("#include"),
+                        "{shader} ({dialect:?}) has unresolved #include"
+                    );
+                    assert!(
+                        output.contains("layout(location = 0) out vec4 fragColor;"),
+                        "{shader} ({dialect:?}) missing fragColor output"
+                    );
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp_binary_dir);
+    }
+
+    #[test]
+    fn shader_watch_tracks_transitive_includes_and_detects_mtime_changes() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("visualizer_gl_watch_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let leaf_path = tmp_dir.join("leaf.glsl");
+        let mid_path = tmp_dir.join("mid.glsl");
+        let entry_path = tmp_dir.join("entry.frag");
+
+        fs::write(&leaf_path, "float helper() { return 1.0; }\n").expect("write leaf");
+        fs::write(&mid_path, "#include \"leaf.glsl\"\n").expect("write mid");
+        fs::write(
+            &entry_path,
+            "#version 460 core\n\
+             #include <flutter/runtime_effect.glsl>\n\
+             #include \"mid.glsl\"\n\
+             layout(location = 0) out vec4 fragColor;\n\
+             void main() { fragColor = vec4(helper()); }\n",
+        )
+        .expect("write entry");
+
+        let provider = FallbackShaderProvider::new(&tmp_dir);
+        let preprocessed =
+            preprocess_fragment_shader_with_deps(&provider, "entry.frag", GlslDialect::Es300)
+                .expect("preprocess with deps");
+        assert_eq!(
+            preprocessed.dependencies,
+            vec!["entry.frag", "mid.glsl", "leaf.glsl"]
+        );
+
+        let mut watch = ShaderWatch::capture(&tmp_dir, &preprocessed.dependencies);
+        assert!(
+            !watch.has_changed(),
+            "freshly captured watch should be clean"
+        );
+
+        // Sleep briefly to guarantee a distinct filesystem mtime across coarse timers.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&leaf_path, "float helper() { return 0.5; }\n").expect("update leaf");
+
+        assert!(
+            watch.has_changed(),
+            "editing a transitive #include file must trigger ShaderWatch::has_changed"
+        );
+
+        watch.refresh();
+        assert!(
+            !watch.has_changed(),
+            "refresh() should absorb the updated mtime"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

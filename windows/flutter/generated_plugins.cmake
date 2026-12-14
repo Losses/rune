@@ -9,6 +9,7 @@ list(APPEND FLUTTER_PLUGIN_LIST
   flutter_acrylic
   flutter_window_close
   local_notifier
+  rune_gl_texture
   system_theme
   system_tray
   url_launcher_windows

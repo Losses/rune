@@ -12,6 +12,7 @@
 #include <flutter_acrylic/flutter_acrylic_plugin.h>
 #include <flutter_window_close/flutter_window_close_plugin.h>
 #include <local_notifier/local_notifier_plugin.h>
+#include <rune_gl_texture/rune_gl_texture_plugin.h>
 #include <system_theme/system_theme_plugin.h>
 #include <system_tray/system_tray_plugin.h>
 #include <url_launcher_linux/url_launcher_plugin.h>
@@ -35,6 +36,9 @@ void fl_register_plugins(FlPluginRegistry* registry) {
   g_autoptr(FlPluginRegistrar) local_notifier_registrar =
       fl_plugin_registry_get_registrar_for_plugin(registry, "LocalNotifierPlugin");
   local_notifier_plugin_register_with_registrar(local_notifier_registrar);
+  g_autoptr(FlPluginRegistrar) rune_gl_texture_registrar =
+      fl_plugin_registry_get_registrar_for_plugin(registry, "RuneGlTexturePlugin");
+  rune_gl_texture_plugin_register_with_registrar(rune_gl_texture_registrar);
   g_autoptr(FlPluginRegistrar) system_theme_registrar =
       fl_plugin_registry_get_registrar_for_plugin(registry, "SystemThemePlugin");
   system_theme_plugin_register_with_registrar(system_theme_registrar);

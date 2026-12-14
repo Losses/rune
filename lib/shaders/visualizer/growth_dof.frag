@@ -33,8 +33,8 @@ void main() {
   vec2 uv = FlutterFragCoord().xy * invSize;
   float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
 
-  vec3 centreCol = rvDecodeHdr(texture(uLit, uv));
-  float depthSample = decodeDepth(texture(uDepth, uv));
+  vec3 centreCol = rvDecodeHdr(textureLod(uLit, uv, 0.0));
+  float depthSample = decodeDepth(textureLod(uDepth, uv, 0.0));
   float pDof = rvReadParam(26.0);
   float focus = max(uHead[2].z, 2.0);
   float quality = rvReadCore(24.0);
@@ -54,8 +54,8 @@ void main() {
         if (i >= taps) break;
         float r = sqrt((float(i) + 0.5) / ftaps) * own;
         vec2 at = sat2(uv + dir * r * invSize);
-        vec3 sCol = rvDecodeHdr(texture(uLit, at));
-        float sDepth = decodeDepth(texture(uDepth, at));
+        vec3 sCol = rvDecodeHdr(textureLod(uLit, at, 0.0));
+        float sDepth = decodeDepth(textureLod(uDepth, at, 0.0));
         float w = smoothstep(r - 1.5, r, max(blurOf(sDepth, focus, pDof), own * 0.5));
         sum += sCol * w;
         weight += w;

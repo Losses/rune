@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -237,6 +239,56 @@ pub fn extract_cover_art_binary<P: AsRef<Path>>(
         .flatten()
 }
 
+/// Scan-scoped cache for external cover art discovery and decoding.
+///
+/// Caches both the highest-priority external artwork path per directory
+/// (resolved via a single `read_dir` call per unique directory instead of
+/// probing all 36 `EXTERNAL_COVER_NAMES` per track) and the decoded/normalized
+/// [`CoverArt`] per external artwork file path so albums with many tracks
+/// sharing a single `cover.jpg` decode and encode it only once.
+#[derive(Default)]
+pub struct ExternalCoverCache {
+    dir_entries: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+    decoded_covers: Mutex<HashMap<PathBuf, std::result::Result<Arc<CoverArt>, String>>>,
+}
+
+impl ExternalCoverCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn find_in_directory(&self, fsio: &FsIo, directory: &Path) -> Result<Option<PathBuf>> {
+        if let Some(cached) = self.dir_entries.lock().unwrap().get(directory) {
+            return Ok(cached.clone());
+        }
+        let resolved = find_external_cover_via_read_dir(fsio, directory)?;
+        self.dir_entries
+            .lock()
+            .unwrap()
+            .insert(directory.to_path_buf(), resolved.clone());
+        Ok(resolved)
+    }
+
+    pub fn read_cover(&self, fsio: &FsIo, cover_path: &Path) -> Result<Arc<CoverArt>> {
+        if let Some(cached) = self.decoded_covers.lock().unwrap().get(cover_path) {
+            return match cached {
+                Ok(art) => Ok(Arc::clone(art)),
+                Err(message) => Err(anyhow::anyhow!("{message}")),
+            };
+        }
+        let result = read_external_cover(fsio, cover_path).map(Arc::new);
+        let cache_entry = match &result {
+            Ok(art) => Ok(Arc::clone(art)),
+            Err(error) => Err(format!("{error:#}")),
+        };
+        self.decoded_covers
+            .lock()
+            .unwrap()
+            .insert(cover_path.to_path_buf(), cache_entry);
+        result
+    }
+}
+
 /// Inspect embedded and external artwork, keeping inspection errors distinct from absence.
 pub fn extract_cover_art_binary_checked<P: AsRef<Path>>(
     fsio: &FsIo,
@@ -249,6 +301,24 @@ pub fn extract_cover_art_binary_checked<P: AsRef<Path>>(
     }
     match lib_path {
         Some(root) => fallback_to_external_cover(fsio, file_path.as_ref(), root),
+        None => Ok(None),
+    }
+}
+
+/// Inspect embedded and external artwork using a scan-scoped [`ExternalCoverCache`]
+/// to avoid redundant directory probes and external artwork decodes.
+pub fn extract_cover_art_binary_checked_with_cache<P: AsRef<Path>>(
+    fsio: &FsIo,
+    lib_path: Option<&Path>,
+    file_path: &P,
+    cache: &ExternalCoverCache,
+) -> Result<Option<CoverArt>> {
+    let snapshot = taglib::read_file(fsio, file_path.as_ref(), ReadFields::Pictures)?;
+    if let Some(picture) = snapshot.pictures.into_iter().next() {
+        return cover_from_bytes(picture.data).map(Some);
+    }
+    match lib_path {
+        Some(root) => fallback_to_external_cover_with_cache(fsio, file_path.as_ref(), root, cache),
         None => Ok(None),
     }
 }
@@ -343,6 +413,41 @@ pub fn find_external_cover_in_directory(fsio: &FsIo, directory: &Path) -> Result
     Ok(None)
 }
 
+fn select_external_cover_from_entries(entries: &[::fsio::FsNode]) -> Option<PathBuf> {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        for expected in EXTERNAL_COVER_NAMES {
+            if let Some(entry) = entries
+                .iter()
+                .find(|entry| !entry.is_dir && entry.filename.eq_ignore_ascii_case(expected))
+            {
+                return Some(entry.path.clone());
+            }
+        }
+        None
+    } else {
+        let by_name: HashMap<&str, &PathBuf> = entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| (entry.filename.as_str(), &entry.path))
+            .collect();
+        for expected in EXTERNAL_COVER_NAMES {
+            if let Some(path) = by_name.get(expected) {
+                return Some((*path).clone());
+            }
+        }
+        None
+    }
+}
+
+fn find_external_cover_via_read_dir(fsio: &FsIo, directory: &Path) -> Result<Option<PathBuf>> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && let Ok(entries) = handle.block_on(fsio.read_dir(directory))
+    {
+        return Ok(select_external_cover_from_entries(&entries));
+    }
+    find_external_cover_in_directory(fsio, directory)
+}
+
 fn fallback_to_external_cover(
     fsio: &FsIo,
     file_path: &Path,
@@ -358,6 +463,32 @@ fn fallback_to_external_cover(
     while current_dir.starts_with(lib_path) {
         if let Some(path) = find_external_cover_in_directory(fsio, current_dir)? {
             return Ok(Some(read_external_cover(fsio, &path)?));
+        }
+        let Some(parent) = current_dir.parent() else {
+            break;
+        };
+        current_dir = parent;
+    }
+    Ok(None)
+}
+
+fn fallback_to_external_cover_with_cache(
+    fsio: &FsIo,
+    file_path: &Path,
+    lib_path: &Path,
+    cache: &ExternalCoverCache,
+) -> Result<Option<CoverArt>> {
+    anyhow::ensure!(
+        file_path.starts_with(lib_path),
+        "file path is not within library"
+    );
+
+    let mut current_dir = file_path.parent().context("file has no parent directory")?;
+
+    while current_dir.starts_with(lib_path) {
+        if let Some(path) = cache.find_in_directory(fsio, current_dir)? {
+            let art = cache.read_cover(fsio, &path)?;
+            return Ok(Some(CoverArt::clone(&art)));
         }
         let Some(parent) = current_dir.parent() else {
             break;
@@ -492,5 +623,47 @@ mod inspection_tests {
             0xFF, 0xD9, // EOI
         ];
         assert!(!is_complete_rgb_or_gray_jpeg(&cmyk_jpeg));
+    }
+
+    #[tokio::test]
+    async fn external_cover_cache_reuses_directory_listing_and_decoded_art() {
+        let dir = env::temp_dir().join(format!("rune-ext-cover-cache-{}", std_process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let img = RgbImage::from_fn(64, 64, |x, y| Rgb([(x * 4) as u8, (y * 4) as u8, 128]));
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 85)
+            .encode_image(&img)
+            .unwrap();
+        let cover_path = dir.join("cover.jpg");
+        std::fs::write(&cover_path, &jpeg_bytes).unwrap();
+        std::fs::write(dir.join("folder.jpg"), &jpeg_bytes).unwrap();
+
+        let fs = FsIo::new();
+        let cache = ExternalCoverCache::new();
+        let dir_for_task = dir.clone();
+        let cover_path_expected = cover_path.clone();
+
+        let (found_first, found_second, art_first, art_second) =
+            tokio::task::spawn_blocking(move || {
+                let first = cache.find_in_directory(&fs, &dir_for_task).unwrap();
+                assert_eq!(first.as_deref(), Some(cover_path_expected.as_path()));
+                let art1 = cache.read_cover(&fs, first.as_ref().unwrap()).unwrap();
+
+                // Remove the file from disk; subsequent cache lookups must hit memory.
+                std::fs::remove_file(&cover_path_expected).unwrap();
+                let second = cache.find_in_directory(&fs, &dir_for_task).unwrap();
+                let art2 = cache.read_cover(&fs, second.as_ref().unwrap()).unwrap();
+                (first, second, art1, art2)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(found_first, found_second);
+        assert!(Arc::ptr_eq(&art_first, &art_second));
+        assert_eq!(art_first.crc, art_second.crc);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

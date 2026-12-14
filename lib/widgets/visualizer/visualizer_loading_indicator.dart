@@ -1,27 +1,20 @@
 import 'dart:async';
 
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../l10n/app_localizations.dart';
-import 'engine/windows_shader_warmup_process.dart';
 
 /// Restrained Fluent/Zune-minimalist loading indicator displayed on the
-/// visualizer surface while GPU shaders compile before the first frame arrives.
+/// visualizer surface while a CPU-surface scene prepares its first frame.
 ///
 /// Reuses Rune's bundled `assets/linux-tray-light.svg` gear mark with a calm
 /// linear rotation that automatically stops when reduced motion is enabled.
 class VisualizerLoadingIndicator extends StatefulWidget {
   const VisualizerLoadingIndicator({
     super.key,
-    required this.progress,
     this.active = true,
   });
-
-  /// Live shader warmup progress notifier (e.g. from the Windows helper
-  /// process); when `running` and `total > 0`, the caption includes counts.
-  final ValueListenable<ShaderWarmupProgress> progress;
 
   /// Whether the gear rotation should run (false while fading out).
   final bool active;
@@ -94,18 +87,10 @@ class _VisualizerLoadingIndicatorState extends State<VisualizerLoadingIndicator>
     super.dispose();
   }
 
-  String _captionFor(BuildContext context, ShaderWarmupProgress state) {
-    final l10n = AppLocalizations.of(context);
-    if (state.running && state.hasCounts) {
-      return l10n?.visualizerPreparingProgress(state.completed, state.total) ??
-          'Preparing visualizer (${state.completed}/${state.total})...';
-    }
-    return l10n?.visualizerPreparing ?? 'Preparing visualizer...';
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
+    final l10n = AppLocalizations.of(context);
     final iconColor = Colors.white.withValues(alpha: 0.72);
     final captionColor = Colors.white.withValues(alpha: 0.62);
     final captionStyle = (theme.typography.caption ?? const TextStyle())
@@ -125,15 +110,10 @@ class _VisualizerLoadingIndicatorState extends State<VisualizerLoadingIndicator>
             ),
           ),
           const SizedBox(height: 12),
-          ValueListenableBuilder<ShaderWarmupProgress>(
-            valueListenable: widget.progress,
-            builder: (context, state, _) {
-              return Text(
-                _captionFor(context, state),
-                style: captionStyle,
-                textAlign: TextAlign.center,
-              );
-            },
+          Text(
+            l10n?.visualizerPreparing ?? 'Preparing visualizer...',
+            style: captionStyle,
+            textAlign: TextAlign.center,
           ),
         ],
       ),
@@ -148,13 +128,11 @@ class VisualizerLoadingOverlay extends StatefulWidget {
   const VisualizerLoadingOverlay({
     super.key,
     required this.visible,
-    required this.progress,
     this.duration = const Duration(milliseconds: 220),
     this.showDelay = const Duration(milliseconds: 250),
   });
 
   final bool visible;
-  final ValueListenable<ShaderWarmupProgress> progress;
   final Duration duration;
   final Duration showDelay;
 
@@ -259,7 +237,6 @@ class _VisualizerLoadingOverlayState extends State<VisualizerLoadingOverlay> {
         child: ColoredBox(
           color: Colors.black,
           child: VisualizerLoadingIndicator(
-            progress: widget.progress,
             active: widget.visible && (_revealed || _pendingReveal),
           ),
         ),

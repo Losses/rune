@@ -1,7 +1,9 @@
 //! Read-only local access state for catalog files.
 use crate::entities::{media_files, sync_download_jobs};
 use anyhow::{Result, ensure};
-use fsio::{FileIoError, FsIo, is_document_provider_error, is_document_root_unavailable};
+#[cfg(not(target_os = "android"))]
+use fsio::FileIoError;
+use fsio::{FsIo, is_document_provider_error, is_document_root_unavailable};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 use std::path::Component;
 use std::{
@@ -73,22 +75,22 @@ fn resolve_local_row_path(
         .unwrap_or(Path::new(""))
         .join(&relative);
     #[cfg(target_os = "android")]
-    if !fsio.exists(&path)? {
-        return Ok(None);
-    }
-    let node = match fsio.canonicalize(&path) {
-        Ok(node) => node,
-        Err(FileIoError::PathNotFound(_)) => return Ok(None),
-        Err(FileIoError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if !node.is_file {
-        return Ok(None);
+    {
+        return Ok(fsio.is_file_sync(&path)?.then_some(path));
     }
     #[cfg(not(target_os = "android"))]
     {
+        let node = match fsio.canonicalize(&path) {
+            Ok(node) => node,
+            Err(FileIoError::PathNotFound(_)) => return Ok(None),
+            Err(FileIoError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !node.is_file {
+            return Ok(None);
+        }
         if relative.starts_with(super::content::MANAGED_AUDIO_DIRECTORY) {
             let Some(canonical_root) = canonical_root else {
                 anyhow::bail!("invalid library root");
@@ -103,10 +105,6 @@ fn resolve_local_row_path(
             );
         }
         Ok(Some(node.path))
-    }
-    #[cfg(target_os = "android")]
-    {
-        Ok(Some(path))
     }
 }
 

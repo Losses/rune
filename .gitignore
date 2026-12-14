@@ -174,3 +174,6 @@ upgrade.txt
 gpu-benchmark/data/raw/
 gpu-benchmark/output/
 unlock.sh
+
+# Fetched Windows ANGLE DLLs (populated by scripts/fetch_windows_angle.ps1)
+packages/rune_gl_texture/windows/angle/

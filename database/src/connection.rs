@@ -33,7 +33,7 @@ use ::fsio::FsIo;
 
 use crate::actions::mixes::initialize_mix_queries_before_replication;
 use crate::actions::recommendation::load_recommendation_vectors;
-use crate::error::NewerLibraryDatabase;
+use crate::error::{DatabaseMigrationFailed, NewerLibraryDatabase};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StorageMode {
@@ -536,7 +536,11 @@ pub async fn initialize_db(conn: &sea_orm::DatabaseConnection, node_id: &str) ->
     // We ignore the result because it might have been initialized already, which is fine.
     let _ = migration::initialize_node_id(node_id.to_string());
 
-    migration::up_with_actor(conn, Some(node_id), None).await?;
+    migration::up_with_actor(conn, Some(node_id), None)
+        .await
+        .map_err(|error| DatabaseMigrationFailed {
+            detail: format!("{error:#}"),
+        })?;
     if causal_store::list_namespace_ids_on(conn, 1)
         .await?
         .is_empty()

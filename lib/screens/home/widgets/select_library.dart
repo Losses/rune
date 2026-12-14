@@ -166,10 +166,12 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                                     $$replace('/library');
                                   } catch (error) {
                                     if (!context.mounted) return;
+                                    final s = S.of(context);
                                     await showFailedToInitializeLibrary(
                                       context,
-                                      libraryFailureMessage(
-                                        S.of(context),
+                                      libraryFailureMessage(s, error),
+                                      technicalDetails: libraryFailureDetails(
+                                        s,
                                         error,
                                       ),
                                     );

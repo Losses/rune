@@ -17,11 +17,11 @@ void main() {
   vec2 uv = FlutterFragCoord().xy / max(uSize, vec2(1.0));
   vec2 texel = (1.0 / max(uSize, vec2(1.0))) * max(uParams.y, 1.0);
 
-  vec3 c0 = rvDecodeHdr(texture(uSource, uv));
-  vec3 c1 = rvDecodeHdr(texture(uSource, sat2(uv + vec2(-texel.x, -texel.y))));
-  vec3 c2 = rvDecodeHdr(texture(uSource, sat2(uv + vec2( texel.x, -texel.y))));
-  vec3 c3 = rvDecodeHdr(texture(uSource, sat2(uv + vec2(-texel.x,  texel.y))));
-  vec3 c4 = rvDecodeHdr(texture(uSource, sat2(uv + vec2( texel.x,  texel.y))));
+  vec3 c0 = rvDecodeHdr(textureLod(uSource, uv, 0.0));
+  vec3 c1 = rvDecodeHdr(textureLod(uSource, sat2(uv + vec2(-texel.x, -texel.y)), 0.0));
+  vec3 c2 = rvDecodeHdr(textureLod(uSource, sat2(uv + vec2( texel.x, -texel.y)), 0.0));
+  vec3 c3 = rvDecodeHdr(textureLod(uSource, sat2(uv + vec2(-texel.x,  texel.y)), 0.0));
+  vec3 c4 = rvDecodeHdr(textureLod(uSource, sat2(uv + vec2( texel.x,  texel.y)), 0.0));
 
   vec3 avg;
   if (uParams.x > 0.001) {

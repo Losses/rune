@@ -48,7 +48,7 @@ void main() {
   float levelsParam = rvReadParam(28.0);
   float exposureParam = rvReadParam(29.0);
 
-  vec3 c = rvDecodeHdr(texture(uLo, loUv)) * exp2(exposureParam);
+  vec3 c = rvDecodeHdr(textureLod(uLo, loUv, 0.0)) * exp2(exposureParam);
   int ix = int(floor(mod(floor(cell.x) + 0.1, 4.0)));
   int iy = int(floor(mod(floor(cell.y) + 0.1, 4.0)));
   float threshold = (bayer4x4(ix, iy) + 0.5) / 16.0;

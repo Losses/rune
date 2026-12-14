@@ -17,13 +17,21 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::MutexGuard,
-    time::SystemTime,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, SystemTime},
 };
 use tokio::task;
 use uuid::Uuid;
 
 const CACHE_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
+const CACHE_TOUCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const CACHE_EVICT_SCAN_INTERVAL: u32 = 64;
+
+#[derive(Default)]
+pub(super) struct CacheBudgetTracker {
+    estimated_bytes: Option<u64>,
+    writes_since_scan: u32,
+}
 
 pub(super) struct SnapshotBinding<M: SyncModel> {
     pub(super) request_id: Uuid,
@@ -304,8 +312,13 @@ impl<M: SyncModel> SharePeer<M> {
         };
         let decoded = decode_content(digest, &object.bytes)
             .map_err(|_| SyncError::SnapshotSourceUnavailable)?;
-        let (directory, digest, bytes) = (self.cache_dir.clone(), digest.to_owned(), object.bytes);
-        task::spawn_blocking(move || cache_write(&directory, &digest, &bytes))
+        let (directory, digest, bytes, tracker) = (
+            self.cache_dir.clone(),
+            digest.to_owned(),
+            object.bytes,
+            Arc::clone(&self.cache_tracker),
+        );
+        task::spawn_blocking(move || cache_write(&directory, &digest, &bytes, &tracker))
             .await
             .map_err(|error| SyncError::Storage(error.to_string()))??;
         Ok(decoded)
@@ -1004,38 +1017,31 @@ fn cache_path(directory: &Path, digest: &str) -> PathBuf {
     directory.join(format!("{digest}.gz"))
 }
 
-/// The decoded cached object, touched so that it counts as recently used. A cached file that
-/// cannot be read or does not decode is removed.
+/// The decoded cached object, touched at most once per hour so that it counts as recently used
+/// without issuing per-read metadata writes. A cached file that cannot be read or does not decode
+/// is removed.
 fn cache_read(directory: &Path, digest: &str) -> Option<Vec<u8>> {
     let path = cache_path(directory, digest);
     if let Ok(bytes) = fs::read(&path)
         && let Ok(decoded) = decode_content(digest, &bytes)
     {
-        let _ = fs::File::open(&path).and_then(|file| file.set_modified(SystemTime::now()));
+        let now = SystemTime::now();
+        let should_touch = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .map(|modified| {
+                now.duration_since(modified).unwrap_or(Duration::ZERO) >= CACHE_TOUCH_INTERVAL
+            })
+            .unwrap_or(true);
+        if should_touch {
+            let _ = fs::File::open(&path).and_then(|file| file.set_modified(now));
+        }
         return Some(decoded);
     }
     let _ = fs::remove_file(&path);
     None
 }
 
-fn cache_write(directory: &Path, digest: &str, bytes: &[u8]) -> ProtocolResult<()> {
-    if bytes.len() as u64 > CACHE_LIMIT_BYTES {
-        return Ok(());
-    }
-    fs::create_dir_all(directory).map_err(storage_error)?;
-    let destination = cache_path(directory, digest);
-    let temporary = directory.join(format!(".{digest}.{}.tmp", Uuid::new_v4()));
-    fs::write(&temporary, bytes).map_err(storage_error)?;
-    if fs::rename(&temporary, &destination).is_err() {
-        if destination.exists() {
-            fs::remove_file(&destination).map_err(storage_error)?;
-            fs::rename(&temporary, &destination).map_err(storage_error)?;
-        } else {
-            return Err(SyncError::Storage(
-                "could not install share cache object".into(),
-            ));
-        }
-    }
+fn evict_cache_directory(directory: &Path, limit_bytes: u64) -> ProtocolResult<u64> {
     let mut files = Vec::new();
     for entry in fs::read_dir(directory).map_err(storage_error)? {
         let entry = entry.map_err(storage_error)?;
@@ -1053,12 +1059,76 @@ fn cache_write(directory: &Path, digest: &str, bytes: &[u8]) -> ProtocolResult<(
     let mut total = files.iter().map(|(size, _, _)| *size).sum::<u64>();
     files.sort_by_key(|(_, modified, _)| *modified);
     for (size, _, path) in files {
-        if total <= CACHE_LIMIT_BYTES {
+        if total <= limit_bytes {
             break;
         }
         fs::remove_file(path).map_err(storage_error)?;
         total = total.saturating_sub(size);
     }
+    Ok(total)
+}
+
+fn cache_write(
+    directory: &Path,
+    digest: &str,
+    bytes: &[u8],
+    tracker: &Mutex<CacheBudgetTracker>,
+) -> ProtocolResult<()> {
+    cache_write_with_limit(directory, digest, bytes, tracker, CACHE_LIMIT_BYTES)
+}
+
+fn cache_write_with_limit(
+    directory: &Path,
+    digest: &str,
+    bytes: &[u8],
+    tracker: &Mutex<CacheBudgetTracker>,
+    limit_bytes: u64,
+) -> ProtocolResult<()> {
+    let written_len = bytes.len() as u64;
+    if written_len > limit_bytes {
+        return Ok(());
+    }
+    fs::create_dir_all(directory).map_err(storage_error)?;
+    let destination = cache_path(directory, digest);
+    let temporary = directory.join(format!(".{digest}.{}.tmp", Uuid::new_v4()));
+    fs::write(&temporary, bytes).map_err(storage_error)?;
+    if fs::rename(&temporary, &destination).is_err() {
+        if destination.exists() {
+            fs::remove_file(&destination).map_err(storage_error)?;
+            fs::rename(&temporary, &destination).map_err(storage_error)?;
+        } else {
+            return Err(SyncError::Storage(
+                "could not install share cache object".into(),
+            ));
+        }
+    }
+
+    let needs_scan = {
+        let mut guard = tracker
+            .lock()
+            .map_err(|_| SyncError::Storage("share cache tracker lock poisoned".into()))?;
+        match guard.estimated_bytes {
+            Some(current)
+                if current.saturating_add(written_len) <= limit_bytes
+                    && guard.writes_since_scan < CACHE_EVICT_SCAN_INTERVAL =>
+            {
+                guard.estimated_bytes = Some(current.saturating_add(written_len));
+                guard.writes_since_scan += 1;
+                false
+            }
+            _ => true,
+        }
+    };
+
+    if needs_scan {
+        let total = evict_cache_directory(directory, limit_bytes)?;
+        let mut guard = tracker
+            .lock()
+            .map_err(|_| SyncError::Storage("share cache tracker lock poisoned".into()))?;
+        guard.estimated_bytes = Some(total);
+        guard.writes_since_scan = 0;
+    }
+
     Ok(())
 }
 
@@ -1102,4 +1172,92 @@ fn object_store_error(error: StoreError) -> SyncError {
 
 fn storage_error(error: io::Error) -> SyncError {
     SyncError::Storage(error.to_string())
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    fn gzip_bytes(raw: &[u8]) -> (String, Vec<u8>) {
+        let digest = blake3::hash(raw).to_hex().to_string();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(raw).unwrap();
+        (digest, encoder.finish().unwrap())
+    }
+
+    #[test]
+    fn cache_read_skips_touch_for_fresh_files_and_touches_stale_files() {
+        let dir = std::env::temp_dir().join(format!("rune-cache-touch-{}", Uuid::new_v4()));
+        let tracker = Mutex::new(CacheBudgetTracker::default());
+        let raw = b"hello cached share snapshot";
+        let (digest, gz) = gzip_bytes(raw);
+        cache_write(&dir, &digest, &gz, &tracker).unwrap();
+
+        let path = cache_path(&dir, &digest);
+        let recent = SystemTime::now() - Duration::from_secs(60);
+        fs::File::open(&path).unwrap().set_modified(recent).unwrap();
+        let before_fresh = fs::metadata(&path).unwrap().modified().unwrap();
+
+        assert_eq!(cache_read(&dir, &digest).as_deref(), Some(&raw[..]));
+        let after_fresh = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(before_fresh, after_fresh);
+
+        let stale = SystemTime::now() - (CACHE_TOUCH_INTERVAL + Duration::from_secs(60));
+        fs::File::open(&path).unwrap().set_modified(stale).unwrap();
+        let before_stale = fs::metadata(&path).unwrap().modified().unwrap();
+
+        assert_eq!(cache_read(&dir, &digest).as_deref(), Some(&raw[..]));
+        let after_stale = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(after_stale > before_stale);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_write_tracks_budget_and_evicts_oldest_when_limit_exceeded() {
+        let dir = std::env::temp_dir().join(format!("rune-cache-evict-{}", Uuid::new_v4()));
+        let tracker = Mutex::new(CacheBudgetTracker::default());
+
+        let (d1, gz1) = gzip_bytes(b"first-object-payload-0001");
+        let (d2, gz2) = gzip_bytes(b"second-object-payload-0002");
+        let (d3, gz3) = gzip_bytes(b"third-object-payload-0003");
+        let limit = (gz1.len() + gz2.len()) as u64;
+
+        cache_write_with_limit(&dir, &d1, &gz1, &tracker, limit).unwrap();
+        {
+            let guard = tracker.lock().unwrap();
+            assert_eq!(guard.estimated_bytes, Some(gz1.len() as u64));
+            assert_eq!(guard.writes_since_scan, 0);
+        }
+
+        // Second write stays within limit, so no directory scan is triggered.
+        cache_write_with_limit(&dir, &d2, &gz2, &tracker, limit).unwrap();
+        {
+            let guard = tracker.lock().unwrap();
+            assert_eq!(guard.estimated_bytes, Some((gz1.len() + gz2.len()) as u64));
+            assert_eq!(guard.writes_since_scan, 1);
+        }
+
+        // Make d1 clearly older than d2 so eviction removes d1.
+        let older = SystemTime::now() - Duration::from_secs(120);
+        fs::File::open(cache_path(&dir, &d1))
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+
+        // Third write crosses limit, triggering eviction and resetting tracker.
+        cache_write_with_limit(&dir, &d3, &gz3, &tracker, limit).unwrap();
+        assert!(!cache_path(&dir, &d1).exists());
+        assert!(cache_path(&dir, &d2).exists());
+        assert!(cache_path(&dir, &d3).exists());
+        {
+            let guard = tracker.lock().unwrap();
+            assert_eq!(guard.writes_since_scan, 0);
+            assert!(guard.estimated_bytes.unwrap() <= limit);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

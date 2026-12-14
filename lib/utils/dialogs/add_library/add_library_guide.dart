@@ -442,9 +442,13 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       }
     } on RequestFailure catch (failure) {
       if (mounted) {
+        final s = S.of(context);
+        final summary = requestFailureSummary(s, failure);
+        final detail = requestFailureDetail(failure);
         await showFailedToInitializeLibrary(
           context,
-          requestFailureMessage(S.of(context), failure),
+          summary,
+          technicalDetails: detail != null && detail != summary ? detail : null,
         );
       }
     } catch (error) {
@@ -496,9 +500,11 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       if (scanAfterOpen) await scan(record.recordId);
     } catch (error) {
       if (mounted) {
+        final s = S.of(context);
         await showFailedToInitializeLibrary(
           context,
-          libraryFailureMessage(S.of(context), error),
+          libraryFailureMessage(s, error),
+          technicalDetails: libraryFailureDetails(s, error),
         );
         if (widget.navigateIfFailed) $$replace('/');
       }
@@ -540,10 +546,12 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       await _openRecord(record.recordId);
     } catch (error) {
       if (!mounted) return;
+      final s = S.of(context);
       await showErrorDialog(
         context: context,
-        title: S.of(context).addLibrary,
-        errorMessage: libraryFailureMessage(S.of(context), error),
+        title: s.addLibrary,
+        errorMessage: libraryFailureMessage(s, error),
+        technicalDetails: libraryFailureDetails(s, error),
       );
     }
   }
@@ -705,10 +713,12 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       }
     } catch (error) {
       if (!mounted) return;
+      final s = S.of(context);
       await showErrorDialog(
         context: context,
-        title: S.of(context).addLibrary,
-        errorMessage: libraryFailureMessage(S.of(context), error),
+        title: s.addLibrary,
+        errorMessage: libraryFailureMessage(s, error),
+        technicalDetails: libraryFailureDetails(s, error),
       );
     } finally {
       if (mounted) setState(() => _registeringOpenDal = false);
@@ -954,10 +964,12 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       if (result.record != null) await _openRecord(result.record!.recordId);
     } catch (error) {
       if (mounted) {
+        final s = S.of(context);
         await showErrorDialog(
           context: context,
-          title: S.of(context).addLibrary,
-          errorMessage: libraryFailureMessage(S.of(context), error),
+          title: s.addLibrary,
+          errorMessage: libraryFailureMessage(s, error),
+          technicalDetails: libraryFailureDetails(s, error),
         );
       }
     } finally {
@@ -983,9 +995,11 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       }
     } catch (error) {
       if (!mounted) return false;
+      final s = S.of(context);
       await showFailedToInitializeLibrary(
         context,
-        libraryFailureMessage(S.of(context), error),
+        libraryFailureMessage(s, error),
+        technicalDetails: libraryFailureDetails(s, error),
       );
       return false;
     }

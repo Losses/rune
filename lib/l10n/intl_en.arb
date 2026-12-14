@@ -2182,6 +2182,26 @@
   "@libraryStorageFailure": {
     "description": "Error message shown when saving library data to local storage fails."
   },
+  "libraryNodeNotInitialized": "Rune is still starting up. Try again in a moment.",
+  "@libraryNodeNotInitialized": {
+    "description": "Error message shown when a library action runs before device initialization finishes. Do not translate 'Rune'."
+  },
+  "libraryPermissionDenied": "Rune doesn't have permission to access this folder.",
+  "@libraryPermissionDenied": {
+    "description": "Error message shown when the operating system denies access to a library folder. Do not translate 'Rune'."
+  },
+  "libraryOrphanedRedirect": "This folder points to a local library database that isn't linked to this device.",
+  "@libraryOrphanedRedirect": {
+    "description": "Error message shown when a folder's redirect marker points to an unowned local database."
+  },
+  "libraryDatabaseMigrationFailed": "Rune couldn't update this library's database.",
+  "@libraryDatabaseMigrationFailed": {
+    "description": "Error message shown when applying database migrations to a library fails. Do not translate 'Rune'."
+  },
+  "technicalDetails": "Technical details",
+  "@technicalDetails": {
+    "description": "Header label for an expandable section showing technical error details in an error dialog."
+  },
   "documentFolderUnavailable": "Rune couldn't access the library folder. Make sure the folder is available, then select it again under Add library > Local folder to restore access.",
   "@documentFolderUnavailable": {
     "description": "Error message shown when Rune loses access to a document folder. Do not translate 'Rune'."

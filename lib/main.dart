@@ -24,6 +24,7 @@ import 'utils/profile_option.dart';
 import 'utils/display_blank_option.dart';
 import 'utils/l10n.dart';
 import 'utils/api/close_library.dart';
+import 'utils/api/ensure_node_initialized.dart';
 import 'utils/api/request_failure.dart';
 import 'utils/device_sign_in.dart';
 import 'utils/library_sign_in.dart';
@@ -41,10 +42,6 @@ import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
 import 'utils/rune_log.dart';
 import 'utils/platform.dart';
-import 'utils/gpu_info.dart';
-import 'utils/msix_package.dart';
-import 'utils/warmup_shaders_mode.dart';
-import 'utils/warmup_shaders_option.dart';
 import 'utils/query_list.dart';
 import 'utils/tray_manager.dart';
 import 'utils/close_manager.dart';
@@ -73,8 +70,6 @@ import 'widgets/assistant/assistant_process.dart';
 import 'widgets/assistant/assistant_window.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
-import 'widgets/visualizer/engine/shader_warmup.dart';
-import 'widgets/visualizer/engine/windows_shader_warmup_process.dart';
 import 'widgets/router/discovery_frame.dart';
 import 'widgets/router/no_effect_page_route.dart';
 import 'widgets/title_bar/window_frame.dart';
@@ -140,10 +135,6 @@ void main(List<String> arguments) async {
     await runAssistantWindowProcess();
     return;
   }
-  if (warmupShadersAtLaunch(arguments)) {
-    await _warmupShadersAndExit(arguments);
-    return;
-  }
   PlatformDispatcher.instance.onError = (error, stack) {
     if (error is! RequestFailure) return false;
     if (error.needsServiceSignIn) return true;
@@ -185,23 +176,8 @@ void main(List<String> arguments) async {
   // Rust startup (PlayerSession::new / restore_tagged) can access library paths.
   await MacSecureManager().completed;
   // Start device-level sharing and sync before any library is open. A
-  // failure here is not fatal: opening a library retries and reports it.
-  try {
-    final configPath = await getSettingsPath();
-    await awaitResponse(
-      'InitializeNodeRequest',
-      InitializeNodeResponse.rustSignalStream,
-      responseCallId: (response) => response.message.callId?.toInt(),
-      send: (callId) => InitializeNodeRequest(
-        configPath: configPath,
-        callId: callId,
-      ).sendSignalToRust(),
-    );
-  } on TimeoutException {
-    error$('Device initialization did not answer within 30 seconds');
-  } on RequestFailure catch (failure) {
-    error$('Could not initialize this device: ${failure.detail}');
-  }
+  // failure here is not fatal: library operations retry initialization lazily.
+  await ensureNodeInitialized();
 
   appTheme.cursorBlinks = cursorBlinksAtLaunch(
     arguments,
@@ -371,28 +347,18 @@ void main(List<String> arguments) async {
     kRememberWindowSizeKey,
   );
 
-  final firstView = WidgetsBinding.instance.platformDispatcher.views.first;
-
   Size windowSize = windowSizes[windowSizeMode]!;
-  var hasRememberedSize = false;
 
   if (rememberWindowSize == true) {
     final rememberedWindowSize = await getSavedWindowSize();
 
     if (rememberedWindowSize != null) {
       windowSize = rememberedWindowSize;
-      hasRememberedSize = true;
     }
   }
 
-  if (isDesktop) {
-    if (!Platform.isLinux) {
-      appWindow.size = windowSize;
-    }
-
-    if (Platform.isLinux && !hasRememberedSize) {
-      windowSize = windowSize / firstView.devicePixelRatio;
-    }
+  if (isDesktop && !Platform.isLinux) {
+    appWindow.size = windowSize;
   }
 
   setAdaptiveSwitchingEnabled();
@@ -409,11 +375,16 @@ void main(List<String> arguments) async {
       (c) => c.getPrimaryColorByTrackIdRequest,
     ),
   );
+  final screenSizeProvider = ScreenSizeProvider(
+    appScale,
+    !isDesktop,
+  );
 
   mainLoop(
     licenseProvider,
     linuxCustomWindowControls,
     appScale,
+    screenSizeProvider: screenSizeProvider,
     peerSyncNotification: peerSyncNotification,
     playbackStatus: playbackStatus,
     playingItemCapabilities: playingItemCapabilities,
@@ -434,8 +405,12 @@ void main(List<String> arguments) async {
       }
 
       appWindow.size = windowSize;
-      appWindow.alignment = Alignment.center;
+      // Wayland forbids client-side window positioning; skip alignment there.
+      if (!Platform.isLinux || Platform.environment['WAYLAND_DISPLAY'] == null) {
+        appWindow.alignment = Alignment.center;
+      }
       appWindow.show();
+      screenSizeProvider.enablePersistence();
 
       if (storedFullScreen != null && !isHeadlessLinux) {
         FullScreen.setFullScreen(storedFullScreen);
@@ -504,28 +479,11 @@ void main(List<String> arguments) async {
   }
 }
 
-/// The silent `--warmup-shaders` launch: no Rust hub, no tray, no library,
-/// no window show (the Windows runner keeps its window hidden in this mode).
-/// One frame still renders, because the engine's GPU context must exist for
-/// the 1x1 warmup draws to reach ANGLE's shader compiler and disk cache.
-Future<void> _warmupShadersAndExit(List<String> arguments) async {
-  StorageKeyManager.initialize(profileAtLaunch(arguments));
-  runApp(const SizedBox.shrink());
-  await WidgetsBinding.instance.endOfFrame;
-  await runShaderWarmupMode(
-    start: VisualizerShaderWarmup.instance.start,
-    resolveTier: () =>
-        resolveWarmupTier(SettingsManager(), arguments: arguments),
-    arguments: arguments,
-    buildSignature: executableBuildSignature(),
-    exitProcess: exit,
-  );
-}
-
 void mainLoop(
   LicenseProvider licenseProvider,
   bool linuxCustomWindowControls,
   AppScaleProvider appScale, {
+  required ScreenSizeProvider screenSizeProvider,
   required PeerSyncNotification peerSyncNotification,
   required PlaybackStatusProvider playbackStatus,
   required PlayingItemCapabilitiesProvider playingItemCapabilities,
@@ -558,11 +516,7 @@ void mainLoop(
       ),
       ChangeNotifierProvider.value(value: playingItemCapabilities),
       ChangeNotifierProvider(lazy: false, create: (_) => ControllersProvider()),
-      ChangeNotifierProvider(
-        lazy: false,
-        create: (context) =>
-            ScreenSizeProvider(context.read<AppScaleProvider>()),
-      ),
+      ChangeNotifierProvider.value(value: screenSizeProvider),
       ChangeNotifierProvider.value(value: playbackStatus),
       ChangeNotifierProvider.value(value: libraryRegistry),
       Provider(create: (_) => LocalFolderPickerProvider()),
@@ -847,7 +801,6 @@ class RuneLifecycleState extends State<RuneLifecycle>
   late final HostedPlayerBridge _hostedPlayer;
   LibraryOpenStateProvider? _libraryState;
   LibraryManagerProvider? _libraryManager;
-  bool _warmupActive = false;
   String? _noticeOpenRecordId;
   StreamSubscription<RustSignalPack<RequestFailedResponse>>?
   _requestFailureSubscription;
@@ -1027,43 +980,6 @@ class RuneLifecycleState extends State<RuneLifecycle>
         ),
       );
     }
-
-    if (Platform.isWindows && isMsixPackage()) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        unawaited(_warmupMsixShaders());
-      });
-    }
-  }
-
-  /// MSIX/Store builds cannot run a post-install warmup executable, so the
-  /// first launch of each build warms the shaders in a background helper
-  /// process instead. The run is a no-op once the build's signature is stored;
-  /// a library scan starting or ending takes the run over or cancels it, and
-  /// the next launch tries again.
-  Future<void> _warmupMsixShaders() async {
-    try {
-      // Let the GPU tier resolve before choosing which shaders to compile.
-      await GpuInfo.getPerformance().timeout(const Duration(seconds: 30));
-    } on Object catch (error) {
-      warn$('Could not resolve the GPU tier for shader warmup: $error');
-    }
-    if (!mounted || _warmupActive) return;
-    final tierProvider = Provider.of<VisualizerTierProvider?>(
-      context,
-      listen: false,
-    );
-    if (tierProvider == null) return;
-    final scenesProvider = Provider.of<VisualizerScenesProvider?>(
-      context,
-      listen: false,
-    );
-    await WindowsShaderWarmupProcess.instance.start(
-      tier: tierProvider.effectiveTier,
-      disabledScenePaths:
-          scenesProvider?.disabledScenePaths ?? const <String>{},
-      buildSignature: executableBuildSignature(),
-      profile: _launchProfile,
-    );
   }
 
   Future<void> _recoverFailedStartupOpen(LibraryOpenStateProvider libraryPath) {
@@ -1092,9 +1008,13 @@ class RuneLifecycleState extends State<RuneLifecycle>
       },
       showChooser: (failure) {
         if (!mounted) return;
+        final s = S.of(context);
         final message = failure == null
             ? null
-            : libraryFailureMessage(S.of(context), failure);
+            : libraryFailureMessage(s, failure);
+        final technicalDetails = failure == null
+            ? null
+            : libraryFailureDetails(s, failure);
         $$replace('/');
         WidgetsBinding.instance.addPostFrameCallback((_) {
           final rootContext = rootNavigatorKey.currentContext;
@@ -1112,7 +1032,11 @@ class RuneLifecycleState extends State<RuneLifecycle>
             );
             return;
           }
-          showFailedToInitializeLibrary(rootContext, message);
+          showFailedToInitializeLibrary(
+            rootContext,
+            message,
+            technicalDetails: technicalDetails,
+          );
         });
       },
     );
@@ -1144,12 +1068,9 @@ class RuneLifecycleState extends State<RuneLifecycle>
       listen: false,
     );
     if (_libraryManager != libraryManager) {
-      _libraryManager?.removeListener(_updateShaderWarmup);
       _libraryManager?.removeListener(_updateSyncForeground);
       _libraryManager = libraryManager;
-      libraryManager?.addListener(_updateShaderWarmup);
       libraryManager?.addListener(_updateSyncForeground);
-      _updateShaderWarmup();
       _updateSyncForeground();
     }
 
@@ -1171,9 +1092,6 @@ class RuneLifecycleState extends State<RuneLifecycle>
         state == AppLifecycleState.detached) {
       unawaited(SettingsManager().flush());
     }
-    if (state == AppLifecycleState.detached && Platform.isWindows) {
-      WindowsShaderWarmupProcess.instance.cancel();
-    }
   }
 
   @override
@@ -1191,15 +1109,7 @@ class RuneLifecycleState extends State<RuneLifecycle>
       subscription.cancel();
     }
     _libraryState?.removeListener(_libraryChanged);
-    _libraryManager?.removeListener(_updateShaderWarmup);
     _libraryManager?.removeListener(_updateSyncForeground);
-    if (Platform.isWindows) {
-      WindowsShaderWarmupProcess.instance.cancel();
-      _warmupActive = false;
-    } else if (_warmupActive) {
-      VisualizerShaderWarmup.instance.cancel();
-      _warmupActive = false;
-    }
     _remoteReconnect.dispose();
     license.removeListener(_updateLicense);
     status.removeListener(_throttleUpdateTray);
@@ -1213,50 +1123,6 @@ class RuneLifecycleState extends State<RuneLifecycle>
     if (recordId != _noticeOpenRecordId) {
       _noticeOpenRecordId = recordId;
       _remoteReconnect.clear();
-    }
-  }
-
-  void _updateShaderWarmup() {
-    if (!mounted) return;
-    final active = _libraryManager?.hasActiveInitializationWork ?? false;
-    if (active == _warmupActive) return;
-    _warmupActive = active;
-    if (active) {
-      final tierProvider = Provider.of<VisualizerTierProvider?>(
-        context,
-        listen: false,
-      );
-      final scenesProvider = Provider.of<VisualizerScenesProvider?>(
-        context,
-        listen: false,
-      );
-      if (tierProvider == null) return;
-      if (Platform.isWindows) {
-        // Never compile shaders in-process on Windows: ANGLE/FXC compilation
-        // blocks the main Raster thread and freezes the UI during scans.
-        unawaited(
-          WindowsShaderWarmupProcess.instance.start(
-            tier: tierProvider.effectiveTier,
-            disabledScenePaths:
-                scenesProvider?.disabledScenePaths ?? const <String>{},
-            buildSignature: executableBuildSignature(),
-            profile: _launchProfile,
-          ),
-        );
-      } else {
-        unawaited(
-          VisualizerShaderWarmup.instance.start(
-            tier: tierProvider.effectiveTier,
-            disabledScenePaths:
-                scenesProvider?.disabledScenePaths ?? const <String>{},
-            buildSignature: executableBuildSignature(),
-          ),
-        );
-      }
-    } else if (Platform.isWindows) {
-      WindowsShaderWarmupProcess.instance.cancel();
-    } else {
-      VisualizerShaderWarmup.instance.cancel();
     }
   }
 

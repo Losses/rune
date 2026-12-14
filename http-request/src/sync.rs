@@ -28,6 +28,7 @@ const REQUEST_BYTES: usize = 9 * 1024 * 1024;
 const RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const GZIP_THRESHOLD_BYTES: usize = 4096;
+const GZIP_BLOCKING_THRESHOLD_BYTES: usize = 16 * 1024;
 const ACCEPT_GZIP_HEADER: &str = "x-rune-accept-encoding";
 
 pub trait MetadataStore<M: SyncModel>:
@@ -216,6 +217,33 @@ fn decompress_gzip_bounded(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, p:
     Ok(out)
 }
 
+async fn compress_gzip_async(bytes: Vec<u8>) -> p::Result<(Vec<u8>, bool)> {
+    if bytes.len() >= GZIP_BLOCKING_THRESHOLD_BYTES {
+        tokio::task::spawn_blocking(move || match compress_gzip(&bytes) {
+            Some(compressed) => (compressed, true),
+            None => (bytes, false),
+        })
+        .await
+        .map_err(|error| p::SyncError::Storage(format!("gzip compression task failed: {error}")))
+    } else {
+        Ok(match compress_gzip(&bytes) {
+            Some(compressed) => (compressed, true),
+            None => (bytes, false),
+        })
+    }
+}
+
+async fn decompress_gzip_bounded_async(
+    bytes: impl AsRef<[u8]> + Send + 'static,
+    max_bytes: usize,
+) -> Result<Vec<u8>, p::SyncError> {
+    tokio::task::spawn_blocking(move || decompress_gzip_bounded(bytes.as_ref(), max_bytes))
+        .await
+        .map_err(|error| {
+            p::SyncError::Storage(format!("gzip decompression task failed: {error}"))
+        })?
+}
+
 /// Decompress a `Content-Encoding: gzip` metadata request body within the protocol request bound.
 pub fn decompress_metadata_request(bytes: &[u8]) -> Result<Vec<u8>, p::SyncError> {
     decompress_gzip_bounded(bytes, REQUEST_BYTES)
@@ -283,21 +311,24 @@ pub fn router_with_provider<M: SyncModel>(provider: EndpointProvider<M>) -> Rout
         .with_state(provider)
 }
 
-fn reply<T: Serialize>(result: p::Result<T>, accept_gzip: bool) -> Response {
+async fn reply<T: Serialize>(result: p::Result<T>, accept_gzip: bool) -> Response {
     let mut response = match serde_json::to_vec(&result) {
         Ok(bytes) if bytes.len() <= RESPONSE_BYTES => {
-            if accept_gzip
-                && bytes.len() >= GZIP_THRESHOLD_BYTES
-                && let Some(compressed) = compress_gzip(&bytes)
-            {
-                (
-                    [
-                        (header::CONTENT_TYPE, "application/json"),
-                        (header::CONTENT_ENCODING, "gzip"),
-                    ],
-                    compressed,
-                )
-                    .into_response()
+            if accept_gzip && bytes.len() >= GZIP_THRESHOLD_BYTES {
+                match compress_gzip_async(bytes).await {
+                    Ok((compressed, true)) => (
+                        [
+                            (header::CONTENT_TYPE, "application/json"),
+                            (header::CONTENT_ENCODING, "gzip"),
+                        ],
+                        compressed,
+                    )
+                        .into_response(),
+                    Ok((plain, false)) => {
+                        ([(header::CONTENT_TYPE, "application/json")], plain).into_response()
+                    }
+                    Err(error) => Json(p::Result::<()>::Err(error)).into_response(),
+                }
             } else {
                 ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
             }
@@ -326,7 +357,7 @@ async fn dispatch<M: SyncModel>(
     let accept_gzip = header_has_gzip(&headers, header::ACCEPT_ENCODING);
     let body_bytes: Vec<u8>;
     let payload: &[u8] = if header_has_gzip(&headers, header::CONTENT_ENCODING) {
-        match decompress_gzip_bounded(&bytes, REQUEST_BYTES) {
+        match decompress_gzip_bounded_async(bytes, REQUEST_BYTES).await {
             Ok(decoded) => {
                 body_bytes = decoded;
                 &body_bytes
@@ -353,182 +384,276 @@ async fn dispatch<M: SyncModel>(
         }
     };
     match request {
-        MetadataOperation::ReleaseRequest { request_id } => reply(
-            p::SnapshotSource::release_request(&*store, request_id).await,
-            accept_gzip,
-        ),
-        MetadataOperation::CancelReconciliation { session } => reply(
-            p::SnapshotSink::cancel_reconciliation(&*store, session).await,
-            accept_gzip,
-        ),
-        MetadataOperation::DiscardRange { session, range } => reply(
-            p::SnapshotSink::discard_range(&*store, session, range).await,
-            accept_gzip,
-        ),
-        MetadataOperation::Identity => reply(p::ReceiveStore::identity(&*store).await, accept_gzip),
-        MetadataOperation::Head => reply(p::SyncStore::head(&*store).await, accept_gzip),
-        MetadataOperation::History { key, progress } => reply(
-            p::SyncStore::history_status(&*store, &key, progress).await,
-            accept_gzip,
-        ),
-        MetadataOperation::Checkpoint { key } => reply(
-            p::ReceiveStore::checkpoint(&*store, &key).await,
-            accept_gzip,
-        ),
+        MetadataOperation::ReleaseRequest { request_id } => {
+            reply(
+                p::SnapshotSource::release_request(&*store, request_id).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::CancelReconciliation { session } => {
+            reply(
+                p::SnapshotSink::cancel_reconciliation(&*store, session).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::DiscardRange { session, range } => {
+            reply(
+                p::SnapshotSink::discard_range(&*store, session, range).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::Identity => {
+            reply(p::ReceiveStore::identity(&*store).await, accept_gzip).await
+        }
+        MetadataOperation::Head => reply(p::SyncStore::head(&*store).await, accept_gzip).await,
+        MetadataOperation::History { key, progress } => {
+            reply(
+                p::SyncStore::history_status(&*store, &key, progress).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::Checkpoint { key } => {
+            reply(
+                p::ReceiveStore::checkpoint(&*store, &key).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::ReadPage { request } => {
-            reply(p::SyncStore::read_page(&*store, request).await, accept_gzip)
+            reply(p::SyncStore::read_page(&*store, request).await, accept_gzip).await
         }
         MetadataOperation::ReadFragment {
             manifest,
             ordinal,
             max_bytes,
-        } => reply(
-            p::SyncStore::read_fragment(&*store, manifest, ordinal, max_bytes).await,
-            accept_gzip,
-        ),
-        MetadataOperation::ApplyPage { page, limits } => reply(
-            p::ReceiveStore::apply_page(&*store, &page, limits).await,
-            accept_gzip,
-        ),
-        MetadataOperation::BeginStage { descriptor, limits } => reply(
-            p::ReceiveStore::begin_stage(&*store, descriptor, limits).await,
-            accept_gzip,
-        ),
-        MetadataOperation::StageFragment { stage, fragment } => reply(
-            p::ReceiveStore::stage_fragment(&*store, stage, fragment).await,
-            accept_gzip,
-        ),
-        MetadataOperation::StageStatus { stage } => reply(
-            p::ReceiveStore::stage_status(&*store, stage).await,
-            accept_gzip,
-        ),
-        MetadataOperation::AbandonStage { stage } => reply(
-            p::ReceiveStore::abandon_stage(&*store, stage).await,
-            accept_gzip,
-        ),
-        MetadataOperation::AbandonOrigin { origin } => reply(
-            p::ReceiveStore::abandon_origin(&*store, origin).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SyncStore::read_fragment(&*store, manifest, ordinal, max_bytes).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::ApplyPage { page, limits } => {
+            reply(
+                p::ReceiveStore::apply_page(&*store, &page, limits).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::BeginStage { descriptor, limits } => {
+            reply(
+                p::ReceiveStore::begin_stage(&*store, descriptor, limits).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::StageFragment { stage, fragment } => {
+            reply(
+                p::ReceiveStore::stage_fragment(&*store, stage, fragment).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::StageStatus { stage } => {
+            reply(
+                p::ReceiveStore::stage_status(&*store, stage).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::AbandonStage { stage } => {
+            reply(
+                p::ReceiveStore::abandon_stage(&*store, stage).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::AbandonOrigin { origin } => {
+            reply(
+                p::ReceiveStore::abandon_origin(&*store, origin).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::CommitFragmentedEvent {
             key,
             sequence,
             stage,
             limits,
-        } => reply(
-            p::ReceiveStore::commit_fragmented_event(&*store, key, sequence, stage, limits).await,
-            accept_gzip,
-        ),
-        MetadataOperation::FinishSession { key, through } => reply(
-            p::ReceiveStore::finish_session(&*store, key, through).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::ReceiveStore::commit_fragmented_event(&*store, key, sequence, stage, limits)
+                    .await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::FinishSession { key, through } => {
+            reply(
+                p::ReceiveStore::finish_session(&*store, key, through).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::OpenSnapshot {
             request_id,
             scope,
             limits,
             resume,
-        } => reply(
-            p::SnapshotSource::open_snapshot(&*store, request_id, scope, limits, resume).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SnapshotSource::open_snapshot(&*store, request_id, scope, limits, resume).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::Summarize {
             snapshot,
             range,
             limits,
             resume,
-        } => reply(
-            p::SnapshotSource::summarize(&*store, snapshot, range, limits, resume).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SnapshotSource::summarize(&*store, snapshot, range, limits, resume).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::Split {
             snapshot,
             range,
             limits,
             resume,
-        } => reply(
-            p::SnapshotSource::split(&*store, snapshot, range, limits, resume).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SnapshotSource::split(&*store, snapshot, range, limits, resume).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::Leaf {
             snapshot,
             range,
             after,
             limits,
-        } => reply(
-            p::SnapshotSource::leaf(&*store, snapshot, range, after, limits).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SnapshotSource::leaf(&*store, snapshot, range, after, limits).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::SnapshotFragment {
             snapshot,
             manifest,
             ordinal,
             max_bytes,
-        } => reply(
-            p::SnapshotSource::read_fragment(&*store, snapshot, manifest, ordinal, max_bytes).await,
-            accept_gzip,
-        ),
-        MetadataOperation::CloseSnapshot { snapshot } => reply(
-            p::SnapshotSource::close_snapshot(&*store, snapshot).await,
-            accept_gzip,
-        ),
-        MetadataOperation::CancelSnapshotBuild { cursor } => reply(
-            p::SnapshotSource::cancel_snapshot_build(&*store, cursor).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SnapshotSource::read_fragment(&*store, snapshot, manifest, ordinal, max_bytes)
+                    .await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::CloseSnapshot { snapshot } => {
+            reply(
+                p::SnapshotSource::close_snapshot(&*store, snapshot).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::CancelSnapshotBuild { cursor } => {
+            reply(
+                p::SnapshotSource::cancel_snapshot_build(&*store, cursor).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::BeginReconciliation {
             request_id,
             remote,
             local,
-        } => reply(
-            p::SnapshotSink::begin_reconciliation(&*store, request_id, remote, local).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SnapshotSink::begin_reconciliation(&*store, request_id, remote, local).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::Coverage {
             session,
             ledger_revision,
             after,
             limits,
-        } => reply(
-            p::SnapshotSink::coverage(&*store, session, ledger_revision, after, limits).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SnapshotSink::coverage(&*store, session, ledger_revision, after, limits).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::SplitRange {
             session,
             parent,
             children,
-        } => reply(
-            p::SnapshotSink::split_range(&*store, session, parent, children).await,
-            accept_gzip,
-        ),
-        MetadataOperation::AcceptEqualRange { session, source } => reply(
-            p::SnapshotSink::accept_equal_range(&*store, session, source).await,
-            accept_gzip,
-        ),
-        MetadataOperation::LeafProgress { session, range } => reply(
-            p::SnapshotSink::leaf_progress(&*store, session, range).await,
-            accept_gzip,
-        ),
-        MetadataOperation::StageLeafPage { session, page } => reply(
-            p::SnapshotSink::stage_leaf_page(&*store, session, page).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SnapshotSink::split_range(&*store, session, parent, children).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::AcceptEqualRange { session, source } => {
+            reply(
+                p::SnapshotSink::accept_equal_range(&*store, session, source).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::LeafProgress { session, range } => {
+            reply(
+                p::SnapshotSink::leaf_progress(&*store, session, range).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::StageLeafPage { session, page } => {
+            reply(
+                p::SnapshotSink::stage_leaf_page(&*store, session, page).await,
+                accept_gzip,
+            )
+            .await
+        }
         MetadataOperation::CommitCompleteRange {
             session,
             range,
             limits,
-        } => reply(
-            p::SnapshotSink::commit_complete_range(&*store, session, range, limits).await,
-            accept_gzip,
-        ),
-        MetadataOperation::PromoteStep { session, limits } => reply(
-            p::SnapshotSink::promote_step(&*store, session, limits).await,
-            accept_gzip,
-        ),
-        MetadataOperation::CompleteReconciliation { session } => reply(
-            p::SnapshotSink::complete_reconciliation(&*store, session).await,
-            accept_gzip,
-        ),
+        } => {
+            reply(
+                p::SnapshotSink::commit_complete_range(&*store, session, range, limits).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::PromoteStep { session, limits } => {
+            reply(
+                p::SnapshotSink::promote_step(&*store, session, limits).await,
+                accept_gzip,
+            )
+            .await
+        }
+        MetadataOperation::CompleteReconciliation { session } => {
+            reply(
+                p::SnapshotSink::complete_reconciliation(&*store, session).await,
+                accept_gzip,
+            )
+            .await
+        }
     }
 }
 
@@ -586,10 +711,7 @@ impl<M: SyncModel> MetadataPeer<M> {
             && self.server_accepts_gzip.load(Ordering::Relaxed)
             && bytes.len() >= GZIP_THRESHOLD_BYTES
         {
-            match compress_gzip(&bytes) {
-                Some(compressed) => (compressed, true),
-                None => (bytes, false),
-            }
+            compress_gzip_async(bytes).await?
         } else {
             (bytes, false)
         };
@@ -655,14 +777,14 @@ impl<M: SyncModel> MetadataPeer<M> {
                 body.extend_from_slice(&bytes);
             }
             if gzipped_response {
-                body = decompress_gzip_bounded(&body, RESPONSE_BYTES).map_err(
-                    |error| match error {
+                body = decompress_gzip_bounded_async(body, RESPONSE_BYTES)
+                    .await
+                    .map_err(|error| match error {
                         p::SyncError::Invalid(detail) => {
                             p::SyncError::Invalid(format!("invalid metadata response: {detail}"))
                         }
                         other => other,
-                    },
-                )?;
+                    })?;
             }
             if !status.is_success() {
                 if status == ReqwestStatusCode::NOT_FOUND

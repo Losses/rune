@@ -50,9 +50,11 @@ Future<void> reopenAfterDeviceSignIn(
     await signIns.registry.open(recordId);
   } catch (error) {
     if (context.mounted) {
+      final s = S.of(context);
       await showFailedToInitializeLibrary(
         context,
-        libraryFailureMessage(S.of(context), error),
+        libraryFailureMessage(s, error),
+        technicalDetails: libraryFailureDetails(s, error),
       );
     }
     return false;

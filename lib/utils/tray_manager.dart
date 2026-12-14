@@ -19,8 +19,18 @@ import 'api/play_play.dart';
 import 'api/play_previous.dart';
 import 'close_manager.dart';
 import 'l10n.dart';
+import 'platform.dart';
 
 final SystemTray systemTray = SystemTray();
+
+/// Returns whether `XDG_CURRENT_DESKTOP` indicates a KDE Plasma session.
+bool isKdeDesktop(Map<String, String> environment) {
+  final desktop = environment['XDG_CURRENT_DESKTOP'];
+  if (desktop == null || desktop.isEmpty) return false;
+  return desktop
+      .split(':')
+      .any((segment) => segment.trim().toLowerCase() == 'kde');
+}
 
 class TrayIcon {
   final String path;
@@ -29,7 +39,66 @@ class TrayIcon {
   TrayIcon(this.path, this.isInstalled);
 }
 
+bool _defaultFlatpakIconExists(String iconName) {
+  return File('/app/share/icons/hicolor/scalable/apps/$iconName.svg')
+          .existsSync() ||
+      File('/app/share/icons/hicolor/scalable/status/$iconName.svg')
+          .existsSync() ||
+      File('/app/share/icons/hicolor/22x22/apps/$iconName.png').existsSync();
+}
+
 class TrayManager {
+  static TrayIcon resolveTrayIcon({
+    required bool isMacOS,
+    required bool isWindows,
+    required bool isLinux,
+    required bool isFlatpak,
+    required String trayIconColorMode,
+    required Brightness platformBrightness,
+    required Map<String, String> environment,
+    bool Function(String iconName)? flatpakIconExists,
+  }) {
+    if (isMacOS) {
+      return TrayIcon('assets/mac-tray.svg', false);
+    }
+
+    final String brightness;
+    if (trayIconColorMode == "auto") {
+      // Automatic mode: follow system theme
+      // Special case: GNOME always uses light icon
+      if (isLinux && environment['XDG_CURRENT_DESKTOP'] == 'GNOME') {
+        brightness = Brightness.light.name;
+      } else {
+        brightness = platformBrightness == Brightness.light
+            ? Brightness.dark.name
+            : Brightness.light.name;
+      }
+    } else {
+      // Manual mode: use user's selection directly
+      brightness = trayIconColorMode;
+    }
+
+    if (isWindows) {
+      return TrayIcon('assets/tray_icon_$brightness.ico', false);
+    }
+
+    final isKde = isLinux && isKdeDesktop(environment);
+
+    if (isLinux && isFlatpak) {
+      if (isKde) {
+        final kdeIconName = 'ci.not.Rune-tray-kde-$brightness';
+        final checkIcon = flatpakIconExists ?? _defaultFlatpakIconExists;
+        if (checkIcon(kdeIconName)) {
+          return TrayIcon(kdeIconName, true);
+        }
+      }
+      return TrayIcon('ci.not.Rune-tray-$brightness', true);
+    }
+
+    final kdeSuffix = isKde ? '-kde' : '';
+    return TrayIcon('assets/linux-tray$kdeSuffix-$brightness.svg', false);
+  }
+
   static Future<TrayIcon> getTrayIcon() async {
     if (Platform.isMacOS) {
       return TrayIcon('assets/mac-tray.svg', false);
@@ -40,34 +109,16 @@ class TrayManager {
         await $settingsManager.getValue<String>(kTrayIconColorModeKey) ??
             "auto";
 
-    String brightness;
-    if (trayIconColorMode == "auto") {
-      // Automatic mode: follow system theme
-      // Special case: GNOME always uses light icon
-      if (Platform.isLinux &&
-          Platform.environment['XDG_CURRENT_DESKTOP'] == 'GNOME') {
-        brightness = Brightness.light.name;
-      } else {
-        brightness =
-            SchedulerBinding.instance.platformDispatcher.platformBrightness ==
-                    Brightness.light
-                ? Brightness.dark.name
-                : Brightness.light.name;
-      }
-    } else {
-      // Manual mode: use user's selection directly
-      brightness = trayIconColorMode;
-    }
-
-    if (Platform.isWindows) {
-      return TrayIcon('assets/tray_icon_$brightness.ico', false);
-    }
-
-    if (Platform.isLinux && Platform.environment.containsKey('FLATPAK_ID')) {
-      return TrayIcon('ci.not.Rune-tray-$brightness', true);
-    }
-
-    return TrayIcon('assets/linux-tray-$brightness.svg', false);
+    return resolveTrayIcon(
+      isMacOS: Platform.isMacOS,
+      isWindows: Platform.isWindows,
+      isLinux: Platform.isLinux,
+      isFlatpak: isFlatpak,
+      trayIconColorMode: trayIconColorMode,
+      platformBrightness:
+          SchedulerBinding.instance.platformDispatcher.platformBrightness,
+      environment: Platform.environment,
+    );
   }
 
   bool? _cachedPlaying;

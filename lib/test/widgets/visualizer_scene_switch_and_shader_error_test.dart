@@ -1,19 +1,21 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:rinf/rinf.dart';
+import 'package:rune_gl_texture/rune_gl_texture.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/visualizer_scenes.dart';
 import '../../providers/visualizer_tier.dart';
+import '../../widgets/visualizer/engine/pixel_surface_renderer.dart';
 import '../../widgets/visualizer/engine/scene_spec.dart';
 import '../../widgets/visualizer/engine/scenes/scene_registry.dart';
-import '../../widgets/visualizer/engine/shader_graph_renderer.dart';
 import '../../widgets/visualizer/engine/tier_frame_pace.dart';
+import '../../widgets/visualizer/lab/lab_overlay.dart';
 import '../../widgets/visualizer/visualizer_controller.dart';
 import '../../widgets/visualizer/visualizer_surface.dart';
 
@@ -28,57 +30,39 @@ class _MemorySceneStore implements VisualizerSceneStore {
   Future<void> save(List<String> order, List<String> disabled) async {}
 }
 
-/// Records the scenes the surface marks as initializing, which arms the
-/// startup hang guard, instead of persisting them to settings.
-class _RecordingScenesProvider extends VisualizerScenesProvider {
-  _RecordingScenesProvider({
-    required super.scenesChanged,
-    required super.store,
-    required super.sendScenes,
-    required super.inputsChanged,
-  }) : super.listening();
-
-  final List<String> pendingScenes = [];
-
-  @override
-  void markScenePending(String path) => pendingScenes.add(path);
-
-  @override
-  void markSceneRendered(String path) {}
-}
-
 VisualizerFrameSignal _frame(
   String sceneName,
   int frameIndex, {
-  int stateLen = 2848,
   bool isCoverWall = false,
+  int surfaceWidth = 0,
+  int surfaceHeight = 0,
 }) {
   return VisualizerFrameSignal(
     sceneName: sceneName,
-    time: 1.0 + frameIndex * (1 / 60),
-    dt: 1 / 60,
+    time: 1.0 + frameIndex * 0.016,
+    dt: 0.016,
     songTime: 1.0,
     seed: 1,
     songSeed: 1,
     frameIndex: frameIndex,
     firstFrame: frameIndex == 1,
-    coversCount: 1,
+    coversCount: 0,
     quality: 1.0,
-    accentR: 0.0,
-    accentG: 0.0,
-    accentB: 0.0,
-    hasAccent: false,
+    accentR: 0.3,
+    accentG: 0.5,
+    accentB: 0.9,
+    hasAccent: true,
     energy: 0.5,
-    bass: 0.5,
-    mid: 0.5,
-    treble: 0.5,
+    bass: 0.4,
+    mid: 0.3,
+    treble: 0.2,
     beat: 0.0,
     phase: 0.0,
     bpm: 120.0,
     onset: 0.0,
     isCoverWall: isCoverWall,
     wantsCovers: false,
-    musicFloats: List.filled(64, 0.0),
+    musicFloats: List.filled(58, 0.0),
     inputs: List.filled(32, 0.0),
     params: List.filled(128, 0.0),
     shot: List.filled(16, 0.0),
@@ -86,593 +70,933 @@ VisualizerFrameSignal _frame(
     post: List.filled(24, 0.0),
     spectrum: List.filled(64, 0.0),
     waveform: List.filled(64, 0.0),
-    state: List.filled(stateLen, 1.0),
+    state: const [8.0, 8.0, 0.0, 0.0, 2.0, 320.0, 180.0],
     transitionKind: -1,
     transitionProgress: 0.0,
     transitionSeed: 1,
     transitionColor: const [0.0, 0.0, 0.0, 1.0],
     transitionCutin: const [0.0, 0.0, 0.0, 0.0],
     transitionExtra: const [0.0, 0.0, 0.0, 0.0],
-    surfaceWidth: 0,
-    surfaceHeight: 0,
+    surfaceWidth: surfaceWidth,
+    surfaceHeight: surfaceHeight,
   );
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test(
-    'switching to a pre-warmed scene waits for its own state upload instead of '
-    'drawing with the previous scene state texture and uniforms',
-    () async {
-      var ready = Completer<void>();
-      final renderer = ShaderGraphRenderer(
-        onFrameReady: (_) {
-          if (!ready.isCompleted) ready.complete();
-        },
+  group('SceneRegistry backend routing', () {
+    test('routes all 8 GPU scenes to nativeGl by default', () {
+      const gpuScenes = [
+        SceneRegistry.armillary,
+        SceneRegistry.bellamy,
+        SceneRegistry.crtWall,
+        SceneRegistry.emojiTunnel,
+        SceneRegistry.growth,
+        SceneRegistry.neonStreet,
+        SceneRegistry.paperclip,
+        SceneRegistry.toriiSea,
+      ];
+      for (final spec in gpuScenes) {
+        expect(spec.backend, SceneBackend.nativeGl, reason: spec.id);
+        expect(spec.isNativeGl, isTrue, reason: spec.id);
+        expect(spec.isCpuSurface, isFalse, reason: spec.id);
+        expect(resolveNativeGlSceneId(spec.id), spec.id, reason: spec.id);
+      }
+      expect(resolveNativeGlSceneId('validation'), 'validation');
+    });
+
+    test('routes all 3 CPU pixel-art scenes to cpuSurface at physical size', () {
+      const cpuScenes = [
+        SceneRegistry.aquarium,
+        SceneRegistry.cityCraft,
+        SceneRegistry.endlessSubway,
+      ];
+      for (final spec in cpuScenes) {
+        expect(spec.backend, SceneBackend.cpuSurface, reason: spec.id);
+        expect(spec.isCpuSurface, isTrue, reason: spec.id);
+        expect(spec.isNativeGl, isFalse, reason: spec.id);
+        expect(spec.pixelArt, isTrue, reason: spec.id);
+        expect(spec.rendersAtPhysicalSize, isTrue, reason: spec.id);
+        expect(resolveNativeGlSceneId(spec.id), isNull, reason: spec.id);
+      }
+      expect(SceneRegistry.all.length, 11);
+    });
+  });
+
+  group('PixelSurfaceRenderer shader error handling', () {
+    test('records shader load failures once and reports sceneError', () async {
+      var loadCalls = 0;
+      String? reportedAsset;
+      final renderer = PixelSurfaceRenderer(
+        onFrameReady: (_) {},
         onPerfStats: (_) {},
+        onShaderError: (asset, _) => reportedAsset = asset,
+        loadProgram: (assetPath) async {
+          loadCalls++;
+          throw StateError('simulated shader compile error');
+        },
         pace: TierFramePace(),
       );
       addTearDown(renderer.dispose);
 
-      const tier = VisualizerTier.t2;
-      final profile = TierProfile.forTier(tier);
-      var frameTime = Duration.zero;
+      await renderer.prepareScene(SceneRegistry.cityCraft);
+      expect(loadCalls, 1);
+      expect(reportedAsset, kPixelSurfaceShaderAsset);
+      expect(
+        renderer.sceneError(SceneRegistry.cityCraft),
+        contains('simulated shader compile error'),
+      );
+      expect(renderer.sceneError(SceneRegistry.armillary), isNull);
 
-      // Preload and warm both scenes so neither is blocked on shader compile.
-      await renderer.prepareScene(SceneRegistry.armillary, tier: tier);
-      await renderer.prepareScene(SceneRegistry.toriiSea, tier: tier);
+      // Re-preparing does not retry a permanently failed shader load.
+      await renderer.prepareScene(SceneRegistry.aquarium);
+      expect(loadCalls, 1);
+    });
+  });
 
-      Future<void> renderUntilDrawn(
-        SceneSpec spec,
-        VisualizerFrameSignal frame,
-      ) async {
-        ready = Completer<void>();
-        for (var i = 0; i < 200 && !ready.isCompleted; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          renderer.renderFrame(
-            spec: spec,
-            frame: frame,
-            size: const ui.Size(64, 48),
-            devicePixelRatio: 1.0,
-            profile: profile,
-            frameTime: frameTime += const Duration(milliseconds: 20),
+  group('VisualizerSurface routing and degradation', () {
+    const glChannel = MethodChannel('rune_gl_texture');
+
+    testWidgets(
+      'renders RuneGlTextureView by default for GPU scenes and degrades '
+      'gracefully when native GL creation fails',
+      (tester) async {
+        final createCalls = <String>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(glChannel, (call) async {
+              if (call.method == 'create') {
+                final args = call.arguments as Map<Object?, Object?>;
+                createCalls.add(args['sceneId']! as String);
+                throw PlatformException(
+                  code: 'NO_GL',
+                  message: 'Headless test environment has no OpenGL context',
+                );
+              }
+              return null;
+            });
+
+        final controller = VisualizerController();
+        final frameStream =
+            StreamController<RustSignalPack<VisualizerFrameSignal>>.broadcast();
+        final scenesChanged =
+            StreamController<VisualizerScenesChanged>.broadcast();
+        final inputsChanged =
+            StreamController<VisualizerInputsChanged>.broadcast();
+        final store = _MemorySceneStore();
+        final scenes = VisualizerScenesProvider.listening(
+          scenesChanged: scenesChanged.stream,
+          store: store,
+          sendScenes: (_) {},
+          inputsChanged: inputsChanged.stream,
+        );
+        final tier = VisualizerTierProvider(autoLoad: false);
+        final visibility = VisualizerVisibilityCoordinator.forTesting(
+          onVisibleChanged: (_) {},
+        );
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(glChannel, null);
+          await frameStream.close();
+          await scenesChanged.close();
+          await inputsChanged.close();
+          scenes.dispose();
+          tier.dispose();
+        });
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<VisualizerScenesProvider>.value(
+                value: scenes,
+              ),
+              ChangeNotifierProvider<VisualizerTierProvider>.value(value: tier),
+            ],
+            child: FluentApp(
+              home: SizedBox(
+                width: 320,
+                height: 180,
+                child: VisualizerSurface(
+                  controller: controller,
+                  debugFrameStream: frameStream.stream,
+                  debugVisibilityCoordinator: visibility,
+                  debugSendSignal: (_) {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Emit a GPU scene frame (Armillary) without any RUNE_NATIVE_GL env var.
+        frameStream.add(RustSignalPack(_frame('Armillary', 1), Uint8List(0)));
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.byKey(const ValueKey('visualizer_native_gl')), findsOneWidget);
+        expect(find.byType(RuneGlTextureView), findsOneWidget);
+        expect(createCalls, ['armillary']);
+        // Graceful degradation: no uncaught exception, surfaces error on controller.problem.
+        expect(tester.takeException(), isNull);
+        expect(
+          controller.problem.value,
+          contains('Headless test environment has no OpenGL context'),
+        );
+        expect(controller.nativeTextureId.value, isNull);
+
+        // Switching to Cover Wall clears the native GL view and error cleanly.
+        frameStream.add(
+          RustSignalPack(
+            _frame('Cover Wall', 2, isCoverWall: true),
+            Uint8List(0),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.byType(RuneGlTextureView), findsNothing);
+        expect(controller.problem.value, isNull);
+      },
+    );
+
+    testWidgets(
+      'reports CPU-surface shader load failures and clears them when switching '
+      'to a native GL scene or Cover Wall',
+      (tester) async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(glChannel, (call) async {
+              if (call.method == 'create') return 42;
+              return null;
+            });
+
+        final controller = VisualizerController();
+        final frameStream =
+            StreamController<RustSignalPack<VisualizerFrameSignal>>.broadcast();
+        final scenesChanged =
+            StreamController<VisualizerScenesChanged>.broadcast();
+        final inputsChanged =
+            StreamController<VisualizerInputsChanged>.broadcast();
+        final store = _MemorySceneStore();
+        final scenes = VisualizerScenesProvider.listening(
+          scenesChanged: scenesChanged.stream,
+          store: store,
+          sendScenes: (_) {},
+          inputsChanged: inputsChanged.stream,
+        );
+        final tier = VisualizerTierProvider(autoLoad: false);
+        final visibility = VisualizerVisibilityCoordinator.forTesting(
+          onVisibleChanged: (_) {},
+        );
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(glChannel, null);
+          await frameStream.close();
+          await scenesChanged.close();
+          await inputsChanged.close();
+          scenes.dispose();
+          tier.dispose();
+        });
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<VisualizerScenesProvider>.value(
+                value: scenes,
+              ),
+              ChangeNotifierProvider<VisualizerTierProvider>.value(value: tier),
+            ],
+            child: FluentApp(
+              home: SizedBox(
+                width: 320,
+                height: 180,
+                child: VisualizerSurface(
+                  controller: controller,
+                  debugFrameStream: frameStream.stream,
+                  debugVisibilityCoordinator: visibility,
+                  debugSendSignal: (_) {},
+                  debugLoadProgram: (assetPath) async {
+                    if (assetPath == kPixelSurfaceShaderAsset) {
+                      throw StateError('pixel_surface_post load failed');
+                    }
+                    return ui.FragmentProgram.fromAsset(assetPath);
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Emit a CPU scene (City Craft) -> triggers shader load failure.
+        final rgba = Uint8List(8 * 8 * 4)..fillRange(0, 8 * 8 * 4, 255);
+        frameStream.add(
+          RustSignalPack(
+            _frame('City Craft', 1, surfaceWidth: 8, surfaceHeight: 8),
+            rgba,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          controller.problem.value,
+          contains('pixel_surface_post load failed'),
+        );
+
+        // Switching to a native GL scene clears the CPU shader error and mounts
+        // RuneGlTextureView, marking the scene rendered once the texture is ready.
+        frameStream.add(RustSignalPack(_frame('Torii Sea', 2), Uint8List(0)));
+        await tester.pump();
+        await tester.pump();
+
+        expect(controller.problem.value, isNull);
+        expect(find.byType(RuneGlTextureView), findsOneWidget);
+      },
+    );
+  });
+
+  group('RuneGlTextureView lifecycle', () {
+    const glChannel = MethodChannel('rune_gl_texture');
+
+    testWidgets(
+      'invokes onTextureReady after setScene and suppresses stale completions',
+      (tester) async {
+        final setSceneCalls = <String>[];
+        final setSceneCompleters = <String, Completer<void>>{};
+        var readyCount = 0;
+        Object? lastError;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(glChannel, (call) async {
+              if (call.method == 'create') return 7;
+              if (call.method == 'setScene') {
+                final args = call.arguments as Map<Object?, Object?>;
+                final scene = args['sceneId']! as String;
+                setSceneCalls.add(scene);
+                final completer = Completer<void>();
+                setSceneCompleters[scene] = completer;
+                await completer.future;
+                return null;
+              }
+              return null;
+            });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(glChannel, null);
+        });
+
+        Widget buildView(String sceneId) {
+          return Directionality(
+            textDirection: TextDirection.ltr,
+            child: SizedBox(
+              width: 320,
+              height: 180,
+              child: RuneGlTextureView(
+                sceneId: sceneId,
+                active: false,
+                onTextureReady: () => readyCount++,
+                onError: (err) => lastError = err,
+              ),
+            ),
           );
         }
-        expect(ready.isCompleted, isTrue, reason: '${spec.id} never drew');
-      }
 
-      // Draw Armillary first and capture its uploaded state texture handle.
-      await renderUntilDrawn(SceneRegistry.armillary, _frame('Armillary', 1));
-      final armillaryStateImage = renderer.debugStatePacker.image!;
-      expect(renderer.debugStatePacker.sceneId, SceneRegistry.armillary.id);
+        await tester.pumpWidget(buildView('armillary'));
+        await tester.pump();
+        await tester.pump();
+        expect(readyCount, 1);
 
-      // Now switch synchronously to Torii Sea before its state upload can land.
-      final toriiBoundStateImages = <ui.Image>[];
-      var syncReadbacksBeforeUpload = 0;
-      renderer.debugOnSyncReadback = () {
-        if (renderer.debugStatePacker.sceneId != SceneRegistry.toriiSea.id) {
-          syncReadbacksBeforeUpload++;
+        // Rapid consecutive switches: only the latest scene completion should
+        // trigger onTextureReady.
+        await tester.pumpWidget(buildView('growth'));
+        await tester.pump();
+        await tester.pumpWidget(buildView('torii_sea'));
+        await tester.pump();
+
+        expect(setSceneCalls, ['growth', 'torii_sea']);
+        expect(readyCount, 1);
+
+        // Stale completion for 'growth' is ignored.
+        setSceneCompleters['growth']!.complete();
+        await tester.pump();
+        expect(readyCount, 1);
+
+        // Latest completion for 'torii_sea' fires onTextureReady.
+        setSceneCompleters['torii_sea']!.complete();
+        await tester.pump();
+        expect(readyCount, 2);
+        expect(lastError, isNull);
+      },
+    );
+
+    testWidgets(
+      'applies latest sceneId via setScene when switched during in-flight create',
+      (tester) async {
+        final createCompleter = Completer<int>();
+        final createCalls = <String>[];
+        final setSceneCalls = <String>[];
+        var readyCount = 0;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(glChannel, (call) async {
+              if (call.method == 'create') {
+                final args = call.arguments as Map<Object?, Object?>;
+                createCalls.add(args['sceneId']! as String);
+                return createCompleter.future;
+              }
+              if (call.method == 'setScene') {
+                final args = call.arguments as Map<Object?, Object?>;
+                setSceneCalls.add(args['sceneId']! as String);
+                return null;
+              }
+              return null;
+            });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(glChannel, null);
+        });
+
+        Widget buildView(String sceneId) {
+          return Directionality(
+            textDirection: TextDirection.ltr,
+            child: SizedBox(
+              width: 320,
+              height: 180,
+              child: RuneGlTextureView(
+                sceneId: sceneId,
+                active: false,
+                onTextureReady: () => readyCount++,
+              ),
+            ),
+          );
         }
-      };
-      renderer.debugOnPassInputs = (passId, inputs) {
-        if (inputs.isNotEmpty) {
-          toriiBoundStateImages.add(inputs.first);
+
+        await tester.pumpWidget(buildView('armillary'));
+        await tester.pump();
+        expect(createCalls, ['armillary']);
+        expect(readyCount, 0);
+
+        // Switch scene while create is still pending.
+        await tester.pumpWidget(buildView('bellamy'));
+        await tester.pump();
+        expect(setSceneCalls, isEmpty);
+
+        // Resolve create: must immediately apply 'bellamy' via setScene and
+        // invoke onTextureReady once setScene completes.
+        createCompleter.complete(11);
+        await tester.pump();
+        await tester.pump();
+
+        expect(setSceneCalls, ['bellamy']);
+        expect(readyCount, 1);
+      },
+    );
+
+    testWidgets(
+      'suppresses onError and disposes late textureId when unmounted during create',
+      (tester) async {
+        final createCompleter = Completer<int>();
+        final disposedIds = <int>[];
+        var errorCount = 0;
+        var readyCount = 0;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(glChannel, (call) async {
+              if (call.method == 'create') {
+                return createCompleter.future;
+              }
+              if (call.method == 'dispose') {
+                final args = call.arguments as Map<Object?, Object?>;
+                disposedIds.add(args['textureId']! as int);
+                throw PlatformException(
+                  code: 'TEARDOWN',
+                  message: 'simulated late dispose error',
+                );
+              }
+              return null;
+            });
+        addTearDown(() async {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(glChannel, null);
+        });
+
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: SizedBox(
+              width: 320,
+              height: 180,
+              child: RuneGlTextureView(
+                sceneId: 'armillary',
+                active: false,
+                onTextureReady: () => readyCount++,
+                onError: (_) => errorCount++,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Dispose the widget while create is still in flight.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+
+        // Late create completion must dispose the texture ID cleanly without
+        // invoking onError or throwing an unhandled async exception.
+        createCompleter.complete(99);
+        await tester.pump();
+        await tester.pump();
+
+        expect(disposedIds, [99]);
+        expect(errorCount, 0);
+        expect(readyCount, 0);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'suppresses stale setScene errors and propagates latest error until subsequent success',
+      (tester) async {
+        final setSceneCompleters = <String, Completer<void>>{};
+        var readyCount = 0;
+        final errors = <Object>[];
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(glChannel, (call) async {
+              if (call.method == 'create') return 17;
+              if (call.method == 'setScene') {
+                final args = call.arguments as Map<Object?, Object?>;
+                final scene = args['sceneId']! as String;
+                final completer = Completer<void>();
+                setSceneCompleters[scene] = completer;
+                await completer.future;
+                return null;
+              }
+              return null;
+            });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(glChannel, null);
+        });
+
+        Widget buildView(String sceneId) {
+          return Directionality(
+            textDirection: TextDirection.ltr,
+            child: SizedBox(
+              width: 320,
+              height: 180,
+              child: RuneGlTextureView(
+                sceneId: sceneId,
+                active: false,
+                onTextureReady: () => readyCount++,
+                onError: errors.add,
+              ),
+            ),
+          );
         }
-      };
 
-      final toriiFrame = _frame('Torii Sea', 2, stateLen: 512);
-      ready = Completer<void>();
-      // First renderFrame starts Torii Sea's async upload; it must NOT draw yet.
-      renderer.renderFrame(
-        spec: SceneRegistry.toriiSea,
-        frame: toriiFrame,
-        size: const ui.Size(64, 48),
-        devicePixelRatio: 1.0,
-        profile: profile,
-        frameTime: frameTime += const Duration(milliseconds: 20),
-      );
-      expect(ready.isCompleted, isFalse);
-      expect(syncReadbacksBeforeUpload, 0);
-      expect(toriiBoundStateImages, isEmpty);
+        await tester.pumpWidget(buildView('armillary'));
+        await tester.pump();
+        await tester.pump();
+        expect(readyCount, 1);
 
-      // Once Torii Sea's upload lands, it draws using its own state image.
-      await renderUntilDrawn(SceneRegistry.toriiSea, toriiFrame);
-      expect(syncReadbacksBeforeUpload, 0);
-      expect(renderer.debugStatePacker.sceneId, SceneRegistry.toriiSea.id);
-      expect(toriiBoundStateImages, isNotEmpty);
-      for (final bound in toriiBoundStateImages) {
+        // Rapid switch: 'growth' fails late after 'torii_sea' becomes active.
+        await tester.pumpWidget(buildView('growth'));
+        await tester.pump();
+        await tester.pumpWidget(buildView('torii_sea'));
+        await tester.pump();
+
+        setSceneCompleters['growth']!.completeError(
+          PlatformException(code: 'STALE', message: 'stale growth error'),
+        );
+        await tester.pump();
+        expect(errors, isEmpty);
+
+        // Latest scene failure IS reported.
+        setSceneCompleters['torii_sea']!.completeError(
+          PlatformException(code: 'GL_FAIL', message: 'torii_sea compile fail'),
+        );
+        await tester.pump();
+        expect(errors, hasLength(1));
+        expect(errors.single.toString(), contains('torii_sea compile fail'));
+
+        // Subsequent scene switch succeeds and fires onTextureReady.
+        await tester.pumpWidget(buildView('paperclip'));
+        await tester.pump();
+        setSceneCompleters['paperclip']!.complete();
+        await tester.pump();
+        expect(readyCount, 2);
+      },
+    );
+  });
+
+  group('VisualizerSurface idle wakeups, nativeTextureId, and GL errors', () {
+    const glChannel = MethodChannel('rune_gl_texture');
+
+    testWidgets(
+      'AppLifecycleState hidden/paused pauses RuneGlTextureView.active and stops CPU ticker',
+      (tester) async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(glChannel, (call) async {
+              if (call.method == 'create') return 55;
+              return null;
+            });
+
+        final controller = VisualizerController();
+        final frameStream =
+            StreamController<RustSignalPack<VisualizerFrameSignal>>.broadcast();
+        final scenesChanged =
+            StreamController<VisualizerScenesChanged>.broadcast();
+        final inputsChanged =
+            StreamController<VisualizerInputsChanged>.broadcast();
+        final scenes = VisualizerScenesProvider.listening(
+          scenesChanged: scenesChanged.stream,
+          store: _MemorySceneStore(),
+          sendScenes: (_) {},
+          inputsChanged: inputsChanged.stream,
+        );
+        final tier = VisualizerTierProvider(autoLoad: false);
+        final visibility = VisualizerVisibilityCoordinator.forTesting(
+          onVisibleChanged: (_) {},
+        );
+        addTearDown(() async {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(glChannel, null);
+          await frameStream.close();
+          await scenesChanged.close();
+          await inputsChanged.close();
+          scenes.dispose();
+          tier.dispose();
+          controller.dispose();
+        });
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<VisualizerScenesProvider>.value(
+                value: scenes,
+              ),
+              ChangeNotifierProvider<VisualizerTierProvider>.value(value: tier),
+            ],
+            child: FluentApp(
+              home: SizedBox(
+                width: 320,
+                height: 180,
+                child: VisualizerSurface(
+                  controller: controller,
+                  debugFrameStream: frameStream.stream,
+                  debugVisibilityCoordinator: visibility,
+                  debugSendSignal: (_) {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // GPU scene: RuneGlTextureView is active while visible.
+        frameStream.add(RustSignalPack(_frame('Armillary', 1), Uint8List(0)));
+        await tester.pump();
+        await tester.pump();
+
         expect(
-          identical(bound, armillaryStateImage),
+          tester.widget<RuneGlTextureView>(find.byType(RuneGlTextureView)).active,
+          isTrue,
+        );
+
+        // Hidden stops RuneGlTextureView.active and its ticker.
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await tester.pump();
+        expect(
+          tester.widget<RuneGlTextureView>(find.byType(RuneGlTextureView)).active,
           isFalse,
-          reason: 'Torii Sea drew with Armillary state texture',
         );
-      }
-    },
-  );
+        expect(tester.binding.hasScheduledFrame, isFalse);
 
-  test(
-    'a failing shader load is attempted once without unhandled exceptions, '
-    'combines with simultaneous engine errors, and clears on scene switch',
-    () async {
-      final controller = VisualizerController()..attach(resumesScene: true);
-      final problems = VisualizerProblemCoordinator(controller);
-      final loadCounts = <String, int>{};
-      final reportedErrors = <(String, String)>[];
-
-      const tier = VisualizerTier.t2;
-      final profile = TierProfile.forTier(tier);
-      final failingAsset = SceneRegistry.armillary.passes.first
-          .shaderAssetForTier(tier);
-
-      late final ShaderGraphRenderer renderer;
-      renderer = ShaderGraphRenderer(
-        onFrameReady: (_) {},
-        onPerfStats: (_) {},
-        onShaderError: (asset, message) {
-          reportedErrors.add((asset, message));
-          problems.handleShaderError(renderer);
-        },
-        pace: TierFramePace(),
-      );
-      addTearDown(renderer.dispose);
-
-      renderer.debugLoadProgram = (assetPath) async {
-        loadCounts[assetPath] = (loadCounts[assetPath] ?? 0) + 1;
-        if (assetPath == failingAsset) {
-          throw StateError('simulated corrupt shader asset');
-        }
-        return ui.FragmentProgram.fromAsset(assetPath);
-      };
-
-      // Surface marks Armillary active and prepares it; shader failure reports
-      // through handleShaderError without throwing.
-      problems.syncActiveScene(
-        renderer,
-        spec: SceneRegistry.armillary,
-        tier: tier,
-      );
-      await renderer.prepareScene(SceneRegistry.armillary, tier: tier);
-      expect(loadCounts[failingAsset], 1);
-      expect(reportedErrors.length, 1);
-      expect(reportedErrors.single.$1, failingAsset);
-      expect(
-        renderer.sceneError(SceneRegistry.armillary, tier: tier),
-        contains(failingAsset),
-      );
-      expect(controller.problem.value, contains(failingAsset));
-      expect(controller.waiting.value, isFalse);
-
-      // Periodic status polls with no Rust engine error must not wipe the shader error.
-      problems.setEngineError(null);
-      expect(controller.problem.value, contains(failingAsset));
-
-      // Simultaneous engine error and shader error are both surfaced rather
-      // than hiding the shader failure behind the engine error.
-      problems.setEngineError('audio device unavailable');
-      expect(controller.problem.value, contains('audio device unavailable'));
-      expect(controller.problem.value, contains(failingAsset));
-      problems.setEngineError(null);
-      expect(controller.problem.value, contains(failingAsset));
-      expect(
-        controller.problem.value,
-        isNot(contains('audio device unavailable')),
-      );
-
-      // Repeated renderFrame ticks must not retry loading the failed shader.
-      final frame = _frame('Armillary', 1);
-      var frameTime = Duration.zero;
-      for (var i = 0; i < 30; i++) {
-        renderer.renderFrame(
-          spec: SceneRegistry.armillary,
-          frame: frame,
-          size: const ui.Size(64, 48),
-          devicePixelRatio: 1.0,
-          profile: profile,
-          frameTime: frameTime += const Duration(milliseconds: 16),
+        // Resumed re-activates RuneGlTextureView.
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
         );
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-      expect(loadCounts[failingAsset], 1);
-      expect(reportedErrors.length, 1);
-
-      // Switching to a working scene through syncActiveScene clears controller.problem.
-      await renderer.prepareScene(SceneRegistry.toriiSea, tier: tier);
-      problems.syncActiveScene(
-        renderer,
-        spec: SceneRegistry.toriiSea,
-        tier: tier,
-      );
-      expect(controller.problem.value, isNull);
-
-      // Switching back to the failed scene restores its recorded error without retrying.
-      problems.syncActiveScene(
-        renderer,
-        spec: SceneRegistry.armillary,
-        tier: tier,
-      );
-      expect(controller.problem.value, contains(failingAsset));
-      expect(loadCounts[failingAsset], 1);
-    },
-  );
-
-  test(
-    'a late default-scene shader error after switching to Cover Wall stays cleared',
-    () async {
-      final controller = VisualizerController()..attach();
-      final problems = VisualizerProblemCoordinator(controller);
-      const tier = VisualizerTier.t2;
-      final failingAsset = SceneRegistry.defaultScene.passes.first
-          .shaderAssetForTier(tier);
-      final gate = Completer<void>();
-
-      late final ShaderGraphRenderer renderer;
-      renderer = ShaderGraphRenderer(
-        onFrameReady: (_) {},
-        onPerfStats: (_) {},
-        onShaderError: (_, _) => problems.handleShaderError(renderer),
-        pace: TierFramePace(),
-      );
-      addTearDown(renderer.dispose);
-
-      renderer.debugLoadProgram = (assetPath) async {
-        if (assetPath == failingAsset) {
-          await gate.future;
-          throw StateError('late shader load failure');
-        }
-        return ui.FragmentProgram.fromAsset(assetPath);
-      };
-
-      problems.syncActiveScene(
-        renderer,
-        spec: SceneRegistry.defaultScene,
-        tier: tier,
-      );
-      final pendingPrepare = renderer.prepareScene(
-        SceneRegistry.defaultScene,
-        tier: tier,
-      );
-
-      // Switch to Cover Wall (no active scene) before the shader failure arrives.
-      problems.syncActiveScene(renderer, spec: null, tier: tier);
-      expect(controller.problem.value, isNull);
-
-      gate.complete();
-      await pendingPrepare;
-
-      // The late onShaderError callback must not fall back to defaultScene and
-      // republish a stale error while Cover Wall is showing.
-      expect(
-        renderer.sceneError(SceneRegistry.defaultScene, tier: tier),
-        contains(failingAsset),
-      );
-      expect(controller.problem.value, isNull);
-    },
-  );
-
-  test(
-    'a stalled shader load times out, reports an error, and does not retry',
-    () async {
-      final controller = VisualizerController()..attach(resumesScene: true);
-      final problems = VisualizerProblemCoordinator(controller);
-      const tier = VisualizerTier.t2;
-      final profile = TierProfile.forTier(tier);
-      final stalledAsset = SceneRegistry.armillary.passes.first
-          .shaderAssetForTier(tier);
-      var attempts = 0;
-
-      late final ShaderGraphRenderer renderer;
-      renderer = ShaderGraphRenderer(
-        onFrameReady: (_) {},
-        onPerfStats: (_) {},
-        onShaderError: (_, _) => problems.handleShaderError(renderer),
-        shaderLoadTimeout: const Duration(milliseconds: 50),
-        pace: TierFramePace(),
-      );
-      addTearDown(renderer.dispose);
-
-      renderer.debugLoadProgram = (assetPath) {
-        if (assetPath == stalledAsset) {
-          attempts++;
-          return Completer<ui.FragmentProgram>().future;
-        }
-        return ui.FragmentProgram.fromAsset(assetPath);
-      };
-
-      problems.syncActiveScene(
-        renderer,
-        spec: SceneRegistry.armillary,
-        tier: tier,
-      );
-      await renderer
-          .prepareScene(SceneRegistry.armillary, tier: tier)
-          .timeout(const Duration(seconds: 2));
-
-      expect(attempts, 1);
-      expect(
-        renderer.sceneError(SceneRegistry.armillary, tier: tier),
-        contains(stalledAsset),
-      );
-      expect(controller.problem.value, contains(stalledAsset));
-      expect(controller.waiting.value, isFalse);
-
-      // Subsequent ticks do not re-attempt the timed-out shader.
-      final frame = _frame('Armillary', 1);
-      renderer.renderFrame(
-        spec: SceneRegistry.armillary,
-        frame: frame,
-        size: const ui.Size(64, 48),
-        devicePixelRatio: 1.0,
-        profile: profile,
-        frameTime: const Duration(milliseconds: 16),
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(attempts, 1);
-    },
-  );
-
-  testWidgets(
-    'VisualizerSurface reports shader load failures and clears them on '
-    'working scene switches and Cover Wall',
-    (tester) async {
-      final controller = VisualizerController();
-      final frames = StreamController<RustSignalPack<VisualizerFrameSignal>>();
-      final scenesStream = StreamController<VisualizerScenesChanged>();
-      final inputsStream = StreamController<VisualizerInputsChanged>();
-      final scenesProvider = VisualizerScenesProvider.listening(
-        scenesChanged: scenesStream.stream,
-        store: _MemorySceneStore(),
-        sendScenes: (_) {},
-        inputsChanged: inputsStream.stream,
-      );
-      final tierProvider = VisualizerTierProvider(autoLoad: false);
-      final tier = tierProvider.effectiveTier;
-      final failingAsset = SceneRegistry.armillary.passes.first
-          .shaderAssetForTier(tier);
-      final loadCounts = <String, int>{};
-
-      addTearDown(() async {
-        // Pump an empty widget first so VisualizerSurface disposes cleanly
-        // before providers and stream controllers tear down.
-        await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
-        scenesProvider.dispose();
-        tierProvider.dispose();
-        unawaited(frames.close());
-        unawaited(scenesStream.close());
-        unawaited(inputsStream.close());
-      });
+        expect(
+          tester.widget<RuneGlTextureView>(find.byType(RuneGlTextureView)).active,
+          isTrue,
+        );
 
-      await tester.pumpWidget(
-        MultiProvider(
-          providers: [
-            ChangeNotifierProvider<VisualizerScenesProvider>.value(
-              value: scenesProvider,
-            ),
-            ChangeNotifierProvider<VisualizerTierProvider>.value(
-              value: tierProvider,
-            ),
-          ],
-          child: FluentApp(
-            home: SizedBox(
-              width: 320,
-              height: 180,
-              child: VisualizerSurface(
-                controller: controller,
-                debugFrameStream: frames.stream,
-                debugVisibilityCoordinator:
-                    VisualizerVisibilityCoordinator.forTesting(
-                      onVisibleChanged: (_) {},
+        // Paused also sets active: false.
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await tester.pump();
+        expect(
+          tester.widget<RuneGlTextureView>(find.byType(RuneGlTextureView)).active,
+          isFalse,
+        );
+        expect(tester.binding.hasScheduledFrame, isFalse);
+
+        // Resume and switch to CPU scene: ticker runs while visible, stops when hidden.
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pump();
+        final rgba = Uint8List(8 * 8 * 4)..fillRange(0, 8 * 8 * 4, 255);
+        frameStream.add(
+          RustSignalPack(
+            _frame('City Craft', 2, surfaceWidth: 8, surfaceHeight: 8),
+            rgba,
+          ),
+        );
+        await tester.pump();
+        expect(tester.binding.hasScheduledFrame, isTrue);
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await tester.pump();
+        expect(tester.binding.hasScheduledFrame, isFalse);
+
+        // Cover Wall stops CPU ticker even after resuming visibility.
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pump();
+        expect(tester.binding.hasScheduledFrame, isTrue);
+
+        frameStream.add(
+          RustSignalPack(
+            _frame('Cover Wall', 3, isCoverWall: true),
+            Uint8List(0),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(tester.binding.hasScheduledFrame, isFalse);
+      },
+    );
+
+    testWidgets(
+      'populates VisualizerController.nativeTextureId for GPU scenes, renders '
+      'Texture in LabScenePreview, and clears on switch/dispose',
+      (tester) async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(glChannel, (call) async {
+              if (call.method == 'create') return 88;
+              return null;
+            });
+
+        final controller = VisualizerController();
+        final frameStream =
+            StreamController<RustSignalPack<VisualizerFrameSignal>>.broadcast();
+        final scenesChanged =
+            StreamController<VisualizerScenesChanged>.broadcast();
+        final inputsChanged =
+            StreamController<VisualizerInputsChanged>.broadcast();
+        final scenes = VisualizerScenesProvider.listening(
+          scenesChanged: scenesChanged.stream,
+          store: _MemorySceneStore(),
+          sendScenes: (_) {},
+          inputsChanged: inputsChanged.stream,
+        );
+        final tier = VisualizerTierProvider(autoLoad: false);
+        final visibility = VisualizerVisibilityCoordinator.forTesting(
+          onVisibleChanged: (_) {},
+        );
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(glChannel, null);
+          await frameStream.close();
+          await scenesChanged.close();
+          await inputsChanged.close();
+          scenes.dispose();
+          tier.dispose();
+          controller.dispose();
+        });
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<VisualizerScenesProvider>.value(
+                value: scenes,
+              ),
+              ChangeNotifierProvider<VisualizerTierProvider>.value(value: tier),
+            ],
+            child: FluentApp(
+              home: Column(
+                children: [
+                  SizedBox(
+                    width: 320,
+                    height: 180,
+                    child: VisualizerSurface(
+                      controller: controller,
+                      debugFrameStream: frameStream.stream,
+                      debugVisibilityCoordinator: visibility,
+                      debugSendSignal: (_) {},
                     ),
-                debugSendSignal: (_) {},
-                debugLoadProgram: (assetPath) async {
-                  loadCounts[assetPath] = (loadCounts[assetPath] ?? 0) + 1;
-                  if (assetPath == failingAsset) {
-                    throw StateError('simulated surface shader failure');
-                  }
-                  return ui.FragmentProgram.fromAsset(assetPath);
-                },
+                  ),
+                  SizedBox(
+                    width: 160,
+                    height: 90,
+                    child: LabScenePreview(
+                      controller: controller,
+                      peeking: false,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
-        ),
-      );
+        );
+        await tester.pump();
+        expect(controller.nativeTextureId.value, isNull);
 
-      // Post-frame _start() prepares Armillary and fails once without throwing.
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(loadCounts[failingAsset], 1);
-      expect(controller.problem.value, contains(failingAsset));
+        // GPU scene populates nativeTextureId and LabScenePreview renders Texture(88).
+        frameStream.add(RustSignalPack(_frame('Growth', 1), Uint8List(0)));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump();
 
-      // Ticking frames on Armillary does not retry loading the failed shader.
-      frames.add(RustSignalPack(_frame('Armillary', 1), Uint8List(0)));
-      for (var i = 0; i < 5; i++) {
-        await tester.pump(const Duration(milliseconds: 20));
-      }
-      expect(loadCounts[failingAsset], 1);
-      expect(controller.problem.value, contains(failingAsset));
+        expect(controller.nativeTextureId.value, 88);
+        final previewTextures = tester
+            .widgetList<Texture>(
+              find.descendant(
+                of: find.byType(LabScenePreview),
+                matching: find.byType(Texture),
+              ),
+            )
+            .toList();
+        expect(previewTextures, hasLength(1));
+        expect(previewTextures.single.textureId, 88);
 
-      // Switching to a working scene through VisualizerSurface's frame stream
-      // clears controller.problem automatically.
-      frames.add(
-        RustSignalPack(_frame('Torii Sea', 2, stateLen: 512), Uint8List(0)),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(controller.problem.value, isNull);
+        // Switching to a CPU scene clears nativeTextureId.
+        final rgba = Uint8List(8 * 8 * 4)..fillRange(0, 8 * 8 * 4, 255);
+        frameStream.add(
+          RustSignalPack(
+            _frame('City Craft', 2, surfaceWidth: 8, surfaceHeight: 8),
+            rgba,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(controller.nativeTextureId.value, isNull);
 
-      // Switching back to Armillary republishes its recorded error without retrying.
-      frames.add(RustSignalPack(_frame('Armillary', 3), Uint8List(0)));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 20));
-      expect(controller.problem.value, contains(failingAsset));
-      expect(loadCounts[failingAsset], 1);
+        // Switching back to GPU repopulates nativeTextureId; disposing clears it.
+        frameStream.add(RustSignalPack(_frame('Armillary', 3), Uint8List(0)));
+        await tester.pump();
+        await tester.pump();
+        expect(controller.nativeTextureId.value, 88);
 
-      // Switching to Cover Wall clears controller.problem cleanly.
-      frames.add(
-        RustSignalPack(
-          _frame('Cover Wall', 4, isCoverWall: true),
-          Uint8List(0),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 20));
-      expect(controller.problem.value, isNull);
-    },
-  );
-
-  testWidgets(
-    'VisualizerSurface keeps controller.problem clear when default-scene '
-    'shader fails after switching to Cover Wall',
-    (tester) async {
-      final controller = VisualizerController();
-      final frames = StreamController<RustSignalPack<VisualizerFrameSignal>>();
-      final scenesStream = StreamController<VisualizerScenesChanged>();
-      final inputsStream = StreamController<VisualizerInputsChanged>();
-      final scenesProvider = VisualizerScenesProvider.listening(
-        scenesChanged: scenesStream.stream,
-        store: _MemorySceneStore(),
-        sendScenes: (_) {},
-        inputsChanged: inputsStream.stream,
-      );
-      final tierProvider = VisualizerTierProvider(autoLoad: false);
-      final tier = tierProvider.effectiveTier;
-      final failingAsset = SceneRegistry.defaultScene.passes.first
-          .shaderAssetForTier(tier);
-      final loadGate = Completer<void>();
-
-      addTearDown(() async {
-        if (!loadGate.isCompleted) loadGate.complete();
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
-        scenesProvider.dispose();
-        tierProvider.dispose();
-        unawaited(frames.close());
-        unawaited(scenesStream.close());
-        unawaited(inputsStream.close());
-      });
+        expect(controller.nativeTextureId.value, isNull);
+      },
+    );
 
-      await tester.pumpWidget(
-        MultiProvider(
-          providers: [
-            ChangeNotifierProvider<VisualizerScenesProvider>.value(
-              value: scenesProvider,
-            ),
-            ChangeNotifierProvider<VisualizerTierProvider>.value(
-              value: tierProvider,
-            ),
-          ],
-          child: FluentApp(
-            home: SizedBox(
-              width: 320,
-              height: 180,
-              child: VisualizerSurface(
-                controller: controller,
-                debugFrameStream: frames.stream,
-                debugVisibilityCoordinator:
-                    VisualizerVisibilityCoordinator.forTesting(
-                      onVisibleChanged: (_) {},
-                    ),
-                debugSendSignal: (_) {},
-                debugLoadProgram: (assetPath) async {
-                  if (assetPath == failingAsset) {
-                    await loadGate.future;
-                    throw StateError('late default-scene failure');
-                  }
-                  return ui.FragmentProgram.fromAsset(assetPath);
-                },
+    testWidgets(
+      'propagates native GL setScene errors to controller.problem and clears on subsequent success',
+      (tester) async {
+        var failGrowth = true;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(glChannel, (call) async {
+              if (call.method == 'create') return 64;
+              if (call.method == 'setScene') {
+                final args = call.arguments as Map<Object?, Object?>;
+                if (args['sceneId'] == 'growth' && failGrowth) {
+                  throw PlatformException(
+                    code: 'SHADER_ERROR',
+                    message: 'growth fragment compile failed',
+                  );
+                }
+              }
+              return null;
+            });
+
+        final controller = VisualizerController();
+        final frameStream =
+            StreamController<RustSignalPack<VisualizerFrameSignal>>.broadcast();
+        final scenesChanged =
+            StreamController<VisualizerScenesChanged>.broadcast();
+        final inputsChanged =
+            StreamController<VisualizerInputsChanged>.broadcast();
+        final scenes = VisualizerScenesProvider.listening(
+          scenesChanged: scenesChanged.stream,
+          store: _MemorySceneStore(),
+          sendScenes: (_) {},
+          inputsChanged: inputsChanged.stream,
+        );
+        final tier = VisualizerTierProvider(autoLoad: false);
+        final visibility = VisualizerVisibilityCoordinator.forTesting(
+          onVisibleChanged: (_) {},
+        );
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(glChannel, null);
+          await frameStream.close();
+          await scenesChanged.close();
+          await inputsChanged.close();
+          scenes.dispose();
+          tier.dispose();
+          controller.dispose();
+        });
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<VisualizerScenesProvider>.value(
+                value: scenes,
+              ),
+              ChangeNotifierProvider<VisualizerTierProvider>.value(value: tier),
+            ],
+            child: FluentApp(
+              home: SizedBox(
+                width: 320,
+                height: 180,
+                child: VisualizerSurface(
+                  controller: controller,
+                  debugFrameStream: frameStream.stream,
+                  debugVisibilityCoordinator: visibility,
+                  debugSendSignal: (_) {},
+                ),
               ),
             ),
           ),
-        ),
-      );
-
-      // Start preparing defaultScene, then switch to Cover Wall before it fails.
-      await tester.pump();
-      frames.add(
-        RustSignalPack(
-          _frame('Cover Wall', 1, isCoverWall: true),
-          Uint8List(0),
-        ),
-      );
-      await tester.pump();
-      expect(controller.problem.value, isNull);
-
-      // Complete the late default-scene failure; Cover Wall must remain clear.
-      loadGate.complete();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(controller.problem.value, isNull);
-    },
-  );
-
-  testWidgets(
-    'VisualizerSurface marks the default scene pending when its first frame '
-    'arrives, so the startup hang guard covers it',
-    (tester) async {
-      final controller = VisualizerController();
-      final frames = StreamController<RustSignalPack<VisualizerFrameSignal>>();
-      final scenesStream = StreamController<VisualizerScenesChanged>();
-      final inputsStream = StreamController<VisualizerInputsChanged>();
-      final scenesProvider = _RecordingScenesProvider(
-        scenesChanged: scenesStream.stream,
-        store: _MemorySceneStore(),
-        sendScenes: (_) {},
-        inputsChanged: inputsStream.stream,
-      );
-      final tierProvider = VisualizerTierProvider(autoLoad: false);
-
-      addTearDown(() async {
-        await tester.pumpWidget(const SizedBox.shrink());
+        );
         await tester.pump();
-        scenesProvider.dispose();
-        tierProvider.dispose();
-        unawaited(frames.close());
-        unawaited(scenesStream.close());
-        unawaited(inputsStream.close());
-      });
 
-      await tester.pumpWidget(
-        MultiProvider(
-          providers: [
-            ChangeNotifierProvider<VisualizerScenesProvider>.value(
-              value: scenesProvider,
-            ),
-            ChangeNotifierProvider<VisualizerTierProvider>.value(
-              value: tierProvider,
-            ),
-          ],
-          child: FluentApp(
-            home: SizedBox(
-              width: 320,
-              height: 180,
-              child: VisualizerSurface(
-                controller: controller,
-                debugFrameStream: frames.stream,
-                debugVisibilityCoordinator:
-                    VisualizerVisibilityCoordinator.forTesting(
-                      onVisibleChanged: (_) {},
-                    ),
-                debugSendSignal: (_) {},
-              ),
-            ),
-          ),
-        ),
-      );
+        frameStream.add(RustSignalPack(_frame('Armillary', 1), Uint8List(0)));
+        await tester.pump();
+        await tester.pump();
+        expect(controller.problem.value, isNull);
 
-      // Post-frame _start() prepares the default scene before any frame.
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(scenesProvider.pendingScenes, isEmpty);
+        // Switching to 'growth' fails and surfaces on controller.problem.
+        frameStream.add(RustSignalPack(_frame('Growth', 2), Uint8List(0)));
+        await tester.pump();
+        await tester.pump();
+        expect(
+          controller.problem.value,
+          contains('growth fragment compile failed'),
+        );
 
-      final defaultScene = SceneRegistry.defaultScene;
-      frames.add(
-        RustSignalPack(_frame(defaultScene.displayName, 1), Uint8List(0)),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 20));
-      expect(scenesProvider.pendingScenes, [
-        'builtin:${defaultScene.displayName}',
-      ]);
-    },
-  );
+        // Switching to 'torii_sea' succeeds and clears controller.problem.
+        failGrowth = false;
+        frameStream.add(RustSignalPack(_frame('Torii Sea', 3), Uint8List(0)));
+        await tester.pump();
+        await tester.pump();
+        expect(controller.problem.value, isNull);
+      },
+    );
+  });
 }

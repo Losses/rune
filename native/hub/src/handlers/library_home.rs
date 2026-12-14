@@ -1,10 +1,11 @@
-use crate::utils::CollectionCoverOptions;
+use crate::utils::{COVER_QUERY_CONCURRENCY, CollectionCoverOptions, inject_cover_art_maps_batch};
 use std::{marker::PhantomData, sync::Arc};
 
 use anyhow::{Error, Result};
 use async_trait::async_trait;
 use chrono::{Local, Timelike};
 use futures::future::try_join_all;
+use futures::stream::{self, StreamExt};
 
 use super::playback::queue_file_ids;
 use crate::{
@@ -286,73 +287,74 @@ impl Signal for ComplexQueryRequest {
         let queries = &dart_signal.queries;
         let session = session.as_ref();
 
-        let futures = queries.iter().map(|query| {
-            let main_db = main_db.clone();
-            let recommend_db = recommend_db.clone();
-            let fsio = Arc::clone(&fsio);
-            let queue = queue.clone();
-            let station_covers = Arc::clone(&station_covers);
-
-            {
-                let request_session = session;
+        let query_results: Vec<(LibraryHomeDomain, String, Vec<Collection>)> =
+            stream::iter(queries.iter().cloned().map(|query| {
+                let main_db = main_db.clone();
+                let recommend_db = recommend_db.clone();
+                let queue = queue.clone();
                 async move {
-                    let fsio = Arc::clone(&fsio);
                     let query_executor = create_query(query.query, mix_visibility)?;
                     let unified_collections = query_executor
                         .execute(&main_db, &recommend_db, &queue, roaming_options)
                         .await?;
-                    let entries_futures =
-                        unified_collections.into_iter().map(|unified_collection| {
-                            let fsio = Arc::clone(&fsio);
-                            let main_db = main_db.clone();
-                            let recommend_db = recommend_db.clone();
-                            let queue = queue.clone();
-                            let station_covers = Arc::clone(&station_covers);
-                            async move {
-                                // Get the collection with processed cover art paths
-                                let mut collection =
-                                    Collection::from_unified_collection(unified_collection);
-                                if collection.cover_art_map.is_empty() {
-                                    collection = crate::utils::inject_cover_art_map(
-                                        &fsio,
-                                        &main_db,
-                                        recommend_db,
-                                        collection,
-                                        None,
-                                        CollectionCoverOptions {
-                                            bake: true,
-                                            library_id,
-                                            session: request_session,
-                                            playback_queue: &queue,
-                                            station_covers: Some(&station_covers),
-                                        },
-                                    )
-                                    .await?;
-                                }
-
-                                Ok::<ComplexQueryEntry, Error>(ComplexQueryEntry {
-                                    id: collection.id,
-                                    name: collection.name,
-                                    queries: collection.queries,
-                                    collection_type: collection.collection_type,
-                                    cover_art_map: collection.cover_art_map,
-                                    readonly: collection.readonly,
-                                })
-                            }
-                        });
-
-                    let entries = try_join_all(entries_futures).await?;
-
-                    Ok::<ComplexQueryGroup, Error>(ComplexQueryGroup {
-                        domain: query.query.domain(),
-                        title: query.title.clone(),
-                        entries,
-                    })
+                    let collections: Vec<Collection> = unified_collections
+                        .into_iter()
+                        .map(Collection::from_unified_collection)
+                        .collect();
+                    Ok::<_, Error>((query.query.domain(), query.title, collections))
                 }
-            }
-        });
+            }))
+            .buffered(COVER_QUERY_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let result = try_join_all(futures).await?;
+        let mut group_meta: Vec<(LibraryHomeDomain, String, usize)> =
+            Vec::with_capacity(query_results.len());
+        let mut flat_collections: Vec<Collection> = Vec::new();
+        for (domain, title, collections) in query_results {
+            group_meta.push((domain, title, collections.len()));
+            flat_collections.extend(collections);
+        }
+
+        let baked_collections = inject_cover_art_maps_batch(
+            &fsio,
+            &main_db,
+            Arc::clone(&recommend_db),
+            flat_collections,
+            None,
+            CollectionCoverOptions {
+                bake: true,
+                library_id,
+                session,
+                playback_queue: &queue,
+                station_covers: Some(&station_covers),
+            },
+        )
+        .await?;
+
+        let mut baked_iter = baked_collections.into_iter();
+        let mut result = Vec::with_capacity(group_meta.len());
+        for (domain, title, count) in group_meta {
+            let entries = baked_iter
+                .by_ref()
+                .take(count)
+                .map(|collection| ComplexQueryEntry {
+                    id: collection.id,
+                    name: collection.name,
+                    queries: collection.queries,
+                    collection_type: collection.collection_type,
+                    cover_art_map: collection.cover_art_map,
+                    readonly: collection.readonly,
+                })
+                .collect();
+            result.push(ComplexQueryGroup {
+                domain,
+                title,
+                entries,
+            });
+        }
 
         Ok(Some(ComplexQueryResponse {
             call_id: None,
