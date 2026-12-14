@@ -607,6 +607,56 @@ mod tests {
         "composite.frag",
     ];
 
+    const FLUTTER_ONLY_SHADERS: &[&str] = &["bellamy_assistant.frag", "pixel_surface_post.frag"];
+
+    #[test]
+    fn all_workspace_visualizer_frag_shaders_are_registered_or_allowlisted() {
+        let dir = workspace_shader_dir();
+        let mut disk_frags: Vec<String> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", dir.display()))
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("frag") {
+                    path.file_name()?.to_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        disk_frags.sort();
+
+        for name in &disk_frags {
+            let in_prod = ALL_PRODUCTION_SHADERS.contains(&name.as_str());
+            let in_flutter_only = FLUTTER_ONLY_SHADERS.contains(&name.as_str());
+            assert!(
+                in_prod ^ in_flutter_only,
+                "Shader '{name}' in {} must be in exactly one of ALL_PRODUCTION_SHADERS or FLUTTER_ONLY_SHADERS",
+                dir.display()
+            );
+            if in_prod {
+                assert!(
+                    embedded_shader_source(name).is_some(),
+                    "Production shader '{name}' is missing from embedded_shader_source"
+                );
+            }
+        }
+
+        for &name in ALL_PRODUCTION_SHADERS {
+            assert!(
+                disk_frags.iter().any(|f| f == name),
+                "ALL_PRODUCTION_SHADERS entry '{name}' does not exist in {}",
+                dir.display()
+            );
+        }
+        for &name in FLUTTER_ONLY_SHADERS {
+            assert!(
+                disk_frags.iter().any(|f| f == name),
+                "FLUTTER_ONLY_SHADERS entry '{name}' does not exist in {}",
+                dir.display()
+            );
+        }
+    }
+
     #[test]
     fn preprocesses_all_scene_bloom_and_composite_shaders() {
         let provider = DirShaderProvider::new(workspace_shader_dir());

@@ -704,6 +704,7 @@ pub struct TierRenderProfile {
     pub tier_number: f32,
     pub max_raymarch_steps: f32,
     pub render_scale: f32,
+    pub frame_quality: f32,
     pub enable_hdr: bool,
     pub bloom_levels: u32,
     pub rcas_strength: f32,
@@ -719,6 +720,7 @@ impl TierRenderProfile {
                 tier_number: 0.0,
                 max_raymarch_steps: 16.0,
                 render_scale: 0.35,
+                frame_quality: 0.15,
                 enable_hdr: false,
                 bloom_levels: 0,
                 rcas_strength: 0.25,
@@ -730,6 +732,7 @@ impl TierRenderProfile {
                 tier_number: 1.0,
                 max_raymarch_steps: 28.0,
                 render_scale: 0.55,
+                frame_quality: 0.45,
                 enable_hdr: false,
                 bloom_levels: 0,
                 rcas_strength: 0.20,
@@ -741,6 +744,7 @@ impl TierRenderProfile {
                 tier_number: 2.0,
                 max_raymarch_steps: 48.0,
                 render_scale: 0.85,
+                frame_quality: 0.75,
                 enable_hdr: true,
                 bloom_levels: 2,
                 rcas_strength: 0.15,
@@ -752,6 +756,7 @@ impl TierRenderProfile {
                 tier_number: 3.0,
                 max_raymarch_steps: 64.0,
                 render_scale: 1.00,
+                frame_quality: 1.00,
                 enable_hdr: true,
                 bloom_levels: 3,
                 rcas_strength: 0.0,
@@ -759,6 +764,20 @@ impl TierRenderProfile {
                 enable_trail_passes: true,
             },
         }
+    }
+}
+
+fn effective_frame_snapshot(
+    snapshot: Arc<FrameSnapshot>,
+    tier_override: Option<DeviceTier>,
+    profile: TierRenderProfile,
+) -> Arc<FrameSnapshot> {
+    if tier_override.is_some() && (snapshot.quality - profile.frame_quality).abs() > f32::EPSILON {
+        let mut overridden = (*snapshot).clone();
+        overridden.quality = profile.frame_quality;
+        Arc::new(overridden)
+    } else {
+        snapshot
     }
 }
 
@@ -1179,6 +1198,7 @@ impl GlVisualizerRenderer {
 
         let effective_tier = self.tier_override.unwrap_or(snapshot.tier);
         let profile = TierRenderProfile::from_tier(effective_tier);
+        let snapshot = effective_frame_snapshot(snapshot, self.tier_override, profile);
         let aspect = width as f32 / height.max(1) as f32;
 
         let need_repack = !matches!(
@@ -2087,6 +2107,7 @@ mod tests {
         assert_eq!(t0.tier_number, 0.0);
         assert_eq!(t0.max_raymarch_steps, 16.0);
         assert_eq!(t0.render_scale, 0.35);
+        assert_eq!(t0.frame_quality, 0.15);
         assert!(!t0.enable_hdr);
         assert_eq!(t0.bloom_levels, 0);
         assert_eq!(t0.rcas_strength, 0.25);
@@ -2097,6 +2118,7 @@ mod tests {
         assert_eq!(t1.tier_number, 1.0);
         assert_eq!(t1.max_raymarch_steps, 28.0);
         assert_eq!(t1.render_scale, 0.55);
+        assert_eq!(t1.frame_quality, 0.45);
         assert!(!t1.enable_hdr);
         assert_eq!(t1.bloom_levels, 0);
         assert_eq!(t1.rcas_strength, 0.20);
@@ -2107,6 +2129,7 @@ mod tests {
         assert_eq!(t2.tier_number, 2.0);
         assert_eq!(t2.max_raymarch_steps, 48.0);
         assert_eq!(t2.render_scale, 0.85);
+        assert_eq!(t2.frame_quality, 0.75);
         assert!(t2.enable_hdr);
         assert_eq!(t2.bloom_levels, 2);
         assert_eq!(t2.rcas_strength, 0.15);
@@ -2117,11 +2140,36 @@ mod tests {
         assert_eq!(t3.tier_number, 3.0);
         assert_eq!(t3.max_raymarch_steps, 64.0);
         assert_eq!(t3.render_scale, 1.00);
+        assert_eq!(t3.frame_quality, 1.00);
         assert!(t3.enable_hdr);
         assert_eq!(t3.bloom_levels, 3);
         assert_eq!(t3.rcas_strength, 0.0);
         assert!(t3.enable_dof);
         assert!(t3.enable_trail_passes);
+    }
+
+    #[test]
+    fn tier_override_syncs_frame_quality_in_packed_snapshot() {
+        let base = Arc::new(default_scene_snapshot("Growth", 1.0));
+        assert_eq!(base.quality, 0.75);
+
+        let t0_profile = TierRenderProfile::from_tier(DeviceTier::T0);
+        let synced = effective_frame_snapshot(Arc::clone(&base), Some(DeviceTier::T0), t0_profile);
+        assert_eq!(synced.quality, 0.15);
+
+        let packed = pack_frame_snapshot(
+            &synced,
+            t0_profile.tier_number,
+            t0_profile.max_raymarch_steps,
+            t0_profile.render_scale,
+            16.0 / 9.0,
+        );
+        // `rvReadCore(24.0)` reads `u_frame[208 + 24]`.
+        assert_eq!(packed.u_frame[208 + 24], 0.15);
+
+        // Without an override, the snapshot's own quality is preserved.
+        let unoverridden = effective_frame_snapshot(Arc::clone(&base), None, t0_profile);
+        assert_eq!(unoverridden.quality, 0.75);
     }
 
     #[test]

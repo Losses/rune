@@ -978,6 +978,20 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
     clear = vec2(1.0, -1.0);
   }
 
+  // Hoist the single hero row out of the 28-row loop so compilers do not keep
+  // nsHeroHit's register footprint live across every street iteration.
+  if (stHero.w > 0.5) {
+    float hn = stHero.y;
+    float hi = hn - n0;
+    if (hi >= 1.0 && hi < float(ROWS) && hi < steps && n0 + floor(hi + 0.5) == hn) {
+      float hta = (hn * UNIT - o.z) / d.z;
+      if (hta <= r.x && !(hta >= clear.x && ((hn + 1.0) * UNIT - o.z) / d.z <= clear.y)) {
+        vec2 th = nsHeroHit(o, d, hn, pix, stHero);
+        if (th.x < r.x) r = vec4(th.x, 19.0 + 0.01 * th.y, hn, stHero.z);
+      }
+    }
+  }
+
   int nextI = 1;
   for (int i = 1; i < ROWS; i++) {
     if (i < nextI) continue;
@@ -1073,10 +1087,6 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
     if (lo.y < 7.2 && nsArchOn(n)) {
       vec2 taHit = nsArchHit(o, inv, n);
       if (taHit.x < r.x) r = vec4(taHit.x, 13.0 + 0.1 * taHit.y, n, 0.0);
-    }
-    if (nsHeroRow(n, stHero)) {
-      vec2 th = nsHeroHit(o, d, n, pix, stHero);
-      if (th.x < r.x) r = vec4(th.x, 19.0 + 0.01 * th.y, n, stHero.z);
     }
     if (props && people && lo.y < 2.0 && lo.x < ROAD + 0.2 && hi.x > -ROAD - 0.2) {
       for (int k = 0; k < 3; k++) {

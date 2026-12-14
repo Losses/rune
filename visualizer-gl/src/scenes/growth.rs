@@ -1,5 +1,6 @@
 //! Growth scene pipeline:
-//! - T0/T1: 1 pass only (`growth_view_lite.frag` at 0.67x, skipping depth + DoF)
+//! - T0: 1 pass only (`growth_view_lite.frag` at 0.50x, skipping depth + DoF)
+//! - T1: 1 pass only (`growth_view_lite.frag` at 0.67x, skipping depth + DoF)
 //! - T2/T3: 3 passes (`growth_view.frag` at 0.67x -> `growth_depth.frag` at
 //!   0.35x -> `growth_dof.frag` at 1.0x)
 //! - Followed by tier-aware bloom + composite (or SDR bypass on T0/T1).
@@ -15,6 +16,13 @@ pub(crate) fn view_shader_for_tier(tier: DeviceTier) -> &'static str {
     match tier {
         DeviceTier::T0 | DeviceTier::T1 => "growth_view_lite.frag",
         DeviceTier::T2 | DeviceTier::T3 => "growth_view.frag",
+    }
+}
+
+pub(crate) fn view_scale_for_tier(tier: DeviceTier) -> f32 {
+    match tier {
+        DeviceTier::T0 => 0.50,
+        DeviceTier::T1 | DeviceTier::T2 | DeviceTier::T3 => 0.67,
     }
 }
 
@@ -34,7 +42,7 @@ pub(crate) fn render(
     let surface_tone_tex =
         ctx.get_or_load_asset_texture("growth/surface_tone.png", TextureSampling::linear_repeat());
 
-    let (lit_w, lit_h) = pass_size(width, height, 0.67);
+    let (lit_w, lit_h) = pass_size(width, height, view_scale_for_tier(prep.profile.tier));
     let (lit_fbo, lit_tex) = ctx.ensure_target("growth:lit", lit_w, lit_h)?;
 
     if !use_dof {
@@ -156,4 +164,32 @@ pub(crate) fn render(
         1.0,
         destination,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growth_t0_uses_half_scale_lite_and_higher_tiers_keep_067() {
+        assert_eq!(
+            view_shader_for_tier(DeviceTier::T0),
+            "growth_view_lite.frag"
+        );
+        assert_eq!(
+            view_shader_for_tier(DeviceTier::T1),
+            "growth_view_lite.frag"
+        );
+        assert_eq!(view_shader_for_tier(DeviceTier::T2), "growth_view.frag");
+        assert_eq!(view_shader_for_tier(DeviceTier::T3), "growth_view.frag");
+
+        assert_eq!(view_scale_for_tier(DeviceTier::T0), 0.50);
+        assert_eq!(view_scale_for_tier(DeviceTier::T1), 0.67);
+        assert_eq!(view_scale_for_tier(DeviceTier::T2), 0.67);
+        assert_eq!(view_scale_for_tier(DeviceTier::T3), 0.67);
+        assert_eq!(
+            pass_size(224, 168, view_scale_for_tier(DeviceTier::T0)),
+            (112, 84)
+        );
+    }
 }

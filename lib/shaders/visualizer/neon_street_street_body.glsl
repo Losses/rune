@@ -1419,7 +1419,7 @@ float nsFacingX(Blur b, float plane, float z0, float z1, float y0, float y1) {
   return exp(-dot(q, q));
 }
 
-vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stDistrict, float stDark, vec4 stHero) {
+vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stDistrict, float stDark, vec4 stHero) {
   Blur b;
   b.o = p;
   b.r = reflect(-v, n);
@@ -1442,7 +1442,7 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stDistrict, float 
       float w = nsWallX(nn, s);
       float window = nsFacingX(b, s * w, nn * UNIT + 0.3, nn * UNIT + UNIT - 0.3, 0.2, 2.4);
       row += nsShopColour(nn, s, stDistrict) * 0.8 * window;
-      vec4 sg = nsSignAt(nn, s, -1e9, stHero);
+      vec4 sg = nsSignAt(nn, s, stRow0, stHero);
       if (sg.y > 0.0) {
         float x0 = s * (w - 0.12);
         float seen = nsFacingZ(b, sg.x, x0, x0 - s * sg.y, sg.z, sg.w);
@@ -1717,7 +1717,7 @@ void main() {
     if (puddle > 0.0) {
       float rough = rvReadParam(39.0) * (1.0 - 0.6 * puddle);
       vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
-      gloss = nsStreetSheen(p, -dn, normal, rough, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
+      gloss = nsStreetSheen(p, -dn, normal, rough, s4.z, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
     }
     col = gAlb * nsGroundLight(p, s3.w, stHero) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
     col = nsFogged(col, dist, dn);
@@ -1787,7 +1787,7 @@ void main() {
     if (puddle > 0.0) {
       float rough = rvReadParam(39.0) * (1.0 - 0.6 * puddle);
       vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
-      gloss = nsStreetSheen(p, -dn, normal, rough, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
+      gloss = nsStreetSheen(p, -dn, normal, rough, s4.z, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
     }
     col = gAlb * nsGroundLight(p, s3.w, stHero) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
     col = nsFogged(col, dist, dn);
