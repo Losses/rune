@@ -241,8 +241,9 @@ pub fn refresh_catalog_from_html_pages(
             m_imputations,
         )?;
         for row in imputed {
-            let entry = row_to_catalog_entry(&row, quirks_db);
-            if catalog_map.contains_key(&entry.key) {
+            let mut entry = row_to_catalog_entry(&row, quirks_db);
+            if let Some(existing) = catalog_map.get(&entry.key) {
+                entry.quirks |= existing.quirks;
                 summary.updated_imputed_gpus += 1;
             } else {
                 summary.added_gpus += 1;
@@ -368,7 +369,7 @@ mod tests {
             tier: 0,
             confidence_pct: 50,
             is_imputed: true,
-            quirks: GpuQuirks::NONE,
+            quirks: GpuQuirks::MSAA_IS_SLOW,
         };
         let mut custom_bundle = bundle;
         custom_bundle
@@ -410,6 +411,7 @@ mod tests {
             .unwrap();
         assert!(rtx5090d.is_imputed);
         assert!(rtx5090d.fps > 10);
+        assert!(rtx5090d.quirks.contains(GpuQuirks::MSAA_IS_SLOW));
 
         assert!(
             merged

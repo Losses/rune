@@ -233,6 +233,16 @@ pub async fn query_latest_wayback_gb7_timestamps(
     Ok(timestamps)
 }
 
+/// Returns the cached HTML for a specific Geekbench 7 snapshot timestamp if present on disk.
+pub fn load_cached_gb7_snapshot(raw_dir: &Path, col: &str, ts: &str) -> Result<Option<String>> {
+    let cache_path = raw_dir.join("geekbench").join(format!("{col}_{ts}.html"));
+    if cache_path.exists() && fs::metadata(&cache_path)?.len() > 0 {
+        let bytes = fs::read(&cache_path)?;
+        return Ok(Some(decode_maybe_gzip(&bytes)?));
+    }
+    Ok(None)
+}
+
 /// Downloads (or loads from local cache) the Wayback HTML pages identified by `timestamps`.
 pub async fn fetch_wayback_gb7_snapshots_by_timestamps(
     client: &Client,
