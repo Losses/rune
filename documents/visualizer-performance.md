@@ -186,3 +186,56 @@ Scanout recordings of 20 seconds per scene, kiosk settings, with all changes abo
 - Scene frames per second: Torii Sea 20.0, Armillary 19.9 to 20.0, Neon Street 20.0 to 20.1, CRT Wall 20.0, Emoji Tunnel 20.0, Growth 19.9, Paperclip 20.1. Before the frame work the scenes drew 17 to 19, apart from Paperclip.
 - Frames presented equal scene frames (399 of 399, 401 of 401, 400 of 400 on the scenes recorded last). Before, 34 to 46 frames a second were presented.
 - No flashes in any recording.
+
+## Native OpenGL/GLES3 renderer (`visualizer-gl`) and lossless GPU optimizations (Rounds 5 to 8)
+
+Moving scene rendering from Flutter's SkSL/Impeller fragment shaders into the native Rust `visualizer-gl` renderer (OpenGL 3.3 Core on desktop, OpenGL ES 3.0 on Linux ARM/Android and Windows ANGLE D3D11) unlocked native float textures, `texelFetch`, multiple render targets, framebuffer invalidation, and disk-backed program binary caching. Rounds 5 through 8 applied strictly lossless architectural optimizations across CPU packing, Mali/Bifrost register pressure, Windows ANGLE/FXC compilation, and mobile TBDR bandwidth while keeping T2/T3 pixels bit-identical and T0/T1 visually lossless.
+
+### State texture layout and CPU precomputation
+
+- **Native `GL_RGBA32F` + `texelFetch`**: State data moved from 24-bit RGBA8 bit-packing to a native `GL_RGBA32F` texture read via `texelFetch` (`rvReadStateV4Aligned`), eliminating per-fetch unpack arithmetic and precision loss.
+- **4-float `vec4`-aligned CPU packing**: Scene state buffers are aligned to 4-float (`vec4`) boundaries so hot shader loops fetch complete `vec4` structs in single aligned loads (`rvReadStateV4Aligned`) instead of straddling texels. Buffer packing reuses preallocated storage (`pack_frame_snapshot_into`) and runs single-threaded on the CPU; sub-150 us packing work is far below Rayon thread-pool synchronization overhead and must not be parallelized with Rayon.
+- **Reclaiming unused `uHead` slots without bloating state height**: Per-frame invariants were moved to the CPU and packed into already-allocated `uHead` header space so the state texture height never grows:
+  - `crt_wall`: Reclaimed `uHead[13..18]` (floats 52..76 of the previously unused `pools[8][8]` region) for the camera basis (`cam_f`, `2.0 * lens`, `cam_right2L`, `cam_up2L`), `sLight`, `wayNow`, `snowW`, `scopeW`, `coverP_base`, and `greyTint`, zero-padding 76..244 to preserve downstream offsets.
+  - `neon_street`: Precomputed per-frame light, sheen, and string tables on the CPU into the existing state layout instead of recomputing them per fragment.
+
+### Mali/Bifrost register-spill elimination (`BIFROST_MESA_DEBUG=shaderdb`)
+
+On Mali-G52 (Bifrost, Radxa ZERO 3), register spills hurt both frame time (scratch-memory traffic) and cold compile time (iterative spill rounds in the register allocator). Using `BIFROST_MESA_DEBUG=shaderdb` to track `spills:fills` per pass guided two lossless multi-pass splits:
+
+- **`neon_street` occlusion-pruning 3-pass split (`arch -> props -> ground`)**:
+  - Reordered and split geometry/shading into `arch`, `props`, and `ground` passes so occluded fragments are rejected early and live register sets stay compact.
+  - Reduced Mali-G52 register spills to `0:0` (`arch`), `0:0` (`props`), and `3:18` (`ground`).
+  - Radxa ZERO 3 T0 warm frame average dropped from **31.73 ms to 17.94 ms (-43.5%)**.
+- **`crt_wall` 2-pass `geom -> view` + T0 3-way same-FBO shading split**:
+  - Separated ray-marching into a dedicated RGBA8 nearest-clamp visibility pass (`crt_wall_geom_t0.frag` / `crt_wall_geom.frag`) that writes `(row, colJ, setJ, face)` so shading passes reconstruct the hit set in O(1) via 6 aligned `vec4` fetches with zero search loops.
+  - On T0, split shading into three mutually exclusive, exhaustive passes drawn into the **same** `out` FBO (one TBDR tile pass, zero extra DRAM round-trips) using early `discard` on identical `face` and `sd` predicates:
+    1. `crt_wall_sides_t0.frag`: `face != 2` (misses, back wall, and cabinet side/top/bottom faces).
+    2. `crt_wall_front_t0.frag`: `face == 2 && sd >= 0.0` (front cabinet bezel, panel, grille, and knobs, with `glowMul` live-range trimming so `screenGlow` runs once at the end).
+    3. `crt_wall_screen_t0.frag`: `face == 2 && sd < 0.0` (CRT screen pixels, with `screenPicture` rewritten to a single `Pic res` accumulator).
+  - Mali-G52 T0 spills dropped from **`23:199`** (monolithic `crt_wall_view_t0.frag`) to **`0:0` (`geom_t0`) / `0:0` (`sides_t0`) / `0:0` (`front_t0`) / `3:9` (`screen_t0`)**.
+
+### Verified 3-device hardware benchmarks
+
+| Scene / Metric | Device (Tier) | Before | After | Delta |
+|---|---|---|---|---|
+| `neon_street` warm avg | Radxa ZERO 3 (T0) | 31.73 ms | 17.94 ms | -43.5% |
+| `crt_wall` Mali spills (`spills:fills`) | Radxa ZERO 3 (T0) | 23:199 | 0:0 / 0:0 / 0:0 / 3:9 | Eliminated across 3 of 4 passes |
+| `crt_wall` cold compile | Radxa ZERO 3 (T0) | 13.97 s | 5.18 s | -62.9% |
+| `crt_wall` warm avg | Radxa ZERO 3 (T0) | 16.64 ms | 14.49 ms | -12.9% |
+| `crt_wall` cold compile | Pixel 10a (Android) | 2.61 s | 1.16 s | -55.7% |
+| `crt_wall` warm avg (boosted) | Windows 11 (ANGLE D3D11) | 4.40 ms | 3.71-3.96 ms | -10.0% to -15.7% |
+
+### Windows ANGLE D3D11 / FXC findings
+
+- **Pin ANGLE DLLs**: Windows builds must ship pinned `libEGL.dll` / `libGLESv2.dll` binaries so driver translation behavior and shader binary cache compatibility stay deterministic across machines.
+- **Avoid dynamic `vec4` indexing and struct ternaries**: Indexing a `vec4` with a non-constant integer or selecting whole structs with `cond ? structA : structB` causes FXC to emit large select trees and stalls shader compilation. Replace dynamic `vec4` indexing with dot-product one-hot selectors (`baySel`, `pileSel`) and replace struct ternaries with explicit `if`/`else` assignments or single-accumulator loops.
+- **Post-draw `ProgramCache` refresh**: On ANGLE D3D11, `glLinkProgram` alone can produce a stub or partially compiled binary; full D3D11/FXC compilation happens lazily on the first draw call. `ProgramCache` refreshes and persists the program binary once after the first draw when the returned binary grows or changes format, ensuring subsequent cold starts hit the real compiled D3D11 bytecode.
+- **Do not feed offline SPIR-V pre-optimization to FXC**: Running offline `spirv-opt` / SPIR-V round-tripping before ANGLE/FXC translation degraded FXC compile times and code generation; keep clean GLSL source and let ANGLE/FXC optimize directly.
+- **Benchmark power-state discipline**: Windows `Power saver` mode causes GPU P-state oscillation that masks real shader deltas or introduces bimodal frame times. Always verify active power plan and boosted GPU clocks when running A/B comparisons.
+
+### Mobile TBDR invalidation, regression gating, and shader validation
+
+- **TBDR FBO invalidation (`invalidate_fbo` / `invalidate_current_fbo`)**: On tile-based deferred renderers (Mali, Adreno, Apple), call `invalidate_current_fbo` before overwriting a render target so the GPU skips loading stale tile contents from DRAM, and call `invalidate_fbo` on transient targets (such as `crt_wall:geom` and non-trail `scope_buf`) once downstream passes finish reading them so tiles are never written back to DRAM. In multi-draw same-FBO splits (such as `crt_wall` T0 `sides -> front -> screen`), only the **first** draw calls `invalidate_current_fbo(1)`; subsequent `discard`-partitioned draws must not invalidate the FBO or they would discard prior passes' tile output.
+- **Strict `avg + p95` PASS/FAIL gating**: Every optimization is gated on both mean frame time (`avg`) and 95th-percentile tail latency (`p95`) across repeated runs. Improvements that reduce `avg` while regressing `p95` (e.g., via thermal throttling, shader-compile hitches, or GC/upload spikes) fail gating.
+- **Mandatory `glslang` validation (`RUNE_REQUIRE_GLSLANG=1`)**: `visualizer-gl` unit tests validate every embedded production and validation shader (ES 3.00 and Core 3.30) through `glslangValidator`. Run `RUNE_REQUIRE_GLSLANG=1 cargo test -p visualizer-gl` before committing shader edits so syntax, qualifier, or interface regressions fail fast instead of silently skipping validation.
