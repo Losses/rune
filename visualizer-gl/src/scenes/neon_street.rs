@@ -300,30 +300,29 @@ pub(crate) fn render(
         ops.invalidate_fbo(arch_fbo, 2);
 
         // Pass 4 (optional): neon_street_compose.frag -> persistent trail.curr (0.75x)
-        let grade_trail_tex = if let Some((prog_compose, trail_fbo, trail_curr_tex, trail_prev_tex)) =
-            compose_pass
-        {
-            ops.bind_framebuffer(Some(trail_fbo));
-            ops.viewport(street_w, street_h);
-            ops.use_program(prog_compose);
-            bind_scene_uniforms(
-                ops,
-                prog_compose,
-                &prep.snapshot,
-                packed,
-                street_w,
-                street_h,
-                prep.profile,
-                prep.state_height,
-            );
-            ops.bind_sampler_2d(prog_compose, "uStreet", 0, street_tex);
-            ops.bind_sampler_2d(prog_compose, "uDepth", 1, street_depth_tex);
-            ops.bind_sampler_2d(prog_compose, "uPrevTrail", 2, trail_prev_tex);
-            ops.draw_fullscreen_triangle(handles.vao);
-            trail_curr_tex
-        } else {
-            street_tex
-        };
+        let grade_trail_tex =
+            if let Some((prog_compose, trail_fbo, trail_curr_tex, trail_prev_tex)) = compose_pass {
+                ops.bind_framebuffer(Some(trail_fbo));
+                ops.viewport(street_w, street_h);
+                ops.use_program(prog_compose);
+                bind_scene_uniforms(
+                    ops,
+                    prog_compose,
+                    &prep.snapshot,
+                    packed,
+                    street_w,
+                    street_h,
+                    prep.profile,
+                    prep.state_height,
+                );
+                ops.bind_sampler_2d(prog_compose, "uStreet", 0, street_tex);
+                ops.bind_sampler_2d(prog_compose, "uDepth", 1, street_depth_tex);
+                ops.bind_sampler_2d(prog_compose, "uPrevTrail", 2, trail_prev_tex);
+                ops.draw_fullscreen_triangle(handles.vao);
+                trail_curr_tex
+            } else {
+                street_tex
+            };
 
         // Pass 5: neon_street_grade.frag -> out (0.75x)
         ops.bind_framebuffer(Some(out_fbo));

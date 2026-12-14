@@ -113,7 +113,7 @@ async fn pending_rows_are_returned_and_reported_without_becoming_playable() -> R
     for cursor in [0, 10, 20] {
         let page = get_media_files(&db, cursor, 1).await?;
         assert_eq!(page.len(), 1, "pending rows must not shorten a page");
-        let summaries = get_metadata_summary_by_files(&db, page.clone()).await?;
+        let summaries = get_metadata_summary_by_files(&db, &page).await?;
         let parsed = parse_media_files(
             &fsio,
             &db,
@@ -262,7 +262,7 @@ async fn queued_downloads_with_content_remain_streamable() -> Result<()> {
         let state = audio_availability(&db, &fsio, root.path(), &[id]).await?;
         assert_eq!(state[&id], State::ImportPending);
         let summaries =
-            get_metadata_summary_by_files(&db, get_media_files(&db, 0, 10).await?).await?;
+            get_metadata_summary_by_files(&db, &get_media_files(&db, 0, 10).await?).await?;
         let parsed = parse_media_files(
             &fsio,
             &db,
