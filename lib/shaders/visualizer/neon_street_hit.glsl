@@ -494,8 +494,7 @@ float nsSignalPole(float s) { return s * (HALF - 0.35); }
 float nsSignalHead(float s) { return s * (HALF - 2.75); }
 float nsSignalSide(float n) { return (nsH21(vec2(n, 81.3)) < 0.5) ? -1.0 : 1.0; }
 
-vec2 nsSignalHit(vec3 o, vec3 d, float zp, float s, float pix) {
-  vec3 inv = nsSafeInv(d);
+vec2 nsSignalHit(vec3 o, vec3 d, vec3 inv, float zp, float s, float pix) {
   float px = nsSignalPole(s);
   float hx = nsSignalHead(s);
   vec2 ends = vec2(px + s * 0.12, px - s * 3.2);
@@ -697,11 +696,11 @@ vec2 nsMamachariHit(vec3 o, vec3 d, float n, float s, float pix) {
   return best;
 }
 
-vec2 nsHeroHit(vec3 o, vec3 d, float n, float pix, vec4 stHero) {
+vec2 nsHeroHit(vec3 o, vec3 d, vec3 inv, float n, float pix, vec4 stHero) {
   float s = stHero.z;
   float kind = stHero.x;
   if (kind == HERO_BIKE) return nsMamachariHit(o, d, n, s, pix);
-  if (kind == HERO_SIGNAL) return nsSignalHit(o, d, n * UNIT + 1.2, s, pix);
+  if (kind == HERO_SIGNAL) return nsSignalHit(o, d, inv, n * UNIT + 1.2, s, pix);
   if (kind == HERO_LAMP) return nsLampHit(o, d, n * UNIT + 2.25, s, pix);
   return vec2(FAR, 0.0);
 }
@@ -1019,7 +1018,7 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
     if (hi >= 1.0 && hi < float(ROWS) && hi < steps && n0 + floor(hi + 0.5) == hn) {
       float hta = (hn * UNIT - o.z) / d.z;
       if (hta <= r.x && !(hta >= clear.x && ((hn + 1.0) * UNIT - o.z) / d.z <= clear.y)) {
-        vec2 th = nsHeroHit(o, d, hn, pix, stHero);
+        vec2 th = nsHeroHit(o, d, inv, hn, pix, stHero);
         if (th.x < r.x) r = vec4(th.x, 19.0 + 0.01 * th.y, hn, stHero.z);
       }
     }
@@ -1062,7 +1061,7 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
       bool crossing = nsCrossing(n);
       if (crossing) {
         if (s == nsSignalSide(n) && lo.y < 5.85) {
-          vec2 tl = nsSignalHit(o, d, n * UNIT + 0.25, s, pix);
+          vec2 tl = nsSignalHit(o, d, inv, n * UNIT + 0.25, s, pix);
           if (tl.x < r.x) r = vec4(tl.x, 5.0 + 0.01 * tl.y, n, s);
         }
       } else if (outD > HALF - 1.0 && lo.y < 2.6 && hi.y > 2.3 && shop.z > 0.5) {

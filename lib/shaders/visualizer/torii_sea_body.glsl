@@ -589,15 +589,7 @@ void partHits(vec3 ro, vec3 rd, Gate g, float i, inout vec4 best, inout float pa
   }
 }
 
-Hit gateHit(vec3 o, vec3 d, Gate g, float i, float slot) {
-  Hit h = noHit();
-  vec3 oc = o - vec3(g.x, g.base + 3.0 * g.size, g.z);
-  float rr = 5.0 * g.size;
-  float bb = dot(oc, d);
-  float cc = dot(oc, oc) - rr * rr;
-  if (cc > 0.0 && (bb > 0.0 || bb * bb - cc * dot(d, d) < 0.0)) {
-    return h;
-  }
+bool gateShadowHit(vec3 o, vec3 d, Gate g, float i) {
   float ya = atan(pathDx(g.z)) + g.turn;
   float cya = cos(ya);
   float sya = sin(ya);
@@ -609,20 +601,106 @@ Hit gateHit(vec3 o, vec3 d, Gate g, float i, float slot) {
   float sla = sin(la);
   ro = vec3(ro.x * cla - ro.y * sla, ro.x * sla + ro.y * cla, ro.z);
   rd = vec3(rd.x * cla - rd.y * sla, rd.x * sla + rd.y * cla, rd.z);
-  vec4 best = vec4(1e9, 0.0, 1.0, 0.0);
-  float part = -1.0;
-  partHits(ro, rd, g, i, best, part);
-  if (best.x > 1e8) {
-    return h;
+  float b = g.broken;
+  float side = (tsHash(vec2(i, 31.7)) < 0.5) ? -1.0 : 1.0;
+  float topL = 5.6;
+  float topR = 5.6;
+  if (b > 2.5) {
+    topL = 1.0 + 3.0 * tsHash(vec2(i, 1.1));
+    topR = 1.0 + 3.0 * tsHash(vec2(i, 2.2));
+  } else if (b > 1.5) {
+    float low = 2.8 + 1.6 * tsHash(vec2(i, 7.7));
+    if (side > 0.0) {
+      topR = low;
+    } else {
+      topL = low;
+    }
   }
-  vec3 n = best.yzw;
-  n = vec3(n.x * cla + n.y * sla, -n.x * sla + n.y * cla, n.z);
-  n = vec3(n.x * cya + n.z * sya, n.y, -n.x * sya + n.z * cya);
-  h.t = best.x * g.size;
-  h.n = normalize(n);
-  h.part = part;
-  h.slot = slot;
-  return h;
+  for (int pk = 0; pk < 2; pk++) {
+    float tp = (pk == 0) ? topL : topR;
+    if (boxHit(ro, rd, vec3((pk == 0) ? -2.0 : 2.0, 0.5 * (tp - 3.0), 0.0), vec3(0.27, 0.5 * (tp + 3.0), 0.27)).x < 1e8) {
+      return true;
+    }
+  }
+  if (b < 1.5) {
+    for (int pk = 0; pk < 2; pk++) {
+      if (boxHit(ro, rd, vec3(0.0, (pk == 0) ? 4.45 : 5.75, 0.0), (pk == 0) ? vec3(2.75, 0.17, 0.11) : vec3(3.3, 0.3, 0.3)).x < 1e8) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void toriiLanternsSeen(vec3 d, float tmax, float csrOff, int count, inout Hit best) {
+  float lanternSwing = rvReadParam(4.0);
+  float songTime = uTimeInfo.z;
+  for (int j = 0; j < 96; j++) {
+    if (j >= count) break;
+    int id = stTileItem(csrOff, j);
+    vec4 b = stToriiB(id);
+    if (b.w > min(best.t, tmax)) {
+      continue;
+    }
+    vec4 c = stToriiC(id);
+    if (c.w < 0.0 || c.z >= 0.9) {
+      continue;
+    }
+    vec4 a = stToriiA(id);
+    if (a.y >= 0.5) {
+      continue;
+    }
+    vec3 oc = uHead[0].xyz - vec3(a.w, b.y + 3.0 * a.z, b.x);
+    float rr = 5.0 * a.z;
+    float bb = dot(oc, d);
+    float cc = dot(oc, oc) - rr * rr;
+    if (cc > 0.0 && (bb > 0.0 || bb * bb - cc * dot(d, d) < 0.0)) {
+      continue;
+    }
+    float ya = atan(pathDx(b.x)) + c.x;
+    float cya = cos(ya);
+    float sya = sin(ya);
+    vec3 rel = (uHead[0].xyz - vec3(a.w, b.y, b.x)) / max(a.z, 1e-4);
+    vec3 ro = vec3(rel.x * cya - rel.z * sya, rel.y, rel.x * sya + rel.z * cya);
+    vec3 rd = vec3(d.x * cya - d.z * sya, d.y, d.x * sya + d.z * cya);
+    float la = b.z;
+    float cla = cos(la);
+    float sla = sin(la);
+    ro = vec3(ro.x * cla - ro.y * sla, ro.x * sla + ro.y * cla, ro.z);
+    rd = vec3(rd.x * cla - rd.y * sla, rd.x * sla + rd.y * cla, rd.z);
+    float sk = c.y;
+    float csk = cos(sk);
+    float ssk = sin(sk);
+    vec3 rk = vec3(ro.x * csk + (ro.y - 5.86) * ssk, -ro.x * ssk + (ro.y - 5.86) * csk + 5.86, ro.z);
+    vec3 dk = vec3(rd.x * csk + rd.y * ssk, -rd.x * ssk + rd.y * csk, rd.z);
+    vec4 lBest = vec4(1e9, 0.0, 1.0, 0.0);
+    for (int ki = 0; ki < 2; ki++) {
+      float kk = (ki == 0) ? -1.0 : 1.0;
+      if (!meetsBall(rk, dk, vec3(3.1 * kk, 5.66, 0.0), 1.15)) {
+        continue;
+      }
+      float sw = lanternSwing * sin(songTime * (0.5 + 0.25 * tsHash(vec2(c.w, kk + 3.0))) + c.w * 1.3 + kk * 0.9);
+      float cs = cos(sw);
+      float sn = sin(sw);
+      vec3 q = rk - vec3(3.1 * kk, 5.66, 0.0);
+      vec3 qo = vec3(q.x, q.y * cs + q.z * sn, -q.y * sn + q.z * cs);
+      vec3 qd = vec3(dk.x, dk.y * cs + dk.z * sn, -dk.y * sn + dk.z * cs);
+      vec4 lh = lanternHexHit(qo - vec3(0.0, -0.71, 0.0), qd);
+      if (lh.x < lBest.x) {
+        vec3 sn1 = vec3(lh.y, lh.z * cs - lh.w * sn, lh.z * sn + lh.w * cs);
+        lBest = vec4(lh.x, sn1.x * csk - sn1.y * ssk, sn1.x * ssk + sn1.y * csk, sn1.z);
+      }
+    }
+    if (lBest.x < 1e8 && lBest.x * a.z < best.t) {
+      vec3 n = lBest.yzw;
+      n = vec3(n.x * cla + n.y * sla, -n.x * sla + n.y * cla, n.z);
+      n = vec3(n.x * cya + n.z * sya, n.y, -n.x * sya + n.z * cya);
+      best.t = lBest.x * a.z;
+      best.n = normalize(n);
+      best.part = 4.0;
+      best.slot = c.w;
+    }
+  }
 }
 
 Hit toriiSeen(vec3 d, float tmax, vec2 uv) {
@@ -660,80 +738,32 @@ Hit toriiSeen(vec3 d, float tmax, vec2 uv) {
     if (rvLowQuality(quality)) {
       g.lod = max(g.lod, 0.75);
     }
-    Hit h = gateHit(uHead[0].xyz, d, g, (c.w >= 0.0) ? c.w : (-1.0 - c.w), c.w);
-    if (h.t < best.t) {
-      best = h;
+    float ya = atan(pathDx(g.z)) + g.turn;
+    float cya = cos(ya);
+    float sya = sin(ya);
+    vec3 rel = (uHead[0].xyz - vec3(g.x, g.base, g.z)) / max(g.size, 1e-4);
+    vec3 ro = vec3(rel.x * cya - rel.z * sya, rel.y, rel.x * sya + rel.z * cya);
+    vec3 rd = vec3(d.x * cya - d.z * sya, d.y, d.x * sya + d.z * cya);
+    float la = g.lean;
+    float cla = cos(la);
+    float sla = sin(la);
+    ro = vec3(ro.x * cla - ro.y * sla, ro.x * sla + ro.y * cla, ro.z);
+    rd = vec3(rd.x * cla - rd.y * sla, rd.x * sla + rd.y * cla, rd.z);
+    vec4 gBest = vec4(1e9, 0.0, 1.0, 0.0);
+    float gPart = -1.0;
+    partHits(ro, rd, g, (c.w >= 0.0) ? c.w : (-1.0 - c.w), gBest, gPart);
+    if (gBest.x < 1e8 && gBest.x * g.size < best.t) {
+      vec3 n = gBest.yzw;
+      n = vec3(n.x * cla + n.y * sla, -n.x * sla + n.y * cla, n.z);
+      n = vec3(n.x * cya + n.z * sya, n.y, -n.x * sya + n.z * cya);
+      best.t = gBest.x * g.size;
+      best.n = normalize(n);
+      best.part = gPart;
+      best.slot = c.w;
     }
   }
   if (rvReadParam(3.0) > 0.0) {
-    float lanternSwing = rvReadParam(4.0);
-    float songTime = uTimeInfo.z;
-    for (int j = 0; j < 96; j++) {
-      if (j >= count) break;
-      int id = stTileItem(csrOff, j);
-      vec4 b = stToriiB(id);
-      if (b.w > min(best.t, tmax)) {
-        continue;
-      }
-      vec4 c = stToriiC(id);
-      if (c.w < 0.0 || c.z >= 0.9) {
-        continue;
-      }
-      vec4 a = stToriiA(id);
-      if (a.y >= 0.5) {
-        continue;
-      }
-      vec3 oc = uHead[0].xyz - vec3(a.w, b.y + 3.0 * a.z, b.x);
-      float rr = 5.0 * a.z;
-      float bb = dot(oc, d);
-      float cc = dot(oc, oc) - rr * rr;
-      if (cc > 0.0 && (bb > 0.0 || bb * bb - cc * dot(d, d) < 0.0)) {
-        continue;
-      }
-      float ya = atan(pathDx(b.x)) + c.x;
-      float cya = cos(ya);
-      float sya = sin(ya);
-      vec3 rel = (uHead[0].xyz - vec3(a.w, b.y, b.x)) / max(a.z, 1e-4);
-      vec3 ro = vec3(rel.x * cya - rel.z * sya, rel.y, rel.x * sya + rel.z * cya);
-      vec3 rd = vec3(d.x * cya - d.z * sya, d.y, d.x * sya + d.z * cya);
-      float la = b.z;
-      float cla = cos(la);
-      float sla = sin(la);
-      ro = vec3(ro.x * cla - ro.y * sla, ro.x * sla + ro.y * cla, ro.z);
-      rd = vec3(rd.x * cla - rd.y * sla, rd.x * sla + rd.y * cla, rd.z);
-      float sk = c.y;
-      float csk = cos(sk);
-      float ssk = sin(sk);
-      vec3 rk = vec3(ro.x * csk + (ro.y - 5.86) * ssk, -ro.x * ssk + (ro.y - 5.86) * csk + 5.86, ro.z);
-      vec3 dk = vec3(rd.x * csk + rd.y * ssk, -rd.x * ssk + rd.y * csk, rd.z);
-      vec4 lBest = vec4(1e9, 0.0, 1.0, 0.0);
-      for (int ki = 0; ki < 2; ki++) {
-        float kk = (ki == 0) ? -1.0 : 1.0;
-        if (!meetsBall(rk, dk, vec3(3.1 * kk, 5.66, 0.0), 1.15)) {
-          continue;
-        }
-        float sw = lanternSwing * sin(songTime * (0.5 + 0.25 * tsHash(vec2(c.w, kk + 3.0))) + c.w * 1.3 + kk * 0.9);
-        float cs = cos(sw);
-        float sn = sin(sw);
-        vec3 q = rk - vec3(3.1 * kk, 5.66, 0.0);
-        vec3 qo = vec3(q.x, q.y * cs + q.z * sn, -q.y * sn + q.z * cs);
-        vec3 qd = vec3(dk.x, dk.y * cs + dk.z * sn, -dk.y * sn + dk.z * cs);
-        vec4 lh = lanternHexHit(qo - vec3(0.0, -0.71, 0.0), qd);
-        if (lh.x < lBest.x) {
-          vec3 sn1 = vec3(lh.y, lh.z * cs - lh.w * sn, lh.z * sn + lh.w * cs);
-          lBest = vec4(lh.x, sn1.x * csk - sn1.y * ssk, sn1.x * ssk + sn1.y * csk, sn1.z);
-        }
-      }
-      if (lBest.x < 1e8 && lBest.x * a.z < best.t) {
-        vec3 n = lBest.yzw;
-        n = vec3(n.x * cla + n.y * sla, -n.x * sla + n.y * cla, n.z);
-        n = vec3(n.x * cya + n.z * sya, n.y, -n.x * sya + n.z * cya);
-        best.t = lBest.x * a.z;
-        best.n = normalize(n);
-        best.part = 4.0;
-        best.slot = c.w;
-      }
-    }
+    toriiLanternsSeen(d, tmax, csrOff, count, best);
   }
   if (best.t > tmax) {
     return noHit();
@@ -785,8 +815,8 @@ float tsBroad(vec2 p) {
 }
 
 float crest(float t) {
-  float s = 0.5 + 0.5 * sin(t);
-  return 2.0 * pow(max(s, 0.0), 2.5) - 0.7;
+  float s = max(0.5 + 0.5 * sin(t), 0.0);
+  return 2.0 * (s * s * sqrt(s)) - 0.7;
 }
 
 float seaH(vec2 xz, float seaGen, float seaAmp) {
@@ -906,12 +936,12 @@ SeaHit seaHit(vec3 o, vec3 d, float tStop, float facetSize, float seaGen, float 
   );
   vec2 gap = vec2(sxStill ? 1e9 : abs(inv.x), syStill ? 1e9 : abs(inv.y));
   int walk = walkLimit(quality);
+  vec3 c00 = cornerP(cell, facetSize, seaGen, seaAmp, facetRough);
+  vec3 c10 = cornerP(cell + vec2(1.0, 0.0), facetSize, seaGen, seaAmp, facetRough);
+  vec3 c01 = cornerP(cell + vec2(0.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
+  vec3 c11 = cornerP(cell + vec2(1.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
   for (int k = 0; k < WALK; k++) {
     if (k >= walk) break;
-    vec3 c00 = cornerP(cell, facetSize, seaGen, seaAmp, facetRough);
-    vec3 c10 = cornerP(cell + vec2(1.0, 0.0), facetSize, seaGen, seaAmp, facetRough);
-    vec3 c01 = cornerP(cell + vec2(0.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
-    vec3 c11 = cornerP(cell + vec2(1.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
     for (int wi = 0; wi < 2; wi++) {
       float w = float(wi);
       Facet f = facetFrom(wi > 0 ? c11 : c00, c10, c01, cell, w, facetSize);
@@ -928,15 +958,37 @@ SeaHit seaHit(vec3 o, vec3 d, float tStop, float facetSize, float seaGen, float 
         }
       }
     }
-    if (h.t < 1e8 || min(nextT.x, nextT.y) > t1) {
+    if (h.t < 1e8 || k + 1 >= walk || min(nextT.x, nextT.y) > t1) {
       break;
     }
     if (nextT.x < nextT.y) {
       cell.x += stepDir.x;
       nextT.x += gap.x;
+      if (stepDir.x > 0.0) {
+        c00 = c10;
+        c01 = c11;
+        c10 = cornerP(cell + vec2(1.0, 0.0), facetSize, seaGen, seaAmp, facetRough);
+        c11 = cornerP(cell + vec2(1.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
+      } else {
+        c10 = c00;
+        c11 = c01;
+        c00 = cornerP(cell, facetSize, seaGen, seaAmp, facetRough);
+        c01 = cornerP(cell + vec2(0.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
+      }
     } else {
       cell.y += stepDir.y;
       nextT.y += gap.y;
+      if (stepDir.y > 0.0) {
+        c00 = c01;
+        c10 = c11;
+        c01 = cornerP(cell + vec2(0.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
+        c11 = cornerP(cell + vec2(1.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
+      } else {
+        c01 = c00;
+        c11 = c10;
+        c00 = cornerP(cell, facetSize, seaGen, seaAmp, facetRough);
+        c10 = cornerP(cell + vec2(1.0, 0.0), facetSize, seaGen, seaAmp, facetRough);
+      }
     }
   }
   return h;
@@ -980,18 +1032,27 @@ vec3 swellNormal(vec2 xz, float e, float seaGen, float seaAmp) {
 #define LIGHT_SKY_COLOUR (uHead[61].xyz)
 
 vec3 sky(vec3 d) {
-  float quality = rvReadCore(24.0);
   float up = max(d.y, 0.0);
   vec3 c = mix(LIGHT_HORIZON, LIGHT_ZENITH, pow(up, 0.55));
   c = mix(c, LIGHT_HORIZON * 0.8, smoothstep(0.0, -0.05, d.y));
   float s = max(dot(d, LIGHT_SKY_SUN), 0.0);
   float s2 = s * s;
   float s3 = s2 * s;
-  c += LIGHT_SKY_COLOUR * (smoothstep(0.9993, 0.9997, s) * 6.0 * LIGHT_DISC + pow(s, 64.0) * 0.35 + (s3 * s3) * 0.08);
+  float s4 = s2 * s2;
+  float s8 = s4 * s4;
+  float s16 = s8 * s8;
+  float s32 = s16 * s16;
+  float s64 = s32 * s32;
+  c += LIGHT_SKY_COLOUR * (smoothstep(0.9993, 0.9997, s) * 6.0 * LIGHT_DISC + s64 * 0.35 + (s3 * s3) * 0.08);
   if (d.y > 0.01) {
     vec2 uv = d.xz / (d.y + 0.08) * 0.7 + vec2(uTimeInfo.z * 0.004, 0.0);
-    int dropOct = int(clamp(floor((1.0 - quality) * 4.0 + 0.5), 0.0, 3.0));
-    float n = rv_fbm(uv * 1.3, 5 - dropOct);
+#ifdef RV_T0
+    float n = rv_fbm(uv * 1.3, 2);
+#elif defined(RV_LITE)
+    float n = rv_fbm(uv * 1.3, 3);
+#else
+    float n = rv_fbm(uv * 1.3, 5);
+#endif
     float cover = smoothstep(0.35 - 0.55 * LIGHT_CLOUDS, 0.6, n + 0.25);
     vec3 lit = mix(LIGHT_HORIZON * 0.9, LIGHT_SKY_COLOUR * 0.35 + LIGHT_HORIZON * 0.5, s3);
     c = mix(c, lit * (0.75 + 0.35 * n), cover * smoothstep(0.01, 0.15, d.y) * min(LIGHT_CLOUDS + 0.3, 1.0));
@@ -1030,12 +1091,11 @@ vec3 spiritColour() {
 
 // ---- Shading & View (view.wgsl) ----
 
-float sunlit(vec3 p, vec3 n, float strength, Gate g, float i, float slot) {
+float sunlit(vec3 p, vec3 n, float strength, Gate g, float i) {
   if (strength <= 0.0 || LIGHT_NIGHT > 0.5 || dot(n, LIGHT_SUN) <= 0.0) {
     return 1.0;
   }
-  Hit h = gateHit(p + n * 0.08 + LIGHT_SUN * 0.02, LIGHT_SUN, g, i, slot);
-  return 1.0 - strength * (h.t < 1e8 ? 1.0 : 0.0);
+  return gateShadowHit(p + n * 0.08 + LIGHT_SUN * 0.02, LIGHT_SUN, g, i) ? (1.0 - strength) : 1.0;
 }
 
 vec3 spiritLight(vec3 p, vec3 n) {
@@ -1054,7 +1114,7 @@ vec3 spiritLight(vec3 p, vec3 n) {
   return c * spLight;
 }
 
-vec3 shadeTorii(vec3 p, vec3 d, float t, Hit h) {
+vec3 shadeTorii(vec3 p, vec3 d, float t, Hit h, bool marks) {
   float i = h.slot;
   Gate g;
   if (i < 0.0) {
@@ -1092,15 +1152,20 @@ vec3 shadeTorii(vec3 p, vec3 d, float t, Hit h) {
     albedo = mix(albedo, vec3(albedo.y) * 0.6 + vec3(0.12, 0.08, 0.06), 0.35) * 0.85;
   }
   if (p.y < 3.0) {
-    Facet wf = facetAt(p.xz, rvReadParam(67.0), uHead[2].w, uHead[3].w, rvReadParam(68.0));
-    float water = wf.centre.y - (wf.n.x * (p.x - wf.centre.x) + wf.n.z * (p.z - wf.centre.z)) / wf.n.y;
+    float water;
+    if (marks) {
+      water = seaH(p.xz, uHead[2].w, uHead[3].w);
+    } else {
+      Facet wf = facetAt(p.xz, rvReadParam(67.0), uHead[2].w, uHead[3].w, rvReadParam(68.0));
+      water = wf.centre.y - (wf.n.x * (p.x - wf.centre.x) + wf.n.z * (p.z - wf.centre.z)) / wf.n.y;
+    }
     bool wet = (p.y - water) < ((g.broken > 0.5) ? 1.1 : 0.4);
     if (wet) {
       albedo *= 0.45;
     }
   }
   // T0/T1 leave out the gates' shadows on themselves, as a shadow strength of 0 does.
-  float lit = rvLowQuality(rvReadCore(24.0)) ? 1.0 : sunlit(p, n, rvReadParam(65.0), g, i, h.slot);
+  float lit = rvLowQuality(rvReadCore(24.0)) ? 1.0 : sunlit(p, n, rvReadParam(65.0), g, i);
   float ao = mix(0.55, 1.0, sat(0.5 + 0.5 * n.y)) * mix(0.7, 1.0, smoothstep(0.0, 3.0, p.y));
   float sun = max(dot(n, LIGHT_SUN), 0.0) * lit;
   vec3 lamp = vec3(0.0);
@@ -1110,7 +1175,13 @@ vec3 shadeTorii(vec3 p, vec3 d, float t, Hit h) {
   vec3 spiritsHere = spiritLight(p, n);
   vec3 c = albedo * (LIGHT_SUN_COLOUR * sun + LIGHT_AMBIENT * (0.55 + 0.45 * n.y) * ao + lamp + spiritsHere);
   float gloss = ((g.kind < 0.5 || g.kind > 1.5) && h.part < 2.5) ? 1.0 : 0.0;
-  c += LIGHT_SUN_COLOUR * pow(max(dot(n, normalize(LIGHT_SUN - d)), 0.0), 30.0) * 0.12 * gloss * lit;
+  float sp = max(dot(n, normalize(LIGHT_SUN - d)), 0.0);
+  float sp2 = sp * sp;
+  float sp3 = sp2 * sp;
+  float sp6 = sp3 * sp3;
+  float sp15 = sp6 * sp6 * sp3;
+  float sp30 = sp15 * sp15;
+  c += LIGHT_SUN_COLOUR * sp30 * 0.12 * gloss * lit;
   return c;
 }
 
@@ -1216,7 +1287,13 @@ vec3 paperLit(vec3 n0, vec3 d, vec3 glow) {
   vec3 paper = vec3(0.93, 0.9, 0.84);
   float sun = max(dot(n, LIGHT_SUN), 0.0) + 0.3 * max(dot(-n, LIGHT_SUN), 0.0);
   vec3 c = paper * (LIGHT_SUN_COLOUR * sun * 0.8 + LIGHT_AMBIENT * (0.55 + 0.45 * n.y)) + glow;
-  c += LIGHT_SUN_COLOUR * pow(max(dot(reflect(d, n), LIGHT_SUN), 0.0), 24.0) * 0.25;
+  float sp = max(dot(reflect(d, n), LIGHT_SUN), 0.0);
+  float sp2 = sp * sp;
+  float sp3 = sp2 * sp;
+  float sp6 = sp3 * sp3;
+  float sp12 = sp6 * sp6;
+  float sp24 = sp12 * sp12;
+  c += LIGHT_SUN_COLOUR * sp24 * 0.25;
   return c;
 }
 
@@ -1310,7 +1387,15 @@ vec4 drawSpirits(vec2 p, vec3 d, float sceneZ, float pix) {
         vec3 n = (dot(fl.xyz, d) > 0.0) ? -fl.xyz : fl.xyz;
         float glowK = rvReadParam(35.0) * mix(1.0, 2.2, LIGHT_NIGHT);
         vec3 c = paperLit(n, d, spiritColour() * glowK * 0.3);
-        c += LIGHT_SUN_COLOUR * pow(max(dot(reflect(d, n), LIGHT_SUN), 0.0), 60.0) * 2.0;
+        float sp = max(dot(reflect(d, n), LIGHT_SUN), 0.0);
+        float sp2 = sp * sp;
+        float sp3 = sp2 * sp;
+        float sp6 = sp3 * sp3;
+        float sp12 = sp6 * sp6;
+        float sp15 = sp12 * sp3;
+        float sp30 = sp15 * sp15;
+        float sp60 = sp30 * sp30;
+        c += LIGHT_SUN_COLOUR * sp60 * 2.0;
         best = vec4(c, cov * present);
         bestZ = f.z;
       }
@@ -1398,7 +1483,7 @@ void main() {
   float invH = 1.0 / max(uSize.y, 1.0);
   if (h.t < tSea && h.t < FAR) {
     t = h.t;
-    col = shadeTorii(uHead[0].xyz + d * t, d, t, h);
+    col = shadeTorii(uHead[0].xyz + d * t, d, t, h, marks);
   } else if (tSea < 1e8) {
     t = tSea;
     if (marks) {

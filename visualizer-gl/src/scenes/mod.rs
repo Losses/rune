@@ -212,7 +212,7 @@ mod tests {
         );
         assert_eq!(
             crt_wall::view_shader_and_scale(DeviceTier::T2),
-            ("crt_wall_view.frag", 1.0)
+            ("crt_wall_view.frag", 0.75)
         );
         assert_eq!(
             crt_wall::view_shader_and_scale(DeviceTier::T3),
