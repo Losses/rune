@@ -46,13 +46,13 @@ void main() {
       vec3 sum = centreCol;
       float weight = 1.0;
       int taps = (quality >= 1.0) ? 24 : ((quality >= 0.75) ? 16 : ((quality >= 0.5) ? 12 : 8));
-      float ftaps = float(taps);
+      float invTaps = 1.0 / float(taps);
       vec2 turn = vec2(cos(2.39996), sin(2.39996));
       vec2 dir = vec2(1.0, 0.0);
 
       for (int i = 0; i < 24; i++) {
         if (i >= taps) break;
-        float r = sqrt((float(i) + 0.5) / ftaps) * own;
+        float r = sqrt((float(i) + 0.5) * invTaps) * own;
         vec2 at = sat2(uv + dir * r * invSize);
         vec3 sCol = rvDecodeHdr(textureLod(uLit, at, 0.0));
         float sDepth = decodeDepth(textureLod(uDepth, at, 0.0));

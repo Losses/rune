@@ -39,11 +39,11 @@ const float GREY_TINT = 0.07;
 // State 0..543 is in uHead (macros: literal or loop-index arguments only).
 #define stCol(k) uHead[5 + (k)].xyz
 #define stRamp(k) uHead[29 + (k)].xyz
-vec4 stPos(int i) { return rvReadStateV4(132.0 + float(i) * 4.0); }
-vec4 stRx(int i) { return rvReadStateV4(904.0 + float(i) * 4.0); }
-vec4 stRy(int i) { return rvReadStateV4(1676.0 + float(i) * 4.0); }
-vec4 stRz(int i) { return rvReadStateV4(2448.0 + float(i) * 4.0); }
-vec4 stScr(int i) { return rvReadStateV4(3220.0 + float(i) * 4.0); }
+vec4 stPos(int i) { return rvReadStateV4Aligned(132 + i * 4); }
+vec4 stRx(int i) { return rvReadStateV4Aligned(904 + i * 4); }
+vec4 stRy(int i) { return rvReadStateV4Aligned(1676 + i * 4); }
+vec4 stRz(int i) { return rvReadStateV4Aligned(2448 + i * 4); }
+vec4 stScr(int i) { return rvReadStateV4Aligned(3220 + i * 4); }
 vec2 stTileMeta(int k) { return rvReadStateV2(3992.0 + float(k) * 2.0); }
 int stTileItem(float csrOff, int j) { return int(floor(rvReadStateF(4280.0 + csrOff + float(j)) + 0.5)); }
 
@@ -166,8 +166,10 @@ vec3 faceReach(vec2 q, float n) {
 
 vec3 envMap(vec3 r) {
   float ahead = max(r.z, 0.0);
+  float ahead2 = ahead * ahead;
+  float ahead4 = ahead2 * ahead2;
   vec3 e = mix(stCol(17), stCol(18), smoothstep(-0.6, 0.8, r.y));
-  e += stCol(19) * (pow(ahead, 10.0) * 4.0 + ahead * ahead * 0.25);
+  e += stCol(19) * ((ahead4 * ahead4 * ahead2) * 4.0 + ahead2 * 0.25);
   e += stCol(20) * smoothstep(0.3, 1.0, -r.z) * smoothstep(-0.4, 0.6, r.y) * 0.35;
   float a = dot(r, vec3(0.64, -0.36, 0.68));
   float b = dot(r, vec3(-0.5, -0.66, 0.56));
@@ -184,18 +186,25 @@ float fresnel(float cosv, float f0) {
 
 // The two materials (lacquer, leaf) share one body: the environment reflection
 // and the key-reflection term are evaluated once and `leaf` selects the
-// coefficients. That leaves a single envMap call site; the sharpness stays a
-// literal so each pow keeps its original constant exponent.
+// coefficients. That leaves a single envMap call site.
 vec3 shadeMaterial(vec3 col, vec3 n, vec3 d, float leaf) {
   vec3 refl = reflect(d, n);
   vec3 env = envMap(refl);
   float keyRefl = max(dot(refl, normalize(KEY)), 0.0);
+  float kr2 = keyRefl * keyRefl;
+  float kr4 = kr2 * kr2;
+  float kr12 = kr4 * kr4 * kr4;
   if (leaf > 0.5) {
-    return col * env * 0.9 + col * pow(keyRefl, 12.0) * 1.2 + col * 0.3;
+    return col * env * 0.9 + col * kr12 * 1.2 + col * 0.3;
   }
+  float kr24 = kr12 * kr12;
+  float kr48 = kr24 * kr24;
+  float kr96 = kr48 * kr48;
+  float kr192 = kr96 * kr96;
+  float kr300 = (kr192 * kr96) * kr12;
   float cosv = max(dot(n, -d), 0.0);
   float lit = 0.35 + 0.65 * max(dot(n, normalize(KEY)), 0.0);
-  return col * lit + env * fresnel(cosv, 0.045) + stCol(23) * pow(keyRefl, 300.0) * 1.5;
+  return col * lit + env * fresnel(cosv, 0.045) + stCol(23) * kr300 * 1.5;
 }
 
 float crestTurn(int k) {
@@ -212,10 +221,7 @@ float bandCov(float r, float a, float b, float f) {
   return smoothstep(a - f * 0.5, a + f * 0.5, r) * (1.0 - smoothstep(b - f * 0.5, b + f * 0.5, r));
 }
 
-vec3 shadeBadge(int i, vec3 d, float t, vec3 nl, vec3 q, float pixel) {
-  vec4 rx = stRx(i);
-  vec4 ry = stRy(i);
-  vec4 rz = stRz(i);
+vec3 shadeBadge(vec4 rx, vec4 ry, vec4 rz, float sz, vec3 d, float t, vec3 nl, vec3 q, float pixel) {
   vec3 body = lacquerColour(mod(ry.w, 8.0));
   mat3 toWorld = mat3(rx.xyz, ry.xyz, rz.xyz);
   if (abs(nl.z) < 0.5) {
@@ -224,7 +230,6 @@ vec3 shadeBadge(int i, vec3 d, float t, vec3 nl, vec3 q, float pixel) {
     return shadeMaterial(body, normalize(toWorld * normalize(nl + vec3(0.0, 0.0, bend))), d, 0.0);
   }
   vec3 gold = leafColour(floor(ry.w / 8.0));
-  float sz = stPos(i).w;
   vec3 reach = faceReach(q.xy, 6.0);
   float edge = smoothstep(0.93, 1.0, reach.x);
   vec3 n = normalize(toWorld * normalize(vec3(q.xy * 0.12 + reach.yz * edge * 1.4, nl.z)));
@@ -253,10 +258,7 @@ vec4 flakeHit(vec3 ro, vec3 rd) {
   return cubeHit(ro / FLAKE_HALF_EXTENTS, rd / FLAKE_HALF_EXTENTS);
 }
 
-vec3 shadeFlake(int i, vec3 d, vec3 nl) {
-  vec4 rx = stRx(i);
-  vec4 ry = stRy(i);
-  vec4 rz = stRz(i);
+vec3 shadeFlake(vec4 rx, vec4 ry, vec4 rz, vec3 d, vec3 nl) {
   vec3 n = normalize(mat3(rx.xyz, ry.xyz, rz.xyz) * nl);
   return shadeMaterial(leafColour(floor(ry.w / 8.0)), n, d, 1.0);
 }
@@ -326,9 +328,10 @@ vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality, float foot) {
   float hitT = t0;
   bool found = false;
   int steps = 2 + int(floor(4.0 * quality + 0.5));
+  float invSteps = 1.0 / float(steps);
   for (int s = 1; s <= 6; s++) {
     if (s > steps) break;
-    float t = mix(t0, t1, float(s) / float(steps));
+    float t = mix(t0, t1, float(s) * invSteps);
     if (insideEmoji(ro.xy + rd.xy * t, k, foot * 0.5)) {
       hitT = t;
       found = true;
@@ -363,10 +366,7 @@ vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality, float foot) {
   return miss;
 }
 
-vec4 shadeEmoji(int i, vec3 d, vec3 nl, vec3 q, float foot) {
-  vec4 rx = stRx(i);
-  vec4 ry = stRy(i);
-  vec4 rz = stRz(i);
+vec4 shadeEmoji(vec4 rx, vec4 ry, vec4 rz, vec3 d, vec3 nl, vec3 q, float foot) {
   vec3 n = normalize(mat3(rx.xyz, ry.xyz, rz.xyz) * nl);
   if (abs(nl.z) < 0.5) {
     float stepIn = max(0.02, foot * 0.5);
@@ -398,20 +398,25 @@ vec3 backdrop(vec3 d, float pixel, float focal) {
   c += stCol(2) * core * (pow(ahead, 1500.0 * zoom) * 8.0 + pow(ahead, 150.0 * zoom) * 1.0 + pow(ahead, 14.0 * zoom) * 0.15);
   c += stCol(3) * core * pow(ahead, 8.0 * zoom) * 0.04;
   vec2 roundDir = normalize(d.xy + vec2(1e-6, 0.0));
-  float rays = pow(0.5 + 0.5 * rvLiteNoise(roundDir * 5.0 + vec2(phase * 0.05, 0.0)), 6.0);
+  float rBase = 0.5 + 0.5 * rvLiteNoise(roundDir * 5.0 + vec2(phase * 0.05, 0.0));
+  float rBase2 = rBase * rBase;
+  float rays = rBase2 * rBase2 * rBase2;
   c += stCol(4) * core * rays * pow(ahead, 30.0 * zoom) * 1.5;
 
   float a = dot(d.xy, d.xy);
   if (a < 1e-8) {
     return c;
   }
+  float invA = 1.0 / a;
   float b = dot(o.xy, d.xy);
+  float oo = dot(o.xy, o.xy);
+  float b2 = b * b;
 
+  float radius = 4.5;
   for (int wi = 0; wi < 3; wi++) {
     float w = float(wi);
-    float radius = 4.5 * pow(1.8, w);
     float lines = 40.0 + 40.0 * w;
-    float t = (-b + sqrt(max(b * b - a * (dot(o.xy, o.xy) - radius * radius), 0.0))) / a;
+    float t = (-b + sqrt(max(b2 - a * (oo - radius * radius), 0.0))) * invA;
     vec3 p = o + d * t;
     float cell = (rv_atan2(p.y, p.x) / 6.2831853 + 0.5) * lines;
     float idx = floor(cell);
@@ -429,12 +434,13 @@ vec3 backdrop(vec3 d, float pixel, float focal) {
       float fade = exp(-t * 0.015) * smoothstep(1.0, 5.0, t);
       c += stCol(5) * cover * dash * fade * 0.5;
     }
+    radius *= 1.8;
   }
 
   for (int wi = 0; wi < 2; wi++) {
     float w = float(wi);
-    float radius = 2.4 + 2.6 * w;
-    float t = (-b + sqrt(max(b * b - a * (dot(o.xy, o.xy) - radius * radius), 0.0))) / a;
+    float gRadius = 2.4 + 2.6 * w;
+    float t = (-b + sqrt(max(b2 - a * (oo - gRadius * gRadius), 0.0))) * invA;
     vec3 p = o + d * t;
     float around = (rv_atan2(p.y, p.x) / 6.2831853 + 0.5) * 70.0;
     float along = p.z / 1.3;
@@ -442,7 +448,7 @@ vec3 backdrop(vec3 d, float pixel, float focal) {
     vec2 key = cell + vec2(w * 131.0, 0.0);
     if (etHash(key + 0.5) < pGlints) {
       vec2 at = cell + 0.5 + (vec2(etHash(key + 0.6), etHash(key + 0.7)) - 0.5) * 0.6;
-      vec2 off = (vec2(around, along) - at) * vec2(6.2831853 * radius / 70.0, 1.3);
+      vec2 off = (vec2(around, along) - at) * vec2(6.2831853 * gRadius / 70.0, 1.3);
       float foot = t * pixel;
       float sz = 0.035;
       float wide = max(sz, foot);
@@ -454,7 +460,7 @@ vec3 backdrop(vec3 d, float pixel, float focal) {
   }
 
   float radiusHaze = 13.0;
-  float th = (-b + sqrt(max(b * b - a * (dot(o.xy, o.xy) - radiusHaze * radiusHaze), 0.0))) / a;
+  float th = (-b + sqrt(max(b2 - a * (oo - radiusHaze * radiusHaze), 0.0))) * invA;
   vec3 ph = o + d * th;
   float nh = rvLiteFbm(vec2(ph.x * 0.07 + ph.z * 0.015, ph.y * 0.07 - ph.z * 0.01), 3);
   c += stCol(10) * smoothstep(0.1, 0.5, nh) * 0.22 * pClouds * exp(-th * 0.012);
@@ -542,9 +548,10 @@ void main() {
     vec4 pos = stPos(i);
     vec4 ry = stRy(i);
     vec4 rz = stRz(i);
+    float invW = 1.0 / max(pos.w, 1e-4);
     vec3 rel = uHead[1].xyz - pos.xyz;
-    vec3 ro = vec3(dot(rel, rx.xyz), dot(rel, ry.xyz), dot(rel, rz.xyz)) / max(pos.w, 1e-4);
-    vec3 rd = vec3(dot(d, rx.xyz), dot(d, ry.xyz), dot(d, rz.xyz)) / max(pos.w, 1e-4);
+    vec3 ro = vec3(dot(rel, rx.xyz), dot(rel, ry.xyz), dot(rel, rz.xyz)) * invW;
+    vec3 rd = vec3(dot(d, rx.xyz), dot(d, ry.xyz), dot(d, rz.xyz)) * invW;
     vec4 h;
     if (kind == BADGE) {
       h = badgeHit(ro, rd, rx.w - BADGE * 10.0);
@@ -567,16 +574,19 @@ void main() {
     vec4 rx = stRx(i);
     float kind = floor(rx.w / 10.0);
     vec4 pos = stPos(i);
+    vec4 ry = stRy(i);
+    vec4 rz = stRz(i);
+    float invW = 1.0 / max(pos.w, 1e-4);
     vec3 rel = uHead[1].xyz + d * best.x - pos.xyz;
-    vec3 q = vec3(dot(rel, rx.xyz), dot(rel, stRy(i).xyz), dot(rel, stRz(i).xyz)) / max(pos.w, 1e-4);
+    vec3 q = vec3(dot(rel, rx.xyz), dot(rel, ry.xyz), dot(rel, rz.xyz)) * invW;
     float far = smoothstep(55.0, 95.0, best.x);
     if (kind == EMOJI) {
-      vec4 e = shadeEmoji(i, d, best.yzw, q, emojiFoot(stScr(i).w, pixel, pos.w));
+      vec4 e = shadeEmoji(rx, ry, rz, d, best.yzw, q, emojiFoot(stScr(i).w, pixel, pos.w));
       float k = e.a * (1.0 - far);
       emojiCol = e.rgb * k;
       rest = bg * (1.0 - k);
     } else {
-      vec3 c = (kind == BADGE) ? shadeBadge(i, d, best.x, best.yzw, q, pixel) : shadeFlake(i, d, best.yzw);
+      vec3 c = (kind == BADGE) ? shadeBadge(rx, ry, rz, pos.w, d, best.x, best.yzw, q, pixel) : shadeFlake(rx, ry, rz, d, best.yzw);
       rest = mix(c, bg, far);
     }
   }
@@ -585,7 +595,7 @@ void main() {
   for (int j = 0; j < 32; j++) {
     if (j >= count) break;
     int i = stTileItem(csrOff, j);
-    float what = floor(rvReadStateF(904.0 + float(i) * 4.0 + 3.0) / 10.0);
+    float what = floor(stRx(i).w / 10.0);
     if (what == SPARK || what == LIGHT) {
       vec4 sc = stScr(i);
       if (sc.w < depth) {

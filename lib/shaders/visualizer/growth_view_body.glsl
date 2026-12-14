@@ -9,8 +9,11 @@ vec3 haze(vec3 d, vec3 hazeUp, vec3 hazeDown, vec3 glowCol, vec3 sun) {
   float toward = max(dot(d, sun), 0.0);
   float t2 = toward * toward;
   float t4 = t2 * t2;
+  float t8 = t4 * t4;
+  float t16 = t8 * t8;
+  float t40 = (t16 * t16) * t8;
   vec3 base = mix(hazeDown, hazeUp, smoothstep(-0.6, 0.4, d.y));
-  return base + glowCol * (t4 * 0.7 + pow(toward, 40.0) * 0.9);
+  return base + glowCol * (t4 * 0.7 + t40 * 0.9);
 }
 
 struct Surface {
@@ -94,7 +97,11 @@ vec3 shadePlate(vec3 p, vec3 d, Hit h, float lit) {
   float rr = max(length(p.xz), 0.05);
   float toRod = max(dot(n, vec3(-p.x, 0.0, -p.z) / rr), 0.0);
   vec3 rod = rodCol * rvReadParam(22.0) * (0.4 + 1.6 * grRod()) * toRod / (1.0 + 0.2 * rr * rr) * ((p.y < grTop() + 3.0) ? 1.0 : 0.0);
-  float sheen = pow(max(dot(n, normalize(sun - d)), 0.0), 24.0) * 0.08 * lit * s.open;
+  float nh = max(dot(n, normalize(sun - d)), 0.0);
+  float nh2 = nh * nh;
+  float nh4 = nh2 * nh2;
+  float nh8 = nh4 * nh4;
+  float sheen = (nh8 * nh8 * nh8) * 0.08 * lit * s.open;
   return albedo * (keyCol * key + sky + rod) + keyCol * sheen;
 }
 
@@ -207,9 +214,9 @@ void main() {
       continue;
     }
     vec3 at = (cell + vec3(grHash3(cell + 0.3), grHash3(cell + 1.3), grHash3(cell + 2.3))) * 1.6;
-    float miss = length(cross(at - o, d));
+    vec3 cr = cross(at - o, d);
     float sz = 0.012 + 0.02 * grHash3(cell + 3.3);
-    if (miss < sz) {
+    if (dot(cr, cr) < sz * sz) {
       col = mix(col, dustCol, 0.75);
       depth = t;
     }

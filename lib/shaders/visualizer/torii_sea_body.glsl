@@ -32,62 +32,15 @@ const vec3 LANTERN = vec3(1.0, 0.52, 0.2);
 #define stSpirit(h) uHead[5 + (h)]
 #define stBounds(h) uHead[10 + (h)]
 #define stChunk(k) uHead[15 + (k)]
-// Consecutive state floats share their address math and their Float24 decode.
-// Every lane runs exactly the operations rvReadStateF runs on its own, in the
-// same order, so the decoded values are unchanged.
-vec4 tsStateDecode(vec4 t0, vec4 t1, vec4 t2, vec4 t3) {
-  vec4 r = floor(vec4(t0.r, t1.r, t2.r, t3.r) * 255.0 + 0.5);
-  vec4 g = floor(vec4(t0.g, t1.g, t2.g, t3.g) * 255.0 + 0.5);
-  vec4 b = floor(vec4(t0.b, t1.b, t2.b, t3.b) * 255.0 + 0.5);
-  vec4 neg = step(vec4(128.0), r);
-  vec4 expBiased = r - 128.0 * neg;
-  vec4 nz = step(vec4(0.5), expBiased);
-  vec4 mant = (g * 256.0 + b) * (1.0 / 65536.0);
-  return nz * (1.0 - 2.0 * neg) * (1.0 + mant) * exp2(max(expBiased, vec4(1.0)) - 63.0);
-}
 
-vec4 tsStateV4(float idx) {
-  vec4 k = floor(vec4(idx) + vec4(0.0, 1.0, 2.0, 3.0) + 0.001);
-  vec4 r = floor(k / 256.0);
-  vec4 col = k - r * 256.0;
-  vec4 row = 4.0 + r;
-  vec4 ux = (floor(col + 0.001) + 0.5) / 256.0;
-  vec4 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
-  return tsStateDecode(
-    textureLod(uState, vec2(ux.x, uy.x), 0.0),
-    textureLod(uState, vec2(ux.y, uy.y), 0.0),
-    textureLod(uState, vec2(ux.z, uy.z), 0.0),
-    textureLod(uState, vec2(ux.w, uy.w), 0.0));
-}
-
-vec3 tsStateV3(float idx) {
-  vec3 k = floor(vec3(idx) + vec3(0.0, 1.0, 2.0) + 0.001);
-  vec3 r = floor(k / 256.0);
-  vec3 col = k - r * 256.0;
-  vec3 row = 4.0 + r;
-  vec3 ux = (floor(col + 0.001) + 0.5) / 256.0;
-  vec3 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
-  vec4 t0 = textureLod(uState, vec2(ux.x, uy.x), 0.0);
-  vec4 t1 = textureLod(uState, vec2(ux.y, uy.y), 0.0);
-  vec4 t2 = textureLod(uState, vec2(ux.z, uy.z), 0.0);
-  vec3 rr = floor(vec3(t0.r, t1.r, t2.r) * 255.0 + 0.5);
-  vec3 gg = floor(vec3(t0.g, t1.g, t2.g) * 255.0 + 0.5);
-  vec3 bb = floor(vec3(t0.b, t1.b, t2.b) * 255.0 + 0.5);
-  vec3 neg = step(vec3(128.0), rr);
-  vec3 expBiased = rr - 128.0 * neg;
-  vec3 nz = step(vec3(0.5), expBiased);
-  vec3 mant = (gg * 256.0 + bb) * (1.0 / 65536.0);
-  return nz * (1.0 - 2.0 * neg) * (1.0 + mant) * exp2(max(expBiased, vec3(1.0)) - 63.0);
-}
-
-vec4 stRibbon(int idx) { return tsStateV4(260.0 + float(idx) * 4.0); }
-vec4 stRibbonZ(int idx) { return tsStateV4(1060.0 + float(idx) * 4.0); }
-vec3 stRibbonN(int idx) { return tsStateV3(1860.0 + float(idx) * 3.0); }
-vec4 stFlake(int idx) { return tsStateV4(3060.0 + float(idx) * 4.0); }
-vec4 stFlakeN(int idx) { return tsStateV4(3860.0 + float(idx) * 4.0); }
-vec4 stToriiA(int id) { return tsStateV4(4660.0 + float(id) * 4.0); }
-vec4 stToriiB(int id) { return tsStateV4(6196.0 + float(id) * 4.0); }
-vec4 stToriiC(int id) { return tsStateV4(7732.0 + float(id) * 4.0); }
+vec4 stRibbon(int idx) { return rvReadStateV4Aligned(260 + idx * 4); }
+vec4 stRibbonZ(int idx) { return rvReadStateV4Aligned(1060 + idx * 4); }
+vec3 stRibbonN(int idx) { return rvReadStateV3(1860.0 + float(idx) * 3.0); }
+vec4 stFlake(int idx) { return rvReadStateV4Aligned(3060 + idx * 4); }
+vec4 stFlakeN(int idx) { return rvReadStateV4Aligned(3860 + idx * 4); }
+vec4 stToriiA(int id) { return rvReadStateV4Aligned(4660 + id * 4); }
+vec4 stToriiB(int id) { return rvReadStateV4Aligned(6196 + id * 4); }
+vec4 stToriiC(int id) { return rvReadStateV4Aligned(7732 + id * 4); }
 vec2 stTileMeta(int k) { return rvReadStateV2(9268.0 + float(k) * 2.0); }
 int stTileItem(float csrOff, int j) { return int(floor(rvReadStateF(10420.0 + csrOff + float(j)) + 0.5)); }
 
@@ -211,7 +164,8 @@ vec4 strayPlace(float j) {
   float side = (j - 2.0 * i > 0.5) ? 1.0 : -1.0;
   float size = mix(0.6, 1.6, tsHash(vec2(j, 16.6)));
   float z = (i + tsHash(vec2(j, 12.7)) - 0.5) * spacing;
-  float x = pathX(z) + side * (11.0 + 3.2 * size + strayReach * pow(max(tsHash(vec2(j, 12.2)), 0.0), 1.5));
+  float rDist = max(tsHash(vec2(j, 12.2)), 0.0);
+  float x = pathX(z) + side * (11.0 + 3.2 * size + strayReach * (rDist * sqrt(rDist)));
   float cluster = smoothstep(-0.3, 0.3, sin(i * 0.23 + side * 2.1) * sin(i * 0.087 + side * 0.7 + 1.0));
   float here = (tsHash(vec2(j, 15.3)) < strays * mix(0.15, 1.4, cluster)) ? 1.0 : 0.0;
   return vec4(x, z, size, here);
@@ -417,12 +371,17 @@ vec4 taperedPillar(vec3 ro, vec3 rd, float cx, float rb, float rt, float y0, flo
   bool ok = clipPlane(nearT, farT, nn, o, rd, top, top.y * y1)
          && clipPlane(nearT, farT, nn, o, rd, vec3(0.0, -1.0, 0.0), -y0);
   float lean = (rb - rt) / max(y1 - y0, 1e-3);
-  for (int k = 0; k < 6; k++) {
-    float a = float(k) * 1.0471976 + 0.5235988;
-    vec3 side = vec3(cos(a), 0.0, sin(a));
-    vec3 n = normalize(side + vec3(0.0, lean, 0.0));
-    ok = ok && clipPlane(nearT, farT, nn, o, rd, n, dot(n, side * rb + vec3(0.0, y0, 0.0)));
-  }
+  float invN = inversesqrt(1.0 + lean * lean);
+  float ny = lean * invN;
+  float hx = 0.8660254 * invN;
+  float hz = 0.5 * invN;
+  float sideD = (rb + lean * y0) * invN;
+  ok = ok && clipPlane(nearT, farT, nn, o, rd, vec3(hx, ny, hz), sideD)
+          && clipPlane(nearT, farT, nn, o, rd, vec3(0.0, ny, invN), sideD)
+          && clipPlane(nearT, farT, nn, o, rd, vec3(-hx, ny, hz), sideD)
+          && clipPlane(nearT, farT, nn, o, rd, vec3(-hx, ny, -hz), sideD)
+          && clipPlane(nearT, farT, nn, o, rd, vec3(0.0, ny, -invN), sideD)
+          && clipPlane(nearT, farT, nn, o, rd, vec3(hx, ny, -hz), sideD);
   if (!ok || nearT > farT || farT < 0.0 || nearT < 0.0) {
     return vec4(1e9, 0.0, 1.0, 0.0);
   }
@@ -589,7 +548,15 @@ void partHits(vec3 ro, vec3 rd, Gate g, float i, inout vec4 best, inout float pa
   }
 }
 
-bool gateShadowHit(vec3 o, vec3 d, Gate g, float i) {
+Hit gateHit(vec3 o, vec3 d, Gate g, float i, float slot) {
+  Hit h = noHit();
+  vec3 oc = o - vec3(g.x, g.base + 3.0 * g.size, g.z);
+  float rr = 5.0 * g.size;
+  float bb = dot(oc, d);
+  float cc = dot(oc, oc) - rr * rr;
+  if (cc > 0.0 && (bb > 0.0 || bb * bb - cc * dot(d, d) < 0.0)) {
+    return h;
+  }
   float ya = atan(pathDx(g.z)) + g.turn;
   float cya = cos(ya);
   float sya = sin(ya);
@@ -601,35 +568,20 @@ bool gateShadowHit(vec3 o, vec3 d, Gate g, float i) {
   float sla = sin(la);
   ro = vec3(ro.x * cla - ro.y * sla, ro.x * sla + ro.y * cla, ro.z);
   rd = vec3(rd.x * cla - rd.y * sla, rd.x * sla + rd.y * cla, rd.z);
-  float b = g.broken;
-  float side = (tsHash(vec2(i, 31.7)) < 0.5) ? -1.0 : 1.0;
-  float topL = 5.6;
-  float topR = 5.6;
-  if (b > 2.5) {
-    topL = 1.0 + 3.0 * tsHash(vec2(i, 1.1));
-    topR = 1.0 + 3.0 * tsHash(vec2(i, 2.2));
-  } else if (b > 1.5) {
-    float low = 2.8 + 1.6 * tsHash(vec2(i, 7.7));
-    if (side > 0.0) {
-      topR = low;
-    } else {
-      topL = low;
-    }
+  vec4 best = vec4(1e9, 0.0, 1.0, 0.0);
+  float part = -1.0;
+  partHits(ro, rd, g, i, best, part);
+  if (best.x > 1e8) {
+    return h;
   }
-  for (int pk = 0; pk < 2; pk++) {
-    float tp = (pk == 0) ? topL : topR;
-    if (boxHit(ro, rd, vec3((pk == 0) ? -2.0 : 2.0, 0.5 * (tp - 3.0), 0.0), vec3(0.27, 0.5 * (tp + 3.0), 0.27)).x < 1e8) {
-      return true;
-    }
-  }
-  if (b < 1.5) {
-    for (int pk = 0; pk < 2; pk++) {
-      if (boxHit(ro, rd, vec3(0.0, (pk == 0) ? 4.45 : 5.75, 0.0), (pk == 0) ? vec3(2.75, 0.17, 0.11) : vec3(3.3, 0.3, 0.3)).x < 1e8) {
-        return true;
-      }
-    }
-  }
-  return false;
+  vec3 n = best.yzw;
+  n = vec3(n.x * cla + n.y * sla, -n.x * sla + n.y * cla, n.z);
+  n = vec3(n.x * cya + n.z * sya, n.y, -n.x * sya + n.z * cya);
+  h.t = best.x * g.size;
+  h.n = normalize(n);
+  h.part = part;
+  h.slot = slot;
+  return h;
 }
 
 void toriiLanternsSeen(vec3 d, float tmax, float csrOff, int count, inout Hit best) {
@@ -793,12 +745,16 @@ vec3 pillarNear(vec2 xz) {
     float qx = rel.x * cya - rel.y * sya;
     float qz = rel.x * sya + rel.y * cya;
     float shift = g.base * tan(g.lean);
+    float r = 0.38 * g.size;
     for (int ki = 0; ki < 2; ki++) {
       float k = (ki == 0) ? -1.0 : 1.0;
       float px = (2.0 * k) * g.size - shift;
-      float gap = length(vec2(qx - px, qz)) - 0.38 * g.size;
-      if (gap < best.x) {
-        best = vec3(gap, atan(qz, qx - px), i * 2.0 + k + w * 0.33);
+      vec2 dv = vec2(qx - px, qz);
+      float d2 = dot(dv, dv);
+      float lim = best.x + r;
+      if (lim > 0.0 && d2 < lim * lim) {
+        float gap = sqrt(d2) - r;
+        best = vec3(gap, atan(dv.y, dv.x), i * 2.0 + k + w * 0.33);
       }
     }
   }
@@ -1032,6 +988,7 @@ vec3 swellNormal(vec2 xz, float e, float seaGen, float seaAmp) {
 #define LIGHT_SKY_COLOUR (uHead[61].xyz)
 
 vec3 sky(vec3 d) {
+  float quality = rvReadCore(24.0);
   float up = max(d.y, 0.0);
   vec3 c = mix(LIGHT_HORIZON, LIGHT_ZENITH, pow(up, 0.55));
   c = mix(c, LIGHT_HORIZON * 0.8, smoothstep(0.0, -0.05, d.y));
@@ -1046,13 +1003,8 @@ vec3 sky(vec3 d) {
   c += LIGHT_SKY_COLOUR * (smoothstep(0.9993, 0.9997, s) * 6.0 * LIGHT_DISC + s64 * 0.35 + (s3 * s3) * 0.08);
   if (d.y > 0.01) {
     vec2 uv = d.xz / (d.y + 0.08) * 0.7 + vec2(uTimeInfo.z * 0.004, 0.0);
-#ifdef RV_T0
-    float n = rv_fbm(uv * 1.3, 2);
-#elif defined(RV_LITE)
-    float n = rv_fbm(uv * 1.3, 3);
-#else
-    float n = rv_fbm(uv * 1.3, 5);
-#endif
+    int dropOct = int(clamp(floor((1.0 - quality) * 4.0 + 0.5), 0.0, 3.0));
+    float n = rv_fbm(uv * 1.3, 5 - dropOct);
     float cover = smoothstep(0.35 - 0.55 * LIGHT_CLOUDS, 0.6, n + 0.25);
     vec3 lit = mix(LIGHT_HORIZON * 0.9, LIGHT_SKY_COLOUR * 0.35 + LIGHT_HORIZON * 0.5, s3);
     c = mix(c, lit * (0.75 + 0.35 * n), cover * smoothstep(0.01, 0.15, d.y) * min(LIGHT_CLOUDS + 0.3, 1.0));
@@ -1091,11 +1043,12 @@ vec3 spiritColour() {
 
 // ---- Shading & View (view.wgsl) ----
 
-float sunlit(vec3 p, vec3 n, float strength, Gate g, float i) {
+float sunlit(vec3 p, vec3 n, float strength, Gate g, float i, float slot) {
   if (strength <= 0.0 || LIGHT_NIGHT > 0.5 || dot(n, LIGHT_SUN) <= 0.0) {
     return 1.0;
   }
-  return gateShadowHit(p + n * 0.08 + LIGHT_SUN * 0.02, LIGHT_SUN, g, i) ? (1.0 - strength) : 1.0;
+  Hit h = gateHit(p + n * 0.08 + LIGHT_SUN * 0.02, LIGHT_SUN, g, i, slot);
+  return 1.0 - strength * (h.t < 1e8 ? 1.0 : 0.0);
 }
 
 vec3 spiritLight(vec3 p, vec3 n) {
@@ -1165,7 +1118,7 @@ vec3 shadeTorii(vec3 p, vec3 d, float t, Hit h, bool marks) {
     }
   }
   // T0/T1 leave out the gates' shadows on themselves, as a shadow strength of 0 does.
-  float lit = rvLowQuality(rvReadCore(24.0)) ? 1.0 : sunlit(p, n, rvReadParam(65.0), g, i);
+  float lit = rvLowQuality(rvReadCore(24.0)) ? 1.0 : sunlit(p, n, rvReadParam(65.0), g, i, h.slot);
   float ao = mix(0.55, 1.0, sat(0.5 + 0.5 * n.y)) * mix(0.7, 1.0, smoothstep(0.0, 3.0, p.y));
   float sun = max(dot(n, LIGHT_SUN), 0.0) * lit;
   vec3 lamp = vec3(0.0);
@@ -1300,6 +1253,8 @@ vec3 paperLit(vec3 n0, vec3 d, vec3 glow) {
 vec4 drawSpirits(vec2 p, vec3 d, float sceneZ, float pix) {
   float bestZ = sceneZ;
   vec4 best = vec4(0.0);
+  float glowK = rvReadParam(35.0) * mix(1.0, 2.2, LIGHT_NIGHT);
+  vec3 spCol = spiritColour();
   for (int h = 0; h < SPIRITS; h++) {
     float present = stSpirit(h).w;
     if (present < 0.01) {
@@ -1310,7 +1265,8 @@ vec4 drawSpirits(vec2 p, vec3 d, float sceneZ, float pix) {
       continue;
     }
     int bi = h - (h / 3) * 3;
-    float live = mix(1.0, pow(clamp(0.2 + 0.8 * tsBand(bi), 0.2, 2.1), 1.5), rvReadParam(26.0));
+    float bandAmp = clamp(0.2 + 0.8 * tsBand(bi), 0.2, 2.1);
+    float live = mix(1.0, bandAmp * sqrt(bandAmp), rvReadParam(26.0));
 
     // Ribbon chunks (8 chunks * 5 points, capped at j < 39 segments)
     for (int ci = 0; ci < 8; ci++) {
@@ -1321,11 +1277,13 @@ vec4 drawSpirits(vec2 p, vec3 d, float sceneZ, float pix) {
       // Each segment's far point is the next segment's near point, so it is
       // read once and carried over.
       vec4 za = stRibbonZ(h * POINTS + ci * 5);
+      vec2 invZa = (za.z >= 0.5) ? (1.0 / za.xy) : vec2(0.0);
       vec4 ra = stRibbon(h * POINTS + ci * 5);
       for (int jj = 0; jj < 5; jj++) {
         int j = ci * 5 + jj;
         if (j >= POINTS - 1) break;
         vec4 zb = stRibbonZ(h * POINTS + j + 1);
+        vec2 invZb = (zb.z >= 0.5) ? (1.0 / zb.xy) : vec2(0.0);
         vec4 rb = stRibbon(h * POINTS + j + 1);
         vec2 lo = min(min(ra.xy, ra.zw), min(rb.xy, rb.zw)) - pix;
         vec2 hi = max(max(ra.xy, ra.zw), max(rb.xy, rb.zw)) + pix;
@@ -1339,23 +1297,23 @@ vec4 drawSpirits(vec2 p, vec3 d, float sceneZ, float pix) {
           float age;
           if (k == 0) {
             cov = triCover(p, ra.xy, ra.zw, rb.xy, pix);
-            depth = 1.0 / (cov.y / za.x + cov.z / za.y + cov.w / zb.x);
+            depth = 1.0 / (cov.y * invZa.x + cov.z * invZa.y + cov.w * invZb.x);
             age = (cov.y + cov.z) * za.w + cov.w * zb.w;
           } else {
             cov = triCover(p, ra.zw, rb.zw, rb.xy, pix);
-            depth = 1.0 / (cov.y / za.y + cov.z / zb.y + cov.w / zb.x);
+            depth = 1.0 / (cov.y * invZa.y + cov.z * invZb.y + cov.w * invZb.x);
             age = cov.y * za.w + (cov.z + cov.w) * zb.w;
           }
           if (cov.x <= 0.0 || depth >= bestZ || depth < 0.3) {
             continue;
           }
           vec3 n = stRibbonN(2 * (h * POINTS + j) + k);
-          float glowK = rvReadParam(35.0) * mix(1.0, 2.2, LIGHT_NIGHT);
-          vec3 glow = spiritColour() * glowK * (0.35 + 0.65 * pow(max(1.0 - age, 0.0), rvReadParam(34.0) * 3.0)) * (0.7 + 0.3 * live);
+          vec3 glow = spCol * glowK * (0.35 + 0.65 * pow(max(1.0 - age, 0.0), rvReadParam(34.0) * 3.0)) * (0.7 + 0.3 * live);
           best = vec4(paperLit(n, d, glow), cov.x * present * smoothstep(1.5, 3.0, depth));
           bestZ = depth;
         }
         za = zb;
+        invZa = invZb;
         ra = rb;
       }
     }
@@ -1385,8 +1343,7 @@ vec4 drawSpirits(vec2 p, vec3 d, float sceneZ, float pix) {
           continue;
         }
         vec3 n = (dot(fl.xyz, d) > 0.0) ? -fl.xyz : fl.xyz;
-        float glowK = rvReadParam(35.0) * mix(1.0, 2.2, LIGHT_NIGHT);
-        vec3 c = paperLit(n, d, spiritColour() * glowK * 0.3);
+        vec3 c = paperLit(n, d, spCol * glowK * 0.3);
         float sp = max(dot(reflect(d, n), LIGHT_SUN), 0.0);
         float sp2 = sp * sp;
         float sp3 = sp2 * sp;
@@ -1409,9 +1366,9 @@ void main() {
   vec2 uvInit = FlutterFragCoord().xy * invSize;
   vec2 pxP = vec2(uvInit.x - 0.5, 0.5 - uvInit.y) * vec2(uSize.x * invSize.y, 1.0);
 
+  vec3 fwd = normalize(uHead[1].xyz);
   vec3 d;
   {
-    vec3 fwd = normalize(uHead[1].xyz);
     vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
     vec3 up = cross(fwd, right);
     vec2 p2 = rv_rotate(pxP, uHead[0].w) * max(uHead[1].w, 0.05) * 0.8;
@@ -1495,7 +1452,7 @@ void main() {
     col = sky(d);
   }
 
-  float sceneZ = t * dot(d, normalize(uHead[1].xyz));
+  float sceneZ = t * dot(d, fwd);
   vec4 sp = drawSpirits(pxP, d, sceneZ, invH);
   col = mix(col, sp.rgb, sp.a);
   float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;

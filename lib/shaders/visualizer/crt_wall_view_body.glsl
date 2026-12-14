@@ -329,34 +329,6 @@ bool setBoxAt(Column c, Pile pile, float y, float gaps, out vec3 centre, out vec
 
 // ---- Plan readers from uState (crt_wall.rs layout) ----
 
-// Consecutive state floats share their address math and their Float24 decode.
-// Every lane runs exactly the operations rvReadStateF runs on its own, in the
-// same order, so the decoded values are unchanged.
-vec4 rvStateDecode(vec4 t0, vec4 t1, vec4 t2, vec4 t3) {
-  vec4 r = floor(vec4(t0.r, t1.r, t2.r, t3.r) * 255.0 + 0.5);
-  vec4 g = floor(vec4(t0.g, t1.g, t2.g, t3.g) * 255.0 + 0.5);
-  vec4 b = floor(vec4(t0.b, t1.b, t2.b, t3.b) * 255.0 + 0.5);
-  vec4 neg = step(vec4(128.0), r);
-  vec4 expBiased = r - 128.0 * neg;
-  vec4 nz = step(vec4(0.5), expBiased);
-  vec4 mant = (g * 256.0 + b) * (1.0 / 65536.0);
-  return nz * (1.0 - 2.0 * neg) * (1.0 + mant) * exp2(max(expBiased, vec4(1.0)) - 63.0);
-}
-
-vec4 rvStateV4(float idx) {
-  vec4 k = floor(vec4(idx) + vec4(0.0, 1.0, 2.0, 3.0) + 0.001);
-  vec4 r = floor(k / 256.0);
-  vec4 col = k - r * 256.0;
-  vec4 row = 4.0 + r;
-  vec4 ux = (floor(col + 0.001) + 0.5) / 256.0;
-  vec4 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
-  return rvStateDecode(
-    textureLod(uState, vec2(ux.x, uy.x), 0.0),
-    textureLod(uState, vec2(ux.y, uy.y), 0.0),
-    textureLod(uState, vec2(ux.z, uy.z), 0.0),
-    textureLod(uState, vec2(ux.w, uy.w), 0.0));
-}
-
 int planRow(float b, float kb, float lift) {
   vec2 corner = uHead[12].xy;
   float bi = b - corner.x;
@@ -382,7 +354,7 @@ Bay plannedBay(float b, float kb, float lift, out int rowOut) {
       // Boundaries 0..5 and the two packed widest words are two vectors back to
       // back, so they share one call site.
       for (int gk = 0; gk < 2; gk++) {
-        vec4 v4 = rvStateV4(rBase + 2.0 + float(gk) * 4.0);
+        vec4 v4 = rvReadStateV4(rBase + 2.0 + float(gk) * 4.0);
         if (gk == 0) {
           bay.xA = v4;
         } else {
@@ -416,21 +388,21 @@ Pile plannedPile(int row, Column c) {
     return p;
   }
   float pBase = 676.0 + float(row) * PLAN_STRIDE + 10.0 + float(c.j) * PILE_STRIDE;
-  // The pile's two boundary words and its model/plinth tail are three
-  // consecutive vector reads, so they share one call site.
-  for (int gk = 0; gk < 3; gk++) {
-    vec4 v4 = rvStateV4(pBase + float(gk) * 4.0);
+  // The pile's two boundary words are consecutive vec4 reads, followed by its
+  // 3-float model/plinth tail (PILE_STRIDE = 11).
+  for (int gk = 0; gk < 2; gk++) {
+    vec4 v4 = rvReadStateV4(pBase + float(gk) * 4.0);
     if (gk == 0) {
       p.yA = v4;
-    } else if (gk == 1) {
-      p.yB = v4;
     } else {
-      // Models 0..3, then 4..6 with the set count, three bits each, then plinth.
-      vec2 m = floor(v4.xy + 0.5);
-      p.m = m.x + 4096.0 * m.y;
-      p.plinth = v4.z;
+      p.yB = v4;
     }
   }
+  // Models 0..3, then 4..6 with the set count, three bits each, then plinth.
+  vec3 tail = rvReadStateV3(pBase + 8.0);
+  vec2 m = floor(tail.xy + 0.5);
+  p.m = m.x + 4096.0 * m.y;
+  p.plinth = tail.z;
   return p;
 }
 
@@ -495,6 +467,8 @@ TraceHit traceWith(vec3 d0, int steps, float start) {
     return miss;
   }
   float gaps = rvReadParam(15.0);
+  float invDx = 1.0 / d.x;
+  float invDy = 1.0 / d.y;
   for (int k = 0; k < 24; k++) {
     if (k >= steps || t >= tEnd) {
       break;
@@ -522,8 +496,8 @@ TraceHit traceWith(vec3 d0, int steps, float start) {
         return hit;
       }
     }
-    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) / d.x;
-    float ty = ((d.y > 0.0 ? sy1 : sy0) - o.y) / d.y;
+    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) * invDx;
+    float ty = ((d.y > 0.0 ? sy1 : sy0) - o.y) * invDy;
     t = max(min(tx, ty), t + 1e-4);
   }
   TraceHit res;
@@ -566,6 +540,8 @@ bool traceShadow(vec3 o, vec3 d0, int steps, float start) {
     return false;
   }
   float gaps = rvReadParam(15.0);
+  float invDx = 1.0 / d.x;
+  float invDy = 1.0 / d.y;
   for (int k = 0; k < 10; k++) {
     if (k >= steps || t >= tEnd) {
       break;
@@ -585,8 +561,8 @@ bool traceShadow(vec3 o, vec3 d0, int steps, float start) {
     if (setBoxAt(col, pile, pxy.y, gaps, centre, halfSz, sy0, sy1) && boxHits(o, d, centre, halfSz)) {
       return true;
     }
-    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) / d.x;
-    float ty = ((d.y > 0.0 ? sy1 : sy0) - o.y) / d.y;
+    float tx = ((d.x > 0.0 ? col.x1 : col.x0) - o.x) * invDx;
+    float ty = ((d.y > 0.0 ? sy1 : sy0) - o.y) * invDy;
     t = max(min(tx, ty), t + 1e-4);
   }
   return false;
@@ -1186,7 +1162,7 @@ float keylit(vec3 p, vec3 n, int kind, vec4 slot) {
   if (dot(n, KEY_DIR) <= 0.0) return 0.0;
   // T0/T1 leave out the sets' shadows, as a shadow strength of 0 does.
   if (shadowsP <= 0.0 || rvLowQuality(quality)) return 1.0;
-  int steps = (quality > 0.875) ? 10 : ((quality > 0.375) ? 6 : 4);
+  int steps = (quality > 0.375) ? 10 : ((quality > 0.125) ? 6 : 4);
   vec3 o = p + n * 0.003;
   float start = 0.0;
   int left = steps;
@@ -1279,13 +1255,21 @@ vec3 shadeScreen(
   vec3 room = vec3(0.006, 0.007, 0.009) * (0.5 + 0.5 * r.y);
   float toward = max(dot(r, KEY_DIR), 0.0);
   vec3 stKey = uHead[7].xyz;
-  vec3 glare = stKey * pow(toward, 900.0) * 6.0 * key;
+  float tw2 = toward * toward;
+  float tw4 = tw2 * tw2;
+  float tw8 = tw4 * tw4;
+  float tw16 = tw8 * tw8;
+  float tw32 = tw16 * tw16;
+  float tw64 = tw32 * tw32;
+  float tw128 = tw64 * tw64;
+  float tw256 = tw128 * tw128;
+  float tw512 = tw256 * tw256;
+  vec3 glare = stKey * (tw512 * tw256 * tw128 * tw4) * 6.0 * key;
   float fillP = rvReadParam(25.0);
   float glassP = rvReadParam(20.0);
-  float tw2 = toward * toward;
   c += vec3(0.018, 0.021, 0.02) * (stKey * max(dot(gn, KEY_DIR), 0.0) * key + vec3(fillP));
   c += (room + glare) * mix(fres, 1.0, 0.08) * glassP;
-  c += stKey * (tw2 * tw2 * tw2) * 0.25 * (0.25 + fres) * key * glassP;
+  c += stKey * (tw4 * tw2) * 0.25 * (0.25 + fres) * key * glassP;
   float smudge = (!rvLowOnly && quality > 0.625) ? rv_noise(sp * 18.0 + s.id) : 0.0;
   float film = finAge * (0.4 + 0.6 * smoothstep(-0.2, 0.6, smudge));
   c = c * (1.0 - 0.12 * film) + film * 0.02 * (stKey * key + vec3(fillP * 4.0));
@@ -1419,19 +1403,21 @@ vec3 shadeCabinet(
     int hitK = -1;
     vec3 hitKb = vec3(0.0);
     vec2 hitKp = vec2(0.0);
-    float hitKr = 1.0;
+    float hitKp2 = 0.0;
     for (int k = 0; k < 2; k++) {
       vec3 kb = modelKnob(s.model, k);
       vec2 kp = u - kb.xy;
-      float kr = length(kp) / kb.z;
-      if (kr < 1.0) {
+      float kp2 = dot(kp, kp);
+      if (kp2 < kb.z * kb.z) {
         hitK = k;
         hitKb = kb;
         hitKp = kp;
-        hitKr = kr;
+        hitKp2 = kp2;
       }
     }
     if (hitK >= 0) {
+      float hitLen = sqrt(hitKp2);
+      float hitKr = hitLen / hitKb.z;
       if (cwHash(s.id + float(hitK) * 5.9) < wearP * 0.08) {
         bent = vec3(0.0);
         plain = false;
@@ -1442,7 +1428,7 @@ vec3 shadeCabinet(
         open = shaft ? 1.0 : 0.3;
         extra = vec3(0.0);
       } else {
-        vec2 outD = hitKp / max(length(hitKp), 1e-5);
+        vec2 outD = hitKp / max(hitLen, 1e-5);
         float edge = smoothstep(0.78, 1.0, hitKr);
         float a = atan(hitKp.y, hitKp.x);
         float knurl = sin(a * 36.0) * smoothstep(0.84, 0.9, hitKr) * (1.0 - smoothstep(0.0005, 0.002, foot));

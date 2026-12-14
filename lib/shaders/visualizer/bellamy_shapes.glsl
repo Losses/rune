@@ -23,10 +23,11 @@ float bCircle(vec2 p, float r) {
 float bEllipse(vec2 p, vec2 r) {
   vec2 rs = max(r, vec2(0.05));
   vec2 q = p / rs;
-  float lq = length(q);
-  if (lq < 0.0001) return -min(rs.x, rs.y);
-  vec2 grad = p / (rs * rs * lq);
-  return (lq - 1.0) / max(length(grad), 0.05);
+  float lq2 = dot(q, q);
+  if (lq2 < 1e-8) return -min(rs.x, rs.y);
+  float lq = sqrt(lq2);
+  vec2 grad = q / (rs * lq);
+  return (lq - 1.0) * inversesqrt(max(dot(grad, grad), 0.0025));
 }
 
 float bBox(vec2 p, vec2 b) {

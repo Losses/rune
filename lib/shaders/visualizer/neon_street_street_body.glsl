@@ -263,8 +263,8 @@ vec3 nsHeroLight(vec3 p, vec4 stHero) {
   }
   vec3 lp = vec3(nsLampPole(stHero.z) - stHero.z * 0.2, 4.37, stHero.y * UNIT + 2.25);
   vec3 dl = lp - p;
-  float d2 = dot(dl, dl) + 0.5;
-  return vec3(1.0, 0.85, 0.62) * 2.5 * max(lp.y - p.y, 0.3) / (d2 * sqrt(d2));
+  float inv = inversesqrt(dot(dl, dl) + 0.5);
+  return vec3(1.0, 0.85, 0.62) * (2.5 * max(lp.y - p.y, 0.3) * inv * inv * inv);
 }
 
 vec3 nsStreetLight(vec3 p, bool shops, float stRow0, float stDistrict, float stDark, vec4 stHero, float quality) {
@@ -280,15 +280,15 @@ vec3 nsStreetLight(vec3 p, bool shops, float stRow0, float stDistrict, float stD
       vec3 sp = vec3(s * (wall - 0.1), 1.2, n * UNIT + 0.5 * UNIT);
       vec3 ds = sp - p;
       if (shops) {
-        float ds2 = dot(ds, ds) + 1.0;
-        e += nsShopLight(n, s, stDistrict) * 1.1 * sp.y / (ds2 * sqrt(ds2));
+        float inv = inversesqrt(dot(ds, ds) + 1.0);
+        e += nsShopLight(n, s, stDistrict) * (1.1 * sp.y * inv * inv * inv);
       }
       vec4 sg = nsSignAt(n, s, stRow0, stHero);
       if (sg.y > 0.0) {
         vec3 lp = vec3(s * (wall - 0.12 - 0.5 * sg.y), 0.5 * (sg.z + sg.w), sg.x);
         vec3 dl = lp - p;
-        float dl2 = dot(dl, dl) + 0.5;
-        e += nsSignLight(n, s, stDistrict, stDark) * (sg.w - sg.z) * 0.6 * lp.y / (dl2 * sqrt(dl2));
+        float inv = inversesqrt(dot(dl, dl) + 0.5);
+        e += nsSignLight(n, s, stDistrict, stDark) * ((sg.w - sg.z) * 0.6 * lp.y * inv * inv * inv);
       }
     }
   }
@@ -398,18 +398,13 @@ vec3 nsLettered(vec2 id, vec3 bg, float w, float face, bool vertical, float x, f
   float len = stWordLen(w);
   float ink;
   float shadow = 0.0;
-#ifndef RV_T0
   float off = (style > 2.5) ? 0.07 : 0.0;
-#endif
   // The word, then its drop shadow, through one nsWord call site.
   float cell = vertical ? min(width - 2.0 * m, (height - 2.0 * m) / len) : min(height - 2.0 * m, (width - 2.0 * m) / len);
   float x0 = vertical ? 0.5 * (width - cell) : m;
   float y0 = vertical ? m : 0.5 * (height - cell);
   float span = vertical ? (height - 2.0 * m) : (width - 2.0 * m);
   ink = 0.0;
-#ifdef RV_T0
-  ink = nsWordLen(face, w, len, vertical ? (y - y0) : (x - x0), vertical ? (x - x0) : (y - y0), span, cell, vertical, aa, 0.0);
-#else
   for (int pass = 0; pass < 2; pass++) {
     if (pass == 1 && !(off > 0.0)) {
       break;
@@ -424,7 +419,6 @@ vec3 nsLettered(vec2 id, vec3 bg, float w, float face, bool vertical, float x, f
       shadow = v;
     }
   }
-#endif
   float edge = min(min(x, width - x), min(y, height - y));
   float line = (frameMode > 0.5) ? smoothstep(0.018 + aa, 0.0, abs(edge - rim - bulbs - 0.035)) : 0.0;
   vec3 white = vec3(1.6, 1.55, 1.45);
@@ -1288,15 +1282,19 @@ float nsWires(vec3 o, vec3 d, float tmax, float pix) {
     if (t <= 0.0 || t > tmax) continue;
     float footprint = t * len * pix;
     float r = 0.015;
-    float dist = length(p.xy - vec2(x0, y));
-    if (dist >= r + footprint || nsLanternBlock(floor(p.z / UNIT))) continue;
-    cover = max(cover, smoothstep(r + footprint, 0.0, dist) * min(2.0 * r / (r + footprint), 1.0));
+    float limit = r + footprint;
+    vec2 dp = p.xy - vec2(x0, y);
+    float dist2 = dot(dp, dp);
+    if (dist2 >= limit * limit || nsLanternBlock(floor(p.z / UNIT))) continue;
+    float dist = sqrt(dist2);
+    cover = max(cover, smoothstep(limit, 0.0, dist) * min(2.0 * r / limit, 1.0));
   }
   return cover;
 }
 
 vec4 nsStrings(vec3 o, vec3 d, float tmax, float pix, float stSway) {
   if (d.z < 1e-3) return vec4(0.0);
+  float invDz = 1.0 / d.z;
   float len = length(d);
   // Every string's wire runs between 4.65 and 6.1 (nsStringY over the
   // street). A ray that stays further from that band than the widest reach
@@ -1306,10 +1304,10 @@ vec4 nsStrings(vec3 o, vec3 d, float tmax, float pix, float stSway) {
   float highest = max(o.y, o.y + d.y * tmax);
   if (4.65 - highest > widest || lowest - 6.1 > widest) return vec4(0.0);
   float m0 = floor((o.z - 2.1) / (2.0 * UNIT));
-  if ((nsStringZ(m0 + 1.0) - o.z) / d.z > tmax) return vec4(0.0);
+  if ((nsStringZ(m0 + 1.0) - o.z) * invDz > tmax) return vec4(0.0);
   for (int ii = 0; ii < 12; ii++) {
     float m = m0 + float(ii);
-    float t = (nsStringZ(m) - o.z) / d.z;
+    float t = (nsStringZ(m) - o.z) * invDz;
     if (t > tmax) break;
     if (t <= 0.0) continue;
     vec3 p = o + d * t;
@@ -1323,9 +1321,12 @@ vec4 nsStrings(vec3 o, vec3 d, float tmax, float pix, float stSway) {
     float wire = smoothstep(0.012 + footprint, 0.0, abs(p.y - wireY)) * min(0.012 / (0.012 + footprint), 1.0) * 2.0;
     float k = floor(p.x / 0.72 + 0.5);
     float a = stSway * mix(0.7, 1.15, nsH21(vec2(m, k) + 6.1));
+    float sa = sin(a);
+    float ca = cos(a);
     vec2 top = vec2(k * 0.72, nsStringY(m, k * 0.72));
-    vec2 c = top + vec2(sin(a), -cos(a)) * 0.24;
-    vec2 q = vec2(cos(a) * (p.x - c.x) + sin(a) * (p.y - c.y), -sin(a) * (p.x - c.x) + cos(a) * (p.y - c.y)) / vec2(0.15, 0.21);
+    vec2 c = top + vec2(sa, -ca) * 0.24;
+    vec2 dp = p.xy - c;
+    vec2 q = vec2(ca * dp.x + sa * dp.y, -sa * dp.x + ca * dp.y) / vec2(0.15, 0.21);
     float r = length(q);
     float aa = footprint / 0.15;
     float lantern = smoothstep(1.0 + aa, 1.0 - aa, r) * step(abs(k * 0.72), HALF - 0.4);
@@ -1363,9 +1364,11 @@ vec4 nsPaving(vec3 p, float n, float aa) {
   }
   if (nsH21(vec2(n, 3.3)) < 0.4) {
     vec2 c = vec2((nsH21(vec2(n, 4.4)) - 0.5) * 2.4, n * UNIT + 1.0 + 2.5 * nsH21(vec2(n, 5.5)));
-    float r = length(p.xz - c);
-    if (r < 0.33) {
-      vec2 q = (p.xz - c) / 0.05;
+    vec2 dc = p.xz - c;
+    float r2 = dot(dc, dc);
+    if (r2 < 0.33 * 0.33) {
+      float r = sqrt(r2);
+      vec2 q = dc / 0.05;
       float grip = step(0.5, fract(q.x + 0.5 * floor(q.y))) * rv_band(r, 0.0, 0.25, aa);
       float ring = rv_band(r, 0.26, 0.3, aa);
       vec3 iron = vec3(0.1, 0.095, 0.09) * (1.0 + 0.6 * grip * (1.0 - far)) + vec3(0.08) * ring;
@@ -1460,13 +1463,8 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stDi
   float zMin = min(z0, z1);
   float zMax = max(z0, z1);
   float first = floor(zMin / UNIT);
-#ifdef RV_T0
-  float last = min(floor(zMax / UNIT), first + 5.0);
-  for (int nni = 0; nni < 6; nni++) {
-#else
   float last = min(floor(zMax / UNIT), first + 11.0);
   for (int nni = 0; nni < 12; nni++) {
-#endif
     float nn = first + float(nni);
     if (nn > last) break;
     if (nsCrossing(nn)) continue;
@@ -1492,11 +1490,7 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stDi
     e += row * fade;
   }
   float m0 = floor((zMin - 2.1) / (2.0 * UNIT));
-#ifdef RV_T0
-  for (int mi = 0; mi < 4; mi++) {
-#else
   for (int mi = 0; mi < 7; mi++) {
-#endif
     float m = m0 + float(mi);
     float sz = nsStringZ(m);
     if (sz >= zMax + UNIT) break;
@@ -1539,11 +1533,7 @@ void nsGround(vec3 p, float aa, vec4 stHero, out vec3 albedoOut, out vec3 infoOu
   float puddlesP = rvReadParam(35.0);
   float puddle = 0.0;
   if (puddlesP > 0.0) {
-#ifdef RV_T0
-    puddle = smoothstep(0.08, 0.2, rv_fbm(p.xz * 0.3 + vec2(3.1, 7.7), 2) + puddlesP * 0.25 - 0.2);
-#else
     puddle = smoothstep(0.08, 0.2, rv_fbm(p.xz * 0.3 + vec2(3.1, 7.7), 4) + puddlesP * 0.25 - 0.2);
-#endif
     tilt = mix(tilt, vec2(rv_noise(p.xz * 6.0 + uTimeInfo.z * 0.7), rv_noise(p.zx * 6.0 - uTimeInfo.z * 0.6)) * 0.008, puddle);
   }
   albedo *= 1.0 - 0.6 * puddle;

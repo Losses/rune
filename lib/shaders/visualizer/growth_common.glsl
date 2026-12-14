@@ -138,17 +138,17 @@ float grTableGirth(int slot, float y) {
 // Square k (0..4) of layer y: from the table when the layer is in it, else
 // worked out as the table would have it. Squares are read one at a time where
 // they are tested, so a step of the trace never holds all five.
-vec4 grTableSquare(int slot, float y, float k, float rMax) {
+vec4 grTableSquare(int slot, float y, int k, float rMax) {
 #ifdef RV_LITE
   if (slot < 0) {
     return vec4(0.0);
   }
-  return rvReadStateV4(328.0 + float(slot) * 24.0 + 4.0 + 4.0 * k);
+  return rvReadStateV4Aligned(328 + slot * 24 + 4 + k * 4);
 #else
   if (slot < 0) {
-    return grSquareFn(y, k, rMax);
+    return grSquareFn(y, float(k), rMax);
   }
-  return rvReadStateV4(328.0 + float(slot) * 24.0 + 4.0 + 4.0 * k);
+  return rvReadStateV4Aligned(328 + slot * 24 + 4 + k * 4);
 #endif
 }
 
@@ -188,7 +188,7 @@ Plate grPlateAtRest(vec3 c, int slot, float rMax) {
   float slab = -1.0;
   vec4 sq = vec4(0.0);
   for (int k = 0; k < 5; k++) {
-    vec4 square = grTableSquare(slot, c.y, float(k), rMax);
+    vec4 square = grTableSquare(slot, c.y, k, rMax);
     if (grInSquare(c.xz, square)) {
       slab = float(k);
       sq = square;
@@ -269,21 +269,11 @@ PlateBox grPlateBox(vec3 c, int slot, float rMax) {
   // The first of the layer's squares that holds the cell.
   float slab = -1.0;
   if (slot >= 0) {
-    float rowBase = 328.0 + float(slot) * 24.0 + 4.0;
+    int rowBase = 328 + slot * 24 + 4;
     for (int k = 0; k < 5; k++) {
-      float b = rowBase + 4.0 * float(k);
-      if (rvReadStateF(b + 3.0) > 0.5) {
-        float sx = c.x - rvReadStateF(b);
-        if (sx >= 0.0) {
-          float sz = rvReadStateF(b + 2.0);
-          if (sx < sz) {
-            float sy = c.z - rvReadStateF(b + 1.0);
-            if (sy >= 0.0 && sy < sz) {
-              slab = float(k);
-              break;
-            }
-          }
-        }
+      if (grInSquare(c.xz, rvReadStateV4Aligned(rowBase + k * 4))) {
+        slab = float(k);
+        break;
       }
     }
   }

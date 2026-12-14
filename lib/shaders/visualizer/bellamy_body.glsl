@@ -16,7 +16,7 @@ uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
-uniform sampler2D uState;
+#define RV_NO_STATE 1
 #include "state_helpers.glsl"
 
 #include "bellamy_blocks.glsl"
@@ -28,6 +28,7 @@ const vec3 SKY_BOT = vec3(0.99, 0.94, 0.85);
 const vec3 GRASS_TOP = vec3(0.95, 0.62, 0.36);
 const vec3 GRASS_BOT = vec3(0.89, 0.47, 0.31);
 const vec3 WOOL_WHITE = vec3(1.0, 250.0 / 255.0, 235.0 / 255.0);
+const vec3 BALL_LIGHT = vec3(-0.45112924, -0.55138018, 0.70175659);
 
 // Input indices (scene.toml).
 const float IN_ENERGY = 1.0;
@@ -445,11 +446,14 @@ void main() {
   }
 
   // ---- The turning colour balls of six colours ----
+  float ballLim = min(16.0, 14.0 + aa);
+  float ballLim2 = ballLim * ballLim;
   for (int i = 0; i < 2; i++) {
     vec4 ball = uHead[BLK_BALLS + i];
     vec2 q = P - ball.yz;
-    if (ball.x > 0.5 && dot(q, q) < 256.0) {
-      float r = length(q);
+    float q2 = dot(q, q);
+    if (ball.x > 0.5 && q2 < ballLim2) {
+      float r = sqrt(q2);
       float dBall = r - 14.0;
       if (dBall < aa) {
         float ang = rv_atan2(q.y, q.x) - ball.w * TAU;
@@ -462,7 +466,7 @@ void main() {
 
         vec2 uv = q / 14.0;
         float z = sqrt(max(0.0, 1.0 - dot(uv, uv)));
-        float diff = dot(vec3(uv, z), normalize(vec3(-0.45, -0.55, 0.70)));
+        float diff = dot(vec3(uv, z), BALL_LIGHT);
         float hi = smoothstep(0.55, 0.92, diff);
         float sh = smoothstep(0.25, -0.35, diff);
         c = mix(c, min(c * 1.18 + vec3(0.08), vec3(1.0)), hi * 0.65);

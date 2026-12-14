@@ -7,11 +7,12 @@
 // while the uniform arrays and their macros keep the same layout.
 //
 // Per-frame data and the leading scene state floats arrive as uniform arrays:
-// a uniform read is one load, while a state texel costs a texture fetch plus a
-// Float24 decode. SkSL accepts an array subscript only when it is a literal, a
-// loop index, or arithmetic of the two, so these reads are macros and must be
-// called that way; impellerc rejects anything else at build time. State that is
-// found through data (tile lists, ids, plan rows) comes from `uState`.
+// a uniform read is one load, while a state texel costs a texture fetch from
+// the `GL_RGBA32F` `uState` texture (4 native floats per texel). SkSL accepts
+// an array subscript only when it is a literal, a loop index, or arithmetic of
+// the two, so these reads are macros and must be called that way; impellerc
+// rejects anything else at build time. State that is found through data (tile
+// lists, ids, plan rows) comes from `uState`.
 
 // Params 0..127, inputs 128..159, shot 160..175, look 176..183, post 184..207,
 // core scalars 208..239 (`kSceneFrameFloats` in scene_uniforms.dart).
@@ -46,40 +47,67 @@ const bool rvLowOnly = false;
 #define rvHeadV3(i) vec3(rvHeadF(i), rvHeadF((i) + 1), rvHeadF((i) + 2))
 
 #ifndef RV_NO_STATE
-float rvReadTexelFn(float col, float row) {
-  vec2 uv = vec2(
-    (floor(col + 0.001) + 0.5) / 256.0,
-    (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0)
-  );
-  return rvUnpackFloat24(textureLod(uState, uv, 0.0));
+vec4 rvFetchStateTexel(int t) {
+  return texelFetch(uState, ivec2(t & 63, 1 + (t >> 6)), 0);
+}
+
+float rvReadRow0F(int col) {
+  vec4 v = texelFetch(uState, ivec2(col >> 2, 0), 0);
+  return v[col & 3];
 }
 
 float rvReadStateF(float idx) {
-  float k = floor(idx + 0.001);
-  float r = floor(k / 256.0);
-  return rvReadTexelFn(k - r * 256.0, 4.0 + r);
+  int k = int(floor(idx + 0.001));
+  return rvFetchStateTexel(k >> 2)[k & 3];
 }
 
 vec2 rvReadStateV2(float idx) {
-  return vec2(rvReadStateF(idx), rvReadStateF(idx + 1.0));
+  int k = int(floor(idx + 0.001));
+  int t = k >> 2;
+  int c = k & 3;
+  vec4 a = rvFetchStateTexel(t);
+  if (c == 0) return a.xy;
+  if (c == 1) return a.yz;
+  if (c == 2) return a.zw;
+  return vec2(a.w, rvFetchStateTexel(t + 1).x);
 }
 
 vec3 rvReadStateV3(float idx) {
-  return vec3(rvReadStateF(idx), rvReadStateF(idx + 1.0), rvReadStateF(idx + 2.0));
+  int k = int(floor(idx + 0.001));
+  int t = k >> 2;
+  int c = k & 3;
+  vec4 a = rvFetchStateTexel(t);
+  if (c == 0) return a.xyz;
+  if (c == 1) return a.yzw;
+  vec4 b = rvFetchStateTexel(t + 1);
+  return (c == 2) ? vec3(a.zw, b.x) : vec3(a.w, b.xy);
 }
 
 vec4 rvReadStateV4(float idx) {
-  return vec4(
-    rvReadStateF(idx),
-    rvReadStateF(idx + 1.0),
-    rvReadStateF(idx + 2.0),
-    rvReadStateF(idx + 3.0)
-  );
+  int k = int(floor(idx + 0.001));
+  int t = k >> 2;
+  int c = k & 3;
+  vec4 a = rvFetchStateTexel(t);
+  if (c == 0) return a;
+  vec4 b = rvFetchStateTexel(t + 1);
+  if (c == 1) return vec4(a.yzw, b.x);
+  if (c == 2) return vec4(a.zw, b.xy);
+  return vec4(a.w, b.xyz);
 }
 
-float rvReadMusic(float idx) { return rvReadTexelFn(128.0 + clamp(idx, 0.0, 63.0), 0.0); }
-float rvReadSpectrum(float u) { return max(rvReadTexelFn(clamp(floor(sat(u) * 63.0 + 0.5), 0.0, 63.0), 0.0), 0.0); }
-float rvReadWaveform(float u) { return rvReadTexelFn(64.0 + clamp(floor(sat(u) * 63.0 + 0.5), 0.0, 63.0), 0.0); }
+vec4 rvReadStateV4Aligned(int idx) {
+  return rvFetchStateTexel(idx >> 2);
+}
+
+float rvReadMusic(float idx) {
+  return rvReadRow0F(128 + clamp(int(floor(idx + 0.001)), 0, 63));
+}
+float rvReadSpectrum(float u) {
+  return max(rvReadRow0F(clamp(int(floor(sat(u) * 63.0 + 0.5)), 0, 63)), 0.0);
+}
+float rvReadWaveform(float u) {
+  return rvReadRow0F(64 + clamp(int(floor(sat(u) * 63.0 + 0.5)), 0, 63));
+}
 #endif
 
 // T0/T1 (uTierInfo.x < 1.5): apply AgX tone-mapping, vignette, and IGN

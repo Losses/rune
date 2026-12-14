@@ -16,10 +16,13 @@ uniform sampler2D uState;
 #include "state_helpers.glsl"
 
 const vec3 LIGHT = vec3(-0.45, 0.8, -0.4);
+const vec3 LIGHT_DIR = vec3(-0.44943855, 0.79900187, -0.39950094);
 const float WIRE_R = 0.03;
 const float EYE_R = 0.082;
 const float BROW_R = 0.012;
 const float GLANCE = 0.7;
+const float COS_GLANCE = 0.76484219;
+const float SIN_GLANCE = 0.64421769;
 const float CELL = 1.3;
 const float FIRST_ROW = 2.0;
 
@@ -50,11 +53,8 @@ vec4 stateBound(int g) {
   if (g == 7) return uHead[10];
   return uHead[11];
 }
-vec4 statePt(int g, int i) { return rvReadStateV4(48.0 + float(g * 32 + i) * 4.0); }
-vec3 pointAt(int g, int i) {
-  float base = 48.0 + float(g * 32 + i) * 4.0;
-  return vec3(rvReadStateF(base), rvReadStateF(base + 1.0), rvReadStateF(base + 2.0));
-}
+vec4 statePt(int g, int i) { return rvReadStateV4Aligned(48 + (g * 32 + i) * 4); }
+vec3 pointAt(int g, int i) { return statePt(g, i).xyz; }
 
 float paperHash(vec2 p) {
   vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
@@ -261,10 +261,16 @@ vec3 reflectedSky(vec3 r) {
 }
 
 vec3 chrome(vec3 n, vec3 d, vec3 metalRgb) {
-  vec3 l = normalize(LIGHT);
+  vec3 l = LIGHT_DIR;
   vec3 r = reflect(d, n);
   float diffuse = max(dot(n, l), 0.0);
-  float spec = pow(max(dot(r, l), 1e-6), 50.0);
+  float sp = max(dot(r, l), 1e-6);
+  float sp2 = sp * sp;
+  float sp4 = sp2 * sp2;
+  float sp8 = sp4 * sp4;
+  float sp16 = sp8 * sp8;
+  float sp32 = sp16 * sp16;
+  float spec = sp32 * sp16 * sp2;
   return metalRgb * (0.12 + 0.6 * diffuse) + reflectedSky(r) * 0.35 + vec3(1.6) * spec;
 }
 
@@ -336,21 +342,28 @@ vec3 shadeEye(vec3 n, vec3 d, Hit h, vec3 cam, vec3 metalRgb, float songTime) {
   vec3 toCam = safeNormalize(cam - centre);
   float towards = dot(fwd, toCam);
   vec3 f = toCam;
-  if (towards < cos(GLANCE)) {
+  if (towards < COS_GLANCE) {
     vec3 across = safeNormalize(toCam - fwd * towards + headUp * 1e-3);
-    f = fwd * cos(GLANCE) + across * sin(GLANCE);
+    f = fwd * COS_GLANCE + across * SIN_GLANCE;
   }
   vec3 right = safeNormalize(cross(f, headUp));
   vec3 up = cross(right, f);
   float front = dot(n, f);
   vec2 ink = faceInk(face, h.eye, vec2(dot(n, right), dot(n, up)) / 0.8, look, songTime) * step(0.0, front);
-  vec3 l = normalize(LIGHT);
+  vec3 l = LIGHT_DIR;
   vec3 r = reflect(d, n);
   float diffuse = max(dot(n, l), 0.0);
   vec3 c = vec3(0.92, 0.92, 0.9) * (0.25 + 0.75 * diffuse);
   c = mix(c, chrome(n, d, metalRgb) * 0.6, ink.y);
   c = mix(c, vec3(0.01), ink.x);
-  return c + vec3(1.2) * pow(max(dot(r, l), 1e-6), 80.0);
+  float sp = max(dot(r, l), 1e-6);
+  float sp2 = sp * sp;
+  float sp4 = sp2 * sp2;
+  float sp8 = sp4 * sp4;
+  float sp16 = sp8 * sp8;
+  float sp32 = sp16 * sp16;
+  float sp64 = sp32 * sp32;
+  return c + vec3(1.2) * (sp64 * sp16);
 }
 
 bool onPaper(vec2 p, vec2 at, vec2 halfSz, float turn) {
@@ -385,7 +398,8 @@ float shadowEdge(vec2 p, vec3 a, vec3 b, float r) {
 float shadeBy(vec2 pf, int g, vec3 at, float quality) {
   vec4 bound = stateBound(g);
   float reach = bound.w + EYE_R + 1.5 * penumbra(bound.y + bound.w);
-  if (length(pf - castDown(bound.xyz + at)) > reach) {
+  vec2 delta = pf - castDown(bound.xyz + at);
+  if (dot(delta, delta) > reach * reach) {
     return 0.0;
   }
   float near = 1e9;
@@ -450,7 +464,7 @@ vec3 shadeFloor(
   float waveParam,
   float quality
 ) {
-  vec3 l = normalize(LIGHT);
+  vec3 l = LIGHT_DIR;
   vec2 c = floor(p.xz / CELL);
   float lit = max(l.y, 0.0);
   vec3 albedo = vec3(0.03, 0.032, 0.045);
@@ -531,7 +545,12 @@ void main() {
     } else if (h.kind == 2) {
       c = shadeEye(h.n, rd, h, cam, metalRgb, songTime);
     } else if (h.kind == 3) {
-      c = vec3(0.02) + vec3(0.3) * pow(max(dot(reflect(rd, h.n), normalize(LIGHT)), 1e-6), 30.0);
+      float sp = max(dot(reflect(rd, h.n), LIGHT_DIR), 1e-6);
+      float sp2 = sp * sp;
+      float sp4 = sp2 * sp2;
+      float sp8 = sp4 * sp4;
+      float sp16 = sp8 * sp8;
+      c = vec3(0.02) + vec3(0.3) * (sp16 * sp8 * sp4 * sp2);
     } else {
       c = shadeFloor(hitPos, h.t, bgRgb, paperCol, shadowParam, fadeParam, chorusParam, waveParam, quality);
     }

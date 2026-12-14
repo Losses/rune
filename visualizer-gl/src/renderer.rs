@@ -131,7 +131,7 @@ impl<'a> GlStateGuard<'a> {
             bound_samplers[unit] = NonZeroU32::new(sampler_id).map(NativeSampler);
 
             // Clear any Skia sampler object so texture-local filters (such as
-            // GL_NEAREST on Float24 uState) are never overridden.
+            // GL_NEAREST on RGBA32F uState) are never overridden.
             unsafe { gl.bind_sampler(unit as u32, None) };
         }
         // Keep GL_TEXTURE0 active so untargeted texture uploads can never
@@ -313,10 +313,7 @@ impl StateTexture {
         let texture = unsafe { gl.create_texture() }
             .map_err(|e| anyhow::anyhow!("glCreateTexture (uState) failed: {e}"))?;
         let initial_height = 32_u32;
-        let mut init_bytes = vec![0_u8; STATE_TEXTURE_WIDTH * initial_height as usize * 4];
-        for px in init_bytes.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
+        let init_bytes = vec![0_u8; STATE_TEXTURE_WIDTH * initial_height as usize * 16];
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             gl.tex_parameter_i32(
@@ -339,15 +336,17 @@ impl StateTexture {
                 glow::TEXTURE_WRAP_T,
                 glow::CLAMP_TO_EDGE as i32,
             );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                glow::RGBA32F as i32,
                 STATE_TEXTURE_WIDTH as i32,
                 initial_height as i32,
                 0,
                 glow::RGBA,
-                glow::UNSIGNED_BYTE,
+                glow::FLOAT,
                 PixelUnpackData::Slice(Some(&init_bytes)),
             );
         }
@@ -363,10 +362,10 @@ impl StateTexture {
         &mut self,
         gl: &glow::Context,
         generation: u64,
-        bytes: &[u8],
-        height: u32,
-        used_rows: u32,
+        packed: &PackedFrameData,
     ) {
+        let height = packed.state_height as u32;
+        let used_rows = packed.used_rows as u32;
         if generation != 0 && generation == self.last_generation && height == self.height {
             return;
         }
@@ -374,15 +373,16 @@ impl StateTexture {
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             if height != self.height {
+                let bytes = packed.state_bytes_for_rows(height as usize);
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
-                    glow::RGBA8 as i32,
+                    glow::RGBA32F as i32,
                     STATE_TEXTURE_WIDTH as i32,
                     height as i32,
                     0,
                     glow::RGBA,
-                    glow::UNSIGNED_BYTE,
+                    glow::FLOAT,
                     PixelUnpackData::Slice(Some(bytes)),
                 );
                 self.height = height;
@@ -391,7 +391,7 @@ impl StateTexture {
                 // Upload only the populated rows (and any previously populated
                 // rows that shrank so stale state texels are overwritten with zero).
                 let upload_rows = clamped_used_rows.max(self.last_uploaded_rows).min(height);
-                let upload_len = STATE_TEXTURE_WIDTH * upload_rows as usize * 4;
+                let bytes = packed.state_bytes_for_rows(upload_rows as usize);
                 gl.tex_sub_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -400,8 +400,8 @@ impl StateTexture {
                     STATE_TEXTURE_WIDTH as i32,
                     upload_rows as i32,
                     glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    PixelUnpackData::Slice(Some(&bytes[..upload_len])),
+                    glow::FLOAT,
+                    PixelUnpackData::Slice(Some(bytes)),
                 );
                 self.last_uploaded_rows = clamped_used_rows;
             }
@@ -1632,16 +1632,10 @@ impl GlVisualizerRenderer {
 
         let state_height = {
             let state_height = self.packed_scratch.state_height as u32;
-            let used_rows = self.packed_scratch.used_rows as u32;
             let res = self.gl_res.as_mut().expect("gl_res");
             unsafe {
-                res.state_tex.upload_if_changed(
-                    gl,
-                    generation,
-                    &self.packed_scratch.state_bytes,
-                    state_height,
-                    used_rows,
-                );
+                res.state_tex
+                    .upload_if_changed(gl, generation, &self.packed_scratch);
                 res.covers.sync_if_changed(gl);
             }
             state_height

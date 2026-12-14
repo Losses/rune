@@ -2,7 +2,7 @@
 //! - Pass 1 (`scope_buf`, 0.30x, persistent ping-pong on T1-T3, no trail on T0):
 //!   `crt_wall_scope.frag`
 //! - Pass 2 (`out`): `crt_wall_view_t0.frag` (0.75x on T0),
-//!   `crt_wall_view_lite.frag` (1.0x on T1), or `crt_wall_view.frag` (0.75x on T2, 1.0x on T3)
+//!   `crt_wall_view_lite.frag` (1.0x on T1), or `crt_wall_view.frag` (1.0x on T2/T3)
 //! - Followed by tier-aware bloom + composite (or SDR bypass on T0/T1).
 
 use anyhow::Result;
@@ -18,8 +18,7 @@ pub(crate) fn view_shader_and_scale(tier: DeviceTier) -> (&'static str, f32) {
     match tier {
         DeviceTier::T0 => ("crt_wall_view_t0.frag", 0.75),
         DeviceTier::T1 => ("crt_wall_view_lite.frag", 1.0),
-        DeviceTier::T2 => ("crt_wall_view.frag", 0.75),
-        DeviceTier::T3 => ("crt_wall_view.frag", 1.0),
+        DeviceTier::T2 | DeviceTier::T3 => ("crt_wall_view.frag", 1.0),
     }
 }
 
@@ -93,7 +92,7 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_scope, "uPrevScopeBuf", 1, scope_prev_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        // Pass 2: crt_wall_view(_t0|_lite).frag -> out (0.75x on T0/T2, 1.0x on T1/T3)
+        // Pass 2: crt_wall_view(_t0|_lite).frag -> out (0.75x on T0, 1.0x on T1-T3)
         ops.bind_framebuffer(Some(out_fbo));
         ops.invalidate_current_fbo(1);
         ops.viewport(out_w, out_h);

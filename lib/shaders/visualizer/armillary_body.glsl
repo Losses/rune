@@ -40,12 +40,12 @@ const float LIT_DOTS = 7.0;
 #define stPalette(i) uHead[27 + (i)].xyz
 #define stRingTint(i) uHead[35 + (i)].xyz
 #define stHit(j) uHead[40 + (j)]
-vec4 stShapePos(int i) { return rvReadStateV4(544.0 + float(i) * 4.0); }
-vec4 stShapeN(int i) { return rvReadStateV4(928.0 + float(i) * 4.0); }
-vec3 stShapeU(int i) { return rvReadStateV3(1312.0 + float(i) * 4.0); }
-float stShapeLit(int i) { return rvReadStateF(1696.0 + float(i) * 4.0 + 1.0); }
-float stShapeDepth(int i) { return rvReadStateF(2080.0 + float(i) * 4.0 + 3.0); }
-vec3 stShapeTint(int i) { return rvReadStateV3(2464.0 + float(i) * 4.0); }
+vec4 stShapePos(int i) { return rvReadStateV4Aligned(544 + i * 4); }
+vec4 stShapeN(int i) { return rvReadStateV4Aligned(928 + i * 4); }
+vec3 stShapeU(int i) { return rvReadStateV4Aligned(1312 + i * 4).xyz; }
+float stShapeLit(int i) { return rvReadStateV4Aligned(1696 + i * 4).y; }
+float stShapeDepth(int i) { return rvReadStateV4Aligned(2080 + i * 4).w; }
+vec3 stShapeTint(int i) { return rvReadStateV4Aligned(2464 + i * 4).xyz; }
 
 float armHash(vec2 p) {
   vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
@@ -93,12 +93,15 @@ vec3 starsLayer(vec3 d, float pixel, float cells, float share, float bright) {
     return vec3(0.0);
   }
   vec2 at = cell + 0.2 + 0.6 * vec2(armHash(key + 0.1), armHash(key + 0.2));
-  float off = length(q - at) * 2.0 / cells;
+  vec2 diff = q - at;
+  float scale = 2.0 / cells;
+  float off2 = dot(diff, diff) * (scale * scale);
   float sz = max(pixel * 1.3, 0.0002);
-  if (off > 6.0 * sz) {
+  float sz2 = sz * sz;
+  if (off2 > 36.0 * sz2) {
     return vec3(0.0);
   }
-  float glow = exp(-off * off / (sz * sz)) * 0.3 * pixel * pixel / (sz * sz);
+  float glow = exp(-off2 / sz2) * 0.3 * pixel * pixel / sz2;
   vec3 tint = mix(stPalette(6), stPalette(7), armHash(key + 0.4));
   float twinkle = 0.92 + 0.08 * sin(uTimeInfo.z * mix(0.3, 0.8, armHash(key + 0.5)) + armHash(key + 0.6) * 6.28);
   float h7 = armHash(key + 0.7);
@@ -189,7 +192,7 @@ vec4 nearestOnCircle(vec3 o, vec3 d, vec3 ax, float r) {
   for (int it = 0; it < 4; it++) {
     vec3 v = o + d * tc - CENTRE;
     vec3 onplane = v - ax * dot(v, ax);
-    c = CENTRE + onplane * (r / max(length(onplane), 1e-4));
+    c = CENTRE + onplane * (r * inversesqrt(max(dot(onplane, onplane), 1e-8)));
     tc = max(dot(c - o, d), 0.0);
   }
   return vec4(tc, c);
@@ -415,10 +418,16 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
       angleY = rv_atan2(dot(qn, stRingY(i).xyz), dot(qn, stRingX(i).xyz));
     }
 
+    float invN = 1.0 / n;
+    float invR = 1.0 / r;
+    float angleXTurn = angleX / 6.2831853;
+    float halfInvN = 0.5 * invN;
+    float dotBound = reachLim + max(amp, 0.0) * 1.0001;
+    float dotBound2 = dotBound * dotBound;
     vec3 best = vec3(0.0);
     // The angleY candidates skip the three angleX already tried; the cull
     // test's factors are taken out of the loop in the order it multiplies.
-    float kcX = (angleX > -9.0) ? floor(angleX / 6.2831853 * n + 0.5) : 0.0;
+    float kcX = (angleX > -9.0) ? floor(angleXTurn * n + 0.5) : 0.0;
     float spanLo = 2.0 * sqrt(crossing * max(lo, 0.0));
     float absDen = abs(den);
     for (int a = 0; a < 2; a++) {
@@ -433,16 +442,17 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
         if (a == 1 && angleX > -9.0 && mod(k - kcX + 1.0 + n, n) < 2.5) {
           continue;
         }
+        float u = k * invN;
         if (angleX > -9.0) {
-          float roundOff = abs(fract(k / n - angleX / 6.2831853 + 0.5) - 0.5) * 6.2831853;
+          float roundOff = abs(fract(u - angleXTurn + 0.5) - 0.5) * 6.2831853;
           if (spanLo * sin(roundOff * 0.5) * absDen >= reachLim) {
             continue;
           }
         }
-        float u = k / n;
         float ang = u * 6.2831853;
         vec3 outVec = stRingX(i).xyz * cos(ang) + stRingY(i).xyz * sin(ang);
-        if (length(cross(CENTRE + outVec * r - CAM_POS, d)) - max(amp, 0.0) * 1.0001 >= reachLim) {
+        vec3 cr = cross(CENTRE + outVec * r - CAM_POS, d);
+        if (dot(cr, cr) >= dotBound2) {
           continue;
         }
         float lift = 0.0;
@@ -452,10 +462,10 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
         vec3 b = CENTRE + outVec * (r + lift);
         vec3 cb = cross(b - CAM_POS, d);
         if (dot(cb, cb) < reachLim2) {
-          float side = clamp(dot(b - CENTRE, -CAM_FWD) / r, -1.0, 1.0) * 0.5 + 0.5;
+          float side = clamp(dot(b - CENTRE, -CAM_FWD) * invR, -1.0, 1.0) * 0.5 + 0.5;
           vec4 on = stRingOn(i);
           float fromStart = min(fract(u - on.x), fract(on.x - u));
-          float glow = on.y * ((fromStart <= on.w + 0.5 / n) ? 1.0 : 0.0);
+          float glow = on.y * ((fromStart <= on.w + halfInvN) ? 1.0 : 0.0);
           float size = rvReadParam(17.0) * mix(0.7, 1.15, side) * (1.0 + 0.6 * glow);
           float m = drawMark(at, b, size, plus, px1, limit) * (1.0 - stRingSpec(i));
           if (m > 0.0) {
@@ -504,8 +514,11 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
         angleY = rv_atan2(dot(qn, stRingY(2).xyz), dot(qn, stRingX(2).xyz));
       }
 
+      float invN = 1.0 / n;
+      float invR = 1.0 / r;
+      float angleXTurn = angleX / 6.2831853;
       vec3 best = vec3(0.0);
-      float kcX = (angleX > -9.0) ? floor(angleX / 6.2831853 * n + 0.5) : 0.0;
+      float kcX = (angleX > -9.0) ? floor(angleXTurn * n + 0.5) : 0.0;
       float spanLowest = 2.0 * sqrt(crossing * max(loTick, 0.0));
       float absDen = abs(den);
       float amp = stRingSpec(2) * rvReadParam(14.0);
@@ -525,13 +538,13 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
           if (!(k6 < 0.5 || k6 > 5.5)) {
             continue;
           }
+          float u = k * invN;
           if (angleX > -9.0) {
-            float roundOff = abs(fract(k / n - angleX / 6.2831853 + 0.5) - 0.5) * 6.2831853;
+            float roundOff = abs(fract(u - angleXTurn + 0.5) - 0.5) * 6.2831853;
             if (spanLowest * sin(roundOff * 0.5) * absDen >= reachLim) {
               continue;
             }
           }
-          float u = k / n;
           float ang = u * 6.2831853;
           vec3 outVec = stRingX(2).xyz * cos(ang) + stRingY(2).xyz * sin(ang);
           bool nearTicks = false;
@@ -546,7 +559,7 @@ void ringMarks(inout vec3 col, vec2 at, float px1, float limit) {
           }
           float loud = roundSpectrum(u);
           float lift = (amp >= r * 2.9802322e-8) ? (amp * loud) : 0.0;
-          float side = clamp(dot(outVec * (r + lift), -CAM_FWD) / r, -1.0, 1.0) * 0.5 + 0.5;
+          float side = clamp(dot(outVec * (r + lift), -CAM_FWD) * invR, -1.0, 1.0) * 0.5 + 0.5;
           float count = floor(1.0 + loud * 4.0 * rvReadParam(13.0) / 0.4);
           float rest = 0.12 * mix(1.0, 0.3, uHead[0].y) * rvReadParam(24.0) * LIGHT_ENERGY;
           vec3 tickCol = stRingTint(2) * rest * mix(0.3, 1.0, side) * (0.6 + loud);
