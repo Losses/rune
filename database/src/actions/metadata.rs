@@ -436,7 +436,8 @@ async fn sync_file_descriptions_inner(
                             let mut metadata =
                                 metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
                             if let Some(title) = filename_title(&resolved) {
-                                metadata.push(("track_title".to_owned(), title.to_owned()));
+                                // First, so the 128-tag cap keeps it in the group of kept tags.
+                                metadata.insert(0, ("track_title".to_owned(), title.to_owned()));
                             }
                             prepared.set_codec_information(
                                 resolved
@@ -1207,16 +1208,6 @@ fn filename_title(resolved: &LocalMetadata) -> Option<&str> {
         .then_some(resolved.audio.title.as_str())
 }
 
-/// Order for keeping tags within the sync list budget: the title first, so a track keeps
-/// the one it shows, then the other fields devices display.
-fn tag_rank(key: &str) -> u8 {
-    match key {
-        "track_title" => 0,
-        "album" | "artist" | "album_artist" | "genre" | "track_number" | "disc_number" => 1,
-        _ => 2,
-    }
-}
-
 fn collect_fresh_tag_models(
     file_id: i32,
     tags: &[(String, String)],
@@ -1227,7 +1218,18 @@ fn collect_fresh_tag_models(
         .filter(|(key, value)| key.len() <= 256 && value.len() <= 16384)
         .collect();
     if compatible.len() > 128 {
-        compatible.sort_by_key(|(key, _)| tag_rank(key));
+        compatible.sort_by_key(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "track_title"
+                    | "album"
+                    | "artist"
+                    | "album_artist"
+                    | "genre"
+                    | "track_number"
+                    | "disc_number"
+            )
+        });
         compatible.truncate(128);
     }
     for (position, (key, value)) in compatible.into_iter().enumerate() {
@@ -1275,7 +1277,18 @@ async fn replace_metadata_on(
         .collect();
     if compatible.len() > 128 {
         // The rich catalog keeps additional fields beyond the sync list budget.
-        compatible.sort_by_key(|(key, _)| tag_rank(key));
+        compatible.sort_by_key(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "track_title"
+                    | "album"
+                    | "artist"
+                    | "album_artist"
+                    | "genre"
+                    | "track_number"
+                    | "disc_number"
+            )
+        });
         compatible.truncate(128);
     }
     let incoming = compatible
