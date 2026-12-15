@@ -850,7 +850,12 @@ impl Player {
             )
             .with_host_bridge(host_bridge)
             .with_stream_audios(stream_audios);
-            let result = player_runtime().and_then(|runtime| runtime.block_on(internal.run()));
+            // Report the error before runtime shutdown waits for blocking decoder or file tasks.
+            let runtime = player_runtime();
+            let result = match runtime {
+                Ok(ref runtime) => runtime.block_on(internal.run()),
+                Err(error) => Err(error),
+            };
             if let Err(e) = result {
                 error!("PlayerInternal runtime error: {e:?}");
                 crash_sender.send(format!("{e:#?}"));
