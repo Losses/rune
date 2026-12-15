@@ -29,6 +29,7 @@ bool _supportsNativeGlPlatform() =>
     Platform.isLinux ||
     Platform.isWindows ||
     Platform.isMacOS ||
+    Platform.isIOS ||
     Platform.isAndroid;
 
 const Set<String> _kSupportedNativeGlScenes = {
@@ -195,7 +196,7 @@ class VisualizerProblemCoordinator {
 
 /// The visualizer surface: renders all 9 GPU scenes via the native
 /// `visualizer-gl` (`RuneGlTextureView`) backend by default across Linux,
-/// Windows, macOS, and Android, and renders the 3 CPU pixel-art scenes
+/// Windows, macOS, iOS, and Android, and renders the 3 CPU pixel-art scenes
 /// (`aquarium`, `city_craft`, `endless_subway`) via [PixelSurfaceRenderer].
 class VisualizerSurface extends StatefulWidget {
   final VisualizerController controller;
