@@ -119,6 +119,9 @@ Follow the established style in `assets/source/linux/rune.metainfo.xml` (refined
    - Do **not** pad a feature with decorative sub-details or feature-enumeration lists (such as trailing `with ...` clauses listing visual elements or minor sub-components).
      - **Prefer:** `Add the Endless Subway visualizer scene.`
      - **Avoid:** `Add the Endless Subway visualizer scene with reactive lighting, pixel signage, shifting environments, and album artwork posters.`
+   - Do **not** stack redundant near-synonyms or pleonasms (such as `frame rates and smoothness`, `speed and responsiveness`, or `stability and reliability`); choose the single most concrete, accurate term.
+     - **Prefer:** `Improve Meadow visualizer frame rates on mobile and low-end GPUs.`
+     - **Avoid:** `Improve Meadow visualizer frame rates and smoothness on mobile and low-end GPUs.`
 
 4. **PR and Contributor Attribution**
    - **Single PR**: append `by @<github_handle> in https://github.com/Losses/rune/pull/<number>.`
