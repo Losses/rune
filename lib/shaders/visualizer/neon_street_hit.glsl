@@ -25,6 +25,11 @@ const float FAR = 180.0;
 const float ROAD = 2.9;
 const int ROWS = 28;
 const float STREET_TORII = 2.2;
+const int NS_X_BUCKETS = 16;
+const int NS_PROP_BUCKET_BASE = 3012;
+const int NS_PROP_BUCKET_STRIDE = 24;
+const int NS_STRING_BUCKET_BASE = 3396;
+const int NS_STRING_BUCKET_STRIDE = 12;
 
 const float HERO_TORII = 0.0;
 const float HERO_BIKE = 1.0;
@@ -972,7 +977,7 @@ float nsBikeHit(vec3 o, vec3 d, float invDz, float len, float n, float s, float 
   return FAR;
 }
 
-vec4 nsHitStreet(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float best, float steps, float pix, float dither, float stRow0, float stSway, vec4 stHero, float quality, float songTime) {
+vec4 nsHitStreet(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float best, float steps, float pix, float dither, float stRow0, float stSway, vec4 stHero, float quality, float songTime, int xBucket) {
   vec4 r = vec4(best, 0.0, 0.0, 0.0);
   if (d.z < 1e-3) {
     return r;
@@ -1012,8 +1017,28 @@ vec4 nsHitStreet(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float best, float
     }
   }
 
+  int bucketBase = NS_PROP_BUCKET_BASE + xBucket * NS_PROP_BUCKET_STRIDE;
+  vec4 curPack = rvReadStateV4Aligned(bucketBase);
+  bool overflow = curPack.x < -0.5;
   int nextI = 1;
-  for (int i = 1; i < ROWS; i++) {
+  for (int stepIdx = 0; stepIdx < ROWS - 1; stepIdx++) {
+    int i;
+    float mask;
+    if (overflow) {
+      i = stepIdx + 1;
+      mask = 7.0;
+    } else {
+      if (stepIdx >= NS_PROP_BUCKET_STRIDE) break;
+      int v = stepIdx / 4;
+      int c = stepIdx - v * 4;
+      if (c == 0 && v > 0) {
+        curPack = rvReadStateV4Aligned(bucketBase + v * 4);
+      }
+      float entry = rvSelect4(curPack, c);
+      if (entry <= 0.0) break;
+      i = int(floor(entry * 0.125 + 1e-4));
+      mask = entry - float(i) * 8.0;
+    }
     if (i < nextI) continue;
     float n = n0 + float(i);
     float ta = (n * UNIT - o.z) * invDz;
@@ -1035,16 +1060,22 @@ vec4 nsHitStreet(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float best, float
     vec2 lo = min(pa.xy, pb.xy);
     vec2 hi = max(pa.xy, pb.xy);
 
+    bool doCenter = mask >= 3.5;
+    float sideMask = doCenter ? (mask - 4.0) : mask;
+    bool doRight = sideMask >= 1.5;
+    bool doLeft = (doRight ? (sideMask - 2.0) : sideMask) >= 0.5;
+
     for (int k = 0; k < 2; k++) {
+      if ((k == 0) ? !doLeft : !doRight) continue;
       float s = float(k) * 2.0 - 1.0;
       int row = i * 2 + k;
-      vec4 shop = stRowShopAt(i, k);
+      vec4 shop = rvReadStateV4Aligned(264 + row * 4);
       float wall = shop.x;
       float outD = (s > 0.0) ? hi.x : -lo.x;
       // Every probe below only ever replaces `r` when it is nearer, so one
       // branchless write per candidate replaces the compare-and-store.
       if (outD > 1.4 && hi.y > 3.2) {
-        float ts = nsHitSign(o, d, invDz, s, stRowSignAt(i, k), wall);
+        float ts = nsHitSign(o, d, invDz, s, rvReadStateV4Aligned(40 + row * 4), wall);
         if (ts < r.x) r = vec4(ts, 4.0, n, s);
       }
       bool crossing = nsCrossing(n);
@@ -1101,23 +1132,25 @@ vec4 nsHitStreet(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float best, float
       }
     }
 
-    if (lo.y < 6.7 && nsStreetTorii(n, stHero)) {
-      vec3 tt = nsToriiHit(o, inv, vec4(0.0, (n + 0.5) * UNIT, STREET_TORII, 0.0));
-      if (tt.x > 0.0 && tt.x < r.x) r = vec4(tt.x, 18.0 + 0.1 * tt.z, n, tt.y);
-    }
-    if (lo.y < 7.2 && nsArchOn(n)) {
-      vec2 taHit = nsArchHit(o, inv, n);
-      if (taHit.x < r.x) r = vec4(taHit.x, 13.0 + 0.1 * taHit.y, n, 0.0);
-    }
-    if (props && people && lo.y < 2.0 && lo.x < ROAD + 0.2 && hi.x > -ROAD - 0.2) {
-      for (int k = 0; k < 3; k++) {
-        float pace = (k == 0) ? 1.25 : ((k == 1) ? -1.15 : 0.95);
-        for (int j = 0; j < 2; j++) {
-          vec4 who = stRowPerson(i * 6 + k * 2 + j);
-          if (who.z <= 0.0) continue;
-          float m = floor((n * UNIT - pace * songTime) / UNIT) + float(j);
-          float tq = nsHitPerson(o, d, invDz, len, who, m, float(k), pix);
-          if (tq < r.x) r = vec4(tq, 10.0, m, float(k));
+    if (doCenter) {
+      if (lo.y < 6.7 && nsStreetTorii(n, stHero)) {
+        vec3 tt = nsToriiHit(o, inv, vec4(0.0, (n + 0.5) * UNIT, STREET_TORII, 0.0));
+        if (tt.x > 0.0 && tt.x < r.x) r = vec4(tt.x, 18.0 + 0.1 * tt.z, n, tt.y);
+      }
+      if (lo.y < 7.2 && nsArchOn(n)) {
+        vec2 taHit = nsArchHit(o, inv, n);
+        if (taHit.x < r.x) r = vec4(taHit.x, 13.0 + 0.1 * taHit.y, n, 0.0);
+      }
+      if (props && people && lo.y < 2.0 && lo.x < ROAD + 0.2 && hi.x > -ROAD - 0.2) {
+        for (int k = 0; k < 3; k++) {
+          float pace = (k == 0) ? 1.25 : ((k == 1) ? -1.15 : 0.95);
+          for (int j = 0; j < 2; j++) {
+            vec4 who = stRowPerson(i * 6 + k * 2 + j);
+            if (who.z <= 0.0) continue;
+            float m = floor((n * UNIT - pace * songTime) / UNIT) + float(j);
+            float tq = nsHitPerson(o, d, invDz, len, who, m, float(k), pix);
+            if (tq < r.x) r = vec4(tq, 10.0, m, float(k));
+          }
         }
       }
     }

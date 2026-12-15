@@ -3,18 +3,27 @@
 use std::f32::consts::TAU;
 
 use crate::scene::rv::{
-    UpdateContext, V2, V3, V4, fract, mix, mix3, rv_float24, rv_linear_to_oklab, rv_luma,
-    rv_oklab_to_linear, rv_unit, v2, v3, v4,
+    DeviceTier, UpdateContext, V2, V3, V4, fract, mix, mix3, rv_float24, rv_linear_to_oklab,
+    rv_luma, rv_oklab_to_linear, rv_unit, v2, v3, v4,
 };
 
 const HALF: f32 = 3.6;
 const UNIT: f32 = 4.5;
 const STOREY: f32 = 3.2;
 const BLOCK: f32 = 9.0;
+const FAR: f32 = 180.0;
 const ROAD: f32 = 2.9;
 const ROWS: usize = 28;
 const LIGHT_ROWS: usize = 48;
 const LIGHT_STRINGS: usize = 28;
+const X_BUCKETS: usize = 16;
+const PROP_BUCKET_CAP: usize = 24;
+const STRING_BUCKET_CAP: usize = 12;
+const PROP_BUCKET_OFFSET: usize = 3012;
+const STRING_BUCKET_OFFSET: usize = PROP_BUCKET_OFFSET + X_BUCKETS * PROP_BUCKET_CAP;
+const STATE_LEN: usize = STRING_BUCKET_OFFSET + X_BUCKETS * STRING_BUCKET_CAP;
+const X_BUCKET_NEAR_EPS: f32 = 0.02;
+const X_BUCKET_PAD: f32 = 0.04;
 const DEG: f32 = 0.017_453_3;
 const SCROLL_EASE: f32 = 0.25;
 
@@ -203,6 +212,8 @@ pub struct NeonStreetState {
     light_sign_col: [V4; LIGHT_ROWS * 2],
     light_sign_geom: [V4; LIGHT_ROWS * 2],
     light_string: [V4; LIGHT_STRINGS],
+    prop_buckets: [[f32; PROP_BUCKET_CAP]; X_BUCKETS],
+    string_buckets: [[f32; STRING_BUCKET_CAP]; X_BUCKETS],
 }
 
 impl Default for NeonStreetState {
@@ -249,6 +260,8 @@ impl Default for NeonStreetState {
             light_sign_col: [V4::default(); LIGHT_ROWS * 2],
             light_sign_geom: [V4::default(); LIGHT_ROWS * 2],
             light_string: [V4::default(); LIGHT_STRINGS],
+            prop_buckets: [[0.0; PROP_BUCKET_CAP]; X_BUCKETS],
+            string_buckets: [[0.0; STRING_BUCKET_CAP]; X_BUCKETS],
         }
     }
 }
@@ -503,6 +516,28 @@ fn stream(k: f32, song: f32) -> V2 {
         _ => 0.95,
     };
     v2(v * song, v)
+}
+
+#[inline]
+fn signal_side(n: f32) -> f32 {
+    if h21(v2(n, 81.3)) < 0.5 { -1.0 } else { 1.0 }
+}
+
+#[inline]
+fn rotate2(p: V2, a: f32) -> V2 {
+    let (s, c) = a.sin_cos();
+    v2(c * p.0 - s * p.1, s * p.0 + c * p.1)
+}
+
+#[inline]
+fn union_aabb(cur: Option<(V3, V3)>, lo: V3, hi: V3) -> Option<(V3, V3)> {
+    match cur {
+        None => Some((lo, hi)),
+        Some((a, b)) => Some((
+            v3(a.0.min(lo.0), a.1.min(lo.1), a.2.min(lo.2)),
+            v3(b.0.max(hi.0), b.1.max(hi.1), b.2.max(hi.2)),
+        )),
+    }
 }
 
 #[inline]
@@ -882,6 +917,296 @@ impl NeonStreetState {
         }
     }
 
+    #[inline]
+    fn world_to_cam(&self, p: V3) -> V3 {
+        let v = p - self.pos;
+        let xz = rotate2(v2(v.0, v.2), -self.yaw);
+        let yz = rotate2(v2(v.1, xz.1), self.pitch);
+        v3(xz.0, yz.0, yz.1)
+    }
+
+    /// Projects a world-space AABB's 8 corners into pre-roll camera space and
+    /// maps its horizontal screen span to conservative X-bucket indices.
+    /// Never culls by vertical Y so overhead signs/buildings remain visible in
+    /// horizontal `y = 0` wet-ground reflections.
+    fn project_aabb_x_buckets(&self, lo: V3, hi: V3, aspect: f32) -> Option<(usize, usize)> {
+        let mut cam = [V3::ZERO; 8];
+        let mut min_cz = f32::INFINITY;
+        let mut max_cz = f32::NEG_INFINITY;
+        for (idx, slot) in cam.iter_mut().enumerate() {
+            let wx = if idx & 1 != 0 { hi.0 } else { lo.0 };
+            let wy = if idx & 2 != 0 { hi.1 } else { lo.1 };
+            let wz = if idx & 4 != 0 { hi.2 } else { lo.2 };
+            let c = self.world_to_cam(v3(wx, wy, wz));
+            min_cz = min_cz.min(c.2);
+            max_cz = max_cz.max(c.2);
+            *slot = c;
+        }
+        if max_cz <= 0.0 || min_cz > FAR {
+            return None;
+        }
+        if min_cz <= X_BUCKET_NEAR_EPS {
+            return Some((0, X_BUCKETS - 1));
+        }
+
+        let k_scale = (self.lens * 0.72).max(1e-4);
+        let inv_ka = 1.0 / (k_scale * aspect.max(1e-3));
+        let (sin_r, cos_r) = self.roll.sin_cos();
+        let mut min_ux = f32::INFINITY;
+        let mut max_ux = f32::NEG_INFINITY;
+        for c in cam {
+            let ux = (c.0 * cos_r + c.1 * sin_r) * inv_ka / c.2 + 0.5;
+            min_ux = min_ux.min(ux);
+            max_ux = max_ux.max(ux);
+        }
+
+        let lo_u = min_ux - X_BUCKET_PAD;
+        let hi_u = max_ux + X_BUCKET_PAD;
+        if hi_u < 0.0 || lo_u > 1.0 {
+            return None;
+        }
+        let max_b = (X_BUCKETS - 1) as f32;
+        let b0 = (lo_u * X_BUCKETS as f32).floor().clamp(0.0, max_b) as usize;
+        let b1 = (hi_u * X_BUCKETS as f32).floor().clamp(0.0, max_b) as usize;
+        Some((b0, b1))
+    }
+
+    /// Unions the X-bucket span of the world-space AABB and its `y = 0` mirror
+    /// reflection so both primary rays and wet-ground reflections have 0 misses.
+    fn project_aabb_with_reflection(&self, lo: V3, hi: V3, aspect: f32) -> Option<(usize, usize)> {
+        let primary = self.project_aabb_x_buckets(lo, hi, aspect);
+        let reflected = if self.pos.1 > 0.0 && hi.1 > 0.0 {
+            self.project_aabb_x_buckets(v3(lo.0, -hi.1, lo.2), v3(hi.0, -lo.1, hi.2), aspect)
+        } else {
+            None
+        };
+        match (primary, reflected) {
+            (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn fill_x_buckets(&mut self, ctx: &UpdateContext) {
+        self.prop_buckets = [[0.0; PROP_BUCKET_CAP]; X_BUCKETS];
+        self.string_buckets = [[0.0; STRING_BUCKET_CAP]; X_BUCKETS];
+        let mut prop_counts = [0usize; X_BUCKETS];
+        let mut string_counts = [0usize; X_BUCKETS];
+
+        let aspect = ctx.frame.aspect.max(1e-3);
+        let include_props =
+            !matches!(ctx.frame.tier, DeviceTier::T0 | DeviceTier::T1) && ctx.frame.quality >= 0.6;
+        let max_row = ((mix(16.0, 28.0, ctx.frame.quality) + 0.5).floor() as usize).clamp(1, ROWS);
+
+        for i in 1..max_row {
+            let n = self.row0 + i as f32;
+            let z_row0 = n * UNIT;
+            let z_row1 = z_row0 + UNIT;
+            let is_crossing = crossing(n);
+            let sig_side = signal_side(n);
+            let mut row_mask = [0u8; X_BUCKETS];
+
+            for k in 0..2usize {
+                let s = k as f32 * 2.0 - 1.0;
+                let row = i * 2 + k;
+                let sg = self.row_sign[row];
+                let shop = self.row_shop[row];
+                let wall = shop.0;
+                let mut aabb: Option<(V3, V3)> = None;
+
+                if sg.1 > 0.0 {
+                    let xa = s * (wall - 0.12);
+                    let xb = s * (wall - 0.12 - sg.1);
+                    aabb = union_aabb(
+                        aabb,
+                        v3(xa.min(xb), sg.2, sg.0 - 0.02),
+                        v3(xa.max(xb), sg.3, sg.0 + 0.02),
+                    );
+                }
+                if is_crossing {
+                    if s == sig_side {
+                        let px = s * (HALF - 0.35);
+                        let zp = z_row0 + 0.25;
+                        let xa = px + s * 0.12;
+                        let xb = px - s * 3.2;
+                        aabb = union_aabb(
+                            aabb,
+                            v3(xa.min(xb), 0.0, zp - 0.3),
+                            v3(xa.max(xb), 5.85, zp + 0.2),
+                        );
+                    }
+                } else if shop.2 > 0.5 {
+                    let x0 = if s > 0.0 { wall - 1.0 } else { -wall };
+                    aabb = union_aabb(
+                        aabb,
+                        v3(x0, 2.3, z_row0 + 0.15),
+                        v3(x0 + 1.0, 2.6, z_row1 - 0.15),
+                    );
+                }
+                if shop.3 > 0.5 {
+                    let px = s * (HALF - 0.3);
+                    aabb = union_aabb(
+                        aabb,
+                        v3(px - 0.85, 0.0, z_row0 + 0.33),
+                        v3(px + 0.85, 9.5, z_row0 + 0.37),
+                    );
+                }
+                if include_props {
+                    let what = shop.1;
+                    if what == 1.0 {
+                        let px = s * (HALF - 0.3);
+                        aabb = union_aabb(
+                            aabb,
+                            v3(px - 0.52, 0.0, z_row0 + 0.38),
+                            v3(px + 0.52, 2.2, z_row0 + 3.12),
+                        );
+                    } else if what == 2.0 {
+                        let xa = s * (HALF - 0.85);
+                        let xb = s * (HALF - 0.25);
+                        aabb = union_aabb(
+                            aabb,
+                            v3(xa.min(xb), 0.0, z_row0 + 1.0),
+                            v3(xa.max(xb), 1.55, z_row0 + 3.4),
+                        );
+                    } else if what == 3.0 {
+                        let xa = s * (HALF - 1.72);
+                        let xb = s * (HALF + 0.08);
+                        aabb = union_aabb(
+                            aabb,
+                            v3(xa.min(xb), 0.0, z_row0 + 0.78),
+                            v3(xa.max(xb), 1.15, z_row0 + 2.35),
+                        );
+                    } else if what == 4.0 {
+                        let xa = s * (wall - 1.65);
+                        let xb = s * (wall - 0.05);
+                        aabb = union_aabb(
+                            aabb,
+                            v3(xa.min(xb), 0.0, z_row0 + 1.5),
+                            v3(xa.max(xb), 1.55, z_row0 + 3.0),
+                        );
+                    } else if what == 5.0 {
+                        let xa = s * (wall - 0.75);
+                        let xb = s * (wall - 0.05);
+                        aabb = union_aabb(
+                            aabb,
+                            v3(xa.min(xb), 0.0, z_row0 + 0.5),
+                            v3(xa.max(xb), 1.85, z_row0 + 3.35),
+                        );
+                    }
+                    if !is_crossing && self.row_front[row].2 > 3.1 {
+                        let hb = self.row_front[row].2;
+                        let xa = s * (wall - 0.95);
+                        let xb = s * wall;
+                        aabb = union_aabb(
+                            aabb,
+                            v3(xa.min(xb), 3.15, z_row0),
+                            v3(xa.max(xb), hb, z_row1),
+                        );
+                    }
+                }
+
+                if let Some((b0, b1)) =
+                    aabb.and_then(|(lo, hi)| self.project_aabb_with_reflection(lo, hi, aspect))
+                {
+                    let bit = 1u8 << k;
+                    for mask in &mut row_mask[b0..=b1] {
+                        *mask |= bit;
+                    }
+                }
+            }
+
+            let mut center_aabb: Option<(V3, V3)> = None;
+            if self.street_torii(n, ctx.params) {
+                let zc = (n + 0.5) * UNIT;
+                center_aabb = union_aabb(
+                    center_aabb,
+                    v3(-3.52, 0.0, zc - 0.38),
+                    v3(3.52, 6.65, zc + 0.38),
+                );
+            }
+            if self.arch_on(n, ctx.params) {
+                let z0 = z_row0 + 0.4;
+                center_aabb = union_aabb(
+                    center_aabb,
+                    v3(-HALF - 0.1, 0.0, z0 - 0.1),
+                    v3(HALF + 0.1, 7.15, z0 + 0.4),
+                );
+            }
+            if include_props {
+                for who in &self.row_people[i * 6..(i + 1) * 6] {
+                    if who.2 > 0.0 {
+                        center_aabb = union_aabb(
+                            center_aabb,
+                            v3(who.0 - 0.4, 0.0, who.1 - 0.02),
+                            v3(who.0 + 0.4, who.2 + 0.05, who.1 + 0.02),
+                        );
+                    }
+                }
+            }
+            if let Some((b0, b1)) =
+                center_aabb.and_then(|(lo, hi)| self.project_aabb_with_reflection(lo, hi, aspect))
+            {
+                for mask in &mut row_mask[b0..=b1] {
+                    *mask |= 4;
+                }
+            }
+
+            for (b, &mask) in row_mask.iter().enumerate() {
+                if mask != 0 {
+                    let c = prop_counts[b];
+                    if c < PROP_BUCKET_CAP {
+                        self.prop_buckets[b][c] = (i * 8 + mask as usize) as f32;
+                    }
+                    prop_counts[b] = c + 1;
+                }
+            }
+        }
+
+        for (bucket, &count) in self.prop_buckets.iter_mut().zip(prop_counts.iter()) {
+            if count > PROP_BUCKET_CAP {
+                *bucket = [0.0; PROP_BUCKET_CAP];
+                bucket[0] = -1.0;
+            }
+        }
+
+        // Bin active overhead lantern strings into X-buckets for nsStrings.
+        // Light/sheen tables (light_string at 2900..3012) remain untouched.
+        let m0_cam = ((self.pos.2 - 2.1) / (2.0 * UNIT)).floor();
+        for k in 0..=12i32 {
+            let m = m0_cam + k as f32;
+            let idx_f = m - self.m0_base;
+            if idx_f < 0.0 || idx_f >= LIGHT_STRINGS as f32 {
+                continue;
+            }
+            let idx = idx_f.round() as usize;
+            if self.light_string[idx].3 < 0.0 {
+                continue;
+            }
+            let sz = string_z(m);
+            let lo = v3(-HALF, 3.5, sz - 0.05);
+            let hi = v3(HALF, 7.2, sz + 0.05);
+            if let Some((b0, b1)) = self.project_aabb_with_reflection(lo, hi, aspect) {
+                for (bucket, count) in self.string_buckets[b0..=b1]
+                    .iter_mut()
+                    .zip(string_counts[b0..=b1].iter_mut())
+                {
+                    if *count < STRING_BUCKET_CAP {
+                        bucket[*count] = (idx + 1) as f32;
+                    }
+                    *count += 1;
+                }
+            }
+        }
+
+        for (bucket, &count) in self.string_buckets.iter_mut().zip(string_counts.iter()) {
+            if count > STRING_BUCKET_CAP {
+                *bucket = [0.0; STRING_BUCKET_CAP];
+                bucket[0] = -1.0;
+            }
+        }
+    }
+
     pub fn update(&mut self, ctx: &mut UpdateContext) -> Vec<f32> {
         let dt = ctx.dt();
         let t = ctx.frame.time;
@@ -998,6 +1323,7 @@ impl NeonStreetState {
 
         self.set_theme(ctx);
         self.fill_rows(ctx);
+        self.fill_x_buckets(ctx);
 
         self.colour = if ctx.look.prev == 1 {
             1.0 - ctx.look.mix
@@ -1019,7 +1345,7 @@ impl NeonStreetState {
     }
 
     fn to_state_vec(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity(3012);
+        let mut out = Vec::with_capacity(STATE_LEN);
         // 0..24: scalars + hero
         out.extend_from_slice(&[self.pos.0, self.pos.1, self.pos.2, self.yaw]);
         out.extend_from_slice(&[self.pitch, self.roll, self.lens, self.view]);
@@ -1074,7 +1400,15 @@ impl NeonStreetState {
         for v in &self.light_string {
             out.extend_from_slice(&[v.0, v.1, v.2, v.3]);
         }
-        debug_assert_eq!(out.len(), 3012);
+        // 3012..3396: prop_buckets[16][24] (4-float aligned, 0-terminated, -1.0 overflow sentinel)
+        for bucket in &self.prop_buckets {
+            out.extend_from_slice(bucket);
+        }
+        // 3396..3588: string_buckets[16][12] (4-float aligned, 0-terminated, -1.0 overflow sentinel)
+        for bucket in &self.string_buckets {
+            out.extend_from_slice(bucket);
+        }
+        debug_assert_eq!(out.len(), STATE_LEN);
         out
     }
 }
@@ -1122,7 +1456,7 @@ mod tests {
             );
             assert_eq!(
                 step.state.len(),
-                3012,
+                super::STATE_LEN,
                 "unexpected neon-street state float count"
             );
             assert!(
@@ -1162,6 +1496,324 @@ mod tests {
                 chunk[3] == -1.0 || chunk[3] >= 5.2,
                 "light_string w must be -1.0 or y_base >= 5.2, got {}",
                 chunk[3]
+            );
+        }
+        assert_eq!(super::PROP_BUCKET_OFFSET % 4, 0);
+        assert_eq!(super::STRING_BUCKET_OFFSET % 4, 0);
+        assert_eq!(super::STATE_LEN % 4, 0);
+    }
+
+    fn ray_aabb_hit(o: super::V3, d: super::V3, lo: super::V3, hi: super::V3, tmax: f32) -> bool {
+        let inv = super::v3(
+            if d.0.abs() < 1e-6 { 1e6 } else { 1.0 / d.0 },
+            if d.1.abs() < 1e-6 { 1e6 } else { 1.0 / d.1 },
+            if d.2.abs() < 1e-6 { 1e6 } else { 1.0 / d.2 },
+        );
+        let t0 = super::v3(
+            (lo.0 - o.0) * inv.0,
+            (lo.1 - o.1) * inv.1,
+            (lo.2 - o.2) * inv.2,
+        );
+        let t1 = super::v3(
+            (hi.0 - o.0) * inv.0,
+            (hi.1 - o.1) * inv.1,
+            (hi.2 - o.2) * inv.2,
+        );
+        let tn = super::v3(t0.0.min(t1.0), t0.1.min(t1.1), t0.2.min(t1.2));
+        let tf = super::v3(t0.0.max(t1.0), t0.1.max(t1.1), t0.2.max(t1.2));
+        let near = tn.0.max(tn.1).max(tn.2);
+        let far = tf.0.min(tf.1).min(tf.2);
+        far >= near && far > 0.0 && near < tmax
+    }
+
+    fn camera_ray_from_state(
+        state: &[f32],
+        uv_x: f32,
+        uv_y: f32,
+        aspect: f32,
+    ) -> (super::V3, super::V3) {
+        let pos = super::v3(state[0], state[1], state[2]);
+        let yaw = state[3];
+        let pitch = state[4];
+        let roll = state[5];
+        let lens = state[6];
+        let px_p = super::v2((uv_x - 0.5) * aspect, 0.5 - uv_y);
+        let p2 = super::rotate2(px_p, roll) * (lens * 0.72);
+        let d0 = super::v3(p2.0, p2.1, 1.0);
+        let dyz = super::rotate2(super::v2(d0.1, d0.2), -pitch);
+        let d1 = super::v3(d0.0, dyz.0, dyz.1);
+        let dxz = super::rotate2(super::v2(d1.0, d1.2), yaw);
+        (pos, super::v3(dxz.0, d1.1, dxz.1))
+    }
+
+    fn bucket_has_prop(state: &[f32], bucket: usize, row_i: usize, bit: u8) -> bool {
+        let base = super::PROP_BUCKET_OFFSET + bucket * super::PROP_BUCKET_CAP;
+        let slice = &state[base..base + super::PROP_BUCKET_CAP];
+        if slice[0] < -0.5 {
+            return true; // explicit overflow fallback covers all rows and sides
+        }
+        for &entry in slice {
+            if entry <= 0.0 {
+                break;
+            }
+            let i = (entry * 0.125 + 1e-4).floor() as usize;
+            let mask = (entry - (i * 8) as f32).round() as u8;
+            if i == row_i && (mask & bit) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn bucket_has_string(state: &[f32], bucket: usize, idx: usize) -> bool {
+        let base = super::STRING_BUCKET_OFFSET + bucket * super::STRING_BUCKET_CAP;
+        let slice = &state[base..base + super::STRING_BUCKET_CAP];
+        if slice[0] < -0.5 {
+            return true;
+        }
+        for &entry in slice {
+            if entry <= 0.0 {
+                break;
+            }
+            if (entry - 0.5).floor() as usize == idx {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn neon_street_x_buckets_zero_false_culls_primary_and_reflected() {
+        let rhythm = Rhythm::default();
+        let res = [1280.0_f32, 720.0_f32];
+        let aspect = res[0] / res[1];
+        let grid_w = 48usize;
+        let grid_h = 28usize;
+
+        for (tier, quality) in [(DeviceTier::T0, 0.0_f32), (DeviceTier::T3, 1.0_f32)] {
+            let b = builtin::find("Neon Street").expect("Neon Street scene");
+            let mut scene = Scene::load_from(b.source, 48000).unwrap();
+            let include_props = !matches!(tier, DeviceTier::T0 | DeviceTier::T1);
+            let max_row =
+                ((super::mix(16.0, 28.0, quality) + 0.5).floor() as usize).clamp(1, super::ROWS);
+            let mut missed_primary = 0usize;
+            let mut missed_reflected = 0usize;
+            let mut total_bucket_entries = 0usize;
+            let mut total_bucket_slots = 0usize;
+
+            for frame_idx in 0..24u32 {
+                let t = frame_idx as f64 * 0.75;
+                let step = scene.step(
+                    &FrameInput {
+                        time: t,
+                        rhythm: &rhythm,
+                        chart: None,
+                        song: (t, true),
+                        song_chart: None,
+                        song_seed: Some(0x9E37_79B9 ^ frame_idx.wrapping_mul(2654435761)),
+                        accent: Some([0.3, 0.6, 0.9]),
+                        resolution: res,
+                        covers_count: 0,
+                        wall: Instant::now(),
+                        local_time: None,
+                        cover_bytes: None,
+                        tier,
+                    },
+                    1.0,
+                );
+                let state = &step.state;
+                let row0 = state[18];
+                let m0_base = state[19];
+
+                // Verify bucket invariants (sorted, 0-terminated, or -1.0 overflow sentinel).
+                for bk in 0..super::X_BUCKETS {
+                    let base = super::PROP_BUCKET_OFFSET + bk * super::PROP_BUCKET_CAP;
+                    let slice = &state[base..base + super::PROP_BUCKET_CAP];
+                    if slice[0] < -0.5 {
+                        assert_eq!(slice[0], -1.0);
+                        total_bucket_entries += max_row - 1;
+                    } else {
+                        let mut prev_i = 0usize;
+                        let mut ended = false;
+                        for &e in slice {
+                            if e == 0.0 {
+                                ended = true;
+                            } else {
+                                assert!(!ended, "non-zero entry after 0 terminator");
+                                let i = (e * 0.125 + 1e-4).floor() as usize;
+                                assert!(i > prev_i && i < super::ROWS);
+                                prev_i = i;
+                                total_bucket_entries += 1;
+                            }
+                        }
+                    }
+                    total_bucket_slots += max_row - 1;
+                }
+
+                // Collect brute-force active prop AABBs from the published state.
+                let mut prop_aabbs: Vec<(usize, u8, super::V3, super::V3)> = Vec::new();
+                for i in 1..max_row {
+                    let n = row0 + i as f32;
+                    let z0 = n * super::UNIT;
+                    let z1 = z0 + super::UNIT;
+                    let is_cross = super::crossing(n);
+                    let sig_s = super::signal_side(n);
+                    for k in 0..2usize {
+                        let s = k as f32 * 2.0 - 1.0;
+                        let row = i * 2 + k;
+                        let sg_off = 40 + row * 4;
+                        let sh_off = 264 + row * 4;
+                        let fr_off = 488 + row * 4;
+                        let wall = state[sh_off];
+                        let bit = 1u8 << k;
+                        if state[sg_off + 1] > 0.0 {
+                            let xa = s * (wall - 0.12);
+                            let xb = s * (wall - 0.12 - state[sg_off + 1]);
+                            prop_aabbs.push((
+                                i,
+                                bit,
+                                super::v3(xa.min(xb), state[sg_off + 2], state[sg_off] - 0.02),
+                                super::v3(xa.max(xb), state[sg_off + 3], state[sg_off] + 0.02),
+                            ));
+                        }
+                        if is_cross && s == sig_s {
+                            let px = s * (super::HALF - 0.35);
+                            let zp = z0 + 0.25;
+                            let xa = px + s * 0.12;
+                            let xb = px - s * 3.2;
+                            prop_aabbs.push((
+                                i,
+                                bit,
+                                super::v3(xa.min(xb), 0.0, zp - 0.3),
+                                super::v3(xa.max(xb), 5.85, zp + 0.2),
+                            ));
+                        } else if !is_cross && state[sh_off + 2] > 0.5 {
+                            let x0 = if s > 0.0 { wall - 1.0 } else { -wall };
+                            prop_aabbs.push((
+                                i,
+                                bit,
+                                super::v3(x0, 2.3, z0 + 0.15),
+                                super::v3(x0 + 1.0, 2.6, z1 - 0.15),
+                            ));
+                        }
+                        if state[sh_off + 3] > 0.5 {
+                            let px = s * (super::HALF - 0.3);
+                            prop_aabbs.push((
+                                i,
+                                bit,
+                                super::v3(px - 0.85, 0.0, z0 + 0.33),
+                                super::v3(px + 0.85, 9.5, z0 + 0.37),
+                            ));
+                        }
+                        if include_props && !is_cross && state[fr_off + 2] > 3.1 {
+                            let xa = s * (wall - 0.95);
+                            let xb = s * wall;
+                            prop_aabbs.push((
+                                i,
+                                bit,
+                                super::v3(xa.min(xb), 3.15, z0),
+                                super::v3(xa.max(xb), state[fr_off + 2], z1),
+                            ));
+                        }
+                    }
+                    if include_props {
+                        for p_idx in 0..6usize {
+                            let po = 712 + (i * 6 + p_idx) * 4;
+                            if state[po + 2] > 0.0 {
+                                prop_aabbs.push((
+                                    i,
+                                    4,
+                                    super::v3(state[po] - 0.4, 0.0, state[po + 1] - 0.02),
+                                    super::v3(
+                                        state[po] + 0.4,
+                                        state[po + 2] + 0.05,
+                                        state[po + 1] + 0.02,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // Collect active lantern string AABBs in [m0 + 1, m0 + 11].
+                let m0 = ((state[2] - 2.1) / (2.0 * super::UNIT)).floor();
+                let mut str_aabbs: Vec<(usize, super::V3, super::V3)> = Vec::new();
+                for k in 1..=11i32 {
+                    let m = m0 + k as f32;
+                    let idx_f = m - m0_base;
+                    if idx_f >= 0.0 && idx_f < super::LIGHT_STRINGS as f32 {
+                        let idx = idx_f.round() as usize;
+                        if state[2900 + idx * 4 + 3] >= 0.0 {
+                            let sz = super::string_z(m);
+                            str_aabbs.push((
+                                idx,
+                                super::v3(-super::HALF, 4.0, sz - 0.05),
+                                super::v3(super::HALF, 6.4, sz + 0.05),
+                            ));
+                        }
+                    }
+                }
+
+                for gy in 0..grid_h {
+                    let uv_y = (gy as f32 + 0.5) / grid_h as f32;
+                    for gx in 0..grid_w {
+                        let uv_x = (gx as f32 + 0.5) / grid_w as f32;
+                        let bucket = ((uv_x * super::X_BUCKETS as f32).floor() as usize)
+                            .min(super::X_BUCKETS - 1);
+                        let (o, d) = camera_ray_from_state(state, uv_x, uv_y, aspect);
+                        if d.2 >= 1e-3 {
+                            for &(row_i, bit, lo, hi) in &prop_aabbs {
+                                if ray_aabb_hit(o, d, lo, hi, super::FAR)
+                                    && !bucket_has_prop(state, bucket, row_i, bit)
+                                {
+                                    missed_primary += 1;
+                                }
+                            }
+                            for &(idx, lo, hi) in &str_aabbs {
+                                if ray_aabb_hit(o, d, lo, hi, super::FAR)
+                                    && !bucket_has_string(state, bucket, idx)
+                                {
+                                    missed_primary += 1;
+                                }
+                            }
+                        }
+                        // Wet-ground reflection ray off horizontal y = 0 plane.
+                        if d.1 < -1e-4 && o.1 > 0.0 {
+                            let tg = -o.1 / d.1;
+                            if tg > 0.0 && tg < super::FAR {
+                                let pg = super::v3(o.0 + d.0 * tg, 0.0, o.2 + d.2 * tg);
+                                let dr = super::v3(d.0, -d.1, d.2);
+                                if dr.2 >= 1e-3 {
+                                    let rem = super::FAR - tg;
+                                    for &(row_i, bit, lo, hi) in &prop_aabbs {
+                                        if ray_aabb_hit(pg, dr, lo, hi, rem)
+                                            && !bucket_has_prop(state, bucket, row_i, bit)
+                                        {
+                                            missed_reflected += 1;
+                                        }
+                                    }
+                                    for &(idx, lo, hi) in &str_aabbs {
+                                        if ray_aabb_hit(pg, dr, lo, hi, rem)
+                                            && !bucket_has_string(state, bucket, idx)
+                                        {
+                                            missed_reflected += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(missed_primary, 0, "tier {tier:?} had primary false culls");
+            assert_eq!(
+                missed_reflected, 0,
+                "tier {tier:?} had wet-ground reflection false culls"
+            );
+            assert!(
+                total_bucket_entries < total_bucket_slots,
+                "tier {tier:?} X-bucketing should prune off-bucket candidates ({total_bucket_entries} vs {total_bucket_slots})"
             );
         }
     }

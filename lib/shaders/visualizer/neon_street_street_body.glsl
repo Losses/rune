@@ -1336,8 +1336,13 @@ float nsWires(vec3 o, vec3 d, float len, float tmax, float pix) {
   return cover;
 }
 
-vec4 nsStrings(vec3 o, vec3 d, vec3 inv, float len, float tmax, float pix, float stSway, float stM0Base) {
+vec4 nsStrings(vec3 o, vec3 d, float len, float tmax, float pix, float stSway, float stM0Base, int xBucket) {
   if (d.z < 1e-3) return vec4(0.0);
+  int bucketBase = NS_STRING_BUCKET_BASE + xBucket * NS_STRING_BUCKET_STRIDE;
+  vec4 curPack = rvReadStateV4Aligned(bucketBase);
+  bool overflow = curPack.x < -0.5;
+  if (!overflow && curPack.x <= 0.0) return vec4(0.0);
+  vec3 inv = nsSafeInv(d);
   float invDz = inv.z;
   // Every string's wire runs in X in [-HALF, HALF] and Y in [4.65, 6.1].
   // Clip [0.0, tmax] against both slabs to narrow the Z string index range.
@@ -1366,8 +1371,22 @@ vec4 nsStrings(vec3 o, vec3 d, vec3 inv, float len, float tmax, float pix, float
   float mEnd = min(m0 + 11.0, floor((o.z + d.z * tExit - 2.1) / (2.0 * UNIT)));
   if (mStart > mEnd) return vec4(0.0);
   for (int ii = 0; ii < 12; ii++) {
-    float m = mStart + float(ii);
-    if (m > mEnd) break;
+    float m;
+    if (overflow) {
+      m = mStart + float(ii);
+      if (m > mEnd) break;
+    } else {
+      int v = ii / 4;
+      int c = ii - v * 4;
+      if (c == 0 && v > 0) {
+        curPack = rvReadStateV4Aligned(bucketBase + v * 4);
+      }
+      float entry = rvSelect4(curPack, c);
+      if (entry <= 0.0) break;
+      m = stM0Base + floor(entry - 0.5);
+      if (m < mStart) continue;
+      if (m > mEnd) break;
+    }
     float t = (nsStringZ(m) - o.z) * invDz;
     if (t > tmax) break;
     if (t <= 0.0) continue;
@@ -1523,6 +1542,10 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stM0
   b.across = 0.006 + 0.09 * rough;
   b.up = 0.02 + 0.7 * rough;
   if (b.r.y <= 0.0) return vec3(0.0);
+  // Compute Fresnel up front so `n` and `v` (6 scalars) die before the loops.
+  float f1 = max(1.0 - max(dot(n, v), 0.0), 1e-6);
+  float f2 = f1 * f1;
+  float fresnel = 0.02 + 0.98 * (f2 * f2 * f1);
   vec3 e = vec3(0.0);
   float z0 = p.z - UNIT;
   float z1 = p.z + b.r.z / max(b.r.y, 0.04) * 14.0 + UNIT;
@@ -1570,9 +1593,6 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stM0
       }
     }
   }
-  float f1 = max(1.0 - max(dot(n, v), 0.0), 1e-6);
-  float f2 = f1 * f1;
-  float fresnel = 0.02 + 0.98 * (f2 * f2 * f1);
   return e * fresnel;
 }
 
@@ -1723,36 +1743,29 @@ void main() {
   vec2 coord = FlutterFragCoord().xy;
   vec2 uv = coord * invSize;
   vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
-  float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
-
-  vec4 s0 = uHead[0];
-  vec4 s1 = uHead[1];
-  vec4 s2 = uHead[2];
-  vec4 s3 = uHead[3];
-  vec4 s4 = uHead[4];
-  vec4 stHero = uHead[5];
-  float quality = rvReadCore(24.0);
 
   vec3 o;
   vec3 d;
   float pix;
-  nsCameraRay(pxP, invSize.y, s0.xyz, s0.w, s1.x, s1.y, s1.z, o, d, pix);
+  nsCameraRay(pxP, invSize.y, uHead[0].xyz, uHead[0].w, uHead[1].x, uHead[1].y, uHead[1].z, o, d, pix);
 
-  vec3 inv = nsSafeInv(d);
   float len = length(d);
   vec3 dn = d / len;
-  float tg = (d.y < 0.0) ? (-o.y / d.y) : FAR;
 
 #ifdef NS_PASS_ARCH
   // Pass 1 (buildings, billboards, roofs, and rooftop torii).
   // No uGround input; writes HDR color + packed archHit.t (alpha 1.0 if arch won).
+  float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  vec3 inv = nsSafeInv(d);
+  float tg = (d.y < 0.0) ? (-o.y / d.y) : FAR;
+  float quality = rvReadCore(24.0);
   float gridSteps = floor(mix(40.0, 72.0, quality) + 0.5);
   float archMax = min(tg, FAR);
   Hit archHit = nsTrace(o, d, inv, gridSteps, archMax);
   if (archHit.kind > 0.5 && !(d.y < 0.0 && tg <= archHit.t)) {
     vec3 p = o + d * archHit.t;
     float dist = archHit.t * len;
-    vec3 col = nsArchShade(d, dn, p, dist, pix, archHit, s4.z, s3.z, s2.x, s2.y, s2.w, s3.w, s3.y, stHero);
+    vec3 col = nsArchShade(d, dn, p, dist, pix, archHit, uHead[4].z, uHead[3].z, uHead[2].x, uHead[2].y, uHead[2].w, uHead[3].w, uHead[3].y, uHead[5]);
     col = nsFogged(col, dist, dn);
     fragColor = rvEncodeHdr(col + keepUniforms);
     fragDepth = vec4(nsPackArchT(archHit.t).rgb, 1.0);
@@ -1763,6 +1776,11 @@ void main() {
 #elif defined(NS_PASS_PROPS)
   // Pass 2 (opaque street props composited over uArch).
   // Reads packed archHit.t from uArchDepth; forwards uArch when no prop hits.
+  float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  vec3 inv = nsSafeInv(d);
+  float tg = (d.y < 0.0) ? (-o.y / d.y) : FAR;
+  float quality = rvReadCore(24.0);
+  int xBucket = clamp(int(floor(uv.x * float(NS_X_BUCKETS))), 0, NS_X_BUCKETS - 1);
   int ix = int(floor(mod(coord.x, 4.0)));
   int iy = int(floor(mod(coord.y, 4.0)));
   float dither = (nsBayer4x4(ix, iy) + 0.5) / 16.0;
@@ -1770,13 +1788,13 @@ void main() {
   vec4 ad = textureLod(uArchDepth, uv, 0.0);
   float archT = nsUnpackArchT(ad);
   bool archWon = ad.a > 0.5;
-  vec4 things = nsHitStreet(o, d, inv, len, dn, archT, streetSteps, pix, dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
+  vec4 things = nsHitStreet(o, d, inv, len, dn, archT, streetSteps, pix, dither, uHead[4].z, uHead[2].z, uHead[5], quality, uTimeInfo.z, xBucket);
   bool propHit = things.y > 0.5 && !(d.y < 0.0 && tg <= things.x);
   if (propHit) {
     float tmax = things.x;
     vec3 p = o + d * tmax;
     float dist = tmax * len;
-    vec3 col = nsSceneShade(dn, p, dist, pix, things, s4.z, s4.w, s3.z, s2.z, s2.w, s3.w, s3.y, s4.x, stHero, quality);
+    vec3 col = nsSceneShade(dn, p, dist, pix, things, uHead[4].z, uHead[4].w, uHead[3].z, uHead[2].z, uHead[2].w, uHead[3].w, uHead[3].y, uHead[4].x, uHead[5], quality);
     col = nsFogged(col, dist, dn);
     fragColor = rvEncodeHdr(col + keepUniforms);
     fragDepth = vec4(nsPackArchT(things.x).rgb, 1.0);
@@ -1790,40 +1808,45 @@ void main() {
 #else
   // Pass 3 (NS_PASS_GROUND: wet ground/sky for uncovered pixels + strings/wires).
   // Pixels already covered by arch or props skip ground, fBm puddles, sheen, and sky.
+  // Keep live ranges tight (no inv/s0..s4/keepUniforms/gAlb live across nsStreetSheen)
+  // to eliminate register spills on Mali-G52.
+  int xBucket = clamp(int(floor(uv.x * float(NS_X_BUCKETS))), 0, NS_X_BUCKETS - 1);
   vec4 pd = textureLod(uPropsDepth, uv, 0.0);
   vec3 col;
   float tmax;
   if (pd.a > 0.5) {
     col = rvDecodeHdr(textureLod(uProps, uv, 0.0));
     tmax = nsUnpackArchT(pd);
-  } else if (d.y < 0.0 && tg <= FAR) {
-    tmax = tg;
-    vec3 p = o + d * tg;
-    float dist = tg * len;
-    float down = -dn.y;
-    vec3 gAlb;
-    vec3 gInfo;
-    nsGround(p, dist * pix / max(down, 0.04), stHero, gAlb, gInfo);
-    float puddle = smoothstep(0.4, 0.8, gInfo.z);
-    vec3 gloss = vec3(0.0);
-    if (puddle > 0.0) {
-      float rough = rvReadParam(39.0) * (1.0 - 0.6 * puddle);
-      vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
-      gloss = nsStreetSheen(p, -dn, normal, rough, s4.z, s4.w, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
-    }
-    col = gAlb * nsGroundLight(p, s3.w, stHero, s4.z, s4.w) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
-    col = nsFogged(col, dist, dn);
   } else {
-    tmax = FAR;
-    col = nsSky(dn, quality);
+    float tg = (d.y < 0.0) ? (-o.y / d.y) : FAR;
+    if (d.y < 0.0 && tg <= FAR) {
+      tmax = tg;
+      vec3 p = o + d * tg;
+      float dist = tg * len;
+      vec3 gAlb;
+      vec3 gInfo;
+      nsGround(p, dist * pix / max(-dn.y, 0.04), uHead[5], gAlb, gInfo);
+      col = gAlb * nsGroundLight(p, uHead[3].w, uHead[5], uHead[4].z, uHead[4].w) * (1.0 - rvReadParam(38.0) * gInfo.z);
+      float puddle = smoothstep(0.4, 0.8, gInfo.z);
+      if (puddle > 0.0) {
+        float rough = rvReadParam(39.0) * (1.0 - 0.6 * puddle);
+        vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
+        col += nsStreetSheen(p, -dn, normal, rough, uHead[4].z, uHead[4].w, uHead[3].w, uHead[3].y, uHead[5]) * (puddle * gInfo.z * rvReadParam(36.0));
+      }
+      col = nsFogged(col, dist, dn);
+    } else {
+      tmax = FAR;
+      col = nsSky(dn, rvReadCore(24.0));
+    }
   }
-  vec4 lanterns = nsStrings(o, d, inv, len, tmax, pix, s2.z, s4.w);
+  vec4 lanterns = nsStrings(o, d, len, tmax, pix, uHead[2].z, uHead[4].w, xBucket);
   col = mix(col, lanterns.rgb + vec3(0.01, 0.008, 0.012), lanterns.a);
 #ifndef RV_T0
   // T0 leaves out the overhead wires: lines thinner than a pixel at its
   // size, which cost about a ninth of the frame on the Mali-G52.
   col *= 1.0 - 0.9 * nsWires(o, d, len, tmax, pix);
 #endif
+  float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
   fragColor = rvEncodeHdr(col + keepUniforms);
 #ifndef RV_T0
   fragDepth = vec4(nsEncodeLogDepth(tmax * len), 0.0, 0.0, 1.0);
