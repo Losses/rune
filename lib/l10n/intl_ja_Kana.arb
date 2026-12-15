@@ -1069,6 +1069,14 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
+  "scrobbleLastFmApiKeyMissing": "ラストエフエムのアプリケーションプログラミングインタフェースキーがミッシングです。",
+  "@scrobbleLastFmApiKeyMissing": {
+    "description": "Error message shown when the Last.fm API key field is empty. DNT: Last.fm."
+  },
+  "scrobbleLastFmApiSecretMissing": "ラストエフエムのアプリケーションプログラミングインタフェースシークレットがミッシングです。",
+  "@scrobbleLastFmApiSecretMissing": {
+    "description": "Error message shown when the Last.fm API secret field is empty. DNT: Last.fm."
+  },
   "scrobbleLastFmApiCredentialsInvalid": "ラストエフエムがアプリケーションプログラミングインタフェースキーまたはシークレットをリジェクトしました。アプリケーションプログラミングインタフェースクレデンシャルをチェックしてリトライしてください。",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1663,6 +1671,14 @@
   "capabilityOwnerOnly": "デバイスオーナーだけがこれをできます",
   "requestPeerNeedsUpdatePeer": "コネクトするには、{alias} でルーンをアップデートしてください。",
   "requestPeerNeedsUpdateThisDevice": "{alias} にコネクトするには、ディスデバイスでルーンをアップデートしてください。",
+  "requestPeerNeedsUpdateOtherDevice": "コネクトするには、アザーデバイスでルーンをアップデートしてください。",
+  "@requestPeerNeedsUpdateOtherDevice": {
+    "description": "Error message shown when an unnamed peer device runs an older version of Rune. DNT: Rune."
+  },
+  "requestPeerNeedsUpdateThisDeviceFallback": "アザーデバイスにコネクトするには、ディスデバイスでルーンをアップデートしてください。",
+  "@requestPeerNeedsUpdateThisDeviceFallback": {
+    "description": "Error message shown when this device needs a newer version of Rune to connect to an unnamed peer. DNT: Rune."
+  },
   "remoteLossProtocolIncompatible": "リコネクトするには、ボスデバイシズでルーンをアップデートしてください。",
   "capabilityPeerTooOld": "このフィーチャーをユーズするには、アザーデバイスでルーンをアップデートしてください。",
   "requestPeerNeedsUpdateFallback": "コネクトするには、ボスデバイシズでルーンをアップデートしてください。",
@@ -1694,6 +1710,26 @@
   "libraryUntrusted": "このデバイスはトラストされていません。",
   "libraryInvalidSource": "このフォルダーはライブラリとしてユーズできません。",
   "libraryStorageFailure": "ライブラリをセーブできませんでした。",
+  "libraryNodeNotInitialized": "ルーンはまだスタートアップちゅうです。ワンモーメントウェイトして、リトライしてください。",
+  "@libraryNodeNotInitialized": {
+    "description": "Error message shown when a library action runs before device initialization finishes. Do not translate 'Rune'."
+  },
+  "libraryPermissionDenied": "ルーンにはこのフォルダーへのアクセスパーミッションがありません。",
+  "@libraryPermissionDenied": {
+    "description": "Error message shown when the operating system denies access to a library folder. Do not translate 'Rune'."
+  },
+  "libraryOrphanedRedirect": "このフォルダーは、ディスデバイスにリンクされていないローカルライブラリデータベースをポイントしています。",
+  "@libraryOrphanedRedirect": {
+    "description": "Error message shown when a folder's redirect marker points to an unowned local database."
+  },
+  "libraryDatabaseMigrationFailed": "ルーンはこのライブラリのデータベースをアップデートできませんでした。",
+  "@libraryDatabaseMigrationFailed": {
+    "description": "Error message shown when applying database migrations to a library fails. Do not translate 'Rune'."
+  },
+  "technicalDetails": "テクニカルディテール",
+  "@technicalDetails": {
+    "description": "Header label for an expandable section showing technical error details in an error dialog."
+  },
   "documentFolderUnavailable": "ルーンはライブラリフォルダーにアクセスできませんでした。フォルダーがアベイラブルかチェックしてから、「ライブラリをアド」→「ローカルフォルダー」でもういちどセレクトして、アクセスをリストアしてください。",
   "selectOriginalLibraryFolder": "ディファレントなフォルダーがセレクトされました。トラックへのアクセスをリストアするには、オリジナルのライブラリフォルダーをセレクトしてください。",
   "restoreDocumentFolderAccess": "ルーンはライブラリフォルダーにアクセスできませんでした。フォルダーがアベイラブルかチェックしてから、おなじフォルダーをセレクトしてアクセスをリストアし、もういちどスキャンしてください。",
@@ -2201,6 +2237,212 @@
   "assistantAnnounceSubtitle": "アシスタントがニュートラックのタイトルとアーティストをバブルでセイします。",
   "@assistantAnnounceSubtitle": {
     "description": "Settings toggle subtitle: announce track changes."
+  },
+  "roamingEngine": "ローミングエンジン",
+  "@roamingEngine": {
+    "description": "Playback setting title to choose which similarity engine powers roaming."
+  },
+  "roamingEngineSubtitle": "ローミングをスタートするとき、ルーンがシミラーなトラックスをどうピックするかチョイスします。",
+  "@roamingEngineSubtitle": {
+    "description": "Helper description for the roaming engine setting. DNT: Rune."
+  },
+  "roamingEngineAuto": "オートマティック",
+  "@roamingEngineAuto": {
+    "description": "Roaming engine option that uses Semantic when available and falls back to Acoustic."
+  },
+  "roamingEngineSemantic": "セマンティック",
+  "@roamingEngineSemantic": {
+    "description": "Roaming engine option that uses 64-D semantic tone similarity."
+  },
+  "roamingEngineAcoustic": "アコースティック",
+  "@roamingEngineAcoustic": {
+    "description": "Roaming engine option that uses legacy acoustic feature similarity."
+  },
+  "roamingArtistSpacing": "ローミングリピートスペーシング",
+  "@roamingArtistSpacing": {
+    "description": "Laboratory setting title controlling tracks before an artist repeats during roaming."
+  },
+  "roamingArtistSpacingSubtitle": "ローミングちゅうにセイムアーティストがリピートするまでにプレイするトラックスのナンバーをセットします。スモールライブラリーズでは、プレイバックがストップしないように、スペーシングがオートマティックにリラックスされます。",
+  "@roamingArtistSpacingSubtitle": {
+    "description": "Helper description for the roaming repeat spacing setting."
+  },
+  "roamingArtistSpacingOff": "オフ",
+  "@roamingArtistSpacingOff": {
+    "description": "Dropdown option turning off artist repeat spacing during roaming."
+  },
+  "roamingArtistSpacingTracks": "{count, plural, =1{1 トラック} other{{count} トラックス}}",
+  "@roamingArtistSpacingTracks": {
+    "description": "Dropdown option for the number of tracks before an artist repeats during roaming.",
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "example": "5",
+        "description": "Number of intervening tracks before the same artist repeats."
+      }
+    }
+  },
+  "roamingArtistSpacingTracksDefault": "{count, plural, =1{1 トラック (デフォルト)} other{{count} トラックス (デフォルト)}}",
+  "@roamingArtistSpacingTracksDefault": {
+    "description": "Dropdown option for the default number of tracks before an artist repeats.",
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "example": "5",
+        "description": "Default number of intervening tracks before the same artist repeats."
+      }
+    }
+  },
+  "builtInMixes": "ビルトインミクス",
+  "@builtInMixes": {
+    "description": "Playback settings heading for built-in mixes (smart playlists, not remixes)."
+  },
+  "semanticStations": "セマンティックステーションズ",
+  "@semanticStations": {
+    "description": "Toggle label for showing the 13 built-in semantic stations in Mixes."
+  },
+  "semanticStationsSubtitle": "ビルトインのムードとタイムオブデイの 13 ステーションズをミクスにショーします。",
+  "@semanticStationsSubtitle": {
+    "description": "Helper description for the semantic stations visibility toggle. Note: Mix means smart playlist."
+  },
+  "legacyAcousticMixes": "レガシーアコースティックミクス",
+  "@legacyAcousticMixes": {
+    "description": "Toggle label for legacy acoustic mixes (smart playlists, not remixes)."
+  },
+  "legacyAcousticMixesSubtitle": "アコースティックフィーチャーのパーセンタイルで、カーメストからモストインテンスまでグルーピングされたミックス 1 から 9 をショーします。",
+  "@legacyAcousticMixesSubtitle": {
+    "description": "Helper description for legacy Mix 1-9 (smart playlists, not remixes)."
+  },
+  "hideSparseStations": "スパースなステーションズをハイド",
+  "@hideSparseStations": {
+    "description": "Toggle label that hides built-in semantic stations with too few tracks."
+  },
+  "hideSparseStationsSubtitle": "マッチするアナライズドトラックスが 10 よりフューワーなビルトインステーションズをハイドします。",
+  "@hideSparseStationsSubtitle": {
+    "description": "Helper description for the hide sparse stations toggle."
+  },
+  "stationMorning": "モーニング",
+  "@stationMorning": {
+    "description": "Display name for the built-in Morning semantic station."
+  },
+  "stationDaytime": "デイタイム",
+  "@stationDaytime": {
+    "description": "Display name for the built-in Daytime semantic station."
+  },
+  "stationEvening": "イブニング",
+  "@stationEvening": {
+    "description": "Display name for the built-in Evening semantic station."
+  },
+  "stationNight": "ナイト",
+  "@stationNight": {
+    "description": "Display name for the built-in Night semantic station."
+  },
+  "stationMidnight": "ミッドナイト",
+  "@stationMidnight": {
+    "description": "Display name for the built-in Midnight semantic station."
+  },
+  "stationEnergetic": "エナジェティック",
+  "@stationEnergetic": {
+    "description": "Display name for the built-in Energetic semantic station."
+  },
+  "stationRelax": "リラックス",
+  "@stationRelax": {
+    "description": "Display name for the built-in Relax semantic station."
+  },
+  "stationUpbeat": "アップビート",
+  "@stationUpbeat": {
+    "description": "Display name for the built-in Upbeat semantic station."
+  },
+  "stationMellow": "メロウ",
+  "@stationMellow": {
+    "description": "Display name for the built-in Mellow semantic station."
+  },
+  "stationLounge": "ラウンジ",
+  "@stationLounge": {
+    "description": "Display name for the built-in Lounge semantic station."
+  },
+  "stationEmotional": "エモーショナル",
+  "@stationEmotional": {
+    "description": "Display name for the built-in Emotional semantic station."
+  },
+  "stationDance": "ダンス",
+  "@stationDance": {
+    "description": "Display name for the built-in Dance semantic station."
+  },
+  "stationExtreme": "エクストリーム",
+  "@stationExtreme": {
+    "description": "Display name for the built-in Extreme semantic station."
+  },
+  "legacyAcoustic": "レガシーアコースティック",
+  "@legacyAcoustic": {
+    "description": "Dropdown group header for legacy acoustic mixes (smart playlists, not remixes)."
+  },
+  "semanticTags": "セマンティックタグズ",
+  "@semanticTags": {
+    "description": "Section label in the mix editor for selecting mood, genre, and instrument tags."
+  },
+  "tagKindMood": "ムード",
+  "@tagKindMood": {
+    "description": "Category label for mood semantic tags."
+  },
+  "tagKindGenre": "ジャンル",
+  "@tagKindGenre": {
+    "description": "Category label for genre semantic tags."
+  },
+  "tagKindInstrument": "インストゥルメント",
+  "@tagKindInstrument": {
+    "description": "Category label for instrument semantic tags."
+  },
+  "toneSection": "オーディオフィール",
+  "@toneSection": {
+    "description": "Collapsible section header in the mix editor for audio tone range filters."
+  },
+  "toneEnergy": "エナジー",
+  "@toneEnergy": {
+    "description": "Slider label in the mix editor for the energy range filter."
+  },
+  "toneMood": "ムード",
+  "@toneMood": {
+    "description": "Slider label in the mix editor for the musical mood (valence) range filter."
+  },
+  "toneInstrumentalness": "インストゥルメンタルネス",
+  "@toneInstrumentalness": {
+    "description": "Slider label in the mix editor for the instrumentalness range filter."
+  },
+  "toneTempo": "テンポ (ビーツパーミニット)",
+  "@toneTempo": {
+    "description": "Slider label in the mix editor for tempo in beats per minute. DNT: BPM."
+  },
+  "toneReset": "リセット",
+  "@toneReset": {
+    "description": "Button label to reset all audio feel range filters to their full span."
+  },
+  "toggleOn": "オン",
+  "@toggleOn": {
+    "description": "State label shown next to a toggle switch when it is turned on."
+  },
+  "toggleOff": "オフ",
+  "@toggleOff": {
+    "description": "State label shown next to a toggle switch when it is turned off."
+  },
+  "changeLanguage": "ランゲージをチェンジ",
+  "@changeLanguage": {
+    "description": "Button label in settings to open the language picker dialog."
+  },
+  "customize": "カスタマイズ",
+  "@customize": {
+    "description": "Button label in settings to open a customization dialog."
+  },
+  "controllerSubtitle": "プレイバックバーとアクションメニューにショーされるボタンズをリオーダーします。",
+  "@controllerSubtitle": {
+    "description": "Subtitle describing the playback controller customization setting."
+  },
+  "libraryHomeSubtitle": "ホームスクリーンにショーするセクションズをチョイスし、ドラッグしてリオーダーします。",
+  "@libraryHomeSubtitle": {
+    "description": "Subtitle describing the library home screen customization setting."
+  },
+  "settingsLayoutGroup": "レイアウト",
+  "@settingsLayoutGroup": {
+    "description": "Section title for layout and window settings on the Theme settings page."
   },
   "visualizerPreparing": "ビジュアライザーをプリペアリング...",
   "visualizerPreparingProgress": "ビジュアライザーをプリペアリング ({completed}/{total})..."
