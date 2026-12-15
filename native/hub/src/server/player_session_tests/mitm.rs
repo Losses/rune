@@ -442,7 +442,12 @@ impl WsFrame {
             if buf.len() < offset + 4 {
                 return None;
             }
-            let key = [buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]];
+            let key = [
+                buf[offset],
+                buf[offset + 1],
+                buf[offset + 2],
+                buf[offset + 3],
+            ];
             offset += 4;
             Some(key)
         } else {
@@ -612,7 +617,9 @@ mod mitm_self_tests {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         });
 
-        let cut = MitmCut::new(upstream_addr, &cert_pem, &key_pem).await.expect("mitm");
+        let cut = MitmCut::new(upstream_addr, &cert_pem, &key_pem)
+            .await
+            .expect("mitm");
 
         // Client: plain rustls, trusting nothing, speaking HTTP/1.1.
         let client_config = ClientConfig::builder()
@@ -642,4 +649,3 @@ mod mitm_self_tests {
         );
     }
 }
-
