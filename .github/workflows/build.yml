@@ -149,14 +149,12 @@ jobs:
           Write-Host "nova-nix installed successfully to $novaBin"
 
       # 2. Nix Store Cache (C:\nix\store)
-      - name: Cache Nix Store
-        uses: actions/cache@v4
+      - name: Restore Nix Store Cache
+        id: nix-store-cache
+        uses: actions/cache/restore@v4
         with:
           path: C:\nix\store
           key: nova-nix-store-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('nix/platforms/windows/**', 'windows.nix') }}
-          restore-keys: |
-            nova-nix-store-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-
-            nova-nix-store-${{ runner.os }}-${{ runner.arch }}-
 
       # 3. Flutter Pub Dependencies Cache
       - name: Cache Flutter Pub dependencies
@@ -290,6 +288,7 @@ jobs:
           key: ${{ matrix.arch }}
           cache-targets: "true"
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # 7. Build rinf CLI from Nix store (source-build via hash-verified .crate)
       #    Replaces the previous `cargo install rinf_cli` so the binary is
@@ -308,6 +307,13 @@ jobs:
           }
           Write-Host "Rinf in Nix store: $rinfPath"
           Add-Content $env:GITHUB_PATH "$rinfPath\bin"
+
+      - name: Save Nix Store Cache
+        if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\nix\store
+          key: ${{ steps.nix-store-cache.outputs.cache-primary-key }}
 
       # 8. Run One-Click Windows Build (MSVC + CargoKit Shim + Runner + Inno Setup)
       - name: Run Windows One-Click Build
@@ -449,6 +455,7 @@ jobs:
         with:
           key: linux-${{ matrix.arch }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -581,6 +588,7 @@ jobs:
           # A failed build must still save what it compiled; otherwise every
           # retry starts cold and re-exhausts the runner that killed the last one.
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -796,6 +804,7 @@ jobs:
         with:
           key: ${{ matrix.rust_target }}-bookworm
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build Embedded Package
         run: |
@@ -914,6 +923,7 @@ jobs:
         with:
           key: steam-rt4-${{ matrix.arch }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -1010,6 +1020,7 @@ jobs:
           # Both macOS jobs build the same targets; one cache serves both.
           shared-key: macos-darwin
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
@@ -1171,6 +1182,7 @@ jobs:
           # Both macOS jobs build the same targets; one cache serves both.
           shared-key: macos-darwin
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
@@ -1284,6 +1296,7 @@ jobs:
           # Both iOS jobs build the same targets; one cache serves both.
           shared-key: ios
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install certificates
         env:
@@ -1383,6 +1396,7 @@ jobs:
           # Both iOS jobs build the same targets; one cache serves both.
           shared-key: ios
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
