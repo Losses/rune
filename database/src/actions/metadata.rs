@@ -436,8 +436,7 @@ async fn sync_file_descriptions_inner(
                             let mut metadata =
                                 metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
                             if let Some(title) = filename_title(&resolved) {
-                                // First, so the 128-tag cap keeps it in the group of kept tags.
-                                metadata.insert(0, ("track_title".to_owned(), title.to_owned()));
+                                insert_filename_title(&mut metadata, title);
                             }
                             prepared.set_codec_information(
                                 resolved
@@ -1206,6 +1205,15 @@ fn filename_title(resolved: &LocalMetadata) -> Option<&str> {
         .iter()
         .any(|source| source.kind == ::metadata::model::MetadataSourceKind::Filename)
         .then_some(resolved.audio.title.as_str())
+}
+
+/// Puts the file-name title first, so the 128-tag cap keeps it in the group of kept tags.
+///
+/// Blank `track_title` tags are dropped because synced devices read the last one, reject it
+/// as blank and fall back to their own empty file name.
+fn insert_filename_title(metadata: &mut Vec<(String, String)>, title: &str) {
+    metadata.retain(|(key, value)| key != "track_title" || !value.trim().is_empty());
+    metadata.insert(0, ("track_title".to_owned(), title.to_owned()));
 }
 
 fn collect_fresh_tag_models(
@@ -2350,6 +2358,30 @@ pub async fn get_parsed_file_by_id(
 
     let album = super::browse::album_for_file(db, &file.file_uuid).await?;
     Ok((file, artists, album))
+}
+
+#[cfg(test)]
+mod filename_title_tests {
+    use super::insert_filename_title;
+
+    #[test]
+    fn blank_track_titles_do_not_shadow_the_filename_title() {
+        let mut tags = vec![
+            ("track_title".to_owned(), "  ".to_owned()),
+            ("artist".to_owned(), "A".to_owned()),
+            ("track_title".to_owned(), "Real".to_owned()),
+            ("track_title".to_owned(), String::new()),
+        ];
+        insert_filename_title(&mut tags, "song");
+        assert_eq!(
+            tags,
+            vec![
+                ("track_title".to_owned(), "song".to_owned()),
+                ("artist".to_owned(), "A".to_owned()),
+                ("track_title".to_owned(), "Real".to_owned()),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
