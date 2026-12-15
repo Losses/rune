@@ -1,7 +1,7 @@
 //! Meadow native OpenGL scene pipeline.
 
 use std::collections::{HashMap, HashSet};
-use std::f32::consts::FRAC_PI_3;
+use std::f32::consts::PI;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -18,11 +18,14 @@ use crate::meadow_gl::{
 };
 use crate::renderer::{RenderDestination, ScenePassContext};
 
-pub(crate) const FOVY_RAD: f32 = FRAC_PI_3;
+pub(crate) const FOVY_RAD: f32 = 62.0 * PI / 180.0;
 pub(crate) const NEAR_PLANE: f32 = 0.08;
 pub(crate) const FAR_PLANE: f32 = 700.0;
-const WRAP_CHUNKS: i32 = (WRAP as i32) / CHUNK;
+const WRAP_CHUNKS: i32 = (WRAP / CHUNK) as i32;
 const SHADOW_SIZE: f32 = 160.0;
+const LOD_NEAR: f32 = 58.0;
+const LOD_FAR: f32 = 76.0;
+const CARD_BLADES: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CamMatrices {
@@ -264,7 +267,7 @@ fn bake_tall_and_height_cache(
     tall_out: &mut [u8],
     hm_out: &mut [f32],
 ) {
-    let noise = &terrain.noise;
+    let noise = &terrain.table[..];
     if noise.len() < 256 * 256
         || tall_out.len() < FIELD_DIM * FIELD_DIM
         || hm_out.len() < FIELD_DIM * FIELD_DIM
@@ -514,6 +517,7 @@ fn chunk_hide(c: &ChunkGpu, now: f32) -> Option<f32> {
 struct ChunkJob {
     kx: i32,
     kz: i32,
+    now_ms: f64,
     forest: Arc<Forest>,
     terrain: Arc<Terrain>,
     zones: Arc<Zones>,
@@ -580,7 +584,7 @@ impl MeadowScene {
         let gl = MeadowGl::create(ctx.gl(), ctx.dialect())?;
         let terrain = Arc::new(Terrain::new(seed));
         let zones = Arc::new(Zones::new(seed, 0.0));
-        let forest = Arc::new(Forest::new(seed, &terrain, &zones));
+        let forest = Arc::new(Forest::new(seed));
 
         let (tx_job, rx_job) = mpsc::channel::<ChunkJob>();
         let (tx_res, rx_res) = mpsc::channel::<ChunkMesh>();
@@ -601,9 +605,9 @@ impl MeadowScene {
                     let Ok(job) = job else {
                         break;
                     };
-                    let mesh = job
-                        .forest
-                        .build_chunk(job.kx, job.kz, &job.terrain, &job.zones);
+                    let mesh =
+                        job.forest
+                            .build(job.kx, job.kz, &job.terrain, &job.zones, job.now_ms);
                     if tx_out.send(mesh).is_err() {
                         break;
                     }
@@ -670,9 +674,9 @@ impl MeadowScene {
         self.chunks_gen = self.chunks_gen.wrapping_add(1);
         let terrain = Arc::new(Terrain::new(new_seed));
         let mut zones = Zones::new(new_seed, 0.0);
-        zones.set_lock(self.world_lock, 0.0);
+        zones.set_lock(self.world_lock, 0.0, true, 0.0);
         let zones = Arc::new(zones);
-        self.forest = Arc::new(Forest::new(new_seed, &terrain, &zones));
+        self.forest = Arc::new(Forest::new(new_seed));
         self.terrain = terrain;
         self.zones = zones;
         for c in self.chunks.values() {
@@ -730,9 +734,10 @@ impl MeadowScene {
         now: f32,
         tier_budget: usize,
     ) {
-        let ckx = (cam_mod[0] / CHUNK as f32).floor() as i32;
-        let ckz = (cam_mod[1] / CHUNK as f32).floor() as i32;
-        let rad = ((view_d / CHUNK as f32).ceil() as i32).clamp(2, 10);
+        let ckx = (cam_mod[0] / CHUNK).floor() as i32;
+        let ckz = (cam_mod[1] / CHUNK).floor() as i32;
+        let rad = ((view_d / CHUNK).ceil() as i32).clamp(2, 10);
+        let now_ms = f64::from(now) * 1000.0;
 
         // Evict distant active chunks
         let mut evict = Vec::new();
@@ -811,7 +816,7 @@ impl MeadowScene {
             let kz_w = ckz.rem_euclid(WRAP_CHUNKS);
             let mesh = self
                 .forest
-                .build_chunk(ckx, kz_w, &self.terrain, &self.zones);
+                .build(ckx, kz_w, &self.terrain, &self.zones, now_ms);
             if let Ok(buffers) = self.gl.upload_chunk_safe(
                 gl, &mesh.mv, &mesh.mi, &mesh.bv, &mesh.bi, &mesh.fv, &mesh.fi,
             ) {
@@ -857,6 +862,7 @@ impl MeadowScene {
                 let _ = tx.send(ChunkJob {
                     kx,
                     kz,
+                    now_ms,
                     forest: Arc::clone(&self.forest),
                     terrain: Arc::clone(&self.terrain),
                     zones: Arc::clone(&self.zones),
@@ -988,16 +994,15 @@ impl MeadowScene {
         }
 
         if !self.noise_uploaded {
-            self.gl.upload_noise_safe(gl, &self.terrain.noise);
+            self.gl.upload_noise_safe(gl, &self.terrain.table[..]);
             self.noise_uploaded = true;
         }
 
-        let px_scale = st[2].clamp(1.0, 6.0);
-        let px_scale_i = px_scale.round().max(1.0) as u32;
+        let px_scale = st[2].clamp(1.0, 6.0).round().max(1.0);
         let art_w = (width as f32 / px_scale).ceil().max(1.0) as u32;
         let art_h = (height as f32 / px_scale).ceil().max(1.0) as u32;
-        let post_w = art_w * px_scale_i;
-        let post_h = art_h * px_scale_i;
+        let post_w = width;
+        let post_h = height;
 
         self.gl
             .ensure_resize_targets_safe(gl, art_w, art_h, post_w, post_h)?;
@@ -1022,7 +1027,7 @@ impl MeadowScene {
         if world_lock != self.world_lock {
             self.world_lock = world_lock;
             let mut z = (*self.zones).clone();
-            z.set_lock(world_lock, st[5]);
+            z.set_lock(world_lock, st[5], true, f64::from(now) * 1000.0);
             self.zones = Arc::new(z);
         }
         if (refresh_seq - self.refresh_chunks_seq).abs() > 0.5 {
@@ -1043,14 +1048,11 @@ impl MeadowScene {
             budget.chunk_upload_budget,
         );
 
-        // Rebuild heightmap if camera moved > 16 units from center
-        let hm_cx = self.hm_orig[0] + 256.0;
-        let hm_cz = self.hm_orig[1] + 256.0;
-        if self.hm_dirty || (cam_mod[0] - hm_cx).abs() > 16.0 || (cam_mod[1] - hm_cz).abs() > 16.0 {
-            self.hm_orig = [
-                (cam_mod[0] / 16.0).floor() * 16.0 - 256.0,
-                (cam_mod[1] / 16.0).floor() * 16.0 - 256.0,
-            ];
+        // Rebuild heightmap when snapped 16m origin changes
+        let hx = ((cam_mod[0] - 256.0) / 16.0).floor() * 16.0;
+        let hz = ((cam_mod[1] - 256.0) / 16.0).floor() * 16.0;
+        if self.hm_dirty || hx != self.hm_orig[0] || hz != self.hm_orig[1] {
+            self.hm_orig = [hx, hz];
             self.hm_dirty = false;
             self.field_tall_dirty = true;
 
@@ -1059,19 +1061,14 @@ impl MeadowScene {
             self.gl.set_cull_face(gl, false);
             self.gl.bind_fbo(gl, Some(self.gl.hm_fbo), 256, 256);
             self.gl.use_program(gl, PROG_HM);
-            self.gl.bind_textures_3d(gl, false);
+            self.gl.bind_textures_hm(gl);
             self.gl.set_vec2(gl, PROG_HM, "uOrig", self.hm_orig);
 
-            let mut lake_v = [0.0f32; 64];
-            let mut lake_lv = [0.0f32; 64];
-            for (i, lk) in self.terrain.lakes.iter().take(16).enumerate() {
-                lake_v[i * 4..i * 4 + 4].copy_from_slice(&[lk.x, lk.z, lk.rx, lk.rz]);
-                lake_lv[i * 4..i * 4 + 4].copy_from_slice(&[lk.level, lk.depth, 0.0, 0.0]);
-            }
-            self.gl.set_vec4_slice(gl, PROG_HM, "uLake", &lake_v);
-            self.gl.set_vec4_slice(gl, PROG_HM, "uLakeLv", &lake_lv);
+            let wu = self.terrain.water_uniforms();
+            self.gl.set_vec4_slice(gl, PROG_HM, "uLake", &wu.u_lake);
             self.gl
-                .set_f32_slice(gl, PROG_HM, "uStrm", &self.terrain.strm_lv);
+                .set_vec4_slice(gl, PROG_HM, "uLakeLv", &wu.u_lake_lv);
+            self.gl.set_f32_slice(gl, PROG_HM, "uStrm", &wu.u_strm);
             self.gl.draw_tri(gl);
         }
 
@@ -1087,7 +1084,7 @@ impl MeadowScene {
             self.field_tall_dirty = false;
         }
         bake_field_texture(
-            &self.terrain.noise,
+            &self.terrain.table[..],
             field_orig,
             st[20],
             st[21],
@@ -1101,17 +1098,19 @@ impl MeadowScene {
         let cam_m = matrices(cam_f, aspect, art_h);
         let planes = frustum_planes(&cam_m.vp);
 
-        // Snap shadow origin to 5.0m (exact texel multiple for 256, 384, and 512)
+        // Snap shadow origin to 5.0m (exact texel multiple for 256, 384, and 512) with 50m forward bias
         let sh_size = budget.shadow_size;
         if self.gl.ensure_shadow_size_safe(gl, sh_size) {
             self.sh_dirty = true;
         }
-        let sox = (cam_mod[0] / 5.0).floor() * 5.0 - SHADOW_SIZE * 0.5;
-        let soz = (cam_mod[1] / 5.0).floor() * 5.0 - SHADOW_SIZE * 0.5;
+        let fw_len = cam_m.f[0].hypot(cam_m.f[2]).max(1e-4);
+        let fw = [cam_m.f[0] / fw_len, cam_m.f[2] / fw_len];
+        let sox = ((cam_mod[0] + fw[0] * 50.0 - SHADOW_SIZE * 0.5) / 5.0).floor() * 5.0;
+        let soz = ((cam_mod[1] + fw[1] * 50.0 - SHADOW_SIZE * 0.5) / 5.0).floor() * 5.0;
         let sh_m = [sox, soz, SHADOW_SIZE, shadow_strength];
 
         // Collect visible active + fading chunks
-        let view_d_sq = (view_d + CHUNK as f32).powi(2);
+        let view_d_sq = (view_d + CHUNK).powi(2);
         let sh_half = SHADOW_SIZE * 0.5 + 16.0;
         let sh_cx = sox + SHADOW_SIZE * 0.5;
         let sh_cz = soz + SHADOW_SIZE * 0.5;
@@ -1199,26 +1198,13 @@ impl MeadowScene {
         // Unbind DEPTH_TEX before rendering to scene_fbo
         self.gl.bind_tex(gl, tu::DEPTH, None);
         self.gl.bind_fbo(gl, Some(scene_fbo), art_w, art_h);
+        self.gl.set_blend_dither(gl, false, false);
         self.gl.set_depth_test(gl, true, glow::LESS, true);
-        self.gl.clear_buffers(gl, st[34], st[35], st[36], 0.0, true);
+        self.gl.clear_buffers(gl, 0.0, 0.0, 0.0, 0.0, true);
         self.gl.bind_textures_3d(gl, true);
 
-        // Ground pass
+        // Trees pass (CULL_FACE BACK CCW)
         self.gl.set_cull_face(gl, true);
-        self.gl.use_program(gl, PROG_GROUND);
-        self.set_common_uniforms(gl, PROG_GROUND, st, &cam_m, self.hm_orig, field_orig, sh_m);
-        let gx = (cam_mod[0] / 8.0).floor() * 8.0;
-        let gz = (cam_mod[1] / 8.0).floor() * 8.0;
-        self.gl.set_vec2(
-            gl,
-            PROG_GROUND,
-            "uGridOff",
-            [gx - cam_mod[0], gz - cam_mod[1]],
-        );
-        self.gl.set_vec2(gl, PROG_GROUND, "uGridMod", [gx, gz]);
-        self.gl.draw_static(gl, StaticMeshId::Ground, None);
-
-        // Trees pass
         self.gl.use_program(gl, PROG_TREE);
         self.set_common_uniforms(gl, PROG_TREE, st, &cam_m, self.hm_orig, field_orig, sh_m);
         for &(_, key, hide) in &vis_chunks {
@@ -1237,7 +1223,7 @@ impl MeadowScene {
             self.gl.draw_chunk_mesh(gl, &c.buffers);
         }
 
-        // Blobs pass (near + far LOD)
+        // Blobs pass (no CULL_FACE, near + far LOD)
         self.gl.set_cull_face(gl, false);
         self.gl.use_program(gl, PROG_BLOB);
         self.set_common_uniforms(gl, PROG_BLOB, st, &cam_m, self.hm_orig, field_orig, sh_m);
@@ -1246,9 +1232,11 @@ impl MeadowScene {
                 let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
                 self.gl.set_vec3(gl, PROG_BLOB, "uOff", off);
                 self.gl.set_f32(gl, PROG_BLOB, "uHide", hide);
-                self.gl.set_vec3(gl, PROG_BLOB, "uLod", [0.0, 28.0, 44.0]);
+                self.gl
+                    .set_vec3(gl, PROG_BLOB, "uLod", [0.0, LOD_NEAR, LOD_FAR]);
                 self.gl.draw_chunk_blobs(gl, &c.buffers, false);
-                self.gl.set_vec3(gl, PROG_BLOB, "uLod", [1.0, 28.0, 44.0]);
+                self.gl
+                    .set_vec3(gl, PROG_BLOB, "uLod", [1.0, LOD_NEAR, LOD_FAR]);
                 self.gl.draw_chunk_blobs(gl, &c.buffers, true);
             }
         }
@@ -1257,9 +1245,11 @@ impl MeadowScene {
             let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
             self.gl.set_vec3(gl, PROG_BLOB, "uOff", off);
             self.gl.set_f32(gl, PROG_BLOB, "uHide", hide);
-            self.gl.set_vec3(gl, PROG_BLOB, "uLod", [0.0, 28.0, 44.0]);
+            self.gl
+                .set_vec3(gl, PROG_BLOB, "uLod", [0.0, LOD_NEAR, LOD_FAR]);
             self.gl.draw_chunk_blobs(gl, &c.buffers, false);
-            self.gl.set_vec3(gl, PROG_BLOB, "uLod", [1.0, 28.0, 44.0]);
+            self.gl
+                .set_vec3(gl, PROG_BLOB, "uLod", [1.0, LOD_NEAR, LOD_FAR]);
             self.gl.draw_chunk_blobs(gl, &c.buffers, true);
         }
 
@@ -1268,8 +1258,8 @@ impl MeadowScene {
         let mut grass_ranges = [(0usize, 0i32); 3];
         let grass_meta: [(f32, f32, StaticMeshId, f32); 3] = [
             (1.0, 1.0, StaticMeshId::BladeNear, 16.0),
-            (2.0, 4.0, StaticMeshId::GrassCard, 10.0),
-            (4.0, 4.0, StaticMeshId::GrassCard, 10.0),
+            (2.0, 4.0, StaticMeshId::GrassCard, CARD_BLADES),
+            (4.0, 4.0, StaticMeshId::GrassCard, CARD_BLADES),
         ];
         for (ri, &(cell, _, _, _)) in grass_meta.iter().enumerate() {
             let base = 250 + ri * 8;
@@ -1301,13 +1291,14 @@ impl MeadowScene {
         }
 
         let fl_r = st[279];
+        let fl_near_max = budget.flower_near_r.min(10.0);
         let flower_passes: [(f32, f32, f32, StaticMeshId); 2] = [
-            (1.0, 0.0, budget.flower_near_r, StaticMeshId::FlowerNear),
-            (0.0, 7.5, fl_r, StaticMeshId::Flower),
+            (0.0, 7.0, fl_r + 1.0, StaticMeshId::Flower),
+            (1.0, -1.0, fl_near_max, StaticMeshId::FlowerNear),
         ];
         let mut flower_ranges = [(0usize, 0i32); 2];
         for (fi, &(_, r_min, r_max, _)) in flower_passes.iter().enumerate() {
-            if r_max <= r_min {
+            if r_max <= r_min.max(0.0) {
                 continue;
             }
             let cell = 2.0f32;
@@ -1323,7 +1314,7 @@ impl MeadowScene {
                 cell,
                 cam_mod,
                 cam_y,
-                r_min,
+                r_min.max(0.0),
                 r_max,
                 2.0,
                 &self.terrain,
@@ -1359,9 +1350,10 @@ impl MeadowScene {
             };
             let den_x = st[base + 6] * den_scale;
             let den_y = st[base + 7];
+            let r_fade = st[base + 4].max(2.5);
             self.gl.set_f32(gl, PROG_GRASS, "uGCell", cell);
             self.gl
-                .set_vec4(gl, PROG_GRASS, "uGRing", [r_min, r_max, 2.5, blades]);
+                .set_vec4(gl, PROG_GRASS, "uGRing", [r_min, r_max, r_fade, blades]);
             self.gl.set_vec2(gl, PROG_GRASS, "uGDen", [den_x, den_y]);
             self.gl.set_f32(gl, PROG_GRASS, "uGId", ri as f32);
             self.gl.set_f32(gl, PROG_GRASS, "uGPer", per);
@@ -1370,7 +1362,7 @@ impl MeadowScene {
             grass_instances += i64::from(count);
         }
 
-        // Flowers pass (compact near + far)
+        // Flowers pass (far uFMode=0 first, then near uFMode=1; uGR is always fl_r)
         let mut flower_tile_runs = 0usize;
         let mut flower_instances = 0i64;
         self.gl.use_program(gl, PROG_FLOWER);
@@ -1378,17 +1370,33 @@ impl MeadowScene {
         self.gl.set_i32(gl, PROG_FLOWER, "uGMask", 4095);
         self.gl.set_f32(gl, PROG_FLOWER, "uGCell", 2.0);
         self.gl.set_f32(gl, PROG_FLOWER, "uGPer", budget.flower_per);
-        for (fi, &(mode, _r_min, r_max, mesh_id)) in flower_passes.iter().enumerate() {
+        self.gl.set_f32(gl, PROG_FLOWER, "uGR", fl_r);
+        for (fi, &(mode, _r_min, _r_max, mesh_id)) in flower_passes.iter().enumerate() {
             let (offset, count) = flower_ranges[fi];
             if count <= 0 {
                 continue;
             }
-            self.gl.set_f32(gl, PROG_FLOWER, "uGR", r_max);
             self.gl.set_f32(gl, PROG_FLOWER, "uFMode", mode);
             self.gl.draw_static_cells(gl, mesh_id, offset, count);
             flower_tile_runs += 1;
             flower_instances += i64::from(count);
         }
+
+        // Ground pass (CULL_FACE BACK CCW, after foreground geometry for early-Z)
+        self.gl.set_cull_face(gl, true);
+        self.gl.use_program(gl, PROG_GROUND);
+        self.set_common_uniforms(gl, PROG_GROUND, st, &cam_m, self.hm_orig, field_orig, sh_m);
+        let gx = (cam_mod[0] / 8.0).floor() * 8.0;
+        let gz = (cam_mod[1] / 8.0).floor() * 8.0;
+        self.gl.set_vec2(
+            gl,
+            PROG_GROUND,
+            "uGridOff",
+            [gx - cam_mod[0], gz - cam_mod[1]],
+        );
+        self.gl.set_vec2(gl, PROG_GROUND, "uGridMod", [gx, gz]);
+        self.gl.draw_static(gl, StaticMeshId::Ground, None);
+        self.gl.set_cull_face(gl, false);
 
         // Particles pass
         let part_count = (st[962].round() as usize).min(12);
@@ -1434,18 +1442,19 @@ impl MeadowScene {
                     .set_vec3(gl, PROG_PART, "uPC0", [st[p + 15], st[p + 16], st[p + 17]]);
                 self.gl
                     .set_vec3(gl, PROG_PART, "uPC1", [st[p + 18], st[p + 19], st[p + 20]]);
+                let pi_val = st[p + 21];
                 let count = st[p + 22].round() as i32;
-                self.gl.set_f32(gl, PROG_PART, "uPI", 1.0);
+                self.gl.set_f32(gl, PROG_PART, "uPI", pi_val);
                 self.gl
                     .draw_static(gl, StaticMeshId::Part, Some(count.max(0)));
             }
         }
 
-        // Sky pass (LEQUAL, depth_mask false)
+        // Sky pass (LEQUAL, depth_mask false, uZ = 0.99999)
         self.gl.set_depth_test(gl, true, glow::LEQUAL, false);
         self.gl.use_program(gl, PROG_SKY);
         self.set_common_uniforms(gl, PROG_SKY, st, &cam_m, self.hm_orig, field_orig, sh_m);
-        self.gl.set_f32(gl, PROG_SKY, "uZ", 1.0);
+        self.gl.set_f32(gl, PROG_SKY, "uZ", 0.99999);
         self.gl
             .set_vec3(gl, PROG_SKY, "uZen", [st[79], st[80], st[81]]);
         self.gl
@@ -1453,46 +1462,36 @@ impl MeadowScene {
         self.gl.set_vec2(gl, PROG_SKY, "uTanFov", cam_m.tan_fov);
         let sun_dir = norm3([st[85], st[86], st[87]]);
         let moon_dir = norm3([st[88], st[89], st[90]]);
-        let cloud = st[44];
         self.gl.set_vec3(gl, PROG_SKY, "uSunPos", sun_dir);
         self.gl.set_vec3(gl, PROG_SKY, "uMoonPos", moon_dir);
-        let moon_vis = ((-sun_dir[1] * 4.0 + 0.4).clamp(0.0, 1.0)) * (1.0 - cloud * 0.65);
         self.gl
-            .set_vec4(gl, PROG_SKY, "uSky2", [st[92], moon_vis, st[91], cloud]);
+            .set_vec4(gl, PROG_SKY, "uSky2", [st[91], st[92], st[93], st[94]]);
         self.gl
             .set_vec4(gl, PROG_SKY, "uRealm", [st[95], st[96], st[97], st[98]]);
         self.gl.set_vec4_slice(gl, PROG_SKY, "uMet", &st[130..178]);
         self.gl.set_vec3_slice(gl, PROG_SKY, "uMetS", &st[178..214]);
         self.gl.set_vec3_slice(gl, PROG_SKY, "uMetE", &st[214..250]);
-        let bolt_u = if st[99] > 0.0 {
-            [st[100] / 45.0, (1.0 - st[99]) * 0.35, st[102], st[101]]
-        } else {
-            [0.0, -1.0, 0.0, 0.0]
-        };
-        self.gl.set_vec4(gl, PROG_SKY, "uBolt", bolt_u);
+        self.gl
+            .set_vec4(gl, PROG_SKY, "uBolt", [st[99], st[100], st[101], st[102]]);
         self.gl
             .set_vec3(gl, PROG_SKY, "uCloudCol", [st[115], st[116], st[117]]);
-        self.gl.set_vec4(
-            gl,
-            PROG_SKY,
-            "uBow",
-            [st[111], -sun_dir[0], -sun_dir[1], -sun_dir[2]],
-        );
-        self.gl.set_vec4(
-            gl,
-            PROG_SKY,
-            "uSkyWx",
-            [st[46] * 0.05, st[47] * 0.05, st[46] * 0.12, st[47] * 0.12],
-        );
         self.gl
-            .set_vec4(gl, PROG_SKY, "uSkyWx2", [st[107], st[108], st[57], st[58]]);
+            .set_vec4(gl, PROG_SKY, "uBow", [st[111], st[112], st[113], st[114]]);
+        self.gl
+            .set_vec4(gl, PROG_SKY, "uSkyWx", [st[103], st[104], st[105], st[106]]);
+        self.gl.set_vec4(
+            gl,
+            PROG_SKY,
+            "uSkyWx2",
+            [st[107], st[108], st[109], st[110]],
+        );
         self.gl.draw_tri(gl);
 
         // Restore depth state before post passes
         self.gl.set_depth_test(gl, false, glow::LESS, true);
 
-        let sun_dot = sun_dir[0] * cam_m.f[0] + sun_dir[1] * cam_m.f[1] + sun_dir[2] * cam_m.f[2];
-        let has_rays = budget.enable_rays && st[122] > 0.5 && sun_dot > 0.15;
+        let ray_strength = st[125];
+        let has_rays = budget.enable_rays && st[122] > 0.5 && ray_strength > 0.003;
         if !has_rays {
             self.gl.invalidate_depth_attachment(gl, scene_fbo);
         }
@@ -1532,15 +1531,8 @@ impl MeadowScene {
         self.gl.bind_tex(gl, tu::BLOOM, Some(b1_tex));
         self.gl.draw_tri(gl);
 
-        // Rays pass (optional, only when enabled by tier and sun is in front of camera)
+        // Rays pass (optional, only when enabled by tier and sun/moon ray is visible)
         let rays_tex = if has_rays {
-            let vp = &cam_m.vp;
-            let cx = vp[0] * sun_dir[0] + vp[4] * sun_dir[1] + vp[8] * sun_dir[2];
-            let cy = vp[1] * sun_dir[0] + vp[5] * sun_dir[1] + vp[9] * sun_dir[2];
-            let cw = (vp[3] * sun_dir[0] + vp[7] * sun_dir[1] + vp[11] * sun_dir[2]).max(1e-4);
-            let sun_uv_x = 0.5 + 0.5 * (cx / cw);
-            let sun_uv_y = 0.5 + 0.5 * (cy / cw);
-            let ray_strength = st[125] * ((sun_dot - 0.15) / 0.85).clamp(0.0, 1.0);
             let rfbo = self.gl.rays_target.as_ref().expect("rays").fbo;
             let rtex = self.gl.rays_target.as_ref().expect("rays").texture;
             self.gl.bind_fbo(gl, Some(rfbo), bw, bh);
@@ -1552,7 +1544,7 @@ impl MeadowScene {
                 gl,
                 PROG_RAYS,
                 "uRay",
-                [sun_uv_x, sun_uv_y, ray_strength, st[126]],
+                [st[123], st[124], ray_strength, st[126]],
             );
             self.gl
                 .set_vec3(gl, PROG_RAYS, "uRayCol", [st[127], st[128], st[129]]);
@@ -1581,8 +1573,16 @@ impl MeadowScene {
             .set_vec2(gl, PROG_POST, "uArt", [art_w as f32, art_h as f32]);
         self.gl
             .set_vec2(gl, PROG_POST, "uScreen", [post_w as f32, post_h as f32]);
-        self.gl.set_f32(gl, PROG_POST, "uScale", px_scale_i as f32);
-        self.gl.set_vec2(gl, PROG_POST, "uOff", [0.0, 0.0]);
+        self.gl.set_f32(gl, PROG_POST, "uScale", px_scale);
+        self.gl.set_vec2(
+            gl,
+            PROG_POST,
+            "uOff",
+            [
+                (art_w as f32 * px_scale - post_w as f32) * 0.5,
+                (art_h as f32 * px_scale - post_h as f32) * 0.5,
+            ],
+        );
         self.gl.set_f32(gl, PROG_POST, "uFlash", st[121]);
         self.gl.set_f32(gl, PROG_POST, "uBloom", 1.0);
         self.gl
@@ -1717,7 +1717,7 @@ mod tests {
         let mut rgba = vec![0u8; FIELD_DIM * FIELD_DIM * 4];
         bake_tall_and_height_cache(&terrain, field_orig, &mut tall_cache, &mut hm_cache);
         bake_field_texture(
-            &terrain.noise,
+            &terrain.table[..],
             field_orig,
             time,
             wind_t,
@@ -1733,11 +1733,11 @@ mod tests {
             let wz = field_orig[1] + (iz as f32 + 0.5) * FIELD_STEP;
 
             let sn_a =
-                sample_noise_bilinear(&terrain.noise, wx * 0.0625 + wind_t * 0.02, wz * 0.0625);
+                sample_noise_bilinear(&terrain.table[..], wx * 0.0625 + wind_t * 0.02, wz * 0.0625);
             let a = (wx * dir[0] + wz * dir[1]) * 0.12 - wind_t * 1.4 + (sn_a - 0.5) * 7.0;
             let s = 0.5 + 0.5 * a.sin();
             let sn_b = sample_noise_bilinear(
-                &terrain.noise,
+                &terrain.table[..],
                 wx * 0.0625 - dir[0] * wind_t * 0.9,
                 wz * 0.0625 - dir[1] * wind_t * 0.9,
             );
@@ -1748,8 +1748,8 @@ mod tests {
             let lx = dir[0] * mag;
             let ly = dir[1] * mag;
             let tall = 0.7
-                + 0.45 * sample_noise_bilinear(&terrain.noise, wx * 0.125, wz * 0.125)
-                + 0.2 * sample_noise_bilinear(&terrain.noise, wx * 0.5, wz * 0.5);
+                + 0.45 * sample_noise_bilinear(&terrain.table[..], wx * 0.125, wz * 0.125)
+                + 0.2 * sample_noise_bilinear(&terrain.table[..], wx * 0.5, wz * 0.5);
 
             let base = (iz * FIELD_DIM + ix) * 4;
             let r = rgba[base] as f32 / 255.0;

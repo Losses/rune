@@ -315,7 +315,7 @@ fn build_blade_near_geometry() -> (Vec<f32>, Vec<u16>) {
 }
 
 fn build_grass_card_geometry() -> (Vec<f32>, Vec<u16>) {
-    const CARDS: usize = 10;
+    const CARDS: usize = 12;
     let mut verts = Vec::with_capacity(CARDS * 6 * 3);
     let mut indices = Vec::with_capacity(CARDS * 12);
     for c in 0..CARDS {
@@ -1260,6 +1260,17 @@ impl MeadowGl {
         }
     }
 
+    pub(crate) fn bind_textures_hm(&self, gl: &glow::Context) {
+        unsafe {
+            gl.active_texture(glow::TEXTURE0 + tu::NOISE);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.noise_tex));
+            gl.active_texture(glow::TEXTURE0 + tu::HM);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0 + tu::WATER);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+
     pub(crate) fn bind_textures_3d(&self, gl: &glow::Context, bind_shadow: bool) {
         unsafe {
             gl.active_texture(glow::TEXTURE0 + tu::NOISE);
@@ -1304,6 +1315,7 @@ impl MeadowGl {
         unsafe {
             gl.clear_color(r, g, b, a);
             let mask = if clear_depth {
+                gl.clear_depth_f32(1.0);
                 glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT
             } else {
                 glow::COLOR_BUFFER_BIT

@@ -17,7 +17,7 @@ float bay4(ivec2 p){
   return (float(b) + 0.5) / 16.0;
 }
 void main(){
-  vec2 fc = gl_FragCoord.xy + uOff;
+  vec2 fc = vec2(gl_FragCoord.x, uScreen.y - gl_FragCoord.y) + uOff;
   ivec2 ap = clamp(ivec2(floor(fc / uScale)), ivec2(0), ivec2(uArt) - 1);
   vec3 c = texelFetch(uScene, ap, 0).rgb;
   vec3 b = texture(uB, fc / (uScale * uArt)).rgb;
