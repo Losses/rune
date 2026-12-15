@@ -1,7 +1,5 @@
 //! Low-level OpenGL / OpenGL ES 3.0 resource and draw helpers for Meadow.
 
-use std::collections::HashMap;
-
 use anyhow::{Result, bail};
 use glow::{
     Buffer, Framebuffer, HasContext, PixelUnpackData, Program, Texture, UniformLocation,
@@ -22,13 +20,17 @@ pub(crate) mod tu {
     pub const DEPTH: u32 = 7;
 }
 
-const NUM_PROGRAMS: usize = 13;
+pub(crate) const UBO_BINDING_THEMES: u32 = 0;
+pub(crate) const UBO_BINDING_COMMON: u32 = 1;
+pub(crate) const COMMON_UBO_FLOATS: usize = 96;
+
+const NUM_PROGRAMS: usize = 16;
 pub(crate) const PROG_HM: usize = 0;
 pub(crate) const PROG_GROUND: usize = 1;
-pub(crate) const PROG_GRASS: usize = 2;
+pub(crate) const PROG_GRASS_NEAR: usize = 2;
 pub(crate) const PROG_TREE: usize = 3;
-pub(crate) const PROG_FLOWER: usize = 4;
-pub(crate) const PROG_BLOB: usize = 5;
+pub(crate) const PROG_FLOWER_NEAR: usize = 4;
+pub(crate) const PROG_BLOB_NEAR: usize = 5;
 pub(crate) const PROG_SHADOW: usize = 6;
 pub(crate) const PROG_PART: usize = 7;
 pub(crate) const PROG_SKY: usize = 8;
@@ -36,6 +38,9 @@ pub(crate) const PROG_BRIGHT: usize = 9;
 pub(crate) const PROG_BLUR: usize = 10;
 pub(crate) const PROG_RAYS: usize = 11;
 pub(crate) const PROG_POST: usize = 12;
+pub(crate) const PROG_GRASS_CARD: usize = 13;
+pub(crate) const PROG_BLOB_FAR: usize = 14;
+pub(crate) const PROG_FLOWER_FAR: usize = 15;
 
 pub(crate) const MESH_STRIDE: usize = 15;
 pub(crate) const BLOB_STRIDE: usize = 17;
@@ -107,27 +112,289 @@ impl ChunkGpuBuffers {
     }
 }
 
-pub(crate) struct ProgramEntry {
-    pub program: Program,
-    pub uniforms: HashMap<&'static str, Option<UniformLocation>>,
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UniformSlot {
+    Orig,
+    Lake,
+    LakeLv,
+    Strm,
+    GridOff,
+    GridMod,
+    Off,
+    Hide,
+    Lod,
+    GR,
+    GMask,
+    GCell,
+    GRing,
+    GDen,
+    GId,
+    GPer,
+    PCam,
+    PK,
+    PK2,
+    PV,
+    POff,
+    PC0,
+    PC1,
+    PI,
+    Z,
+    Zen,
+    Hor,
+    TanFov,
+    SunPos,
+    MoonPos,
+    Sky2,
+    Realm,
+    Met,
+    MetS,
+    MetE,
+    Bolt,
+    CloudCol,
+    Bow,
+    SkyWx,
+    SkyWx2,
+    Texel,
+    Dir,
+    Ray,
+    RayCol,
+    Asp,
+    RaySteps,
+    RayK,
+    Art,
+    Screen,
+    Scale,
+    Flash,
+    Bloom,
+    FlashCol,
 }
 
-impl ProgramEntry {
-    pub(crate) unsafe fn loc(
-        &mut self,
-        gl: &glow::Context,
-        name: &'static str,
-    ) -> Option<UniformLocation> {
-        *self
-            .uniforms
-            .entry(name)
-            .or_insert_with(|| unsafe { gl.get_uniform_location(self.program, name) })
+#[derive(Default)]
+pub(crate) struct ProgramLocs {
+    orig: Option<UniformLocation>,
+    lake: Option<UniformLocation>,
+    lake_lv: Option<UniformLocation>,
+    strm: Option<UniformLocation>,
+    grid_off: Option<UniformLocation>,
+    grid_mod: Option<UniformLocation>,
+    off: Option<UniformLocation>,
+    hide: Option<UniformLocation>,
+    lod: Option<UniformLocation>,
+    g_r: Option<UniformLocation>,
+    g_mask: Option<UniformLocation>,
+    g_cell: Option<UniformLocation>,
+    g_ring: Option<UniformLocation>,
+    g_den: Option<UniformLocation>,
+    g_id: Option<UniformLocation>,
+    g_per: Option<UniformLocation>,
+    p_cam: Option<UniformLocation>,
+    p_k: Option<UniformLocation>,
+    p_k2: Option<UniformLocation>,
+    p_v: Option<UniformLocation>,
+    p_off: Option<UniformLocation>,
+    p_c0: Option<UniformLocation>,
+    p_c1: Option<UniformLocation>,
+    p_i: Option<UniformLocation>,
+    z: Option<UniformLocation>,
+    zen: Option<UniformLocation>,
+    hor: Option<UniformLocation>,
+    tan_fov: Option<UniformLocation>,
+    sun_pos: Option<UniformLocation>,
+    moon_pos: Option<UniformLocation>,
+    sky2: Option<UniformLocation>,
+    realm: Option<UniformLocation>,
+    met: Option<UniformLocation>,
+    met_s: Option<UniformLocation>,
+    met_e: Option<UniformLocation>,
+    bolt: Option<UniformLocation>,
+    cloud_col: Option<UniformLocation>,
+    bow: Option<UniformLocation>,
+    sky_wx: Option<UniformLocation>,
+    sky_wx2: Option<UniformLocation>,
+    texel: Option<UniformLocation>,
+    dir: Option<UniformLocation>,
+    ray: Option<UniformLocation>,
+    ray_col: Option<UniformLocation>,
+    asp: Option<UniformLocation>,
+    ray_steps: Option<UniformLocation>,
+    ray_k: Option<UniformLocation>,
+    art: Option<UniformLocation>,
+    screen: Option<UniformLocation>,
+    scale: Option<UniformLocation>,
+    flash: Option<UniformLocation>,
+    bloom: Option<UniformLocation>,
+    flash_col: Option<UniformLocation>,
+}
+
+impl ProgramLocs {
+    unsafe fn query_for_program(gl: &glow::Context, prog: Program, idx: usize) -> Self {
+        let mut l = Self::default();
+        let q = |name: &str| unsafe { gl.get_uniform_location(prog, name) };
+        match idx {
+            PROG_HM => {
+                l.orig = q("uOrig");
+                l.lake = q("uLake");
+                l.lake_lv = q("uLakeLv");
+                l.strm = q("uStrm");
+            }
+            PROG_GROUND => {
+                l.grid_off = q("uGridOff");
+                l.grid_mod = q("uGridMod");
+            }
+            PROG_TREE | PROG_SHADOW => {
+                l.off = q("uOff");
+                l.hide = q("uHide");
+            }
+            PROG_GRASS_NEAR | PROG_GRASS_CARD => {
+                l.g_r = q("uGR");
+                l.g_mask = q("uGMask");
+                l.g_cell = q("uGCell");
+                l.g_ring = q("uGRing");
+                l.g_den = q("uGDen");
+                l.g_id = q("uGId");
+                l.g_per = q("uGPer");
+            }
+            PROG_FLOWER_NEAR | PROG_FLOWER_FAR => {
+                l.g_r = q("uGR");
+                l.g_mask = q("uGMask");
+                l.g_cell = q("uGCell");
+                l.g_per = q("uGPer");
+            }
+            PROG_BLOB_NEAR | PROG_BLOB_FAR => {
+                l.lod = q("uLod");
+                l.off = q("uOff");
+                l.hide = q("uHide");
+            }
+            PROG_PART => {
+                l.p_cam = q("uPCam");
+                l.p_k = q("uPK");
+                l.p_k2 = q("uPK2");
+                l.p_v = q("uPV");
+                l.p_off = q("uPOff");
+                l.p_c0 = q("uPC0");
+                l.p_c1 = q("uPC1");
+                l.p_i = q("uPI");
+            }
+            PROG_SKY => {
+                l.z = q("uZ");
+                l.zen = q("uZen");
+                l.hor = q("uHor");
+                l.tan_fov = q("uTanFov");
+                l.sun_pos = q("uSunPos");
+                l.moon_pos = q("uMoonPos");
+                l.sky2 = q("uSky2");
+                l.realm = q("uRealm");
+                l.met = q("uMet");
+                l.met_s = q("uMetS");
+                l.met_e = q("uMetE");
+                l.bolt = q("uBolt");
+                l.cloud_col = q("uCloudCol");
+                l.bow = q("uBow");
+                l.sky_wx = q("uSkyWx");
+                l.sky_wx2 = q("uSkyWx2");
+            }
+            PROG_BRIGHT => {
+                l.z = q("uZ");
+                l.texel = q("uTexel");
+            }
+            PROG_BLUR => {
+                l.z = q("uZ");
+                l.dir = q("uDir");
+            }
+            PROG_RAYS => {
+                l.z = q("uZ");
+                l.ray = q("uRay");
+                l.ray_col = q("uRayCol");
+                l.asp = q("uAsp");
+                l.ray_steps = q("uRaySteps");
+            }
+            PROG_POST => {
+                l.z = q("uZ");
+                l.ray_k = q("uRayK");
+                l.art = q("uArt");
+                l.screen = q("uScreen");
+                l.scale = q("uScale");
+                l.off = q("uOff");
+                l.flash = q("uFlash");
+                l.bloom = q("uBloom");
+                l.flash_col = q("uFlashCol");
+            }
+            _ => {}
+        }
+        l
     }
+
+    #[inline]
+    fn get(&self, slot: UniformSlot) -> Option<&UniformLocation> {
+        match slot {
+            UniformSlot::Orig => self.orig.as_ref(),
+            UniformSlot::Lake => self.lake.as_ref(),
+            UniformSlot::LakeLv => self.lake_lv.as_ref(),
+            UniformSlot::Strm => self.strm.as_ref(),
+            UniformSlot::GridOff => self.grid_off.as_ref(),
+            UniformSlot::GridMod => self.grid_mod.as_ref(),
+            UniformSlot::Off => self.off.as_ref(),
+            UniformSlot::Hide => self.hide.as_ref(),
+            UniformSlot::Lod => self.lod.as_ref(),
+            UniformSlot::GR => self.g_r.as_ref(),
+            UniformSlot::GMask => self.g_mask.as_ref(),
+            UniformSlot::GCell => self.g_cell.as_ref(),
+            UniformSlot::GRing => self.g_ring.as_ref(),
+            UniformSlot::GDen => self.g_den.as_ref(),
+            UniformSlot::GId => self.g_id.as_ref(),
+            UniformSlot::GPer => self.g_per.as_ref(),
+            UniformSlot::PCam => self.p_cam.as_ref(),
+            UniformSlot::PK => self.p_k.as_ref(),
+            UniformSlot::PK2 => self.p_k2.as_ref(),
+            UniformSlot::PV => self.p_v.as_ref(),
+            UniformSlot::POff => self.p_off.as_ref(),
+            UniformSlot::PC0 => self.p_c0.as_ref(),
+            UniformSlot::PC1 => self.p_c1.as_ref(),
+            UniformSlot::PI => self.p_i.as_ref(),
+            UniformSlot::Z => self.z.as_ref(),
+            UniformSlot::Zen => self.zen.as_ref(),
+            UniformSlot::Hor => self.hor.as_ref(),
+            UniformSlot::TanFov => self.tan_fov.as_ref(),
+            UniformSlot::SunPos => self.sun_pos.as_ref(),
+            UniformSlot::MoonPos => self.moon_pos.as_ref(),
+            UniformSlot::Sky2 => self.sky2.as_ref(),
+            UniformSlot::Realm => self.realm.as_ref(),
+            UniformSlot::Met => self.met.as_ref(),
+            UniformSlot::MetS => self.met_s.as_ref(),
+            UniformSlot::MetE => self.met_e.as_ref(),
+            UniformSlot::Bolt => self.bolt.as_ref(),
+            UniformSlot::CloudCol => self.cloud_col.as_ref(),
+            UniformSlot::Bow => self.bow.as_ref(),
+            UniformSlot::SkyWx => self.sky_wx.as_ref(),
+            UniformSlot::SkyWx2 => self.sky_wx2.as_ref(),
+            UniformSlot::Texel => self.texel.as_ref(),
+            UniformSlot::Dir => self.dir.as_ref(),
+            UniformSlot::Ray => self.ray.as_ref(),
+            UniformSlot::RayCol => self.ray_col.as_ref(),
+            UniformSlot::Asp => self.asp.as_ref(),
+            UniformSlot::RaySteps => self.ray_steps.as_ref(),
+            UniformSlot::RayK => self.ray_k.as_ref(),
+            UniformSlot::Art => self.art.as_ref(),
+            UniformSlot::Screen => self.screen.as_ref(),
+            UniformSlot::Scale => self.scale.as_ref(),
+            UniformSlot::Flash => self.flash.as_ref(),
+            UniformSlot::Bloom => self.bloom.as_ref(),
+            UniformSlot::FlashCol => self.flash_col.as_ref(),
+        }
+    }
+}
+
+pub(crate) struct ProgramEntry {
+    pub program: Program,
+    pub locs: ProgramLocs,
 }
 
 pub(crate) struct MeadowGl {
     pub programs: Vec<ProgramEntry>,
-    pub th_ubo: Buffer,
+    pub th_ubos: [Buffer; 3],
+    pub th_ubo_idx: usize,
+    pub common_ubos: [Buffer; 3],
+    pub common_ubo_idx: usize,
     pub tri_vao: VertexArray,
     pub tri_vbo: Buffer,
     pub ground_mesh: StaticMesh,
@@ -136,7 +403,9 @@ pub(crate) struct MeadowGl {
     pub flower_mesh: StaticMesh,
     pub flower_near_mesh: StaticMesh,
     pub part_mesh: StaticMesh,
-    pub cell_vbo: Buffer,
+    pub cell_vbos: [Buffer; 3],
+    pub cell_vbo_caps: [usize; 3],
+    pub cell_vbo_idx: usize,
     pub noise_tex: Texture,
     pub hm_fbo: Framebuffer,
     pub hm_tex: Texture,
@@ -148,6 +417,11 @@ pub(crate) struct MeadowGl {
     pub bloom_targets: [Option<RenderTarget>; 2],
     pub rays_target: Option<RenderTarget>,
     pub post_target: Option<RenderTarget>,
+    active_program: Option<usize>,
+    active_vao: Option<VertexArray>,
+    depth_state: Option<(bool, u32, bool)>,
+    cull_face: Option<bool>,
+    blend_dither: Option<(bool, bool)>,
 }
 
 fn f32_as_bytes(data: &[f32]) -> &[u8] {
@@ -418,18 +692,74 @@ fn build_flower_geometry(include_petals: bool) -> (Vec<f32>, Vec<u16>) {
     (verts, indices)
 }
 
+fn inject_define(source: &str, define_line: &str) -> String {
+    if let Some(pos) = source.find('\n') {
+        let mut out = String::with_capacity(source.len() + define_line.len() + 1);
+        out.push_str(&source[..=pos]);
+        out.push_str(define_line);
+        out.push('\n');
+        out.push_str(&source[pos + 1..]);
+        out
+    } else {
+        format!("{define_line}\n{source}")
+    }
+}
+
 impl MeadowGl {
     pub(crate) unsafe fn new(gl: &glow::Context, dialect: GlslDialect) -> Result<Self> {
         let sources = meadow_shader_sources();
         let all = sources.all();
         let mut programs: Vec<ProgramEntry> = Vec::with_capacity(NUM_PROGRAMS);
 
-        for (i, &(name, vs_raw, fs_raw)) in all.iter().enumerate() {
+        let extra: [(&'static str, &'static str, &'static str); 3] = [
+            ("grass_card", sources.grass.0, sources.grass.1),
+            ("blob_far", sources.blob.0, sources.blob.1),
+            ("flower_far", sources.flower.0, sources.flower.1),
+        ];
+
+        for (i, &(base_name, vs_raw, fs_raw)) in all.iter().chain(extra.iter()).enumerate() {
+            let (name, vs_buf, fs_buf) = match i {
+                PROG_GRASS_NEAR => (
+                    "grass_near",
+                    inject_define(vs_raw, "#define MEADOW_GRASS_CARD 0"),
+                    inject_define(fs_raw, "#define MEADOW_GRASS_CARD 0"),
+                ),
+                PROG_GRASS_CARD => (
+                    "grass_card",
+                    inject_define(vs_raw, "#define MEADOW_GRASS_CARD 1"),
+                    inject_define(fs_raw, "#define MEADOW_GRASS_CARD 1"),
+                ),
+                PROG_FLOWER_NEAR => (
+                    "flower_near",
+                    inject_define(vs_raw, "#define MEADOW_FLOWER_NEAR 1"),
+                    inject_define(fs_raw, "#define MEADOW_FLOWER_NEAR 1"),
+                ),
+                PROG_FLOWER_FAR => (
+                    "flower_far",
+                    inject_define(vs_raw, "#define MEADOW_FLOWER_NEAR 0"),
+                    inject_define(fs_raw, "#define MEADOW_FLOWER_NEAR 0"),
+                ),
+                PROG_BLOB_NEAR => (
+                    "blob_near",
+                    inject_define(vs_raw, "#define MEADOW_BLOB_FAR 0"),
+                    inject_define(fs_raw, "#define MEADOW_BLOB_FAR 0"),
+                ),
+                PROG_BLOB_FAR => (
+                    "blob_far",
+                    inject_define(vs_raw, "#define MEADOW_BLOB_FAR 1"),
+                    inject_define(fs_raw, "#define MEADOW_BLOB_FAR 1"),
+                ),
+                _ => (base_name, String::new(), String::new()),
+            };
+            let vs_src = if vs_buf.is_empty() { vs_raw } else { &vs_buf };
+            let fs_src = if fs_buf.is_empty() { fs_raw } else { &fs_buf };
             let attrib_zero = match i {
                 PROG_HM | PROG_GROUND | PROG_SKY | PROG_BRIGHT | PROG_BLUR | PROG_RAYS
                 | PROG_POST => Some("aP"),
-                PROG_GRASS | PROG_FLOWER => Some("aV"),
-                PROG_TREE | PROG_BLOB | PROG_SHADOW => Some("aC"),
+                PROG_GRASS_NEAR | PROG_GRASS_CARD | PROG_FLOWER_NEAR | PROG_FLOWER_FAR => {
+                    Some("aV")
+                }
+                PROG_TREE | PROG_BLOB_NEAR | PROG_BLOB_FAR | PROG_SHADOW => Some("aC"),
                 PROG_PART => Some("aQ"),
                 _ => None,
             };
@@ -437,8 +767,8 @@ impl MeadowGl {
                 gl,
                 dialect,
                 &format!("meadow/{name}"),
-                vs_raw,
-                fs_raw,
+                vs_src,
+                fs_src,
                 attrib_zero,
             ) {
                 Ok(p) => p,
@@ -450,14 +780,18 @@ impl MeadowGl {
                 }
             };
 
-            unsafe {
+            let locs = unsafe {
                 gl.use_program(Some(prog));
                 if let Some(bi) = gl.get_uniform_block_index(prog, "Themes") {
-                    gl.uniform_block_binding(prog, bi, 0);
+                    gl.uniform_block_binding(prog, bi, UBO_BINDING_THEMES);
+                }
+                if let Some(bi) = gl.get_uniform_block_index(prog, "Common") {
+                    gl.uniform_block_binding(prog, bi, UBO_BINDING_COMMON);
                 }
                 match i {
-                    PROG_HM | PROG_GROUND | PROG_GRASS | PROG_FLOWER | PROG_TREE | PROG_BLOB
-                    | PROG_SHADOW | PROG_PART | PROG_SKY => {
+                    PROG_HM | PROG_GROUND | PROG_GRASS_NEAR | PROG_GRASS_CARD
+                    | PROG_FLOWER_NEAR | PROG_FLOWER_FAR | PROG_TREE | PROG_BLOB_NEAR
+                    | PROG_BLOB_FAR | PROG_SHADOW | PROG_PART | PROG_SKY => {
                         bind_sampler_once(gl, prog, "uNoise", tu::NOISE as i32);
                         bind_sampler_once(gl, prog, "uHM", tu::HM as i32);
                         bind_sampler_once(gl, prog, "uShadow", tu::SHADOW as i32);
@@ -480,21 +814,55 @@ impl MeadowGl {
                     }
                     _ => {}
                 }
-            }
+                ProgramLocs::query_for_program(gl, prog, i)
+            };
 
             programs.push(ProgramEntry {
                 program: prog,
-                uniforms: HashMap::new(),
+                locs,
             });
         }
 
-        // Themes UBO (168 * 16 bytes)
-        let th_ubo = unsafe { gl.create_buffer() }
-            .map_err(|e| anyhow::anyhow!("glCreateBuffer (Themes UBO) failed: {e}"))?;
+        // 3-slot ring-buffered Themes UBOs (168 * 16 bytes)
+        let th_ubos = [
+            unsafe { gl.create_buffer() }
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer (Themes UBO 0) failed: {e}"))?,
+            unsafe { gl.create_buffer() }
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer (Themes UBO 1) failed: {e}"))?,
+            unsafe { gl.create_buffer() }
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer (Themes UBO 2) failed: {e}"))?,
+        ];
         unsafe {
-            gl.bind_buffer(glow::UNIFORM_BUFFER, Some(th_ubo));
-            gl.buffer_data_size(glow::UNIFORM_BUFFER, 168 * 16, glow::DYNAMIC_DRAW);
-            gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(th_ubo));
+            for &ubo in &th_ubos {
+                gl.bind_buffer(glow::UNIFORM_BUFFER, Some(ubo));
+                gl.buffer_data_size(glow::UNIFORM_BUFFER, 168 * 16, glow::DYNAMIC_DRAW);
+            }
+            gl.bind_buffer_base(glow::UNIFORM_BUFFER, UBO_BINDING_THEMES, Some(th_ubos[0]));
+        }
+
+        // 3-slot ring-buffered Common UBOs (COMMON_UBO_FLOATS * 4 bytes)
+        let common_ubos = [
+            unsafe { gl.create_buffer() }
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer (Common UBO 0) failed: {e}"))?,
+            unsafe { gl.create_buffer() }
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer (Common UBO 1) failed: {e}"))?,
+            unsafe { gl.create_buffer() }
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer (Common UBO 2) failed: {e}"))?,
+        ];
+        unsafe {
+            for &ubo in &common_ubos {
+                gl.bind_buffer(glow::UNIFORM_BUFFER, Some(ubo));
+                gl.buffer_data_size(
+                    glow::UNIFORM_BUFFER,
+                    (COMMON_UBO_FLOATS * 4) as i32,
+                    glow::DYNAMIC_DRAW,
+                );
+            }
+            gl.bind_buffer_base(
+                glow::UNIFORM_BUFFER,
+                UBO_BINDING_COMMON,
+                Some(common_ubos[0]),
+            );
         }
 
         // Fullscreen triangle VAO
@@ -565,12 +933,25 @@ impl MeadowGl {
             )
         }?;
 
-        // Reusable per-instance visible cell coordinate VBO (`aCell` at loc 2, divisor = 1)
-        let cell_vbo = unsafe { gl.create_buffer() }
-            .map_err(|e| anyhow::anyhow!("glCreateBuffer (cell_vbo) failed: {e}"))?;
+        // 3-slot ring-buffered per-instance visible cell coordinate VBOs (`aCell` at loc 2, divisor = 1)
+        const INITIAL_CELL_VBO_CAP: usize = 4096;
+        let cell_vbos = [
+            unsafe { gl.create_buffer() }
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer (cell_vbo[0]) failed: {e}"))?,
+            unsafe { gl.create_buffer() }
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer (cell_vbo[1]) failed: {e}"))?,
+            unsafe { gl.create_buffer() }
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer (cell_vbo[2]) failed: {e}"))?,
+        ];
         unsafe {
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(cell_vbo));
-            gl.buffer_data_size(glow::ARRAY_BUFFER, 4096, glow::STREAM_DRAW);
+            for &vbo in &cell_vbos {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+                gl.buffer_data_size(
+                    glow::ARRAY_BUFFER,
+                    INITIAL_CELL_VBO_CAP as i32,
+                    glow::STREAM_DRAW,
+                );
+            }
             for vao in [
                 blade_near.vao,
                 grass_card.vao,
@@ -578,7 +959,7 @@ impl MeadowGl {
                 flower_near_mesh.vao,
             ] {
                 gl.bind_vertex_array(Some(vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(cell_vbo));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(cell_vbos[0]));
                 gl.enable_vertex_attrib_array(2);
                 gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 8, 0);
                 gl.vertex_attrib_divisor(2, 1);
@@ -699,7 +1080,10 @@ impl MeadowGl {
 
         Ok(Self {
             programs,
-            th_ubo,
+            th_ubos,
+            th_ubo_idx: 0,
+            common_ubos,
+            common_ubo_idx: 0,
             tri_vao,
             tri_vbo,
             ground_mesh,
@@ -708,7 +1092,9 @@ impl MeadowGl {
             flower_mesh,
             flower_near_mesh,
             part_mesh,
-            cell_vbo,
+            cell_vbos,
+            cell_vbo_caps: [INITIAL_CELL_VBO_CAP; 3],
+            cell_vbo_idx: 0,
             noise_tex,
             hm_fbo,
             hm_tex,
@@ -720,6 +1106,11 @@ impl MeadowGl {
             bloom_targets: [None, None],
             rays_target: None,
             post_target: None,
+            active_program: None,
+            active_vao: None,
+            depth_state: None,
+            cull_face: None,
+            blend_dither: None,
         })
     }
 
@@ -744,18 +1135,34 @@ impl MeadowGl {
         }
     }
 
-    pub(crate) unsafe fn upload_themes_ubo(&self, gl: &glow::Context, bytes_672_f32: &[f32]) {
+    pub(crate) unsafe fn upload_themes_ubo(&mut self, gl: &glow::Context, bytes_672_f32: &[f32]) {
         if bytes_672_f32.len() < 672 {
             return;
         }
+        self.th_ubo_idx = (self.th_ubo_idx + 1) % self.th_ubos.len();
+        let ubo = self.th_ubos[self.th_ubo_idx];
         unsafe {
-            gl.bind_buffer(glow::UNIFORM_BUFFER, Some(self.th_ubo));
-            gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(self.th_ubo));
+            gl.bind_buffer(glow::UNIFORM_BUFFER, Some(ubo));
+            gl.bind_buffer_base(glow::UNIFORM_BUFFER, UBO_BINDING_THEMES, Some(ubo));
             gl.buffer_sub_data_u8_slice(
                 glow::UNIFORM_BUFFER,
                 0,
                 f32_as_bytes(&bytes_672_f32[..672]),
             );
+        }
+    }
+
+    pub(crate) unsafe fn upload_common_ubo(
+        &mut self,
+        gl: &glow::Context,
+        data: &[f32; COMMON_UBO_FLOATS],
+    ) {
+        self.common_ubo_idx = (self.common_ubo_idx + 1) % self.common_ubos.len();
+        let ubo = self.common_ubos[self.common_ubo_idx];
+        unsafe {
+            gl.bind_buffer(glow::UNIFORM_BUFFER, Some(ubo));
+            gl.bind_buffer_base(glow::UNIFORM_BUFFER, UBO_BINDING_COMMON, Some(ubo));
+            gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, f32_as_bytes(data));
         }
     }
 
@@ -921,7 +1328,12 @@ impl MeadowGl {
                 gl.delete_program(entry.program);
             }
             self.programs.clear();
-            gl.delete_buffer(self.th_ubo);
+            for &ubo in &self.th_ubos {
+                gl.delete_buffer(ubo);
+            }
+            for &ubo in &self.common_ubos {
+                gl.delete_buffer(ubo);
+            }
             gl.delete_vertex_array(self.tri_vao);
             gl.delete_buffer(self.tri_vbo);
             self.ground_mesh.destroy(gl);
@@ -930,7 +1342,9 @@ impl MeadowGl {
             self.flower_mesh.destroy(gl);
             self.flower_near_mesh.destroy(gl);
             self.part_mesh.destroy(gl);
-            gl.delete_buffer(self.cell_vbo);
+            for &vbo in &self.cell_vbos {
+                gl.delete_buffer(vbo);
+            }
             gl.delete_texture(self.noise_tex);
             gl.delete_framebuffer(self.hm_fbo);
             gl.delete_texture(self.hm_tex);
@@ -1021,16 +1435,26 @@ impl MeadowGl {
         unsafe { self.upload_noise(gl, noise) };
     }
 
-    pub(crate) fn upload_cells_safe(&self, gl: &glow::Context, cells: &[[f32; 2]]) {
+    pub(crate) fn upload_cells_safe(&mut self, gl: &glow::Context, cells: &[[f32; 2]]) {
         if cells.is_empty() {
             return;
         }
+        self.cell_vbo_idx = (self.cell_vbo_idx + 1) % self.cell_vbos.len();
+        let idx = self.cell_vbo_idx;
+        let vbo = self.cell_vbos[idx];
         let bytes = unsafe {
             std::slice::from_raw_parts(cells.as_ptr() as *const u8, std::mem::size_of_val(cells))
         };
         unsafe {
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cell_vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            if bytes.len() <= self.cell_vbo_caps[idx] {
+                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+            } else {
+                let new_cap = (bytes.len() + bytes.len() / 2).max(4096);
+                gl.buffer_data_size(glow::ARRAY_BUFFER, new_cap as i32, glow::STREAM_DRAW);
+                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+                self.cell_vbo_caps[idx] = new_cap;
+            }
         }
     }
 
@@ -1058,6 +1482,19 @@ impl MeadowGl {
         true
     }
 
+    pub(crate) fn invalidate_color_attachments(&self, gl: &glow::Context, count: usize) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            unsafe {
+                crate::fbo::invalidate_color_attachments(gl, count);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (gl, count);
+        }
+    }
+
     pub(crate) fn invalidate_depth_attachment(&self, gl: &glow::Context, fbo: Framebuffer) {
         #[cfg(not(target_os = "macos"))]
         {
@@ -1074,8 +1511,24 @@ impl MeadowGl {
         }
     }
 
-    pub(crate) fn upload_themes_ubo_safe(&self, gl: &glow::Context, data: &[f32]) {
+    pub(crate) fn reset_state_cache(&mut self) {
+        self.active_program = None;
+        self.active_vao = None;
+        self.depth_state = None;
+        self.cull_face = None;
+        self.blend_dither = None;
+    }
+
+    pub(crate) fn upload_themes_ubo_safe(&mut self, gl: &glow::Context, data: &[f32]) {
         unsafe { self.upload_themes_ubo(gl, data) };
+    }
+
+    pub(crate) fn upload_common_ubo_safe(
+        &mut self,
+        gl: &glow::Context,
+        data: &[f32; COMMON_UBO_FLOATS],
+    ) {
+        unsafe { self.upload_common_ubo(gl, data) };
     }
 
     pub(crate) fn ensure_resize_targets_safe(
@@ -1091,7 +1544,7 @@ impl MeadowGl {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_chunk_safe(
-        &self,
+        &mut self,
         gl: &glow::Context,
         mv: &[f32],
         mi: &[u32],
@@ -1100,6 +1553,7 @@ impl MeadowGl {
         fv: &[f32],
         fi: &[u32],
     ) -> Result<ChunkGpuBuffers> {
+        self.active_vao = None;
         unsafe { self.upload_chunk(gl, mv, mi, bv, bi, fv, fi) }
     }
 
@@ -1111,115 +1565,112 @@ impl MeadowGl {
         unsafe { self.destroy(gl) };
     }
 
-    pub(crate) fn use_program(&self, gl: &glow::Context, prog_idx: usize) {
+    pub(crate) fn use_program(&mut self, gl: &glow::Context, prog_idx: usize) {
+        if self.active_program == Some(prog_idx) {
+            return;
+        }
+        self.active_program = Some(prog_idx);
         unsafe { gl.use_program(Some(self.programs[prog_idx].program)) };
     }
 
-    pub(crate) fn set_f32(
-        &mut self,
-        gl: &glow::Context,
-        prog_idx: usize,
-        name: &'static str,
-        v: f32,
-    ) {
-        if let Some(loc) = unsafe { self.programs[prog_idx].loc(gl, name) } {
-            unsafe { gl.uniform_1_f32(Some(&loc), v) };
+    #[inline]
+    fn bind_vao(&mut self, gl: &glow::Context, vao: VertexArray) {
+        if self.active_vao == Some(vao) {
+            return;
+        }
+        self.active_vao = Some(vao);
+        unsafe { gl.bind_vertex_array(Some(vao)) };
+    }
+
+    #[inline]
+    pub(crate) fn set_f32(&self, gl: &glow::Context, prog_idx: usize, slot: UniformSlot, v: f32) {
+        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+            unsafe { gl.uniform_1_f32(Some(loc), v) };
         }
     }
 
-    pub(crate) fn set_i32(
-        &mut self,
-        gl: &glow::Context,
-        prog_idx: usize,
-        name: &'static str,
-        v: i32,
-    ) {
-        if let Some(loc) = unsafe { self.programs[prog_idx].loc(gl, name) } {
-            unsafe { gl.uniform_1_i32(Some(&loc), v) };
+    #[inline]
+    pub(crate) fn set_i32(&self, gl: &glow::Context, prog_idx: usize, slot: UniformSlot, v: i32) {
+        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+            unsafe { gl.uniform_1_i32(Some(loc), v) };
         }
     }
 
+    #[inline]
     pub(crate) fn set_vec2(
-        &mut self,
+        &self,
         gl: &glow::Context,
         prog_idx: usize,
-        name: &'static str,
+        slot: UniformSlot,
         v: [f32; 2],
     ) {
-        if let Some(loc) = unsafe { self.programs[prog_idx].loc(gl, name) } {
-            unsafe { gl.uniform_2_f32(Some(&loc), v[0], v[1]) };
+        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+            unsafe { gl.uniform_2_f32(Some(loc), v[0], v[1]) };
         }
     }
 
+    #[inline]
     pub(crate) fn set_vec3(
-        &mut self,
+        &self,
         gl: &glow::Context,
         prog_idx: usize,
-        name: &'static str,
+        slot: UniformSlot,
         v: [f32; 3],
     ) {
-        if let Some(loc) = unsafe { self.programs[prog_idx].loc(gl, name) } {
-            unsafe { gl.uniform_3_f32(Some(&loc), v[0], v[1], v[2]) };
+        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+            unsafe { gl.uniform_3_f32(Some(loc), v[0], v[1], v[2]) };
         }
     }
 
+    #[inline]
     pub(crate) fn set_vec4(
-        &mut self,
+        &self,
         gl: &glow::Context,
         prog_idx: usize,
-        name: &'static str,
+        slot: UniformSlot,
         v: [f32; 4],
     ) {
-        if let Some(loc) = unsafe { self.programs[prog_idx].loc(gl, name) } {
-            unsafe { gl.uniform_4_f32(Some(&loc), v[0], v[1], v[2], v[3]) };
+        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+            unsafe { gl.uniform_4_f32(Some(loc), v[0], v[1], v[2], v[3]) };
         }
     }
 
-    pub(crate) fn set_mat4(
-        &mut self,
-        gl: &glow::Context,
-        prog_idx: usize,
-        name: &'static str,
-        m: &[f32; 16],
-    ) {
-        if let Some(loc) = unsafe { self.programs[prog_idx].loc(gl, name) } {
-            unsafe { gl.uniform_matrix_4_f32_slice(Some(&loc), false, m) };
-        }
-    }
-
+    #[inline]
     pub(crate) fn set_f32_slice(
-        &mut self,
+        &self,
         gl: &glow::Context,
         prog_idx: usize,
-        name: &'static str,
+        slot: UniformSlot,
         v: &[f32],
     ) {
-        if let Some(loc) = unsafe { self.programs[prog_idx].loc(gl, name) } {
-            unsafe { gl.uniform_1_f32_slice(Some(&loc), v) };
+        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+            unsafe { gl.uniform_1_f32_slice(Some(loc), v) };
         }
     }
 
+    #[inline]
     pub(crate) fn set_vec3_slice(
-        &mut self,
+        &self,
         gl: &glow::Context,
         prog_idx: usize,
-        name: &'static str,
+        slot: UniformSlot,
         v: &[f32],
     ) {
-        if let Some(loc) = unsafe { self.programs[prog_idx].loc(gl, name) } {
-            unsafe { gl.uniform_3_f32_slice(Some(&loc), v) };
+        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+            unsafe { gl.uniform_3_f32_slice(Some(loc), v) };
         }
     }
 
+    #[inline]
     pub(crate) fn set_vec4_slice(
-        &mut self,
+        &self,
         gl: &glow::Context,
         prog_idx: usize,
-        name: &'static str,
+        slot: UniformSlot,
         v: &[f32],
     ) {
-        if let Some(loc) = unsafe { self.programs[prog_idx].loc(gl, name) } {
-            unsafe { gl.uniform_4_f32_slice(Some(&loc), v) };
+        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+            unsafe { gl.uniform_4_f32_slice(Some(loc), v) };
         }
     }
 
@@ -1285,19 +1736,41 @@ impl MeadowGl {
         }
     }
 
-    pub(crate) fn set_depth_test(&self, gl: &glow::Context, enabled: bool, func: u32, mask: bool) {
+    pub(crate) fn set_depth_test(
+        &mut self,
+        gl: &glow::Context,
+        enabled: bool,
+        func: u32,
+        mask: bool,
+    ) {
+        let next = (enabled, func, mask);
+        if self.depth_state == Some(next) {
+            return;
+        }
+        let prev = self.depth_state;
+        self.depth_state = Some(next);
         unsafe {
-            if enabled {
-                gl.enable(glow::DEPTH_TEST);
-            } else {
-                gl.disable(glow::DEPTH_TEST);
+            if prev.is_none_or(|p| p.0 != enabled) {
+                if enabled {
+                    gl.enable(glow::DEPTH_TEST);
+                } else {
+                    gl.disable(glow::DEPTH_TEST);
+                }
             }
-            gl.depth_func(func);
-            gl.depth_mask(mask);
+            if prev.is_none_or(|p| p.1 != func) {
+                gl.depth_func(func);
+            }
+            if prev.is_none_or(|p| p.2 != mask) {
+                gl.depth_mask(mask);
+            }
         }
     }
 
-    pub(crate) fn set_cull_face(&self, gl: &glow::Context, enabled: bool) {
+    pub(crate) fn set_cull_face(&mut self, gl: &glow::Context, enabled: bool) {
+        if self.cull_face == Some(enabled) {
+            return;
+        }
+        self.cull_face = Some(enabled);
         unsafe {
             if enabled {
                 gl.enable(glow::CULL_FACE);
@@ -1309,65 +1782,93 @@ impl MeadowGl {
         }
     }
 
-    pub(crate) fn set_blend_dither(&self, gl: &glow::Context, blend: bool, dither: bool) {
+    pub(crate) fn set_blend_dither(&mut self, gl: &glow::Context, blend: bool, dither: bool) {
+        let next = (blend, dither);
+        if self.blend_dither == Some(next) {
+            return;
+        }
+        let prev = self.blend_dither;
+        self.blend_dither = Some(next);
         unsafe {
-            if blend {
-                gl.enable(glow::BLEND);
-            } else {
-                gl.disable(glow::BLEND);
+            if prev.is_none_or(|p| p.0 != blend) {
+                if blend {
+                    gl.enable(glow::BLEND);
+                } else {
+                    gl.disable(glow::BLEND);
+                }
             }
-            if dither {
-                gl.enable(glow::DITHER);
-            } else {
-                gl.disable(glow::DITHER);
+            if prev.is_none_or(|p| p.1 != dither) {
+                if dither {
+                    gl.enable(glow::DITHER);
+                } else {
+                    gl.disable(glow::DITHER);
+                }
             }
         }
     }
 
-    pub(crate) fn draw_tri(&self, gl: &glow::Context) {
+    pub(crate) fn draw_tri(&mut self, gl: &glow::Context) {
+        self.bind_vao(gl, self.tri_vao);
         unsafe {
-            gl.bind_vertex_array(Some(self.tri_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
     }
 
     pub(crate) fn draw_static(
-        &self,
+        &mut self,
         gl: &glow::Context,
         mesh_id: StaticMeshId,
         instances: Option<i32>,
     ) {
-        let mesh = match mesh_id {
-            StaticMeshId::Ground => &self.ground_mesh,
-            StaticMeshId::BladeNear => &self.blade_near,
-            StaticMeshId::GrassCard => &self.grass_card,
-            StaticMeshId::Flower => &self.flower_mesh,
-            StaticMeshId::FlowerNear => &self.flower_near_mesh,
-            StaticMeshId::Part => &self.part_mesh,
+        let (vao, index_count, index_type) = match mesh_id {
+            StaticMeshId::Ground => (
+                self.ground_mesh.vao,
+                self.ground_mesh.index_count,
+                self.ground_mesh.index_type,
+            ),
+            StaticMeshId::BladeNear => (
+                self.blade_near.vao,
+                self.blade_near.index_count,
+                self.blade_near.index_type,
+            ),
+            StaticMeshId::GrassCard => (
+                self.grass_card.vao,
+                self.grass_card.index_count,
+                self.grass_card.index_type,
+            ),
+            StaticMeshId::Flower => (
+                self.flower_mesh.vao,
+                self.flower_mesh.index_count,
+                self.flower_mesh.index_type,
+            ),
+            StaticMeshId::FlowerNear => (
+                self.flower_near_mesh.vao,
+                self.flower_near_mesh.index_count,
+                self.flower_near_mesh.index_type,
+            ),
+            StaticMeshId::Part => (
+                self.part_mesh.vao,
+                self.part_mesh.index_count,
+                self.part_mesh.index_type,
+            ),
         };
-        if mesh.index_count <= 0 {
+        if index_count <= 0 {
             return;
         }
+        self.bind_vao(gl, vao);
         unsafe {
-            gl.bind_vertex_array(Some(mesh.vao));
             if let Some(count) = instances {
                 if count > 0 {
-                    gl.draw_elements_instanced(
-                        glow::TRIANGLES,
-                        mesh.index_count,
-                        mesh.index_type,
-                        0,
-                        count,
-                    );
+                    gl.draw_elements_instanced(glow::TRIANGLES, index_count, index_type, 0, count);
                 }
             } else {
-                gl.draw_elements(glow::TRIANGLES, mesh.index_count, mesh.index_type, 0);
+                gl.draw_elements(glow::TRIANGLES, index_count, index_type, 0);
             }
         }
     }
 
     pub(crate) fn draw_static_cells(
-        &self,
+        &mut self,
         gl: &glow::Context,
         mesh_id: StaticMeshId,
         cell_offset: usize,
@@ -1377,37 +1878,58 @@ impl MeadowGl {
         if instances <= 0 || index_count == 0 {
             return;
         }
-        let mesh = match mesh_id {
-            StaticMeshId::BladeNear => &self.blade_near,
-            StaticMeshId::GrassCard => &self.grass_card,
-            StaticMeshId::Flower => &self.flower_mesh,
-            StaticMeshId::FlowerNear => &self.flower_near_mesh,
+        let (vao, max_index_count, index_type) = match mesh_id {
+            StaticMeshId::BladeNear => (
+                self.blade_near.vao,
+                self.blade_near.index_count,
+                self.blade_near.index_type,
+            ),
+            StaticMeshId::GrassCard => (
+                self.grass_card.vao,
+                self.grass_card.index_count,
+                self.grass_card.index_type,
+            ),
+            StaticMeshId::Flower => (
+                self.flower_mesh.vao,
+                self.flower_mesh.index_count,
+                self.flower_mesh.index_type,
+            ),
+            StaticMeshId::FlowerNear => (
+                self.flower_near_mesh.vao,
+                self.flower_near_mesh.index_count,
+                self.flower_near_mesh.index_type,
+            ),
             _ => return,
         };
-        let draw_count = (index_count as i32).min(mesh.index_count);
+        let draw_count = (index_count as i32).min(max_index_count);
         if draw_count <= 0 {
             return;
         }
+        self.bind_vao(gl, vao);
         unsafe {
-            gl.bind_vertex_array(Some(mesh.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cell_vbo));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cell_vbos[self.cell_vbo_idx]));
             gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 8, (cell_offset * 8) as i32);
-            gl.draw_elements_instanced(glow::TRIANGLES, draw_count, mesh.index_type, 0, instances);
+            gl.draw_elements_instanced(glow::TRIANGLES, draw_count, index_type, 0, instances);
         }
     }
 
-    pub(crate) fn draw_chunk_mesh(&self, gl: &glow::Context, buf: &ChunkGpuBuffers) {
+    pub(crate) fn draw_chunk_mesh(&mut self, gl: &glow::Context, buf: &ChunkGpuBuffers) {
         if let Some(vao) = buf.mesh_vao
             && buf.mesh_count > 0
         {
+            self.bind_vao(gl, vao);
             unsafe {
-                gl.bind_vertex_array(Some(vao));
                 gl.draw_elements(glow::TRIANGLES, buf.mesh_count, glow::UNSIGNED_INT, 0);
             }
         }
     }
 
-    pub(crate) fn draw_chunk_blobs(&self, gl: &glow::Context, buf: &ChunkGpuBuffers, far: bool) {
+    pub(crate) fn draw_chunk_blobs(
+        &mut self,
+        gl: &glow::Context,
+        buf: &ChunkGpuBuffers,
+        far: bool,
+    ) {
         let (vao_opt, count) = if far {
             (buf.far_vao, buf.far_count)
         } else {
@@ -1416,8 +1938,8 @@ impl MeadowGl {
         if let Some(vao) = vao_opt
             && count > 0
         {
+            self.bind_vao(gl, vao);
             unsafe {
-                gl.bind_vertex_array(Some(vao));
                 gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, 0);
             }
         }

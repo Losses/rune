@@ -1,3 +1,6 @@
+#ifndef MEADOW_FLOWER_NEAR
+#define MEADOW_FLOWER_NEAR 0
+#endif
 in vec2 vUV;
 in float vPart;
 in vec3 vLight;
@@ -8,7 +11,6 @@ in vec3 vLd;
 flat in int vSp;
 flat in vec4 vBall;
 flat in vec3 vToC;
-uniform float uFMode;
 out vec4 oCol;
 float q3(float x){ return floor(clamp(x, 0.0, 1.2) * 3.0 + 0.5) / 3.0; }
 float shade(vec3 nn){ return 0.68 + 0.42 * q3(dot(normalize(nn), normalize(vLd + vec3(0.0, 0.0, 0.25)))); }
@@ -57,17 +59,25 @@ void main(){
     float r = length(q), a = atan(q.y, q.x);
     vec3 alb = A.rgb;
     bool backH = vPart > 1.3 && (pat == 0 || pat == 1 || pat == 7);
-    if (backH && uFMode > 0.5 && pat != 6){
+#if MEADOW_FLOWER_NEAR
+    if (backH && pat != 6){
       if (r > 1.0) discard;
       alb = vStem * (1.05 + 0.15 * step(0.5, h2(floor(q * 4.0) + 3.0))) / max(vLight, vec3(0.05));
     } else if (backH){
       float rp = 0.7 + 0.3 * pow(max(abs(cos(a * B.w * 0.5)), 1e-6), 0.7);
       if (r > rp) discard;
       alb = r < 0.34 ? vStem / max(vLight, vec3(0.05)) : A.rgb * 0.62;
-    } else if (uFMode > 0.5 && (pat == 0 || pat == 1 || pat == 7)){
+    } else if (pat == 0 || pat == 1 || pat == 7){
       if (r > 1.0) discard;
       alb = B.rgb * (0.9 + 0.2 * h2(floor(q * 4.0) + float(vSp))) * shade(vec3(q * 0.9, 0.6));
     } else if (pat == 0){
+#else
+    if (backH){
+      float rp = 0.7 + 0.3 * pow(max(abs(cos(a * B.w * 0.5)), 1e-6), 0.7);
+      if (r > rp) discard;
+      alb = r < 0.34 ? vStem / max(vLight, vec3(0.05)) : A.rgb * 0.62;
+    } else if (pat == 0){
+#endif
       float rp = 0.62 + 0.38 * pow(max(abs(cos(a * B.w * 0.5)), 1e-6), 0.7);
       if (r > rp) discard;
       float edge = pow(max(abs(sin(a * B.w * 0.5)), 1e-6), 6.0);

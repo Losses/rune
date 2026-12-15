@@ -8,5 +8,5 @@ uniform vec2 uGDen;
 uniform float uGR;
 uniform float uGId;
 uniform float uGPer;
-float wantD(float d){ return 60.0 / (1.0 + d * d / 90.0); }
+float wantD(float d){ return 88.0 / (1.0 + d * d / 115.0); }
 void hideV();

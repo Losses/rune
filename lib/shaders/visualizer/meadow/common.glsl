@@ -2,38 +2,32 @@ uniform sampler2D uNoise;
 uniform sampler2D uHM;
 uniform sampler2D uShadow;
 uniform sampler2D uWater;
-uniform vec2 uHmOrigin;
-uniform vec2 uCamMod;
-uniform float uCamY;
 layout(std140) uniform Themes { vec4 uTh[84]; vec4 uThB[84]; };
-uniform vec4 uTrans;
-uniform vec4 uTransC;
-uniform float uTransG;
-uniform float uSide;
+layout(std140) uniform Common {
+  mat4 uVP;
+  vec4 uTrans;
+  vec4 uTransC;
+  vec4 uZone;
+  vec4 uFog;
+  vec4 uWx;
+  vec4 uWx2;
+  vec4 uBeat;
+  vec4 uBeatT;
+  vec4 uGust;
+  vec4 uWave;
+  vec4 uShM;
+  vec3 uSunDir; float uTime;
+  vec3 uSunCol; float uWindT;
+  vec3 uAmbSky; float uCamY;
+  vec3 uAmbGnd; float uTransG;
+  vec3 uFogCol; float uSide;
+  vec3 uCamR; float uPxAng;
+  vec3 uCamU; float uNight;
+  vec3 uCamF; float _pad0;
+  vec2 uHmOrigin; vec2 uCamMod;
+};
 float gT = 0.0;
 float gEdge = 0.0;
-uniform vec4 uZone;
-uniform float uTime;
-uniform float uWindT;
-uniform vec3 uSunDir;
-uniform vec3 uSunCol;
-uniform vec3 uAmbSky;
-uniform vec3 uAmbGnd;
-uniform vec3 uFogCol;
-uniform vec4 uFog;
-uniform vec4 uWx;
-uniform vec4 uWx2;
-uniform vec4 uBeat;
-uniform vec4 uBeatT;
-uniform vec4 uGust;
-uniform vec4 uWave;
-uniform vec4 uShM;
-uniform float uPxAng;
-uniform float uNight;
-uniform mat4 uVP;
-uniform vec3 uCamR;
-uniform vec3 uCamU;
-uniform vec3 uCamF;
 const float TAU = 6.2831853;
 
 uint ih(uint x){ x ^= x >> 16u; x *= 0x7feb352du; x ^= x >> 15u; x *= 0x846ca68bu; x ^= x >> 16u; return x; }
@@ -401,7 +395,27 @@ float fogF(vec3 rel){
   f = clamp(f + mist, 0.0, 1.0);
   return max(f, smoothstep(uFog.z * 0.72, uFog.z, dist));
 }
-vec3 fogit(vec3 c, vec3 rel){ return mix(c, fogC(rel), fogF(rel)); }
+vec3 fogit(vec3 c, vec3 rel){
+  float d2 = dot(rel, rel);
+  float invD = inversesqrt(max(d2, 1e-8));
+  float dist = d2 * invD;
+  vec3 dir = rel * invD;
+  float g = pow(max(dot(dir, uSunDir), 0.0), 6.0);
+  vec3 fc = uFogCol + uSunCol * g * uFog.w;
+  float dens = uFog.x, mk = uFog.y;
+  if (uWx2.x > 0.001){
+    vec2 w = rel.xz + uCamMod + uWx2.yz;
+    float b = sn(w * 0.0625) * 0.65 + sn(w * 0.125 + 37.0) * 0.35;
+    float m = mix(1.0, 0.25 + 1.75 * smoothstep(0.3, 0.72, b), uWx2.x * smoothstep(6.0, 28.0, dist));
+    dens *= m; mk *= mix(1.0, m, 0.8);
+  }
+  float f = 1.0 - exp(-dist * dens);
+  float wy = rel.y + uCamY;
+  float mist = mk * clamp(exp(-(wy + 2.0) * 0.22), 0.0, 1.0) * (1.0 - exp(-dist * 0.03));
+  f = clamp(f + mist, 0.0, 1.0);
+  f = max(f, smoothstep(uFog.z * 0.72, uFog.z, dist));
+  return mix(c, fc, f);
+}
 float kickRing(float d){
   float t = uBeatT.x;
   if (t < 0.0 || t > 2.6) return 0.0;
@@ -429,14 +443,15 @@ float waveRing(float d){
 }
 vec2 cells(vec2 p){
   vec2 ip = floor(p); vec2 fp = p - ip;
-  float d1 = 9.0, d2 = 9.0;
+  float d1_sq = 9.0, d2_sq = 9.0;
   for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++){
     vec2 g = vec2(float(i), float(j));
     vec2 o = vec2(h2(ip + g), h2(ip + g + vec2(37.0, 11.0)));
-    float d = length(g + o - fp);
-    if (d < d1){ d2 = d1; d1 = d; } else if (d < d2){ d2 = d; }
+    vec2 diff = g + o - fp;
+    float d_sq = dot(diff, diff);
+    if (d_sq < d1_sq){ d2_sq = d1_sq; d1_sq = d_sq; } else if (d_sq < d2_sq){ d2_sq = d_sq; }
   }
-  return vec2(d1, d2);
+  return vec2(sqrt(d1_sq), sqrt(d2_sq));
 }
 float windWave(vec2 w){
   vec2 dir = vec2(0.844, 0.537);
@@ -446,17 +461,22 @@ float windWave(vec2 w){
   float b = sn(w * 0.0625 - dir * t * 0.9);
   return clamp(s * s * s * (0.3 + 1.4 * b) * (0.6 + 0.4 * uGust.w), 0.0, 1.0);
 }
-vec2 grassLean(vec2 w, vec2 rx, float dist){
+vec2 grassLeanW(vec2 w, vec2 rx, float dist, out float wv){
   float t = uTime;
   float wn = sin(w.x * 0.21 + w.y * 0.13 + t * 1.6) + 0.6 * sin(w.x * 0.07 - w.y * 0.19 + t * 0.9);
   vec2 dir = vec2(0.844, 0.537);
+  wv = windWave(w);
   vec2 lean = dir * (0.1 + 0.06 * wn) * (0.6 + 0.4 * uGust.w);
-  lean += dir * windWave(w) * 0.3;
+  lean += dir * wv * 0.3;
   lean += uGust.xy * gustAt(rx) * 0.22;
   lean += (rx / max(dist, 0.5)) * kickRing(dist) * 0.12;
   float L = length(lean);
   if (L > 0.8) lean *= 0.8 / L;
   return lean;
+}
+vec2 grassLean(vec2 w, vec2 rx, float dist){
+  float wv;
+  return grassLeanW(w, rx, dist, wv);
 }
 vec4 outc(vec3 c, float e){
   c = max(c, vec3(0.0));

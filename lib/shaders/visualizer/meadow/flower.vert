@@ -1,3 +1,6 @@
+#ifndef MEADOW_FLOWER_NEAR
+#define MEADOW_FLOWER_NEAR 0
+#endif
 layout(location = 0) in vec3 aV;
 layout(location = 1) in float aBl;
 layout(location = 2) in vec2 aCell;
@@ -5,7 +8,6 @@ uniform int uGMask;
 uniform float uGCell;
 uniform float uGR;
 uniform float uGPer;
-uniform float uFMode;
 out vec2 vUV;
 out float vPart;
 out vec3 vLight;
@@ -31,7 +33,11 @@ void main(){
   vec2 fw = normalize(uCamF.xz + vec2(1e-5, 0.0));
   if (dist > uGR || dot(rx, fw) < (dist > 14.0 ? 0.2 * dist : -2.0)){ hideF(); return; }
   float swd = 7.5 + 2.0 * hb.y;
-  if (uFMode > 0.5 ? dist > swd : dist <= swd){ hideF(); return; }
+#if MEADOW_FLOWER_NEAR
+  if (dist > swd){ hideF(); return; }
+#else
+  if (dist <= swd){ hideF(); return; }
+#endif
   transAt(w);
   vec3 z3 = zw(rx.y);
   vec2 ff = flowerField(w, z3);
@@ -77,7 +83,11 @@ void main(){
   vec3 toC3 = vec3(toC.x, 0.0, toC.y);
   vLd = vec3(dot(uSunDir, side), uSunDir.y, dot(uSunDir, toC3));
   int pat = int(A.w + 0.5);
-  bool petals = uFMode > 0.5 && (pat == 0 || pat == 1 || pat == 3 || pat == 7);
+#if MEADOW_FLOWER_NEAR
+  bool petals = (pat == 0 || pat == 1 || pat == 3 || pat == 7);
+#else
+  bool petals = false;
+#endif
   float back = 1.0;
   vBall = vec4(0.0);
   vToC = vec3(toC, hb.z * 37.0);

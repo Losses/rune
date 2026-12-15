@@ -1905,7 +1905,8 @@ impl MeadowState {
         let per =
             |b: f32, d: f32, cap: f32| -> f32 { (b * d.min(1.15) - 0.01).ceil().clamp(2.0, cap) };
         let r0_max = if quality_hi { 14.0 } else { 11.0 };
-        let r1_max = if quality_hi { 40.0 } else { 30.0 };
+        let r1_min = if quality_hi { 11.0 } else { 9.0 };
+        let r1_max = if quality_hi { 42.0 } else { 32.0 };
         let grass_rings: [[f32; 8]; 3] = [
             {
                 let c = ahead(if quality_hi { 10.0 } else { 8.0 });
@@ -1915,7 +1916,7 @@ impl MeadowState {
                     -1.0,
                     r0_max,
                     4.0,
-                    per(if quality_hi { 14.0 } else { 10.0 }, near_d, 16.0),
+                    per(if quality_hi { 16.0 } else { 12.0 }, near_d, 16.0),
                     near_d,
                     0.0,
                 ]
@@ -1925,10 +1926,10 @@ impl MeadowState {
                 [
                     c[0],
                     c[1],
-                    r0_max,
+                    r1_min,
                     r1_max,
-                    6.0,
-                    per(if quality_hi { 6.0 } else { 4.0 }, mid_d, 10.0),
+                    5.0,
+                    per(if quality_hi { 8.0 } else { 5.0 }, mid_d, 10.0),
                     mid_d,
                     ((1.0 - gk) * 1.4).clamp(0.0, 0.6),
                 ]
@@ -1941,7 +1942,7 @@ impl MeadowState {
                     r1_max,
                     g_r + 1.0,
                     8.0,
-                    per(if quality_hi { 8.0 } else { 6.0 }, far_d, 10.0),
+                    per(if quality_hi { 10.0 } else { 7.0 }, far_d, 10.0),
                     far_d,
                     ((1.0 - gk) * 1.8).clamp(0.0, 0.7),
                 ]
