@@ -95,6 +95,24 @@ fn wait_for_frames(
     }
 }
 
+/// Wait until the worker has processed pending lab commands and `last_error`
+/// reaches the wanted state. `last_error` latches until the next command, so
+/// polling for it is reliable; a fixed sleep races the worker under CI load.
+fn wait_for_error_state(visualizer: &Visualizer, feeder: &mut Feeder, want_error: bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        feeder.pump();
+        if visualizer.status().last_error.is_some() == want_error {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for last_error"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn commands_before_start_are_errors() {
     let visualizer = Visualizer::new();
@@ -324,13 +342,13 @@ fn runtime_bindings_and_inspect_work() {
     visualizer
         .lab(LabCommand::RuntimeBindings(RUNTIME_TOML.to_string()))
         .unwrap();
-    thread::sleep(Duration::from_millis(50));
+    wait_for_error_state(&visualizer, &mut feeder, false);
     assert!(visualizer.status().last_error.is_none());
 
     visualizer
         .lab(LabCommand::RuntimeBindings("invalid = [toml".to_string()))
         .unwrap();
-    thread::sleep(Duration::from_millis(50));
+    wait_for_error_state(&visualizer, &mut feeder, true);
     assert!(visualizer.status().last_error.is_some());
     let _ = Path::new("");
     let _ = visualizer.stop();
