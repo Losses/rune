@@ -1017,27 +1017,23 @@ vec4 nsHitStreet(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float best, float
     }
   }
 
-  int bucketBase = NS_PROP_BUCKET_BASE + xBucket * NS_PROP_BUCKET_STRIDE;
-  vec4 curPack = rvReadStateV4Aligned(bucketBase);
-  bool overflow = curPack.x < -0.5;
+  int rawBase = NS_PROP_BUCKET_BASE + xBucket * NS_PROP_BUCKET_STRIDE;
+  int bucketBase = (rvReadStateV4Aligned(rawBase).x < -0.5) ? -1 : rawBase;
   int nextI = 1;
   for (int stepIdx = 0; stepIdx < ROWS - 1; stepIdx++) {
     int i;
-    float mask;
-    if (overflow) {
+    int maskBits;
+    if (bucketBase < 0) {
       i = stepIdx + 1;
-      mask = 7.0;
+      maskBits = 7;
     } else {
       if (stepIdx >= NS_PROP_BUCKET_STRIDE) break;
       int v = stepIdx / 4;
-      int c = stepIdx - v * 4;
-      if (c == 0 && v > 0) {
-        curPack = rvReadStateV4Aligned(bucketBase + v * 4);
-      }
-      float entry = rvSelect4(curPack, c);
+      float entry = rvSelect4(rvReadStateV4Aligned(bucketBase + v * 4), stepIdx - v * 4);
       if (entry <= 0.0) break;
-      i = int(floor(entry * 0.125 + 1e-4));
-      mask = entry - float(i) * 8.0;
+      int entryInt = int(floor(entry + 0.5));
+      i = entryInt / 8;
+      maskBits = entryInt - i * 8;
     }
     if (i < nextI) continue;
     float n = n0 + float(i);
@@ -1060,13 +1056,9 @@ vec4 nsHitStreet(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float best, float
     vec2 lo = min(pa.xy, pb.xy);
     vec2 hi = max(pa.xy, pb.xy);
 
-    bool doCenter = mask >= 3.5;
-    float sideMask = doCenter ? (mask - 4.0) : mask;
-    bool doRight = sideMask >= 1.5;
-    bool doLeft = (doRight ? (sideMask - 2.0) : sideMask) >= 0.5;
-
     for (int k = 0; k < 2; k++) {
-      if ((k == 0) ? !doLeft : !doRight) continue;
+      int sideBit = (k == 0) ? (maskBits - (maskBits / 2) * 2) : ((maskBits / 2) - (maskBits / 4) * 2);
+      if (sideBit == 0) continue;
       float s = float(k) * 2.0 - 1.0;
       int row = i * 2 + k;
       vec4 shop = rvReadStateV4Aligned(264 + row * 4);
@@ -1132,7 +1124,7 @@ vec4 nsHitStreet(vec3 o, vec3 d, vec3 inv, float len, vec3 dn, float best, float
       }
     }
 
-    if (doCenter) {
+    if (maskBits >= 4) {
       if (lo.y < 6.7 && nsStreetTorii(n, stHero)) {
         vec3 tt = nsToriiHit(o, inv, vec4(0.0, (n + 0.5) * UNIT, STREET_TORII, 0.0));
         if (tt.x > 0.0 && tt.x < r.x) r = vec4(tt.x, 18.0 + 0.1 * tt.z, n, tt.y);

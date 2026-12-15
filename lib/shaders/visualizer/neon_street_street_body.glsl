@@ -1776,20 +1776,19 @@ void main() {
 #elif defined(NS_PASS_PROPS)
   // Pass 2 (opaque street props composited over uArch).
   // Reads packed archHit.t from uArchDepth; forwards uArch when no prop hits.
-  float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  // Keep live ranges tight across nsHitStreet (no ad/archWon/tg/keepUniforms
+  // live across the prop loop) to eliminate register spills on Mali-G52.
   vec3 inv = nsSafeInv(d);
-  float tg = (d.y < 0.0) ? (-o.y / d.y) : FAR;
   float quality = rvReadCore(24.0);
   int xBucket = clamp(int(floor(uv.x * float(NS_X_BUCKETS))), 0, NS_X_BUCKETS - 1);
   int ix = int(floor(mod(coord.x, 4.0)));
   int iy = int(floor(mod(coord.y, 4.0)));
   float dither = (nsBayer4x4(ix, iy) + 0.5) / 16.0;
   float streetSteps = floor(mix(16.0, 28.0, quality) + 0.5);
-  vec4 ad = textureLod(uArchDepth, uv, 0.0);
-  float archT = nsUnpackArchT(ad);
-  bool archWon = ad.a > 0.5;
+  float archT = nsUnpackArchT(textureLod(uArchDepth, uv, 0.0));
   vec4 things = nsHitStreet(o, d, inv, len, dn, archT, streetSteps, pix, dither, uHead[4].z, uHead[2].z, uHead[5], quality, uTimeInfo.z, xBucket);
-  bool propHit = things.y > 0.5 && !(d.y < 0.0 && tg <= things.x);
+  float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  bool propHit = things.y > 0.5 && !(d.y < 0.0 && (-o.y / d.y) <= things.x);
   if (propHit) {
     float tmax = things.x;
     vec3 p = o + d * tmax;
@@ -1798,12 +1797,15 @@ void main() {
     col = nsFogged(col, dist, dn);
     fragColor = rvEncodeHdr(col + keepUniforms);
     fragDepth = vec4(nsPackArchT(things.x).rgb, 1.0);
-  } else if (archWon) {
-    fragColor = textureLod(uArch, uv, 0.0) + vec4(keepUniforms);
-    fragDepth = ad;
   } else {
-    fragColor = vec4(keepUniforms);
-    fragDepth = vec4(0.0);
+    vec4 ad = textureLod(uArchDepth, uv, 0.0);
+    if (ad.a > 0.5) {
+      fragColor = textureLod(uArch, uv, 0.0) + vec4(keepUniforms);
+      fragDepth = ad;
+    } else {
+      fragColor = vec4(keepUniforms);
+      fragDepth = vec4(0.0);
+    }
   }
 #else
   // Pass 3 (NS_PASS_GROUND: wet ground/sky for uncovered pixels + strings/wires).
