@@ -22,11 +22,16 @@ permissions:
 
 jobs:
   rust-analyze:
-    name: Rust Analyze
+    name: Rust Analyze (${{ matrix.suite }})
     runs-on: ubuntu-latest
-    # The serialized hub suite (RUST_TEST_THREADS=2 below) takes ~47 minutes
-    # on a warm cache; leave room for cold-cache compilation on top.
+    # hub's serialized suite (RUST_TEST_THREADS=2 below) takes ~20 minutes on
+    # a warm cache, so it runs in its own matrix job beside the rest of the
+    # workspace; leave room for cold-cache compilation on top.
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [workspace, hub]
     
     steps: 
       - name: Check Out
@@ -53,6 +58,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.suite }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
@@ -71,17 +77,21 @@ jobs:
           cargo fmt -- native/hub/src/messages/**/*.rs
 
       - name: Run cargo fmt
+        if: matrix.suite == 'workspace'
         run: cargo fmt -- --check
       
       - name: Run cargo clippy
+        if: matrix.suite == 'workspace'
         run: cargo clippy -- -D warnings
 
       - name: Test Android document provider exceptions on the JVM
+        if: matrix.suite == 'workspace'
         run: |
           cargo build --locked -p fsio --features jni-guard-tests --example document_provider_jni
           java -Xcheck:jni fsio/tests/jni/DocumentProviderJni.java "${CARGO_TARGET_DIR:-target}/debug/examples"
 
       - name: Run Rust behavior tests
+        if: matrix.suite == 'workspace'
         # Runs every workspace test that currently builds and passes on a
         # GPU-less Ubuntu runner. Two pre-existing problems are excluded:
         #
@@ -97,21 +107,20 @@ jobs:
         #   support. It fails on clean master (reproduced with Cargo 1.98.1 by
         #   running that test alone). Update that expectation and remove the
         #   --skip.
-        #
-        # hub runs separately with RUST_TEST_THREADS=2: every hub test spins
-        # up server stacks with multi-threaded tokio runtimes, and letting
-        # the default thread count (one per core) run them all at once
-        # oversubscribes the 4-core runner badly enough that timing-sensitive
-        # tests flake. Two concurrent tests keep the contention bounded; the
-        # suite's wall time is dominated by its longest individual tests, so
-        # the limit costs little.
         run: |
-          status=0
           cargo test --workspace --exclude rune-cli --exclude hub --no-fail-fast -- \
-            --skip subsonic_open_search_fetch_and_unsupported_requests || status=1
+            --skip subsonic_open_search_fetch_and_unsupported_requests
+
+      - name: Run hub behavior tests
+        if: matrix.suite == 'hub'
+        # RUST_TEST_THREADS=2: every hub test spins up server stacks with
+        # multi-threaded tokio runtimes, and letting the default thread count
+        # (one per core) run them all at once oversubscribes the 4-core runner
+        # badly enough that timing-sensitive tests flake. Two concurrent tests
+        # keep the contention bounded.
+        run: |
           RUST_TEST_THREADS=2 cargo test -p hub --no-fail-fast -- \
-            --skip subsonic_open_search_fetch_and_unsupported_requests || status=1
-          exit "$status"
+            --skip subsonic_open_search_fetch_and_unsupported_requests
 
   flutter-analyze:
     name: Flutter Analyze
