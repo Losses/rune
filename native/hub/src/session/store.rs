@@ -71,9 +71,17 @@ impl From<StoredItem> for PlayingItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StoredPlaybackOrigin {
+    context: String,
+    entity_uuid: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct StoredQueueEntry {
     item: StoredItem,
     block: Option<Uuid>,
+    #[serde(default)]
+    origin: Option<StoredPlaybackOrigin>,
 }
 
 impl From<QueueEntry> for StoredQueueEntry {
@@ -81,6 +89,10 @@ impl From<QueueEntry> for StoredQueueEntry {
         Self {
             item: entry.item.into(),
             block: entry.block.map(|block| block.0),
+            origin: entry.origin.map(|origin| StoredPlaybackOrigin {
+                context: origin.context,
+                entity_uuid: origin.entity_uuid,
+            }),
         }
     }
 }
@@ -90,6 +102,13 @@ impl From<&StoredQueueEntry> for QueueEntry {
         Self {
             item: entry.item.clone().into(),
             block: entry.block.map(HandoffBlockId),
+            origin: entry
+                .origin
+                .as_ref()
+                .map(|origin| playback::player::PlaybackOrigin {
+                    context: origin.context.clone(),
+                    entity_uuid: origin.entity_uuid.clone(),
+                }),
         }
     }
 }
@@ -524,10 +543,15 @@ mod tests {
         let entry = QueueEntry {
             item: item.clone(),
             block: Some(id),
+            origin: None,
         };
         state.update_queue(slice::from_ref(&entry));
         assert_eq!(state.handoff_blocks.len(), 1);
-        state.update_queue(&[QueueEntry { item, block: None }]);
+        state.update_queue(&[QueueEntry {
+            item,
+            block: None,
+            origin: None,
+        }]);
         assert!(state.handoff_blocks.is_empty());
     }
 
@@ -542,6 +566,7 @@ mod tests {
         state.update_queue(&[QueueEntry {
             item: item.clone(),
             block: Some(id),
+            origin: None,
         }]);
         state.add_handoff_block(
             id,

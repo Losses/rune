@@ -10,15 +10,20 @@ use std::{
     slice::from_ref,
     sync::{
         Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Error, Result};
+use chrono::{DateTime, Local, Utc};
 use database::{
     actions::{
         file::file_ids_by_uuid,
+        history::{
+            MediaSourceKind, PlaySourceContext, PlaybackOrigin as HistoryPlaybackOrigin,
+            RecordPlayInput, RecordingPolicy, canonical_track_key, record_playback_event,
+        },
         logging::{LogLevel, insert_log},
     },
     connection::MainDbConnection,
@@ -34,9 +39,10 @@ use playback::{
     controller::{MediaControlManager, handle_media_control_event},
     hosted::is_hosted_path,
     player::{
-        HandoffBlockId, InterruptedItem, Playable, PlaybackSource, PlaybackState, PlayedThrough,
-        Player, PlayerCommandError, PlayerStatus, PlayingItem, PlaylistStatus, QueueEntry,
-        TakeBackBlockResult, UnavailableReason,
+        HandoffBlockId, InterruptedItem, Playable, PlaybackOrigin as PlayerPlaybackOrigin,
+        PlaybackSource, PlaybackState, PlayedThrough, Player, PlayerCommandError, PlayerStatus,
+        PlayingItem, PlaylistStatus, QueueEntry, TakeBackBlockResult, TrackEndedEvent,
+        UnavailableReason,
     },
     stream_audio::{StreamAudios, WeakStreamAudio},
 };
@@ -75,7 +81,7 @@ use crate::{
             metadata_summary_to_scrobbling_track, update_media_controls_metadata,
             update_media_controls_progress,
         },
-        record_library_item_played, report_item_played_through,
+        report_item_played_through,
     },
     visualizer::{
         FeedChartStep, FeedWaiter, StreamFeedChart, feed_cover_bytes, playing_cover_changed,
@@ -93,6 +99,7 @@ pub(crate) struct HandoffLoadParams {
     pub position: Duration,
     pub play: bool,
     pub playback_mode: Option<PlaybackMode>,
+    pub origin: Option<PlayerPlaybackOrigin>,
     /// Who started this load when it starts playback: the controller device's identity for a
     /// remote load, `None` for one this device itself made.
     pub initiator: Option<PeerIdentity>,
@@ -126,6 +133,26 @@ pub struct PlayerSession {
     /// The chart of the streamed track the session plays, as it goes to the controllers: shared
     /// by the event loop and the session shown again, so that they analyse a download once.
     stream_feed_chart: Arc<StreamFeedChart>,
+    /// Controls whether playback events, stats, and scrobbles are recorded (`0` = Normal, `1` = Incognito).
+    recording_policy: Arc<AtomicU8>,
+}
+
+const RECORDING_POLICY_NORMAL: u8 = 0;
+const RECORDING_POLICY_INCOGNITO: u8 = 1;
+
+fn decode_recording_policy(raw: u8) -> RecordingPolicy {
+    if raw == RECORDING_POLICY_INCOGNITO {
+        RecordingPolicy::Incognito
+    } else {
+        RecordingPolicy::Normal
+    }
+}
+
+fn encode_recording_policy(policy: RecordingPolicy) -> u8 {
+    match policy {
+        RecordingPolicy::Normal => RECORDING_POLICY_NORMAL,
+        RecordingPolicy::Incognito => RECORDING_POLICY_INCOGNITO,
+    }
 }
 
 /// Asks the event loop to show this session in the UI again once it has handled everything the
@@ -541,13 +568,14 @@ impl PlayerSession {
                 &crate::access_policy::Action::Control,
             )?;
         }
-        let response = player.handoff_load(
+        let response = player.handoff_load_with_origin(
             params.tracks,
             params.block,
             params.start_index,
             params.position,
             params.play,
             params.playback_mode,
+            params.origin,
         );
         player.clear_queue_revision_tag();
         // Ownership moves with the command itself, in the same serialized step as in
@@ -935,6 +963,7 @@ impl PlayerSession {
             item_capabilities_changed: Arc::new(Notify::new()),
             playback_owner_changed: Arc::new(Notify::new()),
             stream_feed_chart: Arc::default(),
+            recording_policy: Arc::new(AtomicU8::new(RECORDING_POLICY_NORMAL)),
         });
         session.start_events(node, show_receiver).await;
         // The restored queue is the queue the persisted revision describes: restore is no
@@ -947,6 +976,17 @@ impl PlayerSession {
             state.queue_revision,
         );
         Ok(session)
+    }
+
+    /// Returns the current playback recording policy (`Normal` or `Incognito`).
+    pub fn recording_policy(&self) -> RecordingPolicy {
+        decode_recording_policy(self.recording_policy.load(Ordering::Acquire))
+    }
+
+    /// Updates the playback recording policy (`Normal` or `Incognito`).
+    pub fn set_recording_policy(&self, policy: RecordingPolicy) {
+        self.recording_policy
+            .store(encode_recording_policy(policy), Ordering::Release);
     }
 
     /// Flush durable state and await the event listeners before terminating playback.
@@ -1033,11 +1073,16 @@ impl PlayerSession {
         let (now_playing_tx, mut now_playing_rx) = mpsc::unbounded_channel();
         let report_scrobbler = self.scrobbler.clone();
         let report_cancel = self.cancel.clone();
+        let now_playing_policy = Arc::clone(&self.recording_policy);
         let now_playing_task = tokio::spawn(async move {
             let _ = report_cancel
                 .run_until_cancelled(async {
                     while let Some(track) = now_playing_rx.recv().await {
-                        report_scrobbler.lock().await.update_now_playing_all(track);
+                        if decode_recording_policy(now_playing_policy.load(Ordering::Acquire))
+                            == RecordingPolicy::Normal
+                        {
+                            report_scrobbler.lock().await.update_now_playing_all(track);
+                        }
                     }
                 })
                 .await;
@@ -1045,6 +1090,7 @@ impl PlayerSession {
         let (late_cover_tx, mut late_cover_rx) = mpsc::unbounded_channel();
         let stream_audios = self.player.lock().await.stream_audios();
         let stream_feed_chart = Arc::clone(&self.stream_feed_chart);
+        let recording_policy = Arc::clone(&self.recording_policy);
         let event_task = tokio::spawn(async move {
             let mut item_state = ItemEventState {
                 late_covers: Some(late_cover_tx),
@@ -1087,7 +1133,10 @@ impl PlayerSession {
                         let Some(node) = weak.upgrade() else { return };
                         match event {
                             playback::player::PlaybackEvent::Played(played) => {
-                                handle_played_event(&node, played, &mut item_state, &scrobbler).await;
+                                handle_played_event(&node, played, &mut item_state, &scrobbler, &recording_policy).await;
+                            }
+                            playback::player::PlaybackEvent::TrackEnded(ended) => {
+                                handle_track_ended_event(&node, ended, &recording_policy).await;
                             }
                             playback::player::PlaybackEvent::Status(value) => {
                                 if persist_status_tx.send(StatusCursor::from(&value)).await.is_err() { return; }
@@ -2038,15 +2087,24 @@ async fn handle_status_event(
         .await;
     }
     if value.state == PlaybackState::Playing && !item_state.track_started {
-        let start_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let recording_allowed = node
+            .session()
             .ok()
-            .and_then(|time| u64::try_from(time.as_millis()).ok());
-        if let (Some(start_time), Some(item), Some(library)) =
-            (start_time, value.item.as_ref(), item_state.library.as_ref())
-        {
-            item_state.track_started = true;
-            library.implementation.track_started(item, start_time).await;
+            .map_or(RecordingPolicy::Normal, |session| {
+                session.recording_policy()
+            })
+            == RecordingPolicy::Normal;
+        if recording_allowed {
+            let start_time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|time| u64::try_from(time.as_millis()).ok());
+            if let (Some(start_time), Some(item), Some(library)) =
+                (start_time, value.item.as_ref(), item_state.library.as_ref())
+            {
+                item_state.track_started = true;
+                library.implementation.track_started(item, start_time).await;
+            }
         }
     }
     let root = item_state
@@ -2511,31 +2569,36 @@ async fn handle_played_event(
     played: PlayedThrough,
     item_state: &mut ItemEventState,
     scrobbler: &Arc<Mutex<dyn ScrobblingServiceManager>>,
+    recording_policy: &Arc<AtomicU8>,
 ) {
     let PlayedThrough {
         item,
         listened,
         started_at,
     } = played;
-    if let Err(error) = record_played(node, &item).await {
-        log::warn!("Could not record played item: {error:#}");
-    }
-    if let Ok((metadata, _)) = item_metadata(node, &item, false).await {
-        scrobbler.lock().await.scrobble_all(
-            metadata_summary_to_scrobbling_track(&metadata, started_at),
-            listened,
-        );
-    }
-    let report = if item_state.last_item.as_ref() == Some(&item)
-        && let Some(library) = item_state.library.as_ref()
+    // Stats (media_file_stats.played_through) are dual-written atomically via
+    // handle_track_ended_event -> database::actions::history::record_playback_event.
+    // Gate scrobbling and remote service play reporting on RecordingPolicy::Normal so Incognito
+    // skips all recording atomically.
+    if decode_recording_policy(recording_policy.load(Ordering::Acquire)) == RecordingPolicy::Normal
     {
-        library.implementation.track_played_through(&item).await;
-        Ok(())
-    } else {
-        report_item_played_through(node, &item).await
-    };
-    if let Err(error) = report {
-        log::warn!("Could not report library track completion: {error:#}");
+        if let Ok((metadata, _)) = item_metadata(node, &item, false).await {
+            scrobbler.lock().await.scrobble_all(
+                metadata_summary_to_scrobbling_track(&metadata, started_at),
+                listened,
+            );
+        }
+        let report = if item_state.last_item.as_ref() == Some(&item)
+            && let Some(library) = item_state.library.as_ref()
+        {
+            library.implementation.track_played_through(&item).await;
+            Ok(())
+        } else {
+            report_item_played_through(node, &item).await
+        };
+        if let Err(error) = report {
+            log::warn!("Could not report library track completion: {error:#}");
+        }
     }
     // The occurrence of the item ended, so the next one starts and reports anew: Repeat One
     // and adjacent entries of the same track report the item again without a change of item,
@@ -2544,6 +2607,125 @@ async fn handle_played_event(
     // this occurrence still in flight after it cannot start again.
     item_state.track_started = false;
     item_state.now_playing_pending = true;
+}
+
+async fn resolve_history_target_library(
+    node: &NodeContext,
+    item: &PlayingItem,
+) -> Option<(crate::library_pool::LibraryHandle, MediaSourceKind, String)> {
+    match item {
+        PlayingItem::LibraryTrack { library_id, track } => {
+            let library = node.library_pool.acquire(*library_id).await.ok()?;
+            if library.descriptor.protocol.service().is_some() {
+                let track_key = canonical_track_key(
+                    MediaSourceKind::Service,
+                    &library_id.to_string(),
+                    Some(track),
+                );
+                let target = first_open_local_library(node).await?;
+                Some((target, MediaSourceKind::Service, track_key))
+            } else {
+                let track_key = canonical_track_key(MediaSourceKind::Local, track, None);
+                Some((library, MediaSourceKind::Local, track_key))
+            }
+        }
+        PlayingItem::IndependentFile(path) => {
+            let target = first_open_local_library(node).await?;
+            let track_key = canonical_track_key(MediaSourceKind::Independent, path, None);
+            Some((target, MediaSourceKind::Independent, track_key))
+        }
+        PlayingItem::Online(url, _) => {
+            let target = first_open_local_library(node).await?;
+            let track_key = canonical_track_key(MediaSourceKind::Online, url, None);
+            Some((target, MediaSourceKind::Online, track_key))
+        }
+        PlayingItem::Unknown => None,
+    }
+}
+
+async fn first_open_local_library(
+    node: &NodeContext,
+) -> Option<crate::library_pool::LibraryHandle> {
+    for id in node.library_pool.ui_library_ids().await {
+        if let Ok(lib) = node.library_pool.acquire(id).await
+            && lib.descriptor.protocol.service().is_none()
+        {
+            return Some(lib);
+        }
+    }
+    None
+}
+
+async fn handle_track_ended_event(
+    node: &NodeContext,
+    ended: TrackEndedEvent,
+    recording_policy: &Arc<AtomicU8>,
+) {
+    let policy = decode_recording_policy(recording_policy.load(Ordering::Acquire));
+    if policy == RecordingPolicy::Incognito {
+        return;
+    }
+
+    let Some((library, media_source_kind, track_key)) =
+        resolve_history_target_library(node, &ended.item).await
+    else {
+        return;
+    };
+
+    let metadata = item_metadata(node, &ended.item, false)
+        .await
+        .map(|(meta, _)| meta)
+        .unwrap_or_default();
+
+    let listened_ms = i64::try_from(ended.listened.as_millis()).unwrap_or(i64::MAX);
+    let track_duration_ms = if !ended.duration.is_zero() {
+        i64::try_from(ended.duration.as_millis()).unwrap_or(i64::MAX)
+    } else if metadata.duration.is_finite() && metadata.duration > 0.0 {
+        (metadata.duration * 1000.0).round() as i64
+    } else {
+        0
+    };
+
+    let ended_at = Utc::now();
+    let started_at = ended
+        .started_at
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(|| ended_at - chrono::Duration::milliseconds(listened_ms.max(0)));
+    let local_tz_offset_min = Local::now().offset().local_minus_utc() / 60;
+
+    let origin = ended
+        .origin
+        .map(|o| HistoryPlaybackOrigin {
+            context: PlaySourceContext::from_str_lossy(&o.context),
+            entity_uuid: o.entity_uuid,
+        })
+        .unwrap_or_default();
+
+    let store = library.library_sync.record_store();
+    let device_id = store.author();
+    let input = RecordPlayInput {
+        event_uuid: None,
+        media_source_kind,
+        track_key,
+        content_hash: None,
+        device_id,
+        started_at,
+        ended_at,
+        local_tz_offset_min,
+        listened_ms,
+        track_duration_ms,
+        ended_naturally: ended.ended_naturally,
+        origin,
+        snap_title: metadata.title,
+        snap_artist: metadata.artist,
+        snap_album: metadata.album,
+        ext_json: None,
+        policy,
+    };
+
+    if let Err(error) = record_playback_event(&library.main_db, &store, input).await {
+        log::warn!("Could not record playback history event: {error:#}");
+    }
 }
 
 /// A playback failure reaches the application log, and when no request answer already carried
@@ -2622,10 +2804,6 @@ async fn item_metadata(
     #[cfg(target_os = "android")]
     let fsio = FsIo::new(Path::new(".rune/.android-fs.db"), "")?;
     dispatched_item_metadata(item, with_cover, &fsio, "", &MainDbConnection::default()).await
-}
-
-async fn record_played(node: &NodeContext, item: &PlayingItem) -> Result<()> {
-    record_library_item_played(node, item).await
 }
 
 async fn item_log(

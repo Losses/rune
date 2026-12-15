@@ -392,6 +392,8 @@ pub struct ShareCapabilities {
 pub enum SharePullError {
     #[error("share binding changed or library.json is missing")]
     ShareChanged,
+    #[error("share schema mismatch: remote is {remote}, local is {local}")]
+    SchemaMismatch { remote: String, local: String },
     #[error("share storage temporarily unavailable: {0}")]
     Transient(String),
     #[error("share object is missing or invalid: {0}")]
@@ -424,6 +426,8 @@ pub enum SharePushError {
     MissingObject,
     #[error("share binding changed")]
     ShareChanged,
+    #[error("share schema mismatch: remote is {remote}, local is {local}")]
+    SchemaMismatch { remote: String, local: String },
     #[error("share push failed: {0}")]
     Failed(String),
 }
@@ -495,7 +499,15 @@ pub async fn cut_base<M: SyncModel>(request: BaseCutRequest<'_, M>) -> SharePush
     };
     validate_share_library_inner::<M>(db, store, state.library_id, capabilities, true)
         .await
-        .map_err(|error| SharePushError::Failed(error.to_string()))?;
+        .map_err(|error| match error {
+            SharePullError::ShareChanged => SharePushError::ShareChanged,
+            SharePullError::SchemaMismatch { remote, local } => {
+                SharePushError::SchemaMismatch { remote, local }
+            }
+            SharePullError::ReadOnly => SharePushError::ReadOnly,
+            SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
+            other => SharePushError::Failed(other.to_string()),
+        })?;
     let latest = match current_head {
         Some(expected) => {
             let latest = refresh_own_head(store, &prefix).await?;
@@ -1331,11 +1343,14 @@ async fn validate_share_library_inner<M: SyncModel>(
     };
     let library =
         decode_library(&value.bytes).map_err(|error| SharePullError::Invalid(error.to_string()))?;
-    if library.library_id != library_id
-        || library.model != M::model_id()
-        || library.schema != M::schema_id()
-    {
+    if library.library_id != library_id || library.model != M::model_id() {
         return Err(SharePullError::ShareChanged);
+    }
+    if library.schema != M::schema_id() {
+        return Err(SharePullError::SchemaMismatch {
+            remote: library.schema,
+            local: M::schema_id().to_owned(),
+        });
     }
     if record_binding {
         record_library_binding(db, library_id).await?;
@@ -1793,7 +1808,11 @@ pub async fn publish_journal<M: SyncModel>(
         .await
         .map_err(|error| match error {
             SharePullError::ShareChanged => SharePushError::ShareChanged,
+            SharePullError::SchemaMismatch { remote, local } => {
+                SharePushError::SchemaMismatch { remote, local }
+            }
             SharePullError::ReadOnly => SharePushError::ReadOnly,
+            SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
             other => SharePushError::Failed(other.to_string()),
         })?;
     let own_prefix = DevicePrefix {
@@ -2945,6 +2964,34 @@ mod tests {
                 .await
                 .unwrap_err(),
             SharePullError::ShareChanged
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schema_mismatch_returns_typed_error_instead_of_share_changed() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let store = MemoryObjectStore::default();
+        let id = Uuid::new_v4();
+        let remote_library = LibraryFile {
+            format: FORMAT_VERSION,
+            library_id: id,
+            model: RuneModel::model_id().to_owned(),
+            schema: "2".to_owned(),
+        };
+        store
+            .put(&library_key(), &serde_json::to_vec(&remote_library)?)
+            .await
+            .unwrap();
+        assert_eq!(
+            validate_share_library::<RuneModel>(&db, &store, id, ShareCapabilities::default())
+                .await
+                .unwrap_err(),
+            SharePullError::SchemaMismatch {
+                remote: "2".to_owned(),
+                local: RuneModel::schema_id().to_owned(),
+            }
         );
         Ok(())
     }

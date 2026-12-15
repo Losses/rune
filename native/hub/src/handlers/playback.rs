@@ -16,7 +16,6 @@ use ::database::{
         file::{file_ids_by_uuid, files_by_uuid},
         mixes::{MixVisibilityOptions, query_mix_media_files_with_roaming},
         roaming::{RoamingEngine, RoamingOptions},
-        stats::increase_skipped,
     },
     error::ExpectedError,
     library_registry::{LibraryRecordId, LibraryRegistry, ServiceKind},
@@ -24,9 +23,9 @@ use ::database::{
 };
 use ::playback::PlayerCommand;
 use ::playback::player::{
-    HandoffBlockId as PlayerHandoffBlockId, LibraryItem, PausedPlayback, Playable, PlaybackSource,
-    PlaybackState as PlayerPlaybackState, PlayerCommandError, PlayerStatus, PlayingItem,
-    PlaylistEdit, PlaylistLoad, PlaylistPlacement, RemoteAudioError,
+    HandoffBlockId as PlayerHandoffBlockId, LibraryItem, PausedPlayback, Playable, PlaybackOrigin,
+    PlaybackSource, PlaybackState as PlayerPlaybackState, PlayerCommandError, PlayerStatus,
+    PlayingItem, PlaylistEdit, PlaylistLoad, PlaylistPlacement, RemoteAudioError,
 };
 
 use crate::backends::remote::{RendererLink, RendererLinkUse};
@@ -267,6 +266,7 @@ struct PlaylistEditOptions {
     playback_mode: Option<PlaybackMode>,
     position: Option<Duration>,
     play: LoadPlay,
+    origin: Option<PlaybackOrigin>,
 }
 
 /// The prepared queue position of the occurrence `requested_start_index` names in
@@ -316,6 +316,7 @@ fn edit_playlist(
         playback_mode,
         position,
         play,
+        origin,
     } = options;
     let placement = match mode {
         PlaylistOperateMode::PlayNext => PlaylistPlacement::PlayNext,
@@ -348,6 +349,7 @@ fn edit_playlist(
             playback_mode: playback_mode.map(Into::into),
             load,
             block: None,
+            origin,
             started_playback: None,
         },
     )
@@ -595,27 +597,6 @@ fn load_initiator(session: Option<&Session>) -> Option<PeerIdentity> {
     })
 }
 
-async fn record_skip(node: &NodeContext, player: &Arc<Mutex<dyn Playable>>) -> Result<()> {
-    let item = player.lock().await.get_status().item;
-    record_skip_item(node, item).await
-}
-
-async fn record_skip_item(node: &NodeContext, item: Option<PlayingItem>) -> Result<()> {
-    if let Some(PlayingItem::LibraryTrack { library_id, track }) = item
-        && let Ok(file_uuid) = Uuid::parse_str(&track)
-        && let Ok(library) = node.library_pool.acquire(library_id).await
-    {
-        let ids = file_ids_by_uuid(&library.main_db, &[file_uuid]).await?;
-        if let Some(file_id) = ids.get(&file_uuid) {
-            let store = library.library_sync.record_store();
-            increase_skipped(&library.main_db, &store, *file_id, store.author())
-                .await
-                .context("Unable to increase skipped count")?;
-        }
-    }
-    Ok(())
-}
-
 impl ParamsExtractor for NextRequest {
     type Params = (Arc<NodeContext>, Arc<Mutex<dyn Playable>>);
 
@@ -630,12 +611,10 @@ impl Signal for NextRequest {
 
     async fn handle(
         &self,
-        (node, player): Self::Params,
+        (_node, player): Self::Params,
         _session: Option<Session>,
         _: &Self,
     ) -> Result<Option<Self::Response>> {
-        record_skip(&node, &player).await?;
-
         apply_player_command(&player, PlayerCommand::Next).await?;
         Ok(Some(()))
     }
@@ -655,12 +634,10 @@ impl Signal for PreviousRequest {
 
     async fn handle(
         &self,
-        (node, player): Self::Params,
+        (_node, player): Self::Params,
         _session: Option<Session>,
         _: &Self,
     ) -> Result<Option<Self::Response>> {
-        record_skip(&node, &player).await?;
-
         apply_player_command(&player, PlayerCommand::Previous).await?;
         Ok(Some(()))
     }
@@ -711,7 +688,6 @@ impl Signal for SwitchRequest {
         let index: usize = dart_signal.index.try_into().map_err(|error| {
             ExpectedRequestError::invalid_input(format!("Invalid switch index: {error}"))
         })?;
-        let mut previous_item = None;
         let mut selected_item: Option<PlayingItem> = None;
         let mut invalid_index = false;
         let mut completion = None;
@@ -721,7 +697,6 @@ impl Signal for SwitchRequest {
                     invalid_index = true;
                     return false;
                 };
-                previous_item = player.get_status().item;
                 selected_item = Some(item);
                 completion = Some(player.command_with_completion(PlayerCommand::Switch(index)));
                 false
@@ -738,7 +713,6 @@ impl Signal for SwitchRequest {
                 .await
                 .map_err(|error| Error::new(player_command_error(error)))?;
         }
-        record_skip_item(&node, previous_item).await?;
 
         Ok(Some(()))
     }
@@ -1195,6 +1169,7 @@ impl Signal for LoadResolvedItemsRequest {
                                         Duration::try_from_secs_f64(seconds).ok()
                                     }),
                                     play: request.play,
+                                    origin: request.origin.clone().map(Into::into),
                                 },
                             );
                             edit.started_playback = Some(started_report);
@@ -1325,6 +1300,7 @@ impl Signal for LoadResolvedItemsRequest {
                                 playback_mode: request.playback_mode,
                                 position,
                                 play: request.play,
+                                origin: request.origin.clone().map(Into::into),
                             },
                         );
                         edit.started_playback = Some(started_report);
@@ -1688,6 +1664,7 @@ async fn apply_resolved_items_load(
                 position,
                 play,
                 playback_mode: request.playback_mode.map(Into::into),
+                origin: request.origin.clone().map(Into::into),
                 initiator: load_initiator(session),
             })
             .await?;
@@ -1706,6 +1683,7 @@ async fn apply_resolved_items_load(
                             playback_mode: request.playback_mode,
                             position,
                             play: request.play,
+                            origin: request.origin.clone().map(Into::into),
                         },
                     );
                     edit.started_playback = Some(started_report);
@@ -2504,6 +2482,7 @@ fn handoff_load(
         } else {
             LoadPlay::Pause
         },
+        origin: None,
     }
 }
 

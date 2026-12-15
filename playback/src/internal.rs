@@ -29,10 +29,10 @@ use crate::output_stream::{Outputs, RuneOutputStream, RuneOutputStreamHandle, en
 use crate::pcm_tap::PcmTap;
 use crate::player::{
     AudioPlaybackNote, AudioSourceMode, ClearHandoffBlocksResult, HandoffBlockId,
-    HandoffLoadResult, InterruptedItem, LibraryTrackKey, PausedPlayback, PlaybackSource,
-    PlaybackSourceResolver, PlayerCommandError, PlayerStatus, PlayingItem, PlaylistEdit,
-    PlaylistPlacement, QueueEntry, RemoteAudioError, RemoteAudioSource, ServiceItem, ServiceTarget,
-    TakeBackBlockResult, UnavailableReason,
+    HandoffLoadResult, InterruptedItem, LibraryTrackKey, PausedPlayback, PlaybackOrigin,
+    PlaybackSource, PlaybackSourceResolver, PlayerCommandError, PlayerStatus, PlayingItem,
+    PlaylistEdit, PlaylistPlacement, QueueEntry, RemoteAudioError, RemoteAudioSource, ServiceItem,
+    ServiceTarget, TakeBackBlockResult, TrackEndedEvent, UnavailableReason,
 };
 use crate::realtime_fft::RealTimeFFT;
 use crate::strategies::{
@@ -561,6 +561,7 @@ pub enum PlayerCommand {
         position: Duration,
         play: bool,
         playback_mode: Option<PlaybackMode>,
+        origin: Option<PlaybackOrigin>,
         revision: Option<u64>,
         response: oneshot::Sender<HandoffLoadResult>,
     },
@@ -691,6 +692,7 @@ pub enum PlayerEvent {
         listened: Duration,
         started_at: Option<SystemTime>,
     },
+    TrackEnded(TrackEndedEvent),
     Error {
         item: PlayingItem,
         index: usize,
@@ -740,12 +742,14 @@ pub struct PlaylistItem {
     pub item: PlayingItem,
     pub source: PlaybackSource,
     pub block: Option<HandoffBlockId>,
+    pub origin: Option<PlaybackOrigin>,
 }
 
 fn queue_entry(item: &PlaylistItem) -> QueueEntry {
     QueueEntry {
         item: item.item.clone(),
         block: item.block,
+        origin: item.origin.clone(),
     }
 }
 
@@ -1093,6 +1097,13 @@ pub(crate) struct PlayerInternal {
     // The load in flight reopens the output for the current track instead of starting a new
     // listen, so the time heard before the output went away is kept.
     listen_continues: bool,
+    // Duration of the currently loaded audio source (Duration::ZERO when unknown).
+    current_track_duration: Duration,
+    // Origin context of the currently loaded track, snapshotted from its playlist entry.
+    current_track_origin: Option<PlaybackOrigin>,
+    // Prevents emitting duplicate TrackEnded events when natural EOF is immediately followed
+    // by next()/load()/stop().
+    listen_ended_emitted: bool,
     // An interruption paused playback, so playback goes on when the interruption ends. A play,
     // or a track that starts playing, settles it first.
     resume_after_interruption: bool,
@@ -1190,6 +1201,9 @@ impl PlayerInternal {
             last_progress: None,
             listen: ListenProgress::default(),
             listen_continues: false,
+            current_track_duration: Duration::ZERO,
+            current_track_origin: None,
+            listen_ended_emitted: false,
             resume_after_interruption: false,
             failure_chain_signaled: false,
             last_pause_report: None,
@@ -1319,6 +1333,7 @@ impl PlayerInternal {
                                     source: PlaybackSource::from(&entry.item),
                                     item: entry.item,
                                     block: entry.block,
+                                    origin: entry.origin,
                                 })
                                 .collect();
                             self.debounce_timer = None;
@@ -1592,7 +1607,12 @@ impl PlayerInternal {
                             playlist_mutated =
                                 (edit.placement == PlaylistPlacement::Replace && had_items) || added;
                             if added {
-                                self.add_to_playlist_tagged(edit.tracks, add_mode, edit.block);
+                                self.add_to_playlist_tagged_with_origin(
+                                    edit.tracks,
+                                    add_mode,
+                                    edit.block,
+                                    edit.origin,
+                                );
                             }
                             if let Some(mode) = edit.playback_mode {
                                 self.set_playback_mode(mode)?;
@@ -1624,7 +1644,7 @@ impl PlayerInternal {
                                 let _ = report.send(started);
                             }
                         },
-                        PlayerCommand::HandoffLoad { tracks, block, start_index, position, play, playback_mode, response, .. } => {
+                        PlayerCommand::HandoffLoad { tracks, block, start_index, position, play, playback_mode, origin, response, .. } => {
                             // A session handed back replaces what an older handoff of this
                             // player stopped, paused or playing, so the report it left must
                             // not answer a pause that follows.
@@ -1644,7 +1664,7 @@ impl PlayerInternal {
                                 self.current_track_mapped = false;
                             }
                             playlist_mutated = !tracks.is_empty();
-                            self.add_to_playlist_tagged(tracks, AddMode::PlayNext, Some(block));
+                            self.add_to_playlist_tagged_with_origin(tracks, AddMode::PlayNext, Some(block), origin);
                             if let Some(mode) = playback_mode {
                                 self.set_playback_mode(mode)?;
                             }
@@ -1938,10 +1958,24 @@ impl PlayerInternal {
         mapped: bool,
         restore_position: Option<Duration>,
     ) -> Result<()> {
+        self.load_at_inner(index, play, mapped, restore_position, false)
+    }
+
+    fn load_at_inner(
+        &mut self,
+        index: Option<usize>,
+        play: bool,
+        mapped: bool,
+        restore_position: Option<Duration>,
+        continuing: bool,
+    ) -> Result<()> {
         if index.is_some() {
+            if !continuing {
+                self.flush_abandoned_listen();
+            }
             // A load starts a new listen unless its caller reopens the output for the current
             // track and marks the load as a continuation.
-            self.listen_continues = false;
+            self.listen_continues = continuing;
         }
         if self.state == InternalPlaybackState::Loading {
             if let Some(index) = index {
@@ -2308,6 +2342,7 @@ impl PlayerInternal {
         self.resume_after_interruption = false;
         self.pending_seek = None;
 
+        let duration = source.total_duration().unwrap_or_default();
         self.active_stream_failure = source.stream_failure();
         if let Some(audio) = source.stream_audio() {
             self.stream_audios.note(&track.item, audio);
@@ -2344,6 +2379,11 @@ impl PlayerInternal {
         self.current_track_mapped = mapped;
         self.current_item = Some(item.clone());
         self.current_track_path = Some(path.clone());
+        self.current_track_duration = duration;
+        self.current_track_origin = self
+            .playlist
+            .get(playlist_index)
+            .and_then(|entry| entry.origin.clone());
         info!("Track loaded: {path:?}");
 
         self.event_sender
@@ -2362,6 +2402,39 @@ impl PlayerInternal {
         Ok(())
     }
 
+    // Emits an abandoned TrackEnded event for the current active listen if one has not already
+    // been emitted (e.g. on natural EOF). Only emits if the track actually began playing.
+    fn flush_abandoned_listen(&mut self) {
+        if self.listen_ended_emitted {
+            return;
+        }
+        let Some(item) = self.current_item.clone() else {
+            return;
+        };
+        let position = self.current_position().unwrap_or_default();
+        self.listen.update(
+            position,
+            self.state == InternalPlaybackState::Playing,
+            Instant::now(),
+        );
+        let listened = self.listen.heard();
+        let started_at = self.listen.started_at();
+        if started_at.is_none() && listened.is_zero() {
+            return;
+        }
+        self.listen_ended_emitted = true;
+        let _ = self
+            .event_sender
+            .send(PlayerEvent::TrackEnded(TrackEndedEvent {
+                item,
+                origin: self.current_track_origin.clone(),
+                listened,
+                started_at,
+                duration: self.current_track_duration,
+                ended_naturally: false,
+            }));
+    }
+
     // Starts a new listen, or keeps the one that an output reopen carries on. A seek that moved
     // the baseline has already counted the segment before it.
     fn start_listen(&mut self, position: Duration, playing: bool, observed_at: Instant) {
@@ -2369,6 +2442,7 @@ impl PlayerInternal {
             self.listen.rebase(position, playing, observed_at);
         } else {
             self.listen.reset(position, playing, observed_at);
+            self.listen_ended_emitted = false;
         }
     }
 
@@ -2386,6 +2460,11 @@ impl PlayerInternal {
             path,
         } = track;
         self.keep_without_output(item.clone(), index, mapped, path.clone(), position);
+        self.current_track_duration = Duration::ZERO;
+        self.current_track_origin = self
+            .playlist
+            .get(playlist_index)
+            .and_then(|entry| entry.origin.clone());
         self.event_sender
             .send(PlayerEvent::Loaded {
                 item,
@@ -2718,11 +2797,7 @@ impl PlayerInternal {
         };
         info!("Opening the audio output again at {position:?}");
         self.failure_chain_signaled = false;
-        let result = self.load_at(Some(index), true, mapped, Some(position));
-        if result.is_ok() {
-            self.listen_continues = true;
-        }
-        result
+        self.load_at_inner(Some(index), true, mapped, Some(position), true)
     }
 
     // How to load the current track again: the way it was loaded, while that still leads to it,
@@ -2782,6 +2857,7 @@ impl PlayerInternal {
     }
 
     fn stop(&mut self) -> Result<()> {
+        self.flush_abandoned_listen();
         self.load_generation = self.load_generation.wrapping_add(1);
         self.loading_position = None;
         if let Some(pending) = self.pending_load.take() {
@@ -2812,6 +2888,8 @@ impl PlayerInternal {
         self.output_handle = None;
         self.current_item = None;
         self.current_track_path = None;
+        self.current_track_duration = Duration::ZERO;
+        self.current_track_origin = None;
         self.active_stream_failure = None;
         self.output_stale = false;
         self.resume_after_interruption = false;
@@ -2819,6 +2897,7 @@ impl PlayerInternal {
         self.pending_seek = None;
         self.listen_continues = false;
         self.listen.reset(Duration::ZERO, false, Instant::now());
+        self.listen_ended_emitted = false;
         self.realtime_fft.set_playback_active(false);
         self.realtime_fft.reset();
         Ok(())
@@ -3027,6 +3106,16 @@ impl PlayerInternal {
         mode: AddMode,
         requested_block: Option<HandoffBlockId>,
     ) {
+        self.add_to_playlist_tagged_with_origin(tracks, mode, requested_block, None);
+    }
+
+    fn add_to_playlist_tagged_with_origin(
+        &mut self,
+        tracks: Vec<(PlayingItem, PlaybackSource)>,
+        mode: AddMode,
+        requested_block: Option<HandoffBlockId>,
+        origin: Option<PlaybackOrigin>,
+    ) {
         debug!("Adding tracks to playlist with mode: {:?}", { mode });
         let count = tracks.len();
         let current_position = self.resolved_current_position();
@@ -3056,6 +3145,7 @@ impl PlayerInternal {
                     item: track.0,
                     source: track.1,
                     block,
+                    origin: origin.clone(),
                 }),
             );
         } else {
@@ -3064,6 +3154,7 @@ impl PlayerInternal {
                     item: track.0,
                     source: track.1,
                     block,
+                    origin: origin.clone(),
                 }));
         }
 
@@ -3190,6 +3281,7 @@ impl PlayerInternal {
     }
 
     fn clear_playlist(&mut self) -> Result<()> {
+        self.flush_abandoned_listen();
         self.load_generation = self.load_generation.wrapping_add(1);
         self.loading_position = None;
         self.complete_load_completions(Err(PlayerCommandError::Superseded));
@@ -3204,6 +3296,8 @@ impl PlayerInternal {
         self.current_track_index = None;
         self.current_item = None;
         self.current_track_path = None;
+        self.current_track_duration = Duration::ZERO;
+        self.current_track_origin = None;
         self.active_stream_failure = None;
         self.pending_load = None;
         self.restore_position = None;
@@ -3221,6 +3315,7 @@ impl PlayerInternal {
         self.schedule_playlist_update();
         self.state = InternalPlaybackState::Stopped;
         self.listen.reset(Duration::ZERO, false, Instant::now());
+        self.listen_ended_emitted = false;
         self.realtime_fft.set_playback_active(false);
         self.realtime_fft.reset();
 
@@ -3442,16 +3537,32 @@ impl PlayerInternal {
                     }
                     return Ok(());
                 }
-                self.event_sender
-                    .send(PlayerEvent::EndOfTrack {
-                        item: id.unwrap(),
-                        index: index.unwrap(),
-                        path: path.unwrap(),
-                        playback_mode,
-                        listened: self.listen.heard(),
-                        started_at: self.listen.started_at(),
-                    })
-                    .with_context(|| "Failed to send EndOfTrack event")?;
+                let item = id.unwrap();
+                let listened = self.listen.heard();
+                let started_at = self.listen.started_at();
+                if !self.listen_ended_emitted {
+                    self.listen_ended_emitted = true;
+                    self.event_sender
+                        .send(PlayerEvent::EndOfTrack {
+                            item: item.clone(),
+                            index: index.unwrap(),
+                            path: path.unwrap(),
+                            playback_mode,
+                            listened,
+                            started_at,
+                        })
+                        .with_context(|| "Failed to send EndOfTrack event")?;
+                    let _ = self
+                        .event_sender
+                        .send(PlayerEvent::TrackEnded(TrackEndedEvent {
+                            item,
+                            origin: self.current_track_origin.clone(),
+                            listened,
+                            started_at,
+                            duration: self.current_track_duration,
+                            ended_naturally: true,
+                        }));
+                }
 
                 if self.state != InternalPlaybackState::Stopped {
                     self.next()?;
@@ -3845,6 +3956,11 @@ impl PlayerInternal {
         self.current_track_mapped = mapped;
         self.current_item = Some(item.clone());
         self.current_track_path = Some(path.clone());
+        self.current_track_duration = Duration::ZERO;
+        self.current_track_origin = self
+            .playlist
+            .get(playlist_index)
+            .and_then(|entry| entry.origin.clone());
         self.realtime_fft.set_playback_active(false);
         self.state = InternalPlaybackState::Playing;
         self.event_sender
@@ -4114,13 +4230,27 @@ impl PlayerInternal {
         // The host played the tracks between while the player did not hear it, so none of their
         // time counts as listened here.
         for (between, (_, at)) in moved.into_iter().zip(&passed) {
+            let origin = self
+                .playlist
+                .get(*at)
+                .and_then(|entry| entry.origin.clone());
             self.end_of_track(
-                between.item,
+                between.item.clone(),
                 *at,
                 between.track.path(),
                 Duration::ZERO,
                 None,
             )?;
+            let _ = self
+                .event_sender
+                .send(PlayerEvent::TrackEnded(TrackEndedEvent {
+                    item: between.item,
+                    origin,
+                    listened: Duration::ZERO,
+                    started_at: None,
+                    duration: Duration::ZERO,
+                    ended_naturally: true,
+                }));
         }
         self.current_track_index = Some(index);
         self.current_track_mapped = true;
@@ -4133,6 +4263,12 @@ impl PlayerInternal {
         };
         self.listen_continues = false;
         self.listen.reset(position, playing, Instant::now());
+        self.listen_ended_emitted = false;
+        self.current_track_duration = Duration::ZERO;
+        self.current_track_origin = self
+            .current_playlist_index()
+            .and_then(|idx| self.playlist.get(idx))
+            .and_then(|entry| entry.origin.clone());
         self.send_track_state(playing, position)?;
         Ok(true)
     }
@@ -4173,13 +4309,22 @@ impl PlayerInternal {
             self.listen
                 .update(hosted.position(), hosted.playing, Instant::now());
         }
-        self.end_of_track(
-            item,
-            index,
-            path,
-            self.listen.heard(),
-            self.listen.started_at(),
-        )?;
+        if !self.listen_ended_emitted {
+            let listened = self.listen.heard();
+            let started_at = self.listen.started_at();
+            self.listen_ended_emitted = true;
+            self.end_of_track(item.clone(), index, path, listened, started_at)?;
+            let _ = self
+                .event_sender
+                .send(PlayerEvent::TrackEnded(TrackEndedEvent {
+                    item,
+                    origin: self.current_track_origin.clone(),
+                    listened,
+                    started_at,
+                    duration: self.current_track_duration,
+                    ended_naturally: true,
+                }));
+        }
         Ok(true)
     }
 
@@ -4254,10 +4399,29 @@ impl PlayerInternal {
         if hosted.ended || self.state == InternalPlaybackState::Loading {
             return Ok(false);
         }
+        let Some(queued_next) = hosted.run.queued.first() else {
+            return Ok(false);
+        };
+        let Some(current_index) = self.current_track_index else {
+            return Ok(false);
+        };
+        if self.playlist.is_empty() {
+            return Ok(false);
+        }
+        let can_advance = self
+            .playback_strategy
+            .next(current_index, self.playlist.len())
+            .and_then(|next| self.resolve_index(next, true))
+            .and_then(|at| self.playlist.get(at))
+            .is_some_and(|entry| entry.item == queued_next.item);
+        if !can_advance {
+            return Ok(false);
+        }
         let skip = HostAction::Skip {
             index: hosted.index + 1,
             offset_ms: 0,
         };
+        self.flush_abandoned_listen();
         if !self.move_along_run(1, true, Duration::ZERO)? {
             return Ok(false);
         }
@@ -5505,6 +5669,7 @@ mod playback_state_tests {
                 item: library_item(library_id, *id),
                 source: PlaybackSource::LibraryStream,
                 block: (index < 3).then_some(block),
+                origin: None,
             })
             .collect();
         internal.current_item = Some(library_item(library_id, ids[1]));
@@ -5769,6 +5934,7 @@ mod playback_state_tests {
                             placement: PlaylistPlacement::PlayNext,
                             playback_mode: None,
                             block: None,
+                            origin: None,
                             load: Some(PlaylistLoad {
                                 start_index: 1,
                                 position: Duration::from_secs(1),
@@ -5823,6 +5989,7 @@ mod playback_state_tests {
                             placement: PlaylistPlacement::PlayNext,
                             playback_mode: None,
                             block: None,
+                            origin: None,
                             load: None,
                             started_playback: None,
                         },
@@ -5866,6 +6033,7 @@ mod playback_state_tests {
                         placement: PlaylistPlacement::PlayNext,
                         playback_mode: None,
                         block: None,
+                        origin: None,
                         load: None,
                         started_playback: None,
                     }, None))?;
@@ -7746,6 +7914,7 @@ mod playback_state_tests {
                         position: Duration::from_millis(1500),
                         play: false,
                         playback_mode: None,
+                        origin: None,
                         revision: None,
                         response,
                     })?;
@@ -7805,6 +7974,7 @@ mod playback_state_tests {
                             placement: PlaylistPlacement::Replace,
                             tracks: vec![(track.clone(), PlaybackSource::LibraryStream)],
                             block: None,
+                            origin: None,
                             started_playback: None,
                             playback_mode: None,
                             load: Some(PlaylistLoad {
@@ -8486,6 +8656,7 @@ mod playback_state_tests {
                     playback_mode: None,
                     load: None,
                     block: None,
+                    origin: None,
                     started_playback: None,
                 };
                 let completion =
@@ -9988,6 +10159,7 @@ mod playback_state_tests {
                     position: Duration::ZERO,
                     play: false,
                     playback_mode: None,
+                    origin: None,
                     revision: None,
                     response,
                 })?;
@@ -10048,6 +10220,7 @@ mod playback_state_tests {
                     position: Duration::ZERO,
                     play: true,
                     playback_mode: None,
+                    origin: None,
                     revision: None,
                     response,
                 })?;
@@ -10179,6 +10352,7 @@ mod playback_state_tests {
                         position: Duration::ZERO,
                         play: true,
                         playback_mode: Some(PlaybackMode::RepeatOne),
+                        origin: None,
                         revision: None,
                         response: handed,
                     })?;
@@ -10357,6 +10531,246 @@ mod playback_state_tests {
 
                     assert_eq!(unavailable_items, vec![first]);
                     assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn track_ended_emits_on_each_repeat_one_loop_and_resets_listen() -> Result<()> {
+        let file_uuids = [Uuid::new_v4()];
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let first = library_item(library_id, file_uuids[0]);
+                    let origin = PlaybackOrigin {
+                        context: "album".to_owned(),
+                        entity_uuid: Some(Uuid::new_v4().to_string()),
+                    };
+                    commands_sender.send(PlayerCommand::EditPlaylist(
+                        PlaylistEdit {
+                            tracks: vec![(first.clone(), PlaybackSource::LibraryStream)],
+                            placement: PlaylistPlacement::Replace,
+                            playback_mode: Some(PlaybackMode::RepeatOne),
+                            load: Some(PlaylistLoad {
+                                start_index: 0,
+                                position: Duration::from_secs(4),
+                                play: true,
+                            }),
+                            block: None,
+                            origin: Some(origin.clone()),
+                            started_playback: None,
+                        },
+                        None,
+                    ))?;
+
+                    let mut ended_events = Vec::new();
+                    tokio_time::timeout(TEST_DEADLINE, async {
+                        while ended_events.len() < 2 {
+                            match events.recv().await {
+                                Some(PlayerEvent::TrackEnded(ev)) if ev.item == first => {
+                                    ended_events.push(ev);
+                                    if ended_events.len() == 1 {
+                                        // Seek near the end of loop 2 so the test finishes quickly.
+                                        expect_playing(&mut events, &first).await?;
+                                        commands_sender.send(PlayerCommand::Seek(4.0))?;
+                                    }
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await??;
+
+                    assert_eq!(ended_events.len(), 2);
+                    for ev in &ended_events {
+                        assert!(ev.ended_naturally);
+                        assert_eq!(ev.origin.as_ref(), Some(&origin));
+                        assert!(ev.listened < Duration::from_secs(3));
+                    }
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn track_ended_does_not_double_emit_on_eof_or_seek_inflate() -> Result<()> {
+        let file_uuids = [Uuid::new_v4()];
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let first = library_item(library_id, file_uuids[0]);
+                    let origin = PlaybackOrigin {
+                        context: "playlist".to_owned(),
+                        entity_uuid: Some(Uuid::new_v4().to_string()),
+                    };
+                    commands_sender.send(PlayerCommand::EditPlaylist(
+                        PlaylistEdit {
+                            tracks: vec![(first.clone(), PlaybackSource::LibraryStream)],
+                            placement: PlaylistPlacement::Replace,
+                            playback_mode: Some(PlaybackMode::Sequential),
+                            load: Some(PlaylistLoad {
+                                start_index: 0,
+                                position: Duration::ZERO,
+                                play: true,
+                            }),
+                            block: None,
+                            origin: Some(origin.clone()),
+                            started_playback: None,
+                        },
+                        None,
+                    ))?;
+
+                    expect_playing(&mut events, &first).await?;
+                    progress_at_or_after(&mut events, Duration::from_millis(400)).await?;
+                    // Jump forward from ~0.4s to 4.2s on a 5s track: listened must stay < 3s.
+                    commands_sender.send(PlayerCommand::Seek(4.2))?;
+
+                    let mut ended_events = Vec::new();
+                    tokio_time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::TrackEnded(ev)) if ev.item == first => {
+                                    ended_events.push(ev);
+                                }
+                                Some(PlayerEvent::Stopped) => break,
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await??;
+
+                    // Sending Stop and ClearPlaylist after natural EOF must not emit a second TrackEnded.
+                    commands_sender.send(PlayerCommand::Stop)?;
+                    commands_sender.send(PlayerCommand::ClearPlaylist { revision: None })?;
+                    let (tx, rx) = oneshot::channel();
+                    commands_sender.send(PlayerCommand::StatusAfterPending(tx))?;
+                    tokio_time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::TrackEnded(ev)) if ev.item == first => {
+                                    ended_events.push(ev);
+                                }
+                                Some(PlayerEvent::StatusAfterPending(resp)) => {
+                                    let _ = resp.send(PlayerStatus {
+                                        item: None,
+                                        index: None,
+                                        path: None,
+                                        position: Duration::ZERO,
+                                        state: crate::player::PlaybackState::Stopped,
+                                        playlist: Arc::from([]),
+                                        unavailable: Arc::from([]),
+                                        unavailable_reasons: Arc::new(HashMap::new()),
+                                        playback_mode: PlaybackMode::Sequential,
+                                        ready: false,
+                                        volume: 1.0,
+                                        hosted_by: None,
+                                        host_shows_in_media_controls: false,
+                                        host_buffering: false,
+                                    });
+                                    break;
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await??;
+                    let _ = rx.await;
+
+                    assert_eq!(ended_events.len(), 1, "TrackEnded must emit exactly once");
+                    let ev = &ended_events[0];
+                    assert!(ev.ended_naturally);
+                    assert_eq!(ev.origin.as_ref(), Some(&origin));
+                    assert!(
+                        ev.listened < Duration::from_secs(3),
+                        "forward seek inflated listened duration: {:?}",
+                        ev.listened
+                    );
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_load_preserves_playback_origin_on_abandoned_track_ended() -> Result<()> {
+        let file_uuids = [Uuid::new_v4()];
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let first = library_item(library_id, file_uuids[0]);
+                    let origin = PlaybackOrigin {
+                        context: "mix".to_owned(),
+                        entity_uuid: Some(Uuid::new_v4().to_string()),
+                    };
+                    let (resp_tx, resp_rx) = oneshot::channel();
+                    commands_sender.send(PlayerCommand::HandoffLoad {
+                        tracks: vec![(first.clone(), PlaybackSource::LibraryStream)],
+                        block: HandoffBlockId(Uuid::new_v4()),
+                        start_index: Some(0),
+                        position: Duration::ZERO,
+                        play: true,
+                        playback_mode: None,
+                        origin: Some(origin.clone()),
+                        revision: None,
+                        response: resp_tx,
+                    })?;
+                    let _ = tokio_time::timeout(TEST_DEADLINE, resp_rx).await??;
+                    expect_playing(&mut events, &first).await?;
+                    progress_at_or_after(&mut events, Duration::from_millis(250)).await?;
+
+                    commands_sender.send(PlayerCommand::Stop)?;
+                    let ended = tokio_time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::TrackEnded(ev)) if ev.item == first => {
+                                    return Ok(ev);
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                    })
+                    .await??;
+
+                    assert!(!ended.ended_naturally);
+                    assert_eq!(ended.origin.as_ref(), Some(&origin));
+                    assert!(ended.listened >= Duration::from_millis(200));
 
                     runner.abort();
                     let _ = fs::remove_file(wav_path);

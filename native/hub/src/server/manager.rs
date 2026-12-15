@@ -3624,6 +3624,7 @@ mod lifecycle_tests {
                 playback_mode: Some(PlaybackMode::Sequential),
                 position_seconds: Some(0.0),
                 play: LoadPlay::Play,
+                origin: None,
             },
         )
         .await?;
@@ -4077,6 +4078,7 @@ mod lifecycle_tests {
             playback_mode: Some(PlaybackMode::RepeatAll),
             position_seconds: None,
             play: LoadPlay::Play,
+            origin: None,
         };
         let (name, payload) = socket_request(
             &mut socket,
@@ -4211,6 +4213,7 @@ mod lifecycle_tests {
             playback_mode: Some(PlaybackMode::RepeatAll),
             position_seconds: None,
             play: LoadPlay::Play,
+            origin: None,
         };
         load.handle(load.extract_params(&player.global_params), None, &load)
             .await?;
@@ -4615,6 +4618,7 @@ mod lifecycle_tests {
                                 }),
                                 block: None,
                                 started_playback: None,
+                                origin: None,
                             },
                             None,
                         ),
@@ -4702,6 +4706,7 @@ mod lifecycle_tests {
                             }),
                             block: None,
                             started_playback: None,
+                            origin: None,
                         },
                         None,
                     ),
@@ -4804,6 +4809,7 @@ mod lifecycle_tests {
                             }),
                             block: None,
                             started_playback: None,
+                            origin: None,
                         },
                         None,
                     ),

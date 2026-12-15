@@ -12,7 +12,8 @@ use migration::catalog_identity::{self, ParentKind};
 use rust_decimal::Decimal;
 use sea_orm::sea_query;
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseTransaction, DbErr, EntityTrait, Value, sea_query::Expr,
+    ColumnTrait, Condition, DatabaseTransaction, DbErr, EntityTrait, QuerySelect, Value,
+    sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 use sync_orm::row_policy::{BinaryValue, FieldCodec, RowView};
@@ -332,12 +333,176 @@ async fn allocate_artist_handle(
     Ok(())
 }
 
+fn is_ascii_slug(value: &str) -> bool {
+    (1..=32).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn is_valid_ymd(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+        && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+}
+
+fn json_nesting_depth(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            1 + map.values().map(json_nesting_depth).max().unwrap_or(0)
+        }
+        serde_json::Value::Array(items) => {
+            1 + items.iter().map(json_nesting_depth).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn validate_playback_history_event(
+    _id: Uuid,
+    value: Option<&PlaybackHistoryEvent>,
+) -> Result<(), DbErr> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if !is_ascii_slug(&value.media_source_kind)
+        || !is_ascii_slug(&value.outcome)
+        || !is_ascii_slug(&value.source_context)
+    {
+        return Err(DbErr::Custom(
+            "playback history slug fields must be 1..=32 ASCII [a-z0-9_]".into(),
+        ));
+    }
+    if !is_valid_ymd(&value.local_date) {
+        return Err(DbErr::Custom(
+            "playback history local_date must be a valid YYYY-MM-DD date".into(),
+        ));
+    }
+    let started = chrono::DateTime::parse_from_rfc3339(&value.started_at)
+        .map_err(|error| DbErr::Custom(format!("invalid playback history started_at: {error}")))?;
+    let ended = chrono::DateTime::parse_from_rfc3339(&value.ended_at)
+        .map_err(|error| DbErr::Custom(format!("invalid playback history ended_at: {error}")))?;
+    if ended < started {
+        return Err(DbErr::Custom(
+            "playback history ended_at must not precede started_at".into(),
+        ));
+    }
+    if !(-720..=840).contains(&value.local_tz_offset_min) {
+        return Err(DbErr::Custom(
+            "playback history local_tz_offset_min must be in -720..=840".into(),
+        ));
+    }
+    if !(0..=23).contains(&value.local_hour) {
+        return Err(DbErr::Custom(
+            "playback history local_hour must be in 0..=23".into(),
+        ));
+    }
+    if value.listened_ms < 0 || value.track_duration_ms < 0 {
+        return Err(DbErr::Custom(
+            "playback history durations must be non-negative".into(),
+        ));
+    }
+    if value.snap_title.len() > 256 || value.snap_artist.len() > 256 || value.snap_album.len() > 256
+    {
+        return Err(DbErr::Custom(
+            "playback history snapshot metadata exceeds 256 bytes".into(),
+        ));
+    }
+    if let Some(ext) = value.ext_json.as_deref() {
+        if ext.len() > 2048 {
+            return Err(DbErr::Custom(
+                "playback history ext_json exceeds 2048 bytes".into(),
+            ));
+        }
+        let parsed: serde_json::Value = serde_json::from_str(ext).map_err(|error| {
+            DbErr::Custom(format!("invalid playback history ext_json: {error}"))
+        })?;
+        if !parsed.is_object() {
+            return Err(DbErr::Custom(
+                "playback history ext_json must be a JSON object".into(),
+            ));
+        }
+        if json_nesting_depth(&parsed) > 4 {
+            return Err(DbErr::Custom(
+                "playback history ext_json nesting depth exceeds 4".into(),
+            ));
+        }
+        let canonical = serde_json::to_string(&parsed).map_err(|error| {
+            DbErr::Custom(format!(
+                "failed to canonicalize playback history ext_json: {error}"
+            ))
+        })?;
+        if canonical != ext {
+            return Err(DbErr::Custom(
+                "playback history ext_json must be canonical compact JSON with sorted keys".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn mark_history_dirty_date(
+    tx: &DatabaseTransaction,
+    _id: Uuid,
+    before: Option<&RowView<playback_history_events::Entity>>,
+    value: Option<&PlaybackHistoryEvent>,
+) -> Result<(), DbErr> {
+    let before_date = match before {
+        Some(row) => Some(row.read::<String>(playback_history_events::Column::LocalDate)?),
+        None => None,
+    };
+    let before_session_id = match before {
+        Some(row) => Some(row.read::<String>(playback_history_events::Column::SessionId)?),
+        None => None,
+    };
+    let after_date = value.map(|entry| entry.local_date.as_str());
+    let mut dirty_dates: Vec<String> = Vec::new();
+    if let Some(date) = before_date.as_deref() {
+        dirty_dates.push(date.to_owned());
+    }
+    if let Some(date) = after_date
+        && before_date.as_deref() != Some(date)
+    {
+        dirty_dates.push(date.to_owned());
+    }
+    if let Some(sid) = before_session_id.as_deref()
+        && let Some(session_date) = history_sessions::Entity::find_by_id(sid.to_owned())
+            .select_only()
+            .column(history_sessions::Column::LocalDate)
+            .into_tuple::<String>()
+            .one(tx)
+            .await?
+        && !dirty_dates.iter().any(|d| d == &session_date)
+    {
+        dirty_dates.push(session_date);
+    }
+    for date in dirty_dates {
+        history_dirty_dates::Entity::insert(history_dirty_dates::ActiveModel {
+            local_date: sea_orm::Set(date),
+        })
+        .on_conflict(
+            sea_query::OnConflict::column(history_dirty_dates::Column::LocalDate)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(tx)
+        .await?;
+    }
+    Ok(())
+}
+
 sync_orm::row_policies! {
     pub RuneModel,
     Collection,
     Payload {
         model: "rune.library",
-        schema: "2",
+        schema: "3",
         collections: {
             Albums => {
                 tag: "albums",
@@ -713,6 +878,60 @@ sync_orm::row_policies! {
                     identity: |value: &PlaybackStatistics| -> Result<Uuid, DbErr> {
                         Ok(Uuid::new_v5(&value.track_id, value.device_id.as_bytes()))
                     },
+                }
+            },
+            PlaybackHistoryEvents => {
+                tag: "playback_history_events",
+                entity: playback_history_events::Entity,
+                value: PlaybackHistoryEvent,
+                mapping: PlaybackHistoryEventMap,
+                policy: {
+                    uuid: playback_history_events::Column::EventUuid,
+                    fields: {
+                        media_source_kind: String => playback_history_events::Column::MediaSourceKind,
+                        track_key: String => playback_history_events::Column::TrackKey,
+                        content_hash: Option<String> => playback_history_events::Column::ContentHash,
+                        device_id: String => playback_history_events::Column::DeviceId,
+                        started_at: String => playback_history_events::Column::StartedAt,
+                        ended_at: String => playback_history_events::Column::EndedAt,
+                        local_tz_offset_min: i32 => playback_history_events::Column::LocalTzOffsetMin,
+                        local_date: String => playback_history_events::Column::LocalDate,
+                        local_hour: i32 => playback_history_events::Column::LocalHour,
+                        listened_ms: i64 => playback_history_events::Column::ListenedMs,
+                        track_duration_ms: i64 => playback_history_events::Column::TrackDurationMs,
+                        outcome: String => playback_history_events::Column::Outcome,
+                        source_context: String => playback_history_events::Column::SourceContext,
+                        source_entity_uuid: Option<String> => playback_history_events::Column::SourceEntityUuid,
+                        session_id: String => playback_history_events::Column::SessionId,
+                        snap_title: String => playback_history_events::Column::SnapTitle,
+                        snap_artist: String => playback_history_events::Column::SnapArtist,
+                        snap_album: String => playback_history_events::Column::SnapAlbum,
+                        ext_json: Option<String> => playback_history_events::Column::ExtJson
+                    },
+                    defaults: {},
+                    after_project: { run: mark_history_dirty_date, reads: 1, mutations: 3 },
+                    limits: {
+                        media_source_kind => (1, 32),
+                        track_key => (1, 256),
+                        content_hash => (0, 128),
+                        device_id => (1, 128),
+                        started_at => (1, 64),
+                        ended_at => (1, 64),
+                        local_tz_offset_min => (-720, 840),
+                        local_date => (10, 10),
+                        local_hour => (0, 23),
+                        listened_ms => (0, i64::MAX as i128),
+                        track_duration_ms => (0, i64::MAX as i128),
+                        outcome => (1, 32),
+                        source_context => (1, 32),
+                        source_entity_uuid => (0, 128),
+                        session_id => (1, 128),
+                        snap_title => (0, 256),
+                        snap_artist => (0, 256),
+                        snap_album => (0, 256),
+                        ext_json => (0, 2048)
+                    },
+                    validate: validate_playback_history_event,
                 }
             },
             Mixes => {
@@ -1363,6 +1582,211 @@ mod tests {
         // inserts once per collection (artists, albums, genres, tracks).
         assert_eq!(*full_inserts.lock().unwrap(), 10);
         assert_eq!(*batch_inserts.lock().unwrap(), 4);
+        Ok(())
+    }
+
+    fn sample_history_event(local_date: &str) -> PlaybackHistoryEvent {
+        PlaybackHistoryEvent {
+            media_source_kind: "local_file".into(),
+            track_key: Uuid::from_u128(42).to_string(),
+            content_hash: Some("a".repeat(64)),
+            device_id: Uuid::from_u128(7).to_string(),
+            started_at: format!("{local_date}T10:00:00Z"),
+            ended_at: format!("{local_date}T10:03:00Z"),
+            local_tz_offset_min: -300,
+            local_date: local_date.into(),
+            local_hour: 5,
+            listened_ms: 180_000,
+            track_duration_ms: 180_000,
+            outcome: "completed".into(),
+            source_context: "album".into(),
+            source_entity_uuid: Some(Uuid::from_u128(99).to_string()),
+            session_id: Uuid::from_u128(100).to_string(),
+            snap_title: "Track Title".into(),
+            snap_artist: "Artist Name".into(),
+            snap_album: "Album Name".into(),
+            ext_json: Some(r#"{"a":{"b":{"c":{"d":1}}}}"#.into()),
+        }
+    }
+
+    #[test]
+    fn playback_history_event_validation_enforces_spec_bounds() {
+        let id = Uuid::new_v4();
+        let valid = sample_history_event("2026-12-15");
+        assert!(validate_playback_history_event(id, Some(&valid)).is_ok());
+
+        for bad_slug in ["Bad-Outcome", "UPPER", "café", "", &"a".repeat(33)] {
+            let mut candidate = valid.clone();
+            candidate.outcome = bad_slug.into();
+            assert!(
+                validate_playback_history_event(id, Some(&candidate)).is_err(),
+                "expected bad slug to fail: {bad_slug}"
+            );
+        }
+
+        for bad_date in [
+            "2025-02-29",
+            "2026-04-31",
+            "2026-00-10",
+            "2026-13-01",
+            "2026-02-30",
+        ] {
+            let mut candidate = valid.clone();
+            candidate.local_date = bad_date.into();
+            assert!(
+                validate_playback_history_event(id, Some(&candidate)).is_err(),
+                "expected invalid date to fail: {bad_date}"
+            );
+        }
+
+        for bad_hour in [-1, 24] {
+            let mut candidate = valid.clone();
+            candidate.local_hour = bad_hour;
+            assert!(validate_playback_history_event(id, Some(&candidate)).is_err());
+        }
+
+        let mut negative_listened = valid.clone();
+        negative_listened.listened_ms = -1;
+        assert!(validate_playback_history_event(id, Some(&negative_listened)).is_err());
+
+        let mut negative_duration = valid.clone();
+        negative_duration.track_duration_ms = -1;
+        assert!(validate_playback_history_event(id, Some(&negative_duration)).is_err());
+
+        let mut exact_utf8_snap = valid.clone();
+        exact_utf8_snap.snap_title = "é".repeat(128); // 256 UTF-8 bytes
+        assert!(validate_playback_history_event(id, Some(&exact_utf8_snap)).is_ok());
+
+        let mut long_utf8_snap = valid.clone();
+        long_utf8_snap.snap_title = "é".repeat(129); // 258 UTF-8 bytes
+        assert!(validate_playback_history_event(id, Some(&long_utf8_snap)).is_err());
+
+        let mut long_snap = valid.clone();
+        long_snap.snap_artist = "x".repeat(257);
+        assert!(validate_playback_history_event(id, Some(&long_snap)).is_err());
+
+        for bad_ext in [
+            "[]",
+            "[1,2,3]",
+            "123",
+            r#"{"a":{"b":{"c":{"d":{}}}}}"#,
+            r#"{ "a": 1 }"#,
+            r#"{"b":1,"a":2}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":1e0}"#,
+        ] {
+            let mut candidate = valid.clone();
+            candidate.ext_json = Some(bad_ext.into());
+            assert!(
+                validate_playback_history_event(id, Some(&candidate)).is_err(),
+                "expected bad ext_json to fail: {bad_ext}"
+            );
+        }
+
+        let mut canonical_sorted = valid.clone();
+        canonical_sorted.ext_json = Some(r#"{"a":2,"b":[1,true,null]}"#.into());
+        assert!(validate_playback_history_event(id, Some(&canonical_sorted)).is_ok());
+
+        let mut oversized_ext = valid.clone();
+        oversized_ext.ext_json = Some(format!(r#"{{"k":"{}"}}"#, "v".repeat(2045)));
+        assert!(validate_playback_history_event(id, Some(&oversized_ext)).is_err());
+
+        let mut bad_started = valid.clone();
+        bad_started.started_at = "not-a-timestamp".into();
+        assert!(validate_playback_history_event(id, Some(&bad_started)).is_err());
+
+        let mut bad_ended = valid.clone();
+        bad_ended.ended_at = "2026-13-40T99:00:00Z".into();
+        assert!(validate_playback_history_event(id, Some(&bad_ended)).is_err());
+
+        let mut inverted_times = valid.clone();
+        inverted_times.started_at = "2026-12-15T10:05:00Z".into();
+        inverted_times.ended_at = "2026-12-15T10:04:59Z".into();
+        assert!(validate_playback_history_event(id, Some(&inverted_times)).is_err());
+
+        for valid_tz in [-720, 0, 840] {
+            let mut candidate = valid.clone();
+            candidate.local_tz_offset_min = valid_tz;
+            assert!(validate_playback_history_event(id, Some(&candidate)).is_ok());
+        }
+        for bad_tz in [-840, -721, 841] {
+            let mut candidate = valid.clone();
+            candidate.local_tz_offset_min = bad_tz;
+            assert!(
+                validate_playback_history_event(id, Some(&candidate)).is_err(),
+                "expected out-of-range tz offset to fail: {bad_tz}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn playback_history_projection_marks_dirty_dates_on_insert_update_and_delete()
+    -> anyhow::Result<()> {
+        let db = fixtures::memory_database(Uuid::new_v4()).await?;
+        let key = ObjectKey {
+            collection: Collection::PlaybackHistoryEvents,
+            id: Uuid::new_v4(),
+        };
+
+        let tx = db.begin().await?;
+        RuneModel::project_on(
+            &tx,
+            &key,
+            Some(&Payload::PlaybackHistoryEvent(sample_history_event(
+                "2026-12-14",
+            ))),
+        )
+        .await?;
+        tx.commit().await?;
+
+        let dirty: Vec<String> = history_dirty_dates::Entity::find()
+            .order_by_asc(history_dirty_dates::Column::LocalDate)
+            .all(&db)
+            .await?
+            .into_iter()
+            .map(|row| row.local_date)
+            .collect();
+        assert_eq!(dirty, vec!["2026-12-14".to_owned()]);
+
+        // Clear dirty dates and update the event to a different local_date; both dates must be marked.
+        history_dirty_dates::Entity::delete_many().exec(&db).await?;
+        let tx = db.begin().await?;
+        RuneModel::project_on(
+            &tx,
+            &key,
+            Some(&Payload::PlaybackHistoryEvent(sample_history_event(
+                "2026-12-15",
+            ))),
+        )
+        .await?;
+        tx.commit().await?;
+
+        let dirty: Vec<String> = history_dirty_dates::Entity::find()
+            .order_by_asc(history_dirty_dates::Column::LocalDate)
+            .all(&db)
+            .await?
+            .into_iter()
+            .map(|row| row.local_date)
+            .collect();
+        assert_eq!(
+            dirty,
+            vec!["2026-12-14".to_owned(), "2026-12-15".to_owned()]
+        );
+
+        // Clear dirty dates and delete the event; the deleted event's date must be marked.
+        history_dirty_dates::Entity::delete_many().exec(&db).await?;
+        let tx = db.begin().await?;
+        RuneModel::project_on(&tx, &key, None).await?;
+        tx.commit().await?;
+
+        let dirty: Vec<String> = history_dirty_dates::Entity::find()
+            .order_by_asc(history_dirty_dates::Column::LocalDate)
+            .all(&db)
+            .await?
+            .into_iter()
+            .map(|row| row.local_date)
+            .collect();
+        assert_eq!(dirty, vec!["2026-12-15".to_owned()]);
         Ok(())
     }
 }

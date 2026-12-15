@@ -2,6 +2,11 @@
 
 pub use super::audio_artists::Entity as MediaFileArtists;
 pub use super::genres::Entity as Genres;
+pub use super::history_daily_rollups::Entity as HistoryDailyRollups;
+pub use super::history_dirty_dates::Entity as HistoryDirtyDates;
+pub use super::history_monthly_track_rollups::Entity as HistoryMonthlyTrackRollups;
+pub use super::history_rollup_meta::Entity as HistoryRollupMeta;
+pub use super::history_sessions::Entity as HistorySessions;
 pub use super::log::Entity as Log;
 pub use super::media_analysis::Entity as MediaAnalysis;
 pub use super::media_cover_art::Entity as MediaCoverArt;
@@ -12,8 +17,10 @@ pub use super::media_file_playlists::Entity as MediaFilePlaylists;
 pub use super::media_file_similarity::Entity as MediaFileSimilarity;
 pub use super::media_file_stats::Entity as MediaFileStats;
 pub use super::media_files::Entity as MediaFiles;
+pub use super::media_semantic_map_coords::Entity as MediaSemanticMapCoords;
 pub use super::mix_queries::Entity as MixQueries;
 pub use super::mixes::Entity as Mixes;
+pub use super::playback_history_events::Entity as PlaybackHistoryEvents;
 pub use super::playlists::Entity as Playlists;
 pub use super::portable_albums::Entity as Albums;
 pub use super::portable_artists::Entity as Artists;

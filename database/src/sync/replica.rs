@@ -46,64 +46,74 @@ use sync_orm::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Schema1PlaybackStatistics;
+macro_rules! legacy_playback_statistics_model {
+    ($name:ident, $schema:literal) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct $name;
 
-impl SyncModel for Schema1PlaybackStatistics {
-    type Collection = Collection;
-    type Payload = Payload;
+        impl SyncModel for $name {
+            type Collection = Collection;
+            type Payload = Payload;
 
-    fn model_id() -> &'static str {
-        RuneModel::model_id()
-    }
+            fn model_id() -> &'static str {
+                RuneModel::model_id()
+            }
 
-    fn schema_id() -> &'static str {
-        "1"
-    }
+            fn schema_id() -> &'static str {
+                $schema
+            }
 
-    fn collections() -> Vec<Collection> {
-        RuneModel::collections()
-    }
+            fn collections() -> Vec<Collection> {
+                RuneModel::collections()
+            }
 
-    fn collection_tag(collection: &Collection) -> &'static str {
-        RuneModel::collection_tag(collection)
-    }
+            fn collection_tag(collection: &Collection) -> &'static str {
+                RuneModel::collection_tag(collection)
+            }
 
-    fn collection_from_tag(tag: &str) -> Option<Collection> {
-        RuneModel::collection_from_tag(tag)
-    }
+            fn collection_from_tag(tag: &str) -> Option<Collection> {
+                RuneModel::collection_from_tag(tag)
+            }
 
-    fn validate(key: &sync::ObjectKey<Self>, value: &Option<Payload>) -> sync::Result<()> {
-        RuneModel::validate(
-            &ObjectKey {
-                collection: key.collection,
-                id: key.id,
-            },
-            value,
-        )
-    }
+            fn validate(key: &sync::ObjectKey<Self>, value: &Option<Payload>) -> sync::Result<()> {
+                RuneModel::validate(
+                    &ObjectKey {
+                        collection: key.collection,
+                        id: key.id,
+                    },
+                    value,
+                )
+            }
 
-    fn validate_revision(
-        key: &sync::ObjectKey<Self>,
-        value: &Option<Payload>,
-        revision: &Revision,
-    ) -> sync::Result<()> {
-        RuneModel::validate_revision(
-            &ObjectKey {
-                collection: key.collection,
-                id: key.id,
-            },
-            value,
-            revision,
-        )
-    }
+            fn validate_revision(
+                key: &sync::ObjectKey<Self>,
+                value: &Option<Payload>,
+                revision: &Revision,
+            ) -> sync::Result<()> {
+                RuneModel::validate_revision(
+                    &ObjectKey {
+                        collection: key.collection,
+                        id: key.id,
+                    },
+                    value,
+                    revision,
+                )
+            }
+        }
+    };
 }
 
-fn decode_schema_1_statistics_candidate(
+legacy_playback_statistics_model!(Schema1PlaybackStatistics, "1");
+legacy_playback_statistics_model!(Schema2PlaybackStatistics, "2");
+
+fn decode_legacy_statistics_candidate<M>(
     namespace: Uuid,
     row: &CandidateRow,
-) -> Result<Candidate<Schema1PlaybackStatistics>> {
-    let candidate = decode_candidate::<Schema1PlaybackStatistics>(&row.body)?;
+) -> Result<Candidate<M>>
+where
+    M: SyncModel<Collection = Collection, Payload = Payload>,
+{
+    let candidate = decode_candidate::<M>(&row.body)?;
     ensure!(
         candidate.namespace == namespace
             && candidate.key.collection == Collection::PlaybackStatistics
@@ -113,16 +123,18 @@ fn decode_schema_1_statistics_candidate(
             && candidate.revision.actor.as_bytes() == row.author.as_slice()
             && i64::try_from(candidate.revision.counter)? == row.revision
             && candidate_digest(&candidate)?.as_slice() == row.digest.as_slice(),
-        "stored schema 1 statistics candidate identity mismatch"
+        "stored schema {} statistics candidate identity mismatch",
+        M::schema_id()
     );
     Ok(candidate)
 }
 
-fn select_schema_1_winner(
-    candidates: &[Candidate<Schema1PlaybackStatistics>],
-) -> Result<Option<Candidate<RuneModel>>> {
+fn select_legacy_winner<M>(candidates: &[Candidate<M>]) -> Result<Option<Candidate<RuneModel>>>
+where
+    M: SyncModel<Collection = Collection, Payload = Payload>,
+{
     type CandidateRank = (Revision, sync::Digest, sync::Dot);
-    let mut best: Option<(CandidateRank, &Candidate<Schema1PlaybackStatistics>)> = None;
+    let mut best: Option<(CandidateRank, &Candidate<M>)> = None;
     for candidate in candidates {
         let rank = candidate_rank(candidate)?;
         if best.as_ref().is_none_or(|(previous, _)| rank > *previous) {
@@ -145,11 +157,14 @@ fn select_schema_1_winner(
     }))
 }
 
-async fn collect_schema_1_accepted_statistics(
+async fn collect_legacy_accepted_statistics<M>(
     tx: &DatabaseTransaction,
     namespace: Uuid,
     state_seq: i64,
-) -> Result<Vec<Candidate<RuneModel>>> {
+) -> Result<Vec<Candidate<RuneModel>>>
+where
+    M: SyncModel<Collection = Collection, Payload = Payload>,
+{
     let tag = RuneModel::collection_tag(&Collection::PlaybackStatistics).as_bytes();
     let mut after = None;
     let mut current_key: Option<Uuid> = None;
@@ -171,9 +186,9 @@ async fn collect_schema_1_accepted_statistics(
         )
         .await?;
         for row in &page.rows {
-            let candidate = decode_schema_1_statistics_candidate(namespace, row)?;
+            let candidate = decode_legacy_statistics_candidate::<M>(namespace, row)?;
             if current_key != Some(candidate.key.id) {
-                if let Some(winner) = select_schema_1_winner(&current_group)? {
+                if let Some(winner) = select_legacy_winner(&current_group)? {
                     winners.push(winner);
                 }
                 current_group.clear();
@@ -186,17 +201,18 @@ async fn collect_schema_1_accepted_statistics(
         }
         ensure!(
             page.next != after,
-            "schema 1 statistics traversal made no progress"
+            "schema {} statistics traversal made no progress",
+            M::schema_id()
         );
         after = page.next;
     }
-    if let Some(winner) = select_schema_1_winner(&current_group)? {
+    if let Some(winner) = select_legacy_winner(&current_group)? {
         winners.push(winner);
     }
     Ok(winners)
 }
 
-async fn rebuild_schema_1_encoding(
+async fn rebuild_schema_encoding(
     db: &DatabaseConnection,
     namespace: Uuid,
     node_id: Uuid,
@@ -227,20 +243,41 @@ async fn rebuild_schema_1_encoding(
     };
     let model: String = row.try_get_by_index(0)?;
     let schema: String = row.try_get_by_index(1)?;
-    if model != RuneModel::model_id() || schema != "1" {
+    if model != RuneModel::model_id() || (schema != "1" && schema != "2") {
         tx.commit().await?;
         return Ok(None);
     }
     let codec: String = row.try_get_by_index(2)?;
-    ensure!(codec == "canonical-json-1", "incompatible schema 1 codec");
+    ensure!(
+        codec == "canonical-json-1",
+        "incompatible schema {schema} codec"
+    );
     let replica = Uuid::from_slice(&row.try_get_by_index::<Vec<u8>>(3)?)?;
     let generation = Uuid::from_slice(&row.try_get_by_index::<Vec<u8>>(4)?)?;
     let state_seq: i64 = row.try_get_by_index(5)?;
     let revision_counter: i64 = row.try_get_by_index(6)?;
     ensure!(
         !replica.is_nil() && !generation.is_nil() && state_seq >= 0 && revision_counter >= 0,
-        "invalid schema 1 replica metadata"
+        "invalid schema {schema} replica metadata"
     );
+
+    // Preserve accepted playback statistics across schema 1/2 -> 3 encoding rebuilds so
+    // records owned by other devices remain forwardable without authoring them as local.
+    let preserved_stats = match schema.as_str() {
+        "1" => {
+            collect_legacy_accepted_statistics::<Schema1PlaybackStatistics>(
+                &tx, namespace, state_seq,
+            )
+            .await?
+        }
+        "2" => {
+            collect_legacy_accepted_statistics::<Schema2PlaybackStatistics>(
+                &tx, namespace, state_seq,
+            )
+            .await?
+        }
+        _ => unreachable!(),
+    };
     let old_identity = StoreIdentity {
         namespace,
         model: ModelId { model, schema },
@@ -248,11 +285,7 @@ async fn rebuild_schema_1_encoding(
         generation,
     };
 
-    // Preserve accepted playback statistics across the schema 1 -> 2 encoding rebuild so
-    // records owned by other devices remain forwardable without authoring them as local.
-    let preserved_stats = collect_schema_1_accepted_statistics(&tx, namespace, state_seq).await?;
-
-    // Candidate digests bind the old JSON arrays; rebuild causal history from source rows
+    // Candidate digests bind the old schema id; rebuild causal history from source rows
     // while restoring previously accepted statistics atomically in the same transaction.
     clear_namespace_on(&tx, namespace).await?;
     let inner =
@@ -265,7 +298,8 @@ async fn rebuild_schema_1_encoding(
             .to_owned();
         ensure!(
             tx.execute(&update).await?.rows_affected() == 1,
-            "missing causal namespace after schema 2 creation"
+            "missing causal namespace after schema {} creation",
+            RuneModel::schema_id()
         );
     }
     let apply_limits = super::session_limits().apply;
@@ -387,11 +421,12 @@ impl LibrarySyncStore {
                 .await?;
             match page_read.read {
                 PageRead::Page(page) => {
-                    if page
-                        .links
-                        .iter()
-                        .any(|link| link.collection != Collection::PlaybackStatistics)
-                    {
+                    if page.links.iter().any(|link| {
+                        !matches!(
+                            link.collection,
+                            Collection::PlaybackStatistics | Collection::PlaybackHistoryEvents
+                        )
+                    }) {
                         change = PendingShareChange::Content;
                     }
                     after = page.next;
@@ -400,7 +435,10 @@ impl LibrarySyncStore {
                     }
                 }
                 PageRead::FragmentNeeded { collection, .. } => {
-                    if collection != Collection::PlaybackStatistics {
+                    if !matches!(
+                        collection,
+                        Collection::PlaybackStatistics | Collection::PlaybackHistoryEvents
+                    ) {
                         change = PendingShareChange::Content;
                     }
                     break;
@@ -504,9 +542,9 @@ impl LibrarySyncStore {
         let rebuilt = if !existing.is_empty()
             && let Some(model) = namespace_model_on(&db, actual).await?
             && model.model == RuneModel::model_id()
-            && model.schema == "1"
+            && (model.schema == "1" || model.schema == "2")
         {
-            rebuild_schema_1_encoding(&db, actual, node_id, file_token).await?
+            rebuild_schema_encoding(&db, actual, node_id, file_token).await?
         } else {
             None
         };
@@ -624,6 +662,9 @@ impl LibrarySyncStore {
             .await
             .map_err(|error| match error {
                 SharePullError::ShareChanged => SharePushError::ShareChanged,
+                SharePullError::SchemaMismatch { remote, local } => {
+                    SharePushError::SchemaMismatch { remote, local }
+                }
                 SharePullError::ReadOnly => SharePushError::ReadOnly,
                 SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
                 SharePullError::MissingObject(_) => SharePushError::MissingObject,

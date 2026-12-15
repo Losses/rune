@@ -111,7 +111,7 @@ macro_rules! names_no_library {
     };
 }
 
-names_no_library!(bool, i32, u32, u64, f32, f64, String);
+names_no_library!(bool, i8, u8, i32, u32, u64, f32, f64, String);
 
 impl<T: NamedLibraries> NamedLibraries for Option<T> {
     const NAMES_LIBRARY: bool = T::NAMES_LIBRARY;

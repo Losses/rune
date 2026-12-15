@@ -2987,6 +2987,7 @@ pub(crate) async fn library_items_metadata(
     result
 }
 
+#[cfg(test)]
 pub(crate) async fn record_library_item_played(
     node: &NodeContext,
     item: &PlayingItem,

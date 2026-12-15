@@ -1,0 +1,3401 @@
+//! Comprehensive integration tests for the Rune History backend (Phase B).
+
+use anyhow::Result;
+use chrono::{Datelike, NaiveDate, TimeZone, Utc};
+use database::actions::history::{
+    ActiveCosmosPipeline, COSMOS_SOA_RECORD_BYTES, ComparableRange, CosmosJourneyMode,
+    CosmosMemoryIndex, CosmosSoaNode, HistoryEntityKind, HistoryEntityRef, MediaSourceKind,
+    PeriodScope, PlayOutcome, PlaySourceContext, PlaybackOrigin, RecordPlayInput, RecordingPolicy,
+    UpsertCosmosCoordsInput, canonical_track_key, classify_outcome, compute_pipeline_sha256,
+    decode_coords_blob, decode_cosmos_soa_20b, decode_hourly_plays, decode_neighbors_blob,
+    decode_sae_concepts_blob, decode_sae_top_atoms_blob, decode_source_counts,
+    delete_playback_event, delete_playback_events_in_range, drain_all_dirty_dates_chunked,
+    encode_coords_blob, encode_cosmos_soa_20b, encode_hourly_plays, encode_neighbors_blob,
+    encode_sae_concepts_blob, encode_sae_top_atoms_blob, encode_source_counts, query_cosmos_init,
+    query_cosmos_journeys, query_cosmos_node_detail, query_cosmos_routes, query_deep_activity,
+    query_deep_calendar, query_deep_clock, query_deep_habits, query_deep_taste,
+    query_deep_top_charts, query_entity_flyout, query_history_diagnostics, query_jump_list,
+    query_overview_core, query_overview_lazy, query_timeline_page, record_playback_event,
+    upsert_cosmos_coords,
+};
+use database::entities::{
+    audio_artists, history_daily_rollups, history_dirty_dates, history_monthly_track_rollups,
+    history_sessions, media_analysis_semantic_tone, media_cover_art, media_file_stats, media_files,
+    playback_history_events, portable_albums, portable_artists, track_album_sources,
+};
+use database::sync::model::{Collection, ObjectKey, RuneModel};
+use database::test_fixtures::causal_library as support;
+use rust_decimal::Decimal;
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, OnConflict, Query};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    Statement, TransactionTrait,
+};
+use uuid::Uuid;
+
+async fn explain_plan(db: &DatabaseConnection, sql: &str) -> Result<String> {
+    // RAW SQL JUSTIFICATION: SQLite `EXPLAIN QUERY PLAN` has no SeaORM/SeaQuery builder and is test-only.
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            format!("EXPLAIN QUERY PLAN {sql}"),
+        ))
+        .await?;
+    let mut lines = Vec::new();
+    for row in rows {
+        let detail: String = row.try_get_by_index(3)?;
+        lines.push(detail);
+    }
+    Ok(lines.join("\n"))
+}
+
+async fn seed_local_track(
+    db: &DatabaseConnection,
+    track_uuid: Uuid,
+    title: &str,
+    artists: &[(Uuid, &str)],
+    album: Option<(Uuid, &str)>,
+    cover_uuid: Option<Uuid>,
+    release_year: Option<&str>,
+) -> Result<i32> {
+    if let Some(cov) = cover_uuid {
+        let exists = media_cover_art::Entity::find()
+            .filter(media_cover_art::Column::SourceUuid.eq(cov.to_string()))
+            .one(db)
+            .await?;
+        if exists.is_none() {
+            media_cover_art::Entity::insert(media_cover_art::ActiveModel {
+                file_hash: Set(format!("hash-{cov}")),
+                binary: Set(vec![1, 2, 3]),
+                local_available: Set(true),
+                source_uuid: Set(cov.to_string()),
+                ..Default::default()
+            })
+            .exec_without_returning(db)
+            .await?;
+        }
+    }
+
+    media_files::Entity::insert(media_files::ActiveModel {
+        file_name: Set(format!("{title}.flac")),
+        directory: Set("/music".to_owned()),
+        extension: Set("flac".to_owned()),
+        file_hash: Set(format!("fhash-{track_uuid}")),
+        last_modified: Set("2026-01-01".to_owned()),
+        cover_art_uuid: Set(cover_uuid.map(|u| u.to_string())),
+        sample_rate: Set(44100),
+        duration: Set(Decimal::from(200)),
+        local_available: Set(true),
+        source_uuid: Set(track_uuid.to_string()),
+        ..Default::default()
+    })
+    .exec_without_returning(db)
+    .await?;
+
+    let file = media_files::Entity::find()
+        .filter(media_files::Column::SourceUuid.eq(track_uuid.to_string()))
+        .one(db)
+        .await?
+        .expect("inserted media file");
+
+    let alb_id_for_meta = album
+        .map(|(u, _)| u.to_string())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let disc_id = format!("disc-{alb_id_for_meta}-1");
+    let rec_id = Uuid::new_v4().to_string();
+    let backend = db.get_database_backend();
+
+    let ins_edition = Query::insert()
+        .into_table(Alias::new("music_metadata_editions"))
+        .columns([
+            Alias::new("id"),
+            Alias::new("directory_path"),
+            Alias::new("needs_review"),
+        ])
+        .values_panic([
+            alb_id_for_meta.clone().into(),
+            "/music".into(),
+            0_i32.into(),
+        ])
+        .on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
+        .to_owned();
+    db.execute_raw(backend.build(&ins_edition)).await?;
+
+    let ins_disc = Query::insert()
+        .into_table(Alias::new("music_metadata_discs"))
+        .columns([
+            Alias::new("id"),
+            Alias::new("album_id"),
+            Alias::new("disc_number"),
+        ])
+        .values_panic([disc_id.clone().into(), alb_id_for_meta.into(), 1_i32.into()])
+        .on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
+        .to_owned();
+    db.execute_raw(backend.build(&ins_disc)).await?;
+
+    let ins_rec = Query::insert()
+        .into_table(Alias::new("music_metadata_recordings"))
+        .columns([Alias::new("id")])
+        .values_panic([rec_id.clone().into()])
+        .to_owned();
+    db.execute_raw(backend.build(&ins_rec)).await?;
+
+    let ins_audio = Query::insert()
+        .into_table(Alias::new("music_metadata_audio"))
+        .columns([
+            Alias::new("file_id"),
+            Alias::new("id"),
+            Alias::new("disc_id"),
+            Alias::new("recording_id"),
+            Alias::new("title"),
+            Alias::new("track_title_key"),
+            Alias::new("import_date"),
+            Alias::new("release_date"),
+            Alias::new("original_release_date"),
+        ])
+        .values_panic([
+            file.id.into(),
+            track_uuid.to_string().into(),
+            disc_id.into(),
+            rec_id.into(),
+            title.into(),
+            title.to_lowercase().into(),
+            "2026-01-01".into(),
+            release_year.map(str::to_owned).into(),
+            release_year.map(str::to_owned).into(),
+        ])
+        .to_owned();
+    db.execute_raw(backend.build(&ins_audio)).await?;
+
+    for &(artist_uuid, artist_name) in artists {
+        if portable_artists::Entity::find()
+            .filter(portable_artists::Column::SourceUuid.eq(artist_uuid.to_string()))
+            .one(db)
+            .await?
+            .is_none()
+        {
+            portable_artists::Entity::insert(portable_artists::ActiveModel {
+                name: Set(artist_name.to_owned()),
+                group: Set("A".to_owned()),
+                source_uuid: Set(artist_uuid.to_string()),
+                ..Default::default()
+            })
+            .exec_without_returning(db)
+            .await?;
+        }
+        audio_artists::Entity::insert(audio_artists::ActiveModel {
+            track_uuid: Set(track_uuid.to_string()),
+            artist_uuid: Set(artist_uuid.to_string()),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await?;
+    }
+
+    if let Some((album_uuid, album_name)) = album {
+        if portable_albums::Entity::find()
+            .filter(portable_albums::Column::SourceUuid.eq(album_uuid.to_string()))
+            .one(db)
+            .await?
+            .is_none()
+        {
+            portable_albums::Entity::insert(portable_albums::ActiveModel {
+                name: Set(album_name.to_owned()),
+                group: Set("A".to_owned()),
+                source_uuid: Set(album_uuid.to_string()),
+                ..Default::default()
+            })
+            .exec_without_returning(db)
+            .await?;
+        }
+        track_album_sources::Entity::insert(track_album_sources::ActiveModel {
+            track_uuid: Set(track_uuid.to_string()),
+            track_number: Set(Some(1)),
+            album_uuid: Set(album_uuid.to_string()),
+            source_uuid: Set(track_uuid.to_string()),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await?;
+    }
+
+    Ok(file.id)
+}
+
+#[test]
+fn comparable_range_ytd_mtd_leap_year_and_week_alignment() -> Result<()> {
+    // Leap-year YTD: 2024-02-29 -> previous 2023-01-01..=2023-02-28
+    let leap_ytd = ComparableRange::resolve(
+        &PeriodScope::Year { year: 2024 },
+        NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(),
+    )?;
+    assert_eq!(leap_ytd.current.as_ref().unwrap().start_date, "2024-01-01");
+    assert_eq!(leap_ytd.current.as_ref().unwrap().end_date, "2024-02-29");
+    assert_eq!(leap_ytd.previous.as_ref().unwrap().start_date, "2023-01-01");
+    assert_eq!(leap_ytd.previous.as_ref().unwrap().end_date, "2023-02-28");
+
+    // Month-end clamping: 2026-03-31 -> previous 2026-02-01..=2026-02-28
+    let march_mtd = ComparableRange::resolve(
+        &PeriodScope::Month {
+            year: 2026,
+            month: 3,
+        },
+        NaiveDate::from_ymd_opt(2026, 3, 31).unwrap(),
+    )?;
+    assert_eq!(march_mtd.current.as_ref().unwrap().end_date, "2026-03-31");
+    assert_eq!(
+        march_mtd.previous.as_ref().unwrap().start_date,
+        "2026-02-01"
+    );
+    assert_eq!(march_mtd.previous.as_ref().unwrap().end_date, "2026-02-28");
+
+    // Leap-year March 31 -> previous Feb 29
+    let leap_march_mtd = ComparableRange::resolve(
+        &PeriodScope::Month {
+            year: 2024,
+            month: 3,
+        },
+        NaiveDate::from_ymd_opt(2024, 3, 31).unwrap(),
+    )?;
+    assert_eq!(
+        leap_march_mtd.previous.as_ref().unwrap().end_date,
+        "2024-02-29"
+    );
+
+    // ISO Mon-Sun week alignment (given Wednesday 2026-12-16)
+    let full_week = ComparableRange::resolve(
+        &PeriodScope::Week {
+            iso_week_start: "2026-12-16".to_owned(),
+        },
+        NaiveDate::from_ymd_opt(2026, 12, 25).unwrap(),
+    )?;
+    assert_eq!(full_week.current.as_ref().unwrap().start_date, "2026-12-14");
+    assert_eq!(full_week.current.as_ref().unwrap().end_date, "2026-12-20");
+    assert_eq!(
+        full_week.previous.as_ref().unwrap().start_date,
+        "2026-12-07"
+    );
+    assert_eq!(full_week.previous.as_ref().unwrap().end_date, "2026-12-13");
+
+    // Canonical track keys & lossy parsers
+    assert!(
+        canonical_track_key(MediaSourceKind::Independent, "/tmp/a.flac", None).starts_with("ind:")
+    );
+    assert!(
+        canonical_track_key(MediaSourceKind::Online, "https://example.com/a.mp3", None)
+            .starts_with("url:")
+    );
+    assert_eq!(
+        canonical_track_key(MediaSourceKind::Service, "sub1", Some("tr9")),
+        "svc:sub1:tr9"
+    );
+    assert_eq!(
+        PlayOutcome::from_str_lossy("future_outcome"),
+        PlayOutcome::Partial
+    );
+    assert_eq!(
+        PlaySourceContext::from_str_lossy("future_ctx"),
+        PlaySourceContext::Unknown
+    );
+    Ok(())
+}
+
+#[test]
+fn cosmos_4byte_aligned_blobs_roundtrip_over_255_entries() -> Result<()> {
+    let count = 300_usize;
+
+    // 1. coords_blob (300 entries > 255)
+    let coords: Vec<(u8, [f32; 3])> = (0..count)
+        .map(|i| ((i % 251) as u8, [i as f32 * 0.1, -0.5, i as f32 * 0.25]))
+        .collect();
+    let coords_raw = encode_coords_blob(&coords)?;
+    assert_eq!(coords_raw.len() % 4, 0);
+    assert_eq!(decode_coords_blob(&coords_raw)?, coords);
+
+    // 2. sae_top_atoms_blob (300 entries > 255)
+    let atoms: Vec<(u16, f32)> = (0..count)
+        .map(|i| (i as u16, (i as f32 + 1.0) / 300.0))
+        .collect();
+    let atoms_raw = encode_sae_top_atoms_blob(&atoms)?;
+    assert_eq!(atoms_raw.len() % 4, 0);
+    assert_eq!(decode_sae_top_atoms_blob(&atoms_raw)?, atoms);
+
+    // 3. sae_concepts_blob (odd count = 301 > 255 to verify 4-byte padding & f16 accuracy)
+    let concepts: Vec<f32> = (0..301).map(|i| ((i as f32) - 150.0) / 100.0).collect();
+    let concepts_raw = encode_sae_concepts_blob(&concepts)?;
+    assert_eq!(concepts_raw.len() % 4, 0);
+    let decoded_concepts = decode_sae_concepts_blob(&concepts_raw)?;
+    assert_eq!(decoded_concepts.len(), 301);
+    for (orig, dec) in concepts.iter().zip(&decoded_concepts) {
+        assert!((orig - dec).abs() < 0.01, "f16 mismatch: {orig} vs {dec}");
+    }
+
+    // 4. neighbors_blob (300 entries > 255)
+    let neighbors: Vec<(u32, u16)> = (0..count)
+        .map(|i| (i as u32 + 1000, ((i * 200) % 65535) as u16))
+        .collect();
+    let neighbors_raw = encode_neighbors_blob(&neighbors)?;
+    assert_eq!(neighbors_raw.len() % 4, 0);
+    assert_eq!(decode_neighbors_blob(&neighbors_raw)?, neighbors);
+
+    // 5. Daily blobs & 20B SoA
+    let mut hours = [0_u32; 24];
+    hours[9] = 12;
+    hours[23] = 4;
+    assert_eq!(decode_hourly_plays(&encode_hourly_plays(&hours)), hours);
+
+    let mut srcs = [(0_u32, 0_u32); 7];
+    srcs[0] = (10, 8);
+    srcs[3] = (5, 4);
+    assert_eq!(decode_source_counts(&encode_source_counts(&srcs)), srcs);
+
+    let soa_nodes = vec![
+        CosmosSoaNode {
+            file_id: 7,
+            sector_id: 2,
+            coords: [1.0, -2.0, 3.5],
+            flags: 1,
+            play_weight: 42,
+        },
+        CosmosSoaNode {
+            file_id: 8,
+            sector_id: 5,
+            coords: [0.0, 0.25, -0.75],
+            flags: 0,
+            play_weight: 0,
+        },
+    ];
+    let packed = encode_cosmos_soa_20b(&soa_nodes);
+    assert_eq!(packed.len(), 2 * COSMOS_SOA_RECORD_BYTES);
+    assert_eq!(decode_cosmos_soa_20b(&packed)?, soa_nodes);
+
+    let sha_a = compute_pipeline_sha256("m1", "p1", "s1", "c1", "v1");
+    let sha_b = compute_pipeline_sha256("m1", "p1", "s1", "c1", "v2");
+    assert_eq!(sha_a.len(), 64);
+    assert_ne!(sha_a, sha_b);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_query_plan_hits_all_covering_indexes() -> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+
+    let plan_date = explain_plan(
+        db,
+        "SELECT local_date, started_at FROM playback_history_events WHERE local_date >= '2026-01-01' AND local_date <= '2026-12-31'",
+    )
+    .await?;
+    assert!(
+        plan_date.contains("idx_phe_date_started"),
+        "expected idx_phe_date_started, got: {plan_date}"
+    );
+
+    let plan_hour = explain_plan(
+        db,
+        "SELECT track_key, COUNT(*) FROM playback_history_events WHERE local_hour = 21 AND local_date >= '2026-01-01' AND local_date <= '2026-12-31' GROUP BY track_key",
+    )
+    .await?;
+    assert!(
+        plan_hour.contains("idx_phe_hour_date_track") && plan_hour.contains("COVERING"),
+        "expected covering idx_phe_hour_date_track, got: {plan_hour}"
+    );
+
+    let plan_skipped = explain_plan(
+        db,
+        "SELECT listened_ms FROM playback_history_events WHERE outcome = 'skipped' AND local_date >= '2026-01-01' AND local_date <= '2026-12-31'",
+    )
+    .await?;
+    assert!(
+        plan_skipped.contains("idx_phe_skipped_date") && plan_skipped.contains("COVERING"),
+        "expected covering idx_phe_skipped_date, got: {plan_skipped}"
+    );
+
+    let plan_hmtr = explain_plan(
+        db,
+        "SELECT track_key, MIN(first_local_date) FROM history_monthly_track_rollups WHERE track_key IN ('a','b') GROUP BY track_key",
+    )
+    .await?;
+    assert!(
+        plan_hmtr.contains("idx_hmtr_track_cov") && plan_hmtr.contains("COVERING"),
+        "expected covering idx_hmtr_track_cov, got: {plan_hmtr}"
+    );
+
+    let plan_sessions = explain_plan(
+        db,
+        "SELECT session_id, listened_ms FROM history_sessions WHERE local_date >= '2026-01-01' AND local_date <= '2026-12-31' ORDER BY listened_ms DESC",
+    )
+    .await?;
+    assert!(
+        plan_sessions.contains("idx_hs_date_duration"),
+        "expected idx_hs_date_duration, got: {plan_sessions}"
+    );
+
+    let plan_hdr = explain_plan(
+        db,
+        "SELECT local_date FROM history_daily_rollups WHERE local_year = 2026 ORDER BY local_date DESC",
+    )
+    .await?;
+    assert!(
+        plan_hdr.contains("idx_hdr_year_month"),
+        "expected idx_hdr_year_month, got: {plan_hdr}"
+    );
+
+    let plan_msmc_pipe = explain_plan(
+        db,
+        "SELECT file_id FROM media_semantic_map_coords WHERE pipeline_sha256 = 'abc' AND projection_version = 1 AND taxonomy_version = 1",
+    )
+    .await?;
+    assert!(
+        plan_msmc_pipe.contains("idx_msmc_pipeline"),
+        "expected idx_msmc_pipeline, got: {plan_msmc_pipe}"
+    );
+
+    let plan_msmc_sec = explain_plan(
+        db,
+        "SELECT track_uuid, sector_id FROM media_semantic_map_coords WHERE track_uuid >= 'a'",
+    )
+    .await?;
+    assert!(
+        plan_msmc_sec.contains("idx_msmc_track_sector") && plan_msmc_sec.contains("COVERING"),
+        "expected covering idx_msmc_track_sector, got: {plan_msmc_sec}"
+    );
+
+    let plan_mast = explain_plan(
+        db,
+        "SELECT file_id, analysis_version, bpm, tones_json FROM media_analysis_semantic_tone WHERE file_id IN (1, 2)",
+    )
+    .await?;
+    assert!(
+        plan_mast.contains("idx_mast_file_ver_tone") && plan_mast.contains("COVERING"),
+        "expected covering idx_mast_file_ver_tone, got: {plan_mast}"
+    );
+
+    // Regression assertions on actual SeaORM-generated SQL statements for Round 2 fixes
+    use sea_orm::{JoinType, QuerySelect, QueryTrait};
+    let backend = db.get_database_backend();
+    async fn explain_statement(db: &DatabaseConnection, stmt: Statement) -> Result<String> {
+        // RAW SQL JUSTIFICATION: SQLite `EXPLAIN QUERY PLAN` has no SeaORM/SeaQuery builder and is test-only.
+        let sql = format!("EXPLAIN QUERY PLAN {}", stmt.sql);
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                sql,
+                stmt.values.map(|v| v.0).unwrap_or_default(),
+            ))
+            .await?;
+        let mut lines = Vec::new();
+        for row in rows {
+            let detail: String = row.try_get_by_index(3)?;
+            lines.push(detail);
+        }
+        Ok(lines.join("\n"))
+    }
+
+    // 1. aggregate_track_plays_hybrid (All Time): covering idx_hmtr_track_cov, zero temp B-tree
+    let plan_hmtr_all = explain_statement(
+        db,
+        history_monthly_track_rollups::Entity::find()
+            .select_only()
+            .column(history_monthly_track_rollups::Column::TrackKey)
+            .expr_as(
+                sea_orm::sea_query::Func::sum(Expr::col(
+                    history_monthly_track_rollups::Column::Plays,
+                )),
+                "plays",
+            )
+            .expr_as(
+                sea_orm::sea_query::Func::sum(Expr::col(
+                    history_monthly_track_rollups::Column::ListenedMs,
+                )),
+                "listened_ms",
+            )
+            .group_by(history_monthly_track_rollups::Column::TrackKey)
+            .build(backend),
+    )
+    .await?;
+    assert!(
+        plan_hmtr_all.contains("idx_hmtr_track_cov")
+            && plan_hmtr_all.contains("COVERING")
+            && !plan_hmtr_all.contains("TEMP B-TREE"),
+        "expected covering idx_hmtr_track_cov with no temp B-tree, got: {plan_hmtr_all}"
+    );
+
+    // 2. query_deep_activity session durations (All Time): covering idx_hs_date_duration, zero temp B-tree
+    let plan_hs_dur = explain_statement(
+        db,
+        history_sessions::Entity::find()
+            .select_only()
+            .column(history_sessions::Column::ListenedMs)
+            .build(backend),
+    )
+    .await?;
+    assert!(
+        plan_hs_dur.contains("idx_hs_date_duration")
+            && plan_hs_dur.contains("COVERING")
+            && !plan_hs_dur.contains("TEMP B-TREE"),
+        "expected covering idx_hs_date_duration with no temp B-tree, got: {plan_hs_dur}"
+    );
+
+    // 3. query_deep_taste monthly Sound World SQL JOIN: covering idx_msmc_track_sector
+    let plan_taste_join = explain_statement(
+        db,
+        history_monthly_track_rollups::Entity::find()
+            .select_only()
+            .column(history_monthly_track_rollups::Column::YearMonth)
+            .column_as(
+                Expr::col((
+                    database::entities::media_semantic_map_coords::Entity,
+                    database::entities::media_semantic_map_coords::Column::SectorId,
+                )),
+                "sector_id",
+            )
+            .expr_as(
+                sea_orm::sea_query::Func::sum(Expr::col((
+                    history_monthly_track_rollups::Entity,
+                    history_monthly_track_rollups::Column::Plays,
+                ))),
+                "plays",
+            )
+            .join(
+                JoinType::InnerJoin,
+                history_monthly_track_rollups::Entity::belongs_to(
+                    database::entities::media_semantic_map_coords::Entity,
+                )
+                .from(history_monthly_track_rollups::Column::TrackKey)
+                .to(database::entities::media_semantic_map_coords::Column::TrackUuid)
+                .into(),
+            )
+            .group_by(history_monthly_track_rollups::Column::YearMonth)
+            .group_by(Expr::col((
+                database::entities::media_semantic_map_coords::Entity,
+                database::entities::media_semantic_map_coords::Column::SectorId,
+            )))
+            .build(backend),
+    )
+    .await?;
+    assert!(
+        plan_taste_join.contains("SEARCH media_semantic_map_coords USING")
+            && !plan_taste_join.contains("SCAN media_semantic_map_coords"),
+        "expected indexed SEARCH on media_semantic_map_coords in taste JOIN, got: {plan_taste_join}"
+    );
+
+    // 4. resolve_track_metadata snap_title fallback: idx_phe_track_date with NO temp B-tree
+    let plan_snap = explain_statement(
+        db,
+        playback_history_events::Entity::find()
+            .select_only()
+            .column(playback_history_events::Column::TrackKey)
+            .column(playback_history_events::Column::SnapTitle)
+            .expr_as(
+                sea_orm::sea_query::Func::max(Expr::col(
+                    playback_history_events::Column::LocalDate,
+                )),
+                "max_date",
+            )
+            .filter(playback_history_events::Column::TrackKey.is_in(["a", "b"]))
+            .group_by(playback_history_events::Column::TrackKey)
+            .build(backend),
+    )
+    .await?;
+    assert!(
+        plan_snap.contains("idx_phe_track_date") && !plan_snap.contains("TEMP B-TREE"),
+        "expected idx_phe_track_date without temp B-tree, got: {plan_snap}"
+    );
+
+    // 5. query_skipped_durations via SeaORM bound parameter: covering idx_phe_skipped_date
+    let plan_skip_seaorm = explain_statement(
+        db,
+        playback_history_events::Entity::find()
+            .select_only()
+            .column(playback_history_events::Column::ListenedMs)
+            .filter(playback_history_events::Column::Outcome.eq("skipped"))
+            .build(backend),
+    )
+    .await?;
+    assert!(
+        plan_skip_seaorm.contains("idx_phe_skipped_date") && plan_skip_seaorm.contains("COVERING"),
+        "expected covering idx_phe_skipped_date on SeaORM query, got: {plan_skip_seaorm}"
+    );
+
+    // 6. query_entity_flyout Artist/Album candidate-key pre-resolution hits catalog indexes
+    let plan_artist_cand = explain_statement(
+        db,
+        audio_artists::Entity::find()
+            .select_only()
+            .column(audio_artists::Column::TrackUuid)
+            .filter(audio_artists::Column::ArtistUuid.eq("artist-1"))
+            .build(backend),
+    )
+    .await?;
+    assert!(
+        plan_artist_cand.contains("SEARCH") && !plan_artist_cand.contains("SCAN"),
+        "expected indexed SEARCH on audio_artists, got: {plan_artist_cand}"
+    );
+
+    let plan_album_cand = explain_statement(
+        db,
+        track_album_sources::Entity::find()
+            .select_only()
+            .column(track_album_sources::Column::TrackUuid)
+            .filter(track_album_sources::Column::AlbumUuid.eq("album-1"))
+            .build(backend),
+    )
+    .await?;
+    assert!(
+        plan_album_cand.contains("SEARCH") && !plan_album_cand.contains("SCAN"),
+        "expected indexed SEARCH on track_album_sources, got: {plan_album_cand}"
+    );
+
+    // 7. CosmosMemoryIndex::pipeline_fingerprint hits covering idx_msmc_pipeline
+    let plan_cosmos_fp = explain_statement(
+        db,
+        database::entities::media_semantic_map_coords::Entity::find()
+            .select_only()
+            .expr_as(
+                sea_orm::sea_query::Func::count(Expr::col(
+                    database::entities::media_semantic_map_coords::Column::FileId,
+                )),
+                "cnt",
+            )
+            .expr_as(
+                sea_orm::sea_query::Func::max(Expr::col(
+                    database::entities::media_semantic_map_coords::Column::FileId,
+                )),
+                "max_fid",
+            )
+            .filter(database::entities::media_semantic_map_coords::Column::PipelineSha256.eq("abc"))
+            .filter(database::entities::media_semantic_map_coords::Column::ProjectionVersion.eq(1))
+            .filter(database::entities::media_semantic_map_coords::Column::TaxonomyVersion.eq(1))
+            .build(backend),
+    )
+    .await?;
+    assert!(
+        plan_cosmos_fp.contains("idx_msmc_pipeline") && plan_cosmos_fp.contains("COVERING"),
+        "expected covering idx_msmc_pipeline for fingerprint, got: {plan_cosmos_fp}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mn_artist_spread_sums_to_100_without_double_counting() -> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let store = local.sync_store.record_store();
+
+    let artist_a = Uuid::new_v4();
+    let artist_b = Uuid::new_v4();
+    let artist_c = Uuid::new_v4();
+    let collab_track = Uuid::new_v4();
+    let new_track = Uuid::new_v4();
+
+    seed_local_track(
+        db,
+        collab_track,
+        "Collab Song",
+        &[(artist_a, "Artist A"), (artist_b, "Artist B")],
+        None,
+        None,
+        Some("2020"),
+    )
+    .await?;
+    seed_local_track(
+        db,
+        new_track,
+        "Fresh Song",
+        &[(artist_b, "Artist B"), (artist_c, "Artist C")],
+        None,
+        None,
+        Some("2026"),
+    )
+    .await?;
+
+    // Returning play in 2025 for collab_track (Artist A & Artist B)
+    record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: collab_track.to_string(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2025, 11, 10, 12, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2025, 11, 10, 12, 3, 20).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 200_000,
+            track_duration_ms: 200_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin {
+                context: PlaySourceContext::Album,
+                entity_uuid: None,
+            },
+            snap_title: "Collab Song".into(),
+            snap_artist: "Artist A, Artist B".into(),
+            snap_album: "Collab Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+
+    // Two plays in 2026: 1 returning (collab_track) + 1 new (new_track)
+    record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: collab_track.to_string(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2026, 5, 10, 14, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 5, 10, 14, 3, 20).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 200_000,
+            track_duration_ms: 200_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Collab Song".into(),
+            snap_artist: "Artist A, Artist B".into(),
+            snap_album: "Collab Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+    record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: new_track.to_string(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2026, 5, 10, 14, 5, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 5, 10, 14, 8, 20).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 200_000,
+            track_duration_ms: 200_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Fresh Song".into(),
+            snap_artist: "Artist B, Artist C".into(),
+            snap_album: "Fresh Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+
+    let overview = query_overview_core(
+        db,
+        &PeriodScope::Year { year: 2026 },
+        NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+    )
+    .await?;
+
+    assert_eq!(overview.plays, 2);
+    assert_eq!(overview.unique_artists, 3);
+    assert_eq!(
+        overview.spread.new_plays + overview.spread.returning_plays,
+        2,
+        "M:N artists must not double-count plays in spread"
+    );
+    assert!(
+        (overview.spread.new_plays_pct + overview.spread.returning_plays_pct - 100.0).abs() < 1e-6
+    );
+    assert_eq!(
+        overview.spread.new_artists + overview.spread.returning_artists,
+        3
+    );
+    assert_eq!(overview.spread.new_artists, 1); // Only Artist C is new
+    assert_eq!(overview.spread.returning_artists, 2); // Artist A & B were played in 2025
+    assert!(
+        (overview.spread.new_artists_pct + overview.spread.returning_artists_pct - 100.0).abs()
+            < 1e-6
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn midnight_crossing_and_over_24h_session_rebuild_and_deletes_converge() -> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let store = local.sync_store.record_store();
+
+    let track = Uuid::new_v4();
+    let e1 = Uuid::new_v4();
+    let e2 = Uuid::new_v4();
+    let e3 = Uuid::new_v4();
+
+    // Event 1: 2026-06-10 23:50 UTC
+    record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: Some(e1),
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track.to_string(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2026, 6, 10, 23, 50, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 6, 10, 23, 55, 0).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 300_000,
+            track_duration_ms: 300_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Midnight 1".into(),
+            snap_artist: "Night Owl".into(),
+            snap_album: "Late".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+
+    // Event 2: 2026-06-11 00:10 UTC (within 30-min gap, crosses midnight!)
+    let ev2 = record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: Some(e2),
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track.to_string(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2026, 6, 11, 0, 10, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 6, 12, 0, 5, 0).unwrap(), // >24h marathon!
+            local_tz_offset_min: 0,
+            listened_ms: 300_000,
+            track_duration_ms: 300_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Midnight 2".into(),
+            snap_artist: "Night Owl".into(),
+            snap_album: "Late".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?
+    .unwrap();
+
+    // Event 3: 2026-06-12 00:20 UTC (within 30-min gap of e2's ended_at -> same >24h session!)
+    let ev3 = record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: Some(e3),
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track.to_string(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2026, 6, 12, 0, 20, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 6, 12, 0, 25, 0).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 300_000,
+            track_duration_ms: 300_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Midnight 3".into(),
+            snap_artist: "Night Owl".into(),
+            snap_album: "Late".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?
+    .unwrap();
+
+    assert_eq!(ev2.session_id, ev3.session_id);
+    drain_all_dirty_dates_chunked(db, 10).await?;
+
+    let sessions = history_sessions::Entity::find().all(db).await?;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].local_date, "2026-06-10");
+    assert_eq!(sessions[0].plays, 3);
+    assert_eq!(sessions[0].listened_ms, 900_000);
+
+    // Local delete of Event 1 (anchored date): session must re-anchor to 2026-06-11!
+    assert!(delete_playback_event(db, &store, e1).await?);
+    assert!(
+        history_dirty_dates::Entity::find_by_id("2026-06-10".to_owned())
+            .one(db)
+            .await?
+            .is_some()
+    );
+    drain_all_dirty_dates_chunked(db, 10).await?;
+
+    let sessions = history_sessions::Entity::find().all(db).await?;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].local_date, "2026-06-11");
+    assert_eq!(sessions[0].plays, 2);
+    assert!(
+        history_daily_rollups::Entity::find_by_id("2026-06-10".to_owned())
+            .one(db)
+            .await?
+            .is_none()
+    );
+
+    // Remote delete via sync projection (None) for Event 2
+    let tx = db.begin().await?;
+    RuneModel::project_on(
+        &tx,
+        &ObjectKey {
+            collection: Collection::PlaybackHistoryEvents,
+            id: e2,
+        },
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    drain_all_dirty_dates_chunked(db, 10).await?;
+
+    let sessions = history_sessions::Entity::find().all(db).await?;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].local_date, "2026-06-12");
+    assert_eq!(sessions[0].plays, 1);
+
+    // Range delete for Event 3: session, daily, and monthly rollups converge to empty
+    let deleted = delete_playback_events_in_range(db, &store, "2026-06-12", "2026-06-12").await?;
+    assert_eq!(deleted, 1);
+    drain_all_dirty_dates_chunked(db, 10).await?;
+
+    assert!(history_sessions::Entity::find().all(db).await?.is_empty());
+    assert!(
+        history_daily_rollups::Entity::find()
+            .all(db)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        history_monthly_track_rollups::Entity::find()
+            .all(db)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleted_track_snap_fallback_in_top_charts_and_timeline() -> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let store = local.sync_store.record_store();
+
+    let track_uuid = Uuid::new_v4();
+    let artist_uuid = Uuid::new_v4();
+    let album_uuid = Uuid::new_v4();
+    let cover_uuid = Uuid::new_v4();
+
+    let file_id = seed_local_track(
+        db,
+        track_uuid,
+        "Vanishing Song",
+        &[(artist_uuid, "Ghost Artist")],
+        Some((album_uuid, "Ghost Album")),
+        Some(cover_uuid),
+        Some("2024"),
+    )
+    .await?;
+
+    record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track_uuid.to_string(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2026, 7, 15, 18, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 7, 15, 18, 3, 20).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 200_000,
+            track_duration_ms: 200_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin {
+                context: PlaySourceContext::Album,
+                entity_uuid: Some(album_uuid.to_string()),
+            },
+            snap_title: "Snap Vanishing Song".into(),
+            snap_artist: "Snap Ghost Artist".into(),
+            snap_album: "Snap Ghost Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+    drain_all_dirty_dates_chunked(db, 10).await?;
+
+    // Verify dual-write incremented media_file_stats
+    let stats_rows = media_file_stats::Entity::find().all(db).await?;
+    assert_eq!(stats_rows.len(), 1);
+    assert_eq!(stats_rows[0].played_through, 1);
+
+    // Delete live catalog rows to simulate deleted library files
+    audio_artists::Entity::delete_many().exec(db).await?;
+    track_album_sources::Entity::delete_many().exec(db).await?;
+    portable_artists::Entity::delete_many().exec(db).await?;
+    portable_albums::Entity::delete_many().exec(db).await?;
+    let del_audio = Query::delete()
+        .from_table(Alias::new("music_metadata_audio"))
+        .and_where(Expr::col(Alias::new("file_id")).eq(file_id))
+        .to_owned();
+    db.execute_raw(db.get_database_backend().build(&del_audio))
+        .await?;
+    media_files::Entity::delete_by_id(file_id).exec(db).await?;
+
+    let charts = query_deep_top_charts(
+        db,
+        &PeriodScope::Year { year: 2026 },
+        NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+    )
+    .await?;
+    assert_eq!(charts.tracks.len(), 1);
+    assert_eq!(charts.tracks[0].title, "Snap Vanishing Song");
+    assert_eq!(charts.artists[0].name, "Snap Ghost Artist");
+    assert_eq!(charts.albums[0].title, "Snap Ghost Album");
+
+    let timeline = query_timeline_page(db, Some(2026)).await?;
+    assert_eq!(timeline.days.len(), 1);
+    assert_eq!(
+        timeline.days[0].top_track_title.as_deref(),
+        Some("Snap Vanishing Song")
+    );
+    assert_eq!(
+        timeline.days[0].top_track_artist.as_deref(),
+        Some("Snap Ghost Artist")
+    );
+    assert_eq!(
+        timeline.days[0].top_album_title.as_deref(),
+        Some("Snap Ghost Album")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hybrid_rolling_and_custom_range_accuracy_and_entity_flyout_play_strip() -> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let store = local.sync_store.record_store();
+
+    let track_key = canonical_track_key(MediaSourceKind::Service, "subsonic1", Some("tr42"));
+
+    // Plays across Jan (partial), Feb (interior full month), Mar (partial)
+    let dates = [
+        ("2026-01-10", 10, "Old Artist"),    // outside Custom [01-15..03-10]
+        ("2026-01-20", 10, "Jan Artist"),    // inside Jan boundary
+        ("2026-02-14", 12, "Feb Artist"),    // inside Feb interior monthly rollup
+        ("2026-03-05", 15, "Latest Artist"), // inside Mar boundary (latest snap!)
+        ("2026-03-20", 15, "After Artist"),  // outside Custom [01-15..03-10]
+    ];
+
+    for (d, hour, snap_artist) in dates {
+        let nd = NaiveDate::parse_from_str(d, "%Y-%m-%d")?;
+        let start = Utc
+            .with_ymd_and_hms(nd.year(), nd.month(), nd.day(), hour, 0, 0)
+            .unwrap();
+        let end = Utc
+            .with_ymd_and_hms(nd.year(), nd.month(), nd.day(), hour, 3, 20)
+            .unwrap();
+        record_playback_event(
+            db,
+            &store,
+            RecordPlayInput {
+                event_uuid: None,
+                media_source_kind: MediaSourceKind::Service,
+                track_key: track_key.clone(),
+                content_hash: None,
+                device_id: device,
+                started_at: start,
+                ended_at: end,
+                local_tz_offset_min: 0,
+                listened_ms: 200_000,
+                track_duration_ms: 200_000,
+                ended_naturally: true,
+                origin: PlaybackOrigin {
+                    context: PlaySourceContext::Mix,
+                    entity_uuid: None,
+                },
+                snap_title: "Hybrid Track".into(),
+                snap_artist: snap_artist.into(),
+                snap_album: "Hybrid Album".into(),
+                ext_json: None,
+                policy: RecordingPolicy::Normal,
+            },
+        )
+        .await?;
+    }
+
+    let custom_scope = PeriodScope::Custom {
+        start_date: "2026-01-15".to_owned(),
+        end_date: "2026-03-10".to_owned(),
+    };
+    let today = NaiveDate::from_ymd_opt(2026, 3, 25).unwrap();
+
+    let flyout = query_entity_flyout(
+        db,
+        &HistoryEntityRef {
+            kind: HistoryEntityKind::Track,
+            key: track_key.clone(),
+        },
+        &custom_scope,
+        today,
+    )
+    .await?;
+
+    assert_eq!(flyout.plays, 3);
+    assert_eq!(flyout.listened_ms, 600_000);
+    assert_eq!(flyout.first_played_date.as_deref(), Some("2026-01-20"));
+    assert_eq!(flyout.last_played_date.as_deref(), Some("2026-03-05"));
+    let strip_sum: u32 = flyout.play_strip.iter().map(|b| b.plays).sum();
+    assert_eq!(strip_sum, 3);
+    assert!(!flyout.play_strip.is_empty() && flyout.play_strip.len() <= 120);
+
+    // Verify latest-timestamp snap_artist tie-break in Top Charts over Custom range
+    let charts = query_deep_top_charts(db, &custom_scope, today).await?;
+    assert_eq!(charts.artists[0].name, "Latest Artist");
+
+    // Verify RollingDays { days: 10 } ending 2026-03-25 includes only 2026-03-20
+    let rolling = query_overview_core(db, &PeriodScope::RollingDays { days: 10 }, today).await?;
+    assert_eq!(rolling.plays, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_q1_to_q12_and_cosmos_pipeline_end_to_end() -> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let store = local.sync_store.record_store();
+
+    // Outcome classification & incognito guard
+    assert_eq!(classify_outcome(false, 3_000, 180_000), None);
+    assert_eq!(
+        classify_outcome(true, 150_000, 180_000),
+        Some(PlayOutcome::PlayedThrough)
+    );
+    assert_eq!(
+        classify_outcome(false, 20_000, 180_000),
+        Some(PlayOutcome::Skipped)
+    );
+    assert_eq!(
+        classify_outcome(false, 100_000, 180_000),
+        Some(PlayOutcome::Partial)
+    );
+
+    let artist_uuid = Uuid::new_v4();
+    let album_uuid = Uuid::new_v4();
+    let track_a = Uuid::new_v4();
+    let track_b = Uuid::new_v4();
+
+    let fid_a = seed_local_track(
+        db,
+        track_a,
+        "Starlight",
+        &[(artist_uuid, "Celestial")],
+        Some((album_uuid, "Nebula LP")),
+        None,
+        Some("2018-05-01"),
+    )
+    .await?;
+    let fid_b = seed_local_track(
+        db,
+        track_b,
+        "Moonbeam",
+        &[(artist_uuid, "Celestial")],
+        Some((album_uuid, "Nebula LP")),
+        None,
+        Some("2022-09-10"),
+    )
+    .await?;
+
+    // Incognito play must not be stored
+    assert!(
+        record_playback_event(
+            db,
+            &store,
+            RecordPlayInput {
+                event_uuid: None,
+                media_source_kind: MediaSourceKind::Local,
+                track_key: track_a.to_string(),
+                content_hash: None,
+                device_id: device,
+                started_at: Utc.with_ymd_and_hms(2026, 4, 1, 21, 0, 0).unwrap(),
+                ended_at: Utc.with_ymd_and_hms(2026, 4, 1, 21, 3, 20).unwrap(),
+                local_tz_offset_min: 0,
+                listened_ms: 200_000,
+                track_duration_ms: 200_000,
+                ended_naturally: true,
+                origin: PlaybackOrigin::default(),
+                snap_title: "Starlight".into(),
+                snap_artist: "Celestial".into(),
+                snap_album: "Nebula LP".into(),
+                ext_json: None,
+                policy: RecordingPolicy::Incognito,
+            }
+        )
+        .await?
+        .is_none()
+    );
+    assert_eq!(
+        playback_history_events::Entity::find().all(db).await?.len(),
+        0
+    );
+
+    // Seed semantic tone for Clock Q7
+    media_analysis_semantic_tone::Entity::insert(media_analysis_semantic_tone::ActiveModel {
+        file_id: Set(fid_a),
+        analysis_version: Set(2),
+        source_hash: Set("h".repeat(64)),
+        source_size: Set(1000),
+        source_uuid: Set(track_a.to_string()),
+        model_sha256: Set("m".repeat(64)),
+        bpm: Set(120.0),
+        bpm_confidence: Set(0.9),
+        feel_hz: Set(2.0),
+        key_id: Set(0),
+        tones_json: Set(
+            r#"{"valence":0.8,"arousal":0.6,"energy":0.7,"danceability":0.5,"acousticness":0.2,"instrumentalness":0.4}"#
+                .to_owned(),
+        ),
+        channels_json: Set("{}".to_owned()),
+        tags_json: Set("{}".to_owned()),
+        embedding_dim: Set(0),
+        embedding_blob: Set(Vec::new()),
+        updated_at: Set("2026-04-01T00:00:00Z".to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(db)
+    .await?;
+
+    // Seed Cosmos coords for both tracks
+    let pipeline = ActiveCosmosPipeline {
+        pipeline_sha256: compute_pipeline_sha256("m", "p", "s", "c", "v"),
+        projection_version: 1,
+        taxonomy_version: 1,
+    };
+    upsert_cosmos_coords(
+        db,
+        UpsertCosmosCoordsInput {
+            file_id: fid_a,
+            track_uuid: track_a.to_string(),
+            pipeline: pipeline.clone(),
+            sector_id: "ambient".to_owned(),
+            sector_confidence: 0.92,
+            coords: vec![(0, [1.0, 2.0, 3.0])],
+            sae_top_atoms: vec![(10, 0.9)],
+            sae_concepts: vec![1.0, 0.0, 0.0, 0.2],
+            neighbors: vec![(fid_b as u32, 60_000)],
+        },
+    )
+    .await?;
+    upsert_cosmos_coords(
+        db,
+        UpsertCosmosCoordsInput {
+            file_id: fid_b,
+            track_uuid: track_b.to_string(),
+            pipeline: pipeline.clone(),
+            sector_id: "electronic".to_owned(),
+            sector_confidence: 0.88,
+            coords: vec![(0, [-1.0, 0.0, 1.0])],
+            sae_top_atoms: vec![(20, 0.85)],
+            sae_concepts: vec![0.0, 1.0, 0.0, 0.1],
+            neighbors: vec![(fid_a as u32, 60_000)],
+        },
+    )
+    .await?;
+
+    // Record 8 completed plays on Nebula LP (so it qualifies for Cover-to-Cover >= 8) + 2 skips
+    for day in 1..=8_u32 {
+        let tk = if day % 2 == 1 { track_a } else { track_b };
+        let title = if day % 2 == 1 {
+            "Starlight"
+        } else {
+            "Moonbeam"
+        };
+        let start = Utc.with_ymd_and_hms(2026, 4, day, 21, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 4, day, 21, 3, 20).unwrap();
+        record_playback_event(
+            db,
+            &store,
+            RecordPlayInput {
+                event_uuid: None,
+                media_source_kind: MediaSourceKind::Local,
+                track_key: tk.to_string(),
+                content_hash: None,
+                device_id: device,
+                started_at: start,
+                ended_at: end,
+                local_tz_offset_min: 0,
+                listened_ms: 200_000,
+                track_duration_ms: 200_000,
+                ended_naturally: true,
+                origin: PlaybackOrigin {
+                    context: PlaySourceContext::Album,
+                    entity_uuid: Some(album_uuid.to_string()),
+                },
+                snap_title: title.into(),
+                snap_artist: "Celestial".into(),
+                snap_album: "Nebula LP".into(),
+                ext_json: None,
+                policy: RecordingPolicy::Normal,
+            },
+        )
+        .await?;
+    }
+    for (idx, ms) in [12_000_i64, 24_000_i64].into_iter().enumerate() {
+        let day = 10 + idx as u32;
+        record_playback_event(
+            db,
+            &store,
+            RecordPlayInput {
+                event_uuid: None,
+                media_source_kind: MediaSourceKind::Local,
+                track_key: track_b.to_string(),
+                content_hash: None,
+                device_id: device,
+                started_at: Utc.with_ymd_and_hms(2026, 4, day, 9, 0, 0).unwrap(),
+                ended_at: Utc.with_ymd_and_hms(2026, 4, day, 9, 0, 25).unwrap(),
+                local_tz_offset_min: 0,
+                listened_ms: ms,
+                track_duration_ms: 200_000,
+                ended_naturally: false,
+                origin: PlaybackOrigin {
+                    context: PlaySourceContext::Queue,
+                    entity_uuid: None,
+                },
+                snap_title: "Moonbeam".into(),
+                snap_artist: "Celestial".into(),
+                snap_album: "Nebula LP".into(),
+                ext_json: None,
+                policy: RecordingPolicy::Normal,
+            },
+        )
+        .await?;
+    }
+
+    let scope = PeriodScope::Year { year: 2026 };
+    let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+
+    let jump = query_jump_list(db).await?;
+    assert_eq!(jump.total_plays, 10);
+    assert_eq!(jump.years[0].year, 2026);
+    assert_eq!(jump.years[0].months, vec![4]);
+
+    let lazy = query_overview_lazy(db, &scope, today).await?;
+    assert_eq!(lazy.peak_hour, 21);
+    assert_eq!(lazy.longest_streak, 8);
+    assert_eq!(lazy.top_source_context, PlaySourceContext::Album);
+
+    let activity = query_deep_activity(db, &scope, today).await?;
+    assert_eq!(activity.total_sessions, 10);
+    assert!(!activity.longest_sessions.is_empty());
+
+    let calendar = query_deep_calendar(db, &scope, today, Some("2026-04-01")).await?;
+    assert_eq!(calendar.active_days, 10);
+    assert_eq!(calendar.longest_streak, 8);
+    assert_eq!(calendar.best_gap_days, 1);
+    assert_eq!(calendar.selected_day.as_ref().unwrap().events.len(), 1);
+
+    let clock = query_deep_clock(db, &scope, today, Some(21)).await?;
+    let sel_hour = clock.selected_hour.as_ref().unwrap();
+    assert_eq!(sel_hour.plays, 8);
+    assert!((sel_hour.tone_profile.avg_bpm - 120.0).abs() < 1e-6);
+    assert!((sel_hour.tone_profile.valence - 0.8).abs() < 1e-6);
+
+    let taste = query_deep_taste(db, &scope, today).await?;
+    assert_eq!(taste.sound_worlds.len(), 2);
+    assert_eq!(taste.release_years.len(), 2);
+    assert_eq!(taste.seasons[0].season, "Spring");
+    assert_eq!(taste.seasons[0].plays, 10);
+
+    let habits = query_deep_habits(db, &scope, today).await?;
+    assert_eq!(habits.played_through, 8);
+    assert_eq!(habits.skipped, 2);
+    assert_eq!(habits.skip_route[2], 1); // 12_000 / 5_000 = 2
+    assert_eq!(habits.skip_route[4], 1); // 24_000 / 5_000 = 4
+    assert_eq!(habits.cover_to_cover_albums.len(), 1);
+    assert_eq!(habits.cover_to_cover_albums[0].plays, 10);
+
+    // Cosmos Init, Node Detail, Route, Journey, and SAE Steering
+    let cosmos_init = query_cosmos_init(db, &scope, today, &pipeline, 0).await?;
+    assert_eq!(cosmos_init.total_tracks, 2);
+    assert_eq!(cosmos_init.lit_tracks, 2);
+    assert_eq!(
+        cosmos_init.packed_soa_20b.len(),
+        2 * COSMOS_SOA_RECORD_BYTES
+    );
+
+    let detail = query_cosmos_node_detail(db, fid_a, &pipeline)
+        .await?
+        .expect("node detail");
+    assert_eq!(detail.title, "Starlight");
+    assert_eq!(detail.neighbors, vec![(fid_b as u32, 60_000)]);
+
+    let route = query_cosmos_routes(db, fid_a, fid_b, &pipeline, 4)
+        .await?
+        .expect("route");
+    assert_eq!(route.hops, vec![fid_a, fid_b]);
+
+    let journey =
+        query_cosmos_journeys(db, &scope, today, CosmosJourneyMode::ByMonth, &pipeline, 0).await?;
+    assert_eq!(journey.points.len(), 1);
+    assert_eq!(journey.points[0].label, "2026-04");
+
+    let mem_idx = CosmosMemoryIndex::load(db, &pipeline).await?;
+    let steered = mem_idx.steer(&[(0, 1), (1, -1)], 2);
+    assert_eq!(steered[0].file_id, fid_a);
+    assert!(steered[0].score > steered[1].score);
+
+    let diag = query_history_diagnostics(db).await?;
+    assert_eq!(diag.total_events, 10);
+    assert_eq!(diag.dirty_dates_pending, 0);
+    assert_eq!(diag.cosmos_indexed_tracks, 2);
+    assert_eq!(diag.earliest_date.as_deref(), Some("2026-04-01"));
+    assert_eq!(diag.latest_date.as_deref(), Some("2026-04-11"));
+
+    // Silence unused Datelike warning if any
+    let _ = today.year();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn red_team_bench_50k_and_explain_plans() -> Result<()> {
+    use sea_orm::{QueryOrder, QuerySelect, QueryTrait};
+    use std::time::Instant;
+
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let backend = db.get_database_backend();
+
+    // Seed 2,000 tracks, 200 artists, 200 albums, semantic tone, and Cosmos coords
+    let t_seed = Instant::now();
+    let num_tracks = 2_000_usize;
+    let num_artists = 200_usize;
+    let num_albums = 200_usize;
+
+    let artist_uuids: Vec<Uuid> = (0..num_artists).map(|_| Uuid::new_v4()).collect();
+    let album_uuids: Vec<Uuid> = (0..num_albums).map(|_| Uuid::new_v4()).collect();
+    let track_uuids: Vec<Uuid> = (0..num_tracks).map(|_| Uuid::new_v4()).collect();
+
+    let pipeline = ActiveCosmosPipeline {
+        pipeline_sha256: compute_pipeline_sha256("m", "p", "s", "c", "v"),
+        projection_version: 1,
+        taxonomy_version: 1,
+    };
+
+    let tx = db.begin().await?;
+    for (i, &au) in artist_uuids.iter().enumerate() {
+        portable_artists::Entity::insert(portable_artists::ActiveModel {
+            name: Set(format!("Artist {i}")),
+            group: Set("A".to_owned()),
+            source_uuid: Set(au.to_string()),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await?;
+    }
+    for (i, &alu) in album_uuids.iter().enumerate() {
+        portable_albums::Entity::insert(portable_albums::ActiveModel {
+            name: Set(format!("Album {i}")),
+            group: Set("A".to_owned()),
+            source_uuid: Set(alu.to_string()),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await?;
+        let ins_ed = Query::insert()
+            .into_table(Alias::new("music_metadata_editions"))
+            .columns([
+                Alias::new("id"),
+                Alias::new("directory_path"),
+                Alias::new("needs_review"),
+            ])
+            .values_panic([alu.to_string().into(), "/music".into(), 0_i32.into()])
+            .on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
+            .to_owned();
+        tx.execute_raw(backend.build(&ins_ed)).await?;
+        let ins_disc = Query::insert()
+            .into_table(Alias::new("music_metadata_discs"))
+            .columns([
+                Alias::new("id"),
+                Alias::new("album_id"),
+                Alias::new("disc_number"),
+            ])
+            .values_panic([
+                format!("disc-{alu}-1").into(),
+                alu.to_string().into(),
+                1_i32.into(),
+            ])
+            .on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
+            .to_owned();
+        tx.execute_raw(backend.build(&ins_disc)).await?;
+    }
+
+    let sectors = [
+        "acoustic",
+        "electronic",
+        "ambient",
+        "energetic",
+        "melancholic",
+        "eclectic",
+    ];
+    let mut file_ids = Vec::with_capacity(num_tracks);
+    for (i, &tu) in track_uuids.iter().enumerate() {
+        let alu = album_uuids[i % num_albums];
+        let au = artist_uuids[i % num_artists];
+        media_files::Entity::insert(media_files::ActiveModel {
+            file_name: Set(format!("track_{i}.flac")),
+            directory: Set("/music".to_owned()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set(format!("fh-{i}")),
+            last_modified: Set("2026-01-01".to_owned()),
+            cover_art_uuid: Set(None),
+            sample_rate: Set(44100),
+            duration: Set(Decimal::from(200)),
+            local_available: Set(true),
+            source_uuid: Set(tu.to_string()),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await?;
+        let fid = (i + 1) as i32;
+        file_ids.push(fid);
+
+        let rec_id = format!("rec-{i}");
+        let ins_rec = Query::insert()
+            .into_table(Alias::new("music_metadata_recordings"))
+            .columns([Alias::new("id")])
+            .values_panic([rec_id.clone().into()])
+            .to_owned();
+        tx.execute_raw(backend.build(&ins_rec)).await?;
+
+        let year = format!("{}", 1980 + (i % 46));
+        let ins_audio = Query::insert()
+            .into_table(Alias::new("music_metadata_audio"))
+            .columns([
+                Alias::new("file_id"),
+                Alias::new("id"),
+                Alias::new("disc_id"),
+                Alias::new("recording_id"),
+                Alias::new("title"),
+                Alias::new("track_title_key"),
+                Alias::new("import_date"),
+                Alias::new("release_date"),
+                Alias::new("original_release_date"),
+            ])
+            .values_panic([
+                fid.into(),
+                tu.to_string().into(),
+                format!("disc-{alu}-1").into(),
+                rec_id.into(),
+                format!("Track {i}").into(),
+                format!("track {i}").into(),
+                "2026-01-01".into(),
+                year.clone().into(),
+                year.into(),
+            ])
+            .to_owned();
+        tx.execute_raw(backend.build(&ins_audio)).await?;
+
+        audio_artists::Entity::insert(audio_artists::ActiveModel {
+            track_uuid: Set(tu.to_string()),
+            artist_uuid: Set(au.to_string()),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await?;
+
+        track_album_sources::Entity::insert(track_album_sources::ActiveModel {
+            track_uuid: Set(tu.to_string()),
+            track_number: Set(Some((i % 10 + 1) as i32)),
+            album_uuid: Set(alu.to_string()),
+            source_uuid: Set(tu.to_string()),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await?;
+
+        media_analysis_semantic_tone::Entity::insert(media_analysis_semantic_tone::ActiveModel {
+            file_id: Set(fid),
+            analysis_version: Set(2),
+            source_hash: Set("h".repeat(64)),
+            source_size: Set(1000),
+            source_uuid: Set(tu.to_string()),
+            model_sha256: Set("m".repeat(64)),
+            bpm: Set(90.0 + (i % 60) as f64),
+            bpm_confidence: Set(0.9),
+            feel_hz: Set(2.0),
+            key_id: Set(0),
+            tones_json: Set(
+                r#"{"valence":0.7,"arousal":0.5,"energy":0.6,"danceability":0.5,"acousticness":0.3,"instrumentalness":0.4}"#.to_owned(),
+            ),
+            channels_json: Set("{}".to_owned()),
+            tags_json: Set("{}".to_owned()),
+            embedding_dim: Set(0),
+            embedding_blob: Set(Vec::new()),
+            updated_at: Set("2026-04-01T00:00:00Z".to_owned()),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await?;
+
+        let coords_blob = encode_coords_blob(&[(0, [(i % 100) as f32 * 0.01, -0.5, 0.25])])?;
+        let atoms_blob = encode_sae_top_atoms_blob(&[(1, 0.9), (2, 0.7)])?;
+        let concepts: Vec<f32> = (0..64).map(|c| ((i + c) % 17) as f32 * 0.05).collect();
+        let concepts_blob = encode_sae_concepts_blob(&concepts)?;
+        let neighbors_blob = encode_neighbors_blob(&[(((i + 1) % num_tracks + 1) as u32, 50_000)])?;
+
+        database::entities::media_semantic_map_coords::Entity::insert(
+            database::entities::media_semantic_map_coords::ActiveModel {
+                file_id: Set(fid),
+                track_uuid: Set(tu.to_string()),
+                pipeline_sha256: Set(pipeline.pipeline_sha256.clone()),
+                projection_version: Set(pipeline.projection_version),
+                taxonomy_version: Set(pipeline.taxonomy_version),
+                sector_id: Set(sectors[i % sectors.len()].to_owned()),
+                sector_confidence: Set(0.9),
+                coords_blob: Set(coords_blob),
+                sae_top_atoms_blob: Set(atoms_blob),
+                sae_concepts_blob: Set(concepts_blob),
+                neighbors_blob: Set(neighbors_blob),
+                updated_at: Set("2026-04-01T00:00:00Z".to_owned()),
+            },
+        )
+        .exec_without_returning(&tx)
+        .await?;
+    }
+
+    // Seed 50,000 playback_history_events across 1,000 days (2024-03-20 .. 2026-12-15)
+    let base_date = NaiveDate::from_ymd_opt(2024, 3, 20).unwrap();
+    let outcomes = [
+        "played_through",
+        "played_through",
+        "played_through",
+        "played_through",
+        "played_through",
+        "played_through",
+        "played_through",
+        "partial",
+        "partial",
+        "skipped",
+    ];
+    let contexts = [
+        "album", "playlist", "queue", "mix", "search", "artist", "unknown",
+    ];
+    let mut dirty_dates = std::collections::BTreeSet::new();
+    let mut batch = Vec::with_capacity(40);
+    for idx in 0..50_000_usize {
+        let day_offset = (idx / 50) as i64;
+        let nd = base_date + chrono::Duration::days(day_offset);
+        let local_date = format!("{:04}-{:02}-{:02}", nd.year(), nd.month(), nd.day());
+        dirty_dates.insert(local_date.clone());
+        let hour = ((idx % 24) as u32) as i32;
+        let min = ((idx * 7) % 60) as u32;
+        let sec = ((idx * 13) % 60) as u32;
+        let started_at = format!("{local_date}T{:02}:{:02}:{:02}Z", hour, min, sec);
+        let ended_at = format!(
+            "{local_date}T{:02}:{:02}:{:02}Z",
+            hour,
+            min,
+            Ord::min(sec + 3, 59)
+        );
+        let outcome = outcomes[idx % outcomes.len()];
+        let listened_ms = if outcome == "skipped" {
+            5_000 + ((idx % 25) as i64) * 1_000
+        } else {
+            180_000 + ((idx % 60) as i64) * 1_000
+        };
+        let t_idx = (idx * 37) % num_tracks;
+        let sid = format!("sess-{:05}", idx / 10);
+        batch.push(playback_history_events::ActiveModel {
+            event_uuid: Set(Uuid::new_v4().to_string()),
+            media_source_kind: Set("local".to_owned()),
+            track_key: Set(track_uuids[t_idx].to_string()),
+            content_hash: Set(None),
+            device_id: Set(device.to_string()),
+            started_at: Set(started_at),
+            ended_at: Set(ended_at),
+            local_tz_offset_min: Set(0),
+            local_date: Set(local_date),
+            local_hour: Set(hour),
+            listened_ms: Set(listened_ms),
+            track_duration_ms: Set(200_000),
+            outcome: Set(outcome.to_owned()),
+            source_context: Set(contexts[idx % contexts.len()].to_owned()),
+            source_entity_uuid: Set(None),
+            session_id: Set(sid),
+            snap_title: Set(format!("Track {t_idx}")),
+            snap_artist: Set(format!("Artist {}", t_idx % num_artists)),
+            snap_album: Set(format!("Album {}", t_idx % num_albums)),
+            ext_json: Set(None),
+            ..Default::default()
+        });
+        if batch.len() == 40 {
+            playback_history_events::Entity::insert_many(std::mem::take(&mut batch))
+                .exec_without_returning(&tx)
+                .await?;
+        }
+    }
+    if !batch.is_empty() {
+        playback_history_events::Entity::insert_many(batch)
+            .exec_without_returning(&tx)
+            .await?;
+    }
+    let dirty_models: Vec<_> = dirty_dates
+        .into_iter()
+        .map(|d| history_dirty_dates::ActiveModel { local_date: Set(d) })
+        .collect();
+    for chunk in dirty_models.chunks(400) {
+        history_dirty_dates::Entity::insert_many(chunk.to_vec())
+            .exec_without_returning(&tx)
+            .await?;
+    }
+    tx.commit().await?;
+    eprintln!("Seeded 2k tracks + 50k events in {:?}", t_seed.elapsed());
+
+    // Measure drain_all_dirty_dates_chunked
+    let t_drain = Instant::now();
+    let drained = drain_all_dirty_dates_chunked(db, 100).await?;
+    eprintln!(
+        "drain_all_dirty_dates_chunked({drained} days / 50k events): {:?}",
+        t_drain.elapsed()
+    );
+
+    // RAW SQL JUSTIFICATION: SQLite `PRAGMA` and `ANALYZE` statements have no SeaORM/SeaQuery builder and are test-only.
+    db.execute_raw(Statement::from_string(
+        backend,
+        "PRAGMA cache_size = -8192".to_owned(),
+    ))
+    .await?;
+    db.execute_raw(Statement::from_string(
+        backend,
+        "PRAGMA temp_store = MEMORY".to_owned(),
+    ))
+    .await?;
+    db.execute_raw(Statement::from_string(backend, "ANALYZE".to_owned()))
+        .await?;
+
+    // Helper to explain an actual SeaORM Statement
+    async fn explain_stmt(db: &DatabaseConnection, label: &str, stmt: Statement) -> Result<()> {
+        // RAW SQL JUSTIFICATION: SQLite `EXPLAIN QUERY PLAN` has no SeaORM/SeaQuery builder and is test-only.
+        let sql = format!("EXPLAIN QUERY PLAN {}", stmt.sql);
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                sql,
+                stmt.values.map(|v| v.0).unwrap_or_default(),
+            ))
+            .await?;
+        let plan: Vec<String> = rows
+            .into_iter()
+            .map(|r| r.try_get_by_index::<String>(3).unwrap_or_default())
+            .collect();
+        eprintln!(
+            "\n[PLAN] {label}:\n  SQL: {}\n  EQP: {}",
+            stmt.sql,
+            plan.join(" | ")
+        );
+        Ok(())
+    }
+
+    // Check ACTUAL SeaORM-generated SQL plans!
+    let s1 = playback_history_events::Entity::find()
+        .select_only()
+        .column(playback_history_events::Column::ListenedMs)
+        .filter(playback_history_events::Column::Outcome.eq("skipped"))
+        .build(backend);
+    explain_stmt(db, "query_skipped_durations (All Time)", s1).await?;
+
+    let s2 = playback_history_events::Entity::find()
+        .select_only()
+        .column(playback_history_events::Column::ListenedMs)
+        .filter(playback_history_events::Column::Outcome.eq("skipped"))
+        .filter(playback_history_events::Column::LocalDate.gte("2026-01-01"))
+        .filter(playback_history_events::Column::LocalDate.lte("2026-12-15"))
+        .build(backend);
+    explain_stmt(db, "query_skipped_durations (Year 2026)", s2).await?;
+
+    let s3 = playback_history_events::Entity::find()
+        .select_only()
+        .column(playback_history_events::Column::TrackKey)
+        .expr_as(
+            sea_orm::sea_query::Func::count(Expr::col(playback_history_events::Column::TrackKey)),
+            "plays",
+        )
+        .filter(playback_history_events::Column::LocalHour.eq(21))
+        .group_by(playback_history_events::Column::TrackKey)
+        .build(backend);
+    explain_stmt(db, "query_deep_clock selected_hour (All Time)", s3).await?;
+
+    let s4 = database::entities::media_semantic_map_coords::Entity::find()
+        .select_only()
+        .column(database::entities::media_semantic_map_coords::Column::TrackUuid)
+        .column(database::entities::media_semantic_map_coords::Column::SectorId)
+        .filter(
+            database::entities::media_semantic_map_coords::Column::TrackUuid
+                .is_in(track_uuids[..20].iter().map(Uuid::to_string)),
+        )
+        .build(backend);
+    explain_stmt(db, "fetch_track_sectors (IN 20)", s4).await?;
+
+    let s5 = history_sessions::Entity::find()
+        .filter(history_sessions::Column::LocalDate.gte("2026-01-01"))
+        .filter(history_sessions::Column::LocalDate.lte("2026-12-15"))
+        .order_by_desc(history_sessions::Column::ListenedMs)
+        .build(backend);
+    explain_stmt(db, "query_deep_activity sessions (Year 2026)", s5).await?;
+
+    let s6 = history_sessions::Entity::find()
+        .order_by_desc(history_sessions::Column::ListenedMs)
+        .build(backend);
+    explain_stmt(db, "query_deep_activity sessions (All Time)", s6).await?;
+
+    let s7 = playback_history_events::Entity::find()
+        .select_only()
+        .column(playback_history_events::Column::TrackKey)
+        .column(playback_history_events::Column::LocalDate)
+        .column(playback_history_events::Column::SessionId)
+        .order_by_asc(playback_history_events::Column::StartedAt)
+        .build(backend);
+    explain_stmt(db, "query_cosmos_journeys (All Time)", s7).await?;
+
+    let s8 = history_daily_rollups::Entity::find()
+        .select_only()
+        .column(history_daily_rollups::Column::LocalDate)
+        .column(history_daily_rollups::Column::Plays)
+        .filter(history_daily_rollups::Column::LocalYear.eq(2026))
+        .order_by_desc(history_daily_rollups::Column::LocalDate)
+        .build(backend);
+    explain_stmt(db, "query_timeline_page (2026)", s8).await?;
+
+    let s9 = database::entities::media_semantic_map_coords::Entity::find()
+        .select_only()
+        .column(database::entities::media_semantic_map_coords::Column::FileId)
+        .column(database::entities::media_semantic_map_coords::Column::TrackUuid)
+        .filter(
+            database::entities::media_semantic_map_coords::Column::PipelineSha256
+                .eq(&pipeline.pipeline_sha256),
+        )
+        .filter(
+            database::entities::media_semantic_map_coords::Column::ProjectionVersion
+                .eq(pipeline.projection_version),
+        )
+        .filter(
+            database::entities::media_semantic_map_coords::Column::TaxonomyVersion
+                .eq(pipeline.taxonomy_version),
+        )
+        .order_by_asc(database::entities::media_semantic_map_coords::Column::FileId)
+        .build(backend);
+    explain_stmt(db, "active_cosmos_query (ORDER BY file_id)", s9).await?;
+
+    let s10 = history_monthly_track_rollups::Entity::find()
+        .select_only()
+        .column(history_monthly_track_rollups::Column::TrackKey)
+        .column_as(
+            Expr::col(history_monthly_track_rollups::Column::FirstLocalDate).min(),
+            "min_date",
+        )
+        .filter(
+            history_monthly_track_rollups::Column::TrackKey
+                .is_in(track_uuids[..20].iter().map(Uuid::to_string)),
+        )
+        .group_by(history_monthly_track_rollups::Column::TrackKey)
+        .build(backend);
+    explain_stmt(db, "fetch_ever_first_dates (IN 20)", s10).await?;
+
+    let s11 = media_analysis_semantic_tone::Entity::find()
+        .select_only()
+        .column(media_analysis_semantic_tone::Column::FileId)
+        .column(media_analysis_semantic_tone::Column::AnalysisVersion)
+        .column(media_analysis_semantic_tone::Column::Bpm)
+        .column(media_analysis_semantic_tone::Column::TonesJson)
+        .filter(media_analysis_semantic_tone::Column::FileId.is_in(file_ids[..20].iter().copied()))
+        .build(backend);
+    explain_stmt(db, "query_deep_clock semantic_tone (IN 20)", s11).await?;
+
+    let s12 = playback_history_events::Entity::find()
+        .select_only()
+        .column(playback_history_events::Column::TrackKey)
+        .column(playback_history_events::Column::SnapTitle)
+        .filter(
+            playback_history_events::Column::TrackKey
+                .is_in(track_uuids[..20].iter().map(Uuid::to_string)),
+        )
+        .order_by_desc(playback_history_events::Column::StartedAt)
+        .build(backend);
+    explain_stmt(db, "resolve_track_metadata snap_title fallback", s12).await?;
+
+    // Benchmark ALL hot query paths on 50k rows
+    let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    let y2026 = PeriodScope::Year { year: 2026 };
+    let all_time = PeriodScope::All;
+
+    macro_rules! bench {
+        ($label:expr, $expr:expr) => {{
+            let t = Instant::now();
+            let _ = $expr?;
+            eprintln!(
+                "[BENCH] {:<44} {:>8.2} ms",
+                $label,
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }};
+    }
+
+    eprintln!("\n=== 50k-Row Query Latencies ===");
+    bench!("query_jump_list", query_jump_list(db).await);
+    bench!(
+        "query_overview_core (Year 2026)",
+        query_overview_core(db, &y2026, today).await
+    );
+    bench!(
+        "query_overview_core (All Time)",
+        query_overview_core(db, &all_time, today).await
+    );
+    bench!(
+        "query_overview_lazy (Year 2026)",
+        query_overview_lazy(db, &y2026, today).await
+    );
+    bench!(
+        "query_overview_lazy (All Time)",
+        query_overview_lazy(db, &all_time, today).await
+    );
+    bench!(
+        "query_deep_activity (Year 2026)",
+        query_deep_activity(db, &y2026, today).await
+    );
+    bench!(
+        "query_deep_activity (All Time)",
+        query_deep_activity(db, &all_time, today).await
+    );
+    bench!(
+        "query_deep_top_charts (Year 2026)",
+        query_deep_top_charts(db, &y2026, today).await
+    );
+    bench!(
+        "query_deep_top_charts (All Time)",
+        query_deep_top_charts(db, &all_time, today).await
+    );
+    bench!(
+        "query_deep_calendar (Year 2026)",
+        query_deep_calendar(db, &y2026, today, Some("2026-06-15")).await
+    );
+    bench!(
+        "query_deep_calendar (All Time)",
+        query_deep_calendar(db, &all_time, today, Some("2026-06-15")).await
+    );
+    bench!(
+        "query_deep_clock (Year 2026, h=21)",
+        query_deep_clock(db, &y2026, today, Some(21)).await
+    );
+    bench!(
+        "query_deep_clock (All Time, h=21)",
+        query_deep_clock(db, &all_time, today, Some(21)).await
+    );
+    bench!(
+        "query_deep_taste (Year 2026)",
+        query_deep_taste(db, &y2026, today).await
+    );
+    bench!(
+        "query_deep_taste (All Time)",
+        query_deep_taste(db, &all_time, today).await
+    );
+    bench!(
+        "query_deep_habits (Year 2026)",
+        query_deep_habits(db, &y2026, today).await
+    );
+    bench!(
+        "query_deep_habits (All Time)",
+        query_deep_habits(db, &all_time, today).await
+    );
+    bench!(
+        "query_timeline_page (2026)",
+        query_timeline_page(db, Some(2026)).await
+    );
+    bench!(
+        "query_entity_flyout (Artist All Time)",
+        query_entity_flyout(
+            db,
+            &HistoryEntityRef {
+                kind: HistoryEntityKind::Artist,
+                key: artist_uuids[0].to_string()
+            },
+            &all_time,
+            today
+        )
+        .await
+    );
+    bench!(
+        "query_entity_flyout (Album All Time)",
+        query_entity_flyout(
+            db,
+            &HistoryEntityRef {
+                kind: HistoryEntityKind::Album,
+                key: album_uuids[0].to_string()
+            },
+            &all_time,
+            today
+        )
+        .await
+    );
+    bench!(
+        "query_entity_flyout (Track All Time)",
+        query_entity_flyout(
+            db,
+            &HistoryEntityRef {
+                kind: HistoryEntityKind::Track,
+                key: track_uuids[0].to_string()
+            },
+            &all_time,
+            today
+        )
+        .await
+    );
+    bench!(
+        "query_cosmos_init (All Time)",
+        query_cosmos_init(db, &all_time, today, &pipeline, 0).await
+    );
+    bench!(
+        "query_cosmos_journeys (ByMonth All Time)",
+        query_cosmos_journeys(
+            db,
+            &all_time,
+            today,
+            CosmosJourneyMode::ByMonth,
+            &pipeline,
+            0
+        )
+        .await
+    );
+
+    let t_load = Instant::now();
+    let idx = CosmosMemoryIndex::load(db, &pipeline).await?;
+    eprintln!(
+        "[BENCH] {:<44} {:>8.2} ms",
+        "CosmosMemoryIndex::load (2k tracks)",
+        t_load.elapsed().as_secs_f64() * 1000.0
+    );
+    let t_steer = Instant::now();
+    let _ = idx.steer(&[(0, 1), (1, -1), (5, 1)], 50);
+    eprintln!(
+        "[BENCH] {:<44} {:>8.2} ms",
+        "CosmosMemoryIndex::steer (2k tracks)",
+        t_steer.elapsed().as_secs_f64() * 1000.0
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_device_delete_convergence_cleans_remote_rollups() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let actor_a = Uuid::new_v4();
+    let actor_b = Uuid::new_v4();
+
+    let device_a = support::SqlLibrary::new(namespace, actor_a).await?;
+    let device_b = support::SqlLibrary::new(namespace, actor_b).await?;
+    let track_uuid = Uuid::new_v4();
+    let e1_uuid = Uuid::new_v4();
+    let e2_uuid = Uuid::new_v4();
+
+    // Device A records two events on two different dates.
+    record_playback_event(
+        &device_a.db,
+        &device_a.sync_store.record_store(),
+        RecordPlayInput {
+            event_uuid: Some(e1_uuid),
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track_uuid.to_string(),
+            content_hash: None,
+            device_id: actor_a,
+            started_at: Utc.with_ymd_and_hms(2026, 8, 10, 12, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 8, 10, 12, 3, 0).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 180_000,
+            track_duration_ms: 180_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin {
+                context: PlaySourceContext::Album,
+                entity_uuid: None,
+            },
+            snap_title: "Sync Track 1".into(),
+            snap_artist: "Sync Artist".into(),
+            snap_album: "Sync Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+    record_playback_event(
+        &device_a.db,
+        &device_a.sync_store.record_store(),
+        RecordPlayInput {
+            event_uuid: Some(e2_uuid),
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track_uuid.to_string(),
+            content_hash: None,
+            device_id: actor_a,
+            started_at: Utc.with_ymd_and_hms(2026, 8, 11, 12, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 8, 11, 12, 3, 0).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 180_000,
+            track_duration_ms: 180_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin {
+                context: PlaySourceContext::Album,
+                entity_uuid: None,
+            },
+            snap_title: "Sync Track 2".into(),
+            snap_artist: "Sync Artist".into(),
+            snap_album: "Sync Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+    drain_all_dirty_dates_chunked(&device_a.db, 50).await?;
+    assert_eq!(
+        history_daily_rollups::Entity::find()
+            .all(&device_a.db)
+            .await?
+            .len(),
+        2
+    );
+
+    // Sync Device A -> Device B; B projects events, marks dirty dates, and drains rollups.
+    support::exchange(&device_a.peer, &device_b.peer).await?;
+    let b_dirty: Vec<String> = history_dirty_dates::Entity::find()
+        .all(&device_b.db)
+        .await?
+        .into_iter()
+        .map(|row| row.local_date)
+        .collect();
+    assert_eq!(b_dirty.len(), 2);
+    drain_all_dirty_dates_chunked(&device_b.db, 50).await?;
+    assert_eq!(
+        history_daily_rollups::Entity::find()
+            .all(&device_b.db)
+            .await?
+            .len(),
+        2
+    );
+    assert_eq!(
+        history_sessions::Entity::find()
+            .all(&device_b.db)
+            .await?
+            .len(),
+        2
+    );
+
+    // Device B deletes e1 via single delete and e2 via range delete.
+    assert!(
+        delete_playback_event(&device_b.db, &device_b.sync_store.record_store(), e1_uuid).await?
+    );
+    assert_eq!(
+        delete_playback_events_in_range(
+            &device_b.db,
+            &device_b.sync_store.record_store(),
+            "2026-08-11",
+            "2026-08-11",
+        )
+        .await?,
+        1
+    );
+    drain_all_dirty_dates_chunked(&device_b.db, 50).await?;
+    assert!(
+        playback_history_events::Entity::find()
+            .all(&device_b.db)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        history_daily_rollups::Entity::find()
+            .all(&device_b.db)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        history_monthly_track_rollups::Entity::find()
+            .all(&device_b.db)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        history_sessions::Entity::find()
+            .all(&device_b.db)
+            .await?
+            .is_empty()
+    );
+
+    // Sync Device B -> Device A; A projects tombstones, marks dirty dates, and converges rollups.
+    support::exchange(&device_b.peer, &device_a.peer).await?;
+    assert!(
+        playback_history_events::Entity::find()
+            .all(&device_a.db)
+            .await?
+            .is_empty()
+    );
+    let a_dirty: Vec<String> = history_dirty_dates::Entity::find()
+        .all(&device_a.db)
+        .await?
+        .into_iter()
+        .map(|row| row.local_date)
+        .collect();
+    assert_eq!(a_dirty.len(), 2);
+
+    drain_all_dirty_dates_chunked(&device_a.db, 50).await?;
+    assert!(
+        history_daily_rollups::Entity::find()
+            .all(&device_a.db)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        history_monthly_track_rollups::Entity::find()
+            .all(&device_a.db)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        history_sessions::Entity::find()
+            .all(&device_a.db)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        history_dirty_dates::Entity::find()
+            .all(&device_a.db)
+            .await?
+            .is_empty()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_overview_queries_and_recording_on_dirty_dates() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let device_id = Uuid::new_v4();
+    let lib = support::SqlLibrary::new_persistent(namespace, device_id).await?;
+    let store = lib.sync_store.record_store();
+    let track_uuid = Uuid::new_v4();
+    let today = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
+    let scope = PeriodScope::Month {
+        year: 2026,
+        month: 9,
+    };
+
+    // Seed 6 dirty dates across September 2026 without draining yet.
+    for day in 1..=6_u32 {
+        record_playback_event(
+            &lib.db,
+            &store,
+            RecordPlayInput {
+                event_uuid: None,
+                media_source_kind: MediaSourceKind::Local,
+                track_key: track_uuid.to_string(),
+                content_hash: None,
+                device_id,
+                started_at: Utc.with_ymd_and_hms(2026, 9, day, 10, 0, 0).unwrap(),
+                ended_at: Utc.with_ymd_and_hms(2026, 9, day, 10, 3, 0).unwrap(),
+                local_tz_offset_min: 0,
+                listened_ms: 180_000,
+                track_duration_ms: 180_000,
+                ended_naturally: true,
+                origin: PlaybackOrigin {
+                    context: PlaySourceContext::Album,
+                    entity_uuid: None,
+                },
+                snap_title: format!("Seed Track {day}"),
+                snap_artist: "Concurrent Artist".into(),
+                snap_album: "Concurrent Album".into(),
+                ext_json: None,
+                policy: RecordingPolicy::Normal,
+            },
+        )
+        .await?;
+    }
+
+    // Race concurrent overview core + overview lazy + rapid playback event recording
+    // on the same file-backed multi-connection SQLite pool.
+    let db_core_1 = lib.db.clone();
+    let db_core_2 = lib.db.clone();
+    let db_lazy_1 = lib.db.clone();
+    let db_lazy_2 = lib.db.clone();
+    let db_rec_1 = lib.db.clone();
+    let db_rec_2 = lib.db.clone();
+    let db_rec_3 = lib.db.clone();
+    let store_1 = store.clone();
+    let store_2 = store.clone();
+    let store_3 = store.clone();
+    let scope_c1 = scope.clone();
+    let scope_c2 = scope.clone();
+    let scope_l1 = scope.clone();
+    let scope_l2 = scope.clone();
+
+    let make_burst_input = |minute: u32| RecordPlayInput {
+        event_uuid: None,
+        media_source_kind: MediaSourceKind::Local,
+        track_key: track_uuid.to_string(),
+        content_hash: None,
+        device_id,
+        started_at: Utc.with_ymd_and_hms(2026, 9, 10, 14, minute, 0).unwrap(),
+        ended_at: Utc
+            .with_ymd_and_hms(2026, 9, 10, 14, minute + 3, 0)
+            .unwrap(),
+        local_tz_offset_min: 0,
+        listened_ms: 180_000,
+        track_duration_ms: 180_000,
+        ended_naturally: true,
+        origin: PlaybackOrigin {
+            context: PlaySourceContext::Album,
+            entity_uuid: None,
+        },
+        snap_title: format!("Burst Track {minute}"),
+        snap_artist: "Concurrent Artist".into(),
+        snap_album: "Concurrent Album".into(),
+        ext_json: None,
+        policy: RecordingPolicy::Normal,
+    };
+
+    let burst_1 = make_burst_input(0);
+    let burst_2 = make_burst_input(4);
+    let burst_3 = make_burst_input(8);
+
+    let (c1, c2, l1, l2, r1, r2, r3) = tokio::join!(
+        tokio::spawn(async move { query_overview_core(&db_core_1, &scope_c1, today).await }),
+        tokio::spawn(async move { query_overview_core(&db_core_2, &scope_c2, today).await }),
+        tokio::spawn(async move { query_overview_lazy(&db_lazy_1, &scope_l1, today).await }),
+        tokio::spawn(async move { query_overview_lazy(&db_lazy_2, &scope_l2, today).await }),
+        tokio::spawn(async move { record_playback_event(&db_rec_1, &store_1, burst_1).await }),
+        tokio::spawn(async move { record_playback_event(&db_rec_2, &store_2, burst_2).await }),
+        tokio::spawn(async move { record_playback_event(&db_rec_3, &store_3, burst_3).await }),
+    );
+
+    let _ = c1??;
+    let _ = c2??;
+    let _ = l1??;
+    let _ = l2??;
+    let ev1 = r1??.expect("burst event 1 recorded");
+    let ev2 = r2??.expect("burst event 2 recorded");
+    let ev3 = r3??.expect("burst event 3 recorded");
+
+    // All three rapid burst events on 2026-09-10 (within 1800s) must share one session ID.
+    assert_eq!(ev1.session_id, ev2.session_id);
+    assert_eq!(ev2.session_id, ev3.session_id);
+
+    // Final post-race query must converge cleanly with all 9 plays and zero dirty dates.
+    let final_core = query_overview_core(&lib.db, &scope, today).await?;
+    let final_lazy = query_overview_lazy(&lib.db, &scope, today).await?;
+    assert_eq!(final_core.plays, 9);
+    assert_eq!(final_core.active_days, 7);
+    assert_eq!(final_lazy.active_days, 7);
+    assert!(
+        history_dirty_dates::Entity::find()
+            .all(&lib.db)
+            .await?
+            .is_empty()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_duration_classification_and_incognito_stats_consistency() -> Result<()> {
+    // Zero-duration (streams / unknown duration): never NaN/Inf, drops <5s abandoned plays,
+    // skips 5s..30s abandoned plays, and classifies >=30s abandoned plays as Partial (not Skipped).
+    assert_eq!(classify_outcome(false, 2_000, 0), None);
+    assert_eq!(
+        classify_outcome(false, 15_000, 0),
+        Some(PlayOutcome::Skipped)
+    );
+    assert_eq!(
+        classify_outcome(false, 120_000, 0),
+        Some(PlayOutcome::Partial)
+    );
+    assert_eq!(
+        classify_outcome(true, 120_000, 0),
+        Some(PlayOutcome::Partial)
+    );
+    assert_eq!(
+        classify_outcome(true, 240_000, 0),
+        Some(PlayOutcome::PlayedThrough)
+    );
+    assert_eq!(
+        PlaySourceContext::from_str_lossy("Album"),
+        PlaySourceContext::Album
+    );
+    assert_eq!(
+        PlaySourceContext::from_str_lossy("  PLAYLIST "),
+        PlaySourceContext::Playlist
+    );
+
+    // Incognito must write zero rows to playback_history_events AND zero rows to media_file_stats.
+    let namespace = Uuid::new_v4();
+    let device_id = Uuid::new_v4();
+    let lib = support::SqlLibrary::new_persistent(namespace, device_id).await?;
+    let store = lib.sync_store.record_store();
+    let track_uuid = Uuid::new_v4();
+    seed_local_track(
+        &lib.db,
+        track_uuid,
+        "Incognito Track",
+        &[(Uuid::new_v4(), "Private Artist")],
+        None,
+        None,
+        Some("2026"),
+    )
+    .await?;
+
+    let played = record_playback_event(
+        &lib.db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track_uuid.to_string(),
+            content_hash: None,
+            device_id,
+            started_at: Utc.with_ymd_and_hms(2026, 10, 1, 10, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 10, 1, 10, 3, 20).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 200_000,
+            track_duration_ms: 200_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin {
+                context: PlaySourceContext::Album,
+                entity_uuid: None,
+            },
+            snap_title: "Incognito Track".into(),
+            snap_artist: "Private Artist".into(),
+            snap_album: String::new(),
+            ext_json: None,
+            policy: RecordingPolicy::Incognito,
+        },
+    )
+    .await?;
+    assert!(played.is_none());
+
+    let skipped = record_playback_event(
+        &lib.db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track_uuid.to_string(),
+            content_hash: None,
+            device_id,
+            started_at: Utc.with_ymd_and_hms(2026, 10, 1, 10, 5, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 10, 1, 10, 5, 15).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 15_000,
+            track_duration_ms: 200_000,
+            ended_naturally: false,
+            origin: PlaybackOrigin {
+                context: PlaySourceContext::Queue,
+                entity_uuid: None,
+            },
+            snap_title: "Incognito Track".into(),
+            snap_artist: "Private Artist".into(),
+            snap_album: String::new(),
+            ext_json: None,
+            policy: RecordingPolicy::Incognito,
+        },
+    )
+    .await?;
+    assert!(skipped.is_none());
+
+    assert!(
+        playback_history_events::Entity::find()
+            .all(&lib.db)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        media_file_stats::Entity::find()
+            .all(&lib.db)
+            .await?
+            .is_empty()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn round6_empty_db_and_single_zero_ms_skipped_event_all_endpoints_finite() -> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let store = local.sync_store.record_store();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    let pipeline = ActiveCosmosPipeline {
+        pipeline_sha256: compute_pipeline_sha256("m", "p", "s", "c", "v"),
+        projection_version: 1,
+        taxonomy_version: 1,
+    };
+
+    // (a) Empty DB across ALL query endpoints
+    for scope in [
+        PeriodScope::All,
+        PeriodScope::Year { year: 2026 },
+        PeriodScope::Month {
+            year: 2026,
+            month: 12,
+        },
+        PeriodScope::RollingDays { days: 30 },
+    ] {
+        let jl = query_jump_list(db).await?;
+        assert_eq!(jl.total_plays, 0);
+        assert!(jl.years.is_empty());
+
+        let core = query_overview_core(db, &scope, today).await?;
+        assert_eq!(core.plays, 0);
+        assert!(core.plays_delta_pct.is_none());
+        assert!(core.listened_ms_delta_pct.is_none());
+        assert!(core.spread.new_plays_pct.is_finite());
+        assert!(core.spread.returning_plays_pct.is_finite());
+        assert!(core.spread.new_artists_pct.is_finite());
+        assert!(core.spread.returning_artists_pct.is_finite());
+
+        let lazy = query_overview_lazy(db, &scope, today).await?;
+        assert_eq!(lazy.active_days, 0);
+        assert_eq!(lazy.longest_streak, 0);
+        assert_eq!(lazy.peak_hour, 0);
+        assert!(lazy.completion_rate.is_finite() && lazy.completion_rate == 0.0);
+        assert!(lazy.skip_rate.is_finite() && lazy.skip_rate == 0.0);
+        assert_eq!(lazy.median_skip_ms, 0);
+        for dp in &lazy.dayparts {
+            assert!(dp.share_pct.is_finite() && dp.share_pct == 0.0);
+        }
+
+        let act = query_deep_activity(db, &scope, today).await?;
+        assert_eq!(act.total_sessions, 0);
+        assert_eq!(act.median_session_ms, 0);
+
+        let charts = query_deep_top_charts(db, &scope, today).await?;
+        assert!(charts.artists.is_empty() && charts.albums.is_empty() && charts.tracks.is_empty());
+
+        let cal = query_deep_calendar(db, &scope, today, Some("2026-12-15")).await?;
+        assert_eq!(cal.active_days, 0);
+        assert_eq!(cal.selected_day.as_ref().unwrap().plays, 0);
+
+        let clk = query_deep_clock(db, &scope, today, Some(12)).await?;
+        let sel_h = clk.selected_hour.as_ref().unwrap();
+        assert_eq!(sel_h.plays, 0);
+        assert!(sel_h.tone_profile.valence.is_finite());
+        assert!(sel_h.tone_profile.avg_bpm.is_finite());
+
+        let taste = query_deep_taste(db, &scope, today).await?;
+        assert!(taste.sound_worlds.is_empty() && taste.sound_world_timeline.is_empty());
+
+        let habits = query_deep_habits(db, &scope, today).await?;
+        assert!(habits.completion_rate.is_finite() && habits.skip_rate.is_finite());
+        assert_eq!(habits.skip_route.len(), 36);
+
+        let tl = query_timeline_page(db, None).await?;
+        assert_eq!(tl.year, 0);
+        assert!(tl.days.is_empty());
+
+        let fly = query_entity_flyout(
+            db,
+            &HistoryEntityRef {
+                kind: HistoryEntityKind::Track,
+                key: "nonexistent".to_owned(),
+            },
+            &scope,
+            today,
+        )
+        .await?;
+        assert_eq!(fly.plays, 0);
+        assert!(fly.play_strip.is_empty());
+
+        let c_init = query_cosmos_init(db, &scope, today, &pipeline, 0).await?;
+        assert_eq!(c_init.total_tracks, 0);
+        let c_journey =
+            query_cosmos_journeys(db, &scope, today, CosmosJourneyMode::ByMonth, &pipeline, 0)
+                .await?;
+        assert!(c_journey.points.is_empty());
+    }
+
+    let diag = query_history_diagnostics(db).await?;
+    assert_eq!(diag.total_events, 0);
+
+    // (b) Single skipped event with listened_ms = 0 (short track < 10s)
+    //     Recorded AFTER rollup_version was initialized by the empty queries above!
+    let track_key = Uuid::new_v4().to_string();
+    let rec = record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track_key.clone(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2026, 12, 15, 8, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 12, 15, 8, 0, 0).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 0,
+            track_duration_ms: 5_000,
+            ended_naturally: false,
+            origin: PlaybackOrigin {
+                context: PlaySourceContext::Queue,
+                entity_uuid: None,
+            },
+            snap_title: "Instant Skip".into(),
+            snap_artist: "Skip Artist".into(),
+            snap_album: "Skip Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+    assert!(rec.is_some());
+
+    let core = query_overview_core(db, &PeriodScope::All, today).await?;
+    assert_eq!(core.plays, 1, "post-init local insert must mark dirty date");
+    assert_eq!(core.skipped_plays, 1);
+    assert_eq!(core.listened_ms, 0);
+    assert!(core.spread.new_plays_pct.is_finite());
+
+    let lazy = query_overview_lazy(db, &PeriodScope::All, today).await?;
+    assert_eq!(lazy.peak_hour, 8);
+    assert!((lazy.skip_rate - 100.0).abs() < 1e-6);
+    assert!((lazy.completion_rate - 0.0).abs() < 1e-6);
+    assert_eq!(lazy.median_skip_ms, 0);
+
+    let habits = query_deep_habits(db, &PeriodScope::All, today).await?;
+    assert_eq!(habits.skipped, 1);
+    assert_eq!(habits.skip_route[0], 1);
+    assert_eq!(habits.median_skip_ms, 0);
+    assert_eq!(habits.skip_stretch_ms, 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn round6_leap_day_extreme_offsets_and_invalid_inputs_zero_panics() -> Result<()> {
+    // 1. Leap days 2024-02-29 & 2028-02-29 across all PeriodScope variants
+    for leap_year in [2024, 2028] {
+        let leap_today = NaiveDate::from_ymd_opt(leap_year, 2, 29).unwrap();
+        let ytd = ComparableRange::resolve(&PeriodScope::Year { year: leap_year }, leap_today)?;
+        assert_eq!(
+            ytd.current.as_ref().unwrap().end_date,
+            format!("{leap_year:04}-02-29")
+        );
+        assert_eq!(
+            ytd.previous.as_ref().unwrap().end_date,
+            format!("{:04}-02-28", leap_year - 1)
+        );
+        let mtd = ComparableRange::resolve(
+            &PeriodScope::Month {
+                year: leap_year,
+                month: 2,
+            },
+            leap_today,
+        )?;
+        assert_eq!(
+            mtd.current.as_ref().unwrap().end_date,
+            format!("{leap_year:04}-02-29")
+        );
+        let wk = ComparableRange::resolve(
+            &PeriodScope::Week {
+                iso_week_start: format!("{leap_year:04}-02-29"),
+            },
+            leap_today,
+        )?;
+        assert_eq!(
+            wk.current.as_ref().unwrap().end_date,
+            format!("{leap_year:04}-02-29")
+        );
+        let roll = ComparableRange::resolve(&PeriodScope::RollingDays { days: 366 }, leap_today)?;
+        assert_eq!(
+            roll.current.as_ref().unwrap().end_date,
+            format!("{leap_year:04}-02-29")
+        );
+    }
+
+    // 2. Invalid PeriodScope bounds & extreme values must return Err, never panic
+    let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    assert!(
+        ComparableRange::resolve(
+            &PeriodScope::Custom {
+                start_date: "2026-12-20".into(),
+                end_date: "2026-12-10".into(),
+            },
+            today
+        )
+        .is_err()
+    );
+    assert!(
+        ComparableRange::resolve(
+            &PeriodScope::Custom {
+                start_date: "2026-1-5".into(),
+                end_date: "2026-01-10".into(),
+            },
+            today
+        )
+        .is_err()
+    );
+    assert!(
+        ComparableRange::resolve(
+            &PeriodScope::Custom {
+                start_date: "2026-02-29".into(), // 2026 is not a leap year
+                end_date: "2026-03-01".into(),
+            },
+            today
+        )
+        .is_err()
+    );
+    assert!(
+        ComparableRange::resolve(
+            &PeriodScope::Month {
+                year: 2026,
+                month: 0
+            },
+            today
+        )
+        .is_err()
+    );
+    assert!(
+        ComparableRange::resolve(
+            &PeriodScope::Month {
+                year: 2026,
+                month: 13
+            },
+            today
+        )
+        .is_err()
+    );
+    assert!(ComparableRange::resolve(&PeriodScope::Year { year: 0 }, today).is_err());
+    assert!(ComparableRange::resolve(&PeriodScope::Year { year: 10000 }, today).is_err());
+    assert!(ComparableRange::resolve(&PeriodScope::RollingDays { days: u32::MAX }, today).is_err());
+    assert!(
+        ComparableRange::resolve(
+            &PeriodScope::Week {
+                iso_week_start: "bad-date".into()
+            },
+            today
+        )
+        .is_err()
+    );
+
+    // 3. Extreme UTC offsets (+05:30, -05:00, +14:00, -12:00) & leap-day streak
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let store = local.sync_store.record_store();
+    let track = Uuid::new_v4().to_string();
+
+    // 2024-02-28 20:00 UTC + 05:30 -> 2024-02-29 01:30 local (leap day!)
+    let ev_ist = record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track.clone(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2024, 2, 28, 20, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2024, 2, 28, 20, 3, 0).unwrap(),
+            local_tz_offset_min: 330, // UTC+05:30
+            listened_ms: 180_000,
+            track_duration_ms: 180_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Leap IST".into(),
+            snap_artist: "Offset Artist".into(),
+            snap_album: "Offset Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?
+    .unwrap();
+    assert_eq!(ev_ist.local_date, "2024-02-29");
+    assert_eq!(ev_ist.local_hour, 1);
+
+    // 2024-02-29 02:00 UTC - 05:00 -> 2024-02-28 21:00 local
+    let ev_est = record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track.clone(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2024, 2, 29, 2, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2024, 2, 29, 2, 3, 0).unwrap(),
+            local_tz_offset_min: -300, // UTC-05:00
+            listened_ms: 180_000,
+            track_duration_ms: 180_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Leap EST".into(),
+            snap_artist: "Offset Artist".into(),
+            snap_album: "Offset Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?
+    .unwrap();
+    assert_eq!(ev_est.local_date, "2024-02-28");
+    assert_eq!(ev_est.local_hour, 21);
+
+    // 2024-02-29 11:00 UTC + 14:00 -> 2024-03-01 01:00 local (UTC+14:00)
+    let ev_kiritimati = record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track.clone(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2024, 2, 29, 11, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2024, 2, 29, 11, 3, 0).unwrap(),
+            local_tz_offset_min: 840, // UTC+14:00
+            listened_ms: 180_000,
+            track_duration_ms: 180_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Leap +14".into(),
+            snap_artist: "Offset Artist".into(),
+            snap_album: "Offset Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?
+    .unwrap();
+    assert_eq!(ev_kiritimati.local_date, "2024-03-01");
+    assert_eq!(ev_kiritimati.local_hour, 1);
+
+    // 2024-02-28 05:00 UTC - 12:00 -> 2024-02-27 17:00 local (UTC-12:00)
+    let ev_baker = record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: track.clone(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2024, 2, 28, 5, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2024, 2, 28, 5, 3, 0).unwrap(),
+            local_tz_offset_min: -720, // UTC-12:00
+            listened_ms: 180_000,
+            track_duration_ms: 180_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Leap -12".into(),
+            snap_artist: "Offset Artist".into(),
+            snap_album: "Offset Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?
+    .unwrap();
+    assert_eq!(ev_baker.local_date, "2024-02-27");
+    assert_eq!(ev_baker.local_hour, 17);
+
+    // 4-day consecutive leap-day streak: Feb 27 -> Feb 28 -> Feb 29 -> Mar 1
+    let cal = query_deep_calendar(
+        db,
+        &PeriodScope::Year { year: 2024 },
+        NaiveDate::from_ymd_opt(2024, 3, 10).unwrap(),
+        Some("2024-02-29"),
+    )
+    .await?;
+    assert_eq!(cal.active_days, 4);
+    assert_eq!(cal.longest_streak, 4);
+    assert_eq!(cal.selected_day.as_ref().unwrap().plays, 1);
+
+    // Invalid selected_date / delete range / selected_hour / steer limits
+    assert!(
+        query_deep_calendar(db, &PeriodScope::All, today, Some("not-a-date"))
+            .await
+            .is_err()
+    );
+    assert!(
+        delete_playback_events_in_range(db, &store, "2024-03-01", "2024-02-01")
+            .await
+            .is_err()
+    );
+    assert!(
+        delete_playback_events_in_range(db, &store, "2024-2-1", "2024-03-01")
+            .await
+            .is_err()
+    );
+    let clk_oob = query_deep_clock(db, &PeriodScope::All, today, Some(25)).await?;
+    assert!(clk_oob.selected_hour.is_none());
+
+    let empty_idx = CosmosMemoryIndex::default();
+    assert!(empty_idx.steer(&[(0, 1)], 0).is_empty());
+    assert!(empty_idx.steer(&[(0, 1)], usize::MAX).is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn round6_orphaned_track_clock_and_unknown_artist_flyout_snap_fallback() -> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let store = local.sync_store.record_store();
+    let today = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+
+    let orphan_track = Uuid::new_v4();
+    let blank_artist_track = Uuid::new_v4();
+
+    // Seed and record, then delete media_files/audio_artists/track_album_sources
+    let fid = seed_local_track(
+        db,
+        orphan_track,
+        "Live Title",
+        &[(Uuid::new_v4(), "Live Artist")],
+        Some((Uuid::new_v4(), "Live Album")),
+        None,
+        Some("2022"),
+    )
+    .await?;
+
+    record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Local,
+            track_key: orphan_track.to_string(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2026, 8, 10, 21, 15, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 8, 10, 21, 18, 20).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 200_000,
+            track_duration_ms: 200_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Snap Title".into(),
+            snap_artist: "Snap Artist".into(),
+            snap_album: "Snap Album".into(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+
+    record_playback_event(
+        db,
+        &store,
+        RecordPlayInput {
+            event_uuid: None,
+            media_source_kind: MediaSourceKind::Online,
+            track_key: blank_artist_track.to_string(),
+            content_hash: None,
+            device_id: device,
+            started_at: Utc.with_ymd_and_hms(2026, 8, 11, 10, 0, 0).unwrap(),
+            ended_at: Utc.with_ymd_and_hms(2026, 8, 11, 10, 3, 20).unwrap(),
+            local_tz_offset_min: 0,
+            listened_ms: 200_000,
+            track_duration_ms: 200_000,
+            ended_naturally: true,
+            origin: PlaybackOrigin::default(),
+            snap_title: "Mystery Stream".into(),
+            snap_artist: String::new(),
+            snap_album: String::new(),
+            ext_json: None,
+            policy: RecordingPolicy::Normal,
+        },
+    )
+    .await?;
+
+    // Delete live catalog rows for orphan_track
+    audio_artists::Entity::delete_many()
+        .filter(audio_artists::Column::TrackUuid.eq(orphan_track.to_string()))
+        .exec(db)
+        .await?;
+    track_album_sources::Entity::delete_many()
+        .filter(track_album_sources::Column::TrackUuid.eq(orphan_track.to_string()))
+        .exec(db)
+        .await?;
+    media_files::Entity::delete_by_id(fid).exec(db).await?;
+
+    // Clock hour 21 must preserve snap_title, snap_artist, AND snap_album for orphaned track
+    let clk = query_deep_clock(db, &PeriodScope::All, today, Some(21)).await?;
+    let top = &clk.selected_hour.as_ref().unwrap().top_tracks;
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0].title, "Snap Title");
+    assert_eq!(top[0].artist, "Snap Artist");
+    assert_eq!(top[0].album, "Snap Album");
+
+    // Entity flyout for "snap_artist:Unknown Artist" must find tracks with empty snap_artist
+    let fly = query_entity_flyout(
+        db,
+        &HistoryEntityRef {
+            kind: HistoryEntityKind::Artist,
+            key: "snap_artist:Unknown Artist".to_owned(),
+        },
+        &PeriodScope::All,
+        today,
+    )
+    .await?;
+    assert_eq!(fly.plays, 1);
+    assert_eq!(fly.top_tracks[0].name, "Mystery Stream");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn round6_rollup_vs_raw_parity_after_mixed_inserts_tail_deletes_and_taste_bounds()
+-> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let store = local.sync_store.record_store();
+    let today = NaiveDate::from_ymd_opt(2026, 7, 31).unwrap();
+
+    let t1 = Uuid::new_v4();
+    let t2 = Uuid::new_v4();
+    let fid1 = seed_local_track(
+        db,
+        t1,
+        "Track 1",
+        &[(Uuid::new_v4(), "A1")],
+        None,
+        None,
+        Some("2024"),
+    )
+    .await?;
+    let fid2 = seed_local_track(
+        db,
+        t2,
+        "Track 2",
+        &[(Uuid::new_v4(), "A2")],
+        None,
+        None,
+        Some("2025"),
+    )
+    .await?;
+
+    let pipeline = ActiveCosmosPipeline {
+        pipeline_sha256: compute_pipeline_sha256("m", "p", "s", "c", "v"),
+        projection_version: 1,
+        taxonomy_version: 1,
+    };
+    upsert_cosmos_coords(
+        db,
+        UpsertCosmosCoordsInput {
+            file_id: fid1,
+            track_uuid: t1.to_string(),
+            pipeline: pipeline.clone(),
+            sector_id: "acoustic".into(),
+            sector_confidence: 0.9,
+            coords: vec![(0, [1.0, 0.0, 0.0])],
+            sae_top_atoms: vec![(1, 0.8)],
+            sae_concepts: vec![1.0, 0.0],
+            neighbors: vec![],
+        },
+    )
+    .await?;
+    upsert_cosmos_coords(
+        db,
+        UpsertCosmosCoordsInput {
+            file_id: fid2,
+            track_uuid: t2.to_string(),
+            pipeline,
+            sector_id: "electronic".into(),
+            sector_confidence: 0.9,
+            coords: vec![(0, [0.0, 1.0, 0.0])],
+            sae_top_atoms: vec![(2, 0.8)],
+            sae_concepts: vec![0.0, 1.0],
+            neighbors: vec![],
+        },
+    )
+    .await?;
+
+    // Initialize rollup_version first on an empty DB so subsequent inserts test dirty-date marking!
+    let _ = query_jump_list(db).await?;
+
+    // Midnight-crossing session: e1 on 2026-07-10 23:55, e2 on 2026-07-11 00:05
+    let e1 = Uuid::new_v4();
+    let e2 = Uuid::new_v4();
+    let e3 = Uuid::new_v4();
+    let e4 = Uuid::new_v4();
+
+    for (eid, tk, ts, dur, ms, nat) in [
+        (
+            e1,
+            t1,
+            Utc.with_ymd_and_hms(2026, 7, 10, 23, 55, 0).unwrap(),
+            200_000,
+            200_000,
+            true,
+        ),
+        (
+            e2,
+            t2,
+            Utc.with_ymd_and_hms(2026, 7, 11, 0, 5, 0).unwrap(),
+            200_000,
+            200_000,
+            true,
+        ),
+        (
+            e3,
+            t1,
+            Utc.with_ymd_and_hms(2026, 7, 15, 14, 0, 0).unwrap(),
+            200_000,
+            15_000,
+            false,
+        ),
+        (
+            e4,
+            t2,
+            Utc.with_ymd_and_hms(2026, 7, 25, 18, 0, 0).unwrap(),
+            200_000,
+            200_000,
+            true,
+        ),
+    ] {
+        record_playback_event(
+            db,
+            &store,
+            RecordPlayInput {
+                event_uuid: Some(eid),
+                media_source_kind: MediaSourceKind::Local,
+                track_key: tk.to_string(),
+                content_hash: None,
+                device_id: device,
+                started_at: ts,
+                ended_at: ts + chrono::Duration::milliseconds(ms),
+                local_tz_offset_min: 0,
+                listened_ms: ms,
+                track_duration_ms: dur,
+                ended_naturally: nat,
+                origin: PlaybackOrigin {
+                    context: PlaySourceContext::Album,
+                    entity_uuid: None,
+                },
+                snap_title: "T".into(),
+                snap_artist: "A".into(),
+                snap_album: "Alb".into(),
+                ext_json: None,
+                policy: RecordingPolicy::Normal,
+            },
+        )
+        .await?;
+    }
+
+    drain_all_dirty_dates_chunked(db, 10).await?;
+
+    // Partial-month Taste query (2026-07-10..=2026-07-15) must NOT include e4 on 2026-07-25!
+    let taste_partial = query_deep_taste(
+        db,
+        &PeriodScope::Custom {
+            start_date: "2026-07-10".into(),
+            end_date: "2026-07-15".into(),
+        },
+        today,
+    )
+    .await?;
+    let sw_total: i64 = taste_partial.sound_worlds.iter().map(|s| s.plays).sum();
+    let tl_total: i64 = taste_partial
+        .sound_world_timeline
+        .iter()
+        .flat_map(|b| &b.sectors)
+        .map(|s| s.plays)
+        .sum();
+    assert_eq!(sw_total, 3);
+    assert_eq!(
+        tl_total, sw_total,
+        "sound_world_timeline must match sound_worlds on partial-month PeriodScope"
+    );
+
+    // Delete TAIL event e2 (2026-07-11) of midnight-crossing session anchored to 2026-07-10!
+    assert!(delete_playback_event(db, &store, e2).await?);
+    // Range-delete e4 (2026-07-25)
+    assert_eq!(
+        delete_playback_events_in_range(db, &store, "2026-07-25", "2026-07-25").await?,
+        1
+    );
+    drain_all_dirty_dates_chunked(db, 10).await?;
+
+    // Verify 100% rollup-vs-raw mathematical parity across daily, monthly, and sessions tables
+    let raw_events = playback_history_events::Entity::find().all(db).await?;
+    let raw_plays = raw_events.len() as i64;
+    let raw_ms: i64 = raw_events.iter().map(|e| e.listened_ms).sum();
+    assert_eq!(raw_plays, 2);
+
+    let daily_rows = history_daily_rollups::Entity::find().all(db).await?;
+    let daily_plays: i64 = daily_rows.iter().map(|r| i64::from(r.plays)).sum();
+    let daily_ms: i64 = daily_rows.iter().map(|r| r.listened_ms).sum();
+    let daily_hourly_sum: i64 = daily_rows
+        .iter()
+        .flat_map(|r| decode_hourly_plays(&r.hourly_plays_blob))
+        .map(i64::from)
+        .sum();
+    let daily_source_sum: i64 = daily_rows
+        .iter()
+        .flat_map(|r| decode_source_counts(&r.source_counts_blob))
+        .map(|(p, _)| i64::from(p))
+        .sum();
+    assert_eq!(daily_plays, raw_plays);
+    assert_eq!(daily_ms, raw_ms);
+    assert_eq!(daily_hourly_sum, raw_plays);
+    assert_eq!(daily_source_sum, raw_plays);
+
+    let monthly_rows = history_monthly_track_rollups::Entity::find()
+        .all(db)
+        .await?;
+    let monthly_plays: i64 = monthly_rows.iter().map(|r| i64::from(r.plays)).sum();
+    let monthly_ms: i64 = monthly_rows.iter().map(|r| r.listened_ms).sum();
+    assert_eq!(monthly_plays, raw_plays);
+    assert_eq!(monthly_ms, raw_ms);
+
+    let session_rows = history_sessions::Entity::find().all(db).await?;
+    let session_plays: i64 = session_rows.iter().map(|r| i64::from(r.plays)).sum();
+    let session_ms: i64 = session_rows.iter().map(|r| r.listened_ms).sum();
+    assert_eq!(
+        session_plays, raw_plays,
+        "tail-event delete must update midnight-crossing session anchored on earlier date"
+    );
+    assert_eq!(session_ms, raw_ms);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn cosmos_fingerprint_invalidates_on_inplace_upsert_and_load_skips_corrupt_blob() -> Result<()>
+{
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+
+    let t1 = Uuid::new_v4();
+    let t2 = Uuid::new_v4();
+    let f1 = seed_local_track(db, t1, "Alpha", &[], None, None, Some("2024")).await?;
+    let f2 = seed_local_track(db, t2, "Beta", &[], None, None, Some("2024")).await?;
+
+    let pipeline = ActiveCosmosPipeline {
+        pipeline_sha256: "round7-pipe".into(),
+        projection_version: 1,
+        taxonomy_version: 1,
+    };
+
+    // Non-finite sector_confidence must be rejected.
+    assert!(
+        upsert_cosmos_coords(
+            db,
+            UpsertCosmosCoordsInput {
+                file_id: f1,
+                track_uuid: t1.to_string(),
+                pipeline: pipeline.clone(),
+                sector_id: "acoustic".into(),
+                sector_confidence: f64::NAN,
+                coords: vec![(0, [1.0, 0.0, 0.0])],
+                sae_top_atoms: vec![(0, 1.0)],
+                sae_concepts: vec![1.0, 0.0],
+                neighbors: vec![],
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    upsert_cosmos_coords(
+        db,
+        UpsertCosmosCoordsInput {
+            file_id: f1,
+            track_uuid: t1.to_string(),
+            pipeline: pipeline.clone(),
+            sector_id: "acoustic".into(),
+            sector_confidence: 0.9,
+            coords: vec![(0, [1.0, 0.0, 0.0])],
+            sae_top_atoms: vec![(0, 1.0)],
+            sae_concepts: vec![1.0, 0.0],
+            neighbors: vec![],
+        },
+    )
+    .await?;
+    upsert_cosmos_coords(
+        db,
+        UpsertCosmosCoordsInput {
+            file_id: f2,
+            track_uuid: t2.to_string(),
+            pipeline: pipeline.clone(),
+            sector_id: "electronic".into(),
+            sector_confidence: 0.8,
+            coords: vec![(0, [0.0, 1.0, 0.0])],
+            sae_top_atoms: vec![(1, 1.0)],
+            sae_concepts: vec![0.0, 1.0],
+            neighbors: vec![],
+        },
+    )
+    .await?;
+
+    let fp_before = CosmosMemoryIndex::pipeline_fingerprint(db, &pipeline).await?;
+
+    // In-place update on existing file_id f1 (COUNT and MAX(file_id) unchanged).
+    upsert_cosmos_coords(
+        db,
+        UpsertCosmosCoordsInput {
+            file_id: f1,
+            track_uuid: t1.to_string(),
+            pipeline: pipeline.clone(),
+            sector_id: "ambient".into(),
+            sector_confidence: 0.95,
+            coords: vec![(0, [0.5, 0.5, 0.0])],
+            sae_top_atoms: vec![(1, 0.9)],
+            sae_concepts: vec![0.0, 1.0],
+            neighbors: vec![],
+        },
+    )
+    .await?;
+
+    let fp_after = CosmosMemoryIndex::pipeline_fingerprint(db, &pipeline).await?;
+    assert_ne!(
+        fp_before, fp_after,
+        "in-place upsert_cosmos_coords must invalidate pipeline_fingerprint"
+    );
+
+    // Corrupt f2's sae_concepts_blob directly with an f16 NaN (0x7E00) payload.
+    let corrupt_blob = vec![1_u8, 0, 1, 0, 0x00, 0x7E, 0x00, 0x00];
+    database::entities::media_semantic_map_coords::Entity::update_many()
+        .col_expr(
+            database::entities::media_semantic_map_coords::Column::SaeConceptsBlob,
+            Expr::value(corrupt_blob),
+        )
+        .filter(database::entities::media_semantic_map_coords::Column::FileId.eq(f2))
+        .exec(db)
+        .await?;
+
+    // CosmosMemoryIndex::load must skip the corrupt row rather than failing the whole index.
+    let idx = CosmosMemoryIndex::load(db, &pipeline).await?;
+    assert_eq!(idx.len(), 1);
+    let steered = idx.steer(&[(1, 1)], 10);
+    assert_eq!(steered.len(), 1);
+    assert_eq!(steered[0].file_id, f1);
+    assert!(steered[0].score.is_finite());
+
+    Ok(())
+}

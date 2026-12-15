@@ -13,6 +13,7 @@ pub enum ShareSyncFailure {
     ObjectMissing,
     StoreUnavailable,
     CredentialsRejected,
+    SchemaMismatch,
 }
 
 #[derive(Serialize, Deserialize, RustSignal)]

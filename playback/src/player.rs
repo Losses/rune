@@ -162,6 +162,33 @@ pub struct PlayerStatus {
     pub host_buffering: bool,
 }
 
+/// Origin context and optional entity UUID for a queued or played track.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlaybackOrigin {
+    pub context: String,
+    pub entity_uuid: Option<String>,
+}
+
+impl Default for PlaybackOrigin {
+    fn default() -> Self {
+        Self {
+            context: "unknown".to_string(),
+            entity_uuid: None,
+        }
+    }
+}
+
+/// A track whose listen ended, either naturally at EOF or by mid-track abandonment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackEndedEvent {
+    pub item: PlayingItem,
+    pub origin: Option<PlaybackOrigin>,
+    pub listened: Duration,
+    pub started_at: Option<SystemTime>,
+    pub duration: Duration,
+    pub ended_naturally: bool,
+}
+
 /// A track that reached its end, with the time it actually played.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayedThrough {
@@ -185,6 +212,8 @@ pub enum PlaybackEvent {
     Status(PlayerStatus),
     /// A track reached its end.
     Played(PlayedThrough),
+    /// A track finished playing naturally or was abandoned mid-track.
+    TrackEnded(TrackEndedEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -210,11 +239,16 @@ pub struct HandoffBlockId(pub Uuid);
 pub struct QueueEntry {
     pub item: PlayingItem,
     pub block: Option<HandoffBlockId>,
+    pub origin: Option<PlaybackOrigin>,
 }
 
 impl QueueEntry {
     pub fn untagged(item: PlayingItem) -> Self {
-        Self { item, block: None }
+        Self {
+            item,
+            block: None,
+            origin: None,
+        }
     }
 }
 
@@ -597,6 +631,19 @@ pub trait Playable: Send {
         play: bool,
         playback_mode: Option<PlaybackMode>,
     ) -> oneshot::Receiver<HandoffLoadResult>;
+    #[allow(clippy::too_many_arguments)]
+    fn handoff_load_with_origin(
+        &self,
+        tracks: Vec<(PlayingItem, PlaybackSource)>,
+        block: HandoffBlockId,
+        start_index: Option<usize>,
+        position: Duration,
+        play: bool,
+        playback_mode: Option<PlaybackMode>,
+        _origin: Option<PlaybackOrigin>,
+    ) -> oneshot::Receiver<HandoffLoadResult> {
+        self.handoff_load(tracks, block, start_index, position, play, playback_mode)
+    }
     /// Takes the block back. `resume` says the take-back rolls a failed handoff back: the
     /// interrupted track, the playback mode it replaced and the playing state are restored.
     /// An ordinary handback passes false and pauses the target where its track was interrupted.
@@ -699,6 +746,7 @@ pub struct PlaylistEdit {
     pub playback_mode: Option<PlaybackMode>,
     pub load: Option<PlaylistLoad>,
     pub block: Option<HandoffBlockId>,
+    pub origin: Option<PlaybackOrigin>,
     /// When set, the player answers here whether applying the edit started playback — an
     /// explicit load that plays, or a PlayNext insertion it starts on its own. The answer is
     /// the player's own decision where the edit applies, not a reading of its state from
@@ -1004,6 +1052,13 @@ impl Player {
                                         .send(PlaybackEvent::Played(played));
                                 }
                             }
+                            PlayerEvent::TrackEnded(ended) => {
+                                if playback_events_sender_clone.has_receivers() {
+                                    playback_events_sender_clone
+                                        .send(PlaybackEvent::TrackEnded(ended));
+                                }
+                                continue;
+                            }
                             PlayerEvent::Unavailable(item, reason) => {
                                 if !status.unavailable.contains(&item) {
                                     let mut next = status.unavailable.to_vec();
@@ -1079,6 +1134,7 @@ impl Player {
                                         .map(|entry| QueueEntry {
                                             item: entry.item,
                                             block: entry.block,
+                                            origin: entry.origin,
                                         })
                                         .collect::<Vec<_>>(),
                                 );
@@ -1300,6 +1356,26 @@ impl Playable for Player {
         play: bool,
         playback_mode: Option<PlaybackMode>,
     ) -> oneshot::Receiver<HandoffLoadResult> {
+        self.handoff_load_with_origin(
+            tracks,
+            block,
+            start_index,
+            position,
+            play,
+            playback_mode,
+            None,
+        )
+    }
+    fn handoff_load_with_origin(
+        &self,
+        tracks: Vec<(PlayingItem, PlaybackSource)>,
+        block: HandoffBlockId,
+        start_index: Option<usize>,
+        position: Duration,
+        play: bool,
+        playback_mode: Option<PlaybackMode>,
+        origin: Option<PlaybackOrigin>,
+    ) -> oneshot::Receiver<HandoffLoadResult> {
         let (response, receiver) = oneshot::channel();
         self.command(PlayerCommand::HandoffLoad {
             tracks,
@@ -1308,6 +1384,7 @@ impl Playable for Player {
             position,
             play,
             playback_mode,
+            origin,
             revision: None,
             response,
         });

@@ -1021,6 +1021,7 @@ async fn flush_share_worker(
 fn share_pull_failure(error: SharePullError) -> ShareSyncFailure {
     match error {
         SharePullError::ShareChanged => ShareSyncFailure::ShareChanged,
+        SharePullError::SchemaMismatch { .. } => ShareSyncFailure::SchemaMismatch,
         SharePullError::ReadOnly => ShareSyncFailure::ReadOnlyShare,
         SharePullError::CredentialsRejected => ShareSyncFailure::CredentialsRejected,
         SharePullError::MissingObject(_) => ShareSyncFailure::ObjectMissing,
@@ -1034,6 +1035,7 @@ fn share_pull_failure(error: SharePullError) -> ShareSyncFailure {
 fn share_push_failure(error: SharePushError) -> ShareSyncFailure {
     match error {
         SharePushError::ShareChanged => ShareSyncFailure::ShareChanged,
+        SharePushError::SchemaMismatch { .. } => ShareSyncFailure::SchemaMismatch,
         SharePushError::ReadOnly => ShareSyncFailure::ReadOnlyShare,
         SharePushError::CredentialsRejected => ShareSyncFailure::CredentialsRejected,
         SharePushError::MissingObject => ShareSyncFailure::ObjectMissing,

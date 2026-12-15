@@ -3,11 +3,10 @@ use std::slice::from_ref;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+#[cfg(test)]
+use database::actions::{file::file_ids_by_uuid, stats::increase_played_through};
 use database::{
-    actions::{
-        cover_art::bake_cover_art_by_media_files, file::file_ids_by_uuid,
-        mixes::query_mix_media_files, stats::increase_played_through,
-    },
+    actions::{cover_art::bake_cover_art_by_media_files, mixes::query_mix_media_files},
     connection::MainDbConnection,
     playing_item::{PlayingItemMetadataSummary, dispatcher::PlayingItemActionDispatcher},
 };
@@ -295,6 +294,7 @@ impl Implementation {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_played(
         &self,
         item: &PlayingItem,

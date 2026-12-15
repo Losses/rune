@@ -520,6 +520,23 @@ impl From<player::ServiceItem> for PlayingItemRef {
     }
 }
 
+/// Origin context and optional entity UUID for tracks loaded into the queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SignalPiece, NamedLibraries)]
+pub struct PlaybackOriginSignal {
+    pub context: String,
+    #[serde(default)]
+    pub entity_uuid: Option<String>,
+}
+
+impl From<PlaybackOriginSignal> for player::PlaybackOrigin {
+    fn from(origin: PlaybackOriginSignal) -> Self {
+        Self {
+            context: origin.context,
+            entity_uuid: origin.entity_uuid,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, SignalPiece, DartSignal, NamedLibraries)]
 pub struct LoadResolvedItemsRequest {
     pub items: Vec<PlayingItemRef>,
@@ -533,6 +550,8 @@ pub struct LoadResolvedItemsRequest {
     pub position_seconds: Option<f64>,
     #[serde(default)]
     pub play: LoadPlay,
+    #[serde(default)]
+    pub origin: Option<PlaybackOriginSignal>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }

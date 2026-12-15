@@ -10,6 +10,7 @@ pub mod downloads;
 pub mod file;
 pub mod fingerprint;
 pub mod genres;
+pub mod history;
 pub mod index;
 pub mod library;
 pub mod logging;
