@@ -512,11 +512,12 @@ async fn untagged_tracks_sync_the_titles_and_albums_the_server_shows() -> Result
     let fsio = FsIo::new();
     let store = fixtures::open_library(source_db.clone(), source_node, None).await?;
     let record_store = store.record_store();
+    let source_node_id = source_node.to_string();
     let scan = |force| {
         scan_audio_library(
             &fsio,
             &source_db,
-            &source_node.to_string(),
+            &source_node_id,
             source_root.path(),
             ScanOptions {
                 cleanup: false,

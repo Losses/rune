@@ -705,9 +705,11 @@ async fn process_artists(
 /// with an album tag keeps it. A local track without any album tag takes the folder name
 /// the catalog shows for it, as synced devices cannot see the folder.
 fn portable_album_title(tag_title: Option<String>, title: String, title_priority: i32) -> String {
-    match tag_title {
+    // The catalog ignores a blank album tag, and so does the published name.
+    match tag_title.filter(|tag_title| !tag_title.trim().is_empty()) {
         Some(tag_title) => tag_title,
-        // A nonzero priority means no tag gave the title. The placeholder names no folder.
+        // A nonzero priority means no tag gave the title: it is the folder name, or the
+        // placeholder for a track without a folder, which is never published.
         None if title_priority != 0 && title != "Unknown Album" => title,
         None => String::new(),
     }
@@ -906,5 +908,6 @@ mod tests {
         // A title from another album tag key keeps the name devices already know.
         assert_eq!(name(None, "Other key", 0), "");
         assert_eq!(name(None, "Unknown Album", 1), "");
+        assert_eq!(name(Some(" "), "Road Trip", 1), "Road Trip");
     }
 }
