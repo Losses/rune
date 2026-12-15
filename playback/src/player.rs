@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -735,7 +735,7 @@ pub struct Player {
     realtime_fft_sender: SimpleSender<Vec<f32>>,
     pcm_tap: Arc<PcmTap>,
     stream_audios: Arc<StreamAudios>,
-    crash_sender: SimpleSender<String>,
+    crash_receiver: SimpleReceiver<String>,
     cancellation_token: CancellationToken,
     /// The revision the session editing the queue bumps, set before the edit's commands go out
     /// and cleared after, so that commands that change the queue carry it with them. Zero means
@@ -778,8 +778,8 @@ impl Player {
         let (playlist_sender, _) = SimpleChannel::channel(16);
         // Create a broadcast channel for realtime FFT updates
         let (realtime_fft_sender, _) = SimpleChannel::channel(32);
-        // Create a broadcast channel player crash report
-        let (crash_sender, _) = SimpleChannel::channel(16);
+        // Keep the receiver alive: startup can fail before the session subscribes.
+        let (crash_sender, crash_receiver) = SimpleChannel::channel(16);
         let (log_sender, _) = SimpleChannel::channel(16);
 
         // Create a cancellation token
@@ -826,7 +826,7 @@ impl Player {
             realtime_fft_sender: realtime_fft_sender.clone(),
             pcm_tap: pcm_tap.clone(),
             stream_audios: Arc::clone(&stream_audios),
-            crash_sender: crash_sender.clone(),
+            crash_receiver,
             log_sender: log_sender.clone(),
             cancellation_token: cancellation_token.clone(),
             edit_revision: Arc::new(AtomicU64::new(0)),
@@ -850,18 +850,14 @@ impl Player {
             )
             .with_host_bridge(host_bridge)
             .with_stream_audios(stream_audios);
-            // Create a single-thread Tokio runtime for PlayerInternal to avoid spawning an idle
-            // multi-thread worker pool per player instance.
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .thread_name("rune-player-blocking")
-                .max_blocking_threads(4)
-                .build()
-                .expect("Failed to create Tokio runtime");
-            // Run the main loop of PlayerInternal within the Tokio runtime
-            if let Err(e) = runtime.block_on(internal.run()) {
+            // Report the error before runtime shutdown waits for blocking decoder or file tasks.
+            let runtime = player_runtime();
+            let result = match runtime {
+                Ok(ref runtime) => runtime.block_on(internal.run()),
+                Err(error) => Err(error),
+            };
+            if let Err(e) = result {
                 error!("PlayerInternal runtime error: {e:?}");
-
                 crash_sender.send(format!("{e:#?}"));
             }
         });
@@ -1524,7 +1520,7 @@ impl Playable for Player {
     }
 
     fn subscribe_crash(&self) -> SimpleReceiver<String> {
-        self.crash_sender.subscribe()
+        self.crash_receiver.clone()
     }
 
     fn subscribe_log(&self) -> SimpleReceiver<InternalLog> {
@@ -1672,6 +1668,58 @@ impl Playable for MockPlayer {
     }
     fn subscribe_log(&self) -> SimpleReceiver<InternalLog> {
         SimpleChannel::channel(1).1
+    }
+}
+
+/// The runtime that runs [`PlayerInternal`] on the player's thread.
+///
+/// The player loop blocks its thread at times: `Sink::try_seek` waits until the output's audio
+/// callback has moved the source. A streamed source moves only once its download task has fetched
+/// the bytes at the new place, and that task, with the HTTP connection under it, is spawned onto
+/// this runtime. On a current-thread runtime those tasks run only on the thread that is blocked,
+/// so a seek into a part not yet downloaded (a track restored at its position, a reopened output,
+/// a seek by the user) waited forever. A single worker runs them while the loop is blocked.
+fn player_runtime() -> Result<tokio::runtime::Runtime> {
+    // Tokio can panic instead of returning an I/O error if the OS refuses the worker.
+    std::panic::catch_unwind(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("rune-player-blocking")
+            .max_blocking_threads(4)
+            .build()
+    })
+    .map_err(|panic| {
+        let detail = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        anyhow::anyhow!("Player runtime startup panicked: {detail}")
+    })?
+    .context("Failed to create the player runtime")
+}
+
+#[cfg(test)]
+mod player_runtime_tests {
+    use super::player_runtime;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A task the player loop spawns, such as a stream's download, finishes while the loop
+    /// blocks its thread waiting for that task, as `Sink::try_seek` does on a streamed track.
+    #[test]
+    fn spawned_tasks_run_while_the_player_loop_blocks() {
+        let runtime = player_runtime().unwrap();
+        let received = runtime.block_on(async {
+            let (sender, receiver) = mpsc::channel();
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                let _ = sender.send(());
+            });
+            receiver.recv_timeout(Duration::from_secs(10))
+        });
+        assert_eq!(received, Ok(()));
     }
 }
 
