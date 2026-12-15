@@ -1,6 +1,9 @@
 #ifndef MEADOW_FLOWER_NEAR
 #define MEADOW_FLOWER_NEAR 0
 #endif
+#ifndef MEADOW_T0
+#define MEADOW_T0 0
+#endif
 layout(location = 0) in vec3 aV;
 layout(location = 1) in float aBl;
 layout(location = 2) in vec2 aCell;
@@ -19,6 +22,69 @@ flat out int vSp;
 flat out vec4 vBall;
 flat out vec3 vToC;
 void hideF(){ gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vUV = vec2(0.0); vPart = 0.0; vLight = vec3(0.0); vRel = vec3(0.0); vStem = vec3(0.0); vE = 0.0; vLd = vec3(0.0); vSp = 0; vBall = vec4(0.0); vToC = vec3(0.0); }
+#if MEADOW_T0
+void main(){
+  if (aV.z > 1.1){ hideF(); return; }
+  ivec2 k = ivec2(floor(aCell + 0.5));
+  int bi = int(aBl + 0.5);
+  if (float(bi) >= uGPer){ hideF(); return; }
+  uint s = uint(k.x & uGMask) | (uint(k.y & uGMask) << 13u);
+  uint sb = (s * 29u + uint(bi)) * 8u + 0x51ed27u;
+  vec4 h = vec4(hf(sb + 1u), hf(sb + 2u), hf(sb + 3u), hf(sb + 4u));
+  vec3 hb = vec3(hf(sb + 5u), hf(sb + 6u), hf(sb + 7u));
+  vec2 w = (vec2(k) + h.xy) * uGCell;
+  vec2 rx = w - uCamMod;
+  float dist = length(rx);
+  vec2 fw = normalize(uCamF.xz + vec2(1e-5, 0.0));
+  if (dist > uGR || dot(rx, fw) < -1.5){ hideF(); return; }
+  vec3 z3 = zw(rx.y);
+  vec2 ff = flowerField(w, z3);
+  float dens = clamp(ff.x, 0.0, 1.0) * (1.0 - smoothstep(uGR * 0.7, uGR, dist));
+  float need = h.z * uGPer, have = dens * 10.0 * uGCell * uGCell;
+  if (need >= have){ hideF(); return; }
+  float grow = clamp((have - need) / 1.4, 0.0, 1.0);
+  grow = grow * grow * (3.0 - 2.0 * grow);
+  int fm = int(ff.y + 0.5), fmode = fm >> 3;
+  int kk = (fmode == 0 ? h.w < 0.97 : (fmode == 1 ? h.w < 0.75 : true)) ? (fm & 7) : int(hb.x * 7.99);
+  int sp = flSpecies(z3, hb.y, kk);
+  if (sp == 1 && hb.x > 0.62) sp = 24;
+  float gy = groundHFast(w);
+  float bare = bareAt(w, P(3, z3).a), pool = poolAt(gy) * P(24, z3).w;
+  float snow = clamp(P(2, z3).a + uWx.y, 0.0, 1.0);
+  if (pool > 0.3 || waterLFast(w) > gy - 0.03 || bare > 0.5 || (snow > 0.6 && sp != 20 && sp != 38 && sp != 65 && sp != 66)){ hideF(); return; }
+  vec3 C = flC(sp).xyz;
+  float stemH = (P(0, z3).a * 0.8 * (1.0 - 0.7 * snow) + C.y * 0.6) * (0.8 + 0.4 * h.y);
+  if (sp == 12) stemH = C.y * (0.85 + 0.3 * h.y);
+  float hs = C.x * (0.85 + 0.3 * hb.z);
+  vE = C.z * (0.45 + 0.4 * uBeat.x);
+  vUV = aV.xy;
+  vSp = sp;
+  stemH *= mix(0.12, 1.0, grow);
+  float open = smoothstep(0.35, 1.0, grow);
+  vec2 toC = -rx / max(dist, 0.01);
+  vec3 side = vec3(-toC.y, 0.0, toC.x);
+  vec3 base = vec3(rx.x, gy - uCamY, rx.y);
+  float sw = sin(uTime * 1.4 + hb.y * 25.0) * 0.12 * stemH;
+  vec3 rel;
+  if (aV.z < 0.5){
+    float W = max(clamp(hs * 0.1, 0.003, 0.022), dist * uPxAng * 0.55);
+    rel = base + side * (aV.x * W + sw * aV.y * aV.y) + vec3(0.0, aV.y * stemH, 0.0);
+  } else {
+    float hh = max(hs, dist * uPxAng * 1.8) * open;
+    vec3 hc = base + side * sw + vec3(0.0, stemH, 0.0);
+    rel = hc + side * (aV.x * hh) + vec3(0.0, aV.y * hh, 0.0);
+  }
+  vec3 n = vec3(toC.x * 0.5, 0.866, toC.y * 0.5);
+  vLight = lit(vec3(1.0), n, 1.0) * (1.0 - 0.25 * uWx.x);
+  vStem = lit(mix(P(0, z3).rgb, P(1, z3).rgb, 0.35) * 0.85, n, 1.0);
+  vPart = aV.z;
+  vRel = rel;
+  vLd = vec3(0.0);
+  vBall = vec4(0.0);
+  vToC = vec3(0.0);
+  gl_Position = uVP * vec4(rel, 1.0);
+}
+#else
 void main(){
   ivec2 k = ivec2(floor(aCell + 0.5));
   int bi = int(aBl + 0.5);
@@ -246,3 +312,4 @@ void main(){
   vRel = rel;
   gl_Position = uVP * vec4(rel, 1.0);
 }
+#endif

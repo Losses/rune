@@ -25,7 +25,7 @@ pub(crate) const UBO_BINDING_THEMES: u32 = 0;
 pub(crate) const UBO_BINDING_COMMON: u32 = 1;
 pub(crate) const COMMON_UBO_FLOATS: usize = 96;
 
-const NUM_PROGRAMS: usize = 16;
+const NUM_PROGRAMS: usize = 22;
 pub(crate) const PROG_HM: usize = 0;
 pub(crate) const PROG_GROUND: usize = 1;
 pub(crate) const PROG_GRASS_NEAR: usize = 2;
@@ -42,6 +42,12 @@ pub(crate) const PROG_POST: usize = 12;
 pub(crate) const PROG_GRASS_CARD: usize = 13;
 pub(crate) const PROG_BLOB_FAR: usize = 14;
 pub(crate) const PROG_FLOWER_FAR: usize = 15;
+pub(crate) const PROG_GROUND_T0: usize = 16;
+pub(crate) const PROG_TREE_T0: usize = 17;
+pub(crate) const PROG_GRASS_CARD_T0: usize = 18;
+pub(crate) const PROG_BLOB_FAR_T0: usize = 19;
+pub(crate) const PROG_FLOWER_FAR_T0: usize = 20;
+pub(crate) const PROG_SKY_T0: usize = 21;
 
 pub(crate) const MESH_STRIDE: usize = 15;
 pub(crate) const BLOB_STRIDE: usize = 17;
@@ -238,15 +244,15 @@ impl ProgramLocs {
                 l.lake_lv = q("uLakeLv");
                 l.strm = q("uStrm");
             }
-            PROG_GROUND => {
+            PROG_GROUND | PROG_GROUND_T0 => {
                 l.grid_off = q("uGridOff");
                 l.grid_mod = q("uGridMod");
             }
-            PROG_TREE | PROG_SHADOW => {
+            PROG_TREE | PROG_TREE_T0 | PROG_SHADOW => {
                 l.off = q("uOff");
                 l.hide = q("uHide");
             }
-            PROG_GRASS_NEAR | PROG_GRASS_CARD => {
+            PROG_GRASS_NEAR | PROG_GRASS_CARD | PROG_GRASS_CARD_T0 => {
                 l.g_r = q("uGR");
                 l.g_mask = q("uGMask");
                 l.g_cell = q("uGCell");
@@ -255,13 +261,13 @@ impl ProgramLocs {
                 l.g_id = q("uGId");
                 l.g_per = q("uGPer");
             }
-            PROG_FLOWER_NEAR | PROG_FLOWER_FAR => {
+            PROG_FLOWER_NEAR | PROG_FLOWER_FAR | PROG_FLOWER_FAR_T0 => {
                 l.g_r = q("uGR");
                 l.g_mask = q("uGMask");
                 l.g_cell = q("uGCell");
                 l.g_per = q("uGPer");
             }
-            PROG_BLOB_NEAR | PROG_BLOB_FAR => {
+            PROG_BLOB_NEAR | PROG_BLOB_FAR | PROG_BLOB_FAR_T0 => {
                 l.lod = q("uLod");
                 l.off = q("uOff");
                 l.hide = q("uHide");
@@ -276,7 +282,7 @@ impl ProgramLocs {
                 l.p_c1 = q("uPC1");
                 l.p_i = q("uPI");
             }
-            PROG_SKY => {
+            PROG_SKY | PROG_SKY_T0 => {
                 l.z = q("uZ");
                 l.zen = q("uZen");
                 l.hor = q("uHor");
@@ -399,9 +405,12 @@ pub(crate) struct MeadowGl {
     pub tri_vao: VertexArray,
     pub tri_vbo: Buffer,
     pub ground_mesh: StaticMesh,
+    pub ground_lite_mesh: StaticMesh,
     pub blade_near: StaticMesh,
     pub grass_card: StaticMesh,
+    pub grass_card_lite: StaticMesh,
     pub flower_mesh: StaticMesh,
+    pub flower_lite_mesh: StaticMesh,
     pub flower_near_mesh: StaticMesh,
     pub part_mesh: StaticMesh,
     pub cell_vbos: [Buffer; 3],
@@ -504,13 +513,11 @@ unsafe fn create_indexed_mesh_f32(
     }
 }
 
-fn build_ground_geometry() -> (Vec<f32>, Vec<u32>) {
-    const N: i32 = 150;
-    const GROUND_R: f32 = 236.0;
-    let mut coords = Vec::with_capacity((N * 2 + 1) as usize);
-    for i in -N..=N {
-        let t = i as f32 / N as f32;
-        let raw = t.signum() * t * t * GROUND_R;
+fn build_ground_geometry(n: i32, ground_r: f32) -> (Vec<f32>, Vec<u32>) {
+    let mut coords = Vec::with_capacity((n * 2 + 1) as usize);
+    for i in -n..=n {
+        let t = i as f32 / n as f32;
+        let raw = t.signum() * t * t * ground_r;
         let a = raw.abs();
         let q = if a <= 16.0 {
             0.5
@@ -623,6 +630,21 @@ fn build_grass_card_geometry() -> (Vec<f32>, Vec<u16>) {
     (verts, indices)
 }
 
+fn build_grass_card_lite_geometry() -> (Vec<f32>, Vec<u16>) {
+    const CARDS: usize = 10;
+    let mut verts = Vec::with_capacity(CARDS * 4 * 3);
+    let mut indices = Vec::with_capacity(CARDS * 6);
+    for c in 0..CARDS {
+        let cf = c as f32;
+        let base = (c * 4) as u16;
+        for &(x, y) in &[(-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (1.0, 1.0)] {
+            verts.extend_from_slice(&[x, y, cf]);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
+    }
+    (verts, indices)
+}
+
 fn push_quad_3d(
     verts: &mut Vec<f32>,
     indices: &mut Vec<u16>,
@@ -690,6 +712,18 @@ fn build_flower_geometry(include_petals: bool) -> (Vec<f32>, Vec<u16>) {
                 push_quad_3d(&mut verts, &mut indices, 3.0 + pi as f32, bl, 0.0, 1.0);
             }
         }
+    }
+    (verts, indices)
+}
+
+fn build_flower_lite_geometry() -> (Vec<f32>, Vec<u16>) {
+    const FLOWERS: usize = 8;
+    let mut verts = Vec::with_capacity(FLOWERS * 8 * 4);
+    let mut indices = Vec::with_capacity(FLOWERS * 12);
+    for f in 0..FLOWERS {
+        let bl = f as f32;
+        push_quad_3d(&mut verts, &mut indices, 0.0, bl, 0.0, 1.0);
+        push_quad_3d(&mut verts, &mut indices, 1.0, bl, -1.0, 1.0);
     }
     (verts, indices)
 }
@@ -785,10 +819,16 @@ impl MeadowGl {
         let all = sources.all();
         let mut programs: Vec<ProgramEntry> = Vec::with_capacity(NUM_PROGRAMS);
 
-        let extra: [(&'static str, &'static str, &'static str); 3] = [
+        let extra: [(&'static str, &'static str, &'static str); 9] = [
             ("grass_card", sources.grass.0, sources.grass.1),
             ("blob_far", sources.blob.0, sources.blob.1),
             ("flower_far", sources.flower.0, sources.flower.1),
+            ("ground_t0", sources.ground.0, sources.ground.1),
+            ("tree_t0", sources.tree.0, sources.tree.1),
+            ("grass_card_t0", sources.grass.0, sources.grass.1),
+            ("blob_far_t0", sources.blob.0, sources.blob.1),
+            ("flower_far_t0", sources.flower.0, sources.flower.1),
+            ("sky_t0", sources.sky.0, sources.sky.1),
         ];
 
         for (i, &(base_name, vs_raw, fs_raw)) in all.iter().chain(extra.iter()).enumerate() {
@@ -823,17 +863,47 @@ impl MeadowGl {
                     inject_define(vs_raw, "#define MEADOW_BLOB_FAR 1"),
                     inject_define(fs_raw, "#define MEADOW_BLOB_FAR 1"),
                 ),
+                PROG_GROUND_T0 => (
+                    "ground_t0",
+                    String::new(),
+                    inject_define(fs_raw, "#define MEADOW_T0 1"),
+                ),
+                PROG_TREE_T0 => (
+                    "tree_t0",
+                    String::new(),
+                    inject_define(fs_raw, "#define MEADOW_T0 1"),
+                ),
+                PROG_GRASS_CARD_T0 => (
+                    "grass_card_t0",
+                    inject_define(vs_raw, "#define MEADOW_GRASS_CARD 1\n#define MEADOW_T0 1"),
+                    inject_define(fs_raw, "#define MEADOW_GRASS_CARD 1\n#define MEADOW_T0 1"),
+                ),
+                PROG_BLOB_FAR_T0 => (
+                    "blob_far_t0",
+                    inject_define(vs_raw, "#define MEADOW_BLOB_FAR 1\n#define MEADOW_T0 1"),
+                    inject_define(fs_raw, "#define MEADOW_BLOB_FAR 1\n#define MEADOW_T0 1"),
+                ),
+                PROG_FLOWER_FAR_T0 => (
+                    "flower_far_t0",
+                    inject_define(vs_raw, "#define MEADOW_FLOWER_NEAR 0\n#define MEADOW_T0 1"),
+                    inject_define(fs_raw, "#define MEADOW_FLOWER_NEAR 0\n#define MEADOW_T0 1"),
+                ),
+                PROG_SKY_T0 => (
+                    "sky_t0",
+                    String::new(),
+                    inject_define(fs_raw, "#define MEADOW_T0 1"),
+                ),
                 _ => (base_name, String::new(), String::new()),
             };
             let vs_src = if vs_buf.is_empty() { vs_raw } else { &vs_buf };
             let fs_src = if fs_buf.is_empty() { fs_raw } else { &fs_buf };
             let attrib_zero = match i {
-                PROG_HM | PROG_GROUND | PROG_SKY | PROG_BRIGHT | PROG_BLUR | PROG_RAYS
-                | PROG_POST => Some("aP"),
-                PROG_GRASS_NEAR | PROG_GRASS_CARD | PROG_FLOWER_NEAR | PROG_FLOWER_FAR => {
-                    Some("aV")
-                }
-                PROG_TREE | PROG_BLOB_NEAR | PROG_BLOB_FAR | PROG_SHADOW => Some("aC"),
+                PROG_HM | PROG_GROUND | PROG_GROUND_T0 | PROG_SKY | PROG_SKY_T0 | PROG_BRIGHT
+                | PROG_BLUR | PROG_RAYS | PROG_POST => Some("aP"),
+                PROG_GRASS_NEAR | PROG_GRASS_CARD | PROG_GRASS_CARD_T0 | PROG_FLOWER_NEAR
+                | PROG_FLOWER_FAR | PROG_FLOWER_FAR_T0 => Some("aV"),
+                PROG_TREE | PROG_TREE_T0 | PROG_BLOB_NEAR | PROG_BLOB_FAR | PROG_BLOB_FAR_T0
+                | PROG_SHADOW => Some("aC"),
                 PROG_PART => Some("aQ"),
                 _ => None,
             };
@@ -863,9 +933,11 @@ impl MeadowGl {
                     gl.uniform_block_binding(prog, bi, UBO_BINDING_COMMON);
                 }
                 match i {
-                    PROG_HM | PROG_GROUND | PROG_GRASS_NEAR | PROG_GRASS_CARD
-                    | PROG_FLOWER_NEAR | PROG_FLOWER_FAR | PROG_TREE | PROG_BLOB_NEAR
-                    | PROG_BLOB_FAR | PROG_SHADOW | PROG_PART | PROG_SKY => {
+                    PROG_HM | PROG_GROUND | PROG_GROUND_T0 | PROG_GRASS_NEAR | PROG_GRASS_CARD
+                    | PROG_GRASS_CARD_T0 | PROG_FLOWER_NEAR | PROG_FLOWER_FAR
+                    | PROG_FLOWER_FAR_T0 | PROG_TREE | PROG_TREE_T0 | PROG_BLOB_NEAR
+                    | PROG_BLOB_FAR | PROG_BLOB_FAR_T0 | PROG_SHADOW | PROG_PART | PROG_SKY
+                    | PROG_SKY_T0 => {
                         bind_sampler_once(gl, prog, "uNoise", tu::NOISE as i32);
                         bind_sampler_once(gl, prog, "uHM", tu::HM as i32);
                         bind_sampler_once(gl, prog, "uShadow", tu::SHADOW as i32);
@@ -959,10 +1031,13 @@ impl MeadowGl {
             gl.bind_vertex_array(None);
         }
 
-        // Ground mesh
-        let (gv, gi) = build_ground_geometry();
+        // Ground meshes (full N=150 for T1-T3, coarse N=20 for T0)
+        let (gv, gi) = build_ground_geometry(150, 236.0);
         let ground_mesh =
             unsafe { create_indexed_mesh_f32(gl, &gv, Some(&gi), None, &[(0, 2, 8, 0)]) }?;
+        let (glv, gli) = build_ground_geometry(20, 100.0);
+        let ground_lite_mesh =
+            unsafe { create_indexed_mesh_f32(gl, &glv, Some(&gli), None, &[(0, 2, 8, 0)]) }?;
 
         // Grass meshes (`aV` at loc 0, `aBl` at loc 1)
         let (bn_v, bn_i) = build_blade_near_geometry();
@@ -985,6 +1060,16 @@ impl MeadowGl {
                 &[(0, 2, 12, 0), (1, 1, 12, 8)],
             )
         }?;
+        let (gcl_v, gcl_i) = build_grass_card_lite_geometry();
+        let grass_card_lite = unsafe {
+            create_indexed_mesh_f32(
+                gl,
+                &gcl_v,
+                None,
+                Some(&gcl_i),
+                &[(0, 2, 12, 0), (1, 1, 12, 8)],
+            )
+        }?;
 
         // Flower meshes (`aV` at loc 0, `aBl` at loc 1)
         let (fl_v, fl_i) = build_flower_geometry(false);
@@ -994,6 +1079,16 @@ impl MeadowGl {
                 &fl_v,
                 None,
                 Some(&fl_i),
+                &[(0, 3, 16, 0), (1, 1, 16, 12)],
+            )
+        }?;
+        let (fll_v, fll_i) = build_flower_lite_geometry();
+        let flower_lite_mesh = unsafe {
+            create_indexed_mesh_f32(
+                gl,
+                &fll_v,
+                None,
+                Some(&fll_i),
                 &[(0, 3, 16, 0), (1, 1, 16, 12)],
             )
         }?;
@@ -1030,7 +1125,9 @@ impl MeadowGl {
             for vao in [
                 blade_near.vao,
                 grass_card.vao,
+                grass_card_lite.vao,
                 flower_mesh.vao,
+                flower_lite_mesh.vao,
                 flower_near_mesh.vao,
             ] {
                 gl.bind_vertex_array(Some(vao));
@@ -1201,9 +1298,12 @@ impl MeadowGl {
             tri_vao,
             tri_vbo,
             ground_mesh,
+            ground_lite_mesh,
             blade_near,
             grass_card,
+            grass_card_lite,
             flower_mesh,
+            flower_lite_mesh,
             flower_near_mesh,
             part_mesh,
             cell_vbos,
@@ -1452,9 +1552,12 @@ impl MeadowGl {
             gl.delete_vertex_array(self.tri_vao);
             gl.delete_buffer(self.tri_vbo);
             self.ground_mesh.destroy(gl);
+            self.ground_lite_mesh.destroy(gl);
             self.blade_near.destroy(gl);
             self.grass_card.destroy(gl);
+            self.grass_card_lite.destroy(gl);
             self.flower_mesh.destroy(gl);
+            self.flower_lite_mesh.destroy(gl);
             self.flower_near_mesh.destroy(gl);
             self.part_mesh.destroy(gl);
             for &vbo in &self.cell_vbos {
@@ -1535,9 +1638,12 @@ unsafe fn create_2d_tex(
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StaticMeshId {
     Ground,
+    GroundLite,
     BladeNear,
     GrassCard,
+    GrassCardLite,
     Flower,
+    FlowerLite,
     FlowerNear,
     Part,
 }
@@ -1944,6 +2050,11 @@ impl MeadowGl {
                 self.ground_mesh.index_count,
                 self.ground_mesh.index_type,
             ),
+            StaticMeshId::GroundLite => (
+                self.ground_lite_mesh.vao,
+                self.ground_lite_mesh.index_count,
+                self.ground_lite_mesh.index_type,
+            ),
             StaticMeshId::BladeNear => (
                 self.blade_near.vao,
                 self.blade_near.index_count,
@@ -1954,10 +2065,20 @@ impl MeadowGl {
                 self.grass_card.index_count,
                 self.grass_card.index_type,
             ),
+            StaticMeshId::GrassCardLite => (
+                self.grass_card_lite.vao,
+                self.grass_card_lite.index_count,
+                self.grass_card_lite.index_type,
+            ),
             StaticMeshId::Flower => (
                 self.flower_mesh.vao,
                 self.flower_mesh.index_count,
                 self.flower_mesh.index_type,
+            ),
+            StaticMeshId::FlowerLite => (
+                self.flower_lite_mesh.vao,
+                self.flower_lite_mesh.index_count,
+                self.flower_lite_mesh.index_type,
             ),
             StaticMeshId::FlowerNear => (
                 self.flower_near_mesh.vao,
@@ -2007,10 +2128,20 @@ impl MeadowGl {
                 self.grass_card.index_count,
                 self.grass_card.index_type,
             ),
+            StaticMeshId::GrassCardLite => (
+                self.grass_card_lite.vao,
+                self.grass_card_lite.index_count,
+                self.grass_card_lite.index_type,
+            ),
             StaticMeshId::Flower => (
                 self.flower_mesh.vao,
                 self.flower_mesh.index_count,
                 self.flower_mesh.index_type,
+            ),
+            StaticMeshId::FlowerLite => (
+                self.flower_lite_mesh.vao,
+                self.flower_lite_mesh.index_count,
+                self.flower_lite_mesh.index_type,
             ),
             StaticMeshId::FlowerNear => (
                 self.flower_near_mesh.vao,

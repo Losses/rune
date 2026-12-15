@@ -60,33 +60,19 @@ vec3 zw(float z){
   return vec3(1.0 - t1, t1 * (1.0 - t2), t1 * t2);
 }
 vec4 TH(int i){
-  if (gT <= 0.0) return uTh[i];
-  if (gT >= 1.0) return uThB[i];
-  vec4 a = uTh[i], b = uThB[i];
-  int sl = i % 28;
-  if (sl == 25 || sl == 26) return gT < 0.5 ? a : b;
-  vec4 m = mix(a, b, gT);
-  if (sl == 27){ vec4 h = gT < 0.5 ? a : b; float k = abs(1.0 - 2.0 * gT); m.y = h.y * k; m.z = h.z * k; }
-  return m;
+  return uTh[i];
 }
-vec4 P(int i, vec3 w){ return TH(i) * w.x + TH(28 + i) * w.y + TH(56 + i) * w.z; }
+vec4 P(int i, vec3 w){ return uTh[i] * w.x + uTh[28 + i] * w.y + uTh[56 + i] * w.z; }
 float transD(vec2 w){
   return length(w - uTrans.zw) + (sn(w * 0.035) - 0.5) * 34.0 + (sn(w * 0.13 + 17.0) - 0.5) * 9.0;
 }
 float transS(vec2 w){ return smoothstep(uTrans.x - 7.0, uTrans.x + 7.0, transD(w)); }
 void transAt(vec2 w){
   gT = 0.0; gEdge = 0.0;
-  if (uTrans.y < 0.5) return;
-  gT = uTransG;
 }
 bool sideHidden(vec2 w, float y){
   gT = 0.0; gEdge = 0.0;
-  if (uTrans.y < 0.5 || uSide == 0.0) return false;
-  gT = uSide > 0.0 ? 1.0 : 0.0;
-  float s = transS(w);
-  float th = clamp(sn(w * 1.7 + vec2(y * 2.3, -y * 1.9)) * 0.6 + h2(floor(vec2(w.x + w.y, y) * 5.0)) * 0.4, 0.0, 1.0);
-  gEdge = 1.0 - smoothstep(0.0, 0.08, abs(s - th));
-  return uSide > 0.0 ? s < th : s >= th;
+  return false;
 }
 void glowEdge(inout vec3 c, inout float e){
   if (gEdge > 0.0){ c = mix(c, uTransC.rgb, gEdge * 0.85); e = max(e, gEdge * uTransC.w); }
@@ -138,6 +124,10 @@ float groundH(vec2 w){
   ivec2 i = ivec2(floor(t)); vec2 f = t - vec2(i);
   return mix(mix(hmAt(i), hmAt(i + ivec2(1, 0)), f.x), mix(hmAt(i + ivec2(0, 1)), hmAt(i + ivec2(1, 1)), f.x), f.y);
 }
+float groundHFast(vec2 w){
+  vec2 t = clamp((w - uHmOrigin) * 0.5 + 0.5, vec2(0.0), vec2(255.0));
+  return hmAt(ivec2(t));
+}
 float wlAt(ivec2 i){
   vec4 t = texelFetch(uWater, clamp(i, ivec2(0), ivec2(255)), 0);
   return (floor(t.r * 255.0 + 0.5) * 256.0 + floor(t.g * 255.0 + 0.5)) / 65535.0 * 64.0 - 32.0;
@@ -146,6 +136,10 @@ float waterL(vec2 w){
   vec2 t = clamp((w - uHmOrigin) * 0.5, vec2(0.0), vec2(254.999));
   ivec2 i = ivec2(floor(t)); vec2 f = t - vec2(i);
   return mix(mix(wlAt(i), wlAt(i + ivec2(1, 0)), f.x), mix(wlAt(i + ivec2(0, 1)), wlAt(i + ivec2(1, 1)), f.x), f.y);
+}
+float waterLFast(vec2 w){
+  vec2 t = clamp((w - uHmOrigin) * 0.5 + 0.5, vec2(0.0), vec2(255.0));
+  return wlAt(ivec2(t));
 }
 float waterFlow(vec2 w){
   vec2 t = clamp((w - uHmOrigin) * 0.5 + 0.5, vec2(0.0), vec2(255.0));

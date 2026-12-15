@@ -1,7 +1,52 @@
+#ifndef MEADOW_T0
+#define MEADOW_T0 0
+#endif
 in vec3 vRel;
 in vec2 vW;
 out vec4 oCol;
 void main(){
+#if MEADOW_T0
+  vec2 w = vW;
+  vec3 z3 = zw(vRel.z);
+  float dist = length(vRel);
+  float big = sn(w * 0.45);
+  vec3 gbRgb = P(0, z3).rgb;
+  vec3 gtRgb = P(1, z3).rgb;
+  vec3 gsRgb = P(2, z3).rgb;
+  float pt = sn(w * 0.0625) * 0.6 + sn(w * 0.25 + 40.0) * 0.4;
+  vec3 tipc = mix(gtRgb, gtRgb * vec3(1.15, 1.08, 0.72), smoothstep(0.45, 0.8, pt) * 0.7);
+  vec3 grassCol = mix(gbRgb * 0.75 + tipc * 0.1, tipc, 0.55) * (0.94 + 0.12 * big);
+  grassCol = mix(grassCol, gsRgb, 0.08);
+  grassCol *= mix(0.88, 1.0, smoothstep(2.0, 16.0, dist));
+  grassCol *= 1.0 + 0.4 * windWave(w) * smoothstep(3.0, 16.0, dist);
+  float bm = bareAt(w, P(3, z3).a);
+  vec3 soilCol = gsRgb * (0.9 + 0.2 * big);
+  vec3 alb = mix(grassCol, soilCol, bm);
+  float wd = waterLFast(w) - groundHFast(w);
+  float lk = smoothstep(0.0, 0.05, wd);
+  vec3 n = groundN(w);
+  float snow = clamp(P(2, z3).a + uWx.y, 0.0, 1.0);
+  float sm = smoothstep(0.15, 0.6, clamp(snow * 1.5 - (1.0 - n.y) * 2.0, 0.0, 1.0)) * (1.0 - lk);
+  alb = mix(alb, vec3(0.86, 0.9, 0.97), sm);
+  alb *= 1.0 - 0.38 * uWx.x * (1.0 - sm);
+  vec3 c = lit(alb, n, 1.0);
+  c += uFogCol * 0.18 * uWx.x * (1.0 - sm) * (1.0 - n.y * 0.3);
+  float emis = 0.0;
+  float hgt = vRel.y + uCamY;
+  float dep = lk > 0.0 ? clamp(wd / 1.2, 0.0, 1.0) : clamp((-6.0 - hgt) / 1.6, 0.0, 1.0);
+  float pm = max(poolAt(hgt) * P(24, z3).w, lk);
+  if (pm > 0.0){
+    float k = pm * smoothstep(0.0, 0.25, dep);
+    vec3 dir = normalize(vRel);
+    float fr = 0.35 + 0.65 * pow(1.0 - abs(dir.y), 4.0);
+    vec3 refl = fogC(vec3(dir.x, abs(dir.y), dir.z));
+    vec3 wc = mix(P(0, z3).rgb * 0.25 + vec3(0.02, 0.04, 0.06), refl, fr);
+    wc = mix(mix(c * vec3(0.55, 0.68, 0.72), refl, fr * 0.6), wc, smoothstep(0.0, 0.6, dep));
+    c = mix(c, wc, k);
+  }
+  c = fogit(c, vRel);
+  oCol = outc(c, emis);
+#else
   vec2 w = vW;
   transAt(w);
   vec3 alb;
@@ -186,4 +231,5 @@ void main(){
   c = fogit(c, vRel);
   glowEdge(c, emis);
   oCol = outc(c, emis);
+#endif
 }

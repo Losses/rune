@@ -1,19 +1,36 @@
 #ifndef MEADOW_GRASS_CARD
 #define MEADOW_GRASS_CARD 1
 #endif
+#ifndef MEADOW_T0
+#define MEADOW_T0 0
+#endif
 in vec3 vC;
 in float vE;
 #if MEADOW_GRASS_CARD
 in vec2 vUV;
 in float vS;
 in float vPx;
+#if !MEADOW_T0
 in vec4 vFA;
 in vec3 vFB;
+#endif
 uniform float uGPer;
 #endif
 out vec4 oCol;
 void main(){
-#if MEADOW_GRASS_CARD
+#if MEADOW_GRASS_CARD && MEADOW_T0
+  float u = vUV.x * uGPer, v = vUV.y;
+  float i = floor(u);
+  float r1 = h2(vec2(i, vS * 311.0));
+  float hg = 0.5 + 0.5 * r1;
+  if (v > hg) discard;
+  float t = v / hg;
+  float r2 = fract(r1 * 17.31);
+  float x = i + 0.5 + (r2 - 0.5) * 0.5 + (r1 - 0.5) * 0.6 * t * t;
+  float hw = max(0.48 * (1.0 - t * t * 0.8), vPx * 0.6);
+  if (abs(u - x) >= hw) discard;
+  oCol = outc(vC * (0.88 + 0.24 * r2), vE);
+#elif MEADOW_GRASS_CARD
   float tone = 1.0;
   vec3 col = vC;
   float u = vUV.x * uGPer, v = vUV.y;
@@ -29,12 +46,14 @@ void main(){
     float t = v / hg;
     float x = i + 0.5 + (r2 - 0.5) * 0.7 + (r1 - 0.5) * 1.4 * t * t;
     float hw = max(0.48 * (1.0 - t * t * 0.85), vPx * 0.55);
+#if !MEADOW_T0
     float r3 = h2(vec2(i + 41.0, vS * 311.0));
     bool fl = r3 < vFA.a;
     if (fl && t > 0.8){
       vec2 q = vec2((u - x) / 0.9, (t - 0.9) * hg * 6.0);
       if (dot(q, q) < 1.0){ hit = true; col = fract(r3 * 37.0) < 0.85 ? vFA.rgb : vFB; break; }
     }
+#endif
     if (abs(u - x) < hw){ hit = true; tone = 0.88 + 0.24 * r2; break; }
   }
   if (!hit) discard;

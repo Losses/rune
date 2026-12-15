@@ -1,6 +1,24 @@
 #ifndef MEADOW_BLOB_FAR
 #define MEADOW_BLOB_FAR 0
 #endif
+#ifndef MEADOW_T0
+#define MEADOW_T0 0
+#endif
+#if MEADOW_BLOB_FAR && MEADOW_T0
+in vec2 vQ;
+flat in vec3 vCol;
+flat in vec3 vLit;
+flat in float vEmis;
+flat in float vSeed;
+out vec4 oCol;
+void main(){
+  float q2 = dot(vQ, vQ);
+  float rim = 0.90 + 0.08 * vQ.y + 0.08 * sin(vQ.x * 5.0 + vSeed * 40.0);
+  if (q2 > rim * rim) discard;
+  float dz = sqrt(max(0.0, 1.0 - min(q2, 1.0)));
+  oCol = outc(vCol + vLit * dz, vEmis);
+}
+#else
 const vec3 FTD[6] = vec3[6](vec3(0.85, 0.55, 0.70), vec3(0.88, 0.76, 0.78), vec3(0.42, 0.29, 0.72), vec3(0.78, 0.60, 0.05), vec3(0.72, 0.13, 0.05), vec3(0.47, 0.35, 0.78));
 const vec3 FTL[6] = vec3[6](vec3(1.00, 0.94, 0.97), vec3(1.00, 1.00, 0.98), vec3(0.71, 0.60, 0.94), vec3(1.00, 0.94, 0.38), vec3(1.00, 0.48, 0.16), vec3(0.78, 0.69, 1.00));
 #if !MEADOW_BLOB_FAR
@@ -194,3 +212,4 @@ void main(){
   glowEdge(c, emis);
   oCol = outc(c, emis);
 }
+#endif

@@ -1,6 +1,9 @@
 #ifndef MEADOW_FLOWER_NEAR
 #define MEADOW_FLOWER_NEAR 0
 #endif
+#ifndef MEADOW_T0
+#define MEADOW_T0 0
+#endif
 in vec2 vUV;
 in float vPart;
 in vec3 vLight;
@@ -12,6 +15,23 @@ flat in int vSp;
 flat in vec4 vBall;
 flat in vec3 vToC;
 out vec4 oCol;
+#if MEADOW_T0
+void main(){
+  vec3 col;
+  float e = 0.0;
+  if (vPart < 0.5){
+    col = vStem;
+  } else {
+    float r2 = dot(vUV, vUV);
+    if (r2 > 0.85) discard;
+    vec4 A = flA(vSp), B = flB(vSp);
+    vec3 alb = r2 < 0.14 ? B.rgb : A.rgb * (0.86 + 0.18 * (1.0 - r2));
+    col = alb * vLight + A.rgb * vE * 0.7;
+    e = vE;
+  }
+  oCol = outc(fogit(col, vRel), e);
+}
+#else
 float q3(float x){ return floor(clamp(x, 0.0, 1.2) * 3.0 + 0.5) / 3.0; }
 float shade(vec3 nn){ return 0.68 + 0.42 * q3(dot(normalize(nn), normalize(vLd + vec3(0.0, 0.0, 0.25)))); }
 void main(){
@@ -160,3 +180,4 @@ void main(){
   }
   oCol = outc(fogit(col, vRel), e);
 }
+#endif

@@ -2409,13 +2409,25 @@ pub struct TreeTemplate {
     pub species: SpeciesId,
     pub mv: Vec<f32>,
     pub mi: Vec<u32>,
+    pub lite_mv: Vec<f32>,
+    pub lite_mi: Vec<u32>,
     pub blobs: Vec<Blob>,
     pub far_blobs: Vec<Blob>,
+    pub lite_far_blobs: Vec<Blob>,
     pub top: f32,
     pub crown: Option<Crown>,
 }
 
 pub fn far_blobs(bl: &[Blob], crown: Option<Crown>) -> Vec<Blob> {
+    far_blobs_scaled(bl, crown, 0.55, 1.0)
+}
+
+fn far_blobs_scaled(
+    bl: &[Blob],
+    crown: Option<Crown>,
+    cell_scale: f32,
+    radius_boost: f32,
+) -> Vec<Blob> {
     struct FarGroup {
         m: Vec<Blob>,
         w: f32,
@@ -2426,8 +2438,8 @@ pub fn far_blobs(bl: &[Blob], crown: Option<Crown>) -> Vec<Blob> {
     let mut groups: Vec<FarGroup> = Vec::new();
     let mut group_idx: HashMap<(u8, i32, i32, i32), usize> = HashMap::new();
     let cs = match crown {
-        Some(cr) => (cr.r * 0.55).max(1.0),
-        None => 1.1,
+        Some(cr) => (cr.r * cell_scale).max(1.0),
+        None => 1.1 * (cell_scale / 0.55),
     };
     let mut nh = 0usize;
     let mut nf = 0usize;
@@ -2491,9 +2503,9 @@ pub fn far_blobs(bl: &[Blob], crown: Option<Crown>) -> Vec<Blob> {
             }
         }
         let r = if g.m.len() == 1 {
-            big.r
+            big.r * radius_boost
         } else {
-            big.r.max((reach * 0.82).min(g.w.sqrt() * 1.05))
+            big.r.max((reach * 0.82).min(g.w.sqrt() * 1.05)) * radius_boost
         };
         out.push(Blob {
             c,
@@ -2508,25 +2520,22 @@ pub fn far_blobs(bl: &[Blob], crown: Option<Crown>) -> Vec<Blob> {
     out
 }
 
-pub fn build_template(species: SpeciesId, seed: u32) -> TreeTemplate {
-    let mut b = TreeBuilder::new(mulberry(seed));
-    grow(species, &mut b);
-    fluff(&mut b);
-
-    let mut max_d = 0.01_f32;
-    for s in &b.segs {
-        max_d = max_d.max(s.d1);
-    }
-    for c in &b.cones {
-        max_d = max_d.max(c.dist);
-    }
-
+fn build_mesh_geometry(b: &TreeBuilder, max_d: f32, lite: bool) -> (Vec<f32>, Vec<u32>) {
     let mut mv: Vec<f32> = Vec::new();
     let mut mi: Vec<u32> = Vec::new();
 
     for s in &b.segs {
+        if lite && s.r0 < 0.08 && s.r1 < 0.06 {
+            continue;
+        }
         let rib = s.kind == KIND::CACTUS;
-        let sides: usize = if rib { 14 } else { 5 };
+        let sides: usize = if lite {
+            if rib { 6 } else { 3 }
+        } else if rib {
+            14
+        } else {
+            5
+        };
         let diff = v_sub(s.b, s.a);
         let d = v_norm(diff);
         let len = v_len(diff);
@@ -2613,7 +2622,8 @@ pub fn build_template(species: SpeciesId, seed: u32) -> TreeTemplate {
     };
 
     for c in &b.cones {
-        let c_sides = c.sides.unwrap_or(7);
+        let base_sides = c.sides.unwrap_or(7);
+        let c_sides = if lite { base_sides.min(4) } else { base_sides };
         let kind = c.kind.unwrap_or(KIND::NEEDLE);
         let apex = [c.c[0], c.c[1] + c.h, c.c[2]];
         let under = [c.c[0], c.c[1] + c.under.unwrap_or(0.35), c.c[2]];
@@ -2644,7 +2654,7 @@ pub fn build_template(species: SpeciesId, seed: u32) -> TreeTemplate {
 
     for r in &b.rocks {
         let pr = profile_def(r.prof);
-        let s_sides = pr.sides;
+        let s_sides = if lite { pr.sides.min(4) } else { pr.sides };
         let mut rng = mulberry((r.seed as f64 * 4_294_967_295.0).floor() as u32);
         let cy = r.yaw.cos();
         let sy = r.yaw.sin();
@@ -2729,6 +2739,25 @@ pub fn build_template(species: SpeciesId, seed: u32) -> TreeTemplate {
         }
     }
 
+    (mv, mi)
+}
+
+pub fn build_template(species: SpeciesId, seed: u32) -> TreeTemplate {
+    let mut b = TreeBuilder::new(mulberry(seed));
+    grow(species, &mut b);
+    fluff(&mut b);
+
+    let mut max_d = 0.01_f32;
+    for s in &b.segs {
+        max_d = max_d.max(s.d1);
+    }
+    for c in &b.cones {
+        max_d = max_d.max(c.dist);
+    }
+
+    let (mv, mi) = build_mesh_geometry(&b, max_d, false);
+    let (lite_mv, lite_mi) = build_mesh_geometry(&b, max_d, true);
+
     let bl: Vec<Blob> = b
         .blobs
         .iter()
@@ -2789,12 +2818,16 @@ pub fn build_template(species: SpeciesId, seed: u32) -> TreeTemplate {
     }
 
     let far = far_blobs(&bl, crown);
+    let lite_far = far_blobs_scaled(&bl, crown, 1.55, 1.25);
     TreeTemplate {
         species,
         mv,
         mi,
+        lite_mv,
+        lite_mi,
         blobs: bl,
         far_blobs: far,
+        lite_far_blobs: lite_far,
         top,
         crown,
     }
@@ -3059,6 +3092,18 @@ impl Forest {
         zones: &Zones,
         now_ms: f64,
     ) -> ChunkMesh {
+        self.build_with_lod(kx, kz, terrain, zones, now_ms, false)
+    }
+
+    pub fn build_with_lod(
+        &self,
+        kx: i32,
+        kz: i32,
+        terrain: &Terrain,
+        zones: &Zones,
+        now_ms: f64,
+        lite: bool,
+    ) -> ChunkMesh {
         let mut trees = self.trees_in(kx, kz, terrain, zones, now_ms);
         trees.extend(self.rocks_in(kx, kz, terrain, zones, now_ms));
         let ox = kx as f32 * CHUNK;
@@ -3071,10 +3116,16 @@ impl Forest {
         let mut top = 0.0_f32;
         for t in &trees {
             let tp = self.template(t.sp, t.vr);
-            nv += tp.mv.len() / 11;
-            ni += tp.mi.len();
-            nb += tp.blobs.len();
-            nfb += tp.far_blobs.len();
+            if lite {
+                nv += tp.lite_mv.len() / 11;
+                ni += tp.lite_mi.len();
+                nfb += tp.lite_far_blobs.len();
+            } else {
+                nv += tp.mv.len() / 11;
+                ni += tp.mi.len();
+                nb += tp.blobs.len();
+                nfb += tp.far_blobs.len();
+            }
             top = top.max(t.y + tp.top * t.s);
         }
 
@@ -3099,7 +3150,11 @@ impl Forest {
             let lz = t.z - oz;
             ymin = ymin.min(t.y);
 
-            let src = &tp.mv;
+            let (src, src_idx) = if lite {
+                (&tp.lite_mv, &tp.lite_mi)
+            } else {
+                (&tp.mv, &tp.mi)
+            };
             let mut q = 0usize;
             while q < src.len() {
                 let px = src[q] * k;
@@ -3130,7 +3185,7 @@ impl Forest {
                 ]);
                 q += 11;
             }
-            for &idx in &tp.mi {
+            for &idx in src_idx {
                 mi.push(idx + vbase);
             }
             vbase += (src.len() / 11) as u32;
@@ -3188,8 +3243,12 @@ impl Forest {
                 }
             };
 
-            pack(&tp.blobs, &mut bv, &mut bi, &mut near_base);
-            pack(&tp.far_blobs, &mut fv, &mut fi, &mut far_base);
+            if lite {
+                pack(&tp.lite_far_blobs, &mut fv, &mut fi, &mut far_base);
+            } else {
+                pack(&tp.blobs, &mut bv, &mut bi, &mut near_base);
+                pack(&tp.far_blobs, &mut fv, &mut fi, &mut far_base);
+            }
         }
 
         let tree_count = trees.len();

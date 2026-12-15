@@ -1,15 +1,22 @@
 #ifndef MEADOW_GRASS_CARD
 #define MEADOW_GRASS_CARD 1
 #endif
+#ifndef MEADOW_T0
+#define MEADOW_T0 0
+#endif
 out vec3 vC;
 out float vE;
 #if MEADOW_GRASS_CARD
 out vec2 vUV;
 out float vS;
 out float vPx;
+#if !MEADOW_T0
 out vec4 vFA;
 out vec3 vFB;
 void hideV(){ gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vC = vec3(0.0); vE = 0.0; vUV = vec2(0.0); vS = 0.0; vPx = 0.0; vFA = vec4(0.0); vFB = vec3(0.0); }
+#else
+void hideV(){ gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vC = vec3(0.0); vE = 0.0; vUV = vec2(0.0); vS = 0.0; vPx = 0.0; }
+#endif
 #else
 void hideV(){ gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vC = vec3(0.0); vE = 0.0; }
 #endif
@@ -38,6 +45,42 @@ void main(){
   float widen = clamp(sqrt(wantFull / min(want, have)), 1.0, 2.5);
   transAt(w);
   vec3 z3 = zw(rx.y);
+#if MEADOW_T0
+  float gy = groundHFast(w);
+  float bare = bareAt(w, P(3, z3).a), pool = poolAt(gy) * P(24, z3).w;
+  if (pool > 0.3 || waterLFast(w) > gy - 0.03 || (bare > 0.5 && hb.x < 0.9)){ hideV(); return; }
+  float snow = clamp(P(2, z3).a + uWx.y, 0.0, 1.0);
+  float fade = 1.0 - smoothstep(uGR * 0.72, uGR, dist);
+  float H = P(0, z3).a * 1.1 * (0.5 + 0.85 * hb.y) * (0.4 + 0.6 * fade) * (1.0 - 0.7 * snow) * (1.0 - 0.6 * bare) * (0.25 + 0.75 * grw);
+  if (H < 0.02){ hideV(); return; }
+  float lvl = aV.y;
+  float ang = hb.z * TAU;
+  vec2 own = vec2(cos(ang), sin(ang));
+  vec2 L = uGust.xy * 0.35 + own * 0.08;
+  float ll = length(L);
+  vec2 dir = L / max(ll, 1e-4);
+  float phi = min(ll * 1.6, 1.0);
+  vec2 toC = -rx / max(dist, 0.01);
+  vec2 side = normalize(mix(vec2(-own.y, own.x), vec2(-toC.y, toC.x), 0.85) + vec2(1e-4, 0.0));
+  vec2 a = vec2(0.5 * phi * lvl * lvl, lvl) * H;
+  float W = uGCell * 0.5 * widen;
+  vec3 rel = vec3(rx.x + side.x * aV.x * W + dir.x * a.x, gy - uCamY + a.y, rx.y + side.y * aV.x * W + dir.y * a.x);
+  gl_Position = uVP * vec4(rel, 1.0);
+  vUV = vec2(aV.x * 0.5 + 0.5, lvl);
+  vS = hb.x;
+  vPx = (dist * uPxAng) / (uGCell * widen) * uGPer;
+  vec3 gbRgb = P(0, z3).rgb;
+  vec3 gtRgb = P(1, z3).rgb;
+  vec3 alb = mix(gbRgb * 0.78 + gtRgb * 0.1, gtRgb, 0.25 + 0.75 * lvl) * (0.92 + 0.16 * hb.y);
+  alb = mix(alb, vec3(0.88, 0.92, 1.0), snow * lvl * 0.75);
+  alb *= 1.0 - 0.3 * uWx.x;
+  vec3 c = alb * (mix(uAmbGnd, uAmbSky, 0.85) + uSunCol * max(uSunDir.y, 0.0) * 0.95);
+  float e = P(18, z3).y * lvl * lvl * (0.5 + 0.4 * uBeat.x);
+  c += gtRgb * e;
+  vC = fogit(c, rel);
+  vE = e;
+}
+#else
   float gy = groundH(w);
   float bare = bareAt(w, P(3, z3).a), pool = poolAt(gy) * P(24, z3).w;
   if (pool > 0.3 || waterL(w) > gy - 0.03 || (bare > 0.5 && hb.x < 0.9)){ hideV(); return; }
@@ -128,3 +171,4 @@ void main(){
   }
 #endif
 }
+#endif

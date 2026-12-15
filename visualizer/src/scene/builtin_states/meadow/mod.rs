@@ -1164,7 +1164,7 @@ impl MeadowRuntime {
             tod_now,
             trans: None,
             pending_world: None,
-            view_d: if quality_hi { 228.0 } else { 108.0 },
+            view_d: if quality_hi { 228.0 } else { 74.0 },
             grass_den: GrassDen::new(),
             wall: 0.0,
             last_world_param: if world_lock < 0 { 0 } else { world_lock + 1 },
@@ -1392,7 +1392,7 @@ impl MeadowRuntime {
                 }
             }
 
-            let count = if quality_hi { d.n1 } else { (d.n0 / 2).max(1) };
+            let count = if quality_hi { d.n1 } else { (d.n0 / 3).max(1) };
             out.push(ParticleEmit {
                 count,
                 pk: [d.k as f32, d.bx, d.by, sz],
@@ -1863,7 +1863,7 @@ impl MeadowState {
             + wx.ash * 0.007
             + wx.cloud * 0.0012;
 
-        let target_view_d = if quality_hi { 228.0 } else { 108.0 };
+        let target_view_d = if quality_hi { 228.0 } else { 74.0 };
         rt.view_d += (target_view_d - rt.view_d) * (dt * 0.6).min(1.0);
         let max_d = rt.view_d;
         let mist = tod.mist + wx.fog * 0.3 + wx.mist * 0.9;
@@ -1901,11 +1901,11 @@ impl MeadowState {
             [0.0, -1.0, 0.0, rt.wx.bolt_seed]
         };
 
-        // Grass rings & flowers (verbatim app.js)
+        // Grass rings & flowers (verbatim app.js on T1-T3; 2-ring O(1) cards on T0)
         let cam_mod = [rt.cam.x, wmod(rt.cam.z)];
         let horiz = cam_f[0].hypot(cam_f[2]).max(1e-4);
         let fw = [cam_f[0] / horiz, cam_f[2] / horiz];
-        let g_r = if quality_hi { 72.0 } else { 32.0 };
+        let g_r = if quality_hi { 72.0 } else { 26.0 };
         let ahead = |d: f32| -> [f32; 2] { [cam_mod[0] + fw[0] * d, cam_mod[1] + fw[1] * d] };
         rt.grass_den.s += (rt.grass_den.k - rt.grass_den.s) * (dt * 0.5).min(1.0);
         let gk = rt.grass_den.s;
@@ -1914,54 +1914,80 @@ impl MeadowState {
         let far_d = (gk * gk).clamp(0.35, 1.1);
         let per =
             |b: f32, d: f32, cap: f32| -> f32 { (b * d.min(1.15) - 0.01).ceil().clamp(2.0, cap) };
-        let r0_max = if quality_hi { 14.0 } else { 6.5 };
-        let r1_min = if quality_hi { 11.0 } else { 5.5 };
-        let r1_max = if quality_hi { 42.0 } else { 18.0 };
-        let grass_rings: [[f32; 8]; 3] = [
-            {
-                let c = ahead(if quality_hi { 10.0 } else { 5.0 });
-                [
-                    c[0],
-                    c[1],
-                    -1.0,
-                    r0_max,
-                    if quality_hi { 4.0 } else { 2.0 },
-                    per(
-                        if quality_hi { 16.0 } else { 6.0 },
+        let grass_rings: [[f32; 8]; 3] = if quality_hi {
+            [
+                {
+                    let c = ahead(10.0);
+                    [
+                        c[0],
+                        c[1],
+                        -1.0,
+                        14.0,
+                        4.0,
+                        per(16.0, near_d, 16.0),
                         near_d,
-                        if quality_hi { 16.0 } else { 6.0 },
-                    ),
-                    near_d,
-                    0.0,
-                ]
-            },
-            {
-                let c = ahead(if quality_hi { 30.0 } else { 14.0 });
-                [
-                    c[0],
-                    c[1],
-                    r1_min,
-                    r1_max,
-                    if quality_hi { 5.0 } else { 3.0 },
-                    per(if quality_hi { 8.0 } else { 4.0 }, mid_d, 10.0),
-                    mid_d,
-                    ((1.0 - gk) * 1.4).clamp(0.0, 0.6),
-                ]
-            },
-            {
-                let c = ahead(if quality_hi { 48.0 } else { 24.0 });
-                [
-                    c[0],
-                    c[1],
-                    r1_max,
-                    g_r + 1.0,
-                    if quality_hi { 8.0 } else { 4.0 },
-                    per(if quality_hi { 10.0 } else { 3.0 }, far_d, 10.0),
-                    far_d,
-                    ((1.0 - gk) * 1.8).clamp(0.0, 0.7),
-                ]
-            },
-        ];
+                        0.0,
+                    ]
+                },
+                {
+                    let c = ahead(30.0);
+                    [
+                        c[0],
+                        c[1],
+                        11.0,
+                        42.0,
+                        5.0,
+                        per(8.0, mid_d, 10.0),
+                        mid_d,
+                        ((1.0 - gk) * 1.4).clamp(0.0, 0.6),
+                    ]
+                },
+                {
+                    let c = ahead(48.0);
+                    [
+                        c[0],
+                        c[1],
+                        42.0,
+                        g_r + 1.0,
+                        8.0,
+                        per(10.0, far_d, 10.0),
+                        far_d,
+                        ((1.0 - gk) * 1.8).clamp(0.0, 0.7),
+                    ]
+                },
+            ]
+        } else {
+            // T0: skip BladeNear ring 0; cover 0..26m with 2 O(1) 20-blade card rings
+            [
+                [cam_mod[0], cam_mod[1], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                {
+                    let c = ahead(7.0);
+                    [
+                        c[0],
+                        c[1],
+                        -1.0,
+                        12.0,
+                        2.5,
+                        per(2.0, mid_d, 2.0),
+                        mid_d,
+                        ((1.0 - gk) * 1.4).clamp(0.0, 0.6),
+                    ]
+                },
+                {
+                    let c = ahead(18.0);
+                    [
+                        c[0],
+                        c[1],
+                        11.0,
+                        g_r + 1.0,
+                        3.5,
+                        per(2.0, far_d, 2.0),
+                        far_d,
+                        ((1.0 - gk) * 1.8).clamp(0.0, 0.7),
+                    ]
+                },
+            ]
+        };
         let fl_c = ahead(if quality_hi { 24.0 } else { 10.0 });
         let fl_near_c = ahead(5.0);
         let fl_r = if quality_hi { 30.0 } else { 12.0 };

@@ -1,3 +1,6 @@
+#ifndef MEADOW_T0
+#define MEADOW_T0 0
+#endif
 in vec2 vUV;
 uniform vec3 uZen;
 uniform vec3 uHor;
@@ -15,6 +18,49 @@ uniform vec4 uBow;
 uniform vec4 uSkyWx;
 uniform vec4 uSkyWx2;
 out vec4 oCol;
+#if MEADOW_T0
+void main(){
+  vec2 ndc = vUV * 2.0 - 1.0;
+  vec3 d = normalize(uCamF + uCamR * ndc.x * uTanFov.x + uCamU * ndc.y * uTanFov.y);
+  float el = d.y;
+  float e = 0.0;
+  vec3 c = mix(uHor, uZen, pow(max(clamp(el, 0.0, 1.0), 1e-6), 0.55));
+  if (el < 0.0) c = mix(uHor, uHor * 0.55, clamp(-el * 4.0, 0.0, 1.0));
+  float sd = dot(d, uSunPos);
+  float sdp = max(sd, 0.0);
+  float sdp2 = sdp * sdp;
+  float sdp4 = sdp2 * sdp2;
+  float sdp16 = sdp4 * sdp4 * sdp4 * sdp4;
+  c += uSunCol * (sdp16 * sdp4 * 0.5 + sdp4 * 0.15) * uSky2.x;
+  float cloud = uSky2.w;
+  if (uSky2.z > 0.01 && el > 0.0){
+    vec3 q = floor(d * 170.0);
+    float hs = hf(uint(int(q.x) + 4096) * 73856093u ^ uint(int(q.y) + 4096) * 19349663u ^ uint(int(q.z) + 4096) * 83492791u);
+    if (hs > 0.9965){
+      float sv = uSky2.z * (1.0 - cloud) * smoothstep(0.0, 0.15, el);
+      c += vec3(0.85, 0.9, 1.0) * sv;
+    }
+  }
+  if (sd > 0.9992 && uSky2.x > 0.01){
+    vec3 sc = uSunCol * 1.6 + vec3(0.3);
+    c = mix(c, sc, uSky2.x * (1.0 - cloud * 0.85));
+  }
+  float md = dot(d, uMoonPos);
+  if (md > 0.9990 && uSky2.y > 0.01){
+    c = mix(c, vec3(0.9, 0.92, 0.85), uSky2.y * (1.0 - cloud * 0.8));
+  }
+  if (el > 0.0){
+    vec2 uv = d.xz / (el + 0.16) * 0.55 + uSkyWx.xy;
+    float nn = sn(uv * 5.0) * 0.65 + sn(uv * 11.0 + 13.0) * 0.35;
+    float a = 0.68 - cloud * 0.42;
+    float t = smoothstep(a, a + 0.28, nn);
+    float hz = smoothstep(0.0, 0.14, el);
+    vec3 cc = uCloudCol * mix(0.82, 1.08, smoothstep(0.2, 0.85, t));
+    c = mix(c, cc, t * 0.88 * hz);
+  }
+  oCol = outc(c, e);
+}
+#else
 float cfield(vec2 uv, float cloud, float lo){
   vec2 w = vec2(sn(uv * 3.0 + 31.0), sn(uv * 3.0 + 57.0)) - 0.5;
   uv += w * 0.06;
@@ -264,3 +310,4 @@ void main(){
   }
   oCol = outc(c, e);
 }
+#endif
