@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// Expected failures caused by a request or a missing catalog object.
@@ -16,4 +18,19 @@ pub enum ExpectedError {
 #[error("the library database was written by a newer version of Rune ({})", .migrations.join(", "))]
 pub struct NewerLibraryDatabase {
     pub migrations: Vec<String>,
+}
+
+/// A redirected catalog database exists on disk, but the local registry has no
+/// recorded authority for it (for example, an orphaned `.redirect` marker).
+#[derive(Debug, Error)]
+#[error("Redirected catalog at {} has no recorded authority", .path.display())]
+pub struct OrphanedRedirectCatalog {
+    pub path: PathBuf,
+}
+
+/// Applying SQLite schema migrations to a library database failed.
+#[derive(Debug, Error)]
+#[error("Database migration failed: {detail}")]
+pub struct DatabaseMigrationFailed {
+    pub detail: String,
 }

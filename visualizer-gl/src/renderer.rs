@@ -1,0 +1,2769 @@
+//! Multi-pass OpenGL / OpenGL ES 3.0 renderer for Rune visualizer scenes.
+//!
+//! Runs directly on Flutter's current GL context (`FlTextureGL::populate`),
+//! preserving and restoring all touched GL state via an RAII guard so Skia's
+//! command state is never corrupted.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use glow::{
+    Buffer, Framebuffer, HasContext, NativeBuffer, NativeFramebuffer, NativeProgram, NativeSampler,
+    NativeTexture, NativeVertexArray, PixelUnpackData, Program, Sampler, Texture, VertexArray,
+};
+use log::{debug, info, warn};
+use visualizer::{DeviceTier, FrameSnapshot, TransitionUniforms};
+
+use crate::cache::{ProgramBinaryState, ProgramCache};
+use crate::covers::CoverAtlasGpu;
+use crate::fbo::{
+    FboPool, TextureFormat, TextureSampling, invalidate_color_attachments,
+    supports_invalidate_framebuffer,
+};
+use crate::glsl::{
+    DirShaderProvider, FallbackShaderProvider, GlslDialect, MemoryShaderProvider, ShaderWatch,
+    fullscreen_vertex_shader, preprocess_fragment_shader_with_deps,
+};
+use crate::scenes;
+pub use crate::scenes::ActiveScene;
+use crate::state::{
+    PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot_into,
+};
+
+const SAVED_TEXTURE_UNITS: usize = 9;
+const HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(500);
+
+const VALIDATION_FRAG_SRC: &str = r#"#version 460 core
+#include <flutter/runtime_effect.glsl>
+
+layout(location = 0) out vec4 fragColor;
+
+uniform vec2 uSize;
+uniform vec4 uTimeInfo;
+uniform vec4 uAudio;
+uniform vec4 uBeat;
+uniform vec4 uAccent;
+
+void main() {
+  vec2 uv = FlutterFragCoord().xy / max(uSize, vec2(1.0));
+  vec2 p = (uv - 0.5) * vec2(uSize.x / max(uSize.y, 1.0), 1.0);
+  float r = length(p);
+  float t = uTimeInfo.x;
+  float energy = clamp(uAudio.x, 0.0, 2.0);
+  float bass = clamp(uAudio.y, 0.0, 2.0);
+  float beat = clamp(uBeat.x, 0.0, 1.0);
+
+  vec3 accent = (uAccent.w > 0.5) ? uAccent.rgb : vec3(0.28, 0.62, 0.96);
+  vec3 bg = mix(vec3(0.04, 0.05, 0.09), accent * 0.25, clamp(uv.y, 0.0, 1.0));
+
+  float rings = 0.5 + 0.5 * sin(r * (22.0 + bass * 8.0) - t * 3.5);
+  float pulse = exp(-abs(r - (0.22 + 0.14 * beat)) * 18.0);
+  vec3 col = bg + accent * (rings * (0.18 + 0.32 * energy) + pulse * (0.55 + 0.45 * beat));
+  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+"#;
+
+/// RAII guard that captures and restores all GL state touched by a render pass
+/// so Flutter/Skia's active GL context state remains completely undisturbed.
+struct GlStateGuard<'a> {
+    gl: &'a glow::Context,
+    draw_fbo: Option<Framebuffer>,
+    read_fbo: Option<Framebuffer>,
+    viewport: [i32; 4],
+    program: Option<Program>,
+    vao: Option<VertexArray>,
+    active_texture: u32,
+    bound_textures: [Option<Texture>; SAVED_TEXTURE_UNITS],
+    bound_samplers: [Option<Sampler>; SAVED_TEXTURE_UNITS],
+    array_buffer: Option<Buffer>,
+    element_array_buffer: Option<Buffer>,
+    uniform_buffer: Option<Buffer>,
+    pixel_unpack_buffer: Option<Buffer>,
+    unpack_alignment: i32,
+    unpack_row_length: i32,
+    unpack_skip_pixels: i32,
+    unpack_skip_rows: i32,
+    color_writemask: [bool; 4],
+    depth_writemask: bool,
+    depth_func: u32,
+    cull_face_mode: u32,
+    front_face: u32,
+    blend: bool,
+    scissor: bool,
+    depth_test: bool,
+    cull_face: bool,
+    stencil_test: bool,
+    framebuffer_srgb: Option<bool>,
+}
+
+impl<'a> GlStateGuard<'a> {
+    unsafe fn capture(gl: &'a glow::Context, is_core_gl: bool) -> Self {
+        let draw_fbo_id = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) } as u32;
+        let draw_fbo = NonZeroU32::new(draw_fbo_id).map(NativeFramebuffer);
+
+        let read_fbo_id = unsafe { gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) } as u32;
+        let read_fbo = NonZeroU32::new(read_fbo_id).map(NativeFramebuffer);
+
+        let mut viewport = [0_i32; 4];
+        unsafe { gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport) };
+
+        let prog_id = unsafe { gl.get_parameter_i32(glow::CURRENT_PROGRAM) } as u32;
+        let program = NonZeroU32::new(prog_id).map(NativeProgram);
+
+        let vao_id = unsafe { gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING) } as u32;
+        let vao = NonZeroU32::new(vao_id).map(NativeVertexArray);
+
+        let active_texture = unsafe { gl.get_parameter_i32(glow::ACTIVE_TEXTURE) } as u32;
+
+        let mut bound_textures = [None; SAVED_TEXTURE_UNITS];
+        let mut bound_samplers = [None; SAVED_TEXTURE_UNITS];
+        for unit in 0..SAVED_TEXTURE_UNITS {
+            unsafe { gl.active_texture(glow::TEXTURE0 + unit as u32) };
+            let tex_id = unsafe { gl.get_parameter_i32(glow::TEXTURE_BINDING_2D) } as u32;
+            bound_textures[unit] = NonZeroU32::new(tex_id).map(NativeTexture);
+
+            let sampler_id = unsafe { gl.get_parameter_i32(glow::SAMPLER_BINDING) } as u32;
+            bound_samplers[unit] = NonZeroU32::new(sampler_id).map(NativeSampler);
+
+            // Clear any Skia sampler object so texture-local filters (such as
+            // GL_NEAREST on RGBA32F uState) are never overridden.
+            unsafe { gl.bind_sampler(unit as u32, None) };
+        }
+        // Keep GL_TEXTURE0 active so untargeted texture uploads can never
+        // clobber an unsaved texture unit >= GL_TEXTURE8 (`Drop` restores
+        // `self.active_texture`).
+        unsafe { gl.active_texture(glow::TEXTURE0) };
+
+        let ab_id = unsafe { gl.get_parameter_i32(glow::ARRAY_BUFFER_BINDING) } as u32;
+        let array_buffer = NonZeroU32::new(ab_id).map(NativeBuffer);
+
+        let eab_id = unsafe { gl.get_parameter_i32(glow::ELEMENT_ARRAY_BUFFER_BINDING) } as u32;
+        let element_array_buffer = NonZeroU32::new(eab_id).map(NativeBuffer);
+
+        let ubo_id = unsafe { gl.get_parameter_i32(glow::UNIFORM_BUFFER_BINDING) } as u32;
+        let uniform_buffer = NonZeroU32::new(ubo_id).map(NativeBuffer);
+
+        let pbo_id = unsafe { gl.get_parameter_i32(glow::PIXEL_UNPACK_BUFFER_BINDING) } as u32;
+        let pixel_unpack_buffer = NonZeroU32::new(pbo_id).map(NativeBuffer);
+
+        let unpack_alignment = unsafe { gl.get_parameter_i32(glow::UNPACK_ALIGNMENT) };
+        let unpack_row_length = unsafe { gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH) };
+        let unpack_skip_pixels = unsafe { gl.get_parameter_i32(glow::UNPACK_SKIP_PIXELS) };
+        let unpack_skip_rows = unsafe { gl.get_parameter_i32(glow::UNPACK_SKIP_ROWS) };
+
+        let mut raw_mask = [1_i32; 4];
+        unsafe { gl.get_parameter_i32_slice(glow::COLOR_WRITEMASK, &mut raw_mask) };
+        let color_writemask = [
+            raw_mask[0] != 0,
+            raw_mask[1] != 0,
+            raw_mask[2] != 0,
+            raw_mask[3] != 0,
+        ];
+
+        let depth_writemask = unsafe { gl.get_parameter_i32(glow::DEPTH_WRITEMASK) } != 0;
+        let depth_func = unsafe { gl.get_parameter_i32(glow::DEPTH_FUNC) } as u32;
+        let cull_face_mode = unsafe { gl.get_parameter_i32(glow::CULL_FACE_MODE) } as u32;
+        let front_face = unsafe { gl.get_parameter_i32(glow::FRONT_FACE) } as u32;
+
+        let blend = unsafe { gl.is_enabled(glow::BLEND) };
+        let scissor = unsafe { gl.is_enabled(glow::SCISSOR_TEST) };
+        let depth_test = unsafe { gl.is_enabled(glow::DEPTH_TEST) };
+        let cull_face = unsafe { gl.is_enabled(glow::CULL_FACE) };
+        let stencil_test = unsafe { gl.is_enabled(glow::STENCIL_TEST) };
+        let framebuffer_srgb = is_core_gl.then(|| unsafe { gl.is_enabled(glow::FRAMEBUFFER_SRGB) });
+
+        // Ensure clean fullscreen pass & pixel upload state.
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::UNIFORM_BUFFER, None);
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
+            gl.color_mask(true, true, true, true);
+            gl.depth_mask(true);
+            gl.depth_func(glow::LESS);
+            gl.cull_face(glow::BACK);
+            gl.front_face(glow::CCW);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::STENCIL_TEST);
+            if is_core_gl {
+                gl.disable(glow::FRAMEBUFFER_SRGB);
+            }
+        }
+
+        Self {
+            gl,
+            draw_fbo,
+            read_fbo,
+            viewport,
+            program,
+            vao,
+            active_texture,
+            bound_textures,
+            bound_samplers,
+            array_buffer,
+            element_array_buffer,
+            uniform_buffer,
+            pixel_unpack_buffer,
+            unpack_alignment,
+            unpack_row_length,
+            unpack_skip_pixels,
+            unpack_skip_rows,
+            color_writemask,
+            depth_writemask,
+            depth_func,
+            cull_face_mode,
+            front_face,
+            blend,
+            scissor,
+            depth_test,
+            cull_face,
+            stencil_test,
+            framebuffer_srgb,
+        }
+    }
+}
+
+impl Drop for GlStateGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            for unit in 0..SAVED_TEXTURE_UNITS {
+                self.gl.active_texture(glow::TEXTURE0 + unit as u32);
+                self.gl
+                    .bind_texture(glow::TEXTURE_2D, self.bound_textures[unit]);
+                self.gl.bind_sampler(unit as u32, self.bound_samplers[unit]);
+            }
+            self.gl.active_texture(self.active_texture);
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, self.array_buffer);
+            self.gl
+                .bind_buffer(glow::UNIFORM_BUFFER, self.uniform_buffer);
+            self.gl
+                .bind_buffer(glow::PIXEL_UNPACK_BUFFER, self.pixel_unpack_buffer);
+            self.gl
+                .pixel_store_i32(glow::UNPACK_ALIGNMENT, self.unpack_alignment);
+            self.gl
+                .pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.unpack_row_length);
+            self.gl
+                .pixel_store_i32(glow::UNPACK_SKIP_PIXELS, self.unpack_skip_pixels);
+            self.gl
+                .pixel_store_i32(glow::UNPACK_SKIP_ROWS, self.unpack_skip_rows);
+            self.gl.color_mask(
+                self.color_writemask[0],
+                self.color_writemask[1],
+                self.color_writemask[2],
+                self.color_writemask[3],
+            );
+            self.gl.depth_mask(self.depth_writemask);
+            self.gl.depth_func(self.depth_func);
+            self.gl.cull_face(self.cull_face_mode);
+            self.gl.front_face(self.front_face);
+            self.gl.bind_vertex_array(self.vao);
+            self.gl
+                .bind_buffer(glow::ELEMENT_ARRAY_BUFFER, self.element_array_buffer);
+            self.gl.use_program(self.program);
+            self.gl
+                .bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.draw_fbo);
+            self.gl
+                .bind_framebuffer(glow::READ_FRAMEBUFFER, self.read_fbo);
+            self.gl.viewport(
+                self.viewport[0],
+                self.viewport[1],
+                self.viewport[2],
+                self.viewport[3],
+            );
+            set_cap(self.gl, glow::BLEND, self.blend);
+            set_cap(self.gl, glow::SCISSOR_TEST, self.scissor);
+            set_cap(self.gl, glow::DEPTH_TEST, self.depth_test);
+            set_cap(self.gl, glow::CULL_FACE, self.cull_face);
+            set_cap(self.gl, glow::STENCIL_TEST, self.stencil_test);
+            if let Some(srgb) = self.framebuffer_srgb {
+                set_cap(self.gl, glow::FRAMEBUFFER_SRGB, srgb);
+            }
+        }
+    }
+}
+
+unsafe fn set_cap(gl: &glow::Context, cap: u32, enabled: bool) {
+    if enabled {
+        unsafe { gl.enable(cap) };
+    } else {
+        unsafe { gl.disable(cap) };
+    }
+}
+
+struct StateTexture {
+    texture: Texture,
+    height: u32,
+    last_uploaded_rows: u32,
+    last_generation: u64,
+}
+
+impl StateTexture {
+    unsafe fn create(gl: &glow::Context) -> Result<Self> {
+        let texture = unsafe { gl.create_texture() }
+            .map_err(|e| anyhow::anyhow!("glCreateTexture (uState) failed: {e}"))?;
+        let initial_height = 32_u32;
+        let init_bytes = vec![0_u8; STATE_TEXTURE_WIDTH * initial_height as usize * 16];
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA32F as i32,
+                STATE_TEXTURE_WIDTH as i32,
+                initial_height as i32,
+                0,
+                glow::RGBA,
+                glow::FLOAT,
+                PixelUnpackData::Slice(Some(&init_bytes)),
+            );
+        }
+        Ok(Self {
+            texture,
+            height: initial_height,
+            last_uploaded_rows: 0,
+            last_generation: 0,
+        })
+    }
+
+    unsafe fn upload_if_changed(
+        &mut self,
+        gl: &glow::Context,
+        generation: u64,
+        packed: &PackedFrameData,
+    ) {
+        let height = packed.state_height as u32;
+        let used_rows = packed.used_rows as u32;
+        if generation != 0 && generation == self.last_generation && height == self.height {
+            return;
+        }
+        let clamped_used_rows = used_rows.clamp(1, height);
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            if height != self.height {
+                let bytes = packed.state_bytes_for_rows(height as usize);
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA32F as i32,
+                    STATE_TEXTURE_WIDTH as i32,
+                    height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::FLOAT,
+                    PixelUnpackData::Slice(Some(bytes)),
+                );
+                self.height = height;
+                self.last_uploaded_rows = clamped_used_rows;
+            } else {
+                // Upload only the populated rows (and any previously populated
+                // rows that shrank so stale state texels are overwritten with zero).
+                let upload_rows = clamped_used_rows.max(self.last_uploaded_rows).min(height);
+                let bytes = packed.state_bytes_for_rows(upload_rows as usize);
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    STATE_TEXTURE_WIDTH as i32,
+                    upload_rows as i32,
+                    glow::RGBA,
+                    glow::FLOAT,
+                    PixelUnpackData::Slice(Some(bytes)),
+                );
+                self.last_uploaded_rows = clamped_used_rows;
+            }
+        }
+        self.last_generation = generation;
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        unsafe { gl.delete_texture(self.texture) };
+    }
+}
+
+/// Compact O(1) index into `GlResources::programs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProgramId(usize);
+
+/// Pre-cached uniform locations for the standard scene uniforms so
+/// `bind_scene_uniforms` does zero hash lookups or linear scans per frame.
+#[derive(Clone, Copy, Debug)]
+struct CommonUniforms {
+    flip_y_height: Option<glow::UniformLocation>,
+    size: Option<glow::UniformLocation>,
+    time_info: Option<glow::UniformLocation>,
+    audio: Option<glow::UniformLocation>,
+    beat: Option<glow::UniformLocation>,
+    tier_info: Option<glow::UniformLocation>,
+    accent: Option<glow::UniformLocation>,
+    frame: Option<glow::UniformLocation>,
+    head: Option<glow::UniformLocation>,
+}
+
+impl CommonUniforms {
+    unsafe fn query(gl: &glow::Context, program: Program) -> Self {
+        unsafe {
+            Self {
+                flip_y_height: gl.get_uniform_location(program, "uFlipYHeight"),
+                size: gl.get_uniform_location(program, "uSize"),
+                time_info: gl.get_uniform_location(program, "uTimeInfo"),
+                audio: gl.get_uniform_location(program, "uAudio"),
+                beat: gl.get_uniform_location(program, "uBeat"),
+                tier_info: gl.get_uniform_location(program, "uTierInfo"),
+                accent: gl.get_uniform_location(program, "uAccent"),
+                frame: gl.get_uniform_location(program, "uFrame"),
+                head: gl.get_uniform_location(program, "uHead"),
+            }
+        }
+    }
+}
+
+struct LoadedProgram {
+    key: String,
+    program: Program,
+    watch: Option<ShaderWatch>,
+    common_uniforms: CommonUniforms,
+    uniform_locations: RefCell<HashMap<&'static str, Option<glow::UniformLocation>>>,
+    sampler_units: RefCell<Vec<(&'static str, i32)>>,
+    binary_state: RefCell<ProgramBinaryState>,
+}
+
+struct GlResources {
+    dialect: GlslDialect,
+    supports_invalidate: bool,
+    cache: ProgramCache,
+    empty_vao: VertexArray,
+    fallback_tex: Texture,
+    transparent_fallback_tex: Texture,
+    state_tex: StateTexture,
+    covers: CoverAtlasGpu,
+    fbo_pool: FboPool,
+    programs: Vec<LoadedProgram>,
+    program_indices: HashMap<String, ProgramId>,
+    active_program: Cell<Option<ProgramId>>,
+    active_viewport: Cell<Option<(i32, i32)>>,
+    vao_bound: Cell<bool>,
+    assets: HashMap<String, Texture>,
+    meadow: Option<scenes::meadow::MeadowScene>,
+}
+
+impl GlResources {
+    fn reset_frame_state(&self) {
+        self.active_program.set(None);
+        self.active_viewport.set(None);
+        self.vao_bound.set(false);
+    }
+}
+
+/// Shared GL handles exposed to scene modules for pass binding.
+#[derive(Clone, Copy)]
+pub(crate) struct GlHandles {
+    pub vao: VertexArray,
+    pub state_tex: Texture,
+    pub fallback_tex: Texture,
+    pub covers_atlas_tex: Texture,
+    pub playing_cover_tex: Texture,
+    pub has_playing_cover: bool,
+}
+
+/// Safe wrapper for per-pass OpenGL draw, uniform, and texture binding calls.
+///
+/// Can only be constructed inside `renderer.rs` while a valid GL context is
+/// current on the calling thread and `GlStateGuard` is active.
+#[derive(Clone, Copy)]
+pub(crate) struct GlOps<'a> {
+    gl: &'a glow::Context,
+    supports_invalidate: bool,
+    cache: &'a ProgramCache,
+    programs: &'a [LoadedProgram],
+    active_program: &'a Cell<Option<ProgramId>>,
+    active_viewport: &'a Cell<Option<(i32, i32)>>,
+    vao_bound: &'a Cell<bool>,
+}
+
+impl<'a> GlOps<'a> {
+    /// # Safety
+    /// Caller must guarantee that `gl` is bound to a valid, current OpenGL /
+    /// OpenGL ES context on the calling thread and that `GlStateGuard` is held
+    /// for the lifetime `'a`.
+    unsafe fn new(gl: &'a glow::Context, res: &'a GlResources) -> Self {
+        Self {
+            gl,
+            supports_invalidate: res.supports_invalidate,
+            cache: &res.cache,
+            programs: &res.programs,
+            active_program: &res.active_program,
+            active_viewport: &res.active_viewport,
+            vao_bound: &res.vao_bound,
+        }
+    }
+
+    fn uniform_location(
+        &self,
+        program_id: ProgramId,
+        name: &'static str,
+    ) -> Option<glow::UniformLocation> {
+        let loaded = &self.programs[program_id.0];
+        match name {
+            "uFlipYHeight" => return loaded.common_uniforms.flip_y_height,
+            "uSize" => return loaded.common_uniforms.size,
+            "uTimeInfo" => return loaded.common_uniforms.time_info,
+            "uAudio" => return loaded.common_uniforms.audio,
+            "uBeat" => return loaded.common_uniforms.beat,
+            "uTierInfo" => return loaded.common_uniforms.tier_info,
+            "uAccent" => return loaded.common_uniforms.accent,
+            "uFrame" => return loaded.common_uniforms.frame,
+            "uHead" => return loaded.common_uniforms.head,
+            _ => {}
+        }
+        let mut cache = loaded.uniform_locations.borrow_mut();
+        *cache
+            .entry(name)
+            .or_insert_with(|| unsafe { self.gl.get_uniform_location(loaded.program, name) })
+    }
+
+    pub(crate) fn bind_framebuffer(&self, fbo: Option<Framebuffer>) {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { self.gl.bind_framebuffer(glow::FRAMEBUFFER, fbo) };
+    }
+
+    /// Invalidate `attachment_count` color attachments on the currently bound
+    /// transient FBO when supported (GLES 3.0+ / GL 4.3+).
+    pub(crate) fn invalidate_current_fbo(&self, attachment_count: usize) {
+        if !self.supports_invalidate {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { invalidate_color_attachments(self.gl, attachment_count) };
+    }
+
+    /// Bind and invalidate `attachment_count` color attachments on a transient
+    /// FBO after its final consumer pass finishes reading it (no-op when
+    /// unsupported so we avoid redundant FBO binds on macOS GL 4.1 Core).
+    pub(crate) fn invalidate_fbo(&self, fbo: Framebuffer, attachment_count: usize) {
+        if !self.supports_invalidate {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            invalidate_color_attachments(self.gl, attachment_count);
+        }
+    }
+
+    pub(crate) fn viewport(&self, width: u32, height: u32) {
+        let dims = (width as i32, height as i32);
+        if self.active_viewport.get() == Some(dims) {
+            return;
+        }
+        self.active_viewport.set(Some(dims));
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { self.gl.viewport(0, 0, dims.0, dims.1) };
+    }
+
+    pub(crate) fn use_program(&self, program_id: ProgramId) {
+        if self.active_program.get() == Some(program_id) {
+            return;
+        }
+        self.active_program.set(Some(program_id));
+        let program = self.programs[program_id.0].program;
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { self.gl.use_program(Some(program)) };
+    }
+
+    /// Bind the 9 standard scene uniforms directly from pre-cached locations
+    /// with zero hash lookups or string comparisons.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_common_scene_uniforms(
+        &self,
+        program_id: ProgramId,
+        snapshot: &FrameSnapshot,
+        packed: &PackedFrameData,
+        pass_w: u32,
+        pass_h: u32,
+        profile: TierRenderProfile,
+        state_height: u32,
+    ) {
+        let cu = self.programs[program_id.0].common_uniforms;
+        let seed_norm = f32::from((snapshot.seed & 0xFFFF) as u16) / 65535.0;
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            if let Some(loc) = cu.flip_y_height {
+                self.gl.uniform_1_f32(Some(&loc), 0.0);
+            }
+            if let Some(loc) = cu.size {
+                self.gl
+                    .uniform_2_f32(Some(&loc), pass_w as f32, pass_h as f32);
+            }
+            if let Some(loc) = cu.time_info {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    snapshot.time,
+                    snapshot.dt,
+                    snapshot.song_time,
+                    seed_norm,
+                );
+            }
+            if let Some(loc) = cu.audio {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    snapshot.music.energy,
+                    snapshot.music.bass,
+                    snapshot.music.mids,
+                    snapshot.music.treble,
+                );
+            }
+            if let Some(loc) = cu.beat {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    snapshot.music.pulse,
+                    snapshot.music.beat,
+                    snapshot.music.tempo,
+                    snapshot.music.hit,
+                );
+            }
+            if let Some(loc) = cu.tier_info {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    profile.tier_number,
+                    profile.max_raymarch_steps,
+                    profile.render_scale,
+                    state_height as f32,
+                );
+            }
+            if let Some(loc) = cu.accent {
+                self.gl.uniform_4_f32(
+                    Some(&loc),
+                    snapshot.accent[0],
+                    snapshot.accent[1],
+                    snapshot.accent[2],
+                    if snapshot.has_accent { 1.0 } else { 0.0 },
+                );
+            }
+            if let Some(loc) = cu.frame {
+                self.gl.uniform_4_f32_slice(Some(&loc), &packed.u_frame);
+            }
+            if let Some(loc) = cu.head {
+                self.gl.uniform_4_f32_slice(Some(&loc), &packed.u_head);
+            }
+        }
+    }
+
+    pub(crate) fn set_uniform_1f(&self, program_id: ProgramId, name: &'static str, v0: f32) {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            if let Some(loc) = self.uniform_location(program_id, name) {
+                self.gl.uniform_1_f32(Some(&loc), v0);
+            }
+        }
+    }
+
+    pub(crate) fn set_uniform_2f(
+        &self,
+        program_id: ProgramId,
+        name: &'static str,
+        v0: f32,
+        v1: f32,
+    ) {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            if let Some(loc) = self.uniform_location(program_id, name) {
+                self.gl.uniform_2_f32(Some(&loc), v0, v1);
+            }
+        }
+    }
+
+    pub(crate) fn set_uniform_4f(
+        &self,
+        program_id: ProgramId,
+        name: &'static str,
+        v0: f32,
+        v1: f32,
+        v2: f32,
+        v3: f32,
+    ) {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            if let Some(loc) = self.uniform_location(program_id, name) {
+                self.gl.uniform_4_f32(Some(&loc), v0, v1, v2, v3);
+            }
+        }
+    }
+
+    pub(crate) fn bind_sampler_2d(
+        &self,
+        program_id: ProgramId,
+        name: &'static str,
+        unit: u32,
+        texture: Texture,
+    ) {
+        debug_assert!(
+            (unit as usize) < SAVED_TEXTURE_UNITS,
+            "texture unit {unit} exceeds SAVED_TEXTURE_UNITS ({SAVED_TEXTURE_UNITS})"
+        );
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE0 + unit);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        }
+
+        let unit_i32 = unit as i32;
+        let loaded = &self.programs[program_id.0];
+        {
+            let mut bound = loaded.sampler_units.borrow_mut();
+            if let Some((_, prev_unit)) = bound.iter_mut().find(|(k, _)| *k == name) {
+                if *prev_unit == unit_i32 {
+                    return;
+                }
+                *prev_unit = unit_i32;
+            } else {
+                bound.push((name, unit_i32));
+            }
+        }
+
+        if let Some(loc) = self.uniform_location(program_id, name) {
+            // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+            unsafe { self.gl.uniform_1_i32(Some(&loc), unit_i32) };
+        }
+    }
+
+    pub(crate) fn draw_fullscreen_triangle(&self, vao: VertexArray) {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            if !self.vao_bound.get() {
+                self.gl.bind_vertex_array(Some(vao));
+                self.vao_bound.set(true);
+            }
+            self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        }
+        if let Some(program_id) = self.active_program.get() {
+            self.maybe_refresh_program_binary(program_id);
+        }
+    }
+
+    fn maybe_refresh_program_binary(&self, program_id: ProgramId) {
+        if !self.cache.is_enabled() {
+            return;
+        }
+        let loaded = &self.programs[program_id.0];
+        let mut state = loaded.binary_state.borrow_mut();
+        if state.is_post_draw_checked() {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            self.cache
+                .refresh_program_binary_after_draw(self.gl, loaded.program, &mut state);
+        }
+    }
+}
+
+/// Safe per-frame scene execution context constructed only while a valid GL
+/// context is current, `GlStateGuard` is active, and `GlResources` are
+/// initialized.
+pub(crate) struct ScenePassContext<'a> {
+    renderer: &'a mut GlVisualizerRenderer,
+    gl: &'a glow::Context,
+}
+
+impl<'a> ScenePassContext<'a> {
+    /// # Safety
+    /// Caller must guarantee that `gl` is bound to a valid, current OpenGL /
+    /// OpenGL ES context, `GlStateGuard` is held, and `renderer.gl_res` is
+    /// initialized for the lifetime `'a`.
+    unsafe fn new(renderer: &'a mut GlVisualizerRenderer, gl: &'a glow::Context) -> Self {
+        Self { renderer, gl }
+    }
+
+    pub(crate) fn ops(&self) -> GlOps<'_> {
+        let res = self.renderer.gl_res.as_ref().expect("gl_res");
+        // SAFETY: Inherits active GL context & `GlStateGuard` invariant from `ScenePassContext`.
+        unsafe { GlOps::new(self.gl, res) }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gl(&self) -> &glow::Context {
+        self.gl
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn dialect(&self) -> GlslDialect {
+        self.renderer.gl_res.as_ref().expect("gl_res").dialect
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn tier_profile(&self) -> TierRenderProfile {
+        if let Some(tier) = self.renderer.tier_override {
+            return TierRenderProfile::from_tier(tier);
+        }
+        if let Some(snapshot) = self.renderer.current_snapshot.as_ref() {
+            return TierRenderProfile::from_tier(snapshot.tier);
+        }
+        let tier = latest_snapshot()
+            .map(|p| p.snapshot.tier)
+            .unwrap_or(DeviceTier::T2);
+        TierRenderProfile::from_tier(tier)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn snapshot(&self) -> Option<&Arc<FrameSnapshot>> {
+        self.renderer.current_snapshot.as_ref()
+    }
+
+    pub(crate) fn prepare_scene_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        scene_display_name: &str,
+    ) -> SceneFramePrep {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .prepare_scene_frame(self.gl, width, height, scene_display_name)
+        }
+    }
+
+    pub(crate) fn packed_frame(&self) -> &PackedFrameData {
+        self.renderer.packed_frame()
+    }
+
+    pub(crate) fn gl_handles(&self) -> GlHandles {
+        self.renderer.gl_handles()
+    }
+
+    pub(crate) fn get_or_compile_program(&mut self, key: &str) -> Result<ProgramId> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe { self.renderer.get_or_compile_program(self.gl, key, None) }
+    }
+
+    pub(crate) fn ensure_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe { self.renderer.ensure_target(self.gl, key, width, height) }
+    }
+
+    pub(crate) fn ensure_target_with_sampling(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .ensure_target_with_sampling(self.gl, key, width, height, sampling)
+        }
+    }
+
+    pub(crate) fn ensure_target_with_format(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .ensure_target_with_format(self.gl, key, width, height, format, sampling)
+        }
+    }
+
+    pub(crate) fn ensure_mrt_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling0: TextureSampling,
+        sampling1: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .ensure_mrt_target(self.gl, key, width, height, sampling0, sampling1)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_mrt_target_with_formats(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format0: TextureFormat,
+        sampling0: TextureSampling,
+        format1: TextureFormat,
+        sampling1: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer.ensure_mrt_target_with_formats(
+                self.gl, key, width, height, format0, sampling0, format1, sampling1,
+            )
+        }
+    }
+
+    pub(crate) fn ensure_ping_pong(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .ensure_ping_pong(self.gl, key, width, height, sampling)
+        }
+    }
+
+    pub(crate) fn ensure_ping_pong_with_format(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .ensure_ping_pong_with_format(self.gl, key, width, height, format, sampling)
+        }
+    }
+
+    pub(crate) fn mark_ping_pong_dirty(&mut self, key: &str) {
+        self.renderer.mark_ping_pong_dirty(key);
+    }
+
+    pub(crate) fn swap_ping_pong(&mut self, key: &str) {
+        self.renderer.swap_ping_pong(key);
+    }
+
+    pub(crate) fn get_or_load_asset_texture(
+        &mut self,
+        rel_path: &str,
+        sampling: TextureSampling,
+    ) -> Texture {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .get_or_load_asset_texture(self.gl, rel_path, sampling)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_hdr_post(
+        &mut self,
+        snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        out_fbo: Framebuffer,
+        out_tex: Texture,
+        out_w: u32,
+        out_h: u32,
+        width: u32,
+        height: u32,
+        bloom_scale: f32,
+        destination: RenderDestination,
+    ) -> Result<u32> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer.finish_post(
+                self.gl,
+                snapshot,
+                profile,
+                out_fbo,
+                out_tex,
+                out_w,
+                out_h,
+                width,
+                height,
+                bloom_scale,
+                false,
+                false,
+                destination,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_sdr_post(
+        &mut self,
+        snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        out_fbo: Framebuffer,
+        out_tex: Texture,
+        out_w: u32,
+        out_h: u32,
+        width: u32,
+        height: u32,
+        nearest_blit: bool,
+        destination: RenderDestination,
+    ) -> Result<u32> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer.finish_post(
+                self.gl,
+                snapshot,
+                profile,
+                out_fbo,
+                out_tex,
+                out_w,
+                out_h,
+                width,
+                height,
+                0.0,
+                true,
+                nearest_blit,
+                destination,
+            )
+        }
+    }
+}
+
+/// Per-tier GPU rendering budget matching `TierProfile` in
+/// `lib/providers/visualizer_tier.dart`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TierRenderProfile {
+    pub tier: DeviceTier,
+    pub tier_number: f32,
+    pub max_raymarch_steps: f32,
+    pub render_scale: f32,
+    pub frame_quality: f32,
+    pub enable_hdr: bool,
+    pub bloom_levels: u32,
+    pub rcas_strength: f32,
+    pub enable_dof: bool,
+    pub enable_trail_passes: bool,
+}
+
+impl TierRenderProfile {
+    pub const fn from_tier(tier: DeviceTier) -> Self {
+        match tier {
+            DeviceTier::T0 => Self {
+                tier,
+                tier_number: 0.0,
+                max_raymarch_steps: 16.0,
+                render_scale: 0.35,
+                frame_quality: 0.15,
+                enable_hdr: false,
+                bloom_levels: 0,
+                rcas_strength: 0.25,
+                enable_dof: false,
+                enable_trail_passes: false,
+            },
+            DeviceTier::T1 => Self {
+                tier,
+                tier_number: 1.0,
+                max_raymarch_steps: 28.0,
+                render_scale: 0.55,
+                frame_quality: 0.45,
+                enable_hdr: false,
+                bloom_levels: 0,
+                rcas_strength: 0.20,
+                enable_dof: false,
+                enable_trail_passes: true,
+            },
+            DeviceTier::T2 => Self {
+                tier,
+                tier_number: 2.0,
+                max_raymarch_steps: 48.0,
+                render_scale: 0.85,
+                frame_quality: 0.75,
+                enable_hdr: true,
+                bloom_levels: 2,
+                rcas_strength: 0.15,
+                enable_dof: true,
+                enable_trail_passes: true,
+            },
+            DeviceTier::T3 => Self {
+                tier,
+                tier_number: 3.0,
+                max_raymarch_steps: 64.0,
+                render_scale: 1.00,
+                frame_quality: 1.00,
+                enable_hdr: true,
+                bloom_levels: 3,
+                rcas_strength: 0.0,
+                enable_dof: true,
+                enable_trail_passes: true,
+            },
+        }
+    }
+}
+
+fn effective_frame_snapshot(
+    snapshot: Arc<FrameSnapshot>,
+    tier_override: Option<DeviceTier>,
+    profile: TierRenderProfile,
+) -> Arc<FrameSnapshot> {
+    if tier_override.is_some() && (snapshot.quality - profile.frame_quality).abs() > f32::EPSILON {
+        let mut overridden = (*snapshot).clone();
+        overridden.quality = profile.frame_quality;
+        Arc::new(overridden)
+    } else {
+        snapshot
+    }
+}
+
+/// Transition kind for a plain fade (`KIND_FADE` in `visualizer/src/transition.rs`).
+const TRANSITION_KIND_FADE: u32 = 0;
+
+/// Returns whether `composite.frag` is needed for this frame, or whether the
+/// scene's already-SDR output can bypass `composite.frag` directly.
+///
+/// Matches `compositePassNeeded` from `shader_graph_renderer.dart`: a fade with
+/// `progress == 0.0` (`Plan::Keep` between cuts) changes nothing and does not
+/// force `composite.frag`.
+pub(crate) fn composite_pass_needed(
+    scene_already_sdr: bool,
+    transition: Option<&TransitionUniforms>,
+) -> bool {
+    if !scene_already_sdr {
+        return true;
+    }
+    match transition {
+        None => false,
+        Some(t) => t.kind != TRANSITION_KIND_FADE || t.progress > 0.0,
+    }
+}
+
+/// Prepared frame state for a scene render pass.
+pub(crate) struct SceneFramePrep {
+    pub snapshot: Arc<FrameSnapshot>,
+    pub state_height: u32,
+    pub profile: TierRenderProfile,
+}
+
+/// Output destination for the final render pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderDestination {
+    /// Render into an internal `GL_RGBA8` FBO and return its `GL_TEXTURE_2D` ID.
+    InternalTexture,
+    /// Render directly into the currently bound default framebuffer (`FBO 0`).
+    BoundSurface { flip_y: bool },
+    /// Render directly into a caller-owned framebuffer object (such as a macOS
+    /// CGL `IOSurface`-backed `GL_TEXTURE_RECTANGLE` FBO). `None` targets FBO 0.
+    ExternalFbo {
+        fbo: Option<Framebuffer>,
+        flip_y: bool,
+    },
+}
+
+fn should_enable_hot_reload(shader_dir: &Path) -> bool {
+    if shader_dir.as_os_str().is_empty() || !shader_dir.is_dir() {
+        return false;
+    }
+    std::env::var("RUNE_GL_HOT_RELOAD")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
+/// Multi-pass native OpenGL visualizer renderer.
+pub struct GlVisualizerRenderer {
+    shader_dir: PathBuf,
+    asset_dir: PathBuf,
+    cache_dir: Option<PathBuf>,
+    hot_reload_enabled: bool,
+    last_hot_reload_check: Instant,
+    active_scene: ActiveScene,
+    tier_override: Option<DeviceTier>,
+    pending_ping_pong_clear: bool,
+    start_instant: Instant,
+    cached_packed_key: Option<(u64, u32, u32, DeviceTier)>,
+    packed_scratch: PackedFrameData,
+    current_snapshot: Option<Arc<FrameSnapshot>>,
+    gl_res: Option<GlResources>,
+}
+
+impl GlVisualizerRenderer {
+    pub fn new(shader_dir: PathBuf, asset_dir: PathBuf, cache_dir: Option<PathBuf>) -> Self {
+        let hot_reload_enabled = should_enable_hot_reload(&shader_dir);
+        let now = Instant::now();
+        Self {
+            shader_dir,
+            asset_dir,
+            cache_dir,
+            hot_reload_enabled,
+            last_hot_reload_check: now,
+            active_scene: ActiveScene::Growth,
+            tier_override: None,
+            pending_ping_pong_clear: false,
+            start_instant: now,
+            cached_packed_key: None,
+            packed_scratch: PackedFrameData::default(),
+            current_snapshot: None,
+            gl_res: None,
+        }
+    }
+
+    /// Override the device tier used for shader routing and post-processing
+    /// (primarily for tests and benchmarks). `None` follows `snapshot.tier`.
+    pub fn set_tier_override(&mut self, tier: Option<DeviceTier>) {
+        if self.tier_override != tier {
+            self.tier_override = tier;
+            self.cached_packed_key = None;
+        }
+    }
+
+    /// Returns the active manual tier override, if set.
+    pub fn tier_override(&self) -> Option<DeviceTier> {
+        self.tier_override
+    }
+
+    /// Check all loaded on-disk shaders (and their transitive `#include`
+    /// dependencies) for modification timestamp changes, recompiling and
+    /// swapping any modified program in place. Failed compiles keep the
+    /// previous working program alive without crashing or blacking out.
+    ///
+    /// Returns the number of programs successfully hot-reloaded.
+    ///
+    /// # Safety
+    /// Must be called on a thread with the owning OpenGL / OpenGL ES context current.
+    pub unsafe fn reload_shaders(&mut self, gl: &glow::Context) -> usize {
+        if self.gl_res.is_none() || self.shader_dir.as_os_str().is_empty() {
+            return 0;
+        }
+        let is_core_gl = unsafe { self.is_core_gl(gl) };
+        let _guard = unsafe { GlStateGuard::capture(gl, is_core_gl) };
+        unsafe { self.reload_shaders_locked(gl) }
+    }
+
+    unsafe fn reload_shaders_locked(&mut self, gl: &glow::Context) -> usize {
+        let Some(res) = self.gl_res.as_mut() else {
+            return 0;
+        };
+        let changed_indices: Vec<(ProgramId, String)> = res
+            .programs
+            .iter()
+            .enumerate()
+            .filter(|(_, loaded)| loaded.watch.as_ref().is_some_and(ShaderWatch::has_changed))
+            .map(|(idx, loaded)| (ProgramId(idx), loaded.key.clone()))
+            .collect();
+        if changed_indices.is_empty() {
+            return 0;
+        }
+
+        let dialect = res.dialect;
+        let vert = fullscreen_vertex_shader(dialect);
+        // Use DirShaderProvider (not FallbackShaderProvider) so a transiently
+        // missing/empty file during an editor's atomic save fails cleanly and
+        // keeps the previous working program alive instead of silently
+        // reverting to the compile-time embedded shader.
+        let provider = DirShaderProvider::new(&self.shader_dir);
+        let mut reloaded = 0_usize;
+
+        for (prog_id, key) in changed_indices {
+            let result = preprocess_fragment_shader_with_deps(&provider, &key, dialect).and_then(
+                |preprocessed| {
+                    let (prog, binary_state) = unsafe {
+                        res.cache
+                            .compile_or_load_program_with_state(gl, vert, &preprocessed.source)
+                    }
+                    .with_context(|| format!("Failed to compile hot-reloaded shader '{key}'"))?;
+                    Ok((prog, binary_state, preprocessed.dependencies))
+                },
+            );
+
+            match result {
+                Ok((new_prog, new_binary_state, deps)) => {
+                    let loaded = &mut res.programs[prog_id.0];
+                    let old_prog = loaded.program;
+                    loaded.program = new_prog;
+                    loaded.watch = Some(ShaderWatch::capture(&self.shader_dir, &deps));
+                    loaded.common_uniforms = unsafe { CommonUniforms::query(gl, new_prog) };
+                    loaded.uniform_locations.borrow_mut().clear();
+                    loaded.sampler_units.borrow_mut().clear();
+                    *loaded.binary_state.borrow_mut() = new_binary_state;
+                    if res.active_program.get() == Some(prog_id) {
+                        res.active_program.set(None);
+                    }
+                    unsafe { gl.delete_program(old_prog) };
+                    reloaded += 1;
+                    info!("Hot-reloaded GL shader '{key}'");
+                }
+                Err(err) => {
+                    warn!(
+                        "Shader hot-reload failed for '{key}' (keeping previous working program): {err:#}"
+                    );
+                    if let Some(watch) = res.programs[prog_id.0].watch.as_mut() {
+                        watch.refresh();
+                    }
+                }
+            }
+        }
+
+        reloaded
+    }
+
+    pub fn active_scene(&self) -> ActiveScene {
+        self.active_scene
+    }
+
+    pub fn meadow_stats(&self) -> Option<scenes::meadow::MeadowDrawStats> {
+        self.gl_res
+            .as_ref()
+            .and_then(|res| res.meadow.as_ref())
+            .map(scenes::meadow::MeadowScene::last_stats)
+    }
+
+    pub fn set_scene(&mut self, scene_id: &str) -> Result<()> {
+        let Some(scene) = ActiveScene::parse(scene_id) else {
+            bail!("Unsupported native GL scene '{scene_id}'");
+        };
+        if self.active_scene != scene {
+            self.active_scene = scene;
+            self.pending_ping_pong_clear = true;
+            self.cached_packed_key = None;
+        }
+        Ok(())
+    }
+
+    /// Render the active scene at `width x height` and return the final GL `TEXTURE_2D` ID.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn render(&mut self, gl: &glow::Context, width: u32, height: u32) -> Result<u32> {
+        unsafe {
+            self.render_with_destination(gl, width, height, RenderDestination::InternalTexture)
+        }
+    }
+
+    /// Render the active scene at `width x height` directly into the currently
+    /// bound default framebuffer (`FBO 0`, e.g. an ANGLE D3D11 shared-handle
+    /// Pbuffer `EGLSurface`).
+    ///
+    /// When `flip_y` is `true`, the final pass flips `FlutterFragCoord().y` so
+    /// row 0 of the surface matches top-left display coordinates.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a bound target surface on `FBO 0`.
+    pub unsafe fn render_to_surface(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<()> {
+        unsafe {
+            self.render_with_destination(
+                gl,
+                width,
+                height,
+                RenderDestination::BoundSurface { flip_y },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Render the active scene at `width x height` directly into a caller-owned
+    /// framebuffer object (`fbo_id`, where `0` targets the default framebuffer).
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a complete framebuffer object `fbo_id` (or `0` for the default FBO).
+    pub unsafe fn render_to_fbo(
+        &mut self,
+        gl: &glow::Context,
+        fbo_id: u32,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<()> {
+        let fbo = NonZeroU32::new(fbo_id).map(NativeFramebuffer);
+        unsafe {
+            self.render_with_destination(
+                gl,
+                width,
+                height,
+                RenderDestination::ExternalFbo { fbo, flip_y },
+            )?;
+        }
+        Ok(())
+    }
+
+    unsafe fn is_core_gl(&self, gl: &glow::Context) -> bool {
+        if let Some(res) = self.gl_res.as_ref() {
+            return res.dialect == GlslDialect::Core330;
+        }
+        let version = unsafe { gl.get_parameter_string(glow::VERSION) };
+        !version.starts_with("OpenGL ES")
+    }
+
+    unsafe fn render_with_destination(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> Result<u32> {
+        let width = width.max(2);
+        let height = height.max(2);
+
+        let is_core_gl = unsafe { self.is_core_gl(gl) };
+        let _guard = unsafe { GlStateGuard::capture(gl, is_core_gl) };
+        unsafe { self.ensure_gl_initialized(gl) }?;
+
+        if self.hot_reload_enabled && self.last_hot_reload_check.elapsed() >= HOT_RELOAD_INTERVAL {
+            self.last_hot_reload_check = Instant::now();
+            let _ = unsafe { self.reload_shaders_locked(gl) };
+        }
+
+        if self.pending_ping_pong_clear {
+            if let Some(res) = self.gl_res.as_mut() {
+                unsafe { res.fbo_pool.clear_all_ping_pong(gl) };
+            }
+            self.pending_ping_pong_clear = false;
+        }
+
+        self.gl_res.as_ref().expect("gl_res").reset_frame_state();
+        self.current_snapshot = latest_snapshot().map(|p| p.snapshot);
+
+        match self.active_scene {
+            ActiveScene::Validation => unsafe {
+                self.render_validation(gl, width, height, destination)
+            },
+            scene => {
+                // SAFETY: `gl` is current, `_guard` is active for this scope,
+                // and `ensure_gl_initialized` succeeded above.
+                let mut ctx = unsafe { ScenePassContext::new(self, gl) };
+                match scene {
+                    ActiveScene::Validation => unreachable!(),
+                    ActiveScene::Growth => {
+                        scenes::growth::render(&mut ctx, width, height, destination)
+                    }
+                    ActiveScene::Armillary => {
+                        scenes::armillary::render(&mut ctx, width, height, destination)
+                    }
+                    ActiveScene::Bellamy => {
+                        scenes::bellamy::render(&mut ctx, width, height, destination)
+                    }
+                    ActiveScene::CrtWall => {
+                        scenes::crt_wall::render(&mut ctx, width, height, destination)
+                    }
+                    ActiveScene::EmojiTunnel => {
+                        scenes::emoji_tunnel::render(&mut ctx, width, height, destination)
+                    }
+                    ActiveScene::Meadow => {
+                        let mut meadow =
+                            match ctx.renderer.gl_res.as_mut().expect("gl_res").meadow.take() {
+                                Some(meadow) => meadow,
+                                None => {
+                                    let seed = ctx.snapshot().map(|s| s.seed).unwrap_or(1);
+                                    scenes::meadow::MeadowScene::new(&ctx, seed)?
+                                }
+                            };
+                        let res = meadow.render(&mut ctx, width, height, destination);
+                        if let Some(gl_res) = ctx.renderer.gl_res.as_mut() {
+                            gl_res.meadow = Some(meadow);
+                        }
+                        res
+                    }
+                    ActiveScene::NeonStreet => {
+                        scenes::neon_street::render(&mut ctx, width, height, destination)
+                    }
+                    ActiveScene::Paperclip => {
+                        scenes::paperclip::render(&mut ctx, width, height, destination)
+                    }
+                    ActiveScene::ToriiSea => {
+                        scenes::torii_sea::render(&mut ctx, width, height, destination)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release all GPU resources owned by this renderer.
+    ///
+    /// # Safety
+    /// Must be called on a thread with the owning GL context current.
+    pub unsafe fn destroy(&mut self, gl: &glow::Context) {
+        let Some(mut res) = self.gl_res.take() else {
+            return;
+        };
+        let _guard = unsafe { GlStateGuard::capture(gl, res.dialect == GlslDialect::Core330) };
+        unsafe {
+            if let Some(mut meadow) = res.meadow.take() {
+                meadow.destroy(gl);
+            }
+            res.fbo_pool.destroy_all(gl);
+            for loaded in &res.programs {
+                gl.delete_program(loaded.program);
+            }
+            for &tex in res.assets.values() {
+                gl.delete_texture(tex);
+            }
+            res.covers.destroy(gl);
+            res.state_tex.destroy(gl);
+            gl.delete_texture(res.fallback_tex);
+            gl.delete_texture(res.transparent_fallback_tex);
+            gl.delete_vertex_array(res.empty_vao);
+        }
+    }
+
+    unsafe fn ensure_gl_initialized(&mut self, gl: &glow::Context) -> Result<()> {
+        if self.gl_res.is_some() {
+            return Ok(());
+        }
+        let version = unsafe { gl.get_parameter_string(glow::VERSION) };
+        let dialect = if version.starts_with("OpenGL ES") {
+            GlslDialect::Es300
+        } else {
+            GlslDialect::Core330
+        };
+        let supports_invalidate = supports_invalidate_framebuffer(gl);
+        debug!(
+            "Initialized visualizer-gl with dialect={dialect:?} invalidate_fbo={supports_invalidate} (GL version: {version})"
+        );
+
+        let cache = unsafe { ProgramCache::from_gl(gl, self.cache_dir.clone()) };
+        let empty_vao = unsafe { gl.create_vertex_array() }
+            .map_err(|e| anyhow::anyhow!("glCreateVertexArray failed: {e}"))?;
+        let fallback_tex = unsafe { create_1x1_solid_texture(gl, [0, 0, 0, 255]) }?;
+        let transparent_fallback_tex = unsafe { create_1x1_solid_texture(gl, [0, 0, 0, 0]) }?;
+        let state_tex = unsafe { StateTexture::create(gl) }?;
+
+        self.gl_res = Some(GlResources {
+            dialect,
+            supports_invalidate,
+            cache,
+            empty_vao,
+            fallback_tex,
+            transparent_fallback_tex,
+            state_tex,
+            covers: CoverAtlasGpu::new(),
+            fbo_pool: FboPool::new(),
+            programs: Vec::new(),
+            program_indices: HashMap::new(),
+            active_program: Cell::new(None),
+            active_viewport: Cell::new(None),
+            vao_bound: Cell::new(false),
+            assets: HashMap::new(),
+            meadow: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) unsafe fn prepare_scene_frame(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        scene_display_name: &str,
+    ) -> SceneFramePrep {
+        let published = latest_snapshot();
+        let (generation, snapshot) = match published {
+            Some(p) => (p.generation, p.snapshot),
+            None => (
+                0,
+                Arc::new(default_scene_snapshot(
+                    scene_display_name,
+                    self.start_instant.elapsed().as_secs_f32(),
+                )),
+            ),
+        };
+
+        let effective_tier = self.tier_override.unwrap_or(snapshot.tier);
+        let profile = TierRenderProfile::from_tier(effective_tier);
+        let snapshot = effective_frame_snapshot(snapshot, self.tier_override, profile);
+        self.current_snapshot = Some(Arc::clone(&snapshot));
+        let aspect = width as f32 / height.max(1) as f32;
+
+        let need_repack = !matches!(
+            self.cached_packed_key,
+            Some((cached_gen, cached_w, cached_h, cached_tier))
+                if generation != 0
+                    && cached_gen == generation
+                    && cached_w == width
+                    && cached_h == height
+                    && cached_tier == effective_tier
+        );
+        if need_repack {
+            pack_frame_snapshot_into(
+                &snapshot,
+                profile.tier_number,
+                profile.max_raymarch_steps,
+                profile.render_scale,
+                aspect,
+                &mut self.packed_scratch,
+            );
+            self.cached_packed_key = Some((generation, width, height, effective_tier));
+        }
+
+        let state_height = {
+            let state_height = self.packed_scratch.state_height as u32;
+            let res = self.gl_res.as_mut().expect("gl_res");
+            unsafe {
+                res.state_tex
+                    .upload_if_changed(gl, generation, &self.packed_scratch);
+                res.covers.sync_if_changed(gl);
+            }
+            state_height
+        };
+
+        SceneFramePrep {
+            snapshot,
+            state_height,
+            profile,
+        }
+    }
+
+    pub(crate) fn packed_frame(&self) -> &PackedFrameData {
+        &self.packed_scratch
+    }
+
+    pub(crate) fn gl_handles(&self) -> GlHandles {
+        let res = self.gl_res.as_ref().expect("gl_res");
+        let covers_atlas_tex = res.covers.atlas_texture(res.transparent_fallback_tex);
+        let (playing_cover_tex, has_playing_cover) = res.covers.playing_texture(res.fallback_tex);
+        GlHandles {
+            vao: res.empty_vao,
+            state_tex: res.state_tex.texture,
+            fallback_tex: res.fallback_tex,
+            covers_atlas_tex,
+            playing_cover_tex,
+            has_playing_cover,
+        }
+    }
+
+    pub(crate) unsafe fn get_or_compile_program(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        embedded_source: Option<&str>,
+    ) -> Result<ProgramId> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        if let Some(&prog_id) = res.program_indices.get(key) {
+            return Ok(prog_id);
+        }
+        let dialect = res.dialect;
+        let vert = fullscreen_vertex_shader(dialect);
+        let (frag, watch) = if let Some(src) = embedded_source {
+            let mut mem = MemoryShaderProvider::new();
+            mem.insert(key, src);
+            let preprocessed = preprocess_fragment_shader_with_deps(&mem, key, dialect)?;
+            (preprocessed.source, None)
+        } else {
+            let provider = FallbackShaderProvider::new(&self.shader_dir);
+            let preprocessed = preprocess_fragment_shader_with_deps(&provider, key, dialect)?;
+            let watch = self
+                .hot_reload_enabled
+                .then(|| ShaderWatch::capture(&self.shader_dir, &preprocessed.dependencies));
+            (preprocessed.source, watch)
+        };
+        let (prog, binary_state) = unsafe {
+            res.cache
+                .compile_or_load_program_with_state(gl, vert, &frag)
+        }
+        .with_context(|| format!("Failed to build program '{key}'"))?;
+        let common_uniforms = unsafe { CommonUniforms::query(gl, prog) };
+        let prog_id = ProgramId(res.programs.len());
+        res.programs.push(LoadedProgram {
+            key: key.to_string(),
+            program: prog,
+            watch,
+            common_uniforms,
+            uniform_locations: RefCell::new(HashMap::new()),
+            sampler_units: RefCell::new(Vec::new()),
+            binary_state: RefCell::new(binary_state),
+        });
+        res.program_indices.insert(key.to_string(), prog_id);
+        Ok(prog_id)
+    }
+
+    pub(crate) unsafe fn ensure_target(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        unsafe { res.fbo_pool.ensure_target(gl, key, width, height) }
+    }
+
+    pub(crate) unsafe fn ensure_target_with_sampling(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        unsafe {
+            res.fbo_pool
+                .ensure_target_with_sampling(gl, key, width, height, sampling)
+        }
+    }
+
+    pub(crate) unsafe fn ensure_target_with_format(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        unsafe {
+            res.fbo_pool
+                .ensure_target_with_format(gl, key, width, height, format, sampling)
+        }
+    }
+
+    pub(crate) unsafe fn ensure_mrt_target(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling0: TextureSampling,
+        sampling1: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        unsafe {
+            res.fbo_pool
+                .ensure_mrt_target(gl, key, width, height, sampling0, sampling1)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn ensure_mrt_target_with_formats(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        format0: TextureFormat,
+        sampling0: TextureSampling,
+        format1: TextureFormat,
+        sampling1: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        unsafe {
+            res.fbo_pool.ensure_mrt_target_with_formats(
+                gl, key, width, height, format0, sampling0, format1, sampling1,
+            )
+        }
+    }
+
+    pub(crate) unsafe fn ensure_ping_pong(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        unsafe {
+            self.ensure_ping_pong_with_format(
+                gl,
+                key,
+                width,
+                height,
+                TextureFormat::Rgba8,
+                sampling,
+            )
+        }
+    }
+
+    pub(crate) unsafe fn ensure_ping_pong_with_format(
+        &mut self,
+        gl: &glow::Context,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        sampling: TextureSampling,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        let (fbo, curr, prev, cleared) = unsafe {
+            res.fbo_pool
+                .ensure_ping_pong_with_format(gl, key, width, height, format, sampling)
+        }?;
+        if cleared {
+            // `PingPongTarget::clear` mutates `glViewport`.
+            res.active_viewport.set(None);
+        }
+        Ok((fbo, curr, prev))
+    }
+
+    pub(crate) fn mark_ping_pong_dirty(&mut self, key: &str) {
+        if let Some(res) = self.gl_res.as_mut() {
+            res.fbo_pool.mark_ping_pong_dirty(key);
+        }
+    }
+
+    pub(crate) fn swap_ping_pong(&mut self, key: &str) {
+        if let Some(res) = self.gl_res.as_mut() {
+            res.fbo_pool.swap_ping_pong(key);
+        }
+    }
+
+    pub(crate) unsafe fn get_or_load_asset_texture(
+        &mut self,
+        gl: &glow::Context,
+        rel_path: &str,
+        sampling: TextureSampling,
+    ) -> Texture {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        if let Some(&tex) = res.assets.get(rel_path) {
+            return tex;
+        }
+        let disk_err = if !self.asset_dir.as_os_str().is_empty() {
+            let full_path = self.asset_dir.join(rel_path);
+            match unsafe { load_png_texture(gl, &full_path, sampling) } {
+                Ok(tex) => {
+                    res.assets.insert(rel_path.to_string(), tex);
+                    return tex;
+                }
+                Err(err) => Some((full_path, err)),
+            }
+        } else {
+            None
+        };
+
+        if let Some(bytes) = embedded_asset_bytes(rel_path) {
+            match unsafe { load_png_texture_from_memory(gl, bytes, rel_path, sampling) } {
+                Ok(tex) => {
+                    res.assets.insert(rel_path.to_string(), tex);
+                    return tex;
+                }
+                Err(err) => {
+                    warn!("Could not decode embedded asset texture {rel_path}: {err}");
+                }
+            }
+        } else if let Some((full_path, err)) = disk_err {
+            warn!(
+                "Could not load asset texture {}: {err}",
+                full_path.display()
+            );
+        } else {
+            warn!("Could not load asset texture {rel_path}: no disk path or embedded fallback");
+        }
+        res.fallback_tex
+    }
+
+    /// Shared post-processing pipeline: optional Dual Kawase Bloom (0 levels on
+    /// T0/T1, 2 levels on T2, 3 levels on T3) + `composite.frag` final pass,
+    /// with a zero-shader SDR bypass when the scene already output display sRGB
+    /// and no transition is active.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn finish_post(
+        &mut self,
+        gl: &glow::Context,
+        snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        out_fbo: Framebuffer,
+        out_tex: Texture,
+        out_w: u32,
+        out_h: u32,
+        width: u32,
+        height: u32,
+        bloom_scale: f32,
+        bypass_tone_map: bool,
+        nearest_blit: bool,
+        destination: RenderDestination,
+    ) -> Result<u32> {
+        let scene_already_sdr = bypass_tone_map || !profile.enable_hdr;
+
+        if !composite_pass_needed(scene_already_sdr, snapshot.transition.as_ref()) {
+            let filter = if nearest_blit {
+                glow::NEAREST
+            } else {
+                glow::LINEAR
+            };
+            let supports_invalidate = self.gl_res.as_ref().expect("gl_res").supports_invalidate;
+            return match destination {
+                RenderDestination::InternalTexture => {
+                    if out_w == width && out_h == height {
+                        // `out_tex` is returned directly as the final output texture; never invalidate.
+                        Ok(out_tex.0.get())
+                    } else {
+                        let (final_fbo, final_tex) =
+                            unsafe { self.ensure_target(gl, "final", width, height) }?;
+                        unsafe {
+                            if supports_invalidate {
+                                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(final_fbo));
+                                invalidate_color_attachments(gl, 1);
+                            }
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(final_fbo));
+                            gl.blit_framebuffer(
+                                0,
+                                0,
+                                out_w as i32,
+                                out_h as i32,
+                                0,
+                                0,
+                                width as i32,
+                                height as i32,
+                                glow::COLOR_BUFFER_BIT,
+                                filter,
+                            );
+                            if supports_invalidate {
+                                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
+                                invalidate_color_attachments(gl, 1);
+                            }
+                        }
+                        Ok(final_tex.0.get())
+                    }
+                }
+                RenderDestination::BoundSurface { flip_y } => {
+                    let (dst_y0, dst_y1) = if flip_y {
+                        (height as i32, 0)
+                    } else {
+                        (0, height as i32)
+                    };
+                    unsafe {
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                        gl.blit_framebuffer(
+                            0,
+                            0,
+                            out_w as i32,
+                            out_h as i32,
+                            0,
+                            dst_y0,
+                            width as i32,
+                            dst_y1,
+                            glow::COLOR_BUFFER_BIT,
+                            filter,
+                        );
+                        if supports_invalidate {
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
+                            invalidate_color_attachments(gl, 1);
+                        }
+                    }
+                    Ok(0)
+                }
+                RenderDestination::ExternalFbo { fbo, flip_y } => {
+                    let (dst_y0, dst_y1) = if flip_y {
+                        (height as i32, 0)
+                    } else {
+                        (0, height as i32)
+                    };
+                    unsafe {
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, fbo);
+                        gl.blit_framebuffer(
+                            0,
+                            0,
+                            out_w as i32,
+                            out_h as i32,
+                            0,
+                            dst_y0,
+                            width as i32,
+                            dst_y1,
+                            glow::COLOR_BUFFER_BIT,
+                            filter,
+                        );
+                        if supports_invalidate {
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
+                            invalidate_color_attachments(gl, 1);
+                        }
+                    }
+                    Ok(0)
+                }
+            };
+        }
+
+        let prog_composite = unsafe { self.get_or_compile_program(gl, "composite.frag", None) }?;
+
+        let (final_fbo, final_tex_id, final_flip_y_height, final_is_internal) = match destination {
+            RenderDestination::InternalTexture => {
+                let (fbo, tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
+                (Some(fbo), tex.0.get(), 0.0_f32, true)
+            }
+            RenderDestination::BoundSurface { flip_y } => (
+                None,
+                0_u32,
+                if flip_y { height as f32 } else { 0.0_f32 },
+                false,
+            ),
+            RenderDestination::ExternalFbo { fbo, flip_y } => (
+                fbo,
+                0_u32,
+                if flip_y { height as f32 } else { 0.0_f32 },
+                false,
+            ),
+        };
+
+        let handles = self.gl_handles();
+        let post = self.packed_frame().normalized_post;
+        let exposure = post[0];
+        let bloom_intensity = if scene_already_sdr {
+            0.0
+        } else {
+            post[1] * bloom_scale
+        };
+        let bloom_threshold = post[2];
+        let chromatic = if profile.enable_dof { post[4] } else { 0.0 };
+        let vignette = post[5];
+        let grain = post[6];
+        let contrast = post[7];
+        let saturation = post[8];
+        let flare = post[9];
+        let leak = post[12];
+        let leak_x = post[13];
+        let leak_y = post[14];
+
+        let bloom_levels = if !scene_already_sdr && bloom_intensity > 0.01 {
+            profile.bloom_levels
+        } else {
+            0
+        };
+
+        let mut transient_bloom_fbos: Vec<Framebuffer> = Vec::new();
+        let bloom_tex = if bloom_levels > 0 {
+            let prog_bloom_down =
+                unsafe { self.get_or_compile_program(gl, "bloom_pass.frag", None) }?;
+            let prog_bloom_up = if bloom_levels > 1 {
+                Some(unsafe { self.get_or_compile_program(gl, "bloom_up.frag", None) }?)
+            } else {
+                None
+            };
+            let mut down_mips: Vec<(Framebuffer, Texture, u32, u32)> =
+                Vec::with_capacity(bloom_levels as usize);
+            let mut prev_tex = out_tex;
+            let mut bw = (width / 4).clamp(32, 480);
+            let mut bh = (height / 4).clamp(32, 270);
+
+            for lvl in 0..bloom_levels {
+                let key = format!("bloom:down:{lvl}");
+                let (bfbo, btex) = unsafe { self.ensure_target(gl, &key, bw, bh) }?;
+                let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
+                ops.bind_framebuffer(Some(bfbo));
+                ops.invalidate_current_fbo(1);
+                ops.viewport(bw, bh);
+                ops.use_program(prog_bloom_down);
+                ops.set_uniform_1f(prog_bloom_down, "uFlipYHeight", 0.0);
+                ops.set_uniform_2f(prog_bloom_down, "uSize", bw as f32, bh as f32);
+                ops.set_uniform_2f(
+                    prog_bloom_down,
+                    "uParams",
+                    if lvl == 0 { bloom_threshold } else { 0.0 },
+                    1.0 + lvl as f32 * 0.5,
+                );
+                ops.bind_sampler_2d(prog_bloom_down, "uSource", 0, prev_tex);
+                ops.draw_fullscreen_triangle(handles.vao);
+                down_mips.push((bfbo, btex, bw, bh));
+                transient_bloom_fbos.push(bfbo);
+                prev_tex = btex;
+                bw = (bw / 2).clamp(16, 240);
+                bh = (bh / 2).clamp(16, 135);
+            }
+
+            if let Some(prog_bloom_up) = prog_bloom_up
+                && down_mips.len() > 1
+            {
+                let mut cur_higher = down_mips[down_mips.len() - 1].1;
+                for lvl in (0..down_mips.len() - 1).rev() {
+                    let (_lower_fbo, lower_tex, lw, lh) = down_mips[lvl];
+                    let key = format!("bloom:up:{lvl}");
+                    let (ufbo, utex) = unsafe { self.ensure_target(gl, &key, lw, lh) }?;
+                    let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
+                    ops.bind_framebuffer(Some(ufbo));
+                    ops.invalidate_current_fbo(1);
+                    ops.viewport(lw, lh);
+                    ops.use_program(prog_bloom_up);
+                    ops.set_uniform_1f(prog_bloom_up, "uFlipYHeight", 0.0);
+                    ops.set_uniform_2f(prog_bloom_up, "uSize", lw as f32, lh as f32);
+                    ops.set_uniform_2f(prog_bloom_up, "uParams", 1.0, 0.85);
+                    ops.bind_sampler_2d(prog_bloom_up, "uHigher", 0, cur_higher);
+                    ops.bind_sampler_2d(prog_bloom_up, "uLower", 1, lower_tex);
+                    ops.draw_fullscreen_triangle(handles.vao);
+                    transient_bloom_fbos.push(ufbo);
+                    cur_higher = utex;
+                }
+                cur_higher
+            } else {
+                down_mips[0].1
+            }
+        } else {
+            handles.fallback_tex
+        };
+
+        let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
+        let (trans_kind, trans_progress, trans_seed, trans_color, trans_cutin, trans_extra) =
+            match &snapshot.transition {
+                Some(t) => (
+                    t.kind as f32,
+                    t.progress,
+                    f32::from((t.seed & 0xFFFF) as u16),
+                    t.color,
+                    t.cutin,
+                    t.extra,
+                ),
+                None => (-1.0, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4]),
+            };
+
+        ops.bind_framebuffer(final_fbo);
+        if final_is_internal {
+            ops.invalidate_current_fbo(1);
+        }
+        ops.viewport(width, height);
+        ops.use_program(prog_composite);
+        ops.set_uniform_1f(prog_composite, "uFlipYHeight", final_flip_y_height);
+        ops.set_uniform_2f(prog_composite, "uSize", width as f32, height as f32);
+        ops.set_uniform_2f(prog_composite, "uSceneSize", out_w as f32, out_h as f32);
+        ops.set_uniform_4f(
+            prog_composite,
+            "uPostA",
+            exposure,
+            if bloom_levels > 0 {
+                bloom_intensity
+            } else {
+                0.0
+            },
+            vignette,
+            saturation,
+        );
+        ops.set_uniform_4f(
+            prog_composite,
+            "uPostB",
+            contrast,
+            grain,
+            profile.rcas_strength,
+            chromatic,
+        );
+        ops.set_uniform_4f(
+            prog_composite,
+            "uTransA",
+            trans_kind,
+            trans_progress,
+            trans_seed,
+            if handles.has_playing_cover { 1.0 } else { 0.0 },
+        );
+        ops.set_uniform_4f(
+            prog_composite,
+            "uTransColor",
+            trans_color[0],
+            trans_color[1],
+            trans_color[2],
+            trans_color[3],
+        );
+        ops.set_uniform_4f(
+            prog_composite,
+            "uTransCutin",
+            trans_cutin[0],
+            trans_cutin[1],
+            trans_cutin[2],
+            trans_cutin[3],
+        );
+        ops.set_uniform_4f(
+            prog_composite,
+            "uTransExtra",
+            trans_extra[0],
+            trans_extra[1],
+            trans_extra[2],
+            trans_extra[3],
+        );
+        ops.set_uniform_4f(prog_composite, "uLensA", flare, leak, leak_x, leak_y);
+        ops.set_uniform_1f(
+            prog_composite,
+            "uBypassToneMap",
+            if scene_already_sdr { 1.0 } else { 0.0 },
+        );
+
+        ops.bind_sampler_2d(prog_composite, "uScene", 0, out_tex);
+        ops.bind_sampler_2d(prog_composite, "uBloom", 1, bloom_tex);
+        ops.bind_sampler_2d(prog_composite, "uHeld", 2, out_tex);
+        ops.bind_sampler_2d(prog_composite, "uCover", 3, handles.playing_cover_tex);
+
+        ops.draw_fullscreen_triangle(handles.vao);
+
+        // Invalidate transient scene output and bloom intermediate FBOs after
+        // `composite.frag` finishes consuming them.
+        ops.invalidate_fbo(out_fbo, 1);
+        for bfbo in transient_bloom_fbos {
+            ops.invalidate_fbo(bfbo, 1);
+        }
+
+        Ok(final_tex_id)
+    }
+
+    unsafe fn render_validation(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> Result<u32> {
+        let prog = unsafe {
+            self.get_or_compile_program(gl, "__validation.frag", Some(VALIDATION_FRAG_SRC))
+        }?;
+        let (target_fbo, out_tex_id, flip_y_height, target_is_internal) = match destination {
+            RenderDestination::InternalTexture => {
+                let (fbo, out_tex) = unsafe { self.ensure_target(gl, "final", width, height) }?;
+                (Some(fbo), out_tex.0.get(), 0.0_f32, true)
+            }
+            RenderDestination::BoundSurface { flip_y } => (
+                None,
+                0_u32,
+                if flip_y { height as f32 } else { 0.0_f32 },
+                false,
+            ),
+            RenderDestination::ExternalFbo { fbo, flip_y } => (
+                fbo,
+                0_u32,
+                if flip_y { height as f32 } else { 0.0_f32 },
+                false,
+            ),
+        };
+        let vao = self.gl_res.as_ref().expect("gl_res").empty_vao;
+
+        let elapsed = self.start_instant.elapsed().as_secs_f32();
+        let published = latest_snapshot();
+        let (
+            time,
+            dt,
+            song_time,
+            energy,
+            bass,
+            mid,
+            treble,
+            beat,
+            phase,
+            bpm,
+            onset,
+            accent,
+            has_accent,
+        ) = if let Some(pub_snap) = published.as_ref() {
+            let s = &pub_snap.snapshot;
+            (
+                s.time,
+                s.dt,
+                s.song_time,
+                s.music.energy,
+                s.music.bass,
+                s.music.mids,
+                s.music.treble,
+                s.music.pulse,
+                s.music.beat,
+                s.music.tempo,
+                s.music.hit,
+                s.accent,
+                s.has_accent,
+            )
+        } else {
+            (
+                elapsed,
+                1.0 / 60.0,
+                elapsed,
+                0.35 + 0.2 * (elapsed * 1.5).sin(),
+                0.4,
+                0.3,
+                0.25,
+                (elapsed * 2.0).fract(),
+                elapsed * 2.0,
+                120.0,
+                0.0,
+                [0.28, 0.62, 0.96],
+                true,
+            )
+        };
+
+        let ops = unsafe { GlOps::new(gl, self.gl_res.as_ref().expect("gl_res")) };
+        ops.bind_framebuffer(target_fbo);
+        if target_is_internal {
+            ops.invalidate_current_fbo(1);
+        }
+        ops.viewport(width, height);
+        ops.use_program(prog);
+        ops.set_uniform_1f(prog, "uFlipYHeight", flip_y_height);
+        ops.set_uniform_2f(prog, "uSize", width as f32, height as f32);
+        ops.set_uniform_4f(prog, "uTimeInfo", time, dt, song_time, 0.0);
+        ops.set_uniform_4f(prog, "uAudio", energy, bass, mid, treble);
+        ops.set_uniform_4f(prog, "uBeat", beat, phase, bpm, onset);
+        ops.set_uniform_4f(
+            prog,
+            "uAccent",
+            accent[0],
+            accent[1],
+            accent[2],
+            if has_accent { 1.0 } else { 0.0 },
+        );
+        ops.draw_fullscreen_triangle(vao);
+
+        Ok(out_tex_id)
+    }
+}
+
+unsafe fn create_1x1_solid_texture(gl: &glow::Context, pixel: [u8; 4]) -> Result<Texture> {
+    let texture = unsafe { gl.create_texture() }
+        .map_err(|e| anyhow::anyhow!("glCreateTexture (fallback) failed: {e}"))?;
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            1,
+            1,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            PixelUnpackData::Slice(Some(&pixel)),
+        );
+    }
+    Ok(texture)
+}
+
+pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
+    let normalized = rel_path.replace('\\', "/");
+    match normalized.trim_start_matches('/') {
+        "growth/surface.png" => Some(include_bytes!("../../assets/visualizer/growth/surface.png")),
+        "growth/surface_tone.png" => Some(include_bytes!(
+            "../../assets/visualizer/growth/surface_tone.png"
+        )),
+        "crt_wall/plastic.png" => Some(include_bytes!(
+            "../../assets/visualizer/crt_wall/plastic.png"
+        )),
+        "crt_wall/plastic_tone.png" => Some(include_bytes!(
+            "../../assets/visualizer/crt_wall/plastic_tone.png"
+        )),
+        "emoji_tunnel/emoji.png" => Some(include_bytes!(
+            "../../assets/visualizer/emoji_tunnel/emoji.png"
+        )),
+        "emoji_tunnel/crests.png" => Some(include_bytes!(
+            "../../assets/visualizer/emoji_tunnel/crests.png"
+        )),
+        "neon_street/glyphs.png" => Some(include_bytes!(
+            "../../assets/visualizer/neon_street/glyphs.png"
+        )),
+        "neon_street/glyphs_a.png" => Some(include_bytes!(
+            "../../assets/visualizer/neon_street/glyphs_a.png"
+        )),
+        "noise.png" => Some(include_bytes!("../../assets/visualizer/noise.png")),
+        _ => None,
+    }
+}
+
+unsafe fn upload_rgba_texture(
+    gl: &glow::Context,
+    img: &image::RgbaImage,
+    sampling: TextureSampling,
+) -> Result<Texture> {
+    let (w, h) = img.dimensions();
+    let texture = unsafe { gl.create_texture() }
+        .map_err(|e| anyhow::anyhow!("glCreateTexture (PNG) failed: {e}"))?;
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            sampling.min_filter as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            sampling.mag_filter as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            sampling.wrap_s as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            sampling.wrap_t as i32,
+        );
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            w as i32,
+            h as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            PixelUnpackData::Slice(Some(img.as_raw())),
+        );
+    }
+    Ok(texture)
+}
+
+unsafe fn load_png_texture(
+    gl: &glow::Context,
+    path: &Path,
+    sampling: TextureSampling,
+) -> Result<Texture> {
+    let img = image::open(path)
+        .with_context(|| format!("Failed to decode PNG {}", path.display()))?
+        .to_rgba8();
+    unsafe { upload_rgba_texture(gl, &img, sampling) }
+}
+
+unsafe fn load_png_texture_from_memory(
+    gl: &glow::Context,
+    bytes: &[u8],
+    label: &str,
+    sampling: TextureSampling,
+) -> Result<Texture> {
+    let img = image::load_from_memory(bytes)
+        .with_context(|| format!("Failed to decode embedded PNG {label}"))?
+        .to_rgba8();
+    unsafe { upload_rgba_texture(gl, &img, sampling) }
+}
+
+/// Minimal fallback snapshot used only before the first engine snapshot arrives.
+fn default_scene_snapshot(scene_name: &str, time: f32) -> FrameSnapshot {
+    let mut snap = FrameSnapshot::cover_wall();
+    snap.is_cover_wall = false;
+    snap.scene_name = scene_name.to_string();
+    snap.time = time;
+    snap.dt = 1.0 / 60.0;
+    snap.song_time = time;
+    snap.quality = 0.75;
+    snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glsl::preprocess_fragment_shader;
+    use crate::state::pack_frame_snapshot;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn glslang_validates_all_production_validation_and_vertex_shaders() {
+        let has_glslang = Command::new("glslangValidator")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !has_glslang {
+            if std::env::var_os("RUNE_REQUIRE_GLSLANG").is_some() {
+                panic!("glslangValidator not found in PATH");
+            }
+            return;
+        }
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("visualizer_gl_glslang_{}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let provider = FallbackShaderProvider::new(PathBuf::new());
+        let prod_shaders = [
+            "armillary.frag",
+            "armillary_lite.frag",
+            "bellamy.frag",
+            "crt_wall_geom.frag",
+            "crt_wall_geom_t0.frag",
+            "crt_wall_scope.frag",
+            "crt_wall_view.frag",
+            "crt_wall_view_lite.frag",
+            "crt_wall_sides_t0.frag",
+            "crt_wall_front_t0.frag",
+            "crt_wall_screen_t0.frag",
+            "emoji_tunnel.frag",
+            "emoji_tunnel_lite.frag",
+            "growth_view.frag",
+            "growth_view_lite.frag",
+            "growth_depth.frag",
+            "growth_dof.frag",
+            "neon_street_ground.frag",
+            "neon_street_ground_t0.frag",
+            "neon_street_arch.frag",
+            "neon_street_arch_t0.frag",
+            "neon_street_street.frag",
+            "neon_street_street_lite.frag",
+            "neon_street_props_t0.frag",
+            "neon_street_compose.frag",
+            "neon_street_grade.frag",
+            "paperclip_view.frag",
+            "paperclip_pixel.frag",
+            "torii_sea.frag",
+            "torii_sea_lite.frag",
+            "torii_sea_t0.frag",
+            "bloom_pass.frag",
+            "bloom_up.frag",
+            "composite.frag",
+        ];
+
+        for dialect in [GlslDialect::Es300, GlslDialect::Core330] {
+            let tag = match dialect {
+                GlslDialect::Es300 => "es300",
+                GlslDialect::Core330 => "core330",
+            };
+
+            let vert_path = tmp_dir.join(format!("fullscreen_{tag}.vert"));
+            fs::write(&vert_path, fullscreen_vertex_shader(dialect)).expect("write vert");
+            let vert_out = Command::new("glslangValidator")
+                .arg(&vert_path)
+                .output()
+                .expect("run glslangValidator on vert");
+            assert!(
+                vert_out.status.success(),
+                "glslangValidator failed for vertex ({tag}):\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&vert_out.stdout),
+                String::from_utf8_lossy(&vert_out.stderr),
+            );
+
+            let mut val_mem = MemoryShaderProvider::new();
+            val_mem.insert("__validation.frag", VALIDATION_FRAG_SRC);
+            let val_src = preprocess_fragment_shader(&val_mem, "__validation.frag", dialect)
+                .expect("preprocess validation");
+            let val_path = tmp_dir.join(format!("validation_{tag}.frag"));
+            fs::write(&val_path, val_src).expect("write validation frag");
+            let val_out = Command::new("glslangValidator")
+                .arg(&val_path)
+                .output()
+                .expect("run glslangValidator on validation");
+            assert!(
+                val_out.status.success(),
+                "glslangValidator failed for __validation.frag ({tag}):\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&val_out.stdout),
+                String::from_utf8_lossy(&val_out.stderr),
+            );
+
+            for shader in prod_shaders {
+                let src = preprocess_fragment_shader(&provider, shader, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {shader} ({tag}): {e}"));
+                let frag_path = tmp_dir.join(format!("{tag}_{shader}"));
+                fs::write(&frag_path, src).expect("write prod frag");
+                let out = Command::new("glslangValidator")
+                    .arg(&frag_path)
+                    .output()
+                    .expect("run glslangValidator on prod frag");
+                assert!(
+                    out.status.success(),
+                    "glslangValidator failed for {shader} ({tag}):\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn embedded_scene_assets_decode_cleanly() {
+        for rel in [
+            "growth/surface.png",
+            "growth/surface_tone.png",
+            "crt_wall/plastic.png",
+            "crt_wall/plastic_tone.png",
+            "emoji_tunnel/emoji.png",
+            "emoji_tunnel/crests.png",
+            "neon_street/glyphs.png",
+            "neon_street/glyphs_a.png",
+            "noise.png",
+        ] {
+            let bytes =
+                embedded_asset_bytes(rel).unwrap_or_else(|| panic!("missing embedded asset {rel}"));
+            let img = image::load_from_memory(bytes)
+                .unwrap_or_else(|e| panic!("failed to decode embedded asset {rel}: {e}"))
+                .to_rgba8();
+            assert!(img.width() > 0 && img.height() > 0);
+        }
+    }
+
+    #[test]
+    fn set_scene_registers_all_eight_gpu_scenes_and_marks_ping_pong_clear() {
+        let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+        assert_eq!(renderer.active_scene(), ActiveScene::Growth);
+        assert!(!renderer.pending_ping_pong_clear);
+        assert!(!renderer.hot_reload_enabled);
+
+        for (id, expected) in [
+            ("armillary", ActiveScene::Armillary),
+            ("bellamy", ActiveScene::Bellamy),
+            ("crt_wall", ActiveScene::CrtWall),
+            ("emoji_tunnel", ActiveScene::EmojiTunnel),
+            ("meadow", ActiveScene::Meadow),
+            ("neon_street", ActiveScene::NeonStreet),
+            ("paperclip", ActiveScene::Paperclip),
+            ("torii_sea", ActiveScene::ToriiSea),
+            ("validation", ActiveScene::Validation),
+            ("growth", ActiveScene::Growth),
+        ] {
+            renderer.pending_ping_pong_clear = false;
+            renderer
+                .set_scene(id)
+                .unwrap_or_else(|e| panic!("set_scene({id}) failed: {e}"));
+            assert_eq!(renderer.active_scene(), expected);
+            assert!(renderer.pending_ping_pong_clear);
+        }
+
+        assert!(renderer.set_scene("nonexistent_scene").is_err());
+    }
+
+    #[test]
+    fn tier_render_profiles_match_visualizer_tier_dart() {
+        let t0 = TierRenderProfile::from_tier(DeviceTier::T0);
+        assert_eq!(t0.tier_number, 0.0);
+        assert_eq!(t0.max_raymarch_steps, 16.0);
+        assert_eq!(t0.render_scale, 0.35);
+        assert_eq!(t0.frame_quality, 0.15);
+        assert!(!t0.enable_hdr);
+        assert_eq!(t0.bloom_levels, 0);
+        assert_eq!(t0.rcas_strength, 0.25);
+        assert!(!t0.enable_dof);
+        assert!(!t0.enable_trail_passes);
+
+        let t1 = TierRenderProfile::from_tier(DeviceTier::T1);
+        assert_eq!(t1.tier_number, 1.0);
+        assert_eq!(t1.max_raymarch_steps, 28.0);
+        assert_eq!(t1.render_scale, 0.55);
+        assert_eq!(t1.frame_quality, 0.45);
+        assert!(!t1.enable_hdr);
+        assert_eq!(t1.bloom_levels, 0);
+        assert_eq!(t1.rcas_strength, 0.20);
+        assert!(!t1.enable_dof);
+        assert!(t1.enable_trail_passes);
+
+        let t2 = TierRenderProfile::from_tier(DeviceTier::T2);
+        assert_eq!(t2.tier_number, 2.0);
+        assert_eq!(t2.max_raymarch_steps, 48.0);
+        assert_eq!(t2.render_scale, 0.85);
+        assert_eq!(t2.frame_quality, 0.75);
+        assert!(t2.enable_hdr);
+        assert_eq!(t2.bloom_levels, 2);
+        assert_eq!(t2.rcas_strength, 0.15);
+        assert!(t2.enable_dof);
+        assert!(t2.enable_trail_passes);
+
+        let t3 = TierRenderProfile::from_tier(DeviceTier::T3);
+        assert_eq!(t3.tier_number, 3.0);
+        assert_eq!(t3.max_raymarch_steps, 64.0);
+        assert_eq!(t3.render_scale, 1.00);
+        assert_eq!(t3.frame_quality, 1.00);
+        assert!(t3.enable_hdr);
+        assert_eq!(t3.bloom_levels, 3);
+        assert_eq!(t3.rcas_strength, 0.0);
+        assert!(t3.enable_dof);
+        assert!(t3.enable_trail_passes);
+    }
+
+    #[test]
+    fn tier_override_syncs_frame_quality_in_packed_snapshot() {
+        let base = Arc::new(default_scene_snapshot("Growth", 1.0));
+        assert_eq!(base.quality, 0.75);
+
+        let t0_profile = TierRenderProfile::from_tier(DeviceTier::T0);
+        let synced = effective_frame_snapshot(Arc::clone(&base), Some(DeviceTier::T0), t0_profile);
+        assert_eq!(synced.quality, 0.15);
+
+        let packed = pack_frame_snapshot(
+            &synced,
+            t0_profile.tier_number,
+            t0_profile.max_raymarch_steps,
+            t0_profile.render_scale,
+            16.0 / 9.0,
+        );
+        // `rvReadCore(24.0)` reads `u_frame[208 + 24]`.
+        assert_eq!(packed.u_frame[208 + 24], 0.15);
+
+        // Without an override, the snapshot's own quality is preserved.
+        let unoverridden = effective_frame_snapshot(Arc::clone(&base), None, t0_profile);
+        assert_eq!(unoverridden.quality, 0.75);
+    }
+
+    #[test]
+    fn composite_pass_needed_bypasses_sdr_when_no_active_transition() {
+        // HDR scenes always need composite.frag.
+        assert!(composite_pass_needed(false, None));
+
+        // SDR scenes skip composite.frag with no transition or zero-progress fade.
+        assert!(!composite_pass_needed(true, None));
+        let keep_fade = TransitionUniforms {
+            kind: 0,
+            progress: 0.0,
+            seed: 0,
+            color: [0.0; 4],
+            cutin: [0.0; 4],
+            extra: [0.0; 4],
+        };
+        assert!(!composite_pass_needed(true, Some(&keep_fade)));
+
+        // Active fade or non-fade transitions still run composite.frag.
+        let active_fade = TransitionUniforms {
+            progress: 0.25,
+            ..keep_fade
+        };
+        assert!(composite_pass_needed(true, Some(&active_fade)));
+
+        let dissolve = TransitionUniforms {
+            kind: 1,
+            progress: 0.0,
+            ..keep_fade
+        };
+        assert!(composite_pass_needed(true, Some(&dissolve)));
+    }
+
+    #[test]
+    fn tier_override_updates_and_resets() {
+        let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+        assert_eq!(renderer.tier_override(), None);
+        renderer.set_tier_override(Some(DeviceTier::T0));
+        assert_eq!(renderer.tier_override(), Some(DeviceTier::T0));
+        renderer.set_tier_override(None);
+        assert_eq!(renderer.tier_override(), None);
+    }
+}

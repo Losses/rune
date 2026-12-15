@@ -90,6 +90,7 @@ const ANNOUNCE_BURST_INTERVAL: Duration = Duration::from_secs(3);
 const ANNOUNCE_BURST_DURATION: Duration = Duration::from_secs(30);
 const ANNOUNCE_STEADY_INTERVAL: Duration = Duration::from_secs(30);
 const ACCESS_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+const ACCESS_PROBE_FIRST_DELAY: Duration = Duration::from_secs(1);
 const ACCESS_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Asks the serving peer once per `interval` whether this device still has access to a remote
@@ -110,12 +111,17 @@ async fn run_access_probe<Check, Fut>(
 {
     let max_interval = ACCESS_PROBE_MAX_BACKOFF.max(interval);
     let mut current_interval = interval;
+    // Check once promptly so a revocation landing right after a track starts is
+    // caught before a short buffered track plays to its end, then keep the idle
+    // cadence.
+    let mut next_delay = ACCESS_PROBE_FIRST_DELAY.min(interval);
     let mut unreachable = false;
     loop {
-        tokio_time::sleep(current_interval).await;
+        tokio_time::sleep(next_delay).await;
         match check().await {
             Ok(()) => {
                 current_interval = interval;
+                next_delay = interval;
                 if mem::take(&mut unreachable) {
                     info!("Audio peer answers access checks again");
                 }
@@ -133,6 +139,7 @@ async fn run_access_probe<Check, Fut>(
                     return;
                 }
                 current_interval = current_interval.saturating_mul(2).min(max_interval);
+                next_delay = current_interval;
                 if mem::replace(&mut unreachable, true) {
                     log::debug!("Audio library access check failed: {error:#}");
                 } else {
@@ -1219,11 +1226,11 @@ mod lifecycle_tests {
         };
         use std::time::Duration;
         let outcomes: Vec<fn() -> anyhow::Result<()>> = vec![
-            || Err(RemoteAudioError::unreachable("drop 1").into()), // at 15s -> next 30s
-            || Err(RemoteAudioError::unreachable("drop 2").into()), // at 45s -> next 60s
-            || Err(RemoteAudioError::unreachable("drop 3").into()), // at 105s -> next 60s (capped)
-            || Ok(()),                                              // at 165s -> reset to 15s
-            || Err(RemoteAudioError::AccessRevoked.into()),         // at 180s -> stops
+            || Err(RemoteAudioError::unreachable("drop 1").into()), // at 1s -> next 30s
+            || Err(RemoteAudioError::unreachable("drop 2").into()), // at 31s -> next 60s
+            || Err(RemoteAudioError::unreachable("drop 3").into()), // at 91s -> next 60s (capped)
+            || Ok(()),                                              // at 151s -> reset to 15s
+            || Err(RemoteAudioError::AccessRevoked.into()),         // at 166s -> stops
         ];
         let start = tokio_time::Instant::now();
         let timestamps = Arc::new(Mutex::new(Vec::new()));
@@ -1253,11 +1260,11 @@ mod lifecycle_tests {
         assert_eq!(
             *timestamps.lock().unwrap(),
             vec![
-                Duration::from_secs(15),
-                Duration::from_secs(45),
-                Duration::from_secs(105),
-                Duration::from_secs(165),
-                Duration::from_secs(180),
+                Duration::from_secs(1),
+                Duration::from_secs(31),
+                Duration::from_secs(91),
+                Duration::from_secs(151),
+                Duration::from_secs(166),
             ]
         );
     }

@@ -69,9 +69,9 @@ class SettingsManager {
   }
 
   Future<T?> getValue<T>(String key) async {
-    if (!_initialized) {
-      await _initFuture;
-    }
+    // Always await the same future setValue awaits, so a read issued after a
+    // write observes it (microtasks on one future run in issue order).
+    await _initFuture;
     String storageKey = StorageKeyManager.getStorageKey(key);
     return castSetting<T>(storageKey, _storage.read(storageKey));
   }

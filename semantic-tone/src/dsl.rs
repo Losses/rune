@@ -27,14 +27,14 @@ pub trait TrackContextRef {
 }
 
 fn lookup_tag(tags: &HashMap<String, f64>, term: &str, kind: Option<&str>) -> f64 {
-    let t = term.to_lowercase();
+    let slug = crate::vocab::normalize_tag_slug(term);
     if let Some(k) = kind {
-        let qualified = format!("{}:{t}", k.to_lowercase());
+        let qualified = format!("{}:{slug}", k.trim().to_lowercase());
         return tags.get(&qualified).copied().unwrap_or(0.0).clamp(0.0, 1.0);
     }
-    let mut best = tags.get(&t).copied().unwrap_or(0.0);
+    let mut best = tags.get(&slug).copied().unwrap_or(0.0);
     for prefix in ["mood", "genre", "instrument"] {
-        let qualified = format!("{prefix}:{t}");
+        let qualified = format!("{prefix}:{slug}");
         if let Some(&v) = tags.get(&qualified) {
             best = best.max(v);
         }
@@ -1041,5 +1041,23 @@ mod tests {
             let b = evaluate_dsl(&expr, &borrowed).unwrap();
             assert_eq!(a.to_bits(), b.to_bits(), "expr {expr_str} diverged");
         }
+    }
+
+    #[test]
+    fn track_context_normalizes_tag_slugs() {
+        let mut tags = HashMap::new();
+        tags.insert("mood:film".to_owned(), 0.82);
+        tags.insert("genre:hip_hop".to_owned(), 0.68);
+        tags.insert("genre:drum_and_bass".to_owned(), 0.74);
+
+        let ctx = TrackContext {
+            tags,
+            ..Default::default()
+        };
+        assert!((ctx.get_tag("hip-hop", Some("genre")) - 0.68).abs() < 1e-12);
+        assert!((ctx.get_tag("  Hip  Hop ", Some("genre")) - 0.68).abs() < 1e-12);
+        assert!((ctx.get_tag("drum and bass", Some("genre")) - 0.74).abs() < 1e-12);
+        assert!((ctx.get_tag("Drum--and   Bass", None) - 0.74).abs() < 1e-12);
+        assert!((ctx.get_tag("FILM", Some("mood")) - 0.82).abs() < 1e-12);
     }
 }

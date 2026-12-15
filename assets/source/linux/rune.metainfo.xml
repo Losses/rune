@@ -57,6 +57,35 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.25" date="2026-12-14">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add the Meadow 3D visualizer scene.</li>
+          <li>Drive visualizer motion and scene transitions from measured musical accents and changing time signatures by @Ovler-Young in https://github.com/Losses/rune/pull/1071.</li>
+          <li>Upgrade semantic audio analysis and smart station matching by @Wenbobobo (#1069, #1072).</li>
+          <li>Add concept-based steering support to the CLI by @Wenbobobo in https://github.com/Losses/rune/pull/1073.</li>
+          <li>Improve visualizer frame rates and startup speed across desktop and mobile.</li>
+          <li>Improve automatic GPU detection and visualizer quality tier selection on low-end and integrated graphics.</li>
+          <li>Synchronize the startup branding animation with the startup sound effect.</li>
+          <li>Reduce CPU, memory, and disk usage during audio playback and idle states.</li>
+          <li>Speed up library scanning, artwork loading, and multi-device sync responsiveness.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fix a wall-boundary visual glitch in the Endless Subway visualizer scene.</li>
+          <li>Fix the picture-in-picture preview in Visualizer Lab.</li>
+          <li>Prevent unnecessary background wakeups when visualizers are idle.</li>
+          <li>Fix visualizer initialization and teardown issues on Linux and Windows.</li>
+          <li>Fix artist text overflow on the Cover Wall.</li>
+          <li>Fix Flatpak file dialogs, Wayland window sizing, and the KDE tray icon on Linux.</li>
+          <li>Fix folder and file creation on Android storage.</li>
+          <li>Fix back navigation on the lyrics page and improve error detail reporting.</li>
+          <li>Detect revoked remote library access more promptly during active playback.</li>
+          <li>Preserve symlinked file paths during library scans and improve database cleanup reliability.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.24" date="2026-12-13">
       <description>
         <p>Features</p>

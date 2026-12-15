@@ -10,7 +10,6 @@ import 'package:window_manager/window_manager.dart';
 import '../bindings/bindings.dart';
 import '../constants/configurations.dart';
 import '../widgets/assistant/assistant_window.dart';
-import '../widgets/visualizer/engine/windows_shader_warmup_process.dart';
 import 'platform.dart';
 import 'settings_manager.dart';
 
@@ -43,9 +42,6 @@ class CloseManager {
 
   Future<bool> _shouldExit() async {
     if (forceClose) {
-      if (Platform.isWindows) {
-        WindowsShaderWarmupProcess.instance.cancel();
-      }
       await settingsManager.flush();
       return true;
     }
@@ -54,9 +50,6 @@ class CloseManager {
       kClosingWindowBehaviorKey,
     );
     if (behavior == 'exit') {
-      if (Platform.isWindows) {
-        WindowsShaderWarmupProcess.instance.cancel();
-      }
       await settingsManager.flush();
       return true;
     }
@@ -82,9 +75,6 @@ class CloseManager {
       forceClose = true;
       PauseRequest().sendSignalToRust();
       await settingsManager.flush();
-      if (Platform.isWindows) {
-        WindowsShaderWarmupProcess.instance.cancel();
-      }
       unawaited($assistantWindow?.dispose());
       appWindow.close();
     }

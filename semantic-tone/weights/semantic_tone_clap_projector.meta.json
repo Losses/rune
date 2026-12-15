@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "format": "semantic_tone_clap_projector_v1",
+  "magic": "RNPJ0001",
+  "dtype": "float32",
+  "sha256": "de2c70bb158a9542d3c19290347cc08dcb26bbb12f9133b666edfdb4ee1dc190",
+  "size_bytes": 823721,
+  "size_mb": 0.7856,
+  "input_dim": 285,
+  "hidden_dim": 256,
+  "output_dim": 512,
+  "encoder": "laion/clap-htsat-unfused",
+  "encoder_name": "laion/clap-htsat-unfused",
+  "preprocessing": "per_sample_mean_center_l2_norm",
+  "paired_sae": "semantic_tone_sae_htsat_fp16.safetensors",
+  "paired_sae_sha256": "db0d8b21b148f26d40f5d048d3046c9096916eef6c5695748d738ff612354ebb"
+}

@@ -1,12 +1,17 @@
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb;
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../utils/ax_shadow.dart';
 import '../../../utils/format_time.dart';
 import '../../../utils/gradient.dart';
 import '../../../utils/playing_item.dart';
 import '../../../utils/color_brightness.dart';
+import '../../../widgets/ax_reveal/ax_reveal.dart';
+import '../../../widgets/playback_controller/lyric_button.dart';
+import '../../../widgets/rune_clickable.dart';
 import '../../../widgets/tile/cover_art.dart';
 import '../../../widgets/navigation_bar/page_content_frame.dart';
 import '../../../widgets/cover_wall_background/gradient_container.dart';
@@ -141,9 +146,46 @@ class LyricsLayoutState extends State<LyricsLayout> {
                 ),
               ),
             ),
+            const Positioned(
+              top: 0,
+              left: 0,
+              child: LyricsBackButton(),
+            ),
           ],
         );
       },
+    );
+  }
+}
+
+bool shouldUseOverlayBackButton(ResponsiveProvider r) {
+  final isTouchPlatform =
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+  return r.smallerOrEqualTo(DeviceType.mobile, false) || isTouchPlatform;
+}
+
+class LyricsBackButton extends StatelessWidget {
+  const LyricsBackButton({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final r = Provider.of<ResponsiveProvider>(context);
+    if (!shouldUseOverlayBackButton(r)) return const SizedBox.shrink();
+
+    return SafeArea(
+      right: false,
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsets.only(top: 16, left: 16),
+        child: AxReveal0(
+          child: RuneClickable(
+            onPressed: showLyrics,
+            child: const Icon(Symbols.arrow_back, size: 24),
+          ),
+        ),
+      ),
     );
   }
 }

@@ -7,7 +7,7 @@ bool navigationBackward() {
 
   if (!canPop) {
     final path = $router.path;
-    if (path == '/cover_wall') {
+    if (path == '/cover_wall' || path == '/lyrics') {
       $replace('/library');
       return true;
     }

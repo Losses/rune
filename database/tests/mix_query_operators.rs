@@ -421,6 +421,7 @@ async fn semantic_mix_errors_when_library_has_tracks_but_no_local_semantic_analy
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn insert_semantic_tone_row(
     db: &DatabaseConnection,
     file: &media_files::Model,
@@ -480,8 +481,6 @@ fn flat_semantic_operators_parse_and_reject_invalid_inputs() {
         QueryOperator::PipeStation("midnight".into())
     );
     assert!(QueryOperator::parse("pipe::station", "invalid_channel").is_err());
-    assert!(QueryOperator::parse("pipe::semantic_dsl", "CHANNEL(\"night\")").is_err());
-    assert!(QueryOperator::parse("pipe::semantic_tone", "night").is_err());
 
     assert_eq!(
         QueryOperator::parse("filter::tag.mood.not", "melancholic").unwrap(),
@@ -577,7 +576,8 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
     )
     .await?;
 
-    // Station ranking: night -> t1 (0.92), t2 (0.40), t3 (0.30)
+    // Station gating & ranking: night canonical threshold is 0.52 -> only t1 (0.92) passes;
+    // t2 (0.40) and t3 (0.30) are gated out by PipeStation default Some(spec.threshold).
     let night: Vec<i32> = query_mix_media_files(
         &db,
         &recommend_db,
@@ -590,10 +590,95 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
     .into_iter()
     .map(|f| f.id)
     .collect();
-    assert_eq!(night, vec![1, 2, 3]);
+    assert_eq!(night, vec![1]);
+
+    // Multi-track ranking above threshold & multi-station membership (no Softmax):
+    // Add t5 with night=0.75 and dance=0.80 so both t1 (0.92) & t5 (0.75) pass night,
+    // and t2 (0.95) & t5 (0.80) pass dance (t5 belongs to multiple stations simultaneously).
+    let t5 = local_file(&db, 5, Uuid::new_v4(), "night-dance-crossover").await?;
+    insert_semantic_tone_row(
+        &db,
+        &t5,
+        122.0,
+        0.90,
+        2.0,
+        r#"{"valence":0.65,"arousal":0.75,"energy":0.80,"danceability":0.85,"acousticness":0.20,"instrumentalness":0.30}"#,
+        r#"{"night":0.75,"morning":0.25,"dance":0.80,"energetic":0.78}"#,
+        r#"{"mood:film":0.88,"genre:ambient":0.72,"genre:game":0.91,"genre:hip_hop":0.67,"mood:dramatic":0.90}"#,
+    )
+    .await?;
+
+    let night_ranked: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![("pipe::station".into(), "night".into())],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(night_ranked, vec![1, 5]);
+
+    let dance_ranked: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![("pipe::station".into(), "dance".into())],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(dance_ranked, vec![2, 5]);
+
+    let energetic_ranked: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![("pipe::station".into(), "energetic".into())],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(energetic_ranked, vec![5]);
+
+    // Generic slug normalization in Mix Studio tag queries (hyphens, spaces, case):
+    for (op, param, expected) in [
+        ("filter::tag.genre", "hip-hop", vec![5]),
+        ("filter::tag.genre", "Hip Hop", vec![5]),
+        ("filter::tag", "HIP - HOP", vec![5]),
+        ("filter::tag.genre", "lo-fi", vec![1, 3]),
+        ("filter::tag.genre", "Lo Fi", vec![1, 3]),
+        ("filter::tag.mood", "FILM", vec![5]),
+    ] {
+        let ids: Vec<i32> = query_mix_media_files(
+            &db,
+            &recommend_db,
+            vec![(op.into(), param.into())],
+            0,
+            10,
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+        assert_eq!(
+            ids, expected,
+            "tag slug normalization check failed for {op}={param}"
+        );
+    }
 
     // Tag inclusion & .not exclusion (1.0 - score):
-    // mood:melancholic.not -> t2 (0.95), t3 (0.70), t1 (0.15)
+    // mood:melancholic.not -> t5 (1.0), t2 (0.95), t3 (0.70), t1 (0.15)
     let not_melancholic: Vec<i32> = query_mix_media_files(
         &db,
         &recommend_db,
@@ -606,7 +691,7 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
     .into_iter()
     .map(|f| f.id)
     .collect();
-    assert_eq!(not_melancholic, vec![2, 3, 1]);
+    assert_eq!(not_melancholic, vec![5, 2, 3, 1]);
 
     // Unqualified tag resolves across mood/genre/instrument: piano -> t3 (0.92), t1 (0.75)
     let piano: Vec<i32> = query_mix_media_files(
@@ -661,7 +746,7 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
             .is_some_and(|e| matches!(e, ExpectedError::InvalidInput { .. }))
     );
 
-    // Internal Gaussian target with default sigma (15.0 for BPM): target=110 -> t3 (108), t2 (126), t1 (92)
+    // Internal Gaussian target with default sigma (15.0 for BPM): target=110 -> t3 (108), t5 (122), t2 (126), t1 (92)
     let bpm_gauss: Vec<i32> = query_mix_media_files(
         &db,
         &recommend_db,
@@ -674,9 +759,9 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
     .into_iter()
     .map(|f| f.id)
     .collect();
-    assert_eq!(bpm_gauss, vec![3, 2, 1]);
+    assert_eq!(bpm_gauss, vec![3, 5, 2, 1]);
 
-    // Internal Gaussian target with explicit sigma: energy target=0.50, sigma=0.10 -> t3 (0.52), t1 (0.30), t2 (0.88)
+    // Internal Gaussian target with explicit sigma: energy target=0.50, sigma=0.10 -> t3 (0.52), t1 (0.30), t5 (0.80), t2 (0.88)
     let energy_gauss: Vec<i32> = query_mix_media_files(
         &db,
         &recommend_db,
@@ -692,7 +777,7 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
     .into_iter()
     .map(|f| f.id)
     .collect();
-    assert_eq!(energy_gauss, vec![3, 1, 2]);
+    assert_eq!(energy_gauss, vec![3, 1, 5, 2]);
 
     // Orphaned sigma without target is rejected
     let orphan_sigma = query_mix_media_files(
@@ -745,31 +830,13 @@ async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian(
             "expected mutual exclusion for {}",
             semantic_clause.0
         );
+        use database::actions::downloads::validate_queries;
         assert!(
-            database::actions::downloads::validate_queries(&query).is_err(),
+            validate_queries(&query).is_err(),
             "expected downloads::validate_queries mutual exclusion for {}",
             semantic_clause.0
         );
     }
-
-    // Read-only legacy PR #1062 fallback still evaluates cleanly
-    let legacy_night: Vec<i32> = query_mix_media_files(
-        &db,
-        &recommend_db,
-        vec![
-            ("pipe::semantic_tone".into(), "night".into()),
-            ("filter::tone".into(), "bpm:80..115".into()),
-            ("filter::tag".into(), "instrument:piano".into()),
-        ],
-        0,
-        10,
-        &[],
-    )
-    .await?
-    .into_iter()
-    .map(|f| f.id)
-    .collect();
-    assert_eq!(legacy_night, vec![1, 3]);
 
     Ok(())
 }

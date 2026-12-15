@@ -10,6 +10,10 @@ import '../../bindings/bindings.dart';
 /// while no surface is attached.
 class VisualizerController {
   bool _attached = false;
+  bool _disposed = false;
+
+  /// Whether [dispose] has been called on this controller.
+  bool get isDisposed => _disposed;
 
   /// A problem of the visualizer, set by the surface (the texture could not be
   /// set up, a scene failed); null while there is none.
@@ -23,14 +27,17 @@ class VisualizerController {
   /// [scenePath] is.
   final ValueNotifier<String?> sceneName = ValueNotifier(null);
 
-  /// The latest rendered visualizer frame owned by [ShaderGraphRenderer], or
-  /// null while there is none. Widgets displaying the same output elsewhere
-  /// (such as [LabScenePreview]) render this image with `RawImage` when
-  /// populated (e.g. in tests).
+  /// The latest rendered visualizer frame, or null while there is none.
+  /// Widgets displaying the same output elsewhere (such as [LabScenePreview])
+  /// render this image with `RawImage` when populated (e.g. in tests).
   final ValueNotifier<ui.Image?> previewImage = ValueNotifier(null);
 
-  /// Monotonically incremented each time [ShaderGraphRenderer] prepares a new
-  /// composite snapshot for direct `CustomPaint` rendering.
+  /// The active Flutter texture id for native GL scenes, or `null` when Cover
+  /// Wall or a CPU pixel-art scene is active.
+  final ValueNotifier<int?> nativeTextureId = ValueNotifier<int?>(null);
+
+  /// Monotonically incremented each time the CPU pixel-surface renderer
+  /// prepares a new snapshot for direct `CustomPaint` rendering.
   final ValueNotifier<int> frameTick = ValueNotifier(0);
 
   /// Direct canvas painter callback supplied by the active [VisualizerSurface].
@@ -55,11 +62,13 @@ class VisualizerController {
   /// [resumesScene] tells that the visualizer resumes a scene other than the
   /// cover wall, which the page then waits for.
   void attach({bool resumesScene = false}) {
+    if (_disposed) return;
     _attached = true;
     problem.value = null;
     scenePath.value = null;
     sceneName.value = null;
     previewImage.value = null;
+    nativeTextureId.value = null;
     frameTick.value = 0;
     livePainter = null;
     _waitTimer?.cancel();
@@ -71,14 +80,35 @@ class VisualizerController {
   void stopWaiting() {
     _waitTimer?.cancel();
     _waitTimer = null;
-    waiting.value = false;
+    if (!_disposed) {
+      waiting.value = false;
+    }
   }
 
   void detach() {
     _attached = false;
     livePainter = null;
-    frameTick.value = 0;
+    if (!_disposed) {
+      frameTick.value = 0;
+    }
     stopWaiting();
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _attached = false;
+    livePainter = null;
+    _waitTimer?.cancel();
+    _waitTimer = null;
+    problem.dispose();
+    scenePath.dispose();
+    sceneName.dispose();
+    previewImage.dispose();
+    nativeTextureId.dispose();
+    frameTick.dispose();
+    textureAspect.dispose();
+    waiting.dispose();
   }
 
   void next() {

@@ -79,6 +79,7 @@ Widget _buildRemoteDestinationTile({
                 await showFailedToInitializeLibrary(
                   context,
                   libraryFailureMessage(s, error),
+                  technicalDetails: libraryFailureDetails(s, error),
                 );
                 return;
               }
@@ -99,6 +100,7 @@ Widget _buildRemoteDestinationTile({
                       await showFailedToInitializeLibrary(
                         context,
                         libraryFailureMessage(s, error),
+                        technicalDetails: libraryFailureDetails(s, error),
                       );
                     }
                   },

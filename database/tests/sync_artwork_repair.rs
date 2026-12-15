@@ -62,10 +62,16 @@ async fn corrupt_body_repairs_same_row_and_rolls_back_on_failure() -> Result<()>
             .binary,
         body
     );
+    // Repair trusts matching metadata, so the corruption must also void the
+    // recorded digest; an intact digest would skip the rewrite entirely.
     media_cover_art::Entity::update_many()
         .col_expr(
             media_cover_art::Column::Binary,
             Expr::value(vec![1_u8, 2, 3]),
+        )
+        .col_expr(
+            media_cover_art::Column::ContentHash,
+            Expr::value(None::<String>),
         )
         .filter(media_cover_art::Column::Id.eq(local_id))
         .exec(&local.db)
@@ -88,6 +94,7 @@ async fn corrupt_body_repairs_same_row_and_rolls_back_on_failure() -> Result<()>
         .await?
         .unwrap();
     assert_eq!(row.binary, vec![1, 2, 3]);
+    assert_eq!(row.content_hash, None);
     assert!(artwork::verify_body(id, &digest, body.len() as u64, &row.binary).is_err());
     local
         .db

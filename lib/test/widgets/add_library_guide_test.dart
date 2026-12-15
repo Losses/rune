@@ -534,10 +534,11 @@ void main() {
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
     expect(find.text('Unable to open library'), findsOneWidget);
-    expect(
-      find.text("This action isn't available.: library folder unavailable"),
-      findsOneWidget,
-    );
+    expect(find.text("This action isn't available."), findsOneWidget);
+    expect(find.byType(Expander), findsOneWidget);
+    await tester.tap(find.byType(Expander));
+    await tester.pumpAndSettle();
+    expect(find.text('library folder unavailable'), findsOneWidget);
   });
 
   testWidgets('a local folder check that times out reports the reason', (

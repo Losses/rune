@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from scipy.optimize import minimize_scalar
 
 from .model import (
+    Clap4SuperTeacherMLP,
     ClapProjectorMLP,
     DistillationTargets,
     MultiTaskTeacherProbe,
@@ -36,6 +37,10 @@ class DistillationConfig:
     feature_jitter_std: float = 0.04
     ema_decay: float = 0.96
     seed: int = 2027
+    modality_dropout_prob: float = 0.0  # V2 recommended: 0.15-0.20 (e.g. 0.175) on [61..285]
+    fallback_kl_weight: float = 0.5
+    fallback_kl_temp: float = 2.0  # Explicit T_train for 61-D stop-gradient self-consistency KL
+    use_fp16_amp: bool = False  # Strictly torch.float16 on CUDA (NEVER bfloat16)
 
 
 class StandardizedPruner:
@@ -307,8 +312,15 @@ def train_teacher_probe(
         temperature=cfg.kd_temperature,
         track_ids=tuple(dataset.track_ids),
         vocab_fingerprint=dataset.vocab.fingerprint(),
+        vocab_file_sha256=dataset.vocab_file_sha256,
     )
-    return model.cpu(), kd_targets, {"best_val_loss": round(best_loss, 5), "channel_temps": [round(float(x), 4) for x in temps]}
+    return model.cpu(), kd_targets, {
+        "best_val_loss": round(best_loss, 5),
+        "channel_temps": [round(float(x), 4) for x in temps],
+        "vocab_fingerprint": dataset.vocab.fingerprint(),
+        "vocab_file_sha256": dataset.vocab_file_sha256,
+        "hierarchy_file_sha256": dataset.hierarchy_file_sha256,
+    }
 
 
 def train_student_distillation(
@@ -337,6 +349,12 @@ def train_student_distillation(
             raise ValueError("Teacher target track_ids do not match manifest track_id order.")
         if teacher_targets.vocab_fingerprint and teacher_targets.vocab_fingerprint != dataset.vocab.fingerprint():
             raise ValueError("Teacher target vocabulary fingerprint does not match dataset vocabulary.")
+        if (
+            teacher_targets.vocab_file_sha256
+            and dataset.vocab_file_sha256
+            and teacher_targets.vocab_file_sha256 != dataset.vocab_file_sha256
+        ):
+            raise ValueError("Teacher target vocab_file_sha256 does not match frozen dataset vocab_file_sha256.")
 
     model = SemanticToneStudentMLP(
         input_dim=features.shape[1],
@@ -401,6 +419,27 @@ def train_student_distillation(
             else:
                 loss = loss + 0.25 * _supcon_cosine_loss(out["embedding"], cy)
 
+            # S3-04: Stop-Gradient Self-Consistency KL 61-D fallback (15-20% modality dropout on [61..285])
+            if cfg.modality_dropout_prob > 0.0 and features.shape[1] == 285:
+                drop_mask = torch.rand((xb.shape[0],), device=dev) < cfg.modality_dropout_prob
+                if bool(drop_mask.any().item()):
+                    xb_61 = xb[drop_mask].clone()
+                    xb_61[:, 61:] = model.input_mean[61:]
+                    out_61 = model(xb_61)
+                    # Explicit stop-gradient on full 285-D branch so 61-D never contaminates 285-D
+                    loss_61d_ch = _soft_logit_kl(
+                        out_61["channel_logits"],
+                        out["channel_logits"][drop_mask].detach(),
+                        cfg.fallback_kl_temp,
+                    )
+                    loss_61d_tg = _soft_logit_kl(
+                        out_61["all_tag_logits"],
+                        out["all_tag_logits"][drop_mask].detach(),
+                        cfg.fallback_kl_temp,
+                    )
+                    loss_61d_tone = F.smooth_l1_loss(out_61["tones"], out["tones"][drop_mask].detach())
+                    loss = loss + cfg.fallback_kl_weight * (loss_61d_ch + 0.5 * loss_61d_tg + 0.5 * loss_61d_tone)
+
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -449,6 +488,12 @@ def train_student_distillation(
         "best_val_loss": round(best_loss, 5),
         "channel_temps": [round(float(x), 4) for x in temps],
         "top5_features": pruner.ranking()[:5],
+        "modality_dropout_prob": float(cfg.modality_dropout_prob),
+        "fallback_kl_weight": float(cfg.fallback_kl_weight),
+        "fallback_kl_temp": float(cfg.fallback_kl_temp),
+        "vocab_fingerprint": dataset.vocab.fingerprint(),
+        "vocab_file_sha256": dataset.vocab_file_sha256,
+        "hierarchy_file_sha256": dataset.hierarchy_file_sha256,
     }
 
 
@@ -502,3 +547,231 @@ def train_projector_mlp(
     if best_sd is not None:
         model.load_state_dict(best_sd)
     return model.cpu().eval(), {"best_val_cos": round(best_cos, 5)}
+
+
+def preprocess_htsat_projector_targets(embeddings: np.ndarray) -> np.ndarray:
+    """Apply per-sample mean-centering + L2 unit normalization for laion/clap-htsat-unfused SAE space."""
+    x = np.asarray(embeddings, dtype=np.float32)
+    centered = x - x.mean(axis=-1, keepdims=True)
+    norms = np.linalg.norm(centered, axis=-1, keepdims=True)
+    return (centered / np.maximum(norms, 1e-8)).astype(np.float32)
+
+
+def train_clap_super_teacher(
+    clap_embeddings: np.ndarray,
+    dataset: ManifestDataset,
+    *,
+    avail_mask: np.ndarray | None = None,
+    quarantined_track_ids: set[str] | None = None,
+    quarantined_group_keys: set[str] | None = None,
+    embedding_dim: int = 64,
+    config: DistillationConfig | None = None,
+    device: torch.device | None = None,
+) -> tuple[Clap4SuperTeacherMLP, DistillationTargets, dict[str, Any]]:
+    """Train 4-CLAP SuperTeacher MLP with strict val/test quarantine enforcement."""
+    cfg = config or DistillationConfig()
+    dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(cfg.seed)
+    rng = np.random.default_rng(cfg.seed)
+
+    tr, va = _require_non_empty_splits(dataset)
+    if quarantined_track_ids:
+        leaked_tids = [dataset.track_ids[int(i)] for i in tr if dataset.track_ids[int(i)] in quarantined_track_ids]
+        if leaked_tids:
+            raise ValueError(f"Quarantine leakage in 4-CLAP SuperTeacher train split (track_ids): {leaked_tids[:5]}")
+    if quarantined_group_keys:
+        leaked_gks = [dataset.group_keys[int(i)] for i in tr if dataset.group_keys[int(i)] in quarantined_group_keys]
+        if leaked_gks:
+            raise ValueError(f"Quarantine leakage in 4-CLAP SuperTeacher train split (group_keys): {leaked_gks[:5]}")
+
+    arr = np.asarray(clap_embeddings, dtype=np.float32)
+    if arr.ndim == 3:
+        num_enc, enc_dim = arr.shape[1], arr.shape[2]
+        if avail_mask is not None:
+            m_arr = np.asarray(avail_mask, dtype=np.float32)
+            arr = arr * m_arr[:, :, None]
+        x_flat = arr.reshape(arr.shape[0], num_enc * enc_dim)
+    elif arr.ndim == 2:
+        if avail_mask is not None:
+            m_arr = np.asarray(avail_mask, dtype=np.float32)
+            if m_arr.ndim != 2 or m_arr.shape[0] != arr.shape[0]:
+                raise ValueError(
+                    f"avail_mask shape {m_arr.shape} incompatible with 2-D clap_embeddings shape {arr.shape}"
+                )
+            num_enc = int(m_arr.shape[1])
+            if num_enc <= 0 or arr.shape[1] % num_enc != 0:
+                raise ValueError(
+                    f"2-D clap_embeddings width {arr.shape[1]} is not divisible by avail_mask num_encoders={num_enc}"
+                )
+            enc_dim = arr.shape[1] // num_enc
+            arr_3d = arr.reshape(arr.shape[0], num_enc, enc_dim)
+            x_flat = (arr_3d * m_arr[:, :, None]).reshape(arr.shape[0], num_enc * enc_dim)
+        else:
+            if arr.shape[1] % 4 != 0:
+                raise ValueError(f"2-D clap_embeddings width {arr.shape[1]} must be divisible by 4")
+            num_enc, enc_dim = 4, arr.shape[1] // 4
+            x_flat = arr
+    else:
+        raise ValueError(f"Expected 2-D or 3-D clap_embeddings, got shape {arr.shape}")
+
+    model = Clap4SuperTeacherMLP(
+        num_encoders=num_enc,
+        encoder_dim=enc_dim,
+        embedding_dim=embedding_dim,
+    ).to(dev)
+
+    pw_ch = _compute_pos_weights(dataset.channel_y[tr], dataset.channel_mask[tr]).to(dev)
+    pw_tg = _compute_pos_weights(dataset.tag_y[tr], dataset.tag_mask[tr]).to(dev)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(cfg.epochs, 1), eta_min=1e-5)
+
+    best_loss = float("inf")
+    best_sd: dict[str, torch.Tensor] | None = None
+    use_amp = bool(cfg.use_fp16_amp and dev.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if dev.type == "cuda" else None
+
+    for _ in range(cfg.epochs):
+        model.train()
+        perm = rng.permutation(tr)
+        for i in range(0, len(perm), cfg.batch_size):
+            idx = perm[i : i + cfg.batch_size]
+            xb = torch.from_numpy(x_flat[idx]).to(dev, dtype=torch.float32)
+            ty = torch.from_numpy(dataset.tone_y[idx]).to(dev)
+            tm = torch.from_numpy(dataset.tone_mask[idx]).to(dev)
+            cy = torch.from_numpy(dataset.channel_y[idx]).to(dev)
+            cm = torch.from_numpy(dataset.channel_mask[idx]).to(dev)
+            gy = torch.from_numpy(dataset.tag_y[idx]).to(dev)
+            gm = torch.from_numpy(dataset.tag_mask[idx]).to(dev)
+
+            opt.zero_grad(set_to_none=True)
+            # STRICTLY FP16 AMP on CUDA (NEVER BF16)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                out = model(xb)
+                loss_tone = (F.smooth_l1_loss(out["tones"], ty, reduction="none") * tm).sum() / tm.sum().clamp_min(1.0)
+                loss_ch = _masked_bce(out["channel_logits"], cy, cm, pw_ch)
+                loss_tg = _masked_bce(out["tag_logits"], gy, gm, pw_tg)
+                loss_sup = _supcon_cosine_loss(out["embedding"], cy)
+                loss = loss_tone + loss_ch + loss_tg + 0.25 * loss_sup
+
+            if scaler is not None and use_amp:
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                opt.step()
+        sched.step()
+
+        model.eval()
+        val_loss = _batched_val_loss(
+            model,
+            x_flat,
+            va,
+            dataset,
+            pw_ch,
+            pw_tg,
+            tag_key="tag_logits",
+            batch_size=cfg.batch_size,
+            device=dev,
+        )
+        if val_loss < best_loss:
+            best_loss = val_loss
+            best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    if best_sd is not None:
+        model.load_state_dict(best_sd)
+    model.eval()
+
+    va_logits = _batched_val_channel_logits(model, x_flat, va, batch_size=cfg.batch_size, device=dev)
+    temps = fit_channel_temperatures(va_logits, dataset.channel_y[va], dataset.channel_mask[va])
+    model.set_channel_temperatures(temps)
+
+    tones_list, ch_list, tg_list, emb_list = [], [], [], []
+    with torch.no_grad():
+        for i in range(0, len(dataset.track_ids), cfg.batch_size):
+            xb = torch.from_numpy(x_flat[i : i + cfg.batch_size]).to(dev, dtype=torch.float32)
+            o = model(xb)
+            tones_list.append(o["tones"].cpu())
+            ch_list.append((o["channel_logits"] / model.channel_temperatures).cpu())
+            tg_list.append(o["tag_logits"].cpu())
+            emb_list.append(o["embedding"].cpu())
+
+    kd_targets = DistillationTargets(
+        tones=torch.cat(tones_list, dim=0),
+        channel_logits=torch.cat(ch_list, dim=0),
+        tag_logits=torch.cat(tg_list, dim=0),
+        embedding=torch.cat(emb_list, dim=0),
+        temperature=cfg.kd_temperature,
+        track_ids=tuple(dataset.track_ids),
+        vocab_fingerprint=dataset.vocab.fingerprint(),
+        vocab_file_sha256=dataset.vocab_file_sha256,
+    )
+    return model.cpu(), kd_targets, {
+        "best_val_loss": round(best_loss, 5),
+        "channel_temps": [round(float(x), 4) for x in temps],
+        "vocab_fingerprint": dataset.vocab.fingerprint(),
+        "vocab_file_sha256": dataset.vocab_file_sha256,
+        "fp16_amp": use_amp,
+    }
+
+
+def fuse_dual_teacher_targets(
+    mert_targets: DistillationTargets,
+    clap_targets: DistillationTargets,
+    *,
+    alpha_tone: float = 0.5,
+    alpha_channel: float = 0.5,
+    alpha_tag: float = 0.5,
+    alpha_embedding: float = 0.5,
+) -> tuple[DistillationTargets, dict[str, Any]]:
+    """Fuse calibrated MERT-v2-30s and 4-CLAP teacher soft targets with strict alignment checks."""
+    if mert_targets.tones.shape != clap_targets.tones.shape:
+        raise ValueError(f"MERT vs CLAP target row mismatch: {mert_targets.tones.shape} vs {clap_targets.tones.shape}")
+    if mert_targets.track_ids and clap_targets.track_ids and mert_targets.track_ids != clap_targets.track_ids:
+        raise ValueError("MERT and CLAP teacher target track_ids do not match in order.")
+    if (
+        mert_targets.vocab_fingerprint
+        and clap_targets.vocab_fingerprint
+        and mert_targets.vocab_fingerprint != clap_targets.vocab_fingerprint
+    ):
+        raise ValueError("MERT and CLAP teacher target vocab_fingerprint mismatch.")
+    if (
+        mert_targets.vocab_file_sha256
+        and clap_targets.vocab_file_sha256
+        and mert_targets.vocab_file_sha256 != clap_targets.vocab_file_sha256
+    ):
+        raise ValueError("MERT and CLAP teacher target vocab_file_sha256 mismatch.")
+
+    fused_tones = (alpha_tone * mert_targets.tones + (1.0 - alpha_tone) * clap_targets.tones).clamp(0.0, 1.0)
+    fused_ch = alpha_channel * mert_targets.channel_logits + (1.0 - alpha_channel) * clap_targets.channel_logits
+    fused_tg = alpha_tag * mert_targets.tag_logits + (1.0 - alpha_tag) * clap_targets.tag_logits
+    fused_emb = F.normalize(
+        alpha_embedding * mert_targets.embedding + (1.0 - alpha_embedding) * clap_targets.embedding,
+        p=2,
+        dim=-1,
+        eps=1e-8,
+    )
+
+    fused = DistillationTargets(
+        tones=fused_tones,
+        channel_logits=fused_ch,
+        tag_logits=fused_tg,
+        embedding=fused_emb,
+        temperature=mert_targets.temperature,
+        track_ids=mert_targets.track_ids or clap_targets.track_ids,
+        vocab_fingerprint=mert_targets.vocab_fingerprint or clap_targets.vocab_fingerprint,
+        vocab_file_sha256=mert_targets.vocab_file_sha256 or clap_targets.vocab_file_sha256,
+    )
+    info = {
+        "num_tracks": int(fused_tones.shape[0]),
+        "alpha_tone": float(alpha_tone),
+        "alpha_channel": float(alpha_channel),
+        "alpha_tag": float(alpha_tag),
+        "alpha_embedding": float(alpha_embedding),
+        "vocab_fingerprint": fused.vocab_fingerprint,
+        "vocab_file_sha256": fused.vocab_file_sha256,
+    }
+    return fused, info

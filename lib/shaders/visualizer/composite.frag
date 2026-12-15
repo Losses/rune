@@ -24,10 +24,10 @@ vec3 applyRcas(vec2 uv, vec2 invSize, vec3 center, float strength) {
   if (strength <= 0.001) {
     return center;
   }
-  vec3 n = texture(uScene, sat2(uv + vec2(0.0, -invSize.y))).rgb;
-  vec3 s = texture(uScene, sat2(uv + vec2(0.0,  invSize.y))).rgb;
-  vec3 w = texture(uScene, sat2(uv + vec2(-invSize.x, 0.0))).rgb;
-  vec3 e = texture(uScene, sat2(uv + vec2( invSize.x, 0.0))).rgb;
+  vec3 n = textureLod(uScene, sat2(uv + vec2(0.0, -invSize.y)), 0.0).rgb;
+  vec3 s = textureLod(uScene, sat2(uv + vec2(0.0,  invSize.y)), 0.0).rgb;
+  vec3 w = textureLod(uScene, sat2(uv + vec2(-invSize.x, 0.0)), 0.0).rgb;
+  vec3 e = textureLod(uScene, sat2(uv + vec2( invSize.x, 0.0)), 0.0).rgb;
 
   vec3 mn = min(center, min(min(n, s), min(w, e)));
   vec3 mx = max(center, max(max(n, s), max(w, e)));
@@ -45,23 +45,23 @@ vec3 postProcess(vec2 uv, vec2 invSize, vec3 rawSceneRgb) {
 
   if (uPostB.w > 0.001) {
     vec2 dir = (uv - 0.5) * uPostB.w * 12.0;
-    float rC = rvDecodeHdr(texture(uScene, sat2(uv + dir))).r;
-    float bC = rvDecodeHdr(texture(uScene, sat2(uv - dir))).b;
+    float rC = rvDecodeHdr(textureLod(uScene, sat2(uv + dir), 0.0)).r;
+    float bC = rvDecodeHdr(textureLod(uScene, sat2(uv - dir), 0.0)).b;
     col.r = mix(col.r, rC, 0.6);
     col.b = mix(col.b, bC, 0.6);
   }
 
-  vec3 bloom = rvDecodeHdr(texture(uBloom, uv));
   if (uPostA.y > 0.001) {
+    vec3 bloom = rvDecodeHdr(textureLod(uBloom, uv, 0.0));
     col += bloom * uPostA.y;
   }
 
   if (uLensA.x > 0.001) {
     vec3 flareTap =
-        rvDecodeHdr(texture(uBloom, sat2(uv + vec2(0.06, 0.0)))) * 0.35 +
-        rvDecodeHdr(texture(uBloom, sat2(uv - vec2(0.06, 0.0)))) * 0.35 +
-        rvDecodeHdr(texture(uBloom, sat2(uv + vec2(0.14, 0.0)))) * 0.15 +
-        rvDecodeHdr(texture(uBloom, sat2(uv - vec2(0.14, 0.0)))) * 0.15;
+        rvDecodeHdr(textureLod(uBloom, sat2(uv + vec2(0.06, 0.0)), 0.0)) * 0.35 +
+        rvDecodeHdr(textureLod(uBloom, sat2(uv - vec2(0.06, 0.0)), 0.0)) * 0.35 +
+        rvDecodeHdr(textureLod(uBloom, sat2(uv + vec2(0.14, 0.0)), 0.0)) * 0.15 +
+        rvDecodeHdr(textureLod(uBloom, sat2(uv - vec2(0.14, 0.0)), 0.0)) * 0.15;
     vec3 streakCol = flareTap * mix(vec3(1.0), max(uTransColor.rgb, vec3(0.25)), 0.35);
     col += streakCol * uLensA.x * 0.45;
   }
@@ -109,7 +109,7 @@ vec3 applyTransition(vec2 uv, vec3 freshCol, vec3 heldCol) {
     float activeRow = step(1.0 - uTransExtra.x, rnd);
     vec2 shift = vec2((rnd - 0.5) * 0.14 * activeRow, 0.0);
     vec3 src = mix(heldCol, freshCol, sat(uTransExtra.y + activeRow * 0.35));
-    vec3 shifted = texture(uScene, sat2(uv + shift)).rgb;
+    vec3 shifted = textureLod(uScene, sat2(uv + shift), 0.0).rgb;
     if (uBypassToneMap <= 0.5) {
       shifted = rv_agx(rvDecodeHdr(vec4(shifted, 1.0)) * exp2(uPostA.x), uPostB.x, uPostA.w);
     }
@@ -119,8 +119,8 @@ vec3 applyTransition(vec2 uv, vec3 freshCol, vec3 heldCol) {
     // KIND_MOSAIC (4)
     float cells = mix(48.0, 8.0, sin(p * PI));
     vec2 cellUv = (floor(uv * cells) + 0.5) / cells;
-    vec3 mHeld = texture(uHeld, cellUv).rgb;
-    vec3 mFresh = texture(uScene, cellUv).rgb;
+    vec3 mHeld = textureLod(uHeld, cellUv, 0.0).rgb;
+    vec3 mFresh = textureLod(uScene, cellUv, 0.0).rgb;
     if (uBypassToneMap <= 0.5) {
       mFresh = rv_agx(rvDecodeHdr(vec4(mFresh, 1.0)) * exp2(uPostA.x), uPostB.x, uPostA.w);
     }
@@ -144,7 +144,7 @@ vec3 applyTransition(vec2 uv, vec3 freshCol, vec3 heldCol) {
     }
     float inBand = step(abs(diag - 0.625), halfW);
     vec3 bandCol = uTransA.w > 0.5
-      ? texture(uCover, vec2(uv.x, uv.y)).rgb
+      ? textureLod(uCover, vec2(uv.x, uv.y), 0.0).rgb
       : mix(heldCol * 0.6, flood, 0.7);
     return mix(freshCol, bandCol, inBand);
   }
@@ -152,9 +152,9 @@ vec3 applyTransition(vec2 uv, vec3 freshCol, vec3 heldCol) {
     // KIND_PUNCH (8)
     vec2 scaled = (uv - 0.5) / max(uTransExtra.x, 1.0) + 0.5;
     vec2 split = vec2(uTransExtra.z * uTransCutin.x, 0.0);
-    float r = texture(uScene, sat2(scaled + split)).r;
-    float g = texture(uScene, sat2(scaled)).g;
-    float b = texture(uScene, sat2(scaled - split)).b;
+    float r = textureLod(uScene, sat2(scaled + split), 0.0).r;
+    float g = textureLod(uScene, sat2(scaled), 0.0).g;
+    float b = textureLod(uScene, sat2(scaled - split), 0.0).b;
     vec3 punched = vec3(r, g, b);
     if (uBypassToneMap <= 0.5) {
       punched = rv_agx(rvDecodeHdr(vec4(punched, 1.0)) * exp2(uPostA.x), uPostB.x, uPostA.w);
@@ -170,12 +170,12 @@ void main() {
   vec2 invOutSize = 1.0 / max(uSize, vec2(1.0));
   vec2 uv = FlutterFragCoord().xy * invOutSize;
   vec2 invSceneSize = 1.0 / max(uSceneSize, vec2(1.0));
-  vec3 rawScene = texture(uScene, uv).rgb;
+  vec3 rawScene = textureLod(uScene, uv, 0.0).rgb;
   // A scene that already wrote display colours skips the post chain.
   vec3 finalCol = uBypassToneMap >= 0.5 ? rawScene : postProcess(uv, invSceneSize, rawScene);
 
-  vec3 heldCol = texture(uHeld, uv).rgb;
   if (uTransA.x >= -0.5) {
+    vec3 heldCol = textureLod(uHeld, uv, 0.0).rgb;
     finalCol = applyTransition(uv, finalCol, heldCol);
   }
 

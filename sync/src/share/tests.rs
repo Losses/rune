@@ -538,16 +538,19 @@ async fn share_base_reconciles_then_continues_from_its_cover() {
 /// Reading a cached share object must not stop the async runtime. Every cached object is
 /// replaced by a named pipe, which a read only completes once something writes to it. On this
 /// current-thread runtime the writers are tasks of the runtime itself, so the read finishes only
-/// if it leaves the runtime free to run them. A watchdog thread ends a stalled read after a
-/// deadline, so a runtime that blocks fails the test instead of hanging it.
+/// if it leaves the runtime free to run them. A heartbeat task on the same runtime feeds a
+/// watchdog thread: the read is judged blocked only when the heartbeat stops advancing, so a slow
+/// but yielding read passes however long it takes, while a runtime that blocks fails (and is
+/// unblocked) instead of hanging the test.
 #[cfg(unix)]
 #[tokio::test]
 async fn reading_a_cached_share_object_leaves_the_runtime_free() {
     use std::{
         fs::OpenOptions,
         process::Command,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::atomic::{AtomicBool, AtomicU64, Ordering},
         sync::mpsc,
+        time::Instant,
     };
 
     // Opening a named pipe for reading and writing never waits, and releases whoever waits
@@ -588,22 +591,49 @@ async fn reading_a_cached_share_object_leaves_the_runtime_free() {
 
     let finished = Arc::new(AtomicBool::new(false));
     let stalled = Arc::new(AtomicBool::new(false));
+    // A task on this same runtime advances the heartbeat whenever the runtime is free to poll.
+    // A read that blocks the runtime starves it; a slow but yielding read does not.
+    let heartbeat = Arc::new(AtomicU64::new(0));
     let (done_tx, done_rx) = mpsc::channel::<()>();
+    let pulse = {
+        let heartbeat = heartbeat.clone();
+        tokio::spawn(async move {
+            loop {
+                heartbeat.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
     let watchdog = {
-        let (stalled, paths) = (
+        let (stalled, heartbeat, paths) = (
             stalled.clone(),
+            heartbeat.clone(),
             pipes
                 .iter()
                 .map(|(path, _)| path.clone())
                 .collect::<Vec<_>>(),
         );
         thread::spawn(move || {
-            if done_rx.recv_timeout(Duration::from_secs(30)) == Err(mpsc::RecvTimeoutError::Timeout)
-            {
-                stalled.store(true, Ordering::SeqCst);
-                while done_rx.try_recv() == Err(mpsc::TryRecvError::Empty) {
-                    paths.iter().for_each(|path| release(path));
-                    thread::yield_now();
+            // Judge blocking by a starved heartbeat, not by total elapsed time, so a slow but
+            // yielding reconciliation never fails on a loaded runner.
+            let mut last = heartbeat.load(Ordering::SeqCst);
+            let mut frozen_since = Instant::now();
+            loop {
+                match done_rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let now = heartbeat.load(Ordering::SeqCst);
+                if now != last {
+                    last = now;
+                    frozen_since = Instant::now();
+                } else if frozen_since.elapsed() > Duration::from_secs(10) {
+                    stalled.store(true, Ordering::SeqCst);
+                    while done_rx.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                        paths.iter().for_each(|path| release(path));
+                        thread::yield_now();
+                    }
+                    return;
                 }
             }
         })
@@ -635,6 +665,7 @@ async fn reading_a_cached_share_object_leaves_the_runtime_free() {
     for writer in writers {
         let _ = writer.await;
     }
+    pulse.abort();
     drop(done_tx);
     watchdog.join().unwrap();
     assert!(

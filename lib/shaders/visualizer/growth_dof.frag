@@ -33,8 +33,8 @@ void main() {
   vec2 uv = FlutterFragCoord().xy * invSize;
   float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
 
-  vec3 centreCol = rvDecodeHdr(texture(uLit, uv));
-  float depthSample = decodeDepth(texture(uDepth, uv));
+  vec3 centreCol = rvDecodeHdr(textureLod(uLit, uv, 0.0));
+  float depthSample = decodeDepth(textureLod(uDepth, uv, 0.0));
   float pDof = rvReadParam(26.0);
   float focus = max(uHead[2].z, 2.0);
   float quality = rvReadCore(24.0);
@@ -46,20 +46,21 @@ void main() {
       vec3 sum = centreCol;
       float weight = 1.0;
       int taps = (quality >= 1.0) ? 24 : ((quality >= 0.75) ? 16 : ((quality >= 0.5) ? 12 : 8));
-      float ftaps = float(taps);
-      vec2 turn = vec2(cos(2.39996), sin(2.39996));
+      float invTaps = 1.0 / float(taps);
+      const vec2 TURN = vec2(-0.7373667, 0.6754927);
+      float ownHalf = own * 0.5;
       vec2 dir = vec2(1.0, 0.0);
 
       for (int i = 0; i < 24; i++) {
         if (i >= taps) break;
-        float r = sqrt((float(i) + 0.5) / ftaps) * own;
+        float r = sqrt((float(i) + 0.5) * invTaps) * own;
         vec2 at = sat2(uv + dir * r * invSize);
-        vec3 sCol = rvDecodeHdr(texture(uLit, at));
-        float sDepth = decodeDepth(texture(uDepth, at));
-        float w = smoothstep(r - 1.5, r, max(blurOf(sDepth, focus, pDof), own * 0.5));
+        vec3 sCol = rvDecodeHdr(textureLod(uLit, at, 0.0));
+        float sDepth = decodeDepth(textureLod(uDepth, at, 0.0));
+        float w = smoothstep(r - 1.5, r, max(blurOf(sDepth, focus, pDof), ownHalf));
         sum += sCol * w;
         weight += w;
-        dir = vec2(dir.x * turn.x - dir.y * turn.y, dir.x * turn.y + dir.y * turn.x);
+        dir = vec2(dir.x * TURN.x - dir.y * TURN.y, dir.x * TURN.y + dir.y * TURN.x);
       }
       result = sum / weight;
     }

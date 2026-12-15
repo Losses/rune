@@ -40,10 +40,10 @@ const STACK_GAP: f32 = 0.012;
 const PLAN_BAYS: usize = 8;
 const PLAN_BLOCKS: usize = 8;
 const PLAN_ROWS: usize = 64;
-/// Floats per pile in a plan row: y[8], two floats of packed models, plinth.
-const PILE_STRIDE: usize = 11;
-/// Floats per plan row: key, x[6], packed widths, count, five piles.
-const PLAN_STRIDE: usize = 10 + 5 * PILE_STRIDE;
+/// Floats per pile in a plan row: y[8], two floats of packed models, plinth, push.
+const PILE_STRIDE: usize = 12;
+/// Floats per plan row: 12-float bay header (key, y0, pad, x[6], packed widths, count), five piles.
+const PLAN_STRIDE: usize = 12 + 5 * PILE_STRIDE;
 const PLAN_POOLS: usize = 8;
 const POOL_CELL: V2 = V2(3.2, 2.8);
 const SCOPE_POINTS: usize = 96;
@@ -437,21 +437,6 @@ fn set_here(x: f32, y: f32, gaps: f32) -> Set {
     let c = column_in(&bay, b, kb, x);
     let pile = pile_of(&c);
     set_at(&c, &pile, y, gaps)
-}
-
-#[inline]
-fn pool_of(cell: V2) -> V3 {
-    let rx = hash2(v2(cell.0 + 0.17, cell.1 + 0.17));
-    let ry = hash2(v2(cell.0 + 0.59, cell.1 + 0.59));
-    let at = v2(
-        (cell.0 + 0.5 + (rx - 0.5) * 0.6) * POOL_CELL.0,
-        (cell.1 + 0.5 + (ry - 0.5) * 0.6) * POOL_CELL.1,
-    );
-    v3(
-        at.0,
-        at.1,
-        0.6 + 0.6 * hash2(v2(cell.0 + 0.83, cell.1 + 0.83)),
-    )
 }
 
 #[inline]
@@ -856,13 +841,67 @@ impl CrtWallState {
         );
         out.extend_from_slice(&[corner.0, corner.1, first_pool.0, first_pool.1]);
 
-        // 52..244: pools[8][8] (vec3 * 64 = 192)
-        for py in 0..PLAN_POOLS {
-            for px in 0..PLAN_POOLS {
-                let p = pool_of(v2(first_pool.0 + px as f32, first_pool.1 + py as f32));
-                out.extend_from_slice(&[p.0, p.1, p.2]);
-            }
-        }
+        // 52..76: CPU-precomputed per-frame camera basis and shading constants
+        // packed into uHead[13..18] (previously unused pools[8][8] region).
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let (sr, cr) = self.roll.sin_cos();
+        let cam_f = v3(sy * cp, sp, cy * cp);
+        let right0 = v3(cy, 0.0, -sy);
+        let up0 = v3(
+            cam_f.1 * right0.2 - cam_f.2 * right0.1,
+            cam_f.2 * right0.0 - cam_f.0 * right0.2,
+            cam_f.0 * right0.1 - cam_f.1 * right0.0,
+        );
+        let two_lens = 2.0 * self.lens;
+        let cam_right2l = (right0 * cr + up0 * sr) * two_lens;
+        let cam_up2l = (up0 * cr - right0 * sr) * two_lens;
+
+        let s_light = p_at(ctx.params, P_BRIGHTNESS)
+            * (1.0
+                + p_at(ctx.params, P_ENERGY_LIGHT) * (0.45 * i_at(ctx.inputs, IN_ENERGY) - 0.25));
+        let cw = (p_at(ctx.params, P_CHANGE_WAY) + 0.5).floor() as i32;
+        let way_now = if cw > 0 {
+            cw - 1
+        } else {
+            (self.way + 0.5).floor().clamp(0.0, 4.0) as i32
+        };
+        let snow_w = p_at(ctx.params, P_SNOW).max(0.0);
+        let scope_w = p_at(ctx.params, P_SCOPE).max(0.0);
+        let cover_p_base = (p_at(ctx.params, P_COVER) * self.cover_w).max(0.0);
+
+        const GREY_DIM: f32 = 0.6;
+        const GREY_TINT: f32 = 0.07;
+        let luma = |c: V3| c.0 * 0.2126 + c.1 * 0.7152 + c.2 * 0.0722;
+        let r2 = self.theme_ramp[2].xyz();
+        let r2_luma = luma(r2).max(1e-3);
+        let tint = v3(r2.0 / r2_luma, r2.1 / r2_luma, r2.2 / r2_luma);
+        let mixed = v3(
+            mix(1.0, tint.0, GREY_TINT),
+            mix(1.0, tint.1, GREY_TINT),
+            mix(1.0, tint.2, GREY_TINT),
+        );
+        let mixed_luma = luma(mixed).max(1e-4);
+        let grey_tint = v3(
+            mixed.0 / mixed_luma * GREY_DIM,
+            mixed.1 / mixed_luma * GREY_DIM,
+            mixed.2 / mixed_luma * GREY_DIM,
+        );
+
+        // uHead[13] (52..56): [cam_f.xyz, 2.0 * lens]
+        out.extend_from_slice(&[cam_f.0, cam_f.1, cam_f.2, two_lens]);
+        // uHead[14] (56..60): [cam_right2L.xyz, 0.0]
+        out.extend_from_slice(&[cam_right2l.0, cam_right2l.1, cam_right2l.2, 0.0]);
+        // uHead[15] (60..64): [cam_up2L.xyz, 0.0]
+        out.extend_from_slice(&[cam_up2l.0, cam_up2l.1, cam_up2l.2, 0.0]);
+        // uHead[16] (64..68): [sLight, float(wayNow), snowW, scopeW]
+        out.extend_from_slice(&[s_light, way_now as f32, snow_w, scope_w]);
+        // uHead[17] (68..72): [coverP_base, 0.0, 0.0, 0.0]
+        out.extend_from_slice(&[cover_p_base, 0.0, 0.0, 0.0]);
+        // uHead[18] (72..76): [greyTint.xyz, 0.0]
+        out.extend_from_slice(&[grey_tint.0, grey_tint.1, grey_tint.2, 0.0]);
+        // 76..244: zero-pad to preserve stereo_pts offset at 244 and state.len() == 5284.
+        out.resize(244, 0.0);
 
         // 244..436: stereo_pts[96] (vec2 * 96 = 192)
         let mut stereo = [V2::ZERO; SCOPE_POINTS];
@@ -893,40 +932,40 @@ impl CrtWallState {
             out.push(0.5 * (s.0 + s.1) * self.gain);
         }
 
-        // 676..4836: plan_rows[64] (stride 65). A row is the bay's key (b, kb),
-        // its x[6], its five widest ranks three bits each, its column count,
-        // then five columns of y[8], models 0..3, models 4..6 with the set
-        // count (three bits each), and plinth. The small whole numbers share
-        // floats so the shader's walk reads fewer texels; each stays below
-        // 2^15, which Float24 holds exactly.
+        // 676..5284: plan_rows[64] (stride 72, 4-float aligned). Each row starts
+        // with a 12-float (3x vec4) bay header: [b, kb, kb*BLOCK_H + bay_lift(b), 0.0],
+        // x[0..4], [x[4], x[5], widest_bits, count]. Then five 12-float (3x vec4)
+        // piles: y[0..4], y[4..8], [models 0..3, models 4..6 + count, plinth, push].
+        // The small whole numbers share floats so the shader's walk reads fewer
+        // texels; each stays below 2^15, which Float24 holds exactly.
         for row in 0..PLAN_ROWS {
             let b = corner.0 + (row % PLAN_BAYS) as f32;
-            let kb = ((corner.1 - bay_lift(b)) / BLOCK_H).floor() - (PLAN_BLOCKS / 2) as f32
+            let lift = bay_lift(b);
+            let kb = ((corner.1 - lift) / BLOCK_H).floor() - (PLAN_BLOCKS / 2) as f32
                 + (row / PLAN_BAYS) as f32;
             let bay = bay_of(b, kb);
 
-            out.push(b);
-            out.push(kb);
-            for &bx in &bay.x {
-                out.push(bx);
-            }
-            out.push(three_bits(&bay.widest));
-            out.push(bay.count as f32);
+            out.extend_from_slice(&[b, kb, kb * BLOCK_H + lift, 0.0]);
+            out.extend_from_slice(&bay.x[0..4]);
+            out.extend_from_slice(&[
+                bay.x[4],
+                bay.x[5],
+                three_bits(&bay.widest),
+                bay.count as f32,
+            ]);
 
             for j in 0..5usize {
                 if j < bay.count {
-                    let pile = pile_of(&column_j(&bay, b, kb, j));
-                    for &py in &pile.y {
-                        out.push(py);
-                    }
-                    out.push(three_bits(&pile.model[..4]));
-                    out.push(three_bits(&[
-                        pile.model[4],
-                        pile.model[5],
-                        pile.model[6],
-                        pile.count,
-                    ]));
-                    out.push(pile.plinth);
+                    let col = column_j(&bay, b, kb, j);
+                    let pile = pile_of(&col);
+                    out.extend_from_slice(&pile.y[0..4]);
+                    out.extend_from_slice(&pile.y[4..8]);
+                    out.extend_from_slice(&[
+                        three_bits(&pile.model[..4]),
+                        three_bits(&[pile.model[4], pile.model[5], pile.model[6], pile.count]),
+                        pile.plinth,
+                        col.push,
+                    ]);
                 } else {
                     out.extend_from_slice(&[0.0; PILE_STRIDE]);
                 }
@@ -988,7 +1027,7 @@ mod tests {
             );
             assert_eq!(
                 step.state.len(),
-                4836,
+                5284,
                 "unexpected crt-wall state float count"
             );
             assert!(
@@ -1003,5 +1042,43 @@ mod tests {
         assert!(last_state.iter().any(|&v| v != 0.0));
         assert!(last_post.len() >= 7);
         assert!((last_post[0] - (-1.6)).abs() < 1e-6);
+
+        // Verify uHead[13..18] (floats 52..76) camera basis and zero-padding 76..244.
+        let yaw = last_state[3];
+        let pitch = last_state[4];
+        let lens = last_state[5];
+        let roll = last_state[7];
+        let f_exp = [
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        ];
+        for k in 0..3 {
+            assert!((last_state[52 + k] - f_exp[k]).abs() < 1e-6);
+        }
+        assert!((last_state[55] - 2.0 * lens).abs() < 1e-6);
+
+        let r0 = [yaw.cos(), 0.0, -yaw.sin()];
+        let u0 = [
+            f_exp[1] * r0[2] - f_exp[2] * r0[1],
+            f_exp[2] * r0[0] - f_exp[0] * r0[2],
+            f_exp[0] * r0[1] - f_exp[1] * r0[0],
+        ];
+        for k in 0..3 {
+            let right_2l = (roll.cos() * r0[k] + roll.sin() * u0[k]) * 2.0 * lens;
+            let up_2l = (roll.cos() * u0[k] - roll.sin() * r0[k]) * 2.0 * lens;
+            assert!((last_state[56 + k] - right_2l).abs() < 1e-6);
+            assert!((last_state[60 + k] - up_2l).abs() < 1e-6);
+        }
+        assert!(last_state[64] > 0.0, "sLight should be positive");
+        assert!(
+            (0.0..=4.0).contains(&last_state[65]),
+            "wayNow should be in 0..=4"
+        );
+        assert!(last_state[72..75].iter().all(|&v| v > 0.0));
+        assert!(
+            last_state[76..244].iter().all(|&v| v == 0.0),
+            "floats 76..244 must be zero-padded"
+        );
     }
 }

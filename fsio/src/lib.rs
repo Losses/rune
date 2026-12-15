@@ -302,6 +302,17 @@ pub trait FileIo: Send + Sync {
         Err(FileIoError::NotSupported("directory entry lookup".into()))
     }
     async fn is_file(&self, path: &Path) -> Result<bool, FileIoError>;
+    /// Synchronously check whether `path` exists and refers to a regular file,
+    /// without opening a file descriptor when the backend can answer from
+    /// cached metadata (such as Android SAF).
+    fn is_file_sync(&self, path: &Path) -> Result<bool, FileIoError> {
+        match self.canonicalize(path) {
+            Ok(node) => Ok(node.is_file),
+            Err(FileIoError::PathNotFound(_)) => Ok(false),
+            Err(FileIoError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
     async fn is_dir(&self, path: &Path) -> Result<bool, FileIoError>;
     fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, FileIoError>;
     fn canonicalize_path_str(&self, path: &str) -> Result<PathBuf, FileIoError>;

@@ -224,12 +224,6 @@ const kVisualizerScenePendingKey = 'visualizer_scene_pending';
 /// unset for automatic GPU-detected tiering.
 const kVisualizerTierOverrideKey = 'visualizer_tier_override';
 
-/// Which build and GPU tier the visualizer's shaders were already compiled
-/// for, as `'<build signature>:<tier>'` (see `VisualizerShaderWarmup`). While
-/// a library scan runs, the warmup compiles every shader the visualizer may
-/// draw so the first scene does not stutter; this records that it is done.
-const kVisualizerShadersWarmedKey = 'visualizer_shaders_warmed';
-
 /// Per-profile multiplier for the application's interface, as an integer percent.
 const kInterfaceScaleKey = 'interface_scale';
 

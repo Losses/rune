@@ -1,0 +1,99 @@
+out vec3 vC;
+out float vE;
+out vec2 vUV;
+out float vS;
+out float vPx;
+out vec4 vFA;
+out vec3 vFB;
+void hideV(){ gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vC = vec3(0.0); vE = 0.0; vUV = vec2(0.0); vS = 0.0; vPx = 0.0; vFA = vec4(0.0); vFB = vec3(0.0); }
+void main(){
+  ivec2 k = ivec2(floor(aCell + 0.5));
+  int bi = int(aBl + 0.5);
+  if (float(bi) >= uGRing.w){ hideV(); return; }
+  uint s = uint(k.x & uGMask) | (uint(k.y & uGMask) << 13u);
+  uint sb = (s * 31u + uint(bi)) * 8u + uint(uGId) * 0x9e3779b9u;
+  vec4 h = vec4(hf(sb + 1u), hf(sb + 2u), hf(sb + 3u), hf(sb + 4u));
+  vec3 hb = vec3(hf(sb + 5u), hf(sb + 6u), hf(sb + 7u));
+  vec2 w = (vec2(k) + h.xy) * uGCell;
+  vec2 rx = w - uCamMod;
+  float dist = length(rx);
+  vec2 fw = normalize(uCamF.xz + vec2(1e-5, 0.0));
+  if (dist > uGR || dot(rx, fw) < (dist > 14.0 ? 0.2 * dist : -2.0)){ hideV(); return; }
+  float wr = smoothstep(uGRing.x - uGRing.z, uGRing.x, dist) * (1.0 - smoothstep(uGRing.y - uGRing.z, uGRing.y, dist));
+  float have = uGRing.w * uGPer / (uGCell * uGCell);
+  float perC = uGCell * uGCell / uGPer;
+  float wantFull = wantD(dist);
+  float ed = 1.0 - smoothstep(0.55, 0.9, dot(rx, fw) / max(dist, 0.01));
+  float want = wantFull * uGDen.x * (1.0 - uGDen.y * ed * step(3.0, dist));
+  float nC = min(wr * want * perC, uGRing.w);
+  float grw = clamp((nC - float(bi) - h.z) * 3.0, 0.0, 1.0);
+  if (grw <= 0.0){ hideV(); return; }
+  float widen = clamp(sqrt(wantFull / min(want, have)), 1.0, 2.5);
+  transAt(w);
+  vec3 z3 = zw(rx.y);
+  vec4 gb = P(0, z3), gt = P(1, z3), gs = P(2, z3), ex = P(18, z3);
+  float gy = groundH(w);
+  float bare = bareAt(w, P(3, z3).a), pool = poolAt(gy) * P(24, z3).w;
+  if (pool > 0.3 || waterL(w) > gy - 0.03 || (bare > 0.5 && hb.x < 0.9)){ hideV(); return; }
+  float snow = clamp(gs.a + uWx.y, 0.0, 1.0);
+  float fade = 1.0 - smoothstep(uGR * 0.72, uGR, dist);
+  vec4 fld = fieldAt(w);
+  float tall = fld.a * 1.5;
+  float H = gb.a * 1.1 * tall * (0.45 + 0.8 * hb.y) * (0.4 + 0.6 * fade) * (1.0 - 0.7 * snow) * (1.0 - 0.6 * bare) * (0.25 + 0.75 * grw);
+  if (H < 0.02){ hideV(); return; }
+  float lvl = aV.y;
+  bool card = uGPer > 1.5;
+  vec2 L = grassLeanField(fld, rx, dist);
+  float ang = hb.z * TAU;
+  vec2 own = vec2(cos(ang), sin(ang));
+  float fl = sin(uTime * (1.7 + 2.3 * hb.x) + hb.y * 40.0);
+  L += own * (card ? 0.08 : 0.12 + 0.25 * h.w) + vec2(-own.y, own.x) * fl * 0.06 * (0.6 + 0.4 * uGust.w);
+  float ll = length(L);
+  vec2 dir = L / max(ll, 1e-4);
+  float phi = min(ll * 1.6, card ? 1.0 : 1.35);
+  vec2 toC = -rx / max(dist, 0.01);
+  vec2 side = normalize(mix(vec2(-own.y, own.x), vec2(-toC.y, toC.x), card ? 0.85 : 0.6) + vec2(1e-4, 0.0));
+  float pxw = dist * uPxAng;
+  float wv = waveIn(dist);
+  bool flower = !card && h.w < wv * 0.08 * step(snow, 0.5);
+  vec3 rel;
+  if (flower){
+    vec2 tipP = arc(phi, 1.0) * H * 1.08;
+    float hw = max(0.05, pxw * 1.2);
+    float yy = tipP.y - lvl * hw * 1.6;
+    float ww = hw * (1.0 - lvl);
+    rel = vec3(rx.x + side.x * aV.x * ww + dir.x * tipP.x, gy - uCamY + yy, rx.y + side.y * aV.x * ww + dir.y * tipP.x);
+  } else {
+    vec2 a = arc(phi, lvl) * H;
+    float W = card ? uGCell * 0.5 * widen : max(0.045, pxw * 0.9) * (1.0 - lvl * lvl * 0.85);
+    rel = vec3(rx.x + side.x * aV.x * W + dir.x * a.x, gy - uCamY + a.y, rx.y + side.y * aV.x * W + dir.y * a.x);
+  }
+  float sh = mix(1.0, shadowAt(w), 0.85);
+  vec3 n = normalize(vec3(dir.x * phi * 0.6 + toC.x * 0.3, 1.0, dir.y * phi * 0.6 + toC.y * 0.3));
+  float pt = sn(w * 0.0625) * 0.6 + sn(w * 0.25 + 40.0) * 0.4;
+  vec3 tip = mix(gt.rgb, gt.rgb * vec3(1.12, 1.06, 0.78), smoothstep(0.45, 0.8, pt) * 0.6);
+  vec3 alb = mix(gb.rgb * 0.75 + tip * 0.1, tip, 0.25 + 0.75 * lvl) * (0.92 + 0.16 * hb.y);
+  alb = mix(alb, vec3(0.88, 0.92, 1.0), snow * lvl * 0.75);
+  alb *= 1.0 - 0.3 * uWx.x;
+  alb *= 1.0 + 0.22 * fld.r * lvl;
+  if (flower) alb = fract(hb.x * 13.7) < 0.5 ? P(14, z3).rgb : P(15, z3).rgb;
+  vec3 c = lit(alb, n, sh);
+  float tr = pow(max(dot(normalize(vec3(rx.x, 0.3, rx.y)), uSunDir), 0.0), 2.0);
+  c += alb * uSunCol * 0.35 * tr * lvl * sh;
+  if (hb.z > 0.92) c += gt.rgb * uBeat.y * 0.15 * lvl;
+  float e = ex.y * lvl * lvl * (0.5 + 0.4 * uBeat.x + 0.8 * kickRing(dist));
+  c += gt.rgb * e;
+  if (flower && wv > 0.0){ e = max(e, wv * 0.25); c += alb * wv * 0.25; }
+  vC = fogit(c, rel);
+  vE = e;
+  vUV = vec2(aV.x * 0.5 + 0.5, lvl);
+  vS = hb.x;
+  vPx = card ? pxw / (uGCell * widen) * uGPer : 0.0;
+  vec3 nf = vec3(0.0, 1.0, 0.0);
+  vec2 ff = flowerField(w, z3);
+  int spA = flSpecies(z3, hb.y, int(ff.y + 0.5) & 7), spB = flSpecies(z3, hb.y, int(hb.x * 7.99));
+  float fshare = clamp(ff.x * 8.0 / max(want, 1.0), 0.0, 0.6) * smoothstep(uGR * 0.3, uGR * 0.42, dist);
+  vFA = vec4(fogit(lit(FLA[spA].rgb, nf, sh), rel), card ? fshare * (snow > 0.6 && spA != 20 && spA != 38 && spA != 65 && spA != 66 ? 0.0 : 1.0) : 0.0);
+  vFB = fogit(lit(FLA[spB].rgb, nf, sh), rel);
+  gl_Position = uVP * vec4(rel, 1.0);
+}

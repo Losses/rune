@@ -83,13 +83,26 @@ pub fn decode_with(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(&[f32]),
 ) -> Result<()> {
+    decode_with_raw_and_resampled(fsio, path, cancel, &mut |_, _| {}, sink)
+}
+
+/// Like [`decode_with`], also invoking `raw_sink(source_sample_rate, mono_samples)` with each
+/// decoded mono PCM chunk at the file's native sample rate before resampling to 22050 Hz.
+pub fn decode_with_raw_and_resampled(
+    fsio: &FsIo,
+    path: &Path,
+    cancel: &AtomicBool,
+    raw_sink: &mut dyn FnMut(u32, &[f32]),
+    sink: &mut dyn FnMut(&[f32]),
+) -> Result<()> {
     let src = fsio
         .open(path, OpenMode::Read)
         .with_context(|| format!("failed to open {}", path.display()))?;
-    decode_source_with(
+    decode_source_with_raw_and_resampled(
         Box::new(FsioMediaSource::new(src)),
         path.extension().and_then(|e| e.to_str()),
         cancel,
+        raw_sink,
         sink,
     )
 }
@@ -101,6 +114,17 @@ pub fn decode_source_with(
     source: Box<dyn MediaSource>,
     extension: Option<&str>,
     cancel: &AtomicBool,
+    sink: &mut dyn FnMut(&[f32]),
+) -> Result<()> {
+    decode_source_with_raw_and_resampled(source, extension, cancel, &mut |_, _| {}, sink)
+}
+
+/// Like [`decode_source_with`], also forwarding native-rate decoded mono PCM chunks to `raw_sink`.
+pub fn decode_source_with_raw_and_resampled(
+    source: Box<dyn MediaSource>,
+    extension: Option<&str>,
+    cancel: &AtomicBool,
+    raw_sink: &mut dyn FnMut(u32, &[f32]),
     sink: &mut dyn FnMut(&[f32]),
 ) -> Result<()> {
     let mss = MediaSourceStream::new(source, Default::default());
@@ -208,6 +232,7 @@ pub fn decode_source_with(
                 .chunks_exact(channels)
                 .map(|f| f.iter().sum::<f32>() / channels as f32),
         );
+        raw_sink(spec.rate, &mono);
         // The rate is the first packet's.
         let r = match &mut resampler {
             Some(r) => r,

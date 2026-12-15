@@ -1,5 +1,6 @@
 #include "my_application.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <flutter_linux/flutter_linux.h>
 #include <bitsdojo_window_linux/bitsdojo_window_plugin.h>
@@ -9,6 +10,12 @@
 #ifdef GDK_WINDOWING_WAYLAND
 #include <gdk/gdkwayland.h>
 #endif
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -222,13 +229,198 @@ static std::string probe_linux_renderer_gpu() {
   return cached_gpu;
 }
 
+struct LinuxRendererGpuInfo {
+  std::string name;
+  std::optional<uint32_t> vendor_id;
+  std::optional<uint32_t> device_id;
+  std::optional<uint32_t> revision;
+};
+
+static std::optional<uint32_t> read_sysfs_hex_u32(const std::string& path) {
+  std::ifstream file(path);
+  if (!file.is_open()) {
+    return std::nullopt;
+  }
+  std::string line;
+  if (!std::getline(file, line)) {
+    return std::nullopt;
+  }
+  char* end = nullptr;
+  unsigned long value = std::strtoul(line.c_str(), &end, 0);
+  if (end == line.c_str()) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(value);
+}
+
+static bool is_linux_software_renderer_name(const std::string& name) {
+  std::string lower = name;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return lower.find("llvmpipe") != std::string::npos ||
+         lower.find("softpipe") != std::string::npos ||
+         lower.find("lavapipe") != std::string::npos ||
+         lower.find("swiftshader") != std::string::npos ||
+         lower.find("virgl") != std::string::npos ||
+         lower.find("zink") != std::string::npos;
+}
+
+static std::optional<uint32_t> infer_pci_vendor_from_renderer(const std::string& name) {
+  std::string lower = name;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower.find("nvidia") != std::string::npos ||
+      lower.find("geforce") != std::string::npos ||
+      lower.find("quadro") != std::string::npos ||
+      lower.find("rtx") != std::string::npos ||
+      lower.find("gtx") != std::string::npos) {
+    return 0x10de;
+  }
+  if (lower.find("amd") != std::string::npos ||
+      lower.find("radeon") != std::string::npos ||
+      lower.find("ati") != std::string::npos) {
+    return 0x1002;
+  }
+  if (lower.find("intel") != std::string::npos ||
+      lower.find("iris") != std::string::npos ||
+      lower.find("uhd") != std::string::npos) {
+    return 0x8086;
+  }
+  return std::nullopt;
+}
+
+static bool is_drm_card_entry(const char* name) {
+  if (name == nullptr || strncmp(name, "card", 4) != 0 || name[4] == '\0') {
+    return false;
+  }
+  for (const char* p = name + 4; *p != '\0'; ++p) {
+    if (!std::isdigit(static_cast<unsigned char>(*p))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static LinuxRendererGpuInfo probe_linux_renderer_gpu_info() {
+  static bool probed = false;
+  static LinuxRendererGpuInfo cached;
+  if (probed) {
+    return cached;
+  }
+  probed = true;
+
+  cached.name = probe_linux_renderer_gpu();
+  if (is_linux_software_renderer_name(cached.name)) {
+    return cached;
+  }
+
+  struct DrmCandidate {
+    uint32_t vendor_id;
+    uint32_t device_id;
+    std::optional<uint32_t> revision;
+    bool boot_vga;
+  };
+  std::vector<DrmCandidate> candidates;
+
+  DIR* dir = opendir("/sys/class/drm");
+  if (dir != nullptr) {
+    while (struct dirent* entry = readdir(dir)) {
+      if (!is_drm_card_entry(entry->d_name)) {
+        continue;
+      }
+      const std::string dev_dir = std::string("/sys/class/drm/") + entry->d_name + "/device/";
+      auto vendor = read_sysfs_hex_u32(dev_dir + "vendor");
+      auto device = read_sysfs_hex_u32(dev_dir + "device");
+      if (!vendor.has_value() || !device.has_value()) {
+        continue;
+      }
+      auto revision = read_sysfs_hex_u32(dev_dir + "revision");
+      auto boot_vga = read_sysfs_hex_u32(dev_dir + "boot_vga");
+      candidates.push_back(DrmCandidate{
+          *vendor,
+          *device,
+          revision,
+          boot_vga.value_or(0) != 0,
+      });
+    }
+    closedir(dir);
+  }
+
+  if (candidates.empty()) {
+    return cached;
+  }
+
+  const auto expected_vendor = infer_pci_vendor_from_renderer(cached.name);
+  const DrmCandidate* selected = nullptr;
+  if (expected_vendor.has_value()) {
+    for (const auto& c : candidates) {
+      if (c.vendor_id == *expected_vendor && c.boot_vga) {
+        selected = &c;
+        break;
+      }
+    }
+    if (selected == nullptr) {
+      for (const auto& c : candidates) {
+        if (c.vendor_id == *expected_vendor) {
+          selected = &c;
+          break;
+        }
+      }
+    }
+  } else {
+    for (const auto& c : candidates) {
+      if (c.boot_vga) {
+        selected = &c;
+        break;
+      }
+    }
+    if (selected == nullptr && candidates.size() == 1) {
+      selected = &candidates[0];
+    }
+  }
+
+  if (selected != nullptr) {
+    cached.vendor_id = selected->vendor_id;
+    cached.device_id = selected->device_id;
+    cached.revision = selected->revision;
+  }
+  return cached;
+}
+
 static void gpu_info_method_call_handler(FlMethodChannel* channel,
                                          FlMethodCall* method_call,
                                          gpointer user_data) {
-  if (strcmp(fl_method_call_get_name(method_call), "getRendererGpu") == 0) {
+  const gchar* method = fl_method_call_get_name(method_call);
+  if (strcmp(method, "getRendererGpu") == 0) {
     std::string gpu = probe_linux_renderer_gpu();
     g_autoptr(FlValue) result =
         gpu.empty() ? fl_value_new_null() : fl_value_new_string(gpu.c_str());
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+    fl_method_call_respond(method_call, response, nullptr);
+  } else if (strcmp(method, "getRendererGpuInfo") == 0) {
+    LinuxRendererGpuInfo info = probe_linux_renderer_gpu_info();
+    g_autoptr(FlValue) result = nullptr;
+    if (info.name.empty() && !info.vendor_id.has_value() && !info.device_id.has_value()) {
+      result = fl_value_new_null();
+    } else {
+      result = fl_value_new_map();
+      fl_value_set_string_take(
+          result, "name",
+          info.name.empty() ? fl_value_new_null() : fl_value_new_string(info.name.c_str()));
+      fl_value_set_string_take(
+          result, "vendorId",
+          info.vendor_id.has_value() ? fl_value_new_int(static_cast<int64_t>(*info.vendor_id))
+                                     : fl_value_new_null());
+      fl_value_set_string_take(
+          result, "deviceId",
+          info.device_id.has_value() ? fl_value_new_int(static_cast<int64_t>(*info.device_id))
+                                     : fl_value_new_null());
+      fl_value_set_string_take(
+          result, "revision",
+          info.revision.has_value() ? fl_value_new_int(static_cast<int64_t>(*info.revision))
+                                    : fl_value_new_null());
+    }
     g_autoptr(FlMethodResponse) response =
         FL_METHOD_RESPONSE(fl_method_success_response_new(result));
     fl_method_call_respond(method_call, response, nullptr);
@@ -455,8 +647,9 @@ static void my_application_activate(GApplication* application) {
     gtk_window_set_title(window, "rune");
   }
 
-  // Initialize bitsdojo window and set initial frame
-  gtk_window_set_default_size(window, 0, 0);
+  // Initialize bitsdojo window with a sane default size matching the "normal"
+  // preset so Wayland/GTK never maps a degenerate 0x0 surface.
+  gtk_window_set_default_size(window, 1280, 720);
   gtk_widget_show(GTK_WIDGET(window));
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();

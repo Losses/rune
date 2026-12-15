@@ -154,7 +154,11 @@ void main() {
       expect(find.byType(ContentDialog), findsOneWidget);
       expect(find.text(title), findsOneWidget);
       expect(find.text(_s.unknownError), findsNothing);
-      expect(find.text('$message: refused'), findsOneWidget);
+      expect(find.text(message), findsOneWidget);
+      expect(find.text(_s.technicalDetails), findsOneWidget);
+      await tester.tap(find.text(_s.technicalDetails));
+      await tester.pumpAndSettle();
+      expect(find.text('refused'), findsOneWidget);
 
       await _close(tester);
       expect(find.byType(ContentDialog), findsNothing);
@@ -177,10 +181,11 @@ void main() {
       expect(find.byType(ContentDialog), findsOneWidget);
       expect(find.text(_s.unavailable), findsOneWidget);
       expect(find.text(_s.unknownError), findsNothing);
-      expect(
-        find.text('${_s.requestUnavailable}: not running'),
-        findsOneWidget,
-      );
+      expect(find.text(_s.requestUnavailable), findsOneWidget);
+      expect(find.text(_s.technicalDetails), findsOneWidget);
+      await tester.tap(find.text(_s.technicalDetails));
+      await tester.pumpAndSettle();
+      expect(find.text('not running'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       await _close(tester);
@@ -219,10 +224,14 @@ void main() {
     );
     await _showNotice(tester);
     expect(find.byType(ContentDialog), findsOneWidget);
-    // The title stays generic; the message keeps the hub's real reason.
-    expect(find.text(_s.unknownError), findsOneWidget);
+    // The title and body stay generic; the hub's real reason lives in the
+    // technical details expander.
+    expect(find.text(_s.unknownError), findsNWidgets(2));
+    expect(find.text(_s.technicalDetails), findsOneWidget);
+    await tester.tap(find.text(_s.technicalDetails));
+    await tester.pumpAndSettle();
     expect(
-      find.text('${_s.unknownError}: no such table: media_file_playlists'),
+      find.text('no such table: media_file_playlists'),
       findsOneWidget,
     );
     expect(tester.takeException(), isNull);
@@ -340,11 +349,11 @@ void main() {
     fail(RequestErrorKind.notFound);
     await _showNotice(tester);
     expect(find.byType(ContentDialog), findsOneWidget);
-    expect(find.text('${_s.requestUnavailable}: refused'), findsOneWidget);
+    expect(find.text(_s.requestUnavailable), findsOneWidget);
 
     await _close(tester);
     expect(find.byType(ContentDialog), findsOneWidget);
-    expect(find.text('${_s.requestItemMissing}: refused'), findsOneWidget);
+    expect(find.text(_s.requestItemMissing), findsOneWidget);
 
     await _close(tester);
     expect(find.byType(ContentDialog), findsNothing);
@@ -352,7 +361,7 @@ void main() {
     // A failure that was closed shows again when it happens again.
     fail(RequestErrorKind.unavailable);
     await _showNotice(tester);
-    expect(find.text('${_s.requestUnavailable}: refused'), findsOneWidget);
+    expect(find.text(_s.requestUnavailable), findsOneWidget);
   });
 
   testWidgets('the reconnecting dialog closes once the library is back', (

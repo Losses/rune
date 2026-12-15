@@ -8,6 +8,32 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// Normalize a user-supplied tag term into a canonical snake_case slug.
+///
+/// Trims surrounding whitespace, lowercases, replaces hyphens and whitespace
+/// with `_`, and collapses consecutive underscores.
+pub fn normalize_tag_slug(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    let mut prev_sep = false;
+    for ch in term.trim().chars() {
+        if ch == '-' || ch == '_' || ch.is_whitespace() {
+            if !out.is_empty() && !prev_sep {
+                out.push('_');
+                prev_sep = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_sep = false;
+        }
+    }
+    if out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
 /// Canonical vocabulary for Semantic Tone channels, moods, genres, and instruments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticToneVocab {
@@ -71,6 +97,13 @@ impl SemanticToneVocab {
             }
         }
         Ok(default_vocab().clone())
+    }
+
+    /// Look up an instrument tag's slot index by name (case-insensitive).
+    pub fn instrument_index(&self, name: &str) -> Option<usize> {
+        self.instruments
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(name))
     }
 }
 
@@ -170,6 +203,104 @@ mod tests {
         assert_eq!(
             meta_names_lower, meta_slugs,
             "meta.json channel_names and channel_slugs must align 1:1"
+        );
+    }
+
+    #[test]
+    fn normalize_tag_slug_handles_hyphens_spaces_and_case() {
+        assert_eq!(normalize_tag_slug("hip-hop"), "hip_hop");
+        assert_eq!(normalize_tag_slug("drum and bass"), "drum_and_bass");
+        assert_eq!(normalize_tag_slug("  Lo - Fi  "), "lo_fi");
+        assert_eq!(normalize_tag_slug("Drum--and   Bass"), "drum_and_bass");
+        assert_eq!(normalize_tag_slug("SINGER_SONGWRITER"), "singer_songwriter");
+        assert_eq!(normalize_tag_slug("_acid__jazz_"), "acid_jazz");
+        assert_eq!(normalize_tag_slug("808"), "808");
+        assert_eq!(normalize_tag_slug("   "), "");
+    }
+
+    #[test]
+    fn instrument_index_finds_vocals_by_name() {
+        let v = default_vocab();
+        assert_eq!(v.instrument_index("vocals"), Some(0));
+        assert_eq!(v.instrument_index("VOCALS"), Some(0));
+
+        let custom = SemanticToneVocab {
+            channels: vec![],
+            moods: vec![],
+            genres: vec![],
+            instruments: vec!["piano".into(), "guitar".into(), "vocals".into()],
+        };
+        assert_eq!(custom.instrument_index("vocals"), Some(2));
+        assert_eq!(custom.instrument_index("nonexistent"), None);
+    }
+
+    fn extract_dart_string_list(dart: &str, const_name: &str) -> Option<Vec<String>> {
+        let needle = format!("const List<String> {const_name} = [");
+        let start = dart.find(&needle)? + needle.len();
+        let rest = &dart[start..];
+        let end = rest.find("];")?;
+        let body = &rest[..end];
+        let mut out = Vec::new();
+        let mut rest_slice = body;
+        while let Some(open) = rest_slice.find('\'') {
+            let after_open = &rest_slice[open + 1..];
+            let close = after_open.find('\'')?;
+            out.push(after_open[..close].to_owned());
+            rest_slice = &after_open[close + 1..];
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn rust_and_flutter_semantic_tag_vocab_are_1_to_1_aligned() {
+        let dart_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("lib")
+            .join("utils")
+            .join("dialogs")
+            .join("mix")
+            .join("config")
+            .join("semantic_tag_vocab.dart");
+        if !dart_path.is_file() {
+            return;
+        }
+        let dart_src =
+            fs::read_to_string(&dart_path).expect("read Flutter semantic_tag_vocab.dart");
+
+        let dart_moods = extract_dart_string_list(&dart_src, "kSemanticMoodTags")
+            .expect("parse kSemanticMoodTags from semantic_tag_vocab.dart");
+        let dart_genres = extract_dart_string_list(&dart_src, "kSemanticGenreTags")
+            .expect("parse kSemanticGenreTags from semantic_tag_vocab.dart");
+        let dart_instruments = extract_dart_string_list(&dart_src, "kSemanticInstrumentTags")
+            .expect("parse kSemanticInstrumentTags from semantic_tag_vocab.dart");
+
+        let v = default_vocab();
+        assert_eq!(
+            dart_moods.len(),
+            59,
+            "Flutter kSemanticMoodTags must contain exactly 59 moods"
+        );
+        assert_eq!(
+            dart_genres.len(),
+            64,
+            "Flutter kSemanticGenreTags must contain exactly 64 genres"
+        );
+        assert_eq!(
+            dart_instruments.len(),
+            32,
+            "Flutter kSemanticInstrumentTags must contain exactly 32 instruments"
+        );
+        assert_eq!(
+            dart_moods, v.moods,
+            "Flutter kSemanticMoodTags must match Rust semantic_tone_vocab.json mtg_59 1:1"
+        );
+        assert_eq!(
+            dart_genres, v.genres,
+            "Flutter kSemanticGenreTags must match Rust semantic_tone_vocab.json genres_64 1:1"
+        );
+        assert_eq!(
+            dart_instruments, v.instruments,
+            "Flutter kSemanticInstrumentTags must match Rust semantic_tone_vocab.json instruments_32 1:1"
         );
     }
 }

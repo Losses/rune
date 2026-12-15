@@ -1,0 +1,334 @@
+#![forbid(unsafe_code)]
+
+//! Modular native OpenGL scene renderers matching `SceneRegistry`.
+
+pub mod armillary;
+pub mod bellamy;
+pub mod crt_wall;
+pub mod emoji_tunnel;
+pub mod growth;
+pub mod meadow;
+pub mod neon_street;
+pub mod paperclip;
+pub mod torii_sea;
+
+use visualizer::FrameSnapshot;
+
+use crate::renderer::{GlOps, ProgramId, TierRenderProfile};
+use crate::state::PackedFrameData;
+
+/// Active scene identifier supported by the native GL renderer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActiveScene {
+    Validation,
+    Growth,
+    Armillary,
+    Bellamy,
+    CrtWall,
+    EmojiTunnel,
+    Meadow,
+    NeonStreet,
+    Paperclip,
+    ToriiSea,
+}
+
+impl ActiveScene {
+    /// Parse a scene identifier or display name (case-insensitive, ignoring
+    /// optional `builtin:` prefix, spaces, hyphens, and underscores).
+    pub fn parse(id: &str) -> Option<Self> {
+        let lower = id.trim().to_ascii_lowercase();
+        let stripped = lower.strip_prefix("builtin:").unwrap_or(&lower);
+        let norm: String = stripped
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '_' | '-'))
+            .collect();
+        match norm.as_str() {
+            "validation" => Some(Self::Validation),
+            "growth" => Some(Self::Growth),
+            "armillary" => Some(Self::Armillary),
+            "bellamy" => Some(Self::Bellamy),
+            "crtwall" => Some(Self::CrtWall),
+            "emojitunnel" => Some(Self::EmojiTunnel),
+            "meadow" => Some(Self::Meadow),
+            "neonstreet" => Some(Self::NeonStreet),
+            "paperclip" => Some(Self::Paperclip),
+            "toriisea" => Some(Self::ToriiSea),
+            _ => None,
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Validation => "Validation",
+            Self::Growth => "Growth",
+            Self::Armillary => "Armillary",
+            Self::Bellamy => "Bellamy",
+            Self::CrtWall => "CRT Wall",
+            Self::EmojiTunnel => "Emoji Tunnel",
+            Self::Meadow => "Meadow",
+            Self::NeonStreet => "Neon Street",
+            Self::Paperclip => "Paperclip",
+            Self::ToriiSea => "Torii Sea",
+        }
+    }
+}
+
+/// Compute scaled pass dimensions matching `PassSpec.sizeFor` in `scene_spec.dart`.
+pub fn pass_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let max_w = width.max(2);
+    let max_h = height.max(2);
+    let min_w = max_w.min(32);
+    let min_h = max_h.min(32);
+    let pw = ((max_w as f32 * scale).round() as u32).clamp(min_w, max_w);
+    let ph = ((max_h as f32 * scale).round() as u32).clamp(min_h, max_h);
+    (pw, ph)
+}
+
+/// Bind the standard 22-float scene header plus `uFrame[60]` and `uHead[136]`
+/// matching `ShaderGraphRenderer` and `SceneUniforms` 1:1.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_scene_uniforms(
+    ops: GlOps<'_>,
+    prog: ProgramId,
+    snapshot: &FrameSnapshot,
+    packed: &PackedFrameData,
+    pass_w: u32,
+    pass_h: u32,
+    profile: TierRenderProfile,
+    state_height: u32,
+) {
+    ops.bind_common_scene_uniforms(
+        prog,
+        snapshot,
+        packed,
+        pass_w,
+        pass_h,
+        profile,
+        state_height,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_supported_scene_ids_and_variants() {
+        assert_eq!(
+            ActiveScene::parse("validation"),
+            Some(ActiveScene::Validation)
+        );
+        assert_eq!(ActiveScene::parse("growth"), Some(ActiveScene::Growth));
+        assert_eq!(
+            ActiveScene::parse("builtin:Growth"),
+            Some(ActiveScene::Growth)
+        );
+        assert_eq!(
+            ActiveScene::parse("armillary"),
+            Some(ActiveScene::Armillary)
+        );
+        assert_eq!(
+            ActiveScene::parse("builtin:Armillary"),
+            Some(ActiveScene::Armillary)
+        );
+        assert_eq!(ActiveScene::parse("bellamy"), Some(ActiveScene::Bellamy));
+        assert_eq!(
+            ActiveScene::parse("builtin:Bellamy"),
+            Some(ActiveScene::Bellamy)
+        );
+        assert_eq!(ActiveScene::parse("crt_wall"), Some(ActiveScene::CrtWall));
+        assert_eq!(ActiveScene::parse("CRT Wall"), Some(ActiveScene::CrtWall));
+        assert_eq!(
+            ActiveScene::parse("builtin:CRT Wall"),
+            Some(ActiveScene::CrtWall)
+        );
+        assert_eq!(
+            ActiveScene::parse("emoji_tunnel"),
+            Some(ActiveScene::EmojiTunnel)
+        );
+        assert_eq!(
+            ActiveScene::parse("Emoji Tunnel"),
+            Some(ActiveScene::EmojiTunnel)
+        );
+        assert_eq!(
+            ActiveScene::parse("builtin:emoji-tunnel"),
+            Some(ActiveScene::EmojiTunnel)
+        );
+        assert_eq!(ActiveScene::parse("meadow"), Some(ActiveScene::Meadow));
+        assert_eq!(ActiveScene::parse("Meadow"), Some(ActiveScene::Meadow));
+        assert_eq!(
+            ActiveScene::parse("builtin:Meadow"),
+            Some(ActiveScene::Meadow)
+        );
+        assert_eq!(
+            ActiveScene::parse("neon_street"),
+            Some(ActiveScene::NeonStreet)
+        );
+        assert_eq!(
+            ActiveScene::parse("Neon Street"),
+            Some(ActiveScene::NeonStreet)
+        );
+        assert_eq!(
+            ActiveScene::parse("builtin:neon-street"),
+            Some(ActiveScene::NeonStreet)
+        );
+        assert_eq!(
+            ActiveScene::parse("paperclip"),
+            Some(ActiveScene::Paperclip)
+        );
+        assert_eq!(
+            ActiveScene::parse("builtin:Paperclip"),
+            Some(ActiveScene::Paperclip)
+        );
+        assert_eq!(ActiveScene::parse("torii_sea"), Some(ActiveScene::ToriiSea));
+        assert_eq!(ActiveScene::parse("Torii Sea"), Some(ActiveScene::ToriiSea));
+        assert_eq!(
+            ActiveScene::parse("builtin:Torii Sea"),
+            Some(ActiveScene::ToriiSea)
+        );
+        assert_eq!(ActiveScene::parse("unknown_scene"), None);
+    }
+
+    #[test]
+    fn pass_size_matches_scale_and_clamp_bounds() {
+        assert_eq!(pass_size(1280, 720, 0.75), (960, 540));
+        assert_eq!(pass_size(1280, 720, 0.30), (384, 216));
+        assert_eq!(pass_size(64, 64, 0.25), (32, 32));
+        assert_eq!(pass_size(16, 16, 0.5), (16, 16));
+    }
+
+    #[test]
+    fn scene_tier_shader_routing_matches_585f547ea() {
+        use visualizer::DeviceTier;
+
+        assert_eq!(
+            armillary::shader_for_tier(DeviceTier::T0),
+            "armillary_lite.frag"
+        );
+        assert_eq!(
+            armillary::shader_for_tier(DeviceTier::T1),
+            "armillary_lite.frag"
+        );
+        assert_eq!(armillary::shader_for_tier(DeviceTier::T2), "armillary.frag");
+        assert_eq!(armillary::shader_for_tier(DeviceTier::T3), "armillary.frag");
+
+        assert_eq!(
+            crt_wall::geom_shader_for_tier(DeviceTier::T0),
+            "crt_wall_geom_t0.frag"
+        );
+        assert_eq!(
+            crt_wall::geom_shader_for_tier(DeviceTier::T1),
+            "crt_wall_geom.frag"
+        );
+        assert_eq!(
+            crt_wall::geom_shader_for_tier(DeviceTier::T2),
+            "crt_wall_geom.frag"
+        );
+        assert_eq!(
+            crt_wall::geom_shader_for_tier(DeviceTier::T3),
+            "crt_wall_geom.frag"
+        );
+
+        assert_eq!(
+            crt_wall::view_shaders_and_scale(DeviceTier::T0),
+            (
+                &[
+                    "crt_wall_sides_t0.frag",
+                    "crt_wall_front_t0.frag",
+                    "crt_wall_screen_t0.frag"
+                ][..],
+                0.75
+            )
+        );
+        assert_eq!(
+            crt_wall::view_shaders_and_scale(DeviceTier::T1),
+            (&["crt_wall_view_lite.frag"][..], 1.0)
+        );
+        assert_eq!(
+            crt_wall::view_shaders_and_scale(DeviceTier::T2),
+            (&["crt_wall_view.frag"][..], 1.0)
+        );
+        assert_eq!(
+            crt_wall::view_shaders_and_scale(DeviceTier::T3),
+            (&["crt_wall_view.frag"][..], 1.0)
+        );
+
+        assert_eq!(
+            emoji_tunnel::shader_and_scale(DeviceTier::T0),
+            ("emoji_tunnel_lite.frag", 0.75)
+        );
+        assert_eq!(
+            emoji_tunnel::shader_and_scale(DeviceTier::T1),
+            ("emoji_tunnel_lite.frag", 1.0)
+        );
+        assert_eq!(
+            emoji_tunnel::shader_and_scale(DeviceTier::T2),
+            ("emoji_tunnel.frag", 1.0)
+        );
+        assert_eq!(
+            emoji_tunnel::shader_and_scale(DeviceTier::T3),
+            ("emoji_tunnel.frag", 1.0)
+        );
+
+        assert_eq!(
+            growth::view_shader_for_tier(DeviceTier::T0),
+            "growth_view_lite.frag"
+        );
+        assert_eq!(
+            growth::view_shader_for_tier(DeviceTier::T1),
+            "growth_view_lite.frag"
+        );
+        assert_eq!(
+            growth::view_shader_for_tier(DeviceTier::T2),
+            "growth_view.frag"
+        );
+        assert_eq!(
+            growth::view_shader_for_tier(DeviceTier::T3),
+            "growth_view.frag"
+        );
+
+        assert_eq!(
+            neon_street::arch_shader_for_tier(DeviceTier::T0),
+            "neon_street_arch_t0.frag"
+        );
+        assert_eq!(
+            neon_street::arch_shader_for_tier(DeviceTier::T1),
+            "neon_street_arch.frag"
+        );
+        assert_eq!(
+            neon_street::street_shader_for_tier(DeviceTier::T0),
+            "neon_street_props_t0.frag"
+        );
+        assert_eq!(
+            neon_street::street_shader_for_tier(DeviceTier::T1),
+            "neon_street_street_lite.frag"
+        );
+        assert_eq!(
+            neon_street::street_shader_for_tier(DeviceTier::T2),
+            "neon_street_street.frag"
+        );
+        assert_eq!(
+            neon_street::street_shader_for_tier(DeviceTier::T3),
+            "neon_street_street.frag"
+        );
+        assert_eq!(
+            neon_street::ground_shader_for_tier(DeviceTier::T0),
+            "neon_street_ground_t0.frag"
+        );
+        assert_eq!(
+            neon_street::ground_shader_for_tier(DeviceTier::T1),
+            "neon_street_ground.frag"
+        );
+
+        assert_eq!(
+            torii_sea::shader_for_tier(DeviceTier::T0),
+            "torii_sea_t0.frag"
+        );
+        assert_eq!(
+            torii_sea::shader_for_tier(DeviceTier::T1),
+            "torii_sea_lite.frag"
+        );
+        assert_eq!(torii_sea::shader_for_tier(DeviceTier::T2), "torii_sea.frag");
+        assert_eq!(torii_sea::shader_for_tier(DeviceTier::T3), "torii_sea.frag");
+    }
+}

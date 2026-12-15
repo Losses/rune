@@ -56,7 +56,13 @@ async fn unavailable_document_preserves_catalog_availability_for_other_tracks() 
     referenced.content_hash = Set(Some("a".repeat(64)));
     referenced.content_size = Set(Some(6));
     referenced.update(&library.db).await?;
-    let fs = unavailable_document(&denied_path, DocumentOperation::Exists);
+    // Desktop path resolution probes canonicalize only; Android still probes exists.
+    let probe = if cfg!(target_os = "android") {
+        DocumentOperation::Exists
+    } else {
+        DocumentOperation::Canonicalize
+    };
+    let fs = unavailable_document(&denied_path, probe);
 
     let tx = library.db.begin().await?;
     tx.execute_unprepared("PRAGMA query_only = ON").await?;
@@ -87,12 +93,9 @@ async fn unavailable_document_preserves_catalog_availability_for_other_tracks() 
         ])
     );
     // Only the first probe fails; a second probe would report a local file.
-    let revoked = fsio::failing_read::document_failure_after(
-        &denied_path,
-        DocumentOperation::Exists,
-        0,
-        || fsio::FileIoError::DocumentRootUnavailable("tree revoked".into()),
-    );
+    let revoked = fsio::failing_read::document_failure_after(&denied_path, probe, 0, || {
+        fsio::FileIoError::DocumentRootUnavailable("tree revoked".into())
+    });
     assert_eq!(
         audio_availability(&tx, &revoked, root, &[first, second]).await?,
         HashMap::from([

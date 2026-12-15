@@ -2,22 +2,8 @@ import '../../../../bindings/bindings.dart';
 import '../../../../l10n/app_localizations.dart';
 import '../utils/mix_editor_data.dart';
 
-/// Stock-music MTG tags hidden from default suggestions unless explicitly
-/// searched for or already present in the mix.
-const Set<String> kHiddenNoisySemanticTags = {
-  'corporate',
-  'advertising',
-  'commercial',
-  'trailer',
-  'documentary',
-  'background',
-};
-
 const List<String> kSemanticMoodTags = [
   'film',
-  'ambiental',
-  'movie',
-  'game',
   'mellow',
   'relaxing',
   'emotional',
@@ -46,15 +32,12 @@ const List<String> kSemanticMoodTags = [
   'summer',
   'party',
   'sexy',
-  'corporate',
   'drama',
   'dramatic',
   'soft',
   'soundscape',
   'children',
   'positive',
-  'documentary',
-  'background',
   'powerful',
   'motivational',
   'action',
@@ -64,15 +47,21 @@ const List<String> kSemanticMoodTags = [
   'sport',
   'cool',
   'nature',
-  'trailer',
   'hopeful',
-  'advertising',
   'travel',
   'retro',
   'warm',
-  'commercial',
   'fast',
   'holiday',
+  'atmospheric',
+  'peaceful',
+  'acoustic',
+  'minimal',
+  'abstract',
+  'horror',
+  'comedy',
+  'spiritual',
+  'nostalgic',
 ];
 
 const List<String> kSemanticGenreTags = [
@@ -201,7 +190,6 @@ List<SemanticTagSelection> buildSemanticTagSuggestions({
   Iterable<SemanticTagSelection> selectedTags = const [],
   String query = '',
 }) {
-  final selectedSet = selectedTags.toSet();
   final trimmedQuery = query.trim().toLowerCase();
   final normalizedQuery = trimmedQuery.replaceAll('_', ' ');
   final isSearching = trimmedQuery.isNotEmpty;
@@ -233,12 +221,13 @@ List<SemanticTagSelection> buildSemanticTagSuggestions({
       allCandidates.add(tag);
     }
   }
+  for (final tag in selectedTags) {
+    if (seenKeys.add(tag.key)) {
+      allCandidates.add(tag);
+    }
+  }
 
   final filtered = allCandidates.where((tag) {
-    final isNoisy = kHiddenNoisySemanticTags.contains(tag.term);
-    if (isNoisy && !isSearching && !selectedSet.contains(tag)) {
-      return false;
-    }
     if (!isSearching) return true;
 
     final termLower = tag.term.toLowerCase();

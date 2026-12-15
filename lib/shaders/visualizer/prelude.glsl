@@ -1,16 +1,16 @@
-// Phone GPUs honour mediump as fp16; the raymarchers, the Float24 state decode
-// and the HDR-in-RGBA8 decode all need fp32, so opt out of the GLES default
-// before any declaration (including FlutterFragCoord) is emitted.
+// Phone GPUs honour mediump as fp16; the raymarchers and the HDR-in-RGBA8
+// decode need fp32, so opt out of the GLES default before any declaration
+// (including FlutterFragCoord) is emitted.
 precision highp float;
 precision highp int;
 precision highp sampler2D;
 
 #include <flutter/runtime_effect.glsl>
 
-// Shared math, color, HDR-in-RGBA8, Float24 state unpacking, and WGSL-faithful
-// `rv_*` stdlib utilities for Rune visualizer shaders.
-// Must remain compatible with Flutter SkSL, ES 2.0/3.0, Vulkan, and Metal
-// (no uint, no bitwise ops, no round(), no sampler2D function parameters).
+// Shared math, color, HDR-in-RGBA8, and WGSL-faithful `rv_*` stdlib utilities
+// for Rune visualizer shaders.
+// Targets OpenGL 3.3 Core and OpenGL ES 3.00 (no uint, no round(), no sampler2D
+// function parameters).
 
 const float PI = 3.14159265358979;
 const float TAU = 6.28318530717959;
@@ -310,17 +310,4 @@ float rv_label_hash(float label, int k) {
   int m = k - k3 * 3;
   float multiplier = m == 0 ? 0.6180339 : (m == 1 ? 0.7548777 : 0.5698403);
   return fract((label + 1.0) * multiplier + float(k3) * 0.3141593);
-}
-
-// ---- Dynamic Float24 state unpacking ----
-
-float rvUnpackFloat24(vec4 px) {
-  float r = floor(px.r * 255.0 + 0.5);
-  float g = floor(px.g * 255.0 + 0.5);
-  float b = floor(px.b * 255.0 + 0.5);
-  float neg = step(128.0, r);
-  float expBiased = r - 128.0 * neg;
-  float nz = step(0.5, expBiased);
-  float mant = (g * 256.0 + b) * (1.0 / 65536.0);
-  return nz * (1.0 - 2.0 * neg) * (1.0 + mant) * exp2(max(expBiased, 1.0) - 63.0);
 }

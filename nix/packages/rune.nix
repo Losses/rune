@@ -18,13 +18,14 @@
   libayatana-appindicator,
   gtk3,
   xorg,
+  libGL,
   vulkan-loader,
   rinf-cli,
   targetFlutterPlatform ? "linux",
 }:
 
 let
-  version = "2.0.1024";
+  version = "2.0.1025";
 
   pkgConfigShim = callPackage ./pkg-config-shim.nix { };
 
@@ -44,7 +45,6 @@ let
   pubspecLockFile = ../../pubspec.lock;
 
   gitHashes = {
-    bitsdojo_window_linux = "sha256-irPQE+PP2mfTNW5PMSVr6al2iE6kBu3ujCXiiQL71m0=";
     fluent_ui = "sha256-jSYl046/hLmrLLK+pIbRqAm/WJLpM999yJ5N0c/ucWs=";
     macos_secure_bookmarks = "sha256-f6TDL1JfWc8zGE8H3+YLNmRW3/KJSgjQiwhk44bMp5g=";
     scrollable_positioned_list = "sha256-tkRlxnmyG5r5yZwEvj9KDfEf4OuSM0HEwPOYm7T7LnQ=";
@@ -170,6 +170,7 @@ flutter.buildFlutterApplication {
     gtk3
     xorg.libX11
     xorg.libXi
+    libGL
   ];
 
   # Flutter's graphics backend loads the Vulkan loader at run time, so it is not

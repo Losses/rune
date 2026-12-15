@@ -115,6 +115,10 @@ jobs:
       - name: Checkout branch
         uses: actions/checkout@v4
 
+      - name: Fetch semantic-tone weights
+        shell: pwsh
+        run: git lfs pull --include "semantic-tone/weights/*"
+
       - name: Test Windows command monitor
         shell: pwsh
         timeout-minutes: 3
@@ -412,6 +416,9 @@ jobs:
       - name: Checkout branch
         uses: actions/checkout@v4
 
+      - name: Fetch semantic-tone weights
+        run: git lfs pull --include "semantic-tone/weights/*"
+
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -530,8 +537,8 @@ jobs:
       - name: Checkout branch
         uses: actions/checkout@v4
 
-      - name: Fetch MusicKit for Android
-        run: git lfs pull --include "android/apple_music/libs/*.aar"
+      - name: Fetch MusicKit and semantic-tone weights
+        run: git lfs pull --include "android/apple_music/libs/*.aar,semantic-tone/weights/*"
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -717,7 +724,7 @@ jobs:
           fi
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git jq xz-utils unzip zip file \
+            ca-certificates curl git git-lfs jq xz-utils unzip zip file \
             build-essential clang cmake ninja-build pkg-config $CROSS \
             libasound2-dev:$DEB_ARCH libssl-dev:$DEB_ARCH \
             libdrm-dev:$DEB_ARCH libgbm-dev:$DEB_ARCH libgles2-mesa-dev:$DEB_ARCH \
@@ -727,6 +734,9 @@ jobs:
 
       - name: Checkout branch
         uses: actions/checkout@v4
+
+      - name: Fetch semantic-tone weights
+        run: git lfs pull --include "semantic-tone/weights/*"
 
       - name: Setup Flutter
         run: |
@@ -835,7 +845,7 @@ jobs:
           dpkg-query -W -f='${binary:Package}\n' | sort -u > "$RUNNER_TEMP/steamrt4-base-packages.txt"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            jq libasound2-dev clang cmake ninja-build pkgconf \
+            git-lfs jq libasound2-dev clang cmake ninja-build pkgconf \
             libgtk-3-dev dpkg-dev libayatana-appindicator3-dev \
             libnotify-dev zip unzip
 
@@ -844,6 +854,9 @@ jobs:
           # https://github.com/actions/runner/issues/2033
           chown -R "$(id -u):$(id -g)" "$PWD"
           git config --global --add safe.directory '*'
+
+      - name: Fetch semantic-tone weights
+        run: git lfs pull --include "semantic-tone/weights/*"
 
       - name: Setup Flutter
         run: |

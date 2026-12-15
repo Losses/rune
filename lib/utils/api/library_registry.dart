@@ -1,3 +1,4 @@
+import 'ensure_node_initialized.dart';
 import 'request_failure.dart';
 import '../../bindings/bindings.dart';
 
@@ -8,6 +9,7 @@ Future<ReplaceSubsonicCredentialResponse> replaceSubsonicCredential(
   String username,
   String password,
 ) async {
+  await ensureNodeInitialized();
   final response = await awaitResponse(
     'ReplaceSubsonicCredentialRequest',
     ReplaceSubsonicCredentialResponse.rustSignalStream,
@@ -30,6 +32,7 @@ Future<RegisterLibraryResponse> registerServiceLibrary(
   String alias,
   ServiceSignIn signIn,
 ) async {
+  await ensureNodeInitialized();
   final response = await awaitResponse(
     'RegisterServiceLibraryRequest',
     RegisterLibraryResponse.rustSignalStream,
@@ -47,6 +50,7 @@ Future<RegisterLibraryResponse> registerServiceLibrary(
 
 /// Signs the streaming service library of [recordId] in with [signIn].
 Future<void> signInServiceLibrary(String recordId, ServiceSignIn signIn) async {
+  await ensureNodeInitialized();
   await awaitResponse(
     'SignInServiceLibraryRequest',
     SignInServiceLibraryResponse.rustSignalStream,
@@ -61,7 +65,8 @@ Future<void> signInServiceLibrary(String recordId, ServiceSignIn signIn) async {
 }
 
 Future<ListPeerLibrariesResponse> listPeerLibraries(String fingerprint) async {
-  final response = awaitResponse(
+  await ensureNodeInitialized();
+  final response = await awaitResponse(
     'ListPeerLibrariesRequest',
     ListPeerLibrariesResponse.rustSignalStream,
     timeout: _timeout,
@@ -71,7 +76,7 @@ Future<ListPeerLibrariesResponse> listPeerLibraries(String fingerprint) async {
       callId: callId,
     ).sendSignalToRust(),
   );
-  return (await response).message;
+  return response.message;
 }
 
 Future<RegisterLibraryResponse> registerOpenDalLibrary(
@@ -79,7 +84,8 @@ Future<RegisterLibraryResponse> registerOpenDalLibrary(
   String alias,
   ShareDataChoice shareDataChoice,
 ) async {
-  final response = awaitResponse(
+  await ensureNodeInitialized();
+  final response = await awaitResponse(
     'RegisterOpenDalLibraryRequest',
     RegisterLibraryResponse.rustSignalStream,
     timeout: _timeout,
@@ -91,12 +97,13 @@ Future<RegisterLibraryResponse> registerOpenDalLibrary(
       callId: callId,
     ).sendSignalToRust(),
   );
-  return (await response).message;
+  return response.message;
 }
 
 Future<DetectOpenDalShareDataResponse> detectOpenDalShareData(
   OpenDalLibraryService service,
 ) async {
+  await ensureNodeInitialized();
   final response = await awaitResponse(
     'DetectOpenDalShareDataRequest',
     DetectOpenDalShareDataResponse.rustSignalStream,
@@ -117,7 +124,8 @@ Future<RegisterLibraryResponse> registerSubsonicLibrary(
   String alias,
   SubsonicOpenModeMessage? mode,
 ) async {
-  final response = awaitResponse(
+  await ensureNodeInitialized();
+  final response = await awaitResponse(
     'RegisterSubsonicLibraryRequest',
     RegisterLibraryResponse.rustSignalStream,
     timeout: _timeout,
@@ -131,14 +139,15 @@ Future<RegisterLibraryResponse> registerSubsonicLibrary(
       callId: callId,
     ).sendSignalToRust(),
   );
-  return (await response).message;
+  return response.message;
 }
 
 Future<AddRemoteLibraryResponse> addRemoteLibrary(
   PeerLibrary library,
   String fingerprint,
 ) async {
-  final response = awaitResponse(
+  await ensureNodeInitialized();
+  final response = await awaitResponse(
     'AddRemoteLibraryRequest',
     AddRemoteLibraryResponse.rustSignalStream,
     timeout: _timeout,
@@ -153,11 +162,12 @@ Future<AddRemoteLibraryResponse> addRemoteLibrary(
       callId: callId,
     ).sendSignalToRust(),
   );
-  return (await response).message;
+  return response.message;
 }
 
 Future<ListLocalLibrariesResponse> listLocalLibraries() async {
-  final response = awaitResponse(
+  await ensureNodeInitialized();
+  final response = await awaitResponse(
     'ListLocalLibrariesRequest',
     ListLocalLibrariesResponse.rustSignalStream,
     timeout: _timeout,
@@ -165,12 +175,13 @@ Future<ListLocalLibrariesResponse> listLocalLibraries() async {
     send: (callId) =>
         ListLocalLibrariesRequest(callId: callId).sendSignalToRust(),
   );
-  return (await response).message;
+  return response.message;
 }
 
 /// Syncs a library stored in a shared folder with that folder now, and
 /// returns why the pass failed, or null when it succeeded.
 Future<ShareSyncFailure?> syncShareLibrary(String libraryId) async {
+  await ensureNodeInitialized();
   final response = await awaitResponse(
     'SyncShareLibraryRequest',
     SyncShareLibraryResponse.rustSignalStream,
@@ -189,6 +200,7 @@ Future<ShareSyncFailure?> syncShareLibrary(String libraryId) async {
 /// Lets a sync of the Apple Music library of the record [recordId] append the
 /// catalog songs of Rune's mixes to the user's Apple Music, or stops it.
 Future<void> setAppleMusicSyncMixes(String recordId, bool enabled) async {
+  await ensureNodeInitialized();
   await awaitResponse(
     'SetAppleMusicSyncMixesRequest',
     SetAppleMusicSyncMixesResponse.rustSignalStream,
@@ -208,6 +220,7 @@ Future<void> setAppleMusicSyncMixes(String recordId, bool enabled) async {
 Future<SyncAppleMusicLibraryResponse> syncAppleMusicLibrary(
   String recordId,
 ) async {
+  await ensureNodeInitialized();
   final response = await awaitResponse(
     'SyncAppleMusicLibraryRequest',
     SyncAppleMusicLibraryResponse.rustSignalStream,

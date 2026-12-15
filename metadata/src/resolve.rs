@@ -1,6 +1,10 @@
 //! Resolve local metadata from explicit tags, streams, and folder layout.
 
-use std::{collections::BTreeMap, path::Path, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use anyhow::Result;
 use fsio::{FsIo, FsNode};
@@ -276,15 +280,39 @@ fn nonempty(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-impl LocalMetadata {
-    /// Discover artwork and immediate album attachment directories.
-    pub async fn discover_resources(&mut self, fsio: &FsIo) {
-        let AlbumSource::Local { directory_path } = &self.album.source else {
-            return;
+#[derive(Clone)]
+struct CachedDirectoryResources {
+    scans: Vec<AlbumExtraResource>,
+    artwork: Vec<Artwork>,
+}
+
+/// Scan-scoped cache of directory listings, `scans/` attachment folders, and
+/// probed sidecar artwork metadata keyed by directory path.
+#[derive(Default)]
+pub struct DirectoryResourceCache {
+    directories:
+        Mutex<HashMap<PathBuf, Arc<tokio::sync::OnceCell<Option<CachedDirectoryResources>>>>>,
+}
+
+impl DirectoryResourceCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn get_or_load(&self, fsio: &FsIo, directory: &Path) -> Option<CachedDirectoryResources> {
+        let cell = {
+            let mut map = self.directories.lock().unwrap();
+            Arc::clone(
+                map.entry(directory.to_path_buf())
+                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+            )
         };
-        if let Ok(mut entries) = fsio.read_dir(Path::new(directory_path)).await {
+        let fsio = fsio.clone();
+        let dir = directory.to_path_buf();
+        cell.get_or_init(move || async move {
+            let mut entries = fsio.read_dir(&dir).await.ok()?;
             entries.sort_unstable_by(|a, b| a.filename.cmp(&b.filename));
-            let scans: Vec<_> = entries
+            let scans = entries
                 .iter()
                 .filter(|entry| entry.is_dir && entry.filename.trim().eq_ignore_ascii_case("scans"))
                 .map(|entry| AlbumExtraResource {
@@ -292,8 +320,39 @@ impl LocalMetadata {
                     path: entry.path.to_string_lossy().into_owned(),
                 })
                 .collect();
-            if !scans.is_empty() {
-                let evidence = scans
+            // Remote FsIo streams must be opened off the async runtime.
+            let artwork = tokio::task::spawn_blocking(move || sidecar_artwork(&fsio, &entries))
+                .await
+                .unwrap_or_default();
+            Some(CachedDirectoryResources { scans, artwork })
+        })
+        .await
+        .clone()
+    }
+}
+
+impl LocalMetadata {
+    /// Discover artwork and immediate album attachment directories.
+    pub async fn discover_resources(&mut self, fsio: &FsIo) {
+        let cache = DirectoryResourceCache::new();
+        self.discover_resources_with_cache(fsio, &cache).await;
+    }
+
+    /// Discover artwork and immediate album attachment directories using a
+    /// scan-scoped [`DirectoryResourceCache`] so each unique directory is
+    /// listed and its sidecar artwork headers probed at most once per scan.
+    pub async fn discover_resources_with_cache(
+        &mut self,
+        fsio: &FsIo,
+        cache: &DirectoryResourceCache,
+    ) {
+        let AlbumSource::Local { directory_path } = &self.album.source else {
+            return;
+        };
+        if let Some(resources) = cache.get_or_load(fsio, Path::new(directory_path)).await {
+            if !resources.scans.is_empty() {
+                let evidence = resources
+                    .scans
                     .iter()
                     .map(|scan| {
                         source(
@@ -308,26 +367,20 @@ impl LocalMetadata {
                     .provenance
                     .get_or_insert_default()
                     .insert("extra_resources".into(), evidence);
-                self.album.extra_resources = Some(scans);
+                self.album.extra_resources = Some(resources.scans);
             }
-            discover_artwork(fsio, entries, &mut self.album.base).await;
+            apply_discovered_artwork(resources.artwork, &mut self.album.base);
         }
 
         if let Some(path) = &self.disc.directory_path
-            && let Ok(mut entries) = fsio.read_dir(Path::new(path)).await
+            && let Some(resources) = cache.get_or_load(fsio, Path::new(path)).await
         {
-            entries.sort_unstable_by(|a, b| a.filename.cmp(&b.filename));
-            discover_artwork(fsio, entries, &mut self.disc.base).await;
+            apply_discovered_artwork(resources.artwork, &mut self.disc.base);
         }
     }
 }
 
-async fn discover_artwork(fsio: &FsIo, entries: Vec<FsNode>, base: &mut MetadataBase) {
-    // Remote FsIo streams must be opened off the async runtime.
-    let fsio = fsio.clone();
-    let artwork = tokio::task::spawn_blocking(move || sidecar_artwork(&fsio, &entries))
-        .await
-        .unwrap_or_default();
+fn apply_discovered_artwork(artwork: Vec<Artwork>, base: &mut MetadataBase) {
     if !artwork.is_empty() {
         let evidence = artwork
             .iter()

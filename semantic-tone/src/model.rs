@@ -17,7 +17,7 @@ pub const EMBEDDING_NORM_EPS: f32 = 1e-8;
 
 const DEFAULT_MODEL_BYTES: &[u8] = include_bytes!("../weights/semantic_tone_285d_fp16.bin");
 const DEFAULT_MODEL_SHA256: &str =
-    "5bd74a8b3148c5cb6f4cfb1a7e203f8fb65d7e07a705dc3fff80fa073061cdd0";
+    "fc1346aee9cd736ca2c15635873b49617c2cec250cf28e21a1cfdf6c04db10b2";
 static DEFAULT_MODEL: OnceLock<Result<SemanticToneStudentModel, ModelError>> = OnceLock::new();
 
 fn load_embedded_model(

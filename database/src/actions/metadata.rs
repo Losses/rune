@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
@@ -333,6 +334,7 @@ async fn sync_file_descriptions_inner(
     // Read file contents before taking the write lock. Savepoints isolate bad files.
     let mut outcome = ScanOutcome::default();
     let mut rejected = HashSet::new();
+    let resource_cache = Arc::new(metadata::resolve::DirectoryResourceCache::new());
     use sea_orm::QuerySelect;
     for batch in descriptions.chunks_mut(WRITE_BATCH_SIZE) {
         let batch_dirs: Vec<String> = batch
@@ -412,6 +414,7 @@ async fn sync_file_descriptions_inner(
             .map(|(idx, mut prepared, existing, resolved)| {
                 let fs = fsio.clone();
                 let fs_disc = fsio.clone();
+                let resource_cache = Arc::clone(&resource_cache);
                 let old_hash = existing.as_ref().and_then(|file| file.content_hash.clone());
                 async move {
                     let result = task::spawn_blocking(move || -> Result<_> {
@@ -454,7 +457,9 @@ async fn sync_file_descriptions_inner(
                     let result = match result {
                         Ok(Ok((prepared, mut metadata, digest, size))) => {
                             if let Some((_, resolved)) = &mut metadata {
-                                resolved.discover_resources(&fs_disc).await;
+                                resolved
+                                    .discover_resources_with_cache(&fs_disc, &resource_cache)
+                                    .await;
                             }
                             Ok(Ok((prepared, metadata, digest, size)))
                         }
@@ -1489,71 +1494,149 @@ async fn clean_up_database(
         && fsio.storage() == StorageLocation::Local
         && host_missing > 0
         && policy == MissingHostFilePolicy::RemoveEverywhere;
+    const CLEANUP_BATCH_SIZE: usize = 64;
+    let mut to_remove = Vec::new();
+    let mut to_mark_unavailable = Vec::new();
     for file in missing {
-        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-            break;
-        }
         let managed = is_managed_directory(&file.directory);
         if defer_host_cleanup && !managed {
             continue;
         }
-        let result: Result<()> = async {
-            if !managed
-                && policy == MissingHostFilePolicy::RemoveEverywhere
-                && root_listable
-                && !mass_missing
-            {
-                let tx = main_db.begin().await?;
-                let removal: Result<bool> = async {
-                    store.lock(&tx).await?;
-                    let current = media_files::Entity::find_by_id(file.id).one(&tx).await?;
-                    let unchanged = current.as_ref().is_some_and(|row| {
-                        row.local_available
-                            && row.directory == file.directory
-                            && row.file_name == file.file_name
-                    });
-                    if !unchanged || cancel_token.is_some_and(CancellationToken::is_cancelled) {
-                        return Ok(false);
-                    }
-                    remove_track(&tx, store, file.id).await?;
+        if !managed
+            && policy == MissingHostFilePolicy::RemoveEverywhere
+            && root_listable
+            && !mass_missing
+        {
+            to_remove.push(file);
+        } else {
+            to_mark_unavailable.push(file);
+        }
+    }
 
-                    // A file can return while cleanup waits for the database. Confirm
-                    // absence before committing. Cancellation stops the next removal.
-                    let fsio = fsio.clone();
-                    let path = root_path.join(&file.directory).join(&file.file_name);
-                    task::spawn_blocking(move || matches!(fsio.exists(&path), Ok(false)))
-                        .await
-                        .context("Unable to recheck missing file")
+    for chunk in to_remove.chunks(CLEANUP_BATCH_SIZE) {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
+        let mut confirmed_ids: Vec<i32> = Vec::new();
+        let result: Result<()> = async {
+            let tx = main_db.begin().await?;
+            let removal: Result<bool> = async {
+                store.lock(&tx).await?;
+                if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                    return Ok(false);
                 }
-                .await;
-                match removal {
-                    Ok(true) => tx.commit().await?,
-                    Ok(false) => tx.rollback().await?,
-                    Err(error) => {
-                        if let Err(rollback_error) = tx.rollback().await {
-                            return Err(error.context(format!(
-                                "Failed to roll back cleanup of missing file {}: {rollback_error:#}",
-                                file.id
-                            )));
-                        }
+                let ids: Vec<i32> = chunk.iter().map(|file| file.id).collect();
+                let current_by_id: HashMap<i32, media_files::Model> = media_files::Entity::find()
+                    .filter(media_files::Column::Id.is_in(ids))
+                    .all(&tx)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.id, row))
+                    .collect();
+
+                let candidates: Vec<(i32, PathBuf)> = chunk
+                    .iter()
+                    .filter(|file| {
+                        current_by_id.get(&file.id).is_some_and(|row| {
+                            row.local_available
+                                && row.directory == file.directory
+                                && row.file_name == file.file_name
+                        })
+                    })
+                    .map(|file| {
+                        (
+                            file.id,
+                            root_path.join(&file.directory).join(&file.file_name),
+                        )
+                    })
+                    .collect();
+
+                if candidates.is_empty() {
+                    return Ok(false);
+                }
+
+                // A file can return while cleanup waits for the database. Confirm
+                // absence before committing. Cancellation stops at the next row,
+                // keeping the already-removed prefix.
+                let fsio = fsio.clone();
+                let confirmed_missing_ids: Vec<i32> = task::spawn_blocking(move || {
+                    candidates
+                        .into_iter()
+                        .filter_map(|(id, path)| {
+                            matches!(fsio.exists(&path), Ok(false)).then_some(id)
+                        })
+                        .collect()
+                })
+                .await
+                .context("Unable to recheck missing files")?;
+
+                if confirmed_missing_ids.is_empty()
+                    || cancel_token.is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Ok(false);
+                }
+
+                confirmed_ids = confirmed_missing_ids;
+                for &file_id in &confirmed_ids {
+                    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                        break;
+                    }
+                    remove_track(&tx, store, file_id).await?;
+                }
+                Ok(true)
+            }
+            .await;
+            match removal {
+                Ok(true) => tx.commit().await?,
+                Ok(false) => tx.rollback().await?,
+                Err(error) => {
+                    if let Err(rollback_error) = tx.rollback().await {
+                        return Err(error.context(format!(
+                            "Failed to roll back cleanup batch: {rollback_error:#}"
+                        )));
+                    }
+                    // One rejected row must not block the rest of the batch:
+                    // retry each confirmed removal in its own transaction and
+                    // report failures per file. Errors before any removal was
+                    // confirmed stay batch-level.
+                    if confirmed_ids.is_empty() {
                         return Err(error);
                     }
+                    for &file_id in &confirmed_ids {
+                        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                            break;
+                        }
+                        let row_result: Result<()> = async {
+                            let tx = main_db.begin().await?;
+                            store.lock(&tx).await?;
+                            remove_track(&tx, store, file_id).await?;
+                            tx.commit().await?;
+                            Ok(())
+                        }
+                        .await;
+                        if let Err(row_error) = row_result {
+                            let detail =
+                                format!("Failed to clean up missing file {file_id}: {row_error:#}");
+                            error!("{detail}");
+                            if let Err(log_error) = insert_log(
+                                main_db,
+                                LogLevel::Warning,
+                                "actions::metadata::clean_up_database".to_string(),
+                                detail,
+                            )
+                            .await
+                            {
+                                error!("Failed to log cleanup failure: {log_error:#}");
+                            }
+                        }
+                    }
                 }
-            } else {
-                media_files::Entity::update_many()
-                    .col_expr(media_files::Column::LocalAvailable, Expr::value(false))
-                    .filter(media_files::Column::Id.eq(file.id))
-                    .filter(media_files::Column::Directory.eq(file.directory))
-                    .filter(media_files::Column::FileName.eq(file.file_name))
-                    .filter(media_files::Column::LocalAvailable.eq(true))
-                    .exec(main_db)
-                    .await?;
             }
             Ok(())
         }
         .await;
         if let Err(error) = result {
-            let detail = format!("Failed to clean up missing file {}: {error:#}", file.id);
+            let detail = format!("Failed to clean up missing file batch: {error:#}");
             error!("{detail}");
             if let Err(log_error) = insert_log(
                 main_db,
@@ -1563,10 +1646,57 @@ async fn clean_up_database(
             )
             .await
             {
-                error!(
-                    "Failed to log cleanup failure for missing file {}: {log_error:#}",
-                    file.id
-                );
+                error!("Failed to log cleanup batch failure: {log_error:#}");
+            }
+        }
+    }
+
+    for chunk in to_mark_unavailable.chunks(CLEANUP_BATCH_SIZE) {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
+        let result: Result<()> = async {
+            let tx = main_db.begin().await?;
+            let update: Result<()> = async {
+                for file in chunk {
+                    media_files::Entity::update_many()
+                        .col_expr(media_files::Column::LocalAvailable, Expr::value(false))
+                        .filter(media_files::Column::Id.eq(file.id))
+                        .filter(media_files::Column::Directory.eq(&file.directory))
+                        .filter(media_files::Column::FileName.eq(&file.file_name))
+                        .filter(media_files::Column::LocalAvailable.eq(true))
+                        .exec(&tx)
+                        .await?;
+                }
+                Ok(())
+            }
+            .await;
+            match update {
+                Ok(()) => tx.commit().await?,
+                Err(error) => {
+                    if let Err(rollback_error) = tx.rollback().await {
+                        return Err(error.context(format!(
+                            "Failed to roll back unavailable batch: {rollback_error:#}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            let detail = format!("Failed to mark missing file batch unavailable: {error:#}");
+            error!("{detail}");
+            if let Err(log_error) = insert_log(
+                main_db,
+                LogLevel::Warning,
+                "actions::metadata::clean_up_database".to_string(),
+                detail,
+            )
+            .await
+            {
+                error!("Failed to log unavailable batch failure: {log_error:#}");
             }
         }
     }

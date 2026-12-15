@@ -1078,6 +1078,12 @@ impl SemanticMixPlan {
         self.stations.is_empty() && self.tags.is_empty() && self.tones.is_empty()
     }
 
+    /// Returns whether any clause in this plan reads the dense embedding vector.
+    /// Flat station, tag, and tone clauses only read channels/tags/tones/BPM/key.
+    pub(crate) fn needs_embedding(&self) -> bool {
+        false
+    }
+
     pub(crate) fn push_station(&mut self, slug: String, min_prob: Option<f64>) {
         self.stations.push(StationClause { slug, min_prob });
     }
@@ -1210,14 +1216,21 @@ fn record_tone_value(rec: &super::semantic_tone::LoadedSemanticToneRecord, axis:
     }
 }
 
+fn default_station_threshold(slug: &str) -> Option<f64> {
+    SEMANTIC_TONE_CHANNELS
+        .iter()
+        .find(|spec| spec.slug == slug)
+        .map(|spec| spec.threshold)
+}
+
 fn record_tag_score(
     rec: &super::semantic_tone::LoadedSemanticToneRecord,
     term: &str,
     kind: Option<TagKind>,
 ) -> f64 {
-    let lower = term.to_lowercase();
+    let slug = semantic_tone::normalize_tag_slug(term);
     if let Some(k) = kind {
-        let qualified = format!("{}:{lower}", k.syntax());
+        let qualified = format!("{}:{slug}", k.syntax());
         return rec
             .tags
             .get(&qualified)
@@ -1225,145 +1238,14 @@ fn record_tag_score(
             .unwrap_or(0.0)
             .clamp(0.0, 1.0);
     }
-    let mut best = rec.tags.get(&lower).copied().unwrap_or(0.0);
+    let mut best = rec.tags.get(&slug).copied().unwrap_or(0.0);
     for k in TagKind::ALL {
-        let qualified = format!("{}:{lower}", k.syntax());
+        let qualified = format!("{}:{slug}", k.syntax());
         if let Some(&v) = rec.tags.get(&qualified) {
             best = best.max(v);
         }
     }
     best.clamp(0.0, 1.0)
-}
-
-fn split_optional_min_prob(parameter: &str) -> Result<(&str, Option<f64>), ExpectedError> {
-    if let Some((head, tail)) = parameter.rsplit_once(',')
-        && let Ok(min_prob) = tail.trim().parse::<f64>()
-    {
-        if !min_prob.is_finite() || !(0.0..=1.0).contains(&min_prob) {
-            return Err(ExpectedError::InvalidInput {
-                detail: format!("invalid probability threshold `{tail}`"),
-            });
-        }
-        return Ok((head.trim(), Some(min_prob)));
-    }
-    Ok((parameter.trim(), None))
-}
-
-/// Read-only compatibility fallback for PR #1062 legacy semantic clauses
-/// (`pipe::semantic_tone`, `filter::tone` with `axis:lo..hi` or `axis~center:sigma`,
-/// and `filter::tag` with `kind:term` or `,min_prob`).
-fn try_parse_legacy_semantic_clause(
-    operator: &str,
-    parameter: &str,
-    plan: &mut SemanticMixPlan,
-) -> Result<bool, ExpectedError> {
-    match operator {
-        "pipe::semantic_tone" => {
-            let (raw_slug, min_prob) = split_optional_min_prob(parameter)?;
-            let slug = raw_slug.to_lowercase();
-            if !is_valid_station_slug(&slug) {
-                return Err(ExpectedError::InvalidInput {
-                    detail: format!("invalid legacy pipe::semantic_tone channel `{raw_slug}`"),
-                });
-            }
-            plan.push_station(slug, min_prob);
-            Ok(true)
-        }
-        "filter::tone" => {
-            let trimmed = parameter.trim();
-            if let Some((axis_s, bounds)) = trimmed.split_once(':')
-                && let Some((lo_s, hi_s)) = bounds.split_once("..")
-            {
-                let axis = ToneAxis::from_syntax(axis_s.trim()).ok_or_else(|| {
-                    ExpectedError::InvalidInput {
-                        detail: format!("invalid legacy filter::tone axis `{axis_s}`"),
-                    }
-                })?;
-                let lo: f64 = lo_s
-                    .trim()
-                    .parse()
-                    .ok()
-                    .filter(|v: &f64| v.is_finite())
-                    .ok_or_else(|| ExpectedError::InvalidInput {
-                        detail: format!("invalid legacy filter::tone lower bound `{lo_s}`"),
-                    })?;
-                let hi: f64 = hi_s
-                    .trim()
-                    .parse()
-                    .ok()
-                    .filter(|v: &f64| v.is_finite())
-                    .ok_or_else(|| ExpectedError::InvalidInput {
-                        detail: format!("invalid legacy filter::tone upper bound `{hi_s}`"),
-                    })?;
-                plan.push_tone(axis, ToneMode::Min, lo);
-                plan.push_tone(axis, ToneMode::Max, hi);
-                return Ok(true);
-            }
-            if let Some((axis_s, rest)) = trimmed.split_once('~')
-                && let Some((center_s, sigma_s)) = rest.split_once(':')
-            {
-                let axis = ToneAxis::from_syntax(axis_s.trim()).ok_or_else(|| {
-                    ExpectedError::InvalidInput {
-                        detail: format!("invalid legacy filter::tone axis `{axis_s}`"),
-                    }
-                })?;
-                let center: f64 = center_s
-                    .trim()
-                    .parse()
-                    .ok()
-                    .filter(|v: &f64| v.is_finite())
-                    .ok_or_else(|| ExpectedError::InvalidInput {
-                        detail: format!("invalid legacy filter::tone center `{center_s}`"),
-                    })?;
-                let sigma: f64 = sigma_s
-                    .trim()
-                    .parse()
-                    .ok()
-                    .filter(|v: &f64| v.is_finite() && *v > 0.0)
-                    .ok_or_else(|| ExpectedError::InvalidInput {
-                        detail: format!("invalid legacy filter::tone sigma `{sigma_s}`"),
-                    })?;
-                plan.push_tone(axis, ToneMode::Target, center);
-                plan.push_tone(axis, ToneMode::Sigma, sigma);
-                return Ok(true);
-            }
-            Err(ExpectedError::InvalidInput {
-                detail: format!("invalid legacy filter::tone parameter `{parameter}`"),
-            })
-        }
-        "filter::tag" => {
-            let (head, min_prob) = split_optional_min_prob(parameter)?;
-            let legacy_qualified = head.split_once(':').and_then(|(kind_s, term)| {
-                let kind = match kind_s.trim().to_lowercase().as_str() {
-                    "mood" => Some(TagKind::Mood),
-                    "genre" => Some(TagKind::Genre),
-                    "instrument" => Some(TagKind::Instrument),
-                    _ => None,
-                }?;
-                let term = term.trim();
-                if term.is_empty() {
-                    None
-                } else {
-                    Some((kind, term))
-                }
-            });
-            if let Some((kind, term)) = legacy_qualified {
-                plan.push_tag(Some(kind), false, term.to_owned(), min_prob);
-                return Ok(true);
-            }
-            if min_prob.is_some() {
-                if head.is_empty() {
-                    return Err(ExpectedError::InvalidInput {
-                        detail: format!("invalid legacy filter::tag parameter `{parameter}`"),
-                    });
-                }
-                plan.push_tag(None, false, head.to_owned(), min_prob);
-                return Ok(true);
-            }
-            Ok(false)
-        }
-        _ => Ok(false),
-    }
 }
 
 fn catalog_track_number() -> Expr {
@@ -1889,10 +1771,6 @@ pub async fn query_mix_media_files_with_roaming(
     let mut other_clauses = 0;
     for (operator, parameter) in queries {
         let query = super::browse::portable_clause(main_db, operator, parameter).await?;
-        if try_parse_legacy_semantic_clause(&query.0, &query.1, &mut semantic_plan)? {
-            other_clauses += 1;
-            continue;
-        }
         let parsed = QueryOperator::parse(&query.0, &query.1).map_err(ExpectedError::from)?;
         if parsed != QueryOperator::FilterWithCoverArt(true) {
             other_clauses += 1;
@@ -1943,7 +1821,8 @@ pub async fn query_mix_media_files_with_roaming(
             QueryOperator::PipeLimit(limit) => pipe_limit = Some(limit),
             QueryOperator::PipeRecommend(recommend) => pipe_recommend = Some(recommend),
             QueryOperator::PipeStation(slug) => {
-                semantic_plan.push_station(slug, None);
+                let min_prob = default_station_threshold(&slug);
+                semantic_plan.push_station(slug, min_prob);
             }
         }
     }
@@ -2174,7 +2053,7 @@ pub async fn query_mix_media_files_with_roaming(
     }
 
     if !semantic_plan.is_empty() {
-        let candidate_ids: HashSet<i32> = query
+        let candidate_ids: Vec<i32> = query
             .clone()
             .select_only()
             .column(media_files::Column::Id)
@@ -2182,19 +2061,18 @@ pub async fn query_mix_media_files_with_roaming(
             .into_tuple::<i32>()
             .all(main_db)
             .await
-            .with_context(|| "Failed to query candidate file ids for Semantic Tone")?
-            .into_iter()
-            .collect();
+            .with_context(|| "Failed to query candidate file ids for Semantic Tone")?;
 
         if candidate_ids.is_empty() {
             return Ok(vec![]);
         }
 
-        let records: Vec<_> = super::semantic_tone::load_current_semantic_tone_records(main_db)
-            .await?
-            .into_iter()
-            .filter(|rec| candidate_ids.contains(&rec.file_id))
-            .collect();
+        let records = super::semantic_tone::load_current_semantic_tone_records_scoped(
+            main_db,
+            Some(&candidate_ids),
+            semantic_plan.needs_embedding(),
+        )
+        .await?;
         if records.is_empty() {
             return Err(anyhow::anyhow!(
                 "No current local semantic tone analysis records available for candidate tracks"

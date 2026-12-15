@@ -20,7 +20,7 @@ flate2 = "1.1.2"
 tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "fs", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "fs", "io-util", "time"] }
 uuid = { version = "1.16.0", features = ["v4"] }
 
 [lints]

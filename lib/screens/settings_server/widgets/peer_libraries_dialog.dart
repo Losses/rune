@@ -183,9 +183,11 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
         );
       } catch (error) {
         if (!mounted) return;
+        final s = S.of(context);
         await showFailedToInitializeLibrary(
           context,
-          libraryFailureMessage(S.of(context), error),
+          libraryFailureMessage(s, error),
+          technicalDetails: libraryFailureDetails(s, error),
         );
         $$replace('/');
         return;
@@ -223,9 +225,11 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
       await openLibraryWithSubsonicRelogin(context, registry, path);
     } catch (error) {
       if (!mounted) return;
+      final s = S.of(context);
       await showFailedToInitializeLibrary(
         context,
-        libraryFailureMessage(S.of(context), error),
+        libraryFailureMessage(s, error),
+        technicalDetails: libraryFailureDetails(s, error),
       );
       if (mounted) $$replace('/');
       return;

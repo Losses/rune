@@ -65,14 +65,6 @@ void main() {
       ]);
     });
 
-    test('supports read-only legacy pipe::semantic_tone fallback', () {
-      final legacyData = queryToMixEditorDataSync(_dummyMix(), [
-        ('pipe::semantic_tone', 'midnight,0.5'),
-      ]);
-      expect(legacyData.recommendation, 'station:midnight');
-      expect(mixEditorDataToQuery(legacyData), [('pipe::station', 'midnight')]);
-    });
-
     test('round-trips filter::tag.* and unqualified filter::tag', () {
       final data = queryToMixEditorDataSync(_dummyMix(), [
         ('filter::tag.mood', 'happy'),
@@ -165,48 +157,74 @@ void main() {
     });
   });
 
-  group('Semantic tag vocab and noisy tag filtering', () {
-    test('prioritizes library tags and hides noisy MTG tags by default', () {
+  group('Semantic tag vocab', () {
+    test('prioritizes library tags by frequency and filters by search query', () {
       final suggestions = buildSemanticTagSuggestions(
         libraryFrequencies: [
-          SemanticTagFrequency(kind: 'mood', term: 'corporate', count: 99),
           SemanticTagFrequency(kind: 'genre', term: 'shoegaze', count: 42),
           SemanticTagFrequency(kind: 'instrument', term: 'cello', count: 15),
         ],
       );
 
-      expect(suggestions.first, const SemanticTagSelection(kind: 'genre', term: 'shoegaze'));
-      expect(suggestions[1], const SemanticTagSelection(kind: 'instrument', term: 'cello'));
+      expect(
+        suggestions.first,
+        const SemanticTagSelection(kind: 'genre', term: 'shoegaze'),
+      );
+      expect(
+        suggestions[1],
+        const SemanticTagSelection(kind: 'instrument', term: 'cello'),
+      );
 
-      for (final noisy in kHiddenNoisySemanticTags) {
-        expect(
-          suggestions.any((tag) => tag.term == noisy),
-          isFalse,
-          reason: '$noisy should be hidden by default',
-        );
-      }
-    });
-
-    test('shows noisy MTG tags when explicitly searched or already selected', () {
       final searched = buildSemanticTagSuggestions(
         libraryFrequencies: const [],
-        query: 'corp',
+        query: 'drum and',
       );
       expect(
-        searched.any((tag) => tag.term == 'corporate'),
+        searched.any((tag) => tag.term == 'drum_and_bass'),
         isTrue,
       );
+    });
 
-      final withSelected = buildSemanticTagSuggestions(
-        libraryFrequencies: const [],
-        selectedTags: const [
-          SemanticTagSelection(kind: 'mood', term: 'trailer'),
-        ],
-      );
-      expect(
-        withSelected.any((tag) => tag.term == 'trailer'),
-        isTrue,
-      );
+    test('V2 semantic tag vocab has exact (59, 64, 32) head sizes and V2 moods', () {
+      expect(kSemanticMoodTags.length, 59);
+      expect(kSemanticGenreTags.length, 64);
+      expect(kSemanticInstrumentTags.length, 32);
+
+      for (final removed in [
+        'corporate',
+        'advertising',
+        'commercial',
+        'trailer',
+        'documentary',
+        'background',
+        'movie',
+        'ambiental',
+        'game',
+      ]) {
+        expect(
+          kSemanticMoodTags.contains(removed),
+          isFalse,
+          reason: 'Legacy V1 mood "$removed" must not be in V2 kSemanticMoodTags',
+        );
+      }
+
+      for (final added in [
+        'atmospheric',
+        'peaceful',
+        'acoustic',
+        'minimal',
+        'abstract',
+        'horror',
+        'comedy',
+        'spiritual',
+        'nostalgic',
+      ]) {
+        expect(
+          kSemanticMoodTags.contains(added),
+          isTrue,
+          reason: 'V2 mood "$added" must be present in kSemanticMoodTags',
+        );
+      }
     });
   });
 

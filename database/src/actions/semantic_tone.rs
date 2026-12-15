@@ -3,11 +3,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 
-use analysis::analysis::{NormalizedAnalysisResult, analyze_audio, normalize_analysis_result};
+use analysis::analysis::{
+    NormalizedAnalysisResult, StreamingAnalyzer, analyze_audio, normalize_analysis_result,
+};
 use anyhow::{Context, Result, ensure};
 use chart_analyzer::{back, decode, front};
 use chrono::Utc;
@@ -15,22 +17,27 @@ use fsio::FsIo;
 use rayon::prelude::*;
 use sea_orm::sea_query::{Alias, Condition, Expr, Func, OnConflict, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, JoinType,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, FromQueryResult,
+    JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
+    TransactionSession, TransactionTrait,
 };
 use semantic_tone::{
     BorrowedTrackContext, CURRENT_ANALYSIS_VERSION, CalibratedKnn, ChartFeatureInputs,
-    ChartFeatureInputsV2, SEMANTIC_TONE_CHANNELS, SemanticToneStudentModel, SemanticToneVocab,
-    StudentPrediction, TrackContext, assemble_semantic_tone_285, default_model, default_vocab,
-    estimate_key_from_chroma, evaluate_dsl, is_finite_285, pack_f32_blob, parse_dsl,
-    unpack_f32_blob,
+    ChartFeatureInputsV2Streaming, SEMANTIC_TONE_CHANNELS, SEMANTIC_TONE_FEATURE_DIM,
+    SemanticToneStudentModel, SemanticToneVocab, StreamingV2Accumulator, StudentPrediction,
+    TrackContext, assemble_semantic_tone_187, assemble_semantic_tone_285_streaming, default_model,
+    default_vocab, estimate_key_from_chroma, evaluate_dsl, is_finite_187, is_finite_285,
+    pack_f32_blob, parse_dsl, unpack_f32_blob,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::actions::analysis::{AggregatedAnalysisResult, current_analysis_condition};
+use crate::actions::file::run_with_verified_content;
+use crate::actions::utils::ParallelMediaFilesResult as BatchResult;
 use crate::connection::MainDbConnection;
 use crate::entities::{media_analysis, media_analysis_semantic_tone, media_files};
+use crate::parallel_media_files_processing;
+use crate::sync::model::BlobRef;
 
 const TONE_NAMES: [&str; 6] = [
     "valence",
@@ -42,6 +49,29 @@ const TONE_NAMES: [&str; 6] = [
 ];
 
 const TAG_PERSIST_THRESHOLD: f64 = 0.05;
+
+/// Provenance prefix marking a `61-D` preview row so it can never be confused with
+/// a full `285-D` (or `187-D`) analysis row, never blocks full analysis, and never
+/// overwrites a full row (even when a full track legitimately has `bpm == 0.0`).
+pub const PREVIEW_SOURCE_UUID_PREFIX: &str = "preview61:";
+
+/// Return `true` if `source_uuid` marks a persisted `61-D` preview row rather than full analysis.
+pub fn is_preview_source_uuid(source_uuid: &str) -> bool {
+    source_uuid.starts_with(PREVIEW_SOURCE_UUID_PREFIX)
+}
+
+fn non_preview_source_uuid(source_uuid: &str) -> &str {
+    source_uuid
+        .strip_prefix(PREVIEW_SOURCE_UUID_PREFIX)
+        .unwrap_or(source_uuid)
+}
+
+fn preview_source_uuid(source_uuid: &str) -> String {
+    format!(
+        "{PREVIEW_SOURCE_UUID_PREFIX}{}",
+        non_preview_source_uuid(source_uuid)
+    )
+}
 
 static DEFAULT_MODEL_UNAVAILABLE_WARNED: Once = Once::new();
 
@@ -140,27 +170,13 @@ fn to_rune_61(norm: &NormalizedAnalysisResult) -> [f32; 61] {
     v
 }
 
-fn coarse_subband_energy(coarse_mag: &[&[f32]]) -> (f64, f64, f64) {
-    if coarse_mag.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
-    let n_bins = coarse_mag[0].len();
-    let low_end = front::hz_bin(160.0, front::CN).min(n_bins);
-    let mid_end = front::hz_bin(4000.0, front::CN).min(n_bins);
-    let high_start = front::hz_bin(5000.0, front::CN).min(n_bins);
-    let (mut lo, mut mid, mut hi) = (0.0f64, 0.0f64, 0.0f64);
-    for row in coarse_mag {
-        for &v in &row[..low_end] {
-            lo += (v as f64) * (v as f64);
-        }
-        for &v in &row[low_end..mid_end] {
-            mid += (v as f64) * (v as f64);
-        }
-        for &v in &row[high_start..] {
-            hi += (v as f64) * (v as f64);
-        }
-    }
-    (lo, mid, hi)
+/// Combined output of a single-pass audio decode: both the normalized 61-D Rune acoustic
+/// analysis and (when a Semantic Tone model is available) a full Semantic Tone prediction
+/// with real tempo (`bpm`, `bpm_confidence`, `feel_hz`).
+#[derive(Debug, Clone)]
+pub struct SinglePassAnalysisOutput {
+    pub normalized: NormalizedAnalysisResult,
+    pub semantic_tone: Option<(String, SemanticToneFilePrediction)>,
 }
 
 /// Prediction output for a single analyzed audio file.
@@ -174,6 +190,406 @@ pub struct SemanticToneFilePrediction {
     pub channels: HashMap<String, f64>,
     pub tags: HashMap<String, f64>,
     pub embedding: Vec<f32>,
+}
+
+/// Full single-pass V4 `285-D` feature extraction output (exact GUI pipeline prior to student inference).
+#[derive(Debug, Clone)]
+pub struct ExtractedSemanticToneV4Features {
+    pub normalized: NormalizedAnalysisResult,
+    pub features_285: [f32; 285],
+    pub bpm: f64,
+    pub bpm_confidence: f64,
+    pub feel_hz: f64,
+    pub key_id: i32,
+    pub duration_sec: f64,
+}
+
+fn slice_pcm_chunk<'a>(
+    chunk: &'a [f32],
+    pos: &mut u64,
+    sr: f64,
+    start_sec: f64,
+    end_sec: Option<f64>,
+) -> (&'a [f32], bool) {
+    let start_idx = (start_sec * sr).round() as u64;
+    let end_idx = end_sec.map(|e| (e * sr).round() as u64);
+    let chunk_start = *pos;
+    let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
+    *pos = chunk_end;
+
+    let done = end_idx.is_some_and(|e| chunk_end >= e);
+    let lo = std::cmp::max(chunk_start, start_idx);
+    let hi = std::cmp::min(chunk_end, end_idx.unwrap_or(u64::MAX));
+    if lo < hi {
+        let rel_lo = (lo - chunk_start) as usize;
+        let rel_hi = (hi - chunk_start) as usize;
+        (&chunk[rel_lo..rel_hi], done)
+    } else {
+        (&[], done)
+    }
+}
+
+/// Decode an audio file once and extract the exact GUI V4 `285-D` feature vector, normalized
+/// 61-D Rune acoustic analysis, tempo (`bpm`, `bpm_confidence`, `feel_hz`), estimated `key_id`,
+/// and analyzed `duration_sec`.
+///
+/// When both `clip_start_sec` and `clip_duration_sec` are `None`, this runs the exact full-track
+/// single-pass decode and DSP pipeline used by [`analyze_audio_and_semantic_tone_single_pass`].
+pub fn extract_semantic_tone_v4_features_single_pass(
+    fsio: &FsIo,
+    audio_path: &Path,
+    window_size: usize,
+    overlap_size: usize,
+    clip_start_sec: Option<f64>,
+    clip_duration_sec: Option<f64>,
+    cancel_token: Option<CancellationToken>,
+) -> Result<Option<ExtractedSemanticToneV4Features>> {
+    if let Some(start) = clip_start_sec {
+        ensure!(
+            start.is_finite() && start >= 0.0,
+            "clip_start_sec must be finite and >= 0.0, got {start}"
+        );
+    }
+    if let Some(dur) = clip_duration_sec {
+        ensure!(
+            dur.is_finite() && dur > 0.0,
+            "clip_duration_sec must be finite and > 0.0, got {dur}"
+        );
+    }
+    if cancel_token
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return Ok(None);
+    }
+
+    let slicing = clip_start_sec.is_some() || clip_duration_sec.is_some();
+    let start_sec = clip_start_sec.unwrap_or(0.0);
+    let end_sec = clip_duration_sec.map(|d| start_sec + d);
+
+    let cancel_flag = AtomicBool::new(false);
+    let mut streaming_analyzer =
+        StreamingAnalyzer::new(window_size, overlap_size, cancel_token.clone())?;
+    let mut front_builder = front::FrontBuilder::new();
+    let mut streaming_v2 = StreamingV2Accumulator::new();
+    let mut raw_pos: u64 = 0;
+    let mut resampled_pos: u64 = 0;
+    let raw_done = AtomicBool::new(false);
+    let resampled_done = AtomicBool::new(false);
+    let early_stop = AtomicBool::new(false);
+
+    let decode_res = decode::decode_with_raw_and_resampled(
+        fsio,
+        audio_path,
+        &cancel_flag,
+        &mut |sr, raw_mono| {
+            if cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                cancel_flag.store(true, Ordering::Relaxed);
+                return;
+            }
+            if !slicing {
+                streaming_analyzer.push_mono_samples(sr, raw_mono);
+            } else {
+                let (slice, done) =
+                    slice_pcm_chunk(raw_mono, &mut raw_pos, sr as f64, start_sec, end_sec);
+                if !slice.is_empty() {
+                    streaming_analyzer.push_mono_samples(sr, slice);
+                }
+                if done {
+                    raw_done.store(true, Ordering::Relaxed);
+                    if resampled_done.load(Ordering::Relaxed) {
+                        early_stop.store(true, Ordering::Relaxed);
+                        cancel_flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        },
+        &mut |samples_22k| {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            let slice = if !slicing {
+                samples_22k
+            } else {
+                let (s, done) = slice_pcm_chunk(
+                    samples_22k,
+                    &mut resampled_pos,
+                    front::SR as f64,
+                    start_sec,
+                    end_sec,
+                );
+                if done {
+                    resampled_done.store(true, Ordering::Relaxed);
+                    if raw_done.load(Ordering::Relaxed) {
+                        early_stop.store(true, Ordering::Relaxed);
+                        cancel_flag.store(true, Ordering::Relaxed);
+                    }
+                }
+                s
+            };
+            if !slice.is_empty() {
+                streaming_v2.push_pcm_22k(slice);
+                front_builder.push_with_coarse(slice, &mut |row| {
+                    streaming_v2.push_coarse_frame(row);
+                });
+            }
+        },
+    );
+    if let Err(err) = decode_res {
+        let user_cancelled = cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
+        if user_cancelled {
+            return Ok(None);
+        }
+        if err.downcast_ref::<decode::Cancelled>().is_some() {
+            if !early_stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        } else {
+            return Err(err);
+        }
+    }
+
+    let Some(raw_res) = streaming_analyzer.finish()? else {
+        return Ok(None);
+    };
+    let norm_res = normalize_analysis_result(&raw_res);
+    let rune_61 = to_rune_61(&norm_res);
+
+    let f = front_builder.finish_with_coarse(&mut |row| streaming_v2.push_coarse_frame(row));
+    let (tempo, odf) = back::tempo_and_onset(&f);
+
+    let v1_inputs = ChartFeatureInputs {
+        bpm: tempo.bpm,
+        bpm_confidence: tempo.confidence,
+        feel_hz: tempo.feel,
+        energy_p: &f.energy_p,
+        energy_h: &f.energy_h,
+        share_low: &f.share_low,
+        share_mid: &f.share_mid,
+        share_high: &f.share_high,
+        loudness_db: &f.loud,
+        centroid_hz: &f.cent,
+        flux: &f.flux,
+        onset_strength: &odf,
+        raw_low: &f.raw_low,
+        raw_mid: &f.raw_mid,
+        raw_high: &f.raw_high,
+        raw_harmonic: &f.raw_harmonic,
+        chroma: &f.chroma,
+        timbre: &f.timbre,
+    };
+
+    let perc_band_sums = [
+        f.share_low.iter().sum::<f64>(),
+        f.share_mid.iter().sum::<f64>(),
+        f.share_high.iter().sum::<f64>(),
+    ];
+    // True HPSS harmonic sub-band energy sums (low <160 Hz, mid 160..4000 Hz, high >=5000 Hz).
+    let harm_band_sums = [
+        f.harm_low.iter().sum::<f64>(),
+        f.harm_mid.iter().sum::<f64>(),
+        f.harm_high.iter().sum::<f64>(),
+    ];
+    let v2_inputs = ChartFeatureInputsV2Streaming {
+        v1: v1_inputs,
+        streaming: &streaming_v2,
+        perc_band_sums,
+        harm_band_sums,
+    };
+    let v2_out = assemble_semantic_tone_285_streaming(&rune_61, &v2_inputs);
+    ensure!(is_finite_285(&v2_out.vector), "Non-finite 285-D vector");
+    let key_id = (v2_out.estimated_key_index as i32)
+        + if v2_out.estimated_mode == "minor" {
+            12
+        } else {
+            0
+        };
+    let duration_sec = streaming_v2.sample_count() as f64 / front::SR as f64;
+
+    Ok(Some(ExtractedSemanticToneV4Features {
+        normalized: norm_res,
+        features_285: v2_out.vector,
+        bpm: tempo.bpm,
+        bpm_confidence: tempo.confidence,
+        feel_hz: tempo.feel,
+        key_id,
+        duration_sec,
+    }))
+}
+
+/// Decode an audio file once and compute both `NormalizedAnalysisResult` (61-D Rune acoustic
+/// analysis) and, when `model` is provided, the full Semantic Tone `285-D` (or `187-D`)
+/// prediction using a single decode pass, reused 4096-pt coarse STFT, and lightweight
+/// tempo-only `chart-analyzer` backend.
+pub fn analyze_audio_and_semantic_tone_single_pass(
+    fsio: &FsIo,
+    audio_path: &Path,
+    window_size: usize,
+    overlap_size: usize,
+    model: Option<&SemanticToneStudentModel>,
+    vocab: &SemanticToneVocab,
+    cancel_token: Option<CancellationToken>,
+) -> Result<Option<SinglePassAnalysisOutput>> {
+    let Some(model) = model else {
+        let path_str = audio_path
+            .to_str()
+            .context("Audio path is not valid UTF-8")?;
+        let Some(raw_res) = analyze_audio(fsio, path_str, window_size, overlap_size, cancel_token)?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(SinglePassAnalysisOutput {
+            normalized: normalize_analysis_result(&raw_res),
+            semantic_tone: None,
+        }));
+    };
+
+    if model.input_dim != SEMANTIC_TONE_FEATURE_DIM {
+        let Some(extracted) = extract_semantic_tone_v4_features_single_pass(
+            fsio,
+            audio_path,
+            window_size,
+            overlap_size,
+            None,
+            None,
+            cancel_token,
+        )?
+        else {
+            return Ok(None);
+        };
+        let pred = model
+            .predict(&extracted.features_285)
+            .map_err(|e| anyhow::anyhow!("semantic-tone predict failed: {e}"))?;
+        let prediction = prediction_from_student(
+            pred,
+            vocab,
+            extracted.bpm,
+            extracted.bpm_confidence,
+            extracted.feel_hz,
+            extracted.key_id,
+        );
+        return Ok(Some(SinglePassAnalysisOutput {
+            normalized: extracted.normalized,
+            semantic_tone: Some((model.sha256.clone(), prediction)),
+        }));
+    }
+
+    if cancel_token
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return Ok(None);
+    }
+
+    // 187-D short-circuit: skip 285-D-only coarse STFT, modulation, contrast & Tonnetz work.
+    let cancel_flag = AtomicBool::new(false);
+    let mut streaming_analyzer =
+        StreamingAnalyzer::new(window_size, overlap_size, cancel_token.clone())?;
+    let mut front_builder = front::FrontBuilder::new();
+
+    let decode_res = decode::decode_with_raw_and_resampled(
+        fsio,
+        audio_path,
+        &cancel_flag,
+        &mut |sr, raw_mono| {
+            if cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                cancel_flag.store(true, Ordering::Relaxed);
+                return;
+            }
+            streaming_analyzer.push_mono_samples(sr, raw_mono);
+        },
+        &mut |samples_22k| {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            front_builder.push(samples_22k);
+        },
+    );
+    if let Err(err) = decode_res {
+        if err.downcast_ref::<decode::Cancelled>().is_some()
+            || cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+
+    let Some(raw_res) = streaming_analyzer.finish()? else {
+        return Ok(None);
+    };
+    let norm_res = normalize_analysis_result(&raw_res);
+    let rune_61 = to_rune_61(&norm_res);
+
+    let f = front_builder.finish();
+    let (tempo, odf) = back::tempo_and_onset(&f);
+
+    let v1_inputs = ChartFeatureInputs {
+        bpm: tempo.bpm,
+        bpm_confidence: tempo.confidence,
+        feel_hz: tempo.feel,
+        energy_p: &f.energy_p,
+        energy_h: &f.energy_h,
+        share_low: &f.share_low,
+        share_mid: &f.share_mid,
+        share_high: &f.share_high,
+        loudness_db: &f.loud,
+        centroid_hz: &f.cent,
+        flux: &f.flux,
+        onset_strength: &odf,
+        raw_low: &f.raw_low,
+        raw_mid: &f.raw_mid,
+        raw_high: &f.raw_high,
+        raw_harmonic: &f.raw_harmonic,
+        chroma: &f.chroma,
+        timbre: &f.timbre,
+    };
+
+    let vec_187 = assemble_semantic_tone_187(&rune_61, &v1_inputs);
+    ensure!(is_finite_187(&vec_187), "Non-finite 187-D vector");
+    let pred = model
+        .predict(&vec_187)
+        .map_err(|e| anyhow::anyhow!("semantic-tone 187-D predict failed: {e}"))?;
+    let mut chroma = [0.0f32; 12];
+    chroma.copy_from_slice(&rune_61[10..22]);
+    let (key_idx, mode) = estimate_key_from_chroma(&chroma);
+    let key_id = (key_idx as i32) + if mode == "minor" { 12 } else { 0 };
+
+    let prediction =
+        prediction_from_student(pred, vocab, tempo.bpm, tempo.confidence, tempo.feel, key_id);
+
+    Ok(Some(SinglePassAnalysisOutput {
+        normalized: norm_res,
+        semantic_tone: Some((model.sha256.clone(), prediction)),
+    }))
+}
+
+/// Analyze a single audio file using the embedded default model (if available) in one decode pass.
+pub fn analyze_audio_and_default_semantic_tone_single_pass(
+    fsio: &FsIo,
+    audio_path: &Path,
+    window_size: usize,
+    overlap_size: usize,
+    cancel_token: Option<CancellationToken>,
+) -> Result<Option<SinglePassAnalysisOutput>> {
+    analyze_audio_and_semantic_tone_single_pass(
+        fsio,
+        audio_path,
+        window_size,
+        overlap_size,
+        resolve_default_model(),
+        default_vocab(),
+        cancel_token,
+    )
 }
 
 /// Analyze a single audio file with native Rune `analysis` + `chart_analyzer` + `semantic-tone`
@@ -193,103 +609,20 @@ pub fn analyze_file_semantic_tone_with_vocab(
     model: &SemanticToneStudentModel,
     vocab: &SemanticToneVocab,
 ) -> Result<SemanticToneFilePrediction> {
-    let path_str = audio_path
-        .to_str()
-        .context("Audio path is not valid UTF-8")?;
-
-    let raw_res = analyze_audio(fsio, path_str, 1024, 512, None)?
-        .context("Rune analysis::analyze_audio returned None")?;
-    let norm_res = normalize_analysis_result(&raw_res);
-    let rune_61 = to_rune_61(&norm_res);
-
-    let cancel = AtomicBool::new(false);
-    let mut front_builder = front::FrontBuilder::new();
-    let mut coarse_stft = front::Stft::new(front::CN, front::CHOP);
-    let mut coarse_mag_owned: Vec<Vec<f32>> = Vec::new();
-    let mut pcm_22k: Vec<f32> = Vec::new();
-
-    decode::decode_with(fsio, audio_path, &cancel, &mut |samples| {
-        pcm_22k.extend_from_slice(samples);
-        front_builder.push(samples);
-        coarse_stft.push(samples, &mut |row| coarse_mag_owned.push(row.to_vec()));
-    })?;
-    coarse_stft.finish(&mut |row| coarse_mag_owned.push(row.to_vec()));
-
-    let f = front_builder.finish();
-    let nf = f.flux.len();
-    let odf = back::onset_strength(&f, nf);
-    let chart = back::back(&f, None);
-
-    let coarse_refs: Vec<&[f32]> = coarse_mag_owned.iter().map(Vec::as_slice).collect();
-    let perc_band_sums = [
-        f.share_low.iter().sum::<f64>(),
-        f.share_mid.iter().sum::<f64>(),
-        f.share_high.iter().sum::<f64>(),
-    ];
-    // Preserve exact 1:1 parity with offline 285-D training feature extraction.
-    let eh_total: f64 = f.energy_h.iter().sum();
-    let (h_lo, h_mid, h_hi) = coarse_subband_energy(&coarse_refs);
-    let h_sum = h_lo + h_mid + h_hi + 1e-12;
-    let harm_band_sums = [
-        eh_total * (h_lo / h_sum),
-        eh_total * (h_mid / h_sum),
-        eh_total * (h_hi / h_sum),
-    ];
-
-    let v1_inputs = ChartFeatureInputs {
-        bpm: chart.tempo.bpm,
-        bpm_confidence: chart.tempo.confidence,
-        feel_hz: chart.tempo.feel,
-        energy_p: &f.energy_p,
-        energy_h: &f.energy_h,
-        share_low: &f.share_low,
-        share_mid: &f.share_mid,
-        share_high: &f.share_high,
-        loudness_db: &f.loud,
-        centroid_hz: &f.cent,
-        flux: &f.flux,
-        onset_strength: &odf,
-        raw_low: &f.raw_low,
-        raw_mid: &f.raw_mid,
-        raw_high: &f.raw_high,
-        raw_harmonic: &f.raw_harmonic,
-        chroma: &f.chroma,
-        timbre: &f.timbre,
-    };
-    let v2_inputs = ChartFeatureInputsV2 {
-        v1: v1_inputs,
-        pcm_22k: &pcm_22k,
-        coarse_mag: &coarse_refs,
-        perc_band_sums,
-        harm_band_sums,
-    };
-    let v2_out = assemble_semantic_tone_285(&rune_61, &v2_inputs);
-    ensure!(is_finite_285(&v2_out.vector), "Non-finite 285-D vector");
-
-    let input_slice: &[f32] = if model.input_dim == 187 {
-        &v2_out.vector[..187]
-    } else {
-        &v2_out.vector[..]
-    };
-    let pred = model
-        .predict(input_slice)
-        .map_err(|e| anyhow::anyhow!("semantic-tone predict failed: {e}"))?;
-
-    let key_id = (v2_out.estimated_key_index as i32)
-        + if v2_out.estimated_mode == "minor" {
-            12
-        } else {
-            0
-        };
-
-    Ok(prediction_from_student(
-        pred,
+    let out = analyze_audio_and_semantic_tone_single_pass(
+        fsio,
+        audio_path,
+        1024,
+        512,
+        Some(model),
         vocab,
-        chart.tempo.bpm,
-        chart.tempo.confidence,
-        chart.tempo.feel,
-        key_id,
-    ))
+        None,
+    )?
+    .context("Single-pass Semantic Tone analysis returned None")?;
+    let (_, prediction) = out
+        .semantic_tone
+        .context("Single-pass Semantic Tone analysis produced no prediction")?;
+    Ok(prediction)
 }
 
 fn prediction_from_student(
@@ -329,7 +662,9 @@ fn prediction_from_student(
             tags.insert(format!("instrument:{term}"), p);
         }
     }
-    if let Some(&v_logit) = pred.instrument_logits.first() {
+    if let Some(vocals_idx) = vocab.instrument_index("vocals")
+        && let Some(&v_logit) = pred.instrument_logits.get(vocals_idx)
+    {
         let p = sigmoid_f64(v_logit);
         if p >= TAG_PERSIST_THRESHOLD {
             tags.insert("vocal".to_owned(), p);
@@ -389,8 +724,16 @@ pub(crate) fn current_semantic_tone_condition() -> Condition {
         )
 }
 
-/// Conditionally upsert a Semantic Tone prediction honoring Migration 38 content-identity gating.
-pub async fn upsert_semantic_tone_prediction(
+/// Match full (non-preview) current Semantic Tone rows.
+pub(crate) fn current_full_semantic_tone_condition() -> Condition {
+    current_semantic_tone_condition().add(
+        media_analysis_semantic_tone::Column::SourceUuid
+            .not_like(format!("{PREVIEW_SOURCE_UUID_PREFIX}%")),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_semantic_tone_row_inner(
     db: &impl ConnectionTrait,
     file_id: i32,
     content_hash: &str,
@@ -398,6 +741,7 @@ pub async fn upsert_semantic_tone_prediction(
     source_uuid: &str,
     model_sha256: &str,
     prediction: &SemanticToneFilePrediction,
+    skip_if_full_exists: bool,
 ) -> Result<bool> {
     use media_analysis_semantic_tone::Column as C;
 
@@ -419,7 +763,8 @@ pub async fn upsert_semantic_tone_prediction(
         .and_where(media_files::Column::ContentSize.eq(content_size))
         .to_owned();
 
-    let source_row = Query::select()
+    let mut source_row = Query::select();
+    source_row
         .exprs([
             Expr::val(file_id),
             Expr::val(CURRENT_ANALYSIS_VERSION),
@@ -438,8 +783,18 @@ pub async fn upsert_semantic_tone_prediction(
             Expr::val(emb_blob),
             Expr::val(updated_at),
         ])
-        .and_where(Expr::exists(file_matches))
-        .to_owned();
+        .and_where(Expr::exists(file_matches));
+
+    if skip_if_full_exists {
+        let full_exists = Query::select()
+            .expr(Expr::val(1))
+            .from(media_analysis_semantic_tone::Entity)
+            .and_where(C::FileId.eq(file_id))
+            .and_where(C::AnalysisVersion.eq(CURRENT_ANALYSIS_VERSION))
+            .and_where(C::SourceUuid.not_like(format!("{PREVIEW_SOURCE_UUID_PREFIX}%")))
+            .to_owned();
+        source_row.and_where(Expr::exists(full_exists).not());
+    }
 
     let mut insert = Query::insert();
     insert
@@ -489,10 +844,77 @@ pub async fn upsert_semantic_tone_prediction(
     Ok(exec_res.rows_affected() > 0)
 }
 
-/// Immediately compute and persist Semantic Tone in memory from a freshly computed
-/// `NormalizedAnalysisResult` (Analyze Branch A, zero additional audio decoding).
+/// Conditionally upsert a full Semantic Tone prediction honoring Migration 38 content-identity
+/// gating and atomically cleaning up stale `analysis_version < CURRENT_ANALYSIS_VERSION` rows
+/// for the same `file_id` inside the same transaction.
+pub async fn upsert_semantic_tone_prediction(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    file_id: i32,
+    content_hash: &str,
+    content_size: i64,
+    source_uuid: &str,
+    model_sha256: &str,
+    prediction: &SemanticToneFilePrediction,
+) -> Result<bool> {
+    let txn = db.begin().await?;
+    let clean_uuid = non_preview_source_uuid(source_uuid);
+    let wrote = upsert_semantic_tone_row_inner(
+        &txn,
+        file_id,
+        content_hash,
+        content_size,
+        clean_uuid,
+        model_sha256,
+        prediction,
+        false,
+    )
+    .await?;
+    if wrote {
+        media_analysis_semantic_tone::Entity::delete_many()
+            .filter(media_analysis_semantic_tone::Column::FileId.eq(file_id))
+            .filter(
+                media_analysis_semantic_tone::Column::AnalysisVersion.lt(CURRENT_ANALYSIS_VERSION),
+            )
+            .exec(&txn)
+            .await?;
+    }
+    txn.commit().await?;
+    Ok(wrote)
+}
+
+/// Conditionally upsert a `61-D` preview prediction marked with [`PREVIEW_SOURCE_UUID_PREFIX`].
+/// Never overwrites an existing full `285-D` row and never blocks subsequent full analysis.
+async fn upsert_semantic_tone_preview(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    file_id: i32,
+    content_hash: &str,
+    content_size: i64,
+    source_uuid: &str,
+    model_sha256: &str,
+    prediction: &SemanticToneFilePrediction,
+) -> Result<bool> {
+    let txn = db.begin().await?;
+    let marked_uuid = preview_source_uuid(source_uuid);
+    let wrote = upsert_semantic_tone_row_inner(
+        &txn,
+        file_id,
+        content_hash,
+        content_size,
+        &marked_uuid,
+        model_sha256,
+        prediction,
+        true,
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(wrote)
+}
+
+/// Immediately compute and persist a `61-D` Semantic Tone preview from a freshly computed
+/// `NormalizedAnalysisResult` (zero additional audio decoding). Marked as preview so it never
+/// blocks or overwrites full `285-D` analysis.
 pub async fn persist_semantic_tone_from_normalized(
-    db: &impl ConnectionTrait,
+    db: &(impl ConnectionTrait + TransactionTrait),
     file: &media_files::Model,
     result: &NormalizedAnalysisResult,
 ) -> Result<bool> {
@@ -508,7 +930,7 @@ pub async fn persist_semantic_tone_from_normalized(
     let vocab = default_vocab();
     let rune_61 = to_rune_61(result);
     let prediction = predict_semantic_tone_from_rune_61(&rune_61, model, vocab)?;
-    upsert_semantic_tone_prediction(
+    upsert_semantic_tone_preview(
         db,
         file.id,
         content_hash,
@@ -665,7 +1087,7 @@ where
 
         let txn = main_db.begin().await?;
         for (file_id, content_hash, content_size, source_uuid, pred) in &predictions {
-            if upsert_semantic_tone_prediction(
+            if upsert_semantic_tone_preview(
                 &txn,
                 *file_id,
                 content_hash,
@@ -686,11 +1108,12 @@ where
     Ok(processed)
 }
 
-/// List local files that still need Semantic Tone analysis with the model `model_sha256`:
-/// files with no current-version `media_analysis_semantic_tone` row from that model whose
-/// `source_hash`/`source_size` match the file's current `content_hash`/`content_size`. Files
-/// whose content changed since their row was written, or whose row came from another model,
-/// are included again.
+/// List local files that still need full Semantic Tone analysis with the model `model_sha256`:
+/// files with no full (non-preview) current-version `media_analysis_semantic_tone` row from
+/// that model whose `source_hash`/`source_size` match the file's current
+/// `content_hash`/`content_size`. Files with only a `61-D` preview row, files whose content
+/// changed since their row was written, or files whose row came from another model are included.
+/// Never inspects `bpm == 0.0` (beatless/short tracks with full `285-D` rows are complete).
 pub async fn list_files_pending_semantic_tone(
     main_db: &MainDbConnection,
     model_sha256: &str,
@@ -700,7 +1123,7 @@ pub async fn list_files_pending_semantic_tone(
             JoinType::InnerJoin,
             media_analysis_semantic_tone::Relation::MediaFiles.def(),
         )
-        .filter(current_semantic_tone_condition())
+        .filter(current_full_semantic_tone_condition())
         .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(model_sha256))
         .select_only()
         .column(media_analysis_semantic_tone::Column::FileId)
@@ -713,6 +1136,125 @@ pub async fn list_files_pending_semantic_tone(
         .all(main_db)
         .await?;
     Ok(files)
+}
+
+fn resolve_file_path(lib_path: &Path, directory: &str, file_name: &str) -> PathBuf {
+    let directory = directory.trim_start_matches(['/', '\\']);
+    lib_path.join(directory).join(file_name)
+}
+
+/// Analyze pending local library tracks into full `285-D` Semantic Tone rows using the
+/// embedded default model in a single-pass pipeline (GUI upgrade/pending path).
+///
+/// Tracks that already have a full (non-preview) V4 row for the default model and current
+/// `(content_hash, content_size)` are skipped (including legitimate `bpm == 0.0` tracks).
+/// Tracks with stale `< V4` rows or `61-D` preview rows are upgraded in place and stale
+/// `< V4` rows are deleted atomically in the same transaction.
+pub async fn analyze_pending_library_semantic_tone<F>(
+    fsio: Arc<FsIo>,
+    main_db: &DatabaseConnection,
+    lib_path: &Path,
+    batch_size: usize,
+    progress_callback: F,
+    cancel_token: Option<CancellationToken>,
+) -> Result<usize>
+where
+    F: Fn(usize, usize) + Send + Sync + 'static,
+{
+    let Some(model) = resolve_default_model() else {
+        return Ok(0);
+    };
+    let progress_callback = Arc::new(progress_callback);
+    let current_for_model = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_full_semantic_tone_condition())
+        .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(model.sha256.as_str()))
+        .select_only()
+        .column(media_analysis_semantic_tone::Column::FileId)
+        .into_query();
+
+    let cursor_query = media_files::Entity::find()
+        .filter(media_files::Column::LocalAvailable.eq(true))
+        .filter(media_files::Column::ContentHash.is_not_null())
+        .filter(media_files::Column::ContentSize.is_not_null())
+        .filter(media_files::Column::ContentSize.gte(0))
+        .filter(media_files::Column::Id.not_in_subquery(current_for_model));
+
+    let lib_path = Arc::new(lib_path.to_path_buf());
+    let model_sha: &'static str = model.sha256.as_str();
+    parallel_media_files_processing!(
+        main_db,
+        batch_size,
+        progress_callback,
+        cancel_token,
+        cursor_query,
+        lib_path,
+        fsio,
+        move |fsio: &FsIo,
+              file: &media_files::Model,
+              lib_path: &Path,
+              cancel_token: Option<CancellationToken>|
+              -> Result<Option<SemanticToneFilePrediction>> {
+            let (Some(digest), Some(size)) = (&file.content_hash, file.content_size) else {
+                return Ok(None);
+            };
+            if digest.trim().is_empty() || size < 0 || file.file_name.trim().is_empty() {
+                return Ok(None);
+            }
+            let expected = BlobRef {
+                digest: digest.clone(),
+                size: size as u64,
+            };
+            let file_path = resolve_file_path(lib_path, &file.directory, &file.file_name);
+            let Some(out) = run_with_verified_content(fsio, &file_path, &expected, || {
+                analyze_audio_and_semantic_tone_single_pass(
+                    fsio,
+                    &file_path,
+                    1024,
+                    512,
+                    Some(model),
+                    default_vocab(),
+                    cancel_token,
+                )
+            })?
+            else {
+                return Ok(None);
+            };
+            Ok(out.and_then(|o| o.semantic_tone.map(|(_, pred)| pred)))
+        },
+        |db,
+         file: media_files::Model,
+         prediction_result: Result<Option<SemanticToneFilePrediction>>| async move {
+            match prediction_result {
+                Ok(Some(prediction)) => {
+                    let (Some(content_hash), Some(content_size)) =
+                        (&file.content_hash, file.content_size)
+                    else {
+                        return BatchResult::Processed;
+                    };
+                    match upsert_semantic_tone_prediction(
+                        db,
+                        file.id,
+                        content_hash,
+                        content_size,
+                        &file.source_uuid,
+                        model_sha,
+                        &prediction,
+                    )
+                    .await
+                    {
+                        Ok(_) => BatchResult::Processed,
+                        Err(error) => BatchResult::TaskFailed(error),
+                    }
+                }
+                Ok(None) => BatchResult::Processed,
+                Err(error) => BatchResult::FileFailed(error),
+            }
+        }
+    )
 }
 
 /// Analyze verified local files in `main_db` that lack a current Semantic Tone row from the
@@ -871,53 +1413,195 @@ pub async fn analyze_library_semantic_tone(
     })
 }
 
-/// Load all current Semantic Tone records honoring the Migration 38 `INNER JOIN media_files` gate.
-pub async fn load_current_semantic_tone_records(
+const SEMANTIC_TONE_QUERY_CHUNK_SIZE: usize = 500;
+
+/// Partial projection of `media_analysis_semantic_tone` omitting `embedding_blob`
+/// when callers only evaluate tones, channels, tags, BPM, or key.
+#[derive(FromQueryResult)]
+struct SemanticToneMetadataRow {
+    file_id: i32,
+    model_sha256: String,
+    bpm: f64,
+    bpm_confidence: f64,
+    feel_hz: f64,
+    key_id: i32,
+    tones_json: String,
+    channels_json: String,
+    tags_json: String,
+}
+
+/// Load current Semantic Tone records honoring the Migration 38 `INNER JOIN media_files` gate,
+/// optionally scoped to `candidate_ids` (chunked by 500) and optionally omitting `embedding_blob`.
+pub async fn load_current_semantic_tone_records_scoped(
     main_db: &MainDbConnection,
+    candidate_ids: Option<&[i32]>,
+    include_embedding: bool,
 ) -> Result<Vec<LoadedSemanticToneRecord>> {
-    let models = media_analysis_semantic_tone::Entity::find()
-        .join(
-            JoinType::InnerJoin,
-            media_analysis_semantic_tone::Relation::MediaFiles.def(),
-        )
-        .filter(current_semantic_tone_condition())
-        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
-        .all(main_db)
-        .await?;
+    if let Some(ids) = candidate_ids
+        && ids.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+
+    if include_embedding {
+        let mut models = Vec::new();
+        match candidate_ids {
+            Some(ids) => {
+                for chunk in ids.chunks(SEMANTIC_TONE_QUERY_CHUNK_SIZE) {
+                    let mut chunk_rows = media_analysis_semantic_tone::Entity::find()
+                        .join(
+                            JoinType::InnerJoin,
+                            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+                        )
+                        .filter(current_semantic_tone_condition())
+                        .filter(
+                            media_analysis_semantic_tone::Column::FileId
+                                .is_in(chunk.iter().copied()),
+                        )
+                        .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+                        .all(main_db)
+                        .await?;
+                    models.append(&mut chunk_rows);
+                }
+                if ids.len() > SEMANTIC_TONE_QUERY_CHUNK_SIZE {
+                    models.sort_unstable_by_key(|row| row.file_id);
+                }
+            }
+            None => {
+                models = media_analysis_semantic_tone::Entity::find()
+                    .join(
+                        JoinType::InnerJoin,
+                        media_analysis_semantic_tone::Relation::MediaFiles.def(),
+                    )
+                    .filter(current_semantic_tone_condition())
+                    .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+                    .all(main_db)
+                    .await?;
+            }
+        }
+
+        return tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(models.len());
+            for model in models {
+                let Ok(embedding) = unpack_f32_blob(
+                    &model.embedding_blob,
+                    Some(usize::try_from(model.embedding_dim).unwrap_or(0)),
+                ) else {
+                    continue;
+                };
+                let tones: HashMap<String, f64> =
+                    serde_json::from_str(&model.tones_json).unwrap_or_default();
+                let channels: HashMap<String, f64> =
+                    serde_json::from_str(&model.channels_json).unwrap_or_default();
+                let tags: HashMap<String, f64> =
+                    serde_json::from_str(&model.tags_json).unwrap_or_default();
+
+                out.push(LoadedSemanticToneRecord {
+                    file_id: model.file_id,
+                    model_sha256: model.model_sha256,
+                    bpm: model.bpm,
+                    bpm_confidence: model.bpm_confidence,
+                    feel_hz: model.feel_hz,
+                    key_id: model.key_id,
+                    tones,
+                    channels,
+                    tags,
+                    embedding,
+                });
+            }
+            out
+        })
+        .await
+        .context("Semantic Tone unpack worker panicked");
+    }
+
+    let columns = [
+        media_analysis_semantic_tone::Column::FileId,
+        media_analysis_semantic_tone::Column::ModelSha256,
+        media_analysis_semantic_tone::Column::Bpm,
+        media_analysis_semantic_tone::Column::BpmConfidence,
+        media_analysis_semantic_tone::Column::FeelHz,
+        media_analysis_semantic_tone::Column::KeyId,
+        media_analysis_semantic_tone::Column::TonesJson,
+        media_analysis_semantic_tone::Column::ChannelsJson,
+        media_analysis_semantic_tone::Column::TagsJson,
+    ];
+
+    let mut rows = Vec::new();
+    match candidate_ids {
+        Some(ids) => {
+            for chunk in ids.chunks(SEMANTIC_TONE_QUERY_CHUNK_SIZE) {
+                let mut chunk_rows = media_analysis_semantic_tone::Entity::find()
+                    .join(
+                        JoinType::InnerJoin,
+                        media_analysis_semantic_tone::Relation::MediaFiles.def(),
+                    )
+                    .filter(current_semantic_tone_condition())
+                    .filter(
+                        media_analysis_semantic_tone::Column::FileId.is_in(chunk.iter().copied()),
+                    )
+                    .select_only()
+                    .columns(columns)
+                    .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+                    .into_model::<SemanticToneMetadataRow>()
+                    .all(main_db)
+                    .await?;
+                rows.append(&mut chunk_rows);
+            }
+            if ids.len() > SEMANTIC_TONE_QUERY_CHUNK_SIZE {
+                rows.sort_unstable_by_key(|row| row.file_id);
+            }
+        }
+        None => {
+            rows = media_analysis_semantic_tone::Entity::find()
+                .join(
+                    JoinType::InnerJoin,
+                    media_analysis_semantic_tone::Relation::MediaFiles.def(),
+                )
+                .filter(current_semantic_tone_condition())
+                .select_only()
+                .columns(columns)
+                .order_by_asc(media_analysis_semantic_tone::Column::FileId)
+                .into_model::<SemanticToneMetadataRow>()
+                .all(main_db)
+                .await?;
+        }
+    }
 
     tokio::task::spawn_blocking(move || {
-        let mut out = Vec::with_capacity(models.len());
-        for model in models {
-            let Ok(embedding) = unpack_f32_blob(
-                &model.embedding_blob,
-                Some(usize::try_from(model.embedding_dim).unwrap_or(0)),
-            ) else {
-                continue;
-            };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
             let tones: HashMap<String, f64> =
-                serde_json::from_str(&model.tones_json).unwrap_or_default();
+                serde_json::from_str(&row.tones_json).unwrap_or_default();
             let channels: HashMap<String, f64> =
-                serde_json::from_str(&model.channels_json).unwrap_or_default();
+                serde_json::from_str(&row.channels_json).unwrap_or_default();
             let tags: HashMap<String, f64> =
-                serde_json::from_str(&model.tags_json).unwrap_or_default();
+                serde_json::from_str(&row.tags_json).unwrap_or_default();
 
             out.push(LoadedSemanticToneRecord {
-                file_id: model.file_id,
-                model_sha256: model.model_sha256,
-                bpm: model.bpm,
-                bpm_confidence: model.bpm_confidence,
-                feel_hz: model.feel_hz,
-                key_id: model.key_id,
+                file_id: row.file_id,
+                model_sha256: row.model_sha256,
+                bpm: row.bpm,
+                bpm_confidence: row.bpm_confidence,
+                feel_hz: row.feel_hz,
+                key_id: row.key_id,
                 tones,
                 channels,
                 tags,
-                embedding,
+                embedding: Vec::new(),
             });
         }
         out
     })
     .await
     .context("Semantic Tone unpack worker panicked")
+}
+
+/// Load all current Semantic Tone records honoring the Migration 38 `INNER JOIN media_files` gate.
+pub async fn load_current_semantic_tone_records(
+    main_db: &MainDbConnection,
+) -> Result<Vec<LoadedSemanticToneRecord>> {
+    load_current_semantic_tone_records_scoped(main_db, None, true).await
 }
 
 /// Evaluate a Semantic Tone Tone+Operator DSL expression over all verified tracks, ranked descending.
@@ -1071,4 +1755,43 @@ pub async fn list_semantic_tag_frequencies(
     })
     .await
     .context("Semantic Tone tag frequency worker panicked")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prediction_from_student_looks_up_vocals_by_name_not_index_zero() {
+        let vocab = SemanticToneVocab {
+            channels: vec!["morning".into(); 13],
+            moods: vec!["calm".into()],
+            genres: vec!["ambient".into()],
+            // Intentionally put "vocals" at index 2 rather than index 0.
+            instruments: vec!["piano".into(), "guitar".into(), "vocals".into()],
+        };
+        let pred = StudentPrediction {
+            embedding: vec![0.0; 64],
+            tones: vec![0.5; 6],
+            channel_logits: vec![0.0; 13],
+            channel_probs: vec![0.5; 13],
+            mtg_tag_logits: vec![0.0],
+            genre_logits: vec![0.0],
+            // index 0 ("piano") has very negative logit; index 2 ("vocals") has strong positive logit.
+            instrument_logits: vec![-10.0, -5.0, 3.0],
+            all_tag_logits: vec![0.0, 0.0, -10.0, -5.0, 3.0],
+        };
+
+        let out = prediction_from_student(pred, &vocab, 120.0, 0.9, 2.0, 0);
+        let vocal_prob =
+            out.tags.get("vocal").copied().expect(
+                "vocal alias tag must be populated from vocab.instrument_index(\"vocals\")",
+            );
+        assert!(
+            vocal_prob > 0.9,
+            "expected vocal prob from index 2 (>0.9), got {vocal_prob}"
+        );
+        assert!(!out.tags.contains_key("instrument:piano"));
+        assert!(out.tags.get("instrument:vocals").copied().unwrap_or(0.0) > 0.9);
+    }
 }

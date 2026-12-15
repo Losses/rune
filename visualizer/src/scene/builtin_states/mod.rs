@@ -8,6 +8,7 @@ mod crt_wall;
 mod emoji_tunnel;
 pub mod endless_subway;
 mod growth;
+pub mod meadow;
 mod neon_street;
 mod paperclip;
 pub(crate) mod parallel;
@@ -21,6 +22,7 @@ pub enum BuiltinSceneState {
     Armillary(Box<armillary::ArmillaryState>),
     Bellamy(Box<bellamy::BellamyState>),
     EmojiTunnel(Box<emoji_tunnel::EmojiTunnelState>),
+    Meadow(Box<meadow::MeadowState>),
     EndlessSubway(Box<endless_subway::EndlessSubwayState>),
     Growth(Box<growth::GrowthState>),
     ToriiSea(Box<torii_sea::ToriiSeaState>),
@@ -38,6 +40,7 @@ impl BuiltinSceneState {
             "Armillary" => Some(Self::Armillary(Box::default())),
             "Bellamy" => Some(Self::Bellamy(Box::default())),
             "Emoji Tunnel" => Some(Self::EmojiTunnel(Box::default())),
+            "Meadow" => Some(Self::Meadow(Box::default())),
             "Endless Subway" => Some(Self::EndlessSubway(Box::default())),
             "Growth" => Some(Self::Growth(Box::default())),
             "Torii Sea" => Some(Self::ToriiSea(Box::default())),
@@ -56,6 +59,7 @@ impl BuiltinSceneState {
             Self::Armillary(st) => st.update(ctx),
             Self::Bellamy(st) => st.update(ctx),
             Self::EmojiTunnel(st) => st.update(ctx),
+            Self::Meadow(st) => st.update(ctx),
             Self::EndlessSubway(st) => st.update(ctx),
             Self::Growth(st) => st.update(ctx),
             Self::ToriiSea(st) => st.update(ctx),
