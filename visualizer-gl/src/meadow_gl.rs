@@ -20,7 +20,6 @@ pub(crate) mod tu {
     pub const WATER: u32 = 5;
     pub const RAYS: u32 = 6;
     pub const DEPTH: u32 = 7;
-    pub const FIELD: u32 = 8;
 }
 
 const NUM_PROGRAMS: usize = 13;
@@ -139,7 +138,6 @@ pub(crate) struct MeadowGl {
     pub part_mesh: StaticMesh,
     pub cell_vbo: Buffer,
     pub noise_tex: Texture,
-    pub field_tex: Texture,
     pub hm_fbo: Framebuffer,
     pub hm_tex: Texture,
     pub water_tex: Texture,
@@ -315,7 +313,7 @@ fn build_blade_near_geometry() -> (Vec<f32>, Vec<u16>) {
 }
 
 fn build_grass_card_geometry() -> (Vec<f32>, Vec<u16>) {
-    const CARDS: usize = 12;
+    const CARDS: usize = 10;
     let mut verts = Vec::with_capacity(CARDS * 6 * 3);
     let mut indices = Vec::with_capacity(CARDS * 12);
     for c in 0..CARDS {
@@ -464,7 +462,6 @@ impl MeadowGl {
                         bind_sampler_once(gl, prog, "uHM", tu::HM as i32);
                         bind_sampler_once(gl, prog, "uShadow", tu::SHADOW as i32);
                         bind_sampler_once(gl, prog, "uWater", tu::WATER as i32);
-                        bind_sampler_once(gl, prog, "uField", tu::FIELD as i32);
                     }
                     PROG_BRIGHT => {
                         bind_sampler_once(gl, prog, "uSrc", tu::SCENE as i32);
@@ -628,17 +625,6 @@ impl MeadowGl {
             );
         }
 
-        // 128x128 RGBA8 LINEAR CLAMP_TO_EDGE CPU-baked wind/lean/tall field texture
-        let field_tex = unsafe {
-            create_2d_tex(
-                gl,
-                128,
-                128,
-                TextureFormat::Rgba8,
-                TextureSampling::linear_clamp(),
-            )
-        }?;
-
         // 256x256 HM + Water MRT FBO
         let hm_tex = unsafe {
             create_2d_tex(
@@ -724,7 +710,6 @@ impl MeadowGl {
             part_mesh,
             cell_vbo,
             noise_tex,
-            field_tex,
             hm_fbo,
             hm_tex,
             water_tex,
@@ -947,7 +932,6 @@ impl MeadowGl {
             self.part_mesh.destroy(gl);
             gl.delete_buffer(self.cell_vbo);
             gl.delete_texture(self.noise_tex);
-            gl.delete_texture(self.field_tex);
             gl.delete_framebuffer(self.hm_fbo);
             gl.delete_texture(self.hm_tex);
             gl.delete_texture(self.water_tex);
@@ -1035,27 +1019,6 @@ impl MeadowGl {
 
     pub(crate) fn upload_noise_safe(&self, gl: &glow::Context, noise: &[u8]) {
         unsafe { self.upload_noise(gl, noise) };
-    }
-
-    pub(crate) fn upload_field_safe(&self, gl: &glow::Context, data: &[u8]) {
-        if data.len() < 128 * 128 * 4 {
-            return;
-        }
-        unsafe {
-            gl.active_texture(glow::TEXTURE0 + tu::FIELD);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.field_tex));
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                0,
-                128,
-                128,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                PixelUnpackData::Slice(Some(&data[..128 * 128 * 4])),
-            );
-        }
     }
 
     pub(crate) fn upload_cells_safe(&self, gl: &glow::Context, cells: &[[f32; 2]]) {
@@ -1284,8 +1247,6 @@ impl MeadowGl {
             );
             gl.active_texture(glow::TEXTURE0 + tu::WATER);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.water_tex));
-            gl.active_texture(glow::TEXTURE0 + tu::FIELD);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.field_tex));
         }
     }
 
@@ -1411,8 +1372,9 @@ impl MeadowGl {
         mesh_id: StaticMeshId,
         cell_offset: usize,
         instances: i32,
+        index_count: usize,
     ) {
-        if instances <= 0 {
+        if instances <= 0 || index_count == 0 {
             return;
         }
         let mesh = match mesh_id {
@@ -1422,20 +1384,15 @@ impl MeadowGl {
             StaticMeshId::FlowerNear => &self.flower_near_mesh,
             _ => return,
         };
-        if mesh.index_count <= 0 {
+        let draw_count = (index_count as i32).min(mesh.index_count);
+        if draw_count <= 0 {
             return;
         }
         unsafe {
             gl.bind_vertex_array(Some(mesh.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cell_vbo));
             gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 8, (cell_offset * 8) as i32);
-            gl.draw_elements_instanced(
-                glow::TRIANGLES,
-                mesh.index_count,
-                mesh.index_type,
-                0,
-                instances,
-            );
+            gl.draw_elements_instanced(glow::TRIANGLES, draw_count, mesh.index_type, 0, instances);
         }
     }
 

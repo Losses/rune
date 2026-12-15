@@ -21,7 +21,7 @@ void main(){
   vec2 ffl = flowerField(w, z3);
   int fsp = flSpecies(z3, h2(w * 0.5), int(ffl.y + 0.5) & 7);
   grassCol = mix(grassCol, FLA[fsp].rgb, ffl.x * 0.32 * smoothstep(18.0, 45.0, dist));
-  grassCol *= 1.0 + 0.4 * fieldAt(w).r * smoothstep(3.0, 16.0, dist);
+  grassCol *= 1.0 + 0.4 * windWave(w) * smoothstep(3.0, 16.0, dist);
   float pathM = 0.0;
   vec4 ft = P(24, z3);
   float hgt = vRel.y + uCamY;

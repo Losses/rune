@@ -170,123 +170,15 @@ pub(crate) fn in_planes(planes: &[[f32; 4]; 5], x: f32, y: f32, z: f32, r: f32) 
 const FIELD_DIM: usize = 128;
 const FIELD_STEP: f32 = 2.0;
 
-#[derive(Clone, Copy, Debug)]
-struct MeadowTierBudget {
-    grass_den_near_mid: f32,
-    grass_den_far: f32,
-    flower_per: f32,
-    flower_near_r: f32,
-    view_d_cap: f32,
-    shadow_size: u32,
-    enable_rays: bool,
-    ray_steps: i32,
-    chunk_upload_budget: usize,
-}
-
-impl MeadowTierBudget {
-    const fn from_tier(tier: DeviceTier) -> Self {
-        match tier {
-            DeviceTier::T0 => Self {
-                grass_den_near_mid: 0.55,
-                grass_den_far: 0.50,
-                flower_per: 4.0,
-                flower_near_r: 0.0,
-                view_d_cap: 150.0,
-                shadow_size: 256,
-                enable_rays: false,
-                ray_steps: 0,
-                chunk_upload_budget: 1,
-            },
-            DeviceTier::T1 => Self {
-                grass_den_near_mid: 0.75,
-                grass_den_far: 0.75,
-                flower_per: 5.0,
-                flower_near_r: 8.0,
-                view_d_cap: 175.0,
-                shadow_size: 384,
-                enable_rays: true,
-                ray_steps: 8,
-                chunk_upload_budget: 2,
-            },
-            DeviceTier::T2 => Self {
-                grass_den_near_mid: 0.90,
-                grass_den_far: 0.90,
-                flower_per: 6.0,
-                flower_near_r: 12.0,
-                view_d_cap: 200.0,
-                shadow_size: 512,
-                enable_rays: true,
-                ray_steps: 10,
-                chunk_upload_budget: 3,
-            },
-            DeviceTier::T3 => Self {
-                grass_den_near_mid: 1.0,
-                grass_den_far: 1.0,
-                flower_per: 7.0,
-                flower_near_r: 12.0,
-                view_d_cap: f32::INFINITY,
-                shadow_size: 512,
-                enable_rays: true,
-                ray_steps: 14,
-                chunk_upload_budget: 3,
-            },
-        }
-    }
-}
-
-/// Bilinearly sample the 256x256 `GL_LINEAR` + `GL_REPEAT` noise texture at
-/// unnormalized texel-space coordinate `(px, py)` matching GLSL
-/// `sn(p) = texture(uNoise, p * (1.0 / 256.0)).r`.
-#[inline]
-pub(crate) fn sample_noise_bilinear(noise: &[u8], px: f32, py: f32) -> f32 {
-    let tx = px - 0.5;
-    let ty = py - 0.5;
-    let ix0 = tx.floor() as i32;
-    let iy0 = ty.floor() as i32;
-    let fx = tx - ix0 as f32;
-    let fy = ty - iy0 as f32;
-
-    let x0 = (ix0 & 255) as usize;
-    let x1 = ((ix0 + 1) & 255) as usize;
-    let y0 = ((iy0 & 255) as usize) << 8;
-    let y1 = (((iy0 + 1) & 255) as usize) << 8;
-
-    let v00 = noise[y0 | x0] as f32;
-    let v10 = noise[y0 | x1] as f32;
-    let v01 = noise[y1 | x0] as f32;
-    let v11 = noise[y1 | x1] as f32;
-
-    let top = v00 + (v10 - v00) * fx;
-    let bot = v01 + (v11 - v01) * fx;
-    (top + (bot - top) * fy) * (1.0 / 255.0)
-}
-
-fn bake_tall_and_height_cache(
-    terrain: &Terrain,
-    field_orig: [f32; 2],
-    tall_out: &mut [u8],
-    hm_out: &mut [f32],
-) {
-    let noise = &terrain.table[..];
-    if noise.len() < 256 * 256
-        || tall_out.len() < FIELD_DIM * FIELD_DIM
-        || hm_out.len() < FIELD_DIM * FIELD_DIM
-    {
+fn bake_height_cache(terrain: &Terrain, field_orig: [f32; 2], hm_out: &mut [f32]) {
+    if hm_out.len() < FIELD_DIM * FIELD_DIM {
         return;
     }
     for iz in 0..FIELD_DIM {
         let wz = field_orig[1] + (iz as f32 + 0.5) * FIELD_STEP;
-        let tall_row = &mut tall_out[iz * FIELD_DIM..(iz + 1) * FIELD_DIM];
         let hm_row = &mut hm_out[iz * FIELD_DIM..(iz + 1) * FIELD_DIM];
-        let wz125 = wz * 0.125;
-        let wz5 = wz * 0.5;
-        for (ix, (dst_tall, dst_hm)) in tall_row.iter_mut().zip(hm_row.iter_mut()).enumerate() {
+        for (ix, dst_hm) in hm_row.iter_mut().enumerate() {
             let wx = field_orig[0] + (ix as f32 + 0.5) * FIELD_STEP;
-            let tall = 0.7
-                + 0.45 * sample_noise_bilinear(noise, wx * 0.125, wz125)
-                + 0.2 * sample_noise_bilinear(noise, wx * 0.5, wz5);
-            let norm = (tall * (1.0 / 1.5)).clamp(0.0, 1.0);
-            *dst_tall = (norm * 255.0 + 0.5) as u8;
             *dst_hm = terrain.height(wx, wz);
         }
     }
@@ -304,79 +196,6 @@ fn fast_height(terrain: &Terrain, hm_cache: &[f32], field_orig: [f32; 2], wx: f3
         }
     }
     terrain.height(wx, wz)
-}
-
-pub(crate) fn bake_field_texture(
-    noise: &[u8],
-    field_orig: [f32; 2],
-    time: f32,
-    wind_t: f32,
-    gust_w: f32,
-    tall_cache: &[u8],
-    out_rgba: &mut [u8],
-) {
-    if noise.len() < 256 * 256
-        || tall_cache.len() < FIELD_DIM * FIELD_DIM
-        || out_rgba.len() < FIELD_DIM * FIELD_DIM * 4
-    {
-        return;
-    }
-    const DIR_X: f32 = 0.844;
-    const DIR_Y: f32 = 0.537;
-    let gust_scale = 0.6 + 0.4 * gust_w;
-    let t_wind_shift = wind_t * 1.4;
-    let sn_a_ox = wind_t * 0.02;
-    let sn_b_ox = -DIR_X * wind_t * 0.9;
-    let sn_b_oy = -DIR_Y * wind_t * 0.9;
-    let t16 = time * 1.6;
-    let t09 = time * 0.9;
-    let (s_d1, c_d1) = (0.21 * FIELD_STEP).sin_cos();
-    let (s_d2, c_d2) = (0.07 * FIELD_STEP).sin_cos();
-    let wx0 = field_orig[0] + 0.5 * FIELD_STEP;
-
-    for iz in 0..FIELD_DIM {
-        let wz = field_orig[1] + (iz as f32 + 0.5) * FIELD_STEP;
-        let wz0625 = wz * 0.0625;
-        let wz_dot = wz * DIR_Y * 0.12 - t_wind_shift;
-        let wz_sn_b = wz0625 + sn_b_oy;
-        let (mut s1, mut c1) = (wx0 * 0.21 + wz * 0.13 + t16).sin_cos();
-        let (mut s2, mut c2) = (wx0 * 0.07 - wz * 0.19 + t09).sin_cos();
-        let tall_row = &tall_cache[iz * FIELD_DIM..(iz + 1) * FIELD_DIM];
-        let rgba_row = &mut out_rgba[iz * FIELD_DIM * 4..(iz + 1) * FIELD_DIM * 4];
-
-        for (ix, (&tall_byte, dst)) in tall_row
-            .iter()
-            .zip(rgba_row.as_chunks_mut::<4>().0)
-            .enumerate()
-        {
-            let wx = field_orig[0] + (ix as f32 + 0.5) * FIELD_STEP;
-            let wx0625 = wx * 0.0625;
-            let sn_a = sample_noise_bilinear(noise, wx0625 + sn_a_ox, wz0625);
-            let a = wx * (DIR_X * 0.12) + wz_dot + (sn_a - 0.5) * 7.0;
-            let s = 0.5 + 0.5 * a.sin();
-            let sn_b = sample_noise_bilinear(noise, wx0625 + sn_b_ox, wz_sn_b);
-            let ww = (s * s * s * (0.3 + 1.4 * sn_b) * gust_scale).clamp(0.0, 1.0);
-
-            let wn = s1 + 0.6 * s2;
-            let mag = (0.1 + 0.06 * wn) * gust_scale + ww * 0.3;
-            let gx = ((DIR_X * mag) * 0.5 + 0.5).clamp(0.0, 1.0);
-            let gy = ((DIR_Y * mag) * 0.5 + 0.5).clamp(0.0, 1.0);
-
-            dst[0] = (ww * 255.0 + 0.5) as u8;
-            dst[1] = (gx * 255.0 + 0.5) as u8;
-            dst[2] = (gy * 255.0 + 0.5) as u8;
-            dst[3] = tall_byte;
-
-            let ns1 = s1 * c_d1 + c1 * s_d1;
-            let nc1 = c1 * c_d1 - s1 * s_d1;
-            s1 = ns1;
-            c1 = nc1;
-            let ns2 = s2 * c_d2 + c2 * s_d2;
-            let nc2 = c2 * c_d2 - s2 * s_d2;
-            s2 = ns2;
-            c2 = nc2;
-        }
-    }
 }
 
 /// Collect compact visible `(kx, kz)` cells using an 8x8 tile fast-reject
@@ -541,8 +360,10 @@ pub struct MeadowDrawStats {
     pub pending_chunks: usize,
     pub grass_tile_runs: usize,
     pub grass_instances: i64,
+    pub grass_ring_instances: [i64; 3],
     pub flower_tile_runs: usize,
     pub flower_instances: i64,
+    pub flower_pass_instances: [i64; 2],
     pub particle_passes: usize,
     pub shadow_rendered: bool,
 }
@@ -553,10 +374,8 @@ pub(crate) struct MeadowScene {
     noise_uploaded: bool,
     hm_orig: [f32; 2],
     hm_dirty: bool,
-    field_tall_dirty: bool,
-    field_tall: Vec<u8>,
+    hm_cache_dirty: bool,
     field_hm: Vec<f32>,
-    field_rgba: Vec<u8>,
     cell_scratch: Vec<[f32; 2]>,
     chunks_gen: u64,
     sh_dirty: bool,
@@ -631,11 +450,9 @@ impl MeadowScene {
             noise_uploaded: false,
             hm_orig: [0.0, 0.0],
             hm_dirty: true,
-            field_tall_dirty: true,
-            field_tall: vec![0u8; FIELD_DIM * FIELD_DIM],
+            hm_cache_dirty: true,
             field_hm: vec![0.0f32; FIELD_DIM * FIELD_DIM],
-            field_rgba: vec![0u8; FIELD_DIM * FIELD_DIM * 4],
-            cell_scratch: Vec::with_capacity(2048),
+            cell_scratch: Vec::with_capacity(8192),
             chunks_gen: 1,
             sh_dirty: true,
             last_sh_origin: [f32::NAN, f32::NAN],
@@ -679,7 +496,7 @@ impl MeadowScene {
         self.seed = new_seed;
         self.noise_uploaded = false;
         self.hm_dirty = true;
-        self.field_tall_dirty = true;
+        self.hm_cache_dirty = true;
         self.sh_dirty = true;
         self.chunks_gen = self.chunks_gen.wrapping_add(1);
         let terrain = Arc::new(Terrain::new(new_seed));
@@ -911,13 +728,11 @@ impl MeadowScene {
         st: &[f32],
         cam_m: &CamMatrices,
         hm_orig: [f32; 2],
-        field_orig: [f32; 2],
         sh_m: [f32; 4],
     ) {
         let cam_mod = [st[14], st[15]];
         let cam_y = st[4];
         self.gl.set_vec2(gl, prog, "uHmOrigin", hm_orig);
-        self.gl.set_vec2(gl, prog, "uFieldOrigin", field_orig);
         self.gl.set_vec2(gl, prog, "uCamMod", cam_mod);
         self.gl.set_f32(gl, prog, "uCamY", cam_y);
         self.gl
@@ -1014,12 +829,16 @@ impl MeadowScene {
         // Upload Themes UBO
         self.gl.upload_themes_ubo_safe(gl, &st[290..962]);
 
-        let budget = MeadowTierBudget::from_tier(prep.profile.tier);
+        let chunk_upload_budget = if matches!(prep.profile.tier, DeviceTier::T0) {
+            1
+        } else {
+            3
+        };
 
         let cam_y = st[4];
         let cam_f = [st[8], st[9], st[10]];
         let cam_mod = [st[14], st[15]];
-        let view_d = st[18].min(budget.view_d_cap);
+        let view_d = st[18];
         let shadow_strength = st[19];
         let now = st[20];
         let sun_dir_light = [st[22], st[23], st[24]];
@@ -1043,14 +862,7 @@ impl MeadowScene {
         }
         self.was_trans_active = trans_active;
 
-        self.update_chunks(
-            gl,
-            cam_mod,
-            view_d,
-            trans_active,
-            now,
-            budget.chunk_upload_budget,
-        );
+        self.update_chunks(gl, cam_mod, view_d, trans_active, now, chunk_upload_budget);
 
         // Rebuild heightmap when snapped 16m origin changes
         let hx = ((cam_mod[0] - 256.0) / 16.0).floor() * 16.0;
@@ -1058,7 +870,7 @@ impl MeadowScene {
         if self.hm_dirty || hx != self.hm_orig[0] || hz != self.hm_orig[1] {
             self.hm_orig = [hx, hz];
             self.hm_dirty = false;
-            self.field_tall_dirty = true;
+            self.hm_cache_dirty = true;
 
             self.gl.set_blend_dither(gl, false, false);
             self.gl.set_depth_test(gl, false, glow::LESS, true);
@@ -1076,34 +888,19 @@ impl MeadowScene {
             self.gl.draw_tri(gl);
         }
 
-        // Bake 128x128 local wind/lean/tall field + CPU height cache centered on the camera
+        // Rebuild 128x128 CPU height cache for fast frustum culling when hm_orig snaps
         let field_orig = [self.hm_orig[0] + 128.0, self.hm_orig[1] + 128.0];
-        if self.field_tall_dirty {
-            bake_tall_and_height_cache(
-                &self.terrain,
-                field_orig,
-                &mut self.field_tall,
-                &mut self.field_hm,
-            );
-            self.field_tall_dirty = false;
+        if self.hm_cache_dirty {
+            bake_height_cache(&self.terrain, field_orig, &mut self.field_hm);
+            self.hm_cache_dirty = false;
         }
-        bake_field_texture(
-            &self.terrain.table[..],
-            field_orig,
-            st[20],
-            st[21],
-            st[60],
-            &self.field_tall,
-            &mut self.field_rgba,
-        );
-        self.gl.upload_field_safe(gl, &self.field_rgba);
 
         let aspect = art_w as f32 / art_h.max(1) as f32;
         let cam_m = matrices(cam_f, aspect, art_h);
         let planes = frustum_planes(&cam_m.vp);
 
-        // Snap shadow origin to 5.0m (exact texel multiple for 256, 384, and 512) with 50m forward bias
-        let sh_size = budget.shadow_size;
+        // Snap shadow origin to 5.0m (exact texel multiple for 512) with 50m forward bias
+        let sh_size: u32 = 512;
         if self.gl.ensure_shadow_size_safe(gl, sh_size) {
             self.sh_dirty = true;
         }
@@ -1175,7 +972,7 @@ impl MeadowScene {
             self.gl.clear_buffers(gl, 0.0, 0.0, 0.0, 1.0, false);
             self.gl.use_program(gl, PROG_SHADOW);
             self.gl.bind_textures_3d(gl, false);
-            self.set_common_uniforms(gl, PROG_SHADOW, st, &cam_m, self.hm_orig, field_orig, sh_m);
+            self.set_common_uniforms(gl, PROG_SHADOW, st, &cam_m, self.hm_orig, sh_m);
 
             for (key, hide) in sh_chunks {
                 if let Some(c) = self.chunks.get(&key) {
@@ -1210,7 +1007,7 @@ impl MeadowScene {
         // Trees pass (CULL_FACE BACK CCW)
         self.gl.set_cull_face(gl, true);
         self.gl.use_program(gl, PROG_TREE);
-        self.set_common_uniforms(gl, PROG_TREE, st, &cam_m, self.hm_orig, field_orig, sh_m);
+        self.set_common_uniforms(gl, PROG_TREE, st, &cam_m, self.hm_orig, sh_m);
         for &(_, key, hide) in &vis_chunks {
             if let Some(c) = self.chunks.get(&key) {
                 let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
@@ -1230,7 +1027,7 @@ impl MeadowScene {
         // Blobs pass (no CULL_FACE, near + far LOD)
         self.gl.set_cull_face(gl, false);
         self.gl.use_program(gl, PROG_BLOB);
-        self.set_common_uniforms(gl, PROG_BLOB, st, &cam_m, self.hm_orig, field_orig, sh_m);
+        self.set_common_uniforms(gl, PROG_BLOB, st, &cam_m, self.hm_orig, sh_m);
         for &(_, key, hide) in &vis_chunks {
             if let Some(c) = self.chunks.get(&key) {
                 let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
@@ -1259,21 +1056,25 @@ impl MeadowScene {
 
         // Collect all visible grass + flower cells into one contiguous VBO upload per frame
         self.cell_scratch.clear();
+        let g_r = st[274];
         let mut grass_ranges = [(0usize, 0i32); 3];
-        let grass_meta: [(f32, f32, StaticMeshId, f32); 3] = [
-            (1.0, 1.0, StaticMeshId::BladeNear, 16.0),
-            (2.0, 4.0, StaticMeshId::GrassCard, CARD_BLADES),
-            (4.0, 4.0, StaticMeshId::GrassCard, CARD_BLADES),
+        // (cell, u_g_per, mesh_id, max_items, per_item_indices)
+        let grass_meta: [(f32, f32, StaticMeshId, usize, usize); 3] = [
+            (0.5, 1.0, StaticMeshId::BladeNear, 16, 15),
+            (1.0, CARD_BLADES, StaticMeshId::GrassCard, 10, 12),
+            (2.0, CARD_BLADES, StaticMeshId::GrassCard, 10, 12),
         ];
-        for (ri, &(cell, _, _, _)) in grass_meta.iter().enumerate() {
+        for (ri, &(cell, _, _, _, _)) in grass_meta.iter().enumerate() {
             let base = 250 + ri * 8;
             let r_min = st[base + 2];
             let r_max = st[base + 3];
-            let half_r = (r_max / cell).ceil() as i32;
+            let r_fade = st[base + 4];
+            let r_min_eff = (r_min - r_fade - 1.0).max(0.0);
+            let r_max_eff = r_max.min(g_r) + 1.0;
+            let half_r = (r_max_eff / cell).ceil() as i32;
             let g = half_r * 2 + 1;
             let bx = (cam_mod[0] / cell).floor() as i32 - half_r;
             let bz = (cam_mod[1] / cell).floor() as i32 - half_r;
-            let r_min_eff = (r_min - 2.5).max(0.0);
             let start = self.cell_scratch.len();
             collect_visible_cells_append(
                 bx,
@@ -1283,7 +1084,7 @@ impl MeadowScene {
                 cam_mod,
                 cam_y,
                 r_min_eff,
-                r_max,
+                r_max_eff,
                 2.5,
                 &self.terrain,
                 &self.field_hm,
@@ -1295,27 +1096,29 @@ impl MeadowScene {
         }
 
         let fl_r = st[279];
-        let fl_near_max = budget.flower_near_r.min(10.0);
-        let flower_passes: [(f32, f32, f32, StaticMeshId); 2] = [
-            (0.0, 7.0, fl_r + 1.0, StaticMeshId::Flower),
-            (1.0, -1.0, fl_near_max, StaticMeshId::FlowerNear),
+        let fl_per = (st[280].round() as usize).clamp(1, 8);
+        let fl_cell = 1.0f32;
+        let fl_mask = ((4096.0 / fl_cell).round() as i32) - 1;
+        // (u_f_mode, r_min, r_max, mesh_id, per_item_indices)
+        let flower_passes: [(f32, f32, f32, StaticMeshId, usize); 2] = [
+            (0.0, 7.0, fl_r + 1.0, StaticMeshId::Flower, 48),
+            (1.0, 0.0, 10.0, StaticMeshId::FlowerNear, 96),
         ];
         let mut flower_ranges = [(0usize, 0i32); 2];
-        for (fi, &(_, r_min, r_max, _)) in flower_passes.iter().enumerate() {
+        for (fi, &(_, r_min, r_max, _, _)) in flower_passes.iter().enumerate() {
             if r_max <= r_min.max(0.0) {
                 continue;
             }
-            let cell = 2.0f32;
-            let half_r = (r_max / cell).ceil() as i32;
+            let half_r = (r_max / fl_cell).ceil() as i32;
             let g = half_r * 2 + 1;
-            let bx = (cam_mod[0] / cell).floor() as i32 - half_r;
-            let bz = (cam_mod[1] / cell).floor() as i32 - half_r;
+            let bx = (cam_mod[0] / fl_cell).floor() as i32 - half_r;
+            let bz = (cam_mod[1] / fl_cell).floor() as i32 - half_r;
             let start = self.cell_scratch.len();
             collect_visible_cells_append(
                 bx,
                 bz,
                 g,
-                cell,
+                fl_cell,
                 cam_mod,
                 cam_y,
                 r_min.max(0.0),
@@ -1334,12 +1137,13 @@ impl MeadowScene {
         // Grass rings pass (1 compact draw call per ring)
         let mut grass_tile_runs = 0usize;
         let mut grass_instances = 0i64;
-        let g_r = st[274];
+        let mut grass_ring_instances = [0i64; 3];
         self.gl.use_program(gl, PROG_GRASS);
-        self.set_common_uniforms(gl, PROG_GRASS, st, &cam_m, self.hm_orig, field_orig, sh_m);
-        self.gl.set_i32(gl, PROG_GRASS, "uGMask", 4095);
+        self.set_common_uniforms(gl, PROG_GRASS, st, &cam_m, self.hm_orig, sh_m);
         self.gl.set_f32(gl, PROG_GRASS, "uGR", g_r);
-        for (ri, &(cell, per, mesh_id, blades)) in grass_meta.iter().enumerate() {
+        for (ri, &(cell, per, mesh_id, max_items, per_item_indices)) in
+            grass_meta.iter().enumerate()
+        {
             let (offset, count) = grass_ranges[ri];
             if count <= 0 {
                 continue;
@@ -1347,49 +1151,63 @@ impl MeadowScene {
             let base = 250 + ri * 8;
             let r_min = st[base + 2];
             let r_max = st[base + 3];
-            let den_scale = if ri < 2 {
-                budget.grass_den_near_mid
-            } else {
-                budget.grass_den_far
-            };
-            let den_x = st[base + 6] * den_scale;
+            let r_fade = st[base + 4];
+            let items_per_cell = (st[base + 5].round() as usize).clamp(1, max_items);
+            let den_x = st[base + 6];
             let den_y = st[base + 7];
-            let r_fade = st[base + 4].max(2.5);
+            let g_mask = ((4096.0 / cell).round() as i32) - 1;
+            self.gl.set_i32(gl, PROG_GRASS, "uGMask", g_mask);
             self.gl.set_f32(gl, PROG_GRASS, "uGCell", cell);
-            self.gl
-                .set_vec4(gl, PROG_GRASS, "uGRing", [r_min, r_max, r_fade, blades]);
+            self.gl.set_vec4(
+                gl,
+                PROG_GRASS,
+                "uGRing",
+                [r_min, r_max, r_fade, items_per_cell as f32],
+            );
             self.gl.set_vec2(gl, PROG_GRASS, "uGDen", [den_x, den_y]);
             self.gl.set_f32(gl, PROG_GRASS, "uGId", ri as f32);
             self.gl.set_f32(gl, PROG_GRASS, "uGPer", per);
-            self.gl.draw_static_cells(gl, mesh_id, offset, count);
+            self.gl.draw_static_cells(
+                gl,
+                mesh_id,
+                offset,
+                count,
+                per_item_indices * items_per_cell,
+            );
             grass_tile_runs += 1;
+            grass_ring_instances[ri] = i64::from(count);
             grass_instances += i64::from(count);
         }
 
         // Flowers pass (far uFMode=0 first, then near uFMode=1; uGR is always fl_r)
         let mut flower_tile_runs = 0usize;
         let mut flower_instances = 0i64;
+        let mut flower_pass_instances = [0i64; 2];
         self.gl.use_program(gl, PROG_FLOWER);
-        self.set_common_uniforms(gl, PROG_FLOWER, st, &cam_m, self.hm_orig, field_orig, sh_m);
-        self.gl.set_i32(gl, PROG_FLOWER, "uGMask", 4095);
-        self.gl.set_f32(gl, PROG_FLOWER, "uGCell", 2.0);
-        self.gl.set_f32(gl, PROG_FLOWER, "uGPer", budget.flower_per);
+        self.set_common_uniforms(gl, PROG_FLOWER, st, &cam_m, self.hm_orig, sh_m);
+        self.gl.set_i32(gl, PROG_FLOWER, "uGMask", fl_mask);
+        self.gl.set_f32(gl, PROG_FLOWER, "uGCell", fl_cell);
+        self.gl.set_f32(gl, PROG_FLOWER, "uGPer", fl_per as f32);
         self.gl.set_f32(gl, PROG_FLOWER, "uGR", fl_r);
-        for (fi, &(mode, _r_min, _r_max, mesh_id)) in flower_passes.iter().enumerate() {
+        for (fi, &(mode, _r_min, _r_max, mesh_id, per_item_indices)) in
+            flower_passes.iter().enumerate()
+        {
             let (offset, count) = flower_ranges[fi];
             if count <= 0 {
                 continue;
             }
             self.gl.set_f32(gl, PROG_FLOWER, "uFMode", mode);
-            self.gl.draw_static_cells(gl, mesh_id, offset, count);
+            self.gl
+                .draw_static_cells(gl, mesh_id, offset, count, per_item_indices * fl_per);
             flower_tile_runs += 1;
+            flower_pass_instances[fi] = i64::from(count);
             flower_instances += i64::from(count);
         }
 
         // Ground pass (CULL_FACE BACK CCW, after foreground geometry for early-Z)
         self.gl.set_cull_face(gl, true);
         self.gl.use_program(gl, PROG_GROUND);
-        self.set_common_uniforms(gl, PROG_GROUND, st, &cam_m, self.hm_orig, field_orig, sh_m);
+        self.set_common_uniforms(gl, PROG_GROUND, st, &cam_m, self.hm_orig, sh_m);
         let gx = (cam_mod[0] / 8.0).floor() * 8.0;
         let gz = (cam_mod[1] / 8.0).floor() * 8.0;
         self.gl.set_vec2(
@@ -1410,14 +1228,16 @@ impl MeadowScene {
             pending_chunks: self.pending_keys.len(),
             grass_tile_runs,
             grass_instances,
+            grass_ring_instances,
             flower_tile_runs,
             flower_instances,
+            flower_pass_instances,
             particle_passes: part_count,
             shadow_rendered: need_shadow,
         };
         if part_count > 0 && st.len() >= 963 + part_count * 23 {
             self.gl.use_program(gl, PROG_PART);
-            self.set_common_uniforms(gl, PROG_PART, st, &cam_m, self.hm_orig, field_orig, sh_m);
+            self.set_common_uniforms(gl, PROG_PART, st, &cam_m, self.hm_orig, sh_m);
             self.gl
                 .set_vec3(gl, PROG_PART, "uPCam", [st[11], st[12], st[13]]);
             for pi in 0..part_count {
@@ -1457,7 +1277,7 @@ impl MeadowScene {
         // Sky pass (LEQUAL, depth_mask false, uZ = 0.99999)
         self.gl.set_depth_test(gl, true, glow::LEQUAL, false);
         self.gl.use_program(gl, PROG_SKY);
-        self.set_common_uniforms(gl, PROG_SKY, st, &cam_m, self.hm_orig, field_orig, sh_m);
+        self.set_common_uniforms(gl, PROG_SKY, st, &cam_m, self.hm_orig, sh_m);
         self.gl.set_f32(gl, PROG_SKY, "uZ", 0.99999);
         self.gl
             .set_vec3(gl, PROG_SKY, "uZen", [st[79], st[80], st[81]]);
@@ -1495,7 +1315,7 @@ impl MeadowScene {
         self.gl.set_depth_test(gl, false, glow::LESS, true);
 
         let ray_strength = st[125];
-        let has_rays = budget.enable_rays && st[122] > 0.5 && ray_strength > 0.003;
+        let has_rays = st[122] > 0.5 && ray_strength > 0.003;
         if !has_rays {
             self.gl.invalidate_depth_attachment(gl, scene_fbo);
         }
@@ -1553,8 +1373,7 @@ impl MeadowScene {
             self.gl
                 .set_vec3(gl, PROG_RAYS, "uRayCol", [st[127], st[128], st[129]]);
             self.gl.set_f32(gl, PROG_RAYS, "uAsp", aspect);
-            self.gl
-                .set_i32(gl, PROG_RAYS, "uRaySteps", budget.ray_steps);
+            self.gl.set_i32(gl, PROG_RAYS, "uRaySteps", 14);
             self.gl.draw_tri(gl);
             self.gl.invalidate_depth_attachment(gl, scene_fbo);
             rtex
@@ -1650,9 +1469,9 @@ mod tests {
         let planes = frustum_planes(&m.vp);
 
         for &(cell, r_min, r_max, h_max) in &[
-            (1.0f32, 0.0f32, 18.0f32, 2.5f32),
-            (2.0f32, 14.0f32, 46.0f32, 2.5f32),
-            (4.0f32, 40.0f32, 110.0f32, 2.5f32),
+            (0.5f32, 0.0f32, 15.0f32, 2.5f32),
+            (1.0f32, 7.0f32, 41.0f32, 2.5f32),
+            (2.0f32, 31.0f32, 73.0f32, 2.5f32),
         ] {
             let half_r = (r_max / cell).ceil() as i32;
             let g = half_r * 2 + 1;
@@ -1706,65 +1525,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn cpu_field_baker_matches_glsl_formulas() {
-        let terrain = Terrain::new(42);
-        let field_orig = [-128.0f32, -128.0f32];
-        let time = 3.25f32;
-        let wind_t = 4.5f32;
-        let gust_w = 0.7f32;
-        let mut tall_cache = vec![0u8; FIELD_DIM * FIELD_DIM];
-        let mut hm_cache = vec![0.0f32; FIELD_DIM * FIELD_DIM];
-        let mut rgba = vec![0u8; FIELD_DIM * FIELD_DIM * 4];
-        bake_tall_and_height_cache(&terrain, field_orig, &mut tall_cache, &mut hm_cache);
-        bake_field_texture(
-            &terrain.table[..],
-            field_orig,
-            time,
-            wind_t,
-            gust_w,
-            &tall_cache,
-            &mut rgba,
-        );
-
-        let dir = [0.844f32, 0.537f32];
-        let gust_scale = 0.6 + 0.4 * gust_w;
-        for &(ix, iz) in &[(0usize, 0usize), (64, 64), (127, 127), (31, 95)] {
-            let wx = field_orig[0] + (ix as f32 + 0.5) * FIELD_STEP;
-            let wz = field_orig[1] + (iz as f32 + 0.5) * FIELD_STEP;
-
-            let sn_a =
-                sample_noise_bilinear(&terrain.table[..], wx * 0.0625 + wind_t * 0.02, wz * 0.0625);
-            let a = (wx * dir[0] + wz * dir[1]) * 0.12 - wind_t * 1.4 + (sn_a - 0.5) * 7.0;
-            let s = 0.5 + 0.5 * a.sin();
-            let sn_b = sample_noise_bilinear(
-                &terrain.table[..],
-                wx * 0.0625 - dir[0] * wind_t * 0.9,
-                wz * 0.0625 - dir[1] * wind_t * 0.9,
-            );
-            let ww = (s * s * s * (0.3 + 1.4 * sn_b) * gust_scale).clamp(0.0, 1.0);
-            let wn = (wx * 0.21 + wz * 0.13 + time * 1.6).sin()
-                + 0.6 * (wx * 0.07 - wz * 0.19 + time * 0.9).sin();
-            let mag = (0.1 + 0.06 * wn) * gust_scale + ww * 0.3;
-            let lx = dir[0] * mag;
-            let ly = dir[1] * mag;
-            let tall = 0.7
-                + 0.45 * sample_noise_bilinear(&terrain.table[..], wx * 0.125, wz * 0.125)
-                + 0.2 * sample_noise_bilinear(&terrain.table[..], wx * 0.5, wz * 0.5);
-
-            let base = (iz * FIELD_DIM + ix) * 4;
-            let r = rgba[base] as f32 / 255.0;
-            let g = (rgba[base + 1] as f32 / 255.0 - 0.5) * 2.0;
-            let b = (rgba[base + 2] as f32 / 255.0 - 0.5) * 2.0;
-            let a_tall = (rgba[base + 3] as f32 / 255.0) * 1.5;
-
-            assert!((r - ww).abs() < 0.005, "R mismatch at ({ix},{iz})");
-            assert!((g - lx).abs() < 0.01, "G mismatch at ({ix},{iz})");
-            assert!((b - ly).abs() < 0.01, "B mismatch at ({ix},{iz})");
-            assert!((a_tall - tall).abs() < 0.01, "A mismatch at ({ix},{iz})");
         }
     }
 

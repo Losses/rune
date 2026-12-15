@@ -37,13 +37,12 @@ void main(){
   if (pool > 0.3 || waterL(w) > gy - 0.03 || (bare > 0.5 && hb.x < 0.9)){ hideV(); return; }
   float snow = clamp(gs.a + uWx.y, 0.0, 1.0);
   float fade = 1.0 - smoothstep(uGR * 0.72, uGR, dist);
-  vec4 fld = fieldAt(w);
-  float tall = fld.a * 1.5;
+  float tall = 0.7 + 0.45 * sn(w * 0.125) + 0.2 * sn(w * 0.5);
   float H = gb.a * 1.1 * tall * (0.45 + 0.8 * hb.y) * (0.4 + 0.6 * fade) * (1.0 - 0.7 * snow) * (1.0 - 0.6 * bare) * (0.25 + 0.75 * grw);
   if (H < 0.02){ hideV(); return; }
   float lvl = aV.y;
   bool card = uGPer > 1.5;
-  vec2 L = grassLeanField(fld, rx, dist);
+  vec2 L = grassLean(w, rx, dist);
   float ang = hb.z * TAU;
   vec2 own = vec2(cos(ang), sin(ang));
   float fl = sin(uTime * (1.7 + 2.3 * hb.x) + hb.y * 40.0);
@@ -75,7 +74,7 @@ void main(){
   vec3 alb = mix(gb.rgb * 0.75 + tip * 0.1, tip, 0.25 + 0.75 * lvl) * (0.92 + 0.16 * hb.y);
   alb = mix(alb, vec3(0.88, 0.92, 1.0), snow * lvl * 0.75);
   alb *= 1.0 - 0.3 * uWx.x;
-  alb *= 1.0 + 0.22 * fld.r * lvl;
+  alb *= 1.0 + 0.22 * windWave(w) * lvl;
   if (flower) alb = fract(hb.x * 13.7) < 0.5 ? P(14, z3).rgb : P(15, z3).rgb;
   vec3 c = lit(alb, n, sh);
   float tr = pow(max(dot(normalize(vec3(rx.x, 0.3, rx.y)), uSunDir), 0.0), 2.0);

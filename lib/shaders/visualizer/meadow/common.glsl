@@ -2,9 +2,7 @@ uniform sampler2D uNoise;
 uniform sampler2D uHM;
 uniform sampler2D uShadow;
 uniform sampler2D uWater;
-uniform sampler2D uField;
 uniform vec2 uHmOrigin;
-uniform vec2 uFieldOrigin;
 uniform vec2 uCamMod;
 uniform float uCamY;
 layout(std140) uniform Themes { vec4 uTh[84]; vec4 uThB[84]; };
@@ -454,17 +452,6 @@ vec2 grassLean(vec2 w, vec2 rx, float dist){
   vec2 dir = vec2(0.844, 0.537);
   vec2 lean = dir * (0.1 + 0.06 * wn) * (0.6 + 0.4 * uGust.w);
   lean += dir * windWave(w) * 0.3;
-  lean += uGust.xy * gustAt(rx) * 0.22;
-  lean += (rx / max(dist, 0.5)) * kickRing(dist) * 0.12;
-  float L = length(lean);
-  if (L > 0.8) lean *= 0.8 / L;
-  return lean;
-}
-vec4 fieldAt(vec2 w){
-  return texture(uField, clamp((w - uFieldOrigin) * (1.0 / 256.0), vec2(0.0), vec2(1.0)));
-}
-vec2 grassLeanField(vec4 fld, vec2 rx, float dist){
-  vec2 lean = (fld.gb - 0.5) * 2.0;
   lean += uGust.xy * gustAt(rx) * 0.22;
   lean += (rx / max(dist, 0.5)) * kickRing(dist) * 0.12;
   float L = length(lean);

@@ -57,7 +57,7 @@ void main(){
   stemH *= mix(0.12, 1.0, grow);
   float open = smoothstep(0.35, 1.0, grow);
   float brush = 1.0 - smoothstep(0.4, 2.2, dist);
-  vec2 L = grassLeanField(fieldAt(w), rx, dist) * 0.95;
+  vec2 L = grassLean(w, rx, dist) * 0.95;
   float ang = hb.z * TAU;
   vec2 own = vec2(cos(ang), sin(ang));
   float t1 = uTime * (0.7 + 0.6 * hb.x) + hb.y * 30.0;
