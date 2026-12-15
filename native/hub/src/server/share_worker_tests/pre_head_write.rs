@@ -160,7 +160,7 @@ impl StoreGate {
             && key.starts_with(&self.key_prefix)
             && self
                 .holds
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |holds| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |holds| {
                     holds.checked_sub(1)
                 })
                 .is_ok()
