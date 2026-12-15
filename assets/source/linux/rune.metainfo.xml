@@ -57,6 +57,23 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.26" date="2026-12-15">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Improve Meadow visualizer frame rates on mobile and low-end GPUs.</li>
+          <li>Update Japanese translations by @NovaDNG in https://github.com/Losses/rune/pull/1074.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fix native visualizer rendering on iOS by @Ovler-Young in https://github.com/Losses/rune/pull/1075.</li>
+          <li>Keep Now Playing track details visible when cover artwork is unavailable by @Ovler-Young in https://github.com/Losses/rune/pull/1076.</li>
+          <li>Fix playback freezes when seeking, resuming streamed tracks, or switching audio output devices by @Ovler-Young in https://github.com/Losses/rune/pull/1077.</li>
+          <li>Restore foliage density, wind animation, and scene alignment in the Meadow visualizer.</li>
+          <li>Fix visualizer shader compilation issues on Windows.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.25" date="2026-12-14">
       <description>
         <p>Features</p>
