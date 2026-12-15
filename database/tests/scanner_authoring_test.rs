@@ -389,8 +389,10 @@ async fn ordinary_scan_retries_failed_album_indexing() -> Result<()> {
 
     // Give the initial track album evidence. The replacement fixture has none.
     db.execute_unprepared("CREATE TRIGGER initial_album AFTER INSERT ON music_metadata_album_evidence BEGIN UPDATE music_metadata_album_evidence SET title = 'First album', tag_title = 'First album' WHERE file_id = NEW.file_id; END").await?;
-    for expected_album in ["First album", ""] {
-        if expected_album.is_empty() {
+    // Without an album tag, the track's album is named after its folder.
+    let folder = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+    for expected_album in ["First album", folder.as_str()] {
+        if expected_album == folder {
             db.execute_unprepared("DROP TRIGGER initial_album").await?;
             fs::copy(fixtures::audio_fixture_at(1), &path)?;
             File::options()

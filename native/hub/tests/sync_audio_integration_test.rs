@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract;
 use axum::http::Response;
@@ -36,7 +36,7 @@ use migration::catalog_identity;
 use migration::catalog_identity::ParentKind;
 use playback::PlaybackMode;
 use reqwest::Client;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use std::fs;
 use std::sync::{
     Arc,
@@ -440,6 +440,222 @@ async fn metadata_is_automatic_and_audio_follows_track_artist_album_and_mix_rule
             "disabling retention does not delete audio"
         );
     }
+    server.abort();
+    Ok(())
+}
+
+async fn scanned(db: &DatabaseConnection, name: &str) -> Result<media_files::Model> {
+    media_files::Entity::find()
+        .filter(media_files::Column::FileName.eq(name))
+        .one(db)
+        .await?
+        .with_context(|| format!("{name} was not scanned"))
+}
+
+async fn encoded(
+    db: &DatabaseConnection,
+    collection: Collection,
+    id: Uuid,
+) -> Result<Option<Payload>> {
+    Ok(RuneModel::encode_on(db, &ObjectKey { collection, id }).await?)
+}
+
+/// The title, album title and album name a node shows for the track `source_uuid`.
+async fn shown(
+    db: &DatabaseConnection,
+    source_uuid: &str,
+) -> Result<(String, String, Option<String>)> {
+    let id = media_files::Entity::find()
+        .filter(media_files::Column::SourceUuid.eq(source_uuid))
+        .one(db)
+        .await?
+        .context("track was not synced")?
+        .id;
+    let (summary, _, album) = get_parsed_file_by_id(db, id).await?;
+    Ok((summary.title, summary.album, album.map(|album| album.name)))
+}
+
+/// A track without title or album tags reaches other devices under the title and album the
+/// serving library shows for it, taken from its file and folder names, while a tagged track
+/// keeps its tags. A library synced before the fallback was published gets it from a forced
+/// rescan on the serving node alone.
+#[tokio::test]
+async fn untagged_tracks_sync_the_titles_and_albums_the_server_shows() -> Result<()> {
+    use database::actions::metadata::{MissingHostFilePolicy, ScanOptions, scan_audio_library};
+    use database::actions::utils::generate_group_name;
+    use database::entities::track_album_sources;
+    use metadata::reader;
+    use sea_orm::TransactionTrait;
+
+    let source_root = tempfile::tempdir()?;
+    let folder = source_root.path().join("Road Trip");
+    fs::create_dir(&folder)?;
+    fixtures::write_tagged_flac(
+        &folder.join("02 - Night Drive.flac"),
+        3,
+        &[("ARTIST", "Ann")],
+    )?;
+    let tagged_folder = source_root.path().join("Tagged folder");
+    fs::create_dir(&tagged_folder)?;
+    let tagged_path = tagged_folder.join("tagged.flac");
+    fixtures::write_tagged_flac(
+        &tagged_path,
+        3,
+        &[
+            ("ARTIST", "Ann"),
+            ("TITLE", "Tagged song"),
+            ("ALBUM", "Tagged album"),
+        ],
+    )?;
+    let source_node = Uuid::new_v4();
+    let source_db = fixtures::initialized_memory(source_node).await?;
+    let fsio = FsIo::new();
+    let store = fixtures::open_library(source_db.clone(), source_node, None).await?;
+    let record_store = store.record_store();
+    let scan = |force| {
+        scan_audio_library(
+            &fsio,
+            &source_db,
+            &source_node.to_string(),
+            source_root.path(),
+            ScanOptions {
+                cleanup: false,
+                force,
+                missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+                cancel_token: None,
+            },
+            |_, _| {},
+            &record_store,
+        )
+    };
+    scan(false).await?;
+    store.import_existing(source_node).await?;
+    let untagged = scanned(&source_db, "02 - Night Drive.flac").await?;
+    let tagged = scanned(&source_db, "tagged.flac").await?;
+    let untagged_id: Uuid = untagged.source_uuid.parse()?;
+    let tagged_id: Uuid = tagged.source_uuid.parse()?;
+
+    // The tagged track publishes exactly its own tags and its tagged album.
+    let Some(Payload::Track(track)) = encoded(&source_db, Collection::Tracks, tagged_id).await?
+    else {
+        anyhow::bail!("tagged track missing");
+    };
+    let mut published: Vec<_> = track
+        .metadata
+        .iter()
+        .map(|tag| (tag.key.clone(), tag.value.clone()))
+        .collect();
+    let mut tags = reader::get_metadata(&fsio, &fsio.canonicalize(&tagged_path)?, None)?;
+    published.sort();
+    tags.sort();
+    assert_eq!(published, tags);
+    let tagged_album = catalog_identity::parent(ParentKind::Album, "Tagged album");
+    assert_eq!(
+        encoded(&source_db, Collection::TrackAlbums, tagged_id).await?,
+        Some(Payload::TrackAlbum(TrackAlbum {
+            track_id: tagged_id,
+            album_id: tagged_album,
+            track_number: None,
+        }))
+    );
+    assert_eq!(
+        encoded(&source_db, Collection::Albums, tagged_album).await?,
+        Some(Payload::Album(Album {
+            name: "Tagged album".into(),
+            group: generate_group_name("Tagged album"),
+        }))
+    );
+
+    // The serving library shows the untagged track under its file and folder names.
+    let expected = shown(&source_db, &untagged.source_uuid).await?;
+    assert_eq!(
+        expected,
+        (
+            "Night Drive".to_owned(),
+            "Road Trip".to_owned(),
+            Some("Road Trip".to_owned())
+        )
+    );
+    let tagged_expected = shown(&source_db, &tagged.source_uuid).await?;
+
+    let shared = Arc::new(RwLock::new(store.clone()));
+    let app = library_router(SharedLibrary(shared), Arc::new(|| {}));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let node = Uuid::new_v4();
+    let db = fixtures::initialized_memory(node).await?;
+    sync_library(db.clone(), node, &url, Client::new()).await?;
+    assert_eq!(shown(&db, &untagged.source_uuid).await?, expected);
+    assert_eq!(shown(&db, &tagged.source_uuid).await?, tagged_expected);
+
+    // Republish the untagged track as the server did before the fallback: no title tag
+    // and the album without a name.
+    let Some(Payload::Track(mut old_track)) =
+        encoded(&source_db, Collection::Tracks, untagged_id).await?
+    else {
+        anyhow::bail!("untagged track missing");
+    };
+    old_track.metadata.retain(|tag| tag.key != "track_title");
+    let Some(Payload::TrackAlbum(mut old_link)) =
+        encoded(&source_db, Collection::TrackAlbums, untagged_id).await?
+    else {
+        anyhow::bail!("untagged album link missing");
+    };
+    let nameless = catalog_identity::parent(ParentKind::Album, "");
+    old_link.album_id = nameless;
+    let old = [
+        (
+            ObjectKey {
+                collection: Collection::Albums,
+                id: nameless,
+            },
+            Payload::Album(Album {
+                name: String::new(),
+                group: generate_group_name(""),
+            }),
+        ),
+        (
+            ObjectKey {
+                collection: Collection::Tracks,
+                id: untagged_id,
+            },
+            Payload::Track(old_track),
+        ),
+        (
+            ObjectKey {
+                collection: Collection::TrackAlbums,
+                id: untagged_id,
+            },
+            Payload::TrackAlbum(old_link),
+        ),
+    ];
+    for (key, payload) in &old {
+        RuneModel::project(&source_db, key, Some(payload)).await?;
+    }
+    let tx = source_db.begin().await?;
+    record_store.lock(&tx).await?;
+    for (key, _) in old {
+        author_source_on(&tx, &record_store, key).await?;
+    }
+    tx.commit().await?;
+    sync_library(db.clone(), node, &url, Client::new()).await?;
+    let (title, album, _) = shown(&db, &untagged.source_uuid).await?;
+    assert_ne!(title, expected.0);
+    assert_eq!(album, "");
+    assert!(
+        track_album_sources::Entity::find()
+            .filter(track_album_sources::Column::AlbumUuid.eq(nameless.to_string()))
+            .one(&db)
+            .await?
+            .is_some()
+    );
+
+    // A forced rescan on the serving node republishes the fallback, and the device takes it
+    // on its next sync.
+    scan(true).await?;
+    sync_library(db.clone(), node, &url, Client::new()).await?;
+    assert_eq!(shown(&db, &untagged.source_uuid).await?, expected);
     server.abort();
     Ok(())
 }

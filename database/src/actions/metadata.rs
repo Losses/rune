@@ -433,8 +433,11 @@ async fn sync_file_descriptions_inner(
                                 .as_deref()
                                 .unwrap_or_else(|| Path::new(""));
                             let resolved = read_local(&fs, &prepared.raw_node, root)?;
-                            let metadata =
+                            let mut metadata =
                                 metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
+                            if let Some(title) = filename_title(&resolved) {
+                                metadata.push(("track_title".to_owned(), title.to_owned()));
+                            }
                             prepared.set_codec_information(
                                 resolved
                                     .audio
@@ -1186,6 +1189,22 @@ async fn insert_new_file(
         content_hash: Some(digest),
         content_size: Some(size),
     })
+}
+
+/// The title the catalog took from the file name because the file has no title tag.
+///
+/// Synced devices read a track's title from its tags only, since they never see its file
+/// name, so the scan stores this title among the tags for them to show the same title.
+fn filename_title(resolved: &LocalMetadata) -> Option<&str> {
+    resolved
+        .audio
+        .base
+        .provenance
+        .as_ref()?
+        .get("title")?
+        .iter()
+        .any(|source| source.kind == ::metadata::model::MetadataSourceKind::Filename)
+        .then_some(resolved.audio.title.as_str())
 }
 
 fn collect_fresh_tag_models(

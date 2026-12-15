@@ -115,15 +115,15 @@ pub(in crate::actions) async fn publish_fresh_batch(
             .columns([
                 album_evidence::Column::FileId,
                 album_evidence::Column::TagTitle,
+                album_evidence::Column::Title,
+                album_evidence::Column::TitlePriority,
             ])
             .filter(album_evidence::Column::FileId.is_in(chunk.iter().copied()))
-            .into_tuple::<(i32, Option<String>)>()
+            .into_tuple::<(i32, Option<String>, String, i32)>()
             .all(txn)
             .await?;
-        for (id, title) in rows {
-            if let Some(title) = title {
-                album_titles.insert(id, title);
-            }
+        for (id, tag_title, title, title_priority) in rows {
+            album_titles.insert(id, portable_album_title(tag_title, title, title_priority));
         }
     }
 
@@ -699,6 +699,20 @@ async fn process_artists(
     Ok(())
 }
 
+/// The name a track's shared album is published under.
+///
+/// Existing devices key their album assignments by the original tag spelling, so a track
+/// with an album tag keeps it. A local track without any album tag takes the folder name
+/// the catalog shows for it, as synced devices cannot see the folder.
+fn portable_album_title(tag_title: Option<String>, title: String, title_priority: i32) -> String {
+    match tag_title {
+        Some(tag_title) => tag_title,
+        // A nonzero priority means no tag gave the title. The placeholder names no folder.
+        None if title_priority != 0 && title != "Unknown Album" => title,
+        None => String::new(),
+    }
+}
+
 async fn process_album(
     tx: &DatabaseTransaction,
     summary: &TrackPublishFields,
@@ -709,14 +723,19 @@ async fn process_album(
 ) -> Result<Uuid> {
     use migration::catalog_identity::ParentKind;
     use sea_orm::QuerySelect;
-    // Existing devices key their album assignments by the original tag spelling.
     let title = album_evidence::Entity::find_by_id(summary.id)
         .select_only()
-        .column(album_evidence::Column::TagTitle)
-        .into_tuple::<Option<String>>()
+        .columns([
+            album_evidence::Column::TagTitle,
+            album_evidence::Column::Title,
+            album_evidence::Column::TitlePriority,
+        ])
+        .into_tuple::<(Option<String>, String, i32)>()
         .one(tx)
         .await?
-        .flatten()
+        .map(|(tag_title, title, title_priority)| {
+            portable_album_title(tag_title, title, title_priority)
+        })
         .unwrap_or_default();
     let (album_id, title) = parent_for_tags(
         tx,
@@ -871,4 +890,21 @@ async fn process_genres(
         }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::portable_album_title;
+
+    #[test]
+    fn album_tags_keep_their_name_and_untagged_tracks_take_the_folder() {
+        let name = |tag: Option<&str>, title: &str, priority| {
+            portable_album_title(tag.map(str::to_owned), title.to_owned(), priority)
+        };
+        assert_eq!(name(Some("Tagged"), "Tagged", 0), "Tagged");
+        assert_eq!(name(None, "Road Trip", 1), "Road Trip");
+        // A title from another album tag key keeps the name devices already know.
+        assert_eq!(name(None, "Other key", 0), "");
+        assert_eq!(name(None, "Unknown Album", 1), "");
+    }
 }
