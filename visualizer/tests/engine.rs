@@ -120,7 +120,7 @@ fn commands_before_start_are_errors() {
     assert!(visualizer.next_preset().is_err());
     assert!(
         visualizer
-            .load_preset(Location::Builtin("Armillary".into()))
+            .load_preset(Location::Builtin("Aquarium".into()))
             .is_err()
     );
 }
@@ -254,24 +254,10 @@ fn missing_builtin_scene_keeps_running_and_reports_error() {
 fn every_builtin_scene_steps_cleanly() {
     let (visualizer, mut feeder, snapshots) = start();
     wait_for_frames(&mut feeder, &snapshots, 2);
-    let names = [
-        "Aquarium",
-        "Armillary",
-        "Bellamy",
-        "CRT Wall",
-        "City Craft",
-        "Emoji Tunnel",
-        "Endless Subway",
-        "Growth",
-        "Neon Street",
-        "Paperclip",
-        "Torii Sea",
-    ];
-    for name in names {
+    for preset in visualizer.list_presets() {
+        let name = preset.name;
         snapshots.lock().unwrap().clear();
-        visualizer
-            .load_preset(Location::Builtin(name.into()))
-            .unwrap();
+        visualizer.load_preset(preset.location).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             feeder.pump();
@@ -294,8 +280,9 @@ fn every_builtin_scene_steps_cleanly() {
 #[test]
 fn the_device_tier_paces_frames_and_changes_without_a_restart() {
     let (visualizer, mut feeder, snapshots) = start();
-    // Use a lightweight GPU scene so unoptimized debug-build CPU rasterization
-    // does not cap the worker below 60 fps while verifying tier pacing.
+    // Prefer a lightweight GPU scene where available so debug-build CPU
+    // rasterization does not cap the worker below 60 fps.
+    #[cfg(not(target_os = "ios"))]
     visualizer
         .load_preset(Location::Builtin("Armillary".into()))
         .unwrap();

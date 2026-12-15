@@ -172,10 +172,18 @@ struct Library {
     folder: PresetList,
 }
 
-impl Default for Library {
-    fn default() -> Self {
+impl Library {
+    fn new(native_gl: bool) -> Self {
         let names = builtin::scenes()
             .into_iter()
+            // Without a native GL texture, Flutter needs a complete CPU surface.
+            .filter(|scene| {
+                native_gl
+                    || matches!(
+                        scene.name.as_str(),
+                        "Aquarium" | "City Craft" | "Endless Subway"
+                    )
+            })
             .map(|scene| {
                 let inputs = scene.source.required_inputs().unwrap_or_default();
                 (scene.name, inputs)
@@ -185,9 +193,7 @@ impl Default for Library {
             folder: PresetList::with_builtins(names),
         }
     }
-}
 
-impl Library {
     /// The scene after `current` in the order, for a scene lab's switch, if there are scenes to
     /// choose from.
     fn next_after(&mut self, current: &Location) -> Option<Result<Preset>> {
@@ -466,7 +472,7 @@ impl Default for Visualizer {
 
 impl Visualizer {
     pub fn new() -> Self {
-        let library = Library::default();
+        let library = Library::new(!cfg!(target_os = "ios"));
         let status = Status {
             preset_count: library.folder.len(),
             ..Status::default()
@@ -2120,6 +2126,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cpu_only_device_resumes_and_switches_to_renderable_scenes() {
+        let mut library = Library::new(false);
+        let folder = &mut library.folder;
+        folder.set_inputs(VisualizerInputs::Full);
+        folder.set_cover_wall(true);
+        let stale = Location::Builtin("Armillary".into());
+        folder.set_order(vec![stale.clone(), Location::Builtin("City Craft".into())]);
+        folder.set_disabled(vec![Location::CoverWall]);
+        folder.resume_from(&stale);
+
+        let mut preset = folder.resume().unwrap();
+        let mut engine = Engine::new(44_100).unwrap();
+        for name in ["City Craft", "Aquarium", "Endless Subway"] {
+            assert_eq!(preset.name, name);
+            let scene = engine
+                .scene_build_builtin(&preset.name)
+                .unwrap()
+                .run()
+                .unwrap();
+            engine.switch_to(scene, AT_ONCE.0, AT_ONCE.1).unwrap();
+            let frame = engine.step(0.0).unwrap();
+            assert!(
+                frame
+                    .surface
+                    .is_some_and(|surface| !surface.rgba.is_empty())
+            );
+            preset = folder.next_other(&preset.location).unwrap();
+        }
+        assert_eq!(preset.name, "City Craft");
+    }
+
+    #[test]
     fn spectrum_only_with_only_chart_scenes_is_hidden() {
         let visualizer = Visualizer::new();
         visualizer.offer_cover_wall();
@@ -2150,7 +2188,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .folder
-                .supports_source_inputs(&Location::Builtin("Armillary".into()))
+                .supports_source_inputs(&Location::Builtin("Aquarium".into()))
         );
     }
 
@@ -2159,7 +2197,7 @@ mod tests {
         let visualizer = Visualizer::new();
         visualizer.set_inputs(VisualizerInputs::SpectrumOnly);
         let error = visualizer
-            .load_preset(Location::Builtin("Armillary".into()))
+            .load_preset(Location::Builtin("Aquarium".into()))
             .unwrap_err();
         assert_eq!(
             error.downcast_ref::<PresetLoadError>(),
