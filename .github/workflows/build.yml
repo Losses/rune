@@ -605,10 +605,41 @@ jobs:
 
       - name: Build APK (${{ matrix.abi }})
         # Cap cargo parallelism so the cold cross-compile leaves headroom for
-        # the Gradle and Kotlin daemons on the 15 GiB runner.
+        # the Gradle and Kotlin daemons on the 15 GiB runner. Stagger startup
+        # per ABI and retry transient Maven Central / network failures.
         env:
           CARGO_BUILD_JOBS: "2"
-        run: bash ./android/build.sh --target-platform ${{ matrix.flutter_platform }}
+        run: |
+          case "${{ matrix.abi }}" in
+            armeabi-v7a) stagger=0 ;;
+            arm64-v8a) stagger=10 ;;
+            x86_64) stagger=20 ;;
+            *) stagger=0 ;;
+          esac
+          if [ "$stagger" -gt 0 ]; then
+            echo "Staggering ${{ matrix.abi }} build start by ${stagger}s..."
+            sleep "$stagger"
+          fi
+
+          attempt=1
+          max_attempts=3
+          while true; do
+            set +e
+            bash ./android/build.sh --target-platform ${{ matrix.flutter_platform }}
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "Android build (${{ matrix.abi }}) failed after ${max_attempts} attempts (exit $rc)."
+              exit "$rc"
+            fi
+            delay=$((attempt * 15))
+            echo "Android build (${{ matrix.abi }}) attempt ${attempt}/${max_attempts} failed (exit $rc); retrying in ${delay}s..."
+            sleep "$delay"
+            attempt=$((attempt + 1))
+          done
 
       - name: Verify permissions in release APK
         run: bash android/tests/release-permissions.sh "build/app/outputs/flutter-apk/app-${{ matrix.abi }}-release.apk"
