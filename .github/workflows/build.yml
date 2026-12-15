@@ -141,7 +141,7 @@ jobs:
           $dest = "$env:USERPROFILE\.nova-nix"
           $zip = "$dest\nova-nix.zip"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/Novavero-AI/nova-nix/releases/download/v0.7.0.0/nova-nix-windows-x64.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/Novavero-AI/nova-nix/releases/download/v0.10.0.0/nova-nix-windows-x64.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           Remove-Item $zip
           $novaBin = "$dest\nova-nix-windows-x64\bin"
@@ -273,6 +273,16 @@ jobs:
           Write-Host "Inno Setup installed to: $innoOut"
           Add-Content $env:GITHUB_PATH "$innoOut"
 
+          # Record the realized runtime store outputs so Prune Nix Store can
+          # pin only their closures before caching C:\nix\store.
+          @(
+            "NIX_OUT_CMAKE=$($cmakeOut.Trim())"
+            "NIX_OUT_NINJA=$($ninjaOut.Trim())"
+            "NIX_OUT_FLUTTER=$($flutterOut.Trim())"
+            "NIX_OUT_RUST=$($rustOut.Trim())"
+            "NIX_OUT_INNOSETUP=$($innoExe.Trim())"
+          ) | Add-Content $env:GITHUB_ENV
+
       # 6. Cache compiled Rust build artifacts (target/), keyed per
       #    architecture since x64 and arm64 both build under
       #    target/<rust_target>/release. This is on top of (not a
@@ -307,6 +317,61 @@ jobs:
           }
           Write-Host "Rinf in Nix store: $rinfPath"
           Add-Content $env:GITHUB_PATH "$rinfPath\bin"
+          "NIX_OUT_RINF=$($rinfPath.Trim())" | Add-Content $env:GITHUB_ENV
+
+      - name: Prune Nix Store
+        if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          function Get-DirSizeMB {
+            param([string]$Path)
+            if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+            $bytes = (Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            if (-not $bytes) { $bytes = 0 }
+            return [math]::Round($bytes / 1MB, 2)
+          }
+
+          $beforeMB = Get-DirSizeMB -Path "C:\nix\store"
+          Write-Host "Nix store size before GC: $beforeMB MiB"
+
+          if (Test-Path -LiteralPath ".\result") {
+            Remove-Item -LiteralPath ".\result" -Force -Recurse
+          }
+
+          $gcRoots = "C:\nix\store\.nova-nix\gcroots"
+          if (Test-Path -LiteralPath $gcRoots) {
+            Get-ChildItem -LiteralPath $gcRoots -Force | Remove-Item -Force -Recurse
+          }
+          New-Item -ItemType Directory -Force -Path $gcRoots | Out-Null
+
+          $runtimeOutputs = @(
+            $env:NIX_OUT_CMAKE,
+            $env:NIX_OUT_NINJA,
+            $env:NIX_OUT_FLUTTER,
+            $env:NIX_OUT_RUST,
+            $env:NIX_OUT_INNOSETUP,
+            $env:NIX_OUT_RINF
+          )
+          foreach ($storePath in $runtimeOutputs) {
+            if ([string]::IsNullOrWhiteSpace($storePath)) {
+              throw "Missing required Nix runtime output path before GC"
+            }
+            $leaf = Split-Path -Leaf $storePath.Trim()
+            if ([string]::IsNullOrWhiteSpace($leaf)) {
+              throw "Could not extract store leaf basename from '$storePath'"
+            }
+            New-Item -ItemType File -Force -Path (Join-Path $gcRoots $leaf) | Out-Null
+            Write-Host "Pinned GC root: $leaf"
+          }
+
+          nova-nix store gc --store C:\nix\store
+          if ($LASTEXITCODE -ne 0) {
+            throw "nova-nix store gc failed (exit $LASTEXITCODE)"
+          }
+
+          $afterMB = Get-DirSizeMB -Path "C:\nix\store"
+          $freedMB = [math]::Round($beforeMB - $afterMB, 2)
+          Write-Host "Nix store size after GC: $afterMB MiB (freed $freedMB MiB)"
 
       - name: Save Nix Store Cache
         if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
@@ -611,6 +676,15 @@ jobs:
           sudo swapon /swapfile
           free -h
 
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+
       - name: Build APK (${{ matrix.abi }})
         # Cap cargo parallelism so the cold cross-compile leaves headroom for
         # the Gradle and Kotlin daemons on the 15 GiB runner. Stagger startup
@@ -648,6 +722,21 @@ jobs:
             sleep "$delay"
             attempt=$((attempt + 1))
           done
+
+      - name: Clean Gradle cache lock files
+        if: steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
+        run: |
+          rm -f ~/.gradle/caches/modules-2/modules-2.lock || true
+          rm -rf ~/.gradle/caches/*/plugin-resolution/ || true
+
+      - name: Save Gradle cache
+        if: steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Verify permissions in release APK
         run: bash android/tests/release-permissions.sh "build/app/outputs/flutter-apk/app-${{ matrix.abi }}-release.apk"
