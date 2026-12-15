@@ -21,7 +21,7 @@ void main(){
   if (vPart < 0.5){
     col = vStem;
   } else if (vPart > 2.5){
-    vec4 A = FLA[vSp], B = FLB[vSp];
+    vec4 A = flA(vSp), B = flB(vSp);
     int pat = int(A.w + 0.5);
     float u = vUV.x, v = vUV.y;
     float wv = pat == 1 ? (v < 0.82 ? 0.9 : sqrt(max(0.0, 1.0 - (v - 0.82) / 0.18)))
@@ -53,7 +53,7 @@ void main(){
     col = vStem * (q.x < 0.0 ? 1.1 : 0.9) * (1.0 + 0.18 * rib);
     if (shp == 2 || shp == 3) col *= vec3(0.9, 1.0, 1.04) * (0.96 + 0.06 * step(0.5, fract(q.x * 3.0 + 0.5)));
   } else {
-    vec4 A = FLA[vSp], B = FLB[vSp];
+    vec4 A = flA(vSp), B = flB(vSp);
     int pat = int(A.w + 0.5);
     vec2 q = vUV;
     float r = length(q), a = atan(q.y, q.x);

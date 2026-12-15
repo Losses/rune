@@ -51,62 +51,65 @@ void main(){
   int kk = (fmode == 0 ? h.w < 0.97 : (fmode == 1 ? h.w < 0.75 : true)) ? (fm & 7) : int(hb.x * 7.99);
   int sp = flSpecies(z3, hb.y, kk);
   if (sp == 1 && hb.x > 0.62) sp = 24;
-  vec4 gb = P(0, z3), gt = P(1, z3), gs = P(2, z3);
   float gy = groundH(w);
   float bare = bareAt(w, P(3, z3).a), pool = poolAt(gy) * P(24, z3).w;
-  float snow = clamp(gs.a + uWx.y, 0.0, 1.0);
+  float snow = clamp(P(2, z3).a + uWx.y, 0.0, 1.0);
   if (pool > 0.3 || waterL(w) > gy - 0.03 || bare > 0.5 || (snow > 0.6 && sp != 20 && sp != 38 && sp != 65 && sp != 66)){ hideF(); return; }
-  vec4 A = FLA[sp], B = FLB[sp], C = FLC[sp];
-  float stemH = (gb.a * 0.8 * (1.0 - 0.7 * snow) + C.y * 0.6) * (0.8 + 0.4 * h.y);
+  int pat = int(flA(sp).w + 0.5);
+  float bw = flB(sp).w;
+  vec3 C = flC(sp).xyz;
+  float stemH = (P(0, z3).a * 0.8 * (1.0 - 0.7 * snow) + C.y * 0.6) * (0.8 + 0.4 * h.y);
   if (sp == 12) stemH = C.y * (0.85 + 0.3 * h.y);
   float hs = C.x * (0.85 + 0.3 * hb.z);
+  vE = C.z * (0.45 + 0.4 * uBeat.x + 0.3 * sin(uTime * 2.0 + hb.y * 20.0)) + wv * 0.2;
+  vUV = aV.xy;
+  vSp = sp;
   stemH *= mix(0.12, 1.0, grow);
   float open = smoothstep(0.35, 1.0, grow);
   float brush = 1.0 - smoothstep(0.4, 2.2, dist);
   vec2 L = grassLean(w, rx, dist) * 0.95;
   float ang = hb.z * TAU;
-  vec2 own = vec2(cos(ang), sin(ang));
-  float t1 = uTime * (0.7 + 0.6 * hb.x) + hb.y * 30.0;
-  float sw = sin(t1) * 0.09 + sin(uTime * (1.9 + 0.8 * hb.y) + hb.x * 20.0) * 0.035;
-  L += own * 0.1 + vec2(-own.y, own.x) * sw * (0.6 + 0.4 * uGust.w) + vec2(0.844, 0.537) * sin(t1 * 0.5 + 1.0) * 0.05;
+  {
+    vec2 own = vec2(cos(ang), sin(ang));
+    float t1 = uTime * (0.7 + 0.6 * hb.x) + hb.y * 30.0;
+    float sw = sin(t1) * 0.09 + sin(uTime * (1.9 + 0.8 * hb.y) + hb.x * 20.0) * 0.035;
+    L += own * 0.1 + vec2(-own.y, own.x) * sw * (0.6 + 0.4 * uGust.w) + vec2(0.844, 0.537) * sin(t1 * 0.5 + 1.0) * 0.05;
+  }
   L += (rx / max(dist, 0.05)) * brush * 0.45;
   float ll = length(L);
   vec2 dir = L / max(ll, 1e-4);
   float phi = min(ll * 1.6, 1.0);
   vec2 toC = -rx / max(dist, 0.01);
   vec3 side = normalize(vec3(-toC.y, 0.0, toC.x) + vec3(1e-4, 0.0, 0.0));
-  float pxw = dist * uPxAng;
-  vec2 top = arc(phi, 1.0) * stemH;
   vec3 base = vec3(rx.x, gy - uCamY, rx.y);
   vec3 rel;
   vec3 n = normalize(vec3(toC.x * 0.6, 0.8, toC.y * 0.6));
-  vec3 toC3 = vec3(toC.x, 0.0, toC.y);
-  vLd = vec3(dot(uSunDir, side), uSunDir.y, dot(uSunDir, toC3));
-  int pat = int(A.w + 0.5);
+  vLd = vec3(dot(uSunDir, side), uSunDir.y, dot(uSunDir, vec3(toC.x, 0.0, toC.y)));
 #if MEADOW_FLOWER_NEAR
   bool petals = (pat == 0 || pat == 1 || pat == 3 || pat == 7);
 #else
   bool petals = false;
 #endif
   float back = 1.0;
+  bool backF = false;
   vBall = vec4(0.0);
   vToC = vec3(toC, hb.z * 37.0);
-  vec3 hcF = base + vec3(dir.x * top.x, top.y, dir.y * top.x);
-  vec3 sh2 = normalize(vec3(uSunDir.x, 0.0, uSunDir.z) + vec3(1e-4, 0.0, 0.0));
-  vec3 own3 = vec3(own.x, 0.0, own.y);
-  bool sunF = pat == 1 && B.w > 13.0;
-  float vt = 0.55 * smoothstep(9.5, 18.0, dist);
-  float tilt = 0.15 + 0.5 * fract(hb.y * 7.31);
-  vec3 nd = sunF ? normalize(sh2 * 0.6 + vec3(0.0, 0.5, 0.0) + own3 * 0.45 - normalize(hcF) * vt * 0.5)
-                 : normalize(vec3(0.0, 1.0, 0.0) + sh2 * 0.12 + own3 * tilt + vec3(dir.x, 0.0, dir.y) * phi * 0.6 - normalize(hcF) * vt);
-  vec3 e1 = normalize(cross(nd, abs(nd.z) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0)));
-  vec3 e2 = cross(nd, e1);
-  bool backF = dot(nd, -hcF) < 0.0;
+  bool sunF = pat == 1 && bw > 13.0;
   if (aV.z > 2.5){
-    vec3 hc = base + vec3(dir.x * top.x, top.y, dir.y * top.x);
     int pi = int(aV.z - 3.0 + 0.5);
-    int np = pat == 3 ? 6 : clamp(int(B.w + 0.5), 4, 8);
+    int np = pat == 3 ? 6 : clamp(int(bw + 0.5), 4, 8);
     if (!petals || pi >= np){ hideF(); return; }
+    vec2 top = arc(phi, 1.0) * stemH;
+    vec3 hc = base + vec3(dir.x * top.x, top.y, dir.y * top.x);
+    vec3 sh2 = normalize(vec3(uSunDir.x, 0.0, uSunDir.z) + vec3(1e-4, 0.0, 0.0));
+    vec3 own3 = vec3(cos(ang), 0.0, sin(ang));
+    float vt = 0.55 * smoothstep(9.5, 18.0, dist);
+    float tilt = 0.15 + 0.5 * fract(hb.y * 7.31);
+    vec3 nd = sunF ? normalize(sh2 * 0.6 + vec3(0.0, 0.5, 0.0) + own3 * 0.45 - normalize(hc) * vt * 0.5)
+                   : normalize(vec3(0.0, 1.0, 0.0) + sh2 * 0.12 + own3 * tilt + vec3(dir.x, 0.0, dir.y) * phi * 0.6 - normalize(hc) * vt);
+    vec3 e1 = normalize(cross(nd, abs(nd.z) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0)));
+    vec3 e2 = cross(nd, e1);
+    backF = dot(nd, -hc) < 0.0;
     float th = float(pi) * TAU / float(np) + hb.z * TAU;
     vec3 rr = cos(th) * e1 + sin(th) * e2;
     vec3 tt = cross(nd, rr);
@@ -114,10 +117,10 @@ void main(){
     if (pat == 3 && (pi & 1) == 1) cup = 1.32;
     cup = mix(1.45, cup, open);
     vec3 pd = normalize(rr * cos(cup) + nd * sin(cup));
-    float L = hs * (pat == 3 ? 1.15 : 1.0);
-    float W = max(L * (pat == 0 ? 0.62 : pat == 1 ? 0.2 : pat == 7 ? 0.34 : 0.6), pxw * 0.7);
-    vec3 b0 = hc - nd * (pat == 3 ? L * 0.35 : 0.0);
-    rel = b0 + pd * aV.y * L * max(open, 0.3) + tt * aV.x * W;
+    float pLen = hs * (pat == 3 ? 1.15 : 1.0);
+    float W = max(pLen * (pat == 0 ? 0.62 : pat == 1 ? 0.2 : pat == 7 ? 0.34 : 0.6), dist * uPxAng * 0.7);
+    vec3 b0 = hc - nd * (pat == 3 ? pLen * 0.35 : 0.0);
+    rel = b0 + pd * aV.y * pLen * max(open, 0.3) + tt * aV.x * W;
     vec3 pn = normalize(cross(pd, tt));
     if (dot(pn, nd) < 0.0) pn = -pn;
     if (pat == 3) pn = normalize(pn + rr * 0.6);
@@ -126,7 +129,7 @@ void main(){
     back = front ? 1.0 : 0.74;
   } else if (aV.z < 0.5){
     vec2 a = arc(phi, aV.y) * stemH;
-    float W = max(clamp(hs * (sunF ? 0.16 : 0.1), 0.0025, 0.022), pxw * 0.5);
+    float W = max(clamp(hs * (sunF ? 0.16 : 0.1), 0.0025, 0.022), dist * uPxAng * 0.5);
     rel = base + side * aV.x * W + vec3(dir.x * a.x, a.y, dir.y * a.x);
   } else if (aV.z > 1.5){
     int li = int((aV.z - 2.0) * 10.0 + 0.5);
@@ -171,30 +174,47 @@ void main(){
     float yy = aV.y;
     vec3 up = vec3(0.0, 1.0, 0.0);
     vec3 ax0 = hor * cos(el) + up * sin(el);
-    vec3 p = at + ax0 * yy * len - up * droop * len * yy * yy + vec3(L.x, 0.0, L.y) * 0.3 * len * yy * yy;
+    vec3 p = at + ax0 * yy * len - up * droop * len * yy * yy + vec3(dir.x, 0.0, dir.y) * (ll * 0.3 * len * yy * yy);
     vec3 tang = normalize(ax0 - up * 2.0 * droop * yy);
     vec3 wd0 = vec3(-sin(la), 0.0, cos(la));
     vec3 wd = normalize(wd0 + cross(tang, wd0) * 0.35);
-    float W = max(len * widK, pxw * 0.7);
+    float W = max(len * widK, dist * uPxAng * 0.7);
     rel = p + wd * aV.x * W;
     vec3 ln = normalize(cross(wd, tang));
     if (dot(ln, -p) < 0.0) ln = -ln;
     n = normalize(ln + up * 0.5);
     vLd = vec3(shape, 0.0, 0.0);
   } else {
-    float hh = max(hs, pxw * 1.8) * open;
+    float hh = max(hs, dist * uPxAng * 1.8) * open;
+    vec2 top = arc(phi, 1.0) * stemH;
     vec3 hc = base + vec3(dir.x * top.x, top.y, dir.y * top.x);
     bool crossP = !petals && (pat == 3 || pat == 4 || pat == 5);
     bool card2 = aV.z > 1.1;
     if (card2 && !crossP){ hideF(); return; }
     if (petals){
       if (pat == 3){ hideF(); return; }
-      float hr = hs * (pat == 1 ? (B.w > 13.0 ? 0.42 : 0.36) : pat == 0 ? 0.3 : 0.26);
+      vec3 sh2 = normalize(vec3(uSunDir.x, 0.0, uSunDir.z) + vec3(1e-4, 0.0, 0.0));
+      vec3 own3 = vec3(cos(ang), 0.0, sin(ang));
+      float vt = 0.55 * smoothstep(9.5, 18.0, dist);
+      float tilt = 0.15 + 0.5 * fract(hb.y * 7.31);
+      vec3 nd = sunF ? normalize(sh2 * 0.6 + vec3(0.0, 0.5, 0.0) + own3 * 0.45 - normalize(hc) * vt * 0.5)
+                     : normalize(vec3(0.0, 1.0, 0.0) + sh2 * 0.12 + own3 * tilt + vec3(dir.x, 0.0, dir.y) * phi * 0.6 - normalize(hc) * vt);
+      vec3 e1 = normalize(cross(nd, abs(nd.z) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0)));
+      vec3 e2 = cross(nd, e1);
+      backF = dot(nd, -hc) < 0.0;
+      float hr = hs * (pat == 1 ? (bw > 13.0 ? 0.42 : 0.36) : pat == 0 ? 0.3 : 0.26);
       hr *= mix(0.2, 1.0, open);
       rel = hc + nd * hr * 0.12 + e1 * aV.x * hr + e2 * aV.y * hr;
       n = backF ? -nd : nd;
       vLd = vec3(dot(uSunDir, e1), dot(uSunDir, e2), dot(uSunDir, nd));
     } else if (pat == 0 || pat == 1 || pat == 7){
+      vec3 sh2 = normalize(vec3(uSunDir.x, 0.0, uSunDir.z) + vec3(1e-4, 0.0, 0.0));
+      vec3 own3 = vec3(cos(ang), 0.0, sin(ang));
+      float vt = 0.55 * smoothstep(9.5, 18.0, dist);
+      float tilt = 0.15 + 0.5 * fract(hb.y * 7.31);
+      vec3 nd = sunF ? normalize(sh2 * 0.6 + vec3(0.0, 0.5, 0.0) + own3 * 0.45 - normalize(hc) * vt * 0.5)
+                     : normalize(vec3(0.0, 1.0, 0.0) + sh2 * 0.12 + own3 * tilt + vec3(dir.x, 0.0, dir.y) * phi * 0.6 - normalize(hc) * vt);
+      backF = dot(nd, -hc) < 0.0;
       vec3 v = normalize(hc);
       vec3 t1 = normalize(cross(nd, v) + vec3(1e-4, 0.0, 0.0));
       vec3 t2 = cross(t1, nd);
@@ -205,7 +225,7 @@ void main(){
     } else if (crossP){
       float ca = ang + (card2 ? 1.5708 : 0.0);
       vec3 pn = vec3(-sin(ca), 0.0, cos(ca));
-      float fc = dot(pn, toC3);
+      float fc = dot(pn, vec3(toC.x, 0.0, toC.y));
       if (abs(fc) < 0.26){ hideF(); return; }
       if (fc < 0.0) pn = -pn;
       vec3 t1 = vec3(-pn.z, 0.0, pn.x);
@@ -219,12 +239,10 @@ void main(){
   }
   float sh = mix(1.0, shadowAt(w), 0.85);
   vLight = lit(vec3(1.0), n, sh) * (1.0 - 0.25 * uWx.x) * back;
-  vStem = lit(mix(gb.rgb, gt.rgb, aV.z > 1.5 && aV.z < 2.5 ? 0.8 : 0.35) * 0.85, n, sh);
-  vE = C.z * (0.45 + 0.4 * uBeat.x + 0.3 * sin(uTime * 2.0 + hb.y * 20.0)) + wv * 0.2;
-  vUV = aV.xy;
+  vec3 z3f = zw(rx.y);
+  vStem = lit(mix(P(0, z3f).rgb, P(1, z3f).rgb, aV.z > 1.5 && aV.z < 2.5 ? 0.8 : 0.35) * 0.85, n, sh);
   vPart = min(aV.z, 3.0);
   if (vPart > 0.5 && vPart < 1.5 && backF && (pat == 0 || pat == 1 || pat == 7)) vPart = 1.4;
   vRel = rel;
-  vSp = sp;
   gl_Position = uVP * vec4(rel, 1.0);
 }

@@ -886,33 +886,46 @@ impl MeadowScene {
             self.chunks_gen = self.chunks_gen.wrapping_add(1);
         }
 
-        // Queue missing chunks in distance order
-        let mut needed = Vec::new();
-        for dz in -rad..=rad {
-            for dx in -rad..=rad {
-                let kx = ckx + dx;
-                let kz = (ckz + dz).rem_euclid(WRAP_CHUNKS);
-                let key = (kx, kz);
-                if !self.chunks.contains_key(&key) && !self.pending_keys.contains(&key) {
-                    needed.push((dx * dx + dz * dz, kx, kz));
+        // Queue missing chunks in distance order (circular radius avoids corner chunks outside view_d)
+        let is_t0 = tier_budget <= 1;
+        if !(is_t0 && self.pending_keys.len() >= 4) {
+            let max_d2 = if is_t0 {
+                // For view_d = 108m (CHUNK = 32m), d2 <= 12 covers ~111m radius (~37 chunks)
+                ((view_d / CHUNK).powi(2).ceil() as i32).max(4)
+            } else {
+                (rad + 1) * (rad + 1)
+            };
+            let mut needed = Vec::new();
+            for dz in -rad..=rad {
+                for dx in -rad..=rad {
+                    let d2 = dx * dx + dz * dz;
+                    if d2 > max_d2 {
+                        continue;
+                    }
+                    let kx = ckx + dx;
+                    let kz = (ckz + dz).rem_euclid(WRAP_CHUNKS);
+                    let key = (kx, kz);
+                    if !self.chunks.contains_key(&key) && !self.pending_keys.contains(&key) {
+                        needed.push((d2, kx, kz));
+                    }
                 }
             }
-        }
-        needed.sort_unstable_by_key(|&(d2, _, _)| d2);
+            needed.sort_unstable_by_key(|&(d2, _, _)| d2);
 
-        if let Some(tx) = &self.tx_job {
-            for (_, kx, kz) in needed {
-                let key = (kx, kz);
-                self.pending_keys.insert(key);
-                let _ = tx.send(ChunkJob {
-                    generation: self.build_gen,
-                    kx,
-                    kz,
-                    now_ms,
-                    forest: Arc::clone(&self.forest),
-                    terrain: Arc::clone(&self.terrain),
-                    zones: Arc::clone(&self.zones),
-                });
+            if let Some(tx) = &self.tx_job {
+                for (_, kx, kz) in needed {
+                    let key = (kx, kz);
+                    self.pending_keys.insert(key);
+                    let _ = tx.send(ChunkJob {
+                        generation: self.build_gen,
+                        kx,
+                        kz,
+                        now_ms,
+                        forest: Arc::clone(&self.forest),
+                        terrain: Arc::clone(&self.terrain),
+                        zones: Arc::clone(&self.zones),
+                    });
+                }
             }
         }
         self.last_chunk_grid = Some((ckx, ckz, rad));
@@ -1029,17 +1042,14 @@ impl MeadowScene {
             self.themes_uploaded = true;
         }
 
-        let chunk_upload_budget = if matches!(prep.profile.tier, DeviceTier::T0) {
-            1
-        } else {
-            2
-        };
+        let is_t0 = matches!(prep.profile.tier, DeviceTier::T0);
+        let chunk_upload_budget = if is_t0 { 1 } else { 2 };
 
         let cam_y = st[4];
         let cam_f = [st[8], st[9], st[10]];
         let cam_mod = [st[14], st[15]];
         let view_d = st[18];
-        let shadow_strength = st[19];
+        let shadow_strength = if is_t0 { 0.0 } else { st[19] };
         let now = st[20];
         let sun_dir_light = [st[22], st[23], st[24]];
 
@@ -1168,18 +1178,19 @@ impl MeadowScene {
         vis_chunks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         old_vis.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-        // Shadow pass (dirty-skip when origin, sun, strength, size, and shadow-box chunks are unchanged)
+        // Shadow pass (disabled on T0; dirty-skip on T1-T3 when unchanged)
         let sun_delta = (sun_dir_light[0] - self.last_sh_sun[0]).abs()
             + (sun_dir_light[1] - self.last_sh_sun[1]).abs()
             + (sun_dir_light[2] - self.last_sh_sun[2]).abs();
-        let need_shadow = self.sh_dirty
-            || any_sh_chunk_fading
-            || sox != self.last_sh_origin[0]
-            || soz != self.last_sh_origin[1]
-            || sun_delta > 0.002
-            || (shadow_strength - self.last_sh_strength).abs() > 0.01
-            || self.chunks_gen != self.last_sh_chunks_gen
-            || sh_size != self.last_sh_size;
+        let need_shadow = !is_t0
+            && (self.sh_dirty
+                || any_sh_chunk_fading
+                || sox != self.last_sh_origin[0]
+                || soz != self.last_sh_origin[1]
+                || sun_delta > 0.002
+                || (shadow_strength - self.last_sh_strength).abs() > 0.01
+                || self.chunks_gen != self.last_sh_chunks_gen
+                || sh_size != self.last_sh_size);
         if need_shadow {
             self.gl.set_blend_dither(gl, false, false);
             self.gl.set_depth_test(gl, false, glow::LESS, true);
@@ -1217,7 +1228,7 @@ impl MeadowScene {
         self.gl.set_blend_dither(gl, false, false);
         self.gl.set_depth_test(gl, true, glow::LESS, true);
         self.gl.clear_buffers(gl, 0.0, 0.0, 0.0, 0.0, true);
-        self.gl.bind_textures_3d(gl, true);
+        self.gl.bind_textures_3d(gl, !is_t0);
 
         // 1. Ground pass FIRST (zero discard, zero gl_FragDepth -> primes hill/valley Early-Z)
         self.gl.set_cull_face(gl, true);
@@ -1306,7 +1317,7 @@ impl MeadowScene {
         ];
         let mut flower_ranges = [(0usize, 0i32); 2];
         for (fi, &(_, r_min, r_max, _, _)) in flower_passes.iter().enumerate() {
-            if r_max <= r_min.max(0.0) {
+            if (is_t0 && fi == 0) || r_max <= r_min.max(0.0) {
                 continue;
             }
             let half_r = (r_max / fl_cell).ceil() as i32;
@@ -1453,32 +1464,38 @@ impl MeadowScene {
         // 6. Blobs pass: blob_near first, then blob_far (zero gl_FragDepth -> Hardware Early-Z!)
         let lod_half = CHUNK * 0.75;
         let lod_near_max_sq = (LOD_FAR + lod_half).powi(2);
-        let lod_far_min_sq = (LOD_NEAR - lod_half).max(0.0).powi(2);
+        let lod_far_min_sq = if is_t0 {
+            -1.0
+        } else {
+            (LOD_NEAR - lod_half).max(0.0).powi(2)
+        };
 
-        self.gl.use_program(gl, PROG_BLOB_NEAR);
-        self.gl.set_vec3(
-            gl,
-            PROG_BLOB_NEAR,
-            UniformSlot::Lod,
-            [0.0, LOD_NEAR, LOD_FAR],
-        );
-        for &(d2, key, hide) in &vis_chunks {
-            if let Some(c) = self.chunks.get(&key)
-                && (d2 < lod_near_max_sq || c.buffers.far_vao.is_none())
-            {
-                let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
-                self.gl.set_vec3(gl, PROG_BLOB_NEAR, UniformSlot::Off, off);
-                self.gl.set_f32(gl, PROG_BLOB_NEAR, UniformSlot::Hide, hide);
-                self.gl.draw_chunk_blobs(gl, &c.buffers, false);
+        if !is_t0 {
+            self.gl.use_program(gl, PROG_BLOB_NEAR);
+            self.gl.set_vec3(
+                gl,
+                PROG_BLOB_NEAR,
+                UniformSlot::Lod,
+                [0.0, LOD_NEAR, LOD_FAR],
+            );
+            for &(d2, key, hide) in &vis_chunks {
+                if let Some(c) = self.chunks.get(&key)
+                    && (d2 < lod_near_max_sq || c.buffers.far_vao.is_none())
+                {
+                    let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
+                    self.gl.set_vec3(gl, PROG_BLOB_NEAR, UniformSlot::Off, off);
+                    self.gl.set_f32(gl, PROG_BLOB_NEAR, UniformSlot::Hide, hide);
+                    self.gl.draw_chunk_blobs(gl, &c.buffers, false);
+                }
             }
-        }
-        for &(d2, idx, hide) in &old_vis {
-            let c = &self.old_chunks[idx];
-            if d2 < lod_near_max_sq || c.buffers.far_vao.is_none() {
-                let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
-                self.gl.set_vec3(gl, PROG_BLOB_NEAR, UniformSlot::Off, off);
-                self.gl.set_f32(gl, PROG_BLOB_NEAR, UniformSlot::Hide, hide);
-                self.gl.draw_chunk_blobs(gl, &c.buffers, false);
+            for &(d2, idx, hide) in &old_vis {
+                let c = &self.old_chunks[idx];
+                if d2 < lod_near_max_sq || c.buffers.far_vao.is_none() {
+                    let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
+                    self.gl.set_vec3(gl, PROG_BLOB_NEAR, UniformSlot::Off, off);
+                    self.gl.set_f32(gl, PROG_BLOB_NEAR, UniformSlot::Hide, hide);
+                    self.gl.draw_chunk_blobs(gl, &c.buffers, false);
+                }
             }
         }
 
@@ -1487,7 +1504,11 @@ impl MeadowScene {
             gl,
             PROG_BLOB_FAR,
             UniformSlot::Lod,
-            [1.0, LOD_NEAR, LOD_FAR],
+            if is_t0 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [1.0, LOD_NEAR, LOD_FAR]
+            },
         );
         for &(d2, key, hide) in &vis_chunks {
             if let Some(c) = self.chunks.get(&key)

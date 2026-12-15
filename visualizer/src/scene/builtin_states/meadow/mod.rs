@@ -1124,6 +1124,7 @@ impl MeadowRuntime {
         song_seed: u32,
         using_song: bool,
         has_chart: bool,
+        quality_hi: bool,
     ) -> Self {
         let mut rng = mulberry(seed ^ 0xA991_5EED);
         let terrain = Terrain::new(seed);
@@ -1163,7 +1164,7 @@ impl MeadowRuntime {
             tod_now,
             trans: None,
             pending_world: None,
-            view_d: 228.0,
+            view_d: if quality_hi { 228.0 } else { 108.0 },
             grass_den: GrassDen::new(),
             wall: 0.0,
             last_world_param: if world_lock < 0 { 0 } else { world_lock + 1 },
@@ -1391,7 +1392,7 @@ impl MeadowRuntime {
                 }
             }
 
-            let count = if quality_hi { d.n1 } else { d.n0 };
+            let count = if quality_hi { d.n1 } else { (d.n0 / 2).max(1) };
             out.push(ParticleEmit {
                 count,
                 pk: [d.k as f32, d.bx, d.by, sz],
@@ -1477,7 +1478,15 @@ impl MeadowState {
             } else {
                 (world_param - 1).clamp(0, (NUM_THEMES - 1) as i32)
             };
-            let mut rt = MeadowRuntime::new(seed, world_lock, wx_param, 42, false, false);
+            let mut rt = MeadowRuntime::new(
+                seed,
+                world_lock,
+                wx_param,
+                42,
+                false,
+                false,
+                !matches!(tier, DeviceTier::T0),
+            );
             rt.tod_p = (tod_frac.rem_euclid(1.0)) * 4.0;
             rt.tod_now = tod_sample(rt.tod_p);
             self.rt = Some(rt);
@@ -1555,6 +1564,7 @@ impl MeadowState {
                 ctx.frame.song_seed,
                 using_song,
                 has_chart,
+                quality_hi,
             )
         });
 
@@ -1853,7 +1863,7 @@ impl MeadowState {
             + wx.ash * 0.007
             + wx.cloud * 0.0012;
 
-        let target_view_d = if quality_hi { 228.0 } else { 188.0 };
+        let target_view_d = if quality_hi { 228.0 } else { 108.0 };
         rt.view_d += (target_view_d - rt.view_d) * (dt * 0.6).min(1.0);
         let max_d = rt.view_d;
         let mist = tod.mist + wx.fog * 0.3 + wx.mist * 0.9;
@@ -1895,7 +1905,7 @@ impl MeadowState {
         let cam_mod = [rt.cam.x, wmod(rt.cam.z)];
         let horiz = cam_f[0].hypot(cam_f[2]).max(1e-4);
         let fw = [cam_f[0] / horiz, cam_f[2] / horiz];
-        let g_r = if quality_hi { 72.0 } else { 52.0 };
+        let g_r = if quality_hi { 72.0 } else { 32.0 };
         let ahead = |d: f32| -> [f32; 2] { [cam_mod[0] + fw[0] * d, cam_mod[1] + fw[1] * d] };
         rt.grass_den.s += (rt.grass_den.k - rt.grass_den.s) * (dt * 0.5).min(1.0);
         let gk = rt.grass_den.s;
@@ -1904,55 +1914,59 @@ impl MeadowState {
         let far_d = (gk * gk).clamp(0.35, 1.1);
         let per =
             |b: f32, d: f32, cap: f32| -> f32 { (b * d.min(1.15) - 0.01).ceil().clamp(2.0, cap) };
-        let r0_max = if quality_hi { 14.0 } else { 11.0 };
-        let r1_min = if quality_hi { 11.0 } else { 9.0 };
-        let r1_max = if quality_hi { 42.0 } else { 32.0 };
+        let r0_max = if quality_hi { 14.0 } else { 6.5 };
+        let r1_min = if quality_hi { 11.0 } else { 5.5 };
+        let r1_max = if quality_hi { 42.0 } else { 18.0 };
         let grass_rings: [[f32; 8]; 3] = [
             {
-                let c = ahead(if quality_hi { 10.0 } else { 8.0 });
+                let c = ahead(if quality_hi { 10.0 } else { 5.0 });
                 [
                     c[0],
                     c[1],
                     -1.0,
                     r0_max,
-                    4.0,
-                    per(if quality_hi { 16.0 } else { 12.0 }, near_d, 16.0),
+                    if quality_hi { 4.0 } else { 2.0 },
+                    per(
+                        if quality_hi { 16.0 } else { 6.0 },
+                        near_d,
+                        if quality_hi { 16.0 } else { 6.0 },
+                    ),
                     near_d,
                     0.0,
                 ]
             },
             {
-                let c = ahead(if quality_hi { 30.0 } else { 24.0 });
+                let c = ahead(if quality_hi { 30.0 } else { 14.0 });
                 [
                     c[0],
                     c[1],
                     r1_min,
                     r1_max,
-                    5.0,
-                    per(if quality_hi { 8.0 } else { 5.0 }, mid_d, 10.0),
+                    if quality_hi { 5.0 } else { 3.0 },
+                    per(if quality_hi { 8.0 } else { 4.0 }, mid_d, 10.0),
                     mid_d,
                     ((1.0 - gk) * 1.4).clamp(0.0, 0.6),
                 ]
             },
             {
-                let c = ahead(if quality_hi { 48.0 } else { 36.0 });
+                let c = ahead(if quality_hi { 48.0 } else { 24.0 });
                 [
                     c[0],
                     c[1],
                     r1_max,
                     g_r + 1.0,
-                    8.0,
-                    per(if quality_hi { 10.0 } else { 7.0 }, far_d, 10.0),
+                    if quality_hi { 8.0 } else { 4.0 },
+                    per(if quality_hi { 10.0 } else { 3.0 }, far_d, 10.0),
                     far_d,
                     ((1.0 - gk) * 1.8).clamp(0.0, 0.7),
                 ]
             },
         ];
-        let fl_c = ahead(if quality_hi { 24.0 } else { 18.0 });
+        let fl_c = ahead(if quality_hi { 24.0 } else { 10.0 });
         let fl_near_c = ahead(5.0);
-        let fl_r = if quality_hi { 30.0 } else { 22.0 };
-        let fl_per = if quality_hi { 7.0 } else { 5.0 };
-        let fl_g = if quality_hi { 60.0 } else { 46.0 };
+        let fl_r = if quality_hi { 30.0 } else { 12.0 };
+        let fl_per = if quality_hi { 7.0 } else { 3.0 };
+        let fl_g = if quality_hi { 60.0 } else { 24.0 };
         let fl_near_g = 22.0f32;
 
         // God rays & shadow strength (verbatim app.js)
@@ -1982,17 +1996,21 @@ impl MeadowState {
             sun_col,
         );
         let moon_r = ray_for(moon_pos, smooth(0.4, 0.9, night) * 0.3, [0.55, 0.62, 0.8]);
-        let (mut rays, is_sun_ray) = match (sun_r, moon_r) {
-            (Some(sr), Some(mr)) => {
-                if sr.2 >= mr.2 {
-                    (Some(sr), true)
-                } else {
-                    (Some(mr), false)
+        let (mut rays, is_sun_ray) = if quality_hi {
+            match (sun_r, moon_r) {
+                (Some(sr), Some(mr)) => {
+                    if sr.2 >= mr.2 {
+                        (Some(sr), true)
+                    } else {
+                        (Some(mr), false)
+                    }
                 }
+                (Some(sr), None) => (Some(sr), true),
+                (None, Some(mr)) => (Some(mr), false),
+                (None, None) => (None, false),
             }
-            (Some(sr), None) => (Some(sr), true),
-            (None, Some(mr)) => (Some(mr), false),
-            (None, None) => (None, false),
+        } else {
+            (None, false)
         };
         let mut ray_reach = 7.0f32;
         if let Some(ref mut r) = rays {
@@ -2005,10 +2023,13 @@ impl MeadowState {
                 * (1.0 + 0.15 * kick_env);
             ray_reach = 7.0 / (1.0 + 0.6 * haze);
         }
-        let shadow_strength = 0.6
-            * (1.0 - cloud * 0.85)
-            * (1.0 - night * 0.8)
-            * smooth(0.0, 0.15, el.max(if night > 0.5 { 0.15 } else { el }));
+        let shadow_strength = if quality_hi {
+            0.6 * (1.0 - cloud * 0.85)
+                * (1.0 - night * 0.8)
+                * smooth(0.0, 0.15, el.max(if night > 0.5 { 0.15 } else { el }))
+        } else {
+            0.0
+        };
 
         // Pack Themes UBO (both bank A and bank B)
         let (z_b1, z_b2, sv_b, sv_c) = rt.pack_zones_ubo();

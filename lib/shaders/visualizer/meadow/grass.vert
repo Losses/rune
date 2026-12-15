@@ -38,14 +38,13 @@ void main(){
   float widen = clamp(sqrt(wantFull / min(want, have)), 1.0, 2.5);
   transAt(w);
   vec3 z3 = zw(rx.y);
-  vec4 gb = P(0, z3), gt = P(1, z3), gs = P(2, z3), ex = P(18, z3);
   float gy = groundH(w);
   float bare = bareAt(w, P(3, z3).a), pool = poolAt(gy) * P(24, z3).w;
   if (pool > 0.3 || waterL(w) > gy - 0.03 || (bare > 0.5 && hb.x < 0.9)){ hideV(); return; }
-  float snow = clamp(gs.a + uWx.y, 0.0, 1.0);
+  float snow = clamp(P(2, z3).a + uWx.y, 0.0, 1.0);
   float fade = 1.0 - smoothstep(uGR * 0.72, uGR, dist);
   float tall = 0.7 + 0.45 * sn(w * 0.125) + 0.2 * sn(w * 0.5);
-  float H = gb.a * 1.1 * tall * (0.45 + 0.8 * hb.y) * (0.4 + 0.6 * fade) * (1.0 - 0.7 * snow) * (1.0 - 0.6 * bare) * (0.25 + 0.75 * grw);
+  float H = P(0, z3).a * 1.1 * tall * (0.45 + 0.8 * hb.y) * (0.4 + 0.6 * fade) * (1.0 - 0.7 * snow) * (1.0 - 0.6 * bare) * (0.25 + 0.75 * grw);
   if (H < 0.02){ hideV(); return; }
   float lvl = aV.y;
   float wvWind;
@@ -60,10 +59,13 @@ void main(){
   float phi = min(ll * 1.6, 1.0);
   vec2 toC = -rx / max(dist, 0.01);
   vec2 side = normalize(mix(vec2(-own.y, own.x), vec2(-toC.y, toC.x), 0.85) + vec2(1e-4, 0.0));
-  float pxw = dist * uPxAng;
   vec2 a = arc(phi, lvl) * H;
   float W = uGCell * 0.5 * widen;
   vec3 rel = vec3(rx.x + side.x * aV.x * W + dir.x * a.x, gy - uCamY + a.y, rx.y + side.y * aV.x * W + dir.y * a.x);
+  gl_Position = uVP * vec4(rel, 1.0);
+  vUV = vec2(aV.x * 0.5 + 0.5, lvl);
+  vS = hb.x;
+  vPx = (dist * uPxAng) / (uGCell * widen) * uGPer;
 #else
   L += own * (0.12 + 0.25 * h.w) + vec2(-own.y, own.x) * fl * 0.06 * (0.6 + 0.4 * uGust.w);
   float ll = length(L);
@@ -89,9 +91,11 @@ void main(){
 #endif
   float sh = mix(1.0, shadowAt(w), 0.85);
   vec3 n = normalize(vec3(dir.x * phi * 0.6 + toC.x * 0.3, 1.0, dir.y * phi * 0.6 + toC.y * 0.3));
+  vec3 gbRgb = P(0, z3).rgb;
+  vec3 gtRgb = P(1, z3).rgb;
   float pt = sn(w * 0.0625) * 0.6 + sn(w * 0.25 + 40.0) * 0.4;
-  vec3 tip = mix(gt.rgb, gt.rgb * vec3(1.12, 1.06, 0.78), smoothstep(0.45, 0.8, pt) * 0.6);
-  vec3 alb = mix(gb.rgb * 0.75 + tip * 0.1, tip, 0.25 + 0.75 * lvl) * (0.92 + 0.16 * hb.y);
+  vec3 tip = mix(gtRgb, gtRgb * vec3(1.12, 1.06, 0.78), smoothstep(0.45, 0.8, pt) * 0.6);
+  vec3 alb = mix(gbRgb * 0.75 + tip * 0.1, tip, 0.25 + 0.75 * lvl) * (0.92 + 0.16 * hb.y);
   alb = mix(alb, vec3(0.88, 0.92, 1.0), snow * lvl * 0.75);
   alb *= 1.0 - 0.3 * uWx.x;
   alb *= 1.0 + 0.22 * wvWind * lvl;
@@ -101,24 +105,26 @@ void main(){
   vec3 c = lit(alb, n, sh);
   float tr = pow(max(dot(normalize(vec3(rx.x, 0.3, rx.y)), uSunDir), 0.0), 2.0);
   c += alb * uSunCol * 0.35 * tr * lvl * sh;
-  if (hb.z > 0.92) c += gt.rgb * uBeat.y * 0.15 * lvl;
-  float e = ex.y * lvl * lvl * (0.5 + 0.4 * uBeat.x + 0.8 * kickRing(dist));
-  c += gt.rgb * e;
+  if (hb.z > 0.92) c += gtRgb * uBeat.y * 0.15 * lvl;
+  float e = P(18, z3).y * lvl * lvl * (0.5 + 0.4 * uBeat.x + 0.8 * kickRing(dist));
+  c += gtRgb * e;
 #if !MEADOW_GRASS_CARD
   if (flower && wv > 0.0){ e = max(e, wv * 0.25); c += alb * wv * 0.25; }
-#endif
   vC = fogit(c, rel);
   vE = e;
-#if MEADOW_GRASS_CARD
-  vUV = vec2(aV.x * 0.5 + 0.5, lvl);
-  vS = hb.x;
-  vPx = pxw / (uGCell * widen) * uGPer;
-  vec3 nf = vec3(0.0, 1.0, 0.0);
-  vec2 ff = flowerField(w, z3);
-  int spA = flSpecies(z3, hb.y, int(ff.y + 0.5) & 7), spB = flSpecies(z3, hb.y, int(hb.x * 7.99));
-  float fshare = clamp(ff.x * 8.0 / max(want, 1.0), 0.0, 0.6) * smoothstep(uGR * 0.3, uGR * 0.42, dist);
-  vFA = vec4(fogit(lit(FLA[spA].rgb, nf, sh), rel), fshare * (snow > 0.6 && spA != 20 && spA != 38 && spA != 65 && spA != 66 ? 0.0 : 1.0));
-  vFB = fogit(lit(FLA[spB].rgb, nf, sh), rel);
-#endif
   gl_Position = uVP * vec4(rel, 1.0);
+#else
+  vec3 fc = fogC(rel);
+  float ff = fogF(rel);
+  vC = mix(c, fc, ff);
+  vE = e;
+  {
+    vec3 lbase = uAmbSky + uSunCol * max(uSunDir.y, 0.0) * sh;
+    vec2 ffld = flowerField(w, z3);
+    int spA = flSpecies(z3, hb.y, int(ffld.y + 0.5) & 7), spB = flSpecies(z3, hb.y, int(hb.x * 7.99));
+    float fshare = clamp(ffld.x * 8.0 / max(want, 1.0), 0.0, 0.6) * smoothstep(uGR * 0.3, uGR * 0.42, dist);
+    vFA = vec4(mix(flA(spA).rgb * lbase, fc, ff), fshare * (snow > 0.6 && spA != 20 && spA != 38 && spA != 65 && spA != 66 ? 0.0 : 1.0));
+    vFB = mix(flA(spB).rgb * lbase, fc, ff);
+  }
+#endif
 }

@@ -310,7 +310,13 @@ pub fn fullscreen_vertex_shader(dialect: GlslDialect) -> &'static str {
 /// `#version 330 core` and standalone `precision ...;` lines are stripped.
 pub fn preprocess_raw_glsl_es300(source: &str, dialect: GlslDialect) -> String {
     match dialect {
-        GlslDialect::Es300 => source.to_string(),
+        GlslDialect::Es300 => {
+            if source.contains('\r') {
+                source.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                source.to_string()
+            }
+        }
         GlslDialect::Core330 => {
             let mut out = String::with_capacity(source.len());
             for line in source.lines() {
@@ -1153,6 +1159,17 @@ void main() {
         assert!(!core_out.contains("precision highp sampler2D;"));
         assert!(core_out.contains("in vec3 aPos;"));
         assert!(core_out.contains("fragColor = vec4(aPos, 1.0);"));
+
+        let crlf_raw = raw.replace('\n', "\r\n");
+        let crlf_es = preprocess_raw_glsl_es300(&crlf_raw, GlslDialect::Es300);
+        assert_eq!(crlf_es, raw);
+        assert!(crlf_es.starts_with("#version 300 es\n"));
+        assert!(!crlf_es.contains('\r'));
+
+        let crlf_core = preprocess_raw_glsl_es300(&crlf_raw, GlslDialect::Core330);
+        assert_eq!(crlf_core, core_out);
+        assert!(crlf_core.starts_with("#version 330 core\n"));
+        assert!(!crlf_core.contains('\r'));
     }
 
     #[test]
