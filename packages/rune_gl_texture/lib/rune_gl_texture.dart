@@ -319,10 +319,10 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     if (widget.shaderDir != null && widget.shaderDir!.isNotEmpty) {
       return widget.shaderDir!;
     }
-    if (Platform.isAndroid || Platform.isMacOS) {
-      // Android packages assets inside the APK and macOS bundles them inside
-      // App.framework; visualizer-gl falls back to embedded GLSL sources when
-      // no loose shader directory is present.
+    if (Platform.isAndroid || Platform.isMacOS || Platform.isIOS) {
+      // Android packages assets inside the APK and Apple platforms bundle them
+      // inside App.framework; visualizer-gl falls back to embedded GLSL
+      // sources when no loose shader directory is present.
       if (Platform.isMacOS && Directory('lib/shaders/visualizer').existsSync()) {
         return 'lib/shaders/visualizer';
       }
@@ -349,9 +349,9 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     if (widget.assetDir != null && widget.assetDir!.isNotEmpty) {
       return widget.assetDir!;
     }
-    if (Platform.isAndroid || Platform.isMacOS) {
-      // Android packages assets inside the APK and macOS bundles them inside
-      // App.framework; visualizer-gl falls back to embedded Growth PNG
+    if (Platform.isAndroid || Platform.isMacOS || Platform.isIOS) {
+      // Android packages assets inside the APK and Apple platforms bundle them
+      // inside App.framework; visualizer-gl falls back to embedded Growth PNG
       // textures when no loose asset directory is present.
       if (Platform.isMacOS && Directory('assets/visualizer').existsSync()) {
         return 'assets/visualizer';

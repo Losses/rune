@@ -15908,6 +15908,30 @@ async fn cancelled_session_dropping_a_show_request_leaves_the_next_session_visib
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_track_keeps_its_title_and_duration_when_its_cover_cannot_be_cached() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fixture = super::fixture(dir.path()).await?;
+    let id = session_audio(&fixture, "01 - Signal.ogg").await?;
+    let item = PlayingItem::from(library_track_for_id(&fixture, id).await?);
+
+    // Block only this cover's cache file; other tests share the cache directory.
+    let cover = Uuid::new_v4();
+    attach_test_cover(&fixture, id, cover.as_bytes()).await?;
+    let digest = blake3::hash(cover.as_bytes()).to_hex().to_string();
+    fs::create_dir_all(&*COVER_TEMP_DIR)?;
+    let _conflict = tempfile::Builder::new()
+        .prefix(&digest)
+        .rand_bytes(0)
+        .tempdir_in(&*COVER_TEMP_DIR)?;
+
+    let (metadata, path) = library_item_metadata(&fixture.global_params.node, &item, true).await?;
+    assert_eq!(metadata.title, "Signal");
+    assert!(metadata.duration > 0.0);
+    assert!(path.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn visualizer_cover_wall_does_not_follow_a_player_queue() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fixture = super::fixture(dir.path()).await?;

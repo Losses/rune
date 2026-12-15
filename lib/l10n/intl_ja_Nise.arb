@@ -1069,6 +1069,14 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
+  "scrobbleLastFmApiKeyMissing": "Last.fm 応用処理制御接面鍵未入力。",
+  "@scrobbleLastFmApiKeyMissing": {
+    "description": "Error message shown when the Last.fm API key field is empty. DNT: Last.fm."
+  },
+  "scrobbleLastFmApiSecretMissing": "Last.fm 応用処理制御接面合言葉未入力。",
+  "@scrobbleLastFmApiSecretMissing": {
+    "description": "Error message shown when the Last.fm API secret field is empty. DNT: Last.fm."
+  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm 応用処理制御接面鍵又合言葉拒絶。応用処理制御接面認証情報確認、再試行下。",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1663,6 +1671,14 @@
   "capabilityOwnerOnly": "此操作所有者装置限定",
   "requestPeerNeedsUpdatePeer": "接続為、{alias} 上 Rune 更新下。",
   "requestPeerNeedsUpdateThisDevice": "{alias} 接続為、本機 Rune 更新下。",
+  "requestPeerNeedsUpdateOtherDevice": "接続為、相手装置 Rune 更新下。",
+  "@requestPeerNeedsUpdateOtherDevice": {
+    "description": "Error message shown when an unnamed peer device runs an older version of Rune. DNT: Rune."
+  },
+  "requestPeerNeedsUpdateThisDeviceFallback": "相手装置接続為、本機 Rune 更新下。",
+  "@requestPeerNeedsUpdateThisDeviceFallback": {
+    "description": "Error message shown when this device needs a newer version of Rune to connect to an unnamed peer. DNT: Rune."
+  },
   "remoteLossProtocolIncompatible": "Rune 版不一致。再接続為、双方装置 Rune 更新下。",
   "capabilityPeerTooOld": "此機能使用為、他方装置 Rune 更新下。",
   "requestPeerNeedsUpdateFallback": "接続為、双方装置 Rune 更新下。",
@@ -1694,6 +1710,26 @@
   "libraryUntrusted": "此装置未信頼。",
   "libraryInvalidSource": "此格納場所資料集使用不可。",
   "libraryStorageFailure": "資料集保存不可。",
+  "libraryNodeNotInitialized": "Rune 起動処理中。後刻再試行下。",
+  "@libraryNodeNotInitialized": {
+    "description": "Error message shown when a library action runs before device initialization finishes. Do not translate 'Rune'."
+  },
+  "libraryPermissionDenied": "Rune 此格納場所利用権限無。",
+  "@libraryPermissionDenied": {
+    "description": "Error message shown when the operating system denies access to a library folder. Do not translate 'Rune'."
+  },
+  "libraryOrphanedRedirect": "此格納場所本機内資料庫参照、但其資料庫本機未紐付。",
+  "@libraryOrphanedRedirect": {
+    "description": "Error message shown when a folder's redirect marker points to an unowned local database."
+  },
+  "libraryDatabaseMigrationFailed": "Rune 此資料集資料庫更新不可。",
+  "@libraryDatabaseMigrationFailed": {
+    "description": "Error message shown when applying database migrations to a library fails. Do not translate 'Rune'."
+  },
+  "technicalDetails": "技術詳細",
+  "@technicalDetails": {
+    "description": "Header label for an expandable section showing technical error details in an error dialog."
+  },
   "documentFolderUnavailable": "Rune 資料集格納場所開不可。格納場所利用可能確認後、「資料集追加」→「本機格納場所」内再度選択、利用権限回復下。",
   "selectOriginalLibraryFolder": "別格納場所選択済。曲利用権限回復為、元資料集格納場所選択下。",
   "restoreDocumentFolderAccess": "Rune 資料集格納場所開不可。格納場所利用可能確認後、同格納場所選択、利用権限回復、再度検査下。",
@@ -2198,6 +2234,212 @@
   "assistantAnnounceSubtitle": "助手、新曲曲名及音楽家吹出内告知。",
   "@assistantAnnounceSubtitle": {
     "description": "Settings toggle subtitle: announce track changes."
+  },
+  "roamingEngine": "漫奏機構",
+  "@roamingEngine": {
+    "description": "Playback setting title to choose which similarity engine powers roaming."
+  },
+  "roamingEngineSubtitle": "漫奏開始時、Rune 類似曲選出方法選択。",
+  "@roamingEngineSubtitle": {
+    "description": "Helper description for the roaming engine setting. DNT: Rune."
+  },
+  "roamingEngineAuto": "自動",
+  "@roamingEngineAuto": {
+    "description": "Roaming engine option that uses Semantic when available and falls back to Acoustic."
+  },
+  "roamingEngineSemantic": "意味",
+  "@roamingEngineSemantic": {
+    "description": "Roaming engine option that uses 64-D semantic tone similarity."
+  },
+  "roamingEngineAcoustic": "音響",
+  "@roamingEngineAcoustic": {
+    "description": "Roaming engine option that uses legacy acoustic feature similarity."
+  },
+  "roamingArtistSpacing": "漫奏反復間隔",
+  "@roamingArtistSpacing": {
+    "description": "Laboratory setting title controlling tracks before an artist repeats during roaming."
+  },
+  "roamingArtistSpacingSubtitle": "漫奏中、同一音楽家再登場迄再生曲数設定。小規模資料集、再生中断防止為、間隔自動緩和。",
+  "@roamingArtistSpacingSubtitle": {
+    "description": "Helper description for the roaming repeat spacing setting."
+  },
+  "roamingArtistSpacingOff": "切",
+  "@roamingArtistSpacingOff": {
+    "description": "Dropdown option turning off artist repeat spacing during roaming."
+  },
+  "roamingArtistSpacingTracks": "{count, plural, other{{count} 曲}}",
+  "@roamingArtistSpacingTracks": {
+    "description": "Dropdown option for the number of tracks before an artist repeats during roaming.",
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "example": "5",
+        "description": "Number of intervening tracks before the same artist repeats."
+      }
+    }
+  },
+  "roamingArtistSpacingTracksDefault": "{count, plural, other{{count} 曲 (既定)}}",
+  "@roamingArtistSpacingTracksDefault": {
+    "description": "Dropdown option for the default number of tracks before an artist repeats.",
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "example": "5",
+        "description": "Default number of intervening tracks before the same artist repeats."
+      }
+    }
+  },
+  "builtInMixes": "内蔵調和構成",
+  "@builtInMixes": {
+    "description": "Playback settings heading for built-in mixes (smart playlists, not remixes)."
+  },
+  "semanticStations": "意味放送局",
+  "@semanticStations": {
+    "description": "Toggle label for showing the 13 built-in semantic stations in Mixes."
+  },
+  "semanticStationsSubtitle": "気分及時間帯別内蔵放送局十三局、調和構成内表示。",
+  "@semanticStationsSubtitle": {
+    "description": "Helper description for the semantic stations visibility toggle. Note: Mix means smart playlist."
+  },
+  "legacyAcousticMixes": "旧式音響調和構成",
+  "@legacyAcousticMixes": {
+    "description": "Toggle label for legacy acoustic mixes (smart playlists, not remixes)."
+  },
+  "legacyAcousticMixesSubtitle": "音響特徴百分位基準、自最穏至最激分類済 Mix 1～9 表示。",
+  "@legacyAcousticMixesSubtitle": {
+    "description": "Helper description for legacy Mix 1-9 (smart playlists, not remixes)."
+  },
+  "hideSparseStations": "少曲放送局非表示",
+  "@hideSparseStations": {
+    "description": "Toggle label that hides built-in semantic stations with too few tracks."
+  },
+  "hideSparseStationsSubtitle": "一致解析済曲十曲未満、内蔵放送局非表示。",
+  "@hideSparseStationsSubtitle": {
+    "description": "Helper description for the hide sparse stations toggle."
+  },
+  "stationMorning": "朝",
+  "@stationMorning": {
+    "description": "Display name for the built-in Morning semantic station."
+  },
+  "stationDaytime": "昼",
+  "@stationDaytime": {
+    "description": "Display name for the built-in Daytime semantic station."
+  },
+  "stationEvening": "夕方",
+  "@stationEvening": {
+    "description": "Display name for the built-in Evening semantic station."
+  },
+  "stationNight": "夜",
+  "@stationNight": {
+    "description": "Display name for the built-in Night semantic station."
+  },
+  "stationMidnight": "深夜",
+  "@stationMidnight": {
+    "description": "Display name for the built-in Midnight semantic station."
+  },
+  "stationEnergetic": "活発",
+  "@stationEnergetic": {
+    "description": "Display name for the built-in Energetic semantic station."
+  },
+  "stationRelax": "寛",
+  "@stationRelax": {
+    "description": "Display name for the built-in Relax semantic station."
+  },
+  "stationUpbeat": "陽気",
+  "@stationUpbeat": {
+    "description": "Display name for the built-in Upbeat semantic station."
+  },
+  "stationMellow": "穏",
+  "@stationMellow": {
+    "description": "Display name for the built-in Mellow semantic station."
+  },
+  "stationLounge": "談話室",
+  "@stationLounge": {
+    "description": "Display name for the built-in Lounge semantic station."
+  },
+  "stationEmotional": "情感",
+  "@stationEmotional": {
+    "description": "Display name for the built-in Emotional semantic station."
+  },
+  "stationDance": "舞踊",
+  "@stationDance": {
+    "description": "Display name for the built-in Dance semantic station."
+  },
+  "stationExtreme": "激烈",
+  "@stationExtreme": {
+    "description": "Display name for the built-in Extreme semantic station."
+  },
+  "legacyAcoustic": "旧式音響",
+  "@legacyAcoustic": {
+    "description": "Dropdown group header for legacy acoustic mixes (smart playlists, not remixes)."
+  },
+  "semanticTags": "意味標識",
+  "@semanticTags": {
+    "description": "Section label in the mix editor for selecting mood, genre, and instrument tags."
+  },
+  "tagKindMood": "気分",
+  "@tagKindMood": {
+    "description": "Category label for mood semantic tags."
+  },
+  "tagKindGenre": "曲風",
+  "@tagKindGenre": {
+    "description": "Category label for genre semantic tags."
+  },
+  "tagKindInstrument": "楽器",
+  "@tagKindInstrument": {
+    "description": "Category label for instrument semantic tags."
+  },
+  "toneSection": "音響質感",
+  "@toneSection": {
+    "description": "Collapsible section header in the mix editor for audio tone range filters."
+  },
+  "toneEnergy": "活力",
+  "@toneEnergy": {
+    "description": "Slider label in the mix editor for the energy range filter."
+  },
+  "toneMood": "気分",
+  "@toneMood": {
+    "description": "Slider label in the mix editor for the musical mood (valence) range filter."
+  },
+  "toneInstrumentalness": "器楽度",
+  "@toneInstrumentalness": {
+    "description": "Slider label in the mix editor for the instrumentalness range filter."
+  },
+  "toneTempo": "速度 (BPM)",
+  "@toneTempo": {
+    "description": "Slider label in the mix editor for tempo in beats per minute. DNT: BPM."
+  },
+  "toneReset": "初期化",
+  "@toneReset": {
+    "description": "Button label to reset all audio feel range filters to their full span."
+  },
+  "toggleOn": "入",
+  "@toggleOn": {
+    "description": "State label shown next to a toggle switch when it is turned on."
+  },
+  "toggleOff": "切",
+  "@toggleOff": {
+    "description": "State label shown next to a toggle switch when it is turned off."
+  },
+  "changeLanguage": "言語変更",
+  "@changeLanguage": {
+    "description": "Button label in settings to open the language picker dialog."
+  },
+  "customize": "調整",
+  "@customize": {
+    "description": "Button label in settings to open a customization dialog."
+  },
+  "controllerSubtitle": "再生操作欄及「追加操作」内表示項目並替。",
+  "@controllerSubtitle": {
+    "description": "Subtitle describing the playback controller customization setting."
+  },
+  "libraryHomeSubtitle": "主画面表示区画選択、引摺並替。",
+  "@libraryHomeSubtitle": {
+    "description": "Subtitle describing the library home screen customization setting."
+  },
+  "settingsLayoutGroup": "配置",
+  "@settingsLayoutGroup": {
+    "description": "Section title for layout and window settings on the Theme settings page."
   },
   "visualizerPreparing": "視覚化準備中...",
   "visualizerPreparingProgress": "視覚化準備中 ({completed}/{total})..."

@@ -65,7 +65,7 @@ use crate::{
     },
     node::{HiddenLocalSession, NodeContext},
     request_error::{ExpectedRequestError, player_command_error},
-    request_owner::Implementation,
+    request_owner::{Implementation, dispatched_item_metadata},
     server::PairedAudioResolver,
     service::ServiceBinding,
     utils::{
@@ -2617,30 +2617,11 @@ async fn item_metadata(
     if matches!(item, PlayingItem::LibraryTrack { .. }) {
         return library_item_metadata(node, item, with_cover).await;
     }
-    let dispatcher = PlayingItemActionDispatcher::new();
-    let items = from_ref(item);
-    {
-        #[cfg(not(target_os = "android"))]
-        let fsio = FsIo::new();
-        #[cfg(target_os = "android")]
-        let fsio = FsIo::new(Path::new(".rune/.android-fs.db"), "")?;
-        let db = MainDbConnection::default();
-        let metadata = dispatcher
-            .get_metadata_summary(&fsio, &db, items)
-            .await?
-            .into_iter()
-            .next()
-            .context("File metadata unavailable")?;
-        let cover = if with_cover {
-            dispatcher
-                .bake_cover_art(&fsio, &"", &db, items)
-                .await?
-                .remove(item)
-        } else {
-            None
-        };
-        Ok((metadata, cover))
-    }
+    #[cfg(not(target_os = "android"))]
+    let fsio = FsIo::new();
+    #[cfg(target_os = "android")]
+    let fsio = FsIo::new(Path::new(".rune/.android-fs.db"), "")?;
+    dispatched_item_metadata(item, with_cover, &fsio, "", &MainDbConnection::default()).await
 }
 
 async fn record_played(node: &NodeContext, item: &PlayingItem) -> Result<()> {
