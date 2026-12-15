@@ -1,7 +1,7 @@
-in vec3 aC;
-in vec2 aQ;
-in vec4 aL;
-in vec4 aB;
+layout(location = 0) in vec3 aC;
+layout(location = 1) in vec2 aQ;
+layout(location = 2) in vec4 aL;
+layout(location = 3) in vec4 aB;
 uniform vec3 uOff;
 out vec2 vQ;
 out vec4 vL;

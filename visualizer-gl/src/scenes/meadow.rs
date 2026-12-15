@@ -496,6 +496,16 @@ struct ChunkGpu {
     buffers: ChunkGpuBuffers,
 }
 
+fn chunk_world_offset(ox: f32, oz: f32, cam_mod: [f32; 2], cam_y: f32) -> [f32; 3] {
+    let mut dz = oz - cam_mod[1];
+    if dz > WRAP * 0.5 {
+        dz -= WRAP;
+    } else if dz < -WRAP * 0.5 {
+        dz += WRAP;
+    }
+    [ox - cam_mod[0], -cam_y, dz]
+}
+
 fn chunk_hide(c: &ChunkGpu, now: f32) -> Option<f32> {
     if let Some(out_t) = c.fade_out_t {
         let p = (now - out_t) / 1.8;
@@ -872,13 +882,7 @@ impl MeadowScene {
     }
 
     fn wrapped_chunk_offset(&self, c: &ChunkGpu, cam_mod: [f32; 2], cam_y: f32) -> [f32; 3] {
-        let mut dz = c.oz - cam_mod[1];
-        if dz > WRAP * 0.5 {
-            dz -= WRAP;
-        } else if dz < -WRAP * 0.5 {
-            dz += WRAP;
-        }
-        [-cam_mod[0], -cam_y, dz - c.oz]
+        chunk_world_offset(c.ox, c.oz, cam_mod, cam_y)
     }
 
     fn wrapped_chunk_center_rel(
@@ -1761,6 +1765,63 @@ mod tests {
             assert!((g - lx).abs() < 0.01, "G mismatch at ({ix},{iz})");
             assert!((b - ly).abs() < 0.01, "B mismatch at ({ix},{iz})");
             assert!((a_tall - tall).abs() < 0.01, "A mismatch at ({ix},{iz})");
+        }
+    }
+
+    #[test]
+    fn wrapped_chunk_offset_reconstructs_camera_relative_tree_coords() {
+        let wrap_dz = |mut dz: f32| {
+            if dz > WRAP * 0.5 {
+                dz -= WRAP;
+            } else if dz < -WRAP * 0.5 {
+                dz += WRAP;
+            }
+            dz
+        };
+
+        let cases = [
+            // Nonzero chunk (kx = -3, kz = 5)
+            (
+                -3i32,
+                5i32,
+                [14.2f32, 168.5f32],
+                12.75f32,
+                [9.4f32, 8.3f32, 21.6f32],
+            ),
+            // Wrap boundary: kz = 127 with cam_mod[1] = 2.0
+            (2, 127, [-5.5, 2.0], 6.4, [18.25, 4.1, 15.75]),
+            // Reverse wrap boundary: kz = 0 with cam_mod[1] = WRAP - 2.0
+            (-1, 0, [3.0, WRAP - 2.0], 9.1, [4.5, 11.2, 12.0]),
+        ];
+
+        for (kx, kz, cam_mod, cam_y, local_tree) in cases {
+            let ox = kx as f32 * CHUNK;
+            let oz = kz as f32 * CHUNK;
+            let tx = ox + local_tree[0];
+            let ty = local_tree[1];
+            let tz = oz + local_tree[2];
+
+            let u_off = chunk_world_offset(ox, oz, cam_mod, cam_y);
+            let rel_x = (tx - ox) + u_off[0];
+            let rel_y = ty + u_off[1];
+            let rel_z = (tz - oz) + u_off[2];
+
+            let expected_x = tx - cam_mod[0];
+            let expected_y = ty - cam_y;
+            let expected_z = wrap_dz(tz - cam_mod[1]);
+
+            assert!(
+                (rel_x - expected_x).abs() < 1e-5,
+                "X mismatch for chunk ({kx}, {kz}): got {rel_x}, expected {expected_x}"
+            );
+            assert!(
+                (rel_y - expected_y).abs() < 1e-5,
+                "Y mismatch for chunk ({kx}, {kz}): got {rel_y}, expected {expected_y}"
+            );
+            assert!(
+                (rel_z - expected_z).abs() < 1e-5,
+                "Z mismatch for chunk ({kx}, {kz}): got {rel_z}, expected {expected_z}"
+            );
         }
     }
 }
