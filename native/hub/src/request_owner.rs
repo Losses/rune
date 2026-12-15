@@ -202,10 +202,16 @@ impl Implementation {
                     .next()
                     .context("Track metadata unavailable")?;
                 let cover = if with_cover {
-                    dispatcher
+                    match dispatcher
                         .bake_cover_art(&library.fsio, &library.media_root, &library.main_db, items)
-                        .await?
-                        .remove(item)
+                        .await
+                    {
+                        Ok(mut covers) => covers.remove(item),
+                        Err(error) => {
+                            log::warn!("Could not cache the playing track's cover: {error:#}");
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
