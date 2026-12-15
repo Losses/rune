@@ -445,11 +445,15 @@ async fn metadata_is_automatic_and_audio_follows_track_artist_album_and_mix_rule
 }
 
 async fn scanned(db: &DatabaseConnection, name: &str) -> Result<media_files::Model> {
-    media_files::Entity::find()
-        .filter(media_files::Column::FileName.eq(name))
-        .one(db)
-        .await?
-        .with_context(|| format!("{name} was not scanned"))
+    let files = media_files::Entity::find().all(db).await?;
+    let names: Vec<_> = files
+        .iter()
+        .map(|file| format!("{}/{}", file.directory, file.file_name))
+        .collect();
+    files
+        .into_iter()
+        .find(|file| file.file_name == name)
+        .with_context(|| format!("{name} was not scanned, only {names:?}"))
 }
 
 async fn encoded(
@@ -529,7 +533,7 @@ async fn untagged_tracks_sync_the_titles_and_albums_the_server_shows() -> Result
             &record_store,
         )
     };
-    scan(false).await?;
+    assert_eq!(scan(false).await?, 2);
     store.import_existing(source_node).await?;
     let untagged = scanned(&source_db, "02 - Night Drive.flac").await?;
     let tagged = scanned(&source_db, "tagged.flac").await?;
