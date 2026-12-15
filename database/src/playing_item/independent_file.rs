@@ -156,6 +156,9 @@ impl PlayingFileMetadataProvider for IndependentFileProcessor {
         items: &[PlayingItem],
     ) -> Result<HashMap<PlayingItem, String>> {
         let independent_paths = extract_independent_file_paths(items.to_vec());
+        if independent_paths.is_empty() {
+            return Ok(HashMap::new());
+        }
         let fsio = fsio.clone();
         let lib_path = lib_path.to_path_buf();
         task::spawn_blocking(move || {
