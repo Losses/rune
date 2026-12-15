@@ -5,7 +5,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 
-#include <chrono>
 #include <cstdio>
 #include <utility>
 
@@ -19,9 +18,9 @@ namespace {
 
 constexpr uint32_t kSurfaceFlagNone = 0u;
 
-// Upper bound for how long the main thread waits for an in-flight frame when
-// the app resigns active. One frame at the lowest tier is far below this.
-constexpr auto kSuspendTimeout = std::chrono::milliseconds(500);
+// Upper bound for the render thread's wait on one frame's GPU work before it
+// hands the frame to Flutter.
+constexpr GLuint64 kFrameFenceTimeoutNs = 1000000000ull;
 
 uint32_t ClampDimension(uint32_t value) {
   if (value < 2u) {
@@ -192,8 +191,10 @@ void RuneGlTextureIos::Suspend() {
   suspend_requested_ = true;
   suspend_acked_ = false;
   cv_.notify_all();
-  cv_.wait_for(lock, kSuspendTimeout,
-               [this]() { return suspend_acked_ || stopping_; });
+  // No timeout: returning before the render thread has drained its GL work
+  // would let that work run after the app enters the background. The wait is
+  // bounded by one frame plus a glFinish.
+  cv_.wait(lock, [this]() { return suspend_acked_ || stopping_; });
 }
 
 void RuneGlTextureIos::Resume() {
@@ -462,11 +463,12 @@ bool RuneGlTextureIos::CreateSurfaceSlot(
 }
 
 void RuneGlTextureIos::DestroySurfaceSlotOnRenderThread(
-    std::unique_ptr<SurfaceSlot>& slot) {
+    std::unique_ptr<SurfaceSlot>& slot,
+    bool gl_allowed) {
   if (slot == nullptr) {
     return;
   }
-  if (eagl_ctx_ != nil && slot->fbo != 0) {
+  if (gl_allowed && eagl_ctx_ != nil && slot->fbo != 0) {
     glDeleteFramebuffers(1, &slot->fbo);
     slot->fbo = 0;
   }
@@ -478,7 +480,7 @@ void RuneGlTextureIos::DestroySurfaceSlotOnRenderThread(
     CVPixelBufferRelease(slot->pixel_buffer);
     slot->pixel_buffer = nullptr;
   }
-  if (texture_cache_ != nullptr) {
+  if (gl_allowed && texture_cache_ != nullptr) {
     CVOpenGLESTextureCacheFlush(texture_cache_, 0);
   }
   slot.reset();
@@ -513,7 +515,7 @@ bool RuneGlTextureIos::InitializeOnRenderThread(CreateError* error_out) {
 
   rust_renderer_ = hub_.create(shader_dir, asset_dir, cache_dir);
   if (rust_renderer_ == nullptr) {
-    DestroySurfaceSlotOnRenderThread(initial_slot);
+    DestroySurfaceSlotOnRenderThread(initial_slot, true);
     if (error_out != nullptr) {
       error_out->code = "CREATE_FAILED";
       error_out->message = "rune_gl_create returned null";
@@ -527,7 +529,7 @@ bool RuneGlTextureIos::InitializeOnRenderThread(CreateError* error_out) {
     if (rc != 0) {
       hub_.destroy(rust_renderer_, &ResolveGlProcAddr);
       rust_renderer_ = nullptr;
-      DestroySurfaceSlotOnRenderThread(initial_slot);
+      DestroySurfaceSlotOnRenderThread(initial_slot, true);
       if (error_out != nullptr) {
         error_out->code = "SET_SCENE_FAILED";
         error_out->message =
@@ -548,15 +550,18 @@ bool RuneGlTextureIos::InitializeOnRenderThread(CreateError* error_out) {
   return true;
 }
 
-void RuneGlTextureIos::ShutdownOnRenderThread() {
-  if (eagl_ctx_ != nil) {
+void RuneGlTextureIos::ShutdownOnRenderThread(bool gl_allowed) {
+  // While suspended the app may be in the background, where any GL command
+  // can get it killed. Then only memory is released: GL objects go away with
+  // the context, and rune_gl_destroy without a loader issues no GL calls.
+  const bool use_gl = gl_allowed && eagl_ctx_ != nil;
+  if (use_gl) {
     [EAGLContext setCurrentContext:eagl_ctx_];
   }
 
   // Destroy Rust GL resources while the EAGL context is still current.
   if (rust_renderer_ != nullptr && hub_.destroy != nullptr) {
-    hub_.destroy(rust_renderer_,
-                 eagl_ctx_ != nil ? &ResolveGlProcAddr : nullptr);
+    hub_.destroy(rust_renderer_, use_gl ? &ResolveGlProcAddr : nullptr);
     rust_renderer_ = nullptr;
   }
 
@@ -570,8 +575,8 @@ void RuneGlTextureIos::ShutdownOnRenderThread() {
     owned_slots[1] = std::move(slots_[1]);
   }
 
-  DestroySurfaceSlotOnRenderThread(owned_slots[0]);
-  DestroySurfaceSlotOnRenderThread(owned_slots[1]);
+  DestroySurfaceSlotOnRenderThread(owned_slots[0], use_gl);
+  DestroySurfaceSlotOnRenderThread(owned_slots[1], use_gl);
 
   if (texture_cache_ != nullptr) {
     CFRelease(texture_cache_);
@@ -579,7 +584,9 @@ void RuneGlTextureIos::ShutdownOnRenderThread() {
   }
 
   if (eagl_ctx_ != nil) {
-    glFinish();
+    if (use_gl) {
+      glFinish();
+    }
     [EAGLContext setCurrentContext:nil];
     eagl_ctx_ = nil;
   }
@@ -601,7 +608,7 @@ void RuneGlTextureIos::RenderThreadMain() {
     cv_.notify_all();
 
     if (!ok) {
-      ShutdownOnRenderThread();
+      ShutdownOnRenderThread(true);
       return;
     }
   }
@@ -693,7 +700,7 @@ void RuneGlTextureIos::RenderThreadMain() {
         }
         // Safe to destroy outside front_mutex_: CopyPixelBuffer retains its
         // own CVPixelBufferRef under front_mutex_ before returning.
-        DestroySurfaceSlotOnRenderThread(old_slot);
+        DestroySurfaceSlotOnRenderThread(old_slot, true);
       }
 
       GLuint back_fbo = 0;
@@ -722,9 +729,19 @@ void RuneGlTextureIos::RenderThreadMain() {
         continue;
       }
 
-      // Flush so the IOSurface backing store is coherent before Flutter's
-      // Metal compositor samples the CVPixelBuffer.
-      glFlush();
+      // Wait for this frame's GPU work before promoting the buffer, so
+      // Flutter's Metal compositor never samples a half-written CVPixelBuffer.
+      GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+      if (fence == nullptr) {
+        glFinish();
+      } else {
+        const GLenum wait = glClientWaitSync(
+            fence, GL_SYNC_FLUSH_COMMANDS_BIT, kFrameFenceTimeoutNs);
+        glDeleteSync(fence);
+        if (wait != GL_ALREADY_SIGNALED && wait != GL_CONDITION_SATISFIED) {
+          continue;
+        }
+      }
 
       FrameAvailableCallback notify_cb;
       {
@@ -743,8 +760,13 @@ void RuneGlTextureIos::RenderThreadMain() {
     }
   }
 
+  bool gl_allowed = true;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    gl_allowed = !suspend_requested_;
+  }
   @autoreleasepool {
-    ShutdownOnRenderThread();
+    ShutdownOnRenderThread(gl_allowed);
   }
 }
 

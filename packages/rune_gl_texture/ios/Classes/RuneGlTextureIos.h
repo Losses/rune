@@ -58,7 +58,8 @@ class RuneGlTextureIos : public std::enable_shared_from_this<RuneGlTextureIos> {
 
   // iOS terminates apps that submit GL commands while in the background.
   // Suspending blocks until the render thread has finished its current frame
-  // and drained the GL pipeline; no GL work runs until Resume().
+  // and drained the GL pipeline; no GL work runs until Resume(), and a
+  // Dispose() while suspended releases memory without issuing GL commands.
   void Suspend();
   void Resume();
 
@@ -109,10 +110,12 @@ class RuneGlTextureIos : public std::enable_shared_from_this<RuneGlTextureIos> {
                          uint32_t height,
                          std::unique_ptr<SurfaceSlot>* out_slot,
                          std::string* error_out);
-  void DestroySurfaceSlotOnRenderThread(std::unique_ptr<SurfaceSlot>& slot);
+  // With gl_allowed false only memory is released and no GL command is issued.
+  void DestroySurfaceSlotOnRenderThread(std::unique_ptr<SurfaceSlot>& slot,
+                                        bool gl_allowed);
 
   bool InitializeOnRenderThread(CreateError* error_out);
-  void ShutdownOnRenderThread();
+  void ShutdownOnRenderThread(bool gl_allowed);
   void RenderThreadMain();
 
   static const void* ResolveGlProcAddr(const char* name);
