@@ -281,7 +281,7 @@ verify_bundle() {
     done
 
     collect_bundle_targets
-    local target ldd_out line resolved real_path
+    local target ldd_out line soname resolved real_path
     for target in "${BUNDLE_TARGETS[@]}"; do
         ldd_out="$(LD_LIBRARY_PATH="$BUNDLE_DIR_REAL/lib" ldd "$target")" || die "Final ldd check failed for $target"
         while IFS= read -r line; do
@@ -289,9 +289,13 @@ verify_bundle() {
                 die "Unresolved shared library after bundling in $target: $line"
             fi
             if [[ "$line" =~ ^[[:space:]]*([^[:space:]]+)[[:space:]]*=\>[[:space:]]*(/.*)[[:space:]]+\(0x[0-9a-fA-F]+\)[[:space:]]*$ ]]; then
+                soname="${BASH_REMATCH[1]}"
                 resolved="${BASH_REMATCH[2]}"
                 resolved="${resolved%"${resolved##*[![:space:]]}"}"
                 real_path="$(readlink -f "$resolved")"
+                if is_forbidden_lib "$soname"; then
+                    continue
+                fi
                 if [[ "$real_path" != "$BUNDLE_DIR_REAL/"* ]] && grep -Fxq "$real_path" "$WORK_DIR/extra-lib-paths.txt"; then
                     die "Extra-package library resolved outside bundle in $target: $line"
                 fi

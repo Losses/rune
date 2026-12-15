@@ -25,6 +25,7 @@ using macOS OpenGL 3.2 Core Profile (CGL) and exposes them zero-copy to FlutterM
     'CLANG_CXX_LANGUAGE_STANDARD' => 'c++17',
     'CLANG_CXX_LIBRARY' => 'libc++',
     'OTHER_CPLUSPLUSFLAGS' => '$(inherited) -Wall -Wextra -Werror -Wno-deprecated-declarations',
+    'OTHER_LDFLAGS' => '$(inherited) -framework FlutterMacOS',
     'GCC_PREPROCESSOR_DEFINITIONS' => '$(inherited) GL_SILENCE_DEPRECATION=1'
   }
 end
