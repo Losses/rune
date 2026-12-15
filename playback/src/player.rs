@@ -850,14 +850,7 @@ impl Player {
             )
             .with_host_bridge(host_bridge)
             .with_stream_audios(stream_audios);
-            // Create a single-thread Tokio runtime for PlayerInternal to avoid spawning an idle
-            // multi-thread worker pool per player instance.
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .thread_name("rune-player-blocking")
-                .max_blocking_threads(4)
-                .build()
-                .expect("Failed to create Tokio runtime");
+            let runtime = player_runtime().expect("Failed to create Tokio runtime");
             // Run the main loop of PlayerInternal within the Tokio runtime
             if let Err(e) = runtime.block_on(internal.run()) {
                 error!("PlayerInternal runtime error: {e:?}");
@@ -1672,6 +1665,46 @@ impl Playable for MockPlayer {
     }
     fn subscribe_log(&self) -> SimpleReceiver<InternalLog> {
         SimpleChannel::channel(1).1
+    }
+}
+
+/// The runtime that runs [`PlayerInternal`] on the player's thread.
+///
+/// The player loop blocks its thread at times: `Sink::try_seek` waits until the output's audio
+/// callback has moved the source. A streamed source moves only once its download task has fetched
+/// the bytes at the new place, and that task, with the HTTP connection under it, is spawned onto
+/// this runtime. On a current-thread runtime those tasks run only on the thread that is blocked,
+/// so a seek into a part not yet downloaded (a track restored at its position, a reopened output,
+/// a seek by the user) waited forever. A single worker runs them while the loop is blocked.
+fn player_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .thread_name("rune-player-blocking")
+        .max_blocking_threads(4)
+        .build()
+}
+
+#[cfg(test)]
+mod player_runtime_tests {
+    use super::player_runtime;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A task the player loop spawns, such as a stream's download, finishes while the loop
+    /// blocks its thread waiting for that task, as `Sink::try_seek` does on a streamed track.
+    #[test]
+    fn spawned_tasks_run_while_the_player_loop_blocks() {
+        let runtime = player_runtime().unwrap();
+        let received = runtime.block_on(async {
+            let (sender, receiver) = mpsc::channel();
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                let _ = sender.send(());
+            });
+            receiver.recv_timeout(Duration::from_secs(10))
+        });
+        assert_eq!(received, Ok(()));
     }
 }
 
