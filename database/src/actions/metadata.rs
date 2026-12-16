@@ -1705,16 +1705,21 @@ async fn clean_up_database(
         let result: Result<()> = async {
             let tx = main_db.begin().await?;
             let update: Result<()> = async {
+                let mut matches = sea_orm::Condition::any();
                 for file in chunk {
-                    media_files::Entity::update_many()
-                        .col_expr(media_files::Column::LocalAvailable, Expr::value(false))
-                        .filter(media_files::Column::Id.eq(file.id))
-                        .filter(media_files::Column::Directory.eq(&file.directory))
-                        .filter(media_files::Column::FileName.eq(&file.file_name))
-                        .filter(media_files::Column::LocalAvailable.eq(true))
-                        .exec(&tx)
-                        .await?;
+                    matches = matches.add(
+                        sea_orm::Condition::all()
+                            .add(media_files::Column::Id.eq(file.id))
+                            .add(media_files::Column::Directory.eq(&file.directory))
+                            .add(media_files::Column::FileName.eq(&file.file_name)),
+                    );
                 }
+                media_files::Entity::update_many()
+                    .col_expr(media_files::Column::LocalAvailable, Expr::value(false))
+                    .filter(matches)
+                    .filter(media_files::Column::LocalAvailable.eq(true))
+                    .exec(&tx)
+                    .await?;
                 Ok(())
             }
             .await;

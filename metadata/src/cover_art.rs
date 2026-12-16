@@ -478,8 +478,13 @@ fn select_external_cover_from_entries(entries: &[::fsio::FsNode]) -> Option<Path
 }
 
 fn find_external_cover_via_read_dir(fsio: &FsIo, directory: &Path) -> Result<Option<PathBuf>> {
+    if fsio.storage() == ::fsio::StorageLocation::Local {
+        return find_external_cover_in_directory(fsio, directory);
+    }
     if let Ok(handle) = tokio::runtime::Handle::try_current()
-        && let Ok(entries) = handle.block_on(fsio.read_dir(directory))
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        && let Ok(entries) =
+            tokio::task::block_in_place(|| handle.block_on(fsio.read_dir(directory)))
     {
         return Ok(select_external_cover_from_entries(&entries));
     }

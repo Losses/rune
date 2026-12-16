@@ -30,9 +30,9 @@ pub fn parse_srt(content: &str) -> Result<LyricFile> {
     }
 
     let content = if content.ends_with("\n\n") {
-        content.to_string()
+        std::borrow::Cow::Borrowed(content)
     } else {
-        format!("{content}\n\n")
+        std::borrow::Cow::Owned(format!("{content}\n\n"))
     };
 
     let subrip = SubRip::parse(&content)?;

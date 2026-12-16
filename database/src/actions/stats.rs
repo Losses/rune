@@ -1,5 +1,5 @@
 use crate::error::ExpectedError;
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
@@ -54,6 +54,7 @@ pub async fn set_liked(
     let tx = db.begin().await?;
     store.lock(&tx).await?;
     let Some(file) = media_files::Entity::find_by_id(file_id).one(&tx).await? else {
+        tx.rollback().await?;
         return Ok(None);
     };
     let track_id = Uuid::parse_str(&file.source_uuid)?;
@@ -62,6 +63,7 @@ pub async fn set_liked(
         .one(&tx)
         .await?;
     if existing.as_ref().is_some_and(|row| row.liked == liked) {
+        tx.rollback().await?;
         return Ok(existing);
     }
     let row = assign_liked(
@@ -145,7 +147,7 @@ async fn increment_statistics<C: ConnectionTrait>(
     }
     stats::Entity::insert(stats::ActiveModel {
         track_uuid: Set(source_uuid.to_owned()),
-        device_id: Set(device.clone()),
+        device_id: Set(device),
         source_uuid: Set(Uuid::new_v5(&file_uuid, device_id.as_bytes()).to_string()),
         skipped: Set(i32::from(!played)),
         played_through: Set(i32::from(played)),
@@ -153,12 +155,7 @@ async fn increment_statistics<C: ConnectionTrait>(
         ..Default::default()
     })
     .on_conflict(conflict.to_owned())
-    .exec_without_returning(db)
-    .await?;
-    stats::Entity::find()
-        .filter(stats::Column::TrackUuid.eq(source_uuid))
-        .filter(stats::Column::DeviceId.eq(device))
-        .one(db)
-        .await?
-        .ok_or_else(|| anyhow!("statistics row missing after increment"))
+    .exec_with_returning(db)
+    .await
+    .map_err(Into::into)
 }

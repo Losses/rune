@@ -20,9 +20,9 @@ pub fn parse_vtt(content: &str) -> Result<LyricFile> {
     // The cue parser wants the file to end with a blank line (see srt.rs)
     let content = strip_bom(content).trim_start();
     let content = if content.ends_with("\n\n") {
-        content.to_string()
+        std::borrow::Cow::Borrowed(content)
     } else {
-        format!("{content}\n\n")
+        std::borrow::Cow::Owned(format!("{content}\n\n"))
     };
     let webvtt = WebVtt::parse(&content)?;
 

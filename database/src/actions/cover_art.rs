@@ -1187,9 +1187,23 @@ async fn assign_inspected_batch(
     if items.is_empty() {
         return Ok(failures);
     }
+    // Precompute artwork digests before acquiring the SQLite/sync write lock.
+    let prepared: Vec<(
+        media_files::Model,
+        Option<cover_art::CoverArt>,
+        Option<String>,
+    )> = items
+        .into_iter()
+        .map(|(observed, art)| {
+            let digest = art
+                .as_ref()
+                .map(|a| blake3::hash(&a.data).to_hex().to_string());
+            (observed, art, digest)
+        })
+        .collect();
     let batch_tx = db.begin().await?;
     store.lock(&batch_tx).await?;
-    let ids: Vec<i32> = items.iter().map(|(file, _)| file.id).collect();
+    let ids: Vec<i32> = prepared.iter().map(|(file, _, _)| file.id).collect();
     let mut current_rows = HashMap::new();
     for chunk in ids.chunks(ASSIGNMENT_ID_CHUNK) {
         for row in media_files::Entity::find()
@@ -1203,7 +1217,7 @@ async fn assign_inspected_batch(
     let mut attached_artworks: collections::HashSet<Uuid> = collections::HashSet::new();
     let mut pending_authors: Vec<ObjectKey> = Vec::new();
     let mut unchanged_none_ids: Vec<i32> = Vec::new();
-    for (observed, art) in items {
+    for (observed, art, digest) in prepared {
         let (file_id, current) = match checked_inspection(&current_rows, &observed) {
             Ok(checked) => checked,
             Err(error) => {
@@ -1220,8 +1234,7 @@ async fn assign_inspected_batch(
         let mut newly_attached: Option<Uuid> = None;
         let savepoint = batch_tx.begin().await?;
         let assigned = async {
-            let new_cover_uuid = if let Some(art) = art {
-                let digest = blake3::hash(&art.data).to_hex().to_string();
+            let new_cover_uuid = if let (Some(art), Some(digest)) = (art, digest) {
                 let id = catalog_identity::artwork(&digest);
                 let size = art.data.len() as u64;
                 if !attached_artworks.contains(&id) {

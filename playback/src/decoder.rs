@@ -914,7 +914,7 @@ impl<R: Read + Seek + Send + Sync + 'static> RuneDecoder<R> {
 
                 let unwrapped = Arc::try_unwrap(shared)
                     .map(|mutex| mutex.into_inner().unwrap_or_else(PoisonError::into_inner))
-                    .unwrap_or_else(|_| panic!("Failed to unwrap shared reader"));
+                    .map_err(|_| anyhow!("Failed to unwrap shared reader"))?;
                 // The reader can seek. rodio's decoders no longer take that for granted, and
                 // without it Symphonia cannot seek back or read a container whose index is at
                 // the end.
