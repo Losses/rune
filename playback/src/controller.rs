@@ -39,20 +39,29 @@ use crate::{MediaMetadata, MediaPlayback};
 const IMAGE_DATA: &[u8] = include_bytes!("default_cover_art.png");
 
 // Use OnceCell to store the temporary file path
-static IMAGE_PATH: OnceCell<PathBuf> = OnceCell::new();
+static IMAGE_PATH: OnceCell<Option<PathBuf>> = OnceCell::new();
+
+fn write_default_cover_art_to(dir: &Path) -> std::io::Result<PathBuf> {
+    let image_path = dir.join(format!("rune_default_cover_art_{}.png", std::process::id()));
+    let mut file = File::create(&image_path)?;
+    file.write_all(IMAGE_DATA)?;
+    Ok(image_path)
+}
+
+pub fn try_get_default_cover_art_path() -> Option<&'static Path> {
+    IMAGE_PATH
+        .get_or_init(|| match write_default_cover_art_to(&env::temp_dir()) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                log::warn!("Failed to write default cover art: {err}");
+                None
+            }
+        })
+        .as_deref()
+}
 
 pub fn get_default_cover_art_path() -> &'static Path {
-    IMAGE_PATH.get_or_init(|| {
-        // Get the path to the temporary directory
-        let temp_dir = env::temp_dir();
-        let image_path = temp_dir.join("default_cover_art.png");
-
-        // Write the image data to the temporary file
-        let mut file = File::create(&image_path).expect("Failed to create file");
-        file.write_all(IMAGE_DATA).expect("Failed to write data");
-
-        image_path
-    })
+    try_get_default_cover_art_path().unwrap_or_else(|| Path::new(""))
 }
 
 pub struct MediaControlManager {
@@ -440,6 +449,17 @@ mod tests {
     #[test]
     fn other_events_do_not_seek() {
         assert_eq!(seek_target(&MediaControlEvent::Play, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn write_default_cover_art_handles_unwritable_dir_without_panicking() {
+        let missing_dir = PathBuf::from("/nonexistent-rune-cover-art-dir/sub");
+        assert!(write_default_cover_art_to(&missing_dir).is_err());
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let written = write_default_cover_art_to(temp_dir.path()).unwrap();
+        assert!(written.is_file());
+        assert_eq!(std::fs::read(&written).unwrap(), IMAGE_DATA);
     }
 
     #[cfg(target_os = "windows")]

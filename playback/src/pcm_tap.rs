@@ -127,7 +127,7 @@ impl PcmTap {
         let mut producer_guard = self.producer.lock().unwrap_or_else(PoisonError::into_inner);
 
         if producer_guard.is_none() && consumer_guard.is_none() {
-            self.generation.fetch_add(1, Ordering::Relaxed);
+            self.generation.fetch_add(1, Ordering::AcqRel);
             return;
         }
 
@@ -140,15 +140,15 @@ impl PcmTap {
         drop(old_consumer);
 
         // Increment generation to invalidate old sources
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Wrap `source` so that its samples are copied into the ring while the tap is enabled.
     pub fn wrap<S: Source>(self: &Arc<Self>, source: S) -> PcmTapSource<S> {
         let new_channels = u32::from(source.channels().get());
         let new_sample_rate = source.sample_rate().get();
-        let old_channels = self.channels.load(Ordering::Relaxed);
-        let old_sample_rate = self.sample_rate.load(Ordering::Relaxed);
+        let old_channels = self.channels.load(Ordering::Acquire);
+        let old_sample_rate = self.sample_rate.load(Ordering::Acquire);
 
         // If the format changed from a previous non-zero format, recreate the ring buffer
         // to drop all queued samples. This prevents old samples from being interpreted
@@ -162,15 +162,16 @@ impl PcmTap {
             // recreate_ring now uses blocking locks, so it always succeeds and never spins.
             self.recreate_ring();
             // Now ring is replaced and generation is incremented, publish the new format
-            self.channels.swap(new_channels, Ordering::Relaxed);
-            self.sample_rate.swap(new_sample_rate, Ordering::Relaxed);
+            self.channels.store(new_channels, Ordering::Release);
+            self.sample_rate.store(new_sample_rate, Ordering::Release);
         } else {
             // No format change, just update the format
-            self.channels.swap(new_channels, Ordering::Relaxed);
-            self.sample_rate.swap(new_sample_rate, Ordering::Relaxed);
+            self.channels.store(new_channels, Ordering::Release);
+            self.sample_rate.store(new_sample_rate, Ordering::Release);
         }
 
         let cached_channels = source.channels().get().max(1);
+        let cached_sample_rate = source.sample_rate().get();
         let remaining_in_span = source.current_span_len();
         PcmTapSource {
             inner: source,
@@ -179,9 +180,10 @@ impl PcmTap {
             len: 0,
             position: 0,
             channels: cached_channels,
+            sample_rate: cached_sample_rate,
             remaining_in_span,
             active: false,
-            source_generation: self.generation.load(Ordering::Relaxed),
+            source_generation: self.generation.load(Ordering::Acquire),
         }
     }
 
@@ -196,7 +198,7 @@ impl PcmTap {
             // If the ring was replaced (via recreate_ring which uses blocking locks), this source's
             // generation won't match and we discard the batch, preventing old-format samples
             // from reaching the new-format consumer.
-            if source_generation != self.generation.load(Ordering::Relaxed) {
+            if source_generation != self.generation.load(Ordering::Acquire) {
                 return;
             }
             let (first, second) = chunk.as_mut_slices();
@@ -222,6 +224,8 @@ pub struct PcmTapSource<S: Source> {
     position: u16,
     /// Cached channel count of the current span to avoid per-sample virtual/trait calls.
     channels: u16,
+    /// Cached sample rate of the current span.
+    sample_rate: u32,
     /// Remaining samples in the current span (`None` when the format is constant).
     remaining_in_span: Option<usize>,
     /// Staging has started at a frame boundary since the tap was enabled.
@@ -237,7 +241,8 @@ impl<S: Source> PcmTapSource<S> {
         if let Some(remaining) = &mut self.remaining_in_span {
             if *remaining == 0 {
                 let new_channels = self.inner.channels().get().max(1);
-                if new_channels != self.channels {
+                let new_sample_rate = self.inner.sample_rate().get();
+                if new_channels != self.channels || new_sample_rate != self.sample_rate {
                     if self.active && self.position == 0 {
                         self.flush();
                     } else {
@@ -245,7 +250,16 @@ impl<S: Source> PcmTapSource<S> {
                     }
                     self.active = false;
                     self.channels = new_channels;
+                    self.sample_rate = new_sample_rate;
                     self.position = 0;
+                    if self.source_generation == self.tap.generation.load(Ordering::Acquire) {
+                        self.tap
+                            .channels
+                            .store(u32::from(new_channels), Ordering::Release);
+                        self.tap
+                            .sample_rate
+                            .store(new_sample_rate, Ordering::Release);
+                    }
                 }
                 self.remaining_in_span = self.inner.current_span_len();
                 if self.position >= self.channels {
@@ -270,7 +284,7 @@ impl<S: Source> PcmTapSource<S> {
             return;
         }
         // Only flush if we're still on the current generation
-        if self.source_generation == self.tap.generation.load(Ordering::Relaxed) {
+        if self.source_generation == self.tap.generation.load(Ordering::Acquire) {
             self.tap
                 .push(&self.staged[..self.len], self.source_generation);
         }
@@ -341,7 +355,20 @@ impl<S: Source> Source for PcmTapSource<S> {
             // capture until the next complete frame starts at channel 0.
             self.len = 0;
             self.active = false;
-            self.channels = self.inner.channels().get().max(1);
+            let new_channels = self.inner.channels().get().max(1);
+            let new_sample_rate = self.inner.sample_rate().get();
+            if (new_channels != self.channels || new_sample_rate != self.sample_rate)
+                && self.source_generation == self.tap.generation.load(Ordering::Acquire)
+            {
+                self.tap
+                    .channels
+                    .store(u32::from(new_channels), Ordering::Release);
+                self.tap
+                    .sample_rate
+                    .store(new_sample_rate, Ordering::Release);
+            }
+            self.channels = new_channels;
+            self.sample_rate = new_sample_rate;
             self.remaining_in_span = self.inner.current_span_len();
         }
         result
@@ -1052,5 +1079,73 @@ mod tests {
                 .chunks_exact(4)
                 .all(|frame| frame == [0.25, 0.5, 0.75, 1.0])
         );
+        assert_eq!(tap.channels().load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn mid_stream_channel_and_sample_rate_changes_propagate_to_tap_atomics() {
+        struct FormatChangingSource {
+            spans: Vec<(u16, u32, Vec<f32>)>,
+            span_idx: usize,
+            sample_idx: usize,
+        }
+
+        impl Iterator for FormatChangingSource {
+            type Item = f32;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                while self.span_idx < self.spans.len() {
+                    let span = &self.spans[self.span_idx].2;
+                    if self.sample_idx < span.len() {
+                        let sample = span[self.sample_idx];
+                        self.sample_idx += 1;
+                        return Some(sample);
+                    }
+                    self.span_idx += 1;
+                    self.sample_idx = 0;
+                }
+                None
+            }
+        }
+
+        impl Source for FormatChangingSource {
+            fn current_span_len(&self) -> Option<usize> {
+                self.spans
+                    .get(self.span_idx)
+                    .map(|(_, _, s)| s.len().saturating_sub(self.sample_idx))
+            }
+
+            fn channels(&self) -> ChannelCount {
+                let ch = self.spans.get(self.span_idx).map_or(1, |(c, _, _)| *c);
+                NonZero::new(ch).unwrap()
+            }
+
+            fn sample_rate(&self) -> SampleRate {
+                let sr = self.spans.get(self.span_idx).map_or(48_000, |(_, r, _)| *r);
+                NonZero::new(sr).unwrap()
+            }
+
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let _consumer = tap.take_consumer().unwrap();
+
+        let src = FormatChangingSource {
+            spans: vec![(2, 44_100, vec![0.1; 8]), (4, 96_000, vec![0.2; 16])],
+            span_idx: 0,
+            sample_idx: 0,
+        };
+        let mut wrapped = tap.wrap(src);
+        assert_eq!(tap.channels().load(Ordering::Acquire), 2);
+        assert_eq!(tap.sample_rate().load(Ordering::Acquire), 44_100);
+
+        let played = wrapped.by_ref().count();
+        assert_eq!(played, 24);
+        assert_eq!(tap.channels().load(Ordering::Acquire), 4);
+        assert_eq!(tap.sample_rate().load(Ordering::Acquire), 96_000);
     }
 }

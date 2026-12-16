@@ -216,6 +216,27 @@ pub enum PlaybackEvent {
     TrackEnded(TrackEndedEvent),
 }
 
+/// Returns whether `incoming` is a progress-only `Status` update that can safely replace
+/// `existing` at the tail of an unbounded `PlaybackEvent` queue without losing state transitions,
+/// playlist updates, or `Played`/`TrackEnded` completions.
+fn can_coalesce_playback_event(existing: &PlaybackEvent, incoming: &PlaybackEvent) -> bool {
+    let (PlaybackEvent::Status(prev), PlaybackEvent::Status(next)) = (existing, incoming) else {
+        return false;
+    };
+    prev.item == next.item
+        && prev.index == next.index
+        && prev.state == next.state
+        && prev.playback_mode == next.playback_mode
+        && prev.ready == next.ready
+        && prev.volume.to_bits() == next.volume.to_bits()
+        && prev.hosted_by == next.hosted_by
+        && prev.host_shows_in_media_controls == next.host_shows_in_media_controls
+        && prev.host_buffering == next.host_buffering
+        && Arc::ptr_eq(&prev.playlist, &next.playlist)
+        && Arc::ptr_eq(&prev.unavailable, &next.unavailable)
+        && Arc::ptr_eq(&prev.unavailable_reasons, &next.unavailable_reasons)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PlayerCommandError {
     #[error("player thread is no longer available")]
@@ -722,13 +743,30 @@ pub trait Playable: Send {
         let played = self.subscribe_played_through();
         let status_events = sender.clone();
         tokio::spawn(async move {
-            while let Ok(value) = status.recv().await {
-                status_events.send(PlaybackEvent::Status(value));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = status_events.closed() => break,
+                    event = status.recv() => match event {
+                        Ok(value) => status_events.send_or_replace_last(
+                            PlaybackEvent::Status(value),
+                            can_coalesce_playback_event,
+                        ),
+                        Err(_) => break,
+                    },
+                }
             }
         });
         tokio::spawn(async move {
-            while let Ok(value) = played.recv().await {
-                sender.send(PlaybackEvent::Played(value));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sender.closed() => break,
+                    event = played.recv() => match event {
+                        Ok(value) => sender.send(PlaybackEvent::Played(value)),
+                        Err(_) => break,
+                    },
+                }
             }
         });
         receiver
@@ -1190,11 +1228,17 @@ impl Player {
                         if let Some(snapshot) = snapshot {
                             if send_status && send_event {
                                 status_sender_clone.send(snapshot.clone());
-                                playback_events_sender_clone.send(PlaybackEvent::Status(snapshot));
+                                playback_events_sender_clone.send_or_replace_last(
+                                    PlaybackEvent::Status(snapshot),
+                                    can_coalesce_playback_event,
+                                );
                             } else if send_status {
                                 status_sender_clone.send(snapshot);
                             } else {
-                                playback_events_sender_clone.send(PlaybackEvent::Status(snapshot));
+                                playback_events_sender_clone.send_or_replace_last(
+                                    PlaybackEvent::Status(snapshot),
+                                    can_coalesce_playback_event,
+                                );
                             }
                         }
                     }
@@ -1865,5 +1909,196 @@ mod unavailable_reason_tests {
             !parent.is_cancelled(),
             "dropping Player must not cancel the caller's parent token"
         );
+    }
+
+    #[tokio::test]
+    async fn subscribe_playback_events_cleans_up_forwarding_tasks_on_drop() {
+        use super::{
+            ClearHandoffBlocksResult, HandoffBlockId, HandoffLoadResult, InterruptedItem, Playable,
+            PlaybackEvent, PlaybackMode, PlaybackSource, PlaybackState, PlayedThrough,
+            PlayerCommandError, PlayerStatus, PlayingItem, PlaylistStatus, QueueEntry,
+            TakeBackBlockResult,
+        };
+        use crate::internal::{InternalLog, PlayerCommand};
+        use crate::pcm_tap::PcmTap;
+        use crate::strategies::AddMode;
+        use futures::future::BoxFuture;
+        use simple_channel::{SimpleChannel, SimpleReceiver, SimpleSender};
+        use std::collections::HashMap;
+        use std::future;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        struct StubPlayable {
+            status_tx: SimpleSender<PlayerStatus>,
+            played_tx: SimpleSender<PlayedThrough>,
+            pcm_tap: Arc<PcmTap>,
+        }
+
+        impl Playable for StubPlayable {
+            fn command_with_completion(
+                &mut self,
+                _command: PlayerCommand,
+            ) -> BoxFuture<'static, std::result::Result<(), PlayerCommandError>> {
+                Box::pin(future::ready(Ok(())))
+            }
+            fn command_completion(
+                &mut self,
+            ) -> BoxFuture<'static, anyhow::Result<PlayerStatus, PlayerCommandError>> {
+                Box::pin(future::ready(Ok(self.get_status())))
+            }
+            fn load(&self, _index: usize) {}
+            fn play(&self) {}
+            fn pause(&self) {}
+            fn stop(&self) {}
+            fn next(&self) {}
+            fn previous(&self) {}
+            fn switch(&self, _index: usize) {}
+            fn seek(&self, _position_seconds: f64) {}
+            fn add_to_playlist(&self, _tracks: Vec<(PlayingItem, PathBuf)>, _mode: AddMode) {}
+            fn handoff_load(
+                &self,
+                _tracks: Vec<(PlayingItem, PlaybackSource)>,
+                _block: HandoffBlockId,
+                _start_index: Option<usize>,
+                _position: Duration,
+                _play: bool,
+                _playback_mode: Option<PlaybackMode>,
+            ) -> oneshot::Receiver<HandoffLoadResult> {
+                oneshot::channel().1
+            }
+            fn take_back_block(
+                &self,
+                _block: HandoffBlockId,
+                _interrupted: InterruptedItem,
+                _resume: bool,
+            ) -> oneshot::Receiver<Option<TakeBackBlockResult>> {
+                oneshot::channel().1
+            }
+            fn clear_handoff_blocks(&self) -> oneshot::Receiver<ClearHandoffBlocksResult> {
+                oneshot::channel().1
+            }
+            fn pause_reporting(&self) -> oneshot::Receiver<super::PausedPlayback> {
+                oneshot::channel().1
+            }
+            fn restore_tagged(
+                &self,
+                _entries: Vec<QueueEntry>,
+                _index: Option<usize>,
+                _position: Duration,
+                _mode: PlaybackMode,
+                _revision: u64,
+            ) {
+            }
+            fn remove_from_playlist(&self, _index: usize) {}
+            fn clear_playlist(&self) {}
+            fn move_playlist_item(&self, _old_index: usize, _new_index: usize) {}
+            fn set_playback_mode(&mut self, _mode: PlaybackMode) {}
+            fn set_volume(&mut self, _volume: f32) {}
+            fn set_realtime_fft_enabled(&mut self, _enabled: bool) {}
+            fn pcm_tap(&self) -> Arc<PcmTap> {
+                Arc::clone(&self.pcm_tap)
+            }
+            fn set_adaptive_switching_enabled(&mut self, _enabled: bool) {}
+            fn set_mix_with_others(&mut self, _enabled: bool) {}
+            fn terminate(&self) {}
+            fn get_status(&self) -> PlayerStatus {
+                PlayerStatus {
+                    item: None,
+                    index: None,
+                    path: None,
+                    position: Duration::ZERO,
+                    state: PlaybackState::Stopped,
+                    playlist: Arc::from([]),
+                    unavailable: Arc::from([]),
+                    unavailable_reasons: Arc::new(HashMap::new()),
+                    playback_mode: PlaybackMode::Sequential,
+                    ready: false,
+                    volume: 1.0,
+                    hosted_by: None,
+                    host_shows_in_media_controls: false,
+                    host_buffering: false,
+                }
+            }
+            fn status_after_pending(&self) -> BoxFuture<'static, PlayerStatus> {
+                Box::pin(future::ready(self.get_status()))
+            }
+            fn get_playlist(&self) -> Vec<PlayingItem> {
+                Vec::new()
+            }
+            fn subscribe_status(&self) -> SimpleReceiver<PlayerStatus> {
+                self.status_tx.subscribe()
+            }
+            fn subscribe_played_through(&self) -> SimpleReceiver<PlayedThrough> {
+                self.played_tx.subscribe()
+            }
+            fn subscribe_playlist(&self) -> SimpleReceiver<PlaylistStatus> {
+                SimpleChannel::channel(1).1
+            }
+            fn subscribe_realtime_fft(&self) -> SimpleReceiver<Vec<f32>> {
+                SimpleChannel::channel(1).1
+            }
+            fn subscribe_crash(&self) -> SimpleReceiver<String> {
+                SimpleChannel::channel(1).1
+            }
+            fn subscribe_log(&self) -> SimpleReceiver<InternalLog> {
+                SimpleChannel::channel(1).1
+            }
+        }
+
+        let (status_tx, _) = SimpleChannel::channel(16);
+        let (played_tx, _) = SimpleChannel::unbounded();
+        let stub = StubPlayable {
+            status_tx: status_tx.clone(),
+            played_tx: played_tx.clone(),
+            pcm_tap: PcmTap::new(),
+        };
+
+        let events_rx = stub.subscribe_playback_events();
+        assert!(status_tx.has_receivers());
+        assert!(played_tx.has_receivers());
+
+        // Dropping the returned receiver must promptly terminate both forwarding tasks without
+        // waiting for any further status or played_through messages.
+        drop(events_rx);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while status_tx.has_receivers() || played_tx.has_receivers() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("forwarding tasks leaked after playback_events receiver was dropped");
+
+        // Also verify progress coalescing preserves PlayedThrough events.
+        let (tx, rx) = SimpleChannel::unbounded();
+        let mut s1 = stub.get_status();
+        s1.state = PlaybackState::Playing;
+        s1.position = Duration::from_millis(100);
+        let mut s2 = s1.clone();
+        s2.position = Duration::from_millis(200);
+        tx.send_or_replace_last(
+            PlaybackEvent::Status(s1),
+            super::can_coalesce_playback_event,
+        );
+        tx.send_or_replace_last(
+            PlaybackEvent::Status(s2),
+            super::can_coalesce_playback_event,
+        );
+        tx.send(PlaybackEvent::Played(PlayedThrough {
+            item: PlayingItem::Unknown,
+            listened: Duration::from_secs(5),
+            started_at: None,
+        }));
+
+        match rx.recv().await.unwrap() {
+            PlaybackEvent::Status(st) => assert_eq!(st.position, Duration::from_millis(200)),
+            other => panic!("expected coalesced Status, got {other:?}"),
+        }
+        match rx.recv().await.unwrap() {
+            PlaybackEvent::Played(p) => assert_eq!(p.listened, Duration::from_secs(5)),
+            other => panic!("expected Played event, got {other:?}"),
+        }
     }
 }

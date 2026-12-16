@@ -15,9 +15,10 @@
 
 use std::{
     f32::consts::PI,
+    mem::MaybeUninit,
     sync::{
         Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering, fence},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -82,11 +83,20 @@ fn sanitize_sample(sample: f32) -> f32 {
 /// Fixed-size interleaved PCM batch carrying its own format metadata and epoch tag so the worker
 /// never interprets samples under a mismatched format or emits pre-reset/pre-seek/old-track PCM.
 struct PcmChunk {
-    samples: [f32; CHUNK_SAMPLES],
+    samples: [MaybeUninit<f32>; CHUNK_SAMPLES],
     len: u16,
     channels: u16,
     sample_rate: u32,
     epoch: u64,
+}
+
+impl PcmChunk {
+    #[inline]
+    fn initialized_samples(&self) -> &[f32] {
+        let len = usize::from(self.len).min(CHUNK_SAMPLES);
+        // SAFETY: `FftTapSource::flush` initializes `self.samples[..len]` before committing.
+        unsafe { std::slice::from_raw_parts(self.samples.as_ptr() as *const f32, len) }
+    }
 }
 
 struct FftTap {
@@ -138,11 +148,14 @@ impl FftTap {
     }
 
     fn wake_if_idle(&self) {
-        if self.worker_idle.load(Ordering::Acquire) {
-            self.pending_wake.store(true, Ordering::Release);
+        // Pair with the worker's SeqCst fence after storing `worker_idle = true` so a ring push
+        // on the audio thread cannot be reordered after the `worker_idle` load.
+        fence(Ordering::SeqCst);
+        if self.worker_idle.load(Ordering::SeqCst) {
+            self.pending_wake.store(true, Ordering::SeqCst);
             let (lock, cvar) = &*self.control;
             if let Ok(guard) = lock.try_lock() {
-                self.worker_idle.store(false, Ordering::Release);
+                self.worker_idle.store(false, Ordering::SeqCst);
                 drop(guard);
             }
             cvar.notify_one();
@@ -279,13 +292,14 @@ impl<S: Source> FftTapSource<S> {
                 &mut second[0]
             };
             let ptr = slot.as_mut_ptr();
-            // SAFETY: every field of `PcmChunk` (including the entire `samples` array) is
-            // initialized in place before committing the slot to the ring buffer.
+            // SAFETY: `samples` is `[MaybeUninit<f32>; CHUNK_SAMPLES]`, so only the first
+            // `whole_len` elements need initialization before committing; the remaining fields are
+            // initialized in place.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.staged.as_ptr(),
                     std::ptr::addr_of_mut!((*ptr).samples) as *mut f32,
-                    CHUNK_SAMPLES,
+                    whole_len,
                 );
                 std::ptr::addr_of_mut!((*ptr).len).write(whole_len as u16);
                 std::ptr::addr_of_mut!((*ptr).channels).write(self.staged_channels);
@@ -852,9 +866,8 @@ fn run_worker(
                 if chunk.sample_rate > 0 {
                     analyzer.set_sample_rate(chunk.sample_rate);
                 }
-                let len = usize::from(chunk.len).min(CHUNK_SAMPLES);
                 let channels = usize::from(chunk.channels).max(1);
-                if analyzer.push_interleaved(&chunk.samples[..len], channels) > 0 {
+                if analyzer.push_interleaved(chunk.initialized_samples(), channels) > 0 {
                     ingested = true;
                 }
             }
@@ -878,19 +891,22 @@ fn run_worker(
                     .wait_timeout(state, FFT_TICK_INTERVAL)
                     .unwrap_or_else(PoisonError::into_inner);
             } else {
-                tap.pending_wake.store(false, Ordering::Release);
-                tap.worker_idle.store(true, Ordering::Release);
+                tap.pending_wake.store(false, Ordering::SeqCst);
+                tap.worker_idle.store(true, Ordering::SeqCst);
+                // Pair with `wake_if_idle`'s SeqCst fence so `worker_idle = true` is globally
+                // visible before checking the ring and `pending_wake`.
+                fence(Ordering::SeqCst);
                 let has_pending_chunks = consumer.as_ref().is_some_and(|c| !c.is_empty());
-                if has_pending_chunks || tap.pending_wake.load(Ordering::Acquire) {
-                    tap.worker_idle.store(false, Ordering::Relaxed);
+                if has_pending_chunks || tap.pending_wake.load(Ordering::SeqCst) {
+                    tap.worker_idle.store(false, Ordering::SeqCst);
                 } else if !state.playback_active {
                     drop(cvar.wait(state).unwrap_or_else(PoisonError::into_inner));
-                    tap.worker_idle.store(false, Ordering::Relaxed);
+                    tap.worker_idle.store(false, Ordering::SeqCst);
                 } else {
                     let _ = cvar
                         .wait_timeout(state, FFT_IDLE_WAIT)
                         .unwrap_or_else(PoisonError::into_inner);
-                    tap.worker_idle.store(false, Ordering::Relaxed);
+                    tap.worker_idle.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -1411,7 +1427,7 @@ mod tests {
         while let Ok(chunk) = consumer.pop() {
             assert_eq!(chunk.channels, 3);
             assert_eq!(chunk.sample_rate, 48_000);
-            captured.extend_from_slice(&chunk.samples[..usize::from(chunk.len)]);
+            captured.extend_from_slice(chunk.initialized_samples());
         }
         assert_eq!(captured.len(), 900 - 3);
         assert!(

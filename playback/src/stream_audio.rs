@@ -14,7 +14,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
@@ -50,6 +50,11 @@ enum Content {
         completion: Completion,
         /// Why the stream's audio became unavailable, as playback records it.
         failed: Arc<Mutex<Option<UnavailableReason>>>,
+        /// Latched once revocation is observed so reads fail immediately without locking `failed`.
+        revoked: AtomicBool,
+        /// Latched once no external handle to `failed` remains and no revocation was recorded, so
+        /// normal reads skip acquiring `failed` altogether.
+        sole_owner_clean: AtomicBool,
     },
     /// A track the player buffered whole, the same bytes it plays. Playback keeps playing them
     /// after access is revoked, and so may a reader.
@@ -90,6 +95,8 @@ impl StreamAudio {
                 file,
                 completion,
                 failed,
+                revoked: AtomicBool::new(false),
+                sole_owner_clean: AtomicBool::new(false),
             },
         )
     }
@@ -243,9 +250,22 @@ impl WholeFile {
         }
     }
 
-    fn parts(&self) -> (&File, &Mutex<Option<UnavailableReason>>) {
+    fn parts(
+        &self,
+    ) -> (
+        &File,
+        &Arc<Mutex<Option<UnavailableReason>>>,
+        &AtomicBool,
+        &AtomicBool,
+    ) {
         match &self.audio.content {
-            Content::Download { file, failed, .. } => (file, failed),
+            Content::Download {
+                file,
+                failed,
+                revoked,
+                sole_owner_clean,
+                ..
+            } => (file, failed, revoked, sole_owner_clean),
             Content::Buffered(_) => unreachable!("a whole file reads a download"),
         }
     }
@@ -262,12 +282,29 @@ impl WholeFile {
 impl Read for WholeFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Access taken away during a read stops it, as it stops playback's reads.
-        let (file, failed) = self.parts();
-        if revoked(failed) {
+        // Fast-path via atomics avoids acquiring the mutex once revocation is latched or once no
+        // external writer holds `failed`.
+        let (file, failed, revoked_flag, sole_owner_clean) = self.parts();
+        if revoked_flag.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "access to the track was revoked",
             ));
+        }
+        if !sole_owner_clean.load(Ordering::Acquire) {
+            // Check sole ownership BEFORE reading `failed` so a concurrent writer cannot set a
+            // failure and drop its Arc between the read and the count check.
+            let sole_owner = Arc::strong_count(failed) == 1;
+            if revoked(failed) {
+                revoked_flag.store(true, Ordering::Release);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "access to the track was revoked",
+                ));
+            }
+            if sole_owner {
+                sole_owner_clean.store(true, Ordering::Release);
+            }
         }
         let left = self.length()?.saturating_sub(self.position);
         let wanted = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -455,6 +492,60 @@ mod revocation_tests {
             let mut next = [0u8; 8];
             let err = reader.read(&mut next).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{reason:?}");
+
+            // Once revocation is latched in the AtomicBool fast-path, subsequent reads must fail
+            // without touching the `failed` mutex (verified by holding the mutex lock here).
+            let _held = failed.lock().unwrap();
+            let err_fast = reader.read(&mut next).unwrap_err();
+            assert_eq!(
+                err_fast.kind(),
+                io::ErrorKind::PermissionDenied,
+                "{reason:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn whole_file_latches_sole_owner_clean_fast_path_when_no_writer_remains() {
+        let payload = Bytes::from(vec![0x3Cu8; 64]);
+        let (storage, provider) = AudioStorage::new();
+        let _stream = StreamDownload::from_stream(
+            StaticStream(Some(payload.clone())),
+            provider,
+            Settings::default().prefetch_bytes(0),
+        )
+        .await
+        .unwrap();
+        let failed = Arc::new(Mutex::new(None));
+        let audio = storage
+            .audio(&_stream, failed, Some("mp3".into()))
+            .expect("stream file has another handle");
+
+        let Whole::Ready(mut reader) = audio.downgrade().wait().await else {
+            panic!("download should be ready");
+        };
+
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf).unwrap(), 16);
+        assert_eq!(&buf, &payload[..16]);
+
+        let Content::Download {
+            ref sole_owner_clean,
+            ref failed,
+            ..
+        } = audio.0.content
+        else {
+            panic!("expected download content");
+        };
+        assert!(
+            sole_owner_clean.load(Ordering::Acquire),
+            "sole_owner_clean should latch true when no external writer holds failed"
+        );
+
+        // Even while the mutex is held, normal reads succeed on the AtomicBool fast-path.
+        let _held = failed.lock().unwrap();
+        let mut next = [0u8; 16];
+        assert_eq!(reader.read(&mut next).unwrap(), 16);
+        assert_eq!(&next, &payload[16..32]);
     }
 }

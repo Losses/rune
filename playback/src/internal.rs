@@ -1724,6 +1724,7 @@ impl PlayerInternal {
                                 });
                             let current_position = self.resolved_current_position();
                             self.playlist.retain(|item| item.block != Some(block));
+                            self.stamp_queue_revision(queue_tag);
                             for entry in &block_items {
                                 self.clear_unavailable(Some(entry.item.clone()))?;
                             }
@@ -1814,8 +1815,7 @@ impl PlayerInternal {
                             });
                         },
                         PlayerCommand::RemoveFromPlaylist { index, .. } => {
-                            self.remove_from_playlist(index)?;
-                            playlist_mutated = true;
+                            playlist_mutated = self.remove_from_playlist_tagged(index, queue_tag)?;
                         },
                         PlayerCommand::ClearPlaylist { .. } => {
                             playlist_mutated = !self.playlist.is_empty();
@@ -1982,16 +1982,12 @@ impl PlayerInternal {
         restore_position: Option<Duration>,
         continuing: bool,
     ) -> Result<()> {
-        if index.is_some() {
-            if !continuing {
-                self.flush_abandoned_listen();
-            }
-            // A load starts a new listen unless its caller reopens the output for the current
-            // track and marks the load as a continuation.
-            self.listen_continues = continuing;
-        }
         if self.state == InternalPlaybackState::Loading {
             if let Some(index) = index {
+                if !continuing {
+                    self.flush_abandoned_listen();
+                }
+                self.listen_continues = continuing;
                 debug!("Load {index} queued while another track is loading; newest request wins");
                 self.complete_load_completions(Err(PlayerCommandError::Superseded));
                 if let Some(previous) = self.pending_load.take() {
@@ -2014,8 +2010,6 @@ impl PlayerInternal {
         }
 
         if let Some(index) = index {
-            self.state = InternalPlaybackState::Loading;
-
             let mapped_index = if mapped {
                 self.get_mapped_track_index(index)
             } else {
@@ -2024,11 +2018,18 @@ impl PlayerInternal {
 
             if mapped_index >= self.playlist.len() {
                 warn!("Index {mapped_index} exceed the boundary");
-                self.state = InternalPlaybackState::Stopped;
                 self.complete_current(Err(PlayerCommandError::CannotApply));
                 self.complete_load_completions(Err(PlayerCommandError::CannotApply));
                 return Ok(());
             }
+
+            if !continuing {
+                self.flush_abandoned_listen();
+            }
+            // A load starts a new listen unless its caller reopens the output for the current
+            // track and marks the load as a continuation.
+            self.listen_continues = continuing;
+            self.state = InternalPlaybackState::Loading;
 
             self.cut_host_run();
             self.load_generation = self.load_generation.wrapping_add(1);
@@ -2986,7 +2987,15 @@ impl PlayerInternal {
                     let need_adaptive = position > Duration::from_secs(3);
 
                     if self.adaptive_switching && need_adaptive {
-                        self.load(Some(index), true, true)?;
+                        let restarted = (self.sink.is_some() || self.hosted.is_some())
+                            && !matches!(self.seek(0.0)?, SeekOutcome::CannotApply);
+                        if restarted {
+                            if self.state != InternalPlaybackState::Playing {
+                                self.play()?;
+                            }
+                        } else {
+                            self.load(Some(index), true, true)?;
+                        }
                     } else {
                         return self.do_switch_back(index);
                     }
@@ -3231,13 +3240,29 @@ impl PlayerInternal {
             .flatten()
     }
 
-    fn remove_from_playlist(&mut self, index: usize) -> Result<()> {
+    fn stamp_queue_revision(&mut self, queue_tag: Option<u64>) {
+        if let Some(revision) = queue_tag {
+            self.queue_revision = revision;
+        }
+    }
+
+    #[cfg(test)]
+    fn remove_from_playlist(&mut self, index: usize) -> Result<bool> {
+        self.remove_from_playlist_tagged(index, None)
+    }
+
+    fn remove_from_playlist_tagged(
+        &mut self,
+        index: usize,
+        queue_tag: Option<u64>,
+    ) -> Result<bool> {
         if index < self.playlist.len() {
             debug!("Removing from playlist at index: {}", { index });
             // Shuffle redraws its map after an edit. Keep the queue position of
             // the surviving occurrence before the old map is replaced.
             let current_position = self.resolved_current_position();
             let removed = self.playlist.remove(index);
+            self.stamp_queue_revision(queue_tag);
             if let Some(block) = removed.block
                 && self.interrupted_occurrences.contains_key(&block)
                 && !self.playlist.iter().any(|entry| entry.block == Some(block))
@@ -3258,14 +3283,12 @@ impl PlayerInternal {
                 self.adjust_positions_after_splice(current_position, index..index + 1, 0);
             }
             self.schedule_playlist_update();
+            Ok(true)
         } else {
-            bail!(
-                "Remove command received but index {} is out of bounds",
-                index
-            );
+            warn!("Remove command received but index {index} is out of bounds");
+            self.complete_current(Err(PlayerCommandError::CannotApply));
+            Ok(false)
         }
-
-        Ok(())
     }
 
     fn adjust_positions_after_splice(
@@ -3733,6 +3756,11 @@ impl PlayerInternal {
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<()> {
+        if !volume.is_finite() {
+            warn!("Ignoring non-finite volume: {volume}");
+            return Ok(());
+        }
+        let volume = volume.max(0.0);
         self.volume = volume;
         if let Some(sink) = &self.sink {
             sink.set_volume(volume);
@@ -4466,7 +4494,7 @@ impl PlayerInternal {
             return Ok(false);
         }
         let skip = HostAction::Skip {
-            index: hosted.index + 1,
+            index: host_index(hosted.index, 1),
             offset_ms: 0,
         };
         self.flush_abandoned_listen();
@@ -10830,6 +10858,271 @@ mod playback_state_tests {
                 .await
             })
             .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_from_playlist_out_of_bounds_returns_cannot_apply_without_crashing() -> Result<()>
+    {
+        let file_uuids = [Uuid::new_v4()];
+        let (mut internal, commands_sender, _events, wav_path) = long_track_engine(&file_uuids);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let first = library_item(library_id, file_uuids[0]);
+                    commands_sender.send(PlayerCommand::AddToPlaylist {
+                        tracks: vec![(first.clone(), PlaybackSource::LibraryStream)],
+                        mode: AddMode::AppendToEnd,
+                        revision: Some(1),
+                    })?;
+
+                    let (resp_tx, resp_rx) = oneshot::channel();
+                    commands_sender.send(PlayerCommand::WithCompletion {
+                        command: Box::new(PlayerCommand::RemoveFromPlaylist {
+                            index: 99,
+                            revision: Some(2),
+                        }),
+                        response: resp_tx,
+                    })?;
+                    let res = tokio_time::timeout(TEST_DEADLINE, resp_rx).await??;
+                    assert_eq!(res, Err(PlayerCommandError::CannotApply));
+
+                    // Run loop must remain alive and accept subsequent commands.
+                    let (ok_tx, ok_rx) = oneshot::channel();
+                    commands_sender.send(PlayerCommand::WithCompletion {
+                        command: Box::new(PlayerCommand::SetVolume(0.5)),
+                        response: ok_tx,
+                    })?;
+                    assert_eq!(tokio_time::timeout(TEST_DEADLINE, ok_rx).await??, Ok(()));
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn load_at_inner_out_of_bounds_preserves_playing_state() -> Result<()> {
+        let file_uuids = [Uuid::new_v4()];
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let first = library_item(library_id, file_uuids[0]);
+                    commands_sender.send(PlayerCommand::AddToPlaylist {
+                        tracks: vec![(first.clone(), PlaybackSource::LibraryStream)],
+                        mode: AddMode::AppendToEnd,
+                        revision: None,
+                    })?;
+                    commands_sender.send(PlayerCommand::LoadAtPosition {
+                        index: 0,
+                        position: Duration::ZERO,
+                        play: true,
+                    })?;
+                    expect_playing(&mut events, &first).await?;
+
+                    // Request an out-of-bounds load while actively playing.
+                    let (resp_tx, resp_rx) = oneshot::channel();
+                    commands_sender.send(PlayerCommand::WithCompletion {
+                        command: Box::new(PlayerCommand::LoadAtPosition {
+                            index: 42,
+                            position: Duration::ZERO,
+                            play: true,
+                        }),
+                        response: resp_tx,
+                    })?;
+                    assert_eq!(
+                        tokio_time::timeout(TEST_DEADLINE, resp_rx).await??,
+                        Err(PlayerCommandError::CannotApply)
+                    );
+
+                    // Playback must still be progressing rather than corrupted to Stopped.
+                    progress_at_or_after(&mut events, Duration::from_millis(150)).await?;
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_from_playlist_updates_queue_revision_before_flushing_playlist() -> Result<()> {
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (event_sender, mut events) = mpsc::unbounded_channel();
+        let mut internal = PlayerInternal::new(
+            commands,
+            event_sender,
+            CancellationToken::new(),
+            commands_sender.clone(),
+            Arc::new(FsIo::new_noop()),
+            PcmTap::new(),
+            Arc::new(RwLock::new(None)),
+            Arc::new(crate::output_stream::DeviceOutputs),
+        );
+
+        let a = PlayingItem::IndependentFile("a.flac".into());
+        let b = PlayingItem::IndependentFile("b.flac".into());
+        internal.add_to_playlist(
+            vec![
+                (a.clone(), PlaybackSource::Local(PathBuf::from("a.flac"))),
+                (b.clone(), PlaybackSource::Local(PathBuf::from("b.flac"))),
+            ],
+            AddMode::AppendToEnd,
+        );
+        internal.queue_revision = 5;
+        // Mark `a` unavailable while a debounced playlist update is pending so `remove_from_playlist_tagged`
+        // triggers `clear_unavailable` -> `flush_playlist_update` -> `send_playlist_updated`.
+        internal.mark_unavailable(&a, UnavailableReason::Unreadable, None);
+        assert!(internal.debounce_timer.is_some());
+
+        let mutated = internal.remove_from_playlist_tagged(0, Some(6))?;
+        assert!(mutated);
+
+        let mut flushed = None;
+        while let Ok(ev) = events.try_recv() {
+            if let PlayerEvent::PlaylistUpdated(items, rev) = ev {
+                flushed = Some((items, rev));
+                break;
+            }
+        }
+        let (items, rev) = flushed.expect("expected flushed PlaylistUpdated event");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item, b);
+        assert_eq!(
+            rev, 6,
+            "flushed PlaylistUpdated must carry the new queue_revision"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adaptive_previous_seeks_to_zero_without_reloading_active_sink() -> Result<()> {
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (event_sender, mut events) = mpsc::unbounded_channel();
+        let mut internal = PlayerInternal::new(
+            commands,
+            event_sender,
+            CancellationToken::new(),
+            commands_sender,
+            Arc::new(FsIo::new_noop()),
+            PcmTap::new(),
+            Arc::new(RwLock::new(None)),
+            Arc::new(crate::output_stream::DeviceOutputs),
+        );
+
+        let item = PlayingItem::IndependentFile("track.wav".into());
+        internal.add_to_playlist(
+            vec![(
+                item.clone(),
+                PlaybackSource::Local(PathBuf::from("track.wav")),
+            )],
+            AddMode::AppendToEnd,
+        );
+        let (sink, mut queue) = rodio::Player::new();
+        let samples = vec![0.25_f32; 48_000 * 10]; // 10 seconds mono 48 kHz
+        let buf = rodio::buffer::SamplesBuffer::new(
+            std::num::NonZero::new(1).unwrap(),
+            std::num::NonZero::new(48_000).unwrap(),
+            samples,
+        );
+        sink.append(buf);
+        // Advance sink to 4 seconds (> 3 s adaptive switching threshold).
+        for _ in 0..(48_000 * 4) {
+            queue.next();
+        }
+        assert!(sink.get_pos() > Duration::from_secs(3));
+
+        // Pump the mixer queue on a background thread so `sink.try_seek` completes immediately.
+        let stop_pump = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pump_flag = Arc::clone(&stop_pump);
+        let pump = std::thread::spawn(move || {
+            while !pump_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if queue.next().is_none() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        internal.sink = Some(sink);
+        internal.state = InternalPlaybackState::Playing;
+        internal.current_track_index = Some(0);
+        internal.current_item = Some(item);
+        internal.current_track_path = Some(PathBuf::from("track.wav"));
+        internal.adaptive_switching = true;
+        let gen_before = internal.load_generation;
+
+        internal.previous()?;
+        stop_pump.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = pump.join();
+
+        // Must have sought in-place without triggering a track reload.
+        assert_eq!(internal.load_generation, gen_before);
+        assert_eq!(internal.state, InternalPlaybackState::Playing);
+        assert!(
+            internal.sink.as_ref().unwrap().get_pos() < Duration::from_secs(1),
+            "expected sink position near 0s after adaptive previous"
+        );
+        let mut saw_playing_at_zero = false;
+        while let Ok(ev) = events.try_recv() {
+            if let PlayerEvent::Playing { position, .. } = ev
+                && position < Duration::from_secs(1)
+            {
+                saw_playing_at_zero = true;
+            }
+        }
+        assert!(saw_playing_at_zero);
+        Ok(())
+    }
+
+    #[test]
+    fn set_volume_ignores_non_finite_and_clamps_negative() -> Result<()> {
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (event_sender, mut events) = mpsc::unbounded_channel();
+        let mut internal = PlayerInternal::new(
+            commands,
+            event_sender,
+            CancellationToken::new(),
+            commands_sender,
+            Arc::new(FsIo::new_noop()),
+            PcmTap::new(),
+            Arc::new(RwLock::new(None)),
+            Arc::new(crate::output_stream::DeviceOutputs),
+        );
+
+        internal.set_volume(0.75)?;
+        assert_eq!(internal.volume, 0.75);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(PlayerEvent::VolumeUpdate(v)) if (v - 0.75).abs() < f32::EPSILON
+        ));
+
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            internal.set_volume(invalid)?;
+            assert_eq!(internal.volume, 0.75);
+            assert!(events.try_recv().is_err());
+        }
+
+        internal.set_volume(-0.5)?;
+        assert_eq!(internal.volume, 0.0);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(PlayerEvent::VolumeUpdate(v)) if v == 0.0
+        ));
         Ok(())
     }
 

@@ -514,6 +514,11 @@ impl SfxPlayerInternal {
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<()> {
+        if !volume.is_finite() {
+            log::warn!("Ignoring non-finite SFX volume: {volume}");
+            return Ok(());
+        }
+        let volume = volume.max(0.0);
         self.volume = volume;
         if let Some(sink) = &self.sink {
             sink.set_volume(volume);
@@ -805,5 +810,24 @@ mod tests {
                 .decoded_cache
                 .contains_key(&paths[MAX_DECODED_CACHE_ENTRIES])
         );
+    }
+
+    #[test]
+    fn set_volume_ignores_non_finite_and_clamps_negative() {
+        let (mut internal, _, _) = make_internal();
+        internal.set_volume(0.6).unwrap();
+        assert_eq!(internal.volume, 0.6);
+
+        internal.set_volume(f32::NAN).unwrap();
+        assert_eq!(internal.volume, 0.6);
+
+        internal.set_volume(f32::INFINITY).unwrap();
+        assert_eq!(internal.volume, 0.6);
+
+        internal.set_volume(f32::NEG_INFINITY).unwrap();
+        assert_eq!(internal.volume, 0.6);
+
+        internal.set_volume(-0.4).unwrap();
+        assert_eq!(internal.volume, 0.0);
     }
 }
