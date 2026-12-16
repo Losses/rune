@@ -27,18 +27,21 @@ class BandScreenCoverWallView extends StatefulWidget {
 
 class LibraryHomeListState extends State<BandScreenCoverWallView> {
   final layoutManager = StartScreenLayoutManager();
+  Timer? _startupTimer;
 
   @override
   void dispose() {
-    super.dispose();
+    _startupTimer?.cancel();
+    _startupTimer = null;
     layoutManager.dispose();
+    super.dispose();
   }
 
   @override
   void initState() {
     super.initState();
 
-    Timer(
+    _startupTimer = Timer(
       Duration(milliseconds: gridAnimationDelay),
       () => layoutManager.playAnimations(),
     );

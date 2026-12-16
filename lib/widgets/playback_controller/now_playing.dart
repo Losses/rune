@@ -2,6 +2,7 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../utils/kept_clear.dart';
+import '../../utils/playing_item.dart';
 import '../../widgets/playback_controller/now_playing_track_cover_art_button.dart';
 import '../../providers/status.dart';
 import '../../providers/responsive_providers.dart';
@@ -24,11 +25,18 @@ class NowPlaying extends StatelessWidget {
     final hideProgress = r.smallerOrEqualTo(DeviceType.phone);
 
     Widget buildProgress() {
-      return Consumer<PlaybackStatusProvider>(
-        builder: (context, statusProvider, _) {
+      return Selector<
+        PlaybackStatusProvider,
+        ({PlayingItem? item, String? title})
+      >(
+        selector: (_, provider) => (
+          item: provider.playingItem,
+          title: provider.playbackStatus.title,
+        ),
+        builder: (context, data, _) {
           return ControllerProgressBar(
-            item: statusProvider.playingItem,
-            status: statusProvider.playbackStatus,
+            item: data.item,
+            title: data.title,
           );
         },
       );

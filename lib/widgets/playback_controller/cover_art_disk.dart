@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
@@ -65,7 +64,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
   bool _isFocused = false;
 
   String? _currentPath;
+  String? _pendingPath;
   bool _isSwitching = false;
+  bool _pathSwitchScheduled = false;
 
   static const Duration switchDuration = Duration(milliseconds: 300);
 
@@ -86,7 +87,6 @@ class CoverArtDiskState extends State<CoverArtDisk>
     super.initState();
 
     _ticker = createTicker(_onTick);
-    _ticker.start();
   }
 
   // Interpolate between two angles
@@ -185,10 +185,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
 
   Future<void> _handlePathChange(
     String? newPath,
-    double size,
-    bool isCar,
     Duration duration,
   ) async {
+    _pathSwitchScheduled = false;
     if (_currentPath == newPath || _isSwitching) return;
 
     if (!mounted) return;
@@ -414,16 +413,26 @@ class CoverArtDiskState extends State<CoverArtDisk>
     final isCar = r.smallerOrEqualTo(DeviceType.car, false);
     final isWatch = smallerThanWatch(screen);
 
-    if (_currentPath != statusData.coverArtPath) {
-      _handlePathChange(
-        statusData.coverArtPath,
-        size,
-        isCar,
-        theme.fastAnimationDuration,
-      );
+    if (_currentPath != statusData.coverArtPath &&
+        !_isSwitching &&
+        (!_pathSwitchScheduled || _pendingPath != statusData.coverArtPath)) {
+      final nextPath = statusData.coverArtPath;
+      final duration = theme.fastAnimationDuration;
+      _pendingPath = nextPath;
+      _pathSwitchScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _handlePathChange(_pendingPath, duration);
+      });
     }
 
-    if (isWatch) return Container();
+    if (isWatch) {
+      if (_ticker.isTicking) {
+        _ticker.stop();
+        _lastUpdateTime = null;
+      }
+      return Container();
+    }
 
     _baseOffsetY = isCar
         ? 0.0
@@ -437,8 +446,13 @@ class CoverArtDiskState extends State<CoverArtDisk>
         ? screen.height / 2 + size * 1.2
         : (screen.height / 2) + screen.height / 6;
 
-    if (!_ticker.isTicking && !_atRest(statusData.playing)) {
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    final shouldTick = tickerEnabled && (!_atRest(statusData.playing) || _isSwitching);
+    if (shouldTick && !_ticker.isTicking) {
       _ticker.start();
+    } else if (!shouldTick && _ticker.isTicking) {
+      _ticker.stop();
+      _lastUpdateTime = null;
     }
 
     const radius = 512;
@@ -520,8 +534,17 @@ class CoverArtDiskState extends State<CoverArtDisk>
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(512),
                     child: _currentPath == null
-                        ? BackdropFilter(
-                            filter: ImageFilter.blur(sigmaX: 5.0, sigmaY: 5.0),
+                        ? DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: RadialGradient(
+                                colors: [
+                                  theme.resources.controlFillColorDefault
+                                      .withValues(alpha: 0.35),
+                                  theme.resources.controlFillColorSecondary
+                                      .withValues(alpha: 0.15),
+                                ],
+                              ),
+                            ),
                             child: animatedBorder,
                           )
                         : animatedBorder,

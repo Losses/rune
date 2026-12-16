@@ -817,6 +817,9 @@ class RuneLifecycleState extends State<RuneLifecycle>
     with WidgetsBindingObserver {
   late PlaybackStatusProvider status;
   late LicenseProvider license;
+  PlaybackStatusProvider? _status;
+  LicenseProvider? _license;
+  bool _globalListenersAttached = false;
   Timer? _throttleTimer;
   bool _shouldCallUpdate = false;
   late final RemoteConnectionLossHandler _remoteLoss;
@@ -1099,13 +1102,27 @@ class RuneLifecycleState extends State<RuneLifecycle>
       _updateSyncForeground();
     }
 
-    status = Provider.of<PlaybackStatusProvider>(context, listen: false);
-    license = Provider.of<LicenseProvider>(context, listen: false);
+    final nextStatus = Provider.of<PlaybackStatusProvider>(context, listen: false);
+    if (!identical(_status, nextStatus)) {
+      _status?.removeListener(_throttleUpdateTray);
+      _status = nextStatus;
+      status = nextStatus;
+      nextStatus.addListener(_throttleUpdateTray);
+    }
 
-    license.addListener(_updateLicense);
-    status.addListener(_throttleUpdateTray);
-    $router.addListener(_throttleUpdateTray);
-    appTheme.addListener(_throttleUpdateTray);
+    final nextLicense = Provider.of<LicenseProvider>(context, listen: false);
+    if (!identical(_license, nextLicense)) {
+      _license?.removeListener(_updateLicense);
+      _license = nextLicense;
+      license = nextLicense;
+      nextLicense.addListener(_updateLicense);
+    }
+
+    if (!_globalListenersAttached) {
+      _globalListenersAttached = true;
+      $router.addListener(_throttleUpdateTray);
+      appTheme.addListener(_throttleUpdateTray);
+    }
     _throttleUpdateTray();
 
     _updateLicense();
@@ -1136,10 +1153,13 @@ class RuneLifecycleState extends State<RuneLifecycle>
     _libraryState?.removeListener(_libraryChanged);
     _libraryManager?.removeListener(_updateSyncForeground);
     _remoteReconnect.dispose();
-    license.removeListener(_updateLicense);
-    status.removeListener(_throttleUpdateTray);
-    $router.removeListener(_throttleUpdateTray);
-    appTheme.removeListener(_throttleUpdateTray);
+    _license?.removeListener(_updateLicense);
+    _status?.removeListener(_throttleUpdateTray);
+    if (_globalListenersAttached) {
+      _globalListenersAttached = false;
+      $router.removeListener(_throttleUpdateTray);
+      appTheme.removeListener(_throttleUpdateTray);
+    }
     _throttleTimer?.cancel();
   }
 

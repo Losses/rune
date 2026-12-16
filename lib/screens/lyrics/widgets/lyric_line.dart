@@ -249,7 +249,7 @@ class _LyricLineState extends State<LyricLine>
               animation: _blurAnimation,
               builder: (context, child) {
                 final blur = _blurAnimation.value;
-                if (blur != 0) {
+                if (blur > 0.001) {
                   return ImageFiltered(
                     imageFilter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
                     child: child,

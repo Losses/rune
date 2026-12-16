@@ -45,8 +45,10 @@ class StartScreenLayoutManager with ChangeNotifier {
   double _currentAnimationDistance = 0;
   bool _animationFinished = false;
   bool _playRequested = false;
+  bool _disposed = false;
   double _pendingSpeed = 0.3;
   Timer? _animationTimer;
+  Timer? _replayTimer;
 
   StartItemRegisterResult registerItem(
       int groupId, int row, int column, VoidCallback startAnimation,
@@ -162,8 +164,14 @@ class StartScreenLayoutManager with ChangeNotifier {
   /// reload replays nothing.
   Future<T> replayAfter<T>(Future<T> reload) async {
     final result = await reload;
+    if (_disposed) return result;
     resetAnimations();
-    Timer(Duration(milliseconds: gridAnimationDelay), playAnimations);
+    _replayTimer = Timer(Duration(milliseconds: gridAnimationDelay), () {
+      _replayTimer = null;
+      if (!_disposed) {
+        playAnimations();
+      }
+    });
     return result;
   }
 
@@ -172,6 +180,8 @@ class StartScreenLayoutManager with ChangeNotifier {
     _animationFinished = false;
     _playRequested = false;
     _pendingSpeed = 0.3;
+    _replayTimer?.cancel();
+    _replayTimer = null;
     _animationTimer?.cancel();
     _animationTimer = null;
     _items.forEach((_, item) {
@@ -219,11 +229,14 @@ class StartScreenLayoutManager with ChangeNotifier {
 
   @override
   void dispose() {
-    super.dispose();
+    _disposed = true;
     cleanup();
+    super.dispose();
   }
 
   void cleanup() {
+    _replayTimer?.cancel();
+    _replayTimer = null;
     _animationTimer?.cancel();
     _animationTimer = null;
     _playRequested = false;

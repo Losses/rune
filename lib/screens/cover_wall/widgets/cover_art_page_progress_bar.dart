@@ -21,56 +21,80 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
     final typography = theme.typography;
+    final seekCapability = capabilityForRequest(
+      context,
+      (capabilities) => capabilities.seekRequest,
+    );
 
-    final statusProvider = Provider.of<PlaybackStatusProvider>(context);
-    final status = statusProvider.playbackStatus;
-
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Expanded(
-          child: CapabilityGate(
-            capability: capabilityForRequest(
-              context,
-              (capabilities) => capabilities.seekRequest,
-            ),
-            child: withLabMarkers(
-              context,
-              duration: status.duration,
-              slider: Slider(
-                value: status.progressPercentage * 100,
-                onChanged: status.canSeek ? (v) => seek(v, status) : null,
-                style: const SliderThemeData(useThumbBall: false),
+    return Selector<
+      PlaybackStatusProvider,
+      ({
+        double progressSeconds,
+        double duration,
+        double progressPercentage,
+        bool canSeek,
+      })
+    >(
+      selector: (_, provider) {
+        final s = provider.playbackStatus;
+        return (
+          progressSeconds: s.progressSeconds,
+          duration: s.duration,
+          progressPercentage: s.progressPercentage,
+          canSeek: s.canSeek,
+        );
+      },
+      builder: (context, progress, _) {
+        return Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Expanded(
+              child: CapabilityGate(
+                capability: seekCapability,
+                child: withLabMarkers(
+                  context,
+                  duration: progress.duration,
+                  slider: Slider(
+                    value: progress.progressPercentage * 100,
+                    onChanged: progress.canSeek
+                        ? (v) => seek(
+                            v,
+                            context.read<PlaybackStatusProvider>().playbackStatus,
+                          )
+                        : null,
+                    style: const SliderThemeData(useThumbBall: false),
+                  ),
+                ),
               ),
             ),
-          ),
-        ),
-        Transform.translate(
-          offset: const Offset(0, -24),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  formatTime(status.progressSeconds),
-                  style: typography.caption?.apply(
-                    shadows: widget.shadows,
-                    fontSizeFactor: 0.9,
-                  ),
+            Transform.translate(
+              offset: const Offset(0, -24),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      formatTime(progress.progressSeconds),
+                      style: typography.caption?.apply(
+                        shadows: widget.shadows,
+                        fontSizeFactor: 0.9,
+                      ),
+                    ),
+                    Text(
+                      '-${formatTime(progress.duration - progress.progressSeconds)}',
+                      style: typography.caption?.apply(
+                        shadows: widget.shadows,
+                        fontSizeFactor: 0.9,
+                      ),
+                    ),
+                  ],
                 ),
-                Text(
-                  '-${formatTime((status.duration) - (status.progressSeconds))}',
-                  style: typography.caption?.apply(
-                    shadows: widget.shadows,
-                    fontSizeFactor: 0.9,
-                  ),
-                ),
-              ],
+              ),
             ),
-          ),
-        ),
-      ],
+          ],
+        );
+      },
     );
   }
 }
