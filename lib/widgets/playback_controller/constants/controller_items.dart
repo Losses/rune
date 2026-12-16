@@ -624,7 +624,7 @@ List<ControllerEntry> controllerItems = [
     icon: (context) => Symbols.lyrics,
     titleBuilder: (context) => S.of(context).lyrics,
     subtitleBuilder: (context) => S.of(context).lyricsSubtitle,
-    shortcuts: [const SingleActivator(LogicalKeyboardKey.keyL, alt: true)],
+    shortcuts: [const SingleActivator(LogicalKeyboardKey.keyL, control: true)],
     onShortcut: (context) {
       showLyrics();
     },

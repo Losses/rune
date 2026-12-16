@@ -166,6 +166,14 @@ bool requestAvailable(
     capabilityForRequest(context, select, listen: listen)
         is RequestCapabilityAvailable;
 
+/// Whether the open library answers a library-owned request, using the open
+/// record's capability snapshot rather than a remote renderer's snapshot.
+bool libraryRequestAvailable(
+  BuildContext context,
+  RequestCapability Function(RequestCapabilities snapshot) select, {
+  bool listen = false,
+}) => _libraryAnswers(context, select, listen: listen);
+
 /// Whether the open library answers a request that belongs to the library, not
 /// to the device. The answer comes from the latest snapshot of the record open
 /// here, as a renderer this device plays on sends snapshots of another record.

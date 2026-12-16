@@ -1,8 +1,11 @@
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
 import '../bindings/bindings.dart';
+import '../config/navigation.dart';
 import '../l10n/app_localizations.dart';
 import '../main.dart' as app_main;
 import '../providers/full_screen.dart';
@@ -14,11 +17,15 @@ import '../screens/history/history_timeline.dart';
 import '../screens/history/widgets/cosmos_sidebar.dart';
 import '../screens/history/widgets/history_raw_widgets.dart';
 import '../utils/dialogs/show_history_period_dialog.dart';
+import '../utils/navigation/build_shortcuts.dart';
+import '../utils/navigation/controller_action.dart';
+import '../utils/navigation/controller_intent.dart';
 import '../utils/navigation/escape_action.dart';
 import '../utils/navigation/escape_intent.dart';
 import '../utils/navigation/header_parent.dart';
 import '../utils/navigation/navigation_action.dart';
 import '../utils/navigation/navigation_intent.dart';
+import '../utils/navigation/navigation_item.dart';
 import '../utils/navigation/open_action.dart';
 import '../utils/navigation/open_intent.dart';
 import '../utils/navigation/utils/navigation_backward.dart';
@@ -26,10 +33,13 @@ import '../utils/router/context_menu_route_entry.dart';
 import '../utils/router/history.dart';
 import '../utils/router/local_state_route_entry.dart';
 import '../utils/router/modal_route_entry.dart';
+import '../utils/router/modal_route_wrapper.dart';
 import '../utils/router/navigation.dart';
 import '../utils/router/navigation_history.dart';
 import '../utils/router/router_transition_parameter.dart';
+import '../widgets/navigation_bar/navigation_back_button.dart';
 import '../widgets/no_shortcuts.dart';
+import '../widgets/playback_controller/constants/controller_items.dart';
 import '../widgets/playback_controller/cover_wall_button.dart';
 import '../widgets/playback_controller/lyric_button.dart';
 import '../widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
@@ -807,6 +817,218 @@ void main() {
           todayLocalDate: '2026-12-15',
         ),
         isTrue,
+      );
+    });
+  });
+
+  group('Global shortcut uniqueness and ControllerAction modal guard', () {
+    test('buildShortcuts has strictly unique SingleActivator keys with zero overwrites', () {
+      final seen = <SingleActivator, String>{};
+      final collisions = <String>[];
+
+      void record(SingleActivator activator, String owner) {
+        final existing = seen[activator];
+        if (existing != null) {
+          collisions.add('$activator claimed by both "$existing" and "$owner"');
+        } else {
+          seen[activator] = owner;
+        }
+      }
+
+      record(const SingleActivator(LogicalKeyboardKey.goBack), 'base:goBack');
+      record(const SingleActivator(LogicalKeyboardKey.escape), 'base:escape');
+      record(
+        const SingleActivator(LogicalKeyboardKey.backspace),
+        'base:backspace',
+      );
+      record(
+        const SingleActivator(LogicalKeyboardKey.keyO, control: true),
+        'base:open',
+      );
+
+      void collectNavigation(List<NavigationItem> items) {
+        for (final item in items) {
+          if (item.shortcuts != null) {
+            for (final activator in item.shortcuts!) {
+              record(activator, 'navigation:${item.path}');
+            }
+          }
+          if (item.children != null) {
+            collectNavigation(item.children!);
+          }
+        }
+      }
+
+      collectNavigation(navigationItems);
+
+      for (final entry in controllerItems) {
+        if (entry.shortcuts != null) {
+          for (final activator in entry.shortcuts!) {
+            record(activator, 'controller:${entry.id}');
+          }
+        }
+      }
+
+      expect(
+        collisions,
+        isEmpty,
+        reason: 'Duplicate shortcuts found: ${collisions.join(', ')}',
+      );
+
+      final table = buildShortcuts();
+      expect(table.length, seen.length);
+
+      const altL = SingleActivator(LogicalKeyboardKey.keyL, alt: true);
+      const ctrlL = SingleActivator(LogicalKeyboardKey.keyL, control: true);
+      expect(table[altL], isA<NavigationIntent>());
+      expect((table[altL] as NavigationIntent).path, '/library');
+      expect(table[ctrlL], isA<ControllerIntent>());
+      expect((table[ctrlL] as ControllerIntent).entry.id, 'lyric');
+    });
+
+    test('ControllerAction blocks modal/nav shortcuts while a modal is active', () {
+      $history.reset('/library');
+      addTearDown(() => $history.reset('/library'));
+
+      var modalShortcutCalls = 0;
+      var transportShortcutCalls = 0;
+
+      ControllerEntry makeEntry(String id, VoidCallback onCall) =>
+          ControllerEntry(
+            id: id,
+            capability: (_, _) => const RequestCapabilityAvailable(),
+            icon: (_) => FluentIcons.play,
+            titleBuilder: (_) => id,
+            subtitleBuilder: (_) => id,
+            shortcuts: const [],
+            onShortcut: (_) => onCall(),
+            tooltipBuilder: (_) => id,
+            controllerButtonBuilder: (_, _) => const SizedBox.shrink(),
+            flyoutEntryBuilder: (_, _) async =>
+                MenuFlyoutItem(text: Text(id), onPressed: null),
+          );
+
+      final action = ControllerAction(_NoContext());
+      final blockedEntries = [
+        for (final id in [
+          'playlist',
+          'play_on',
+          'cover_wall',
+          'lyric',
+          'visualizer_lab',
+        ])
+          makeEntry(id, () => modalShortcutCalls++),
+      ];
+      final transportEntry = makeEntry('toggle', () => transportShortcutCalls++);
+
+      // Without a modal, both modal-opening and transport shortcuts work.
+      for (final entry in blockedEntries) {
+        final intent = ControllerIntent(entry);
+        expect(action.isEnabled(intent), isTrue, reason: entry.id);
+      }
+      expect(action.isEnabled(ControllerIntent(transportEntry)), isTrue);
+
+      // Push a modal and a context menu above it.
+      $history.pushModal(ModalRouteEntry(name: 'queue', pop: () {}));
+      $history.pushContextMenu(ContextMenuRouteEntry(name: 'menu', pop: () {}));
+
+      for (final entry in blockedEntries) {
+        final intent = ControllerIntent(entry);
+        expect(action.isEnabled(intent), isFalse, reason: entry.id);
+        action.invoke(intent);
+      }
+      expect(modalShortcutCalls, 0);
+
+      // Transport shortcuts remain available while a modal is active.
+      final transportIntent = ControllerIntent(transportEntry);
+      expect(action.isEnabled(transportIntent), isTrue);
+      action.invoke(transportIntent);
+      expect(transportShortcutCalls, 1);
+    });
+  });
+
+  group('Audit Rounds A & B: NavigationBackButton & ModalRouteWrapper', () {
+    testWidgets(
+      'NavigationBackButton triggers back only on primary tap and ignores back/secondary mouse buttons',
+      (tester) async {
+        $history.reset('/library');
+        $history.push(_page(historyRoute));
+        var localPopped = 0;
+        $history.pushLocalState(
+          LocalStateRouteEntry(
+            id: 'back-button-test',
+            ownerRoute: historyRoute,
+            onPop: () => localPopped++,
+          ),
+        );
+        $router.update(historyRoute, null);
+        addTearDown(() {
+          $history.reset('/library');
+          $router.update('/library', null);
+        });
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<RouterPathProvider>.value(
+            value: $router,
+            child: const FluentApp(
+              home: Center(child: NavigationBackButton()),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final center = tester.getCenter(find.byType(NavigationBackButton));
+
+        // Mouse Back button must not trigger NavigationBackButton's tap handler.
+        final backGesture = await tester.startGesture(
+          center,
+          kind: PointerDeviceKind.mouse,
+          buttons: kBackMouseButton,
+        );
+        await backGesture.up();
+        await tester.pump();
+        expect(localPopped, 0);
+
+        // Secondary (right) mouse button must not trigger NavigationBackButton.
+        final secondaryGesture = await tester.startGesture(
+          center,
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await secondaryGesture.up();
+        await tester.pump();
+        expect(localPopped, 0);
+
+        // Primary tap triggers backward navigation once.
+        await tester.tap(find.byType(NavigationBackButton));
+        await tester.pump();
+        expect(localPopped, 1);
+      },
+    );
+
+    testWidgets('ModalRouteWrapper wraps its dialog child in NoShortcuts', (
+      tester,
+    ) async {
+      $history.reset('/library');
+      addTearDown(() => $history.reset('/library'));
+
+      await tester.pumpWidget(
+        FluentApp(
+          home: ModalRouteWrapper(
+            name: 'audit_modal',
+            builder: (context, close) => const Text('audit dialog body'),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.byType(NoShortcuts), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(NoShortcuts),
+          matching: find.text('audit dialog body'),
+        ),
+        findsOneWidget,
       );
     });
   });

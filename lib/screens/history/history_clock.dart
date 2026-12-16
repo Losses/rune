@@ -36,7 +36,7 @@ class _HistoryClockPageState extends State<HistoryClockPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = requestAvailable(
+    final available = libraryRequestAvailable(
       context,
       (p) => p.historyDeepPageRequest,
       listen: true,
@@ -141,8 +141,8 @@ class _HistoryClockPageState extends State<HistoryClockPage> {
     );
   }
 
-  String _formatToneValue(double value) {
-    if (!value.isFinite) return '\u2014';
+  String _formatToneValue(double value, {required int analyzedPlays}) {
+    if (analyzedPlays <= 0 || !value.isFinite) return '\u2014';
     return value.toStringAsFixed(3);
   }
 
@@ -248,28 +248,44 @@ class _HistoryClockPageState extends State<HistoryClockPage> {
             Text('Tone profile', style: typography.bodyStrong),
             HistoryRawMetricRow(
               label: 'Valence',
-              value: _formatToneValue(selectedHour.toneProfile.valence),
+              value: _formatToneValue(
+                selectedHour.toneProfile.valence,
+                analyzedPlays: selectedHour.toneProfile.analyzedPlays,
+              ),
             ),
             HistoryRawMetricRow(
               label: 'Arousal',
-              value: _formatToneValue(selectedHour.toneProfile.arousal),
+              value: _formatToneValue(
+                selectedHour.toneProfile.arousal,
+                analyzedPlays: selectedHour.toneProfile.analyzedPlays,
+              ),
             ),
             HistoryRawMetricRow(
               label: 'Energy',
-              value: _formatToneValue(selectedHour.toneProfile.energy),
+              value: _formatToneValue(
+                selectedHour.toneProfile.energy,
+                analyzedPlays: selectedHour.toneProfile.analyzedPlays,
+              ),
             ),
             HistoryRawMetricRow(
               label: 'Danceability',
-              value: _formatToneValue(selectedHour.toneProfile.danceability),
+              value: _formatToneValue(
+                selectedHour.toneProfile.danceability,
+                analyzedPlays: selectedHour.toneProfile.analyzedPlays,
+              ),
             ),
             HistoryRawMetricRow(
               label: 'Acousticness',
-              value: _formatToneValue(selectedHour.toneProfile.acousticness),
+              value: _formatToneValue(
+                selectedHour.toneProfile.acousticness,
+                analyzedPlays: selectedHour.toneProfile.analyzedPlays,
+              ),
             ),
             HistoryRawMetricRow(
               label: 'Instrumentalness',
               value: _formatToneValue(
                 selectedHour.toneProfile.instrumentalness,
+                analyzedPlays: selectedHour.toneProfile.analyzedPlays,
               ),
             ),
             if (selectedHour.topTracks.isEmpty)

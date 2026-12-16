@@ -48,7 +48,7 @@ class _HistoryEntityPageState extends State<HistoryEntityPage> {
     }
 
     final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = requestAvailable(
+    final available = libraryRequestAvailable(
       context,
       (p) => p.historyEntityFlyoutRequest,
       listen: true,

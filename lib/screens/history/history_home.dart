@@ -45,17 +45,17 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final scopeProvider = context.watch<HistoryScopeProvider>();
-    final coreAvailable = requestAvailable(
+    final coreAvailable = libraryRequestAvailable(
       context,
       (p) => p.historyOverviewCoreRequest,
       listen: true,
     );
-    final lazyAvailable = requestAvailable(
+    final lazyAvailable = libraryRequestAvailable(
       context,
       (p) => p.historyOverviewLazyRequest,
       listen: true,
     );
-    final jumpListAvailable = requestAvailable(
+    final jumpListAvailable = libraryRequestAvailable(
       context,
       (p) => p.historyJumpListRequest,
       listen: true,
@@ -662,7 +662,9 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
             const HistoryRawStateBanner(isLoading: true)
           else if (_lazyError != null)
             HistoryRawStateBanner(error: _lazyError, onRetry: _retryLazy)
-          else if (lazy == null)
+          else if (lazy == null ||
+              lazy.activeDays == 0 ||
+              lazy.hourlyPlays.every((c) => c == 0))
             const HistoryRawStateBanner(isEmpty: true)
           else ...[
             HistoryRawMetricRow(
@@ -745,7 +747,9 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
             const HistoryRawStateBanner(isLoading: true)
           else if (_lazyError != null)
             HistoryRawStateBanner(error: _lazyError, onRetry: _retryLazy)
-          else if (lazy == null)
+          else if (lazy == null ||
+              lazy.activeDays == 0 ||
+              lazy.hourlyPlays.every((c) => c == 0))
             const HistoryRawStateBanner(isEmpty: true)
           else ...[
             HistoryRawMetricRow(

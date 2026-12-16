@@ -126,18 +126,6 @@ pub struct RequestCapabilities {
     pub mix_query_request: RequestCapability,
     pub fetch_mix_queries_request: RequestCapability,
     pub list_semantic_tags_request: RequestCapability,
-    pub history_jump_list_request: RequestCapability,
-    pub history_overview_core_request: RequestCapability,
-    pub history_overview_lazy_request: RequestCapability,
-    pub history_deep_page_request: RequestCapability,
-    pub history_timeline_request: RequestCapability,
-    pub history_entity_flyout_request: RequestCapability,
-    pub cosmos_init_request: RequestCapability,
-    pub cosmos_node_detail_request: RequestCapability,
-    pub cosmos_steer_request: RequestCapability,
-    pub history_delete_event_request: RequestCapability,
-    pub history_diagnostics_request: RequestCapability,
-    pub set_recording_policy_request: RequestCapability,
     pub resolve_mix_query_request: RequestCapability,
     pub load_resolved_items_request: RequestCapability,
     pub handoff_load_request: RequestCapability,
@@ -217,6 +205,18 @@ pub struct RequestCapabilities {
     pub character_status_request: RequestCapability,
     pub sync_apple_music_library_request: RequestCapability,
     pub set_apple_music_sync_mixes_request: RequestCapability,
+    pub history_jump_list_request: RequestCapability,
+    pub history_overview_core_request: RequestCapability,
+    pub history_overview_lazy_request: RequestCapability,
+    pub history_deep_page_request: RequestCapability,
+    pub history_timeline_request: RequestCapability,
+    pub history_entity_flyout_request: RequestCapability,
+    pub cosmos_init_request: RequestCapability,
+    pub cosmos_node_detail_request: RequestCapability,
+    pub cosmos_steer_request: RequestCapability,
+    pub history_delete_event_request: RequestCapability,
+    pub history_diagnostics_request: RequestCapability,
+    pub set_recording_policy_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -226,9 +226,9 @@ impl RequestCapabilities {
     /// that toggles online lyrics, the two local handoff controls, the local empty-folder cleanup
     /// request, the two relayed control requests, the request that reads the online lyrics
     /// setting, the collection export request, the local database maintenance request, the two
-    /// desktop assistant requests, and the requests that sync an Apple Music library and choose
-    /// whether its sync takes Rune's mixes.
-    const APPENDED_SINCE_2_0: usize = 19;
+    /// desktop assistant requests, the requests that sync an Apple Music library and choose
+    /// whether its sync takes Rune's mixes, and the twelve playback history and Cosmos requests.
+    const APPENDED_SINCE_2_0: usize = 31;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -346,6 +346,18 @@ mod tests {
             current.character_status_request,
             current.sync_apple_music_library_request,
             current.set_apple_music_sync_mixes_request,
+            current.history_jump_list_request,
+            current.history_overview_core_request,
+            current.history_overview_lazy_request,
+            current.history_deep_page_request,
+            current.history_timeline_request,
+            current.history_entity_flyout_request,
+            current.cosmos_init_request,
+            current.cosmos_node_detail_request,
+            current.cosmos_steer_request,
+            current.history_delete_event_request,
+            current.history_diagnostics_request,
+            current.set_recording_policy_request,
         ])?;
         let old = &full[..full.len() - appended.len()];
 
@@ -371,6 +383,18 @@ mod tests {
                 character_status_request: TOO_OLD,
                 sync_apple_music_library_request: TOO_OLD,
                 set_apple_music_sync_mixes_request: TOO_OLD,
+                history_jump_list_request: TOO_OLD,
+                history_overview_core_request: TOO_OLD,
+                history_overview_lazy_request: TOO_OLD,
+                history_deep_page_request: TOO_OLD,
+                history_timeline_request: TOO_OLD,
+                history_entity_flyout_request: TOO_OLD,
+                cosmos_init_request: TOO_OLD,
+                cosmos_node_detail_request: TOO_OLD,
+                cosmos_steer_request: TOO_OLD,
+                history_delete_event_request: TOO_OLD,
+                history_diagnostics_request: TOO_OLD,
+                set_recording_policy_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -388,7 +412,7 @@ mod tests {
         let (current, full) = current()?;
         // A device of a 2.1 build before them sends the same snapshot without the service
         // library fields appended last.
-        let appended = rinf::serialize(&(
+        let appended = rinf::serialize(&[
             current.register_service_library_request,
             current.sign_in_service_library_request,
             current.sign_out_service_library_request,
@@ -405,7 +429,19 @@ mod tests {
             current.character_status_request,
             current.sync_apple_music_library_request,
             current.set_apple_music_sync_mixes_request,
-        ))?;
+            current.history_jump_list_request,
+            current.history_overview_core_request,
+            current.history_overview_lazy_request,
+            current.history_deep_page_request,
+            current.history_timeline_request,
+            current.history_entity_flyout_request,
+            current.cosmos_init_request,
+            current.cosmos_node_detail_request,
+            current.cosmos_steer_request,
+            current.history_delete_event_request,
+            current.history_diagnostics_request,
+            current.set_recording_policy_request,
+        ])?;
         let old = &full[..full.len() - appended.len()];
 
         assert_eq!(
@@ -427,6 +463,18 @@ mod tests {
                 character_status_request: TOO_OLD,
                 sync_apple_music_library_request: TOO_OLD,
                 set_apple_music_sync_mixes_request: TOO_OLD,
+                history_jump_list_request: TOO_OLD,
+                history_overview_core_request: TOO_OLD,
+                history_overview_lazy_request: TOO_OLD,
+                history_deep_page_request: TOO_OLD,
+                history_timeline_request: TOO_OLD,
+                history_entity_flyout_request: TOO_OLD,
+                cosmos_init_request: TOO_OLD,
+                cosmos_node_detail_request: TOO_OLD,
+                cosmos_steer_request: TOO_OLD,
+                history_delete_event_request: TOO_OLD,
+                history_diagnostics_request: TOO_OLD,
+                set_recording_policy_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -516,6 +564,54 @@ mod tests {
             },
             RequestCapabilities {
                 set_apple_music_sync_mixes_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                history_jump_list_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                history_overview_core_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                history_overview_lazy_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                history_deep_page_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                history_timeline_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                history_entity_flyout_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                cosmos_init_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                cosmos_node_detail_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                cosmos_steer_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                history_delete_event_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                history_diagnostics_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                set_recording_policy_request: refused,
                 ..current.clone()
             },
         ];

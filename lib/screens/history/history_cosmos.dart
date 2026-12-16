@@ -66,7 +66,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage> {
     }
 
     final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = requestAvailable(
+    final available = libraryRequestAvailable(
       context,
       (p) => p.historyDiagnosticsRequest,
       listen: true,

@@ -35,7 +35,7 @@ class _HistoryTopChartsPageState extends State<HistoryTopChartsPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = requestAvailable(
+    final available = libraryRequestAvailable(
       context,
       (p) => p.historyDeepPageRequest,
       listen: true,

@@ -8,7 +8,7 @@ import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
-import '../../widgets/no_shortcuts.dart';
+import '../../providers/request_capabilities.dart';
 import '../l10n.dart';
 import '../router/navigation.dart';
 
@@ -72,7 +72,7 @@ Future<HistoryPeriodScope?> showHistoryPeriodDialog(
   try {
     return await $showModal<HistoryPeriodScope>(
       context,
-      (context, $close) => NoShortcuts(_HistoryPeriodDialog(close: $close)),
+      (context, $close) => _HistoryPeriodDialog(close: $close),
       name: 'history_period_dialog',
       dismissWithEsc: true,
       barrierDismissible: true,
@@ -94,36 +94,50 @@ class _HistoryPeriodDialog extends StatefulWidget {
 class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
   late int _selectedYear;
   int? _lastLibraryGeneration;
+  bool _isJumpListAvailable = false;
+  bool _hasInitialized = false;
 
   @override
   void initState() {
     super.initState();
-    final scopeProvider = context.read<HistoryScopeProvider>();
-    _selectedYear = scopeProvider.activeYear;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        unawaited(context.read<HistoryScopeProvider>().ensureJumpListLoaded());
-      }
-    });
+    _selectedYear = context.read<HistoryScopeProvider>().activeYear;
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final scopeProvider = context.read<HistoryScopeProvider>();
+    final jumpListAvailable = libraryRequestAvailable(
+      context,
+      (p) => p.historyJumpListRequest,
+      listen: true,
+    );
     final generation = scopeProvider.libraryGeneration;
-    if (_lastLibraryGeneration != null &&
-        _lastLibraryGeneration != generation) {
+    final libraryChanged =
+        _lastLibraryGeneration != null && _lastLibraryGeneration != generation;
+    final becameAvailable = !_isJumpListAvailable && jumpListAvailable;
+
+    if (libraryChanged) {
       _selectedYear = scopeProvider.activeYear;
+    }
+
+    final shouldLoad =
+        jumpListAvailable &&
+        (!_hasInitialized || libraryChanged || becameAvailable);
+
+    _hasInitialized = true;
+    _lastLibraryGeneration = generation;
+    _isJumpListAvailable = jumpListAvailable;
+
+    if (shouldLoad) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
+        if (mounted && _isJumpListAvailable) {
           unawaited(
             context.read<HistoryScopeProvider>().ensureJumpListLoaded(),
           );
         }
       });
     }
-    _lastLibraryGeneration = generation;
   }
 
   void _selectScope(
@@ -206,7 +220,9 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                if (scopeProvider.isJumpListLoading && jumpList == null) ...[
+                if (_isJumpListAvailable &&
+                    scopeProvider.isJumpListLoading &&
+                    jumpList == null) ...[
                   const SizedBox(width: 8),
                   const SizedBox(
                     width: 14,
@@ -216,7 +232,9 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
                 ],
               ],
             ),
-            if (scopeProvider.jumpListError != null && jumpList == null) ...[
+            if (_isJumpListAvailable &&
+                scopeProvider.jumpListError != null &&
+                jumpList == null) ...[
               const SizedBox(height: 8),
               Row(
                 children: [

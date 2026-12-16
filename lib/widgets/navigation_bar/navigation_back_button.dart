@@ -36,8 +36,9 @@ class _NavigationBackButtonState extends State<NavigationBackButton> {
 
     return AxPressure(
       child: HoverOpacity(
-        child: Listener(
-          onPointerUp: (_) => navigateBackwardWithPop(),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: navigateBackwardWithPop,
           child: FocusableActionDetector(
             focusNode: _focusNode,
             actions: <Type, Action<Intent>>{

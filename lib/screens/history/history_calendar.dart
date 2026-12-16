@@ -39,7 +39,7 @@ class _HistoryCalendarPageState extends State<HistoryCalendarPage> {
     super.didChangeDependencies();
     if (ModalRoute.of(context)?.isCurrent == false) return;
     final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = requestAvailable(
+    final available = libraryRequestAvailable(
       context,
       (p) => p.historyDeepPageRequest,
       listen: true,

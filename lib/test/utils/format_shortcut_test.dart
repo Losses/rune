@@ -17,7 +17,7 @@ void main() {
     'next': 'Ctrl+→',
     'playlist': 'Ctrl+Q',
     'cover_wall': 'Alt+N',
-    'lyric': 'Alt+L',
+    'lyric': 'Ctrl+L',
     'fullscreen': 'F11',
   };
 
@@ -27,7 +27,7 @@ void main() {
     'next': 'Ctrl+→',
     'playlist': 'Ctrl+Q',
     'cover_wall': '⌥+N',
-    'lyric': '⌥+L',
+    'lyric': 'Ctrl+L',
     'fullscreen': 'F11',
   };
 
@@ -37,7 +37,7 @@ void main() {
     'next': '⌃+→',
     'playlist': '⌃+Q',
     'cover_wall': '⌥+N',
-    'lyric': '⌥+L',
+    'lyric': '⌃+L',
     'fullscreen': null,
   };
 
