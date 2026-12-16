@@ -1,7 +1,7 @@
 //! The covers of a streaming service's library, downloaded by the ids the service gives them and
 //! kept on disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::error;
 use std::fmt;
 use std::fs;
@@ -713,6 +713,49 @@ fn color_path(cover: &Path) -> PathBuf {
 
 /// The primary color of the cached cover at `cover`, as `metadata::cover_art::get_primary_color`
 /// gives it for the cover's bytes. It is kept beside the cover with the digest of the bytes it
+/// Bounded in-memory cache for `cover_primary_color` keyed by
+/// `(path, cover_len, cover_mtime, sidecar_meta)`.
+const PRIMARY_COLOR_CACHE_CAPACITY: usize = 512;
+
+type PrimaryColorCacheKey = (
+    PathBuf,
+    u64,
+    Option<SystemTime>,
+    Option<(u64, Option<SystemTime>)>,
+);
+
+#[derive(Default)]
+struct PrimaryColorCache {
+    entries: HashMap<PrimaryColorCacheKey, i32>,
+    order: std::collections::VecDeque<PrimaryColorCacheKey>,
+}
+
+impl PrimaryColorCache {
+    fn get(&self, key: &PrimaryColorCacheKey) -> Option<i32> {
+        self.entries.get(key).copied()
+    }
+
+    fn insert(&mut self, key: PrimaryColorCacheKey, color: i32) {
+        if let Entry::Occupied(mut entry) = self.entries.entry(key.clone()) {
+            entry.insert(color);
+            return;
+        }
+        while self.entries.len() >= PRIMARY_COLOR_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, color);
+    }
+}
+
+fn primary_color_cache() -> &'static Mutex<PrimaryColorCache> {
+    static CACHE: std::sync::OnceLock<Mutex<PrimaryColorCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PrimaryColorCache::default()))
+}
+
 /// was worked out from, and read from there while the cover holds those bytes: a cover evicted
 /// and fetched again may hold other artwork by the time a color worked out before is written.
 /// None when the cover cannot be read or has no color. Reading and decoding run off the async
@@ -720,18 +763,44 @@ fn color_path(cover: &Path) -> PathBuf {
 pub(crate) async fn cover_primary_color(cover: &str) -> Option<i32> {
     let cover = PathBuf::from(cover);
     task::spawn_blocking(move || {
+        let meta = fs::metadata(&cover).ok()?;
+        let color_file = color_path(&cover);
+        let sidecar_meta = fs::metadata(&color_file)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let cover_len = meta.len();
+        let cover_mtime = meta.modified().ok();
+        let cache_key = (cover.clone(), cover_len, cover_mtime, sidecar_meta);
+        if let Some(color) = primary_color_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cache_key)
+        {
+            return Some(color);
+        }
+
         let bytes = fs::read(&cover).ok()?;
         let digest = blake3::hash(&bytes).to_hex();
-        let color_file = color_path(&cover);
         if let Ok(text) = fs::read_to_string(&color_file)
             && let Some((kept_for, color)) = text.trim().split_once(' ')
             && kept_for == digest.as_str()
             && let Ok(color) = color.parse::<i32>()
         {
+            primary_color_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(cache_key, color);
             return Some(color);
         }
         let color = metadata::cover_art::get_primary_color(&bytes)?;
         keep_primary_color(&cover, digest.as_str(), color);
+        let updated_sidecar_meta = fs::metadata(&color_file)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        primary_color_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((cover, cover_len, cover_mtime, updated_sidecar_meta), color);
         Some(color)
     })
     .await
@@ -1440,5 +1509,63 @@ mod tests {
             after_stale > before_stale,
             "stale cached cover older than 1 hour must refresh its mtime on read"
         );
+    }
+
+    fn encode_solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let pixels: Vec<u8> = rgba
+                .into_iter()
+                .cycle()
+                .take((width * height * 4) as usize)
+                .collect();
+            writer.write_image_data(&pixels).unwrap();
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn cover_primary_color_caches_and_invalidates_on_file_change() {
+        use super::{color_path, cover_primary_color, primary_color_cache};
+
+        let dir = TempDir::new().unwrap();
+        let cover_path = dir.path().join("cover.img");
+        let red_png = encode_solid_png(2, 2, [220, 30, 30, 255]);
+        fs::write(&cover_path, &red_png).unwrap();
+
+        let cover_str = cover_path.to_str().unwrap();
+        let first_color = cover_primary_color(cover_str)
+            .await
+            .expect("red png primary color");
+
+        let cover_meta = fs::metadata(&cover_path).unwrap();
+        let sidecar = color_path(&cover_path);
+        let sidecar_meta = fs::metadata(&sidecar)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let key = (
+            cover_path.clone(),
+            cover_meta.len(),
+            cover_meta.modified().ok(),
+            sidecar_meta,
+        );
+        assert_eq!(
+            primary_color_cache().lock().unwrap().get(&key),
+            Some(first_color)
+        );
+        assert_eq!(cover_primary_color(cover_str).await, Some(first_color));
+
+        // Overwrite the cover with a different size & color; metadata change invalidates cache.
+        let blue_png = encode_solid_png(4, 4, [20, 60, 230, 255]);
+        assert_ne!(red_png.len(), blue_png.len());
+        fs::write(&cover_path, &blue_png).unwrap();
+        let second_color = cover_primary_color(cover_str)
+            .await
+            .expect("blue png primary color");
+        assert_ne!(first_color, second_color);
     }
 }

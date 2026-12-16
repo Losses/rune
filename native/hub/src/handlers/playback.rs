@@ -100,7 +100,7 @@ pub(crate) fn reject_remote_independent_item(
 /// library when the item is its own, else from its registry record alone, so nothing is built or
 /// contacted. None for a local item. `open_library` is the local library the request came with,
 /// which holds its own items.
-pub(crate) fn item_service(
+pub(crate) async fn item_service(
     node: &NodeContext,
     open_library: Option<&LibraryHandle>,
     item: &PlayingItemRef,
@@ -117,7 +117,7 @@ pub(crate) fn item_service(
     if let Some(binding) = node.service_binding(library_id)? {
         return Ok(Some(binding.service()));
     }
-    let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
+    let registry = node.library_pool.registry().await?;
     Ok(registry
         .record(LibraryRecordId(library_id))
         .ok()
@@ -1188,31 +1188,44 @@ impl Signal for LoadResolvedItemsRequest {
             }
             let library = require_library(library)?;
             let items = playing_items_from_requests(&request.items, Some(&library)).await?;
-            use std::collections::hash_map::Entry;
+            let mut unique_library_ids = Vec::new();
+            let mut seen_libraries = std::collections::HashSet::new();
+            for item in &items {
+                if let PlayingItem::LibraryTrack { library_id, .. } = item
+                    && seen_libraries.insert(*library_id)
+                {
+                    unique_library_ids.push(*library_id);
+                }
+            }
+            let acquired_list =
+                futures::future::try_join_all(unique_library_ids.into_iter().map(|library_id| {
+                    let pool = &node.library_pool;
+                    async move {
+                        let handle =
+                            pool.acquire_for_request(library_id)
+                                .await
+                                .map_err(|error| {
+                                    Error::new(ExpectedRequestError::Unavailable {
+                                        what: "resolved library item",
+                                    })
+                                    .context(error)
+                                })?;
+                        Ok::<_, Error>((library_id, handle))
+                    }
+                }))
+                .await?;
+            let acquired_libraries: HashMap<Uuid, crate::library_pool::LibraryHandle> =
+                acquired_list.into_iter().collect();
+
             let mut items_by_library: HashMap<Uuid, Vec<PlayingItem>> = HashMap::new();
             let mut local_items = Vec::new();
             let mut prepared_by_item = HashMap::new();
-            let mut acquired_libraries: HashMap<Uuid, crate::library_pool::LibraryHandle> =
-                HashMap::new();
             for item in &items {
                 match item {
                     PlayingItem::LibraryTrack { library_id, .. } => {
-                        let item_library = match acquired_libraries.entry(*library_id) {
-                            Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => {
-                                let handle = node
-                                    .library_pool
-                                    .acquire_for_request(*library_id)
-                                    .await
-                                    .map_err(|error| {
-                                        Error::new(ExpectedRequestError::Unavailable {
-                                            what: "resolved library item",
-                                        })
-                                        .context(error)
-                                    })?;
-                                entry.insert(handle)
-                            }
-                        };
+                        let item_library = acquired_libraries
+                            .get(library_id)
+                            .expect("library handle acquired during item classification");
                         if item_library.descriptor.protocol.service().is_some() {
                             prepared_by_item.insert(
                                 item.clone(),
@@ -1229,38 +1242,37 @@ impl Signal for LoadResolvedItemsRequest {
                 }
             }
             let dispatcher = PlayingItemActionDispatcher::new();
+            let mut batches_to_resolve =
+                Vec::with_capacity(items_by_library.len() + usize::from(!local_items.is_empty()));
             for (library_id, library_tracks) in items_by_library {
                 let item_library = acquired_libraries
                     .get(&library_id)
                     .expect("library handle cached during item classification");
-                let handles = dispatcher
-                    .get_file_handle(&item_library.fsio, &item_library.main_db, &library_tracks)
-                    .await?;
-                for (item, source) in files_to_playback_request(
-                    &item_library.fsio,
-                    &item_library.main_db,
-                    &item_library.library_id.to_string(),
-                    &item_library.media_root,
-                    &handles,
-                )
-                .await?
-                {
-                    prepared_by_item.insert(item.clone(), (item, source));
-                }
+                batches_to_resolve.push((item_library, library_tracks));
             }
             if !local_items.is_empty() {
-                let handles = dispatcher
-                    .get_file_handle(&library.fsio, &library.main_db, &local_items)
-                    .await?;
-                for (item, source) in files_to_playback_request(
-                    &library.fsio,
-                    &library.main_db,
-                    &library.library_id.to_string(),
-                    &library.media_root,
-                    &handles,
-                )
-                .await?
-                {
+                batches_to_resolve.push((&library, local_items));
+            }
+            let batch_futures = batches_to_resolve
+                .into_iter()
+                .map(|(item_library, tracks)| {
+                    let dispatcher = &dispatcher;
+                    async move {
+                        let handles = dispatcher
+                            .get_file_handle(&item_library.fsio, &item_library.main_db, &tracks)
+                            .await?;
+                        files_to_playback_request(
+                            &item_library.fsio,
+                            &item_library.main_db,
+                            &item_library.library_id.to_string(),
+                            &item_library.media_root,
+                            &handles,
+                        )
+                        .await
+                    }
+                });
+            for batch in futures::future::try_join_all(batch_futures).await? {
+                for (item, source) in batch {
                     prepared_by_item.insert(item.clone(), (item, source));
                 }
             }
@@ -1538,8 +1550,11 @@ async fn apply_resolved_items_load(
             library_ids.push(item.library_id);
         }
     }
-    for library_id in &library_ids {
-        let state = cast_library_state(node, *library_id).await;
+    let states = futures::future::join_all(library_ids.iter().map(|library_id| async move {
+        (*library_id, cast_library_state(node, *library_id).await)
+    }))
+    .await;
+    for (library_id, state) in states {
         if state != CastLibraryState::Ready {
             return Err(ExpectedRequestError::CastNotPossible {
                 library_id: library_id.to_string(),
@@ -1549,45 +1564,54 @@ async fn apply_resolved_items_load(
         }
     }
 
-    let mut prepared_by_item = HashMap::new();
-    for library_id in library_ids {
-        let library = node
-            .library_pool
-            .acquire_for_request(library_id)
+    let items_ref = &items;
+    let batches =
+        futures::future::try_join_all(library_ids.into_iter().map(|library_id| async move {
+            let library = node
+                .library_pool
+                .acquire_for_request(library_id)
+                .await
+                .map_err(|error| {
+                    Error::new(ExpectedRequestError::Unavailable {
+                        what: "cast library",
+                    })
+                    .context(error)
+                })?;
+            let file_uuids = items_ref
+                .iter()
+                .filter(|item| item.library_id == library_id)
+                .map(|item| item.file_uuid)
+                .collect::<Vec<_>>();
+            let rows_by_uuid = files_by_uuid(&library.main_db, &file_uuids).await?;
+            let mut handles = Vec::new();
+            for item in items_ref
+                .iter()
+                .filter(|item| item.library_id == library_id)
+            {
+                let Some(row) = rows_by_uuid.get(&item.file_uuid) else {
+                    continue;
+                };
+                let mut handle = MediaFileHandle::from(row.clone());
+                handle.item = PlayingItem::LibraryTrack {
+                    library_id: item.library_id,
+                    track: item.file_uuid.to_string(),
+                };
+                handles.push(handle);
+            }
+            files_to_playback_request(
+                &library.fsio,
+                &library.main_db,
+                &library_id.to_string(),
+                &library.media_root,
+                &handles,
+            )
             .await
-            .map_err(|error| {
-                Error::new(ExpectedRequestError::Unavailable {
-                    what: "cast library",
-                })
-                .context(error)
-            })?;
-        let file_uuids = items
-            .iter()
-            .filter(|item| item.library_id == library_id)
-            .map(|item| item.file_uuid)
-            .collect::<Vec<_>>();
-        let rows_by_uuid = files_by_uuid(&library.main_db, &file_uuids).await?;
-        let mut handles = Vec::new();
-        for item in items.iter().filter(|item| item.library_id == library_id) {
-            let Some(row) = rows_by_uuid.get(&item.file_uuid) else {
-                continue;
-            };
-            let mut handle = MediaFileHandle::from(row.clone());
-            handle.item = PlayingItem::LibraryTrack {
-                library_id: item.library_id,
-                track: item.file_uuid.to_string(),
-            };
-            handles.push(handle);
-        }
-        for (item, source) in files_to_playback_request(
-            &library.fsio,
-            &library.main_db,
-            &library_id.to_string(),
-            &library.media_root,
-            &handles,
-        )
-        .await?
-        {
+        }))
+        .await?;
+
+    let mut prepared_by_item = HashMap::new();
+    for batch in batches {
+        for (item, source) in batch {
             if let PlayingItem::LibraryTrack { library_id, track } = item
                 && let Ok(file_uuid) = Uuid::parse_str(&track)
             {

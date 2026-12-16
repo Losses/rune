@@ -193,7 +193,10 @@ impl Signal for GetPrimaryColorByTrackIdRequest {
         reject_remote_independent_item(session.as_ref(), &item)?;
         // A streaming library's item takes its color from its cover in that library's cover
         // cache, found by its own binding. Whether the item is one is read from its record.
-        if item_service(&node, library.as_ref(), &item)?.is_some() {
+        if item_service(&node, library.as_ref(), &item)
+            .await?
+            .is_some()
+        {
             // A library that cannot be reached has no color to give. One that needs a new
             // sign-in says so, as every request about its items does.
             let primary_color = match item_service_binding(&node, library.as_ref(), &item).await {

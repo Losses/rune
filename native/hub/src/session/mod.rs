@@ -1641,6 +1641,45 @@ struct ItemEventState {
     /// The download whose chart this state asked to go to its broadcaster, for the controllers
     /// it had then: the event loop and a session shown again each ask for their own.
     feed_chart_download: Option<u64>,
+    /// Last `PlaybackStatus` broadcast to the UI so identical paused/stopped ticks are skipped.
+    last_emitted_status: Option<PlaybackStatus>,
+    /// Last `(playback, buffering)` sent to system media controls.
+    last_controls_progress: Option<(MediaPlayback, bool)>,
+}
+
+fn playback_status_eq(a: &PlaybackStatus, b: &PlaybackStatus) -> bool {
+    a.session_id == b.session_id
+        && a.state == b.state
+        && a.progress_seconds == b.progress_seconds
+        && a.progress_percentage == b.progress_percentage
+        && a.artist == b.artist
+        && a.album == b.album
+        && a.title == b.title
+        && a.duration == b.duration
+        && a.index == b.index
+        && a.item == b.item
+        && a.item_request == b.item_request
+        && a.playback_mode == b.playback_mode
+        && a.ready == b.ready
+        && a.cover_art_path == b.cover_art_path
+        && a.lib_path == b.lib_path
+}
+
+fn emit_status_if_changed(
+    item_state: &mut ItemEventState,
+    broadcaster: &dyn Broadcaster,
+    report: PlaybackStatus,
+) -> bool {
+    if item_state
+        .last_emitted_status
+        .as_ref()
+        .is_some_and(|prev| playback_status_eq(prev, &report))
+    {
+        return false;
+    }
+    broadcaster.broadcast(&report);
+    item_state.last_emitted_status = Some(report);
+    true
 }
 
 /// What one status report is, for the system's Now Playing.
@@ -2164,9 +2203,14 @@ async fn handle_status_event(
         && system_now_playing.progress
     {
         let (playback, buffering) = now_playing_playback(&value, item_state.metadata_found);
-        let _ = update_media_controls_progress(manager.clone(), playback, buffering).await;
+        let skip_redundant =
+            !playing && item_state.last_controls_progress == Some((playback.clone(), buffering));
+        if !skip_redundant {
+            item_state.last_controls_progress = Some((playback.clone(), buffering));
+            let _ = update_media_controls_progress(manager.clone(), playback, buffering).await;
+        }
     }
-    broadcaster.broadcast(&report);
+    emit_status_if_changed(item_state, broadcaster.as_ref(), report);
 
     let attached_controllers = node
         .session()
@@ -3483,3 +3527,76 @@ mod now_playing_tests;
 
 #[cfg(test)]
 mod stream_tests;
+
+#[cfg(test)]
+mod status_dedup_tests {
+    use super::*;
+    use crate::RinfRustSignal;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingBroadcaster {
+        count: AtomicUsize,
+    }
+
+    impl Broadcaster for CountingBroadcaster {
+        fn broadcast(&self, _message: &dyn RinfRustSignal) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn sample_status(
+        state: crate::messages::PlaybackState,
+        progress_seconds: f32,
+    ) -> PlaybackStatus {
+        PlaybackStatus {
+            session_id: "session-1".into(),
+            state,
+            progress_seconds,
+            progress_percentage: progress_seconds / 100.0,
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            title: Some("Title".into()),
+            duration: 100.0,
+            index: Some(0),
+            item: Some("track-1".into()),
+            item_request: None,
+            playback_mode: crate::messages::PlaybackMode::Sequential,
+            ready: true,
+            cover_art_path: None,
+            lib_path: String::new(),
+        }
+    }
+
+    #[test]
+    fn duplicate_paused_playback_status_is_suppressed() {
+        let mut item_state = ItemEventState::default();
+        let broadcaster = CountingBroadcaster {
+            count: AtomicUsize::new(0),
+        };
+
+        assert!(emit_status_if_changed(
+            &mut item_state,
+            &broadcaster,
+            sample_status(crate::messages::PlaybackState::Paused, 12.0),
+        ));
+        assert!(!emit_status_if_changed(
+            &mut item_state,
+            &broadcaster,
+            sample_status(crate::messages::PlaybackState::Paused, 12.0),
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 1);
+
+        // Changing position (e.g. seek while paused) or state emits again.
+        assert!(emit_status_if_changed(
+            &mut item_state,
+            &broadcaster,
+            sample_status(crate::messages::PlaybackState::Paused, 24.0),
+        ));
+        assert!(emit_status_if_changed(
+            &mut item_state,
+            &broadcaster,
+            sample_status(crate::messages::PlaybackState::Playing, 24.0),
+        ));
+        assert_eq!(broadcaster.count.load(Ordering::SeqCst), 3);
+    }
+}

@@ -80,6 +80,13 @@ impl MediaFolderMissing {
             Err(_) => Ok(Some(Self(folder.to_owned()))),
         }
     }
+
+    pub async fn of_async(record: &LibraryRecord) -> Result<Option<Self>> {
+        let record = record.clone();
+        tokio::task::spawn_blocking(move || Self::of(&record))
+            .await
+            .context("media folder check task failed")?
+    }
 }
 
 /// Connections and storage belonging to one library. Keep a handle alive while using them.
@@ -624,7 +631,7 @@ impl LibraryPool {
             .to_owned();
         // Opening creates the database and the folders above it, so a folder that is unplugged
         // or was moved would come back as an empty library.
-        if let Some(missing) = MediaFolderMissing::of(&descriptor)? {
+        if let Some(missing) = MediaFolderMissing::of_async(&descriptor).await? {
             return Err(missing.into());
         }
         let fsio = Arc::new(match descriptor.fs.first() {

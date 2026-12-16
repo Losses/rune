@@ -3068,7 +3068,7 @@ async fn open_catalog_record(
         let fsio = FsIo::new(Path::new(".rune/.android-fs.db"), path)
             .map_err(Error::new)
             .map_err(|error| (local_open_failure(&error), error))?;
-        match MediaFolderMissing::of(record) {
+        match MediaFolderMissing::of_async(record).await {
             Ok(Some(missing)) => {
                 return Err((OpenLibraryFailureKind::MediaFolderMissing, missing.into()));
             }

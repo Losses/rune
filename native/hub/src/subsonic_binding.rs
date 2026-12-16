@@ -23,7 +23,7 @@ use std::str;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use visualizer::{Visualizer, VisualizerInputs};
@@ -116,6 +116,7 @@ pub(crate) struct SubsonicBinding {
     pub(crate) lists: SubsonicLists,
     pub(crate) covers: Arc<ServiceCoverCache>,
     jukebox_poll: Mutex<Option<CancellationToken>>,
+    jukebox_wake: Arc<Notify>,
     /// Whether the jukebox is followed, as the UI's player, until the library closes.
     followed: AtomicBool,
     jukebox_state: Arc<Mutex<Option<JukeboxPollState>>>,
@@ -183,6 +184,30 @@ fn current_song(jukebox: &SubsonicJukebox) -> Option<&SubsonicSong> {
 
 fn current_cover_id(jukebox: &SubsonicJukebox) -> Option<&str> {
     current_song(jukebox)?.cover_art.as_deref()
+}
+
+/// Exponentially backs off idle jukebox polling: 15s -> 30s -> 60s -> 120s cap.
+fn idle_poll_interval(consecutive_idle: usize) -> Duration {
+    const IDLE_BACKOFF_SECS: [u64; 4] = [15, 30, 60, 120];
+    let index = consecutive_idle
+        .saturating_sub(1)
+        .min(IDLE_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(IDLE_BACKOFF_SECS[index])
+}
+
+/// Exponentially backs off jukebox polling after errors: 3s -> 6s -> 12s -> 30s cap.
+fn error_poll_backoff(consecutive_errors: usize) -> Duration {
+    const ERROR_BACKOFF_SECS: [u64; 4] = [3, 6, 12, 30];
+    let index = consecutive_errors
+        .saturating_sub(1)
+        .min(ERROR_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(ERROR_BACKOFF_SECS[index])
+}
+
+/// Applies +/-20% jitter to a backoff interval to avoid synchronized poll bursts.
+fn apply_poll_jitter(duration: Duration) -> Duration {
+    let factor = 0.8 + rand::random::<f64>() * 0.4;
+    Duration::from_secs_f64((duration.as_secs_f64() * factor).max(0.1))
 }
 
 /// Remembers what was published. `None` means the state lock is poisoned;
@@ -611,6 +636,7 @@ impl SubsonicBinding {
                 broadcaster,
             )),
             jukebox_poll: Mutex::new(None),
+            jukebox_wake: Arc::new(Notify::new()),
             followed: AtomicBool::new(false),
             jukebox_state: Arc::new(Mutex::new(None)),
             playback_starts: Mutex::new(HashMap::new()),
@@ -736,6 +762,10 @@ impl SubsonicBinding {
         });
     }
 
+    pub(crate) fn wake_jukebox_polling(&self) {
+        self.jukebox_wake.notify_one();
+    }
+
     pub(crate) fn start_jukebox_polling(self: &Arc<Self>) {
         if self.play_on_this_device {
             return;
@@ -757,12 +787,12 @@ impl SubsonicBinding {
         let broadcaster = Arc::clone(&self.covers.broadcaster);
         let covers = Arc::clone(&self.covers);
         let binding_state = Arc::clone(&self.jukebox_state);
+        let jukebox_wake = Arc::clone(&self.jukebox_wake);
         tokio::spawn(async move {
             const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(3);
-            const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(15);
-            const ERROR_BACKOFF_SECS: [u64; 4] = [3, 6, 12, 30];
 
             let mut consecutive_errors: usize = 0;
+            let mut consecutive_idle: usize = 0;
             loop {
                 let result = tokio::select! {
                     _ = cancellation.cancelled() => break,
@@ -795,9 +825,11 @@ impl SubsonicBinding {
                     Ok(jukebox) => {
                         consecutive_errors = 0;
                         let sleep_duration = if jukebox.status.playing {
+                            consecutive_idle = 0;
                             ACTIVE_POLL_INTERVAL
                         } else {
-                            IDLE_POLL_INTERVAL
+                            consecutive_idle = consecutive_idle.saturating_add(1);
+                            apply_poll_jitter(idle_poll_interval(consecutive_idle))
                         };
                         let cover_id = current_cover_id(&jukebox);
                         let cover = match cover_id {
@@ -828,13 +860,15 @@ impl SubsonicBinding {
                     Err(error) => {
                         log::debug!("Subsonic jukebox status poll failed: {error}");
                         consecutive_errors = consecutive_errors.saturating_add(1);
-                        let backoff_index =
-                            (consecutive_errors - 1).min(ERROR_BACKOFF_SECS.len() - 1);
-                        Duration::from_secs(ERROR_BACKOFF_SECS[backoff_index])
+                        apply_poll_jitter(error_poll_backoff(consecutive_errors))
                     }
                 };
                 tokio::select! {
                     _ = cancellation.cancelled() => break,
+                    _ = jukebox_wake.notified() => {
+                        consecutive_idle = 0;
+                        consecutive_errors = 0;
+                    }
                     _ = tokio_time::sleep(next_sleep) => {}
                 }
             }
@@ -2756,6 +2790,66 @@ mod visualizer_feed_tests {
         .await
         .unwrap();
         assert!(binding.jukebox_poll.lock().unwrap().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn jukebox_idle_backoff_scales_and_wakes_immediately_on_notify() {
+        use super::{apply_poll_jitter, error_poll_backoff, idle_poll_interval};
+
+        assert_eq!(idle_poll_interval(1), Duration::from_secs(15));
+        assert_eq!(idle_poll_interval(2), Duration::from_secs(30));
+        assert_eq!(idle_poll_interval(3), Duration::from_secs(60));
+        assert_eq!(idle_poll_interval(4), Duration::from_secs(120));
+        assert_eq!(idle_poll_interval(10), Duration::from_secs(120));
+
+        assert_eq!(error_poll_backoff(1), Duration::from_secs(3));
+        assert_eq!(error_poll_backoff(4), Duration::from_secs(30));
+        assert_eq!(error_poll_backoff(8), Duration::from_secs(30));
+
+        let base = Duration::from_secs(60);
+        for _ in 0..32 {
+            let jittered = apply_poll_jitter(base);
+            assert!(jittered >= Duration::from_secs(48) && jittered <= Duration::from_secs(72));
+        }
+
+        let (url, state, server) = server(true, false).await;
+        let root = TempDir::new().unwrap();
+        let binding = open_binding(url, &root, Arc::new(Signals::default())).await;
+        *state.jukebox.lock().unwrap() = MockJukebox::song("s-1", "Idle Song", 120, false);
+        binding.start_jukebox_polling();
+
+        let jukebox_calls = || {
+            state
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.contains("jukeboxControl"))
+                .count()
+        };
+
+        // Wait for initial idle poll to complete.
+        wait_until("initial idle poll", || async {
+            Ok((jukebox_calls() >= 1).then_some(()))
+        })
+        .await
+        .unwrap();
+        let calls_after_initial = jukebox_calls();
+
+        // Waking via Notify triggers an immediate poll well before the 15s idle interval.
+        binding.wake_jukebox_polling();
+        tokio_time::timeout(
+            Duration::from_secs(2),
+            wait_until("woken poll", || async {
+                Ok((jukebox_calls() > calls_after_initial).then_some(()))
+            }),
+        )
+        .await
+        .expect("wake_jukebox_polling should wake poll immediately")
+        .unwrap();
+
+        binding.stop_jukebox_polling();
         server.abort();
     }
 }
