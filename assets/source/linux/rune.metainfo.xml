@@ -57,6 +57,21 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.27" date="2026-12-16">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add Playback History and multi-device listening history sync.</li>
+          <li>Add a sync confirmation dialog, live sync progress, and failure details for Apple Music by @XMLHexagram in https://github.com/Losses/rune/pull/1083.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fix Apple Music sync failures on accounts with no playlist folders by @XMLHexagram in https://github.com/Losses/rune/pull/1083.</li>
+          <li>Fix Desktop Assistant dragging, click-through, hover tracking, and multi-DPI positioning on macOS and Linux by @XMLHexagram in https://github.com/Losses/rune/pull/1082.</li>
+          <li>Fix missing track titles and album names for untagged files on synced devices by @Ovler-Young in https://github.com/Losses/rune/pull/1081.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.26" date="2026-12-15">
       <description>
         <p>Features</p>
