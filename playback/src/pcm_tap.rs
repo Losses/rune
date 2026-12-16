@@ -236,7 +236,20 @@ impl<S: Source> PcmTapSource<S> {
     fn refresh_span(&mut self) {
         if let Some(remaining) = &mut self.remaining_in_span {
             if *remaining == 0 {
-                self.channels = self.inner.channels().get().max(1);
+                let new_channels = self.inner.channels().get().max(1);
+                if new_channels != self.channels {
+                    if self.active {
+                        if self.position == 0 {
+                            self.flush();
+                        } else {
+                            self.len = 0;
+                        }
+                        self.active = false;
+                    } else {
+                        self.len = 0;
+                    }
+                    self.channels = new_channels;
+                }
                 self.remaining_in_span = self.inner.current_span_len();
                 if self.position >= self.channels {
                     self.position = 0;
@@ -280,7 +293,7 @@ impl<S: Source> Iterator for PcmTapSource<S> {
             self.refresh_span();
         }
         let channels = self.channels;
-        if !self.tap.is_enabled() {
+        if !self.tap.is_enabled() || usize::from(channels) > BATCH {
             if self.active {
                 self.active = false;
                 self.len = 0;
@@ -938,5 +951,80 @@ mod tests {
                 .chunks_exact(5)
                 .all(|frame| frame == [0.0, 1.0, 2.0, 3.0, 4.0])
         );
+    }
+
+    #[test]
+    fn excessive_channel_count_skips_staging_without_panicking() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let mut consumer = tap.take_consumer().unwrap();
+        let channels = (BATCH + 1) as u16;
+        let samples = vec![100_i16; usize::from(channels) * 2];
+        let played = tap.wrap(buffer(channels, 48_000, &samples)).count();
+        assert_eq!(played, samples.len());
+        assert!(consumer.pop().is_err());
+    }
+
+    #[test]
+    fn mid_stream_channel_change_resets_staging_without_panicking() {
+        struct SpanChangingSource {
+            spans: Vec<(u16, Vec<f32>)>,
+            span_idx: usize,
+            sample_idx: usize,
+        }
+
+        impl Iterator for SpanChangingSource {
+            type Item = f32;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                while self.span_idx < self.spans.len() {
+                    let span = &self.spans[self.span_idx].1;
+                    if self.sample_idx < span.len() {
+                        let sample = span[self.sample_idx];
+                        self.sample_idx += 1;
+                        return Some(sample);
+                    }
+                    self.span_idx += 1;
+                    self.sample_idx = 0;
+                }
+                None
+            }
+        }
+
+        impl Source for SpanChangingSource {
+            fn current_span_len(&self) -> Option<usize> {
+                self.spans
+                    .get(self.span_idx)
+                    .map(|(_, s)| s.len().saturating_sub(self.sample_idx))
+            }
+
+            fn channels(&self) -> ChannelCount {
+                let ch = self.spans.get(self.span_idx).map_or(1, |(c, _)| *c);
+                NonZero::new(ch).unwrap()
+            }
+
+            fn sample_rate(&self) -> SampleRate {
+                NonZero::new(48_000).unwrap()
+            }
+
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let mut consumer = tap.take_consumer().unwrap();
+        // First span fills nearly the whole staging buffer with 2-channel frames, then switches
+        // to an 8-channel span whose frame would overflow if staging were not flushed/reset.
+        let src = SpanChangingSource {
+            spans: vec![(2, vec![0.25; BATCH - 2]), (8, vec![0.5; 64])],
+            span_idx: 0,
+            sample_idx: 0,
+        };
+        let played = tap.wrap(src).count();
+        assert_eq!(played, (BATCH - 2) + 64);
+        let captured: Vec<f32> = iter::from_fn(|| consumer.pop().ok()).collect();
+        assert!(!captured.is_empty());
     }
 }

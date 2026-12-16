@@ -120,15 +120,21 @@ impl PlaybackStrategy for RepeatOneStrategy {
 
 impl PlaybackStrategy for RepeatAllStrategy {
     fn next(&self, current_index: usize, playlist_len: usize) -> Option<usize> {
+        if playlist_len == 0 {
+            return None;
+        }
         Some((current_index + 1) % playlist_len)
     }
 
     fn previous(&self, current_index: usize, playlist_len: usize) -> Option<usize> {
+        if playlist_len == 0 {
+            return None;
+        }
         Some((current_index + playlist_len - 1) % playlist_len)
     }
 
-    fn on_playlist_end(&self, _playlist_len: usize) -> Option<usize> {
-        Some(0)
+    fn on_playlist_end(&self, playlist_len: usize) -> Option<usize> {
+        (playlist_len > 0).then_some(0)
     }
 
     fn get_mapped_track_index(&self, index: usize, _playlist_len: usize) -> usize {
@@ -201,8 +207,8 @@ impl PlaybackStrategy for ShuffleStrategy {
         }
     }
 
-    fn on_playlist_end(&self, _playlist_len: usize) -> Option<usize> {
-        Some(0)
+    fn on_playlist_end(&self, playlist_len: usize) -> Option<usize> {
+        (playlist_len > 0).then_some(0)
     }
 
     fn get_mapped_track_index(&self, index: usize, _playlist_len: usize) -> usize {
@@ -329,5 +335,18 @@ mod tests {
 
         strategy.on_playlist_updated(0, UpdateReason::ClearPlaylist);
         assert_inverse_consistent(&strategy, 0);
+    }
+
+    #[test]
+    fn empty_playlist_strategies_return_none_without_panicking() {
+        use super::RepeatAllStrategy;
+
+        let repeat_all = RepeatAllStrategy;
+        assert_eq!(repeat_all.next(0, 0), None);
+        assert_eq!(repeat_all.previous(0, 0), None);
+        assert_eq!(repeat_all.on_playlist_end(0), None);
+
+        let shuffle = ShuffleStrategy::new(0);
+        assert_eq!(shuffle.on_playlist_end(0), None);
     }
 }

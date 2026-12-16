@@ -830,8 +830,11 @@ impl Player {
         let (crash_sender, crash_receiver) = SimpleChannel::channel(16);
         let (log_sender, _) = SimpleChannel::channel(16);
 
-        // Create a cancellation token
-        let cancellation_token = cancellation_token.unwrap_or_default();
+        // Create a child cancellation token so dropping or terminating this Player does not
+        // cancel the caller's parent token.
+        let cancellation_token = cancellation_token
+            .map(|t| t.child_token())
+            .unwrap_or_default();
 
         // Create internal status for the whole player
         let current_status = Arc::new(Mutex::new(PlayerStatus {
@@ -884,6 +887,7 @@ impl Player {
 
         // Start a new thread to run the PlayerInternal logic
         let internal_cancellation_token = cancellation_token.clone();
+        let fft_subscriber_sender = realtime_fft_sender.clone();
         thread::spawn(move || {
             // Create a PlayerInternal instance, passing in the command receiver and event sender
             let mut internal = PlayerInternal::new(
@@ -897,7 +901,10 @@ impl Player {
                 Arc::new(crate::output_stream::DeviceOutputs),
             )
             .with_host_bridge(host_bridge)
-            .with_stream_audios(stream_audios);
+            .with_stream_audios(stream_audios)
+            .with_realtime_fft_subscriber_check(Arc::new(move || {
+                fft_subscriber_sender.has_receivers()
+            }));
             // Report the error before runtime shutdown waits for blocking decoder or file tasks.
             let runtime = player_runtime();
             let result = match runtime {
@@ -1176,12 +1183,19 @@ impl Player {
                             | PlayerEvent::Log(_)
                             | PlayerEvent::Error { .. } => unreachable!(),
                         }
-                        if status_sender_clone.has_receivers() {
-                            status_sender_clone.send(status.clone());
-                        }
-                        if playback_events_sender_clone.has_receivers() {
-                            playback_events_sender_clone
-                                .send(PlaybackEvent::Status(status.clone()));
+                        let send_status = status_sender_clone.has_receivers();
+                        let send_event = playback_events_sender_clone.has_receivers();
+                        let snapshot = (send_status || send_event).then(|| status.clone());
+                        drop(status);
+                        if let Some(snapshot) = snapshot {
+                            if send_status && send_event {
+                                status_sender_clone.send(snapshot.clone());
+                                playback_events_sender_clone.send(PlaybackEvent::Status(snapshot));
+                            } else if send_status {
+                                status_sender_clone.send(snapshot);
+                            } else {
+                                playback_events_sender_clone.send(PlaybackEvent::Status(snapshot));
+                            }
                         }
                     }
                 }
@@ -1220,6 +1234,12 @@ impl Player {
             command: Box::new(command),
             response,
         });
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.cancellation_token.cancel();
     }
 }
 
@@ -1820,6 +1840,30 @@ mod unavailable_reason_tests {
         assert_eq!(
             UnavailableReason::classify(&error),
             UnavailableReason::AccessRevoked
+        );
+    }
+
+    #[test]
+    fn dropping_player_cancels_child_token_without_cancelling_parent() {
+        use super::Player;
+        use fsio::FsIo;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let parent = CancellationToken::new();
+        let player = Player::new(Arc::new(FsIo::new_noop()), Some(parent.clone()));
+        let child = player.cancellation_token.clone();
+        assert!(!parent.is_cancelled());
+        assert!(!child.is_cancelled());
+
+        drop(player);
+        assert!(
+            child.is_cancelled(),
+            "dropping Player must cancel its internal token"
+        );
+        assert!(
+            !parent.is_cancelled(),
+            "dropping Player must not cancel the caller's parent token"
         );
     }
 }

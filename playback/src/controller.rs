@@ -208,19 +208,21 @@ pub async fn handle_media_control_event(
         MediaControlEvent::Play => player.lock().await.play(),
         MediaControlEvent::Pause => player.lock().await.pause(),
         MediaControlEvent::Toggle => {
-            if player.lock().await.get_status().state == PlaybackState::Playing {
-                player.lock().await.pause();
+            let guard = player.lock().await;
+            if guard.get_status().state == PlaybackState::Playing {
+                guard.pause();
             } else {
-                player.lock().await.play();
+                guard.play();
             }
         }
         MediaControlEvent::Next => player.lock().await.next(),
         MediaControlEvent::Previous => player.lock().await.previous(),
         MediaControlEvent::Stop => player.lock().await.stop(),
         MediaControlEvent::Seek(_) | MediaControlEvent::SetPosition(_) => {
-            let current_position = player.lock().await.get_status().position;
+            let guard = player.lock().await;
+            let current_position = guard.get_status().position;
             if let Some(target) = seek_target(&event, current_position) {
-                player.lock().await.seek(target);
+                guard.seek(target);
             }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]

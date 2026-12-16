@@ -1235,6 +1235,24 @@ impl PlayerInternal {
         self
     }
 
+    /// Configures an external downstream subscriber check for realtime FFT so the worker skips
+    /// FFT computation and dispatch when nobody is subscribed to `Player::subscribe_realtime_fft`.
+    pub fn with_realtime_fft_subscriber_check(
+        mut self,
+        check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        let realtime_fft = RealTimeFFT::new().with_subscriber_check(check);
+        realtime_fft.set_playback_active(false);
+        self.realtime_fft = realtime_fft;
+        self
+    }
+
+    fn should_poll_progress(&self) -> bool {
+        self.state == InternalPlaybackState::Playing
+            || (self.state == InternalPlaybackState::Loading
+                && (self.sink.is_some() || self.hosted.is_some()))
+    }
+
     pub async fn run(&mut self) -> Result<()> {
         let mut progress_interval = interval(PROGRESS_INTERVAL);
         // After a time that the process did not run, one report comes rather than every one that
@@ -1243,20 +1261,15 @@ impl PlayerInternal {
         let mut last_run = Instant::now();
 
         let fft_receiver = self.realtime_fft.subscribe();
-        let mut was_paused_or_stopped = matches!(
-            self.state,
-            InternalPlaybackState::Paused | InternalPlaybackState::Stopped
-        );
+        let mut was_polling = self.should_poll_progress();
         let mut buffered_command: Option<PlayerCommand> = None;
 
         loop {
-            if was_paused_or_stopped && self.state == InternalPlaybackState::Playing {
+            let polling = self.should_poll_progress();
+            if !was_polling && polling {
                 progress_interval.reset();
             }
-            was_paused_or_stopped = matches!(
-                self.state,
-                InternalPlaybackState::Paused | InternalPlaybackState::Stopped
-            );
+            was_polling = polling;
             tokio::select! {
                 Some(cmd) = async {
                     if let Some(cmd) = buffered_command.take() {
@@ -1881,7 +1894,7 @@ impl PlayerInternal {
                         error!("Failed to send FFT data: {e:?}");
                     }
                 },
-                _ = progress_interval.tick(), if matches!(self.state, InternalPlaybackState::Playing | InternalPlaybackState::Loading) => {
+                _ = progress_interval.tick(), if polling => {
                     self.note_run(&mut last_run);
                     // Only the tick judges a host's deadline, once it left out a time the process
                     // did not run: a command taken before it may report progress too.
@@ -2590,6 +2603,7 @@ impl PlayerInternal {
                 let position = self.current_position().unwrap_or_default();
                 self.listen.update(position, false, Instant::now());
                 self.send_track_state(false, position)?;
+                self.record_paused_progress(position);
                 if !loading {
                     self.state = InternalPlaybackState::Paused;
                 }
@@ -2597,6 +2611,26 @@ impl PlayerInternal {
         }
 
         Ok(())
+    }
+
+    // Records the paused position so the post-command `send_progress()` deduplicates instead of
+    // broadcasting a redundant Progress event right after Paused.
+    fn record_paused_progress(&mut self, position: Duration) {
+        if let (Some(item), Some(index), Some(path)) = (
+            self.current_item.clone(),
+            self.current_playlist_index(),
+            self.current_track_path.clone(),
+        ) {
+            self.last_progress = Some(ProgressReport {
+                item: Some(item),
+                index: Some(index),
+                path: Some(path),
+                position,
+                playback_mode: self.playback_mode,
+                ready: true,
+                buffering: false,
+            });
+        }
     }
 
     // Reports the current track as playing or paused at `position`. Without a current track
@@ -2895,6 +2929,7 @@ impl PlayerInternal {
         self.resume_after_interruption = false;
         self.restore_position = None;
         self.pending_seek = None;
+        self.last_progress = None;
         self.listen_continues = false;
         self.listen.reset(Duration::ZERO, false, Instant::now());
         self.listen_ended_emitted = false;
@@ -3304,9 +3339,13 @@ impl PlayerInternal {
         self.pending_seek = None;
         self.output_stale = false;
         self.resume_after_interruption = false;
-        self.sink = None;
+        self.suspend_output();
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
         self._stream = None;
         self.output_handle = None;
+        self.last_progress = None;
         self.release_host()?;
         info!("Playlist cleared");
         self.event_sender
@@ -3537,31 +3576,34 @@ impl PlayerInternal {
                     }
                     return Ok(());
                 }
-                let item = id.unwrap();
                 let listened = self.listen.heard();
                 let started_at = self.listen.started_at();
                 if !self.listen_ended_emitted {
                     self.listen_ended_emitted = true;
-                    self.event_sender
-                        .send(PlayerEvent::EndOfTrack {
-                            item: item.clone(),
-                            index: index.unwrap(),
-                            path: path.unwrap(),
-                            playback_mode,
-                            listened,
-                            started_at,
-                        })
-                        .with_context(|| "Failed to send EndOfTrack event")?;
-                    let _ = self
-                        .event_sender
-                        .send(PlayerEvent::TrackEnded(TrackEndedEvent {
-                            item,
-                            origin: self.current_track_origin.clone(),
-                            listened,
-                            started_at,
-                            duration: self.current_track_duration,
-                            ended_naturally: true,
-                        }));
+                    if let (Some(item), Some(index), Some(path)) = (id, index, path) {
+                        self.event_sender
+                            .send(PlayerEvent::EndOfTrack {
+                                item: item.clone(),
+                                index,
+                                path,
+                                playback_mode,
+                                listened,
+                                started_at,
+                            })
+                            .with_context(|| "Failed to send EndOfTrack event")?;
+                        let _ = self
+                            .event_sender
+                            .send(PlayerEvent::TrackEnded(TrackEndedEvent {
+                                item,
+                                origin: self.current_track_origin.clone(),
+                                listened,
+                                started_at,
+                                duration: self.current_track_duration,
+                                ended_naturally: true,
+                            }));
+                    } else {
+                        warn!("Sink finished without complete current track metadata");
+                    }
                 }
 
                 if self.state != InternalPlaybackState::Stopped {
@@ -3596,6 +3638,21 @@ impl PlayerInternal {
     }
 
     fn report_progress(&mut self, report: ProgressReport) -> Result<()> {
+        if self.state == InternalPlaybackState::Playing {
+            self.last_progress = None;
+            self.event_sender
+                .send(PlayerEvent::Progress {
+                    item: report.item,
+                    index: report.index,
+                    path: report.path,
+                    playback_mode: report.playback_mode,
+                    position: report.position,
+                    ready: report.ready,
+                    buffering: report.buffering,
+                })
+                .with_context(|| "Failed to send Progress event")?;
+            return Ok(());
+        }
         if matches!(
             self.state,
             InternalPlaybackState::Paused | InternalPlaybackState::Loading
@@ -3603,24 +3660,15 @@ impl PlayerInternal {
         {
             return Ok(());
         }
-        let ProgressReport {
-            item,
-            index,
-            path,
-            position,
-            playback_mode,
-            ready,
-            buffering,
-        } = report.clone();
         self.event_sender
             .send(PlayerEvent::Progress {
-                item,
-                index,
-                path,
-                playback_mode,
-                position,
-                ready,
-                buffering,
+                item: report.item.clone(),
+                index: report.index,
+                path: report.path.clone(),
+                playback_mode: report.playback_mode,
+                position: report.position,
+                ready: report.ready,
+                buffering: report.buffering,
             })
             .with_context(|| "Failed to send Progress event")?;
         self.last_progress = Some(report);
@@ -4533,6 +4581,9 @@ impl PlayerInternal {
             HostAction::Stop
         }]);
         self.send_track_state(playing, position)?;
+        if !playing {
+            self.record_paused_progress(position);
+        }
         if !loading {
             self.state = if playing {
                 InternalPlaybackState::Playing
