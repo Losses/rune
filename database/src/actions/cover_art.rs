@@ -668,6 +668,9 @@ async fn checked_tracks_without_embedded_artwork(
     directories: &[String],
 ) -> Result<Vec<media_files::Model>> {
     use super::resolved_metadata::CreditScope;
+    if directories.is_empty() {
+        return Ok(Vec::new());
+    }
     let track_id = Expr::col(media_files::Column::Id.as_column_ref());
     let known_audio = Query::select()
         .column(native_audio::Column::FileId)
@@ -683,14 +686,19 @@ async fn checked_tracks_without_embedded_artwork(
         .and_where(metadata_details::Column::Scope.eq(CreditScope::Audio as i32))
         .and_where(metadata_details::Column::Artwork.is_not_null())
         .to_owned();
-    Ok(media_files::Entity::find()
-        .filter(media_files::Column::Directory.is_in(directories.iter().cloned()))
-        .filter(media_files::Column::LocalAvailable.eq(true))
-        .filter(media_files::Column::CoverArtCheckedAt.is_not_null())
-        .filter(Expr::exists(known_audio))
-        .filter(Expr::not_exists(embedded))
-        .all(db)
-        .await?)
+    let mut results = Vec::new();
+    for chunk in directories.chunks(500) {
+        let mut rows = media_files::Entity::find()
+            .filter(media_files::Column::Directory.is_in(chunk.iter().cloned()))
+            .filter(media_files::Column::LocalAvailable.eq(true))
+            .filter(media_files::Column::CoverArtCheckedAt.is_not_null())
+            .filter(Expr::exists(known_audio.clone()))
+            .filter(Expr::not_exists(embedded.clone()))
+            .all(db)
+            .await?;
+        results.append(&mut rows);
+    }
+    Ok(results)
 }
 
 fn file_reference(file: &media_files::Model) -> Option<BlobRef> {

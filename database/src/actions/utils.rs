@@ -71,46 +71,49 @@ macro_rules! get_entity_to_cover_ids {
         use std::collections::{HashMap, HashSet};
         use $crate::entities::{media_cover_art, media_files};
 
-        let rows = <$item_entity::Entity>::find()
-            .select_only()
-            .column_as(<$item_entity::Column>::Id, "owner_id")
-            .column_as(
-                Expr::col((media_cover_art::Entity, media_cover_art::Column::Id)),
-                "artwork_id",
-            )
-            .join(
-                JoinType::InnerJoin,
-                <$item_entity::Entity>::has_many($related_entity::Entity)
-                    .from(<$item_entity::Column>::SourceUuid)
-                    .to(<$related_entity::Column>::$relation_column_name)
-                    .into(),
-            )
-            .join(
-                JoinType::InnerJoin,
-                <$related_entity::Entity>::belongs_to(media_files::Entity)
-                    .from(<$related_entity::Column>::TrackUuid)
-                    .to(media_files::Column::SourceUuid)
-                    .into(),
-            )
-            .join(
-                JoinType::InnerJoin,
-                media_files::Entity::belongs_to(media_cover_art::Entity)
-                    .from(media_files::Column::CoverArtUuid)
-                    .to(media_cover_art::Column::SourceUuid)
-                    .into(),
-            )
-            .filter(<$item_entity::Column>::Id.is_in($entity_ids.clone()))
-            .filter(media_cover_art::Column::Id.ne($magic_cover_art_id))
-            .distinct()
-            .into_tuple::<(i32, i32)>()
-            .all($db)
-            .await?;
+        let entity_ids: Vec<i32> = $entity_ids.clone();
         let mut entity_to_cover_ids: HashMap<i32, HashSet<i32>> = HashMap::new();
-        for (entity_id, cover_id) in rows {
-            entity_to_cover_ids
-                .entry(entity_id)
-                .or_default()
-                .insert(cover_id);
+        for chunk in entity_ids.chunks(500) {
+            let rows = <$item_entity::Entity>::find()
+                .select_only()
+                .column_as(<$item_entity::Column>::Id, "owner_id")
+                .column_as(
+                    Expr::col((media_cover_art::Entity, media_cover_art::Column::Id)),
+                    "artwork_id",
+                )
+                .join(
+                    JoinType::InnerJoin,
+                    <$item_entity::Entity>::has_many($related_entity::Entity)
+                        .from(<$item_entity::Column>::SourceUuid)
+                        .to(<$related_entity::Column>::$relation_column_name)
+                        .into(),
+                )
+                .join(
+                    JoinType::InnerJoin,
+                    <$related_entity::Entity>::belongs_to(media_files::Entity)
+                        .from(<$related_entity::Column>::TrackUuid)
+                        .to(media_files::Column::SourceUuid)
+                        .into(),
+                )
+                .join(
+                    JoinType::InnerJoin,
+                    media_files::Entity::belongs_to(media_cover_art::Entity)
+                        .from(media_files::Column::CoverArtUuid)
+                        .to(media_cover_art::Column::SourceUuid)
+                        .into(),
+                )
+                .filter(<$item_entity::Column>::Id.is_in(chunk.iter().copied()))
+                .filter(media_cover_art::Column::Id.ne($magic_cover_art_id))
+                .distinct()
+                .into_tuple::<(i32, i32)>()
+                .all($db)
+                .await?;
+            for (entity_id, cover_id) in rows {
+                entity_to_cover_ids
+                    .entry(entity_id)
+                    .or_default()
+                    .insert(cover_id);
+            }
         }
         Ok::<HashMap<i32, HashSet<i32>>, sea_orm::DbErr>(entity_to_cover_ids)
     }};
@@ -147,10 +150,14 @@ macro_rules! get_by_ids {
             db: &DatabaseConnection,
             ids: &[i32],
         ) -> Result<Vec<$item_entity::Model>, sea_orm::DbErr> {
-            let items = <$item_entity::Entity>::find()
-                .filter(<$item_entity::Column>::Id.is_in(ids.to_vec()))
-                .all(db)
-                .await?;
+            let mut items = Vec::with_capacity(ids.len());
+            for chunk in ids.chunks(500) {
+                let mut rows = <$item_entity::Entity>::find()
+                    .filter(<$item_entity::Column>::Id.is_in(chunk.iter().copied()))
+                    .all(db)
+                    .await?;
+                items.append(&mut rows);
+            }
 
             Ok(items)
         }

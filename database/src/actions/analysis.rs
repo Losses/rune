@@ -537,15 +537,19 @@ pub async fn get_centralized_analysis_result(
     main_db: &DatabaseConnection,
     file_ids: Vec<i32>,
 ) -> Result<AggregatedAnalysisResult> {
-    let analysis_results = media_analysis::Entity::find()
-        .join(
-            JoinType::InnerJoin,
-            media_analysis::Relation::MediaFiles.def(),
-        )
-        .filter(current_analysis_condition())
-        .filter(media_analysis::Column::FileId.is_in(file_ids))
-        .all(main_db)
-        .await?;
+    let mut analysis_results = Vec::new();
+    for chunk in file_ids.chunks(500) {
+        let mut rows = media_analysis::Entity::find()
+            .join(
+                JoinType::InnerJoin,
+                media_analysis::Relation::MediaFiles.def(),
+            )
+            .filter(current_analysis_condition())
+            .filter(media_analysis::Column::FileId.is_in(chunk.iter().copied()))
+            .all(main_db)
+            .await?;
+        analysis_results.append(&mut rows);
+    }
 
     let mut sum = AggregatedAnalysisResult {
         rms: 0.0,

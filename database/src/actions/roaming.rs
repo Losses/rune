@@ -269,20 +269,27 @@ pub async fn acoustic_anchored_ranking(
     if total == 0 {
         return Ok(Vec::new());
     }
-    let has_analyzed_seed = media_analysis::Entity::find()
-        .join(
-            JoinType::InnerJoin,
-            media_analysis::Relation::MediaFiles.def(),
-        )
-        .filter(current_analysis_condition())
-        .filter(media_analysis::Column::FileId.is_in(seed_file_ids.iter().copied()))
-        .select_only()
-        .column(media_analysis::Column::FileId)
-        .into_tuple::<i32>()
-        .one(main_db)
-        .await
-        .context("Failed to check acoustic analysis availability for roaming seeds")?
-        .is_some();
+    let mut has_analyzed_seed = false;
+    for chunk in seed_file_ids.chunks(500) {
+        if media_analysis::Entity::find()
+            .join(
+                JoinType::InnerJoin,
+                media_analysis::Relation::MediaFiles.def(),
+            )
+            .filter(current_analysis_condition())
+            .filter(media_analysis::Column::FileId.is_in(chunk.iter().copied()))
+            .select_only()
+            .column(media_analysis::Column::FileId)
+            .into_tuple::<i32>()
+            .one(main_db)
+            .await
+            .context("Failed to check acoustic analysis availability for roaming seeds")?
+            .is_some()
+        {
+            has_analyzed_seed = true;
+            break;
+        }
+    }
     if !has_analyzed_seed {
         return Ok(Vec::new());
     }

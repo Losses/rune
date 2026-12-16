@@ -29,7 +29,7 @@ use regex::Regex;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use sea_orm::{
     ActiveValue, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    TransactionTrait, entity::prelude::*,
+    QuerySelect, TransactionTrait, entity::prelude::*,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -122,25 +122,30 @@ pub async fn get_existing_files_modified(
         return Ok(HashMap::new());
     }
 
+    let requested: HashSet<(String, String)> = file_keys.into_iter().collect();
+    let unique_dirs: Vec<String> = requested
+        .iter()
+        .map(|(dir, _)| dir.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
     // Split into chunks to avoid SQL query size limits
     let chunk_size = 500;
-    let mut result = HashMap::new();
+    let mut result = HashMap::with_capacity(requested.len());
 
-    for chunk in file_keys.chunks(chunk_size) {
-        let mut conditions = Condition::any();
-
-        for (directory, file_name) in chunk {
-            conditions = conditions.add(
-                Condition::all()
-                    .add(media_files::Column::Directory.eq(directory.clone()))
-                    .add(media_files::Column::FileName.eq(file_name.clone())),
-            );
-        }
-
+    for dir_chunk in unique_dirs.chunks(chunk_size) {
         let existing_files = media_files::Entity::find()
+            .select_only()
+            .columns([
+                media_files::Column::Directory,
+                media_files::Column::FileName,
+                media_files::Column::ChangeToken,
+            ])
             .filter(media_files::Column::LocalAvailable.eq(true))
             .filter(media_files::Column::ContentHash.is_not_null())
             .filter(media_files::Column::ContentSize.is_not_null())
+            .filter(media_files::Column::Directory.is_in(dir_chunk.iter().cloned()))
             .filter(Expr::exists(
                 Query::select()
                     .column(catalog_audio::Column::FileId)
@@ -151,13 +156,16 @@ pub async fn get_existing_files_modified(
                     )
                     .to_owned(),
             ))
-            .filter(conditions)
+            .into_tuple::<(String, String, Option<String>)>()
             .all(main_db)
             .await
             .with_context(|| "Failed to query existing files")?;
 
-        for file in existing_files {
-            result.insert((file.directory, file.file_name), file.change_token);
+        for (directory, file_name, change_token) in existing_files {
+            let key = (directory, file_name);
+            if requested.contains(&key) {
+                result.insert(key, change_token);
+            }
         }
     }
 

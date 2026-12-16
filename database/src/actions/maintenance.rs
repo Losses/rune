@@ -26,7 +26,7 @@ use crate::actions::cover_art::attach_body;
 use crate::actions::resolved_metadata::encode_provenance;
 use crate::actions::resolved_metadata::lifecycle::{BrowseKind, allocate_handle};
 use crate::actions::resolved_metadata::synced::TAG_LIMIT;
-use crate::actions::search::replace_catalog_terms;
+use crate::actions::search::{fts5_owner_match, replace_catalog_terms};
 use crate::entities::music_metadata::{album_summaries, browse_handles};
 use crate::entities::{media_cover_art, media_files, search_index, source_tags};
 use crate::sync::SeaOrmSyncStore;
@@ -239,14 +239,16 @@ async fn apply_normalized_covers(
                 let new_id = catalog_identity::artwork(&digest);
                 attach_body(&tx, new_id, &digest, size, bytes, primary_color).await?;
                 if let Some(files) = referencing.remove(&row.source_uuid) {
-                    media_files::Entity::update_many()
-                        .col_expr(
-                            media_files::Column::CoverArtUuid,
-                            Expr::value(new_id.to_string()),
-                        )
-                        .filter(media_files::Column::Id.is_in(files.iter().map(|(id, _)| *id)))
-                        .exec(&tx)
-                        .await?;
+                    for chunk in files.chunks(500) {
+                        media_files::Entity::update_many()
+                            .col_expr(
+                                media_files::Column::CoverArtUuid,
+                                Expr::value(new_id.to_string()),
+                            )
+                            .filter(media_files::Column::Id.is_in(chunk.iter().map(|(id, _)| *id)))
+                            .exec(&tx)
+                            .await?;
+                    }
                     for (_, track_id) in files {
                         pending.push(PendingAuthor::Source(ObjectKey {
                             collection: Collection::Tracks,
@@ -531,11 +533,15 @@ async fn owner_doc_count(
     entry_type: CollectionQueryType,
     id: i32,
 ) -> Result<u64> {
-    Ok(search_index::Entity::find()
-        .filter(search_index::Column::Key.eq(id.to_string()))
-        .filter(search_index::Column::EntryType.eq(entry_type.to_string()))
-        .count(db)
-        .await?)
+    let key = id.to_string();
+    let entry_type = entry_type.to_string();
+    let mut query = search_index::Entity::find()
+        .filter(search_index::Column::Key.eq(&key))
+        .filter(search_index::Column::EntryType.eq(&entry_type));
+    if let Some(fts_match) = fts5_owner_match(&key, &entry_type) {
+        query = query.filter(fts_match);
+    }
+    Ok(query.count(db).await?)
 }
 
 fn indexed_doc_count(texts: &[String]) -> u64 {
@@ -554,13 +560,26 @@ async fn backfill_track_documents(db: &DatabaseConnection) -> Result<u64> {
             .await?;
         let Some(last) = files.last() else { break };
         last_id = last.id;
+
+        let batch_ids: Vec<i32> = files.iter().map(|file| file.id).collect();
+        let all_tags = source_tags::Entity::find()
+            .filter(source_tags::Column::FileId.is_in(batch_ids))
+            .order_by_asc(source_tags::Column::FileId)
+            .order_by_asc(source_tags::Column::Position)
+            .all(db)
+            .await?;
+        let mut tags_by_file: HashMap<i32, Vec<source_tags::Model>> =
+            HashMap::with_capacity(files.len());
+        for tag in all_tags {
+            let entry = tags_by_file.entry(tag.file_id).or_default();
+            if entry.len() < TAG_LIMIT {
+                entry.push(tag);
+            }
+        }
+
+        let mut pending: Vec<(i32, Vec<String>)> = Vec::new();
         for file in files {
-            let tags = source_tags::Entity::find()
-                .filter(source_tags::Column::FileId.eq(file.id))
-                .order_by_asc(source_tags::Column::Position)
-                .limit(TAG_LIMIT as u64)
-                .all(db)
-                .await?;
+            let tags = tags_by_file.remove(&file.id).unwrap_or_default();
             let metadata: Vec<MetadataTag> = tags
                 .into_iter()
                 .map(|tag| MetadataTag {
@@ -576,8 +595,16 @@ async fn backfill_track_documents(db: &DatabaseConnection) -> Result<u64> {
             {
                 continue;
             }
-            replace_catalog_terms(db, CollectionQueryType::Track, file.id, &texts).await?;
-            count += 1;
+            pending.push((file.id, texts));
+        }
+
+        if !pending.is_empty() {
+            let tx = db.begin().await?;
+            for (file_id, texts) in pending {
+                replace_catalog_terms(&tx, CollectionQueryType::Track, file_id, &texts).await?;
+                count += 1;
+            }
+            tx.commit().await?;
         }
     }
     Ok(count)
@@ -596,29 +623,73 @@ async fn backfill_album_documents(db: &DatabaseConnection) -> Result<u64> {
         let rows = query.all(db).await?;
         let Some(last_row) = rows.last() else { break };
         last = Some(last_row.album_id.clone());
-        for row in rows {
-            allocate_handle(db, BrowseKind::Album, &row.album_id).await?;
-            let Some(handle) = browse_handles::Entity::find()
+
+        let album_ids: Vec<String> = rows.iter().map(|row| row.album_id.clone()).collect();
+        let mut handles_by_album: HashMap<String, i32> = browse_handles::Entity::find()
+            .filter(browse_handles::Column::Kind.eq("album"))
+            .filter(browse_handles::Column::SourceUuid.is_in(album_ids))
+            .select_only()
+            .columns([
+                browse_handles::Column::SourceUuid,
+                browse_handles::Column::Id,
+            ])
+            .into_tuple::<(String, i32)>()
+            .all(db)
+            .await?
+            .into_iter()
+            .collect();
+
+        let missing_ids: Vec<String> = rows
+            .iter()
+            .filter(|row| !handles_by_album.contains_key(&row.album_id))
+            .map(|row| row.album_id.clone())
+            .collect();
+        if !missing_ids.is_empty() {
+            let tx = db.begin().await?;
+            for album_id in &missing_ids {
+                allocate_handle(&tx, BrowseKind::Album, album_id).await?;
+            }
+            tx.commit().await?;
+            let allocated: Vec<(String, i32)> = browse_handles::Entity::find()
                 .filter(browse_handles::Column::Kind.eq("album"))
-                .filter(browse_handles::Column::SourceUuid.eq(&row.album_id))
-                .one(db)
-                .await?
-            else {
+                .filter(browse_handles::Column::SourceUuid.is_in(missing_ids))
+                .select_only()
+                .columns([
+                    browse_handles::Column::SourceUuid,
+                    browse_handles::Column::Id,
+                ])
+                .into_tuple::<(String, i32)>()
+                .all(db)
+                .await?;
+            handles_by_album.extend(allocated);
+        }
+
+        let mut pending: Vec<(i32, Vec<String>)> = Vec::new();
+        for row in rows {
+            let Some(&handle_id) = handles_by_album.get(&row.album_id) else {
                 continue;
             };
             let texts = vec![
-                row.title.clone(),
+                row.title,
                 row.version.unwrap_or_default(),
                 row.catalog_number.unwrap_or_default(),
             ];
-            let id = -handle.id;
+            let id = -handle_id;
             if owner_doc_count(db, CollectionQueryType::Album, id).await?
                 == indexed_doc_count(&texts)
             {
                 continue;
             }
-            replace_catalog_terms(db, CollectionQueryType::Album, id, &texts).await?;
-            count += 1;
+            pending.push((id, texts));
+        }
+
+        if !pending.is_empty() {
+            let tx = db.begin().await?;
+            for (id, texts) in pending {
+                replace_catalog_terms(&tx, CollectionQueryType::Album, id, &texts).await?;
+                count += 1;
+            }
+            tx.commit().await?;
         }
     }
     Ok(count)
@@ -1351,6 +1422,54 @@ mod tests {
         let second = run_database_maintenance(&db, &store).await.unwrap();
         assert_eq!(second.candidates_compressed, 0);
         assert_eq!(candidate_digests(&db).await, digests_before);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn backfill_track_documents_indexes_tags_once_and_uses_owner_doc_count() {
+        let actor = actor();
+        let db = memory_database(actor).await.unwrap();
+        let track = insert_track(&db, None).await;
+        source_tags::ActiveModel {
+            file_id: Set(track.id),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            position: Set(0),
+            meta_key: Set("title".to_owned()),
+            meta_value: Set("Starlight".to_owned()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        source_tags::ActiveModel {
+            file_id: Set(track.id),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            position: Set(1),
+            meta_key: Set("artist".to_owned()),
+            meta_value: Set("Muse".to_owned()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            owner_doc_count(&db, CollectionQueryType::Track, track.id)
+                .await
+                .unwrap(),
+            0
+        );
+        let first = backfill_track_documents(&db).await.unwrap();
+        assert_eq!(first, 1);
+        assert!(
+            owner_doc_count(&db, CollectionQueryType::Track, track.id)
+                .await
+                .unwrap()
+                > 0
+        );
+
+        let second = backfill_track_documents(&db).await.unwrap();
+        assert_eq!(second, 0);
         db.close().await.unwrap();
     }
 }
