@@ -98,18 +98,12 @@ class ScaleFadeContainerState extends State<ScaleFadeContainer>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (context, child) {
-        return Transform.scale(
-          scale: _scaleAnimation.value,
-          child: Opacity(
-            opacity: _fadeAnimation.value,
-            child: IgnorePointer(ignoring: _ignoringPointers, child: child),
-          ),
-        );
-      },
-      child: widget.child,
+    return ScaleTransition(
+      scale: _scaleAnimation,
+      child: FadeTransition(
+        opacity: _fadeAnimation,
+        child: IgnorePointer(ignoring: _ignoringPointers, child: widget.child),
+      ),
     );
   }
 }

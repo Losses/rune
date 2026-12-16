@@ -117,6 +117,8 @@ class ScrobbleProvider with ChangeNotifier {
   List<ServiceStatus> _serviceStatuses = [];
   List<ServiceStatus> get serviceStatuses => _serviceStatuses;
   String _encryptionKeyValue = '';
+  List<LoginRequestItem>? _cachedCredentials;
+  bool _disposed = false;
 
   ScrobbleProvider() {
     _init();
@@ -127,13 +129,16 @@ class ScrobbleProvider with ChangeNotifier {
 
   Future<void> _init() async {
     _encryptionKeyValue = await _getOrGenerateEncryptionKey();
+    if (_disposed) return;
     late final List<LoginRequestItem> storedCredentials;
     try {
       storedCredentials = await _getStoredCredentials();
     } catch (_) {
+      _cachedCredentials = null;
       await _settingsManager.removeValue(credentialsKey);
       return;
     }
+    if (_disposed) return;
     if (storedCredentials.isNotEmpty) {
       AuthenticateMultipleServiceRequest(
         requests: storedCredentials,
@@ -155,14 +160,22 @@ class ScrobbleProvider with ChangeNotifier {
   }
 
   Future<List<LoginRequestItem>> _getStoredCredentials() async {
+    if (_cachedCredentials != null) {
+      return List<LoginRequestItem>.from(_cachedCredentials!);
+    }
     String? encryptedData = await _settingsManager.getValue<String>(
       credentialsKey,
     );
-    if (encryptedData == null) return [];
+    if (encryptedData == null) {
+      _cachedCredentials = const [];
+      return [];
+    }
 
     String decryptedData = _decrypt(encryptedData);
     List<dynamic> decodedList = jsonDecode(decryptedData);
-    return decodedList.map((item) => itemFromMap(item)).toList();
+    final decoded = decodedList.map((item) => itemFromMap(item)).toList();
+    _cachedCredentials = List<LoginRequestItem>.unmodifiable(decoded);
+    return List<LoginRequestItem>.from(decoded);
   }
 
   Future<void> retryLogin(String serviceId) async {
@@ -253,12 +266,13 @@ class ScrobbleProvider with ChangeNotifier {
     RustSignalPack<ScrobbleServiceStatusUpdated> signal,
   ) async {
     List<LoginRequestItem> storedCredentials = await _getStoredCredentials();
+    if (_disposed) return;
     Set<String> credentialServiceIds = storedCredentials
         .where((item) => item.hasCredentials)
         .map((c) => c.serviceId)
         .toSet();
 
-    _serviceStatuses = signal.message.services
+    final nextStatuses = signal.message.services
         .map(
           (status) => ServiceStatus(
             serviceId: status.serviceId,
@@ -269,7 +283,17 @@ class ScrobbleProvider with ChangeNotifier {
         )
         .toList();
 
+    if (_statusesEqual(_serviceStatuses, nextStatuses)) return;
+    _serviceStatuses = nextStatuses;
     notifyListeners();
+  }
+
+  static bool _statusesEqual(List<ServiceStatus> a, List<ServiceStatus> b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   Future<LoginRequestItem> _storedCredential(String serviceId) async {
@@ -286,6 +310,7 @@ class ScrobbleProvider with ChangeNotifier {
       jsonEncode(credentials.map((item) => item.toMap()).toList()),
     );
     await _settingsManager.setValue(credentialsKey, encryptedData);
+    _cachedCredentials = List<LoginRequestItem>.unmodifiable(credentials);
   }
 
   String _encrypt(String data) {
@@ -340,6 +365,7 @@ class ScrobbleProvider with ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _statusSubscription.cancel();
     super.dispose();
   }

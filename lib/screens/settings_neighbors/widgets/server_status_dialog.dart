@@ -54,6 +54,7 @@ class ServerStatusDialogState extends State<ServerStatusDialog> {
         .asyncMap((_) => _checkDeviceStatus())
         .listen(
       (response) {
+        if (!mounted) return;
         if (response.status != ClientStatus.pending) {
           widget.close(response);
         }
@@ -69,6 +70,7 @@ class ServerStatusDialogState extends State<ServerStatusDialog> {
   }
 
   Future<void> _handlePollingError(Object error) async {
+    if (!mounted) return;
     _pollingSubscription?.cancel();
     widget.close(null);
     await showErrorDialog(

@@ -1028,5 +1028,18 @@ class RollingCirclesPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant RollingCirclesPainter oldDelegate) => true;
+  bool shouldRepaint(covariant RollingCirclesPainter oldDelegate) {
+    if (oldDelegate.background != background ||
+        oldDelegate.turn != turn ||
+        oldDelegate.circles != circles ||
+        !identical(oldDelegate.images, images) ||
+        !identical(oldDelegate.broken, broken)) {
+      return true;
+    }
+    if (oldDelegate.fillers.length != fillers.length) return true;
+    for (int i = 0; i < fillers.length; i++) {
+      if (oldDelegate.fillers[i] != fillers[i]) return true;
+    }
+    return false;
+  }
 }

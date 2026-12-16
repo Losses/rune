@@ -625,10 +625,20 @@ class _Cover extends StatelessWidget {
     if (path == null || path.isEmpty) {
       return const ColoredBox(color: Color(0xFFE4DFD2));
     }
-    return Image.file(
-      File(path),
-      fit: BoxFit.cover,
-      errorBuilder: (_, _, _) => const ColoredBox(color: Color(0xFFE4DFD2)),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final dpr = MediaQuery.devicePixelRatioOf(context);
+        final logicalHeight = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : 108.0;
+        final cacheHeight = (logicalHeight * dpr).round().clamp(1, 2048);
+        return Image.file(
+          File(path),
+          fit: BoxFit.cover,
+          cacheHeight: cacheHeight,
+          errorBuilder: (_, _, _) => const ColoredBox(color: Color(0xFFE4DFD2)),
+        );
+      },
     );
   }
 }

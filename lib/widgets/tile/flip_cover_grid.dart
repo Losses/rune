@@ -93,9 +93,10 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
 
   Timer _startTimer() {
     return Timer.periodic(const Duration(seconds: 8), (timer) {
+      if (!mounted) return;
       if (widget.paths.length > 1) {
         for (int i = 0; i < _controllers.length; i++) {
-          if (_random.nextDouble() > 0.64) {
+          if (_controllers[i].state != null && _random.nextDouble() > 0.64) {
             _controllers[i].toggleCard();
           }
         }
@@ -104,6 +105,13 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
   }
 
   void _replaceNumber(int index) {
+    if (!mounted ||
+        index < 0 ||
+        index >= _controllers.length ||
+        _controllers[index].state == null ||
+        widget.paths.isEmpty) {
+      return;
+    }
     const int maxAttempts = 10;
     int attempts = 0;
     String newPath;
@@ -136,18 +144,17 @@ class FlipCoverGridState extends State<FlipCoverGrid> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = FluentTheme.of(context);
-    final colors = [
-      theme.accentColor,
-      theme.accentColor.light,
-      theme.accentColor.lighter,
-      theme.accentColor.lightest,
-      theme.accentColor.dark,
-      theme.accentColor.darker,
-      theme.accentColor.darkest,
-    ];
-
     if (widget.paths.isEmpty) {
+      final theme = FluentTheme.of(context);
+      final colors = [
+        theme.accentColor,
+        theme.accentColor.light,
+        theme.accentColor.lighter,
+        theme.accentColor.lightest,
+        theme.accentColor.dark,
+        theme.accentColor.darker,
+        theme.accentColor.darkest,
+      ];
       return BoringAvatar(
         name: widget.id,
         palette: BoringAvatarPalette(colors),

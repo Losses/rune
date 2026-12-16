@@ -137,13 +137,13 @@ class BroadcastProvider extends ChangeNotifier {
         send: (callId) =>
             ListPairedServersRequest(callId: callId).sendSignalToRust(),
       );
-      if (generation == _pairedServersGeneration) {
+      if (!_disposed && generation == _pairedServersGeneration) {
         _pairedServers = response.message.servers;
       }
     } catch (error) {
       warn$('Could not list the paired servers: $error');
     } finally {
-      if (generation == _pairedServersGeneration) {
+      if (!_disposed && generation == _pairedServersGeneration) {
         _isLoadingPairedServers = false;
         notifyListeners();
       }

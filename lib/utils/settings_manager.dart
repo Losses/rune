@@ -79,6 +79,8 @@ class SettingsManager {
   Future<void> setValue<T>(String key, T value) async {
     await _initFuture;
     String storageKey = StorageKeyManager.getStorageKey(key);
+    final existing = _storage.read(storageKey);
+    if (existing == value) return;
     await _storage.write(storageKey, value);
 
     // Notify listeners if any

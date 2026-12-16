@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-import '../bindings/bindings.dart';
+import '../bindings/bindings.dart' hide listEquals;
 import '../utils/api/controllers.dart';
 
 class ControllersProvider extends ChangeNotifier {
@@ -26,6 +26,7 @@ class ControllersProvider extends ChangeNotifier {
   late final StreamSubscription<ControllersUpdated> _subscription;
   List<AttachedControllerInfo> _controllers = const [];
   bool _receivedUpdate = false;
+  bool _disposed = false;
 
   bool isControlling(String fingerprint) =>
       _controllers.any((controller) => controller.fingerprint == fingerprint);
@@ -41,7 +42,8 @@ class ControllersProvider extends ChangeNotifier {
   Future<void> _loadInitial() async {
     try {
       final controllers = await _load();
-      if (_receivedUpdate) return;
+      if (_disposed || _receivedUpdate) return;
+      if (listEquals(_controllers, controllers)) return;
       _controllers = controllers;
       notifyListeners();
     } catch (error) {
@@ -57,6 +59,7 @@ class ControllersProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _subscription.cancel();
     super.dispose();
   }

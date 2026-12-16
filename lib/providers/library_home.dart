@@ -136,11 +136,13 @@ class LibraryHomeProvider extends ChangeNotifier {
   static const String storageKey = 'library_home';
 
   final List<LibraryHomeEntryWithValue> _entries = [];
+  List<LibraryHomeEntryWithValue> _entriesView = const [];
 
   /// Reads the stored entries; the settings unless a test gives its own.
   final Future<String?> Function() _readStored;
 
   bool _loaded = false;
+  bool _disposed = false;
 
   LibraryHomeProvider({Future<String?> Function()? readStored})
     : _readStored =
@@ -149,10 +151,14 @@ class LibraryHomeProvider extends ChangeNotifier {
   }
 
   /// Provides an immutable view of the list of entries
-  List<LibraryHomeEntryWithValue> get entries => List.unmodifiable(_entries);
+  List<LibraryHomeEntryWithValue> get entries => _entriesView;
 
   /// Whether the entries were read; until then the home has nothing to ask for.
   bool get loaded => _loaded;
+
+  void _refreshEntriesView() {
+    _entriesView = List.unmodifiable(_entries);
+  }
 
   /// Safely updates the list of entries
   void _safelyUpdateEntries(List<LibraryHomeEntryWithValue> newEntries) {
@@ -180,6 +186,7 @@ class LibraryHomeProvider extends ChangeNotifier {
     _entries
       ..clear()
       ..addAll(uniqueEntries.values);
+    _refreshEntriesView();
   }
 
   /// Loads entries from storage
@@ -210,7 +217,7 @@ class LibraryHomeProvider extends ChangeNotifier {
       );
     } finally {
       _loaded = true;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -251,6 +258,7 @@ class LibraryHomeProvider extends ChangeNotifier {
 
     final item = _entries.removeAt(oldIndex);
     _entries.insert(newIndex, item);
+    _refreshEntriesView();
 
     _saveEntries();
     notifyListeners();
@@ -267,6 +275,7 @@ class LibraryHomeProvider extends ChangeNotifier {
       );
 
       _entries[index] = updatedEntry;
+      _refreshEntriesView();
       _saveEntries();
       notifyListeners();
     }
@@ -283,5 +292,11 @@ class LibraryHomeProvider extends ChangeNotifier {
     } catch (e, stackTrace) {
       error$('Error saving library home entries: $e\n$stackTrace');
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 }

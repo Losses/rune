@@ -36,7 +36,8 @@ class LargeScreenSearchTrackListImplementation extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GridView(
+    final resolvedItems = items ?? defaultList;
+    return GridView.builder(
       shrinkWrap: true,
       physics: physics,
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
@@ -51,25 +52,23 @@ class LargeScreenSearchTrackListImplementation extends StatelessWidget {
         left: false,
         right: false,
       ),
-      children: (items ?? defaultList).asMap().entries.map(
-        (x) {
-          final index = x.key;
-          final int row = index % rows;
-          final int column = index ~/ rows;
-          final key = '${collectionType.toString()}-$row:$column';
+      itemCount: resolvedItems.length,
+      itemBuilder: (context, index) {
+        final int row = index % rows;
+        final int column = index ~/ rows;
+        final key = '${collectionType.toString()}-$row:$column';
 
-          return ManagedStartScreenItem(
-            key: Key(key),
-            prefix: collectionType.toString(),
-            groupId: groupId,
-            row: row,
-            column: column,
-            width: cellSize / ratio,
-            height: cellSize,
-            child: x.value,
-          );
-        },
-      ).toList(),
+        return ManagedStartScreenItem(
+          key: Key(key),
+          prefix: collectionType.toString(),
+          groupId: groupId,
+          row: row,
+          column: column,
+          width: cellSize / ratio,
+          height: cellSize,
+          child: resolvedItems[index],
+        );
+      },
     );
   }
 }

@@ -204,7 +204,7 @@ class VolumeProvider with ChangeNotifier {
   Future<void> _initVolume() async {
     final generation = _userVolumeGeneration;
     final storedVolume = await _readStoredVolume();
-    if (generation != _userVolumeGeneration) return;
+    if (_disposed || generation != _userVolumeGeneration) return;
     if (storedVolume != null) {
       _updateVolume(storedVolume, notify: false, save: false);
       _sendVolumeRequest(VolumeRequest(volume: storedVolume));
@@ -249,13 +249,14 @@ class VolumeProvider with ChangeNotifier {
       return;
     }
     _userVolumeGeneration++;
-    _updateVolume(volume);
+    _updateVolume(volume, save: false);
 
     // Cancel the previous timer if it exists
     _debounceTimer?.cancel();
 
     // Start a new timer
     _debounceTimer = Timer(Duration(milliseconds: 200), () {
+      _saveVolume();
       _sendVolumeRequest(VolumeRequest(volume: volume));
     });
   }
