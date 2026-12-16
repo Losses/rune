@@ -15,6 +15,16 @@ class NavigationHistory {
     )
   ];
 
+  final Set<String> _pendingModalNames = {};
+
+  void markModalPending(String name) {
+    _pendingModalNames.add(name);
+  }
+
+  void unmarkModalPending(String name) {
+    _pendingModalNames.remove(name);
+  }
+
   void push(RouteSettings settings) {
     history.add(RouteEntry.fromSettings(settings));
   }
@@ -47,6 +57,7 @@ class NavigationHistory {
   }
 
   void reset([String initialRoute = "/library"]) {
+    _pendingModalNames.clear();
     history.clear();
     history.add(
       RouteEntry(
@@ -134,10 +145,15 @@ class NavigationHistory {
 
   /// Whether a page [name] exists earlier in [history], before [currentPage].
   bool containsPage(String name) {
-    final pages = history.whereType<RouteEntry>().toList();
-    if (pages.length < 2) return false;
-    for (var i = 0; i < pages.length - 1; i++) {
-      if (pages[i].name == name) return true;
+    var foundCurrent = false;
+    for (var i = history.length - 1; i >= 0; i--) {
+      final entry = history[i];
+      if (entry is! RouteEntry) continue;
+      if (!foundCurrent) {
+        foundCurrent = true;
+        continue;
+      }
+      if (entry.name == name) return true;
     }
     return false;
   }
@@ -150,15 +166,33 @@ class NavigationHistory {
   /// wherever they are, over the current page or left between pages, as
   /// [previousPageIs] looks at it.
   RouteEntry? get previousPage {
-    final pages = history.whereType<RouteEntry>().toList();
-    return pages.length < 2 ? null : pages[pages.length - 2];
+    var foundCurrent = false;
+    for (var i = history.length - 1; i >= 0; i--) {
+      final entry = history[i];
+      if (entry is! RouteEntry) continue;
+      if (!foundCurrent) {
+        foundCurrent = true;
+        continue;
+      }
+      return entry;
+    }
+    return null;
   }
 
   /// The page shown, under any dialogs and context menus open over it.
-  RouteEntry? get currentPage => history.whereType<RouteEntry>().lastOrNull;
+  RouteEntry? get currentPage {
+    for (var i = history.length - 1; i >= 0; i--) {
+      final entry = history[i];
+      if (entry is RouteEntry) return entry;
+    }
+    return null;
+  }
 
   BaseRouteEntry? get current => history.isNotEmpty ? history.last : null;
   bool get hasModal => history.any((entry) => entry is ModalRouteEntry);
+  bool hasModalNamed(String name) =>
+      _pendingModalNames.contains(name) ||
+      history.any((entry) => entry is ModalRouteEntry && entry.name == name);
   bool get isCurrentModal => current is ModalRouteEntry;
   bool get isCurrentContextMenu => current is ContextMenuRouteEntry;
   bool get isCurrentLocalState => history.lastOrNull is LocalStateRouteEntry;

@@ -26,10 +26,10 @@ import '../screens/history/history_cosmos.dart';
 import '../screens/history/history_entity.dart';
 import '../screens/history/history_habits.dart';
 import '../screens/history/history_home.dart';
-import '../screens/history/history_route_parameters.dart';
 import '../screens/history/history_taste.dart';
 import '../screens/history/history_timeline.dart';
 import '../screens/history/history_top_charts.dart';
+import 'route_paths.dart';
 
 import '../bindings/bindings.dart';
 import '../utils/router/router_transition_parameter.dart';

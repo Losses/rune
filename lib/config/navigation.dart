@@ -5,6 +5,7 @@ import '../utils/router/navigation.dart';
 import '../utils/navigation/navigation_item.dart';
 import '../providers/router_path.dart';
 import '../utils/l10n.dart';
+import 'route_paths.dart';
 
 final List<NavigationItem> navigationItems = [
   NavigationItem(
@@ -133,46 +134,46 @@ final List<NavigationItem> navigationItems = [
       ),
       NavigationItem(
         (context) => S.of(context).history,
-        '/history',
+        historyRoute,
         shortcuts: [
           const SingleActivator(alt: true, LogicalKeyboardKey.keyH)
         ],
         children: [
           NavigationItem(
             (context) => S.of(context).historyActivity,
-            '/history/activity',
+            historyActivityRoute,
           ),
           NavigationItem(
             (context) => S.of(context).historyTopCharts,
-            '/history/top_charts',
+            historyTopChartsRoute,
           ),
           NavigationItem(
             (context) => S.of(context).historyCalendar,
-            '/history/calendar',
+            historyCalendarRoute,
           ),
           NavigationItem(
             (context) => S.of(context).historyClock,
-            '/history/clock',
+            historyClockRoute,
           ),
           NavigationItem(
             (context) => S.of(context).historyTaste,
-            '/history/taste',
+            historyTasteRoute,
           ),
           NavigationItem(
             (context) => S.of(context).historyHabits,
-            '/history/habits',
+            historyHabitsRoute,
           ),
           NavigationItem(
             (context) => S.of(context).historyCosmos,
-            '/history/cosmos',
+            historyCosmosRoute,
           ),
           NavigationItem(
             (context) => S.of(context).historyTimeline,
-            '/history/timeline',
+            historyTimelineRoute,
           ),
           NavigationItem(
             (context) => S.of(context).historyEntity,
-            '/history/entity',
+            historyEntityRoute,
             hidden: true,
           ),
         ],

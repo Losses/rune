@@ -1,17 +1,14 @@
-import 'dart:async';
-
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
-import '../../providers/request_capabilities.dart';
 import '../../utils/api/history/history_api.dart';
 import '../../utils/l10n.dart';
 import '../../utils/router/navigation.dart';
-import '../../widgets/section/section_container.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_raw_widgets.dart';
+import 'widgets/history_scoped_loader.dart';
 
 class HistoryClockPage extends StatefulWidget {
   const HistoryClockPage({super.key});
@@ -20,104 +17,53 @@ class HistoryClockPage extends StatefulWidget {
   State<HistoryClockPage> createState() => _HistoryClockPageState();
 }
 
-class _HistoryClockPageState extends State<HistoryClockPage> {
-  HistoryPeriodScope? _activeScope;
-  int? _activeLibraryGeneration;
-  bool _isAvailable = true;
+class _HistoryClockPageState extends State<HistoryClockPage>
+    with HistoryScopedLoaderMixin<HistoryClockPage, HistoryClockPayload> {
   int? _loadedSelectedHour;
-  bool _hasInitialized = false;
-  int _requestGeneration = 0;
 
-  HistoryClockPayload? _payload;
-  bool _isLoading = true;
-  Object? _error;
+  @override
+  RequestCapability selectCapability(RequestCapabilities capabilities) =>
+      capabilities.historyDeepPageRequest;
 
   @override
   void didChangeDependencies() {
-    super.didChangeDependencies();
-    final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = libraryRequestAvailable(
-      context,
-      (p) => p.historyDeepPageRequest,
-      listen: true,
-    );
-    final scopeChanged = _activeScope != scopeProvider.scope;
-    final libraryChanged =
-        _activeLibraryGeneration != scopeProvider.libraryGeneration;
-    final availabilityChanged = _isAvailable != available;
+    if (ModalRoute.of(context)?.isCurrent == false) {
+      super.didChangeDependencies();
+      return;
+    }
+
+    final scopeProvider = context.read<HistoryScopeProvider>();
+    final prevScope = activeScope;
+    final prevLibrary = activeLibraryGeneration;
+    final prevAvailable = isRequestAvailable;
     final targetHour = scopeProvider.selectedClockHour;
-    final hourChanged = _loadedSelectedHour != targetHour;
+    final willMixinReload =
+        prevScope == null ||
+        prevScope != scopeProvider.scope ||
+        prevLibrary != scopeProvider.libraryGeneration;
+    final hourChanged = !willMixinReload && _loadedSelectedHour != targetHour;
+    _loadedSelectedHour = targetHour;
 
-    if (!_hasInitialized ||
-        scopeChanged ||
-        libraryChanged ||
-        availabilityChanged ||
-        hourChanged) {
-      _hasInitialized = true;
-      _activeScope = scopeProvider.scope;
-      _activeLibraryGeneration = scopeProvider.libraryGeneration;
-      _isAvailable = available;
-      _loadedSelectedHour = targetHour;
+    super.didChangeDependencies();
 
-      if (!available) {
-        _requestGeneration++;
-        _payload = null;
-        _isLoading = false;
-        _error = null;
-      } else {
-        unawaited(
-          _loadClock(
-            scopeProvider.scope,
-            selectedHour: targetHour,
-            todayLocalDate: scopeProvider.todayLocalDate,
-          ),
-        );
-      }
+    if (hourChanged && isRequestAvailable && prevAvailable) {
+      reloadHistoryData(notify: false);
     }
   }
 
-  Future<void> _loadClock(
-    HistoryPeriodScope scope, {
-    required int? selectedHour,
-    required String todayLocalDate,
-  }) async {
-    final generation = ++_requestGeneration;
-    setState(() {
-      _payload = null;
-      _isLoading = true;
-      _error = null;
-    });
-
-    try {
-      final response = await fetchHistoryDeepPage(
-        scope,
-        HistoryDeepPageKindClock(selectedHour: selectedHour),
-        todayLocalDate: todayLocalDate,
-      );
-      if (!mounted || generation != _requestGeneration) return;
-
-      final payload = response.payload;
-      if (payload is HistoryDeepPagePayloadClock) {
-        setState(() {
-          _payload = payload.value;
-          _isLoading = false;
-          _error = null;
-        });
-      } else {
-        setState(() {
-          _payload = null;
-          _isLoading = false;
-          _error = StateError('Unexpected deep-page payload for Clock');
-        });
-      }
-    } catch (error) {
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _payload = null;
-        _isLoading = false;
-        _error = error;
-      });
+  @override
+  Future<HistoryClockPayload> loadHistoryData(HistoryPeriodScope scope) async {
+    final scopeProvider = context.read<HistoryScopeProvider>();
+    final response = await fetchHistoryDeepPage(
+      scope,
+      HistoryDeepPageKindClock(selectedHour: _loadedSelectedHour),
+      todayLocalDate: scopeProvider.todayLocalDate,
+    );
+    final payload = response.payload;
+    if (payload is HistoryDeepPagePayloadClock) {
+      return payload.value;
     }
+    throw StateError('Unexpected deep-page payload for Clock');
   }
 
   void _selectHour(int hour) {
@@ -129,53 +75,26 @@ class _HistoryClockPageState extends State<HistoryClockPage> {
     scopeProvider.setSelectedClockHour(hour);
   }
 
-  void _retry() {
-    if (!_isAvailable) return;
-    final scopeProvider = context.read<HistoryScopeProvider>();
-    unawaited(
-      _loadClock(
-        scopeProvider.scope,
-        selectedHour: _loadedSelectedHour ?? scopeProvider.selectedClockHour,
-        todayLocalDate: scopeProvider.todayLocalDate,
-      ),
-    );
-  }
-
   String _formatToneValue(double value, {required int analyzedPlays}) {
     if (analyzedPlays <= 0 || !value.isFinite) return '\u2014';
     return value.toStringAsFixed(3);
   }
 
-  SectionTitleOrientation _orientation(bool isHorizontal) => isHorizontal
-      ? SectionTitleOrientation.vertical
-      : SectionTitleOrientation.horizontal;
-
-  EdgeInsets? _sectionPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(bottom: 24.0);
-
-  EdgeInsets? _sectionChildPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(top: 32.0);
-
-  Widget _buildHoursPane(BuildContext context, bool isHorizontal) {
+  Widget _buildHoursPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final payload = _payload;
+    final payload = data;
     final selectedHourIndex = payload?.selectedHour?.hour ?? _loadedSelectedHour;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Hours',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null)
             const HistoryRawStateBanner(isEmpty: true)
           else
@@ -198,26 +117,21 @@ class _HistoryClockPageState extends State<HistoryClockPage> {
 
   Widget _buildSelectedHourPane(BuildContext context, bool isHorizontal) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
     final typography = FluentTheme.of(context).typography;
-    final payload = _payload;
+    final payload = data;
     final selectedHour = payload?.selectedHour;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Selected hour',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         width: isHorizontal ? 380.0 : null,
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (selectedHour == null)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -319,25 +233,20 @@ class _HistoryClockPageState extends State<HistoryClockPage> {
     );
   }
 
-  Widget _buildDaypartsPane(BuildContext context, bool isHorizontal) {
+  Widget _buildDaypartsPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final payload = _payload;
+    final payload = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Through the day',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null || payload.dayparts.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -360,9 +269,9 @@ class _HistoryClockPageState extends State<HistoryClockPage> {
   Widget build(BuildContext context) {
     return HistoryStageScrollView(
       builder: (context, isHorizontal) => [
-        _buildHoursPane(context, isHorizontal),
+        _buildHoursPane(context),
         _buildSelectedHourPane(context, isHorizontal),
-        _buildDaypartsPane(context, isHorizontal),
+        _buildDaypartsPane(context),
       ],
     );
   }

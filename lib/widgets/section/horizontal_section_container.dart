@@ -3,16 +3,17 @@ import 'dart:math';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../tile_group/measure_title.dart';
+import '_section_title_chrome.dart';
 
 /// A section container that renders a large horizontal title behind and above
 /// its [child] inside a [Stack], matching the Start screen and vertical
 /// Settings group layout.
-class HorizontalSectionContainer extends StatefulWidget {
+class HorizontalSectionContainer extends StatelessWidget {
   final String title;
   final Widget child;
   final VoidCallback? onTitleTap;
-  final EdgeInsets padding;
-  final EdgeInsets childPadding;
+  final EdgeInsetsGeometry padding;
+  final EdgeInsetsGeometry childPadding;
   final double titleOpacity;
   final double hoverOpacity;
   final Clip clipBehavior;
@@ -27,14 +28,16 @@ class HorizontalSectionContainer extends StatefulWidget {
     this.onTitleTap,
     this.padding = defaultPadding,
     this.childPadding = defaultChildPadding,
-    this.titleOpacity = 0.5,
-    this.hoverOpacity = 1.0,
+    this.titleOpacity = defaultTitleOpacity,
+    this.hoverOpacity = defaultHoverOpacity,
     this.clipBehavior = Clip.hardEdge,
     this.titleMaxLines,
     this.titleOverflow,
     this.titleStyle,
   });
 
+  static const double defaultTitleOpacity = 0.5;
+  static const double defaultHoverOpacity = 1.0;
   static const EdgeInsets defaultPadding = EdgeInsets.only(left: 36, right: 16);
   static const EdgeInsets defaultChildPadding =
       EdgeInsets.only(left: 16, top: 32);
@@ -45,90 +48,52 @@ class HorizontalSectionContainer extends StatefulWidget {
     BuildContext context,
     String title,
     double childWidth, {
-    EdgeInsets padding = defaultPadding,
-    EdgeInsets childPadding = defaultChildPadding,
+    EdgeInsetsGeometry padding = defaultPadding,
+    EdgeInsetsGeometry childPadding = defaultChildPadding,
     TextStyle? titleStyle,
   }) {
+    final textDirection = Directionality.of(context);
+    final resolvedPadding = padding.resolve(textDirection);
+    final resolvedChildPadding = childPadding.resolve(textDirection);
+    final startInset = textDirection == TextDirection.rtl
+        ? resolvedChildPadding.right
+        : resolvedChildPadding.left;
     final titleWidth = measureTitle(
       context,
       title,
       titleStyle ?? FluentTheme.of(context).typography.titleLarge,
     ).width;
-    return max(titleWidth, childPadding.left + childWidth) + padding.horizontal;
-  }
-
-  @override
-  State<HorizontalSectionContainer> createState() =>
-      _HorizontalSectionContainerState();
-}
-
-class _HorizontalSectionContainerState
-    extends State<HorizontalSectionContainer> {
-  bool _isHovered = false;
-
-  @override
-  void didUpdateWidget(covariant HorizontalSectionContainer oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.onTitleTap == null && _isHovered) {
-      _isHovered = false;
-    }
-  }
-
-  void _setHovered(bool hovered) {
-    if (_isHovered == hovered) return;
-    setState(() {
-      _isHovered = hovered;
-    });
+    return max(titleWidth, startInset + childWidth) +
+        resolvedPadding.horizontal;
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
-    final effectiveStyle = widget.titleStyle ?? theme.typography.titleLarge;
+    final effectiveStyle = titleStyle ?? theme.typography.titleLarge;
     final titleText = Text(
-      widget.title,
+      title,
       style: effectiveStyle,
-      maxLines: widget.titleMaxLines,
-      overflow: widget.titleOverflow,
+      maxLines: titleMaxLines,
+      overflow: titleOverflow,
     );
 
-    // The title is not focusable, since its main purpose is for decoration.
-    // Navigation entries should provide keyboard-accessible equivalents for
-    // onTitleTap on the same screen.
-    final Widget titleWidget;
-    if (widget.onTitleTap != null) {
-      titleWidget = MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => _setHovered(true),
-        onExit: (_) => _setHovered(false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          onTap: widget.onTitleTap,
-          child: AnimatedOpacity(
-            opacity: _isHovered ? widget.hoverOpacity : widget.titleOpacity,
-            duration: const Duration(milliseconds: 100),
+    return Padding(
+      padding: padding,
+      child: Stack(
+        alignment: AlignmentDirectional.topStart,
+        clipBehavior: clipBehavior,
+        children: [
+          SectionTitleChrome(
+            semanticLabel: title,
+            onTap: onTitleTap,
+            titleOpacity: titleOpacity,
+            hoverOpacity: hoverOpacity,
             child: titleText,
           ),
-        ),
-      );
-    } else {
-      titleWidget = IgnorePointer(
-        child: Opacity(
-          opacity: widget.titleOpacity,
-          child: titleText,
-        ),
-      );
-    }
-
-    return Padding(
-      padding: widget.padding,
-      child: Stack(
-        clipBehavior: widget.clipBehavior,
-        children: [
-          titleWidget,
           Padding(
-            padding: widget.childPadding,
-            child: widget.child,
+            padding: childPadding,
+            child: child,
           ),
         ],
       ),

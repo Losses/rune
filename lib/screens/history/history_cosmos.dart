@@ -1,13 +1,9 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
-import '../../providers/history_scope.dart';
-import '../../providers/request_capabilities.dart';
 import '../../providers/router_path.dart';
 import '../../utils/api/history/history_api.dart';
 import '../../utils/l10n.dart';
@@ -16,6 +12,7 @@ import '../../widgets/navigation_bar/page_content_frame.dart';
 import 'history_route_parameters.dart';
 import 'widgets/cosmos_sidebar.dart';
 import 'widgets/history_raw_widgets.dart';
+import 'widgets/history_scoped_loader.dart';
 
 const int _cosmosLensCount = 4;
 
@@ -26,21 +23,24 @@ class HistoryCosmosPage extends StatefulWidget {
   State<HistoryCosmosPage> createState() => _HistoryCosmosPageState();
 }
 
-class _HistoryCosmosPageState extends State<HistoryCosmosPage> {
+class _HistoryCosmosPageState extends State<HistoryCosmosPage>
+    with
+        HistoryScopedLoaderMixin<
+          HistoryCosmosPage,
+          HistoryDiagnosticsResponse
+        > {
   late final CosmosSidebarController _sidebarController;
   late final FocusNode _keyboardFocusNode;
   HistoryCosmosParameter? _parameter;
   bool _hasInitializedRoute = false;
-
-  int? _activeLibraryGeneration;
-  bool _isAvailable = true;
-  bool _hasLoadedOnce = false;
   int _activeLensIndex = 0;
-  int _requestGeneration = 0;
 
-  HistoryDiagnosticsResponse? _diagnostics;
-  bool _isLoading = true;
-  Object? _error;
+  @override
+  bool get reloadsOnScopeChange => false;
+
+  @override
+  RequestCapability selectCapability(RequestCapabilities capabilities) =>
+      capabilities.historyDiagnosticsRequest;
 
   @override
   void initState() {
@@ -51,7 +51,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage> {
 
   @override
   void didChangeDependencies() {
-    super.didChangeDependencies();
     if (!_hasInitializedRoute) {
       _hasInitializedRoute = true;
       final rawArgs =
@@ -64,32 +63,13 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage> {
         _sidebarController.openPanel(initialMode);
       }
     }
-
-    final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = libraryRequestAvailable(
-      context,
-      (p) => p.historyDiagnosticsRequest,
-      listen: true,
-    );
-    final libraryChanged =
-        _activeLibraryGeneration != scopeProvider.libraryGeneration;
-    final availabilityChanged = _isAvailable != available;
-
-    if (!_hasLoadedOnce || libraryChanged || availabilityChanged) {
-      _hasLoadedOnce = true;
-      _activeLibraryGeneration = scopeProvider.libraryGeneration;
-      _isAvailable = available;
-
-      if (!available) {
-        _requestGeneration++;
-        _diagnostics = null;
-        _isLoading = false;
-        _error = null;
-      } else {
-        unawaited(_loadDiagnostics());
-      }
-    }
+    super.didChangeDependencies();
   }
+
+  @override
+  Future<HistoryDiagnosticsResponse> loadHistoryData(
+    HistoryPeriodScope scope,
+  ) => fetchHistoryDiagnostics();
 
   CosmosSidebarMode? _parseInitialMode(String? rawMode) {
     if (rawMode == null) return null;
@@ -99,32 +79,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage> {
       'journeys' => CosmosSidebarMode.journeys,
       _ => null,
     };
-  }
-
-  Future<void> _loadDiagnostics() async {
-    final generation = ++_requestGeneration;
-    setState(() {
-      _diagnostics = null;
-      _isLoading = true;
-      _error = null;
-    });
-
-    try {
-      final response = await fetchHistoryDiagnostics();
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _diagnostics = response;
-        _isLoading = false;
-        _error = null;
-      });
-    } catch (error) {
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _diagnostics = null;
-        _isLoading = false;
-        _error = error;
-      });
-    }
   }
 
   void _selectLens(int index) {
@@ -195,7 +149,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage> {
     final theme = FluentTheme.of(context);
     final typography = theme.typography;
     final mediaPadding = MediaQuery.paddingOf(context);
-    final diagnostics = _diagnostics;
+    final diagnostics = data;
     final param = _parameter;
     final lensNames = <String>[
       s.historyLensSemantic,
@@ -230,26 +184,32 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage> {
               runSpacing: 8,
               children: [
                 for (int i = 0; i < lensNames.length; i++)
-                  _activeLensIndex == i
-                      ? FilledButton(
-                          onPressed: () => _selectLens(i),
-                          child: Text('${i + 1}. ${lensNames[i]}'),
-                        )
-                      : Button(
-                          onPressed: () => _selectLens(i),
-                          child: Text('${i + 1}. ${lensNames[i]}'),
-                        ),
+                  Semantics(
+                    selected: _activeLensIndex == i,
+                    child: _activeLensIndex == i
+                        ? FilledButton(
+                            onPressed: () => _selectLens(i),
+                            child: Text('${i + 1}. ${lensNames[i]}'),
+                          )
+                        : Button(
+                            onPressed: () => _selectLens(i),
+                            child: Text('${i + 1}. ${lensNames[i]}'),
+                          ),
+                  ),
               ],
             ),
             const SizedBox(height: 20),
             Text('Diagnostics', style: typography.bodyStrong),
             const SizedBox(height: 8),
-            if (!_isAvailable)
+            if (!isRequestAvailable)
               const HistoryRawStateBanner(isUnavailable: true)
-            else if (_isLoading)
+            else if (isLoading)
               const HistoryRawStateBanner(isLoading: true)
-            else if (_error != null)
-              HistoryRawStateBanner(error: _error, onRetry: _loadDiagnostics)
+            else if (loadError != null)
+              HistoryRawStateBanner(
+                error: loadError,
+                onRetry: retryHistoryLoad,
+              )
             else if (diagnostics == null)
               const HistoryRawStateBanner(
                 isEmpty: true,

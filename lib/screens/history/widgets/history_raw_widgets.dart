@@ -4,15 +4,19 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
-import '../../../bindings/bindings.dart';
 import '../../../providers/history_scope.dart';
 import '../../../providers/responsive_providers.dart';
 import '../../../utils/api/request_failure.dart';
-import '../../../utils/dialogs/show_history_period_dialog.dart';
+import '../../../utils/dialogs/show_history_period_dialog.dart'
+    show showHistoryPeriodDialog;
+import '../../../utils/history/history_formatters.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/router/router_transition_parameter.dart';
 import '../../../widgets/navigation_bar/page_content_frame.dart';
+import '../../../widgets/section/section_container.dart';
 import '../../../widgets/smooth_horizontal_scroll.dart';
+
+export '../../../utils/history/history_formatters.dart';
 
 /// Layout metrics provided by [HistoryStageScrollView] to descendant History
 /// panes and sections.
@@ -166,6 +170,47 @@ class HistoryStageScrollView extends StatelessWidget {
   }
 }
 
+/// Adaptive [SectionContainer] for History stage screens.
+///
+/// Reads [HistoryStageLayoutScope.maybeOf] once and applies the standard
+/// horizontal/vertical orientation, title height constraint, and section
+/// padding conventions used across History pages.
+class HistoryStageSection extends StatelessWidget {
+  const HistoryStageSection({
+    super.key,
+    required this.title,
+    required this.child,
+    this.onTitleTap,
+    this.desktopOrientation = SectionTitleOrientation.vertical,
+  });
+
+  final String title;
+  final Widget child;
+  final VoidCallback? onTitleTap;
+  final SectionTitleOrientation desktopOrientation;
+
+  @override
+  Widget build(BuildContext context) {
+    final layout = HistoryStageLayoutScope.maybeOf(context);
+    final isHorizontal = layout?.isHorizontal ?? false;
+    final orientation = isHorizontal
+        ? desktopOrientation
+        : SectionTitleOrientation.horizontal;
+
+    return SectionContainer(
+      title: title,
+      onTitleTap: onTitleTap,
+      orientation: orientation,
+      maxTitleHeight: orientation == SectionTitleOrientation.vertical
+          ? layout?.availableHeight
+          : null,
+      padding: isHorizontal ? null : const EdgeInsets.only(bottom: 24.0),
+      childPadding: isHorizontal ? null : const EdgeInsets.only(top: 32.0),
+      child: child,
+    );
+  }
+}
+
 class _CompactHistoryPeriodBar extends StatelessWidget {
   const _CompactHistoryPeriodBar();
 
@@ -174,7 +219,7 @@ class _CompactHistoryPeriodBar extends StatelessWidget {
     final scopeProvider = context.watch<HistoryScopeProvider?>();
     if (scopeProvider == null) return const SizedBox.shrink();
     final s = S.of(context);
-    final label = formatHistoryPeriodScope(context, scopeProvider.scope);
+    final periodLabel = formatHistoryPeriodScope(context, scopeProvider.scope);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 12.0),
@@ -182,21 +227,27 @@ class _CompactHistoryPeriodBar extends StatelessWidget {
         alignment: AlignmentDirectional.centerStart,
         child: Tooltip(
           message: s.historyPeriodScope,
-          child: Button(
-            onPressed: () => showHistoryPeriodDialog(context),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Symbols.calendar_month, size: 16),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+          child: Semantics(
+            button: true,
+            label: '${s.historyPeriodScope}: $periodLabel',
+            onTap: () => showHistoryPeriodDialog(context),
+            excludeSemantics: true,
+            child: Button(
+              onPressed: () => showHistoryPeriodDialog(context),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Symbols.calendar_month, size: 16),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      periodLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -553,40 +604,43 @@ class HistoryRawStateBanner extends StatelessWidget {
     }
 
     if (isLoading) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 16.0),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            if (constraints.maxWidth < 60.0) {
-              return const Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: ProgressRing(strokeWidth: 2.5),
-                ),
-              );
-            }
-            return Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: ProgressRing(strokeWidth: 2.5),
-                ),
-                const SizedBox(width: 10),
-                Flexible(
-                  child: Text(
-                    s.historyLoading,
-                    style: typography.body,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+      return Semantics(
+        liveRegion: true,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 16.0),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              if (constraints.maxWidth < 60.0) {
+                return const Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: ProgressRing(strokeWidth: 2.5),
                   ),
-                ),
-              ],
-            );
-          },
+                );
+              }
+              return Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: ProgressRing(strokeWidth: 2.5),
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      s.historyLoading,
+                      style: typography.body,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       );
     }
@@ -595,25 +649,28 @@ class HistoryRawStateBanner extends StatelessWidget {
       final errorText = error is RequestFailure
           ? requestFailureMessage(s, error! as RequestFailure)
           : s.historyUnknownError;
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(s.historyLoadFailed, style: typography.bodyStrong),
-            const SizedBox(height: 4),
-            Text(
-              errorText,
-              style: typography.caption?.copyWith(color: secondaryColor),
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-            ),
-            if (onRetry != null) ...[
-              const SizedBox(height: 10),
-              Button(onPressed: onRetry, child: Text(s.retry)),
+      return Semantics(
+        liveRegion: true,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12.0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(s.historyLoadFailed, style: typography.bodyStrong),
+              const SizedBox(height: 4),
+              Text(
+                errorText,
+                style: typography.caption?.copyWith(color: secondaryColor),
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+              ),
+              if (onRetry != null) ...[
+                const SizedBox(height: 10),
+                Button(onPressed: onRetry, child: Text(s.retry)),
+              ],
             ],
-          ],
+          ),
         ),
       );
     }
@@ -630,100 +687,6 @@ class HistoryRawStateBanner extends StatelessWidget {
 
     return const SizedBox.shrink();
   }
-}
-
-/// Formats a millisecond duration into a compact human-readable string.
-String formatDurationMs(int ms) {
-  if (ms <= 0) return '0s';
-  if (ms < 1000) return '<1s';
-
-  final totalSeconds = ms ~/ 1000;
-  if (totalSeconds < 60) {
-    return '${totalSeconds}s';
-  }
-
-  final totalMinutes = totalSeconds ~/ 60;
-  final seconds = totalSeconds % 60;
-  if (totalMinutes < 60) {
-    return seconds > 0 ? '${totalMinutes}m ${seconds}s' : '${totalMinutes}m';
-  }
-
-  final hours = totalMinutes ~/ 60;
-  final minutes = totalMinutes % 60;
-  return minutes > 0 ? '${hours}h ${minutes}m' : '${hours}h';
-}
-
-/// Formats an RFC3339 timestamp string into local `HH:mm`, falling back to
-/// [rfc3339] if unparseable.
-String formatLocalTime(String rfc3339) {
-  final parsed = DateTime.tryParse(rfc3339)?.toLocal();
-  if (parsed == null) return rfc3339;
-  final hour = parsed.hour.toString().padLeft(2, '0');
-  final minute = parsed.minute.toString().padLeft(2, '0');
-  return '$hour:$minute';
-}
-
-/// Formats a percentage on the 0..100 scale to one decimal place.
-String formatPercent(double pct) {
-  if (!pct.isFinite || pct.abs() < 0.05) return '0.0%';
-  return '${pct.toStringAsFixed(1)}%';
-}
-
-/// Formats an optional percentage delta on the 0..100 scale with an explicit
-/// sign, or an em dash when unavailable.
-String formatDeltaPct(double? pct) {
-  if (pct == null || !pct.isFinite) return '\u2014';
-  if (pct.abs() < 0.05) return '0.0%';
-  if (pct > 0) return '+${pct.toStringAsFixed(1)}%';
-  return '${pct.toStringAsFixed(1)}%';
-}
-
-/// Formats a chart rank change or marks brand-new entries.
-String formatRankDelta(
-  int? delta,
-  bool isNewEver, {
-  String newLabel = 'New',
-}) {
-  if (isNewEver) return newLabel;
-  if (delta == null) return '\u2014';
-  if (delta > 0) return '+$delta';
-  if (delta < 0) return '$delta';
-  return '=';
-}
-
-/// Formats an hour in 0..23 as `HH:00`.
-String formatHourLabel(int hour) {
-  final clamped = hour.clamp(0, 23);
-  return '${clamped.toString().padLeft(2, '0')}:00';
-}
-
-/// Formats a 0-based Monday-first weekday index (`0` = Mon .. `6` = Sun).
-String formatWeekdayLabel(int dow) {
-  const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  if (dow < 0 || dow >= names.length) return 'Day $dow';
-  return names[dow];
-}
-
-/// Formats [HistoryPlaySourceContext] into a concise English label.
-String formatPlaySourceContext(HistoryPlaySourceContext sourceContext) {
-  return switch (sourceContext) {
-    HistoryPlaySourceContext.album => 'Album',
-    HistoryPlaySourceContext.playlist => 'Playlist',
-    HistoryPlaySourceContext.mix => 'Mix',
-    HistoryPlaySourceContext.cosmos => 'Cosmos',
-    HistoryPlaySourceContext.search => 'Search',
-    HistoryPlaySourceContext.queue => 'Queue',
-    HistoryPlaySourceContext.unknown => 'Unknown',
-  };
-}
-
-/// Formats [HistoryPlayOutcome] into a concise English label.
-String formatPlayOutcome(HistoryPlayOutcome outcome) {
-  return switch (outcome) {
-    HistoryPlayOutcome.playedThrough => 'Completed',
-    HistoryPlayOutcome.partial => 'Partial',
-    HistoryPlayOutcome.skipped => 'Skipped',
-  };
 }
 
 /// Extracts a strongly typed History route parameter from `$router.parameter`

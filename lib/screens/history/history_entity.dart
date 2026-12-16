@@ -1,18 +1,15 @@
-import 'dart:async';
-
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
-import '../../providers/request_capabilities.dart';
 import '../../providers/router_path.dart';
 import '../../utils/api/history/history_api.dart';
 import '../../utils/l10n.dart';
 import '../../utils/router/navigation.dart';
-import '../../widgets/section/section_container.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_raw_widgets.dart';
+import 'widgets/history_scoped_loader.dart';
 
 class HistoryEntityPage extends StatefulWidget {
   const HistoryEntityPage({super.key});
@@ -21,123 +18,50 @@ class HistoryEntityPage extends StatefulWidget {
   State<HistoryEntityPage> createState() => _HistoryEntityPageState();
 }
 
-class _HistoryEntityPageState extends State<HistoryEntityPage> {
+class _HistoryEntityPageState extends State<HistoryEntityPage>
+    with
+        HistoryScopedLoaderMixin<
+          HistoryEntityPage,
+          HistoryEntityFlyoutResponse?
+        > {
   HistoryEntityParameter? _parameter;
-  HistoryPeriodScope? _activeScope;
-  int? _activeLibraryGeneration;
-  bool _isAvailable = true;
-  bool _hasInitialized = false;
-  int _requestGeneration = 0;
-
-  HistoryEntityFlyoutResponse? _response;
-  bool _isLoading = false;
-  Object? _error;
+  bool _hasInitializedRoute = false;
 
   bool get _hasValidParameter =>
       _parameter != null && _parameter!.key.trim().isNotEmpty;
 
   @override
+  bool get canLoadHistoryData => _hasValidParameter;
+
+  @override
+  RequestCapability selectCapability(RequestCapabilities capabilities) =>
+      capabilities.historyEntityFlyoutRequest;
+
+  @override
   void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (!_hasInitialized) {
+    if (!_hasInitializedRoute) {
+      _hasInitializedRoute = true;
       final rawArgs =
           ModalRoute.of(context)?.settings.arguments ?? $router.parameter;
       _parameter = extractHistoryRouteParameter<HistoryEntityParameter>(
         rawArgs,
       );
     }
+    super.didChangeDependencies();
+  }
 
-    final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = libraryRequestAvailable(
-      context,
-      (p) => p.historyEntityFlyoutRequest,
-      listen: true,
-    );
+  @override
+  Future<HistoryEntityFlyoutResponse?> loadHistoryData(
+    HistoryPeriodScope scope,
+  ) async {
     final param = _parameter;
     if (param == null || param.key.trim().isEmpty) {
-      _hasInitialized = true;
-      _isAvailable = available;
-      _response = null;
-      _isLoading = false;
-      _error = null;
-      return;
+      return null;
     }
-
-    final scopeChanged = _activeScope != scopeProvider.scope;
-    final libraryChanged =
-        _activeLibraryGeneration != scopeProvider.libraryGeneration;
-    final availabilityChanged = _isAvailable != available;
-
-    if (!_hasInitialized ||
-        scopeChanged ||
-        libraryChanged ||
-        availabilityChanged) {
-      _hasInitialized = true;
-      _activeScope = scopeProvider.scope;
-      _activeLibraryGeneration = scopeProvider.libraryGeneration;
-      _isAvailable = available;
-
-      if (!available) {
-        _requestGeneration++;
-        _response = null;
-        _isLoading = false;
-        _error = null;
-      } else {
-        unawaited(
-          _loadEntity(
-            param,
-            scopeProvider.scope,
-            todayLocalDate: scopeProvider.todayLocalDate,
-          ),
-        );
-      }
-    }
-  }
-
-  Future<void> _loadEntity(
-    HistoryEntityParameter param,
-    HistoryPeriodScope scope, {
-    required String todayLocalDate,
-  }) async {
-    final generation = ++_requestGeneration;
-    setState(() {
-      _response = null;
-      _isLoading = true;
-      _error = null;
-    });
-
-    try {
-      final response = await fetchHistoryEntityFlyout(
-        HistoryEntityRefSignal(kind: param.kind, key: param.key),
-        scope,
-        todayLocalDate: todayLocalDate,
-      );
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _response = response;
-        _isLoading = false;
-        _error = null;
-      });
-    } catch (error) {
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _response = null;
-        _isLoading = false;
-        _error = error;
-      });
-    }
-  }
-
-  void _retry() {
-    final param = _parameter;
-    if (param == null || param.key.trim().isEmpty || !_isAvailable) return;
-    final scopeProvider = context.read<HistoryScopeProvider>();
-    unawaited(
-      _loadEntity(
-        param,
-        scopeProvider.scope,
-        todayLocalDate: scopeProvider.todayLocalDate,
-      ),
+    return fetchHistoryEntityFlyout(
+      HistoryEntityRefSignal(kind: param.kind, key: param.key),
+      scope,
+      todayLocalDate: context.read<HistoryScopeProvider>().todayLocalDate,
     );
   }
 
@@ -149,22 +73,11 @@ class _HistoryEntityPageState extends State<HistoryEntityPage> {
     };
   }
 
-  SectionTitleOrientation _orientation(bool isHorizontal) => isHorizontal
-      ? SectionTitleOrientation.vertical
-      : SectionTitleOrientation.horizontal;
-
-  EdgeInsets? _sectionPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(bottom: 24.0);
-
-  EdgeInsets? _sectionChildPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(top: 32.0);
-
-  Widget _buildOverviewPane(BuildContext context, bool isHorizontal) {
+  Widget _buildOverviewPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
     final param = _parameter;
     final hasValidParam = _hasValidParameter;
-    final response = _response;
+    final response = data;
 
     final resolvedTitle =
         (response != null && response.displayName.isNotEmpty)
@@ -173,12 +86,8 @@ class _HistoryEntityPageState extends State<HistoryEntityPage> {
                 ? param.displayName
                 : 'Overview';
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: resolvedTitle,
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!hasValidParam)
@@ -186,12 +95,12 @@ class _HistoryEntityPageState extends State<HistoryEntityPage> {
               isEmpty: true,
               emptyMessage: 'No history entity selected',
             )
-          else if (!_isAvailable)
+          else if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (response == null)
             const HistoryRawStateBanner(isEmpty: true)
           else ...[
@@ -247,15 +156,10 @@ class _HistoryEntityPageState extends State<HistoryEntityPage> {
 
   Widget _buildTopTracksPane(BuildContext context, bool isHorizontal) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final response = _response;
+    final response = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: s.historyTopTracks,
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         width: isHorizontal ? 380.0 : null,
         children: [
@@ -264,12 +168,12 @@ class _HistoryEntityPageState extends State<HistoryEntityPage> {
               isEmpty: true,
               emptyMessage: 'No history entity selected',
             )
-          else if (!_isAvailable)
+          else if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (response == null || response.topTracks.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -295,17 +199,12 @@ class _HistoryEntityPageState extends State<HistoryEntityPage> {
     );
   }
 
-  Widget _buildPlayStripPane(BuildContext context, bool isHorizontal) {
+  Widget _buildPlayStripPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final response = _response;
+    final response = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Play strip',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_hasValidParameter)
@@ -313,12 +212,12 @@ class _HistoryEntityPageState extends State<HistoryEntityPage> {
               isEmpty: true,
               emptyMessage: 'No history entity selected',
             )
-          else if (!_isAvailable)
+          else if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (response == null || response.playStrip.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -343,9 +242,9 @@ class _HistoryEntityPageState extends State<HistoryEntityPage> {
     final isTrack = _parameter?.kind == HistoryEntityKindSignal.track;
     return HistoryStageScrollView(
       builder: (context, isHorizontal) => [
-        _buildOverviewPane(context, isHorizontal),
+        _buildOverviewPane(context),
         if (!isTrack) _buildTopTracksPane(context, isHorizontal),
-        _buildPlayStripPane(context, isHorizontal),
+        _buildPlayStripPane(context),
       ],
     );
   }

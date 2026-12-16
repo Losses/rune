@@ -1,15 +1,12 @@
-import 'dart:async';
-
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
-import '../../providers/request_capabilities.dart';
 import '../../utils/api/history/history_api.dart';
 import '../../utils/l10n.dart';
-import '../../widgets/section/section_container.dart';
 import 'widgets/history_raw_widgets.dart';
+import 'widgets/history_scoped_loader.dart';
 
 class HistoryTastePage extends StatefulWidget {
   const HistoryTastePage({super.key});
@@ -18,144 +15,46 @@ class HistoryTastePage extends StatefulWidget {
   State<HistoryTastePage> createState() => _HistoryTastePageState();
 }
 
-class _HistoryTastePageState extends State<HistoryTastePage> {
-  HistoryPeriodScope? _activeScope;
-  int? _activeLibraryGeneration;
-  bool _isAvailable = true;
-  bool _hasInitialized = false;
-  int _requestGeneration = 0;
-
-  HistoryTastePayload? _payload;
-  bool _isLoading = true;
-  Object? _error;
+class _HistoryTastePageState extends State<HistoryTastePage>
+    with HistoryScopedLoaderMixin<HistoryTastePage, HistoryTastePayload> {
+  @override
+  RequestCapability selectCapability(RequestCapabilities capabilities) =>
+      capabilities.historyDeepPageRequest;
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = libraryRequestAvailable(
-      context,
-      (p) => p.historyDeepPageRequest,
-      listen: true,
-    );
-    final scopeChanged = _activeScope != scopeProvider.scope;
-    final libraryChanged =
-        _activeLibraryGeneration != scopeProvider.libraryGeneration;
-    final availabilityChanged = _isAvailable != available;
-
-    if (!_hasInitialized ||
-        scopeChanged ||
-        libraryChanged ||
-        availabilityChanged) {
-      _hasInitialized = true;
-      _activeScope = scopeProvider.scope;
-      _activeLibraryGeneration = scopeProvider.libraryGeneration;
-      _isAvailable = available;
-
-      if (!available) {
-        _requestGeneration++;
-        _payload = null;
-        _isLoading = false;
-        _error = null;
-      } else {
-        unawaited(
-          _loadTaste(
-            scopeProvider.scope,
-            todayLocalDate: scopeProvider.todayLocalDate,
-          ),
-        );
-      }
-    }
-  }
-
-  Future<void> _loadTaste(
-    HistoryPeriodScope scope, {
-    required String todayLocalDate,
-  }) async {
-    final generation = ++_requestGeneration;
-    setState(() {
-      _payload = null;
-      _isLoading = true;
-      _error = null;
-    });
-
-    try {
-      final response = await fetchHistoryDeepPage(
-        scope,
-        const HistoryDeepPageKindTaste(),
-        todayLocalDate: todayLocalDate,
-      );
-      if (!mounted || generation != _requestGeneration) return;
-
-      final payload = response.payload;
-      if (payload is HistoryDeepPagePayloadTaste) {
-        setState(() {
-          _payload = payload.value;
-          _isLoading = false;
-          _error = null;
-        });
-      } else {
-        setState(() {
-          _payload = null;
-          _isLoading = false;
-          _error = StateError('Unexpected deep-page payload for Taste');
-        });
-      }
-    } catch (error) {
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _payload = null;
-        _isLoading = false;
-        _error = error;
-      });
-    }
-  }
-
-  void _retry() {
-    if (!_isAvailable) return;
+  Future<HistoryTastePayload> loadHistoryData(HistoryPeriodScope scope) async {
     final scopeProvider = context.read<HistoryScopeProvider>();
-    unawaited(
-      _loadTaste(
-        scopeProvider.scope,
-        todayLocalDate: scopeProvider.todayLocalDate,
-      ),
+    final response = await fetchHistoryDeepPage(
+      scope,
+      const HistoryDeepPageKindTaste(),
+      todayLocalDate: scopeProvider.todayLocalDate,
     );
+    final payload = response.payload;
+    if (payload is HistoryDeepPagePayloadTaste) {
+      return payload.value;
+    }
+    throw StateError('Unexpected deep-page payload for Taste');
   }
-
-  SectionTitleOrientation _orientation(bool isHorizontal) => isHorizontal
-      ? SectionTitleOrientation.vertical
-      : SectionTitleOrientation.horizontal;
-
-  EdgeInsets? _sectionPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(bottom: 24.0);
-
-  EdgeInsets? _sectionChildPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(top: 32.0);
 
   Widget _buildSoundWorldsPane(BuildContext context, bool isHorizontal) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
     final typography = FluentTheme.of(context).typography;
     final secondaryColor = FluentTheme.of(
       context,
     ).resources.textFillColorSecondary;
-    final payload = _payload;
+    final payload = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Sound worlds',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         width: isHorizontal ? 380.0 : null,
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null ||
               (payload.soundWorlds.isEmpty &&
                   payload.soundWorldTimeline.isEmpty))
@@ -204,25 +103,20 @@ class _HistoryTastePageState extends State<HistoryTastePage> {
     );
   }
 
-  Widget _buildSeasonsPane(BuildContext context, bool isHorizontal) {
+  Widget _buildSeasonsPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final payload = _payload;
+    final payload = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Through the seasons',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null || payload.seasons.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -240,25 +134,20 @@ class _HistoryTastePageState extends State<HistoryTastePage> {
     );
   }
 
-  Widget _buildReleaseYearsPane(BuildContext context, bool isHorizontal) {
+  Widget _buildReleaseYearsPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final payload = _payload;
+    final payload = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Release years',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null || payload.releaseYears.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -281,8 +170,8 @@ class _HistoryTastePageState extends State<HistoryTastePage> {
     return HistoryStageScrollView(
       builder: (context, isHorizontal) => [
         _buildSoundWorldsPane(context, isHorizontal),
-        _buildSeasonsPane(context, isHorizontal),
-        _buildReleaseYearsPane(context, isHorizontal),
+        _buildSeasonsPane(context),
+        _buildReleaseYearsPane(context),
       ],
     );
   }

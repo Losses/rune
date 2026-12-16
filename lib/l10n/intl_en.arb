@@ -3745,7 +3745,7 @@
   "@historyNearbyUnavailable": {
     "description": "Empty state message shown when nearby tracks are not yet available."
   },
-  "historyLoading": "Loading...",
+  "historyLoading": "Loading…",
   "@historyLoading": {
     "description": "Status text shown while playback history data is loading."
   },

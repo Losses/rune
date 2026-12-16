@@ -1,5 +1,7 @@
 import '../../config/navigation_query.dart';
-import '../../screens/history/history_route_parameters.dart';
+import '../../config/route_paths.dart';
+import '../../screens/history/history_route_parameters.dart'
+    show HistoryEntityParameter;
 import '../router/artist_section_parameter.dart';
 import '../router/navigation.dart';
 import '../router/navigation_history.dart';

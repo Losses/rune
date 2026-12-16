@@ -30,6 +30,7 @@ class SettingsGroup extends StatelessWidget {
     final scope = SettingsLayoutScope.maybeOf(context);
     final horizontal = isHorizontal ?? scope?.isHorizontal ?? false;
 
+    final Widget container;
     if (horizontal) {
       final isCompactPhone = scope?.isCompactPhone ?? false;
       final columnWidth = customColumnWidth ?? scope?.columnWidth ?? 320.0;
@@ -38,32 +39,27 @@ class SettingsGroup extends StatelessWidget {
           ? math.max(120.0, scopeHeight)
           : double.infinity;
 
-      return RepaintBoundary(
-        child: VerticalSectionContainer(
-          title: title,
-          maxTitleHeight: flowHeight,
-          padding: EdgeInsets.only(
-            left: isCompactPhone ? 16 : 36,
-            right: isCompactPhone ? 16 : 48,
-          ),
-          overlap: isCompactPhone ? 8.0 : 12.0,
-          titleOpacity: 0.11,
-          child: SettingsColumnFlow(
-            columnWidth: columnWidth,
-            availableHeight: flowHeight,
-            itemSpacing: itemSpacing,
-            columnSpacing: columnSpacing,
-            children: children,
-          ),
+      container = VerticalSectionContainer(
+        title: title,
+        maxTitleHeight: flowHeight,
+        padding: EdgeInsetsDirectional.only(
+          start: isCompactPhone ? 16 : 36,
+          end: isCompactPhone ? 16 : 48,
+        ),
+        overlap: isCompactPhone ? 8.0 : 12.0,
+        child: SettingsColumnFlow(
+          columnWidth: columnWidth,
+          availableHeight: flowHeight,
+          itemSpacing: itemSpacing,
+          columnSpacing: columnSpacing,
+          children: children,
         ),
       );
-    }
-
-    return RepaintBoundary(
-      child: HorizontalSectionContainer(
+    } else {
+      container = HorizontalSectionContainer(
         title: title,
         padding: const EdgeInsets.only(left: 12, right: 12, bottom: 36),
-        childPadding: const EdgeInsets.only(left: 8, top: 38),
+        childPadding: const EdgeInsetsDirectional.only(start: 8, top: 38),
         titleOpacity: 0.18,
         clipBehavior: Clip.none,
         titleMaxLines: 1,
@@ -75,7 +71,9 @@ class SettingsGroup extends StatelessWidget {
           columnSpacing: columnSpacing,
           children: children,
         ),
-      ),
-    );
+      );
+    }
+
+    return RepaintBoundary(child: container);
   }
 }

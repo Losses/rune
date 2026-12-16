@@ -7,9 +7,11 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
-import '../../screens/history/history_route_parameters.dart';
+import '../../config/route_paths.dart';
 import '../../screens/settings_home/settings_home.dart';
-import '../../utils/dialogs/show_history_period_dialog.dart';
+import '../../utils/dialogs/show_history_period_dialog.dart'
+    show showHistoryPeriodDialog;
+import '../../utils/history/history_formatters.dart';
 import '../../utils/kept_clear.dart';
 import '../../utils/l10n.dart';
 import '../../utils/settings_manager.dart';
@@ -525,6 +527,7 @@ class NavigationBarState extends State<NavigationBar> {
                   child: Semantics(
                     button: true,
                     label: '${S.of(context).historyPeriodScope}: $periodLabel',
+                    onTap: () => showHistoryPeriodDialog(context),
                     excludeSemantics: true,
                     child: Button(
                       onPressed: () => showHistoryPeriodDialog(context),

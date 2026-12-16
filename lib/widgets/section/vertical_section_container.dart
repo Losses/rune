@@ -3,18 +3,21 @@ import 'dart:math' as math;
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/rendering.dart';
 
+import '_section_title_chrome.dart';
+
 /// A section container that renders a large vertical watermark-style title
 /// beside its [child], with optional horizontal overlap and hover/tap support.
-class VerticalSectionContainer extends StatefulWidget {
+class VerticalSectionContainer extends StatelessWidget {
   final String title;
   final Widget child;
   final VoidCallback? onTitleTap;
   final double? maxTitleHeight;
-  final EdgeInsets padding;
+  final EdgeInsetsGeometry padding;
   final double overlap;
   final double titleOpacity;
   final double hoverOpacity;
   final TextStyle? titleStyle;
+  final Clip clipBehavior;
   final bool uppercaseNonCjk;
 
   const VerticalSectionContainer({
@@ -25,47 +28,28 @@ class VerticalSectionContainer extends StatefulWidget {
     this.maxTitleHeight,
     this.padding = defaultPadding,
     this.overlap = 12.0,
-    this.titleOpacity = 0.11,
-    this.hoverOpacity = 0.28,
+    this.titleOpacity = defaultTitleOpacity,
+    this.hoverOpacity = defaultHoverOpacity,
     this.titleStyle,
+    this.clipBehavior = Clip.none,
     this.uppercaseNonCjk = true,
   });
 
-  static const EdgeInsets defaultPadding = EdgeInsets.only(left: 36, right: 48);
+  static const double defaultTitleOpacity = 0.11;
+  static const double defaultHoverOpacity = 0.28;
+  static const EdgeInsetsDirectional defaultPadding =
+      EdgeInsetsDirectional.only(start: 36, end: 48);
 
   static final RegExp _cjkPattern = RegExp(
     r'[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]',
   );
-
-  @override
-  State<VerticalSectionContainer> createState() =>
-      _VerticalSectionContainerState();
-}
-
-class _VerticalSectionContainerState extends State<VerticalSectionContainer> {
-  bool _isHovered = false;
-
-  @override
-  void didUpdateWidget(covariant VerticalSectionContainer oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.onTitleTap == null && _isHovered) {
-      _isHovered = false;
-    }
-  }
-
-  void _setHovered(bool hovered) {
-    if (_isHovered == hovered) return;
-    setState(() {
-      _isHovered = hovered;
-    });
-  }
 
   Widget _buildVerticalTitle(
     TextStyle? effectiveStyle,
     double maxHeight,
   ) {
     final Widget content;
-    if (VerticalSectionContainer._cjkPattern.hasMatch(widget.title)) {
+    if (_cjkPattern.hasMatch(title)) {
       content = ConstrainedBox(
         constraints: BoxConstraints(maxHeight: maxHeight),
         child: Wrap(
@@ -74,7 +58,7 @@ class _VerticalSectionContainerState extends State<VerticalSectionContainer> {
           spacing: -2,
           runSpacing: 0,
           children: [
-            for (final ch in widget.title.characters)
+            for (final ch in title.characters)
               Text(
                 ch,
                 style: effectiveStyle,
@@ -88,7 +72,7 @@ class _VerticalSectionContainerState extends State<VerticalSectionContainer> {
         child: ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxHeight),
           child: Text(
-            widget.uppercaseNonCjk ? widget.title.toUpperCase() : widget.title,
+            uppercaseNonCjk ? title.toUpperCase() : title,
             style: effectiveStyle,
             maxLines: 2,
             softWrap: true,
@@ -98,28 +82,12 @@ class _VerticalSectionContainerState extends State<VerticalSectionContainer> {
       );
     }
 
-    if (widget.onTitleTap == null) {
-      return IgnorePointer(
-        child: Opacity(
-          opacity: widget.titleOpacity,
-          child: content,
-        ),
-      );
-    }
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => _setHovered(true),
-      onExit: (_) => _setHovered(false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onTap: widget.onTitleTap,
-        child: AnimatedOpacity(
-          opacity: _isHovered ? widget.hoverOpacity : widget.titleOpacity,
-          duration: const Duration(milliseconds: 100),
-          child: content,
-        ),
-      ),
+    return SectionTitleChrome(
+      semanticLabel: title,
+      onTap: onTitleTap,
+      titleOpacity: titleOpacity,
+      hoverOpacity: hoverOpacity,
+      child: content,
     );
   }
 
@@ -127,20 +95,23 @@ class _VerticalSectionContainerState extends State<VerticalSectionContainer> {
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
     final effectiveStyle =
-        widget.titleStyle ??
+        titleStyle ??
         (theme.typography.display ?? theme.typography.titleLarge)?.copyWith(
           fontSize: 56,
           fontWeight: FontWeight.w700,
           height: 1.0,
         );
-    final maxHeight = widget.maxTitleHeight ?? double.infinity;
+    final maxHeight = maxTitleHeight ?? double.infinity;
 
     return Padding(
-      padding: widget.padding,
+      padding: padding,
       child: _WatermarkGroupLayout(
-        overlap: widget.overlap,
+        overlap: overlap,
+        textDirection: Directionality.of(context),
+        clipBehavior: clipBehavior,
+        maxTitleHeight: maxTitleHeight,
         watermark: _buildVerticalTitle(effectiveStyle, maxHeight),
-        content: widget.child,
+        content: child,
       ),
     );
   }
@@ -151,15 +122,26 @@ class _WatermarkGroupParentData extends ContainerBoxParentData<RenderBox> {}
 class _WatermarkGroupLayout extends MultiChildRenderObjectWidget {
   _WatermarkGroupLayout({
     required this.overlap,
+    required this.textDirection,
+    required this.clipBehavior,
+    required this.maxTitleHeight,
     required Widget watermark,
     required Widget content,
   }) : super(children: [watermark, content]);
 
   final double overlap;
+  final TextDirection textDirection;
+  final Clip clipBehavior;
+  final double? maxTitleHeight;
 
   @override
   RenderObject createRenderObject(BuildContext context) {
-    return _RenderWatermarkGroupLayout(overlap: overlap);
+    return _RenderWatermarkGroupLayout(
+      overlap: overlap,
+      textDirection: textDirection,
+      clipBehavior: clipBehavior,
+      maxTitleHeight: maxTitleHeight,
+    );
   }
 
   @override
@@ -167,7 +149,11 @@ class _WatermarkGroupLayout extends MultiChildRenderObjectWidget {
     BuildContext context,
     RenderObject renderObject,
   ) {
-    (renderObject as _RenderWatermarkGroupLayout).overlap = overlap;
+    (renderObject as _RenderWatermarkGroupLayout)
+      ..overlap = overlap
+      ..textDirection = textDirection
+      ..clipBehavior = clipBehavior
+      ..maxTitleHeight = maxTitleHeight;
   }
 }
 
@@ -175,7 +161,15 @@ class _RenderWatermarkGroupLayout extends RenderBox
     with
         ContainerRenderObjectMixin<RenderBox, _WatermarkGroupParentData>,
         RenderBoxContainerDefaultsMixin<RenderBox, _WatermarkGroupParentData> {
-  _RenderWatermarkGroupLayout({required double overlap}) : _overlap = overlap;
+  _RenderWatermarkGroupLayout({
+    required double overlap,
+    required TextDirection textDirection,
+    required Clip clipBehavior,
+    double? maxTitleHeight,
+  }) : _overlap = overlap,
+       _textDirection = textDirection,
+       _clipBehavior = clipBehavior,
+       _maxTitleHeight = maxTitleHeight;
 
   double _overlap;
   double get overlap => _overlap;
@@ -185,8 +179,40 @@ class _RenderWatermarkGroupLayout extends RenderBox
     markNeedsLayout();
   }
 
+  TextDirection _textDirection;
+  TextDirection get textDirection => _textDirection;
+  set textDirection(TextDirection value) {
+    if (_textDirection == value) return;
+    _textDirection = value;
+    markNeedsLayout();
+  }
+
+  Clip _clipBehavior;
+  Clip get clipBehavior => _clipBehavior;
+  set clipBehavior(Clip value) {
+    if (_clipBehavior == value) return;
+    _clipBehavior = value;
+    markNeedsPaint();
+  }
+
+  double? _maxTitleHeight;
+  double? get maxTitleHeight => _maxTitleHeight;
+  set maxTitleHeight(double? value) {
+    if (_maxTitleHeight == value) return;
+    _maxTitleHeight = value;
+    markNeedsLayout();
+  }
+
+  final LayerHandle<ClipRectLayer> _clipRectLayer =
+      LayerHandle<ClipRectLayer>();
+
   double get _effectiveOverlap =>
       _overlap.isFinite ? math.max(0.0, _overlap) : 0.0;
+
+  double get _intrinsicWatermarkHeightBudget =>
+      _maxTitleHeight != null && _maxTitleHeight!.isFinite
+          ? math.max(0.0, _maxTitleHeight!)
+          : double.infinity;
 
   @override
   void setupParentData(RenderBox child) {
@@ -242,7 +268,9 @@ class _RenderWatermarkGroupLayout extends RenderBox
     final content =
         (watermark.parentData! as _WatermarkGroupParentData).nextSibling;
     if (content == null) return watermarkHeight;
-    final watermarkWidth = watermark.getMaxIntrinsicWidth(double.infinity);
+    final watermarkWidth = watermark.getMaxIntrinsicWidth(
+      _intrinsicWatermarkHeightBudget,
+    );
     final contentX = math.max(0.0, watermarkWidth - _effectiveOverlap);
     final contentMaxWidth = width.isFinite
         ? math.max(0.0, width - contentX)
@@ -259,7 +287,9 @@ class _RenderWatermarkGroupLayout extends RenderBox
     final content =
         (watermark.parentData! as _WatermarkGroupParentData).nextSibling;
     if (content == null) return watermarkHeight;
-    final watermarkWidth = watermark.getMaxIntrinsicWidth(double.infinity);
+    final watermarkWidth = watermark.getMaxIntrinsicWidth(
+      _intrinsicWatermarkHeightBudget,
+    );
     final contentX = math.max(0.0, watermarkWidth - _effectiveOverlap);
     final contentMaxWidth = width.isFinite
         ? math.max(0.0, width - contentX)
@@ -306,10 +336,12 @@ class _RenderWatermarkGroupLayout extends RenderBox
     final childConstraints = constraints.loosen();
 
     watermark.layout(childConstraints, parentUsesSize: true);
-    watermarkParentData.offset = Offset.zero;
 
     if (content == null) {
       size = constraints.constrain(watermark.size);
+      watermarkParentData.offset = _textDirection == TextDirection.rtl
+          ? Offset(size.width - watermark.size.width, 0.0)
+          : Offset.zero;
       return;
     }
 
@@ -319,7 +351,6 @@ class _RenderWatermarkGroupLayout extends RenderBox
       parentUsesSize: true,
     );
     final contentParentData = content.parentData! as _WatermarkGroupParentData;
-    contentParentData.offset = Offset(contentX, 0.0);
 
     size = constraints.constrain(
       Size(
@@ -327,6 +358,20 @@ class _RenderWatermarkGroupLayout extends RenderBox
         math.max(watermark.size.height, content.size.height),
       ),
     );
+
+    if (_textDirection == TextDirection.rtl) {
+      watermarkParentData.offset = Offset(
+        size.width - watermark.size.width,
+        0.0,
+      );
+      contentParentData.offset = Offset(
+        size.width - contentX - content.size.width,
+        0.0,
+      );
+    } else {
+      watermarkParentData.offset = Offset.zero;
+      contentParentData.offset = Offset(contentX, 0.0);
+    }
   }
 
   @override
@@ -336,6 +381,24 @@ class _RenderWatermarkGroupLayout extends RenderBox
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    defaultPaint(context, offset);
+    if (_clipBehavior == Clip.none) {
+      _clipRectLayer.layer = null;
+      defaultPaint(context, offset);
+      return;
+    }
+    _clipRectLayer.layer = context.pushClipRect(
+      needsCompositing,
+      offset,
+      Offset.zero & size,
+      defaultPaint,
+      clipBehavior: _clipBehavior,
+      oldLayer: _clipRectLayer.layer,
+    );
+  }
+
+  @override
+  void dispose() {
+    _clipRectLayer.layer = null;
+    super.dispose();
   }
 }

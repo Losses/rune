@@ -13,7 +13,6 @@ import '../providers/history_scope.dart';
 import '../providers/responsive_providers.dart';
 import '../providers/router_path.dart';
 import '../screens/history/history_route_parameters.dart';
-import '../screens/history/history_timeline.dart';
 import '../screens/history/widgets/cosmos_sidebar.dart';
 import '../screens/history/widgets/history_raw_widgets.dart';
 import '../utils/dialogs/show_history_period_dialog.dart';
@@ -1032,4 +1031,146 @@ void main() {
       );
     });
   });
+
+  group(
+    'Audit Round 8: Refactored NavigationHistory, CosmosSidebarController & HistoryStageSection',
+    () {
+      test(
+        'NavigationHistory tracks pending/active modals, clears pending on reset, and resolves pages across mixed entries',
+        () {
+          final history = NavigationHistory()..reset('/library');
+
+          expect(history.hasModalNamed('history_period_dialog'), isFalse);
+          expect(history.hasModal, isFalse);
+
+          history.markModalPending('history_period_dialog');
+          expect(history.hasModalNamed('history_period_dialog'), isTrue);
+          expect(history.hasModal, isFalse);
+
+          history.unmarkModalPending('history_period_dialog');
+          expect(history.hasModalNamed('history_period_dialog'), isFalse);
+
+          history.markModalPending('history_period_dialog');
+          history.reset('/library');
+          expect(history.hasModalNamed('history_period_dialog'), isFalse);
+
+          history
+            ..push(_page(historyRoute))
+            ..pushLocalState(
+              LocalStateRouteEntry(
+                id: 'history:local',
+                ownerRoute: historyRoute,
+                onPop: () {},
+              ),
+            )
+            ..push(_page(historyCosmosRoute))
+            ..pushLocalState(
+              LocalStateRouteEntry(
+                id: 'cosmos:panel',
+                ownerRoute: historyCosmosRoute,
+                onPop: () {},
+              ),
+            )
+            ..pushModal(
+              ModalRouteEntry(name: 'history_period_dialog', pop: () {}),
+            );
+
+          expect(history.hasModalNamed('history_period_dialog'), isTrue);
+          expect(history.hasModal, isTrue);
+          expect(history.currentPage?.name, historyCosmosRoute);
+          expect(history.previousPage?.name, historyRoute);
+          expect(history.containsPage(historyRoute), isTrue);
+          expect(history.containsPage('/library'), isTrue);
+          expect(history.containsPage(historyCosmosRoute), isFalse);
+        },
+      );
+
+      test(
+        'CosmosSidebarController with injected NavigationHistory recovers cleanly after popTo and replace purge its LocalStateRouteEntry',
+        () {
+          final isolatedHistory = NavigationHistory()
+            ..reset('/library')
+            ..push(_page(historyRoute))
+            ..push(_page(historyCosmosRoute));
+          final controller = CosmosSidebarController(
+            initialMode: CosmosSidebarMode.routes,
+            openInitially: true,
+            history: isolatedHistory,
+          );
+          addTearDown(controller.dispose);
+
+          expect(controller.level, 1);
+          expect(isolatedHistory.isCurrentLocalState, isTrue);
+          expect($history.isCurrentLocalState, isFalse);
+
+          // Simulate popTo purging Cosmos and its local state externally.
+          isolatedHistory.popTo(historyRoute);
+          expect(isolatedHistory.isCurrentLocalState, isFalse);
+
+          isolatedHistory.push(_page(historyCosmosRoute));
+          controller.openDetail('route:after-pop-to');
+          expect(controller.level, 2);
+          expect(isolatedHistory.isCurrentLocalState, isTrue);
+
+          controller.stepBack();
+          expect(controller.level, 1);
+          expect(isolatedHistory.isCurrentLocalState, isFalse);
+
+          // Simulate replace purging local state externally, then re-open panel.
+          isolatedHistory.replace(_page(historyCosmosRoute));
+          controller.stepBack();
+          expect(controller.level, 0);
+
+          controller.openPanel(CosmosSidebarMode.routes);
+          expect(controller.level, 1);
+          expect(isolatedHistory.isCurrentLocalState, isTrue);
+
+          controller.stepBack();
+          expect(controller.level, 0);
+          expect(isolatedHistory.isCurrentLocalState, isFalse);
+          expect($history.isCurrentLocalState, isFalse);
+        },
+      );
+
+      testWidgets(
+        'HistoryStageSection honors desktopOrientation inside HistoryStageLayoutScope(isHorizontal: true)',
+        (tester) async {
+          await tester.pumpWidget(
+            const FluentApp(
+              home: HistoryStageLayoutScope(
+                isHorizontal: true,
+                paneWidth: 340,
+                availableHeight: 600,
+                child: HistoryStageSection(
+                  title: 'Default',
+                  child: SizedBox(width: 240, height: 120, child: Text('Body')),
+                ),
+              ),
+            ),
+          );
+
+          expect(find.byType(VerticalSectionContainer), findsOneWidget);
+          expect(find.byType(HorizontalSectionContainer), findsNothing);
+
+          await tester.pumpWidget(
+            const FluentApp(
+              home: HistoryStageLayoutScope(
+                isHorizontal: true,
+                paneWidth: 340,
+                availableHeight: 600,
+                child: HistoryStageSection(
+                  title: 'Horizontal Desktop',
+                  desktopOrientation: SectionTitleOrientation.horizontal,
+                  child: SizedBox(width: 240, height: 120, child: Text('Body')),
+                ),
+              ),
+            ),
+          );
+
+          expect(find.byType(HorizontalSectionContainer), findsOneWidget);
+          expect(find.byType(VerticalSectionContainer), findsNothing);
+        },
+      );
+    },
+  );
 }

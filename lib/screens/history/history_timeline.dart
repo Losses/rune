@@ -1,86 +1,21 @@
-import 'dart:async';
-
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
-import '../../providers/request_capabilities.dart';
 import '../../providers/router_path.dart';
 import '../../utils/api/history/history_api.dart';
 import '../../utils/l10n.dart';
 import '../../utils/router/navigation.dart';
-import '../../widgets/section/section_container.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_raw_widgets.dart';
+import 'widgets/history_scoped_loader.dart';
 
-/// Parses a `YYYY-MM-DD` local calendar date into a UTC [DateTime] at midnight
-/// so calendar-day arithmetic is immune to local DST transitions.
-DateTime? parseCalendarDateUtc(String? date) {
-  if (date == null || date.length < 10) return null;
-  if (date[4] != '-' || date[7] != '-') return null;
-  final year = int.tryParse(date.substring(0, 4));
-  final month = int.tryParse(date.substring(5, 7));
-  final day = int.tryParse(date.substring(8, 10));
-  if (year == null ||
-      month == null ||
-      day == null ||
-      year < 1 ||
-      year > 9999 ||
-      month < 1 ||
-      month > 12 ||
-      day < 1 ||
-      day > 31) {
-    return null;
-  }
-  final utc = DateTime.utc(year, month, day);
-  if (utc.year != year || utc.month != month || utc.day != day) return null;
-  return utc;
-}
-
-/// Returns whether [localDate] (`YYYY-MM-DD`) falls within the 7-day ISO week
-/// starting at [isoWeekStart] (`YYYY-MM-DD`), comparing UTC calendar dates so
-/// DST transitions never skew day counts.
-bool isDateInIsoWeekUtc(String localDate, String isoWeekStart) {
-  final start = parseCalendarDateUtc(isoWeekStart);
-  final date = parseCalendarDateUtc(localDate);
-  if (start == null || date == null) return false;
-  final diffDays = date.difference(start).inDays;
-  return diffDays >= 0 && diffDays < 7;
-}
-
-/// Returns whether opening [localDate] in Calendar requires switching [scope]
-/// to [HistoryPeriodScopeYear] for that day's year.
-bool shouldSwitchCalendarScopeForDate(
-  HistoryPeriodScope scope,
-  String localDate, {
-  required String todayLocalDate,
-}) {
-  final dateUtc = parseCalendarDateUtc(localDate);
-  if (dateUtc == null) return false;
-
-  return switch (scope) {
-    HistoryPeriodScopeAll() => false,
-    HistoryPeriodScopeYear(:final year) => year != dateUtc.year,
-    HistoryPeriodScopeMonth(:final year, :final month) =>
-      year != dateUtc.year || month != dateUtc.month,
-    HistoryPeriodScopeWeek(:final isoWeekStart) =>
-      !isDateInIsoWeekUtc(localDate, isoWeekStart),
-    HistoryPeriodScopeRollingDays(:final days) => () {
-      final todayUtc = parseCalendarDateUtc(todayLocalDate);
-      if (todayUtc == null || days <= 0) return true;
-      final startUtc = todayUtc.subtract(Duration(days: days - 1));
-      return dateUtc.isBefore(startUtc) || dateUtc.isAfter(todayUtc);
-    }(),
-    HistoryPeriodScopeCustom(:final startDate, :final endDate) => () {
-      final startUtc = parseCalendarDateUtc(startDate);
-      final endUtc = parseCalendarDateUtc(endDate);
-      if (startUtc == null || endUtc == null) return true;
-      return dateUtc.isBefore(startUtc) || dateUtc.isAfter(endUtc);
-    }(),
-    _ => true,
-  };
-}
+export '../../utils/history/history_formatters.dart'
+    show
+        parseCalendarDateUtc,
+        isDateInIsoWeekUtc,
+        shouldSwitchCalendarScopeForDate;
 
 class HistoryTimelinePage extends StatefulWidget {
   const HistoryTimelinePage({super.key});
@@ -89,70 +24,63 @@ class HistoryTimelinePage extends StatefulWidget {
   State<HistoryTimelinePage> createState() => _HistoryTimelinePageState();
 }
 
-class _HistoryTimelinePageState extends State<HistoryTimelinePage> {
-  int? _activeLibraryGeneration;
-  bool _isAvailable = true;
-  bool _hasInitialized = false;
+class _HistoryTimelinePageState extends State<HistoryTimelinePage>
+    with
+        HistoryScopedLoaderMixin<
+          HistoryTimelinePage,
+          HistoryTimelineResponse
+        > {
+  bool _hasInitializedRoute = false;
+  int? _lastLibraryGeneration;
   int? _selectedYear;
   String? _focusDate;
-  int _requestGeneration = 0;
 
-  HistoryTimelineResponse? _response;
-  bool _isLoading = true;
-  Object? _error;
+  @override
+  bool get reloadsOnScopeChange => false;
+
+  @override
+  RequestCapability selectCapability(RequestCapabilities capabilities) =>
+      capabilities.historyTimelineRequest;
 
   @override
   void didChangeDependencies() {
-    super.didChangeDependencies();
-    final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = libraryRequestAvailable(
-      context,
-      (p) => p.historyTimelineRequest,
-      listen: true,
-    );
-    final libraryChanged =
-        _hasInitialized &&
-        _activeLibraryGeneration != scopeProvider.libraryGeneration;
-    final availabilityChanged = _hasInitialized && _isAvailable != available;
+    if (ModalRoute.of(context)?.isCurrent == false) {
+      super.didChangeDependencies();
+      return;
+    }
 
-    if (!_hasInitialized) {
+    final libraryGeneration =
+        context.read<HistoryScopeProvider>().libraryGeneration;
+    if (!_hasInitializedRoute) {
+      _hasInitializedRoute = true;
       final rawArgs =
           ModalRoute.of(context)?.settings.arguments ?? $router.parameter;
       final param = extractHistoryRouteParameter<HistoryTimelineParameter>(
         rawArgs,
       );
       _focusDate = param?.focusDate;
-      _selectedYear = param?.year ?? _parseYearFromDate(_focusDate);
-    } else if (libraryChanged) {
+      _selectedYear = param?.year ?? parseCalendarDateUtc(_focusDate)?.year;
+    } else if (_lastLibraryGeneration != null &&
+        _lastLibraryGeneration != libraryGeneration) {
       _selectedYear = null;
       _focusDate = null;
     }
+    _lastLibraryGeneration = libraryGeneration;
 
-    if (!_hasInitialized || libraryChanged || availabilityChanged) {
-      _hasInitialized = true;
-      _activeLibraryGeneration = scopeProvider.libraryGeneration;
-      _isAvailable = available;
-
-      if (!available) {
-        _requestGeneration++;
-        _response = null;
-        _isLoading = false;
-        _error = null;
-      } else {
-        unawaited(_loadTimeline(year: _selectedYear));
-      }
-    }
+    super.didChangeDependencies();
   }
 
-  int? _parseYearFromDate(String? date) {
-    if (date == null || date.length < 4) return null;
-    final parsed = int.tryParse(date.substring(0, 4));
-    if (parsed == null || parsed < 1 || parsed > 9999) return null;
-    return parsed;
+  @override
+  Future<HistoryTimelineResponse> loadHistoryData(HistoryPeriodScope scope) =>
+      fetchHistoryTimeline(year: _selectedYear);
+
+  @override
+  void onDataLoaded(HistoryTimelineResponse response) {
+    _selectedYear = response.year > 0 ? response.year : null;
   }
 
   void _openDayInCalendar(String localDate) {
-    final dayYear = _parseYearFromDate(localDate);
+    final dayYear = parseCalendarDateUtc(localDate)?.year;
     if (dayYear != null) {
       final scopeProvider = context.read<HistoryScopeProvider>();
       if (shouldSwitchCalendarScopeForDate(
@@ -169,74 +97,27 @@ class _HistoryTimelinePageState extends State<HistoryTimelinePage> {
     );
   }
 
-  Future<void> _loadTimeline({int? year}) async {
-    final generation = ++_requestGeneration;
-    setState(() {
-      _response = null;
-      _isLoading = true;
-      _error = null;
-    });
-
-    try {
-      final response = await fetchHistoryTimeline(year: year);
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _response = response;
-        _selectedYear = response.year > 0 ? response.year : null;
-        _isLoading = false;
-        _error = null;
-      });
-    } catch (error) {
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _response = null;
-        _isLoading = false;
-        _error = error;
-      });
-    }
-  }
-
   void _selectYear(int year) {
-    if (!_isAvailable) return;
-    if (_selectedYear == year && _response?.year == year) return;
+    if (!isRequestAvailable) return;
+    if (_selectedYear == year && data?.year == year) return;
     _selectedYear = year;
-    unawaited(_loadTimeline(year: year));
+    retryHistoryLoad();
   }
-
-  void _retry() {
-    if (!_isAvailable) return;
-    unawaited(_loadTimeline(year: _selectedYear));
-  }
-
-  SectionTitleOrientation _orientation(bool isHorizontal) => isHorizontal
-      ? SectionTitleOrientation.vertical
-      : SectionTitleOrientation.horizontal;
-
-  EdgeInsets? _sectionPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(bottom: 24.0);
-
-  EdgeInsets? _sectionChildPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(top: 32.0);
 
   Widget _buildYearsPane(BuildContext context, bool isHorizontal) {
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final response = _response;
+    final response = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Years',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         width: isHorizontal ? 240.0 : null,
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (response == null || response.availableYears.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -360,25 +241,23 @@ class _HistoryTimelinePageState extends State<HistoryTimelinePage> {
   }
 
   Widget _buildDaysPane(BuildContext context, bool isHorizontal) {
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final response = _response;
+    final response = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Days',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         width: isHorizontal ? 420.0 : null,
         spacing: 12.0,
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(
+              error: loadError,
+              onRetry: retryHistoryLoad,
+            )
           else if (response == null || response.days.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,

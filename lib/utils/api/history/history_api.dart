@@ -1,65 +1,75 @@
 import 'dart:async';
 
+import 'package:rinf/rinf.dart';
+
 import '../../../bindings/bindings.dart';
 import '../request_failure.dart';
 
 const Duration _defaultHistoryTimeout = Duration(seconds: 30);
-const Duration _defaultHistoryWriteTimeout = Duration(seconds: 15);
+const Duration _defaultHistoryControlTimeout = Duration(seconds: 15);
+
+Future<TRes> _callHistory<TRes>(
+  String requestName,
+  Stream<RustSignalPack<TRes>> responses, {
+  required Duration timeout,
+  required Uint64? Function(TRes message) callIdOf,
+  required void Function(Uint64 callId) send,
+}) async {
+  final response = await awaitResponse<RustSignalPack<TRes>>(
+    requestName,
+    responses,
+    timeout: timeout,
+    responseCallId: (event) => callIdOf(event.message)?.toInt(),
+    send: send,
+  );
+  return response.message;
+}
 
 /// Fetches the available years, date bounds, and total play count for the
 /// playback history jump list.
 Future<HistoryJumpListResponse> fetchHistoryJumpList({
   Duration timeout = _defaultHistoryTimeout,
-}) async {
-  final response = await awaitResponse(
-    'HistoryJumpListRequest',
-    HistoryJumpListResponse.rustSignalStream,
-    timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
-    send: (callId) => HistoryJumpListRequest(callId: callId).sendSignalToRust(),
-  );
-  return response.message;
-}
+}) => _callHistory(
+  'HistoryJumpListRequest',
+  HistoryJumpListResponse.rustSignalStream,
+  timeout: timeout,
+  callIdOf: (message) => message.callId,
+  send: (callId) => HistoryJumpListRequest(callId: callId).sendSignalToRust(),
+);
 
 /// Fetches the fast core overview metrics and top charts for [scope].
 Future<HistoryOverviewCoreResponse> fetchHistoryOverviewCore(
   HistoryPeriodScope scope, {
   String? todayLocalDate,
   Duration timeout = _defaultHistoryTimeout,
-}) async {
-  final response = await awaitResponse(
-    'HistoryOverviewCoreRequest',
-    HistoryOverviewCoreResponse.rustSignalStream,
-    timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
-    send: (callId) => HistoryOverviewCoreRequest(
-      scope: scope,
-      todayLocalDate: todayLocalDate,
-      callId: callId,
-    ).sendSignalToRust(),
-  );
-  return response.message;
-}
+}) => _callHistory(
+  'HistoryOverviewCoreRequest',
+  HistoryOverviewCoreResponse.rustSignalStream,
+  timeout: timeout,
+  callIdOf: (message) => message.callId,
+  send: (callId) => HistoryOverviewCoreRequest(
+    scope: scope,
+    todayLocalDate: todayLocalDate,
+    callId: callId,
+  ).sendSignalToRust(),
+);
 
 /// Fetches the secondary lazy-loaded overview breakdowns for [scope].
 Future<HistoryOverviewLazyResponse> fetchHistoryOverviewLazy(
   HistoryPeriodScope scope, {
   String? todayLocalDate,
   Duration timeout = _defaultHistoryTimeout,
-}) async {
-  final response = await awaitResponse(
-    'HistoryOverviewLazyRequest',
-    HistoryOverviewLazyResponse.rustSignalStream,
-    timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
-    send: (callId) => HistoryOverviewLazyRequest(
-      scope: scope,
-      todayLocalDate: todayLocalDate,
-      callId: callId,
-    ).sendSignalToRust(),
-  );
-  return response.message;
-}
+}) => _callHistory(
+  'HistoryOverviewLazyRequest',
+  HistoryOverviewLazyResponse.rustSignalStream,
+  timeout: timeout,
+  callIdOf: (message) => message.callId,
+  send: (callId) => HistoryOverviewLazyRequest(
+    scope: scope,
+    todayLocalDate: todayLocalDate,
+    callId: callId,
+  ).sendSignalToRust(),
+);
 
 /// Fetches a deep-page payload for [page] within [scope].
 Future<HistoryDeepPageResponse> fetchHistoryDeepPage(
@@ -67,38 +77,32 @@ Future<HistoryDeepPageResponse> fetchHistoryDeepPage(
   HistoryDeepPageKind page, {
   String? todayLocalDate,
   Duration timeout = _defaultHistoryTimeout,
-}) async {
-  final response = await awaitResponse(
-    'HistoryDeepPageRequest',
-    HistoryDeepPageResponse.rustSignalStream,
-    timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
-    send: (callId) => HistoryDeepPageRequest(
-      scope: scope,
-      page: page,
-      todayLocalDate: todayLocalDate,
-      callId: callId,
-    ).sendSignalToRust(),
-  );
-  return response.message;
-}
+}) => _callHistory(
+  'HistoryDeepPageRequest',
+  HistoryDeepPageResponse.rustSignalStream,
+  timeout: timeout,
+  callIdOf: (message) => message.callId,
+  send: (callId) => HistoryDeepPageRequest(
+    scope: scope,
+    page: page,
+    todayLocalDate: todayLocalDate,
+    callId: callId,
+  ).sendSignalToRust(),
+);
 
 /// Fetches the chronological day-by-day history timeline for [year] (or the
 /// most recent year with activity when [year] is omitted).
 Future<HistoryTimelineResponse> fetchHistoryTimeline({
   int? year,
   Duration timeout = _defaultHistoryTimeout,
-}) async {
-  final response = await awaitResponse(
-    'HistoryTimelineRequest',
-    HistoryTimelineResponse.rustSignalStream,
-    timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
-    send: (callId) =>
-        HistoryTimelineRequest(year: year, callId: callId).sendSignalToRust(),
-  );
-  return response.message;
-}
+}) => _callHistory(
+  'HistoryTimelineRequest',
+  HistoryTimelineResponse.rustSignalStream,
+  timeout: timeout,
+  callIdOf: (message) => message.callId,
+  send: (callId) =>
+      HistoryTimelineRequest(year: year, callId: callId).sendSignalToRust(),
+);
 
 /// Fetches detailed flyout statistics for [entity] within [scope].
 Future<HistoryEntityFlyoutResponse> fetchHistoryEntityFlyout(
@@ -106,21 +110,18 @@ Future<HistoryEntityFlyoutResponse> fetchHistoryEntityFlyout(
   HistoryPeriodScope scope, {
   String? todayLocalDate,
   Duration timeout = _defaultHistoryTimeout,
-}) async {
-  final response = await awaitResponse(
-    'HistoryEntityFlyoutRequest',
-    HistoryEntityFlyoutResponse.rustSignalStream,
-    timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
-    send: (callId) => HistoryEntityFlyoutRequest(
-      entity: entity,
-      scope: scope,
-      todayLocalDate: todayLocalDate,
-      callId: callId,
-    ).sendSignalToRust(),
-  );
-  return response.message;
-}
+}) => _callHistory(
+  'HistoryEntityFlyoutRequest',
+  HistoryEntityFlyoutResponse.rustSignalStream,
+  timeout: timeout,
+  callIdOf: (message) => message.callId,
+  send: (callId) => HistoryEntityFlyoutRequest(
+    entity: entity,
+    scope: scope,
+    todayLocalDate: todayLocalDate,
+    callId: callId,
+  ).sendSignalToRust(),
+);
 
 /// Fetches the packed Cosmos starfield coordinates and play-count overlays for
 /// [scope] and the requested projection/lens parameters.
@@ -132,13 +133,13 @@ Future<CosmosInitResponse> fetchCosmosInit({
   required int lensId,
   String? todayLocalDate,
   Duration timeout = _defaultHistoryTimeout,
-}) async {
+}) {
   RangeError.checkValueInInterval(lensId, 0, 255, 'lensId');
-  final response = await awaitResponse(
+  return _callHistory(
     'CosmosInitRequest',
     CosmosInitResponse.rustSignalStream,
     timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
+    callIdOf: (message) => message.callId,
     send: (callId) => CosmosInitRequest(
       scope: scope,
       pipelineSha256: pipelineSha256,
@@ -149,7 +150,6 @@ Future<CosmosInitResponse> fetchCosmosInit({
       callId: callId,
     ).sendSignalToRust(),
   );
-  return response.message;
 }
 
 /// Fetches detailed metadata, top atoms, and nearest neighbors for a single
@@ -160,22 +160,19 @@ Future<CosmosNodeDetailResponse> fetchCosmosNodeDetail({
   required int projectionVersion,
   required int taxonomyVersion,
   Duration timeout = _defaultHistoryTimeout,
-}) async {
-  final response = await awaitResponse(
-    'CosmosNodeDetailRequest',
-    CosmosNodeDetailResponse.rustSignalStream,
-    timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
-    send: (callId) => CosmosNodeDetailRequest(
-      fileId: fileId,
-      pipelineSha256: pipelineSha256,
-      projectionVersion: projectionVersion,
-      taxonomyVersion: taxonomyVersion,
-      callId: callId,
-    ).sendSignalToRust(),
-  );
-  return response.message;
-}
+}) => _callHistory(
+  'CosmosNodeDetailRequest',
+  CosmosNodeDetailResponse.rustSignalStream,
+  timeout: timeout,
+  callIdOf: (message) => message.callId,
+  send: (callId) => CosmosNodeDetailRequest(
+    fileId: fileId,
+    pipelineSha256: pipelineSha256,
+    projectionVersion: projectionVersion,
+    taxonomyVersion: taxonomyVersion,
+    callId: callId,
+  ).sendSignalToRust(),
+);
 
 /// Fetches ranked Cosmos steering results matching [weights], capped at [limit].
 Future<CosmosSteerResponse> fetchCosmosSteer({
@@ -185,15 +182,15 @@ Future<CosmosSteerResponse> fetchCosmosSteer({
   required List<CosmosSteerWeight> weights,
   required int limit,
   Duration timeout = _defaultHistoryTimeout,
-}) async {
+}) {
   if (limit < 0) {
     throw RangeError.value(limit, 'limit');
   }
-  final response = await awaitResponse(
+  return _callHistory(
     'CosmosSteerRequest',
     CosmosSteerResponse.rustSignalStream,
     timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
+    callIdOf: (message) => message.callId,
     send: (callId) => CosmosSteerRequest(
       pipelineSha256: pipelineSha256,
       projectionVersion: projectionVersion,
@@ -203,41 +200,34 @@ Future<CosmosSteerResponse> fetchCosmosSteer({
       callId: callId,
     ).sendSignalToRust(),
   );
-  return response.message;
 }
 
 /// Fetches playback history database and rollup diagnostics.
 Future<HistoryDiagnosticsResponse> fetchHistoryDiagnostics({
   Duration timeout = _defaultHistoryTimeout,
-}) async {
-  final response = await awaitResponse(
-    'HistoryDiagnosticsRequest',
-    HistoryDiagnosticsResponse.rustSignalStream,
-    timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
-    send: (callId) =>
-        HistoryDiagnosticsRequest(callId: callId).sendSignalToRust(),
-  );
-  return response.message;
-}
+}) => _callHistory(
+  'HistoryDiagnosticsRequest',
+  HistoryDiagnosticsResponse.rustSignalStream,
+  timeout: timeout,
+  callIdOf: (message) => message.callId,
+  send: (callId) =>
+      HistoryDiagnosticsRequest(callId: callId).sendSignalToRust(),
+);
 
 /// Updates the active playback history recording policy (normal or incognito).
 Future<SetRecordingPolicyResponse> setHistoryRecordingPolicy(
   HistoryRecordingPolicy policy, {
-  Duration timeout = _defaultHistoryWriteTimeout,
-}) async {
-  final response = await awaitResponse(
-    'SetRecordingPolicyRequest',
-    SetRecordingPolicyResponse.rustSignalStream,
-    timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
-    send: (callId) => SetRecordingPolicyRequest(
-      policy: policy,
-      callId: callId,
-    ).sendSignalToRust(),
-  );
-  return response.message;
-}
+  Duration timeout = _defaultHistoryControlTimeout,
+}) => _callHistory(
+  'SetRecordingPolicyRequest',
+  SetRecordingPolicyResponse.rustSignalStream,
+  timeout: timeout,
+  callIdOf: (message) => message.callId,
+  send: (callId) => SetRecordingPolicyRequest(
+    policy: policy,
+    callId: callId,
+  ).sendSignalToRust(),
+);
 
 /// Deletes a single playback history event by [eventUuid] or a range of events
 /// bounded by [startDate] and [endDate].
@@ -246,17 +236,17 @@ Future<HistoryDeleteEventResponse> deleteHistoryEvents({
   String? startDate,
   String? endDate,
   Duration timeout = _defaultHistoryTimeout,
-}) async {
+}) {
   if (eventUuid == null && (startDate == null || endDate == null)) {
     throw ArgumentError(
       'Either eventUuid or both startDate and endDate must be provided.',
     );
   }
-  final response = await awaitResponse(
+  return _callHistory(
     'HistoryDeleteEventRequest',
     HistoryDeleteEventResponse.rustSignalStream,
     timeout: timeout,
-    responseCallId: (event) => event.message.callId?.toInt(),
+    callIdOf: (message) => message.callId,
     send: (callId) => HistoryDeleteEventRequest(
       eventUuid: eventUuid,
       startDate: startDate,
@@ -264,5 +254,4 @@ Future<HistoryDeleteEventResponse> deleteHistoryEvents({
       callId: callId,
     ).sendSignalToRust(),
   );
-  return response.message;
 }

@@ -1,17 +1,14 @@
-import 'dart:async';
-
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
-import '../../providers/request_capabilities.dart';
 import '../../utils/api/history/history_api.dart';
 import '../../utils/l10n.dart';
 import '../../utils/router/navigation.dart';
-import '../../widgets/section/section_container.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_raw_widgets.dart';
+import 'widgets/history_scoped_loader.dart';
 
 class HistoryTopChartsPage extends StatefulWidget {
   const HistoryTopChartsPage({super.key});
@@ -20,108 +17,31 @@ class HistoryTopChartsPage extends StatefulWidget {
   State<HistoryTopChartsPage> createState() => _HistoryTopChartsPageState();
 }
 
-class _HistoryTopChartsPageState extends State<HistoryTopChartsPage> {
-  HistoryPeriodScope? _activeScope;
-  int? _activeLibraryGeneration;
-  bool _isAvailable = true;
-  bool _hasInitialized = false;
-  int _requestGeneration = 0;
-
-  HistoryTopChartsPayload? _payload;
-  bool _isLoading = true;
-  Object? _error;
+class _HistoryTopChartsPageState extends State<HistoryTopChartsPage>
+    with
+        HistoryScopedLoaderMixin<
+          HistoryTopChartsPage,
+          HistoryTopChartsPayload
+        > {
+  @override
+  RequestCapability selectCapability(RequestCapabilities capabilities) =>
+      capabilities.historyDeepPageRequest;
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = libraryRequestAvailable(
-      context,
-      (p) => p.historyDeepPageRequest,
-      listen: true,
-    );
-    final scopeChanged = _activeScope != scopeProvider.scope;
-    final libraryChanged =
-        _activeLibraryGeneration != scopeProvider.libraryGeneration;
-    final availabilityChanged = _isAvailable != available;
-
-    if (!_hasInitialized ||
-        scopeChanged ||
-        libraryChanged ||
-        availabilityChanged) {
-      _hasInitialized = true;
-      _activeScope = scopeProvider.scope;
-      _activeLibraryGeneration = scopeProvider.libraryGeneration;
-      _isAvailable = available;
-
-      if (!available) {
-        _requestGeneration++;
-        _payload = null;
-        _isLoading = false;
-        _error = null;
-      } else {
-        unawaited(
-          _loadTopCharts(
-            scopeProvider.scope,
-            todayLocalDate: scopeProvider.todayLocalDate,
-          ),
-        );
-      }
-    }
-  }
-
-  Future<void> _loadTopCharts(
-    HistoryPeriodScope scope, {
-    required String todayLocalDate,
-  }) async {
-    final generation = ++_requestGeneration;
-    setState(() {
-      _payload = null;
-      _isLoading = true;
-      _error = null;
-    });
-
-    try {
-      final response = await fetchHistoryDeepPage(
-        scope,
-        const HistoryDeepPageKindTopCharts(),
-        todayLocalDate: todayLocalDate,
-      );
-      if (!mounted || generation != _requestGeneration) return;
-
-      final payload = response.payload;
-      if (payload is HistoryDeepPagePayloadTopCharts) {
-        setState(() {
-          _payload = payload.value;
-          _isLoading = false;
-          _error = null;
-        });
-      } else {
-        setState(() {
-          _payload = null;
-          _isLoading = false;
-          _error = StateError('Unexpected deep-page payload for Top charts');
-        });
-      }
-    } catch (error) {
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _payload = null;
-        _isLoading = false;
-        _error = error;
-      });
-    }
-  }
-
-  void _retry() {
-    if (!_isAvailable) return;
+  Future<HistoryTopChartsPayload> loadHistoryData(
+    HistoryPeriodScope scope,
+  ) async {
     final scopeProvider = context.read<HistoryScopeProvider>();
-    unawaited(
-      _loadTopCharts(
-        scopeProvider.scope,
-        todayLocalDate: scopeProvider.todayLocalDate,
-      ),
+    final response = await fetchHistoryDeepPage(
+      scope,
+      const HistoryDeepPageKindTopCharts(),
+      todayLocalDate: scopeProvider.todayLocalDate,
     );
+    final payload = response.payload;
+    if (payload is HistoryDeepPagePayloadTopCharts) {
+      return payload.value;
+    }
+    throw StateError('Unexpected deep-page payload for Top charts');
   }
 
   void _openEntity({
@@ -141,35 +61,20 @@ class _HistoryTopChartsPageState extends State<HistoryTopChartsPage> {
     );
   }
 
-  SectionTitleOrientation _orientation(bool isHorizontal) => isHorizontal
-      ? SectionTitleOrientation.vertical
-      : SectionTitleOrientation.horizontal;
-
-  EdgeInsets? _sectionPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(bottom: 24.0);
-
-  EdgeInsets? _sectionChildPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(top: 32.0);
-
-  Widget _buildArtistsPane(BuildContext context, bool isHorizontal) {
+  Widget _buildArtistsPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final payload = _payload;
+    final payload = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Artists',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null || payload.artists.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -181,7 +86,11 @@ class _HistoryTopChartsPageState extends State<HistoryTopChartsPage> {
                 title: '#${artist.rank} ${artist.name}',
                 subtitle:
                     '${s.historyPlaysCount(artist.plays)} · ${formatDurationMs(artist.listenedMs)}',
-                trailing: formatRankDelta(artist.rankDelta, artist.isNewEver),
+                trailing: formatRankDelta(
+                  artist.rankDelta,
+                  artist.isNewEver,
+                  newLabel: s.historyNewBadge,
+                ),
                 onTap: () => _openEntity(
                   kind: HistoryEntityKindSignal.artist,
                   key: artist.artistKey,
@@ -193,25 +102,20 @@ class _HistoryTopChartsPageState extends State<HistoryTopChartsPage> {
     );
   }
 
-  Widget _buildAlbumsPane(BuildContext context, bool isHorizontal) {
+  Widget _buildAlbumsPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final payload = _payload;
+    final payload = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Albums',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null || payload.albums.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -223,7 +127,11 @@ class _HistoryTopChartsPageState extends State<HistoryTopChartsPage> {
                 title: '#${album.rank} ${album.title}',
                 subtitle:
                     '${album.artist} · ${s.historyPlaysCount(album.plays)} · ${formatDurationMs(album.listenedMs)}',
-                trailing: formatRankDelta(album.rankDelta, album.isNewEver),
+                trailing: formatRankDelta(
+                  album.rankDelta,
+                  album.isNewEver,
+                  newLabel: s.historyNewBadge,
+                ),
                 onTap: () => _openEntity(
                   kind: HistoryEntityKindSignal.album,
                   key: album.albumKey,
@@ -236,25 +144,20 @@ class _HistoryTopChartsPageState extends State<HistoryTopChartsPage> {
     );
   }
 
-  Widget _buildTracksPane(BuildContext context, bool isHorizontal) {
+  Widget _buildTracksPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final payload = _payload;
+    final payload = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Tracks',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null || payload.tracks.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -266,7 +169,11 @@ class _HistoryTopChartsPageState extends State<HistoryTopChartsPage> {
                 title: '#${track.rank} ${track.title}',
                 subtitle:
                     '${track.artist} · ${s.historyPlaysCount(track.plays)} · ${formatDurationMs(track.listenedMs)}',
-                trailing: formatRankDelta(track.rankDelta, track.isNewEver),
+                trailing: formatRankDelta(
+                  track.rankDelta,
+                  track.isNewEver,
+                  newLabel: s.historyNewBadge,
+                ),
                 onTap: () => _openEntity(
                   kind: HistoryEntityKindSignal.track,
                   key: track.trackKey,
@@ -282,10 +189,10 @@ class _HistoryTopChartsPageState extends State<HistoryTopChartsPage> {
   @override
   Widget build(BuildContext context) {
     return HistoryStageScrollView(
-      builder: (context, isHorizontal) => [
-        _buildArtistsPane(context, isHorizontal),
-        _buildAlbumsPane(context, isHorizontal),
-        _buildTracksPane(context, isHorizontal),
+      builder: (context, _) => [
+        _buildArtistsPane(context),
+        _buildAlbumsPane(context),
+        _buildTracksPane(context),
       ],
     );
   }

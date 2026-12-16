@@ -1,12 +1,16 @@
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../widgets/section/section_container.dart';
 
-Widget _wrap(Widget child) {
+Widget _wrap(Widget child, {TextDirection textDirection = TextDirection.ltr}) {
   return FluentApp(
-    home: ScaffoldPage(
-      content: Align(alignment: Alignment.topLeft, child: child),
+    home: Directionality(
+      textDirection: textDirection,
+      child: ScaffoldPage(
+        content: Align(alignment: Alignment.topLeft, child: child),
+      ),
     ),
   );
 }
@@ -181,5 +185,219 @@ void main() {
       expect(find.byType(VerticalSectionContainer), findsOneWidget);
       expect(find.byType(HorizontalSectionContainer), findsNothing);
     });
+
+    testWidgets('forwards clipBehavior to VerticalSectionContainer', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _wrap(
+          const SectionContainer(
+            title: 'Habits',
+            orientation: SectionTitleOrientation.vertical,
+            clipBehavior: Clip.hardEdge,
+            child: SizedBox(width: 200, height: 80, child: Text('Clipped pane')),
+          ),
+        ),
+      );
+
+      final vertical = tester.widget<VerticalSectionContainer>(
+        find.byType(VerticalSectionContainer),
+      );
+      expect(vertical.clipBehavior, Clip.hardEdge);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Semantics and RTL layout', () {
+    testWidgets(
+      'exposes header and button semantics on HorizontalSectionContainer',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        try {
+          await tester.pumpWidget(
+            _wrap(
+              HorizontalSectionContainer(
+                title: 'Listening',
+                onTitleTap: () {},
+                child: const SizedBox(
+                  width: 200,
+                  height: 80,
+                  child: Text('Body'),
+                ),
+              ),
+            ),
+          );
+
+          final node = tester.getSemantics(find.bySemanticsLabel('Listening'));
+          expect(node.flagsCollection.isHeader, isTrue);
+          expect(node.flagsCollection.isButton, isTrue);
+        } finally {
+          semantics.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'exposes and invokes SemanticsAction.tap on HorizontalSectionContainer and VerticalSectionContainer when onTitleTap is set',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        try {
+          var horizontalTaps = 0;
+          await tester.pumpWidget(
+            _wrap(
+              HorizontalSectionContainer(
+                title: 'Listening',
+                onTitleTap: () => horizontalTaps++,
+                child: const SizedBox(
+                  width: 200,
+                  height: 80,
+                  child: Text('Body'),
+                ),
+              ),
+            ),
+          );
+
+          final horizontalNode = tester.getSemantics(
+            find.bySemanticsLabel('Listening'),
+          );
+          expect(
+            horizontalNode.getSemanticsData().hasAction(SemanticsAction.tap),
+            isTrue,
+          );
+          tester.semantics.tap(find.semantics.byLabel('Listening'));
+          await tester.pump();
+          expect(horizontalTaps, 1);
+
+          var verticalTaps = 0;
+          await tester.pumpWidget(
+            _wrap(
+              VerticalSectionContainer(
+                title: 'Activity',
+                onTitleTap: () => verticalTaps++,
+                child: const SizedBox(
+                  width: 200,
+                  height: 120,
+                  child: Text('Body'),
+                ),
+              ),
+            ),
+          );
+
+          final verticalNode = tester.getSemantics(
+            find.bySemanticsLabel('Activity'),
+          );
+          expect(verticalNode.flagsCollection.isHeader, isTrue);
+          expect(verticalNode.flagsCollection.isButton, isTrue);
+          expect(
+            verticalNode.getSemanticsData().hasAction(SemanticsAction.tap),
+            isTrue,
+          );
+          tester.semantics.tap(find.semantics.byLabel('Activity'));
+          await tester.pump();
+          expect(verticalTaps, 1);
+
+          await tester.pumpWidget(
+            _wrap(
+              const VerticalSectionContainer(
+                title: 'Static',
+                child: SizedBox(
+                  width: 200,
+                  height: 120,
+                  child: Text('Body'),
+                ),
+              ),
+            ),
+          );
+
+          final staticNode = tester.getSemantics(
+            find.bySemanticsLabel('Static'),
+          );
+          expect(
+            staticNode.getSemanticsData().hasAction(SemanticsAction.tap),
+            isFalse,
+          );
+        } finally {
+          semantics.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'announces CJK vertical title as a single header semantic node',
+      (tester) async {
+        const cjkTitle = '\u6b4c\u66f2';
+        final semantics = tester.ensureSemantics();
+        try {
+          await tester.pumpWidget(
+            _wrap(
+              const VerticalSectionContainer(
+                title: cjkTitle,
+                child: SizedBox(
+                  width: 240,
+                  height: 140,
+                  child: Text('CJK body'),
+                ),
+              ),
+            ),
+          );
+
+          final titleFinder = find.bySemanticsLabel(cjkTitle);
+          expect(titleFinder, findsOneWidget);
+          final node = tester.getSemantics(titleFinder);
+          expect(node.flagsCollection.isHeader, isTrue);
+          expect(node.flagsCollection.isButton, isFalse);
+          expect(find.bySemanticsLabel('\u6b4c'), findsNothing);
+          expect(find.bySemanticsLabel('\u66f2'), findsNothing);
+        } finally {
+          semantics.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'mirrors watermark and content horizontally in RTL mode',
+      (tester) async {
+        const bodyKey = Key('rtl-body');
+
+        await tester.pumpWidget(
+          _wrap(
+            const VerticalSectionContainer(
+              title: 'Activity',
+              child: SizedBox(
+                key: bodyKey,
+                width: 200,
+                height: 140,
+                child: Text('LTR body'),
+              ),
+            ),
+            textDirection: TextDirection.ltr,
+          ),
+        );
+
+        final ltrWatermarkRect = tester.getRect(find.byType(RotatedBox));
+        final ltrBodyRect = tester.getRect(find.byKey(bodyKey));
+        expect(ltrWatermarkRect.left, lessThan(ltrBodyRect.left));
+
+        await tester.pumpWidget(
+          _wrap(
+            const VerticalSectionContainer(
+              title: 'Activity',
+              child: SizedBox(
+                key: bodyKey,
+                width: 200,
+                height: 140,
+                child: Text('RTL body'),
+              ),
+            ),
+            textDirection: TextDirection.rtl,
+          ),
+        );
+
+        final rtlWatermarkRect = tester.getRect(find.byType(RotatedBox));
+        final rtlBodyRect = tester.getRect(find.byKey(bodyKey));
+        expect(rtlWatermarkRect.left, greaterThan(rtlBodyRect.left));
+        expect(rtlWatermarkRect.right, greaterThan(rtlBodyRect.right));
+      },
+    );
   });
 }

@@ -1,5 +1,5 @@
 import '../../../config/navigation.dart';
-import '../../../screens/history/history_route_parameters.dart';
+import '../../../config/route_paths.dart';
 import '../../../utils/navigation/navigation_item.dart';
 
 enum RouteRelation {

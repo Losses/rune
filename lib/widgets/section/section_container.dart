@@ -19,8 +19,8 @@ class SectionContainer extends StatelessWidget {
   final Widget child;
   final SectionTitleOrientation orientation;
   final VoidCallback? onTitleTap;
-  final EdgeInsets? padding;
-  final EdgeInsets? childPadding;
+  final EdgeInsetsGeometry? padding;
+  final EdgeInsetsGeometry? childPadding;
   final double? titleOpacity;
   final double? hoverOpacity;
   final TextStyle? titleStyle;
@@ -60,8 +60,10 @@ class SectionContainer extends StatelessWidget {
           padding: padding ?? HorizontalSectionContainer.defaultPadding,
           childPadding:
               childPadding ?? HorizontalSectionContainer.defaultChildPadding,
-          titleOpacity: titleOpacity ?? 0.5,
-          hoverOpacity: hoverOpacity ?? 1.0,
+          titleOpacity:
+              titleOpacity ?? HorizontalSectionContainer.defaultTitleOpacity,
+          hoverOpacity:
+              hoverOpacity ?? HorizontalSectionContainer.defaultHoverOpacity,
           clipBehavior: clipBehavior,
           titleMaxLines: titleMaxLines,
           titleOverflow: titleOverflow,
@@ -75,9 +77,12 @@ class SectionContainer extends StatelessWidget {
           maxTitleHeight: maxTitleHeight,
           padding: padding ?? VerticalSectionContainer.defaultPadding,
           overlap: overlap,
-          titleOpacity: titleOpacity ?? 0.11,
-          hoverOpacity: hoverOpacity ?? 0.28,
+          titleOpacity:
+              titleOpacity ?? VerticalSectionContainer.defaultTitleOpacity,
+          hoverOpacity:
+              hoverOpacity ?? VerticalSectionContainer.defaultHoverOpacity,
           titleStyle: titleStyle,
+          clipBehavior: clipBehavior,
           uppercaseNonCjk: uppercaseNonCjk,
           child: child,
         );

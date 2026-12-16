@@ -7,12 +7,48 @@ import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
 import '../../providers/request_capabilities.dart';
 import '../../utils/api/history/history_api.dart';
-import '../../utils/dialogs/show_history_period_dialog.dart';
 import '../../utils/l10n.dart';
 import '../../utils/router/navigation.dart';
 import '../../widgets/section/section_container.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_raw_widgets.dart';
+
+class _AsyncChannel<T> {
+  T? data;
+  bool isLoading = true;
+  Object? error;
+  int generation = 0;
+
+  int begin() {
+    data = null;
+    isLoading = true;
+    error = null;
+    return ++generation;
+  }
+
+  bool complete(int gen, T value) {
+    if (gen != generation) return false;
+    data = value;
+    isLoading = false;
+    error = null;
+    return true;
+  }
+
+  bool fail(int gen, Object err) {
+    if (gen != generation) return false;
+    data = null;
+    isLoading = false;
+    error = err;
+    return true;
+  }
+
+  void clear() {
+    ++generation;
+    data = null;
+    isLoading = false;
+    error = null;
+  }
+}
 
 class HistoryHomePage extends StatefulWidget {
   const HistoryHomePage({super.key});
@@ -30,20 +66,17 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
   bool _pendingJumpListLoad = false;
   bool _hasInitialized = false;
   int _requestGeneration = 0;
-  int _coreGeneration = 0;
-  int _lazyGeneration = 0;
 
-  HistoryOverviewCoreResponse? _core;
-  bool _isCoreLoading = true;
-  Object? _coreError;
-
-  HistoryOverviewLazyResponse? _lazy;
-  bool _isLazyLoading = true;
-  Object? _lazyError;
+  final _AsyncChannel<HistoryOverviewCoreResponse> _core =
+      _AsyncChannel<HistoryOverviewCoreResponse>();
+  final _AsyncChannel<HistoryOverviewLazyResponse> _lazy =
+      _AsyncChannel<HistoryOverviewLazyResponse>();
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (ModalRoute.of(context)?.isCurrent == false) return;
+
     final scopeProvider = context.watch<HistoryScopeProvider>();
     final coreAvailable = libraryRequestAvailable(
       context,
@@ -93,10 +126,11 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
           loadCore: coreAvailable,
           loadLazy: lazyAvailable,
           loadJumpList: shouldLoadJumpList,
+          notify: false,
         ),
       );
     } else if (jumpListBecameAvailable) {
-      if (_isCoreLoading) {
+      if (_core.isLoading) {
         _pendingJumpListLoad = true;
       } else {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -115,30 +149,41 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     required bool loadCore,
     required bool loadLazy,
     required bool loadJumpList,
+    bool notify = true,
   }) async {
     final generation = ++_requestGeneration;
-    final coreGeneration = ++_coreGeneration;
-    final lazyGeneration = ++_lazyGeneration;
     if (loadJumpList) {
       _pendingJumpListLoad = true;
     }
 
-    setState(() {
-      _core = null;
-      _isCoreLoading = loadCore;
-      _coreError = null;
-      _lazy = null;
-      _isLazyLoading = loadLazy;
-      _lazyError = null;
-    });
+    int? coreGeneration;
+    int? lazyGeneration;
+    void resetChannels() {
+      if (loadCore) {
+        coreGeneration = _core.begin();
+      } else {
+        _core.clear();
+      }
+      if (loadLazy) {
+        lazyGeneration = _lazy.begin();
+      } else {
+        _lazy.clear();
+      }
+    }
 
-    if (loadCore) {
-      await _loadCore(scope, todayLocalDate, coreGeneration);
+    if (notify) {
+      setState(resetChannels);
+    } else {
+      resetChannels();
+    }
+
+    if (coreGeneration != null) {
+      await _loadCore(scope, todayLocalDate, coreGeneration!);
       if (!mounted || generation != _requestGeneration) return;
     }
 
-    if (loadLazy) {
-      unawaited(_loadLazy(scope, todayLocalDate, lazyGeneration));
+    if (lazyGeneration != null) {
+      unawaited(_loadLazy(scope, todayLocalDate, lazyGeneration!));
     }
 
     if (_pendingJumpListLoad && _isJumpListAvailable) {
@@ -162,19 +207,23 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
         scope,
         todayLocalDate: todayLocalDate,
       );
-      if (!mounted || generation != _coreGeneration) return;
+      if (!mounted || generation != _core.generation) return;
       setState(() {
-        _core = response;
-        _isCoreLoading = false;
-        _coreError = null;
+        _core.complete(generation, response);
       });
     } catch (error) {
-      if (!mounted || generation != _coreGeneration) return;
+      if (!mounted || generation != _core.generation) return;
       setState(() {
-        _core = null;
-        _isCoreLoading = false;
-        _coreError = error;
+        _core.fail(generation, error);
       });
+    } finally {
+      if (mounted &&
+          generation == _core.generation &&
+          _pendingJumpListLoad &&
+          _isJumpListAvailable) {
+        _pendingJumpListLoad = false;
+        unawaited(context.read<HistoryScopeProvider>().ensureJumpListLoaded());
+      }
     }
   }
 
@@ -188,18 +237,14 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
         scope,
         todayLocalDate: todayLocalDate,
       );
-      if (!mounted || generation != _lazyGeneration) return;
+      if (!mounted || generation != _lazy.generation) return;
       setState(() {
-        _lazy = response;
-        _isLazyLoading = false;
-        _lazyError = null;
+        _lazy.complete(generation, response);
       });
     } catch (error) {
-      if (!mounted || generation != _lazyGeneration) return;
+      if (!mounted || generation != _lazy.generation) return;
       setState(() {
-        _lazy = null;
-        _isLazyLoading = false;
-        _lazyError = error;
+        _lazy.fail(generation, error);
       });
     }
   }
@@ -207,11 +252,9 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
   void _retryCore() {
     if (!_isCoreAvailable) return;
     final scopeProvider = context.read<HistoryScopeProvider>();
-    final generation = ++_coreGeneration;
+    late final int generation;
     setState(() {
-      _core = null;
-      _isCoreLoading = true;
-      _coreError = null;
+      generation = _core.begin();
     });
     unawaited(
       _loadCore(
@@ -225,11 +268,9 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
   void _retryLazy() {
     if (!_isLazyAvailable) return;
     final scopeProvider = context.read<HistoryScopeProvider>();
-    final generation = ++_lazyGeneration;
+    late final int generation;
     setState(() {
-      _lazy = null;
-      _isLazyLoading = true;
-      _lazyError = null;
+      generation = _lazy.begin();
     });
     unawaited(
       _loadLazy(
@@ -257,40 +298,26 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     );
   }
 
-  EdgeInsets _sectionPadding(bool isHorizontal) {
-    return isHorizontal
-        ? HorizontalSectionContainer.defaultPadding
-        : const EdgeInsets.only(bottom: 24.0);
-  }
-
-  EdgeInsets _sectionChildPadding(bool isHorizontal) {
-    return isHorizontal
-        ? HorizontalSectionContainer.defaultChildPadding
-        : const EdgeInsets.only(top: 32.0);
-  }
-
   Widget _buildListeningSection(
     BuildContext context,
-    bool isHorizontal,
     HistoryPeriodScope scope,
   ) {
     final s = S.of(context);
-    final core = _core;
+    final core = _core.data;
     final range = core?.resolvedRange.current;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historyListening,
       onTitleTap: () => $push(historyActivityRoute),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isCoreAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isCoreLoading)
+          else if (_core.isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_coreError != null)
-            HistoryRawStateBanner(error: _coreError, onRetry: _retryCore)
+          else if (_core.error != null)
+            HistoryRawStateBanner(error: _core.error, onRetry: _retryCore)
           else if (core == null || core.plays == 0)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -348,24 +375,23 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     );
   }
 
-  Widget _buildTopChartsSection(BuildContext context, bool isHorizontal) {
+  Widget _buildTopChartsSection(BuildContext context) {
     final s = S.of(context);
     final typography = FluentTheme.of(context).typography;
-    final core = _core;
+    final core = _core.data;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historyTopCharts,
       onTitleTap: () => $push(historyTopChartsRoute),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isCoreAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isCoreLoading)
+          else if (_core.isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_coreError != null)
-            HistoryRawStateBanner(error: _coreError, onRetry: _retryCore)
+          else if (_core.error != null)
+            HistoryRawStateBanner(error: _core.error, onRetry: _retryCore)
           else if (core == null ||
               (core.topArtists.isEmpty && core.topAlbums.isEmpty))
             const HistoryRawStateBanner(
@@ -380,7 +406,11 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
                   title: '#${artist.rank} ${artist.name}',
                   subtitle:
                       '${s.historyPlaysCount(artist.plays)} · ${formatDurationMs(artist.listenedMs)}',
-                  trailing: formatRankDelta(artist.rankDelta, artist.isNewEver),
+                  trailing: formatRankDelta(
+                    artist.rankDelta,
+                    artist.isNewEver,
+                    newLabel: s.historyNewBadge,
+                  ),
                   onTap: () => _openEntity(
                     kind: HistoryEntityKindSignal.artist,
                     key: artist.artistKey,
@@ -396,7 +426,11 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
                   title: '#${album.rank} ${album.title}',
                   subtitle:
                       '${album.artist} · ${s.historyPlaysCount(album.plays)} · ${formatDurationMs(album.listenedMs)}',
-                  trailing: formatRankDelta(album.rankDelta, album.isNewEver),
+                  trailing: formatRankDelta(
+                    album.rankDelta,
+                    album.isNewEver,
+                    newLabel: s.historyNewBadge,
+                  ),
                   onTap: () => _openEntity(
                     kind: HistoryEntityKindSignal.album,
                     key: album.albumKey,
@@ -416,16 +450,15 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     );
   }
 
-  Widget _buildCosmosSection(BuildContext context, bool isHorizontal) {
+  Widget _buildCosmosSection(BuildContext context) {
     final s = S.of(context);
-    final core = _core;
-    final lazy = _lazy;
+    final core = _core.data;
+    final lazy = _lazy.data;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historyCosmos,
       onTitleTap: () => $push(historyCosmosRoute),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isCoreAvailable && !_isLazyAvailable)
@@ -452,21 +485,19 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
 
   Widget _buildTimelineSection(
     BuildContext context,
-    bool isHorizontal,
     HistoryScopeProvider scopeProvider,
   ) {
     final s = S.of(context);
     final jumpList = scopeProvider.jumpList;
-    final core = _core;
+    final core = _core.data;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historyTimeline,
       onTitleTap: () => $push(
         historyTimelineRoute,
         arguments: HistoryTimelineParameter(year: scopeProvider.activeYear),
       ),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isCoreAvailable && !_isLazyAvailable)
@@ -507,23 +538,22 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     );
   }
 
-  Widget _buildTopTracksSection(BuildContext context, bool isHorizontal) {
+  Widget _buildTopTracksSection(BuildContext context) {
     final s = S.of(context);
-    final core = _core;
+    final core = _core.data;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historyTopTracks,
       onTitleTap: () => $push(historyTopChartsRoute),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isCoreAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isCoreLoading)
+          else if (_core.isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_coreError != null)
-            HistoryRawStateBanner(error: _coreError, onRetry: _retryCore)
+          else if (_core.error != null)
+            HistoryRawStateBanner(error: _core.error, onRetry: _retryCore)
           else if (core == null || core.topTracks.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -535,7 +565,11 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
                 title: '#${track.rank} ${track.title}',
                 subtitle:
                     '${track.artist} · ${s.historyPlaysCount(track.plays)} · ${formatDurationMs(track.listenedMs)}',
-                trailing: formatRankDelta(track.rankDelta, track.isNewEver),
+                trailing: formatRankDelta(
+                  track.rankDelta,
+                  track.isNewEver,
+                  newLabel: s.historyNewBadge,
+                ),
                 onTap: () => _openEntity(
                   kind: HistoryEntityKindSignal.track,
                   key: track.trackKey,
@@ -548,24 +582,23 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     );
   }
 
-  Widget _buildSpreadSection(BuildContext context, bool isHorizontal) {
+  Widget _buildSpreadSection(BuildContext context) {
     final s = S.of(context);
-    final core = _core;
+    final core = _core.data;
     final spread = core?.spread;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historySpread,
       onTitleTap: () => $push(historyTopChartsRoute),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isCoreAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isCoreLoading)
+          else if (_core.isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_coreError != null)
-            HistoryRawStateBanner(error: _coreError, onRetry: _retryCore)
+          else if (_core.error != null)
+            HistoryRawStateBanner(error: _core.error, onRetry: _retryCore)
           else if (spread == null || core!.plays == 0)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -606,23 +639,22 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     );
   }
 
-  Widget _buildCalendarSection(BuildContext context, bool isHorizontal) {
+  Widget _buildCalendarSection(BuildContext context) {
     final s = S.of(context);
-    final lazy = _lazy;
+    final lazy = _lazy.data;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historyCalendar,
       onTitleTap: () => $push(historyCalendarRoute),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isLazyAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLazyLoading)
+          else if (_lazy.isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_lazyError != null)
-            HistoryRawStateBanner(error: _lazyError, onRetry: _retryLazy)
+          else if (_lazy.error != null)
+            HistoryRawStateBanner(error: _lazy.error, onRetry: _retryLazy)
           else if (lazy == null)
             const HistoryRawStateBanner(isEmpty: true)
           else ...[
@@ -645,23 +677,22 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     );
   }
 
-  Widget _buildClockSection(BuildContext context, bool isHorizontal) {
+  Widget _buildClockSection(BuildContext context) {
     final s = S.of(context);
-    final lazy = _lazy;
+    final lazy = _lazy.data;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historyClock,
       onTitleTap: () => $push(historyClockRoute),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isLazyAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLazyLoading)
+          else if (_lazy.isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_lazyError != null)
-            HistoryRawStateBanner(error: _lazyError, onRetry: _retryLazy)
+          else if (_lazy.error != null)
+            HistoryRawStateBanner(error: _lazy.error, onRetry: _retryLazy)
           else if (lazy == null ||
               lazy.activeDays == 0 ||
               lazy.hourlyPlays.every((c) => c == 0))
@@ -689,23 +720,22 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     );
   }
 
-  Widget _buildTasteSection(BuildContext context, bool isHorizontal) {
+  Widget _buildTasteSection(BuildContext context) {
     final s = S.of(context);
-    final lazy = _lazy;
+    final lazy = _lazy.data;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historyTaste,
       onTitleTap: () => $push(historyTasteRoute),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isLazyAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLazyLoading)
+          else if (_lazy.isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_lazyError != null)
-            HistoryRawStateBanner(error: _lazyError, onRetry: _retryLazy)
+          else if (_lazy.error != null)
+            HistoryRawStateBanner(error: _lazy.error, onRetry: _retryLazy)
           else if (lazy == null || lazy.soundWorldShares.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -730,23 +760,22 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     );
   }
 
-  Widget _buildHabitsSection(BuildContext context, bool isHorizontal) {
+  Widget _buildHabitsSection(BuildContext context) {
     final s = S.of(context);
-    final lazy = _lazy;
+    final lazy = _lazy.data;
 
-    return HorizontalSectionContainer(
+    return HistoryStageSection(
+      desktopOrientation: SectionTitleOrientation.horizontal,
       title: s.historyHabits,
       onTitleTap: () => $push(historyHabitsRoute),
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
           if (!_isLazyAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLazyLoading)
+          else if (_lazy.isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_lazyError != null)
-            HistoryRawStateBanner(error: _lazyError, onRetry: _retryLazy)
+          else if (_lazy.error != null)
+            HistoryRawStateBanner(error: _lazy.error, onRetry: _retryLazy)
           else if (lazy == null ||
               lazy.activeDays == 0 ||
               lazy.hourlyPlays.every((c) => c == 0))
@@ -785,17 +814,17 @@ class _HistoryHomePageState extends State<HistoryHomePage> {
     final scope = scopeProvider.scope;
 
     return HistoryStageScrollView(
-      builder: (context, isHorizontal) => [
-        _buildListeningSection(context, isHorizontal, scope),
-        _buildTopChartsSection(context, isHorizontal),
-        _buildCosmosSection(context, isHorizontal),
-        _buildTimelineSection(context, isHorizontal, scopeProvider),
-        _buildTopTracksSection(context, isHorizontal),
-        _buildSpreadSection(context, isHorizontal),
-        _buildCalendarSection(context, isHorizontal),
-        _buildClockSection(context, isHorizontal),
-        _buildTasteSection(context, isHorizontal),
-        _buildHabitsSection(context, isHorizontal),
+      builder: (context, _) => [
+        _buildListeningSection(context, scope),
+        _buildTopChartsSection(context),
+        _buildCosmosSection(context),
+        _buildTimelineSection(context, scopeProvider),
+        _buildTopTracksSection(context),
+        _buildSpreadSection(context),
+        _buildCalendarSection(context),
+        _buildClockSection(context),
+        _buildTasteSection(context),
+        _buildHabitsSection(context),
       ],
     );
   }

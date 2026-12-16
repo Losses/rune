@@ -2,84 +2,36 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:intl/intl.dart';
+import 'package:intl/intl.dart' hide TextDirection;
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
 import '../../providers/request_capabilities.dart';
+import '../history/history_formatters.dart';
 import '../l10n.dart';
+import '../router/history.dart';
 import '../router/navigation.dart';
 
-bool _isPeriodDialogOpen = false;
-
-/// Resolves an `intl`-verified locale tag for [DateFormat] from [context],
-/// safely mapping custom Rune locales to supported ICU locales.
-String verifiedHistoryDateLocale(BuildContext context) {
-  final locale = Localizations.localeOf(context);
-  final tag = locale.toLanguageTag();
-  if (DateFormat.localeExists(tag)) {
-    return tag;
-  }
-  if (locale.languageCode == 'zh') {
-    if (locale.scriptCode == 'Hant' && DateFormat.localeExists('zh_TW')) {
-      return 'zh_TW';
-    }
-    if (locale.scriptCode == 'Hans' && DateFormat.localeExists('zh_CN')) {
-      return 'zh_CN';
-    }
-  }
-  return Intl.verifiedLocale(
-        locale.languageCode,
-        DateFormat.localeExists,
-        onFailure: (_) => 'en',
-      ) ??
-      'en';
-}
-
-/// Formats [scope] into a concise localized label for the History header and
-/// period selector controls.
-String formatHistoryPeriodScope(
-  BuildContext context,
-  HistoryPeriodScope scope,
-) {
-  final s = S.of(context);
-  final localeTag = verifiedHistoryDateLocale(context);
-
-  return switch (scope) {
-    HistoryPeriodScopeYear(:final year) => '$year',
-    HistoryPeriodScopeMonth(:final year, :final month) =>
-      DateFormat.yMMM(localeTag).format(DateTime(year, month)),
-    HistoryPeriodScopeWeek() => s.historyThisWeek,
-    HistoryPeriodScopeAll() => s.historyAllTime,
-    HistoryPeriodScopeRollingDays(:final days) => s.historyLastDays(days),
-    HistoryPeriodScopeCustom(:final startDate, :final endDate) =>
-      '$startDate – $endDate',
-    _ => s.historyAllTime,
-  };
-}
+export '../history/history_formatters.dart'
+    show verifiedHistoryDateLocale, formatHistoryPeriodScope;
 
 /// Opens the History period scope selector modal and applies the chosen scope
 /// to [HistoryScopeProvider].
 Future<HistoryPeriodScope?> showHistoryPeriodDialog(
   BuildContext context,
 ) async {
-  if (_isPeriodDialogOpen) {
-    return Future<HistoryPeriodScope?>.value(null);
+  if ($history.hasModalNamed('history_period_dialog')) {
+    return null;
   }
-  _isPeriodDialogOpen = true;
-  try {
-    return await $showModal<HistoryPeriodScope>(
-      context,
-      (context, $close) => _HistoryPeriodDialog(close: $close),
-      name: 'history_period_dialog',
-      dismissWithEsc: true,
-      barrierDismissible: true,
-    );
-  } finally {
-    _isPeriodDialogOpen = false;
-  }
+  return await $showModal<HistoryPeriodScope>(
+    context,
+    (context, $close) => _HistoryPeriodDialog(close: $close),
+    name: 'history_period_dialog',
+    dismissWithEsc: true,
+    barrierDismissible: true,
+  );
 }
 
 class _HistoryPeriodDialog extends StatefulWidget {
@@ -106,7 +58,7 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final scopeProvider = context.read<HistoryScopeProvider>();
+    final scopeProvider = context.watch<HistoryScopeProvider>();
     final jumpListAvailable = libraryRequestAvailable(
       context,
       (p) => p.historyJumpListRequest,
@@ -307,7 +259,12 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
                   Tooltip(
                     message: s.previousYear,
                     child: IconButton(
-                      icon: const Icon(Symbols.chevron_left, size: 16),
+                      icon: Transform.flip(
+                        flipX:
+                            Directionality.of(context) == TextDirection.rtl &&
+                            !Symbols.chevron_left.matchTextDirection,
+                        child: const Icon(Symbols.chevron_left, size: 16),
+                      ),
                       onPressed: effectiveYearIndex < years.length - 1
                           ? () => setState(() {
                               _selectedYear =
@@ -319,7 +276,12 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
                   Tooltip(
                     message: s.nextYear,
                     child: IconButton(
-                      icon: const Icon(Symbols.chevron_right, size: 16),
+                      icon: Transform.flip(
+                        flipX:
+                            Directionality.of(context) == TextDirection.rtl &&
+                            !Symbols.chevron_right.matchTextDirection,
+                        child: const Icon(Symbols.chevron_right, size: 16),
+                      ),
                       onPressed: effectiveYearIndex > 0
                           ? () => setState(() {
                               _selectedYear =

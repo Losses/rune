@@ -7,23 +7,28 @@ import '../../../utils/l10n.dart';
 import '../../../utils/router/history.dart';
 import '../../../utils/router/local_state_route_entry.dart';
 import '../../../utils/router/navigation.dart';
+import '../../../utils/router/navigation_history.dart';
 import '../history_route_parameters.dart';
 import 'history_raw_widgets.dart';
 
 enum CosmosSidebarMode { nearby, routes, journeys }
 
 /// Controls the 3-level Cosmos sidebar state machine and keeps transient panel
-/// and detail states synchronized with `$history` via [LocalStateRouteEntry].
+/// and detail states synchronized with a [NavigationHistory] via
+/// [LocalStateRouteEntry].
 class CosmosSidebarController extends ChangeNotifier {
   CosmosSidebarController({
     CosmosSidebarMode initialMode = CosmosSidebarMode.nearby,
     bool openInitially = false,
-  }) : _mode = initialMode {
+    NavigationHistory? history,
+  }) : _mode = initialMode,
+       _history = history ?? $history {
     if (openInitially) {
       openPanel(initialMode);
     }
   }
 
+  final NavigationHistory _history;
   CosmosSidebarMode _mode;
   bool _isPanelOpen = false;
   String? _selectedItemId;
@@ -124,13 +129,20 @@ class CosmosSidebarController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Steps back one level via the global router (`$pop()`), preserving strict
-  /// LIFO ordering: Level 2 -> Level 1 -> Level 0.
+  /// Steps back one level via the router history, preserving strict LIFO
+  /// ordering: Level 2 -> Level 1 -> Level 0.
   void stepBack() {
     if (_disposed || !_isPanelOpen) return;
     final expected = _detailEntry ?? _panelEntry;
-    if (expected != null && identical($history.current, expected)) {
-      $pop();
+    if (expected != null && identical(_history.current, expected)) {
+      if (identical(_history, $history)) {
+        $pop();
+      } else {
+        final (popped, entry) = _history.pop();
+        if (popped && entry is LocalStateRouteEntry) {
+          entry.onPop();
+        }
+      }
       return;
     }
     if (_selectedItemId != null) {
@@ -148,7 +160,7 @@ class CosmosSidebarController extends ChangeNotifier {
   void close() => collapseAll();
 
   /// Collapses the sidebar back to Level 0 and removes both `_detailEntry` and
-  /// `_panelEntry` from `$history`.
+  /// `_panelEntry` from [_history].
   void collapseAll() {
     _removeDetailEntry();
     _removePanelEntry();
@@ -163,32 +175,38 @@ class CosmosSidebarController extends ChangeNotifier {
   }
 
   void _pushPanelEntry() {
-    if (_panelEntry != null) return;
+    if (_panelEntry != null) {
+      if (_history.history.contains(_panelEntry)) return;
+      _panelEntry = null;
+    }
     final entry = LocalStateRouteEntry(
       id: 'cosmos:panel',
       ownerRoute: historyCosmosRoute,
       onPop: _onPanelPoppedFromRouter,
     );
     _panelEntry = entry;
-    $history.pushLocalState(entry);
+    _history.pushLocalState(entry);
   }
 
   void _pushDetailEntry() {
-    if (_detailEntry != null) return;
+    if (_detailEntry != null) {
+      if (_history.history.contains(_detailEntry)) return;
+      _detailEntry = null;
+    }
     final entry = LocalStateRouteEntry(
       id: 'cosmos:detail',
       ownerRoute: historyCosmosRoute,
       onPop: _onDetailPoppedFromRouter,
     );
     _detailEntry = entry;
-    $history.pushLocalState(entry);
+    _history.pushLocalState(entry);
   }
 
   void _removeDetailEntry() {
     final entry = _detailEntry;
     if (entry != null) {
       _detailEntry = null;
-      $history.remove(entry);
+      _history.remove(entry);
     }
   }
 
@@ -196,7 +214,7 @@ class CosmosSidebarController extends ChangeNotifier {
     final entry = _panelEntry;
     if (entry != null) {
       _panelEntry = null;
-      $history.remove(entry);
+      _history.remove(entry);
     }
   }
 
@@ -395,7 +413,12 @@ class CosmosSidebar extends StatelessWidget {
                 ? s.historyBackToMode(modeTitle)
                 : s.historyClosePanel,
             child: IconButton(
-              icon: const Icon(Symbols.arrow_back, size: 16),
+              icon: Transform.flip(
+                flipX:
+                    Directionality.of(context) == TextDirection.rtl &&
+                    !Symbols.arrow_back.matchTextDirection,
+                child: const Icon(Symbols.arrow_back, size: 16),
+              ),
               onPressed: controller.stepBack,
             ),
           ),
@@ -476,6 +499,7 @@ class _RailButton extends StatelessWidget {
       button: true,
       selected: isActive,
       label: label,
+      onTap: onPressed,
       excludeSemantics: true,
       child: Tooltip(
         message: label,
@@ -543,7 +567,12 @@ class _CollapseGrip extends StatelessWidget {
       child: Tooltip(
         message: tooltip,
         child: IconButton(
-          icon: const Icon(Symbols.chevron_left, size: 16),
+          icon: Transform.flip(
+            flipX:
+                Directionality.of(context) == TextDirection.rtl &&
+                !Symbols.chevron_left.matchTextDirection,
+            child: const Icon(Symbols.chevron_left, size: 16),
+          ),
           onPressed: onPressed,
         ),
       ),

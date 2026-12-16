@@ -63,6 +63,9 @@ bool $pop() {
   // show dialogs, have none.
   if (current is RouteEntry && $hasLibraryNavigator) {
     final (success, result) = $history.pop();
+    if (result is RouteEntry) {
+      $history.removeLocalStatesForRoute(result.name);
+    }
     // Menus left under the page go with it.
     _closeContextMenus();
 
@@ -136,7 +139,7 @@ Future<T?> $showModal<T extends Object?>(
   RouteTransitionsBuilder? transitionBuilder,
   bool staysUsableWhenShrunk = true,
   bool useRootNavigator = true,
-}) {
+}) async {
   // A dialog already open when the window shrinks stays mounted and scrolls,
   // so what the user typed survives. Dialogs with their own answer to a small
   // layout ([UnavailableDialogOnBand], [RemoveDialogOnBand]) opt out.
@@ -149,24 +152,33 @@ Future<T?> $showModal<T extends Object?>(
               ScrollableDialogFrame(child: builder(context, close))
         : builder,
   );
-  // Fluent's own transition when none is given.
-  if (transitionBuilder == null) {
-    return showDialog<T>(
+  if (name != null) {
+    $history.markModalPending(name);
+  }
+  try {
+    // Fluent's own transition when none is given.
+    if (transitionBuilder == null) {
+      return await showDialog<T>(
+        context: context,
+        barrierDismissible: barrierDismissible,
+        dismissWithEsc: dismissWithEsc,
+        useRootNavigator: useRootNavigator,
+        builder: wrapped,
+      );
+    }
+    return await showDialog<T>(
       context: context,
       barrierDismissible: barrierDismissible,
       dismissWithEsc: dismissWithEsc,
+      transitionBuilder: transitionBuilder,
       useRootNavigator: useRootNavigator,
       builder: wrapped,
     );
+  } finally {
+    if (name != null) {
+      $history.unmarkModalPending(name);
+    }
   }
-  return showDialog<T>(
-    context: context,
-    barrierDismissible: barrierDismissible,
-    dismissWithEsc: dismissWithEsc,
-    transitionBuilder: transitionBuilder,
-    useRootNavigator: useRootNavigator,
-    builder: wrapped,
-  );
 }
 
 /// Closes the context menus open over the current page, as a menu item that

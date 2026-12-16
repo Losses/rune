@@ -4,21 +4,10 @@ import 'package:flutter/foundation.dart';
 
 import '../bindings/bindings.dart';
 import '../utils/api/history/history_api.dart';
+import '../utils/history/history_formatters.dart';
 
-/// Formats a local [DateTime] as `YYYY-MM-DD`.
-String formatLocalDate(DateTime date) {
-  final year = date.year.toString().padLeft(4, '0');
-  final month = date.month.toString().padLeft(2, '0');
-  final day = date.day.toString().padLeft(2, '0');
-  return '$year-$month-$day';
-}
-
-/// Formats the Monday of the ISO week containing [date] as `YYYY-MM-DD`.
-String formatIsoWeekStart(DateTime date) {
-  final offsetFromMonday = date.weekday - DateTime.monday;
-  final monday = DateTime(date.year, date.month, date.day - offsetFromMonday);
-  return formatLocalDate(monday);
-}
+export '../utils/history/history_formatters.dart'
+    show formatLocalDate, formatIsoWeekStart;
 
 /// Manages the active playback history period scope, transient deep-page
 /// selections, and cached jump-list metadata.

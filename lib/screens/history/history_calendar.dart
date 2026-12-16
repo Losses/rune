@@ -1,18 +1,15 @@
-import 'dart:async';
-
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
-import '../../providers/request_capabilities.dart';
 import '../../providers/router_path.dart';
 import '../../utils/api/history/history_api.dart';
 import '../../utils/l10n.dart';
 import '../../utils/router/navigation.dart';
-import '../../widgets/section/section_container.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_raw_widgets.dart';
+import 'widgets/history_scoped_loader.dart';
 
 class HistoryCalendarPage extends StatefulWidget {
   const HistoryCalendarPage({super.key});
@@ -21,36 +18,30 @@ class HistoryCalendarPage extends StatefulWidget {
   State<HistoryCalendarPage> createState() => _HistoryCalendarPageState();
 }
 
-class _HistoryCalendarPageState extends State<HistoryCalendarPage> {
-  HistoryPeriodScope? _activeScope;
-  int? _activeLibraryGeneration;
-  bool _isAvailable = true;
+class _HistoryCalendarPageState extends State<HistoryCalendarPage>
+    with HistoryScopedLoaderMixin<HistoryCalendarPage, HistoryCalendarPayload> {
   String? _explicitSelectedDate;
   String? _loadedSelectedDate;
-  bool _hasInitialized = false;
-  int _requestGeneration = 0;
+  bool _hasParsedRouteArgs = false;
 
-  HistoryCalendarPayload? _payload;
-  bool _isLoading = true;
-  Object? _error;
+  @override
+  RequestCapability selectCapability(RequestCapabilities capabilities) =>
+      capabilities.historyDeepPageRequest;
 
   @override
   void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (ModalRoute.of(context)?.isCurrent == false) return;
-    final scopeProvider = context.watch<HistoryScopeProvider>();
-    final available = libraryRequestAvailable(
-      context,
-      (p) => p.historyDeepPageRequest,
-      listen: true,
-    );
-    final scopeChanged = _hasInitialized && _activeScope != scopeProvider.scope;
-    final libraryChanged =
-        _hasInitialized &&
-        _activeLibraryGeneration != scopeProvider.libraryGeneration;
-    final availabilityChanged = _hasInitialized && _isAvailable != available;
+    if (ModalRoute.of(context)?.isCurrent == false) {
+      super.didChangeDependencies();
+      return;
+    }
 
-    if (!_hasInitialized) {
+    final scopeProvider = context.read<HistoryScopeProvider>();
+    final prevScope = activeScope;
+    final prevLibrary = activeLibraryGeneration;
+    final prevAvailable = isRequestAvailable;
+
+    if (!_hasParsedRouteArgs) {
+      _hasParsedRouteArgs = true;
       final rawArgs =
           ModalRoute.of(context)?.settings.arguments ?? $router.parameter;
       final param = extractHistoryRouteParameter<HistoryCalendarParameter>(
@@ -59,84 +50,42 @@ class _HistoryCalendarPageState extends State<HistoryCalendarPage> {
       if (param?.selectedDate != null && param!.selectedDate!.isNotEmpty) {
         _explicitSelectedDate = param.selectedDate;
       }
-    } else if (scopeChanged || libraryChanged) {
+    } else if (prevScope != scopeProvider.scope ||
+        prevLibrary != scopeProvider.libraryGeneration) {
       _explicitSelectedDate = null;
     }
 
     final targetDate =
         _explicitSelectedDate ?? scopeProvider.selectedCalendarDate;
-    final dateChanged = _hasInitialized && _loadedSelectedDate != targetDate;
+    final willMixinReload =
+        prevScope == null ||
+        prevScope != scopeProvider.scope ||
+        prevLibrary != scopeProvider.libraryGeneration;
+    final dateChanged = !willMixinReload && _loadedSelectedDate != targetDate;
+    _loadedSelectedDate = targetDate;
 
-    if (!_hasInitialized ||
-        scopeChanged ||
-        libraryChanged ||
-        availabilityChanged ||
-        dateChanged) {
-      _hasInitialized = true;
-      _activeScope = scopeProvider.scope;
-      _activeLibraryGeneration = scopeProvider.libraryGeneration;
-      _isAvailable = available;
-      _loadedSelectedDate = targetDate;
+    super.didChangeDependencies();
 
-      if (!available) {
-        _requestGeneration++;
-        _payload = null;
-        _isLoading = false;
-        _error = null;
-      } else {
-        unawaited(
-          _loadCalendar(
-            scopeProvider.scope,
-            selectedDate: targetDate,
-            todayLocalDate: scopeProvider.todayLocalDate,
-          ),
-        );
-      }
+    if (dateChanged && isRequestAvailable && prevAvailable) {
+      reloadHistoryData(notify: false);
     }
   }
 
-  Future<void> _loadCalendar(
-    HistoryPeriodScope scope, {
-    required String? selectedDate,
-    required String todayLocalDate,
-  }) async {
-    final generation = ++_requestGeneration;
-    setState(() {
-      _payload = null;
-      _isLoading = true;
-      _error = null;
-    });
-
-    try {
-      final response = await fetchHistoryDeepPage(
-        scope,
-        HistoryDeepPageKindCalendar(selectedDate: selectedDate),
-        todayLocalDate: todayLocalDate,
-      );
-      if (!mounted || generation != _requestGeneration) return;
-
-      final payload = response.payload;
-      if (payload is HistoryDeepPagePayloadCalendar) {
-        setState(() {
-          _payload = payload.value;
-          _isLoading = false;
-          _error = null;
-        });
-      } else {
-        setState(() {
-          _payload = null;
-          _isLoading = false;
-          _error = StateError('Unexpected deep-page payload for Calendar');
-        });
-      }
-    } catch (error) {
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _payload = null;
-        _isLoading = false;
-        _error = error;
-      });
+  @override
+  Future<HistoryCalendarPayload> loadHistoryData(
+    HistoryPeriodScope scope,
+  ) async {
+    final scopeProvider = context.read<HistoryScopeProvider>();
+    final response = await fetchHistoryDeepPage(
+      scope,
+      HistoryDeepPageKindCalendar(selectedDate: _loadedSelectedDate),
+      todayLocalDate: scopeProvider.todayLocalDate,
+    );
+    final payload = response.payload;
+    if (payload is HistoryDeepPagePayloadCalendar) {
+      return payload.value;
     }
+    throw StateError('Unexpected deep-page payload for Calendar');
   }
 
   void _selectDate(String localDate) {
@@ -150,66 +99,28 @@ class _HistoryCalendarPageState extends State<HistoryCalendarPage> {
       scopeProvider.setSelectedCalendarDate(localDate);
     } else {
       _loadedSelectedDate = localDate;
-      if (_isAvailable) {
-        unawaited(
-          _loadCalendar(
-            scopeProvider.scope,
-            selectedDate: localDate,
-            todayLocalDate: scopeProvider.todayLocalDate,
-          ),
-        );
-      }
+      retryHistoryLoad();
     }
   }
 
-  void _retry() {
-    if (!_isAvailable) return;
-    final scopeProvider = context.read<HistoryScopeProvider>();
-    unawaited(
-      _loadCalendar(
-        scopeProvider.scope,
-        selectedDate:
-            _explicitSelectedDate ??
-            _loadedSelectedDate ??
-            scopeProvider.selectedCalendarDate,
-        todayLocalDate: scopeProvider.todayLocalDate,
-      ),
-    );
-  }
-
-  SectionTitleOrientation _orientation(bool isHorizontal) => isHorizontal
-      ? SectionTitleOrientation.vertical
-      : SectionTitleOrientation.horizontal;
-
-  EdgeInsets? _sectionPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(bottom: 24.0);
-
-  EdgeInsets? _sectionChildPadding(bool isHorizontal) =>
-      isHorizontal ? null : const EdgeInsets.only(top: 32.0);
-
-  Widget _buildDaysPane(BuildContext context, bool isHorizontal) {
+  Widget _buildDaysPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
     final typography = FluentTheme.of(context).typography;
-    final payload = _payload;
+    final payload = data;
     final activeDays =
         payload?.days.where((day) => day.plays > 0).toList().reversed.toList() ??
         const <HistoryCalendarDayCell>[];
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Days',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null)
             const HistoryRawStateBanner(isEmpty: true)
           else ...[
@@ -257,26 +168,21 @@ class _HistoryCalendarPageState extends State<HistoryCalendarPage> {
 
   Widget _buildSelectedDayPane(BuildContext context, bool isHorizontal) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
     final typography = FluentTheme.of(context).typography;
-    final payload = _payload;
+    final payload = data;
     final selectedDay = payload?.selectedDay;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Selected day',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         width: isHorizontal ? 380.0 : null,
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (selectedDay == null)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -336,25 +242,20 @@ class _HistoryCalendarPageState extends State<HistoryCalendarPage> {
     );
   }
 
-  Widget _buildBiggestDaysPane(BuildContext context, bool isHorizontal) {
+  Widget _buildBiggestDaysPane(BuildContext context) {
     final s = S.of(context);
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final payload = _payload;
+    final payload = data;
 
-    return SectionContainer(
+    return HistoryStageSection(
       title: 'Biggest days',
-      orientation: _orientation(isHorizontal),
-      maxTitleHeight: layout?.availableHeight,
-      padding: _sectionPadding(isHorizontal),
-      childPadding: _sectionChildPadding(isHorizontal),
       child: HistoryRawPane(
         children: [
-          if (!_isAvailable)
+          if (!isRequestAvailable)
             const HistoryRawStateBanner(isUnavailable: true)
-          else if (_isLoading)
+          else if (isLoading)
             const HistoryRawStateBanner(isLoading: true)
-          else if (_error != null)
-            HistoryRawStateBanner(error: _error, onRetry: _retry)
+          else if (loadError != null)
+            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
           else if (payload == null || payload.biggestDays.isEmpty)
             const HistoryRawStateBanner(
               isEmpty: true,
@@ -381,9 +282,9 @@ class _HistoryCalendarPageState extends State<HistoryCalendarPage> {
   Widget build(BuildContext context) {
     return HistoryStageScrollView(
       builder: (context, isHorizontal) => [
-        _buildDaysPane(context, isHorizontal),
+        _buildDaysPane(context),
         _buildSelectedDayPane(context, isHorizontal),
-        _buildBiggestDaysPane(context, isHorizontal),
+        _buildBiggestDaysPane(context),
       ],
     );
   }
