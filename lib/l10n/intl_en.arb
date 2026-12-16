@@ -3564,5 +3564,280 @@
         "type": "int"
       }
     }
+  },
+  "history": "History",
+  "@history": {
+    "description": "Top-level navigation title for playback history."
+  },
+  "historyActivity": "Activity",
+  "@historyActivity": {
+    "description": "Navigation title for the listening activity page under History."
+  },
+  "historyTopCharts": "Top charts",
+  "@historyTopCharts": {
+    "description": "Navigation title for the top artists, albums, and tracks page under History."
+  },
+  "historyCalendar": "Calendar",
+  "@historyCalendar": {
+    "description": "Navigation title for the listening calendar page under History."
+  },
+  "historyClock": "Clock",
+  "@historyClock": {
+    "description": "Navigation title for the time-of-day listening clock page under History."
+  },
+  "historyTaste": "Taste",
+  "@historyTaste": {
+    "description": "Navigation title for the listening taste breakdown page under History."
+  },
+  "historyHabits": "Habits",
+  "@historyHabits": {
+    "description": "Navigation title for the listening habits page under History."
+  },
+  "historyCosmos": "Cosmos",
+  "@historyCosmos": {
+    "description": "Navigation title for the interactive Cosmos listening map under History."
+  },
+  "historyTimeline": "Timeline",
+  "@historyTimeline": {
+    "description": "Navigation title for the chronological listening timeline page under History."
+  },
+  "historyEntity": "Details",
+  "@historyEntity": {
+    "description": "Fallback navigation title for a History entity detail page."
+  },
+  "historyPeriodScope": "Period",
+  "@historyPeriodScope": {
+    "description": "Tooltip and accessible label for the History period scope selector button."
+  },
+  "historyPeriodSpan": "Span",
+  "@historyPeriodSpan": {
+    "description": "Section header in the History period selector dialog for selecting a year, week, or all time."
+  },
+  "historyMonthsInYear": "Months in {year}",
+  "@historyMonthsInYear": {
+    "description": "Section header in the History period selector dialog for picking a specific month in a given year.",
+    "placeholders": {
+      "year": {
+        "type": "int"
+      }
+    }
+  },
+  "historyThisWeek": "This week",
+  "@historyThisWeek": {
+    "description": "Period scope option representing the current ISO week."
+  },
+  "historyAllTime": "All time",
+  "@historyAllTime": {
+    "description": "Period scope option representing all recorded listening history."
+  },
+  "historyLastDays": "{days, plural, =1{Last day} other{Last {days} days}}",
+  "@historyLastDays": {
+    "description": "Period scope label representing a rolling window of recent days.",
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "retry": "Retry",
+  "@retry": {
+    "description": "Button label to retry a failed operation."
+  },
+  "previousYear": "Previous year",
+  "@previousYear": {
+    "description": "Tooltip label for navigating to the previous year in a period selector."
+  },
+  "nextYear": "Next year",
+  "@nextYear": {
+    "description": "Tooltip label for navigating to the next year in a period selector."
+  },
+  "historyNoDataForPeriod": "No listening history for this period",
+  "@historyNoDataForPeriod": {
+    "description": "Empty state message shown when no playback history exists for the selected period."
+  },
+  "historyLoadFailed": "Couldn't load listening history.",
+  "@historyLoadFailed": {
+    "description": "Error message shown when playback history data fails to load."
+  },
+  "historyFeatureUnavailable": "Listening history isn't available for this library",
+  "@historyFeatureUnavailable": {
+    "description": "Message shown when the current library does not support listening history."
+  },
+  "historyListening": "Listening",
+  "@historyListening": {
+    "description": "Section title for the listening summary block on the History overview."
+  },
+  "historyTopTracks": "Top tracks",
+  "@historyTopTracks": {
+    "description": "Section title for the top tracks block on the History overview."
+  },
+  "historySpread": "Spread",
+  "@historySpread": {
+    "description": "Section title for the listening spread summary block on the History overview."
+  },
+  "historyPlaysCount": "{count, plural, =1{1 play} other{{count} plays}}",
+  "@historyPlaysCount": {
+    "description": "Formatted play count label in History views.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyDaysCount": "{count, plural, =1{1 day} other{{count} days}}",
+  "@historyDaysCount": {
+    "description": "Formatted active day count label in History views.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyOpenActivity": "Open activity",
+  "@historyOpenActivity": {
+    "description": "Action label to open the History activity page."
+  },
+  "historyOpenTopCharts": "Open top charts",
+  "@historyOpenTopCharts": {
+    "description": "Action label to open the History top charts page."
+  },
+  "historyOpenCosmos": "Open Cosmos",
+  "@historyOpenCosmos": {
+    "description": "Action label to open the History Cosmos listening map."
+  },
+  "historyOpenTimeline": "Open timeline",
+  "@historyOpenTimeline": {
+    "description": "Action label to open the History timeline page."
+  },
+  "historyOpenCalendar": "Open calendar",
+  "@historyOpenCalendar": {
+    "description": "Action label to open the History calendar page."
+  },
+  "historyOpenClock": "Open clock",
+  "@historyOpenClock": {
+    "description": "Action label to open the History clock page."
+  },
+  "historyOpenTaste": "Open taste",
+  "@historyOpenTaste": {
+    "description": "Action label to open the History taste page."
+  },
+  "historyOpenHabits": "Open habits",
+  "@historyOpenHabits": {
+    "description": "Action label to open the History habits page."
+  },
+  "historyRoutesUnavailable": "Routes aren't available yet",
+  "@historyRoutesUnavailable": {
+    "description": "Empty state message shown when listening routes are not yet available."
+  },
+  "historyJourneysUnavailable": "Journeys aren't available yet",
+  "@historyJourneysUnavailable": {
+    "description": "Empty state message shown when listening journeys are not yet available."
+  },
+  "historyNearbyUnavailable": "Nearby tracks aren't available yet",
+  "@historyNearbyUnavailable": {
+    "description": "Empty state message shown when nearby tracks are not yet available."
+  },
+  "historyLoading": "Loading...",
+  "@historyLoading": {
+    "description": "Status text shown while playback history data is loading."
+  },
+  "historyUnknownError": "Something went wrong.",
+  "@historyUnknownError": {
+    "description": "Generic error message shown when a playback history request fails unexpectedly."
+  },
+  "historyNewBadge": "New",
+  "@historyNewBadge": {
+    "description": "Badge label marking a newly discovered artist, album, or track in playback history."
+  },
+  "historyNearby": "Nearby",
+  "@historyNearby": {
+    "description": "Mode label in the Cosmos sidebar for exploring tracks near the current selection."
+  },
+  "historyRoutes": "Routes",
+  "@historyRoutes": {
+    "description": "Mode label in the Cosmos sidebar for listening routes across sound clusters."
+  },
+  "historyJourneys": "Journeys",
+  "@historyJourneys": {
+    "description": "Mode label in the Cosmos sidebar for historical listening trajectories."
+  },
+  "historyClosePanel": "Close panel",
+  "@historyClosePanel": {
+    "description": "Tooltip and accessible label for closing a History side panel."
+  },
+  "historyCollapseSidebar": "Collapse sidebar",
+  "@historyCollapseSidebar": {
+    "description": "Tooltip and accessible label for collapsing the Cosmos sidebar."
+  },
+  "historyBackToMode": "Back to {mode}",
+  "@historyBackToMode": {
+    "description": "Button label to navigate back from a Cosmos detail view to the parent sidebar mode.",
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "historyLensSemantic": "Semantic",
+  "@historyLensSemantic": {
+    "description": "Cosmos visualization lens grouping tracks by semantic tags."
+  },
+  "historyLensInstruments": "Instruments",
+  "@historyLensInstruments": {
+    "description": "Cosmos visualization lens grouping tracks by instruments."
+  },
+  "historyLensMood": "Mood",
+  "@historyLensMood": {
+    "description": "Cosmos visualization lens grouping tracks by musical mood."
+  },
+  "historyLensTimeOfDay": "Time of day",
+  "@historyLensTimeOfDay": {
+    "description": "Cosmos visualization lens coloring tracks by typical time of day played."
+  },
+  "historyOpenTrackDetails": "Open track details",
+  "@historyOpenTrackDetails": {
+    "description": "Action label to open the History detail page for a track."
+  },
+  "historyOpenInTimeline": "Open in timeline",
+  "@historyOpenInTimeline": {
+    "description": "Action label to open the selected date or item in the History timeline."
+  },
+  "historyOpenInCalendar": "Open in calendar",
+  "@historyOpenInCalendar": {
+    "description": "Action label to open the selected date in the History calendar."
+  },
+  "historyLocateInCosmos": "Locate in Cosmos",
+  "@historyLocateInCosmos": {
+    "description": "Action label to focus the selected track or date in the Cosmos map."
+  },
+  "historyUniqueTracksCount": "{count, plural, =1{1 unique track} other{{count} unique tracks}}",
+  "@historyUniqueTracksCount": {
+    "description": "Formatted count of distinct tracks played in a period or session.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historySkippedCount": "{count, plural, =1{1 skipped} other{{count} skipped}}",
+  "@historySkippedCount": {
+    "description": "Formatted count of skipped plays in a period or session.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "historyCompletedRatio": "{completed} of {total} completed",
+  "@historyCompletedRatio": {
+    "description": "Formatted ratio of completed plays out of total plays.",
+    "placeholders": {
+      "completed": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
   }
 }

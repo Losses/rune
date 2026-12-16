@@ -96,6 +96,7 @@ import 'providers/playlist.dart';
 import 'providers/scrobble.dart';
 import 'providers/broadcast.dart';
 import 'providers/full_screen.dart';
+import 'providers/history_scope.dart';
 import 'providers/router_path.dart';
 import 'providers/library_open_state.dart';
 import 'providers/library_registry.dart';
@@ -562,6 +563,17 @@ void mainLoop(
           ..attachGpu(scenes.gpu),
       ),
       ChangeNotifierProvider(create: (_) => LibraryHomeProvider()),
+      ChangeNotifierProxyProvider<
+        LibraryOpenStateProvider,
+        HistoryScopeProvider
+      >(
+        create: (context) => HistoryScopeProvider(
+          initialLibraryRecordId:
+              context.read<LibraryOpenStateProvider>().openRecord?.recordId,
+        ),
+        update: (_, libraryOpenState, previous) => previous!
+          ..syncLibraryRecordId(libraryOpenState.openRecord?.recordId),
+      ),
       // Eager, so the peer metadata sync statuses are tracked from startup
       // and not only once a page reads the provider.
       ChangeNotifierProvider(

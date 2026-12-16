@@ -79,6 +79,36 @@ class RequestCapabilitiesProvider extends ChangeNotifier {
   RequestCapability get createM3u8PlaylistRequest =>
       _snapshot?.createM3u8PlaylistRequest ??
       const RequestCapabilityAvailable();
+  RequestCapability get historyJumpListRequest =>
+      _snapshot?.historyJumpListRequest ?? const RequestCapabilityAvailable();
+  RequestCapability get historyOverviewCoreRequest =>
+      _snapshot?.historyOverviewCoreRequest ??
+      const RequestCapabilityAvailable();
+  RequestCapability get historyOverviewLazyRequest =>
+      _snapshot?.historyOverviewLazyRequest ??
+      const RequestCapabilityAvailable();
+  RequestCapability get historyDeepPageRequest =>
+      _snapshot?.historyDeepPageRequest ?? const RequestCapabilityAvailable();
+  RequestCapability get historyTimelineRequest =>
+      _snapshot?.historyTimelineRequest ?? const RequestCapabilityAvailable();
+  RequestCapability get historyEntityFlyoutRequest =>
+      _snapshot?.historyEntityFlyoutRequest ??
+      const RequestCapabilityAvailable();
+  RequestCapability get cosmosInitRequest =>
+      _snapshot?.cosmosInitRequest ?? const RequestCapabilityAvailable();
+  RequestCapability get cosmosNodeDetailRequest =>
+      _snapshot?.cosmosNodeDetailRequest ?? const RequestCapabilityAvailable();
+  RequestCapability get cosmosSteerRequest =>
+      _snapshot?.cosmosSteerRequest ?? const RequestCapabilityAvailable();
+  RequestCapability get historyDeleteEventRequest =>
+      _snapshot?.historyDeleteEventRequest ??
+      const RequestCapabilityAvailable();
+  RequestCapability get historyDiagnosticsRequest =>
+      _snapshot?.historyDiagnosticsRequest ??
+      const RequestCapabilityAvailable();
+  RequestCapability get setRecordingPolicyRequest =>
+      _snapshot?.setRecordingPolicyRequest ??
+      const RequestCapabilityAvailable();
 
   void _update(RequestCapabilities snapshot) {
     _snapshot = snapshot;

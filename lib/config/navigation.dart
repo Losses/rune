@@ -132,6 +132,52 @@ final List<NavigationItem> navigationItems = [
         ],
       ),
       NavigationItem(
+        (context) => S.of(context).history,
+        '/history',
+        shortcuts: [
+          const SingleActivator(alt: true, LogicalKeyboardKey.keyH)
+        ],
+        children: [
+          NavigationItem(
+            (context) => S.of(context).historyActivity,
+            '/history/activity',
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyTopCharts,
+            '/history/top_charts',
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyCalendar,
+            '/history/calendar',
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyClock,
+            '/history/clock',
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyTaste,
+            '/history/taste',
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyHabits,
+            '/history/habits',
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyCosmos,
+            '/history/cosmos',
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyTimeline,
+            '/history/timeline',
+          ),
+          NavigationItem(
+            (context) => S.of(context).historyEntity,
+            '/history/entity',
+            hidden: true,
+          ),
+        ],
+      ),
+      NavigationItem(
         (context) => S.of(context).settings,
         '/settings',
         shortcuts: [

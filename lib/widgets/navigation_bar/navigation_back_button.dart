@@ -40,6 +40,14 @@ class _NavigationBackButtonState extends State<NavigationBackButton> {
           onPointerUp: (_) => navigateBackwardWithPop(),
           child: FocusableActionDetector(
             focusNode: _focusNode,
+            actions: <Type, Action<Intent>>{
+              ActivateIntent: CallbackAction<ActivateIntent>(
+                onInvoke: (_) {
+                  navigateBackwardWithPop();
+                  return null;
+                },
+              ),
+            },
             child: SvgPicture.asset(
               'assets/arrow-circle-left-solid.svg',
               width: 56,

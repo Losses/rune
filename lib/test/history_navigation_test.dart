@@ -1,0 +1,517 @@
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+
+import '../bindings/bindings.dart';
+import '../main.dart' as app_main;
+import '../providers/full_screen.dart';
+import '../providers/history_scope.dart';
+import '../providers/router_path.dart';
+import '../screens/history/history_route_parameters.dart';
+import '../screens/history/widgets/cosmos_sidebar.dart';
+import '../screens/history/widgets/history_raw_widgets.dart';
+import '../utils/navigation/escape_action.dart';
+import '../utils/navigation/escape_intent.dart';
+import '../utils/navigation/header_parent.dart';
+import '../utils/navigation/utils/navigation_backward.dart';
+import '../utils/router/context_menu_route_entry.dart';
+import '../utils/router/history.dart';
+import '../utils/router/local_state_route_entry.dart';
+import '../utils/router/modal_route_entry.dart';
+import '../utils/router/navigation.dart';
+import '../utils/router/navigation_history.dart';
+import '../utils/router/router_transition_parameter.dart';
+import '../widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
+import '../widgets/router/utils/transition_calculatior.dart';
+
+class _NoContext extends Fake implements BuildContext {}
+
+class _FakeFullScreenProvider extends Fake
+    with ChangeNotifier
+    implements FullScreenProvider {
+  @override
+  bool get isFullScreen => false;
+}
+
+RouteSettings _page(String name, [Object? parameters]) => RouteSettings(
+  name: name,
+  arguments: RouterTransitionParameter('/library', name, parameters),
+);
+
+void main() {
+  setUpAll(() {
+    app_main.cafeMode = false;
+  });
+
+  tearDown(() {
+    $history.reset('/library');
+    $router.update('/library', null);
+  });
+
+  group('Finding #1: Stacked /history/entity Tier 1 ParentLink', () {
+    test('returns pop for stacked /history/entity -> /history/entity', () {
+      const artist = HistoryEntityParameter(
+        kind: HistoryEntityKindSignal.artist,
+        key: 'artist:1',
+        displayName: 'Boards of Canada',
+      );
+      const album = HistoryEntityParameter(
+        kind: HistoryEntityKindSignal.album,
+        key: 'album:1',
+        displayName: 'Geogaddi',
+      );
+
+      final history = NavigationHistory()
+        ..push(_page(historyTopChartsRoute))
+        ..push(_page(historyEntityRoute, artist))
+        ..push(_page(historyEntityRoute, album));
+
+      final parent = headerParent(historyEntityRoute, history, false);
+      expect(parent, isNotNull);
+      expect(parent!.path, historyEntityRoute);
+      expect(parent.titleBuilder(_NoContext()), 'Boards of Canada');
+      expect(headerOpener(historyEntityRoute, history, false), isNotNull);
+
+      expect(
+        headerTapAction(historyEntityRoute, historyEntityRoute, history),
+        HeaderTapAction.pop,
+      );
+    });
+
+    test(
+      'returns popTo for stacked /history/entity when local state is on top',
+      () {
+        const artist = HistoryEntityParameter(
+          kind: HistoryEntityKindSignal.artist,
+          key: 'artist:1',
+          displayName: 'Boards of Canada',
+        );
+        const album = HistoryEntityParameter(
+          kind: HistoryEntityKindSignal.album,
+          key: 'album:1',
+          displayName: 'Geogaddi',
+        );
+
+        final history = NavigationHistory()
+          ..push(_page(historyEntityRoute, artist))
+          ..push(_page(historyEntityRoute, album))
+          ..pushLocalState(
+            LocalStateRouteEntry(
+              id: 'entity:drawer',
+              ownerRoute: historyEntityRoute,
+              onPop: () {},
+            ),
+          );
+
+        expect(
+          headerTapAction(historyEntityRoute, historyEntityRoute, history),
+          HeaderTapAction.popTo,
+        );
+      },
+    );
+
+    test(
+      'returns none when target == currentPath and previousPage differs',
+      () {
+        final history = NavigationHistory()
+          ..push(_page(historyTopChartsRoute))
+          ..push(_page(historyEntityRoute));
+
+        expect(
+          headerTapAction(historyEntityRoute, historyEntityRoute, history),
+          HeaderTapAction.none,
+        );
+      },
+    );
+  });
+
+  group('Finding #2: NavigationHistory.popTo local state preservation', () {
+    test('preserves contiguous LocalStateRouteEntry owned by target route', () {
+      final cosmosPanel = LocalStateRouteEntry(
+        id: 'cosmos:panel',
+        ownerRoute: historyCosmosRoute,
+        onPop: () {},
+      );
+      final history = NavigationHistory()
+        ..push(_page(historyRoute))
+        ..push(_page(historyCosmosRoute))
+        ..pushLocalState(cosmosPanel)
+        ..push(_page(historyEntityRoute));
+
+      final revealed = history.popTo(historyCosmosRoute);
+
+      expect(revealed, isNotNull);
+      expect(revealed!.name, historyCosmosRoute);
+      expect(history.history.last, same(cosmosPanel));
+      expect(history.currentPage?.name, historyCosmosRoute);
+    });
+
+    test('removes local states belonging to popped intermediate pages', () {
+      final cosmosPanel = LocalStateRouteEntry(
+        id: 'cosmos:panel',
+        ownerRoute: historyCosmosRoute,
+        onPop: () {},
+      );
+      final history = NavigationHistory()
+        ..push(_page(historyRoute))
+        ..push(_page(historyCosmosRoute))
+        ..pushLocalState(cosmosPanel);
+
+      final revealed = history.popTo(historyRoute);
+
+      expect(revealed, isNotNull);
+      expect(revealed!.name, historyRoute);
+      expect(history.history.last, same(revealed));
+      expect(history.history.contains(cosmosPanel), isFalse);
+    });
+
+    test('pops stacked same-name page and its local state to earlier page', () {
+      const artist = HistoryEntityParameter(
+        kind: HistoryEntityKindSignal.artist,
+        key: 'artist:1',
+        displayName: 'Artist A',
+      );
+      const album = HistoryEntityParameter(
+        kind: HistoryEntityKindSignal.album,
+        key: 'album:1',
+        displayName: 'Album B',
+      );
+      final drawer = LocalStateRouteEntry(
+        id: 'entity:drawer',
+        ownerRoute: historyEntityRoute,
+        onPop: () {},
+      );
+      final history = NavigationHistory()
+        ..push(_page(historyEntityRoute, artist))
+        ..push(_page(historyEntityRoute, album))
+        ..pushLocalState(drawer);
+
+      final revealed = history.popTo(historyEntityRoute);
+
+      expect(revealed, isNotNull);
+      final params =
+          (revealed!.arguments as RouterTransitionParameter).parameters;
+      expect(params, same(artist));
+      expect(history.history.contains(drawer), isFalse);
+      expect(history.currentPage, same(revealed));
+    });
+  });
+
+  group('Finding #3: navigationBackward() on /history and child routes', () {
+    Widget buildTestApp(String initialRoute) {
+      return FluentApp(
+        home: Navigator(
+          key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
+          initialRoute: initialRoute,
+          onGenerateRoute: (settings) => FluentPageRoute<void>(
+            settings: settings,
+            builder: (_) => Text(settings.name ?? ''),
+          ),
+        ),
+      );
+    }
+
+    testWidgets(
+      'replaces /history/activity with /history and returns true when stack has 1 entry',
+      (tester) async {
+        $history.reset(historyActivityRoute);
+        $router.update(historyActivityRoute, null);
+        await tester.pumpWidget(buildTestApp(historyActivityRoute));
+
+        final handled = navigationBackward();
+        await tester.pumpAndSettle();
+
+        expect(handled, isTrue);
+        expect($router.path, historyRoute);
+        expect($history.currentPage?.name, historyRoute);
+      },
+    );
+
+    testWidgets(
+      'replaces /history with /library and returns true when stack has 1 entry',
+      (tester) async {
+        $history.reset(historyRoute);
+        $router.update(historyRoute, null);
+        await tester.pumpWidget(buildTestApp(historyRoute));
+
+        final handled = navigationBackward();
+        await tester.pumpAndSettle();
+
+        expect(handled, isTrue);
+        expect($router.path, '/library');
+        expect($history.currentPage?.name, '/library');
+      },
+    );
+
+    testWidgets('returns false on /library when stack has 1 entry', (
+      tester,
+    ) async {
+      $history.reset('/library');
+      $router.update('/library', null);
+      await tester.pumpWidget(buildTestApp('/library'));
+
+      final handled = navigationBackward();
+      await tester.pumpAndSettle();
+
+      expect(handled, isFalse);
+      expect($router.path, '/library');
+    });
+  });
+
+  group('Finding #4: Suppress Tier 2 siblings on /history/entity', () {
+    test('headerRow returns empty links for /history/entity', () {
+      final history = NavigationHistory()
+        ..push(_page(historyTopChartsRoute))
+        ..push(_page(historyEntityRoute));
+
+      final row = headerRow(historyEntityRoute, history, false);
+
+      expect(row.links, isEmpty);
+      expect(row.current?.path, historyEntityRoute);
+    });
+  });
+
+  group('Finding #5: CosmosSidebarController.stepBack() stack-top guard', () {
+    test('uses \$pop() when sidebar entry is at stack top', () {
+      $history.reset(historyCosmosRoute);
+      final controller = CosmosSidebarController(
+        initialMode: CosmosSidebarMode.routes,
+        openInitially: true,
+      );
+      addTearDown(controller.dispose);
+
+      controller.openDetail('route:late-night-drift');
+      expect(controller.level, 2);
+
+      controller.stepBack();
+      expect(controller.level, 1);
+
+      controller.stepBack();
+      expect(controller.level, 0);
+      expect($history.isCurrentLocalState, isFalse);
+    });
+
+    test(
+      'falls back to local step-down without popping an unrelated modal on top',
+      () {
+        $history.reset(historyCosmosRoute);
+        final controller = CosmosSidebarController(
+          initialMode: CosmosSidebarMode.routes,
+          openInitially: true,
+        );
+        addTearDown(controller.dispose);
+
+        controller.openDetail('route:late-night-drift');
+        var modalPopped = false;
+        final modal = ModalRouteEntry(
+          name: 'unrelated_modal',
+          pop: () => modalPopped = true,
+        );
+        $history.pushModal(modal);
+
+        controller.stepBack();
+        expect(modalPopped, isFalse);
+        expect($history.current, same(modal));
+        expect(controller.level, 1);
+
+        controller.stepBack();
+        expect(modalPopped, isFalse);
+        expect($history.current, same(modal));
+        expect(controller.level, 0);
+      },
+    );
+  });
+
+  group('Finding #6: Instance-scoped local state cleanup in replace()', () {
+    test(
+      'removes local states above replaced instance while preserving lower instance local states',
+      () {
+        final lowerState = LocalStateRouteEntry(
+          id: 'entity:lower',
+          ownerRoute: historyEntityRoute,
+          onPop: () {},
+        );
+        final upperState = LocalStateRouteEntry(
+          id: 'entity:upper',
+          ownerRoute: historyEntityRoute,
+          onPop: () {},
+        );
+        final history = NavigationHistory()
+          ..push(_page(historyEntityRoute))
+          ..pushLocalState(lowerState)
+          ..push(_page(historyEntityRoute))
+          ..pushLocalState(upperState);
+
+        history.replace(_page(historyTopChartsRoute));
+
+        expect(history.history.contains(lowerState), isTrue);
+        expect(history.history.contains(upperState), isFalse);
+        expect(history.currentPage?.name, historyTopChartsRoute);
+      },
+    );
+  });
+
+  group('Finding #7: EscapeAction._popupOpen() checks \$history', () {
+    testWidgets(
+      'disables EscapeAction when modal or context menu is on \$history, enables for local state',
+      (tester) async {
+        final fullScreen = _FakeFullScreenProvider();
+        await tester.pumpWidget(
+          ChangeNotifierProvider<FullScreenProvider>.value(
+            value: fullScreen,
+            child: FluentApp(
+              home: Navigator(
+                key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
+                onGenerateRoute: (settings) => FluentPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => const SizedBox.shrink(),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final action = EscapeAction();
+        $history.reset(historyCosmosRoute);
+        $router.update(historyCosmosRoute, null);
+
+        $history.pushLocalState(
+          LocalStateRouteEntry(
+            id: 'cosmos:panel',
+            ownerRoute: historyCosmosRoute,
+            onPop: () {},
+          ),
+        );
+        expect(action.isEnabled(const EscapeIntent()), isTrue);
+
+        $history.pushModal(ModalRouteEntry(name: 'modal', pop: () {}));
+        expect(action.isEnabled(const EscapeIntent()), isFalse);
+        $history.pop();
+
+        $history.pushContextMenu(
+          ContextMenuRouteEntry(name: 'menu', pop: () {}),
+        );
+        expect(action.isEnabled(const EscapeIntent()), isFalse);
+        $history.pop();
+
+        expect(action.isEnabled(const EscapeIntent()), isTrue);
+      },
+    );
+  });
+
+  group(
+    'Batch D: pushLocalState inserts below active modals and context menus',
+    () {
+      test(
+        'inserts local state below ModalRouteEntry and ContextMenuRouteEntry so \$pop() dismisses modal first',
+        () {
+          $history.reset(historyCosmosRoute);
+          var modalPopped = false;
+          var contextMenuPopped = false;
+          var localStatePopped = false;
+
+          late final ModalRouteEntry modal;
+          modal = ModalRouteEntry(
+            name: 'active_modal',
+            pop: () {
+              modalPopped = true;
+              $history.remove(modal);
+            },
+          );
+          final contextMenu = ContextMenuRouteEntry(
+            name: 'active_menu',
+            pop: () => contextMenuPopped = true,
+          );
+          final localState = LocalStateRouteEntry(
+            id: 'cosmos:panel',
+            ownerRoute: historyCosmosRoute,
+            onPop: () => localStatePopped = true,
+          );
+
+          $history.pushModal(modal);
+          $history.pushContextMenu(contextMenu);
+          $history.pushLocalState(localState);
+
+          expect($history.current, same(contextMenu));
+
+          $pop();
+          expect(contextMenuPopped, isTrue);
+          expect(modalPopped, isFalse);
+          expect(localStatePopped, isFalse);
+          expect($history.current, same(modal));
+
+          $pop();
+          expect(modalPopped, isTrue);
+          expect(localStatePopped, isFalse);
+          expect($history.current, same(localState));
+
+          $pop();
+          expect(localStatePopped, isTrue);
+          expect($history.isCurrentLocalState, isFalse);
+        },
+      );
+    },
+  );
+
+  group('Batch D: History raw formatting helpers', () {
+    test('normalizes negative zero, sub-second durations, and RFC3339 time', () {
+      expect(formatPercent(-0.0), '0.0%');
+      expect(formatDeltaPct(-0.04), '0.0%');
+      expect(formatDurationMs(500), '<1s');
+      expect(
+        formatLocalTime('2026-12-15T12:30:00Z'),
+        matches(RegExp(r'^\d{2}:\d{2}$')),
+      );
+    });
+  });
+
+  group('Batch F: TransitionCalculatior.compareRoute for History routes', () {
+    test('classifies top-level sibling and History entity transitions', () {
+      expect(
+        $transition.compareRoute('/library', historyRoute),
+        RouteRelation.sameLevelBehind,
+      );
+      expect(
+        $transition.compareRoute(historyRoute, '/library'),
+        RouteRelation.sameLevelAhead,
+      );
+      expect(
+        $transition.compareRoute(historyRoute, '/settings'),
+        RouteRelation.sameLevelBehind,
+      );
+      expect(
+        $transition.compareRoute(historyTopChartsRoute, historyEntityRoute),
+        RouteRelation.child,
+      );
+      expect(
+        $transition.compareRoute(historyEntityRoute, historyEntityRoute),
+        RouteRelation.child,
+      );
+      expect(
+        $transition.compareRoute(historyEntityRoute, historyTopChartsRoute),
+        RouteRelation.parent,
+      );
+    });
+  });
+
+  group('Batch F: HistoryScopeProvider disposed mutator safety', () {
+    test('all mutators safely no-op after dispose without throwing', () {
+      final provider = HistoryScopeProvider(
+        initialScope: const HistoryPeriodScopeYear(year: 2025),
+      );
+      provider.dispose();
+
+      expect(
+        () => provider.setScope(const HistoryPeriodScopeAll()),
+        returnsNormally,
+      );
+      expect(() => provider.setActiveYear(2024), returnsNormally);
+      expect(
+        () => provider.setSelectedCalendarDate('2025-06-15'),
+        returnsNormally,
+      );
+      expect(() => provider.setSelectedClockHour(14), returnsNormally);
+      expect(() => provider.resetForLibraryChange(), returnsNormally);
+    });
+  });
+}

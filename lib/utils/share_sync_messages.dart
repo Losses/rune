@@ -11,6 +11,7 @@ String shareSyncFailureMessage(AppLocalizations s, ShareSyncFailure failure) =>
       ShareSyncFailure.objectMissing => s.libraryOpenDalNotFolder,
       ShareSyncFailure.probeFailed => s.libraryStorageFailure,
       ShareSyncFailure.storeUnavailable => s.libraryShareStoreUnavailable,
+      ShareSyncFailure.schemaMismatch => s.libraryStorageFailure,
     };
 
 /// The message for a sync the user asked for that failed. Nothing retries such

@@ -7,8 +7,11 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../screens/history/history_route_parameters.dart';
 import '../../screens/settings_home/settings_home.dart';
+import '../../utils/dialogs/show_history_period_dialog.dart';
 import '../../utils/kept_clear.dart';
+import '../../utils/l10n.dart';
 import '../../utils/settings_manager.dart';
 import '../../utils/router/navigation.dart';
 import '../../utils/router/history.dart';
@@ -19,6 +22,7 @@ import '../../utils/navigation/utils/escape_from_search.dart';
 import '../../config/navigation_query.dart';
 import '../../widgets/smooth_horizontal_scroll.dart';
 import '../../widgets/navigation_bar/navigation_back_button.dart';
+import '../../providers/history_scope.dart';
 import '../../providers/router_path.dart';
 import '../../utils/native_window_metrics.dart';
 import '../../providers/responsive_providers.dart';
@@ -156,7 +160,8 @@ class NavigationBarState extends State<NavigationBar> {
     if (previous != null) {
       if (previous.path != next.path) {
         _onRouteChanged(previous, next);
-      } else if (previous.parent?.path != next.parent?.path) {
+      } else if (previous.parent?.path != next.parent?.path ||
+          !identical(previous.opener, next.opener)) {
         _lastParentTransition = _ParentTransitionDirection.none;
         _incomingParentWillFly = false;
         _incomingChildFlightPath = null;
@@ -259,6 +264,10 @@ class NavigationBarState extends State<NavigationBar> {
     }
 
     if (item == null) return;
+    if (_snapshot?.page != null &&
+        !identical(_snapshot!.page, $history.currentPage)) {
+      return;
+    }
 
     // Up to the page this one was opened from is back to that page as it was
     // left, scrolled where it was. Another parent opens afresh.
@@ -267,6 +276,10 @@ class NavigationBarState extends State<NavigationBar> {
         return;
       case HeaderTapAction.pop:
         $pop();
+      case HeaderTapAction.popTo:
+        if (!$popTo(item.path)) {
+          $replace(item.path);
+        }
       case HeaderTapAction.replace:
         $replace(item.path);
     }
@@ -284,12 +297,18 @@ class NavigationBarState extends State<NavigationBar> {
     final path = snapshot.path;
     final item = snapshot.current;
     final parent = snapshot.parent;
+    final opener = snapshot.opener;
     final validSlibings = snapshot.validSlibings;
 
     final titleFlipKey = 'title:${parent?.path}';
     final disableAnimations =
         MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    final currentParentSlotKey = ValueKey<String>('parent-slot:${parent?.path}');
+    final parentIdentity = opener != null
+        ? '${parent?.path}@${identityHashCode(opener)}'
+        : '${parent?.path}';
+    final currentParentSlotKey = ValueKey<String>(
+      'parent-slot:$parentIdentity',
+    );
 
     final keptClear = context.keptClear;
 
@@ -309,7 +328,7 @@ class NavigationBarState extends State<NavigationBar> {
                   child: SizedBox(
                     height: 92,
                     child: ParentLink(
-                      key: ValueKey<String>('parent:${parent.path}'),
+                      key: ValueKey<String>('parent:$parentIdentity'),
                       titleFlipKey: titleFlipKey,
                       text: parent.titleBuilder(context),
                       onPressed: () => _onHeaderTap(context, parent),
@@ -409,10 +428,21 @@ class NavigationBarState extends State<NavigationBar> {
       (route) => route == item,
     );
 
+    final bool showTopRightSearchButton =
+        !isZune &&
+        !Platform.isWindows &&
+        !(Platform.isLinux &&
+            context.watch<LinuxCustomWindowControlsProvider>().enabled);
+    final bool showPeriodScopeTrigger =
+        !isZune && isHistoryPeriodScopedRoute(path);
+    final HistoryScopeProvider? historyScopeProvider = showPeriodScopeTrigger
+        ? context.watch<HistoryScopeProvider?>()
+        : null;
+
     final childrenWidget = SmallerOrEqualTo(
       deviceType: DeviceType.fish,
       builder: (context, isFish) {
-        return SmoothHorizontalScroll(
+        final Widget siblingsScroller = SmoothHorizontalScroll(
           key: ValueKey<String>('siblings-scroll:${parent?.path}'),
           builder: (context, scrollController) =>
               NotificationListener<ScrollUpdateNotification>(
@@ -425,9 +455,9 @@ class NavigationBarState extends State<NavigationBar> {
                   controller: scrollController,
                   padding: isFish
                       ? const EdgeInsets.symmetric(horizontal: 20, vertical: 0)
-                      : const EdgeInsets.only(
+                      : EdgeInsets.only(
                           left: 20,
-                          right: 20,
+                          right: showPeriodScopeTrigger ? 12 : 20,
                           top: 0,
                           bottom: 12,
                         ),
@@ -464,6 +494,72 @@ class NavigationBarState extends State<NavigationBar> {
                 ),
               ),
         );
+
+        if (!showPeriodScopeTrigger || historyScopeProvider == null) {
+          return siblingsScroller;
+        }
+
+        final String periodLabel = formatHistoryPeriodScope(
+          context,
+          historyScopeProvider.scope,
+        );
+        final typography = FluentTheme.of(context).typography;
+        final double trailingRightPadding = isFish
+            ? 16
+            : (showTopRightSearchButton ? 56 : 20);
+
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(child: siblingsScroller),
+            Padding(
+              padding: EdgeInsets.only(
+                left: 8,
+                right: trailingRightPadding,
+                bottom: isFish ? 0 : 12,
+              ),
+              child: Tooltip(
+                message: S.of(context).historyPeriodScope,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: isFish ? 140 : 200),
+                  child: Semantics(
+                    button: true,
+                    label: '${S.of(context).historyPeriodScope}: $periodLabel',
+                    excludeSemantics: true,
+                    child: Button(
+                      onPressed: () => showHistoryPeriodDialog(context),
+                      style: ButtonStyle(
+                        padding: WidgetStateProperty.all(
+                          const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Symbols.calendar_month, size: 15),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              periodLabel,
+                              style: typography.caption,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const SizedBox(width: 2),
+                          const Icon(Symbols.keyboard_arrow_down, size: 16),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
       },
     );
 
@@ -497,10 +593,7 @@ class NavigationBarState extends State<NavigationBar> {
               ),
             ),
           ),
-        if (!isZune &&
-            !Platform.isWindows &&
-            !(Platform.isLinux &&
-                context.watch<LinuxCustomWindowControlsProvider>().enabled))
+        if (showTopRightSearchButton)
           Positioned(
             top: 16 + keptClear.top,
             right: 16 + keptClear.right,

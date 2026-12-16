@@ -1,4 +1,5 @@
 import '../../../config/navigation.dart';
+import '../../../screens/history/history_route_parameters.dart';
 import '../../../utils/navigation/navigation_item.dart';
 
 enum RouteRelation {
@@ -36,6 +37,21 @@ class TransitionCalculatior {
 
   // Compare route relationships
   RouteRelation compareRoute(String? from, String? to) {
+    if (from != null && to != null) {
+      final fromIsHistory =
+          from == historyRoute || from.startsWith('$historyRoute/');
+      final toIsHistory =
+          to == historyRoute || to.startsWith('$historyRoute/');
+      if (to == historyEntityRoute && fromIsHistory) {
+        return RouteRelation.child;
+      }
+      if (from == historyEntityRoute &&
+          toIsHistory &&
+          to != historyEntityRoute) {
+        return RouteRelation.parent;
+      }
+    }
+
     final fromItem = _pathToItemMap[from];
     final toItem = _pathToItemMap[to];
 

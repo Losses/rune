@@ -7,6 +7,7 @@ import '../../providers/router_path.dart';
 import '../dialogs/unavailable_dialog_on_band.dart';
 import 'context_menu_route_entry.dart';
 import 'history.dart';
+import 'local_state_route_entry.dart';
 import 'modal_route_entry.dart';
 import 'route_entry.dart';
 import 'modal_route_wrapper.dart';
@@ -51,6 +52,13 @@ bool $pop() {
     return true;
   }
 
+  // An in-page local state entry dismisses before leaving the owning route.
+  if (current is LocalStateRouteEntry) {
+    $history.remove(current);
+    current.onPop();
+    return true;
+  }
+
   // Pages live in the library's navigator; the welcome screens, which can
   // show dialogs, have none.
   if (current is RouteEntry && $hasLibraryNavigator) {
@@ -77,17 +85,24 @@ bool $pop() {
 /// it at once, as [$pop] goes back one page. Returns false and does nothing
 /// when no page [name] is below the current one.
 bool $popTo(String name) {
-  final current = $history.current;
-  if (current is! RouteEntry) return false;
+  final currentPage = $history.currentPage;
+  if (currentPage == null ||
+      $history.isCurrentModal ||
+      $history.isCurrentContextMenu) {
+    return false;
+  }
 
+  final pagesBefore = $history.history.whereType<RouteEntry>().length;
   final revealed = $history.popTo(name);
   if (revealed == null) return false;
+  final pagesAfter = $history.history.whereType<RouteEntry>().length;
+  var remaining = pagesBefore - pagesAfter;
 
   $router.update(
     revealed.name,
-    popTransitionParameter(current.name, revealed.name, revealed.arguments),
+    popTransitionParameter(currentPage.name, revealed.name, revealed.arguments),
   );
-  $state().popUntil((route) => route.settings.name == name);
+  $state().popUntil((_) => remaining-- <= 0);
   return true;
 }
 
