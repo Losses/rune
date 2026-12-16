@@ -335,54 +335,58 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage> {
                   ? constraints.maxWidth
                   : 1024.0;
               final isCompactViewport = maxWidth < 720.0;
+              final canShowMainStage =
+                  maxWidth >= CosmosSidebar.railWidth + 120.0;
               final stageHorizontalPadding = maxWidth < 200.0 ? 8.0 : 20.0;
 
               if (isCompactViewport) {
                 return Stack(
                   children: [
-                    Positioned.fill(
-                      left: CosmosSidebar.railWidth,
-                      child: AnimatedBuilder(
-                        animation: _sidebarController,
-                        builder: (context, child) {
-                          final isPanelOpen = _sidebarController.isPanelOpen;
-                          return ExcludeFocus(
-                            excluding: isPanelOpen,
-                            child: ExcludeSemantics(
+                    if (canShowMainStage)
+                      Positioned.fill(
+                        left: CosmosSidebar.railWidth,
+                        child: AnimatedBuilder(
+                          animation: _sidebarController,
+                          builder: (context, child) {
+                            final isPanelOpen = _sidebarController.isPanelOpen;
+                            return ExcludeFocus(
                               excluding: isPanelOpen,
-                              child: child!,
+                              child: ExcludeSemantics(
+                                excluding: isPanelOpen,
+                                child: child!,
+                              ),
+                            );
+                          },
+                          child: _buildMainStage(
+                            context,
+                            horizontalPadding: stageHorizontalPadding,
+                          ),
+                        ),
+                      ),
+                    if (canShowMainStage)
+                      AnimatedBuilder(
+                        animation: _sidebarController,
+                        builder: (context, _) {
+                          if (!_sidebarController.isPanelOpen) {
+                            return const SizedBox.shrink();
+                          }
+                          return Positioned.fill(
+                            left: CosmosSidebar.railWidth,
+                            child: Semantics(
+                              button: true,
+                              label: s.historyClosePanel,
+                              onTap: _sidebarController.collapseAll,
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: _sidebarController.collapseAll,
+                                child: ColoredBox(
+                                  color: Colors.black.withValues(alpha: 0.35),
+                                ),
+                              ),
                             ),
                           );
                         },
-                        child: _buildMainStage(
-                          context,
-                          horizontalPadding: stageHorizontalPadding,
-                        ),
                       ),
-                    ),
-                    AnimatedBuilder(
-                      animation: _sidebarController,
-                      builder: (context, _) {
-                        if (!_sidebarController.isPanelOpen) {
-                          return const SizedBox.shrink();
-                        }
-                        return Positioned.fill(
-                          left: CosmosSidebar.railWidth,
-                          child: Semantics(
-                            button: true,
-                            label: s.historyClosePanel,
-                            onTap: _sidebarController.collapseAll,
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: _sidebarController.collapseAll,
-                              child: ColoredBox(
-                                color: Colors.black.withValues(alpha: 0.35),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
                     Positioned(
                       top: 0,
                       bottom: 0,

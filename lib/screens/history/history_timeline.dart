@@ -14,6 +14,74 @@ import '../../widgets/section/section_container.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_raw_widgets.dart';
 
+/// Parses a `YYYY-MM-DD` local calendar date into a UTC [DateTime] at midnight
+/// so calendar-day arithmetic is immune to local DST transitions.
+DateTime? parseCalendarDateUtc(String? date) {
+  if (date == null || date.length < 10) return null;
+  if (date[4] != '-' || date[7] != '-') return null;
+  final year = int.tryParse(date.substring(0, 4));
+  final month = int.tryParse(date.substring(5, 7));
+  final day = int.tryParse(date.substring(8, 10));
+  if (year == null ||
+      month == null ||
+      day == null ||
+      year < 1 ||
+      year > 9999 ||
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31) {
+    return null;
+  }
+  final utc = DateTime.utc(year, month, day);
+  if (utc.year != year || utc.month != month || utc.day != day) return null;
+  return utc;
+}
+
+/// Returns whether [localDate] (`YYYY-MM-DD`) falls within the 7-day ISO week
+/// starting at [isoWeekStart] (`YYYY-MM-DD`), comparing UTC calendar dates so
+/// DST transitions never skew day counts.
+bool isDateInIsoWeekUtc(String localDate, String isoWeekStart) {
+  final start = parseCalendarDateUtc(isoWeekStart);
+  final date = parseCalendarDateUtc(localDate);
+  if (start == null || date == null) return false;
+  final diffDays = date.difference(start).inDays;
+  return diffDays >= 0 && diffDays < 7;
+}
+
+/// Returns whether opening [localDate] in Calendar requires switching [scope]
+/// to [HistoryPeriodScopeYear] for that day's year.
+bool shouldSwitchCalendarScopeForDate(
+  HistoryPeriodScope scope,
+  String localDate, {
+  required String todayLocalDate,
+}) {
+  final dateUtc = parseCalendarDateUtc(localDate);
+  if (dateUtc == null) return false;
+
+  return switch (scope) {
+    HistoryPeriodScopeAll() => false,
+    HistoryPeriodScopeYear(:final year) => year != dateUtc.year,
+    HistoryPeriodScopeMonth(:final year, :final month) =>
+      year != dateUtc.year || month != dateUtc.month,
+    HistoryPeriodScopeWeek(:final isoWeekStart) =>
+      !isDateInIsoWeekUtc(localDate, isoWeekStart),
+    HistoryPeriodScopeRollingDays(:final days) => () {
+      final todayUtc = parseCalendarDateUtc(todayLocalDate);
+      if (todayUtc == null || days <= 0) return true;
+      final startUtc = todayUtc.subtract(Duration(days: days - 1));
+      return dateUtc.isBefore(startUtc) || dateUtc.isAfter(todayUtc);
+    }(),
+    HistoryPeriodScopeCustom(:final startDate, :final endDate) => () {
+      final startUtc = parseCalendarDateUtc(startDate);
+      final endUtc = parseCalendarDateUtc(endDate);
+      if (startUtc == null || endUtc == null) return true;
+      return dateUtc.isBefore(startUtc) || dateUtc.isAfter(endUtc);
+    }(),
+    _ => true,
+  };
+}
+
 class HistoryTimelinePage extends StatefulWidget {
   const HistoryTimelinePage({super.key});
 
@@ -83,34 +151,15 @@ class _HistoryTimelinePageState extends State<HistoryTimelinePage> {
     return parsed;
   }
 
-  int? _parseMonthFromDate(String? date) {
-    if (date == null || date.length < 7) return null;
-    final parsed = int.tryParse(date.substring(5, 7));
-    if (parsed == null || parsed < 1 || parsed > 12) return null;
-    return parsed;
-  }
-
-  bool _isDateInIsoWeek(String localDate, String isoWeekStart) {
-    final start = DateTime.tryParse(isoWeekStart);
-    final date = DateTime.tryParse(localDate);
-    if (start == null || date == null) return false;
-    final diffDays = date.difference(start).inDays;
-    return diffDays >= 0 && diffDays < 7;
-  }
-
   void _openDayInCalendar(String localDate) {
     final dayYear = _parseYearFromDate(localDate);
     if (dayYear != null) {
       final scopeProvider = context.read<HistoryScopeProvider>();
-      final shouldSwitchScope = switch (scopeProvider.scope) {
-        HistoryPeriodScopeYear(:final year) => year != dayYear,
-        HistoryPeriodScopeMonth(:final year, :final month) =>
-          year != dayYear || _parseMonthFromDate(localDate) != month,
-        HistoryPeriodScopeWeek(:final isoWeekStart) =>
-          !_isDateInIsoWeek(localDate, isoWeekStart),
-        _ => false,
-      };
-      if (shouldSwitchScope) {
+      if (shouldSwitchCalendarScopeForDate(
+        scopeProvider.scope,
+        localDate,
+        todayLocalDate: scopeProvider.todayLocalDate,
+      )) {
         scopeProvider.setScope(HistoryPeriodScopeYear(year: dayYear));
       }
     }

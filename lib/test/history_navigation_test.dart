@@ -3,16 +3,24 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
 import '../bindings/bindings.dart';
+import '../l10n/app_localizations.dart';
 import '../main.dart' as app_main;
 import '../providers/full_screen.dart';
 import '../providers/history_scope.dart';
+import '../providers/responsive_providers.dart';
 import '../providers/router_path.dart';
 import '../screens/history/history_route_parameters.dart';
+import '../screens/history/history_timeline.dart';
 import '../screens/history/widgets/cosmos_sidebar.dart';
 import '../screens/history/widgets/history_raw_widgets.dart';
+import '../utils/dialogs/show_history_period_dialog.dart';
 import '../utils/navigation/escape_action.dart';
 import '../utils/navigation/escape_intent.dart';
 import '../utils/navigation/header_parent.dart';
+import '../utils/navigation/navigation_action.dart';
+import '../utils/navigation/navigation_intent.dart';
+import '../utils/navigation/open_action.dart';
+import '../utils/navigation/open_intent.dart';
 import '../utils/navigation/utils/navigation_backward.dart';
 import '../utils/router/context_menu_route_entry.dart';
 import '../utils/router/history.dart';
@@ -21,8 +29,12 @@ import '../utils/router/modal_route_entry.dart';
 import '../utils/router/navigation.dart';
 import '../utils/router/navigation_history.dart';
 import '../utils/router/router_transition_parameter.dart';
+import '../widgets/no_shortcuts.dart';
+import '../widgets/playback_controller/cover_wall_button.dart';
+import '../widgets/playback_controller/lyric_button.dart';
 import '../widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
 import '../widgets/router/utils/transition_calculatior.dart';
+import '../widgets/section/section_container.dart';
 
 class _NoContext extends Fake implements BuildContext {}
 
@@ -31,6 +43,15 @@ class _FakeFullScreenProvider extends Fake
     implements FullScreenProvider {
   @override
   bool get isFullScreen => false;
+}
+
+class _NoIpcHistoryScopeProvider extends HistoryScopeProvider {
+  _NoIpcHistoryScopeProvider()
+    : super(initialScope: const HistoryPeriodScopeYear(year: 2026));
+
+  @override
+  Future<HistoryJumpListResponse?> ensureJumpListLoaded({bool force = false}) =>
+      Future<HistoryJumpListResponse?>.value(null);
 }
 
 RouteSettings _page(String name, [Object? parameters]) => RouteSettings(
@@ -512,6 +533,281 @@ void main() {
       );
       expect(() => provider.setSelectedClockHour(14), returnsNormally);
       expect(() => provider.resetForLibraryChange(), returnsNormally);
+    });
+  });
+
+  group('Full-scope audit: NavigationAction modal guard', () {
+    testWidgets(
+      'is a no-op while a modal is active and does not push above ModalRouteEntry',
+      (tester) async {
+        $history.reset('/library');
+        $router.update('/library', null);
+        await tester.pumpWidget(
+          FluentApp(
+            home: Navigator(
+              key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
+              initialRoute: '/library',
+              onGenerateRoute: (settings) => FluentPageRoute<void>(
+                settings: settings,
+                builder: (_) => Text(settings.name ?? ''),
+              ),
+            ),
+          ),
+        );
+
+        final modal = ModalRouteEntry(name: 'history_period_dialog', pop: () {});
+        $history.pushModal(modal);
+        expect($history.isCurrentModal, isTrue);
+
+        NavigationAction().invoke(NavigationIntent(historyRoute));
+        await tester.pumpAndSettle();
+
+        expect($history.current, same(modal));
+        expect($router.path, '/library');
+        expect($history.containsPage(historyRoute), isFalse);
+      },
+    );
+
+    testWidgets(
+      'blocks NavigationAction, OpenAction, showCoverArtWall, and showLyrics when a context menu is stacked over a modal',
+      (tester) async {
+        $history.reset('/library');
+        $router.update('/library', null);
+        await tester.pumpWidget(
+          FluentApp(
+            home: Navigator(
+              key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
+              initialRoute: '/library',
+              onGenerateRoute: (settings) => FluentPageRoute<void>(
+                settings: settings,
+                builder: (_) => Text(settings.name ?? ''),
+              ),
+            ),
+          ),
+        );
+
+        final modal = ModalRouteEntry(name: 'history_period_dialog', pop: () {});
+        final menu = ContextMenuRouteEntry(name: 'nested_menu', pop: () {});
+        $history.pushModal(modal);
+        $history.pushContextMenu(menu);
+
+        expect($history.isCurrentModal, isFalse);
+        expect($history.hasModal, isTrue);
+        expect(OpenAction().isEnabled(const OpenIntent()), isFalse);
+
+        NavigationAction().invoke(NavigationIntent(historyRoute));
+        showCoverArtWall();
+        showLyrics();
+        await tester.pumpAndSettle();
+
+        expect($history.current, same(menu));
+        expect($router.path, '/library');
+        expect($history.containsPage(historyRoute), isFalse);
+        expect($history.containsPage('/cover_wall'), isFalse);
+        expect($history.containsPage('/lyrics'), isFalse);
+      },
+    );
+  });
+
+  group('Full-scope audit: DeviceType layout overflow regression tests', () {
+    const viewports = <String, Size>{
+      'dock (120x600)': Size(120, 600),
+      'zune narrow (160x600)': Size(160, 600),
+      'zune wide (320x600)': Size(320, 600),
+      'fish (540x280)': Size(540, 280),
+      'desktop (1280x800)': Size(1280, 800),
+    };
+
+    for (final entry in viewports.entries) {
+      testWidgets(
+        'renders History stage, raw widgets, CosmosSidebar, and period dialog without overflow at ${entry.key}',
+        (tester) async {
+          final errors = <FlutterErrorDetails>[];
+          final originalOnError = FlutterError.onError;
+          FlutterError.onError = (details) {
+            errors.add(details);
+          };
+          addTearDown(() {
+            FlutterError.onError = originalOnError;
+          });
+
+          tester.view.devicePixelRatio = 1.0;
+          tester.view.physicalSize = entry.value;
+          addTearDown(() {
+            tester.view.resetPhysicalSize();
+            tester.view.resetDevicePixelRatio();
+          });
+
+          final screenSize = ScreenSizeProvider.withWriter(
+            null,
+            (_) async {},
+            persistenceEnabled: false,
+          );
+          final responsive = ResponsiveProvider(screenSize);
+          final historyScope = _NoIpcHistoryScopeProvider();
+          final sidebarController = CosmosSidebarController();
+          addTearDown(() {
+            sidebarController.dispose();
+            historyScope.dispose();
+            responsive.dispose();
+            screenSize.dispose();
+          });
+
+          Widget buildHarness(Widget child) {
+            return MultiProvider(
+              providers: [
+                ChangeNotifierProvider<ScreenSizeProvider>.value(
+                  value: screenSize,
+                ),
+                ChangeNotifierProvider<ResponsiveProvider>.value(
+                  value: responsive,
+                ),
+                ChangeNotifierProvider<HistoryScopeProvider>.value(
+                  value: historyScope,
+                ),
+              ],
+              child: FluentApp(
+                localizationsDelegates: AppLocalizations.localizationsDelegates,
+                supportedLocales: AppLocalizations.supportedLocales,
+                home: child,
+              ),
+            );
+          }
+
+          await tester.pumpWidget(
+            buildHarness(
+              HistoryStageScrollView(
+                builder: (context, isHorizontal) => [
+                  SectionContainer(
+                    title: 'Listening',
+                    orientation: isHorizontal
+                        ? SectionTitleOrientation.vertical
+                        : SectionTitleOrientation.horizontal,
+                    child: HistoryRawPane(
+                      children: [
+                        const HistoryRawMetricRow(
+                          label: 'Listened time',
+                          value: '42h 15m',
+                          detail: 'Prev: 38h 10m (+10.7%)',
+                        ),
+                        HistoryRawInteractiveRow(
+                          title: '#1 Boards of Canada',
+                          subtitle: '128 plays · 8h 40m',
+                          trailing: '+3',
+                          onTap: () {},
+                        ),
+                        const HistoryRawStateBanner(isLoading: true),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+          await tester.pump();
+
+          await tester.pumpWidget(
+            buildHarness(
+              Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: entry.value.width,
+                  height: entry.value.height,
+                  child: CosmosSidebar(
+                    controller: sidebarController,
+                    maxAvailableWidth: entry.value.width,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          sidebarController.openPanel(CosmosSidebarMode.routes);
+          await tester.pump();
+
+          final dialogHostKey = UniqueKey();
+          await tester.pumpWidget(
+            buildHarness(SizedBox.expand(key: dialogHostKey)),
+          );
+          await tester.pump();
+
+          final dialogFuture = showHistoryPeriodDialog(
+            tester.element(find.byKey(dialogHostKey)),
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(NoShortcuts), findsOneWidget);
+
+          $pop();
+          await tester.pumpAndSettle();
+          await dialogFuture;
+
+          expect(
+            errors,
+            isEmpty,
+            reason:
+                'Unexpected FlutterError(s) at ${entry.key}: ${errors.map((e) => e.exceptionAsString()).join('; ')}',
+          );
+        },
+      );
+    }
+  });
+
+  group('Full-scope audit: Timeline UTC ISO-week and Calendar scope alignment', () {
+    test('handles spring-forward DST week without off-by-one drift', () {
+      expect(isDateInIsoWeekUtc('2026-03-02', '2026-03-02'), isTrue);
+      expect(isDateInIsoWeekUtc('2026-03-08', '2026-03-02'), isTrue);
+      expect(isDateInIsoWeekUtc('2026-03-09', '2026-03-02'), isFalse);
+      expect(isDateInIsoWeekUtc('2026-03-01', '2026-03-02'), isFalse);
+    });
+
+    test('detects out-of-range RollingDays and Custom scopes while keeping All', () {
+      expect(
+        shouldSwitchCalendarScopeForDate(
+          const HistoryPeriodScopeAll(),
+          '2022-05-01',
+          todayLocalDate: '2026-12-15',
+        ),
+        isFalse,
+      );
+      expect(
+        shouldSwitchCalendarScopeForDate(
+          const HistoryPeriodScopeRollingDays(days: 7),
+          '2026-12-09',
+          todayLocalDate: '2026-12-15',
+        ),
+        isFalse,
+      );
+      expect(
+        shouldSwitchCalendarScopeForDate(
+          const HistoryPeriodScopeRollingDays(days: 7),
+          '2026-12-08',
+          todayLocalDate: '2026-12-15',
+        ),
+        isTrue,
+      );
+      expect(
+        shouldSwitchCalendarScopeForDate(
+          const HistoryPeriodScopeCustom(
+            startDate: '2026-01-01',
+            endDate: '2026-03-31',
+          ),
+          '2026-03-08',
+          todayLocalDate: '2026-12-15',
+        ),
+        isFalse,
+      );
+      expect(
+        shouldSwitchCalendarScopeForDate(
+          const HistoryPeriodScopeCustom(
+            startDate: '2026-01-01',
+            endDate: '2026-03-31',
+          ),
+          '2026-04-01',
+          todayLocalDate: '2026-12-15',
+        ),
+        isTrue,
+      );
     });
   });
 }

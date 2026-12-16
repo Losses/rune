@@ -242,6 +242,7 @@ class CosmosSidebar extends StatelessWidget {
 
   static const double railWidth = 72.0;
   static const double gripWidth = 28.0;
+  static const double minPanelWidth = 120.0;
   static const double level1Width = 360.0;
   static const double level2Width = 520.0;
 
@@ -281,6 +282,7 @@ class CosmosSidebar extends StatelessWidget {
               mediaPadding.right -
               8.0,
         );
+        final canShowPanel = isPanelOpen && maxPanelBudget >= minPanelWidth;
         final effectivePanelWidth = math.min(desiredPanelWidth, maxPanelBudget);
 
         return Row(
@@ -335,7 +337,7 @@ class CosmosSidebar extends StatelessWidget {
                 ),
               ),
             ),
-            if (isPanelOpen) ...[
+            if (canShowPanel) ...[
               Container(
                 width: effectivePanelWidth,
                 decoration: BoxDecoration(

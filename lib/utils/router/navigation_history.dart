@@ -158,6 +158,7 @@ class NavigationHistory {
   RouteEntry? get currentPage => history.whereType<RouteEntry>().lastOrNull;
 
   BaseRouteEntry? get current => history.isNotEmpty ? history.last : null;
+  bool get hasModal => history.any((entry) => entry is ModalRouteEntry);
   bool get isCurrentModal => current is ModalRouteEntry;
   bool get isCurrentContextMenu => current is ContextMenuRouteEntry;
   bool get isCurrentLocalState => history.lastOrNull is LocalStateRouteEntry;

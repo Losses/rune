@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
+import '../../widgets/no_shortcuts.dart';
 import '../l10n.dart';
 import '../router/navigation.dart';
 
@@ -71,7 +72,7 @@ Future<HistoryPeriodScope?> showHistoryPeriodDialog(
   try {
     return await $showModal<HistoryPeriodScope>(
       context,
-      (context, $close) => _HistoryPeriodDialog(close: $close),
+      (context, $close) => NoShortcuts(_HistoryPeriodDialog(close: $close)),
       name: 'history_period_dialog',
       dismissWithEsc: true,
       barrierDismissible: true,

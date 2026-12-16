@@ -300,28 +300,22 @@ class HistoryRawMetricRow extends StatelessWidget {
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2.0),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.baseline,
-        textBaseline: TextBaseline.alphabetic,
-        children: [
-          Expanded(
-            child: Text(
-              label,
-              style: typography.body?.copyWith(color: captionColor),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Flexible(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth < 140.0) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
+                  label,
+                  style: typography.body?.copyWith(color: captionColor),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(
                   value,
                   style: typography.bodyStrong,
-                  textAlign: TextAlign.end,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -329,14 +323,54 @@ class HistoryRawMetricRow extends StatelessWidget {
                   Text(
                     detail!,
                     style: typography.caption?.copyWith(color: captionColor),
-                    textAlign: TextAlign.end,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
               ],
-            ),
-          ),
-        ],
+            );
+          }
+
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  style: typography.body?.copyWith(color: captionColor),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Flexible(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      value,
+                      style: typography.bodyStrong,
+                      textAlign: TextAlign.end,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (detail != null && detail!.isNotEmpty)
+                      Text(
+                        detail!,
+                        style: typography.caption?.copyWith(
+                          color: captionColor,
+                        ),
+                        textAlign: TextAlign.end,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -366,11 +400,14 @@ class HistoryRawInteractiveRow extends StatelessWidget {
     final typography = theme.typography;
     final secondaryColor = theme.resources.textFillColorSecondary;
 
-    final rowContent = Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Expanded(
-          child: Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isCompact = constraints.maxWidth < 140.0;
+        final horizontalPadding = isCompact ? 4.0 : 10.0;
+
+        final Widget rowContent;
+        if (isCompact) {
+          rowContent = Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -389,45 +426,91 @@ class HistoryRawInteractiveRow extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
               ],
+              if (trailing != null && trailing!.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                Text(
+                  trailing!,
+                  style: typography.caption?.copyWith(color: secondaryColor),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
             ],
-          ),
-        ),
-        if (trailing != null && trailing!.isNotEmpty) ...[
-          const SizedBox(width: 12),
-          Flexible(
-            child: Text(
-              trailing!,
-              style: typography.caption?.copyWith(color: secondaryColor),
-              textAlign: TextAlign.end,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+          );
+        } else {
+          rowContent = Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      style: typography.bodyStrong,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (subtitle != null && subtitle!.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle!,
+                        style: typography.caption?.copyWith(
+                          color: secondaryColor,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (trailing != null && trailing!.isNotEmpty) ...[
+                const SizedBox(width: 12),
+                Flexible(
+                  child: Text(
+                    trailing!,
+                    style: typography.caption?.copyWith(color: secondaryColor),
+                    textAlign: TextAlign.end,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ],
+          );
+        }
+
+        if (onTap == null) {
+          return Semantics(
+            selected: isSelected,
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: horizontalPadding,
+                vertical: 8,
+              ),
+              child: rowContent,
             ),
-          ),
-        ],
-      ],
-    );
+          );
+        }
 
-    if (onTap == null) {
-      return Semantics(
-        selected: isSelected,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: rowContent,
-        ),
-      );
-    }
-
-    return Semantics(
-      selected: isSelected,
-      child: Button(
-        onPressed: onTap,
-        style: ButtonStyle(
-          padding: WidgetStateProperty.all(
-            const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        return Semantics(
+          selected: isSelected,
+          child: Button(
+            onPressed: onTap,
+            style: ButtonStyle(
+              padding: WidgetStateProperty.all(
+                EdgeInsets.symmetric(
+                  horizontal: horizontalPadding,
+                  vertical: 8,
+                ),
+              ),
+            ),
+            child: rowContent,
           ),
-        ),
-        child: rowContent,
-      ),
+        );
+      },
     );
   }
 }
@@ -472,24 +555,38 @@ class HistoryRawStateBanner extends StatelessWidget {
     if (isLoading) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 16.0),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(
-              width: 18,
-              height: 18,
-              child: ProgressRing(strokeWidth: 2.5),
-            ),
-            const SizedBox(width: 10),
-            Flexible(
-              child: Text(
-                s.historyLoading,
-                style: typography.body,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            if (constraints.maxWidth < 60.0) {
+              return const Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: ProgressRing(strokeWidth: 2.5),
+                ),
+              );
+            }
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: ProgressRing(strokeWidth: 2.5),
+                ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    s.historyLoading,
+                    style: typography.body,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            );
+          },
         ),
       );
     }

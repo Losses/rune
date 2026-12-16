@@ -8,6 +8,7 @@ import '../query_list.dart';
 import '../playing_item.dart';
 import '../filter_audio_files.dart';
 import '../api/operate_playback_with_mix_query.dart';
+import '../router/history.dart';
 
 import 'open_intent.dart';
 import '../dialogs/file_dialog/pick_files.dart';
@@ -16,7 +17,12 @@ class OpenAction extends ContextAction<OpenIntent> {
   OpenAction();
 
   @override
+  bool isEnabled(covariant OpenIntent intent, [BuildContext? context]) =>
+      !$history.hasModal;
+
+  @override
   void invoke(covariant OpenIntent intent, [BuildContext? context]) async {
+    if ($history.hasModal) return;
     const XTypeGroup typeGroup = XTypeGroup(
       label: 'audio files',
       extensions: audioExtensions,
