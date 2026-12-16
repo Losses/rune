@@ -9,6 +9,7 @@ struct ChannelInner<T> {
     queue: Mutex<VecDeque<T>>,
     len: AtomicUsize,
     notify: Notify,
+    senders: AtomicUsize,
     receivers: AtomicUsize,
 }
 
@@ -24,9 +25,18 @@ pub struct SimpleSender<T> {
 
 impl<T> Clone for SimpleSender<T> {
     fn clone(&self) -> Self {
+        self.inner.senders.fetch_add(1, Ordering::AcqRel);
         Self {
             inner: Arc::clone(&self.inner),
             capacity: self.capacity,
+        }
+    }
+}
+
+impl<T> Drop for SimpleSender<T> {
+    fn drop(&mut self) {
+        if self.inner.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.inner.notify.notify_waiters();
         }
     }
 }
@@ -66,6 +76,7 @@ impl<T> SimpleChannel<T> {
             queue: Mutex::new(VecDeque::with_capacity(capacity)),
             len: AtomicUsize::new(0),
             notify: Notify::new(),
+            senders: AtomicUsize::new(1),
             receivers: AtomicUsize::new(1),
         });
         let sender = SimpleSender {
@@ -97,6 +108,9 @@ impl<T> SimpleSender<T> {
         }
         {
             let mut queue = self.inner.queue.lock().unwrap();
+            if self.inner.receivers.load(Ordering::Acquire) == 0 {
+                return;
+            }
             if queue.len() >= self.capacity {
                 queue.pop_front();
             }
@@ -124,6 +138,9 @@ impl<T> SimpleReceiver<T> {
                     return Ok(msg);
                 }
             }
+            if self.inner.senders.load(Ordering::Acquire) == 0 {
+                return Err(TryRecvError::Closed);
+            }
             let mut notified = std::pin::pin!(self.inner.notify.notified());
             notified.as_mut().enable();
             if self.inner.len.load(Ordering::SeqCst) > 0 {
@@ -132,6 +149,9 @@ impl<T> SimpleReceiver<T> {
                     self.inner.len.store(queue.len(), Ordering::SeqCst);
                     return Ok(msg);
                 }
+            }
+            if self.inner.senders.load(Ordering::Acquire) == 0 {
+                return Err(TryRecvError::Closed);
             }
             notified.await;
         }
@@ -280,5 +300,53 @@ mod tests {
             assert_eq!(value, expected);
         }
         producer.join().unwrap();
+    }
+
+    #[test]
+    fn recv_returns_closed_when_all_senders_already_dropped() {
+        let (tx1, rx) = SimpleChannel::<u32>::channel(4);
+        let tx2 = tx1.clone();
+        tx1.send(42);
+        drop(tx1);
+        drop(tx2);
+
+        assert_eq!(block_on_timeout(rx.recv(), Duration::from_secs(2)), Ok(42));
+        assert_eq!(
+            block_on_timeout(rx.recv(), Duration::from_secs(2)),
+            Err(TryRecvError::Closed)
+        );
+    }
+
+    #[test]
+    fn recv_returns_closed_when_last_sender_drops_while_awaiting() {
+        let (tx1, rx) = SimpleChannel::<u32>::channel(4);
+        let tx2 = tx1.clone();
+        let dropper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(tx1);
+            thread::sleep(Duration::from_millis(20));
+            drop(tx2);
+        });
+
+        assert_eq!(
+            block_on_timeout(rx.recv(), Duration::from_secs(2)),
+            Err(TryRecvError::Closed)
+        );
+        dropper.join().unwrap();
+    }
+
+    #[test]
+    fn send_does_not_retain_message_when_last_receiver_drops() {
+        for _ in 0..200 {
+            let (tx, rx) = SimpleChannel::<Arc<()>>::channel(4);
+            let token = Arc::new(());
+            let tx_token = Arc::clone(&token);
+            let sender = thread::spawn(move || {
+                tx.send(tx_token);
+            });
+            drop(rx);
+            sender.join().unwrap();
+            assert_eq!(Arc::strong_count(&token), 1);
+        }
     }
 }

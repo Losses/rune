@@ -3,9 +3,9 @@ use std::{collections::BTreeSet, fmt, time::Duration};
 
 use opendal::{services, ErrorKind, HttpTransporter, OperationContext, Operator as AsyncOperator};
 use opendal_http_transport_reqwest::ReqwestTransport;
-use rustls::{ClientConfig, RootCertStore};
 use sync::share::{ConditionalGet, ObjectStore, ObjectTag, ObjectValue, ProbeObject, StoreError};
 
+use crate::opendal_fs::shared_tls_config;
 use crate::OpenDalConfig;
 use reqwest::Client;
 use sync::protocol;
@@ -34,13 +34,7 @@ impl OpenDalObjectStore {
     /// Construct a share store rooted below `<backend-root>/.rune/sync/`.
     pub fn new(config: OpenDalConfig) -> Result<Self, StoreError> {
         let http_client = Client::builder()
-            .tls_backend_preconfigured(
-                ClientConfig::builder()
-                    .with_root_certificates(RootCertStore {
-                        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                    })
-                    .with_no_client_auth(),
-            )
+            .tls_backend_preconfigured(shared_tls_config())
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
             .build()

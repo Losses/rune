@@ -14,7 +14,7 @@ mod service;
 
 use std::env;
 use std::fs;
-use std::io::{BufWriter, ErrorKind};
+use std::io::{BufReader, BufWriter, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -118,9 +118,7 @@ impl Freedesktop {
                 return Ok(Some(thumbnail));
             }
         }
-        if !metadata.is_file()
-            || read_current(&cache.join(FAILURES).join(&name), &item, size).is_some()
-        {
+        if !metadata.is_file() || is_current_metadata(&cache.join(FAILURES).join(&name), &item) {
             return Ok(None);
         }
         let (bucket, edge) = bucket_for(size);
@@ -259,13 +257,7 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
-/// The thumbnail cached in `file` if it was made from this version of the
-/// item.
-fn read_current(file: &Path, item: &Item, size: ThumbnailSize) -> Option<Thumbnail> {
-    let bytes = fs::read(file).ok()?;
-    let decoder = png::Decoder::new(bytes.as_slice());
-    let reader = decoder.read_info().ok()?;
-    let info = reader.info();
+fn info_matches(info: &png::Info<'_>, item: &Item) -> bool {
     let text = |key: &str| {
         info.uncompressed_latin1_text
             .iter()
@@ -279,16 +271,63 @@ fn read_current(file: &Path, item: &Item, size: ThumbnailSize) -> Option<Thumbna
             })
     };
     if text("Thumb::URI").as_deref() != Some(item.uri.as_str()) {
-        return None;
+        return false;
     }
     // tumbler and newer GNOME write fractional seconds; the whole second is
     // what the cache's writers agree on.
-    let stored = text("Thumb::MTime")?;
-    let seconds = stored.trim().split('.').next()?.parse::<u64>().ok()?;
-    if seconds != item.mtime {
+    let Some(stored) = text("Thumb::MTime") else {
+        return false;
+    };
+    let Some(seconds) = stored
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    seconds == item.mtime
+}
+
+/// Whether the PNG at `file` carries metadata matching this version of `item`,
+/// without decoding its pixel data.
+fn is_current_metadata(file: &Path, item: &Item) -> bool {
+    let Ok(file) = fs::File::open(file) else {
+        return false;
+    };
+    let decoder = png::Decoder::new(BufReader::new(file));
+    let Ok(reader) = decoder.read_info() else {
+        return false;
+    };
+    info_matches(reader.info(), item)
+}
+
+/// The thumbnail cached in `file` if it was made from this version of the
+/// item.
+fn read_current(file: &Path, item: &Item, size: ThumbnailSize) -> Option<Thumbnail> {
+    let file = fs::File::open(file).ok()?;
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    if !info_matches(reader.info(), item) {
         return None;
     }
-    let image = image::load_from_memory_with_format(&bytes, ImageFormat::Png).ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(frame.buffer_size());
+    let image = match frame.color_type {
+        png::ColorType::Rgba => image::RgbaImage::from_raw(frame.width, frame.height, buf)
+            .map(image::DynamicImage::ImageRgba8)?,
+        png::ColorType::Rgb => image::RgbImage::from_raw(frame.width, frame.height, buf)
+            .map(image::DynamicImage::ImageRgb8)?,
+        png::ColorType::Grayscale => image::GrayImage::from_raw(frame.width, frame.height, buf)
+            .map(image::DynamicImage::ImageLuma8)?,
+        png::ColorType::GrayscaleAlpha => {
+            image::GrayAlphaImage::from_raw(frame.width, frame.height, buf)
+                .map(image::DynamicImage::ImageLumaA8)?
+        }
+        _ => return None,
+    };
     Some(fit(image, size))
 }
 

@@ -110,6 +110,8 @@ impl DecodeError for Infallible {
     }
 }
 
+const MAX_CONSECUTIVE_RECONNECT_TIMEOUTS: u32 = 3;
+
 #[derive(PartialEq, Eq)]
 enum DownloadAction {
     Continue,
@@ -137,6 +139,7 @@ pub(crate) struct Source<S: SourceStream, W: StorageWriter> {
     cancellation_token: CancellationToken,
     finished: bool,
     interrupted: Interrupted,
+    consecutive_reconnect_timeouts: u32,
 }
 
 impl<S, W> Source<S, W>
@@ -174,6 +177,7 @@ where
             cancellation_token,
             finished: false,
             interrupted: Interrupted::default(),
+            consecutive_reconnect_timeouts: 0,
         }
     }
 
@@ -319,16 +323,33 @@ where
         // We already know there's a network issue if we're attempting a reconnect.
         // A retry policy on the client may cause an exponential backoff to be triggered here, so
         // we'll cap the reconnect time to prevent additional delays between reconnect attempts.
-        let reconnect_pos = tokio::time::timeout(self.retry_timeout, stream.reconnect(pos)).await;
-        if reconnect_pos
-            .inspect_err(|e| warn!("error attempting to reconnect: {e:?}"))
-            .is_ok()
-            && let Some(on_reconnect) = &mut self.on_reconnect
-        {
-            on_reconnect(stream, &self.cancellation_token);
+        match tokio::time::timeout(self.retry_timeout, stream.reconnect(pos)).await {
+            Ok(Ok(())) => {
+                self.consecutive_reconnect_timeouts = 0;
+                if let Some(on_reconnect) = &mut self.on_reconnect {
+                    on_reconnect(stream, &self.cancellation_token);
+                }
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                warn!("error attempting to reconnect: {e:?}");
+                Err(e)
+            }
+            Err(elapsed) => {
+                self.consecutive_reconnect_timeouts += 1;
+                warn!(
+                    attempt = self.consecutive_reconnect_timeouts,
+                    "timed out attempting to reconnect: {elapsed:?}"
+                );
+                if self.consecutive_reconnect_timeouts >= MAX_CONSECUTIVE_RECONNECT_TIMEOUTS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out attempting to reconnect",
+                    ));
+                }
+                Ok(())
+            }
         }
-
-        Ok(())
     }
 
     async fn handle_prefetch(

@@ -1122,3 +1122,100 @@ async fn completion_of_known_length_after_a_reconnect_is_complete() {
     tx.send(None).expect("end the stream");
     assert!(complete_at_end(&completion).await);
 }
+
+enum ReconnectOutcome {
+    Fail(io::ErrorKind),
+    Hang,
+}
+
+struct ReconnectTestStream {
+    outcome: ReconnectOutcome,
+}
+
+impl Stream for ReconnectTestStream {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Pending
+    }
+}
+
+impl SourceStream for ReconnectTestStream {
+    type Params = ();
+    type StreamCreationError = Infallible;
+
+    async fn create((): ()) -> Result<Self, Infallible> {
+        unreachable!("tests build the stream themselves")
+    }
+
+    fn content_length(&self) -> Option<u64> {
+        Some(16)
+    }
+
+    async fn seek_range(&mut self, _: u64, _: Option<u64>) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn reconnect(&mut self, _: u64) -> io::Result<()> {
+        match self.outcome {
+            ReconnectOutcome::Fail(kind) => Err(io::Error::new(kind, "reconnect rejected")),
+            ReconnectOutcome::Hang => std::future::pending().await,
+        }
+    }
+
+    fn supports_seek(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn handle_reconnect_propagates_stream_reconnect_error() {
+    let (_, writer) = MemoryStorageProvider
+        .into_reader_writer(Some(16))
+        .expect("create memory storage");
+    let mut source = Source::new(
+        writer,
+        Some(16),
+        Settings::default()
+            .prefetch_bytes(0)
+            .retry_timeout(Duration::from_millis(50)),
+        CancellationToken::new(),
+    );
+    let mut stream = ReconnectTestStream {
+        outcome: ReconnectOutcome::Fail(io::ErrorKind::PermissionDenied),
+    };
+    let err = source
+        .handle_reconnect(&mut stream)
+        .await
+        .expect_err("reconnect error must be propagated");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
+async fn handle_reconnect_errors_after_consecutive_timeout_cap() {
+    let (_, writer) = MemoryStorageProvider
+        .into_reader_writer(Some(16))
+        .expect("create memory storage");
+    let mut source = Source::new(
+        writer,
+        Some(16),
+        Settings::default()
+            .prefetch_bytes(0)
+            .retry_timeout(Duration::from_millis(10)),
+        CancellationToken::new(),
+    );
+    let mut stream = ReconnectTestStream {
+        outcome: ReconnectOutcome::Hang,
+    };
+    for _ in 0..super::MAX_CONSECUTIVE_RECONNECT_TIMEOUTS - 1 {
+        source
+            .handle_reconnect(&mut stream)
+            .await
+            .expect("timeouts below cap retry");
+    }
+    let err = source
+        .handle_reconnect(&mut stream)
+        .await
+        .expect_err("reaching timeout cap must fail");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+}

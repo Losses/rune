@@ -129,7 +129,7 @@ async fn open_local_source(fsio: Arc<FsIo>, path: PathBuf) -> Result<AnySource> 
         OggLayoutMode::LazyProbe
     };
     let mut decoder = match probe_decoder(
-        BufReader::new(stream),
+        BufReader::with_capacity(64 * 1024, stream),
         extension.map(str::to_owned),
         None,
         ogg_layout_mode,

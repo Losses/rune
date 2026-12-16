@@ -350,6 +350,14 @@ impl<C: Client> SourceStream for HttpStream<C> {
                 .await
                 .map_err(|e| io::Error::other(e.to_string()))
                 .wrap_err(&format!("error sending HTTP request to {}", self.url))?;
+            let response = match response.into_result() {
+                Ok(response) => Ok(response),
+                Err(e) => {
+                    let error = e.decode_error().await;
+                    Err(io::Error::other(error))
+                        .wrap_err(&format!("error getting HTTP response from {}", self.url))
+                }
+            }?;
             self.stream = Box::new(response.stream());
             Ok(())
         }
