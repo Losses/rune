@@ -537,8 +537,12 @@ pub async fn get_centralized_analysis_result(
     main_db: &DatabaseConnection,
     file_ids: Vec<i32>,
 ) -> Result<AggregatedAnalysisResult> {
+    let mut unique_ids = file_ids;
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+
     let mut analysis_results = Vec::new();
-    for chunk in file_ids.chunks(500) {
+    for chunk in unique_ids.chunks(500) {
         let mut rows = media_analysis::Entity::find()
             .join(
                 JoinType::InnerJoin,
@@ -890,5 +894,79 @@ mod tests {
             resolve_analysis_path(root, "\\Artist/Album", "track.flac"),
             PathBuf::from("/music/library/Artist/Album/track.flac")
         );
+    }
+
+    #[tokio::test]
+    async fn get_centralized_analysis_result_deduplicates_ids_across_chunks() -> Result<()> {
+        let _ = migration::initialize_node_id(Uuid::new_v4().to_string());
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let hash1 = "a".repeat(64);
+        let hash2 = "b".repeat(64);
+        let file1 = media_files::Entity::insert(media_files::ActiveModel {
+            file_name: Set("track1.ogg".into()),
+            directory: Set(String::new()),
+            extension: Set("ogg".into()),
+            file_hash: Set("file-hash-1".into()),
+            last_modified: Set("2020".into()),
+            sample_rate: Set(44100),
+            duration: Set(1.into()),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            local_available: Set(true),
+            content_hash: Set(Some(hash1.clone())),
+            content_size: Set(Some(100)),
+            ..Default::default()
+        })
+        .exec_with_returning(&db)
+        .await?;
+
+        let file2 = media_files::Entity::insert(media_files::ActiveModel {
+            file_name: Set("track2.ogg".into()),
+            directory: Set(String::new()),
+            extension: Set("ogg".into()),
+            file_hash: Set("file-hash-2".into()),
+            last_modified: Set("2020".into()),
+            sample_rate: Set(44100),
+            duration: Set(1.into()),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            local_available: Set(true),
+            content_hash: Set(Some(hash2.clone())),
+            content_size: Set(Some(200)),
+            ..Default::default()
+        })
+        .exec_with_returning(&db)
+        .await?;
+
+        for (file, hash, size, rms_val) in [
+            (&file1, &hash1, 100i64, "0.2"),
+            (&file2, &hash2, 200i64, "0.8"),
+        ] {
+            media_analysis::Entity::insert(media_analysis::ActiveModel {
+                file_id: ActiveValue::Set(file.id),
+                analysis_version: ActiveValue::Set(analysis::CURRENT_ANALYSIS_VERSION),
+                source_hash: ActiveValue::Set(Some(hash.clone())),
+                source_size: ActiveValue::Set(Some(size)),
+                rms: ActiveValue::Set(Some(rms_val.parse().unwrap())),
+                source_uuid: ActiveValue::Set(Uuid::new_v4().to_string()),
+                ..Default::default()
+            })
+            .exec(&db)
+            .await?;
+        }
+
+        // Put `file1.id` across the 500-item chunk boundary (chunk 0 and chunk 1)
+        // along with `file2.id` so duplicates would skew the centroid without dedup.
+        let mut ids = vec![file1.id; 500];
+        ids.push(file1.id);
+        ids.push(file2.id);
+
+        let result = get_centralized_analysis_result(&db, ids).await?;
+        assert!(
+            (result.rms - 0.5).abs() < 1e-6,
+            "expected deduplicated mean 0.5, got {}",
+            result.rms
+        );
+        Ok(())
     }
 }

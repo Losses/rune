@@ -263,8 +263,12 @@ macro_rules! collection_query {
             async fn get_by_ids(main_db: &MainDbConnection, ids: &[i32]) -> Result<Vec<Self>> {
                 use anyhow::Context;
 
-                let mut items = Vec::with_capacity(ids.len());
-                for chunk in ids.chunks(500) {
+                let mut unique_ids = ids.to_vec();
+                unique_ids.sort_unstable();
+                unique_ids.dedup();
+
+                let mut items = Vec::with_capacity(unique_ids.len());
+                for chunk in unique_ids.chunks(500) {
                     let mut rows = <$item_entity::Entity>::find()
                         .filter(<$item_entity::Column>::Id.is_in(chunk.iter().copied()))
                         .all(main_db)
