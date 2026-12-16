@@ -1015,7 +1015,7 @@ void main() {
         );
         final list = find.descendant(
           of: find.byType(BandScreenTrackList),
-          matching: find.byType(ListView),
+          matching: find.byType(CustomScrollView),
         );
         final padding = getScrollContainerPadding(
           tester.element(list),
