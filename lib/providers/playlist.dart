@@ -24,6 +24,7 @@ final class PlaylistEntry {
 class PlaylistProvider with ChangeNotifier {
   List<PlaylistEntry> _items = [];
   Uint64? _revision;
+  String? _sessionId;
   List<PlaylistEntry>? _pendingReorder;
   Uint64? _pendingReorderCallId;
   final Set<int> _pendingCallIds = {};
@@ -105,9 +106,17 @@ class PlaylistProvider with ChangeNotifier {
   }
 
   void _updatePlaylist(PlaylistUpdate playlistUpdate) {
+    if (_pendingReorder == null &&
+        _revision != null &&
+        _revision == playlistUpdate.revision &&
+        _sessionId == playlistUpdate.sessionId &&
+        _items.length == playlistUpdate.items.length) {
+      return;
+    }
     _pendingReorder = null;
     _pendingReorderCallId = null;
     _revision = playlistUpdate.revision;
+    _sessionId = playlistUpdate.sessionId;
     final newItems = playlistUpdate.items;
     _items = newItems
         .asMap()

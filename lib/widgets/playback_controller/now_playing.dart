@@ -18,16 +18,21 @@ class NowPlaying extends StatelessWidget {
     final theme = FluentTheme.of(context);
     final typography = theme.typography;
 
-    final statusProvider = Provider.of<PlaybackStatusProvider>(context);
-    final status = statusProvider.playbackStatus;
-    final item = statusProvider.playingItem;
-
     final keptClear = context.keptClear;
     final r = Provider.of<ResponsiveProvider>(context);
     final miniLayout = r.smallerOrEqualTo(DeviceType.tablet);
     final hideProgress = r.smallerOrEqualTo(DeviceType.phone);
 
-    final progress = ControllerProgressBar(item: item, status: status);
+    Widget buildProgress() {
+      return Consumer<PlaybackStatusProvider>(
+        builder: (context, statusProvider, _) {
+          return ControllerProgressBar(
+            item: statusProvider.playingItem,
+            status: statusProvider.playbackStatus,
+          );
+        },
+      );
+    }
 
     return SizedBox.expand(
       child: Align(
@@ -42,32 +47,48 @@ class NowPlaying extends StatelessWidget {
                       ? Expanded(
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 116),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                TrackTitle(
-                                  title: status.title ?? "",
-                                  style: typography.body,
-                                  onPressed: showCoverArtWall,
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  status.artist ?? "",
-                                  overflow: TextOverflow.ellipsis,
-                                  style: typography.caption?.apply(
-                                    color: theme.inactiveColor.withAlpha(160),
+                            child:
+                                Selector<
+                                  PlaybackStatusProvider,
+                                  ({String title, String artist})
+                                >(
+                                  selector: (_, provider) => (
+                                    title: provider.playbackStatus.title ?? "",
+                                    artist:
+                                        provider.playbackStatus.artist ?? "",
                                   ),
+                                  builder: (context, data, _) {
+                                    return Column(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        TrackTitle(
+                                          title: data.title,
+                                          style: typography.body,
+                                          onPressed: showCoverArtWall,
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          data.artist,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: typography.caption?.apply(
+                                            color: theme.inactiveColor
+                                                .withAlpha(160),
+                                          ),
+                                        ),
+                                      ],
+                                    );
+                                  },
                                 ),
-                              ],
-                            ),
                           ),
                         )
-                      : progress,
+                      : buildProgress(),
                   if (hideProgress) const SizedBox(width: 88),
                 ],
               )
-            : progress,
+            : buildProgress(),
       ),
     );
   }

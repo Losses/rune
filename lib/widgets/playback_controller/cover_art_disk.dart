@@ -368,9 +368,29 @@ class CoverArtDiskState extends State<CoverArtDisk>
 
   @override
   Widget build(BuildContext context) {
-    final statusProvider = Provider.of<PlaybackStatusProvider>(context);
-    final status = statusProvider.playbackStatus;
-    final notReady = statusProvider.notReady;
+    final statusData = context
+        .select<
+          PlaybackStatusProvider,
+          ({
+            String? coverArtPath,
+            bool notReady,
+            bool playing,
+            String album,
+            String artist,
+            double duration,
+          })
+        >((provider) {
+          final status = provider.playbackStatus;
+          return (
+            coverArtPath: status.coverArtPath,
+            notReady: provider.notReady,
+            playing: status.state == PlaybackState.playing,
+            album: status.album ?? "",
+            artist: status.artist ?? "",
+            duration: status.duration,
+          );
+        });
+    final notReady = statusData.notReady;
     final r = Provider.of<ResponsiveProvider>(context);
     final screen = Provider.of<ScreenSizeProvider>(context).screenSize;
 
@@ -380,9 +400,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
     final isCar = r.smallerOrEqualTo(DeviceType.car, false);
     final isWatch = smallerThanWatch(screen);
 
-    if (_currentPath != status.coverArtPath) {
+    if (_currentPath != statusData.coverArtPath) {
       _handlePathChange(
-        status.coverArtPath,
+        statusData.coverArtPath,
         size,
         isCar,
         theme.fastAnimationDuration,
@@ -403,7 +423,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
         ? screen.height / 2 + size * 1.2
         : (screen.height / 2) + screen.height / 6;
 
-    if (!_ticker.isTicking && !_atRest(status.state == PlaybackState.playing)) {
+    if (!_ticker.isTicking && !_atRest(statusData.playing)) {
       _ticker.start();
     }
 
@@ -492,9 +512,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
                                 size: size,
                                 path: _currentPath,
                                 hint: (
-                                  status.album ?? "",
-                                  status.artist ?? "",
-                                  'Total Time ${formatTime(status.duration)}',
+                                  statusData.album,
+                                  statusData.artist,
+                                  'Total Time ${formatTime(statusData.duration)}',
                                 ),
                               ),
                             ),

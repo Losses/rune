@@ -82,12 +82,10 @@ class PlaybackModeButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Consumer<PlaybackStatusProvider>(
-      builder: (context, playbackStatusProvider, child) {
-        final PlaybackMode currentMode =
-            playbackStatusProvider.playbackStatus.playbackMode ??
-            PlaybackMode.sequential;
-
+    return Selector<PlaybackStatusProvider, PlaybackMode>(
+      selector: (_, provider) =>
+          provider.playbackStatus.playbackMode ?? PlaybackMode.sequential,
+      builder: (context, currentMode, child) {
         return CapabilityGate(
           capability: capabilityForRequest(
             context,

@@ -11,10 +11,7 @@ import '../tile/tile.dart';
 import '../ax_reveal/ax_reveal.dart';
 
 class NowPlayingTrackCoverArtButton extends StatefulWidget {
-  const NowPlayingTrackCoverArtButton({
-    super.key,
-    required this.size,
-  });
+  const NowPlayingTrackCoverArtButton({super.key, required this.size});
 
   final double? size;
 
@@ -27,29 +24,42 @@ class _NowPlayingTrackCoverArtButtonState
     extends State<NowPlayingTrackCoverArtButton> {
   @override
   Widget build(BuildContext context) {
-    final statusProvider = Provider.of<PlaybackStatusProvider>(context);
-    final status = statusProvider.playbackStatus;
-
-    return AxPressure(
-      child: AxReveal0(
-        child: SizedBox(
-          width: widget.size,
-          height: widget.size,
-          child: Tile(
-            onPressed: showCoverArtWall,
-            tolerateMode: true,
-            child: CoverArt(
-              path: status.coverArtPath,
-              hint: (
-                status.album ?? "",
-                status.artist ?? "",
-                'Total Time ${formatTime(status.duration)}'
+    return Selector<
+      PlaybackStatusProvider,
+      ({String? coverArtPath, String album, String artist, double duration})
+    >(
+      selector: (_, provider) {
+        final status = provider.playbackStatus;
+        return (
+          coverArtPath: status.coverArtPath,
+          album: status.album ?? "",
+          artist: status.artist ?? "",
+          duration: status.duration,
+        );
+      },
+      builder: (context, data, _) {
+        return AxPressure(
+          child: AxReveal0(
+            child: SizedBox(
+              width: widget.size,
+              height: widget.size,
+              child: Tile(
+                onPressed: showCoverArtWall,
+                tolerateMode: true,
+                child: CoverArt(
+                  path: data.coverArtPath,
+                  hint: (
+                    data.album,
+                    data.artist,
+                    'Total Time ${formatTime(data.duration)}',
+                  ),
+                  size: widget.size,
+                ),
               ),
-              size: widget.size,
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }

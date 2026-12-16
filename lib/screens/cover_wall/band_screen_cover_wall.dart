@@ -5,10 +5,13 @@ import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../config/animation.dart';
 import '../../bindings/bindings.dart';
+import '../../utils/playing_item.dart';
 import '../../widgets/belt_container.dart';
 import '../../widgets/smooth_horizontal_scroll.dart';
 import '../../widgets/start_screen/band_link_tile.dart';
 import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
+import '../../providers/playing_item_capabilities.dart';
+import '../../providers/request_capabilities.dart';
 import '../../providers/status.dart';
 import '../../providers/volume.dart';
 import '../../providers/playback_controller.dart';
@@ -44,14 +47,25 @@ class LibraryHomeListState extends State<BandScreenCoverWallView> {
   @override
   Widget build(BuildContext context) {
     final controllers = Provider.of<PlaybackControllerProvider>(context);
-    Provider.of<PlaybackStatusProvider>(context);
+    Provider.of<RequestCapabilitiesProvider?>(context);
+    Provider.of<PlayingItemCapabilitiesProvider?>(context);
+    context.select<
+      PlaybackStatusProvider,
+      ({PlaybackState state, bool ready, PlayingItem? item})
+    >(
+      (provider) => (
+        state: provider.playbackStatus.state,
+        ready: provider.playbackStatus.ready,
+        item: provider.playingItem,
+      ),
+    );
     Provider.of<VolumeProvider>(context);
 
     final children = controllers
         .availableEntries(context)
         .where((x) => x.onShortcut != null)
         .where(
-          (item) => item.capability(context, true) is! RequestCapabilityHidden,
+          (item) => item.capability(context, false) is! RequestCapabilityHidden,
         )
         .map(
           (item) => Padding(
@@ -59,7 +73,7 @@ class LibraryHomeListState extends State<BandScreenCoverWallView> {
             child: AspectRatio(
               aspectRatio: 1,
               child: CapabilityGate(
-                capability: item.capability(context, true),
+                capability: item.capability(context, false),
                 child: BandLinkTile(
                   title: item.titleBuilder(context),
                   onPressed: () {
