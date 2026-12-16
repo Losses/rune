@@ -31,7 +31,7 @@ use crate::entities::{
 };
 use crate::sync::SeaOrmSyncStore;
 use crate::sync::model::{Collection, ObjectKey};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use metadata::describe::FileDescription;
 use rust_decimal::prelude::ToPrimitive;
 use sea_orm::entity::prelude::*;
@@ -291,7 +291,7 @@ pub async fn get_duration_by_file_id(db: &DatabaseConnection, file_id: i32) -> R
         .await?;
 
     if let Some(entry) = analysis_entry {
-        Ok(entry.duration.to_f64().unwrap())
+        entry.duration.to_f64().context("invalid track duration")
     } else {
         Err(ExpectedError::NotFound {
             what: "analysis record",

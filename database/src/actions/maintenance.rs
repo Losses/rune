@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use metadata::cover_art::{COVER_ART_REENCODE_BYTES, get_primary_color, normalize_cover_art_bytes};
@@ -27,6 +26,7 @@ use crate::actions::resolved_metadata::encode_provenance;
 use crate::actions::resolved_metadata::lifecycle::{BrowseKind, allocate_handle};
 use crate::actions::resolved_metadata::synced::TAG_LIMIT;
 use crate::actions::search::{fts5_owner_match, replace_catalog_terms};
+use crate::actions::utils::background_compute_pool;
 use crate::entities::music_metadata::{album_summaries, browse_handles};
 use crate::entities::{media_cover_art, media_files, search_index, source_tags};
 use crate::sync::SeaOrmSyncStore;
@@ -51,8 +51,6 @@ pub struct DatabaseMaintenanceReport {
 /// Cover rows re-encoded per locked transaction. Kept small so the decoded
 /// images of one batch never all sit in memory at once.
 const COVER_BATCH_SIZE: u64 = 16;
-/// Concurrent image decode/encode workers; bounds peak decoded-image memory.
-const COVER_DECODE_WORKERS: usize = 4;
 /// Detail rows slimmed per transaction.
 const PROVENANCE_BATCH_SIZE: u64 = 256;
 /// Bounded compaction steps committed together while draining sync history.
@@ -117,12 +115,6 @@ async fn normalize_oversized_covers(
     let Some(max_id) = max_id else {
         return Ok(0);
     };
-    let pool = Arc::new(
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(COVER_DECODE_WORKERS)
-            .build()
-            .context("cover art decode pool failed to start")?,
-    );
     let mut normalized = 0u64;
     let mut last_id = i32::MIN;
     loop {
@@ -141,12 +133,11 @@ async fn normalize_oversized_covers(
         last_id = last.id;
 
         // Image decoding and re-encoding stay off the async workers, spread
-        // over a few pool threads so at most COVER_DECODE_WORKERS decoded
-        // images are alive at once. A row whose bytes do not decode is
-        // skipped, not fatal to the whole run.
-        let pool = Arc::clone(&pool);
+        // over the shared background compute pool so peak decoded-image
+        // memory stays bounded. A row whose bytes do not decode is skipped,
+        // not fatal to the whole run.
         let prepared = tokio::task::spawn_blocking(move || {
-            pool.install(|| {
+            background_compute_pool().install(|| {
                 rows.into_par_iter()
                     .filter_map(|mut row| {
                         let original_len = row.binary.len();

@@ -9,10 +9,16 @@ use std::path::{Component, Path, PathBuf};
 /// The file name that carries ignore rules in any directory.
 pub const IGNORE_FILE_NAME: &str = ".runeignore";
 
+#[derive(Debug)]
+enum IgnoreMatcher {
+    Literal(String),
+    Regex(Regex),
+}
+
 /// One parsed line of a `.runeignore` file.
 #[derive(Debug)]
 struct IgnoreRule {
-    regex: Regex,
+    matcher: IgnoreMatcher,
     /// The pattern contains a `/` (after stripping a leading one), so it is
     /// matched against the whole path relative to the `.runeignore` directory.
     anchored: bool,
@@ -24,23 +30,23 @@ struct IgnoreRule {
 
 impl IgnoreRule {
     fn matches(&self, rel: &str, is_dir: bool) -> bool {
-        if self.anchored {
-            // A directory-only rule never matches a file directly; what is
-            // beneath a matched directory is caught by the ancestor check in
-            // `IgnoreSet::is_ignored`.
-            if self.dir_only && !is_dir {
-                return false;
-            }
-            self.regex.is_match(rel)
+        // A directory-only rule never matches a file directly; what is
+        // beneath a matched directory is caught by the ancestor check in
+        // `IgnoreSet::is_ignored`.
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        // Unanchored rules contain no `/` and match only the candidate's
+        // own name; ancestor directories are checked separately in
+        // `IgnoreSet::is_ignored`.
+        let target = if self.anchored {
+            rel
         } else {
-            // Unanchored rules contain no `/` and match only the candidate's
-            // own name; ancestor directories are checked separately in
-            // `IgnoreSet::is_ignored`.
-            if self.dir_only && !is_dir {
-                return false;
-            }
-            let name = rel.rsplit('/').next().unwrap_or(rel);
-            self.regex.is_match(name)
+            rel.rsplit('/').next().unwrap_or(rel)
+        };
+        match &self.matcher {
+            IgnoreMatcher::Literal(lit) => target == lit,
+            IgnoreMatcher::Regex(regex) => regex.is_match(target),
         }
     }
 }
@@ -159,15 +165,20 @@ fn parse_rule(line: &str) -> Option<IgnoreRule> {
     };
     // An unanchored pattern holds no `/`, so its body is a single segment
     // matched against one path segment at any depth.
-    let regex = match Regex::new(&format!("(?s)^{}$", glob_body(pattern))) {
-        Ok(regex) => regex,
-        Err(error) => {
-            log::warn!("Skipping invalid .runeignore pattern {pattern:?}: {error}");
-            return None;
-        }
+    let matcher = if !pattern.contains(['*', '?', '[', '\\']) {
+        IgnoreMatcher::Literal(pattern.to_owned())
+    } else {
+        let regex = match Regex::new(&format!("(?s)^{}$", glob_body(pattern))) {
+            Ok(regex) => regex,
+            Err(error) => {
+                log::warn!("Skipping invalid .runeignore pattern {pattern:?}: {error}");
+                return None;
+            }
+        };
+        IgnoreMatcher::Regex(regex)
     };
     Some(IgnoreRule {
-        regex,
+        matcher,
         anchored,
         negated,
         dir_only,
@@ -555,5 +566,39 @@ mod tests {
         assert_eq!(glob_body("a/**/b"), "a/(?:[^/]+/)*b");
         assert_eq!(glob_body("**"), ".*");
         assert_eq!(glob_body("a/b"), "a/b");
+    }
+
+    #[test]
+    fn literal_fast_path_matches_glob_semantics() {
+        let set = single_set(
+            ".",
+            "exact.flac\ndir_only/\nsub/anchored.wav\n*.tmp\n!keep.tmp\n",
+        );
+        assert!(matches!(
+            set.files[0].rules[0].matcher,
+            IgnoreMatcher::Literal(_)
+        ));
+        assert!(matches!(
+            set.files[0].rules[1].matcher,
+            IgnoreMatcher::Literal(_)
+        ));
+        assert!(matches!(
+            set.files[0].rules[2].matcher,
+            IgnoreMatcher::Literal(_)
+        ));
+        assert!(matches!(
+            set.files[0].rules[3].matcher,
+            IgnoreMatcher::Regex(_)
+        ));
+
+        assert!(ignored(&set, "exact.flac", false));
+        assert!(ignored(&set, "nested/exact.flac", false));
+        assert!(!ignored(&set, "exact.flac.bak", false));
+        assert!(ignored(&set, "dir_only", true));
+        assert!(!ignored(&set, "dir_only", false));
+        assert!(ignored(&set, "sub/anchored.wav", false));
+        assert!(!ignored(&set, "other/sub/anchored.wav", false));
+        assert!(ignored(&set, "a.tmp", false));
+        assert!(!ignored(&set, "keep.tmp", false));
     }
 }

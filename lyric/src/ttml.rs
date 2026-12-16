@@ -65,7 +65,12 @@ fn collapse_whitespace(text: &str) -> String {
     if text.starts_with(char::is_whitespace) {
         result.push(' ');
     }
-    result.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    for (i, word) in text.split_whitespace().enumerate() {
+        if i > 0 {
+            result.push(' ');
+        }
+        result.push_str(word);
+    }
     if text.ends_with(char::is_whitespace) && !result.ends_with(' ') {
         result.push(' ');
     }
@@ -559,5 +564,18 @@ mod tests {
     fn test_parse_ttml_bom() {
         let content = "\u{FEFF}<tt><body><div><p begin=\"1s\" end=\"2s\">a</p></div></body></tt>";
         assert_eq!(parse_ttml(content).unwrap().lyrics.len(), 1);
+    }
+
+    #[test]
+    fn test_collapse_whitespace_edges() {
+        assert_eq!(collapse_whitespace(""), "");
+        assert_eq!(collapse_whitespace("   \t\n "), " ");
+        assert_eq!(collapse_whitespace("word"), "word");
+        assert_eq!(collapse_whitespace("  word  "), " word ");
+        assert_eq!(
+            collapse_whitespace("  hello   \t\n world  "),
+            " hello world "
+        );
+        assert_eq!(collapse_whitespace("hello   world"), "hello world");
     }
 }

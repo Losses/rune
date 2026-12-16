@@ -1,4 +1,5 @@
 use crate::actions::file::{get_files_by_ids, hash_file, run_with_verified_content};
+use crate::actions::utils::background_compute_concurrency;
 use crate::error::ExpectedError;
 use crate::sync::SeaOrmSyncStore;
 use crate::sync::accepted as crate_sync_accepted;
@@ -426,7 +427,7 @@ where
                 Ok::<_, anyhow::Error>((file, inspected))
             }
         }))
-        .buffer_unordered(batch_size.min(8));
+        .buffer_unordered(batch_size.min(background_compute_concurrency()));
         let mut inspected = Vec::new();
         while let Some(result) = work.next().await {
             let (file, inspection) = result?;

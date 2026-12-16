@@ -76,7 +76,9 @@ fn estimated_tag_bytes(metadata: &Option<(FileMetadata, LocalMetadata)>) -> usiz
 }
 
 fn scan_worker_concurrency(fsio: &FsIo) -> usize {
-    if cfg!(target_os = "android") || fsio.storage() != StorageLocation::Local {
+    if cfg!(any(target_os = "ios", target_os = "android"))
+        || fsio.storage() != StorageLocation::Local
+    {
         return 2;
     }
     std::thread::available_parallelism()

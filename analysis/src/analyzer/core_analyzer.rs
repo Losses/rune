@@ -165,11 +165,18 @@ impl Analyzer {
         check_cancellation!(self);
         if self.sample_rate == 0 {
             self.sample_rate = sample_rate;
-            self.initialize_resampler();
+            if let Err(error) = self.initialize_resampler() {
+                log::warn!("failed to initialize analysis resampler: {error:#}");
+                self.is_cancelled = true;
+                return;
+            }
         }
         let mut samples = mem::take(&mut self.sample_buffer);
         samples.extend_from_slice(mono);
-        self.consume_mixed_samples(samples, mono.len());
+        if let Err(error) = self.consume_mixed_samples(samples, mono.len()) {
+            log::warn!("failed to analyze mono samples: {error:#}");
+            self.is_cancelled = true;
+        }
     }
 
     /// Finalize a streaming mono-PCM analysis started with [`Self::push_mono_samples`].
@@ -177,7 +184,10 @@ impl Analyzer {
         if self.sample_rate == 0 || self.is_cancelled || (self.fn_is_cancelled)() {
             return None;
         }
-        self.finish_audio_stream();
+        if let Err(error) = self.finish_audio_stream() {
+            log::warn!("failed to finalize mono analysis stream: {error:#}");
+            return None;
+        }
         if self.is_cancelled || (self.fn_is_cancelled)() || self.count == 0 {
             return None;
         }
@@ -202,17 +212,17 @@ impl Analyzer {
         self.sub_analyzer = Some(sub_analyzer);
     }
 
-    fn process_audio_buffer<T>(&mut self, buf: &AudioBuffer<T>)
+    fn process_audio_buffer<T>(&mut self, buf: &AudioBuffer<T>) -> Result<()>
     where
         T: Sample + IntoSample<f32>,
     {
         let frames = buf.frames();
         let mut samples = mem::take(&mut self.sample_buffer);
         append_mixed(buf, &mut samples);
-        self.consume_mixed_samples(samples, frames);
+        self.consume_mixed_samples(samples, frames)
     }
 
-    fn consume_mixed_samples(&mut self, mut samples: Vec<f32>, frames: usize) {
+    fn consume_mixed_samples(&mut self, mut samples: Vec<f32>, frames: usize) -> Result<()> {
         self.total_samples += frames;
 
         if self.resampler.is_none() {
@@ -223,33 +233,46 @@ impl Analyzer {
             self.sample_buffer = samples;
             let mut consumed = 0;
             while target.len() - consumed >= self.window_size {
-                check_cancellation!(self);
-                self.process_audio_chunk(&target[consumed..consumed + self.window_size], false);
+                check_cancellation!(
+                    self,
+                    self.process_audio_chunk(&target[consumed..consumed + self.window_size], false)
+                );
                 consumed += self.window_size - self.overlap_size;
             }
-            target.drain(..consumed);
+            if consumed > 0 {
+                target.drain(..consumed);
+            }
             self.target_buffer = target;
-            return;
+            return Ok(());
         }
 
         let mut consumed = 0;
         while samples.len() - consumed >= self.actual_data_size {
-            check_cancellation!(self);
-            self.resample_source_block(&samples[consumed..consumed + self.actual_data_size], None);
+            check_cancellation!(
+                self,
+                self.resample_source_block(
+                    &samples[consumed..consumed + self.actual_data_size],
+                    None
+                )?
+            );
             consumed += self.actual_data_size;
         }
         // Consume each source sample once; overlap is applied after resampling.
-        samples.drain(..consumed);
+        if consumed > 0 {
+            samples.drain(..consumed);
+        }
         self.sample_buffer = samples;
+        Ok(())
     }
 
-    fn resample_source_block(&mut self, input: &[f32], final_length: Option<usize>) {
-        let (_, written) = self
+    fn resample_source_block(&mut self, input: &[f32], final_length: Option<usize>) -> Result<()> {
+        let resampler = self
             .resampler
             .as_mut()
-            .unwrap()
+            .context("resampler not initialized")?;
+        let (_, written) = resampler
             .process_into_buffer(&[input], &mut self.resampler_output_buffer, None)
-            .unwrap();
+            .context("resample audio block")?;
         let skip = self.delay_remaining.min(written);
         self.delay_remaining -= skip;
         let available = written - skip;
@@ -264,54 +287,51 @@ impl Analyzer {
             self.process_audio_chunk(&target[consumed..consumed + self.window_size], false);
             consumed += self.window_size - self.overlap_size;
         }
-        target.drain(..consumed);
+        if consumed > 0 {
+            target.drain(..consumed);
+        }
         self.target_buffer = target;
+        Ok(())
     }
 
-    fn initialize_resampler(&mut self) {
+    fn initialize_resampler(&mut self) -> Result<()> {
         if self.sample_rate == crate::ANALYSIS_SAMPLE_RATE {
             self.resampler = None;
             self.resampler_output_buffer.clear();
             self.actual_data_size = self.window_size;
             self.delay_remaining = 0;
-            return;
+            return Ok(());
         }
 
         let resample_ratio = crate::ANALYSIS_SAMPLE_RATE as f64 / self.sample_rate as f64;
         self.actual_data_size = ((self.window_size) as f64 / resample_ratio).ceil() as usize;
 
-        self.resampler = Some(
-            FftFixedInOut::<f32>::new(
-                self.sample_rate as usize,
-                crate::ANALYSIS_SAMPLE_RATE as usize,
-                self.actual_data_size,
-                1,
-            )
-            .unwrap(),
-        );
-        self.resampler_output_buffer = self
-            .resampler
-            .as_mut()
-            .unwrap()
-            .output_buffer_allocate(true);
-
-        self.actual_data_size = self.resampler.as_mut().unwrap().input_frames_max();
-        self.delay_remaining = self.resampler.as_ref().unwrap().output_delay();
+        let resampler = FftFixedInOut::<f32>::new(
+            self.sample_rate as usize,
+            crate::ANALYSIS_SAMPLE_RATE as usize,
+            self.actual_data_size,
+            1,
+        )
+        .context("create audio resampler")?;
+        self.resampler_output_buffer = resampler.output_buffer_allocate(true);
+        self.actual_data_size = resampler.input_frames_max();
+        self.delay_remaining = resampler.output_delay();
+        self.resampler = Some(resampler);
+        Ok(())
     }
 
-    fn finish_audio_stream(&mut self) {
+    fn finish_audio_stream(&mut self) -> Result<()> {
         if self.resampler.is_some() {
             let expected = (self.total_samples as u64 * crate::ANALYSIS_SAMPLE_RATE as u64)
                 .div_ceil(self.sample_rate as u64) as usize;
             if !self.sample_buffer.is_empty() {
                 self.sample_buffer.resize(self.actual_data_size, 0.0);
                 let input = mem::take(&mut self.sample_buffer);
-                self.resample_source_block(&input, Some(expected));
+                self.resample_source_block(&input, Some(expected))?;
             }
             let padding = vec![0.0; self.actual_data_size];
             while self.emitted_samples < expected {
-                check_cancellation!(self);
-                self.resample_source_block(&padding, Some(expected));
+                check_cancellation!(self, self.resample_source_block(&padding, Some(expected))?);
             }
             assert_eq!(self.emitted_samples, expected);
         }
@@ -329,6 +349,7 @@ impl Analyzer {
         let mut sub_analyzer = self.sub_analyzer.take().expect("sub_analyzer missing");
         sub_analyzer.flush(self);
         self.sub_analyzer = Some(sub_analyzer);
+        Ok(())
     }
 
     fn process_audio_stream(
@@ -337,7 +358,7 @@ impl Analyzer {
         decoder: &mut Box<dyn Decoder>,
         track_id: u32,
     ) -> Result<()> {
-        self.initialize_resampler();
+        self.initialize_resampler()?;
 
         // Decode loop.
         loop {
@@ -381,48 +402,48 @@ impl Analyzer {
             match decoded {
                 AudioBufferRef::U8(buf) => {
                     debug!("Decoded buffer type: U8, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
                 AudioBufferRef::U16(buf) => {
                     debug!("Decoded buffer type: U16, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
                 AudioBufferRef::U24(buf) => {
                     debug!("Decoded buffer type: U24, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
                 AudioBufferRef::U32(buf) => {
                     debug!("Decoded buffer type: U32, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
                 AudioBufferRef::S8(buf) => {
                     debug!("Decoded buffer type: S8, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
                 AudioBufferRef::S16(buf) => {
                     debug!("Decoded buffer type: S16, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
                 AudioBufferRef::S24(buf) => {
                     debug!("Decoded buffer type: S24, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
                 AudioBufferRef::S32(buf) => {
                     debug!("Decoded buffer type: S32, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
                 AudioBufferRef::F32(buf) => {
                     debug!("Decoded buffer type: F32, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
                 AudioBufferRef::F64(buf) => {
                     debug!("Decoded buffer type: F64, length: {}", buf.frames());
-                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref()));
+                    check_cancellation!(self, self.process_audio_buffer(buf.as_ref())?);
                 }
             }
         }
 
-        self.finish_audio_stream();
+        self.finish_audio_stream()?;
 
         debug!("Total samples: {}", self.total_samples);
 
@@ -478,13 +499,13 @@ mod streaming_tests {
 
     fn run(mut a: Analyzer, samples: &[f32], rate: u32, packet: usize) -> Analyzer {
         a.sample_rate = rate;
-        a.initialize_resampler();
+        a.initialize_resampler().unwrap();
         for chunk in samples.chunks(packet) {
             let mut input = mem::take(&mut a.sample_buffer);
             input.extend_from_slice(chunk);
-            a.consume_mixed_samples(input, chunk.len());
+            a.consume_mixed_samples(input, chunk.len()).unwrap();
         }
-        a.finish_audio_stream();
+        a.finish_audio_stream().unwrap();
         a
     }
 

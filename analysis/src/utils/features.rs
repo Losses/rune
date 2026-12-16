@@ -115,12 +115,10 @@ pub fn spectral_flux_from_zero(signal: &[f32], buffer_size: usize) -> f32 {
 
 pub fn spectral_slope(amp_spectrum: &[f32], sample_rate: f32, buffer_size: usize) -> f32 {
     let (mut amp_sum, mut freq_sum, mut pow_freq_sum, mut amp_freq_sum) = (0.0, 0.0, 0.0, 0.0);
-    let mut freqs = vec![0.0; amp_spectrum.len()];
 
     for (i, &amp) in amp_spectrum.iter().enumerate() {
         amp_sum += amp;
         let cur_freq = (i as f32 * sample_rate) / buffer_size as f32;
-        freqs[i] = cur_freq;
         pow_freq_sum += cur_freq * cur_freq;
         freq_sum += cur_freq;
         amp_freq_sum += cur_freq * amp;
