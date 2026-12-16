@@ -1806,6 +1806,8 @@
   "appleMusicAccountUnavailableIOS": "這台裝置的 Apple 帳號無法度使用 Apple Music。請佇「音樂」App 檢查帳號，了後閣試一擺。",
   "appleMusicAccountUnavailableAndroid": "Apple Music App 內底的 Apple 帳號無法度使用 Apple Music。請佇 Apple Music App 檢查帳號，了後閣試一擺。",
   "appleMusicPrivacyNotice": "請先拍開一擺「音樂」App 並同意伊的隱私權聲明，了後閣試一擺。",
+  "appleMusicSyncConfirmDescription": "Rune 會佇 Apple Music 允准的範圍內，共你「有按讚的」佮播放清單，跟你的 Apple Music 帳號雙向同步。同步的時，你猶是會當繼續用 Rune。",
+  "appleMusicSyncStart": "開始同步",
   "recentlyPlayed": "最近播放",
   "forYou": "為您推薦",
   "mixesLibraryHomeSubtitle": "揣為您準備的 Mix 清單佮您家己存的",

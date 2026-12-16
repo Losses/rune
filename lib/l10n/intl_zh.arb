@@ -2034,6 +2034,8 @@
   },
   "appleMusicSyncMixes": "同步 Mix 到 Apple Music",
   "appleMusicSyncMixesDescription": "同步時，將 Rune Mix 播放的目錄歌曲加入 Apple Music 中名為 Rune Mixes 的播放列表。",
+  "appleMusicSyncConfirmDescription": "Rune 會在 Apple Music 允許的範圍內，將「喜歡」和播放列表與您的 Apple Music 帳號雙向同步。同步期間您可以繼續使用 Rune。",
+  "appleMusicSyncStart": "開始同步",
   "appleMusicSyncLocalOnlyLikes": "{count, plural, other{有 {count} 首歌曲您在 Rune 中喜歡，但在 Apple Music 中標記為不喜歡，因此喜歡只保留在 Rune 中。}}",
   "@appleMusicSyncLocalOnlyLikes": {
     "placeholders": {

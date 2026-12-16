@@ -76,7 +76,13 @@ impl Folders {
     /// Reads every folder, from the root down, breadth first. A folder Apple lists twice, or
     /// one past the bounds, is not followed.
     pub(crate) async fn read(binding: &AppleMusicBinding) -> Result<Self, AppleError> {
-        let root = binding.read_playlist_root_folder().await?;
+        let root = match binding.read_playlist_root_folder().await {
+            Ok(root) => root,
+            // An account without playlist folders gets a 404 or an empty list for the root
+            // folder: it has no folders, and every playlist is in the root.
+            Err(AppleError::NotFound) => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
         let mut folders = Self {
             root: root.id.clone(),
             ..Self::default()

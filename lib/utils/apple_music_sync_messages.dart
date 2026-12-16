@@ -18,6 +18,21 @@ String appleMusicSyncFailureMessage(
     s.appleMusicSyncLocalRecordsUnavailable,
 };
 
+/// The technical reason a sync of an Apple Music library failed and why each
+/// item it counted as failed was not synced, in English as the hub tells them,
+/// one to a line, or null when it tells none.
+String? appleMusicSyncDetails(SyncAppleMusicLibraryResponse response) {
+  final summary = response.summary;
+  final lines = [
+    if (response.failureDetail != null && response.failureDetail!.isNotEmpty)
+      response.failureDetail!,
+    ...summary.failedItemDetails,
+    if (summary.failedItemDetailsOmitted > 0)
+      '… +${summary.failedItemDetailsOmitted}',
+  ];
+  return lines.isEmpty ? null : lines.join('\n');
+}
+
 /// What a sync of an Apple Music library that ended could not make the same on
 /// both sides, one line for each kind of change, or null when it has nothing
 /// to tell. The changes that stay in Rune only, as Apple's API cannot make
