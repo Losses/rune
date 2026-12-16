@@ -312,7 +312,7 @@ async fn untitled_track_is_searchable_after_authoring() -> Result<()> {
         actions::{metadata::scan_audio_file, search::search_for},
         entities::source_tags as media_metadata,
     };
-    use sea_orm::{ColumnTrait, QueryFilter, TransactionTrait};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, QueryOrder, Set, TransactionTrait};
     let node = Uuid::new_v4();
     let db = fixtures::memory_database(node).await?;
     let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
@@ -335,6 +335,17 @@ async fn untitled_track_is_searchable_after_authoring() -> Result<()> {
         .filter(media_metadata::Column::MetaKey.eq("track_title"))
         .exec(&tx)
         .await?;
+    // A record without a title tag keeps its other tags in contiguous positions.
+    let rest = media_metadata::Entity::find()
+        .filter(media_metadata::Column::FileId.eq(id))
+        .order_by_asc(media_metadata::Column::Position)
+        .all(&tx)
+        .await?;
+    for (position, tag) in rest.into_iter().enumerate() {
+        let mut tag: media_metadata::ActiveModel = tag.into();
+        tag.position = Set(i32::try_from(position)?);
+        tag.update(&tx).await?;
+    }
     let file = media_files::Entity::find_by_id(id).one(&tx).await?.unwrap();
     author_indexed_track_row(&tx, &store, file).await?;
     tx.commit().await?;
