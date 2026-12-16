@@ -131,7 +131,7 @@ jobs:
           $dest = "$env:USERPROFILE\.nova-nix"
           $zip = "$dest\nova-nix.zip"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/Novavero-AI/nova-nix/releases/download/v0.10.0.0/nova-nix-windows-x64.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/Novavero-AI/nova-nix/releases/download/v0.16.0.0/nova-nix-windows-x64.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           Remove-Item $zip
           $novaBin = "$dest\nova-nix-windows-x64\bin"
@@ -145,6 +145,24 @@ jobs:
         with:
           path: C:\nix\store
           key: nova-nix-store-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('nix/platforms/windows/**', 'windows.nix') }}
+
+      - name: Harden restored Nix Store ACLs
+        if: steps.nix-store-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          # actions/cache/restore recreates C:\nix and C:\nix\store inheriting
+          # C:\'s default DACL (which grants Authenticated Users / S-1-5-11
+          # Modify). nova-nix rejects any store whose parent or root is writable
+          # by non-trusted principals, so mirror nova-nix's own protected DACL.
+          $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          if (Test-Path -LiteralPath "C:\nix") {
+            & icacls "C:\nix" /inheritance:r /grant:r "*${userSid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed on C:\nix (exit $LASTEXITCODE)" }
+          }
+          if (Test-Path -LiteralPath "C:\nix\store") {
+            & icacls "C:\nix\store" /inheritance:r /grant:r "*${userSid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed on C:\nix\store (exit $LASTEXITCODE)" }
+          }
 
       # 3. Flutter Pub Dependencies Cache
       - name: Cache Flutter Pub dependencies
@@ -175,7 +193,7 @@ jobs:
           # On failure, prints the FULL nova-nix output before throwing.
           function Get-NixStorePath {
             param([string]$AttrFile, [string]$Label)
-            $out = nova-nix build $AttrFile 2>&1
+            $out = nova-nix build --no-out-link $AttrFile 2>&1
             $path = $out | Where-Object { $_ -match '^C:\\nix\\store\\' } | Select-Object -Last 1
             if (-not $path) {
               Write-Host "=== nova-nix build $AttrFile ($Label) FULL OUTPUT ==="
@@ -298,7 +316,7 @@ jobs:
         shell: pwsh
         run: |
           Set-Content -Path ".\rinf-attr.nix" -Value "(import ./nix/platforms/windows/default.nix { system = `"x86_64-windows`"; }).rinf.package"
-          $out = nova-nix build .\rinf-attr.nix 2>&1
+          $out = nova-nix build --no-out-link .\rinf-attr.nix 2>&1
           $rinfPath = $out | Where-Object { $_ -match '^C:\\nix\\store\\' } | Select-Object -Last 1
           if (-not $rinfPath) {
             Write-Host "=== nova-nix build rinf FULL OUTPUT ==="
