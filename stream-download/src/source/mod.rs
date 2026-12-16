@@ -438,7 +438,12 @@ where
         download_start: Instant,
     ) -> io::Result<DownloadAction> {
         let bytes = match bytes.transpose() {
-            Ok(bytes) => bytes,
+            Ok(bytes) => {
+                if bytes.is_some() {
+                    self.consecutive_reconnect_timeouts = 0;
+                }
+                bytes
+            }
             Err(e) => {
                 error!("Error fetching chunk from stream: {e:?}");
                 // The chunk is lost: only the gaps of a known length can tell.

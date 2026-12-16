@@ -168,6 +168,23 @@ impl OpenDalFsIo {
             .map_err(|error| map_open_error(&error, operation))
     }
 
+    /// Runs an async operation on `self.handle`: directly when already on that
+    /// runtime, or spawned onto it otherwise.
+    async fn run_on_handle<T, F>(&self, operation: &str, future: F) -> Result<T, FileIoError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, FileIoError>> + Send + 'static,
+    {
+        if Handle::try_current().ok().map(|h| h.id()) == Some(self.handle.id()) {
+            future.await
+        } else {
+            self.handle
+                .spawn(future)
+                .await
+                .map_err(|_| remote_error(operation))?
+        }
+    }
+
     async fn open_key_async(&self, key: &str) -> Result<Box<dyn FileStream>, FileIoError> {
         let (reader, metadata) =
             tokio::try_join!(self.operator.reader(key), self.operator.stat(key))
@@ -564,7 +581,9 @@ impl FileIo for OpenDalFsIo {
             return Err(FileIoError::NotSupported("remote write access".into()));
         }
         let key = self.key(path)?;
-        self.open_key_async(&key).await
+        let this = self.clone();
+        self.run_on_handle("open", async move { this.open_key_async(&key).await })
+            .await
     }
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
         let key = self.key(path)?;
@@ -589,7 +608,9 @@ impl FileIo for OpenDalFsIo {
 
     async fn read_dir(&self, path: &Path) -> Result<Vec<FsNode>, FileIoError> {
         let key = self.key(path)?;
-        self.list_one_async(&key).await
+        let this = self.clone();
+        self.run_on_handle("list", async move { this.list_one_async(&key).await })
+            .await
     }
     async fn remove_file(&self, _path: &Path) -> Result<(), FileIoError> {
         Err(FileIoError::NotSupported("remote delete".into()))
@@ -631,15 +652,23 @@ impl FileIo for OpenDalFsIo {
 
     async fn is_file(&self, path: &Path) -> Result<bool, FileIoError> {
         let key = self.key(path)?;
-        self.metadata_node_async(&key, PathBuf::from(&key), String::new())
-            .await
-            .map(|node| node.is_file)
+        let this = self.clone();
+        self.run_on_handle("stat", async move {
+            this.metadata_node_async(&key, PathBuf::from(&key), String::new())
+                .await
+                .map(|node| node.is_file)
+        })
+        .await
     }
     async fn is_dir(&self, path: &Path) -> Result<bool, FileIoError> {
         let key = self.key(path)?;
-        self.metadata_node_async(&key, PathBuf::from(&key), String::new())
-            .await
-            .map(|node| node.is_dir)
+        let this = self.clone();
+        self.run_on_handle("stat", async move {
+            this.metadata_node_async(&key, PathBuf::from(&key), String::new())
+                .await
+                .map(|node| node.is_dir)
+        })
+        .await
     }
     fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, FileIoError> {
         let key = self.key(path)?;
@@ -683,9 +712,15 @@ impl FileIo for OpenDalFsIo {
         })
     }
     async fn ensure_file(&self, path: &Path) -> Result<FsNode, FileIoError> {
-        self.canonicalize_async(path).await
+        let path = path.to_path_buf();
+        let this = self.clone();
+        self.run_on_handle("stat", async move { this.canonicalize_async(&path).await })
+            .await
     }
     async fn ensure_directory(&self, path: &Path) -> Result<FsNode, FileIoError> {
-        self.canonicalize_async(path).await
+        let path = path.to_path_buf();
+        let this = self.clone();
+        self.run_on_handle("stat", async move { this.canonicalize_async(&path).await })
+            .await
     }
 }

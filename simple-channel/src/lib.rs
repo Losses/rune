@@ -129,29 +129,32 @@ impl<T> SimpleSender<T> {
 }
 
 impl<T> SimpleReceiver<T> {
+    fn try_pop(&self) -> Option<T> {
+        let mut queue = self.inner.queue.lock().unwrap();
+        let msg = queue.pop_front()?;
+        self.inner.len.store(queue.len(), Ordering::SeqCst);
+        Some(msg)
+    }
+
     pub async fn recv(&self) -> Result<T, TryRecvError> {
         loop {
-            if self.inner.len.load(Ordering::Acquire) > 0 {
-                let mut queue = self.inner.queue.lock().unwrap();
-                if let Some(msg) = queue.pop_front() {
-                    self.inner.len.store(queue.len(), Ordering::SeqCst);
-                    return Ok(msg);
-                }
+            if self.inner.len.load(Ordering::Acquire) > 0
+                && let Some(msg) = self.try_pop()
+            {
+                return Ok(msg);
             }
             if self.inner.senders.load(Ordering::Acquire) == 0 {
-                return Err(TryRecvError::Closed);
+                return self.try_pop().ok_or(TryRecvError::Closed);
             }
             let mut notified = std::pin::pin!(self.inner.notify.notified());
             notified.as_mut().enable();
-            if self.inner.len.load(Ordering::SeqCst) > 0 {
-                let mut queue = self.inner.queue.lock().unwrap();
-                if let Some(msg) = queue.pop_front() {
-                    self.inner.len.store(queue.len(), Ordering::SeqCst);
-                    return Ok(msg);
-                }
+            if self.inner.len.load(Ordering::SeqCst) > 0
+                && let Some(msg) = self.try_pop()
+            {
+                return Ok(msg);
             }
             if self.inner.senders.load(Ordering::Acquire) == 0 {
-                return Err(TryRecvError::Closed);
+                return self.try_pop().ok_or(TryRecvError::Closed);
             }
             notified.await;
         }
@@ -333,6 +336,23 @@ mod tests {
             Err(TryRecvError::Closed)
         );
         dropper.join().unwrap();
+    }
+
+    #[test]
+    fn recv_drains_message_sent_immediately_before_last_sender_drops() {
+        for i in 0..500 {
+            let (tx, rx) = SimpleChannel::<usize>::channel(4);
+            let producer = thread::spawn(move || {
+                tx.send(i);
+                drop(tx);
+            });
+            assert_eq!(block_on_timeout(rx.recv(), Duration::from_secs(2)), Ok(i));
+            assert_eq!(
+                block_on_timeout(rx.recv(), Duration::from_secs(2)),
+                Err(TryRecvError::Closed)
+            );
+            producer.join().unwrap();
+        }
     }
 
     #[test]

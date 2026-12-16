@@ -302,6 +302,9 @@ fn is_current_metadata(file: &Path, item: &Item) -> bool {
     info_matches(reader.info(), item)
 }
 
+/// Maximum decoded pixel buffer size accepted from a cached thumbnail PNG.
+const MAX_THUMBNAIL_BYTES: usize = 64 * 1024 * 1024;
+
 /// The thumbnail cached in `file` if it was made from this version of the
 /// item.
 fn read_current(file: &Path, item: &Item, size: ThumbnailSize) -> Option<Thumbnail> {
@@ -312,7 +315,14 @@ fn read_current(file: &Path, item: &Item, size: ThumbnailSize) -> Option<Thumbna
     if !info_matches(reader.info(), item) {
         return None;
     }
-    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.info();
+    let required = reader
+        .output_line_size(info.width)
+        .checked_mul(usize::try_from(info.height).ok()?)?;
+    if required > MAX_THUMBNAIL_BYTES {
+        return None;
+    }
+    let mut buf = vec![0; required];
     let frame = reader.next_frame(&mut buf).ok()?;
     buf.truncate(frame.buffer_size());
     let image = match frame.color_type {

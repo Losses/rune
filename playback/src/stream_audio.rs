@@ -14,7 +14,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
@@ -50,9 +50,6 @@ enum Content {
         completion: Completion,
         /// Why the stream's audio became unavailable, as playback records it.
         failed: Arc<Mutex<Option<UnavailableReason>>>,
-        /// Mirrors revocation observed in `failed` so `WholeFile::read` can check
-        /// the atomic fast-path without locking `failed` on every read.
-        revoked: AtomicBool,
     },
     /// A track the player buffered whole, the same bytes it plays. Playback keeps playing them
     /// after access is revoked, and so may a reader.
@@ -93,7 +90,6 @@ impl StreamAudio {
                 file,
                 completion,
                 failed,
-                revoked: AtomicBool::new(false),
             },
         )
     }
@@ -119,12 +115,9 @@ impl StreamAudio {
         match &self.0.content {
             Content::Buffered(bytes) => Whole::Ready(Box::new(io::Cursor::new(bytes.clone()))),
             Content::Download {
-                completion,
-                failed,
-                revoked,
-                ..
+                completion, failed, ..
             } => {
-                if is_revoked(failed, revoked) {
+                if revoked(failed) {
                     return Whole::Lost;
                 }
                 // Finished first: once it is, whether the download is complete no longer
@@ -224,23 +217,12 @@ impl fmt::Debug for WeakStreamAudio {
     }
 }
 
-/// How many bytes `WholeFile::read` reads between refreshing the atomic
-/// revocation mirror from the `failed` mutex.
-const REVOCATION_CHECK_INTERVAL_BYTES: usize = 64 * 1024;
-
 /// Whether access to the track was taken away, so that what was downloaded is not to be read.
-fn is_revoked(failed: &Mutex<Option<UnavailableReason>>, revoked: &AtomicBool) -> bool {
-    if revoked.load(Ordering::Acquire) {
-        return true;
-    }
-    if matches!(
+fn revoked(failed: &Mutex<Option<UnavailableReason>>) -> bool {
+    matches!(
         *failed.lock().unwrap_or_else(PoisonError::into_inner),
         Some(UnavailableReason::AccessRevoked | UnavailableReason::CredentialsRejected)
-    ) {
-        revoked.store(true, Ordering::Release);
-        return true;
-    }
-    false
+    )
 }
 
 /// A reader of a whole downloaded file from its start, with a position of its own. Readers share
@@ -250,7 +232,6 @@ struct WholeFile {
     audio: Arc<Inner>,
     position: u64,
     length: OnceLock<u64>,
-    bytes_since_revocation_check: usize,
 }
 
 impl WholeFile {
@@ -259,18 +240,12 @@ impl WholeFile {
             audio,
             position: 0,
             length: OnceLock::new(),
-            bytes_since_revocation_check: REVOCATION_CHECK_INTERVAL_BYTES,
         }
     }
 
-    fn parts(&self) -> (&File, &Mutex<Option<UnavailableReason>>, &AtomicBool) {
+    fn parts(&self) -> (&File, &Mutex<Option<UnavailableReason>>) {
         match &self.audio.content {
-            Content::Download {
-                file,
-                failed,
-                revoked,
-                ..
-            } => (file, failed, revoked),
+            Content::Download { file, failed, .. } => (file, failed),
             Content::Buffered(_) => unreachable!("a whole file reads a download"),
         }
     }
@@ -287,18 +262,8 @@ impl WholeFile {
 impl Read for WholeFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Access taken away during a read stops it, as it stops playback's reads.
-        let (_, failed, revoked) = self.parts();
-        let needs_refresh = !revoked.load(Ordering::Acquire)
-            && self.bytes_since_revocation_check >= REVOCATION_CHECK_INTERVAL_BYTES;
-        let was_revoked = if needs_refresh {
-            is_revoked(failed, revoked)
-        } else {
-            revoked.load(Ordering::Acquire)
-        };
-        if needs_refresh {
-            self.bytes_since_revocation_check = 0;
-        }
-        if was_revoked {
+        let (file, failed) = self.parts();
+        if revoked(failed) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "access to the track was revoked",
@@ -309,10 +274,8 @@ impl Read for WholeFile {
         if wanted == 0 {
             return Ok(0);
         }
-        let (file, _, _) = self.parts();
         let read = read_at(file, &mut buf[..wanted], self.position)?;
         self.position += read as u64;
-        self.bytes_since_revocation_check = self.bytes_since_revocation_check.saturating_add(read);
         Ok(read)
     }
 }
@@ -409,3 +372,89 @@ pub(crate) fn temp_file_with_handle(handle: &Mutex<Option<File>>) -> io::Result<
 #[cfg(test)]
 #[path = "stream_audio_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod revocation_tests {
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use futures::Stream;
+    use stream_download::source::SourceStream;
+    use stream_download::{Settings, StreamDownload};
+
+    use super::*;
+    use crate::stream_utils::AudioStorage;
+
+    struct StaticStream(Option<Bytes>);
+
+    impl Stream for StaticStream {
+        type Item = io::Result<Bytes>;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.get_mut().0.take().map(Ok))
+        }
+    }
+
+    impl SourceStream for StaticStream {
+        type Params = ();
+        type StreamCreationError = Infallible;
+
+        async fn create((): ()) -> Result<Self, Infallible> {
+            unreachable!("test constructs StaticStream directly")
+        }
+
+        fn content_length(&self) -> Option<u64> {
+            self.0.as_ref().map(|bytes| bytes.len() as u64)
+        }
+
+        async fn seek_range(&mut self, _: u64, _: Option<u64>) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn reconnect(&mut self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn supports_seek(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn revoking_after_initial_read_fails_next_read_immediately() {
+        for reason in [
+            UnavailableReason::AccessRevoked,
+            UnavailableReason::CredentialsRejected,
+        ] {
+            let payload = Bytes::from(vec![0x5Au8; 256]);
+            let (storage, provider) = AudioStorage::new();
+            let _stream = StreamDownload::from_stream(
+                StaticStream(Some(payload.clone())),
+                provider,
+                Settings::default().prefetch_bytes(0),
+            )
+            .await
+            .unwrap();
+            let failed = Arc::new(Mutex::new(None));
+            let audio = storage
+                .audio(&_stream, Arc::clone(&failed), Some("mp3".into()))
+                .expect("stream file has another handle");
+
+            let Whole::Ready(mut reader) = audio.downgrade().wait().await else {
+                panic!("download should be ready before revocation");
+            };
+
+            let mut first = [0u8; 8];
+            let n = reader.read(&mut first).unwrap();
+            assert_eq!(n, 8);
+            assert_eq!(&first, &payload[..8]);
+
+            *failed.lock().unwrap() = Some(reason);
+
+            let mut next = [0u8; 8];
+            let err = reader.read(&mut next).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{reason:?}");
+        }
+    }
+}
