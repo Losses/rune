@@ -604,6 +604,9 @@ async fn untagged_tracks_sync_the_titles_and_albums_the_server_shows() -> Result
         anyhow::bail!("untagged track missing");
     };
     old_track.metadata.retain(|tag| tag.key != "track_title");
+    for (position, tag) in old_track.metadata.iter_mut().enumerate() {
+        tag.position = i32::try_from(position)?;
+    }
     let Some(Payload::TrackAlbum(mut old_link)) =
         encoded(&source_db, Collection::TrackAlbums, untagged_id).await?
     else {
