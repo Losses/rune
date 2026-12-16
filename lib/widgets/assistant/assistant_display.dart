@@ -20,7 +20,10 @@ enum AssistantDesktopSpace {
 /// space of "desktop units", and [unitScale] converts the window's logical
 /// layout into those units.
 class AssistantDisplay {
+  /// The monitor's full rect, in desktop units.
   final Rect bounds;
+
+  /// The part of [bounds] free of docks and menu bars, in desktop units.
   final Rect workArea;
 
   /// Desktop units per logical pixel: 1 in the logical space, the monitor's
@@ -29,8 +32,11 @@ class AssistantDisplay {
 
   /// The scale the runner reported, for reference only.
   final double backingScale;
+
+  /// Whether this is the primary monitor.
   final bool primary;
 
+  /// A monitor with the given geometry, scales and primary flag.
   const AssistantDisplay({
     required this.bounds,
     required this.workArea,

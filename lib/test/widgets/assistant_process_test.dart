@@ -20,7 +20,21 @@ class _FakePlatform implements AssistantWindowPlatform {
   bool nativeDrag = false;
   Future<bool> Function() onStartDrag = () async => true;
   int startDrags = 0;
-  final StreamController<Rect> _dragEnded = StreamController<Rect>.broadcast();
+  final List<int> startedIds = [];
+  int cancels = 0;
+  Rect? cancelRect;
+  Future<Rect?> Function()? onCancelDrag;
+  final StreamController<AssistantDragEnd> _dragEnded =
+      StreamController<AssistantDragEnd>.broadcast();
+
+  /// The runner reports a drag end; by default for the last started drag.
+  void endDrag(Rect rect, {int? id, bool withoutId = false}) =>
+      _dragEnded.add(
+        AssistantDragEnd(
+          rect,
+          dragId: withoutId ? null : id ?? startedIds.last,
+        ),
+      );
   List<double> displays = [0, 0, 1920, 1080, 0, 0, 1920, 1040, 1, 1];
   final List<Rect> rects = [];
   final List<List<Rect>> inputs = [];
@@ -38,13 +52,20 @@ class _FakePlatform implements AssistantWindowPlatform {
   Future<void> setInput(List<Rect> rects) async => inputs.add(rects);
 
   @override
-  Future<bool> startDrag() {
+  Future<bool> startDrag(int dragId) {
     startDrags++;
+    startedIds.add(dragId);
     return onStartDrag();
   }
 
   @override
-  Stream<Rect> get dragEnded => _dragEnded.stream;
+  Future<Rect?> cancelDrag() {
+    cancels++;
+    return onCancelDrag?.call() ?? Future.value(cancelRect);
+  }
+
+  @override
+  Stream<AssistantDragEnd> get dragEnded => _dragEnded.stream;
 
   @override
   Future<void> showWindow() async => shown++;
@@ -62,6 +83,7 @@ void main() {
   late List<int> exits;
   late List<Duration> delays;
   late Completer<void> watchdog;
+  late Completer<void> startTimeout;
   late List<Completer<void>> presence;
   late List<Widget> mounted;
   late AssistantWindowProcess process;
@@ -72,6 +94,7 @@ void main() {
     exits = [];
     delays = [];
     watchdog = Completer<void>();
+    startTimeout = Completer<void>();
     presence = [];
     mounted = [];
     process = AssistantWindowProcess(
@@ -81,6 +104,7 @@ void main() {
       delay: (duration) {
         delays.add(duration);
         if (duration == kAssistantDragWatchdog) return watchdog.future;
+        if (duration == kAssistantDragStartTimeout) return startTimeout.future;
         if (duration == kAssistantPresenceDuration) {
           final completer = Completer<void>();
           presence.add(completer);
@@ -338,6 +362,14 @@ void main() {
     await boot(tester);
   }
 
+  Future<void> release(WidgetTester tester, Completer<void> completer) async {
+    await tester.runAsync(() async {
+      completer.complete();
+      await Future<void>.delayed(Duration.zero);
+    });
+    await tester.pump();
+  }
+
   Future<void> startNativeDrag(WidgetTester tester) async {
     app().onDragStart();
     await tester.pump();
@@ -376,7 +408,7 @@ void main() {
     expect(platform.rects.last, const Rect.fromLTWH(916, 446, 340, 360));
   });
 
-  testWidgets('P1 a legacy drag crosses to a 1x monitor in the logical space', (
+  testWidgets('P1 a legacy drag stays on its own monitor in the logical space', (
     tester,
   ) async {
     platform
@@ -384,12 +416,12 @@ void main() {
       ..displays = mixedLogical.toList();
     await boot(tester);
     expect(platform.rects.last, const Rect.fromLTWH(1148, 598, 340, 360));
+    // The Linux layer-shell runner cannot carry the window to another output,
+    // so the move clamps to the monitor the character started on.
     app().onDrag(const Offset(1600, 0));
-    expect(platform.rects.last, const Rect.fromLTWH(2748, 598, 340, 360));
-
-    // P2: a command travel stays on the second monitor.
+    expect(platform.rects.last, const Rect.fromLTWH(1172, 598, 340, 360));
     await frame(tester, 100, 0);
-    expect(platform.rects.last, const Rect.fromLTWH(2848, 598, 340, 360));
+    expect(platform.rects.last.left, lessThanOrEqualTo(1172));
   });
 
   testWidgets('P3 a native drag sends no set_rect and re-anchors on drag_ended', (
@@ -402,7 +434,7 @@ void main() {
     app().onDrag(const Offset(30, 30));
     expect(platform.rects, hasLength(before));
 
-    platform._dragEnded.add(const Rect.fromLTWH(2000, 300, 340, 360));
+    platform.endDrag(const Rect.fromLTWH(2000, 300, 340, 360));
     await tester.pump();
     expect(platform.rects, hasLength(before));
     await frame(tester, 10, 0);
@@ -419,7 +451,7 @@ void main() {
     await frame(tester, 60, 0);
     expect(platform.rects, hasLength(before));
 
-    platform._dragEnded.add(const Rect.fromLTWH(2000, 300, 340, 360));
+    platform.endDrag(const Rect.fromLTWH(2000, 300, 340, 360));
     await tester.pump();
     await frame(tester, 70, 0);
     expect(platform.rects.last, const Rect.fromLTWH(2010, 300, 340, 360));
@@ -437,7 +469,7 @@ void main() {
     await tester.pump();
     expect(platform.rects, hasLength(before));
 
-    platform._dragEnded.add(const Rect.fromLTWH(2000, 300, 340, 360));
+    platform.endDrag(const Rect.fromLTWH(2000, 300, 340, 360));
     await tester.pump();
     expect(platform.rects, hasLength(before + 1));
     expect(platform.rects.last, const Rect.fromLTWH(1172, 300, 340, 360));
@@ -503,7 +535,7 @@ void main() {
     await startNativeDrag(tester);
     app().onDragEnd();
     await tester.pump();
-    platform._dragEnded.add(const Rect.fromLTWH(2000, 300, 340, 360));
+    platform.endDrag(const Rect.fromLTWH(2000, 300, 340, 360));
     await tester.pump();
     final before = platform.rects.length;
     await tester.runAsync(() async {
@@ -513,6 +545,166 @@ void main() {
     await frame(tester, 10, 0);
     expect(platform.rects, hasLength(before + 1));
     expect(platform.rects.last, const Rect.fromLTWH(2010, 300, 340, 360));
+  });
+
+  testWidgets('N1 the watchdog cancels the runner drag and adopts its rect', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    platform.cancelRect = const Rect.fromLTWH(2000, 300, 340, 360);
+    await startNativeDrag(tester);
+    app().onDragEnd();
+    await tester.pump();
+    await release(tester, watchdog);
+    expect(platform.cancels, 1);
+    final before = platform.rects.length;
+    await frame(tester, 10, 0);
+    expect(platform.rects, hasLength(before + 1));
+    expect(platform.rects.last, const Rect.fromLTWH(2010, 300, 340, 360));
+  });
+
+  testWidgets('N1b an old runner without cancel_drag still frees the window', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    platform.onCancelDrag = () async => throw MissingPluginException();
+    await startNativeDrag(tester);
+    app().onDragEnd();
+    await tester.pump();
+    await release(tester, watchdog);
+    final before = platform.rects.length;
+    await frame(tester, 50, 0);
+    expect(platform.rects, hasLength(before + 1));
+  });
+
+  testWidgets('N2 a drag_ended of an older drag is ignored', (tester) async {
+    await bootNative(tester);
+    await startNativeDrag(tester);
+    final id = platform.startedIds.last;
+    platform.endDrag(const Rect.fromLTWH(5, 5, 340, 360), id: id + 7);
+    await tester.pump();
+    final before = platform.rects.length;
+    await frame(tester, 50, 0);
+    expect(platform.rects, hasLength(before));
+
+    platform.endDrag(const Rect.fromLTWH(2000, 300, 340, 360));
+    await tester.pump();
+    await frame(tester, 60, 0);
+    expect(platform.rects.last, const Rect.fromLTWH(2010, 300, 340, 360));
+    expect(platform.startedIds.toSet(), hasLength(platform.startedIds.length));
+  });
+
+  testWidgets('N3 deltas during start_drag replay when it throws', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    final answer = Completer<bool>();
+    platform.onStartDrag = () => answer.future;
+    await startNativeDrag(tester);
+    final before = platform.rects.length;
+    app().onDrag(const Offset(-40, 0));
+    app().onDrag(const Offset(-10, 0));
+    expect(platform.rects, hasLength(before));
+    answer.completeError(MissingPluginException());
+    await tester.pump();
+    expect(platform.rects.last, const Rect.fromLTWH(1098, 598, 340, 360));
+    app().onDrag(const Offset(-10, 0));
+    expect(platform.rects.last, const Rect.fromLTWH(1088, 598, 340, 360));
+  });
+
+  testWidgets('N3b deltas during start_drag are dropped when it is refused', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    final answer = Completer<bool>();
+    platform.onStartDrag = () => answer.future;
+    await startNativeDrag(tester);
+    final before = platform.rects.length;
+    app().onDrag(const Offset(-40, 0));
+    answer.complete(false);
+    await tester.pump();
+    expect(platform.rects, hasLength(before));
+    app().onDrag(const Offset(-10, 0));
+    expect(platform.rects, hasLength(before));
+  });
+
+  testWidgets('N3c a start_drag that never answers times out into deltas', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    platform.onStartDrag = () => Completer<bool>().future;
+    await startNativeDrag(tester);
+    app().onDrag(const Offset(-40, 0));
+    await release(tester, startTimeout);
+    expect(platform.rects.last, const Rect.fromLTWH(1108, 598, 340, 360));
+    expect(platform.cancels, 1);
+  });
+
+  testWidgets('N4 a place that arrives during a refused start_drag applies', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    final answer = Completer<bool>();
+    platform.onStartDrag = () => answer.future;
+    await startNativeDrag(tester);
+    final before = platform.rects.length;
+    await frame(tester, -50, 0);
+    expect(platform.rects, hasLength(before));
+    answer.complete(false);
+    await tester.pump();
+    expect(platform.rects, hasLength(before + 1));
+    expect(platform.rects.last, const Rect.fromLTWH(1098, 598, 340, 360));
+    await frame(tester, -50, 0);
+    expect(platform.rects, hasLength(before + 1));
+  });
+
+  testWidgets('N4b a place that arrives during a granted start_drag waits', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    final answer = Completer<bool>();
+    platform.onStartDrag = () => answer.future;
+    await startNativeDrag(tester);
+    final before = platform.rects.length;
+    await frame(tester, 50, 0);
+    answer.complete(true);
+    await tester.pump();
+    expect(platform.rects, hasLength(before));
+    platform.endDrag(const Rect.fromLTWH(2000, 300, 340, 360));
+    await tester.pump();
+    await frame(tester, 50, 0);
+    expect(platform.rects, hasLength(before));
+  });
+
+  testWidgets('N5 a failed start_drag on an ended pan returns to idle', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    final answer = Completer<bool>();
+    platform.onStartDrag = () => answer.future;
+    await startNativeDrag(tester);
+    app().onDragEnd();
+    answer.completeError(MissingPluginException());
+    await tester.pump();
+    platform.onStartDrag = () async => true;
+    await startNativeDrag(tester);
+    expect(platform.startDrags, 2);
+  });
+
+  testWidgets('N5b a reclamp deferred by start_drag runs when it is refused', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    final answer = Completer<bool>();
+    platform.onStartDrag = () => answer.future;
+    await startNativeDrag(tester);
+    platform.displays = mixedLogical.sublist(0, 10);
+    platform._events.add('displays_changed');
+    await tester.pump();
+    final before = platform.rects.length;
+    answer.complete(false);
+    await tester.pump();
+    expect(platform.rects, hasLength(before + 1));
   });
 
   testWidgets('P10 the input region is still synced on a native-drag runner', (
@@ -537,14 +729,6 @@ void main() {
     expect(platform.rects.last, const Rect.fromLTWH(1416, 656, 340, 360));
   });
 
-  Future<void> release(WidgetTester tester, Completer<void> completer) async {
-    await tester.runAsync(() async {
-      completer.complete();
-      await Future<void>.delayed(Duration.zero);
-    });
-    await tester.pump();
-  }
-
   Rect characterBox() =>
       assistantWindowLayout(characterSize: kAssistantWindowSize).characterBox;
 
@@ -556,8 +740,10 @@ void main() {
     await tester.pump();
     expect(platform.inputs.last, [characterBox()]);
 
+    // No silhouette has been rasterized yet: an empty mask would make the
+    // sheep click-through, so the whole box keeps the input.
     await release(tester, presence.last);
-    expect(platform.inputs.last, isEmpty);
+    expect(platform.inputs.last, [characterBox()]);
   });
 
   testWidgets('P13 hiding keeps input through the fade, a new show cancels it', (

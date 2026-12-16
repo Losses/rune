@@ -6,6 +6,20 @@ import 'package:flutter/services.dart';
 import '../../utils/rune_log.dart';
 import 'assistant_display.dart';
 
+/// A runner-driven drag's end: the window's final [rect] and the [dragId] of
+/// the [AssistantWindowPlatform.startDrag] it answers.
+class AssistantDragEnd {
+  /// The window's final rect, in the same coordinates as
+  /// [AssistantWindowPlatform.setRect].
+  final Rect rect;
+
+  /// The id the drag was started with; null when the runner did not echo one.
+  final int? dragId;
+
+  /// A drag end at [rect] for the drag [dragId].
+  const AssistantDragEnd(this.rect, {this.dragId});
+}
+
 /// What the assistant child needs from its native runner: monitor geometry,
 /// window placement, the click-through input region, show and detach.
 ///
@@ -31,13 +45,20 @@ abstract class AssistantWindowPlatform {
   /// empty list makes the whole window click-through.
   Future<void> setInput(List<Rect> rects);
 
-  /// Begin a runner-driven drag anchored at the last primary press. False when
-  /// the button is already up (the drag is over) or a drag is already running.
-  Future<bool> startDrag();
+  /// Begin a runner-driven drag anchored at the last primary press, tagged with
+  /// [dragId]. False when the button is already up (the drag is over) or a
+  /// drag is already running.
+  Future<bool> startDrag(int dragId);
 
-  /// The window's final rect after a runner-driven drag, in the same
-  /// coordinates as [setRect]. Exactly one per [startDrag] that returned true.
-  Stream<Rect> get dragEnded;
+  /// End a runner-driven drag that never reported its end, and return where the
+  /// window stands, in the same coordinates as [setRect]. Null when the runner
+  /// is too old to know `cancel_drag`.
+  Future<Rect?> cancelDrag();
+
+  /// The window's final rect after a runner-driven drag, with the id of its
+  /// [startDrag]. Exactly one per [startDrag] that returned true, unless
+  /// [cancelDrag] ended it first.
+  Stream<AssistantDragEnd> get dragEnded;
 
   /// Show the window without stealing focus from the main window.
   Future<void> showWindow();
@@ -64,8 +85,11 @@ class AssistantWindowChannel implements AssistantWindowPlatform {
   final bool nativeDrag;
 
   final StreamController<String> _events = StreamController<String>.broadcast();
-  final StreamController<Rect> _dragEnded = StreamController<Rect>.broadcast();
+  final StreamController<AssistantDragEnd> _dragEnded =
+      StreamController<AssistantDragEnd>.broadcast();
 
+  /// A channel for a runner in [desktopSpace], with [nativeDrag] telling
+  /// whether it moves the window itself during a drag.
   AssistantWindowChannel({required this.desktopSpace, required this.nativeDrag}) {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'drag_ended') {
@@ -96,15 +120,28 @@ class AssistantWindowChannel implements AssistantWindowPlatform {
         ),
       };
 
+  /// The channel for the platform this process runs on.
   factory AssistantWindowChannel.forCurrentPlatform() =>
       AssistantWindowChannel.forPlatform(defaultTargetPlatform);
 
-  void _onDragEnded(Object? arguments) {
+  static Rect? _parseRect(Object? arguments) {
     if (arguments is List<Object?> &&
         arguments.length >= 4 &&
         arguments.take(4).every((value) => value is num)) {
       final v = [for (final value in arguments.take(4)) (value! as num).toDouble()];
-      _dragEnded.add(Rect.fromLTWH(v[0], v[1], v[2], v[3]));
+      return Rect.fromLTWH(v[0], v[1], v[2], v[3]);
+    }
+    return null;
+  }
+
+  void _onDragEnded(Object? arguments) {
+    final rect = _parseRect(arguments);
+    if (rect != null) {
+      final list = arguments! as List<Object?>;
+      final id = list.length >= 5 && list[4] is num
+          ? (list[4]! as num).toInt()
+          : null;
+      _dragEnded.add(AssistantDragEnd(rect, dragId: id));
     } else {
       warn$('Dropped a malformed drag_ended: $arguments');
     }
@@ -136,11 +173,20 @@ class AssistantWindowChannel implements AssistantWindowPlatform {
       ]);
 
   @override
-  Future<bool> startDrag() async =>
-      await _channel.invokeMethod<bool>('start_drag') ?? false;
+  Future<bool> startDrag(int dragId) async =>
+      await _channel.invokeMethod<bool>('start_drag', [dragId]) ?? false;
 
   @override
-  Stream<Rect> get dragEnded => _dragEnded.stream;
+  Future<Rect?> cancelDrag() async {
+    try {
+      return _parseRect(await _channel.invokeMethod<Object?>('cancel_drag'));
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  @override
+  Stream<AssistantDragEnd> get dragEnded => _dragEnded.stream;
 
   @override
   Future<void> showWindow() => _channel.invokeMethod<void>('show_window');

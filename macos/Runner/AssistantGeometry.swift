@@ -109,17 +109,26 @@ struct AssistantDragSession {
   private(set) var buttonDown = false
   private(set) var active = false
 
-  /// Record the anchor at a primary-button press.
-  mutating func mouseDown(mouse: CGPoint, origin: CGPoint) {
+  /// Record the anchor at a primary-button press. True when a stale drag was
+  /// still running (its release never arrived): the session closed it, and the
+  /// caller must send that drag's one `drag_ended` before going on.
+  @discardableResult
+  mutating func mouseDown(mouse: CGPoint, origin: CGPoint) -> Bool {
+    let wasStale = active
+    active = false
     anchorMouse = mouse
     anchorOrigin = origin
     buttonDown = true
+    return wasStale
   }
 
   /// Begin the drag. False when the button is already up, nothing was
-  /// pressed, or a drag is running.
-  mutating func start() -> Bool {
+  /// pressed, or a drag is running. `currentOrigin` is the panel's origin now:
+  /// a `set_rect` may have moved the window between the press and this call,
+  /// and the drag must continue from there instead of jumping back.
+  mutating func start(currentOrigin: CGPoint) -> Bool {
     guard buttonDown, anchorMouse != nil, anchorOrigin != nil, !active else { return false }
+    anchorOrigin = currentOrigin
     active = true
     return true
   }

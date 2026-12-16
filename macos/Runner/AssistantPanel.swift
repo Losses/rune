@@ -100,6 +100,9 @@ class AssistantWindowHost {
   private var contentView: AssistantContentView?
   private var monitor: Any?
   private var drag = AssistantDragSession()
+  /// The Dart-side id of the running native drag; echoed in `drag_ended` so
+  /// Dart can ignore an end that belongs to an older drag.
+  private var activeDragId: Int?
   private var observers: [NSObjectProtocol] = []
 
   private init() {}
@@ -188,8 +191,9 @@ class AssistantWindowHost {
       if event.window === panel {
         // A release that never arrived left the last drag running: close it
         // (one `drag_ended`) before the new press takes the anchor.
-        if drag.active { endDrag() }
-        drag.mouseDown(mouse: NSEvent.mouseLocation, origin: panel.frame.origin)
+        if drag.mouseDown(mouse: NSEvent.mouseLocation, origin: panel.frame.origin) {
+          sendDragEnded()
+        }
       }
     case .leftMouseDragged:
       if NSEvent.pressedMouseButtons & 1 == 0 {
@@ -227,10 +231,16 @@ class AssistantWindowHost {
 
   private func sendDragEnded() {
     guard let panel = panel else { return }
+    var arguments = currentRect(of: panel)
+    if let id = activeDragId { arguments.append(Double(id)) }
+    activeDragId = nil
+    send("drag_ended", arguments: arguments)
+  }
+
+  /// The panel's rect as `[x, y, w, h]` in top-left logical coordinates.
+  private func currentRect(of panel: AssistantPanel) -> [Double] {
     let rect = AssistantGeometry.topLeft(panel.frame, primaryHeight: primaryHeight)
-    send(
-      "drag_ended",
-      arguments: [Double(rect.minX), Double(rect.minY), Double(rect.width), Double(rect.height)])
+    return [Double(rect.minX), Double(rect.minY), Double(rect.width), Double(rect.height)]
   }
 
   // MARK: Channel
@@ -276,9 +286,22 @@ class AssistantWindowHost {
         result(false)
         return
       }
-      let started = drag.start()
-      if started { follow(NSEvent.mouseLocation) }
+      guard let panel = panel else {
+        result(false)
+        return
+      }
+      let started = drag.start(currentOrigin: panel.frame.origin)
+      if started {
+        activeDragId = args.first.map { Int($0) }
+        follow(NSEvent.mouseLocation)
+      }
       result(started)
+    case "cancel_drag":
+      // Dart's watchdog gave up on `drag_ended`: close the session without a
+      // `drag_ended` and hand back where the window stands.
+      _ = drag.cancel()
+      activeDragId = nil
+      result(panel.map { currentRect(of: $0) })
     case "show_window":
       panel?.orderFrontRegardless()
       result(nil)

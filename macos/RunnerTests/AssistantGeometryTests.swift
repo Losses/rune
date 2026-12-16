@@ -97,13 +97,13 @@ final class AssistantGeometryTests: XCTestCase {
 
   func testDragSessionLifecycle() {
     var session = AssistantDragSession()
-    XCTAssertFalse(session.start())  // nothing pressed
+    XCTAssertFalse(session.start(currentOrigin: .zero))  // nothing pressed
     XCTAssertFalse(session.mouseUp())
 
     session.mouseDown(mouse: CGPoint(x: 100, y: 100), origin: CGPoint(x: 10, y: 20))
     XCTAssertNil(session.origin(for: CGPoint(x: 150, y: 90)))  // not started yet
-    XCTAssertTrue(session.start())
-    XCTAssertFalse(session.start())  // already running
+    XCTAssertTrue(session.start(currentOrigin: CGPoint(x: 10, y: 20)))
+    XCTAssertFalse(session.start(currentOrigin: CGPoint(x: 10, y: 20)))  // already running
     XCTAssertEqual(session.origin(for: CGPoint(x: 150, y: 90)), CGPoint(x: 60, y: 10))
     XCTAssertTrue(session.mouseUp())  // exactly one end
     XCTAssertFalse(session.mouseUp())
@@ -114,22 +114,30 @@ final class AssistantGeometryTests: XCTestCase {
     var session = AssistantDragSession()
     session.mouseDown(mouse: .zero, origin: .zero)
     XCTAssertFalse(session.mouseUp())  // released before start_drag arrived
-    XCTAssertFalse(session.start())
+    XCTAssertFalse(session.start(currentOrigin: .zero))
   }
 
   func testDragSessionStaleActiveIsClosedOnceThenANewDragStarts() {
     var session = AssistantDragSession()
-    session.mouseDown(mouse: CGPoint(x: 10, y: 10), origin: CGPoint(x: 0, y: 0))
-    XCTAssertTrue(session.start())
-    // The release was lost: the host sees a new press while `active` is set,
-    // closes the old drag (one end) and only then records the new anchor.
-    XCTAssertTrue(session.active)
-    XCTAssertTrue(session.mouseUp())
-    session.mouseDown(mouse: CGPoint(x: 100, y: 100), origin: CGPoint(x: 50, y: 50))
-    XCTAssertTrue(session.start())
+    XCTAssertFalse(session.mouseDown(mouse: CGPoint(x: 10, y: 10), origin: .zero))
+    XCTAssertTrue(session.start(currentOrigin: .zero))
+    // The release was lost: the next press reports the stale drag once (the
+    // host sends its one `drag_ended`) and records the new anchor.
+    XCTAssertTrue(session.mouseDown(mouse: CGPoint(x: 100, y: 100), origin: CGPoint(x: 50, y: 50)))
+    XCTAssertFalse(session.active)
+    XCTAssertTrue(session.start(currentOrigin: CGPoint(x: 50, y: 50)))
     XCTAssertEqual(session.origin(for: CGPoint(x: 110, y: 90)), CGPoint(x: 60, y: 40))
     XCTAssertTrue(session.mouseUp())
     XCTAssertFalse(session.mouseUp())
+  }
+
+  func testDragSessionContinuesFromAWindowMovedAfterThePress() {
+    var session = AssistantDragSession()
+    session.mouseDown(mouse: CGPoint(x: 100, y: 100), origin: CGPoint(x: 10, y: 20))
+    // A command `set_rect` moved the window before `start_drag` arrived.
+    XCTAssertTrue(session.start(currentOrigin: CGPoint(x: 300, y: 200)))
+    XCTAssertEqual(session.anchorOrigin, CGPoint(x: 300, y: 200))
+    XCTAssertEqual(session.origin(for: CGPoint(x: 110, y: 95)), CGPoint(x: 310, y: 195))
   }
 
   func testDragSessionStartIsRefusedOnceTheButtonIsUp() {
@@ -137,14 +145,14 @@ final class AssistantGeometryTests: XCTestCase {
     session.mouseDown(mouse: .zero, origin: .zero)
     XCTAssertFalse(session.mouseUp())
     XCTAssertFalse(session.buttonDown)
-    XCTAssertFalse(session.start())
+    XCTAssertFalse(session.start(currentOrigin: .zero))
     XCTAssertFalse(session.active)
   }
 
   func testDragSessionCancelEndsARunningDrag() {
     var session = AssistantDragSession()
     session.mouseDown(mouse: .zero, origin: .zero)
-    XCTAssertTrue(session.start())
+    XCTAssertTrue(session.start(currentOrigin: .zero))
     XCTAssertTrue(session.cancel())
     XCTAssertFalse(session.cancel())
   }
