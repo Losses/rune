@@ -2376,7 +2376,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
 
         /// Start one sequential GUI listener per catalogue request type.
         pub(crate) fn listen_local_gui(params: &Arc<GlobalParams>, cancel: &CancellationToken) {
-            #(tokio::spawn(listen_gui::<#local_gui_requests>(params.clone(), cancel.clone()));)*
+            #(spawn_gui_listener::<#local_gui_requests>(params.clone(), cancel.clone());)*
         }
 
 

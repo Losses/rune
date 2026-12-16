@@ -21,7 +21,11 @@ struct FeatureFilterBanks {
 fn cached_filter_banks(window_size: usize) -> Arc<FeatureFilterBanks> {
     static CACHE: OnceLock<RwLock<HashMap<usize, Arc<FeatureFilterBanks>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(banks) = cache.read().unwrap().get(&window_size) {
+    if let Some(banks) = cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&window_size)
+    {
         return Arc::clone(banks);
     }
     let sr = crate::ANALYSIS_SAMPLE_RATE as f32;
@@ -38,7 +42,9 @@ fn cached_filter_banks(window_size: usize) -> Arc<FeatureFilterBanks> {
         bark_scale: create_bark_scale(window_size / 2, sr, window_size),
         mel_filter_bank: create_mel_filter_bank(13, sr, window_size),
     });
-    let mut guard = cache.write().unwrap();
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(guard.entry(window_size).or_insert(banks))
 }
 

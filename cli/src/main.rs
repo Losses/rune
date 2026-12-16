@@ -239,7 +239,7 @@ async fn resolve_library_id(fsio: &FsIo, config_path: &Path, lib_path: &str) -> 
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let filter = EnvFilter::new(
@@ -251,19 +251,21 @@ async fn main() {
         .with_test_writer()
         .init();
     // Determine the path from either the option or the positional argument
-    let path = cli.library.expect("Path is required");
+    let path = cli.library.context("Path is required")?;
 
-    let proj_dirs = ProjectDirs::from("ci", "not", "rune").unwrap();
+    let proj_dirs = ProjectDirs::from("ci", "not", "rune")
+        .context("Could not determine Rune configuration directory")?;
 
     let config_dir = proj_dirs.config_dir();
     let config_path = config_dir.to_path_buf();
 
     if config_path.exists() {
         if config_path.is_file() {
-            panic!("Config directory path is a file: {config_path:?}");
+            anyhow::bail!("Config directory path is a file: {config_path:?}");
         }
     } else {
-        fs::create_dir_all(&config_path).unwrap();
+        fs::create_dir_all(&config_path)
+            .with_context(|| format!("Failed to create config directory {config_path:?}"))?;
     }
 
     let canonicalized_path = match canonicalize(&path) {
@@ -285,7 +287,9 @@ async fn main() {
 
     let nid_path = config_path.join("nid");
 
-    fsio.ensure_file(&nid_path).await.unwrap();
+    fsio.ensure_file(&nid_path)
+        .await
+        .with_context(|| format!("Failed to ensure nid file at {nid_path:?}"))?;
     info!("Checking nid file at: {nid_path:?}");
 
     let content = fsio.read_to_string(&nid_path);
@@ -302,7 +306,7 @@ async fn main() {
                     let new_uuid = Uuid::new_v4();
                     fsio.write_string(&nid_path, &new_uuid.to_string())
                         .await
-                        .unwrap();
+                        .with_context(|| format!("Failed to write nid file at {nid_path:?}"))?;
                     new_uuid
                 }
             }
@@ -312,7 +316,7 @@ async fn main() {
             let new_uuid = Uuid::new_v4();
             fsio.write_string(&nid_path, &new_uuid.to_string())
                 .await
-                .unwrap();
+                .with_context(|| format!("Failed to write nid file at {nid_path:?}"))?;
             new_uuid
         }
     }
@@ -390,14 +394,14 @@ async fn main() {
             error!("Sync failed: {error:#}");
             std_process::exit(1);
         }
-        return;
+        return Ok(());
     }
 
     let analysis_db = match connect_recommendation_db(&fsio, lib_path, None, &main_db).await {
         Ok(db) => db,
         Err(e) => {
             error!("Failed to connect to analysis database: {e}");
-            return;
+            return Err(e);
         }
     };
 
@@ -406,7 +410,7 @@ async fn main() {
         Commands::Scan => {
             let library = match LibrarySyncStore::open(
                 main_db.clone(),
-                Uuid::parse_str(&node_id).expect("validated device UUID"),
+                Uuid::parse_str(&node_id).context("Invalid device UUID")?,
                 Some(library_id),
             )
             .await
@@ -673,6 +677,7 @@ async fn main() {
             }
         },
     }
+    Ok(())
 }
 
 fn read_f32_vector(path: &Path, expected_dim: usize) -> Result<Vec<f32>> {

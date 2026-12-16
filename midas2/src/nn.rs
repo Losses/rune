@@ -39,9 +39,15 @@ impl Linear {
 
     /// Forward pass `out = input * W^T + b` for a batch of `rows`.
     pub fn forward(&self, input: &[f32], rows: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.forward_into(input, rows, &mut out);
+        out
+    }
+
+    pub(crate) fn forward_into(&self, input: &[f32], rows: usize, out: &mut Vec<f32>) {
         let in_f = self.in_features;
         let out_f = self.out_features;
-        let mut out = vec![0.0f32; rows * out_f];
+        out.resize(rows * out_f, 0.0f32);
 
         let compute_row = |(r, out_row): (usize, &mut [f32])| {
             let x_row = &input[r * in_f..(r + 1) * in_f];
@@ -60,7 +66,6 @@ impl Linear {
         } else {
             out.chunks_mut(out_f).enumerate().for_each(compute_row);
         }
-        out
     }
 
     /// Backward pass returning `(grad_input, grad_weight, grad_bias)`.
@@ -74,6 +79,46 @@ impl Linear {
         let out_f = self.out_features;
 
         let mut grad_input = vec![0.0f32; rows * in_f];
+        if rows * out_f >= 8192 {
+            let (grad_weight, grad_bias) = grad_input
+                .par_chunks_mut(in_f)
+                .enumerate()
+                .fold(
+                    || (vec![0.0f32; out_f * in_f], vec![0.0f32; out_f]),
+                    |(mut gw, mut gb), (r, gi_row)| {
+                        let x_row = &input[r * in_f..(r + 1) * in_f];
+                        let go_row = &grad_out[r * out_f..(r + 1) * out_f];
+                        for o in 0..out_f {
+                            let go = go_row[o];
+                            if go == 0.0 {
+                                continue;
+                            }
+                            gb[o] += go;
+                            let w_row = &self.weight[o * in_f..(o + 1) * in_f];
+                            let gw_row = &mut gw[o * in_f..(o + 1) * in_f];
+                            for i in 0..in_f {
+                                gi_row[i] += go * w_row[i];
+                                gw_row[i] += go * x_row[i];
+                            }
+                        }
+                        (gw, gb)
+                    },
+                )
+                .reduce(
+                    || (vec![0.0f32; out_f * in_f], vec![0.0f32; out_f]),
+                    |(mut gw1, mut gb1), (gw2, gb2)| {
+                        for (dst, &src) in gw1.iter_mut().zip(&gw2) {
+                            *dst += src;
+                        }
+                        for (dst, &src) in gb1.iter_mut().zip(&gb2) {
+                            *dst += src;
+                        }
+                        (gw1, gb1)
+                    },
+                );
+            return (grad_input, grad_weight, grad_bias);
+        }
+
         let mut grad_weight = vec![0.0f32; out_f * in_f];
         let mut grad_bias = vec![0.0f32; out_f];
 
@@ -125,9 +170,16 @@ impl MixedActivation {
     }
 
     pub fn forward(&self, input: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-        let mut out = input.to_vec();
+        let mut out = Vec::new();
+        self.forward_into(input, rows, cols, &mut out);
+        out
+    }
+
+    pub(crate) fn forward_into(&self, input: &[f32], rows: usize, cols: usize, out: &mut Vec<f32>) {
+        out.clear();
+        out.extend_from_slice(input);
         if self.pos_idx.is_empty() {
-            return out;
+            return;
         }
         for r in 0..rows {
             let base = r * cols;
@@ -137,7 +189,6 @@ impl MixedActivation {
                 }
             }
         }
-        out
     }
 
     pub fn backward(
@@ -175,11 +226,18 @@ pub struct Autoencoder {
     pub input_dim: usize,
 }
 
+#[derive(Default)]
 struct ForwardCache {
     layer_inputs: Vec<Vec<f32>>,
     linear_outputs: Vec<Vec<f32>>,
     drop_masks: Vec<Vec<f32>>,
     pre_mal: Vec<f32>,
+}
+
+#[derive(Default)]
+pub(crate) struct ForwardScratch {
+    cache: ForwardCache,
+    pred: Vec<f32>,
 }
 
 /// Loss scalar paired with per-layer weight and bias gradients.
@@ -261,19 +319,24 @@ impl Autoencoder {
 
     /// Runs a stochastic forward pass (MC Dropout stays enabled).
     pub fn forward(&self, input: &[f32], rows: usize, rng: &mut StdRng) -> Vec<f32> {
-        self.forward_with_cache(input, rows, rng).0
+        let mut scratch = ForwardScratch::default();
+        self.forward_with_cache_into(input, rows, rng, &mut scratch);
+        scratch.pred
     }
 
-    fn forward_with_cache(
+    fn forward_with_cache_into(
         &self,
         input: &[f32],
         rows: usize,
         rng: &mut StdRng,
-    ) -> (Vec<f32>, ForwardCache) {
-        let mut cur = input.to_vec();
-        let mut layer_inputs = Vec::with_capacity(self.layers.len());
-        let mut linear_outputs = Vec::with_capacity(self.layers.len());
-        let mut drop_masks = Vec::with_capacity(self.layers.len());
+        scratch: &mut ForwardScratch,
+    ) {
+        let n_layers = self.layers.len();
+        if scratch.cache.layer_inputs.len() != n_layers {
+            scratch.cache.layer_inputs.resize_with(n_layers, Vec::new);
+            scratch.cache.linear_outputs.resize_with(n_layers, Vec::new);
+            scratch.cache.drop_masks.resize_with(n_layers, Vec::new);
+        }
 
         let keep_prob = 1.0 - self.dropout_prob;
         let inv_keep = if keep_prob > 0.0 {
@@ -282,15 +345,31 @@ impl Autoencoder {
             0.0
         };
 
-        for (idx, layer) in self.layers.iter().enumerate() {
-            layer_inputs.push(cur.clone());
-            let lin = layer.forward(&cur, rows);
+        scratch.cache.layer_inputs[0].clear();
+        scratch.cache.layer_inputs[0].extend_from_slice(input);
+
+        for idx in 0..n_layers {
+            self.layers[idx].forward_into(
+                &scratch.cache.layer_inputs[idx],
+                rows,
+                &mut scratch.cache.linear_outputs[idx],
+            );
 
             if self.has_hidden_act[idx] {
-                linear_outputs.push(lin.clone());
-                let mut mask = vec![1.0f32; lin.len()];
-                let mut next = vec![0.0f32; lin.len()];
-                for i in 0..lin.len() {
+                let len = scratch.cache.linear_outputs[idx].len();
+                scratch.cache.drop_masks[idx].resize(len, 1.0f32);
+                let out_buf = if idx + 1 < n_layers {
+                    &mut scratch.cache.layer_inputs[idx + 1]
+                } else {
+                    &mut scratch.cache.pre_mal
+                };
+                out_buf.resize(len, 0.0f32);
+
+                let (lin, mask) = (
+                    &scratch.cache.linear_outputs[idx],
+                    &mut scratch.cache.drop_masks[idx],
+                );
+                for i in 0..len {
                     let drop_scale = if self.dropout_prob <= 0.0 {
                         1.0
                     } else if rng.random::<f32>() < keep_prob {
@@ -300,29 +379,32 @@ impl Autoencoder {
                     };
                     mask[i] = drop_scale;
                     let dropped = lin[i] * drop_scale;
-                    next[i] = if dropped > 0.0 { dropped } else { 0.0 };
+                    out_buf[i] = if dropped > 0.0 { dropped } else { 0.0 };
                 }
-                drop_masks.push(mask);
-                cur = next;
             } else {
-                linear_outputs.push(Vec::new());
-                drop_masks.push(Vec::new());
-                cur = lin;
+                scratch.cache.drop_masks[idx].clear();
+                if idx + 1 < n_layers {
+                    let next_len = scratch.cache.linear_outputs[idx].len();
+                    scratch.cache.layer_inputs[idx + 1].resize(next_len, 0.0f32);
+                    scratch.cache.layer_inputs[idx + 1]
+                        .copy_from_slice(&scratch.cache.linear_outputs[idx]);
+                } else {
+                    let next_len = scratch.cache.linear_outputs[idx].len();
+                    scratch.cache.pre_mal.resize(next_len, 0.0f32);
+                    scratch
+                        .cache
+                        .pre_mal
+                        .copy_from_slice(&scratch.cache.linear_outputs[idx]);
+                }
             }
         }
 
-        let pre_mal = cur;
-        let out = self.mal.forward(&pre_mal, rows, self.input_dim);
-
-        (
-            out,
-            ForwardCache {
-                layer_inputs,
-                linear_outputs,
-                drop_masks,
-                pre_mal,
-            },
-        )
+        self.mal.forward_into(
+            &scratch.cache.pre_mal,
+            rows,
+            self.input_dim,
+            &mut scratch.pred,
+        );
     }
 
     /// Computes forward output, masked loss, and parameter gradients without mutating weights.
@@ -351,21 +433,51 @@ impl Autoencoder {
         loss_fn: &crate::loss::MixedLoss,
         rng: &mut StdRng,
     ) -> anyhow::Result<ParamGradients> {
-        let (pred, cache) = self.forward_with_cache(input, rows, rng);
-        let (loss_val, grad_out) =
-            loss_fn.masked_loss_and_grad_weighted(&pred, target, mask, rows, sample_weights)?;
+        let mut scratch = ForwardScratch::default();
+        self.loss_and_param_gradients_weighted_with_scratch(
+            input,
+            target,
+            mask,
+            rows,
+            sample_weights,
+            loss_fn,
+            rng,
+            &mut scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn loss_and_param_gradients_weighted_with_scratch(
+        &self,
+        input: &[f32],
+        target: &[f32],
+        mask: &[bool],
+        rows: usize,
+        sample_weights: Option<&[f32]>,
+        loss_fn: &crate::loss::MixedLoss,
+        rng: &mut StdRng,
+        scratch: &mut ForwardScratch,
+    ) -> anyhow::Result<ParamGradients> {
+        self.forward_with_cache_into(input, rows, rng, scratch);
+        let (loss_val, grad_out) = loss_fn.masked_loss_and_grad_weighted(
+            &scratch.pred,
+            target,
+            mask,
+            rows,
+            sample_weights,
+        )?;
 
         let mut grad = self
             .mal
-            .backward(&cache.pre_mal, &grad_out, rows, self.input_dim);
+            .backward(&scratch.cache.pre_mal, &grad_out, rows, self.input_dim);
 
         let mut grad_weights = vec![Vec::new(); self.layers.len()];
         let mut grad_biases = vec![Vec::new(); self.layers.len()];
 
         for idx in (0..self.layers.len()).rev() {
             if self.has_hidden_act[idx] {
-                let lin = &cache.linear_outputs[idx];
-                let dmask = &cache.drop_masks[idx];
+                let lin = &scratch.cache.linear_outputs[idx];
+                let dmask = &scratch.cache.drop_masks[idx];
                 for i in 0..grad.len() {
                     let dropped = lin[i] * dmask[i];
                     grad[i] = if dropped > 0.0 {
@@ -376,7 +488,8 @@ impl Autoencoder {
                 }
             }
 
-            let (gi, gw, gb) = self.layers[idx].backward(&cache.layer_inputs[idx], &grad, rows);
+            let (gi, gw, gb) =
+                self.layers[idx].backward(&scratch.cache.layer_inputs[idx], &grad, rows);
             grad_weights[idx] = gw;
             grad_biases[idx] = gb;
             grad = gi;
@@ -413,15 +526,44 @@ impl Autoencoder {
         optimizer: &mut AdamW,
         rng: &mut StdRng,
     ) -> anyhow::Result<f32> {
-        let (loss_val, grad_weights, grad_biases) = self.loss_and_param_gradients_weighted(
+        let mut scratch = ForwardScratch::default();
+        self.train_step_weighted_with_scratch(
             input,
             target,
             mask,
             rows,
             sample_weights,
             loss_fn,
+            optimizer,
             rng,
-        )?;
+            &mut scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn train_step_weighted_with_scratch(
+        &mut self,
+        input: &[f32],
+        target: &[f32],
+        mask: &[bool],
+        rows: usize,
+        sample_weights: Option<&[f32]>,
+        loss_fn: &crate::loss::MixedLoss,
+        optimizer: &mut AdamW,
+        rng: &mut StdRng,
+        scratch: &mut ForwardScratch,
+    ) -> anyhow::Result<f32> {
+        let (loss_val, grad_weights, grad_biases) = self
+            .loss_and_param_gradients_weighted_with_scratch(
+                input,
+                target,
+                mask,
+                rows,
+                sample_weights,
+                loss_fn,
+                rng,
+                scratch,
+            )?;
         optimizer.step(&mut self.layers, &grad_weights, &grad_biases);
         Ok(loss_val)
     }

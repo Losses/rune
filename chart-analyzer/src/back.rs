@@ -310,12 +310,21 @@ fn meter_and_downbeats(f: &Front, nc: usize, r: &Rhythm) -> (Meter, Vec<Beat>) {
         .collect();
     let feats = zscore_columns(&[change, kick, snare, rise]);
     let mut results: Vec<(f64, usize, usize)> = vec![];
+    let mut on = Vec::with_capacity(n);
+    let mut off = Vec::with_capacity(n);
     for (m, prior) in METERS {
         for p in 0..m {
             let mut score = 0.0;
             for (c, col) in feats.iter().enumerate() {
-                let on: Vec<f64> = (0..n).filter(|i| i % m == p).map(|i| col[i]).collect();
-                let off: Vec<f64> = (0..n).filter(|i| i % m != p).map(|i| col[i]).collect();
+                on.clear();
+                off.clear();
+                for (i, &val) in col.iter().enumerate().take(n) {
+                    if i % m == p {
+                        on.push(val);
+                    } else {
+                        off.push(val);
+                    }
+                }
                 score += (mean(&on) - mean(&off)) * DOWNBEAT_WEIGHTS[c];
             }
             results.push((score * prior, m, p));

@@ -132,6 +132,21 @@ pub struct SemanticToneStudentModel {
     emb_b: Vec<f32>,
 }
 
+/// Reusable scratch buffers for `SemanticToneStudentModel` inference across tracks.
+#[derive(Debug, Default, Clone)]
+pub struct StudentInferenceScratch {
+    z: Vec<f32>,
+    sanitize: Vec<f32>,
+    h1: Vec<f32>,
+    h2: Vec<f32>,
+}
+
+impl StudentInferenceScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 impl SemanticToneStudentModel {
     /// Load a `RNST0001` `.bin` file, verifying SHA-256 against its sibling `.meta.json` if present.
     ///
@@ -433,6 +448,17 @@ impl SemanticToneStudentModel {
         features: &[f32],
         kernels: &SimdKernels,
     ) -> Result<StudentPrediction, ModelError> {
+        let mut scratch = StudentInferenceScratch::default();
+        self.predict_with_kernels_with_scratch(features, kernels, &mut scratch)
+    }
+
+    /// Same as `predict_with_kernels`, reusing caller-provided intermediate layer buffers.
+    pub fn predict_with_kernels_with_scratch(
+        &self,
+        features: &[f32],
+        kernels: &SimdKernels,
+        scratch: &mut StudentInferenceScratch,
+    ) -> Result<StudentPrediction, ModelError> {
         if features.len() != self.input_dim {
             return Err(ModelError::ShapeMismatch(format!(
                 "Expected {} features, got {}",
@@ -441,30 +467,39 @@ impl SemanticToneStudentModel {
             )));
         }
 
-        let z = kernels.zscore_f32(features, &self.input_mean, &self.input_std, 1e-12);
+        kernels.zscore_f32_into(
+            features,
+            &self.input_mean,
+            &self.input_std,
+            1e-12,
+            &mut scratch.z,
+            &mut scratch.sanitize,
+        );
 
-        let mut h1 = kernels.matvec_f32(
-            &z,
+        kernels.matvec_f32_into(
+            &scratch.z,
             &self.fc1_w,
             &self.fc1_b,
             self.hidden_dim_1,
             self.input_dim,
+            &mut scratch.h1,
         );
-        layer_norm_in_place(&mut h1, &self.ln1_w, &self.ln1_b, LAYER_NORM_EPS);
-        silu_in_place(&mut h1);
+        layer_norm_in_place(&mut scratch.h1, &self.ln1_w, &self.ln1_b, LAYER_NORM_EPS);
+        silu_in_place(&mut scratch.h1);
 
-        let mut h2 = kernels.matvec_f32(
-            &h1,
+        kernels.matvec_f32_into(
+            &scratch.h1,
             &self.fc2_w,
             &self.fc2_b,
             self.hidden_dim_2,
             self.hidden_dim_1,
+            &mut scratch.h2,
         );
-        layer_norm_in_place(&mut h2, &self.ln2_w, &self.ln2_b, LAYER_NORM_EPS);
-        silu_in_place(&mut h2);
+        layer_norm_in_place(&mut scratch.h2, &self.ln2_w, &self.ln2_b, LAYER_NORM_EPS);
+        silu_in_place(&mut scratch.h2);
 
         let mut tones = kernels.matvec_f32(
-            &h2,
+            &scratch.h2,
             &self.tone_w,
             &self.tone_b,
             self.tone_b.len(),
@@ -475,7 +510,7 @@ impl SemanticToneStudentModel {
         }
 
         let channel_logits = kernels.matvec_f32(
-            &h2,
+            &scratch.h2,
             &self.channel_w,
             &self.channel_b,
             self.channel_b.len(),
@@ -488,21 +523,21 @@ impl SemanticToneStudentModel {
             .collect();
 
         let mtg_tag_logits = kernels.matvec_f32(
-            &h2,
+            &scratch.h2,
             &self.mtg_w,
             &self.mtg_b,
             self.mtg_b.len(),
             self.hidden_dim_2,
         );
         let genre_logits = kernels.matvec_f32(
-            &h2,
+            &scratch.h2,
             &self.genre_w,
             &self.genre_b,
             self.genre_b.len(),
             self.hidden_dim_2,
         );
         let instrument_logits = kernels.matvec_f32(
-            &h2,
+            &scratch.h2,
             &self.inst_w,
             &self.inst_b,
             self.inst_b.len(),
@@ -516,7 +551,7 @@ impl SemanticToneStudentModel {
         all_tag_logits.extend_from_slice(&instrument_logits);
 
         let mut embedding = kernels.matvec_f32(
-            &h2,
+            &scratch.h2,
             &self.emb_w,
             &self.emb_b,
             self.embedding_dim,

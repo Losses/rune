@@ -51,10 +51,8 @@ use scrobbling::{
     manager::{LoginStatus, ScrobblingError, ScrobblingManager, ScrobblingServiceManager},
 };
 use sea_orm::TransactionTrait;
-#[cfg(target_os = "linux")]
-use tokio::sync::watch;
 use tokio::{
-    sync::{Mutex, Notify, mpsc, oneshot},
+    sync::{Mutex, Notify, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep_until, timeout},
 };
@@ -1091,6 +1089,25 @@ impl PlayerSession {
         let stream_audios = self.player.lock().await.stream_audios();
         let stream_feed_chart = Arc::clone(&self.stream_feed_chart);
         let recording_policy = Arc::clone(&self.recording_policy);
+        let (fft_watch_tx, mut fft_watch_rx) = watch::channel::<Option<Vec<f32>>>(None);
+        let fft_broadcaster = broadcaster.clone();
+        let fft_cancel = cancel.clone();
+        let fft_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = fft_cancel.cancelled() => return,
+                    changed = fft_watch_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let value = fft_watch_rx.borrow_and_update().clone();
+                        if let Some(value) = value {
+                            fft_broadcaster.broadcast(&RealtimeFFT { value });
+                        }
+                    }
+                }
+            }
+        });
         let event_task = tokio::spawn(async move {
             let mut item_state = ItemEventState {
                 late_covers: Some(late_cover_tx),
@@ -1225,7 +1242,9 @@ impl PlayerSession {
                             handle_playlist_event(&node, playlist, broadcaster.as_ref(), &session_id).await;
                         }
                     }
-                    Ok(value) = fft.recv() => broadcaster.broadcast(&RealtimeFFT { value }),
+                    Ok(value) = fft.recv() => {
+                        let _ = fft_watch_tx.send(Some(value));
+                    }
                     Ok(detail) = crash.recv() => broadcaster.broadcast(&CrashResponse { detail }),
                     Ok(error) = logs.recv() => {
                         if let Some(node) = weak.upgrade() {
@@ -1325,6 +1344,7 @@ impl PlayerSession {
         });
         self.tasks.lock().await.extend([
             event_task,
+            fft_task,
             persistence_task,
             now_playing_task,
             revoke_task,
@@ -1597,6 +1617,18 @@ async fn persist_session_state(
     Ok(())
 }
 
+#[derive(Clone)]
+struct CachedStatusFields {
+    artist: Option<String>,
+    album: Option<String>,
+    title: Option<String>,
+    duration: f64,
+    item: Option<String>,
+    item_request: Option<PlayingItemRef>,
+    cover_art_path: Option<String>,
+    root: String,
+}
+
 #[derive(Default)]
 struct ItemEventState {
     last_item: Option<PlayingItem>,
@@ -1608,6 +1640,8 @@ struct ItemEventState {
     /// `last_item` as sent to Dart, valid for `request_ui_library`.
     request: Option<PlayingItemRef>,
     request_ui_library: Option<Uuid>,
+    /// Cached formatted fields for `last_item` while `item_changed` is `false`.
+    cached_fields: Option<Box<CachedStatusFields>>,
     /// What the UI was last told `request` supports.
     capabilities: item_capabilities::Declared,
     feed_item: Option<PlayingItemRef>,
@@ -1942,6 +1976,7 @@ async fn show_late_cover(
         return false;
     }
     item_state.cover = Some(late.cover);
+    item_state.cached_fields = None;
     let (controls_behind, publish) =
         late_metadata_update(item_state.controls_yielded, item_state.controls_behind);
     item_state.controls_behind = controls_behind;
@@ -1994,6 +2029,7 @@ async fn name_late_track(
     };
     item_state.metadata = metadata;
     item_state.metadata_found = true;
+    item_state.cached_fields = None;
     item_state.now_playing_pending = now_playing && scrobbled_here(item_state.library.as_ref());
     if let Some(late_covers) = &item_state.late_covers {
         fetch_late_cover(&binding, &item, track, late_covers);
@@ -2050,6 +2086,7 @@ async fn handle_status_event(
     }
     let item_changed = value.item != item_state.last_item;
     if item_changed {
+        item_state.cached_fields = None;
         item_state.stream_audio = None;
         item_state.metadata = PlayingItemMetadataSummary::default();
         item_state.cover = None;
@@ -2146,11 +2183,6 @@ async fn handle_status_event(
             }
         }
     }
-    let root = item_state
-        .library
-        .as_ref()
-        .map(|library| library.media_root.clone())
-        .unwrap_or_default();
     let playing = value.state == PlaybackState::Playing;
     // A track a platform host plays has no file here, and its audio never reaches the player.
     let file_path = value.path.as_deref().filter(|path| !is_hosted_path(path));
@@ -2178,6 +2210,7 @@ async fn handle_status_event(
     let ui_library_id = current_ui_library_id(node).await;
     if item_changed || ui_library_id != item_state.request_ui_library {
         item_state.request_ui_library = ui_library_id;
+        item_state.cached_fields = None;
         item_state.request = match &value.item {
             Some(item) => playing_item_requests(from_ref(item), &node.library_pool, ui_library_id)
                 .await
@@ -2190,15 +2223,24 @@ async fn handle_status_event(
     } else {
         item_capabilities::send_if_untold(node, item_state, broadcaster.as_ref());
     }
-    let item_request = item_state.request.clone();
-    let report = format_status(
-        &value,
-        &item_state.metadata,
-        item_state.cover.clone(),
-        root,
-        item_request,
-        session_id,
-    );
+    let cached = item_state.cached_fields.get_or_insert_with(|| {
+        let root = item_state
+            .library
+            .as_ref()
+            .map(|library| library.media_root.clone())
+            .unwrap_or_default();
+        Box::new(CachedStatusFields {
+            artist: Some(item_state.metadata.artist.clone()),
+            album: Some(item_state.metadata.album.clone()),
+            title: Some(item_state.metadata.title.clone()),
+            duration: item_state.metadata.duration,
+            item: value.item.as_ref().map(|item| item.to_string()),
+            item_request: item_state.request.clone(),
+            cover_art_path: item_state.cover.clone(),
+            root,
+        })
+    });
+    let report = format_status_from_cache(&value, cached, session_id);
     if let Some(manager) = controls
         && system_now_playing.progress
     {
@@ -2974,34 +3016,31 @@ async fn send_playlist(
     });
 }
 
-fn format_status(
+fn format_status_from_cache(
     status: &PlayerStatus,
-    metadata: &PlayingItemMetadataSummary,
-    cover_art_path: Option<String>,
-    lib_path: String,
-    item_request: Option<PlayingItemRef>,
+    cached: &CachedStatusFields,
     session_id: &str,
 ) -> PlaybackStatus {
     PlaybackStatus {
         session_id: session_id.to_string(),
         state: status.state.into(),
         progress_seconds: status.position.as_secs_f32(),
-        progress_percentage: if metadata.duration > 0.0 {
-            status.position.as_secs_f32() / metadata.duration as f32
+        progress_percentage: if cached.duration > 0.0 {
+            status.position.as_secs_f32() / cached.duration as f32
         } else {
             0.0
         },
-        artist: Some(metadata.artist.clone()),
-        album: Some(metadata.album.clone()),
-        title: Some(metadata.title.clone()),
-        duration: metadata.duration,
+        artist: cached.artist.clone(),
+        album: cached.album.clone(),
+        title: cached.title.clone(),
+        duration: cached.duration,
         index: status.index.map(|i| i as i32),
-        item: status.item.clone().map(|item| item.to_string()),
-        item_request,
+        item: cached.item.clone(),
+        item_request: cached.item_request.clone(),
         playback_mode: status.playback_mode.into(),
         ready: status.ready,
-        cover_art_path,
-        lib_path,
+        cover_art_path: cached.cover_art_path.clone(),
+        lib_path: cached.root.clone(),
     }
 }
 
@@ -3598,5 +3637,56 @@ mod status_dedup_tests {
             sample_status(crate::messages::PlaybackState::Playing, 24.0),
         ));
         assert_eq!(broadcaster.count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn realtime_fft_watch_coalesces_pending_frames_to_latest() {
+        let (fft_watch_tx, mut fft_watch_rx) = watch::channel::<Option<Vec<f32>>>(None);
+        let _ = fft_watch_tx.send(Some(vec![0.1, 0.2]));
+        let _ = fft_watch_tx.send(Some(vec![0.3, 0.4]));
+        let _ = fft_watch_tx.send(Some(vec![0.9, 1.0]));
+
+        fft_watch_rx.changed().await.unwrap();
+        let latest = fft_watch_rx.borrow_and_update().clone().unwrap();
+        assert_eq!(latest, vec![0.9, 1.0]);
+        assert!(!fft_watch_rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn cached_status_fields_preserve_metadata_and_update_progress() {
+        let cached = CachedStatusFields {
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            title: Some("Title".into()),
+            duration: 200.0,
+            item: Some("item-1".into()),
+            item_request: None,
+            cover_art_path: Some("cover.png".into()),
+            root: "/music".into(),
+        };
+        let status = PlayerStatus {
+            item: Some(PlayingItem::IndependentFile("/music/song.flac".into())),
+            index: Some(0),
+            path: None,
+            position: Duration::from_secs(50),
+            state: PlaybackState::Playing,
+            playlist: Arc::from(Vec::new()),
+            unavailable: Arc::from(Vec::new()),
+            unavailable_reasons: Arc::default(),
+            playback_mode: PlaybackMode::Sequential,
+            ready: true,
+            volume: 1.0,
+            hosted_by: None,
+            host_shows_in_media_controls: false,
+            host_buffering: false,
+        };
+        let formatted = format_status_from_cache(&status, &cached, "sess-1");
+        assert_eq!(formatted.artist.as_deref(), Some("Artist"));
+        assert_eq!(formatted.album.as_deref(), Some("Album"));
+        assert_eq!(formatted.title.as_deref(), Some("Title"));
+        assert_eq!(formatted.cover_art_path.as_deref(), Some("cover.png"));
+        assert_eq!(formatted.lib_path, "/music");
+        assert!((formatted.progress_seconds - 50.0).abs() < 1e-5);
+        assert!((formatted.progress_percentage - 0.25).abs() < 1e-5);
     }
 }

@@ -107,7 +107,23 @@ pub fn combine(
     let mut out = Vec::with_capacity(p);
     for j in 0..p {
         let q_var = u_bar[j] + (1.0 + 1.0 / m) * b_var[j];
-        let std_error = q_var.sqrt();
+        let std_error = if q_var > 0.0 { q_var.sqrt() } else { 0.0 };
+        if q_var <= 0.0 || !q_var.is_finite() || std_error <= 0.0 || !std_error.is_finite() {
+            let dof = if dof_adjust && df_resid > 0.0 {
+                ((df_resid + 1.0) / (df_resid + 3.0)) * df_resid
+            } else {
+                0.0
+            };
+            out.push(CombinedTerm {
+                term: term_names[j].clone(),
+                estimate: q_bar[j],
+                std_error: 0.0,
+                statistic: 0.0,
+                df: dof,
+                p_value: 1.0,
+            });
+            continue;
+        }
         let statistic = q_bar[j] / std_error;
 
         let v_m = if b_var[j] == 0.0 {
@@ -398,4 +414,46 @@ fn erfc_approx(x: f64) -> f64 {
         * (0.254829592
             + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
     poly * (-x * x).exp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combine_handles_zero_variance_features_without_nan_or_inf() {
+        let df1 = DataFrame::new(vec![
+            (
+                "y".to_owned(),
+                Column::Numeric(vec![Some(5.0), Some(5.0), Some(5.0), Some(5.0)]),
+            ),
+            (
+                "x".to_owned(),
+                Column::Numeric(vec![Some(5.0), Some(5.0), Some(5.0), Some(5.0)]),
+            ),
+        ])
+        .unwrap();
+        let df2 = df1.clone();
+
+        for dof_adjust in [true, false] {
+            let combined = combine(&[df1.clone(), df2.clone()], "y", None, dof_adjust, false)
+                .expect("combine should succeed");
+            for term in &combined {
+                assert!(
+                    term.estimate.is_finite()
+                        && term.std_error.is_finite()
+                        && term.statistic.is_finite()
+                        && term.p_value.is_finite(),
+                    "non-finite value in term {:?} (dof_adjust={dof_adjust})",
+                    term
+                );
+                if term.term == "x" {
+                    assert_eq!(term.std_error, 0.0);
+                    assert_eq!(term.statistic, 0.0);
+                    assert!(term.df.is_finite());
+                    assert_eq!(term.p_value, 1.0);
+                }
+            }
+        }
+    }
 }

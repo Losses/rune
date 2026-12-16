@@ -1221,11 +1221,22 @@ where
         .column(media_analysis_semantic_tone::Column::FileId)
         .into_query();
 
+    let current_analysis = media_analysis::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis::Relation::MediaFiles.def(),
+        )
+        .filter(current_analysis_condition())
+        .select_only()
+        .column(media_analysis::Column::FileId)
+        .into_query();
+
     let cursor_query = media_files::Entity::find()
         .filter(media_files::Column::LocalAvailable.eq(true))
         .filter(media_files::Column::ContentHash.is_not_null())
         .filter(media_files::Column::ContentSize.is_not_null())
         .filter(media_files::Column::ContentSize.gte(0))
+        .filter(media_files::Column::Id.in_subquery(current_analysis))
         .filter(media_files::Column::Id.not_in_subquery(current_for_model));
 
     let lib_path = Arc::new(lib_path.to_path_buf());

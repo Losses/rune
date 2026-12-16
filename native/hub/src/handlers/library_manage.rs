@@ -9,7 +9,6 @@ use std::{
     path::Path,
     sync::{Arc, Mutex as StdMutex, PoisonError},
 };
-use tokio::runtime::Handle;
 
 use anyhow::{Context, Result};
 use log::{info, warn};
@@ -148,152 +147,148 @@ impl Signal for ScanAudioLibraryRequest {
         let blocking_record_id = record_id.clone();
         let blocking_run_id = run_id.clone();
         let worker_broadcaster = broadcaster.clone();
-        let scan_runtime = Handle::current();
         let worker = task::spawn(async move {
             let blocking_owner = worker_owner.clone();
-            let result = task::spawn_blocking(move || {
+            let result = task::spawn(async move {
                 let _library = library;
-                scan_runtime.block_on(async move {
-                    let result: Result<usize> = async {
-                        let refresh_start = Instant::now();
-                        _library
-                            .fsio
-                            .refresh_cache()
-                            .context("Could not refresh the library folder before scanning")?;
-                        info!(
-                            "Filesystem cache refreshed in {:?}",
-                            refresh_start.elapsed()
-                        );
+                let result: Result<usize> = async {
+                    let refresh_start = Instant::now();
+                    _library
+                        .fsio
+                        .refresh_cache()
+                        .context("Could not refresh the library folder before scanning")?;
+                    info!(
+                        "Filesystem cache refreshed in {:?}",
+                        refresh_start.elapsed()
+                    );
 
-                        // The recommendation store is an in-memory copy of the
-                        // analysis rows. Drop it before the scan can delete
-                        // them, so a failure cannot leave stale features
-                        // behind; reload the rows that remain afterwards.
-                        _library.recommend_db.replace(Vec::new());
-                        let scan_result = scan_audio_library_with_reconcile_callback(
-                            &_library.fsio,
-                            &main_db_clone,
-                            &node_id,
-                            Path::new(&scan_path),
-                            ScanOptions {
-                                cleanup: true,
-                                force: request_force,
-                                missing_host_file,
-                                cancel_token: Some(new_token.clone()),
-                            },
-                            |progress, total| {
-                                let state = blocking_owner
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .progress(
-                                        &blocking_record_id,
-                                        LibraryTaskKind::Scan,
-                                        &blocking_run_id,
-                                        progress as i32,
-                                        total as i32,
-                                    );
-                                if let Some(state) = state {
-                                    broadcaster_clone.broadcast(&LibraryTaskStateChanged { state });
-                                }
-                            },
-                            |indexed| {
-                                let mut owner = blocking_owner
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner);
-                                owner.progress(
+                    // The recommendation store is an in-memory copy of the
+                    // analysis rows. Drop it before the scan can delete
+                    // them, so a failure cannot leave stale features
+                    // behind; reload the rows that remain afterwards.
+                    _library.recommend_db.replace(Vec::new());
+                    let scan_result = scan_audio_library_with_reconcile_callback(
+                        &_library.fsio,
+                        &main_db_clone,
+                        &node_id,
+                        Path::new(&scan_path),
+                        ScanOptions {
+                            cleanup: true,
+                            force: request_force,
+                            missing_host_file,
+                            cancel_token: Some(new_token.clone()),
+                        },
+                        |progress, total| {
+                            let state = blocking_owner
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .progress(
                                     &blocking_record_id,
                                     LibraryTaskKind::Scan,
                                     &blocking_run_id,
-                                    indexed as i32,
-                                    0,
+                                    progress as i32,
+                                    total as i32,
                                 );
-                                if let Some(state) = owner.set_scan_phase(
-                                    &blocking_record_id,
-                                    &blocking_run_id,
-                                    ScanTaskPhase::ReconcileLibrary,
-                                ) {
-                                    broadcaster_clone.broadcast(&LibraryTaskStateChanged { state });
-                                }
-                            },
-                            &_library.library_sync.record_store(),
-                        )
-                        .await;
-                        let sync_result =
-                            sync_recommendation(&_library.main_db, &_library.recommend_db).await;
-                        let file_processed = scan_result?;
-                        sync_result?;
-
-                        if new_token.is_cancelled() {
-                            info!("Operation cancelled during artist processing.");
-
-                            return Ok(file_processed);
-                        }
-
-                        let batch_size = determine_batch_size(0.75);
-                        let cloned_broadcaster = Arc::clone(&broadcaster_clone);
-                        let record_id_for_closure = blocking_record_id.clone();
-                        let owner_for_closure = blocking_owner.clone();
-                        let run_for_closure = blocking_run_id.clone();
-
-                        let phase = {
-                            let mut owner = owner_for_closure
+                            if let Some(state) = state {
+                                broadcaster_clone.broadcast(&LibraryTaskStateChanged { state });
+                            }
+                        },
+                        |indexed| {
+                            let mut owner = blocking_owner
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner);
-                            // The cover pass reports its own total; keep the indexed share until then.
-                            if let LibraryTaskState::ScanRunning {
-                                progress: indexed, ..
-                            } = owner.current(&record_id_for_closure, LibraryTaskKind::Scan)
-                            {
-                                owner.progress(
+                            owner.progress(
+                                &blocking_record_id,
+                                LibraryTaskKind::Scan,
+                                &blocking_run_id,
+                                indexed as i32,
+                                0,
+                            );
+                            if let Some(state) = owner.set_scan_phase(
+                                &blocking_record_id,
+                                &blocking_run_id,
+                                ScanTaskPhase::ReconcileLibrary,
+                            ) {
+                                broadcaster_clone.broadcast(&LibraryTaskStateChanged { state });
+                            }
+                        },
+                        &_library.library_sync.record_store(),
+                    )
+                    .await;
+                    let sync_result =
+                        sync_recommendation(&_library.main_db, &_library.recommend_db).await;
+                    let file_processed = scan_result?;
+                    sync_result?;
+
+                    if new_token.is_cancelled() {
+                        info!("Operation cancelled during artist processing.");
+
+                        return Ok(file_processed);
+                    }
+
+                    let batch_size = determine_batch_size(0.75);
+                    let cloned_broadcaster = Arc::clone(&broadcaster_clone);
+                    let record_id_for_closure = blocking_record_id.clone();
+                    let owner_for_closure = blocking_owner.clone();
+                    let run_for_closure = blocking_run_id.clone();
+
+                    let phase = {
+                        let mut owner = owner_for_closure
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        // The cover pass reports its own total; keep the indexed share until then.
+                        if let LibraryTaskState::ScanRunning {
+                            progress: indexed, ..
+                        } = owner.current(&record_id_for_closure, LibraryTaskKind::Scan)
+                        {
+                            owner.progress(
+                                &record_id_for_closure,
+                                LibraryTaskKind::Scan,
+                                &run_for_closure,
+                                indexed,
+                                indexed,
+                            );
+                        }
+                        owner.set_scan_phase(
+                            &record_id_for_closure,
+                            &run_for_closure,
+                            ScanTaskPhase::ScanCoverArts,
+                        )
+                    };
+                    if let Some(state) = phase {
+                        cloned_broadcaster.broadcast(&LibraryTaskStateChanged { state });
+                    }
+
+                    scan_cover_arts(
+                        Arc::clone(&_library.fsio),
+                        &main_db_clone,
+                        Path::new(&scan_path),
+                        batch_size,
+                        move |now, total| {
+                            let state = owner_for_closure
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .progress(
                                     &record_id_for_closure,
                                     LibraryTaskKind::Scan,
                                     &run_for_closure,
-                                    indexed,
-                                    indexed,
+                                    now as i32,
+                                    total as i32,
                                 );
+                            if let Some(state) = state {
+                                cloned_broadcaster.broadcast(&LibraryTaskStateChanged { state });
                             }
-                            owner.set_scan_phase(
-                                &record_id_for_closure,
-                                &run_for_closure,
-                                ScanTaskPhase::ScanCoverArts,
-                            )
-                        };
-                        if let Some(state) = phase {
-                            cloned_broadcaster.broadcast(&LibraryTaskStateChanged { state });
-                        }
+                        },
+                        Some(new_token.clone()),
+                        &_library.library_sync.record_store(),
+                    )
+                    .await?;
 
-                        scan_cover_arts(
-                            Arc::clone(&_library.fsio),
-                            &main_db_clone,
-                            Path::new(&scan_path),
-                            batch_size,
-                            move |now, total| {
-                                let state = owner_for_closure
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .progress(
-                                        &record_id_for_closure,
-                                        LibraryTaskKind::Scan,
-                                        &run_for_closure,
-                                        now as i32,
-                                        total as i32,
-                                    );
-                                if let Some(state) = state {
-                                    cloned_broadcaster
-                                        .broadcast(&LibraryTaskStateChanged { state });
-                                }
-                            },
-                            Some(new_token.clone()),
-                            &_library.library_sync.record_store(),
-                        )
-                        .await?;
+                    Ok(file_processed)
+                }
+                .await;
 
-                        Ok(file_processed)
-                    }
-                    .await;
-
-                    result
-                })
+                result
             })
             .await;
             if matches!(&result, Ok(Err(error)) if error.is::<EmptyLibraryCleanupDeferred>()) {
@@ -569,15 +564,13 @@ impl Signal for AnalyzeAudioLibraryRequest {
         let worker_broadcaster = broadcaster.clone();
         let worker_record = record_id.clone();
         let worker_run = run_id.clone();
-        let analysis_runtime = Handle::current();
         let worker = task::spawn(async move {
             let callback_owner = worker_owner.clone();
             let callback_broadcaster = worker_broadcaster.clone();
             let callback_record = worker_record.clone();
             let callback_run = worker_run.clone();
-            let joined = task::spawn_blocking(move || {
-                analysis_runtime.block_on(async move {
-                    let report_progress = {
+            let joined = task::spawn(async move {
+                let report_progress = {
                         let owner = callback_owner.clone();
                         let broadcaster = callback_broadcaster.clone();
                         let record = callback_record.clone();
@@ -639,7 +632,6 @@ impl Signal for AnalyzeAudioLibraryRequest {
                             })?;
                     }
                     Ok((acoustic_total + semantic_backfill_total) as i32)
-                })
             })
             .await;
             let result = match joined {
@@ -728,74 +720,69 @@ impl Signal for DeduplicateAudioLibraryRequest {
         let worker_broadcaster = broadcaster.clone();
         let worker_record = record_id.clone();
         let worker_run = run_id.clone();
-        let deduplicate_runtime = Handle::current();
         let worker = task::spawn(async move {
             let worker_owner_progress = worker_owner.clone();
             let worker_broadcaster_progress = worker_broadcaster.clone();
             let record_progress = worker_record.clone();
             let run_progress = worker_run.clone();
-            let result = task::spawn_blocking(move || {
-                deduplicate_runtime.block_on(async move {
-                    let progress_owner = worker_owner_progress;
-                    let progress_broadcaster = worker_broadcaster_progress;
-                    let progress_record = record_progress;
-                    let progress_run = run_progress;
-                    let progress = move |value: i32| {
-                        let state = progress_owner
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .progress(
-                                &progress_record,
-                                LibraryTaskKind::Deduplicate,
-                                &progress_run,
-                                value,
-                                100,
-                            );
-                        if let Some(state) = state {
-                            progress_broadcaster.broadcast(&LibraryTaskStateChanged { state });
-                        }
-                    };
-                    compute_file_fingerprints(
-                        Arc::clone(&library.fsio),
-                        &library.main_db,
-                        Path::new(&deduplicate_path),
-                        batch_size,
-                        {
-                            let progress = progress.clone();
-                            move |cur, total| progress((cur as f32 / total as f32 * 33.0) as i32)
-                        },
-                        Some(token.clone()),
-                        &record_store,
-                    )
-                    .await
-                    .map_err(|_| DeduplicationFailure::FingerprintingFailed)?;
-                    let Some(groups) = compare_fingerprints(
-                        &library.main_db,
-                        similarity_threshold,
-                        {
-                            let progress = progress.clone();
-                            move |cur, total| {
-                                progress(33 + (cur as f32 / total as f32 * 33.0) as i32)
-                            }
-                        },
-                        Some(&token),
-                    )
-                    .await
-                    .map_err(|_| DeduplicationFailure::ComparisonFailed)?
-                    else {
-                        return Ok(());
-                    };
-                    mark_duplicate_files(
-                        &library.main_db,
-                        &groups,
-                        move |cur, total| progress(66 + (cur as f32 / total as f32 * 34.0) as i32),
-                        Some(&token),
-                        &record_store,
-                    )
-                    .await
-                    .map_err(|_| DeduplicationFailure::MarkingDuplicatesFailed)?;
-                    Ok::<(), DeduplicationFailure>(())
-                })
+            let result = task::spawn(async move {
+                let progress_owner = worker_owner_progress;
+                let progress_broadcaster = worker_broadcaster_progress;
+                let progress_record = record_progress;
+                let progress_run = run_progress;
+                let progress = move |value: i32| {
+                    let state = progress_owner
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .progress(
+                            &progress_record,
+                            LibraryTaskKind::Deduplicate,
+                            &progress_run,
+                            value,
+                            100,
+                        );
+                    if let Some(state) = state {
+                        progress_broadcaster.broadcast(&LibraryTaskStateChanged { state });
+                    }
+                };
+                compute_file_fingerprints(
+                    Arc::clone(&library.fsio),
+                    &library.main_db,
+                    Path::new(&deduplicate_path),
+                    batch_size,
+                    {
+                        let progress = progress.clone();
+                        move |cur, total| progress((cur as f32 / total as f32 * 33.0) as i32)
+                    },
+                    Some(token.clone()),
+                    &record_store,
+                )
+                .await
+                .map_err(|_| DeduplicationFailure::FingerprintingFailed)?;
+                let Some(groups) = compare_fingerprints(
+                    &library.main_db,
+                    similarity_threshold,
+                    {
+                        let progress = progress.clone();
+                        move |cur, total| progress(33 + (cur as f32 / total as f32 * 33.0) as i32)
+                    },
+                    Some(&token),
+                )
+                .await
+                .map_err(|_| DeduplicationFailure::ComparisonFailed)?
+                else {
+                    return Ok(());
+                };
+                mark_duplicate_files(
+                    &library.main_db,
+                    &groups,
+                    move |cur, total| progress(66 + (cur as f32 / total as f32 * 34.0) as i32),
+                    Some(&token),
+                    &record_store,
+                )
+                .await
+                .map_err(|_| DeduplicationFailure::MarkingDuplicatesFailed)?;
+                Ok::<(), DeduplicationFailure>(())
             })
             .await;
             let (outcome, progress) = match result {

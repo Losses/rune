@@ -472,36 +472,25 @@ lazy_static! {
     static ref COS_MAP: Mutex<HashMap<usize, Vec<f32>>> = Mutex::new(HashMap::new());
 }
 
-fn memoize_cosines(n: usize) {
-    let mut cos_map = COS_MAP.lock().unwrap();
-    cos_map.entry(n).or_insert_with(|| {
-        let pi_n = PI / n as f32;
-        let mut cosines = vec![0.0; n * n];
+pub fn dct(signal: &[f32], scale: Option<f32>) -> Vec<f32> {
+    let l = signal.len();
+    let scale = scale.unwrap_or(2.0);
 
-        for k in 0..n {
-            for sample in 0..n {
-                cosines[sample + k * n] = (pi_n * (sample as f32 + 0.5) * k as f32).cos();
+    let mut cos_map = COS_MAP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cosines = cos_map.entry(l).or_insert_with(|| {
+        let pi_n = PI / l as f32;
+        let mut cosines = vec![0.0; l * l];
+
+        for k in 0..l {
+            for sample in 0..l {
+                cosines[sample + k * l] = (pi_n * (sample as f32 + 0.5) * k as f32).cos();
             }
         }
 
         cosines
     });
-}
-
-pub fn dct(signal: &[f32], scale: Option<f32>) -> Vec<f32> {
-    let l = signal.len();
-    let scale = scale.unwrap_or(2.0);
-
-    {
-        let cos_map = COS_MAP.lock().unwrap();
-        if !cos_map.contains_key(&l) {
-            drop(cos_map); // Release the lock before calling memoize_cosines
-            memoize_cosines(l);
-        }
-    }
-
-    let cos_map = COS_MAP.lock().unwrap();
-    let cosines = cos_map.get(&l).unwrap();
 
     let mut coefficients = vec![0.0; l];
 

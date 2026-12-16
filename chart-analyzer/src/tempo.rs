@@ -10,7 +10,7 @@ use std::mem;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::front::{EPS, FPS};
-use crate::np::{argmax, argmin, hanning, mean, round_half_even, std};
+use crate::np::{argmax, hanning, mean, round_half_even, std};
 
 /// The multiples of a lag its autocorrelation is scored together with, and their weights: the
 /// half counts for less.
@@ -68,23 +68,35 @@ type RealFftPair = (RealFftForward, Arc<dyn ComplexToReal<f64>>);
 fn cached_r2c_plan(n: usize) -> RealFftForward {
     static PLANS: OnceLock<RwLock<HashMap<usize, RealFftForward>>> = OnceLock::new();
     let cache = PLANS.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(plan) = cache.read().unwrap().get(&n) {
+    if let Some(plan) = cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&n)
+    {
         return Arc::clone(plan);
     }
     let plan = RealFftPlanner::<f64>::new().plan_fft_forward(n);
-    let mut guard = cache.write().unwrap();
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(guard.entry(n).or_insert(plan))
 }
 
 fn cached_acf_plans(n: usize) -> RealFftPair {
     static PLANS: OnceLock<RwLock<HashMap<usize, RealFftPair>>> = OnceLock::new();
     let cache = PLANS.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some((fwd, inv)) = cache.read().unwrap().get(&n) {
+    if let Some((fwd, inv)) = cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&n)
+    {
         return (Arc::clone(fwd), Arc::clone(inv));
     }
     let mut planner = RealFftPlanner::<f64>::new();
     let pair = (planner.plan_fft_forward(n), planner.plan_fft_inverse(n));
-    let mut guard = cache.write().unwrap();
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let entry = guard.entry(n).or_insert(pair);
     (Arc::clone(&entry.0), Arc::clone(&entry.1))
 }
@@ -290,38 +302,47 @@ pub fn tempo(odf: &[f64], song_feel: f64) -> Tempo {
     let mut j = argmax(&weighted);
     if song_feel >= FEEL_FAST && bpm[j] < FAST_BELOW {
         let half = lags[j] as f64 / 2.0;
-        let double = argmin(
-            &lags
-                .iter()
-                .map(|&l| (l as f64 - half).abs())
-                .collect::<Vec<_>>(),
-        );
+        let mut double = 0usize;
+        let mut best_diff = f64::INFINITY;
+        for (idx, &l) in lags.iter().enumerate() {
+            let diff = (l as f64 - half).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                double = idx;
+            }
+        }
         if (bpm[double] / bpm[j] - 2.0).abs() < DOUBLE_TOLERANCE {
             j = double;
         }
     }
-    let home = bpm[j].log2();
-    let anchor: Vec<f64> = bpm
+    let log_bpm: Vec<f64> = bpm.iter().map(|b| b.log2()).collect();
+    let home = log_bpm[j];
+    let anchor: Vec<f64> = log_bpm
         .iter()
-        .map(|b| (-0.5 * ((b.log2() - home) / ANCHOR_WIDTH).powi(2)).exp())
+        .map(|&lb| (-0.5 * ((lb - home) / ANCHOR_WIDTH).powi(2)).exp())
         .collect();
     // Each window's evidence as log-probabilities over the lags; quiet windows say less.
     let act_max = act.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut ev = vec![0.0; lags.len()];
     let emit: Vec<Vec<f64>> = scores
         .iter()
         .zip(&act)
         .map(|(row, a)| {
-            let ev: Vec<f64> = (0..lags.len())
-                .map(|j| row[j] * prior[j] * anchor[j])
-                .collect();
-            let top = ev.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut top = f64::NEG_INFINITY;
+            for j in 0..lags.len() {
+                let val = row[j] * prior[j] * anchor[j];
+                ev[j] = val;
+                if val > top {
+                    top = val;
+                }
+            }
             let weight = a / (act_max + EPS);
             ev.iter()
                 .map(|e| (e / (top + EPS)).max(EVIDENCE_FLOOR).ln() * weight)
                 .collect()
         })
         .collect();
-    let path = viterbi(&emit, &bpm.iter().map(|b| b.log2()).collect::<Vec<_>>());
+    let path = viterbi(&emit, &log_bpm);
     let periods: Vec<usize> = path.iter().map(|&p| lags[p]).collect();
     // Pulse clarity per window: how strongly the onsets repeat at its period, its half or its
     // double (swung or sparse beats repeat best at one of them).
@@ -377,6 +398,9 @@ fn viterbi(emit: &[Vec<f64>], log_bpm: &[f64]) -> Vec<usize> {
 /// `dp_beats(odf, period)`: beats (frame numbers) by Ellis's dynamic programming; `period` is
 /// the beat period at every frame.
 pub fn dp_beats(odf: &[f64], period: &[f64]) -> Vec<usize> {
+    if odf.is_empty() || period.len() < odf.len() {
+        return Vec::new();
+    }
     let n = odf.len();
     let mut score = odf.to_vec();
     let mut back = vec![usize::MAX; n];
@@ -419,6 +443,9 @@ pub fn dp_beats(odf: &[f64], period: &[f64]) -> Vec<usize> {
 
 /// `near_max(x, idx, r)`: the largest value of `x` within `r` frames of each index.
 pub fn near_max(x: &[f64], idx: &[usize], r: usize) -> Vec<f64> {
+    if x.is_empty() || idx.is_empty() {
+        return Vec::new();
+    }
     idx.iter()
         .map(|&i| {
             let i = i.min(x.len() - 1);
@@ -428,4 +455,17 @@ pub fn near_max(x: &[f64], idx: &[usize], r: usize) -> Vec<f64> {
                 .fold(f64::NEG_INFINITY, f64::max)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dp_beats_and_near_max_handle_empty_inputs_without_panicking() {
+        assert!(dp_beats(&[], &[]).is_empty());
+        assert!(dp_beats(&[1.0, 2.0], &[]).is_empty());
+        assert!(near_max(&[], &[0, 5], 2).is_empty());
+        assert!(near_max(&[1.0, 2.0], &[], 2).is_empty());
+    }
 }

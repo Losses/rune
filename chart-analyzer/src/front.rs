@@ -132,11 +132,17 @@ type RealFftPlan = Arc<dyn RealToComplex<f64>>;
 fn cached_stft_plan(n: usize) -> RealFftPlan {
     static PLANS: OnceLock<RwLock<HashMap<usize, RealFftPlan>>> = OnceLock::new();
     let cache = PLANS.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(plan) = cache.read().unwrap().get(&n) {
+    if let Some(plan) = cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&n)
+    {
         return Arc::clone(plan);
     }
     let plan = RealFftPlanner::<f64>::new().plan_fft_forward(n);
-    let mut guard = cache.write().unwrap();
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(guard.entry(n).or_insert(plan))
 }
 
