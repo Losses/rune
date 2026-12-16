@@ -141,7 +141,23 @@ impl ThumbnailService {
         };
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.block_on(future)
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(future))
+            } else {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(move || {
+                            let runtime = tokio::runtime::Builder::new_current_thread()
+                                .enable_time()
+                                .build()
+                                .ok()?;
+                            runtime.block_on(future)
+                        })
+                        .join()
+                        .ok()
+                        .flatten()
+                })
+            }
         } else {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_time()

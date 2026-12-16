@@ -163,8 +163,8 @@ impl BufferedDecoderSource {
 
     #[inline]
     fn maybe_unpark_decoder(&self) {
-        if self.samples_rx.slots() < self.capacity / 2
-            && self.shared.decoder_parked.load(Ordering::Acquire)
+        if self.samples_rx.slots() < self.capacity.div_ceil(2)
+            && self.shared.decoder_parked.load(Ordering::SeqCst)
             && let Some(handle) = &self.decoder_handle
         {
             handle.thread().unpark();
@@ -237,12 +237,12 @@ where
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             while !state.shutdown && state.command.is_none() {
-                shared.decoder_parked.store(true, Ordering::Release);
+                shared.decoder_parked.store(true, Ordering::SeqCst);
                 state = shared
                     .cmd_cv
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
-                shared.decoder_parked.store(false, Ordering::Release);
+                shared.decoder_parked.store(false, Ordering::SeqCst);
             }
             if state.shutdown {
                 return ControlOutcome::Shutdown;
@@ -281,11 +281,11 @@ where
 }
 
 fn park_until_space(shared: &SharedState, is_full: impl Fn() -> bool) {
-    shared.decoder_parked.store(true, Ordering::Release);
+    shared.decoder_parked.store(true, Ordering::SeqCst);
     if !shared.has_pending_control() && is_full() {
         thread::park_timeout(PARK_TIMEOUT);
     }
-    shared.decoder_parked.store(false, Ordering::Release);
+    shared.decoder_parked.store(false, Ordering::SeqCst);
 }
 
 fn decoder_loop<S>(
@@ -299,6 +299,8 @@ fn decoder_loop<S>(
     S: Source<Item = Sample> + Send + 'static,
 {
     let mut produced_samples: u64 = 0;
+    let mut pending_marker: Option<SpanMarker> = None;
+    let mut pending_sample: Option<Sample> = None;
 
     'outer: loop {
         match process_control(&mut source, &shared) {
@@ -308,63 +310,79 @@ fn decoder_loop<S>(
                     produced_samples = 0;
                     last_channels = ch;
                     last_sample_rate = sr;
+                    pending_marker = None;
+                    pending_sample = None;
                     shared.eof.store(false, Ordering::Release);
                 }
             }
             ControlOutcome::None => {}
         }
 
-        while samples_tx.slots() == 0 {
-            if shared.has_pending_control() {
-                continue 'outer;
-            }
-            park_until_space(&shared, || samples_tx.slots() == 0);
-        }
-
-        let Some(sample) = source.next() else {
-            shared.eof.store(true, Ordering::Release);
-            match wait_for_eof_command(&mut source, &shared) {
-                ControlOutcome::Shutdown => break 'outer,
-                ControlOutcome::Resumed { reset } => {
-                    if let Some((ch, sr)) = reset {
-                        produced_samples = 0;
-                        last_channels = ch;
-                        last_sample_rate = sr;
-                        shared.eof.store(false, Ordering::Release);
-                    }
+        if pending_marker.is_none() && pending_sample.is_none() {
+            while samples_tx.slots() == 0 {
+                if shared.has_pending_control() {
                     continue 'outer;
                 }
-                ControlOutcome::None => continue 'outer,
+                park_until_space(&shared, || samples_tx.slots() == 0);
             }
-        };
 
-        let ch = source.channels();
-        let sr = source.sample_rate();
-        if ch != last_channels || sr != last_sample_rate {
-            let marker = SpanMarker {
-                sample_offset: produced_samples,
-                channels: ch,
-                sample_rate: sr,
+            let Some(sample) = source.next() else {
+                shared.eof.store(true, Ordering::Release);
+                match wait_for_eof_command(&mut source, &shared) {
+                    ControlOutcome::Shutdown => break 'outer,
+                    ControlOutcome::Resumed { reset } => {
+                        if let Some((ch, sr)) = reset {
+                            produced_samples = 0;
+                            last_channels = ch;
+                            last_sample_rate = sr;
+                            pending_marker = None;
+                            pending_sample = None;
+                            shared.eof.store(false, Ordering::Release);
+                        }
+                        continue 'outer;
+                    }
+                    ControlOutcome::None => continue 'outer,
+                }
             };
-            while spans_tx.push(marker).is_err() {
+
+            let ch = source.channels();
+            let sr = source.sample_rate();
+            if ch != last_channels || sr != last_sample_rate {
+                pending_marker = Some(SpanMarker {
+                    sample_offset: produced_samples,
+                    channels: ch,
+                    sample_rate: sr,
+                });
+                last_channels = ch;
+                last_sample_rate = sr;
+            }
+            pending_sample = Some(sample);
+        }
+
+        if let Some(marker) = pending_marker {
+            while let Err(rtrb::PushError::Full(returned)) = spans_tx.push(marker) {
+                pending_marker = Some(returned);
                 if shared.has_pending_control() {
                     continue 'outer;
                 }
                 park_until_space(&shared, || spans_tx.is_full());
             }
-            last_channels = ch;
-            last_sample_rate = sr;
+            pending_marker = None;
         }
 
-        let mut pending = sample;
-        while let Err(rtrb::PushError::Full(returned)) = samples_tx.push(pending) {
-            pending = returned;
-            if shared.has_pending_control() {
-                continue 'outer;
+        if let Some(sample) = pending_sample {
+            let mut next_sample = sample;
+            while let Err(rtrb::PushError::Full(returned)) = samples_tx.push(next_sample) {
+                next_sample = returned;
+                pending_sample = Some(next_sample);
+                if shared.has_pending_control() {
+                    continue 'outer;
+                }
+                park_until_space(&shared, || samples_tx.slots() == 0);
             }
-            park_until_space(&shared, || samples_tx.slots() == 0);
+            pending_sample = None;
+            produced_samples += 1;
         }
-        produced_samples += 1;
     }
 }
 
@@ -512,6 +530,7 @@ mod tests {
         channels: ChannelCount,
         sample_rate: SampleRate,
         seek_target: Option<usize>,
+        fail_seek: bool,
         dropped: Option<Arc<AtomicBool>>,
         produced_count: Option<Arc<AtomicUsize>>,
     }
@@ -526,6 +545,7 @@ mod tests {
                 channels: ch,
                 sample_rate: sr,
                 seek_target: None,
+                fail_seek: false,
                 dropped: None,
                 produced_count: None,
             }
@@ -581,6 +601,11 @@ mod tests {
         }
 
         fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+            if self.fail_seek {
+                return Err(SeekError::NotSupported {
+                    underlying_source: "test",
+                });
+            }
             let target = self
                 .seek_target
                 .unwrap_or(pos.as_millis() as usize)
@@ -673,6 +698,7 @@ mod tests {
             channels: nz_u16(2),
             sample_rate: nz_u32(44_100),
             seek_target: None,
+            fail_seek: false,
             dropped: None,
             produced_count: None,
         };
@@ -761,5 +787,110 @@ mod tests {
 
         drop(buffered);
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn failed_try_seek_preserves_pending_sample_and_span_marker() {
+        let produced = Arc::new(AtomicUsize::new(0));
+        let total = SPAN_RING_CAPACITY + 3;
+        let data: Vec<(Sample, ChannelCount, SampleRate)> = (0..total)
+            .map(|i| {
+                let (ch, sr) = if i % 2 == 0 {
+                    (nz_u16(2), nz_u32(44_100))
+                } else {
+                    (nz_u16(1), nz_u32(48_000))
+                };
+                ((i + 1) as f32, ch, sr)
+            })
+            .collect();
+        let expected_samples: Vec<Sample> = (0..total).map(|i| (i + 1) as f32).collect();
+        let src = SpanChangeSource {
+            data,
+            index: 0,
+            channels: nz_u16(2),
+            sample_rate: nz_u32(44_100),
+            seek_target: None,
+            fail_seek: true,
+            dropped: None,
+            produced_count: Some(Arc::clone(&produced)),
+        };
+
+        // Sample ring has plenty of headroom, so the decoder fills `spans_tx`
+        // (64 markers) and parks on sample `SPAN_RING_CAPACITY + 1` with both
+        // `pending_marker` and `pending_sample` live in `decoder_loop`.
+        let mut buffered = BufferedDecoderSource::with_capacity(src, SPAN_RING_CAPACITY * 2);
+        let target_produced = SPAN_RING_CAPACITY + 2;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while produced.load(Ordering::Acquire) < target_produced
+            || !buffered.shared.decoder_parked.load(Ordering::SeqCst)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "decoder did not park with pending sample and marker"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(buffered.try_seek(Duration::from_millis(0)).is_err());
+
+        // Drain the stream; wait briefly when the ring empties before EOF so
+        // no underrun silence is injected.
+        let mut received = Vec::new();
+        let mut observed_formats = Vec::new();
+        let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(
+                std::time::Instant::now() < drain_deadline,
+                "did not reach eof after failed seek"
+            );
+            if buffered.samples_rx.slots() == 0 && !buffered.shared.eof.load(Ordering::Acquire) {
+                thread::yield_now();
+                continue;
+            }
+            match buffered.next() {
+                Some(s) => {
+                    received.push(s);
+                    observed_formats.push((buffered.channels(), buffered.sample_rate()));
+                }
+                None => break,
+            }
+        }
+
+        assert_eq!(received, expected_samples);
+        // After consuming the final sample, check that the alternating span
+        // markers reached the end without dropping the pending marker.
+        let expected_last_format = if (total - 1) % 2 == 0 {
+            (nz_u16(2), nz_u32(44_100))
+        } else {
+            (nz_u16(1), nz_u32(48_000))
+        };
+        assert_eq!(observed_formats.last().copied(), Some(expected_last_format));
+    }
+
+    #[test]
+    fn capacity_one_wakes_and_reaches_eof() {
+        let expected: Vec<Sample> = (1..=16).map(|i| i as f32).collect();
+        let src = SpanChangeSource::uniform(expected.clone(), 2, 48_000);
+        let mut buffered = BufferedDecoderSource::with_capacity(src, 1);
+
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "capacity == 1 decoder failed to wake and reach eof"
+            );
+            if buffered.samples_rx.slots() == 0 && !buffered.shared.eof.load(Ordering::Acquire) {
+                thread::yield_now();
+                continue;
+            }
+            match buffered.next() {
+                Some(s) => received.push(s),
+                None => break,
+            }
+        }
+
+        assert_eq!(received, expected);
+        assert_eq!(buffered.next(), None);
     }
 }
