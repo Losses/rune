@@ -229,6 +229,28 @@ void main() {
       expect(manager.appleMusicSyncProgress('a'), isNull);
     });
 
+    test(
+      'is ignored while the flow waits with no sync request in flight',
+      () async {
+        final step = Completer<void>();
+        final flow = manager.runAppleMusicSync('a', () async {
+          final first = manager.syncAppleMusicLibrary('a');
+          pending['a']!.complete(
+            _response(AppleMusicSyncFailure.signInRequired),
+          );
+          await first;
+          // The flow waits for a sign-in: a late signal is of the sync that ended.
+          expect(manager.isAppleMusicSyncing('a'), isTrue);
+          progresses.add(progress('a', 0.8));
+          expect(manager.appleMusicSyncProgress('a'), isNull);
+          await step.future;
+        });
+        await Future<void>.delayed(Duration.zero);
+        step.complete();
+        await flow;
+      },
+    );
+
     test('is told to the listeners only when it changes', () {
       manager.syncAppleMusicLibrary('a');
       final before = notifications;

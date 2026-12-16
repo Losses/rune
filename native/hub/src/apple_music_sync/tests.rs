@@ -9031,12 +9031,22 @@ async fn songs_appended_to_a_playlist_do_not_move_the_progress_to_the_mixes() {
         writes.iter().any(|(at, _)| at.ends_with("/p.road/tracks")),
         "{writes:?}"
     );
-    // Mixes do not sync: nothing is told between the end of the likes and the state kept, and
-    // the append of Road is told by the playlists alone, which end at 0.75.
+    // Mixes do not sync: the append of Road is told by the playlists alone, which end at 0.75,
+    // so nothing is told at 0.90 or more before the playlists have reached 0.75. What lies in
+    // [0.75, 0.90) is the likes, which a slow run may tell between two of their steps. Nothing
+    // is told between the end of the likes and the state kept.
     let seen = recorder.seen.lock().unwrap().clone();
+    let at_playlists_end = seen.iter().position(|(_, progress)| *progress >= 0.75);
+    assert!(at_playlists_end.is_some(), "{seen:?}");
+    assert!(
+        seen[..at_playlists_end.unwrap()]
+            .iter()
+            .all(|(_, progress)| *progress < 0.75),
+        "{seen:?}"
+    );
     assert!(
         seen.iter()
-            .all(|(_, progress)| *progress <= 0.75 || *progress >= 0.97),
+            .all(|(_, progress)| *progress < 0.90 || *progress >= 0.97),
         "{seen:?}"
     );
     assert!(

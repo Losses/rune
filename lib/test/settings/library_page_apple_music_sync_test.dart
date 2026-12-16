@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:rinf/rinf.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/broadcast.dart';
@@ -215,8 +217,10 @@ Future<void> _pumpPage(
   _Hub hub, {
   required List<LibraryRecordSummary> records,
   AuthorizingHost? host,
+  Stream<RustSignalPack<LibraryRecordsChanged>>? recordsChanged,
 }) async {
   final registry = LibraryRegistryProvider(
+    recordsChanged: recordsChanged,
     loadRecords: () async =>
         ListLibraryRecordsResponse(records: records, invalidRecords: const []),
     signInService: (recordId, _) async => hub.events.add('sign in $recordId'),
@@ -472,6 +476,54 @@ void main() {
 
     await _confirmSync(tester);
     expect(hub.events, ['sync $_recordId']);
+  });
+
+  testWidgets('two quick clicks on Start in the confirmation ask the hub for '
+      'one sync', (tester) async {
+    final hub = _Hub();
+    await _pumpPage(tester, hub, records: const [_signedIn]);
+
+    await _askSync(tester, _signedIn);
+    final start = find.widgetWithText(
+      FilledButton,
+      _strings.appleMusicSyncStart,
+    );
+    await tester.tap(start);
+    await tester.tap(start, warnIfMissed: false);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(hub.events, ['sync $_recordId']);
+  });
+
+  testWidgets('the confirmation follows the record when the registry changes '
+      'while it is open', (tester) async {
+    final hub = _Hub();
+    final changes =
+        StreamController<RustSignalPack<LibraryRecordsChanged>>.broadcast();
+    addTearDown(changes.close);
+    await _pumpPage(
+      tester,
+      hub,
+      records: const [_signedIn],
+      recordsChanged: changes.stream,
+    );
+
+    await _askSync(tester, _signedIn);
+    final toggle = _inDialog(find.byType(ToggleSwitch));
+    expect(tester.widget<ToggleSwitch>(toggle).checked, isFalse);
+
+    changes.add(
+      RustSignalPack(
+        const LibraryRecordsChanged(
+          records: [_mixesSynced],
+          invalidRecords: [],
+        ),
+        Uint8List(0),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.widget<ToggleSwitch>(toggle).checked, isTrue);
   });
 
   testWidgets('a library that is not signed in signs in, then syncs', (

@@ -190,9 +190,8 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
       confirmed = await showAppleMusicSyncDialog(
         context,
         recordId: record.recordId,
-        recorded: record.syncMixes,
-        onMixesChanged: (enabled) =>
-            _setAppleMusicSyncMixes(record.recordId, enabled, record.syncMixes),
+        onMixesChanged: (enabled, recorded) =>
+            _setAppleMusicSyncMixes(record.recordId, enabled, recorded),
       );
     } finally {
       _confirmingSync = false;
@@ -410,8 +409,7 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
     final s = S.of(context);
     final aliases = {
       for (final user in Provider.of<BroadcastProvider>(context).users)
-        if (user.status == ClientStatus.approved)
-          user.fingerprint: user.alias,
+        if (user.status == ClientStatus.approved) user.fingerprint: user.alias,
     };
 
     final libraryItems = <Widget>[
@@ -488,10 +486,7 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
               ],
             ),
             if (libraryItems.isNotEmpty)
-              SettingsGroup(
-                title: s.deviceLibraries,
-                children: libraryItems,
-              ),
+              SettingsGroup(title: s.deviceLibraries, children: libraryItems),
           ],
         ),
       ),
@@ -514,11 +509,7 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
     return ListTile.selectable(
       title: SettingsTileTitle(
         icon: icon,
-        badgeContent: Icon(
-          Symbols.block,
-          size: 12,
-          color: Colors.white,
-        ),
+        badgeContent: Icon(Symbols.block, size: 12, color: Colors.white),
         badgeColor: Colors.red,
         title: record.alias,
         subtitle: S.of(context).invalidLibrarySettingsSubtitle,
@@ -548,9 +539,8 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
         ),
       ),
       selected: isSelected,
-      onSelectionChange: (selected) => setState(
-        () => selectedItem = selected ? record.recordId : '',
-      ),
+      onSelectionChange: (selected) =>
+          setState(() => selectedItem = selected ? record.recordId : ''),
     );
   }
 
@@ -568,13 +558,17 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
     final row = switch (record.kind) {
       // A Subsonic library keeps no catalog on this
       // device, so no local library belongs to its row.
-      LibraryRecordKindSummarySubsonic(:final endpoint) =>
-        LibraryRowState(null, endpoint),
+      LibraryRecordKindSummarySubsonic(:final endpoint) => LibraryRowState(
+        null,
+        endpoint,
+      ),
       // A WebDAV or S3 library has no folder on this
       // device, so its local library cannot be found by
       // path.
-      LibraryRecordKindSummaryOpenDal(:final endpoint) =>
-        LibraryRowState(null, endpoint),
+      LibraryRecordKindSummaryOpenDal(:final endpoint) => LibraryRowState(
+        null,
+        endpoint,
+      ),
       // An Apple Music library keeps no catalog on this
       // device either. Its row says where it plays.
       LibraryRecordKindSummaryAppleMusic() => LibraryRowState(
@@ -587,9 +581,7 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
       ) =>
         LibraryRowState(
           null,
-          ownerAlias ??
-              aliases[ownerFingerprint] ??
-              S.of(context).runeDevice,
+          ownerAlias ?? aliases[ownerFingerprint] ?? S.of(context).runeDevice,
         ),
       _ => libraryRowState(
         itemPath,

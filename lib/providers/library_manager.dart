@@ -225,9 +225,7 @@ class LibraryManagerProvider with ChangeNotifier {
            ),
        _requestFailures =
            requestFailures ??
-           RequestFailedResponse.rustSignalStream.map(
-             (event) => event.message,
-           ),
+           RequestFailedResponse.rustSignalStream.map((event) => event.message),
        _libraryContentChanges =
            libraryContentChanges ??
            LibraryContentChanged.rustSignalStream.map((event) => event.message),
@@ -276,7 +274,9 @@ class LibraryManagerProvider with ChangeNotifier {
   /// Keeps how far the sync of an Apple Music library is, while one started
   /// here runs: a signal that comes while none does is of a sync that ended.
   void _applyAppleMusicSyncProgress(AppleMusicSyncProgressUpdated update) {
-    if (!isAppleMusicSyncing(update.libraryId)) return;
+    // Only while a sync request is in flight: not while a sign-in dialog
+    // waits, when a late signal is of the sync that was rejected.
+    if (!_appleMusicSyncs.containsKey(update.libraryId)) return;
     if (_appleMusicSyncProgress[update.libraryId] == update.progress) return;
     _appleMusicSyncProgress[update.libraryId] = update.progress;
     notifyListeners();
@@ -301,7 +301,8 @@ class LibraryManagerProvider with ChangeNotifier {
   void _applyPeerMetadataStatus(PeerMetadataSyncStatusUpdated status) {
     final existing = _peerSyncStatuses[status.libraryId];
     final ownerChanged =
-        existing != null && existing.ownerFingerprint != status.ownerFingerprint;
+        existing != null &&
+        existing.ownerFingerprint != status.ownerFingerprint;
     final changed =
         existing == null ||
         existing.retrying != status.retrying ||
@@ -452,9 +453,9 @@ class LibraryManagerProvider with ChangeNotifier {
           TaskStatus.working,
           getScanTaskProgress(recordId)?.initialize ?? false,
         );
-        // The cache is not cleared per progress tick; `LibraryTaskStateScanEnded`
-        // clears it when the scan finishes, is cancelled, or fails, and
-        // `LibraryContentChanged` clears it whenever content actually changes.
+      // The cache is not cleared per progress tick; `LibraryTaskStateScanEnded`
+      // clears it when the scan finishes, is cancelled, or fails, and
+      // `LibraryContentChanged` clears it whenever content actually changes.
       case LibraryTaskStateScanEnded(
         :final recordId,
         :final runId,

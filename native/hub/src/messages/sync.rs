@@ -264,8 +264,10 @@ pub struct AppleMusicSyncSummary {
     /// Why items failed, in English, one per counted item, at most `MAX_FAILED_ITEM_DETAILS`;
     /// the rest are counted in `failed_item_details_omitted`, so that the two add up to
     /// `failed_items`. They never hold a token.
+    #[serde(default)]
     pub failed_item_details: Vec<String>,
     /// How many failed items have no entry in `failed_item_details`.
+    #[serde(default)]
     pub failed_item_details_omitted: u32,
     /// Songs removed from Rune playlists that stay on Apple Music: Apple's API cannot remove
     /// songs from a playlist.
