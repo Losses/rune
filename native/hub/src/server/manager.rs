@@ -93,6 +93,18 @@ const ACCESS_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 const ACCESS_PROBE_FIRST_DELAY: Duration = Duration::from_secs(1);
 const ACCESS_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+fn jitter_backoff(delay: Duration) -> Duration {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let factor_permille = 800 + (hasher.finish() % 401);
+    let nanos = (delay.as_nanos() * u128::from(factor_permille)) / 1000;
+    Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+}
+
 /// Asks the serving peer once per `interval` whether this device still has access to a remote
 /// audio track, and ends playback only when the peer says the access was revoked. A peer that
 /// cannot be reached (a network drop, a restart, a 5xx answer) is asked again with exponential
@@ -139,7 +151,7 @@ async fn run_access_probe<Check, Fut>(
                     return;
                 }
                 current_interval = current_interval.saturating_mul(2).min(max_interval);
-                next_delay = current_interval;
+                next_delay = jitter_backoff(current_interval);
                 if mem::replace(&mut unreachable, true) {
                     log::debug!("Audio library access check failed: {error:#}");
                 } else {
@@ -1257,16 +1269,26 @@ mod lifecycle_tests {
             *reason.lock().unwrap(),
             Some(UnavailableReason::AccessRevoked)
         );
-        assert_eq!(
-            *timestamps.lock().unwrap(),
-            vec![
-                Duration::from_secs(1),
-                Duration::from_secs(31),
-                Duration::from_secs(91),
-                Duration::from_secs(151),
-                Duration::from_secs(166),
-            ]
+        let recorded = timestamps.lock().unwrap();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded[0], Duration::from_secs(1));
+        let delta1 = recorded[1].saturating_sub(recorded[0]);
+        assert!(
+            (Duration::from_secs(24)..=Duration::from_secs(36)).contains(&delta1),
+            "expected 30s +/- 20% backoff, got {delta1:?}"
         );
+        let delta2 = recorded[2].saturating_sub(recorded[1]);
+        assert!(
+            (Duration::from_secs(48)..=Duration::from_secs(72)).contains(&delta2),
+            "expected 60s +/- 20% backoff, got {delta2:?}"
+        );
+        let delta3 = recorded[3].saturating_sub(recorded[2]);
+        assert!(
+            (Duration::from_secs(48)..=Duration::from_secs(72)).contains(&delta3),
+            "expected 60s +/- 20% capped backoff, got {delta3:?}"
+        );
+        let delta4 = recorded[4].saturating_sub(recorded[3]);
+        assert_eq!(delta4, Duration::from_secs(15));
     }
 
     #[tokio::test(start_paused = true)]

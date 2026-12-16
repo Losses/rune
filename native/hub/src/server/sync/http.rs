@@ -171,13 +171,18 @@ async fn get_blob(
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    let mut file = context
-        .fsio
-        .open(&path, OpenMode::Read)
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    let size = file
-        .seek(SeekFrom::End(0))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let fsio = context.fsio.clone();
+    let (file, size) = task::spawn_blocking(move || {
+        let mut file = fsio
+            .open(&path, OpenMode::Read)
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let size = file
+            .seek(SeekFrom::End(0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok::<_, StatusCode>((file, size))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     let requested = headers
         .get(RANGE)
         .map(|h| h.to_str().ok().and_then(|r| parse_range(r, size)));
@@ -193,19 +198,44 @@ async fn get_blob(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    file.seek(SeekFrom::Start(start))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let chunks = stream::try_unfold((file, length), |(mut file, remaining)| async move {
-        if remaining == 0 {
-            return Ok::<_, io::Error>(None);
+    let mut file = task::spawn_blocking(move || {
+        let mut file = file;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok::<_, StatusCode>(file)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    let (tx, rx) = tokio_sync::mpsc::channel::<Result<axum::body::Bytes, io::Error>>(4);
+    task::spawn_blocking(move || {
+        let mut remaining = length;
+        let mut scratch = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(scratch.len());
+            match file.read(&mut scratch[..to_read]) {
+                Ok(0) => {
+                    let _ = tx.blocking_send(Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "audio file shortened",
+                    )));
+                    return;
+                }
+                Ok(count) => {
+                    remaining -= count as u64;
+                    let chunk = axum::body::Bytes::copy_from_slice(&scratch[..count]);
+                    if tx.blocking_send(Ok(chunk)).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    return;
+                }
+            }
         }
-        let mut buffer = vec![0; remaining.min(64 * 1024) as usize];
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            return Err(Error::new(ErrorKind::UnexpectedEof, "audio file shortened"));
-        }
-        buffer.truncate(count);
-        Ok(Some((buffer, (file, remaining - count as u64))))
+    });
+    let chunks = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
     });
     let mut response = Response::builder()
         .status(if partial {

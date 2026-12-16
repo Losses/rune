@@ -777,12 +777,11 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
             let source = row.read::<Option<String>>(M::uuid_column())?;
             let mut payload = M::encode(&row)?;
             rows_read += M::hydrate_on(tx, &row, &mut payload).await?;
-            let missing = source.as_deref().is_none_or(str::is_empty);
-            let id = if missing {
-                M::assign_identity(&payload)?
-            } else {
-                Uuid::parse_str(source.as_deref().unwrap())
-                    .map_err(|e| DbErr::Custom(format!("invalid source UUID at {position}: {e}")))?
+            let id = match source.as_deref().filter(|text| !text.is_empty()) {
+                None => M::assign_identity(&payload)?,
+                Some(text) => Uuid::parse_str(text).map_err(|e| {
+                    DbErr::Custom(format!("invalid source UUID at {position}: {e}"))
+                })?,
             };
             if id.is_nil() {
                 return Err(DbErr::Custom(format!("nil source UUID at {position}")));
@@ -914,7 +913,15 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
                 .filter(M::source_filter())
                 .filter(M::uuid_column().eq(id.to_string()));
             for column in columns {
-                update = update.col_expr(column, Expr::value(active.get(column).unwrap()));
+                let value = match active.get(column) {
+                    sea_orm::ActiveValue::Set(value) | sea_orm::ActiveValue::Unchanged(value) => {
+                        value
+                    }
+                    sea_orm::ActiveValue::NotSet => {
+                        return Err(DbErr::Custom("missing projected field value".into()));
+                    }
+                };
+                update = update.col_expr(column, Expr::value(value));
             }
             update.exec(db).await?;
         } else {

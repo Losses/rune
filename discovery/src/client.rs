@@ -634,7 +634,9 @@ pub async fn fetch_server_certificate(url: &str) -> Result<ServerCert, CertValid
     })?
     .map_err(|e| CertValidatorError::TlsError(RustlsError::General(e.to_string())))?; // Establish TLS connection
 
-    let guard = cert_info.lock().unwrap(); // Lock and access the captured certificate info
+    let guard = cert_info.lock().map_err(|_| {
+        CertValidatorError::CertificateParsing("certificate capture lock poisoned".into())
+    })?; // Lock and access the captured certificate info
     guard
         .clone() // Clone the captured CertInfo
         .map(|(cert, fingerprint)| ServerCert { cert, fingerprint }) // Map CertInfo to ServerCert
@@ -723,7 +725,11 @@ impl ServerCertVerifier for TempCertVerifier {
         let fingerprint = calculate_base85_fingerprint(raw_cert.public_key().raw)
             .map_err(|e| RustlsError::General(e.to_string()))?; // Calculate fingerprint
 
-        *self.cert_info.lock().unwrap() = Some((cert, fingerprint)); // Store the certificate info in shared Mutex
+        *self
+            .cert_info
+            .lock()
+            .map_err(|_| RustlsError::General("certificate capture lock poisoned".into()))? =
+            Some((cert, fingerprint)); // Store the certificate info in shared Mutex
         Ok(ServerCertVerified::assertion())
     }
 
@@ -822,7 +828,10 @@ pub async fn trust_server(
 /// - TLS handshake fails.
 pub async fn try_connect(host: &str, config: ClientConfig) -> Result<String> {
     let uri = host.parse::<Uri>()?; // Parse host string to Uri
-    let host_str = uri.host().unwrap().to_string(); // Extract host string from Uri
+    let host_str = uri
+        .host()
+        .ok_or_else(|| anyhow!("missing host in URI: {host}"))?
+        .to_string(); // Extract host string from Uri
     let sni = server_name_for_host(&host_str)?; // Create ServerName for SNI
 
     let connector = TlsConnector::from(Arc::new(config)); // Create TLS connector from ClientConfig

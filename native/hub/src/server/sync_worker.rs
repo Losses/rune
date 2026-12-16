@@ -387,6 +387,7 @@ pub(crate) enum PeerHttpProfile {
 #[derive(Clone, Default)]
 pub(crate) struct PeerHttpClientPool {
     clients: Arc<StdMutex<HashMap<(String, PeerHttpProfile), reqwest::Client>>>,
+    auth_clients: Arc<StdMutex<HashMap<String, (String, reqwest::Client)>>>,
 }
 
 impl PeerHttpClientPool {
@@ -423,11 +424,47 @@ impl PeerHttpClientPool {
         Ok(clients.entry(key).or_insert(client).clone())
     }
 
+    pub(crate) fn get_or_create_authenticated(
+        &self,
+        fingerprint: &str,
+        validator: client::CertValidator,
+        token: &str,
+    ) -> Result<reqwest::Client> {
+        if let Some((cached_token, client)) = self
+            .auth_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(fingerprint)
+            && cached_token == token
+        {
+            return Ok(client.clone());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        let client = Client::builder()
+            .use_preconfigured_tls(tls_config(validator, fingerprint))
+            .tcp_nodelay(true)
+            .default_headers(headers)
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .redirect(Policy::none())
+            .build()?;
+        self.auth_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(fingerprint.to_owned(), (token.to_owned(), client.clone()));
+        Ok(client)
+    }
+
     pub(crate) fn remove_peer(&self, fingerprint: &str) {
         self.clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(peer, _), _| peer != fingerprint);
+        self.auth_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(fingerprint);
     }
 
     #[cfg(test)]
@@ -1682,8 +1719,7 @@ async fn schedule_peers_with_wake<P, Q, D, DF, W, WF, K, C, CF>(
     let mut tasks: JoinSet<PeerTaskResult<Q>> = JoinSet::new();
     let mut next_due: Option<Instant> = None;
     let mut first_pass = true;
-    let mut has_peers = false;
-    let mut discovery_failed = false;
+    let mut discovery_retry_delay: Option<Duration> = None;
     loop {
         let mut should_cleanup = first_pass;
         if first_pass {
@@ -1693,11 +1729,15 @@ async fn schedule_peers_with_wake<P, Q, D, DF, W, WF, K, C, CF>(
                 return;
             }
         } else {
-            let sleep_deadline = if has_peers || !tasks.is_empty() || discovery_failed {
+            let sleep_deadline = if !tasks.is_empty() {
                 let safety = Instant::now() + PEER_ACTIVE_DISCOVERY_INTERVAL;
                 next_due.map_or(safety, |deadline| deadline.min(safety))
+            } else if let Some(retry_delay) = discovery_retry_delay {
+                let retry_deadline = Instant::now() + retry_delay;
+                next_due.map_or(retry_deadline, |deadline| deadline.min(retry_deadline))
             } else {
-                Instant::now() + PEER_IDLE_SAFETY_INTERVAL
+                let safety = Instant::now() + PEER_IDLE_SAFETY_INTERVAL;
+                next_due.map_or(safety, |deadline| deadline.min(safety))
             };
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -1747,12 +1787,15 @@ async fn schedule_peers_with_wake<P, Q, D, DF, W, WF, K, C, CF>(
         let Some(peers) = peers else {
             // A failed discovery does not invalidate the previous snapshot.
             next_due = None;
-            discovery_failed = true;
+            discovery_retry_delay = Some(
+                discovery_retry_delay.map_or(PEER_ACTIVE_DISCOVERY_INTERVAL, |delay| {
+                    delay.saturating_mul(2).min(PEER_IDLE_SAFETY_INTERVAL)
+                }),
+            );
             continue;
         };
-        discovery_failed = false;
+        discovery_retry_delay = None;
         let eligible: HashSet<_> = peers.iter().map(&key).collect();
-        has_peers = !eligible.is_empty();
         due.retain(|fingerprint, _| eligible.contains(fingerprint));
         backoff.retain(|fingerprint, _| eligible.contains(fingerprint));
         for (key, handle) in &running {
@@ -2410,16 +2453,10 @@ pub(super) async fn authenticated_client(
         fingerprint,
     )
     .await?;
-    let mut headers = HeaderMap::new();
-    headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
-    let client = Client::builder()
-        .use_preconfigured_tls(tls_config(validator, fingerprint))
-        .tcp_nodelay(true)
-        .default_headers(headers)
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .redirect(Policy::none())
-        .build()?;
+    let client =
+        global
+            .peer_http_clients
+            .get_or_create_authenticated(fingerprint, validator, &token)?;
     Ok((base, client))
 }
 

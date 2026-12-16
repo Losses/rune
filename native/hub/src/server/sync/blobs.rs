@@ -136,32 +136,51 @@ async fn fetch_to_path(
         if let Some(length) = response.content_length() {
             ensure!(length == blob.size, "blob size mismatch");
         }
-        let mut output = fsio.open(&temp.path, OpenMode::WriteTruncate)?;
-        let mut size = 0u64;
-        let mut hash = Hasher::new();
+        let writer_fsio = fsio.clone();
+        let writer_path = temp.path.clone();
+        let expected_size = blob.size;
+        let expected_digest = blob.digest.clone();
+        let (tx, mut rx) = {
+            use axum::body::Bytes;
+            use tokio::sync::mpsc;
+            mpsc::channel::<Bytes>(8)
+        };
+        let writer_handle = task::spawn_blocking(move || -> Result<()> {
+            let file = writer_fsio.open(&writer_path, OpenMode::WriteTruncate)?;
+            let mut output = std::io::BufWriter::new(file);
+            let mut size = 0u64;
+            let mut hash = Hasher::new();
+            while let Some(chunk) = rx.blocking_recv() {
+                size = size
+                    .checked_add(chunk.len() as u64)
+                    .context("blob size overflow")?;
+                ensure!(size <= expected_size, "blob exceeds expected size");
+                output.write_all(&chunk)?;
+                hash.update(&chunk);
+                #[cfg(feature = "sync-crash-probe")]
+                if size < expected_size {
+                    output.flush()?;
+                    super::fault_hook::stop("partial");
+                }
+            }
+            output.flush()?;
+            output.get_mut().sync_all()?;
+            ensure!(
+                size == expected_size && hash.finalize().to_hex().as_str() == expected_digest,
+                "blob verification failed"
+            );
+            Ok(())
+        });
         while let Some(chunk) = tokio_time::timeout(Duration::from_secs(30), response.chunk())
             .await
             .context("blob transfer stalled")??
         {
-            size = size
-                .checked_add(chunk.len() as u64)
-                .context("blob size overflow")?;
-            ensure!(size <= blob.size, "blob exceeds expected size");
-            output.write_all(&chunk)?;
-            hash.update(&chunk);
-            #[cfg(feature = "sync-crash-probe")]
-            if size < blob.size {
-                output.flush()?;
-                super::fault_hook::stop("partial");
+            if tx.send(chunk).await.is_err() {
+                break;
             }
         }
-        output.flush()?;
-        output.sync_all()?;
-        drop(output);
-        ensure!(
-            size == blob.size && hash.finalize().to_hex().as_str() == blob.digest,
-            "blob verification failed"
-        );
+        drop(tx);
+        writer_handle.await.context("blob writer task failed")??;
         Ok::<_, anyhow::Error>(())
     }
     .await;

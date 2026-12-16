@@ -107,6 +107,18 @@ impl LibrarySession {
     }
 }
 
+fn jitter_backoff(delay: Duration) -> Duration {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let factor_permille = 800 + (hasher.finish() % 401);
+    let nanos = (delay.as_nanos() * u128::from(factor_permille)) / 1000;
+    Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+}
+
 async fn retry_storage_busy<T, State, F>(
     cancel: &CancellationToken,
     state: &mut State,
@@ -127,7 +139,7 @@ where
             {
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(SyncError::Cancelled.into()),
-                    _ = tokio_time::sleep(delay) => {}
+                    _ = tokio_time::sleep(jitter_backoff(delay)) => {}
                 }
                 delay = (delay * 2).min(Duration::from_millis(800));
             }

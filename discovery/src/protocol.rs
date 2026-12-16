@@ -18,6 +18,7 @@
 //! - **Graceful Shutdown:** Provides mechanisms for graceful shutdown of announcement and listening services.
 
 use std::{
+    borrow::Cow,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::Path,
     sync::Arc,
@@ -712,7 +713,10 @@ impl DiscoveryService {
                 loop {
                     tokio::select! {
                         _ = cancel_token.cancelled() => {
-                            info!("Listener exiting on {}", socket.local_addr().unwrap());
+                            match socket.local_addr() {
+                                Ok(addr) => info!("Listener exiting on {addr}"),
+                                Err(_) => info!("Listener exiting"),
+                            }
                             break; // Exit loop if listening is cancelled
                         }
                         result = socket.recv_from(&mut buf) => {
@@ -728,8 +732,10 @@ impl DiscoveryService {
                                         &last_persisted,
                                     ).await {
                                         if e.to_string().contains("channel closed") {
-                                            debug!("Channel closed, stopping listener on {}",
-                                                socket.local_addr().unwrap());
+                                            match socket.local_addr() {
+                                                Ok(addr) => debug!("Channel closed, stopping listener on {addr}"),
+                                                Err(_) => debug!("Channel closed, stopping listener"),
+                                            }
                                             break; // Exit loop if channel is closed (likely during shutdown)
                                         }
 
@@ -772,36 +778,53 @@ impl DiscoveryService {
         devices: &Arc<DashMap<String, DiscoveredDevice>>,
         last_persisted: &Arc<DashMap<String, Instant>>,
     ) -> Result<()> {
-        let announcement: serde_json::Value = serde_json::from_slice(data)?;
+        #[derive(Deserialize)]
+        struct AnnouncementPayload<'a> {
+            #[serde(borrow, default)]
+            fingerprint: Option<Cow<'a, str>>,
+            #[serde(borrow, default)]
+            alias: Option<Cow<'a, str>>,
+            #[serde(borrow, default, rename = "deviceModel")]
+            device_model: Option<Cow<'a, str>>,
+            #[serde(default, rename = "deviceType")]
+            device_type: Option<DeviceType>,
+            #[serde(default)]
+            api_port: Option<u64>,
+        }
 
-        // Extract fingerprint from the announcement, ignore if missing
-        let fingerprint = match announcement.get("fingerprint") {
-            Some(v) => v.as_str().unwrap_or_default().to_string(),
-            None => return Ok(()), // Ignore announcements without fingerprint
+        let announcement: AnnouncementPayload<'_> = serde_json::from_slice(data)?;
+
+        // Ignore announcements without fingerprint.
+        let Some(fingerprint_ref) = announcement.fingerprint else {
+            return Ok(());
         };
 
-        // Ignore self-announcements if self_fingerprint is provided and matches
-        if Some(fingerprint.clone()) == *self_fingerprint {
-            return Ok(()); // Skip processing self-announcements
+        // Ignore self-announcements before allocating owned device fields.
+        if self_fingerprint.as_deref() == Some(fingerprint_ref.as_ref()) {
+            return Ok(());
         }
+
+        let device_type = announcement
+            .device_type
+            .ok_or_else(|| anyhow!("missing deviceType in announcement"))?;
+        let fingerprint = fingerprint_ref.into_owned();
 
         // Construct DiscoveredDevice from announcement data
         let device = DiscoveredDevice {
             fingerprint: fingerprint.clone(),
-            alias: announcement["alias"]
-                .as_str()
-                .unwrap_or("Unknown")
-                .to_string(),
-            device_model: announcement["deviceModel"]
-                .as_str()
-                .unwrap_or("Unknown")
-                .to_string(),
-            device_type: serde_json::from_value(announcement["deviceType"].clone())?, // Deserialize device type
+            alias: announcement
+                .alias
+                .map(Cow::into_owned)
+                .unwrap_or_else(|| "Unknown".to_owned()),
+            device_model: announcement
+                .device_model
+                .map(Cow::into_owned)
+                .unwrap_or_else(|| "Unknown".to_owned()),
+            device_type,
             ips: vec![addr.ip()],  // Record sender IP address
             last_seen: Utc::now(), // Update last seen timestamp to now
             api_port: announcement
-                .get("api_port")
-                .and_then(|value| value.as_u64())
+                .api_port
                 .and_then(|port| u16::try_from(port).ok())
                 .filter(|port| *port != 0),
         };
@@ -1031,6 +1054,54 @@ mod endpoint_tests {
             .unwrap();
             assert_eq!(devices.get("fp").unwrap().api_port, Some(port));
         }
+    }
+
+    #[tokio::test]
+    async fn handle_datagram_skips_self_missing_fingerprint_and_rejects_malformed() {
+        let devices = Arc::new(DashMap::new());
+        let last_persisted = Arc::new(DashMap::new());
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let self_fp = Some("self-fp".to_owned());
+
+        // Self announcement is ignored before validating deviceType or inserting.
+        DiscoveryService::handle_datagram(
+            &self_fp,
+            br#"{"fingerprint":"self-fp","alias":"self"}"#,
+            addr,
+            &None,
+            &devices,
+            &last_persisted,
+        )
+        .await
+        .unwrap();
+        assert!(devices.is_empty());
+
+        // Missing fingerprint is ignored without error.
+        DiscoveryService::handle_datagram(
+            &self_fp,
+            br#"{"alias":"anon","deviceType":"desktop"}"#,
+            addr,
+            &None,
+            &devices,
+            &last_persisted,
+        )
+        .await
+        .unwrap();
+        assert!(devices.is_empty());
+
+        // Malformed JSON returns an error.
+        assert!(
+            DiscoveryService::handle_datagram(
+                &self_fp,
+                br#"{not-json"#,
+                addr,
+                &None,
+                &devices,
+                &last_persisted,
+            )
+            .await
+            .is_err()
+        );
     }
 
     /// Holds the multicast port so the first socket initialization fails, releases it, and
