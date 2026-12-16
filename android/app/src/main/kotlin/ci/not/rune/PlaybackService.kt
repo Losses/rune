@@ -25,7 +25,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import kotlin.concurrent.thread
+import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -190,9 +190,14 @@ class PlaybackService : Service() {
     private var noisyRegistered = false
     private var foreground = false
     private var leaving = false
+    @Volatile
     private var released = false
+    @Volatile
     private var artworkPath: String? = null
     private var artwork: Bitmap? = null
+    private val artworkExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "playback-artwork").apply { isDaemon = true }
+    }
 
     /** Leaves the foreground once playback has stayed paused for [PAUSED_FOREGROUND_MS]. */
     private val leaveForeground = Runnable {
@@ -392,6 +397,7 @@ class PlaybackService : Service() {
     private fun release() {
         if (released) return
         released = true
+        artworkExecutor.shutdownNow()
         cancelLeavingForeground()
         if (running === this) running = null
         abandonFocus()
@@ -534,19 +540,26 @@ class PlaybackService : Service() {
         return PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
     }
 
-    /** Loads the cover at [path] on a thread of its own, and shows it if it is still the one. */
+    /** Loads the cover at [path] on a dedicated background thread, and shows it if it is still the one. */
     private fun loadArtwork(path: String?) {
         if (path == artworkPath) return
         artworkPath = path
         artwork = null
         if (path == null) return
-        thread(name = "playback-artwork") {
+        artworkExecutor.execute {
+            if (released || artworkPath != path) return@execute
             val bitmap = decodeArtwork(path)
+            if (released || artworkPath != path) {
+                bitmap?.recycle()
+                return@execute
+            }
             main.post {
                 val shown = latest
                 if (bitmap != null && !released && artworkPath == path && shown != null) {
                     artwork = bitmap
                     show(shown)
+                } else {
+                    bitmap?.recycle()
                 }
             }
         }
@@ -564,12 +577,16 @@ class PlaybackService : Service() {
             if (scale >= 1f) {
                 bitmap
             } else {
-                Bitmap.createScaledBitmap(
+                val scaled = Bitmap.createScaledBitmap(
                     bitmap,
                     max(1, (bitmap.width * scale).roundToInt()),
                     max(1, (bitmap.height * scale).roundToInt()),
                     true,
                 )
+                if (scaled !== bitmap) {
+                    bitmap.recycle()
+                }
+                scaled
             }
         } catch (e: Exception) {
             Log.w(TAG, "Could not load the cover $path: $e")

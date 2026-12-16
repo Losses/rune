@@ -594,16 +594,19 @@ static void my_application_activate_assistant(MyApplication* self) {
   g_signal_connect(window, "delete-event",
                    G_CALLBACK(on_assistant_delete_event), self);
   GdkDisplay* display = gdk_display_get_default();
-  g_signal_connect(display, "monitor-added",
-                   G_CALLBACK(on_assistant_monitors_changed), self);
-  g_signal_connect(display, "monitor-removed",
-                   G_CALLBACK(on_assistant_monitors_changed), self);
+  g_signal_connect_object(display, "monitor-added",
+                          G_CALLBACK(on_assistant_monitors_changed), self,
+                          G_CONNECT_DEFAULT);
+  g_signal_connect_object(display, "monitor-removed",
+                          G_CALLBACK(on_assistant_monitors_changed), self,
+                          G_CONNECT_DEFAULT);
   const int monitors = gdk_display_get_n_monitors(display);
   for (int i = 0; i < monitors; i++) {
     GdkMonitor* monitor = gdk_display_get_monitor(display, i);
     if (monitor != nullptr) {
-      g_signal_connect(monitor, "notify::scale-factor",
-                       G_CALLBACK(on_assistant_scale_changed), self);
+      g_signal_connect_object(monitor, "notify::scale-factor",
+                              G_CALLBACK(on_assistant_scale_changed), self,
+                              G_CONNECT_DEFAULT);
     }
   }
 

@@ -31,6 +31,8 @@ final class AppleMusicHost {
   private var lastAuthorized: Bool?
   private var lastCanPlay: Bool?
   private var activeObserver: NSObjectProtocol?
+  private var inactiveObserver: NSObjectProtocol?
+  private var isAppActive = true
   private var subscriptionWatch: Task<Void, Never>?
   /// The pending or running question of whether a host that cannot play can play again.
   private var canPlayCheck: Task<Void, Never>?
@@ -73,11 +75,20 @@ final class AppleMusicHost {
     if let activeObserver {
       NotificationCenter.default.removeObserver(activeObserver)
     }
+    if let inactiveObserver {
+      NotificationCenter.default.removeObserver(inactiveObserver)
+    }
+    #if os(macOS)
+      isAppActive = NSApplication.shared.isActive
+    #else
+      isAppActive = true
+    #endif
     activeObserver = NotificationCenter.default.addObserver(
       forName: Self.becameActive, object: nil, queue: .main
     ) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self else { return }
+        self.isAppActive = true
         // What is downloaded may have changed while Rune was in the background.
         self.reportReach(after: 0)
         guard Self.isAuthorized != self.lastAuthorized else {
@@ -88,12 +99,24 @@ final class AppleMusicHost {
         Task { await self.restart() }
       }
     }
+    inactiveObserver = NotificationCenter.default.addObserver(
+      forName: Self.becameInactive, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.isAppActive = false
+        self.reachTask?.cancel()
+        self.reachTask = nil
+      }
+    }
   }
 
   #if os(macOS)
     private static let becameActive = NSApplication.didBecomeActiveNotification
+    private static let becameInactive = NSApplication.didResignActiveNotification
   #elseif os(iOS)
     private static let becameActive = UIApplication.didBecomeActiveNotification
+    private static let becameInactive = UIApplication.didEnterBackgroundNotification
   #endif
 
   fileprivate static var isAuthorized: Bool {
@@ -221,6 +244,9 @@ final class AppleMusicHost {
   /// the stored songs cannot be read, the report says only that the device is offline, unless
   /// a repeat finds that said already.
   private func reportReach(after delay: UInt64, onlyIfChanged: Bool = false) {
+    if onlyIfChanged && !isAppActive {
+      return
+    }
     reachTask?.cancel()
     reachTask = Task { [weak self] in
       if delay > 0 {
@@ -237,7 +263,9 @@ final class AppleMusicHost {
         if let downloaded {
           event["downloaded"] = downloaded
         } else if onlyIfChanged, self?.reportedOffline == true {
-          self?.reportReach(after: Self.offlineRefresh, onlyIfChanged: true)
+          if self?.isAppActive == true {
+            self?.reportReach(after: Self.offlineRefresh, onlyIfChanged: true)
+          }
           return
         }
       }
@@ -248,7 +276,7 @@ final class AppleMusicHost {
         self.reportedOffline = !online
         self.channel?.invokeMethod("event", arguments: json)
       }
-      if !online {
+      if !online && self.isAppActive {
         self.reportReach(after: Self.offlineRefresh, onlyIfChanged: true)
       }
     }

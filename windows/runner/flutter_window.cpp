@@ -36,6 +36,12 @@ struct RendererGpuInfo {
 };
 
 RendererGpuInfo QueryRendererGpuInfo(flutter::FlutterEngine* engine) {
+  static flutter::FlutterEngine* cached_engine = nullptr;
+  static std::optional<RendererGpuInfo> cached_info;
+  if (engine != nullptr && engine == cached_engine && cached_info.has_value()) {
+    return *cached_info;
+  }
+
   RendererGpuInfo info;
   if (engine) {
     IDXGIAdapter* adapter = nullptr;
@@ -55,6 +61,8 @@ RendererGpuInfo QueryRendererGpuInfo(flutter::FlutterEngine* engine) {
         }
         info.revision = desc.Revision;
         if (!info.name.empty() || info.vendor_id.has_value()) {
+          cached_engine = engine;
+          cached_info = info;
           return info;
         }
       }
@@ -80,6 +88,10 @@ RendererGpuInfo QueryRendererGpuInfo(flutter::FlutterEngine* engine) {
           info.device_id = desc.DeviceId;
         }
         info.revision = desc.Revision;
+        if (engine != nullptr) {
+          cached_engine = engine;
+          cached_info = info;
+        }
         return info;
       }
     } else {
@@ -87,6 +99,10 @@ RendererGpuInfo QueryRendererGpuInfo(flutter::FlutterEngine* engine) {
     }
   }
 
+  if (engine != nullptr) {
+    cached_engine = engine;
+    cached_info = info;
+  }
   return info;
 }
 
@@ -428,7 +444,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_ && flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

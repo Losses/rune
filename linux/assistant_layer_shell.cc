@@ -186,7 +186,10 @@ void frame_done(void* data, struct wl_callback* callback, uint32_t time) {
   wl_callback_destroy(callback);
   state->frame_cb = nullptr;
   (void)time;
-  if (state->surface == nullptr) {
+  if (state->surface == nullptr || state->wl_surface == nullptr ||
+      !state->configured || state->window == nullptr ||
+      !gtk_widget_get_visible(GTK_WIDGET(state->window)) ||
+      !gtk_widget_get_mapped(GTK_WIDGET(state->window))) {
     return;
   }
   // The engine renders into a sync-mode wl_subsurface of this surface, whose
@@ -200,7 +203,8 @@ void frame_done(void* data, struct wl_callback* callback, uint32_t time) {
 const struct wl_callback_listener frame_listener = {frame_done};
 
 void arm_frame(LayerState* state) {
-  if (state->surface == nullptr || state->wl_surface == nullptr) {
+  if (state->frame_cb != nullptr || state->surface == nullptr ||
+      state->wl_surface == nullptr) {
     return;
   }
   state->frame_cb = wl_surface_frame(state->wl_surface);
@@ -326,6 +330,10 @@ void on_map(GtkWidget* widget, gpointer data) {
   // GDK's map-time commit.
   if (state->surface == nullptr && state->wl_surface != nullptr) {
     create_role(state);
+  }
+  if (state->configured && state->frame_cb == nullptr &&
+      gtk_widget_get_visible(widget)) {
+    arm_frame(state);
   }
   schedule_apply_input(state);
 }

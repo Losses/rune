@@ -163,6 +163,7 @@ class MainActivity: FlutterActivity() {
         systemVolume = null
         syncForeground?.detach()
         syncForeground = null
+        mainHandler.removeCallbacksAndMessages(null)
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
