@@ -5,6 +5,7 @@ import 'package:material_symbols_icons/symbols.dart';
 
 import '../../widgets/band_screen_fallback_button.dart';
 import '../../providers/responsive_providers.dart';
+import '../../widgets/title_bar/title_bar_metrics.dart';
 
 /// Minimum virtual height used when an open dialog is larger than the window.
 const double dialogMinimumViewportHeight = 480;
@@ -92,17 +93,26 @@ class ScrollableDialogFrame extends StatelessWidget {
         // A dialog that fills the window keeps its exact size; one with a
         // minimum height may grow past it, and the scroll view then reaches
         // the rest.
+        final marked = MetaData(
+          metaData: ModalDragHitRegion.content,
+          behavior: HitTestBehavior.deferToChild,
+          child: child,
+        );
         final content = minimumHeight == 0
-            ? SizedBox(width: width, height: height, child: child)
+            ? SizedBox(width: width, height: height, child: marked)
             : ConstrainedBox(
                 constraints: BoxConstraints(minWidth: width, minHeight: height),
-                child: child,
+                child: marked,
               );
-        return SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: SizedBox(
-            width: width,
-            child: SingleChildScrollView(child: content),
+        return MetaData(
+          metaData: ModalDragHitRegion.backdrop,
+          behavior: HitTestBehavior.deferToChild,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: SizedBox(
+              width: width,
+              child: SingleChildScrollView(child: content),
+            ),
           ),
         );
       },

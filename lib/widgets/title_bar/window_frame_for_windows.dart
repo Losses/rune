@@ -17,6 +17,7 @@ import '../visualizer/lab/lab_mode_builder.dart';
 
 import 'window_icon_button.dart';
 import 'drag_move_window_area.dart';
+import 'title_bar_metrics.dart';
 
 class WindowFrameForWindows extends StatefulWidget {
   final Widget child;
@@ -65,7 +66,7 @@ class _WindowFrameForWindowsState extends State<WindowFrameForWindows> {
                 }
 
                 final titleRow = SizedBox(
-                  height: 30,
+                  height: windowsTitleBarHeight,
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.end,
                     children: [
