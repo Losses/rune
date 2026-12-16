@@ -1209,10 +1209,11 @@ fn filename_title(resolved: &LocalMetadata) -> Option<&str> {
 
 /// Puts the file-name title first, so the 128-tag cap keeps it in the group of kept tags.
 ///
-/// Blank `track_title` tags are dropped because synced devices read the last one, reject it
-/// as blank and fall back to their own empty file name.
+/// Every existing `track_title` tag is dropped: the resolver found no usable title, so none of
+/// them is what the library shows, and synced devices read the last one, which would override
+/// the file-name title.
 fn insert_filename_title(metadata: &mut Vec<(String, String)>, title: &str) {
-    metadata.retain(|(key, value)| key != "track_title" || !value.trim().is_empty());
+    metadata.retain(|(key, _)| key != "track_title");
     metadata.insert(0, ("track_title".to_owned(), title.to_owned()));
 }
 
@@ -2365,11 +2366,11 @@ mod filename_title_tests {
     use super::insert_filename_title;
 
     #[test]
-    fn blank_track_titles_do_not_shadow_the_filename_title() {
+    fn existing_track_titles_do_not_shadow_the_filename_title() {
         let mut tags = vec![
             ("track_title".to_owned(), "  ".to_owned()),
             ("artist".to_owned(), "A".to_owned()),
-            ("track_title".to_owned(), "Real".to_owned()),
+            ("track_title".to_owned(), "Unused".to_owned()),
             ("track_title".to_owned(), String::new()),
         ];
         insert_filename_title(&mut tags, "song");
@@ -2378,7 +2379,6 @@ mod filename_title_tests {
             vec![
                 ("track_title".to_owned(), "song".to_owned()),
                 ("artist".to_owned(), "A".to_owned()),
-                ("track_title".to_owned(), "Real".to_owned()),
             ]
         );
     }

@@ -533,10 +533,12 @@ async fn untagged_tracks_sync_the_titles_and_albums_the_server_shows() -> Result
             &record_store,
         )
     };
-    assert_eq!(scan(false).await?, 2);
+    let scanned_count = scan(false).await?;
     store.import_existing(source_node).await?;
+    // Looked up first so a miss reports which files the scan indexed.
     let untagged = scanned(&source_db, "02 - Night Drive.flac").await?;
     let tagged = scanned(&source_db, "tagged.flac").await?;
+    assert_eq!(scanned_count, 2);
     let untagged_id: Uuid = untagged.source_uuid.parse()?;
     let tagged_id: Uuid = tagged.source_uuid.parse()?;
 
