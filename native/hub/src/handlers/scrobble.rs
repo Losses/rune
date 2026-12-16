@@ -178,12 +178,16 @@ where
             api_secret,
         } => (Some(api_key.clone()), Some(api_secret.clone())),
     };
+    let service: scrobbling::manager::ScrobblingService = request
+        .service_id
+        .parse()
+        .map_err(|()| ExpectedRequestError::invalid_input("Unknown scrobbling service"))?;
     let scrobbler = scrobbler.lock().await;
     let mut guard = StagedAuthenticationGuard::new(scrobbler);
     let result = guard
         .scrobbler()
         .authenticate_staged(
-            &request.service_id.clone().into(),
+            &service,
             &pending.credential.username,
             &secrets.password,
             api_key,
@@ -341,12 +345,16 @@ impl Signal for AuthenticateMultipleServiceRequest {
         let restored_services: Vec<scrobbling::manager::ScrobblingService> = dart_signal
             .requests
             .iter()
-            .map(|request| request.service_id.clone().into())
+            .filter_map(|request| request.service_id.parse().ok())
             .collect();
         let epochs = ScrobblingManager::restore_epochs(&scrobbler, &restored_services).await;
 
         let mut authentications = Vec::new();
         for request in &dart_signal.requests {
+            let Ok(service) = request.service_id.parse() else {
+                log::warn!("Unknown scrobbling service: {}", request.service_id);
+                continue;
+            };
             let ScrobbleSecretInput::Saved { credential_ref } = &request.secret_input else {
                 continue;
             };
@@ -374,7 +382,7 @@ impl Signal for AuthenticateMultipleServiceRequest {
                         } => (Some(api_key), Some(api_secret)),
                     };
                     authentications.push(ScrobblingCredential {
-                        service: request.service_id.clone().into(),
+                        service,
                         username: credential.username.clone(),
                         password: secrets.password,
                         api_key,
@@ -410,11 +418,11 @@ impl Signal for LogoutSingleServiceRequest {
         _session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
-        scrobbler
-            .lock()
-            .await
-            .logout(dart_signal.service_id.clone().into())
-            .await;
+        let service: scrobbling::manager::ScrobblingService =
+            dart_signal.service_id.parse().map_err(|()| {
+                anyhow::anyhow!("Unknown scrobbling service: {}", dart_signal.service_id)
+            })?;
+        scrobbler.lock().await.logout(service).await;
         remove_credential(&node.credentials, &dart_signal.credential_ref).await?;
         Ok(None)
     }

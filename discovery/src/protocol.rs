@@ -81,7 +81,7 @@ const MULTICAST_ADDR: SocketAddr =
 /// Receive buffer size for incoming discovery announcements (~200 B JSON, 4 KiB gives 20x headroom).
 const MULTICAST_RECV_BUF_SIZE: usize = 4096;
 /// Minimum interval between disk writes for unchanged device `last_seen` refreshes.
-const LAST_SEEN_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+const LAST_SEEN_PERSIST_INTERVAL: Duration = Duration::from_secs(3600);
 
 #[derive(Clone)]
 struct MulticastSockets {

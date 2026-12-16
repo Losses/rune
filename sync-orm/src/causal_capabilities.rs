@@ -1511,19 +1511,16 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                         collection.clone()
                     }
                     p::PromotionStep::Chunk { collection, chunk } => {
-                        for (writer, first, last) in chunk.intervals() {
-                            for (a, b) in crate::causal_observed::unobserved_on(
-                                &tx,
-                                ns,
-                                M::collection_tag(collection).as_bytes(),
-                                writer,
-                                first,
-                                last,
-                            )
-                            .await?
-                            {
-                                observed.insert_interval(writer, a, b)?;
-                            }
+                        let intervals: Vec<(Uuid, u64, u64)> = chunk.intervals().collect();
+                        for (writer, a, b) in crate::causal_observed::unobserved_batch_on(
+                            &tx,
+                            ns,
+                            M::collection_tag(collection).as_bytes(),
+                            &intervals,
+                        )
+                        .await?
+                        {
+                            observed.insert_interval(writer, a, b)?;
                         }
                         collection.clone()
                     }

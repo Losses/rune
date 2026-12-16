@@ -272,8 +272,19 @@ impl<M: SyncModel> SharePeer<M> {
                 floor: Self::progress(&head.floor),
             }));
         }
-        let mut all = Vec::new();
+        let empty_page = ChangePage {
+            request: request.clone(),
+            next: request.after.clone(),
+            done: false,
+            links: Vec::new(),
+        };
+        let empty_page_bytes = serialized_json_len(&empty_page).map_err(storage_error)?;
+        let empty_next_bytes = serialized_json_len(&request.after).map_err(storage_error)?;
+        let mut links = Vec::new();
+        let mut items_bytes = 0u64;
+        let mut next = request.after.clone();
         let mut prev: Option<(u64, Digest)> = None;
+        let mut stopped = false;
         for reference in &head.segments {
             if reference.last <= request.after.sequence
                 || reference.first > request.through.sequence
@@ -330,85 +341,81 @@ impl<M: SyncModel> SharePeer<M> {
                 }
                 prev = Some((link.seq, anchor));
                 if link.seq > request.after.sequence && link.seq <= request.through.sequence {
-                    all.push((link, digest, anchor));
-                }
-            }
-        }
-        let empty_page = ChangePage {
-            request: request.clone(),
-            next: request.after.clone(),
-            done: false,
-            links: Vec::new(),
-        };
-        let empty_page_bytes = serialized_json_len(&empty_page).map_err(storage_error)?;
-        let empty_next_bytes = serialized_json_len(&request.after).map_err(storage_error)?;
-        let mut links = Vec::new();
-        let mut items_bytes = 0u64;
-        let mut next = request.after.clone();
-        for (link, digest, anchor) in all {
-            if links.len() >= request.limits.max_scanned as usize {
-                break;
-            }
-            if link.seq != next.sequence + 1 {
-                return Err(SyncError::Storage(
-                    "share journal coverage has a gap".into(),
-                ));
-            }
-            let event = request
-                .scope
-                .collections
-                .contains(&link.collection)
-                .then(|| EventRef::Inline(link.event.clone()));
-            let is_in_scope = event.is_some();
-            let scan = ScanLink {
-                sequence: link.seq,
-                collection: link.collection.clone(),
-                event_digest: digest,
-                event,
-            };
-            let proposed = ReceiveProgress {
-                sequence: link.seq,
-                anchor,
-            };
-            let done = proposed.sequence == request.through.sequence;
-            let item_bytes = serialized_json_len(&scan).map_err(storage_error)?;
-            let next_bytes = serialized_json_len(&proposed).map_err(storage_error)?;
-            let added = if links.is_empty() {
-                item_bytes
-            } else {
-                1 + item_bytes
-            };
-            // `done` is 4 bytes (`true`) vs 5 bytes (`false`).
-            let page_bytes = empty_page_bytes - empty_next_bytes + next_bytes - u64::from(done)
-                + items_bytes
-                + added;
-            if page_bytes > request.limits.max_bytes {
-                if links.is_empty() && is_in_scope {
-                    let manifest = event_manifest(&link.event, request.limits.max_bytes)?;
-                    let limit = request.limits.max_bytes;
-                    let result = PageRead::FragmentNeeded {
-                        request,
-                        sequence: link.seq,
-                        collection: link.collection,
-                        event_digest: digest,
-                        manifest,
-                    };
-                    let size = serialized_json_len(&result).map_err(storage_error)?;
-                    if size > limit {
-                        return Err(SyncError::LimitTooSmall { required: size });
+                    if links.len() >= request.limits.max_scanned as usize {
+                        stopped = true;
+                        break;
                     }
-                    return Ok(result);
+                    if link.seq != next.sequence + 1 {
+                        return Err(SyncError::Storage(
+                            "share journal coverage has a gap".into(),
+                        ));
+                    }
+                    let event = request
+                        .scope
+                        .collections
+                        .contains(&link.collection)
+                        .then(|| EventRef::Inline(link.event.clone()));
+                    let is_in_scope = event.is_some();
+                    let scan = ScanLink {
+                        sequence: link.seq,
+                        collection: link.collection.clone(),
+                        event_digest: digest,
+                        event,
+                    };
+                    let proposed = ReceiveProgress {
+                        sequence: link.seq,
+                        anchor,
+                    };
+                    let done = proposed.sequence == request.through.sequence;
+                    let item_bytes = serialized_json_len(&scan).map_err(storage_error)?;
+                    let next_bytes = serialized_json_len(&proposed).map_err(storage_error)?;
+                    let added = if links.is_empty() {
+                        item_bytes
+                    } else {
+                        1 + item_bytes
+                    };
+                    // `done` is 4 bytes (`true`) vs 5 bytes (`false`).
+                    let page_bytes = empty_page_bytes - empty_next_bytes + next_bytes
+                        - u64::from(done)
+                        + items_bytes
+                        + added;
+                    if page_bytes > request.limits.max_bytes {
+                        if links.is_empty() && is_in_scope {
+                            let manifest = event_manifest(&link.event, request.limits.max_bytes)?;
+                            let limit = request.limits.max_bytes;
+                            let result = PageRead::FragmentNeeded {
+                                request,
+                                sequence: link.seq,
+                                collection: link.collection,
+                                event_digest: digest,
+                                manifest,
+                            };
+                            let size = serialized_json_len(&result).map_err(storage_error)?;
+                            if size > limit {
+                                return Err(SyncError::LimitTooSmall { required: size });
+                            }
+                            return Ok(result);
+                        }
+                        if links.is_empty() {
+                            return Err(SyncError::LimitTooSmall {
+                                required: page_bytes,
+                            });
+                        }
+                        stopped = true;
+                        break;
+                    }
+                    items_bytes += added;
+                    links.push(scan);
+                    next = proposed;
+                    if links.len() >= request.limits.max_scanned as usize {
+                        stopped = true;
+                        break;
+                    }
                 }
-                if links.is_empty() {
-                    return Err(SyncError::LimitTooSmall {
-                        required: page_bytes,
-                    });
-                }
+            }
+            if stopped {
                 break;
             }
-            items_bytes += added;
-            links.push(scan);
-            next = proposed;
         }
         let done = next.sequence == request.through.sequence;
         let page = ChangePage {
@@ -505,8 +512,9 @@ impl<M: SyncModel> SyncPeer<M> for SharePeer<M> {
             if max_bytes == 0 || max_bytes > MAX_PAGE_BYTES {
                 return Err(SyncError::Invalid("invalid fragment limit".into()));
             }
+            let expected_manifest_digest = manifest_digest(&manifest)?;
             let head = self.read_head().await?;
-            let mut found: Option<Event<M>> = None;
+            let mut found: Option<Vec<u8>> = None;
             for reference in &head.segments {
                 let segment = match self.load_segment(reference).await {
                     Ok(segment) => segment,
@@ -522,18 +530,20 @@ impl<M: SyncModel> SyncPeer<M> for SharePeer<M> {
                     Err(error) => return Err(error),
                 };
                 for link in segment.links {
-                    let bytes = canonical_event(&link.event)?;
                     let kind = match &link.event {
                         Event::Key(_) => ManifestKind::KeyEvent,
                         Event::Merge(_) => ManifestKind::MergeEvent,
                     };
-                    if manifest.kind == kind
-                        && manifest.encoded_bytes == bytes.len() as u64
+                    if manifest.kind != kind {
+                        continue;
+                    }
+                    let bytes = canonical_event(&link.event)?;
+                    if manifest.encoded_bytes == bytes.len() as u64
                         && manifest.item_count == 1
                         && manifest.content_digest == content_digest(&bytes)?
-                        && manifest_digest(&manifest)? == manifest.manifest_digest
+                        && expected_manifest_digest == manifest.manifest_digest
                     {
-                        found = Some(link.event);
+                        found = Some(bytes);
                         break;
                     }
                 }
@@ -541,9 +551,8 @@ impl<M: SyncModel> SyncPeer<M> for SharePeer<M> {
                     break;
                 }
             }
-            let event = found
+            let bytes = found
                 .ok_or_else(|| SyncError::Storage("fragment event is no longer retained".into()))?;
-            let bytes = canonical_event(&event)?;
             fragment_response_bytes(&manifest, ordinal, max_bytes)?;
             let (start, end) = fragment_bounds(&manifest, ordinal)?;
             let start = usize::try_from(start).map_err(|_| SyncError::LogicalLimit)?;

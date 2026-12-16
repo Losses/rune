@@ -2531,3 +2531,110 @@ async fn memory_store_injects_errors_partial_writes_and_conditional_tags() {
     ));
     assert_eq!(store.get("partial").await.unwrap().bytes, b"wh");
 }
+
+#[tokio::test]
+async fn share_peer_read_page_stops_downloading_segments_once_max_scanned_reached() {
+    #[derive(Clone)]
+    struct CountingStore {
+        inner: Arc<MemoryObjectStore>,
+        segment_gets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ObjectStore for CountingStore {
+        fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ObjectValue, StoreError> {
+            Box::pin(async move {
+                if key.contains("/seg/") {
+                    self.segment_gets
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.inner.get(key).await
+            })
+        }
+
+        fn get_if_none_match<'a>(
+            &'a self,
+            key: &'a str,
+            tag: &'a ObjectTag,
+        ) -> BoxFuture<'a, ConditionalGet, StoreError> {
+            self.inner.get_if_none_match(key, tag)
+        }
+
+        fn put<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, ObjectTag, StoreError> {
+            self.inner.put(key, bytes)
+        }
+
+        fn create<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, ObjectTag, StoreError> {
+            self.inner.create(key, bytes)
+        }
+
+        fn put_if_match<'a>(
+            &'a self,
+            key: &'a str,
+            tag: &'a ObjectTag,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, ObjectTag, StoreError> {
+            self.inner.put_if_match(key, tag, bytes)
+        }
+
+        fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, (), StoreError> {
+            self.inner.delete(key)
+        }
+
+        fn list_prefix<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Vec<String>, StoreError> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    let fixture = peer_fixture(3).await;
+    assert_eq!(fixture.head.segments.len(), 3);
+    let segment_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = Arc::new(CountingStore {
+        inner: fixture.objects.clone(),
+        segment_gets: segment_gets.clone(),
+    });
+    let peer = SharePeer::<Model>::new(
+        counting,
+        fixture.identity.namespace,
+        share_prefix(&fixture.identity),
+        share_cache_dir(),
+    )
+    .unwrap();
+
+    let head = peer.head().await.unwrap();
+    let mut limits = share_limits();
+    limits.pages.max_scanned = 1;
+    let page = peer
+        .read_page(PageRequest {
+            source: fixture.identity.clone(),
+            after: ReceiveProgress {
+                sequence: fixture.head.floor.seq,
+                anchor: fixture.head.floor.anchor,
+            },
+            through: head,
+            scope: share_scope(),
+            limits: limits.pages,
+        })
+        .await
+        .unwrap();
+
+    match page {
+        PageRead::Page(page) => {
+            assert_eq!(page.links.len(), 1);
+            assert!(!page.done);
+        }
+        other => panic!("expected PageRead::Page, got {other:?}"),
+    }
+    assert_eq!(
+        segment_gets.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "read_page should stop after loading only the first segment"
+    );
+}

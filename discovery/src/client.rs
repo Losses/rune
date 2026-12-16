@@ -23,7 +23,11 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{net::TcpStream, sync::broadcast, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::broadcast::{self, error::RecvError},
+    time::timeout,
+};
 use tokio_rustls::TlsConnector;
 use webpki_roots::TLS_SERVER_ROOTS;
 use x509_parser::parse_x509_certificate;
@@ -188,10 +192,25 @@ impl CertValidator {
         // Set up background task to monitor storage updates and refresh cache
         let mut subscriber = storage.subscribe();
         let cached_clone = cached_entries.clone();
+        let storage_clone = storage.clone();
         tokio::spawn(async move {
-            while let Ok(data) = subscriber.recv().await {
-                if let Ok(mut cache) = cached_clone.write() {
-                    *cache = data.entries.clone();
+            loop {
+                match subscriber.recv().await {
+                    Ok(data) => {
+                        if let Ok(mut cache) = cached_clone.write() {
+                            *cache = data.entries.clone();
+                        }
+                    }
+                    Err(RecvError::Lagged(skipped)) => {
+                        warn!(
+                            "CertValidator storage subscriber lagged by {skipped} updates; resyncing cache"
+                        );
+                        let latest = storage_clone.read().await.entries.clone();
+                        if let Ok(mut cache) = cached_clone.write() {
+                            *cache = latest;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
                 }
             }
         });
@@ -1320,6 +1339,32 @@ mod tests {
             select_best_host(Vec::new(), accept_any_certificate())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cert_validator_resyncs_cache_when_subscriber_lags() {
+        let dir = tempfile::tempdir().unwrap();
+        let validator = CertValidator::new(dir.path()).await.unwrap();
+        let fp = "test-fingerprint";
+        // Flood updates faster than the broadcast channel buffer so the subscriber lags.
+        for i in 0..150 {
+            let domain = format!("host-{i}.local");
+            validator
+                .storage
+                .update(|mut report| async move {
+                    report.entries.insert(fp.to_owned(), vec![domain.clone()]);
+                    Ok::<_, anyhow::Error>((report, ()))
+                })
+                .await
+                .unwrap();
+        }
+        // Give the background subscriber task a moment to process / resync.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cache = validator.cached_entries.read().unwrap();
+        assert_eq!(
+            cache.get(fp).map(Vec::as_slice),
+            Some(&["host-149.local".to_owned()][..])
         );
     }
 }

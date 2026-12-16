@@ -49,11 +49,11 @@ impl FromStr for ScrobblingService {
     }
 }
 
-// Optionally implement From<String> using FromStr
-impl From<String> for ScrobblingService {
-    fn from(s: String) -> Self {
+impl TryFrom<String> for ScrobblingService {
+    type Error = ();
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
         ScrobblingService::from_str(&s)
-            .unwrap_or_else(|_| panic!("Invalid string for ScrobblingService: {s}"))
     }
 }
 
@@ -2127,5 +2127,22 @@ mod tests {
             events.try_recv().is_err(),
             "the superseded restore must never be staged, committed, or scrobbled"
         );
+    }
+
+    #[test]
+    fn service_try_from_string_rejects_unknown_service() {
+        assert_eq!(
+            ScrobblingService::try_from("LastFm".to_string()),
+            Ok(ScrobblingService::LastFm)
+        );
+        assert_eq!(
+            ScrobblingService::try_from("LibreFm".to_string()),
+            Ok(ScrobblingService::LibreFm)
+        );
+        assert_eq!(
+            ScrobblingService::try_from("ListenBrainz".to_string()),
+            Ok(ScrobblingService::ListenBrainz)
+        );
+        assert!(ScrobblingService::try_from("Unknown".to_string()).is_err());
     }
 }

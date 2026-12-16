@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -12,6 +13,18 @@ use uuid::Uuid;
 use super::rate_limiter::RateLimiter;
 use super::spectrogram::Signature;
 use tokio::time as tokio_time;
+
+static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn http_client() -> &'static Client {
+    HTTP_CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("failed to build Shazam reqwest client")
+    })
+}
 
 #[derive(Serialize, Debug)]
 struct IdentifyRequest<'a> {
@@ -83,7 +96,7 @@ pub async fn identify(signature: Signature) -> Result<(Vec<Match>, Option<Track>
     static LIMITER: Lazy<RateLimiter> = Lazy::new(|| RateLimiter::new(Duration::from_secs(3)));
 
     let sample_rate = signature.sample_rate;
-    let signature_data = signature.encode();
+    let signature_data = signature.encode().map_err(anyhow::Error::msg)?;
     let encoded_signature = general_purpose::STANDARD.encode(&signature_data);
 
     let sample_ms = (signature.num_samples / sample_rate) * 1000;
@@ -105,7 +118,7 @@ pub async fn identify(signature: Signature) -> Result<(Vec<Match>, Option<Track>
         timezone: "Europe/Berlin",
     };
 
-    let client = Client::new();
+    let client = http_client();
     let url = format!(
         "http://amp.shazam.com/discovery/v5/en/US/android/-/tag/{}/{}",
         Uuid::new_v4().to_string().to_uppercase(),

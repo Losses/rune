@@ -326,25 +326,76 @@ where
     async fn save_internal(&self, data: &T) -> Result<(), PersistenceError> {
         let content = toml::to_string(data)?; // Serialize data to TOML string
 
-        // Pause watching to prevent reacting to self-modification
-        self.watcher
+        // Pause watching to prevent reacting to self-modification.
+        // If the file was already atomically replaced (e.g. by another manager),
+        // inotify may have already dropped the watch on the old inode.
+        match self
+            .watcher
             .write()
             .await
             .as_mut()
             .expect("the watcher is only taken during drop")
             .unwatch(&self.file_path)
-            .map_err(|e| PersistenceError::Watcher {
-                source: e,
-                action: "unwatching file".to_string(),
-            })?;
+        {
+            Ok(()) => {}
+            Err(e) if matches!(e.kind, notify::ErrorKind::WatchNotFound) => {}
+            Err(e) => {
+                return Err(PersistenceError::Watcher {
+                    source: e,
+                    action: "unwatching file".to_string(),
+                });
+            }
+        }
 
-        // Write serialized content to file
-        let written = tokio_fs::write(&self.file_path, &content)
-            .await
-            .map_err(|e| PersistenceError::Io {
-                source: e,
+        // Respect read-only target permissions before atomic rename (which on Unix
+        // only checks parent directory permissions).
+        let readonly_err = match tokio_fs::metadata(&self.file_path).await {
+            Ok(meta) if meta.permissions().readonly() => Some(PersistenceError::Io {
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "target file is read-only",
+                ),
                 context: format!("writing to file {}", self.file_path.display()),
-            });
+            }),
+            _ => None,
+        };
+
+        // Write serialized content atomically via a sibling temporary file + rename
+        let written = if let Some(err) = readonly_err {
+            Err(err)
+        } else {
+            let parent = self.file_path.parent().unwrap_or_else(|| Path::new("."));
+            let file_name = self
+                .file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("persistent");
+            let tmp_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+
+            match tokio_fs::write(&tmp_path, &content).await {
+                Ok(()) => match tokio_fs::rename(&tmp_path, &self.file_path).await {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = tokio_fs::remove_file(&tmp_path).await;
+                        Err(PersistenceError::Io {
+                            source: e,
+                            context: format!(
+                                "renaming temporary file {} to {}",
+                                tmp_path.display(),
+                                self.file_path.display()
+                            ),
+                        })
+                    }
+                },
+                Err(e) => {
+                    let _ = tokio_fs::remove_file(&tmp_path).await;
+                    Err(PersistenceError::Io {
+                        source: e,
+                        context: format!("writing temporary file {}", tmp_path.display()),
+                    })
+                }
+            }
+        };
 
         // Resume watching even when the write failed, so a later save can pause it again.
         let rewatched = self
@@ -485,5 +536,44 @@ where
     /// Returns a receiver for changes loaded from the watched file.
     pub fn subscribe_external(&self) -> broadcast::Receiver<T> {
         self.external_change_tx.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    struct TestConfig {
+        value: u64,
+    }
+
+    #[tokio::test]
+    async fn atomic_save_persists_data_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("config.toml");
+        let manager: PersistentDataManager<TestConfig> =
+            PersistentDataManager::new(&file_path).unwrap();
+
+        manager
+            .update(|mut cfg| async move {
+                cfg.value = 42;
+                Ok::<_, anyhow::Error>((cfg, ()))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(manager.read().await.value, 42);
+        let content = tokio_fs::read_to_string(&file_path).await.unwrap();
+        assert!(content.contains("value = 42"));
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.contains(&"config.toml".to_owned()));
+        assert!(!entries.iter().any(|name| name.ends_with(".tmp")));
     }
 }

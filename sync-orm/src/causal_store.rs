@@ -2537,7 +2537,19 @@ impl<M: SyncModel> CausalReplica<M> {
         let mut context = observed.clone();
         let mut close = BTreeSet::new();
         let mut keys = BTreeSet::new();
-        for (writer, a, b) in observed.intervals() {
+        let observed_intervals: Vec<(Uuid, u64, u64)> = observed.intervals().collect();
+        for chunk in observed_intervals.chunks(64) {
+            let mut any_interval = Condition::any();
+            for &(writer, a, b) in chunk {
+                any_interval = any_interval.add(
+                    Condition::all()
+                        .add(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
+                        .add(
+                            Expr::col(Alias::new("counter"))
+                                .between(i64::try_from(a)?, i64::try_from(b)?),
+                        ),
+                );
+            }
             let q = Query::select()
                 .columns(["object", "writer", "counter"].map(Alias::new))
                 .from(Alias::new("sync_candidates"))
@@ -2545,10 +2557,7 @@ impl<M: SyncModel> CausalReplica<M> {
                     Expr::col(Alias::new("namespace")).eq(self.namespace.as_bytes().to_vec()),
                 )
                 .and_where(Expr::col(Alias::new("collection")).eq(tag.to_vec()))
-                .and_where(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
-                .and_where(
-                    Expr::col(Alias::new("counter")).between(i64::try_from(a)?, i64::try_from(b)?),
-                )
+                .cond_where(any_interval)
                 .and_where(Expr::col(Alias::new("live_from")).is_not_null())
                 .and_where(Expr::col(Alias::new("live_until")).is_null())
                 .limit(cmp::min(*budget, protocol::MAX_MUTATIONS).saturating_add(1))

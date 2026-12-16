@@ -170,7 +170,7 @@ impl ScrobblingClient for LastFmClient {
         let timestamp = track.timestamp.unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs()
         });
         params.insert("timestamp".to_string(), timestamp.to_string());
