@@ -3167,6 +3167,14 @@
   "@appleMusicSyncMixesDescription": {
     "description": "Tooltip for syncing mixes (smart playlists, not remixes). DNT: Apple Music, Rune, Rune Mixes."
   },
+  "appleMusicSyncConfirmDescription": "Rune will sync likes and playlists with your Apple Music account in both directions, as far as Apple Music allows. You can keep using Rune while it syncs.",
+  "@appleMusicSyncConfirmDescription": {
+    "description": "Explains what a sync of an Apple Music library does, in the confirmation dialog of Sync now. DNT: Rune, Apple Music."
+  },
+  "appleMusicSyncStart": "Start sync",
+  "@appleMusicSyncStart": {
+    "description": "Button that starts a sync of an Apple Music library, in its confirmation dialog."
+  },
   "appleMusicSyncLocalOnlyLikes": "{count, plural, one{{count} track you like in Rune is disliked on Apple Music, so its like stays in Rune only.} other{{count} tracks you like in Rune are disliked on Apple Music, so their likes stay in Rune only.}}",
   "@appleMusicSyncLocalOnlyLikes": {
     "description": "Summary line for likes blocked by Apple Music dislikes. DNT: Apple Music, Rune.",

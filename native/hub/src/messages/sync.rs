@@ -227,6 +227,9 @@ pub enum AppleMusicSyncFailure {
     LocalRecordsUnavailable,
 }
 
+/// The most `AppleMusicSyncSummary::failed_item_details` a sync keeps.
+pub const MAX_FAILED_ITEM_DETAILS: usize = 20;
+
 /// What a sync of an Apple Music library changed, and what it could not change. Every count is
 /// of this sync alone.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
@@ -259,6 +262,14 @@ pub struct AppleMusicSyncSummary {
     pub unsynced_tracks: u32,
     /// Items whose read or write failed; the next sync tries them again.
     pub failed_items: u32,
+    /// Why items failed, in English, one per counted item, at most `MAX_FAILED_ITEM_DETAILS`;
+    /// the rest are counted in `failed_item_details_omitted`, so that the two add up to
+    /// `failed_items`. They never hold a token.
+    #[serde(default)]
+    pub failed_item_details: Vec<String>,
+    /// How many failed items have no entry in `failed_item_details`.
+    #[serde(default)]
+    pub failed_item_details_omitted: u32,
     /// Songs removed from Rune playlists that stay on Apple Music: Apple's API cannot remove
     /// songs from a playlist.
     pub local_only_removals: u32,
@@ -340,7 +351,23 @@ pub struct SyncAppleMusicLibraryRequest {
 #[derive(Serialize, Deserialize, RustSignal)]
 pub struct SyncAppleMusicLibraryResponse {
     pub failure: Option<AppleMusicSyncFailure>,
+    /// The technical reason of `failure`, in English, at most 1000 characters, never holding a
+    /// token.
+    #[serde(default)]
+    pub failure_detail: Option<String>,
     pub summary: AppleMusicSyncSummary,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
+
+/// How far a sync of the Apple Music library of the record `library_id` is, sent while it runs:
+/// from 0.0 up to, but never reaching, 1.0, and never lower than an earlier one of the same sync.
+/// The sync's response tells that it ended.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct AppleMusicSyncProgressUpdated {
+    /// The record id of the Apple Music library, as in `SyncAppleMusicLibraryRequest`.
+    pub library_id: String,
+    pub progress: f64,
+}
+
+crate::implement_rinf_rust_signal_trait!(AppleMusicSyncProgressUpdated);

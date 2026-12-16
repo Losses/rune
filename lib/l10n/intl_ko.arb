@@ -685,6 +685,8 @@
   "syncInterruptedTimeout": "일일 데이터 동기화 한도에 도달해 Android가 백그라운드 동기화를 중지했습니다. 한도를 재설정하려면 Rune을 포그라운드로 가져오세요.",
   "appleMusicSyncMixes": "Apple Music에 믹스 동기화",
   "appleMusicSyncMixesDescription": "동기화할 때 믹스의 카탈로그 트랙을 Apple Music의 Rune Mixes 재생 목록에 추가합니다.",
+  "appleMusicSyncConfirmDescription": "Rune은 Apple Music이 허용하는 범위에서 좋아요와 재생 목록을 Apple Music 계정과 양방향으로 동기화합니다. 동기화하는 동안에도 Rune을 계속 사용할 수 있습니다.",
+  "appleMusicSyncStart": "동기화 시작",
   "appleMusicSyncLocalOnlyLikes": "{count, plural, other{Rune에서 좋아요를 누른 트랙 {count}개가 Apple Music에서 싫어요로 표시되어 있어 좋아요가 Rune에만 유지됩니다.}}",
   "appleMusicSyncAccountChanged": "마지막 동기화 때와 다른 Apple Music 계정에 로그인되어 있습니다. Rune이 두 라이브러리를 병합하고 로컬 항목을 모두 유지했습니다.",
   "appleMusicSyncUnconfirmedTracks": "{count, plural, other{트랙 {count}개를 Apple Music으로 보냈지만 Apple Music에 표시되지 않아 Rune에만 유지됩니다.}}",

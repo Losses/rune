@@ -48,8 +48,9 @@ pub(crate) mod state;
 mod tests;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use apple_music::PLAYLIST_TRACKS_BATCH;
 use apple_music::models::{LibraryPlaylist, LibrarySong, TrackRef};
@@ -64,9 +65,13 @@ use crate::apple_music_binding::{
 };
 use crate::apple_music_held;
 use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
-use crate::messages::{AppleMusicSyncFailure, AppleMusicSyncSummary};
+use crate::messages::{
+    AppleMusicSyncFailure, AppleMusicSyncProgressUpdated, AppleMusicSyncSummary,
+    MAX_FAILED_ITEM_DETAILS,
+};
 use crate::service::rune_likes::StoredLike;
 use crate::service::rune_playlists::{StoredEntry, StoredPlaylist, TrackAbout};
+use crate::utils::Broadcaster;
 
 use folders::{Folders, folder_path};
 use merge::{AppleRating, FieldMerge, LikeAction, Merged, RuneLike};
@@ -92,11 +97,119 @@ const EARLIER_HOLDING_PLAYLIST_DESCRIPTION: &str =
 const PLAYLIST_READS: usize = 4;
 
 /// How a sync ended: why it failed, if it did, and what it changed.
+#[cfg(test)]
 pub(crate) type Outcome = (Option<AppleMusicSyncFailure>, AppleMusicSyncSummary);
+
+/// How a sync ended, with the technical reason of its failure.
+#[derive(Clone, Debug)]
+pub(crate) struct SyncEnd {
+    pub(crate) failure: Option<AppleMusicSyncFailure>,
+    /// The reason of `failure`, in English and holding no token, at most `MAX_FAILURE_DETAIL_LEN`
+    /// characters; None when the sync did not fail, or was interrupted.
+    pub(crate) detail: Option<String>,
+    pub(crate) summary: AppleMusicSyncSummary,
+}
 
 /// The sync of a library under way, which a sync asked for meanwhile waits for, by the number
 /// it was started under.
-pub(crate) type Running = (u64, Shared<BoxFuture<'static, Outcome>>);
+pub(crate) type Running = (u64, Shared<BoxFuture<'static, SyncEnd>>);
+
+/// The most characters of the reason a sync failed.
+pub(crate) const MAX_FAILURE_DETAIL_LEN: usize = 1000;
+
+/// Where the progress of the playlists bound or imported before ends, and that of those new on
+/// either side begins.
+const PLAYLISTS_BOUND_END: f64 = 0.58;
+
+/// The progress range of appending the songs of mixes, the only append whose progress is told.
+const MIXES_PROGRESS: (f64, f64) = (0.90, 0.97);
+
+/// The most characters of the reason an item was not synced.
+const MAX_FAILED_ITEM_DETAIL_LEN: usize = 300;
+
+/// The fewest time between two progress signals of a sync within a phase.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The most progress a sync sends: the end is told by its answer.
+const PROGRESS_CEILING: f64 = 0.99;
+
+/// `text` cut to at most `max` characters.
+pub(crate) fn truncated(text: String, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => text[..end].to_owned(),
+        None => text,
+    }
+}
+
+/// When a sync sends its progress: never lower than before, not twice within
+/// `PROGRESS_INTERVAL` in one phase, and at once when a phase begins.
+#[derive(Debug, Default)]
+struct Throttle {
+    /// When the last signal was sent, its value, and the start of its phase.
+    sent: Option<(Instant, f64, f64)>,
+}
+
+impl Throttle {
+    /// Whether a signal of `value`, in the phase that begins at `phase`, is sent at `now`.
+    fn admit(&mut self, now: Instant, phase: f64, value: f64) -> bool {
+        if let Some((at, last, last_phase)) = self.sent {
+            if value <= last {
+                return false;
+            }
+            if phase == last_phase && now.saturating_duration_since(at) < PROGRESS_INTERVAL {
+                return false;
+            }
+        }
+        self.sent = Some((now, value, phase));
+        true
+    }
+}
+
+/// Tells how far a sync is, when it was asked for by the record of a library.
+struct Progress {
+    record_id: Option<String>,
+    broadcaster: Arc<dyn Broadcaster>,
+    throttle: Mutex<Throttle>,
+}
+
+impl Progress {
+    fn new(record_id: Option<String>, broadcaster: Arc<dyn Broadcaster>) -> Self {
+        Self {
+            record_id,
+            broadcaster,
+            throttle: Mutex::new(Throttle::default()),
+        }
+    }
+
+    /// Tells that `done` of `total` items of the phase from `start` to `end` are done.
+    fn report(&self, start: f64, end: f64, done: usize, total: usize) {
+        let Some(record_id) = &self.record_id else {
+            return;
+        };
+        let part = if total == 0 {
+            0.0
+        } else {
+            (done as f64 / total as f64).clamp(0.0, 1.0)
+        };
+        let value = (start + (end - start) * part).min(PROGRESS_CEILING);
+        let admitted = self
+            .throttle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(Instant::now(), start, value);
+        if admitted {
+            self.broadcaster.broadcast(&AppleMusicSyncProgressUpdated {
+                library_id: record_id.clone(),
+                progress: value,
+            });
+        }
+    }
+
+    /// Tells that the sync has reached `value`.
+    fn reach(&self, value: f64) {
+        self.report(value, value, 1, 1);
+    }
+}
 
 /// The syncs started, which numbers them.
 static SYNCS: AtomicU64 = AtomicU64::new(0);
@@ -158,8 +271,21 @@ impl Drop for Finished {
 
 /// Syncs the library of `binding` with the user's Apple Music account, or waits for the sync
 /// under way, and answers how it ended. The sync runs on a task of its own, so it ends as it
-/// began even when the caller stops waiting.
+/// began even when the caller stops waiting. The hub itself asks `sync_for`; this answers the
+/// tests, which do not need the reason.
+#[cfg(test)]
 pub(crate) async fn sync(binding: &Arc<AppleMusicBinding>) -> Outcome {
+    let end = sync_for(binding, None).await;
+    (end.failure, end.summary)
+}
+
+/// Like `sync`, and tells the progress of the sync it starts as that of the library of the record
+/// `record_id`, if one is given, and the technical reason when it failed. A sync that waits for
+/// one under way tells nothing: the one under way does.
+pub(crate) async fn sync_for(
+    binding: &Arc<AppleMusicBinding>,
+    record_id: Option<String>,
+) -> SyncEnd {
     let running = {
         let mut running = binding
             .sync
@@ -174,17 +300,22 @@ pub(crate) async fn sync(binding: &Arc<AppleMusicBinding>) -> Outcome {
                     binding: Arc::clone(binding),
                     number,
                 };
+                let progress = Progress::new(record_id, binding.covers.broadcaster.clone());
                 let handle = tokio::spawn(async move {
                     let finished = finished;
-                    run(&finished.binding).await
+                    run(&finished.binding, &progress).await
                 });
                 let shared = async move {
                     handle.await.unwrap_or_else(|error| {
                         log::error!("The Apple Music sync stopped unexpectedly: {error}");
-                        (
-                            Some(AppleMusicSyncFailure::UnexpectedResponse),
-                            AppleMusicSyncSummary::default(),
-                        )
+                        SyncEnd {
+                            failure: Some(AppleMusicSyncFailure::UnexpectedResponse),
+                            detail: Some(truncated(
+                                format!("the sync task stopped unexpectedly: {error}"),
+                                MAX_FAILURE_DETAIL_LEN,
+                            )),
+                            summary: AppleMusicSyncSummary::default(),
+                        }
                     })
                 }
                 .boxed()
@@ -219,8 +350,9 @@ impl From<anyhow::Error> for Stop {
 type TakeBack = Box<dyn Fn(&mut SyncState) + Send + Sync>;
 
 /// Runs one sync, with no other sync or import of the library under way.
-async fn run(binding: &AppleMusicBinding) -> Outcome {
+async fn run(binding: &AppleMusicBinding, progress: &Progress) -> SyncEnd {
     let _alone = binding.sync.lock.lock().await;
+    progress.reach(0.0);
     // The tokens after the changes they were taken under: should another sign in meanwhile, the
     // changes tell.
     let changes = binding.token_changes();
@@ -231,6 +363,7 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
         writer: tokens.as_ref().map(|tokens| binding.writer(tokens)),
         tokens,
         summary: AppleMusicSyncSummary::default(),
+        progress,
         changed_rune: false,
         wrote: false,
         take_backs_failed: Vec::new(),
@@ -253,6 +386,7 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
     // when it stopped, with the base of what it did not reach as it was. Nothing is kept when the
     // sign-in changed, as what was seen may be of two accounts, nor when the account could not be
     // told, nor when nothing was changed.
+    progress.reach(0.97);
     let mut kept = false;
     if (result.is_ok() || sync.wrote)
         && !sync.unsure
@@ -281,10 +415,14 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
                 log::warn!("Could not keep what the Apple Music sync did: {error:#}");
                 if result.is_ok() {
                     sync.finish();
-                    return (
-                        Some(AppleMusicSyncFailure::LocalRecordsUnavailable),
-                        sync.summary,
-                    );
+                    return SyncEnd {
+                        failure: Some(AppleMusicSyncFailure::LocalRecordsUnavailable),
+                        detail: Some(truncated(
+                            format!("could not keep what the sync did: {error:#}"),
+                            MAX_FAILURE_DETAIL_LEN,
+                        )),
+                        summary: sync.summary,
+                    };
                 }
             }
         }
@@ -312,28 +450,44 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
         apple_music_account::note(binding, sync.changes, songs, playlists).await;
     }
     sync.finish();
-    let failure = result.err().map(|stop| match stop {
-        Stop::Apple(AppleError::SignedOut) => AppleMusicSyncFailure::SignInRequired,
-        Stop::Apple(AppleError::Refused) => AppleMusicSyncFailure::Refused,
-        Stop::Apple(AppleError::Unavailable(detail)) => {
-            log::warn!("The Apple Music sync stopped, as Apple Music is unavailable: {detail}");
-            AppleMusicSyncFailure::Unavailable
+    let (failure, detail) = match result.err() {
+        None => (None, None),
+        Some(stop) => {
+            let (failure, detail) = match stop {
+                Stop::Apple(error) => {
+                    log::warn!("The Apple Music sync stopped: {error}");
+                    let failure = match &error {
+                        AppleError::SignedOut => AppleMusicSyncFailure::SignInRequired,
+                        AppleError::Refused => AppleMusicSyncFailure::Refused,
+                        AppleError::Unavailable(_) => AppleMusicSyncFailure::Unavailable,
+                        _ => AppleMusicSyncFailure::UnexpectedResponse,
+                    };
+                    (failure, Some(error.to_string()))
+                }
+                Stop::Local(error) => {
+                    log::warn!("The Apple Music sync stopped: {error:#}");
+                    (
+                        AppleMusicSyncFailure::LocalRecordsUnavailable,
+                        Some(format!("{error:#}")),
+                    )
+                }
+                Stop::Interrupted if !binding.is_signed_in() => (
+                    AppleMusicSyncFailure::SignInRequired,
+                    Some(AppleError::SignedOut.to_string()),
+                ),
+                Stop::Interrupted => {
+                    log::info!("The Apple Music sync stopped: the sign-in changed");
+                    (AppleMusicSyncFailure::Interrupted, None)
+                }
+            };
+            (Some(failure), detail)
         }
-        Stop::Apple(error) => {
-            log::warn!("The Apple Music sync stopped: {error}");
-            AppleMusicSyncFailure::UnexpectedResponse
-        }
-        Stop::Local(error) => {
-            log::warn!("The Apple Music sync stopped: {error:#}");
-            AppleMusicSyncFailure::LocalRecordsUnavailable
-        }
-        Stop::Interrupted if !binding.is_signed_in() => AppleMusicSyncFailure::SignInRequired,
-        Stop::Interrupted => {
-            log::info!("The Apple Music sync stopped: the sign-in changed");
-            AppleMusicSyncFailure::Interrupted
-        }
-    });
-    (failure, sync.summary)
+    };
+    SyncEnd {
+        failure,
+        detail: detail.map(|detail| truncated(detail, MAX_FAILURE_DETAIL_LEN)),
+        summary: sync.summary,
+    }
 }
 
 /// The songs of an Apple playlist, each with its track, as read.
@@ -364,6 +518,8 @@ struct SyncRun<'a> {
     /// through it, so none is sent once another signed in.
     writer: Option<AppleWriter<'a>>,
     summary: AppleMusicSyncSummary,
+    /// Tells how far the sync is.
+    progress: &'a Progress,
     /// Whether Rune's playlists or likes were changed, which the lists that show them reload for.
     changed_rune: bool,
     /// Whether anything was written to Apple or to Rune, which the state must then note.
@@ -432,9 +588,24 @@ impl<'a> SyncRun<'a> {
         if error == AppleError::SignedOut {
             return Err(Stop::Apple(error));
         }
-        log::warn!("The Apple Music sync could not {what}, trying again at the next sync: {error}");
-        bump(&mut self.summary.failed_items, 1);
+        self.skipped(format!(
+            "could not {what}, trying again at the next sync: {error}"
+        ));
         Ok(())
+    }
+
+    /// Counts one item that was not synced, tried again at the next sync, and keeps `detail`, in
+    /// English and holding no token, to tell why: at most `MAX_FAILED_ITEM_DETAILS` are kept, the
+    /// rest only counted, so the kept ones and the omitted ones always add up to `failed_items`.
+    fn skipped(&mut self, detail: String) {
+        let detail = truncated(detail, MAX_FAILED_ITEM_DETAIL_LEN);
+        log::warn!("The Apple Music sync {detail}");
+        bump(&mut self.summary.failed_items, 1);
+        if self.summary.failed_item_details.len() < MAX_FAILED_ITEM_DETAILS {
+            self.summary.failed_item_details.push(detail);
+        } else {
+            bump(&mut self.summary.failed_item_details_omitted, 1);
+        }
     }
 
     fn next(&mut self) -> &mut SyncState {
@@ -501,6 +672,7 @@ impl<'a> SyncRun<'a> {
             .map_err(Stop::Apple)?;
         let songs = binding.kept_songs().await.unwrap_or(songs);
         self.check()?;
+        self.progress.reach(0.15);
 
         self.next = Some(state::read(binding).await?.unwrap_or_default());
         let rune = binding.rune_playlists.list().await?;
@@ -520,11 +692,11 @@ impl<'a> SyncRun<'a> {
         // changed on either side, nor noted: whatever this sync brought in or noted would tell
         // the account at the next one.
         if self.unsure {
-            log::warn!(
-                "The Apple Music library read empty, or cannot be told to be of the account the \
-                 last sync was of; it syncs next time"
+            self.skipped(
+                "skipped the whole sync: the Apple Music library read empty, or cannot be told \
+                 to be of the account the last sync was of; it syncs next time"
+                    .to_owned(),
             );
-            bump(&mut self.summary.failed_items, 1);
             return Ok(());
         }
         self.account_ids = Some((
@@ -537,11 +709,11 @@ impl<'a> SyncRun<'a> {
 
         self.sync_playlists(&mut seen, &rune).await?;
         if self.songs_unread {
-            log::warn!(
-                "The Apple Music library songs read empty though the library held songs; its \
-                 likes and the songs of mixes sync next time"
+            self.skipped(
+                "skipped the likes and the songs of mixes: the Apple Music library songs read \
+                 empty though the library held songs; they sync next time"
+                    .to_owned(),
             );
-            bump(&mut self.summary.failed_items, 1);
         } else {
             self.sync_likes(&seen).await?;
             self.hold_catalog_songs(&seen).await?;
@@ -696,11 +868,10 @@ impl<'a> SyncRun<'a> {
             }
             Err(AppleError::SignedOut) => return Err(Stop::Apple(AppleError::SignedOut)),
             Err(error) => {
-                log::warn!(
-                    "Could not read the Apple Music playlist folders; playlists keep their \
-                     groups, and those of a folder are made at the next sync: {error}"
-                );
-                bump(&mut self.summary.failed_items, 1);
+                self.skipped(format!(
+                    "could not read the playlist folders; playlists keep their groups, and \
+                     those of a folder are made at the next sync: {error}"
+                ));
                 None
             }
         };
@@ -741,10 +912,18 @@ impl<'a> SyncRun<'a> {
             })
             .map(|playlist| playlist.id.clone())
             .collect();
+        let total = read.len();
+        let read_done = AtomicUsize::new(0);
+        let progress = self.progress;
         let answers: Vec<_> = stream::iter(read)
-            .map(|id| async move {
-                let songs = binding.read_library_playlist_songs(&id).await;
-                (id, songs)
+            .map(|id| {
+                let read_done = &read_done;
+                async move {
+                    let songs = binding.read_library_playlist_songs(&id).await;
+                    let done = read_done.fetch_add(1, Ordering::SeqCst) + 1;
+                    progress.report(0.15, 0.40, done, total);
+                    (id, songs)
+                }
             })
             .buffered(PLAYLIST_READS)
             .collect()
@@ -847,6 +1026,11 @@ impl<'a> SyncRun<'a> {
 
         let mut bound_apple = HashSet::new();
         let mut bound_rune = HashSet::new();
+        // The playlists already bound or imported are the first part of the phase, those new on
+        // either side the second (see `PLAYLISTS_BOUND_END`).
+        let mut done = 0;
+        let total = bases.len() + unbased.len();
+        self.progress.report(0.40, PLAYLISTS_BOUND_END, done, total);
         for base in bases {
             bound_apple.insert(base.apple_id.clone());
             bound_rune.insert(base.rune_id.clone());
@@ -879,9 +1063,14 @@ impl<'a> SyncRun<'a> {
                         .await?;
                 }
             }
+            done += 1;
+            self.progress.report(0.40, PLAYLISTS_BOUND_END, done, total);
         }
 
         for (playlist, from) in unbased {
+            // Told before the playlist is synced, as it may be skipped: only those done count.
+            self.progress.report(0.40, PLAYLISTS_BOUND_END, done, total);
+            done += 1;
             bound_rune.insert(playlist.id.clone());
             if bound_apple.contains(&from) {
                 continue;
@@ -939,13 +1128,24 @@ impl<'a> SyncRun<'a> {
             })
             .cloned()
             .collect();
+        let to_make = rune
+            .iter()
+            .filter(|playlist| !bound_rune.contains(&playlist.id))
+            .count();
+        let total = new_on_apple.len() + to_make;
+        let mut done = 0;
+        self.progress.report(PLAYLISTS_BOUND_END, 0.75, done, total);
         for playlist in &new_on_apple {
             self.bring_in(playlist, seen).await?;
+            done += 1;
+            self.progress.report(PLAYLISTS_BOUND_END, 0.75, done, total);
         }
 
         for playlist in rune {
             if !bound_rune.contains(&playlist.id) {
                 self.make_on_apple(playlist, seen).await?;
+                done += 1;
+                self.progress.report(PLAYLISTS_BOUND_END, 0.75, done, total);
             }
         }
         Ok(())
@@ -966,12 +1166,12 @@ impl<'a> SyncRun<'a> {
                 Ok(true)
             }
             Ok(false) => {
-                log::warn!(
-                    "An Apple Music playlist bound to a Rune playlist was not listed but is \
-                     there; it syncs next time"
-                );
                 self.next().pending_deletes.remove(id);
-                bump(&mut self.summary.failed_items, 1);
+                self.skipped(
+                    "an Apple Music playlist bound to a Rune playlist was not listed but is \
+                     there; it syncs next time"
+                        .to_owned(),
+                );
                 Ok(false)
             }
             Err(error) => {
@@ -1441,11 +1641,11 @@ impl<'a> SyncRun<'a> {
                     return Ok(());
                 }
                 Ok(true) => {
-                    log::warn!(
+                    self.skipped(
                         "Apple Music lists a playlist bound to a Rune playlist that it answers \
                          404 for; it syncs next time"
+                            .to_owned(),
                     );
-                    bump(&mut self.summary.failed_items, 1);
                     return Ok(());
                 }
                 Err(error) => return self.item_failed(error, "tell whether a playlist is empty"),
@@ -1624,10 +1824,9 @@ impl<'a> SyncRun<'a> {
                 .await?
             {
                 // The user changed it meanwhile: the next sync merges that.
-                log::info!(
-                    "A Rune playlist changed during the Apple Music sync; it syncs next time"
+                self.skipped(
+                    "a Rune playlist changed during the sync; it syncs next time".to_owned(),
                 );
-                bump(&mut self.summary.failed_items, 1);
                 return Ok(());
             }
             self.changed_rune = true;
@@ -1664,6 +1863,7 @@ impl<'a> SyncRun<'a> {
                 0,
                 |summary| &mut summary.tracks_pushed,
                 |sync, pushed| sync.put_base(based(pushed)),
+                None,
             )
             .await?;
         self.put_base(based(pushed));
@@ -1687,9 +1887,14 @@ impl<'a> SyncRun<'a> {
         before: usize,
         counted: fn(&mut AppleMusicSyncSummary) -> &mut u32,
         mut noted: impl FnMut(&mut Self, usize),
+        progress: Option<(f64, f64)>,
     ) -> Result<usize, Stop> {
         let mut appended = 0;
         for batch in songs.chunks(PLAYLIST_TRACKS_BATCH) {
+            if let Some((start, end)) = progress {
+                self.progress
+                    .report(start, end, before + appended, before + songs.len());
+            }
             self.check()?;
             self.writer()?;
             noted(self, before + appended + batch.len());
@@ -1908,7 +2113,11 @@ impl<'a> SyncRun<'a> {
         } else {
             let Some(folders) = seen.folders.as_mut() else {
                 // Without the folders it would land in the wrong one: made next time.
-                bump(&mut self.summary.failed_items, 1);
+                self.skipped(
+                    "did not make a playlist of a group, as the playlist folders were not read; \
+                     it is made at the next sync"
+                        .to_owned(),
+                );
                 return Ok(());
             };
             match self.folder_for(folders, &playlist.group, &asked).await? {
@@ -2054,6 +2263,7 @@ impl<'a> SyncRun<'a> {
                     first,
                     |summary| &mut summary.tracks_pushed,
                     |sync, pushed| sync.put_base(based(pushed)),
+                    None,
                 )
                 .await?;
         self.put_base(based(pushed));
@@ -2246,7 +2456,11 @@ impl<'a> SyncRun<'a> {
             self.note_request(|state| state.likes_pending.extend(writes.iter().cloned()))
                 .await?;
         }
-        for (key, was, rune_like, rating, apple_likes, action, song) in planned {
+        let planned_total = planned.len();
+        for (at, (key, was, rune_like, rating, apple_likes, action, song)) in
+            planned.into_iter().enumerate()
+        {
+            self.progress.report(0.75, 0.90, at, planned_total);
             let done = match action {
                 LikeAction::Nothing => true,
                 LikeAction::LikeInRune | LikeAction::UnlikeInRune => {
@@ -2330,10 +2544,9 @@ impl<'a> SyncRun<'a> {
                 .await?;
             for ((key, _, like), set) in in_rune.into_iter().zip(set) {
                 if !set {
-                    log::info!(
-                        "A Rune like changed during the Apple Music sync; it syncs next time"
+                    self.skipped(
+                        "a Rune like changed during the sync; it syncs next time".to_owned(),
                     );
-                    bump(&mut self.summary.failed_items, 1);
                     changed_meanwhile = true;
                     // Apple's side is noted as the base, so what the user decided meanwhile is a
                     // change of Rune's, which the next sync writes to Apple.
@@ -2474,11 +2687,11 @@ impl<'a> SyncRun<'a> {
                     next.holding_sent.clear();
                 }
                 Ok(false) => {
-                    log::info!(
-                        "The Apple Music playlist of Rune's mixes was not listed but is there; it \
-                         is appended to next time"
+                    self.skipped(
+                        "the Apple Music playlist of Rune's mixes was not listed but is there; \
+                         it is appended to next time"
+                            .to_owned(),
                     );
-                    bump(&mut self.summary.failed_items, 1);
                     return Ok(());
                 }
                 Err(error) => {
@@ -2524,9 +2737,18 @@ impl<'a> SyncRun<'a> {
             holding_sent.extend(wanted_keys[..sent].iter().cloned());
             sync.next().holding_sent = holding_sent;
         };
+        self.progress.reach(MIXES_PROGRESS.0);
         match holding {
             Some(holding) => {
-                self.append(&holding.id, &wanted, 0, counted, noted).await?;
+                self.append(
+                    &holding.id,
+                    &wanted,
+                    0,
+                    counted,
+                    noted,
+                    Some(MIXES_PROGRESS),
+                )
+                .await?;
             }
             None => {
                 self.check()?;
@@ -2570,8 +2792,15 @@ impl<'a> SyncRun<'a> {
                 next.holding_asked = None;
                 self.keep_progress().await?;
                 bump(&mut self.summary.holding_tracks_pushed, first);
-                self.append(&made.id, &wanted[first..], first, counted, noted)
-                    .await?;
+                self.append(
+                    &made.id,
+                    &wanted[first..],
+                    first,
+                    counted,
+                    noted,
+                    Some(MIXES_PROGRESS),
+                )
+                .await?;
             }
         }
         Ok(())

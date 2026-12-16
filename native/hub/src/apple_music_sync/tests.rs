@@ -2,8 +2,8 @@
 //! stands for the user's Apple Music account: what each sync writes to Apple, what it changes
 //! in Rune, what it counts, and what it keeps for the next one.
 
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use apple_music::test_fixtures::{FixtureServer, Reply};
 use apple_music::{AppleMusicClient, RetryPolicy};
@@ -27,6 +27,26 @@ struct NoopBroadcaster;
 
 impl Broadcaster for NoopBroadcaster {
     fn broadcast(&self, _signal: &dyn RinfRustSignal) {}
+}
+
+/// Keeps the progress signals of syncs: the record each is of, and how far.
+#[derive(Default)]
+struct ProgressRecorder {
+    seen: Mutex<Vec<(String, f64)>>,
+}
+
+impl Broadcaster for ProgressRecorder {
+    fn broadcast(&self, signal: &dyn RinfRustSignal) {
+        if let Some(progress) = signal
+            .as_any()
+            .downcast_ref::<AppleMusicSyncProgressUpdated>()
+        {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((progress.library_id.clone(), progress.progress));
+        }
+    }
 }
 
 /// The user's Apple Music account, as the fixture server answers for it.
@@ -186,6 +206,14 @@ fn write(at: &str, body: Value) -> (String, Value) {
 }
 
 fn signed_in(apple: &Apple) -> (TempDir, Arc<AppleMusicBinding>) {
+    signed_in_with(apple, Arc::new(NoopBroadcaster))
+}
+
+/// Like `signed_in`, with the signals the binding sends going to `broadcaster`.
+fn signed_in_with(
+    apple: &Apple,
+    broadcaster: Arc<dyn Broadcaster>,
+) -> (TempDir, Arc<AppleMusicBinding>) {
     let _ = env_logger::builder().is_test(true).try_init();
     let dir = tempfile::tempdir().unwrap();
     let base_url = apple.server.base_url.clone();
@@ -204,7 +232,7 @@ fn signed_in(apple: &Apple) -> (TempDir, Arc<AppleMusicBinding>) {
                 .build()
         },
         dir.path(),
-        Arc::new(NoopBroadcaster),
+        broadcaster,
         Arc::new(SystemClock),
     );
     binding.sign_in(Tokens::new(DEVELOPER_TOKEN, USER_TOKEN).unwrap());
@@ -863,6 +891,64 @@ async fn without_the_folders_no_playlist_is_made_in_a_folder_or_regrouped() {
         APPLE_MUSIC_PLAYLIST_GROUP
     );
     assert_eq!(rune_playlist(&binding, "Mine").await.imported_from, None);
+}
+
+/// An account that never made a playlist folder has no root folder: Apple answers 404, or an
+/// empty list, and the sync goes on with every playlist in the group of Apple Music's.
+async fn a_sync_where_the_root_folder_answers(reply: Reply) {
+    let apple = account().await;
+    apple
+        .server
+        .set("GET", "/v1/me/library/playlist-folders", reply);
+    let (_dir, binding) = signed_in(&apple);
+    records(&binding).await;
+    accept_first_sync(&apple);
+    let mut since = apple.server.seen().len();
+
+    let (failure, summary) = sync(&binding).await;
+
+    assert_eq!(failure, None);
+    assert_eq!(
+        summary.failed_items, 0,
+        "{:#?}",
+        summary.failed_item_details
+    );
+    assert!(summary.failed_item_details.is_empty());
+    // The folder for the mixes and the playlist in it are still made.
+    let writes = apple.writes(&mut since);
+    assert!(
+        writes
+            .iter()
+            .any(|(at, _)| at == "POST /v1/me/library/playlist-folders"),
+        "{writes:#?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|(_, body)| body["attributes"]["name"] == "Mine"),
+        "{writes:#?}"
+    );
+    assert_eq!(
+        rune_playlist(&binding, "Focus").await.group,
+        APPLE_MUSIC_PLAYLIST_GROUP
+    );
+    assert_eq!(
+        rune_playlist(&binding, "Mine")
+            .await
+            .imported_from
+            .as_deref(),
+        Some("p.mine")
+    );
+}
+
+#[tokio::test]
+async fn an_account_without_folders_syncs_when_the_root_folder_is_a_404() {
+    a_sync_where_the_root_folder_answers(Reply::status(404)).await;
+}
+
+#[tokio::test]
+async fn an_account_without_folders_syncs_when_the_root_folder_is_an_empty_list() {
+    a_sync_where_the_root_folder_answers(data(Vec::new())).await;
 }
 
 #[tokio::test]
@@ -2072,10 +2158,11 @@ async fn a_sync_that_ends_however_it_ends_answers_no_later_one() {
     let apple = Apple::start().await;
     let (_dir, binding) = signed_in(&apple);
     let stale = async {
-        (
-            Some(AppleMusicSyncFailure::UnexpectedResponse),
-            AppleMusicSyncSummary::default(),
-        )
+        SyncEnd {
+            failure: Some(AppleMusicSyncFailure::UnexpectedResponse),
+            detail: None,
+            summary: AppleMusicSyncSummary::default(),
+        }
     }
     .boxed()
     .shared();
@@ -8634,5 +8721,336 @@ async fn a_deleted_import_apple_leaves_out_once_is_not_brought_in_when_listed_ag
             .unwrap()
             .iter()
             .any(|playlist| playlist.name == "Road")
+    );
+}
+
+/// An account with one library song and the playlists `ids`, whose songs Apple fails to read.
+async fn unreadable_playlists(ids: &[String]) -> (Apple, TempDir, Arc<AppleMusicBinding>) {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(ids.iter().map(|id| playlist(id, id, true)).collect());
+    for id in ids {
+        apple.server.set(
+            "GET",
+            &format!("/v1/me/library/playlists/{id}/tracks"),
+            Reply::fixture_status(500, "error_server.json"),
+        );
+    }
+    let (dir, binding) = signed_in(&apple);
+    (apple, dir, binding)
+}
+
+#[tokio::test]
+async fn a_failed_item_tells_why() {
+    let (_apple, _dir, binding) = unreadable_playlists(&["p.road".to_owned()]).await;
+
+    let (failure, summary) = sync(&binding).await;
+
+    assert_eq!(failure, None, "{summary:?}");
+    assert_eq!(summary.failed_items, 1, "{summary:?}");
+    assert_eq!(summary.failed_item_details.len(), 1, "{summary:?}");
+    let detail = &summary.failed_item_details[0];
+    assert!(detail.contains("read the songs of a playlist"), "{detail}");
+    assert!(detail.contains("status 500"), "{detail}");
+    assert_eq!(summary.failed_item_details_omitted, 0);
+}
+
+#[tokio::test]
+async fn failed_item_details_are_bounded() {
+    let ids: Vec<String> = (0..25).map(|n| format!("p.{n:02}")).collect();
+    let (_apple, _dir, binding) = unreadable_playlists(&ids).await;
+
+    let (failure, summary) = sync(&binding).await;
+
+    assert_eq!(failure, None, "{summary:?}");
+    assert_eq!(summary.failed_items, 25, "{summary:?}");
+    assert_eq!(summary.failed_item_details.len(), MAX_FAILED_ITEM_DETAILS);
+    assert_eq!(summary.failed_item_details_omitted, 5);
+    assert_eq!(
+        summary.failed_item_details.len() + summary.failed_item_details_omitted as usize,
+        summary.failed_items as usize
+    );
+    assert!(
+        summary
+            .failed_item_details
+            .iter()
+            .all(|detail| detail.chars().count() <= MAX_FAILED_ITEM_DETAIL_LEN)
+    );
+}
+
+#[test]
+fn an_item_detail_is_cut_to_its_bound() {
+    let long = "é".repeat(MAX_FAILED_ITEM_DETAIL_LEN + 50);
+    assert_eq!(
+        truncated(long, MAX_FAILED_ITEM_DETAIL_LEN).chars().count(),
+        MAX_FAILED_ITEM_DETAIL_LEN
+    );
+    assert_eq!(truncated("short".to_owned(), 10), "short");
+}
+
+#[tokio::test]
+async fn a_library_read_empty_tells_it_was_skipped() {
+    let (apple, _dir, binding) = after_two_syncs().await;
+    // Apple answers an empty library, as while it makes it consistent again.
+    apple.songs(Vec::new());
+    apple.playlists(Vec::new());
+    apple.children("p.root", Vec::new());
+
+    let (failure, summary) = sync(&binding).await;
+
+    assert_eq!(failure, None);
+    assert_eq!(summary.failed_items, 1, "{summary:?}");
+    assert_eq!(summary.failed_item_details.len(), 1, "{summary:?}");
+    assert!(
+        summary.failed_item_details[0].contains("skipped the whole sync"),
+        "{summary:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_sync_tells_the_apple_detail() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    let (_dir, binding) = signed_in(&apple);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/songs",
+        Reply::json_status(429, json!({"errors": []})).header("Retry-After", "600"),
+    );
+
+    let end = sync_for(&binding, None).await;
+
+    assert_eq!(end.failure, Some(AppleMusicSyncFailure::Unavailable));
+    let detail = end.detail.expect("a detail");
+    assert!(detail.contains("too many requests"), "{detail}");
+}
+
+#[tokio::test]
+async fn a_local_failure_tells_the_io_detail() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks("p.road", vec![song("i.1", Some("101"))]);
+    let (_dir, binding) = signed_in(&apple);
+    binding
+        .rune_playlists
+        .write_sync_state(b"{ not json".to_vec())
+        .await
+        .unwrap();
+
+    let end = sync_for(&binding, None).await;
+
+    assert_eq!(
+        end.failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    assert!(end.detail.is_some_and(|detail| !detail.is_empty()));
+}
+
+#[tokio::test]
+async fn a_sync_that_does_not_fail_tells_no_failure_detail() {
+    let (_apple, _dir, binding) = one_song_synced().await;
+    let end = sync_for(&binding, None).await;
+    assert_eq!(end.failure, None);
+    assert_eq!(end.detail, None);
+}
+
+#[tokio::test]
+async fn details_never_hold_tokens() {
+    let mut told = Vec::new();
+    // An item whose answer names the tokens.
+    let (apple, _dir, binding) = unreadable_playlists(&["p.road".to_owned()]).await;
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.road/tracks",
+        Reply::json_status(
+            500,
+            json!({"errors": [{
+                "code": "50000",
+                "title": DEVELOPER_TOKEN,
+                "detail": format!("{DEVELOPER_TOKEN} {USER_TOKEN}"),
+            }]}),
+        ),
+    );
+    let end = sync_for(&binding, None).await;
+    told.extend(end.summary.failed_item_details);
+    told.extend(end.detail);
+    // A sync Apple stops by refusing the tokens, and one it stops as unavailable.
+    for reply in [
+        Reply::json_status(
+            403,
+            json!({"errors": [{"code": "40300", "title": USER_TOKEN, "detail": DEVELOPER_TOKEN}]}),
+        ),
+        Reply::json_status(
+            503,
+            json!({"errors": [{"code": "40300", "title": USER_TOKEN, "detail": DEVELOPER_TOKEN}]}),
+        ),
+    ] {
+        let apple = Apple::start().await;
+        let (_dir, binding) = signed_in(&apple);
+        apple.server.set("GET", "/v1/me/library/songs", reply);
+        let end = sync_for(&binding, None).await;
+        assert!(end.failure.is_some());
+        told.extend(end.summary.failed_item_details);
+        told.extend(end.detail);
+    }
+    assert!(!told.is_empty());
+    for detail in &told {
+        assert!(!detail.contains(USER_TOKEN), "{detail}");
+        assert!(!detail.contains(DEVELOPER_TOKEN), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn progress_rises_and_is_keyed_by_record() {
+    let apple = account().await;
+    let recorder = Arc::new(ProgressRecorder::default());
+    let (_dir, binding) = signed_in_with(&apple, recorder.clone());
+    records(&binding).await;
+    accept_first_sync(&apple);
+
+    let end = sync_for(&binding, Some("record-1".to_owned())).await;
+
+    assert_eq!(end.failure, None, "{:?}", end.summary);
+    let seen = recorder.seen.lock().unwrap().clone();
+    assert!(seen.len() >= 2, "{seen:?}");
+    assert!(
+        seen.iter().all(|(library, _)| library == "record-1"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .all(|(_, progress)| (0.0..1.0).contains(progress)),
+        "{seen:?}"
+    );
+    assert!(
+        seen.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_sync_without_a_record_sends_no_progress() {
+    let apple = account().await;
+    let recorder = Arc::new(ProgressRecorder::default());
+    let (_dir, binding) = signed_in_with(&apple, recorder.clone());
+    records(&binding).await;
+    accept_first_sync(&apple);
+
+    let _ = sync(&binding).await;
+
+    assert_eq!(recorder.seen.lock().unwrap().clone(), Vec::new());
+}
+
+#[tokio::test]
+async fn a_joined_sync_sends_no_second_progress() {
+    let apple = account().await;
+    let recorder = Arc::new(ProgressRecorder::default());
+    let (_dir, binding) = signed_in_with(&apple, recorder.clone());
+    records(&binding).await;
+    accept_first_sync(&apple);
+
+    let (first, second) = tokio::join!(
+        sync_for(&binding, Some("record-1".to_owned())),
+        sync_for(&binding, Some("record-2".to_owned())),
+    );
+
+    assert_eq!(first.summary, second.summary);
+    let seen = recorder.seen.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|(library, _)| library == "record-1"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn progress_throttle() {
+    let t0 = Instant::now();
+    let mut throttle = Throttle::default();
+    // The first is sent.
+    assert!(throttle.admit(t0, 0.15, 0.20));
+    // Within the interval, in the same phase, none is.
+    assert!(!throttle.admit(t0 + Duration::from_millis(50), 0.15, 0.25));
+    // A value that does not rise is never sent, however late.
+    assert!(!throttle.admit(t0 + Duration::from_millis(500), 0.15, 0.20));
+    assert!(!throttle.admit(t0 + Duration::from_millis(500), 0.15, 0.10));
+    // After the interval, it is.
+    assert!(throttle.admit(t0 + Duration::from_millis(150), 0.15, 0.25));
+    // A new phase is sent at once.
+    assert!(throttle.admit(t0 + Duration::from_millis(151), 0.40, 0.40));
+}
+
+#[test]
+fn progress_never_reaches_the_end() {
+    let recorder = Arc::new(ProgressRecorder::default());
+    let progress = Progress::new(Some("record".to_owned()), recorder.clone());
+    progress.report(0.9, 1.0, 10, 10);
+    let seen = recorder.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].1 < 1.0);
+}
+
+#[tokio::test]
+async fn songs_appended_to_a_playlist_do_not_move_the_progress_to_the_mixes() {
+    let apple = account().await;
+    let recorder = Arc::new(ProgressRecorder::default());
+    let (_dir, binding) = signed_in_with(&apple, recorder.clone());
+    records(&binding).await;
+    accept_first_sync(&apple);
+    synced(&binding).await;
+    after_first_sync(&apple);
+    assert_eq!(synced(&binding).await, told_each_time());
+    // Rune adds a song to Road, which the sync appends to Apple's playlist, with likes to sync.
+    let road = rune_playlist(&binding, "Road").await;
+    binding
+        .rune_playlists
+        .add(&road.id, "i.5", about(Some("105")), None)
+        .await
+        .unwrap();
+    binding
+        .rune_likes
+        .set_liked(&["i.5", "catalog:105"], true)
+        .await
+        .unwrap();
+    apple.accept("POST", "/v1/me/library/playlists/p.road/tracks");
+    apple.accept("PUT", "/v1/me/ratings/library-songs/i.5");
+    apple.accept("PUT", "/v1/me/ratings/songs/105");
+    let mut since = apple.server.seen().len();
+    recorder.seen.lock().unwrap().clear();
+
+    let end = sync_for(&binding, Some("record-1".to_owned())).await;
+
+    assert_eq!(end.failure, None, "{:?}", end.summary);
+    let writes = apple.writes(&mut since);
+    assert!(
+        writes.iter().any(|(at, _)| at.ends_with("/p.road/tracks")),
+        "{writes:?}"
+    );
+    // Mixes do not sync: the append of Road is told by the playlists alone, which end at 0.75,
+    // so nothing is told at 0.90 or more before the playlists have reached 0.75. What lies in
+    // [0.75, 0.90) is the likes, which a slow run may tell between two of their steps. Nothing
+    // is told between the end of the likes and the state kept.
+    let seen = recorder.seen.lock().unwrap().clone();
+    let at_playlists_end = seen.iter().position(|(_, progress)| *progress >= 0.75);
+    assert!(at_playlists_end.is_some(), "{seen:?}");
+    assert!(
+        seen[..at_playlists_end.unwrap()]
+            .iter()
+            .all(|(_, progress)| *progress < 0.75),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .all(|(_, progress)| *progress < 0.90 || *progress >= 0.97),
+        "{seen:?}"
+    );
+    assert!(
+        seen.last().is_some_and(|(_, progress)| *progress >= 0.97),
+        "{seen:?}"
     );
 }

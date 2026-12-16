@@ -685,6 +685,8 @@
   "syncInterruptedTimeout": "Android ha interrotto la sincronizzazione in background perché ha raggiunto il limite giornaliero di sincronizzazione dati. Porta Rune in primo piano per ripristinare il limite.",
   "appleMusicSyncMixes": "Sincronizza i mix su Apple Music",
   "appleMusicSyncMixesDescription": "Quando sincronizzi, Rune aggiunge i brani del catalogo presenti nei mix a una playlist chiamata Rune Mixes su Apple Music.",
+  "appleMusicSyncConfirmDescription": "Rune sincronizza i Mi piace e le playlist con il tuo account Apple Music in entrambe le direzioni, per quanto consentito da Apple Music. Puoi continuare a usare Rune durante la sincronizzazione.",
+  "appleMusicSyncStart": "Avvia sincronizzazione",
   "appleMusicSyncLocalOnlyLikes": "{count, plural, one{{count} brano che ti piace in Rune non è gradito su Apple Music, quindi la preferenza rimane solo in Rune.} other{{count} brani che ti piacciono in Rune non sono graditi su Apple Music, quindi le preferenze rimangono solo in Rune.}}",
   "appleMusicSyncAccountChanged": "L'account Apple Music attuale è diverso da quello dell'ultima sincronizzazione. Rune ha unito entrambe le librerie e ha mantenuto tutti gli elementi locali.",
   "appleMusicSyncUnconfirmedTracks": "{count, plural, one{Rune ha inviato {count} brano ad Apple Music, ma Apple Music non lo mostra, quindi rimane solo in Rune.} other{Rune ha inviato {count} brani ad Apple Music, ma Apple Music non li mostra, quindi rimangono solo in Rune.}}",

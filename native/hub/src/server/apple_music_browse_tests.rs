@@ -11191,37 +11191,40 @@ async fn a_sync_of_an_apple_music_library_is_asked_by_its_record() -> Result<()>
     let failure = |library_id: String| {
         let node = apple.node.clone();
         async move {
-            sync_apple_music_library_on_node(
+            let (failure, detail, _) = sync_apple_music_library_on_node(
                 &SyncAppleMusicLibraryRequest {
                     library_id,
                     call_id: None,
                 },
                 &node,
             )
-            .await
-            .0
+            .await;
+            (failure, detail)
         }
     };
+    let (not_a_record, detail) = failure("not a record".into()).await;
+    assert_eq!(not_a_record, Some(AppleMusicSyncFailure::NotFound));
     assert_eq!(
-        failure("not a record".into()).await,
-        Some(AppleMusicSyncFailure::NotFound)
+        detail.as_deref(),
+        Some("the library id is not a record id")
     );
-    assert_eq!(
-        failure(Uuid::new_v4().to_string()).await,
-        Some(AppleMusicSyncFailure::NotFound)
-    );
+    let (unknown, detail) = failure(Uuid::new_v4().to_string()).await;
+    assert_eq!(unknown, Some(AppleMusicSyncFailure::NotFound));
+    assert_eq!(detail.as_deref(), Some("the library is not registered"));
     let local = LibraryRegistry::load(Path::new(&*apple.node.config_path))?
         .libraries
         .iter()
         .find(|record| record.protocol.service().is_none())
         .map(|record| record.record_id.0.to_string())
         .context("the fixture's local library")?;
+    let (not_apple, detail) = failure(local).await;
+    assert_eq!(not_apple, Some(AppleMusicSyncFailure::NotAppleMusic));
     assert_eq!(
-        failure(local).await,
-        Some(AppleMusicSyncFailure::NotAppleMusic)
+        detail.as_deref(),
+        Some("the library is not an Apple Music library")
     );
     // Signed in, the library's binding syncs.
-    let synced = failure(apple.record.0.to_string()).await;
+    let (synced, _) = failure(apple.record.0.to_string()).await;
     assert!(
         !matches!(
             synced,
@@ -11234,9 +11237,8 @@ async fn a_sync_of_an_apple_music_library_is_asked_by_its_record() -> Result<()>
         "{synced:?}"
     );
     apple.node.services.sign_out(apple.record);
-    assert_eq!(
-        failure(apple.record.0.to_string()).await,
-        Some(AppleMusicSyncFailure::SignInRequired)
-    );
+    let (signed_out, detail) = failure(apple.record.0.to_string()).await;
+    assert_eq!(signed_out, Some(AppleMusicSyncFailure::SignInRequired));
+    assert_eq!(detail.as_deref(), Some("Apple Music is not signed in"));
     apple.finish().await
 }

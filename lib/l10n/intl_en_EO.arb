@@ -685,6 +685,8 @@
   "syncInterruptedTimeout": "Android haltigis fonan sinkronigon, ĉar ĝi atingis sian ĉiutagan limon de datumsinkronigo. Alportu Rune al la antaŭfono por restarigi la limon.",
   "appleMusicSyncMixes": "Sinkronigi miksaĵojn al Apple Music",
   "appleMusicSyncMixesDescription": "Kiam vi sinkronigas, Rune aldonas trakojn el la katalogo de Apple Music el viaj miksaĵoj al ludlisto nomata Rune Mixes en Apple Music.",
+  "appleMusicSyncConfirmDescription": "Rune sinkronigos ŝatojn kaj ludlistojn kun via Apple Music-konto en ambaŭ direktoj, tiom kiom Apple Music permesas. Vi povas daŭre uzi Rune dum la sinkronigo.",
+  "appleMusicSyncStart": "Komenci sinkronigon",
   "appleMusicSyncLocalOnlyLikes": "{count, plural, one{{count} trako, kiun vi ŝatas en Rune, estas malŝatata en Apple Music, do ĝia ŝato restas nur en Rune.} other{{count} trakoj, kiujn vi ŝatas en Rune, estas malŝatataj en Apple Music, do iliaj ŝatoj restas nur en Rune.}}",
   "appleMusicSyncAccountChanged": "Vi estas ensalutinta en alia konto de Apple Music ol dum la lasta sinkronigo. Rune kunfandis ambaŭ bibliotekojn kaj konservis ĉiujn lokajn erojn.",
   "appleMusicSyncUnconfirmedTracks": "{count, plural, one{Rune sendis {count} trakon al Apple Music, sed Apple Music ne montras ĝin, do ĝi restas nur en Rune.} other{Rune sendis {count} trakojn al Apple Music, sed Apple Music ne montras ilin, do ili restas nur en Rune.}}",

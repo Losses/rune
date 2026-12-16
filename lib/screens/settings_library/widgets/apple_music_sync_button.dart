@@ -21,9 +21,13 @@ class AppleMusicSyncButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final syncing = context.select<LibraryManagerProvider, bool>(
-      (libraryManager) => libraryManager.isAppleMusicSyncing(libraryId),
-    );
+    final (syncing, progress) = context
+        .select<LibraryManagerProvider, (bool, double?)>(
+          (libraryManager) => (
+            libraryManager.isAppleMusicSyncing(libraryId),
+            libraryManager.appleMusicSyncProgress(libraryId),
+          ),
+        );
 
     // A sync cannot be cancelled once the hub has started it, so the running
     // state offers nothing to press.
@@ -31,7 +35,7 @@ class AppleMusicSyncButton extends StatelessWidget {
         ? ProgressButton(
             title: S.of(context).syncing,
             onPressed: null,
-            progress: null,
+            progress: progress,
             filled: false,
           )
         : Button(onPressed: onPressed, child: Text(S.of(context).syncNow));

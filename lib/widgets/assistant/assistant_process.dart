@@ -31,11 +31,34 @@ import 'assistant_playback.dart';
 import 'assistant_renderer.dart';
 import 'assistant_window_channel.dart';
 
+/// How long a runner-driven drag may run without its `drag_ended` before Dart
+/// gives the window back to the command frames.
+const Duration kAssistantDragWatchdog = Duration(seconds: 2);
+
+/// How long Dart waits for the runner's answer to `start_drag` before it falls
+/// back to pointer deltas.
+const Duration kAssistantDragStartTimeout = Duration(seconds: 1);
+
+enum _Drag {
+  idle,
+
+  /// `start_drag` is in flight.
+  pendingNative,
+
+  /// The runner moves the window; Dart sends no `set_rect`.
+  native,
+
+  /// Dart moves the window by pointer deltas.
+  legacy,
+}
+
 /// Boot the `--assistant-window` child process: read protocol lines from the
 /// main process on stdin until it closes, then exit so a crashed parent never
 /// leaves an orphan overlay behind.
 Future<void> runAssistantWindowProcess() async {
-  final process = AssistantWindowProcess(platform: AssistantWindowChannel());
+  final process = AssistantWindowProcess(
+    platform: AssistantWindowChannel.forCurrentPlatform(),
+  );
   stdin
       .transform(utf8.decoder)
       .transform(const LineSplitter())
@@ -115,6 +138,35 @@ class AssistantWindowProcess {
   Locale _locale = const Locale('en');
   Brightness _brightness = Brightness.light;
   StreamSubscription<String>? _platformEvents;
+  StreamSubscription<AssistantDragEnd>? _dragEndedSub;
+  _Drag _drag = _Drag.idle;
+  int _dragGeneration = 0;
+
+  /// Counts every Dart write of the window position, even one that clamps back
+  /// to the same origin, so a stale runner rect can be told from a fresh place.
+  int _placementRevision = 0;
+  int _nextDragId = 0;
+
+  /// The id of the native drag the runner may still report an end for.
+  int? _activeDragId;
+
+  /// Pointer movement that arrived while `start_drag` was in flight, replayed
+  /// as deltas if the runner turns out not to drag natively.
+  Offset _pendingDragDelta = Offset.zero;
+
+  /// The command place that arrived while `start_drag` was in flight.
+  (double, double)? _deferredPlace;
+  bool _reclampPending = false;
+  bool _panEnded = true;
+
+  // Input-region presence: the silhouette mask is cut to the pixels the sheep
+  // drew a quarter second ago, so while it fades in or out, or turns around,
+  // the whole character box takes input instead.
+  bool _wasVisible = false;
+  bool _presenceFull = false;
+  bool _turnFull = false;
+  int? _lastFacing;
+  int _presenceGeneration = 0;
 
   AssistantWindowLayout _layout = assistantWindowLayout(
     characterSize: kAssistantWindowSize,
@@ -185,6 +237,7 @@ class AssistantWindowProcess {
     );
     _bubble.addListener(_onBubbleChanged);
     _platformEvents = platform.events.listen(_onPlatformEvent);
+    _dragEndedSub = platform.dragEnded.listen(_onNativeDragEnded);
     _initialized = true;
 
     await _refreshDisplays();
@@ -263,6 +316,8 @@ class AssistantWindowProcess {
         locale: _locale,
         brightness: _brightness,
         onDrag: _dragBy,
+        onDragStart: _onDragStart,
+        onDragEnd: _onPanEnd,
         announceEnabled: () => _announceEnabled,
         onAnnounceChanged: (value) {
           _announceEnabled = value;
@@ -317,7 +372,16 @@ class AssistantWindowProcess {
       case 'window_blurred':
         _bubble.hide();
       case 'displays_changed' || 'scale_changed':
-        unawaited(_refreshDisplays().then((_) => _reclamp()));
+        unawaited(
+          _refreshDisplays().then((_) {
+            if (_nativeDragRunning) {
+              // The runner owns the window until `drag_ended`.
+              _reclampPending = true;
+            } else {
+              _reclamp();
+            }
+          }),
+        );
       case 'window_close_requested':
         _send(const AssistantClosedMessage());
         unawaited(_shutdown());
@@ -329,6 +393,7 @@ class AssistantWindowProcess {
     if (_shuttingDown) return;
     _shuttingDown = true;
     _platformEvents?.cancel();
+    _dragEndedSub?.cancel();
     _bubble.hide();
     _events.add(const CharacterEventHide());
     await delay(
@@ -344,7 +409,10 @@ class AssistantWindowProcess {
 
   Future<void> _refreshDisplays() async {
     try {
-      _displays = AssistantDisplay.fromFlat(await platform.displayInfo());
+      _displays = AssistantDisplay.fromFlat(
+        await platform.displayInfo(),
+        space: platform.desktopSpace,
+      );
     } on Object catch (error) {
       warn$('Could not read the assistant displays: $error');
     }
@@ -357,20 +425,52 @@ class AssistantWindowProcess {
     return _displays.isEmpty ? null : _displays.first;
   }
 
-  /// The cached monitor containing [point] (a native-pixel window origin), or
-  /// the primary when none contains it.
+  bool get _logical => platform.desktopSpace == AssistantDesktopSpace.logical;
+
+  bool get _nativeDragRunning =>
+      _drag == _Drag.native || _drag == _Drag.pendingNative;
+
+  /// The cached monitor containing [point] (a window origin in desktop units),
+  /// or the primary when none contains it.
   AssistantDisplay? _displayFor(Offset point) {
     for (final display in _displays) {
-      if (display.nativeBounds.contains(point)) return display;
+      if (display.bounds.contains(point)) return display;
     }
     return _primaryDisplay();
   }
 
+  /// The monitor containing [point] in the shared logical space, else the one
+  /// nearest to it, else the primary.
+  AssistantDisplay? _displayAt(Offset point) {
+    AssistantDisplay? nearest;
+    var best = double.infinity;
+    for (final display in _displays) {
+      if (display.bounds.contains(point)) return display;
+      final r = display.bounds;
+      final dx = (r.left - point.dx).clamp(0.0, double.infinity) +
+          (point.dx - r.right).clamp(0.0, double.infinity);
+      final dy = (r.top - point.dy).clamp(0.0, double.infinity) +
+          (point.dy - r.bottom).clamp(0.0, double.infinity);
+      final distance = dx * dx + dy * dy;
+      if (distance < best) {
+        best = distance;
+        nearest = display;
+      }
+    }
+    return nearest ?? _primaryDisplay();
+  }
+
+  /// The monitor a window at [origin] belongs to: by its character's center in
+  /// the logical space, by its origin in the physical one.
+  AssistantDisplay? _displayOfWindow(Offset origin) => _logical
+      ? _displayAt(origin + _layout.characterBox.center)
+      : _displayFor(origin);
+
   void _restAtBottomRight() {
     final display = _primaryDisplay();
     if (display == null) return;
-    final area = display.nativeWorkArea;
-    final scale = display.scale;
+    final area = display.workArea;
+    final scale = display.unitScale;
     const margin = 24.0;
     final size = _layout.size * scale;
     final origin = Offset(
@@ -400,36 +500,100 @@ class AssistantWindowProcess {
   void _onCommandFrame(CharacterFrameSignal frame) {
     if (_shuttingDown) return;
     if (!frame.visible) {
-      if (_sheepInput.isNotEmpty) {
-        _sheepInput = const [];
-        _syncInput();
-      }
+      _hideInput();
       return;
     }
-    _refreshSheepInput(frame);
+    final entering = !_wasVisible;
+    if (entering) {
+      _wasVisible = true;
+      _showInput();
+    }
+    final facing = frame.facing > 0 ? 1 : -1;
+    final turned = _lastFacing != null && _lastFacing != facing;
+    _lastFacing = facing;
+    if (turned && frame.blocks.isNotEmpty) {
+      // The old silhouette is mirrored wrong until the new one is rasterized.
+      _turnFull = true;
+      _syncInput();
+    }
+    _refreshSheepInput(frame, force: entering || turned);
     final place = (frame.left, frame.top);
+    if (_drag == _Drag.pendingNative) {
+      // The drag may still be refused: keep the place apart from `_lastPlace`
+      // so a refusal can apply it instead of mistaking it for a repeat.
+      _deferredPlace = place;
+      return;
+    }
     if (place == _lastPlace) return;
+    if (_drag == _Drag.native) {
+      // The runner owns the window; remember the place so the drag's end
+      // re-anchors the runtime's (0, 0) correctly.
+      _lastPlace = place;
+      return;
+    }
+    _applyPlace(place);
+  }
+
+  /// Move the window to the command [place], measured from the rest center.
+  void _applyPlace((double, double) place) {
     final restCenter = _restCenter;
     final start = _origin;
     if (restCenter == null || start == null) return;
-    final display = _displayFor(start);
+    final display = _displayOfWindow(start);
     if (display == null) return;
     final origin = originForCommandPlace(
       restCenter: restCenter,
       place: Offset(place.$1, place.$2),
       layout: _layout,
-      scaleFactor: display.scale,
-      area: display.nativeWorkArea,
+      scaleFactor: display.unitScale,
+      area: display.workArea,
     );
     _lastPlace = place;
-    _placeWindow(origin, display.scale);
+    _placeWindow(origin, display.unitScale);
   }
 
   /// Anchor the runtime's (0, 0) to where the character now stands, after a
   /// move the runtime did not drive. [origin] is the window's top left in
-  /// native pixels.
+  /// desktop units. The character stands at rest + place, so the place the
+  /// runtime already carries comes off the center.
   void _rememberRest(Offset origin, double scale) {
-    _restCenter = (origin + _layout.characterBox.center * scale) / scale;
+    final place = _lastPlace;
+    _restCenter =
+        (origin + _layout.characterBox.center * scale) / scale -
+        (place == null ? Offset.zero : Offset(place.$1, place.$2));
+  }
+
+  /// The sheep appears: its whole box takes input for one presence envelope,
+  /// so the slide-in and the first rasterization are never cut by the mask.
+  void _showInput() {
+    final generation = ++_presenceGeneration;
+    _presenceFull = true;
+    _syncInput();
+    unawaited(
+      delay(kAssistantPresenceDuration).then((_) {
+        if (_shuttingDown || generation != _presenceGeneration) return;
+        _presenceFull = false;
+        _syncInput();
+      }),
+    );
+  }
+
+  /// The sheep leaves: keep its input until the exit envelope has played, then
+  /// go fully click-through. A visible frame in between cancels the clearing.
+  void _hideInput() {
+    if (!_wasVisible) return;
+    _wasVisible = false;
+    final generation = ++_presenceGeneration;
+    unawaited(
+      delay(kAssistantPresenceDuration).then((_) {
+        if (_shuttingDown || generation != _presenceGeneration) return;
+        _maskGeneration++;
+        _sheepInput = const [];
+        _presenceFull = false;
+        _turnFull = false;
+        _syncInput();
+      }),
+    );
   }
 
   /// Tell the compositor which parts of the overlay accept pointer input: the
@@ -438,9 +602,15 @@ class AssistantWindowProcess {
   void _syncInput() {
     final canvas = bellamyCanvasInBox(_layout.characterBox);
     final bubble = _layout.bubbleBox;
+    // Until the first silhouette is rasterized the mask would be empty, which
+    // makes the whole window click-through: keep the character box instead.
+    final awaitingMask = _wasVisible && _sheepInput.isEmpty;
     unawaited(
       platform.setInput([
-        for (final run in _sheepInput) run.shift(canvas.topLeft),
+        if (_presenceFull || _turnFull || awaitingMask)
+          _layout.characterBox
+        else
+          for (final run in _sheepInput) run.shift(canvas.topLeft),
         if (bubble != null) bubble,
       ]),
     );
@@ -464,14 +634,21 @@ class AssistantWindowProcess {
       ).then((runs) {
         if (_shuttingDown || generation != _maskGeneration) return;
         _sheepInput = runs;
+        _turnFull = false;
+        _syncInput();
+      }, onError: (Object error) {
+        warn$('Could not rasterize the assistant input mask: $error');
+        if (_shuttingDown || generation != _maskGeneration) return;
+        _turnFull = false;
         _syncInput();
       }),
     );
   }
 
-  /// Put the window's top left at [origin], in native pixels. The runner takes
-  /// logical screen pixels, so the scale converts back on the way out.
+  /// Put the window's top left at [origin], in desktop units. The runner takes
+  /// logical screen pixels, so the unit scale converts back on the way out.
   void _placeWindow(Offset origin, double scale) {
+    _placementRevision++;
     _origin = origin;
     unawaited(
       platform.setRect(
@@ -485,15 +662,196 @@ class AssistantWindowProcess {
     );
   }
 
+  /// A pan won the arena. A runner that drags natively takes over the window
+  /// from its own press anchor; any other runner (or a failed handshake) falls
+  /// back to the pointer deltas of [_dragBy].
+  void _onDragStart() {
+    if (_shuttingDown) return;
+    if (!platform.nativeDrag) {
+      _drag = _Drag.legacy;
+      return;
+    }
+    if (_drag != _Drag.idle) return;
+    _drag = _Drag.pendingNative;
+    _panEnded = false;
+    unawaited(_startNativeDrag());
+  }
+
+  Future<void> _startNativeDrag() async {
+    final dragId = ++_nextDragId;
+    _activeDragId = dragId;
+    var started = false;
+    Object? failure;
+    try {
+      started = await Future.any<bool>([
+        platform.startDrag(dragId),
+        delay(kAssistantDragStartTimeout).then<bool>(
+          (_) => throw TimeoutException('start_drag got no answer'),
+        ),
+      ]);
+    } on Object catch (error) {
+      failure = error;
+    }
+    if (_drag != _Drag.pendingNative || _activeDragId != dragId) return;
+    if (started && failure == null) {
+      _drag = _Drag.native;
+      _pendingDragDelta = Offset.zero;
+      _mergeDeferredPlace();
+      // The pan may already be over by the time the runner answered.
+      if (_panEnded) _armWatchdog();
+      return;
+    }
+
+    // Refused or unavailable: the window is Dart's again.
+    _activeDragId = null;
+    final replay = _pendingDragDelta;
+    _pendingDragDelta = Offset.zero;
+    final deferred = _deferredPlace;
+    _deferredPlace = null;
+    if (failure != null) {
+      warn$('Native assistant drag unavailable, using deltas: $failure');
+      // A late `true` must not leave the runner dragging under Dart's deltas.
+      if (failure is TimeoutException) unawaited(_cancelQuietly());
+    }
+    _drag = failure != null ? _Drag.legacy : _Drag.idle;
+    if (deferred != null && deferred != _lastPlace) _applyPlace(deferred);
+    if (failure != null) {
+      if (replay != Offset.zero) _dragBy(replay);
+      if (_panEnded) _drag = _Drag.idle;
+    }
+    if (_reclampPending) {
+      _reclampPending = false;
+      _reclamp();
+    }
+  }
+
+  /// Closes the runner's drag session after a timed out `start_drag`. A late
+  /// start may already have moved the window, so Dart adopts where the runner
+  /// left it, unless Dart moved or started dragging again meanwhile.
+  Future<void> _cancelQuietly() async {
+    final generation = _dragGeneration;
+    final revisionBefore = _placementRevision;
+    Rect? rect;
+    try {
+      rect = await platform.cancelDrag();
+    } on Object catch (error) {
+      warn$('Could not cancel the assistant drag: $error');
+    }
+    if (rect == null) return;
+    if (_shuttingDown ||
+        generation != _dragGeneration ||
+        revisionBefore != _placementRevision ||
+        _drag == _Drag.native ||
+        _drag == _Drag.pendingNative) {
+      return;
+    }
+    // Only a runner in the logical space drags natively, so the rect is
+    // already in desktop units.
+    _origin = rect.topLeft;
+    _rememberRest(rect.topLeft, 1.0);
+  }
+
+  void _mergeDeferredPlace() {
+    final deferred = _deferredPlace;
+    if (deferred == null) return;
+    _lastPlace = deferred;
+    _deferredPlace = null;
+  }
+
+  /// The pan ended or was cancelled. A legacy drag is over; a native one ends
+  /// with the runner's `drag_ended`, which should follow the release at once.
+  /// Only from here does the watchdog run, so a long drag is never cut short.
+  void _onPanEnd() {
+    _panEnded = true;
+    if (_drag == _Drag.legacy) {
+      _drag = _Drag.idle;
+    } else if (_drag == _Drag.native) {
+      _armWatchdog();
+    }
+  }
+
+  void _armWatchdog() {
+    final generation = ++_dragGeneration;
+    unawaited(
+      delay(kAssistantDragWatchdog).then((_) async {
+        if (_shuttingDown || _drag != _Drag.native) return;
+        if (generation != _dragGeneration) return;
+        warn$('The assistant drag never ended; resuming command placement.');
+        // Close the runner's session too, or it keeps refusing `set_rect`, and
+        // adopt where it left the window so the next place does not jump back.
+        Rect? rect;
+        try {
+          rect = await platform.cancelDrag();
+        } on Object catch (error) {
+          warn$('Could not cancel the assistant drag: $error');
+        }
+        if (_shuttingDown || _drag != _Drag.native) return;
+        if (generation != _dragGeneration) return;
+        if (rect != null) {
+          _origin = rect.topLeft;
+          _rememberRest(rect.topLeft, 1.0);
+        }
+        _finishNativeDrag();
+      }),
+    );
+  }
+
+  /// The runner reports where the window ended up. It is the only writer of
+  /// the position during a drag, so Dart adopts it without a `set_rect`.
+  void _onNativeDragEnded(AssistantDragEnd end) {
+    if (_shuttingDown) return;
+    // An end that answers an older drag (already cancelled or replaced) must
+    // not move or release the current one.
+    if (end.dragId != null && end.dragId != _activeDragId) return;
+    final rect = end.rect;
+    // Only a runner in the logical space drags natively, so the rect is
+    // already in desktop units.
+    _origin = rect.topLeft;
+    _rememberRest(rect.topLeft, 1.0);
+    _finishNativeDrag();
+  }
+
+  void _finishNativeDrag() {
+    _drag = _Drag.idle;
+    _activeDragId = null;
+    _pendingDragDelta = Offset.zero;
+    _mergeDeferredPlace();
+    _dragGeneration++;
+    if (_reclampPending) {
+      _reclampPending = false;
+      _reclamp();
+    }
+  }
+
   /// Move the window by a pointer drag, in logical pixels, clamped so neither
-  /// the character nor the bubble leaves the display work area.
+  /// the character nor the bubble leaves the display work area. Only the
+  /// delta-driven path: a runner-driven drag never reaches the window from here.
   void _dragBy(Offset delta) {
     if (_shuttingDown) return;
+    if (_drag == _Drag.pendingNative) {
+      _pendingDragDelta += delta;
+      return;
+    }
+    final legacy =
+        _drag == _Drag.legacy || (_drag == _Drag.idle && !platform.nativeDrag);
+    if (!legacy) return;
     final start = _origin;
     if (start == null) return;
-    final display = _displayFor(start);
-    final scale = display?.scale ?? 1.0;
-    final origin = start + delta * scale;
+    final AssistantDisplay? display;
+    final double scale;
+    final Offset origin;
+    if (_logical) {
+      scale = 1.0;
+      origin = start + delta;
+      // Pick the monitor by where the character stood when the move began: the
+      // Linux layer-shell runner reads the rect as margins of the current
+      // output and cannot carry the window to another one.
+      display = _displayAt(start + _layout.characterBox.center);
+    } else {
+      display = _displayFor(start);
+      scale = display?.unitScale ?? 1.0;
+      origin = start + delta * scale;
+    }
     if (display == null) {
       _placeWindow(origin, scale);
       _rememberRest(origin, scale);
@@ -501,7 +859,7 @@ class AssistantWindowProcess {
     }
     final clamped = clampRectToArea(
       origin & (_layout.size * scale),
-      display.nativeWorkArea,
+      display.workArea,
     );
     _placeWindow(clamped.topLeft, scale);
     _rememberRest(clamped.topLeft, scale);
@@ -512,14 +870,14 @@ class AssistantWindowProcess {
   void _reclamp() {
     final start = _origin;
     if (start == null) return;
-    final display = _displayFor(start);
+    final display = _displayOfWindow(start);
     if (display == null) return;
-    final scale = display.scale;
+    final scale = display.unitScale;
     final origin = originForCharacterTarget(
       target: start + _layout.characterBox.center * scale,
       layout: _layout,
       scaleFactor: scale,
-      area: display.nativeWorkArea,
+      area: display.workArea,
     );
     _placeWindow(origin, scale);
     _rememberRest(origin, scale);

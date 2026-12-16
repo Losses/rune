@@ -43,6 +43,12 @@ class AssistantApp extends StatefulWidget {
   /// Move the window by a pointer delta, in logical pixels.
   final void Function(Offset delta) onDrag;
 
+  /// A pan won the gesture arena: a drag begins (before the first [onDrag]).
+  final VoidCallback onDragStart;
+
+  /// The pan ended or was cancelled.
+  final VoidCallback onDragEnd;
+
   /// Whether the assistant announces track changes, for the options checkbox.
   final bool Function() announceEnabled;
   final void Function(bool value) onAnnounceChanged;
@@ -60,6 +66,8 @@ class AssistantApp extends StatefulWidget {
     required this.locale,
     this.brightness,
     required this.onDrag,
+    required this.onDragStart,
+    required this.onDragEnd,
     required this.announceEnabled,
     required this.onAnnounceChanged,
     required this.skin,
@@ -131,7 +139,10 @@ class _AssistantAppState extends State<AssistantApp> {
                             child: GestureDetector(
                               behavior: HitTestBehavior.opaque,
                               onTap: _onCharacterTap,
+                              onPanStart: (_) => widget.onDragStart(),
                               onPanUpdate: _onPanUpdate,
+                              onPanEnd: (_) => widget.onDragEnd(),
+                              onPanCancel: widget.onDragEnd,
                               child: Listener(
                                 onPointerDown: (event) =>
                                     _onCharacterDown(event, context),

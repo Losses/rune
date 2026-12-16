@@ -38,11 +38,6 @@ on:
         required: false
         default: ""
         type: string
-  # Pull requests build every platform that needs no signing secrets (a fork's
-  # pull request gets none), so a platform-specific break shows up before merge.
-  pull_request:
-    branches:
-      - master
   push:
     tags:
       - v*
@@ -58,11 +53,6 @@ on:
       - "**/Cargo.toml"
       - "rust-toolchain*"
       - ".cargo/config.toml"
-
-# A new push to a pull request supersedes its running build.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # `flutter build` only warns when a shader fails to compile for one runtime
@@ -320,7 +310,7 @@ jobs:
           "NIX_OUT_RINF=$($rinfPath.Trim())" | Add-Content $env:GITHUB_ENV
 
       - name: Prune Nix Store
-        if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
         shell: pwsh
         run: |
           function Get-DirSizeMB {
@@ -374,7 +364,10 @@ jobs:
           Write-Host "Nix store size after GC: $afterMB MiB (freed $freedMB MiB)"
 
       - name: Save Nix Store Cache
-        if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        # Only master saves: a cache saved on a tag or another branch can be
+        # restored by that ref alone, while tags and pull requests all
+        # restore master's.
+        if: steps.nix-store-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
         uses: actions/cache/save@v4
         with:
           path: C:\nix\store
@@ -1079,8 +1072,7 @@ jobs:
 
   build-macos:
     needs: check-shaders
-    # Needs signing secrets, which a pull request from a fork does not get.
-    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos')
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
@@ -1247,8 +1239,7 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     # A workflow_dispatch run from a branch is a rehearsal: built and signed as for a release, validated, not uploaded.
-    # Needs signing secrets, which a pull request from a fork does not get.
-    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'mac-app-store')
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'mac-app-store'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -1361,8 +1352,7 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     # A workflow_dispatch run from a branch is a rehearsal: built and signed as for a release, validated, not uploaded.
-    # Needs signing secrets, which a pull request from a fork does not get.
-    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios-app-store')
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios-app-store'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

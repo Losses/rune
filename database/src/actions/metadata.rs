@@ -433,8 +433,11 @@ async fn sync_file_descriptions_inner(
                                 .as_deref()
                                 .unwrap_or_else(|| Path::new(""));
                             let resolved = read_local(&fs, &prepared.raw_node, root)?;
-                            let metadata =
+                            let mut metadata =
                                 metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
+                            if let Some(title) = filename_title(&resolved) {
+                                insert_filename_title(&mut metadata, title);
+                            }
                             prepared.set_codec_information(
                                 resolved
                                     .audio
@@ -1186,6 +1189,32 @@ async fn insert_new_file(
         content_hash: Some(digest),
         content_size: Some(size),
     })
+}
+
+/// The title the catalog took from the file name because the file has no title tag.
+///
+/// Synced devices read a track's title from its tags only, since they never see its file
+/// name, so the scan stores this title among the tags for them to show the same title.
+fn filename_title(resolved: &LocalMetadata) -> Option<&str> {
+    resolved
+        .audio
+        .base
+        .provenance
+        .as_ref()?
+        .get("title")?
+        .iter()
+        .any(|source| source.kind == ::metadata::model::MetadataSourceKind::Filename)
+        .then_some(resolved.audio.title.as_str())
+}
+
+/// Puts the file-name title first, so the 128-tag cap keeps it in the group of kept tags.
+///
+/// Every existing `track_title` tag is dropped: the resolver found no usable title, so none of
+/// them is what the library shows, and synced devices read the last one, which would override
+/// the file-name title.
+fn insert_filename_title(metadata: &mut Vec<(String, String)>, title: &str) {
+    metadata.retain(|(key, _)| key != "track_title");
+    metadata.insert(0, ("track_title".to_owned(), title.to_owned()));
 }
 
 fn collect_fresh_tag_models(
@@ -2330,6 +2359,29 @@ pub async fn get_parsed_file_by_id(
 
     let album = super::browse::album_for_file(db, &file.file_uuid).await?;
     Ok((file, artists, album))
+}
+
+#[cfg(test)]
+mod filename_title_tests {
+    use super::insert_filename_title;
+
+    #[test]
+    fn existing_track_titles_do_not_shadow_the_filename_title() {
+        let mut tags = vec![
+            ("track_title".to_owned(), "  ".to_owned()),
+            ("artist".to_owned(), "A".to_owned()),
+            ("track_title".to_owned(), "Unused".to_owned()),
+            ("track_title".to_owned(), String::new()),
+        ];
+        insert_filename_title(&mut tags, "song");
+        assert_eq!(
+            tags,
+            vec![
+                ("track_title".to_owned(), "song".to_owned()),
+                ("artist".to_owned(), "A".to_owned()),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
