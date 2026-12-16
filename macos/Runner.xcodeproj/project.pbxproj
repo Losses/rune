@@ -33,6 +33,11 @@
 		3E0301F499D96F4A26E64C79 /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7E987AD63B0BB03B1571CD1B /* Pods_Runner.framework */; };
 		7A143E8D37CD27827323C459 /* Pods_RunnerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 640D7ED92CA3032038442C3E /* Pods_RunnerTests.framework */; };
 		F94E0AC72CB41AB900F42987 /* MediaPlayer.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F94E0AC62CB41AB900F42987 /* MediaPlayer.framework */; };
+		A10A5C212F3B000100C0FFEE /* AssistantGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10A5C202F3B000100C0FFEE /* AssistantGeometry.swift */; };
+		A10A5C222F3B000100C0FFEE /* AssistantGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10A5C202F3B000100C0FFEE /* AssistantGeometry.swift */; };
+		A10A5C242F3B000100C0FFEE /* AssistantGeometryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10A5C232F3B000100C0FFEE /* AssistantGeometryTests.swift */; };
+		A10A5C262F3B000100C0FFEE /* AssistantPanelConfigTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10A5C252F3B000100C0FFEE /* AssistantPanelConfigTests.swift */; };
+		A10A5C282F3B000100C0FFEE /* AssistantWindowServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10A5C272F3B000100C0FFEE /* AssistantWindowServerTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -87,6 +92,10 @@
 		BF367EEA278B7F8AFA1F73F7 /* Pods-RunnerTests.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.debug.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.debug.xcconfig"; sourceTree = "<group>"; };
 		C470B631790BB0BA4EE17160 /* Pods-Runner.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.profile.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.profile.xcconfig"; sourceTree = "<group>"; };
 		F94E0AC62CB41AB900F42987 /* MediaPlayer.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MediaPlayer.framework; path = System/Library/Frameworks/MediaPlayer.framework; sourceTree = SDKROOT; };
+		A10A5C202F3B000100C0FFEE /* AssistantGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantGeometry.swift; sourceTree = "<group>"; };
+		A10A5C232F3B000100C0FFEE /* AssistantGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantGeometryTests.swift; sourceTree = "<group>"; };
+		A10A5C252F3B000100C0FFEE /* AssistantPanelConfigTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantPanelConfigTests.swift; sourceTree = "<group>"; };
+		A10A5C272F3B000100C0FFEE /* AssistantWindowServerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantWindowServerTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -114,6 +123,9 @@
 			isa = PBXGroup;
 			children = (
 				331C80D7294CF71000263BE5 /* RunnerTests.swift */,
+				A10A5C232F3B000100C0FFEE /* AssistantGeometryTests.swift */,
+				A10A5C252F3B000100C0FFEE /* AssistantPanelConfigTests.swift */,
+				A10A5C272F3B000100C0FFEE /* AssistantWindowServerTests.swift */,
 			);
 			path = RunnerTests;
 			sourceTree = "<group>";
@@ -179,6 +191,7 @@
 				A10A5C0C2F3B000100C0FFEE /* AppleMusicHost.swift */,
 				A10A5C0E2F3B000100C0FFEE /* SystemVolume.swift */,
 				A10A5C102F3B000100C0FFEE /* AssistantPanel.swift */,
+				A10A5C202F3B000100C0FFEE /* AssistantGeometry.swift */,
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
@@ -434,6 +447,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				331C80D8294CF71000263BE5 /* RunnerTests.swift in Sources */,
+				A10A5C222F3B000100C0FFEE /* AssistantGeometry.swift in Sources */,
+				A10A5C242F3B000100C0FFEE /* AssistantGeometryTests.swift in Sources */,
+				A10A5C262F3B000100C0FFEE /* AssistantPanelConfigTests.swift in Sources */,
+				A10A5C282F3B000100C0FFEE /* AssistantWindowServerTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -446,6 +463,7 @@
 				A10A5C0D2F3B000100C0FFEE /* AppleMusicHost.swift in Sources */,
 				A10A5C0F2F3B000100C0FFEE /* SystemVolume.swift in Sources */,
 				A10A5C112F3B000100C0FFEE /* AssistantPanel.swift in Sources */,
+				A10A5C212F3B000100C0FFEE /* AssistantGeometry.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

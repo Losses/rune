@@ -1,9 +1,15 @@
 import AppKit
 @preconcurrency import FlutterMacOS
+import QuartzCore
 
 /// The isolated assistant's window: a borderless, non-activating, transparent
 /// panel that floats above other windows on every Space without taking focus
 /// from the main Rune window.
+///
+/// Never touch this window's mouse-ignoring flag (the NSWindow property for
+/// click-through), not even to set it to false: any assignment turns
+/// WindowServer's hit test into all-or-nothing for the whole frame. The
+/// click-through region comes from `AssistantContentView`'s layer mask.
 @MainActor
 class AssistantPanel: NSPanel {
   init() {
@@ -14,10 +20,15 @@ class AssistantPanel: NSPanel {
       defer: false)
     isFloatingPanel = true
     level = .floating
-    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    // `.transient` (with `.canJoinAllSpaces`) is what lets the panel float over
+    // other apps' full-screen Spaces and keeps it out of Mission Control.
+    collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
     isOpaque = false
     backgroundColor = .clear
     hasShadow = false
+    // The system move is a tiling gesture; the host moves the panel itself
+    // with `setFrameOrigin`.
+    isMovable = false
     isMovableByWindowBackground = false
     hidesOnDeactivate = false
     animationBehavior = .none
@@ -27,28 +38,58 @@ class AssistantPanel: NSPanel {
   override var canBecomeMain: Bool { false }
 }
 
-/// The panel's content view: pointer events land only inside the input rects
-/// the Dart side reports (the sheep's silhouette and the open bubble); the
-/// transparent remainder clicks through to the windows below.
+/// The panel's content view. Pointer events land only inside the input rects
+/// the Dart side reports (the sheep's silhouette and the open bubble): they
+/// become a `CAShapeLayer` mask, and WindowServer lets clicks through wherever
+/// the mask is empty. The mask starts empty, so nothing blocks clicks before
+/// the first `set_input`.
 @MainActor
 class AssistantContentView: NSView {
+  let maskLayer = CAShapeLayer()
   /// Surface-local logical rects with a top-left origin.
-  var inputRects: [NSRect] = []
+  private(set) var inputRects: [CGRect] = []
 
-  override func hitTest(_ point: NSPoint) -> NSView? {
-    let local = convert(point, from: superview)
-    let topLeft = NSPoint(x: local.x, y: bounds.height - local.y)
-    if !inputRects.contains(where: { $0.contains(topLeft) }) {
-      return nil
-    }
-    return super.hitTest(point)
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer?.backgroundColor = NSColor.clear.cgColor
+    maskLayer.fillColor = NSColor.white.cgColor
+    maskLayer.path = CGMutablePath()
+    layer?.mask = maskLayer
+    applyMask()
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+  override func layout() {
+    super.layout()
+    applyMask()
+  }
+
+  /// Replace the input region. Rects are surface-local, top-left origin.
+  func setInputRects(_ rects: [CGRect]) {
+    inputRects = rects
+    applyMask()
+  }
+
+  private func applyMask() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    maskLayer.frame = bounds
+    maskLayer.path = AssistantGeometry.maskPath(
+      fromTopLeftRects: inputRects, inBounds: bounds, outset: AssistantGeometry.maskOutset)
+    CATransaction.commit()
   }
 }
 
 /// Owns the assistant child's panel, Flutter view controller and runner
-/// channel. All geometry crosses the channel in logical pixels with a
-/// top-left origin; NSScreen reports points with a bottom-left origin, so the
-/// primary screen's height flips the y axis on the way in and out.
+/// channel. All geometry crosses the channel in logical points with a
+/// top-left origin; see `AssistantGeometry` for the flip.
+///
+/// While Dart runs a native drag (`start_drag` .. `drag_ended`), this class is
+/// the only writer of the window position: it follows the pointer's screen
+/// coordinates from a local event monitor that always returns the event
+/// untouched, so Flutter still sees every press and release.
 @MainActor
 class AssistantWindowHost {
   static let shared = AssistantWindowHost()
@@ -57,6 +98,9 @@ class AssistantWindowHost {
   private var controller: FlutterViewController?
   private var channel: FlutterMethodChannel?
   private var contentView: AssistantContentView?
+  private var monitor: Any?
+  private var drag = AssistantDragSession()
+  private var observers: [NSObjectProtocol] = []
 
   private init() {}
 
@@ -68,10 +112,12 @@ class AssistantWindowHost {
     engine.run(withEntrypoint: nil)
     let controller = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
     controller.backgroundColor = NSColor.clear
+    // The panel is almost never the key window; without this the sheep and
+    // bubble get no hover or cursor while another app is in front.
+    controller.mouseTrackingMode = .always
 
-    let contentView = AssistantContentView()
+    let contentView = AssistantContentView(frame: NSRect(x: 0, y: 0, width: 340, height: 360))
     contentView.autoresizingMask = [.width, .height]
-    contentView.frame = NSRect(x: 0, y: 0, width: 340, height: 360)
     controller.view.autoresizingMask = [.width, .height]
     controller.view.frame = contentView.bounds
     contentView.addSubview(controller.view)
@@ -94,25 +140,37 @@ class AssistantWindowHost {
     self.channel = channel
     self.contentView = contentView
 
-    NotificationCenter.default.addObserver(
-      forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
-    ) { [weak self] _ in
+    monitor = NSEvent.addLocalMonitorForEvents(
+      matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+    ) { [weak self] event in
       MainActor.assumeIsolated {
-        self?.send("window_blurred")
+        self?.observe(event)
       }
+      // Never swallow the event: Flutter must see the release too.
+      return event
     }
-    NotificationCenter.default.addObserver(
-      forName: NSApplication.didChangeScreenParametersNotification,
-      object: nil, queue: .main
-    ) { [weak self] _ in
-      MainActor.assumeIsolated {
-        self?.send("displays_changed")
-      }
-    }
+
+    observers = [
+      NotificationCenter.default.addObserver(
+        forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.send("window_blurred")
+        }
+      },
+      NotificationCenter.default.addObserver(
+        forName: NSApplication.didChangeScreenParametersNotification,
+        object: nil, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.send("displays_changed")
+        }
+      },
+    ]
   }
 
-  private func send(_ event: String) {
-    channel?.invokeMethod(event, arguments: nil)
+  private func send(_ event: String, arguments: Any? = nil) {
+    channel?.invokeMethod(event, arguments: arguments)
   }
 
   /// The primary screen's height: the origin every screen's bottom-left frame
@@ -121,54 +179,117 @@ class AssistantWindowHost {
     NSScreen.screens.first?.frame.height ?? 0
   }
 
+  // MARK: Native drag
+
+  private func observe(_ event: NSEvent) {
+    guard let panel = panel else { return }
+    switch event.type {
+    case .leftMouseDown:
+      if event.window === panel {
+        // A release that never arrived left the last drag running: close it
+        // (one `drag_ended`) before the new press takes the anchor.
+        if drag.active { endDrag() }
+        drag.mouseDown(mouse: NSEvent.mouseLocation, origin: panel.frame.origin)
+      }
+    case .leftMouseDragged:
+      if NSEvent.pressedMouseButtons & 1 == 0 {
+        // The release was lost (another app took it); end the drag now.
+        endDrag()
+      } else {
+        follow(NSEvent.mouseLocation)
+      }
+    case .leftMouseUp:
+      endDrag()
+    default:
+      break
+    }
+  }
+
+  /// Move the panel to where the drag puts it for the pointer at `mouse`,
+  /// keeping the whole window inside the work area of the pointer's screen.
+  private func follow(_ mouse: CGPoint) {
+    guard let panel = panel, let proposed = drag.origin(for: mouse) else { return }
+    let screens = NSScreen.screens
+    guard let index = AssistantGeometry.screenIndex(for: mouse, frames: screens.map(\.frame))
+    else {
+      panel.setFrameOrigin(proposed)
+      return
+    }
+    panel.setFrameOrigin(
+      AssistantGeometry.clampedOrigin(
+        proposed, size: panel.frame.size, in: screens[index].visibleFrame))
+  }
+
+  /// The button is up: report the final rect once if a drag was running.
+  private func endDrag() {
+    if drag.mouseUp() { sendDragEnded() }
+  }
+
+  private func sendDragEnded() {
+    guard let panel = panel else { return }
+    let rect = AssistantGeometry.topLeft(panel.frame, primaryHeight: primaryHeight)
+    send(
+      "drag_ended",
+      arguments: [Double(rect.minX), Double(rect.minY), Double(rect.width), Double(rect.height)])
+  }
+
+  // MARK: Channel
+
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let args = (call.arguments as? [Any])?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? []
     switch call.method {
     case "display_info":
-      var flat: [Double] = []
-      let primary = NSScreen.screens.first
-      let height = primaryHeight
-      for screen in NSScreen.screens {
-        let frame = screen.frame
-        let work = screen.visibleFrame
-        flat.append(contentsOf: [
-          Double(frame.minX), Double(height - frame.maxY),
-          Double(frame.width), Double(frame.height),
-          Double(work.minX), Double(height - work.maxY),
-          Double(work.width), Double(work.height),
-          Double(screen.backingScaleFactor),
-          screen == primary ? 1.0 : 0.0,
-        ])
-      }
-      result(flat)
+      let screens = NSScreen.screens
+      result(
+        AssistantGeometry.displayInfo(
+          frames: screens.map(\.frame), visibleFrames: screens.map(\.visibleFrame),
+          scales: screens.map(\.backingScaleFactor), primaryIndex: 0))
     case "set_rect":
-      guard args.count >= 4, let panel = panel else {
+      // While a native drag runs this host is the window's only mover.
+      guard args.count >= 4, let panel = panel, !drag.active else {
         result(nil)
         return
       }
-      let rect = NSRect(
-        x: args[0], y: primaryHeight - args[1] - args[3],
-        width: args[2], height: args[3])
-      panel.setFrame(rect, display: true)
+      let rect = AssistantGeometry.appKit(
+        CGRect(x: args[0], y: args[1], width: args[2], height: args[3]),
+        primaryHeight: primaryHeight)
+      if rect.size == panel.frame.size {
+        panel.setFrameOrigin(rect.origin)
+      } else {
+        panel.setFrame(rect, display: false)
+      }
       result(nil)
     case "set_input":
-      guard let panel = panel, let contentView = contentView else {
-        result(nil)
-        return
-      }
-      var rects: [NSRect] = []
+      var rects: [CGRect] = []
       var i = 0
       while i + 3 < args.count {
-        rects.append(NSRect(x: args[i], y: args[i + 1], width: args[i + 2], height: args[i + 3]))
+        rects.append(CGRect(x: args[i], y: args[i + 1], width: args[i + 2], height: args[i + 3]))
         i += 4
       }
-      contentView.inputRects = rects
-      panel.ignoresMouseEvents = rects.isEmpty
+      contentView?.setInputRects(rects)
       result(nil)
+    case "start_drag":
+      // The button may be up by the time the call arrives (a quick click that
+      // still won the pan): then there is no drag to start.
+      guard NSEvent.pressedMouseButtons & 1 != 0 else {
+        endDrag()
+        result(false)
+        return
+      }
+      let started = drag.start()
+      if started { follow(NSEvent.mouseLocation) }
+      result(started)
     case "show_window":
       panel?.orderFrontRegardless()
       result(nil)
     case "detach":
+      if drag.cancel() { sendDragEnded() }
+      if let monitor = monitor {
+        NSEvent.removeMonitor(monitor)
+        self.monitor = nil
+      }
+      for observer in observers { NotificationCenter.default.removeObserver(observer) }
+      observers.removeAll()
       panel?.orderOut(nil)
       result(nil)
     default:
