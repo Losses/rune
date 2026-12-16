@@ -1804,6 +1804,8 @@
   "appleMusicAccountUnavailableIOS": "此器之 Apple 帳戶不可用 Apple Music。請於「音樂」App 察其帳戶，而後復試。",
   "appleMusicAccountUnavailableAndroid": "Apple Music App 中之 Apple 帳戶不可用 Apple Music。請於 Apple Music App 察其帳戶，而後復試。",
   "appleMusicPrivacyNotice": "請先啟「音樂」App 一次，允其隱私之告，而後復試。",
+  "appleMusicSyncConfirmDescription": "Rune 於 Apple Music 所許之限，與汝 Apple Music 帳戶雙向同步所悅之曲及伍。同步之際，Rune 仍可用。",
+  "appleMusicSyncStart": "始同步",
   "recentlyPlayed": "近奏",
   "forYou": "為君薦",
   "mixesLibraryHomeSubtitle": "覓為君所制之彙，與君所藏之彙",

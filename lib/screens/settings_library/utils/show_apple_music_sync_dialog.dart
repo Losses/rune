@@ -59,7 +59,16 @@ Future<bool?> showAppleMusicSyncDialog(
                   libraryManager.isSavingAppleMusicSyncMixes(recordId),
             );
             return FilledButton(
-              onPressed: saving ? null : () => $close(true),
+              onPressed: saving
+                  ? null
+                  : () {
+                      if (context
+                          .read<LibraryManagerProvider>()
+                          .isSavingAppleMusicSyncMixes(recordId)) {
+                        return;
+                      }
+                      $close(true);
+                    },
               child: Text(S.of(context).appleMusicSyncStart),
             );
           },
