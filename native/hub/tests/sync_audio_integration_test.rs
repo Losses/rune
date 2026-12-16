@@ -491,6 +491,7 @@ async fn untagged_tracks_sync_the_titles_and_albums_the_server_shows() -> Result
     use metadata::reader;
     use sea_orm::TransactionTrait;
 
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let source_root = tempfile::tempdir()?;
     let folder = source_root.path().join("Road Trip");
     fs::create_dir(&folder)?;
