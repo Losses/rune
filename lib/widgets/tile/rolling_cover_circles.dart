@@ -708,6 +708,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
   bool? _tickerEnabled;
   int? _targetSize;
   int _loadGeneration = 0;
+  int _imageRevision = 0;
 
   @visibleForTesting
   RollingCircles get circles => _circles;
@@ -778,6 +779,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
     _retryTimer?.cancel();
     _controller.dispose();
     _images.clear();
+    _imageRevision++;
     _imageProxy.dispose();
     super.dispose();
   }
@@ -859,6 +861,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
     _images.clear();
     _requested.clear();
     _broken.clear();
+    _imageRevision++;
     _loadCovers();
   }
 
@@ -880,6 +883,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
       final cached = _imageProxy.getCachedImage(path, targetSize);
       if (cached != null) {
         _images[path] = cached;
+        _imageRevision++;
       } else {
         _loadCover(path, targetSize);
       }
@@ -905,6 +909,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
         _broken.remove(path);
         _images[path] = image;
       }
+      _imageRevision++;
     });
   }
 
@@ -916,6 +921,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
           circles: _circles,
           images: _images,
           broken: _broken,
+          imageRevision: _imageRevision,
           turn: _turn,
           progress: _controller,
           background: widget.background,
@@ -938,6 +944,9 @@ class RollingCirclesPainter extends CustomPainter {
   /// The covers that could not be loaded, drawn as fillers.
   final Set<String> broken;
 
+  /// Incremented whenever [images] or [broken] is mutated in place.
+  final int imageRevision;
+
   final RollingTurn? turn;
   final Animation<double> progress;
   final Color background;
@@ -947,6 +956,7 @@ class RollingCirclesPainter extends CustomPainter {
     required this.circles,
     required this.images,
     required this.broken,
+    this.imageRevision = 0,
     required this.turn,
     required this.progress,
     required this.background,
@@ -1032,8 +1042,7 @@ class RollingCirclesPainter extends CustomPainter {
     if (oldDelegate.background != background ||
         oldDelegate.turn != turn ||
         oldDelegate.circles != circles ||
-        !identical(oldDelegate.images, images) ||
-        !identical(oldDelegate.broken, broken)) {
+        oldDelegate.imageRevision != imageRevision) {
       return true;
     }
     if (oldDelegate.fillers.length != fillers.length) return true;

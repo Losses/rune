@@ -277,7 +277,12 @@ class VolumeProvider with ChangeNotifier {
     _systemSubscription?.cancel();
     _deferTimer?.cancel();
     _renderers?.removeListener(_updateMode);
-    _debounceTimer?.cancel();
+    if (_debounceTimer?.isActive == true) {
+      _debounceTimer!.cancel();
+      unawaited(_saveVolume());
+    } else {
+      _debounceTimer?.cancel();
+    }
     super.dispose();
   }
 }
