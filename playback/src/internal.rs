@@ -2987,15 +2987,26 @@ impl PlayerInternal {
                     let need_adaptive = position > Duration::from_secs(3);
 
                     if self.adaptive_switching && need_adaptive {
-                        let restarted = (self.sink.is_some() || self.hosted.is_some())
-                            && !matches!(self.seek(0.0)?, SeekOutcome::CannotApply);
-                        if restarted {
-                            if self.state != InternalPlaybackState::Playing {
-                                self.play()?;
+                        let can_restart_in_place = self.state != InternalPlaybackState::Loading
+                            && !self.output_stale
+                            && (self.sink.is_some() || self.hosted.is_some());
+                        if can_restart_in_place {
+                            self.flush_abandoned_listen();
+                            let emit_seek_state = self.state == InternalPlaybackState::Playing;
+                            if !matches!(
+                                self.seek_inner(0.0, emit_seek_state)?,
+                                SeekOutcome::CannotApply
+                            ) {
+                                if self.state != InternalPlaybackState::Playing {
+                                    self.play()?;
+                                }
+                                let now = Instant::now();
+                                self.listen.reset(Duration::ZERO, true, now);
+                                self.listen_ended_emitted = false;
+                                return Ok(());
                             }
-                        } else {
-                            self.load(Some(index), true, true)?;
                         }
+                        self.load(Some(index), true, true)?;
                     } else {
                         return self.do_switch_back(index);
                     }
@@ -3042,12 +3053,16 @@ impl PlayerInternal {
     }
 
     fn seek(&mut self, seconds: f64) -> Result<SeekOutcome> {
+        self.seek_inner(seconds, true)
+    }
+
+    fn seek_inner(&mut self, seconds: f64, emit_state: bool) -> Result<SeekOutcome> {
         let Some(position) = seek_position(seconds) else {
             warn!("Seek to {seconds} s ignored: it is no place in a track");
             return Ok(SeekOutcome::CannotApply);
         };
         if self.hosted.is_some() {
-            return self.seek_hosted(position);
+            return self.seek_hosted_inner(position, emit_state);
         }
 
         if self.output_stale {
@@ -3073,7 +3088,9 @@ impl PlayerInternal {
                 );
                 self.restore_position = Some(position);
                 self.listen.rebase(position, false, observed_at);
-                self.send_track_state(false, position)?;
+                if emit_state {
+                    self.send_track_state(false, position)?;
+                }
                 return Ok(SeekOutcome::Applied);
             }
             return Ok(SeekOutcome::CannotApply);
@@ -3091,7 +3108,9 @@ impl PlayerInternal {
             );
             self.pending_seek = Some(position);
             self.listen.rebase(position, false, observed_at);
-            self.send_track_state(false, position)?;
+            if emit_state {
+                self.send_track_state(false, position)?;
+            }
             return Ok(SeekOutcome::Applied);
         }
 
@@ -3113,7 +3132,9 @@ impl PlayerInternal {
         info!("Seeking to position: {seconds} s");
         let position = sink.get_pos();
         self.listen.rebase(position, playing, Instant::now());
-        self.send_track_state(playing, position)?;
+        if emit_state {
+            self.send_track_state(playing, position)?;
+        }
         Ok(SeekOutcome::Applied)
     }
 
@@ -4623,7 +4644,7 @@ impl PlayerInternal {
     }
 
     // A seek moves the current track only: the track the host holds next stays.
-    fn seek_hosted(&mut self, position: Duration) -> Result<SeekOutcome> {
+    fn seek_hosted_inner(&mut self, position: Duration, emit_state: bool) -> Result<SeekOutcome> {
         let Some(hosted) = &mut self.hosted else {
             return Ok(SeekOutcome::CannotApply);
         };
@@ -4640,7 +4661,9 @@ impl PlayerInternal {
         };
         self.command_host(vec![skip]);
         info!("Seeking the hosted track to {position:?}");
-        self.send_track_state(playing, position)?;
+        if emit_state {
+            self.send_track_state(playing, position)?;
+        }
         Ok(SeekOutcome::Applied)
     }
 
@@ -11086,6 +11109,167 @@ mod playback_state_tests {
             }
         }
         assert!(saw_playing_at_zero);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adaptive_previous_while_paused_emits_playing_without_paused_and_flushes_listen()
+    -> Result<()> {
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (event_sender, mut events) = mpsc::unbounded_channel();
+        let mut internal = PlayerInternal::new(
+            commands,
+            event_sender,
+            CancellationToken::new(),
+            commands_sender,
+            Arc::new(FsIo::new_noop()),
+            PcmTap::new(),
+            Arc::new(RwLock::new(None)),
+            Arc::new(crate::output_stream::DeviceOutputs),
+        );
+
+        let item = PlayingItem::IndependentFile("track.wav".into());
+        internal.add_to_playlist(
+            vec![(
+                item.clone(),
+                PlaybackSource::Local(PathBuf::from("track.wav")),
+            )],
+            AddMode::AppendToEnd,
+        );
+        let (sink, mut queue) = rodio::Player::new();
+        let samples = vec![0.25_f32; 48_000 * 10];
+        let buf = rodio::buffer::SamplesBuffer::new(
+            std::num::NonZero::new(1).unwrap(),
+            std::num::NonZero::new(48_000).unwrap(),
+            samples,
+        );
+        sink.append(buf);
+        for _ in 0..(48_000 * 4) {
+            queue.next();
+        }
+        sink.pause();
+        assert!(sink.get_pos() > Duration::from_secs(3));
+
+        let stop_pump = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pump_flag = Arc::clone(&stop_pump);
+        let pump = std::thread::spawn(move || {
+            while !pump_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if queue.next().is_none() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        internal.sink = Some(sink);
+        internal.state = InternalPlaybackState::Paused;
+        internal.current_track_index = Some(0);
+        internal.current_item = Some(item);
+        internal.current_track_path = Some(PathBuf::from("track.wav"));
+        internal.adaptive_switching = true;
+        let started_at = Instant::now() - Duration::from_secs(4);
+        internal.listen.reset(Duration::ZERO, true, started_at);
+        internal
+            .listen
+            .update(Duration::from_secs(4), false, Instant::now());
+        let gen_before = internal.load_generation;
+
+        internal.previous()?;
+        stop_pump.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = pump.join();
+
+        assert_eq!(internal.load_generation, gen_before);
+        assert_eq!(internal.state, InternalPlaybackState::Playing);
+        assert!(!internal.listen_ended_emitted);
+        assert!(
+            internal.listen.heard() < Duration::from_secs(1),
+            "expected listen tracker to be reset after restart, got {:?}",
+            internal.listen.heard()
+        );
+
+        let mut saw_track_ended = false;
+        let mut saw_playing_at_zero = false;
+        let mut saw_paused = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                PlayerEvent::TrackEnded(ended) => {
+                    assert!(!ended.ended_naturally);
+                    assert!(ended.listened >= Duration::from_secs(3));
+                    saw_track_ended = true;
+                }
+                PlayerEvent::Playing { position, .. } if position < Duration::from_secs(1) => {
+                    saw_playing_at_zero = true;
+                }
+                PlayerEvent::Paused { .. } => {
+                    saw_paused = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_track_ended, "expected TrackEnded for abandoned pass");
+        assert!(saw_playing_at_zero, "expected Playing at 0s");
+        assert!(
+            !saw_paused,
+            "must not emit spurious Paused(0) before Playing"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adaptive_previous_while_loading_falls_back_to_load() -> Result<()> {
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (event_sender, _events) = mpsc::unbounded_channel();
+        let mut internal = PlayerInternal::new(
+            commands,
+            event_sender,
+            CancellationToken::new(),
+            commands_sender,
+            Arc::new(FsIo::new_noop()),
+            PcmTap::new(),
+            Arc::new(RwLock::new(None)),
+            Arc::new(crate::output_stream::DeviceOutputs),
+        );
+
+        let item = PlayingItem::IndependentFile("track.wav".into());
+        internal.add_to_playlist(
+            vec![(
+                item.clone(),
+                PlaybackSource::Local(PathBuf::from("track.wav")),
+            )],
+            AddMode::AppendToEnd,
+        );
+        let (sink, mut queue) = rodio::Player::new();
+        let samples = vec![0.25_f32; 48_000 * 10];
+        let buf = rodio::buffer::SamplesBuffer::new(
+            std::num::NonZero::new(1).unwrap(),
+            std::num::NonZero::new(48_000).unwrap(),
+            samples,
+        );
+        sink.append(buf);
+        for _ in 0..(48_000 * 4) {
+            queue.next();
+        }
+        assert!(sink.get_pos() > Duration::from_secs(3));
+
+        internal.sink = Some(sink);
+        internal.state = InternalPlaybackState::Loading;
+        internal.current_track_index = Some(0);
+        internal.current_item = Some(item);
+        internal.current_track_path = Some(PathBuf::from("track.wav"));
+        internal.adaptive_switching = true;
+
+        internal.previous()?;
+
+        let pending = internal
+            .pending_load
+            .as_ref()
+            .expect("Loading state must fall back to queuing a load");
+        assert_eq!(pending.position.playlist_index, 0);
+        assert!(pending.play);
+        assert!(
+            internal.sink.as_ref().unwrap().get_pos() > Duration::from_secs(3),
+            "Loading state must not seek active sink in-place"
+        );
         Ok(())
     }
 

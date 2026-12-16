@@ -17,10 +17,10 @@ use std::{
     f32::consts::PI,
     mem::MaybeUninit,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering, fence},
     },
-    thread::{self, JoinHandle},
+    thread::{self, JoinHandle, Thread},
     time::Duration,
 };
 
@@ -109,22 +109,19 @@ struct FftTap {
     /// Set by the worker while parked with an empty ring so the audio thread only notifies on
     /// idle-to-active transitions instead of every chunk.
     worker_idle: AtomicBool,
-    /// Set by the audio thread when waking an idle worker to close the check-before-wait window.
-    pending_wake: AtomicBool,
-    control: Arc<(Mutex<WorkerControl>, Condvar)>,
+    worker_thread: OnceLock<Thread>,
     producer: Mutex<Option<Producer<PcmChunk>>>,
     consumer: Mutex<Option<Consumer<PcmChunk>>>,
 }
 
 impl FftTap {
-    fn new(control: Arc<(Mutex<WorkerControl>, Condvar)>) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
             enabled: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
             source_id: AtomicU64::new(0),
             worker_idle: AtomicBool::new(false),
-            pending_wake: AtomicBool::new(false),
-            control,
+            worker_thread: OnceLock::new(),
             producer: Mutex::new(None),
             consumer: Mutex::new(None),
         })
@@ -147,18 +144,20 @@ impl FftTap {
         *consumer_guard = None;
     }
 
+    #[inline]
+    fn unpark_worker(&self) {
+        if let Some(thread) = self.worker_thread.get() {
+            thread.unpark();
+        }
+    }
+
     fn wake_if_idle(&self) {
-        // Pair with the worker's SeqCst fence after storing `worker_idle = true` so a ring push
-        // on the audio thread cannot be reordered after the `worker_idle` load.
+        // Pair with the worker's SeqCst store after setting `worker_idle = true` so a ring push
+        // on the audio thread cannot be reordered after the `worker_idle` load, and `unpark()`
+        // grants a permit even if the worker has not yet entered `park()` / `park_timeout()`.
         fence(Ordering::SeqCst);
-        if self.worker_idle.load(Ordering::SeqCst) {
-            self.pending_wake.store(true, Ordering::SeqCst);
-            let (lock, cvar) = &*self.control;
-            if let Ok(guard) = lock.try_lock() {
-                self.worker_idle.store(false, Ordering::SeqCst);
-                drop(guard);
-            }
-            cvar.notify_one();
+        if self.worker_idle.swap(false, Ordering::SeqCst) {
+            self.unpark_worker();
         }
     }
 
@@ -587,13 +586,12 @@ pub struct SpectrumFrame {
 }
 
 struct WorkerControl {
-    enabled: bool,
-    playback_active: bool,
-    shutdown: bool,
+    playback_active: AtomicBool,
+    shutdown: AtomicBool,
     #[cfg(test)]
-    paused: bool,
+    paused: AtomicBool,
     #[cfg(test)]
-    worker_parked: bool,
+    worker_parked: AtomicBool,
 }
 
 type SubscriberCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -604,7 +602,8 @@ pub struct RealTimeFFT {
     tap: Arc<FftTap>,
     fft_result_tx: SimpleSender<SpectrumFrame>,
     subscriber_check: Option<SubscriberCheck>,
-    control: Arc<(Mutex<WorkerControl>, Condvar)>,
+    control: Arc<WorkerControl>,
+    state_lock: Mutex<()>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -613,23 +612,20 @@ impl RealTimeFFT {
     /// until enabled.
     pub fn new() -> Self {
         let (fft_result_tx, _) = SimpleChannel::channel(30);
-        let control = Arc::new((
-            Mutex::new(WorkerControl {
-                enabled: false,
-                playback_active: true,
-                shutdown: false,
-                #[cfg(test)]
-                paused: false,
-                #[cfg(test)]
-                worker_parked: false,
-            }),
-            Condvar::new(),
-        ));
+        let control = Arc::new(WorkerControl {
+            playback_active: AtomicBool::new(true),
+            shutdown: AtomicBool::new(false),
+            #[cfg(test)]
+            paused: AtomicBool::new(false),
+            #[cfg(test)]
+            worker_parked: AtomicBool::new(false),
+        });
         Self {
-            tap: FftTap::new(Arc::clone(&control)),
+            tap: FftTap::new(),
             fft_result_tx,
             subscriber_check: None,
             control,
+            state_lock: Mutex::new(()),
             worker: Mutex::new(None),
         }
     }
@@ -656,15 +652,16 @@ impl RealTimeFFT {
     /// invalidates any queued PCM, reclaims the PCM ring buffer, and parks the worker thread
     /// after resetting analyzer state.
     pub fn set_enabled(&self, enabled: bool) -> Result<()> {
+        let _guard = self
+            .state_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if enabled {
             self.ensure_worker_started()?;
         }
-        let (lock, cvar) = &*self.control;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.enabled == enabled {
+        if self.tap.is_enabled() == enabled {
             return Ok(());
         }
-        state.enabled = enabled;
         if enabled {
             // Allocate ring and advance epoch BEFORE enabling so any samples from before disable
             // cannot leak into the new session.
@@ -678,21 +675,16 @@ impl RealTimeFFT {
             self.tap.advance_epoch();
             self.tap.clear_ring();
         }
-        cvar.notify_all();
+        self.tap.unpark_worker();
         Ok(())
     }
 
     /// Marks whether audio playback is currently active so the worker parks indefinitely while
     /// paused or stopped instead of waking on [`FFT_IDLE_WAIT`].
     pub fn set_playback_active(&self, active: bool) {
-        let (lock, cvar) = &*self.control;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.playback_active == active {
-            return;
-        }
-        state.playback_active = active;
-        if state.enabled {
-            cvar.notify_all();
+        let prev = self.control.playback_active.swap(active, Ordering::AcqRel);
+        if prev != active && self.tap.is_enabled() {
+            self.tap.unpark_worker();
         }
     }
 
@@ -705,10 +697,8 @@ impl RealTimeFFT {
     /// Invalidates queued PCM and requests that the worker clear its sliding window and peak state.
     pub fn reset(&self) {
         self.tap.advance_epoch();
-        let (lock, cvar) = &*self.control;
-        let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.enabled {
-            cvar.notify_all();
+        if self.tap.is_enabled() {
+            self.tap.unpark_worker();
         }
     }
 
@@ -725,21 +715,19 @@ impl RealTimeFFT {
 
     #[cfg(test)]
     fn hold_worker(&self) {
-        let (lock, cvar) = &*self.control;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        state.paused = true;
-        cvar.notify_all();
-        while !state.worker_parked && !state.shutdown {
-            state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+        self.control.paused.store(true, Ordering::SeqCst);
+        self.tap.unpark_worker();
+        while !self.control.worker_parked.load(Ordering::SeqCst)
+            && !self.control.shutdown.load(Ordering::SeqCst)
+        {
+            thread::yield_now();
         }
     }
 
     #[cfg(test)]
     fn release_worker(&self) {
-        let (lock, cvar) = &*self.control;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        state.paused = false;
-        cvar.notify_all();
+        self.control.paused.store(false, Ordering::SeqCst);
+        self.tap.unpark_worker();
     }
 
     fn ensure_worker_started(&self) -> Result<()> {
@@ -755,6 +743,7 @@ impl RealTimeFFT {
             .name("rune-realtime-fft".to_string())
             .spawn(move || run_worker(tap, tx, subscriber_check, control))
             .context("Failed to spawn realtime FFT worker thread")?;
+        let _ = self.tap.worker_thread.set(handle.thread().clone());
         *slot = Some(handle);
         Ok(())
     }
@@ -771,13 +760,8 @@ impl Drop for RealTimeFFT {
         self.tap.set_enabled(false);
         self.tap.advance_epoch();
         self.tap.clear_ring();
-        {
-            let (lock, cvar) = &*self.control;
-            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            state.enabled = false;
-            state.shutdown = true;
-            cvar.notify_all();
-        }
+        self.control.shutdown.store(true, Ordering::Release);
+        self.tap.unpark_worker();
         if let Some(handle) = self
             .worker
             .get_mut()
@@ -793,7 +777,7 @@ fn run_worker(
     tap: Arc<FftTap>,
     fft_result_tx: SimpleSender<SpectrumFrame>,
     subscriber_check: Option<SubscriberCheck>,
-    control: Arc<(Mutex<WorkerControl>, Condvar)>,
+    control: Arc<WorkerControl>,
 ) {
     let mut consumer: Option<Consumer<PcmChunk>> = None;
     let mut analyzer = SpectrumAnalyzer::new(DEFAULT_SAMPLE_RATE);
@@ -802,42 +786,37 @@ fn run_worker(
     let has_subscribers =
         || fft_result_tx.has_receivers() && subscriber_check.as_ref().is_none_or(|check| check());
 
-    let (lock, cvar) = &*control;
     loop {
-        {
-            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            loop {
-                if state.shutdown {
-                    return;
-                }
-                #[cfg(test)]
-                if state.paused {
-                    state.worker_parked = true;
-                    cvar.notify_all();
-                    while state.paused && !state.shutdown {
-                        state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
-                    }
-                    state.worker_parked = false;
-                    continue;
-                }
-                if !state.enabled {
-                    drop(state);
-                    // Drop our consumer end so the lazily allocated ring buffer is freed while
-                    // realtime FFT is disabled.
-                    consumer = None;
-                    let current_epoch = tap.current_epoch();
-                    if last_epoch != Some(current_epoch) {
-                        analyzer.reset();
-                        last_epoch = Some(current_epoch);
-                    }
-                    state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    while !state.enabled && !state.shutdown {
-                        state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
-                    }
-                    continue;
-                }
-                break;
+        if control.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(test)]
+        if control.paused.load(Ordering::SeqCst) {
+            control.worker_parked.store(true, Ordering::SeqCst);
+            while control.paused.load(Ordering::SeqCst) && !control.shutdown.load(Ordering::Acquire)
+            {
+                thread::park();
             }
+            control.worker_parked.store(false, Ordering::SeqCst);
+            continue;
+        }
+        if !tap.is_enabled() {
+            // Drop our consumer end so the lazily allocated ring buffer is freed while realtime
+            // FFT is disabled.
+            consumer = None;
+            let current_epoch = tap.current_epoch();
+            if last_epoch != Some(current_epoch) {
+                analyzer.reset();
+                last_epoch = Some(current_epoch);
+            }
+            while !tap.is_enabled() && !control.shutdown.load(Ordering::Acquire) {
+                #[cfg(test)]
+                if control.paused.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::park();
+            }
+            continue;
         }
 
         if consumer.as_ref().is_none_or(Consumer::is_abandoned) {
@@ -884,28 +863,24 @@ fn run_worker(
             }
         }
 
-        let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.enabled && !state.shutdown {
+        if tap.is_enabled() && !control.shutdown.load(Ordering::Acquire) {
             if ingested {
-                let _ = cvar
-                    .wait_timeout(state, FFT_TICK_INTERVAL)
-                    .unwrap_or_else(PoisonError::into_inner);
+                thread::park_timeout(FFT_TICK_INTERVAL);
             } else {
-                tap.pending_wake.store(false, Ordering::SeqCst);
                 tap.worker_idle.store(true, Ordering::SeqCst);
-                // Pair with `wake_if_idle`'s SeqCst fence so `worker_idle = true` is globally
-                // visible before checking the ring and `pending_wake`.
-                fence(Ordering::SeqCst);
+                // `store(..., SeqCst)` pairs with `wake_if_idle`'s `SeqCst` fence so
+                // `worker_idle = true` is globally visible before checking the ring.
                 let has_pending_chunks = consumer.as_ref().is_some_and(|c| !c.is_empty());
-                if has_pending_chunks || tap.pending_wake.load(Ordering::SeqCst) {
+                if has_pending_chunks
+                    || !tap.is_enabled()
+                    || control.shutdown.load(Ordering::Acquire)
+                {
                     tap.worker_idle.store(false, Ordering::SeqCst);
-                } else if !state.playback_active {
-                    drop(cvar.wait(state).unwrap_or_else(PoisonError::into_inner));
+                } else if !control.playback_active.load(Ordering::Acquire) {
+                    thread::park();
                     tap.worker_idle.store(false, Ordering::SeqCst);
                 } else {
-                    let _ = cvar
-                        .wait_timeout(state, FFT_IDLE_WAIT)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    thread::park_timeout(FFT_IDLE_WAIT);
                     tap.worker_idle.store(false, Ordering::SeqCst);
                 }
             }
@@ -1388,17 +1363,7 @@ mod tests {
             }
         }
 
-        let control = Arc::new((
-            Mutex::new(WorkerControl {
-                enabled: false,
-                playback_active: false,
-                shutdown: false,
-                paused: false,
-                worker_parked: false,
-            }),
-            Condvar::new(),
-        ));
-        let tap = FftTap::new(control);
+        let tap = FftTap::new();
         tap.ensure_ring();
         let mut consumer = tap.take_consumer().unwrap();
         let format_calls = Arc::new(AtomicU64::new(0));
@@ -1489,5 +1454,27 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn idle_worker_wakes_without_lost_wakeup_when_playback_inactive() {
+        let fft = RealTimeFFT::new();
+        let receiver = fft.subscribe();
+        fft.set_playback_active(false);
+        fft.set_enabled(true).unwrap();
+
+        // Wait until the worker has drained the empty ring and parked indefinitely.
+        tokio_time::timeout(DEADLINE, async {
+            while !fft.tap.worker_idle.load(Ordering::SeqCst) {
+                tokio_time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker did not enter idle state");
+
+        // Feed audio while playback_active is false so only `wake_if_idle` (`unpark`) can wake it.
+        let pcm = sine_interleaved(440.0, 48_000, 2, 4_096, 0.5);
+        let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, pcm)).collect();
+        let _ = wait_for_active_flame(&receiver).await;
     }
 }

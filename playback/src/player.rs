@@ -225,6 +225,7 @@ fn can_coalesce_playback_event(existing: &PlaybackEvent, incoming: &PlaybackEven
     };
     prev.item == next.item
         && prev.index == next.index
+        && prev.path == next.path
         && prev.state == next.state
         && prev.playback_mode == next.playback_mode
         && prev.ready == next.ready
