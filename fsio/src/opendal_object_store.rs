@@ -441,27 +441,43 @@ impl ObjectStore for OpenDalObjectStore {
         prefix: &'a str,
     ) -> protocol::BoxFuture<'a, Vec<String>, StoreError> {
         Box::pin(async move {
+            const LIST_CONCURRENCY: usize = 4;
             let prefix = if prefix.is_empty() {
                 String::new()
             } else {
                 format!("{}/", object_key(prefix.trim_end_matches('/'))?)
             };
-            let mut pending = vec![prefix.clone()];
+            let mut pending = std::collections::VecDeque::from([prefix.clone()]);
             let mut visited = BTreeSet::from([prefix]);
             let mut objects = BTreeSet::new();
-            while let Some(path) = pending.pop() {
-                let entries = self
-                    .operator
-                    .list(&path)
-                    .await
-                    .map_err(|error| operation_error("LIST", &path, error))?;
+            let mut in_flight = tokio::task::JoinSet::new();
+            loop {
+                while in_flight.len() < LIST_CONCURRENCY {
+                    let Some(path) = pending.pop_front() else {
+                        break;
+                    };
+                    let operator = self.operator.clone();
+                    in_flight.spawn(async move {
+                        let entries = operator
+                            .list(&path)
+                            .await
+                            .map_err(|error| operation_error("LIST", &path, error))?;
+                        Ok::<_, StoreError>(entries)
+                    });
+                }
+                let Some(joined) = in_flight.join_next().await else {
+                    break;
+                };
+                let entries = joined.map_err(|error| {
+                    StoreError::Transient(format!("list task failed: {error}"))
+                })??;
                 for entry in entries {
                     if entry.metadata().mode().is_file() {
                         objects.insert(entry.path().to_owned());
                     } else if entry.metadata().mode().is_dir()
                         && visited.insert(entry.path().to_owned())
                     {
-                        pending.push(entry.path().to_owned());
+                        pending.push_back(entry.path().to_owned());
                     }
                 }
             }

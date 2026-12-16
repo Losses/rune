@@ -241,24 +241,39 @@ pub struct ProcessStream {
 }
 
 impl ProcessStream {
-    fn check_stderr_files(&mut self) {
-        for file in &mut self.command.stderr_files {
-            let _ = file
-                .flush()
-                .inspect_err(|e| error!("error flushing file: {e:?}"));
-            // Need to reopen the file to access the contents since it was written to from an
-            // external process
-            if let Ok(mut file_handle) = file
-                .reopen()
-                .inspect_err(|e| error!("error opening file: {e:?}"))
-            {
-                let mut buf = String::new();
-                let _ = file_handle
-                    .read_to_string(&mut buf)
-                    .inspect_err(|e| error!("error reading file: {e:?}"));
-                warn!("stderr from child process: {buf}");
-            }
+    async fn check_stderr_files(&mut self) {
+        const MAX_STDERR_BYTES: u64 = 64 * 1024;
+        let stderr_files = mem::take(&mut self.command.stderr_files);
+        if stderr_files.is_empty() {
+            return;
         }
+        let _ = tokio::task::spawn_blocking(move || {
+            for mut file in stderr_files {
+                let _ = file
+                    .flush()
+                    .inspect_err(|e| error!("error flushing file: {e:?}"));
+                // Need to reopen the file to access the contents since it was written to from an
+                // external process
+                if let Ok(file_handle) = file
+                    .reopen()
+                    .inspect_err(|e| error!("error opening file: {e:?}"))
+                {
+                    let mut buf = Vec::new();
+                    let _ = file_handle
+                        .take(MAX_STDERR_BYTES)
+                        .read_to_end(&mut buf)
+                        .inspect_err(|e| error!("error reading file: {e:?}"));
+                    warn!(
+                        "stderr from child process: {}",
+                        String::from_utf8_lossy(&buf)
+                    );
+                }
+                let _ = file
+                    .close()
+                    .inspect_err(|e| warn!("error closing file: {e:?}"));
+            }
+        })
+        .await;
     }
 
     fn close_stderr_files(&mut self) {
@@ -383,9 +398,10 @@ impl SourceStream for ProcessStream {
         self.reap_pipeline_children().await;
 
         if check_command_error {
-            self.check_stderr_files();
+            self.check_stderr_files().await;
+        } else {
+            self.close_stderr_files();
         }
-        self.close_stderr_files();
 
         result
     }

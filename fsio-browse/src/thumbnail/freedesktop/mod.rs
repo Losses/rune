@@ -346,10 +346,19 @@ fn shrink(thumbnail: Thumbnail, size: ThumbnailSize) -> Thumbnail {
     if thumbnail.width <= edge && thumbnail.height <= edge {
         return thumbnail;
     }
-    let Some(image) =
-        image::RgbaImage::from_raw(thumbnail.width, thumbnail.height, thumbnail.rgba.clone())
-    else {
+    let expected = (thumbnail.width as usize)
+        .checked_mul(thumbnail.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if expected != Some(thumbnail.rgba.len()) {
         return thumbnail;
+    }
+    let Some(image) = image::RgbaImage::from_raw(thumbnail.width, thumbnail.height, thumbnail.rgba)
+    else {
+        return Thumbnail {
+            width: thumbnail.width,
+            height: thumbnail.height,
+            rgba: Vec::new(),
+        };
     };
     fit(image::DynamicImage::ImageRgba8(image), size)
 }

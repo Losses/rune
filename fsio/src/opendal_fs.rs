@@ -242,7 +242,8 @@ impl OpenDalFsIo {
     async fn directory_exists_async(&self, key: &str) -> Result<bool, FileIoError> {
         let prefix = directory_key(key);
         self.operator
-            .list(&prefix)
+            .list_with(&prefix)
+            .limit(1)
             .await
             .map(|entries| !entries.is_empty())
             .map_err(|error| map_open_error(&error, "list"))
@@ -551,6 +552,10 @@ impl Write for RemoteFile {
 impl FileStream for RemoteFile {
     fn sync_all(&mut self) -> Result<(), FileIoError> {
         Err(FileIoError::NotSupported("sync remote file".into()))
+    }
+
+    fn len(&self) -> Option<u64> {
+        Some(self.length)
     }
 }
 

@@ -161,8 +161,13 @@ impl FileIo for NoOpFsIo {
     }
 
     fn canonicalize(&self, path: &Path) -> Result<FsNode, FileIoError> {
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
         Ok(FsNode {
-            filename: path.file_name().unwrap().to_str().unwrap().to_string(),
+            filename,
             raw_path: path.to_str().unwrap_or_default().to_string(),
             path: path.to_path_buf(),
             is_dir: false,
@@ -172,13 +177,13 @@ impl FileIo for NoOpFsIo {
     }
 
     fn canonicalize_str(&self, path: &str) -> Result<FsNode, FileIoError> {
+        let filename = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
         Ok(FsNode {
-            filename: Path::new(path)
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string(),
+            filename,
             raw_path: path.to_string(),
             path: PathBuf::from(path),
             is_dir: false,

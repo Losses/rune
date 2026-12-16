@@ -452,12 +452,13 @@ fn native_sqlite_path(
     Ok(native_path)
 }
 
+#[derive(Clone)]
 pub(crate) struct AndroidFsIo {
     db: Arc<Mutex<Connection>>,
     root_uri: String,
     // Keep the granting SAF handle open for the connection's lifetime so the
     // provider cannot reclaim the cache file while SQLite uses its native path.
-    _db_file: fs::File,
+    _db_file: Arc<fs::File>,
 }
 
 impl AndroidFsIo {
@@ -527,11 +528,11 @@ impl AndroidFsIo {
         let instance = Self {
             db: Arc::new(Mutex::new(db)),
             root_uri: root_uri.to_string(),
-            _db_file: std_file,
+            _db_file: Arc::new(std_file),
         };
 
         let cache_empty = {
-            let conn = instance.db.lock().unwrap();
+            let conn = instance.lock_db()?;
             conn.query_row("SELECT COUNT(*) FROM fs_cache", [], |r| r.get::<_, i64>(0))
                 .map(|count| count == 0)
                 .unwrap_or(true)
@@ -545,65 +546,95 @@ impl AndroidFsIo {
         Ok(instance)
     }
 
-    pub fn refresh_cache(&self) -> Result<(), FileIoError> {
-        let root_file = root_document(&self.root_uri)?;
-        let db = self.db.clone();
+    fn lock_db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, FileIoError> {
+        self.db
+            .lock()
+            .map_err(|e| FileIoError::Database(format!("database mutex poisoned: {e}")))
+    }
 
-        let mut conn = db.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| FileIoError::Database(e.to_string()))?;
-        tx.execute("DELETE FROM fs_cache", [])
-            .map_err(|e| FileIoError::Database(e.to_string()))?;
+    fn path_str(path: &Path) -> Result<&str, FileIoError> {
+        path.to_str().ok_or(FileIoError::InvalidPath)
+    }
+
+    pub fn refresh_cache(&self) -> Result<(), FileIoError> {
+        struct CachedEntry {
+            path: String,
+            url: String,
+            parent: String,
+            filename: String,
+            is_dir: bool,
+            size: i64,
+        }
 
         fn walk(
             file: SafDocument,
             current_path: &Path,
-            tx: &rusqlite::Transaction,
+            entries: &mut Vec<CachedEntry>,
         ) -> Result<(), FileIoError> {
+            let parent = AndroidFsIo::path_str(current_path)?;
             let files = query_documents(&file.url, SafQuery::Children)?;
             for f in files {
                 let new_path = current_path.join(&f.filename);
-                tx.execute(
-                    "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        new_path.to_str().unwrap(),
-                        f.url,
-                        current_path.to_str().unwrap(),
-                        f.filename,
-                        f.is_dir,
-                        f.size as i64,
-                    ],
-                )
-                .map_err(|e| FileIoError::Database(e.to_string()))?;
+                let path_str = AndroidFsIo::path_str(&new_path)?.to_string();
+                entries.push(CachedEntry {
+                    path: path_str,
+                    url: f.url.clone(),
+                    parent: parent.to_string(),
+                    filename: f.filename.clone(),
+                    is_dir: f.is_dir,
+                    size: f.size as i64,
+                });
 
                 if f.is_dir {
-                    walk(f, &new_path, tx)?;
+                    walk(f, &new_path, entries)?;
                 }
             }
             Ok(())
         }
 
-        match walk(root_file, Path::new(""), &tx) {
-            Ok(_) => tx
-                .commit()
-                .map_err(|e| FileIoError::Database(e.to_string())),
-            Err(e) => {
-                tx.rollback()
-                    .map_err(|e| FileIoError::Database(e.to_string()))?;
-                Err(check_root_after_listing_error(&self.root_uri, e))
+        let root_file = root_document(&self.root_uri)?;
+        let mut entries = Vec::new();
+        if let Err(e) = walk(root_file, Path::new(""), &mut entries) {
+            return Err(check_root_after_listing_error(&self.root_uri, e));
+        }
+
+        let mut conn = self.lock_db()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+        tx.execute("DELETE FROM fs_cache", [])
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| FileIoError::Database(e.to_string()))?;
+            for entry in &entries {
+                stmt.execute(params![
+                    entry.path,
+                    entry.url,
+                    entry.parent,
+                    entry.filename,
+                    entry.is_dir,
+                    entry.size,
+                ])
+                .map_err(|e| FileIoError::Database(e.to_string()))?;
             }
         }
+        tx.commit()
+            .map_err(|e| FileIoError::Database(e.to_string()))
     }
 
     fn get_uri(&self, path: &Path) -> Result<String, FileIoError> {
+        let path_str = Self::path_str(path)?;
         let cached = {
-            let conn = self.db.lock().unwrap();
+            let conn = self.lock_db()?;
             let mut stmt = conn
                 .prepare("SELECT content_url FROM fs_cache WHERE path = ?1")
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             let mut rows = stmt
-                .query(params![path.to_str().unwrap()])
+                .query(params![path_str])
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
 
             match rows
@@ -631,13 +662,15 @@ impl AndroidFsIo {
         let file = resolver.resolve(path, false)?;
 
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
-        let conn = self.db.lock().unwrap();
+        let path_str = Self::path_str(path)?;
+        let parent_str = Self::path_str(parent)?;
+        let conn = self.lock_db()?;
         conn.execute(
             "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
-                path.to_str().unwrap(),
+                path_str,
                 file.url,
-                parent.to_str().unwrap(),
+                parent_str,
                 file.filename,
                 file.is_dir,
                 file.size as i64,
@@ -649,23 +682,44 @@ impl AndroidFsIo {
     }
 
     fn evict_cache(&self, path: &Path, stale_uri: &str) -> Result<(), FileIoError> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.lock_db()?;
         conn.execute(
             "DELETE FROM fs_cache WHERE path = ?1 AND content_url = ?2",
-            params![path.to_str().ok_or(FileIoError::InvalidPath)?, stale_uri],
+            params![Self::path_str(path)?, stale_uri],
         )
         .map_err(|e| FileIoError::Database(e.to_string()))?;
         Ok(())
     }
 
-    /// Read cached metadata for `path`; the read-through `get_uri` guarantees
-    /// the row exists (resolving live and caching it on miss).
+    /// Read cached metadata for `path`; resolves live and caches on miss.
     fn get_cached_meta(&self, path: &Path) -> Result<(String, bool, u64), FileIoError> {
-        self.get_uri(path)?;
-        let conn = self.db.lock().unwrap();
+        let path_str = Self::path_str(path)?;
+        let cached = {
+            let conn = self.lock_db()?;
+            match conn.query_row(
+                "SELECT filename, is_dir, size FROM fs_cache WHERE path = ?1",
+                params![path_str],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, i64>(2)? as u64,
+                    ))
+                },
+            ) {
+                Ok(meta) => Some(meta),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(FileIoError::Database(e.to_string())),
+            }
+        };
+        if let Some(meta) = cached {
+            return Ok(meta);
+        }
+        self.resolve_uri(path)?;
+        let conn = self.lock_db()?;
         conn.query_row(
             "SELECT filename, is_dir, size FROM fs_cache WHERE path = ?1",
-            params![path.to_str().unwrap()],
+            params![path_str],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -718,14 +772,16 @@ impl AndroidFsIo {
 
         let parent_uri = self.get_uri(parent)?;
         let new_file = create_document(&parent_uri, OCTET_STREAM_MIME_TYPE, name, false)?;
+        let path_str = Self::path_str(path)?;
+        let parent_str = Self::path_str(parent)?;
 
-        let conn = self.db.lock().unwrap();
+        let conn = self.lock_db()?;
         conn.execute(
             "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
-                path.to_str().unwrap(),
+                path_str,
                 new_file.url,
-                parent.to_str().unwrap(),
+                parent_str,
                 new_file.filename,
                 new_file.is_dir,
                 new_file.size as i64,
@@ -740,14 +796,16 @@ impl AndroidFsIo {
         let parent_uri = self.get_uri(parent)?;
         let new_file = create_document(&parent_uri, DIRECTORY_MIME_TYPE, name, true)?;
         let new_path = parent.join(name);
+        let new_path_str = Self::path_str(&new_path)?;
+        let parent_str = Self::path_str(parent)?;
 
-        let conn = self.db.lock().unwrap();
+        let conn = self.lock_db()?;
         conn.execute(
             "INSERT OR REPLACE INTO fs_cache (path, content_url, parent, filename, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
-                new_path.to_str().unwrap(),
+                new_path_str,
                 new_file.url,
-                parent.to_str().unwrap(),
+                parent_str,
                 new_file.filename,
                 new_file.is_dir,
                 new_file.size as i64,
@@ -756,6 +814,131 @@ impl AndroidFsIo {
         .map_err(|e| FileIoError::Database(e.to_string()))?;
 
         Ok(new_path)
+    }
+
+    fn write_sync(&self, path: &Path, contents: &[u8]) -> Result<(), FileIoError> {
+        use std::io::Write;
+        let mut file = self.open_sync(path, OpenMode::WriteTruncate)?;
+        file.write_all(contents)?;
+        Ok(())
+    }
+
+    fn read_dir_sync(&self, path: &Path) -> Result<Vec<FsNode>, FileIoError> {
+        let path_str = Self::path_str(path)?;
+        let conn = self.lock_db()?;
+        let mut stmt = conn
+            .prepare("SELECT path, filename, is_dir, size FROM fs_cache WHERE parent = ?1")
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![path_str], |row| {
+                let path_str: String = row.get(0)?;
+                let is_dir: bool = row.get(2)?;
+                Ok(FsNode {
+                    filename: row.get(1)?,
+                    raw_path: path_str.clone(),
+                    path: PathBuf::from(path_str),
+                    is_dir,
+                    is_file: !is_dir,
+                    size: row.get::<_, i64>(3)? as u64,
+                })
+            })
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+
+        let mut nodes = Vec::new();
+        for node in rows {
+            nodes.push(node.map_err(|e| FileIoError::Database(e.to_string()))?);
+        }
+        Ok(nodes)
+    }
+
+    fn remove_file_sync(&self, path: &Path) -> Result<(), FileIoError> {
+        let path_str = Self::path_str(path)?;
+        let uri = self.get_uri(path)?;
+        delete_document(&uri)?;
+
+        let conn = self.lock_db()?;
+        conn.execute("DELETE FROM fs_cache WHERE path = ?1", params![path_str])
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn rename_file_sync(&self, from: &Path, to: &Path) -> Result<(), FileIoError> {
+        if from.parent() != to.parent() || from == to {
+            return Err(FileIoError::InvalidPath);
+        }
+        let (_, is_dir, size) = self.get_cached_meta(from)?;
+        if is_dir || self.exists(to)? {
+            return Err(FileIoError::InvalidPath);
+        }
+        let from_uri = self.get_uri(from)?;
+        let name = to
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(FileIoError::InvalidPath)?;
+        let from_str = Self::path_str(from)?;
+        let to_str = Self::path_str(to)?;
+        let to_parent_str = to
+            .parent()
+            .and_then(|p| p.to_str())
+            .ok_or(FileIoError::InvalidPath)?;
+        let uri = with_saf(Operation::Item("rename document"), |env| {
+            let (resolver, uri) = resolver_and_uri(env, &from_uri)?;
+            let name = env.new_string(name)?;
+            let renamed = env.call_static_method(
+                DOCUMENTS_CONTRACT, "renameDocument",
+                "(Landroid/content/ContentResolver;Landroid/net/Uri;Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&resolver), JValue::Object(&uri), JValue::Object(&name)],
+            )?.l()?;
+            anyhow::ensure!(!renamed.is_null(), "document provider refused rename");
+            uri_string(env, &renamed, "toString")
+        })?;
+        let mut conn = self.lock_db()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+        tx.execute("DELETE FROM fs_cache WHERE path=?1", params![from_str])
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO fs_cache(path,content_url,parent,filename,is_dir,size) VALUES(?1,?2,?3,?4,0,?5)",
+            params![to_str, uri, to_parent_str, name, size as i64],
+        )
+        .map_err(|e| FileIoError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| FileIoError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn remove_dir_all_sync(&self, path: &Path) -> Result<(), FileIoError> {
+        let path_str = Self::path_str(path)?;
+        let uri = self.get_uri(path)?;
+        delete_document(&uri)?;
+
+        let conn = self.lock_db()?;
+        conn.execute(
+            "DELETE FROM fs_cache WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            params![path_str, format!("{path_str}/"), format!("{path_str}0")],
+        )
+        .map_err(|e| FileIoError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn ensure_file_sync(&self, path: &Path) -> Result<FsNode, FileIoError> {
+        if !self.exists(path)? {
+            if let Some(parent) = path.parent() {
+                if !self.exists(parent)? {
+                    self.create_dir_all(parent)?;
+                }
+            }
+            self.write_sync(path, &[])?;
+        }
+        self.canonicalize(path)
+    }
+
+    fn ensure_directory_sync(&self, path: &Path) -> Result<FsNode, FileIoError> {
+        if !self.exists(path)? {
+            self.create_dir_all(path)?;
+        }
+        self.canonicalize(path)
     }
 }
 
@@ -790,12 +973,17 @@ impl FileIo for AndroidFsIo {
         path: &Path,
         open_mode: OpenMode,
     ) -> Result<Box<dyn FileStream>, FileIoError> {
-        self.open(path, open_mode)
+        let this = self.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || this.open(&path, open_mode))
+            .await
+            .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
-        let mut file = self.open(path, OpenMode::Read)?;
-        let mut buffer = Vec::new();
+        let mut file = self.open_sync(path, OpenMode::Read)?;
+        let capacity = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let mut buffer = Vec::with_capacity(capacity);
         file.read_to_end(&mut buffer)?;
         Ok(buffer)
     }
@@ -806,10 +994,12 @@ impl FileIo for AndroidFsIo {
     }
 
     async fn write(&self, path: &Path, contents: &[u8]) -> Result<(), FileIoError> {
-        use std::io::Write;
-        let mut file = self.open_async(path, OpenMode::Write).await?;
-        file.write_all(contents)?;
-        Ok(())
+        let this = self.clone();
+        let path = path.to_path_buf();
+        let contents = contents.to_vec();
+        tokio::task::spawn_blocking(move || this.write_sync(&path, &contents))
+            .await
+            .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     async fn write_string(&self, path: &Path, contents: &str) -> Result<(), FileIoError> {
@@ -817,7 +1007,12 @@ impl FileIo for AndroidFsIo {
     }
 
     async fn create_dir(&self, parent: &Path, name: &str) -> Result<PathBuf, FileIoError> {
-        self.create_dir_sync(parent, name)
+        let this = self.clone();
+        let parent = parent.to_path_buf();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || this.create_dir_sync(&parent, &name))
+            .await
+            .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     fn create_dir_all(&self, path: &Path) -> Result<(), FileIoError> {
@@ -830,106 +1025,46 @@ impl FileIo for AndroidFsIo {
             self.create_dir_all(parent)?;
         }
 
-        let name = path.file_name().unwrap().to_str().unwrap();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(FileIoError::InvalidPath)?;
         self.create_dir_sync(parent, name)?;
 
         Ok(())
     }
 
     async fn read_dir(&self, path: &Path) -> Result<Vec<FsNode>, FileIoError> {
-        let conn = self.db.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT path, filename, is_dir, size FROM fs_cache WHERE parent = ?1")
-            .map_err(|e| FileIoError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![path.to_str().unwrap()], |row| {
-                let path_str: String = row.get(0)?;
-                let is_dir: bool = row.get(2)?;
-                Ok(FsNode {
-                    filename: row.get(1)?,
-                    raw_path: path_str.clone(),
-                    path: PathBuf::from(path_str),
-                    is_dir,
-                    is_file: !is_dir,
-                    size: row.get::<_, i64>(3)? as u64,
-                })
-            })
-            .map_err(|e| FileIoError::Database(e.to_string()))?;
-
-        let mut nodes = Vec::new();
-        for node in rows {
-            nodes.push(node.map_err(|e| FileIoError::Database(e.to_string()))?);
-        }
-        Ok(nodes)
+        let this = self.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || this.read_dir_sync(&path))
+            .await
+            .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     async fn remove_file(&self, path: &Path) -> Result<(), FileIoError> {
-        let uri = self.get_uri(path)?;
-        delete_document(&uri)?;
-
-        let conn = self.db.lock().unwrap();
-        conn.execute(
-            "DELETE FROM fs_cache WHERE path = ?1",
-            params![path.to_str().unwrap()],
-        )
-        .map_err(|e| FileIoError::Database(e.to_string()))?;
-        Ok(())
+        let this = self.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || this.remove_file_sync(&path))
+            .await
+            .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), FileIoError> {
-        if from.parent() != to.parent() || from == to {
-            return Err(FileIoError::InvalidPath);
-        }
-        let (_, is_dir, size) = self.get_cached_meta(from)?;
-        if is_dir || self.exists(to)? {
-            return Err(FileIoError::InvalidPath);
-        }
-        let from_uri = self.get_uri(from)?;
-        let name = to
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or(FileIoError::InvalidPath)?;
-        let uri = with_saf(Operation::Item("rename document"), |env| {
-            let (resolver, uri) = resolver_and_uri(env, &from_uri)?;
-            let name = env.new_string(name)?;
-            let renamed = env.call_static_method(
-                DOCUMENTS_CONTRACT, "renameDocument",
-                "(Landroid/content/ContentResolver;Landroid/net/Uri;Ljava/lang/String;)Landroid/net/Uri;",
-                &[JValue::Object(&resolver), JValue::Object(&uri), JValue::Object(&name)],
-            )?.l()?;
-            anyhow::ensure!(!renamed.is_null(), "document provider refused rename");
-            uri_string(env, &renamed, "toString")
-        })?;
-        let mut conn = self.db.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| FileIoError::Database(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM fs_cache WHERE path=?1",
-            params![from.to_str().ok_or(FileIoError::InvalidPath)?],
-        )
-        .map_err(|e| FileIoError::Database(e.to_string()))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO fs_cache(path,content_url,parent,filename,is_dir,size) VALUES(?1,?2,?3,?4,0,?5)",
-            params![to.to_str().ok_or(FileIoError::InvalidPath)?, uri, to.parent().and_then(|p| p.to_str()).ok_or(FileIoError::InvalidPath)?, name, size as i64],
-        ).map_err(|e| FileIoError::Database(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| FileIoError::Database(e.to_string()))?;
-        Ok(())
+        let this = self.clone();
+        let from = from.to_path_buf();
+        let to = to.to_path_buf();
+        tokio::task::spawn_blocking(move || this.rename_file_sync(&from, &to))
+            .await
+            .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     async fn remove_dir_all(&self, path: &Path) -> Result<(), FileIoError> {
-        let uri = self.get_uri(path)?;
-        delete_document(&uri)?;
-
-        let conn = self.db.lock().unwrap();
-        let path_str = path.to_str().unwrap();
-        conn.execute(
-            "DELETE FROM fs_cache WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
-            params![path_str, format!("{path_str}/"), format!("{path_str}0")],
-        )
-        .map_err(|e| FileIoError::Database(e.to_string()))?;
-        Ok(())
+        let this = self.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || this.remove_dir_all_sync(&path))
+            .await
+            .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     fn walk_dir(
@@ -938,8 +1073,8 @@ impl FileIo for AndroidFsIo {
         _follow_links: bool,
         cancel: Option<&CancellationToken>,
     ) -> Result<DirWalk, FileIoError> {
-        let path_str = path.to_str().unwrap();
-        let conn = self.db.lock().unwrap();
+        let path_str = Self::path_str(path)?;
+        let conn = self.lock_db()?;
 
         let mut nodes = Vec::new();
         let mut collect = |row: &rusqlite::Row| -> rusqlite::Result<FsNode> {
@@ -1008,8 +1143,14 @@ impl FileIo for AndroidFsIo {
     }
 
     async fn is_file(&self, path: &Path) -> Result<bool, FileIoError> {
-        let (_, is_dir, _) = self.get_cached_meta(path)?;
-        Ok(!is_dir)
+        let this = self.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let (_, is_dir, _) = this.get_cached_meta(&path)?;
+            Ok(!is_dir)
+        })
+        .await
+        .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     fn is_file_sync(&self, path: &Path) -> Result<bool, FileIoError> {
@@ -1021,8 +1162,14 @@ impl FileIo for AndroidFsIo {
     }
 
     async fn is_dir(&self, path: &Path) -> Result<bool, FileIoError> {
-        let (_, is_dir, _) = self.get_cached_meta(path)?;
-        Ok(is_dir)
+        let this = self.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let (_, is_dir, _) = this.get_cached_meta(&path)?;
+            Ok(is_dir)
+        })
+        .await
+        .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, FileIoError> {
@@ -1087,26 +1234,31 @@ impl FileIo for AndroidFsIo {
     }
 
     async fn ensure_file(&self, path: &Path) -> Result<FsNode, FileIoError> {
-        if !self.exists(path)? {
-            if let Some(parent) = path.parent() {
-                self.ensure_directory(parent).await?;
-            }
-            self.write(path, &[]).await?;
-        }
-        self.canonicalize(path)
+        let this = self.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || this.ensure_file_sync(&path))
+            .await
+            .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     async fn ensure_sqlite_path(&self, path: &Path) -> Result<PathBuf, FileIoError> {
-        // Android can serve a read-only descriptor from a mount hidden from
-        // the app. Request the provider's writable view without truncating it.
-        let document = self.open_sync(path, OpenMode::ReadWrite)?;
-        native_sqlite_path(&self.root_uri, &document, path)
+        let this = self.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            // Android can serve a read-only descriptor from a mount hidden from
+            // the app. Request the provider's writable view without truncating it.
+            let document = this.open_sync(&path, OpenMode::ReadWrite)?;
+            native_sqlite_path(&this.root_uri, &document, &path)
+        })
+        .await
+        .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 
     async fn ensure_directory(&self, path: &Path) -> Result<FsNode, FileIoError> {
-        if !self.exists(path)? {
-            self.create_dir_all(path)?;
-        }
-        self.canonicalize(path)
+        let this = self.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || this.ensure_directory_sync(&path))
+            .await
+            .map_err(|e| FileIoError::Io(std::io::Error::other(e)))?
     }
 }

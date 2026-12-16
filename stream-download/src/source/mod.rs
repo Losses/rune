@@ -111,6 +111,7 @@ impl DecodeError for Infallible {
 }
 
 const MAX_CONSECUTIVE_RECONNECT_TIMEOUTS: u32 = 3;
+const MAX_CONSECUTIVE_CHUNK_ERRORS: u32 = 3;
 
 #[derive(PartialEq, Eq)]
 enum DownloadAction {
@@ -140,6 +141,7 @@ pub(crate) struct Source<S: SourceStream, W: StorageWriter> {
     finished: bool,
     interrupted: Interrupted,
     consecutive_reconnect_timeouts: u32,
+    consecutive_chunk_errors: u32,
 }
 
 impl<S, W> Source<S, W>
@@ -178,6 +180,7 @@ where
             finished: false,
             interrupted: Interrupted::default(),
             consecutive_reconnect_timeouts: 0,
+            consecutive_chunk_errors: 0,
         }
     }
 
@@ -442,13 +445,17 @@ where
                 if bytes.is_some() {
                     self.consecutive_reconnect_timeouts = 0;
                 }
+                self.consecutive_chunk_errors = 0;
                 bytes
             }
             Err(e) => {
                 error!("Error fetching chunk from stream: {e:?}");
                 // The chunk is lost: only the gaps of a known length can tell.
                 self.interrupted.set();
-                if !stream.supports_seek() {
+                self.consecutive_chunk_errors += 1;
+                if !stream.supports_seek()
+                    || self.consecutive_chunk_errors >= MAX_CONSECUTIVE_CHUNK_ERRORS
+                {
                     // Without seeking, the chunk cannot be fetched again, and the end of the
                     // stream would otherwise look like a normal finish.
                     return Err(io::Error::other(format!(
@@ -605,7 +612,7 @@ where
         download_start: Instant,
         chunk_size: usize,
     ) -> io::Result<()> {
-        if self.on_progress.is_none() {
+        if self.on_progress.is_none() || new_position == 0 {
             return Ok(());
         }
         let pos = self.writer.stream_position()?;
@@ -616,7 +623,7 @@ where
                 current_chunk: self
                     .downloaded
                     .get(new_position - 1)
-                    .expect("position already downloaded"),
+                    .unwrap_or_default(),
                 elapsed: download_start.elapsed(),
                 phase: StreamPhase::Downloading { chunk_size },
             },
@@ -669,3 +676,81 @@ impl<S: SourceStream, W: StorageWriter> Drop for Source<S, W> {
 
 #[cfg(test)]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::io::Cursor;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use bytes::Bytes;
+    use futures_util::Stream;
+
+    use super::*;
+
+    struct TestStream;
+
+    impl Stream for TestStream {
+        type Item = io::Result<Bytes>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(None)
+        }
+    }
+
+    impl SourceStream for TestStream {
+        type Params = ();
+        type StreamCreationError = Infallible;
+
+        async fn create(_params: Self::Params) -> Result<Self, Self::StreamCreationError> {
+            Ok(Self)
+        }
+
+        fn content_length(&self) -> Option<u64> {
+            None
+        }
+
+        async fn seek_range(&mut self, _start: u64, _end: Option<u64>) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn reconnect(&mut self, _current_position: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn supports_seek(&self) -> bool {
+            false
+        }
+
+        async fn on_finish(
+            &mut self,
+            result: io::Result<()>,
+            _outcome: StreamOutcome,
+        ) -> io::Result<()> {
+            result
+        }
+    }
+
+    #[test]
+    fn report_downloading_progress_at_zero_does_not_panic() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = called.clone();
+        let settings = Settings::default().on_progress(move |_, _, _| {
+            called_clone.store(true, Ordering::Relaxed);
+        });
+        let mut source = Source::new(
+            Cursor::new(Vec::<u8>::new()),
+            None,
+            settings,
+            CancellationToken::new(),
+        );
+        source
+            .report_downloading_progress(&TestStream, 0, Instant::now(), 0)
+            .expect("zero position progress should not fail");
+        assert!(!called.load(Ordering::Relaxed));
+    }
+}

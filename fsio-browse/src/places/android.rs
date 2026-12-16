@@ -44,29 +44,31 @@ fn granted_trees() -> Result<Vec<String>> {
         let count = env.call_method(&grants, "size", "()I", &[])?.i()?;
         let mut uris = Vec::new();
         for index in 0..count {
-            let grant = env
-                .call_method(
-                    &grants,
-                    "get",
-                    "(I)Ljava/lang/Object;",
-                    &[JValue::Int(index)],
-                )?
-                .l()?;
-            let readable = env
-                .call_method(&grant, "isReadPermission", "()Z", &[])?
-                .z()?;
-            let uri = env
-                .call_method(&grant, "getUri", "()Landroid/net/Uri;", &[])?
-                .l()?;
-            let text = env
-                .call_method(&uri, "toString", "()Ljava/lang/String;", &[])?
-                .l()?;
-            let text: String = env.get_string(&JString::from(text))?.into();
-            if readable {
+            if let Some(text) = env.with_local_frame(8, |env| -> Result<Option<String>> {
+                let grant = env
+                    .call_method(
+                        &grants,
+                        "get",
+                        "(I)Ljava/lang/Object;",
+                        &[JValue::Int(index)],
+                    )?
+                    .l()?;
+                let readable = env
+                    .call_method(&grant, "isReadPermission", "()Z", &[])?
+                    .z()?;
+                if !readable {
+                    return Ok(None);
+                }
+                let uri = env
+                    .call_method(&grant, "getUri", "()Landroid/net/Uri;", &[])?
+                    .l()?;
+                let text = env
+                    .call_method(&uri, "toString", "()Ljava/lang/String;", &[])?
+                    .l()?;
+                let text: String = env.get_string(&JString::from(text))?.into();
+                Ok(Some(text))
+            })? {
                 uris.push(text);
-            }
-            for local in [grant, uri] {
-                env.delete_local_ref(local)?;
             }
         }
         Ok(uris)

@@ -100,10 +100,12 @@ where
         let reader = BoundedStorageReader {
             inner: reader,
             shared_info: shared_info.clone(),
+            inner_position: None,
         };
         let writer = BoundedStorageWriter {
             inner: writer,
             shared_info,
+            inner_position: None,
         };
         Ok((reader, writer))
     }
@@ -173,6 +175,7 @@ where
     #[educe(Debug = false)]
     inner: T,
     shared_info: Arc<AssertUnwindSafe<Mutex<SharedInfo>>>,
+    inner_position: Option<u64>,
 }
 
 impl<T> Read for BoundedStorageReader<T>
@@ -228,9 +231,14 @@ where
             "bounded read"
         );
 
-        self.inner
-            .seek(SeekFrom::Start(start as u64))
-            .wrap_err("error seeking to mapped start")?;
+        if self.inner_position != Some(start as u64) {
+            self.inner_position = None;
+            self.inner
+                .seek(SeekFrom::Start(start as u64))
+                .wrap_err("error seeking to mapped start")?;
+        } else {
+            self.inner_position = None;
+        }
 
         if start < end {
             self.inner
@@ -252,6 +260,7 @@ where
                 .wrap_err("error reading second mapped segment")?;
         };
 
+        self.inner_position = Some(end as u64);
         let buf_len = buf.len();
         shared_info.read_position += buf_len;
 
@@ -307,6 +316,7 @@ where
     #[educe(Debug = false)]
     inner: T,
     shared_info: Arc<AssertUnwindSafe<Mutex<SharedInfo>>>,
+    inner_position: Option<u64>,
 }
 
 impl<T> Write for BoundedStorageWriter<T>
@@ -348,9 +358,14 @@ where
             "bounded write"
         );
 
-        self.inner
-            .seek(SeekFrom::Start(start as u64))
-            .wrap_err("error seeking to mapped write start")?;
+        if self.inner_position != Some(start as u64) {
+            self.inner_position = None;
+            self.inner
+                .seek(SeekFrom::Start(start as u64))
+                .wrap_err("error seeking to mapped write start")?;
+        } else {
+            self.inner_position = None;
+        }
         if start < end {
             self.inner
                 .write_all(buf)
@@ -367,6 +382,7 @@ where
                 .write_all(&buf[first_seg_len..])
                 .wrap_err("error writing second mapped segment")?;
         }
+        self.inner_position = Some(end as u64);
 
         let buf_len = buf.len();
         let write_start = shared_info.write_position;
@@ -394,5 +410,96 @@ where
         let new_position = handle_seek(position, shared_info.write_position)?;
         shared_info.write_position = new_position;
         Ok(new_position as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct CountingStorage {
+        data: Arc<Mutex<Vec<u8>>>,
+        read_seeks: Arc<AtomicUsize>,
+    }
+
+    struct CountingReader {
+        data: Arc<Mutex<Vec<u8>>>,
+        pos: usize,
+        seeks: Arc<AtomicUsize>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let data = self.data.lock();
+            let available = data.len().saturating_sub(self.pos).min(buf.len());
+            buf[..available].copy_from_slice(&data[self.pos..self.pos + available]);
+            self.pos += available;
+            Ok(available)
+        }
+    }
+
+    impl Seek for CountingReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.seeks.fetch_add(1, Ordering::Relaxed);
+            let next = match pos {
+                SeekFrom::Start(p) => p as usize,
+                SeekFrom::Current(p) => (self.pos as isize + p as isize) as usize,
+                SeekFrom::End(p) => (self.data.lock().len() as isize + p as isize) as usize,
+            };
+            self.pos = next;
+            Ok(next as u64)
+        }
+    }
+
+    impl StorageProvider for CountingStorage {
+        type Reader = CountingReader;
+        type Writer = Cursor<Vec<u8>>;
+
+        fn into_reader_writer(
+            self,
+            _content_length: Option<u64>,
+        ) -> io::Result<(Self::Reader, Self::Writer)> {
+            let len = self.data.lock().len();
+            Ok((
+                CountingReader {
+                    data: self.data,
+                    pos: 0,
+                    seeks: self.read_seeks,
+                },
+                Cursor::new(vec![0u8; len]),
+            ))
+        }
+    }
+
+    #[test]
+    fn bounded_reader_skips_redundant_seeks_on_sequential_reads() {
+        let read_seeks = Arc::new(AtomicUsize::new(0));
+        let provider = BoundedStorageProvider::new(
+            CountingStorage {
+                data: Arc::new(Mutex::new((0u8..64).collect())),
+                read_seeks: read_seeks.clone(),
+            },
+            NonZeroUsize::new(64).expect("non-zero buffer size"),
+        );
+        let (mut reader, _writer) = provider
+            .into_reader_writer(None)
+            .expect("create bounded reader/writer");
+        {
+            let mut info = reader.shared_info.lock();
+            info.record_write(0, 64);
+        }
+
+        let mut buf = [0u8; 16];
+        for chunk in 0..4u8 {
+            let n = reader.read(&mut buf).expect("read chunk");
+            assert_eq!(n, 16);
+            assert_eq!(buf[0], chunk * 16);
+        }
+        assert_eq!(read_seeks.load(Ordering::Relaxed), 1);
     }
 }

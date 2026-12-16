@@ -56,14 +56,28 @@ fn list_nodes(dir: &Path) -> Result<Vec<FsNode>, FileIoError> {
             log::warn!("Skipped {path:?}: its path is not valid Unicode");
             continue;
         };
-        let metadata = entry.metadata()?;
+        let file_type = entry.file_type()?;
+        let (is_dir, is_file, size) = if file_type.is_dir() {
+            (true, false, 0)
+        } else if file_type.is_symlink() {
+            let metadata = entry.metadata()?;
+            let dir = metadata.is_dir();
+            (
+                dir,
+                metadata.is_file(),
+                if dir { 0 } else { metadata.len() },
+            )
+        } else {
+            let metadata = entry.metadata()?;
+            (false, metadata.is_file(), metadata.len())
+        };
         nodes.push(FsNode {
             filename: filename.to_string(),
             raw_path: raw_path.to_string(),
             path,
-            is_dir: metadata.is_dir(),
-            is_file: metadata.is_file(),
-            size: metadata.len(),
+            is_dir,
+            is_file,
+            size,
         });
     }
     Ok(nodes)
@@ -453,5 +467,28 @@ mod tests {
             io.walk_dir(root.path(), false, Some(&cancelled)),
             Err(FileIoError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn list_nodes_reports_zero_size_for_directories_and_file_size_for_files() {
+        let root = tempfile::tempdir().unwrap();
+        let subdir = root.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let file = root.path().join("track.flac");
+        fs::write(&file, b"hello").unwrap();
+
+        let mut nodes = super::list_nodes(root.path()).unwrap();
+        nodes.sort_by(|a, b| a.filename.cmp(&b.filename));
+
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].filename, "subdir");
+        assert!(nodes[0].is_dir);
+        assert!(!nodes[0].is_file);
+        assert_eq!(nodes[0].size, 0);
+
+        assert_eq!(nodes[1].filename, "track.flac");
+        assert!(nodes[1].is_file);
+        assert!(!nodes[1].is_dir);
+        assert_eq!(nodes[1].size, 5);
     }
 }
