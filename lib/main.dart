@@ -73,6 +73,8 @@ import 'widgets/dismiss_keyboard_on_tap.dart';
 import 'widgets/router/discovery_frame.dart';
 import 'widgets/router/no_effect_page_route.dart';
 import 'widgets/title_bar/window_frame.dart';
+import 'widgets/title_bar/modal_route_observer.dart';
+import 'widgets/title_bar/modal_window_drag_layer.dart';
 import 'widgets/shortcuts/router_actions_manager.dart';
 import 'widgets/ax_reveal/widgets/reveal_effect_context.dart';
 import 'widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
@@ -670,6 +672,9 @@ class _RuneState extends State<Rune> {
   /// Hands the menus shown on the app's own navigator their routes.
   final _flyoutRoutes = FlyoutRouteObserver();
 
+  /// Tracks open dialogs so the window stays draggable above their barrier.
+  final _modalRoutes = ModalRouteObserver();
+
   // Resolve system locales separately since Flutter also calls the locale
   // callback for an explicit app locale.
   final _systemLocaleResolver = LocalizationsResolver(
@@ -690,6 +695,7 @@ class _RuneState extends State<Rune> {
   @override
   void dispose() {
     _systemLocaleResolver.dispose();
+    _modalRoutes.dispose();
     super.dispose();
   }
 
@@ -708,7 +714,7 @@ class _RuneState extends State<Rune> {
               ? '/cover_wall'
               : "/library",
           navigatorKey: rootNavigatorKey,
-          navigatorObservers: [_flyoutRoutes],
+          navigatorObservers: [_flyoutRoutes, _modalRoutes],
           onGenerateRoute: (settings) {
             final routeName = settings.name!;
 
@@ -763,7 +769,14 @@ class _RuneState extends State<Rune> {
                   shortcuts: shortcuts,
                   child: DismissKeyboardOnTap(
                     child: NavigationShortcutManager(
-                      RuneLifecycle(RevealEffectContext(child: child!)),
+                      RuneLifecycle(
+                        RevealEffectContext(
+                          child: ModalWindowDragLayer(
+                            hasOpenPopup: _modalRoutes.hasOpenPopup,
+                            child: child!,
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
