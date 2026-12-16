@@ -17,6 +17,7 @@ class SmallScreenTrackList extends StatefulWidget {
   final InternalMediaFile? Function(int) getItem;
   final QueryList queries;
   final PlaybackMode? mode;
+
   /// Lists the tracks again, after a scan started from the empty list.
   final VoidCallback reloadData;
 
@@ -64,54 +65,69 @@ class _SmallScreenTrackListState extends State<SmallScreenTrackList> {
     }
 
     final header = widget.header;
+    final basePadding = header == null
+        ? getScrollContainerPadding(context, leftPlus: 16, rightPlus: 16)
+        : getScrollContainerPadding(
+            context,
+            rightPlus: desktopScrollbarGutterFor(),
+          );
 
     return Scrollbar(
       controller: _scrollController,
       thumbVisibility: true,
-      child: ListView.builder(
+      child: CustomScrollView(
         controller: _scrollController,
-        prototypeItem: header == null
-            ? const _SmallScreenTrackListRowPrototype()
-            : null,
-        padding: header == null
-            ? getScrollContainerPadding(context, leftPlus: 16, rightPlus: 16)
-            : getScrollContainerPadding(
-                context,
-                rightPlus: desktopScrollbarGutterFor(),
+        slivers: [
+          if (header != null)
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(
+                basePadding.left,
+                basePadding.top,
+                basePadding.right,
+                widget.totalCount == 0 ? basePadding.bottom : 0,
               ),
-        itemCount: widget.totalCount + (header == null ? 0 : 1),
-        itemBuilder: (context, position) {
-          if (header != null && position == 0) return header;
-          final index = header == null ? position : position - 1;
-          final item = widget.getItem(index);
+              sliver: SliverToBoxAdapter(child: header),
+            ),
+          if (widget.totalCount > 0)
+            SliverPadding(
+              padding: header == null
+                  ? basePadding
+                  : EdgeInsets.fromLTRB(
+                      basePadding.left + 16,
+                      0,
+                      basePadding.right + 16,
+                      basePadding.bottom,
+                    ),
+              sliver: SliverPrototypeExtentList.builder(
+                prototypeItem: const _SmallScreenTrackListRowPrototype(),
+                itemCount: widget.totalCount,
+                itemBuilder: (context, index) {
+                  final item = widget.getItem(index);
 
-          // A track that has not loaded leaves its row blank.
-          if (item == null) return const SizedBox(height: 64);
+                  // A track that has not loaded leaves its row blank.
+                  if (item == null) return const SizedBox(height: 64);
 
-          final tile = ManagedTurntileScreenItem(
-            groupId: 0,
-            row: index,
-            column: 1,
-            child: AxPressure(
-              child: SmallScreenTrackListItem(
-                index: index,
-                item: item,
-                queries: widget.queries,
-                fallbackFileIds: const [],
-                coverArtPath: item.coverArtPath,
-                mode: widget.mode,
-                position: index,
-                reloadData: () {},
+                  return ManagedTurntileScreenItem(
+                    groupId: 0,
+                    row: index,
+                    column: 1,
+                    child: AxPressure(
+                      child: SmallScreenTrackListItem(
+                        index: index,
+                        item: item,
+                        queries: widget.queries,
+                        fallbackFileIds: const [],
+                        coverArtPath: item.coverArtPath,
+                        mode: widget.mode,
+                        position: index,
+                        reloadData: () {},
+                      ),
+                    ),
+                  );
+                },
               ),
             ),
-          );
-          return header == null
-              ? tile
-              : Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: tile,
-                );
-        },
+        ],
       ),
     );
   }

@@ -246,51 +246,48 @@ class _LyricLineState extends State<LyricLine>
             contextAttachKey: _contextAttachKey,
             contextController: _contextController,
             child: AnimatedBuilder(
-              animation: Listenable.merge([_blurAnimation, _opacityAnimation]),
+              animation: _blurAnimation,
               builder: (context, child) {
                 final blur = _blurAnimation.value;
-                final opacity = _opacityAnimation.value;
-
-                Widget result = child!;
                 if (blur != 0) {
-                  result = ImageFiltered(
+                  return ImageFiltered(
                     imageFilter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-                    child: result,
+                    child: child,
                   );
                 }
-                if (opacity != 1) {
-                  result = Opacity(opacity: opacity, child: result);
-                }
-                return result;
+                return child!;
               },
-              child: Container(
-                key: _contentKey,
-                padding: const EdgeInsets.symmetric(
-                  vertical: 10.0,
-                  horizontal: 16.0,
+              child: FadeTransition(
+                opacity: _opacityAnimation,
+                child: Container(
+                  key: _contentKey,
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 10.0,
+                    horizontal: 16.0,
+                  ),
+                  child: widget.isStatic
+                      ? Wrap(
+                          children: widget.sections.indexed.map((section) {
+                            return SimpleLyricSection(
+                              key: ValueKey(section.$1),
+                              section: section.$2,
+                              isPassed: widget.isPassed,
+                            );
+                          }).toList(),
+                        )
+                      : Wrap(
+                          children: widget.sections.indexed.map((section) {
+                            return LyricSection(
+                              key: ValueKey(section.$1),
+                              section: section.$2,
+                              interpolatedTime: widget.interpolatedTime,
+                              isActive: widget.isActive,
+                              isPassed: widget.isPassed,
+                              wholeLine: widget.sections.length == 1,
+                            );
+                          }).toList(),
+                        ),
                 ),
-                child: widget.isStatic
-                    ? Wrap(
-                        children: widget.sections.indexed.map((section) {
-                          return SimpleLyricSection(
-                            key: ValueKey(section.$1),
-                            section: section.$2,
-                            isPassed: widget.isPassed,
-                          );
-                        }).toList(),
-                      )
-                    : Wrap(
-                        children: widget.sections.indexed.map((section) {
-                          return LyricSection(
-                            key: ValueKey(section.$1),
-                            section: section.$2,
-                            interpolatedTime: widget.interpolatedTime,
-                            isActive: widget.isActive,
-                            isPassed: widget.isPassed,
-                            wholeLine: widget.sections.length == 1,
-                          );
-                        }).toList(),
-                      ),
               ),
             ),
           ),

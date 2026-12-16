@@ -27,6 +27,7 @@ class BandScreenTrackList extends StatelessWidget {
   final InternalMediaFile? Function(int) getItem;
   final QueryList queries;
   final PlaybackMode? mode;
+
   /// Lists the tracks again, after a scan started from the empty list.
   final VoidCallback reloadData;
 
@@ -84,27 +85,65 @@ class BandScreenTrackList extends StatelessWidget {
       );
     }
 
-    final listView = ListView.builder(
-      scrollDirection: scrollController == null
-          ? Axis.vertical
-          : Axis.horizontal,
-      controller: scrollController,
-      padding: getScrollContainerPadding(context),
-      itemCount: totalCount + (header == null ? 0 : 1),
-      itemBuilder: (context, position) {
-        if (header != null && position == 0) return header!;
-        final index = header == null ? position : position - 1;
-        final item = getItem(index);
+    final padding = getScrollContainerPadding(context);
+    final isHorizontal = scrollController != null;
 
-        // A track that has not loaded leaves its place blank.
-        if (item == null) return const SizedBox(width: 64, height: 64);
+    final listView = LayoutBuilder(
+      builder: (context, constraints) {
+        final itemExtent = isHorizontal
+            ? (constraints.maxHeight - padding.vertical).clamp(
+                0.0,
+                double.infinity,
+              )
+            : (constraints.maxWidth - padding.horizontal).clamp(
+                0.0,
+                double.infinity,
+              );
 
-        return BandViewTrackItem(
-          index: index,
-          item: item,
-          queries: queries,
-          mode: mode,
-          position: index,
+        return CustomScrollView(
+          scrollDirection: isHorizontal ? Axis.horizontal : Axis.vertical,
+          controller: scrollController,
+          slivers: [
+            if (header != null)
+              SliverPadding(
+                padding: EdgeInsets.only(
+                  left: padding.left,
+                  top: padding.top,
+                  right: isHorizontal && totalCount > 0 ? 0 : padding.right,
+                  bottom: !isHorizontal && totalCount > 0 ? 0 : padding.bottom,
+                ),
+                sliver: SliverToBoxAdapter(child: header),
+              ),
+            if (totalCount > 0)
+              SliverPadding(
+                padding: EdgeInsets.only(
+                  left: isHorizontal && header != null ? 0 : padding.left,
+                  top: !isHorizontal && header != null ? 0 : padding.top,
+                  right: padding.right,
+                  bottom: padding.bottom,
+                ),
+                sliver: SliverFixedExtentList.builder(
+                  itemExtent: itemExtent,
+                  itemCount: totalCount,
+                  itemBuilder: (context, index) {
+                    final item = getItem(index);
+
+                    // A track that has not loaded leaves its place blank.
+                    if (item == null) {
+                      return const SizedBox(width: 64, height: 64);
+                    }
+
+                    return BandViewTrackItem(
+                      index: index,
+                      item: item,
+                      queries: queries,
+                      mode: mode,
+                      position: index,
+                    );
+                  },
+                ),
+              ),
+          ],
         );
       },
     );

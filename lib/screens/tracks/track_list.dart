@@ -148,10 +148,12 @@ class TrackListViewState extends State<TrackListView> {
       // what arrived is asked for.
       SchedulerBinding.instance.ensureVisualUpdate();
 
-      Timer(
-        Duration(milliseconds: gridAnimationDelay),
-        () => widget.layoutManager.playAnimations(),
-      );
+      if (cursor == 0) {
+        Timer(
+          Duration(milliseconds: gridAnimationDelay),
+          () => widget.layoutManager.playAnimations(),
+        );
+      }
     } catch (error) {
       if (!mounted || generation != _generation) return;
 

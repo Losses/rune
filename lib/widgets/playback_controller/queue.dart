@@ -129,12 +129,13 @@ class _PlaylistQueueItemState extends State<PlaylistQueueItem> {
                     overflow: TextOverflow.ellipsis,
                     style: typography.body?.apply(color: color),
                   ),
-                  Opacity(
-                    opacity: widget.isCurrent ? 0.8 : 0.46,
-                    child: Text(
-                      widget.entry.entry.artist,
-                      overflow: TextOverflow.ellipsis,
-                      style: typography.caption?.apply(color: color),
+                  Text(
+                    widget.entry.entry.artist,
+                    overflow: TextOverflow.ellipsis,
+                    style: typography.caption?.copyWith(
+                      color: (color ?? typography.caption?.color)?.withValues(
+                        alpha: widget.isCurrent ? 0.8 : 0.46,
+                      ),
                     ),
                   ),
                   if (reason != null)
@@ -267,11 +268,7 @@ class _QueueState extends State<Queue> {
     });
   }
 
-  Widget _proxyDecorator(
-    Widget child,
-    int index,
-    Animation<double> animation,
-  ) {
+  Widget _proxyDecorator(Widget child, int index, Animation<double> animation) {
     final theme = FluentTheme.of(context);
     return AnimatedBuilder(
       animation: animation,

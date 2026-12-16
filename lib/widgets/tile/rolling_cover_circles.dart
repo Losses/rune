@@ -705,6 +705,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
   Timer? _restTimer;
   Timer? _retryTimer;
   bool? _reduceMotion;
+  bool? _tickerEnabled;
   int? _targetSize;
   int _loadGeneration = 0;
 
@@ -746,10 +747,12 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
     super.didChangeDependencies();
     _updateTargetSize();
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    if (reduceMotion != _reduceMotion) {
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    if (reduceMotion != _reduceMotion || tickerEnabled != _tickerEnabled) {
       _reduceMotion = reduceMotion;
+      _tickerEnabled = tickerEnabled;
       _stop();
-      if (!reduceMotion) _rest();
+      if (!reduceMotion && tickerEnabled) _rest();
     }
   }
 
@@ -763,7 +766,7 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
       _circles = _buildCircles();
       _targetSize = null;
       _updateTargetSize();
-      if (_reduceMotion == false) _rest();
+      if (_reduceMotion == false && _tickerEnabled == true) _rest();
     } else if (oldWidget.size != widget.size) {
       _updateTargetSize();
     }
@@ -791,13 +794,14 @@ class RollingCoverCirclesState extends State<RollingCoverCircles>
 
   void _rest() {
     _restTimer?.cancel();
+    if (_reduceMotion != false || _tickerEnabled != true) return;
     final spread = rollingRestMax - rollingRestMin;
     _restTimer = Timer(rollingRestMin + spread * _random.nextDouble(), _roll);
   }
 
   void _roll() {
     _restTimer = null;
-    if (!mounted || _reduceMotion != false) return;
+    if (!mounted || _reduceMotion != false || _tickerEnabled != true) return;
     final turn = _circles.pickTurn();
     // There is no turn to take: the tile rests once more.
     if (turn == null) {

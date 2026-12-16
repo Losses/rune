@@ -127,11 +127,14 @@ class _LargeScreenTrackListItemState extends State<LargeScreenTrackListItem> {
                 }
               }
             : null,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(3),
-          child: Row(
-            children: [
-              widget.isAlbumQuery && trackNumber != null
+        child: Row(
+          children: [
+            ClipRRect(
+              borderRadius: const BorderRadius.only(
+                topLeft: Radius.circular(3),
+                bottomLeft: Radius.circular(3),
+              ),
+              child: widget.isAlbumQuery && trackNumber != null
                   ? TrackNumberCoverArt(
                       diskNumber: diskNumber == 0 ? null : diskNumber,
                       trackNumber: trackNumber % 1000,
@@ -148,31 +151,28 @@ class _LargeScreenTrackListItemState extends State<LargeScreenTrackListItem> {
                         ),
                       ),
                     ),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        widget.item.title,
-                        overflow: TextOverflow.ellipsis,
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.all(8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(widget.item.title, overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 4),
+                    Text(
+                      widget.item.artist,
+                      style: typography.caption?.apply(
+                        color: typography.caption?.color?.withAlpha(117),
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        widget.item.artist,
-                        style: typography.caption?.apply(
-                          color: typography.caption?.color?.withAlpha(117),
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ],
-                  ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

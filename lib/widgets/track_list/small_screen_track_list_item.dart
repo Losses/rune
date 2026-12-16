@@ -45,23 +45,46 @@ class SmallScreenTrackListItem extends StatefulWidget {
       _SmallScreenTrackListItemState();
 }
 
-class _SmallScreenTrackListItemState extends State<SmallScreenTrackListItem> {
+class _SmallScreenTrackListItemState extends State<SmallScreenTrackListItem>
+    with SingleTickerProviderStateMixin {
   final _contextController = RouterAwareFlyoutController();
   final _contextAttachKey = GlobalKey();
 
   bool _isHovered = false;
   bool _isFocused = false;
+  late final AnimationController _highlightController = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 150),
+  );
+  bool _hasAnimated = false;
+
+  void _syncAnimation() {
+    final active = _isHovered || _isFocused;
+    if (active) {
+      if (!_hasAnimated) {
+        setState(() {
+          _hasAnimated = true;
+        });
+      }
+      _highlightController.forward();
+    } else if (_hasAnimated) {
+      _highlightController.reverse();
+    }
+  }
 
   void _handleFocusHighlight(bool value) {
-    setState(() {
-      _isFocused = value;
-    });
+    if (_isFocused == value) return;
+    _isFocused = value;
+    _syncAnimation();
+    if (_hasAnimated) {
+      setState(() {});
+    }
   }
 
   void _handleHoverHighlight(bool value) {
-    setState(() {
-      _isHovered = value;
-    });
+    if (_isHovered == value) return;
+    _isHovered = value;
+    _syncAnimation();
   }
 
   void onPressed() async {
@@ -83,14 +106,127 @@ class _SmallScreenTrackListItemState extends State<SmallScreenTrackListItem> {
 
   @override
   void dispose() {
-    super.dispose();
+    _highlightController.dispose();
     _contextController.dispose();
+    super.dispose();
+  }
+
+  Widget _buildRow(
+    BuildContext context,
+    FluentThemeData theme,
+    Typography typography,
+    double focusValue,
+    double hoverValue,
+  ) {
+    final baseColor = theme.typography.title!.color!;
+    final contentColor = focusValue == 0.0
+        ? baseColor
+        : Color.lerp(
+            baseColor,
+            theme.brightness == Brightness.dark
+                ? theme.accentColor.lighter
+                : theme.accentColor.darker,
+            focusValue,
+          )!;
+
+    final titleAlpha = hoverValue == 0.0
+        ? 204
+        : lerpDouble(204, 255, hoverValue)!.toInt();
+    final subtitleAlpha = hoverValue == 0.0
+        ? 94
+        : lerpDouble(94, 117, hoverValue)!.toInt();
+
+    final List<Shadow>? textShadows = focusValue == 0.0
+        ? null
+        : [
+            Shadow(
+              color: Color.lerp(
+                baseColor,
+                theme.brightness == Brightness.dark
+                    ? theme.accentColor.darker
+                    : theme.accentColor.lighter,
+                focusValue,
+              )!,
+              blurRadius: focusValue * 8,
+            ),
+          ];
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 1),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: focusValue == 0.0
+                ? null
+                : BoxDecoration(
+                    border: Border.all(
+                      color: theme.accentColor,
+                      width: focusValue * 2,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: theme.accentColor.withValues(
+                          alpha: 0.5 * focusValue,
+                        ),
+                        blurRadius: focusValue * 4,
+                        spreadRadius: focusValue * 2,
+                      ),
+                    ],
+                  ),
+            child: AxReveal0(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: CoverArt(
+                  path: widget.coverArtPath,
+                  size: 40,
+                  hint: (
+                    widget.item.album,
+                    widget.item.artist,
+                    'Total Time ${formatTime(widget.item.duration)}',
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    widget.item.title,
+                    style: typography.bodyLarge?.apply(
+                      color: contentColor.withAlpha(titleAlpha),
+                      shadows: textShadows,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    widget.item.artist,
+                    style: typography.caption?.apply(
+                      color: contentColor.withAlpha(subtitleAlpha),
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
     final typography = theme.typography;
+    _highlightController.duration = theme.fastAnimationDuration;
 
     return ContextMenuWrapper(
       contextAttachKey: _contextAttachKey,
@@ -121,119 +257,22 @@ class _SmallScreenTrackListItemState extends State<SmallScreenTrackListItem> {
           onShowFocusHighlight: _handleFocusHighlight,
           onShowHoverHighlight: _handleHoverHighlight,
           actions: {ActivateIntent: ActivateLinkAction(context, onPressed)},
-          child: TweenAnimationBuilder<double>(
-            duration: theme.fastAnimationDuration,
-            tween: Tween<double>(begin: 0, end: _isFocused ? 1 : 0),
-            builder: (context, focusValue, child) {
-              final contentColor = Color.lerp(
-                theme.typography.title!.color!,
-                theme.brightness == Brightness.dark
-                    ? theme.accentColor.lighter
-                    : theme.accentColor.darker,
-                focusValue,
-              )!;
-
-              final shadowColor = Color.lerp(
-                theme.typography.title!.color!,
-                theme.brightness == Brightness.dark
-                    ? theme.accentColor.darker
-                    : theme.accentColor.lighter,
-                focusValue,
-              )!;
-
-              return TweenAnimationBuilder<double>(
-                duration: theme.fastAnimationDuration,
-                tween: Tween<double>(
-                  begin: 0,
-                  end: _isHovered || _isFocused ? 1 : 0,
+          child: !_hasAnimated
+              ? _buildRow(context, theme, typography, 0.0, 0.0)
+              : AnimatedBuilder(
+                  animation: _highlightController,
+                  builder: (context, _) {
+                    final hoverValue = _highlightController.value;
+                    final focusValue = _isFocused ? hoverValue : 0.0;
+                    return _buildRow(
+                      context,
+                      theme,
+                      typography,
+                      focusValue,
+                      hoverValue,
+                    );
+                  },
                 ),
-                builder: (context, hoverValue, child) {
-                  final titleAlpha = lerpDouble(204, 255, hoverValue)!.toInt();
-                  final subtitleAlpha = lerpDouble(
-                    94,
-                    117,
-                    hoverValue,
-                  )!.toInt();
-
-                  final List<Shadow> textShadows = [
-                    Shadow(color: shadowColor, blurRadius: focusValue * 8),
-                  ];
-
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 1),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 40,
-                          height: 40,
-                          decoration: focusValue == 0.0
-                              ? null
-                              : BoxDecoration(
-                                  border: Border.all(
-                                    color: theme.accentColor,
-                                    width: focusValue * 2,
-                                  ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: theme.accentColor.withValues(
-                                        alpha: 0.5 * focusValue,
-                                      ),
-                                      blurRadius: focusValue * 4,
-                                      spreadRadius: focusValue * 2,
-                                    ),
-                                  ],
-                                ),
-                          child: AxReveal0(
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(4),
-                              child: CoverArt(
-                                path: widget.coverArtPath,
-                                size: 40,
-                                hint: (
-                                  widget.item.album,
-                                  widget.item.artist,
-                                  'Total Time ${formatTime(widget.item.duration)}',
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.all(8),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Text(
-                                  widget.item.title,
-                                  style: typography.bodyLarge?.apply(
-                                    color: contentColor.withAlpha(titleAlpha),
-                                    shadows: textShadows,
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                const SizedBox(height: 1),
-                                Text(
-                                  widget.item.artist,
-                                  style: typography.caption?.apply(
-                                    color: contentColor.withAlpha(
-                                      subtitleAlpha,
-                                    ),
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              );
-            },
-          ),
         ),
       ),
     );
