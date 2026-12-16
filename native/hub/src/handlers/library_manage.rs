@@ -153,9 +153,10 @@ impl Signal for ScanAudioLibraryRequest {
                 let _library = library;
                 let result: Result<usize> = async {
                     let refresh_start = Instant::now();
-                    _library
-                        .fsio
-                        .refresh_cache()
+                    let fsio = Arc::clone(&_library.fsio);
+                    tokio::task::spawn_blocking(move || fsio.refresh_cache())
+                        .await
+                        .context("Filesystem cache refresh task failed")?
                         .context("Could not refresh the library folder before scanning")?;
                     info!(
                         "Filesystem cache refreshed in {:?}",

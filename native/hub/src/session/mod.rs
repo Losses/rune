@@ -2021,6 +2021,7 @@ async fn name_late_track(
         Some(_) => return false,
         None => {
             item_state.last_item = None;
+            item_state.cached_fields = None;
             return true;
         }
     };
