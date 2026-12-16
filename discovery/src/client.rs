@@ -253,7 +253,8 @@ impl CertValidator {
             .map(|d| d.as_ref().to_string()) // Convert domains to Vec<String>
             .collect();
 
-        self.storage
+        let updated = self
+            .storage
             .update(|mut report| async move {
                 // Update operation on persistent storage
                 for domain in &domains {
@@ -270,9 +271,14 @@ impl CertValidator {
                     hosts.dedup(); // Remove duplicate entries
                 }
 
-                Ok::<_, CertValidatorError>((report, ())) // Return updated report and success result
+                let entries = report.entries.clone();
+                Ok::<_, CertValidatorError>((report, entries)) // Return updated report and entries snapshot
             })
             .await?;
+
+        if let Ok(mut cache) = self.cached_entries.write() {
+            *cache = updated;
+        }
 
         Ok(())
     }
@@ -296,13 +302,21 @@ impl CertValidator {
         fingerprint: &str,
         new_hosts: Vec<String>,
     ) -> Result<(), CertValidatorError> {
-        self.storage
+        let updated = self
+            .storage
             .update(|mut report| async move {
                 // Update operation on persistent storage
                 report.entries.insert(fingerprint.to_string(), new_hosts); // Insert new hosts list for the fingerprint, replacing any existing list
-                Ok((report, ())) // Return updated report and success result
+                let entries = report.entries.clone();
+                Ok::<_, CertValidatorError>((report, entries)) // Return updated report and entries snapshot
             })
-            .await
+            .await?;
+
+        if let Ok(mut cache) = self.cached_entries.write() {
+            *cache = updated;
+        }
+
+        Ok(())
     }
 
     /// Removes a certificate fingerprint and its associated trusted hosts from the system.
@@ -320,13 +334,21 @@ impl CertValidator {
     /// # Errors
     /// Returns `CertValidatorError::Persistence` if updating the persistent storage fails.
     pub async fn remove_fingerprint(&self, fingerprint: &str) -> Result<(), CertValidatorError> {
-        self.storage
+        let updated = self
+            .storage
             .update(|mut report| async move {
                 // Update operation on persistent storage
                 report.entries.remove(fingerprint); // Remove the entry for the given fingerprint
-                Ok((report, ())) // Return updated report and success result
+                let entries = report.entries.clone();
+                Ok::<_, CertValidatorError>((report, entries)) // Return updated report and entries snapshot
             })
-            .await
+            .await?;
+
+        if let Ok(mut cache) = self.cached_entries.write() {
+            *cache = updated;
+        }
+
+        Ok(())
     }
 
     /// Retrieves the list of trusted hostnames associated with a given certificate fingerprint.
@@ -340,13 +362,16 @@ impl CertValidator {
     /// # Returns
     /// `Vec<String>` - A vector of hostnames trusted for the given fingerprint, or an empty vector if the fingerprint is not found.
     pub async fn get_hosts_for_fingerprint(&self, fingerprint: &str) -> Vec<String> {
+        if let Ok(cache) = self.cached_entries.read() {
+            return cache.get(fingerprint).cloned().unwrap_or_default();
+        }
         self.storage
             .read()
-            .await // Acquire read lock on persistent storage
+            .await
             .entries
-            .get(fingerprint) // Get the host list for the fingerprint
-            .cloned() // Clone the list if found
-            .unwrap_or_default() // Return default empty Vec if fingerprint not found
+            .get(fingerprint)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Lists all certificate fingerprints that are currently trusted in the system.
@@ -357,10 +382,16 @@ impl CertValidator {
     /// # Returns
     /// `Vec<String>` - A vector of all trusted certificate fingerprints.
     pub async fn list_trusted_fingerprints(&self) -> Vec<String> {
-        self.storage.read().await.entries.keys().cloned().collect() // Read entries, get keys (fingerprints), clone and collect to Vec
+        if let Ok(cache) = self.cached_entries.read() {
+            return cache.keys().cloned().collect();
+        }
+        self.storage.read().await.entries.keys().cloned().collect()
     }
 
     pub async fn clone_trusted_entries(&self) -> HashMap<String, Vec<String>> {
+        if let Ok(cache) = self.cached_entries.read() {
+            return cache.clone();
+        }
         self.storage.read().await.entries.clone()
     }
 
@@ -377,18 +408,29 @@ impl CertValidator {
     /// `Vec<String>` - A vector of certificate fingerprints that trust the given hostname.
     pub async fn find_fingerprints_by_host(&self, host: &str) -> Vec<String> {
         let host = canonical_host(host);
+        if let Ok(cache) = self.cached_entries.read() {
+            return cache
+                .iter()
+                .filter(|(_, hosts)| {
+                    hosts
+                        .iter()
+                        .any(|candidate| trusted_host_matches(candidate, &host))
+                })
+                .map(|(fp, _)| fp.clone())
+                .collect();
+        }
         self.storage
             .read()
-            .await // Acquire read lock on persistent storage
+            .await
             .entries
-            .iter() // Iterate over fingerprint-to-hosts entries
+            .iter()
             .filter(|(_, hosts)| {
                 hosts
                     .iter()
                     .any(|candidate| trusted_host_matches(candidate, &host))
-            }) // Match a trusted host with or without its explicit port
-            .map(|(fp, _)| fp.clone()) // Map filtered entries to fingerprints (keys)
-            .collect() // Collect fingerprints to Vec<String>
+            })
+            .map(|(fp, _)| fp.clone())
+            .collect()
     }
 
     /// Verifies a server certificate against the stored trusted fingerprints for a given server name.

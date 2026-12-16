@@ -3,7 +3,6 @@ use super::sync_auth::SyncAuth;
 use super::sync_worker::{authenticated_client, send_authenticated_request, wait_for_revocation};
 use crate::backends::remote::{RemoteConnectError, token_error};
 use database::actions::file::catalog_track;
-use database::sync::model::RuneModel;
 use std::net::TcpListener;
 use std::sync::Mutex as StdMutex;
 use std::{
@@ -76,7 +75,6 @@ use crate::{
     },
 };
 use anyhow::Error;
-use http_request::sync as http_request_sync;
 use playback::player;
 use reqwest::StatusCode;
 use std::future;
@@ -781,6 +779,13 @@ impl ServerManager {
                     )
                     .await
                     .map_err(RemoteAudioError::unreachable)?;
+                    if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+                        lifetime.cancel();
+                        anyhow::bail!(RemoteAudioError::AccessRevoked);
+                    }
+                    if !response.status().is_success() {
+                        anyhow::bail!(RemoteAudioError::unreachable(format!("unexpected status {}", response.status())));
+                    }
                     let (base, client) = authenticated_client(
                         &node,
                         &own,
@@ -791,22 +796,8 @@ impl ServerManager {
                     )
                     .await?;
                     let base = super::sync::library_base(&base, library_id);
-                    let peer =
-                        http_request_sync::MetadataPeer::<RuneModel>::new(&base, client.clone());
-                    use sync::SyncPeer;
-                    anyhow::ensure!(
-                        peer.identity().await?.namespace == library_id,
-                        "peer library mismatch"
-                    );
                     let url = format!("{base}/sync/blobs/{}", blob.digest);
                     let access_url = format!("{url}?track_id={track_id}");
-                    if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
-                        lifetime.cancel();
-                        anyhow::bail!(RemoteAudioError::AccessRevoked);
-                    }
-                    if !response.status().is_success() {
-                        anyhow::bail!(RemoteAudioError::unreachable(format!("unexpected status {}", response.status())));
-                    }
                     let mut stream_handles = self.stream_handles.lock().await;
                     let cancellation = self.sync_cancel.lock().await.as_ref()
                         .ok_or_else(|| anyhow::anyhow!("node synchronization is closing"))?.child_token();

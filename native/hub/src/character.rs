@@ -166,6 +166,16 @@ impl CharacterStore {
         Ok((id, outputs))
     }
 
+    /// Whether any loaded character requires periodic ticking (visible, or has active/queued work).
+    pub(crate) fn needs_tick(&self) -> bool {
+        self.characters.values().any(|loaded| {
+            loaded.visible
+                || loaded.runtime.running_id().is_some()
+                || loaded.runtime.waiting_id().is_some()
+                || !loaded.runtime.queued_ids().is_empty()
+        })
+    }
+
     /// Drive every character's clock by `dt` seconds and collect the events and frames it produced.
     pub(crate) fn tick(&mut self, dt: f32) -> Vec<Output> {
         let mut outputs = Vec::new();
@@ -360,12 +370,25 @@ fn run(rx: mpsc::Receiver<HostCommand>) {
     let mut last = Instant::now();
     let interval = Duration::from_secs_f32(TICK);
     loop {
+        if !store.needs_tick() {
+            match rx.recv() {
+                Ok(command) => {
+                    apply(&mut store, command);
+                    last = Instant::now();
+                }
+                Err(_) => return,
+            }
+            continue;
+        }
         loop {
             match rx.try_recv() {
                 Ok(command) => apply(&mut store, command),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
+        }
+        if !store.needs_tick() {
+            continue;
         }
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f32();

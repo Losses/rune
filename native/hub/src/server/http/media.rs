@@ -2,12 +2,16 @@ use std::sync::Arc;
 
 use axum::{
     Json,
+    body::Body,
     extract::{Extension, Path as AxumPath},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use mimetype_detector::detect;
 use serde::Serialize;
+use tokio::io::AsyncReadExt;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
 
 use crate::{
     messages::{Album, Artist, MediaFile},
@@ -81,6 +85,8 @@ pub async fn get_media_metadata_handler(
 
 pub async fn get_cover_art_handler(
     Extension(AuthorizedLibrary(library)): Extension<AuthorizedLibrary>,
+    method: Method,
+    headers: HeaderMap,
     AxumPath(file_id): AxumPath<i64>,
 ) -> Result<Response, (StatusCode, String)> {
     let file_id_i32 = file_id
@@ -96,29 +102,59 @@ pub async fn get_cover_art_handler(
         .cloned()
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Cover art not found".to_string()))?;
 
-    let cover_data = match fs::read(&cover_path).await {
-        Ok(data) => data,
-        Err(e) => {
-            return Err((
+    // Read only a small prefix for MIME detection instead of buffering the full file.
+    let mut header_buf = [0u8; 512];
+    let bytes_read = {
+        let mut file = fs::File::open(&cover_path).await.map_err(|e| {
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to read cover art file: {e}"),
-            ));
-        }
+                format!("Failed to open cover art file: {e}"),
+            )
+        })?;
+        file.read(&mut header_buf).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to read cover art header: {e}"),
+            )
+        })?
     };
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        detect(&cover_data).to_string().parse().map_err(|e| {
+    let content_type = detect(&header_buf[..bytes_read])
+        .to_string()
+        .parse()
+        .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to parse mime resolving result: {e}"),
             )
-        })?,
-    );
-    headers.insert(
+        })?;
+
+    let service = ServeFile::new(&cover_path);
+    let mut builder = Request::builder().method(method).uri("/");
+    for name in [
+        header::RANGE,
+        header::IF_RANGE,
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+    ] {
+        for value in headers.get_all(&name) {
+            builder = builder.header(&name, value);
+        }
+    }
+    let request = builder
+        .body(Body::empty())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let mut response = service
+        .oneshot(request)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Cover art not found".to_string()))?
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, content_type);
+    response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private, max-age=3600"),
     );
-    Ok((headers, cover_data).into_response())
+    Ok(response)
 }
