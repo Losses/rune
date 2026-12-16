@@ -675,6 +675,33 @@ void main() {
     expect(platform.rects.last, isNot(const Rect.fromLTWH(500, 300, 340, 360)));
   });
 
+  testWidgets('N3f a cancel rect is ignored after a replay clamped to the same origin', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    platform.onStartDrag = () => Completer<bool>().future;
+    // The first timed out drag leaves the window on the edge of the work area.
+    await startNativeDrag(tester);
+    app().onDrag(const Offset(10000, 10000));
+    await release(tester, startTimeout);
+    await tester.pump();
+    app().onDragEnd();
+    final edge = platform.rects.last;
+    // The second replay clamps back to the same origin but still places.
+    final cancel = Completer<Rect?>();
+    platform.onCancelDrag = () => cancel.future;
+    await startNativeDrag(tester);
+    app().onDrag(const Offset(10000, 10000));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+    expect(platform.cancels, 2);
+    expect(platform.rects.last, edge);
+    cancel.complete(const Rect.fromLTWH(500, 300, 340, 360));
+    await tester.pump();
+    await frame(tester, 0, 0);
+    expect(platform.rects.last, isNot(const Rect.fromLTWH(500, 300, 340, 360)));
+  });
+
   testWidgets('N4 a place that arrives during a refused start_drag applies', (
     tester,
   ) async {

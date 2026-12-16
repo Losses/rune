@@ -141,6 +141,10 @@ class AssistantWindowProcess {
   StreamSubscription<AssistantDragEnd>? _dragEndedSub;
   _Drag _drag = _Drag.idle;
   int _dragGeneration = 0;
+
+  /// Counts every Dart write of the window position, even one that clamps back
+  /// to the same origin, so a stale runner rect can be told from a fresh place.
+  int _placementRevision = 0;
   int _nextDragId = 0;
 
   /// The id of the native drag the runner may still report an end for.
@@ -644,6 +648,7 @@ class AssistantWindowProcess {
   /// Put the window's top left at [origin], in desktop units. The runner takes
   /// logical screen pixels, so the unit scale converts back on the way out.
   void _placeWindow(Offset origin, double scale) {
+    _placementRevision++;
     _origin = origin;
     unawaited(
       platform.setRect(
@@ -725,7 +730,7 @@ class AssistantWindowProcess {
   /// left it, unless Dart moved or started dragging again meanwhile.
   Future<void> _cancelQuietly() async {
     final generation = _dragGeneration;
-    final originBefore = _origin;
+    final revisionBefore = _placementRevision;
     Rect? rect;
     try {
       rect = await platform.cancelDrag();
@@ -735,7 +740,7 @@ class AssistantWindowProcess {
     if (rect == null) return;
     if (_shuttingDown ||
         generation != _dragGeneration ||
-        _origin != originBefore ||
+        revisionBefore != _placementRevision ||
         _drag == _Drag.native ||
         _drag == _Drag.pendingNative) {
       return;
