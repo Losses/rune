@@ -47,10 +47,7 @@ class _AxRevealState extends State<AxReveal> {
   }
 
   void _handleMouseDown(PointerEvent event) {
-    setState(() {
-      _mouseDownPosition = event.position;
-    });
-
+    _mouseDownPosition = event.position;
     _controller!.mouseDown();
   }
 

@@ -76,6 +76,8 @@ class _BrandingCanvasPainter extends CustomPainter {
   final BrandingTimelineController timeline;
   final BrandingBakedAssets assets;
   final double scale;
+  final Paint _flarePaint = Paint()..blendMode = BlendMode.plus;
+  final Paint _imagePaint = Paint()..filterQuality = FilterQuality.medium;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -167,12 +169,7 @@ class _BrandingCanvasPainter extends CustomPainter {
         ..setEntry(3, 2, 0.001)
         ..translateByDouble(boxTranslate, 0.0, 0.0, 1.0);
       canvas.transform(boxMatrix.storage);
-      _drawCenteredImage(
-        canvas,
-        assets.boxImage,
-        300.0,
-        effectiveBoxAlpha,
-      );
+      _drawCenteredImage(canvas, assets.boxImage, 300.0, effectiveBoxAlpha);
       canvas.restore();
     }
 
@@ -181,12 +178,7 @@ class _BrandingCanvasPainter extends CustomPainter {
     if (effectiveTextAlpha > 0.001) {
       canvas.save();
       canvas.translate(0.0, textTranslate);
-      _drawCenteredImage(
-        canvas,
-        assets.textImage,
-        160.0,
-        effectiveTextAlpha,
-      );
+      _drawCenteredImage(canvas, assets.textImage, 160.0, effectiveTextAlpha);
       canvas.restore();
     }
 
@@ -207,12 +199,8 @@ class _BrandingCanvasPainter extends CustomPainter {
           ..setFloat(2, flareAlpha)
           ..setFloat(3, mouseX)
           ..setFloat(4, mouseY);
-        canvas.drawRect(
-          Offset.zero & size,
-          Paint()
-            ..shader = flareShader
-            ..blendMode = BlendMode.plus,
-        );
+        _flarePaint.shader = flareShader;
+        canvas.drawRect(Offset.zero & size, _flarePaint);
       }
     }
   }
@@ -226,14 +214,8 @@ class _BrandingCanvasPainter extends CustomPainter {
       level.image.height.toDouble(),
     );
     final dst = Rect.fromLTRB(-half, -half, half, half);
-    canvas.drawImageRect(
-      level.image,
-      src,
-      dst,
-      Paint()
-        ..color = Color.fromRGBO(255, 255, 255, alpha)
-        ..filterQuality = FilterQuality.medium,
-    );
+    _imagePaint.color = Color.fromRGBO(255, 255, 255, alpha);
+    canvas.drawImageRect(level.image, src, dst, _imagePaint);
   }
 
   void _drawCenteredImage(
@@ -250,14 +232,8 @@ class _BrandingCanvasPainter extends CustomPainter {
       image.height.toDouble(),
     );
     final dst = Rect.fromLTRB(-half, -half, half, half);
-    canvas.drawImageRect(
-      image,
-      src,
-      dst,
-      Paint()
-        ..color = Color.fromRGBO(255, 255, 255, alpha)
-        ..filterQuality = FilterQuality.medium,
-    );
+    _imagePaint.color = Color.fromRGBO(255, 255, 255, alpha);
+    canvas.drawImageRect(image, src, dst, _imagePaint);
   }
 
   @override

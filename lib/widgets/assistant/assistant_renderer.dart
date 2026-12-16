@@ -13,7 +13,8 @@ import '../visualizer/engine/tier_frame_pace.dart';
 import 'assistant_bellamy.dart';
 
 /// The asset of the shader that draws the assistant's sheep alone, on transparency.
-const String kAssistantSheepShaderAsset = 'lib/shaders/visualizer/bellamy_assistant.frag';
+const String kAssistantSheepShaderAsset =
+    'lib/shaders/visualizer/bellamy_assistant.frag';
 
 /// How long the character's enter and exit envelopes play, and how far the
 /// character slides while they do, as a fraction of its box. The window waits
@@ -84,31 +85,59 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
       _current = pose;
       _currentAt = _clock.elapsedMicroseconds;
       if (_facing.value != pose.facing) _facing.value = pose.facing;
+      _syncTicker();
     });
     _events = widget.character.events.listen((event) {
       if (_disposed) return;
       if (event is CharacterEventShow) {
         _presence.animateTo(1, curve: Curves.easeOut);
+        _syncTicker();
       } else if (event is CharacterEventHide) {
         _presence.animateTo(0, curve: Curves.easeIn);
       }
     });
     _presence.addStatusListener((status) {
       if (_disposed) return;
-      if (status == AnimationStatus.dismissed && _blocks.value.isNotEmpty) {
+      final isHidden = _presence.value == 0.0 && !status.isAnimating;
+      if (isHidden && _blocks.value.isNotEmpty) {
         _blocks.value = Float32List(0);
       }
+      if (status == AnimationStatus.dismissed ||
+          status == AnimationStatus.completed) {
+        _syncTicker();
+      }
     });
-    _ticker = createTicker(_onTick)..start();
+    _ticker = createTicker(_onTick);
     unawaited(_loadShader());
     // The window shows the character as it opens; the enter plays from the
     // first mount even if the Show event lands before this subscription.
     _presence.animateTo(1, curve: Curves.easeOut);
+    _syncTicker();
+  }
+
+  void _syncTicker() {
+    if (_disposed || _ticker == null) return;
+    final current = _current;
+    final hasVisibleContent =
+        current != null && current.visible && current.blocks.isNotEmpty;
+    final isHidden = _presence.value == 0.0 && !_presence.isAnimating;
+    final shouldTick = hasVisibleContent && !isHidden;
+    if (shouldTick) {
+      if (!_ticker!.isTicking) {
+        _ticker!.start();
+      }
+    } else {
+      if (_ticker!.isTicking) {
+        _ticker!.stop();
+      }
+    }
   }
 
   Future<void> _loadShader() async {
     try {
-      final program = await ui.FragmentProgram.fromAsset(kAssistantSheepShaderAsset);
+      final program = await ui.FragmentProgram.fromAsset(
+        kAssistantSheepShaderAsset,
+      );
       if (_disposed) return;
       setState(() {
         _shader = program.fragmentShader();
@@ -160,28 +189,34 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _presence,
-      builder: (context, child) {
-        final presence = _presence.value;
-        return Opacity(
-          opacity: presence,
-          child: FractionalTranslation(
-            translation: Offset(0, (1 - presence) * kAssistantPresenceSlide),
+    return FadeTransition(
+      opacity: _presence,
+      child: AnimatedBuilder(
+        animation: _presence,
+        builder: (context, child) {
+          return FractionalTranslation(
+            translation: Offset(
+              0,
+              (1 - _presence.value) * kAssistantPresenceSlide,
+            ),
+            child: child,
+          );
+        },
+        child: ValueListenableBuilder<int>(
+          valueListenable: _facing,
+          builder: (context, facing, child) => Transform(
+            alignment: Alignment.center,
+            transform: Matrix4.diagonal3Values(
+              facing > 0 ? -1.0 : 1.0,
+              1.0,
+              1.0,
+            ),
             child: child,
           ),
-        );
-      },
-      child: ValueListenableBuilder<int>(
-        valueListenable: _facing,
-        builder: (context, facing, child) => Transform(
-          alignment: Alignment.center,
-          transform: Matrix4.diagonal3Values(facing > 0 ? -1.0 : 1.0, 1.0, 1.0),
-          child: child,
-        ),
-        child: CustomPaint(
-          painter: _AssistantSheepPainter(shader: _shader, blocks: _blocks),
-          size: Size.infinite,
+          child: CustomPaint(
+            painter: _AssistantSheepPainter(shader: _shader, blocks: _blocks),
+            size: Size.infinite,
+          ),
         ),
       ),
     );
