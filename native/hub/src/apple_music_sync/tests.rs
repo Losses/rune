@@ -893,6 +893,64 @@ async fn without_the_folders_no_playlist_is_made_in_a_folder_or_regrouped() {
     assert_eq!(rune_playlist(&binding, "Mine").await.imported_from, None);
 }
 
+/// An account that never made a playlist folder has no root folder: Apple answers 404, or an
+/// empty list, and the sync goes on with every playlist in the group of Apple Music's.
+async fn a_sync_where_the_root_folder_answers(reply: Reply) {
+    let apple = account().await;
+    apple
+        .server
+        .set("GET", "/v1/me/library/playlist-folders", reply);
+    let (_dir, binding) = signed_in(&apple);
+    records(&binding).await;
+    accept_first_sync(&apple);
+    let mut since = apple.server.seen().len();
+
+    let (failure, summary) = sync(&binding).await;
+
+    assert_eq!(failure, None);
+    assert_eq!(
+        summary.failed_items, 0,
+        "{:#?}",
+        summary.failed_item_details
+    );
+    assert!(summary.failed_item_details.is_empty());
+    // The folder for the mixes and the playlist in it are still made.
+    let writes = apple.writes(&mut since);
+    assert!(
+        writes
+            .iter()
+            .any(|(at, _)| at == "POST /v1/me/library/playlist-folders"),
+        "{writes:#?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|(_, body)| body["attributes"]["name"] == "Mine"),
+        "{writes:#?}"
+    );
+    assert_eq!(
+        rune_playlist(&binding, "Focus").await.group,
+        APPLE_MUSIC_PLAYLIST_GROUP
+    );
+    assert_eq!(
+        rune_playlist(&binding, "Mine")
+            .await
+            .imported_from
+            .as_deref(),
+        Some("p.mine")
+    );
+}
+
+#[tokio::test]
+async fn an_account_without_folders_syncs_when_the_root_folder_is_a_404() {
+    a_sync_where_the_root_folder_answers(Reply::status(404)).await;
+}
+
+#[tokio::test]
+async fn an_account_without_folders_syncs_when_the_root_folder_is_an_empty_list() {
+    a_sync_where_the_root_folder_answers(data(Vec::new())).await;
+}
+
 #[tokio::test]
 async fn what_the_import_brought_in_is_the_base_of_the_first_sync() {
     let apple = Apple::start().await;
