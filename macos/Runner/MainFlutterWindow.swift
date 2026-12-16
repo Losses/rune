@@ -94,7 +94,8 @@ class WindowButtonPositioner: NSObject {
   }
 
   func addSuperviewObserver() {
-    let button = mainFlutterWindow!.standardWindowButton(.miniaturizeButton)
+    guard let window = mainFlutterWindow else { return }
+    let button = window.standardWindowButton(.miniaturizeButton)
     superviewObservation = button?.observe(\.superview, options: [.new, .old]) { [weak self] _, _ in
       // AppKit view changes deliver KVO synchronously on the main thread.
       MainActor.assumeIsolated {
@@ -176,17 +177,19 @@ class WindowButtonPositioner: NSObject {
   func overrideStandardWindowButtonPosition(
     buttonType: NSWindow.ButtonType, offset: CGPoint
   ) {
-    guard let standardWindowButton = mainFlutterWindow!.standardWindowButton(buttonType) else {
+    guard let window = mainFlutterWindow,
+      let standardWindowButton = window.standardWindowButton(buttonType)
+    else {
       return
     }
 
-    if standardWindowButton.superview != mainFlutterWindow?.contentView {
+    if standardWindowButton.superview != window.contentView {
       standardWindowButton.removeFromSuperview()
     } else {
       return
     }
 
-    guard let contentView: NSView = mainFlutterWindow!.contentView else {
+    guard let contentView: NSView = window.contentView else {
       return
     }
 

@@ -52,6 +52,9 @@ constexpr uint32_t kAnchorTopLeft = 1 | 4;
 constexpr uint32_t kKeyboardNone = 0;
 constexpr char kNamespace[] = "rune-assistant";
 constexpr char kStateKey[] = "rune-assistant-layer-shell";
+// Keep queueing parent redraws briefly after geometry/input/map transitions so
+// the sync-mode wl_subsurface commits settle, then stop completely when idle.
+constexpr gint64 kTransitionCommitWindowUs = 250000;
 
 struct LayerState {
   GtkWindow* window;
@@ -62,6 +65,12 @@ struct LayerState {
   // wlr-layer-shell rejects any commit before the first ack_configure, so the
   // surface stays uncommitted until a configure has been acked.
   bool configured;
+  // True when a state change requires at least one parent commit on the next
+  // frame callback.
+  bool redraw_pending;
+  // Monotonic deadline (microseconds) until which frame callbacks continue
+  // queueing redraws for active transitions.
+  gint64 commit_until_us;
   // Surface-local logical rects that accept pointer input; everything else on
   // the transparent overlay clicks through to the windows below.
   std::vector<std::array<double, 4>> input;
@@ -128,6 +137,21 @@ struct wl_proxy* bind_layer_shell() {
 void arm_frame(LayerState* state);
 void apply_input(LayerState* state);
 
+void request_redraw(LayerState* state, bool extend_window) {
+  if (state == nullptr || state->window == nullptr) {
+    return;
+  }
+  state->redraw_pending = true;
+  if (extend_window) {
+    state->commit_until_us =
+        g_get_monotonic_time() + kTransitionCommitWindowUs;
+  }
+  if (state->configured && state->wl_surface != nullptr) {
+    arm_frame(state);
+  }
+  gtk_widget_queue_draw(GTK_WIDGET(state->window));
+}
+
 void surface_configure(void* data,
                        struct zwlr_layer_surface_v1* surface,
                        uint32_t serial,
@@ -148,12 +172,11 @@ void surface_configure(void* data,
   state->configured = true;
   if (first) {
     apply_input(state);
-    arm_frame(state);
   }
   // The acked state only takes effect on the next commit, but committing here
   // behind GDK's back corrupts its cairo staging bookkeeping (gtk-layer-shell
   // issue #51). A redraw makes GDK itself attach and commit the window.
-  gtk_widget_queue_draw(GTK_WIDGET(state->window));
+  request_redraw(state, true);
 }
 
 void surface_closed(void* data,
@@ -192,10 +215,13 @@ void frame_done(void* data, struct wl_callback* callback, uint32_t time) {
       !gtk_widget_get_mapped(GTK_WIDGET(state->window))) {
     return;
   }
-  // The engine renders into a sync-mode wl_subsurface of this surface, whose
-  // pending state only takes effect when the parent commits. GTK never redraws
-  // a static window on its own, so each frame callback queues a redraw: GDK
-  // then commits the parent itself, keeping its buffer bookkeeping intact.
+  // Only re-arm and redraw when a state change asked for a commit or while a
+  // brief transition window is active; otherwise go idle at 0 Hz.
+  if (!state->redraw_pending &&
+      g_get_monotonic_time() >= state->commit_until_us) {
+    return;
+  }
+  state->redraw_pending = false;
   arm_frame(state);
   gtk_widget_queue_draw(GTK_WIDGET(state->window));
 }
@@ -293,7 +319,7 @@ gboolean apply_input_idle(gpointer data) {
   if (state->surface != nullptr && state->wl_surface != nullptr &&
       state->configured) {
     apply_input(state);
-    gtk_widget_queue_draw(GTK_WIDGET(state->window));
+    request_redraw(state, true);
   }
   return G_SOURCE_REMOVE;
 }
@@ -331,9 +357,8 @@ void on_map(GtkWidget* widget, gpointer data) {
   if (state->surface == nullptr && state->wl_surface != nullptr) {
     create_role(state);
   }
-  if (state->configured && state->frame_cb == nullptr &&
-      gtk_widget_get_visible(widget)) {
-    arm_frame(state);
+  if (state->configured && gtk_widget_get_visible(widget)) {
+    request_redraw(state, true);
   }
   schedule_apply_input(state);
 }
@@ -360,6 +385,8 @@ void teardown_role(LayerState* state) {
     state->surface = nullptr;
   }
   state->configured = false;
+  state->redraw_pending = false;
+  state->commit_until_us = 0;
 }
 
 void on_unmap(GtkWidget* widget, gpointer data) {
@@ -456,7 +483,7 @@ void rune_layer_shell_set_rect(GtkWindow* window,
   send_rect(state);
   // The new double-buffered state needs a commit; let GDK perform it via a
   // redraw rather than committing its surface ourselves.
-  gtk_widget_queue_draw(GTK_WIDGET(window));
+  request_redraw(state, true);
 }
 
 void rune_layer_shell_set_input(GtkWindow* window,
@@ -474,7 +501,7 @@ void rune_layer_shell_set_input(GtkWindow* window,
   }
   apply_input(state);
   if (state->configured && state->wl_surface != nullptr) {
-    gtk_widget_queue_draw(GTK_WIDGET(window));
+    request_redraw(state, true);
   }
 }
 

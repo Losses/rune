@@ -103,18 +103,50 @@ void getMousePositionOnScreen(GtkWindow *window, gint *x, gint *y) {
 }
 
 void getScreenRectForWindow(GtkWindow *window, GdkRectangle *rect) {
+    if (rect == nullptr) {
+        return;
+    }
+    *rect = GdkRectangle{};
+    if (window == nullptr) {
+        return;
+    }
     GdkWindow *gdw = gtk_widget_get_window(GTK_WIDGET(window));
     GdkScreen *screen = gtk_window_get_screen(window);
+    if (gdw == nullptr || screen == nullptr) {
+        return;
+    }
     GdkDisplay *display = gdk_screen_get_display(screen);
+    if (display == nullptr) {
+        return;
+    }
     GdkMonitor *monitor = gdk_display_get_monitor_at_window(display, gdw);
+    if (monitor == nullptr) {
+        return;
+    }
     gdk_monitor_get_geometry(monitor, rect);
 }
 
 void getScaleFactorForWindow(GtkWindow *window, gint *scaleFactor) {
+    if (scaleFactor == nullptr) {
+        return;
+    }
+    *scaleFactor = 1;
+    if (window == nullptr) {
+        return;
+    }
     GdkWindow *gdw = gtk_widget_get_window(GTK_WIDGET(window));
     GdkScreen *screen = gtk_window_get_screen(window);
+    if (gdw == nullptr || screen == nullptr) {
+        return;
+    }
     GdkDisplay *display = gdk_screen_get_display(screen);
+    if (display == nullptr) {
+        return;
+    }
     GdkMonitor *monitor = gdk_display_get_monitor_at_window(display, gdw);
+    if (monitor == nullptr) {
+        return;
+    }
     *scaleFactor = gdk_monitor_get_scale_factor(monitor);
 }
 

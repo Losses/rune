@@ -234,18 +234,24 @@ final class AppleMusicHost {
 
   /// How long a change of the network settles before it is reported, in nanoseconds.
   private static let reachDebounce: UInt64 = 1_000_000_000
-  /// How often the downloaded songs are read again while offline, as a download may finish, in
-  /// nanoseconds.
-  private static let offlineRefresh: UInt64 = 60_000_000_000
+  /// Initial delay before re-reading downloaded songs while offline, in nanoseconds.
+  private static let offlineRefreshInitial: UInt64 = 60_000_000_000
+  /// Maximum backoff delay between offline downloaded-song scans, in nanoseconds.
+  private static let offlineRefreshMax: UInt64 = 15 * 60_000_000_000
+  /// Current offline refresh backoff delay, reset when online, active, or contents change.
+  private var offlineRefreshDelay: UInt64 = 60_000_000_000
 
   /// Reports whether the device is online to the hub, and while it is offline, which library
   /// songs are stored on it, after `delay` nanoseconds. A report that is still waiting is
-  /// replaced. While offline the report repeats, and is only sent again when it changed. When
-  /// the stored songs cannot be read, the report says only that the device is offline, unless
-  /// a repeat finds that said already.
+  /// replaced. While offline the report repeats with exponential backoff (60s up to 15m), and is
+  /// only sent again when it changed. When the stored songs cannot be read, the report says only
+  /// that the device is offline, unless a repeat finds that said already.
   private func reportReach(after delay: UInt64, onlyIfChanged: Bool = false) {
     if onlyIfChanged && !isAppActive {
       return
+    }
+    if !onlyIfChanged {
+      offlineRefreshDelay = Self.offlineRefreshInitial
     }
     reachTask?.cancel()
     reachTask = Task { [weak self] in
@@ -263,21 +269,29 @@ final class AppleMusicHost {
         if let downloaded {
           event["downloaded"] = downloaded
         } else if onlyIfChanged, self?.reportedOffline == true {
-          if self?.isAppActive == true {
-            self?.reportReach(after: Self.offlineRefresh, onlyIfChanged: true)
+          if let self, self.isAppActive {
+            let nextDelay = self.offlineRefreshDelay
+            self.offlineRefreshDelay = min(nextDelay * 2, Self.offlineRefreshMax)
+            self.reportReach(after: nextDelay, onlyIfChanged: true)
           }
           return
         }
       }
       guard !Task.isCancelled, let self else { return }
+      if online {
+        self.offlineRefreshDelay = Self.offlineRefreshInitial
+      }
       let json = encode(event)
       if !(onlyIfChanged && json == self.lastReach) {
         self.lastReach = json
         self.reportedOffline = !online
+        self.offlineRefreshDelay = Self.offlineRefreshInitial
         self.channel?.invokeMethod("event", arguments: json)
+      } else if !online {
+        self.offlineRefreshDelay = min(self.offlineRefreshDelay * 2, Self.offlineRefreshMax)
       }
       if !online && self.isAppActive {
-        self.reportReach(after: Self.offlineRefresh, onlyIfChanged: true)
+        self.reportReach(after: self.offlineRefreshDelay, onlyIfChanged: true)
       }
     }
   }
@@ -924,6 +938,7 @@ final class MusicKitPlayback {
       #if os(macOS)
         if wantPlaying != oldValue { holdActivity(wantPlaying) }
       #endif
+      if wantPlaying != oldValue { updateTimer() }
     }
   }
   #if os(macOS)
@@ -990,8 +1005,21 @@ final class MusicKitPlayback {
     #endif
   }
 
-  /// Runs the periodic check while the host holds entries and its queue has not ended. The
-  /// common modes keep the timer running during window resizes, open menus and scrolling.
+  /// Runs the periodic check only while playback is active or settling transitions are pending.
+  /// The common modes keep the timer running during window resizes, open menus and scrolling.
+  private var wantsTimer: Bool {
+    !entries.isEmpty && !ended
+      && (wantPlaying || isPlaying || startedAt != nil || stalledSince != nil || advancing)
+  }
+
+  private func updateTimer() {
+    if wantsTimer {
+      startTimer()
+    } else {
+      stopTimer()
+    }
+  }
+
   private func startTimer() {
     guard timer == nil else { return }
     let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -1223,7 +1251,7 @@ final class MusicKitPlayback {
     lapseReported = false
     entries = ids.map { Entry(id: $0) }
     guard let first = entries.first else { return }
-    startTimer()
+    updateTimer()
     current = 0
     guard MusicAuthorization.currentStatus == .authorized else {
       fail(first, .notAuthorized)
@@ -1246,7 +1274,7 @@ final class MusicKitPlayback {
       let entry = Entry(id: id)
       entries.append(entry)
       if !ended {
-        startTimer()
+        updateTimer()
         lookUp(entry, epoch: epoch)
       }
     }
@@ -1886,6 +1914,7 @@ final class MusicKitPlayback {
       return
     }
     reconcile()
+    updateTimer()
     guard current != nil else { return }
     let due = periodic && reportsPlaying && ContinuousClock.now - reportedAt >= Self.reportEvery
     if signature != reportedSignature || due {

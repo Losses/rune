@@ -225,9 +225,11 @@ typedef struct SetWindowTitleParams {
 
 gboolean setWindowTitleProc(gpointer data) {
     SetWindowTitleParams* params = static_cast<SetWindowTitleParams*>(data);
-    gtk_window_set_title(params->window, params->title);
+    if (params->window != nullptr && params->title != nullptr) {
+        gtk_window_set_title(params->window, params->title);
+    }
     free((void*)params->title);
-    free(params);
+    delete params;
     return FALSE;
 }
 
