@@ -720,12 +720,30 @@ class AssistantWindowProcess {
     }
   }
 
+  /// Closes the runner's drag session after a timed out `start_drag`. A late
+  /// start may already have moved the window, so Dart adopts where the runner
+  /// left it, unless Dart moved or started dragging again meanwhile.
   Future<void> _cancelQuietly() async {
+    final generation = _dragGeneration;
+    final originBefore = _origin;
+    Rect? rect;
     try {
-      await platform.cancelDrag();
+      rect = await platform.cancelDrag();
     } on Object catch (error) {
       warn$('Could not cancel the assistant drag: $error');
     }
+    if (rect == null) return;
+    if (_shuttingDown ||
+        generation != _dragGeneration ||
+        _origin != originBefore ||
+        _drag == _Drag.native ||
+        _drag == _Drag.pendingNative) {
+      return;
+    }
+    // Only a runner in the logical space drags natively, so the rect is
+    // already in desktop units.
+    _origin = rect.topLeft;
+    _rememberRest(rect.topLeft, 1.0);
   }
 
   void _mergeDeferredPlace() {

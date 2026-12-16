@@ -640,6 +640,41 @@ void main() {
     expect(platform.cancels, 1);
   });
 
+  testWidgets('N3d a late start_drag move is adopted after the timeout', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    platform.onStartDrag = () => Completer<bool>().future;
+    platform.cancelRect = const Rect.fromLTWH(500, 300, 340, 360);
+    await startNativeDrag(tester);
+    await release(tester, startTimeout);
+    await tester.pump();
+    expect(platform.cancels, 1);
+    await frame(tester, 0, 0);
+    expect(platform.rects.last, const Rect.fromLTWH(500, 300, 340, 360));
+    await frame(tester, 10, 0);
+    expect(platform.rects.last, const Rect.fromLTWH(510, 300, 340, 360));
+  });
+
+  testWidgets('N3e a cancel rect is ignored once a new drag has started', (
+    tester,
+  ) async {
+    await bootNative(tester);
+    platform.onStartDrag = () => Completer<bool>().future;
+    final cancel = Completer<Rect?>();
+    platform.onCancelDrag = () => cancel.future;
+    await startNativeDrag(tester);
+    await release(tester, startTimeout);
+    // A new drag begins before the runner answers the cancel.
+    app().onDragEnd();
+    await startNativeDrag(tester);
+    expect(platform.startDrags, 2);
+    cancel.complete(const Rect.fromLTWH(500, 300, 340, 360));
+    await tester.pump();
+    await frame(tester, 0, 0);
+    expect(platform.rects.last, isNot(const Rect.fromLTWH(500, 300, 340, 360)));
+  });
+
   testWidgets('N4 a place that arrives during a refused start_drag applies', (
     tester,
   ) async {
