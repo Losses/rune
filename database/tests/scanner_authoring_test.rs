@@ -312,7 +312,7 @@ async fn untitled_track_is_searchable_after_authoring() -> Result<()> {
         actions::{metadata::scan_audio_file, search::search_for},
         entities::source_tags as media_metadata,
     };
-    use sea_orm::{ColumnTrait, QueryFilter, TransactionTrait};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, QueryOrder, Set, TransactionTrait};
     let node = Uuid::new_v4();
     let db = fixtures::memory_database(node).await?;
     let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
@@ -335,6 +335,17 @@ async fn untitled_track_is_searchable_after_authoring() -> Result<()> {
         .filter(media_metadata::Column::MetaKey.eq("track_title"))
         .exec(&tx)
         .await?;
+    // A record without a title tag keeps its other tags in contiguous positions.
+    let rest = media_metadata::Entity::find()
+        .filter(media_metadata::Column::FileId.eq(id))
+        .order_by_asc(media_metadata::Column::Position)
+        .all(&tx)
+        .await?;
+    for (position, tag) in rest.into_iter().enumerate() {
+        let mut tag: media_metadata::ActiveModel = tag.into();
+        tag.position = Set(i32::try_from(position)?);
+        tag.update(&tx).await?;
+    }
     let file = media_files::Entity::find_by_id(id).one(&tx).await?.unwrap();
     author_indexed_track_row(&tx, &store, file).await?;
     tx.commit().await?;
@@ -389,8 +400,10 @@ async fn ordinary_scan_retries_failed_album_indexing() -> Result<()> {
 
     // Give the initial track album evidence. The replacement fixture has none.
     db.execute_unprepared("CREATE TRIGGER initial_album AFTER INSERT ON music_metadata_album_evidence BEGIN UPDATE music_metadata_album_evidence SET title = 'First album', tag_title = 'First album' WHERE file_id = NEW.file_id; END").await?;
-    for expected_album in ["First album", ""] {
-        if expected_album.is_empty() {
+    // Without an album tag, the track's album is named after its folder.
+    let folder = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+    for expected_album in ["First album", folder.as_str()] {
+        if expected_album == folder {
             db.execute_unprepared("DROP TRIGGER initial_album").await?;
             fs::copy(fixtures::audio_fixture_at(1), &path)?;
             File::options()
