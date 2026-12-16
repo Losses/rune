@@ -1542,6 +1542,7 @@ mod visualizer_feed_tests {
         release_cover: Arc<Notify>,
         delay_cover: Arc<AtomicBool>,
         fail_cover_once: Arc<AtomicBool>,
+        jukebox_calls: Arc<AtomicUsize>,
         /// The cover id the jukebox's song carries, if any.
         song_cover: Arc<Mutex<Option<String>>>,
     }
@@ -1750,6 +1751,7 @@ mod visualizer_feed_tests {
             release_cover: Arc::new(Notify::new()),
             delay_cover: Arc::new(AtomicBool::new(false)),
             fail_cover_once: Arc::new(AtomicBool::new(false)),
+            jukebox_calls: Arc::new(AtomicUsize::new(0)),
             song_cover: Arc::new(Mutex::new(None)),
         };
         let app = Router::new()
@@ -1772,6 +1774,9 @@ mod visualizer_feed_tests {
         Query(query): Query<HashMap<String, String>>,
     ) -> impl IntoResponse {
         let endpoint = endpoint.trim_end_matches(".view");
+        if endpoint == "jukeboxControl" {
+            state.jukebox_calls.fetch_add(1, Ordering::SeqCst);
+        }
         if endpoint == "getCoverArt" {
             state.cover_calls.fetch_add(1, Ordering::SeqCst);
             state.cover_started.notify_one();
@@ -2819,15 +2824,7 @@ mod visualizer_feed_tests {
         *state.jukebox.lock().unwrap() = MockJukebox::song("s-1", "Idle Song", 120, false);
         binding.start_jukebox_polling();
 
-        let jukebox_calls = || {
-            state
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|r| r.contains("jukeboxControl"))
-                .count()
-        };
+        let jukebox_calls = || state.jukebox_calls.load(Ordering::SeqCst);
 
         // Wait for initial idle poll to complete.
         wait_until("initial idle poll", || async {
