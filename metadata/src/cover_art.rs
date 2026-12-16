@@ -412,18 +412,30 @@ pub fn find_external_cover_in_directory(fsio: &FsIo, directory: &Path) -> Result
         let mut files = Vec::new();
         for entry in read_dir {
             let entry = entry?;
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => {
+                    std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir())
+                }
+                Ok(_) => false,
+                Err(_) => entry.path().is_dir(),
+            };
+            if is_dir {
                 continue;
             }
             if let Some(name) = entry.file_name().to_str() {
                 files.push((name.to_owned(), entry.path()));
             }
         }
+        let matches = |name: &str, expected: &str| {
+            if cfg!(any(target_os = "windows", target_os = "macos")) {
+                name.eq_ignore_ascii_case(expected)
+            } else {
+                name == expected
+            }
+        };
         for expected in EXTERNAL_COVER_NAMES {
-            if let Some((_, path)) = files
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(expected))
-            {
+            if let Some((_, path)) = files.iter().find(|(name, _)| matches(name, expected)) {
                 return Ok(Some(path.clone()));
             }
         }
@@ -712,5 +724,34 @@ mod inspection_tests {
             }
         }
         assert_eq!(thumbnail_rgb_16(&img), expected);
+    }
+
+    #[test]
+    fn find_external_cover_skips_dir_symlinks_and_respects_case_sensitivity() {
+        let dir =
+            env::temp_dir().join(format!("rune-ext-cover-symlink-case-{}", std_process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sub = dir.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sub, dir.join("cover.png")).unwrap();
+
+        // COVER.PNG is not in EXTERNAL_COVER_NAMES with exact casing.
+        let upper_cover = dir.join("COVER.PNG");
+        std::fs::write(&upper_cover, b"dummy").unwrap();
+        let fallback_jpg = dir.join("cover.jpg");
+        std::fs::write(&fallback_jpg, b"dummy").unwrap();
+
+        let fs = FsIo::new();
+        let found = find_external_cover_in_directory(&fs, &dir).unwrap();
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            assert_eq!(found.as_deref(), Some(upper_cover.as_path()));
+        } else {
+            assert_eq!(found.as_deref(), Some(fallback_jpg.as_path()));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
