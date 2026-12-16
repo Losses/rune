@@ -2090,6 +2090,8 @@
     "description": "Switch beside Sync Now of an Apple Music library: whether a sync adds the catalog songs of Rune mixes to a Rune Mixes playlist on Apple Music."
   },
   "appleMusicSyncMixesDescription": "シンクすると、ルーンのミクスがプレイするカタログソングスが、アップルミュージックの「ルーンミクス」というプレイリストにアドされます。",
+  "appleMusicSyncConfirmDescription": "ルーンは、アップルミュージックがゆるすはんいで、おきにいりとプレイリストをあなたのアップルミュージックアカウントとそうほうこうにシンクします。シンクちゅうもルーンをつかいつづけられます。",
+  "appleMusicSyncStart": "シンクスタート",
   "@appleMusicSyncMixesDescription": {
     "description": "Tooltip of the Sync Mixes to Apple Music switch."
   },

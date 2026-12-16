@@ -157,6 +157,7 @@ class LibraryManagerProvider with ChangeNotifier {
   StreamSubscription? _requestFailureSubscription;
   StreamSubscription? _peerMetadataSubscription;
   StreamSubscription? _peerMetadataProgressSubscription;
+  StreamSubscription? _appleMusicSyncProgressSubscription;
   final StreamController<RequestFailure> _failureFeedback =
       StreamController<RequestFailure>.broadcast();
 
@@ -172,6 +173,7 @@ class LibraryManagerProvider with ChangeNotifier {
   final Map<String, Future<SyncAppleMusicLibraryResponse>> _appleMusicSyncs =
       {};
   final Map<String, Future<void>> _appleMusicSyncFlows = {};
+  final Map<String, double> _appleMusicSyncProgress = {};
   final Map<String, bool> _appleMusicSyncMixesSaving = {};
   final Map<String, ({bool chosen, bool? recorded})>
   _appleMusicSyncMixesChosen = {};
@@ -193,6 +195,7 @@ class LibraryManagerProvider with ChangeNotifier {
   final Stream<LibraryContentChanged> _libraryContentChanges;
   final Stream<PeerMetadataSyncStatusUpdated> _peerMetadataStatuses;
   final Stream<PeerMetadataSyncProgressUpdated> _peerMetadataProgresses;
+  final Stream<AppleMusicSyncProgressUpdated> _appleMusicSyncProgresses;
 
   LibraryManagerProvider({
     void Function(ScanAudioLibraryRequest)? sendScanRequest,
@@ -207,6 +210,7 @@ class LibraryManagerProvider with ChangeNotifier {
     Stream<LibraryContentChanged>? libraryContentChanges,
     Stream<PeerMetadataSyncStatusUpdated>? peerMetadataStatuses,
     Stream<PeerMetadataSyncProgressUpdated>? peerMetadataProgresses,
+    Stream<AppleMusicSyncProgressUpdated>? appleMusicSyncProgresses,
   }) : _sendScanRequest = sendScanRequest,
        _navigate = navigate,
        _syncShareLibrary = syncShareLibrary ?? library_api.syncShareLibrary,
@@ -236,6 +240,11 @@ class LibraryManagerProvider with ChangeNotifier {
            peerMetadataProgresses ??
            PeerMetadataSyncProgressUpdated.rustSignalStream.map(
              (event) => event.message,
+           ),
+       _appleMusicSyncProgresses =
+           appleMusicSyncProgresses ??
+           AppleMusicSyncProgressUpdated.rustSignalStream.map(
+             (event) => event.message,
            ) {
     initListeners();
   }
@@ -259,6 +268,18 @@ class LibraryManagerProvider with ChangeNotifier {
     _peerMetadataProgressSubscription = _peerMetadataProgresses.listen(
       _applyPeerMetadataProgress,
     );
+    _appleMusicSyncProgressSubscription = _appleMusicSyncProgresses.listen(
+      _applyAppleMusicSyncProgress,
+    );
+  }
+
+  /// Keeps how far the sync of an Apple Music library is, while one started
+  /// here runs: a signal that comes while none does is of a sync that ended.
+  void _applyAppleMusicSyncProgress(AppleMusicSyncProgressUpdated update) {
+    if (!isAppleMusicSyncing(update.libraryId)) return;
+    if (_appleMusicSyncProgress[update.libraryId] == update.progress) return;
+    _appleMusicSyncProgress[update.libraryId] = update.progress;
+    notifyListeners();
   }
 
   void _applyPeerMetadataProgress(PeerMetadataSyncProgressUpdated progress) {
@@ -835,6 +856,13 @@ class LibraryManagerProvider with ChangeNotifier {
       _appleMusicSyncs.containsKey(libraryId) ||
       _appleMusicSyncFlows.containsKey(libraryId);
 
+  /// How far the running sync of the Apple Music library of the record
+  /// [libraryId] is, from 0 to 1, or null while none runs or it has not said.
+  double? appleMusicSyncProgress(String libraryId) =>
+      isAppleMusicSyncing(libraryId)
+      ? _appleMusicSyncProgress[libraryId]
+      : null;
+
   /// Whether the choice of whether the Apple Music library of the record
   /// [libraryId] syncs Rune's mixes is being saved.
   bool isSavingAppleMusicSyncMixes(String libraryId) =>
@@ -892,6 +920,7 @@ class LibraryManagerProvider with ChangeNotifier {
     if (running != null) return running;
     final run = Future<void>.sync(flow).whenComplete(() {
       _appleMusicSyncFlows.remove(libraryId);
+      _appleMusicSyncProgress.remove(libraryId);
       if (!_disposed) notifyListeners();
     });
     _appleMusicSyncFlows[libraryId] = run;
@@ -1011,8 +1040,11 @@ class LibraryManagerProvider with ChangeNotifier {
   ) {
     final running = _appleMusicSyncs[libraryId];
     if (running != null) return running;
+    // A sync begun again, as after a sign-in, starts from nothing.
+    _appleMusicSyncProgress.remove(libraryId);
     final sync = _syncAppleMusicLibrary(libraryId).whenComplete(() {
       _appleMusicSyncs.remove(libraryId);
+      _appleMusicSyncProgress.remove(libraryId);
       if (!_disposed) notifyListeners();
     });
     _appleMusicSyncs[libraryId] = sync;
@@ -1040,6 +1072,7 @@ class LibraryManagerProvider with ChangeNotifier {
     _requestFailureSubscription?.cancel();
     _peerMetadataSubscription?.cancel();
     _peerMetadataProgressSubscription?.cancel();
+    _appleMusicSyncProgressSubscription?.cancel();
     _failureFeedback.close();
     super.dispose();
   }

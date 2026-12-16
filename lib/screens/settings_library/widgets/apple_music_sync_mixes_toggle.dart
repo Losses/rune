@@ -33,13 +33,21 @@ class AppleMusicSyncMixesToggle extends StatelessWidget {
           ),
         );
     final s = S.of(context);
-    return Tooltip(
-      message: s.appleMusicSyncMixesDescription,
-      child: ToggleSwitch(
-        checked: checked,
-        onChanged: busy ? null : onChanged,
-        content: Flexible(child: Text(s.appleMusicSyncMixes)),
-      ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ToggleSwitch(
+          checked: checked,
+          onChanged: busy ? null : onChanged,
+          content: Flexible(child: Text(s.appleMusicSyncMixes)),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          s.appleMusicSyncMixesDescription,
+          style: FluentTheme.of(context).typography.caption,
+        ),
+      ],
     );
   }
 }

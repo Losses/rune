@@ -19,6 +19,8 @@ const _summary = AppleMusicSyncSummary(
   holdingTracksPushed: 0,
   unsyncedTracks: 0,
   failedItems: 0,
+  failedItemDetails: [],
+  failedItemDetailsOmitted: 0,
   localOnlyRemovals: 0,
   localOnlyReorders: 0,
   localOnlyRenames: 0,
@@ -47,8 +49,12 @@ void main() {
   late int notifications;
   late List<(String, bool)> saved;
   late List<Completer<void>> saving;
+  late StreamController<AppleMusicSyncProgressUpdated> progresses;
 
   setUp(() {
+    progresses = StreamController<AppleMusicSyncProgressUpdated>.broadcast(
+      sync: true,
+    );
     requested = [];
     pending = {};
     notifications = 0;
@@ -58,6 +64,7 @@ void main() {
       sendScanRequest: (_) {},
       libraryTaskStates: const Stream.empty(),
       requestFailures: const Stream.empty(),
+      appleMusicSyncProgresses: progresses.stream,
       syncAppleMusicLibrary: (libraryId) {
         requested.add(libraryId);
         return (pending[libraryId] = Completer<SyncAppleMusicLibraryResponse>())
@@ -71,7 +78,10 @@ void main() {
       },
     )..addListener(() => notifications++);
   });
-  tearDown(() => manager.dispose());
+  tearDown(() {
+    manager.dispose();
+    progresses.close();
+  });
 
   test('an Apple Music sync is tracked from its start to its end', () async {
     expect(manager.isAppleMusicSyncing('a'), isFalse);
@@ -193,6 +203,76 @@ void main() {
     await expectLater(failed, throwsA(isA<TimeoutException>()));
     expect(manager.isSavingAppleMusicSyncMixes('a'), isFalse);
     expect(manager.appleMusicSyncMixes('a', false), isTrue);
+  });
+
+  group('the progress of an Apple Music sync', () {
+    AppleMusicSyncProgressUpdated progress(String libraryId, double value) =>
+        AppleMusicSyncProgressUpdated(libraryId: libraryId, progress: value);
+
+    test('is kept only while a sync started here runs', () async {
+      // No sync runs: a signal is of one that ended.
+      progresses.add(progress('a', 0.2));
+      expect(manager.appleMusicSyncProgress('a'), isNull);
+      expect(notifications, 0);
+
+      final sync = manager.syncAppleMusicLibrary('a');
+      expect(manager.appleMusicSyncProgress('a'), isNull);
+      progresses.add(progress('a', 0.4));
+      expect(manager.appleMusicSyncProgress('a'), 0.4);
+      // Another library's is not this one's.
+      expect(manager.appleMusicSyncProgress('b'), isNull);
+      progresses.add(progress('b', 0.9));
+      expect(manager.appleMusicSyncProgress('b'), isNull);
+
+      pending['a']!.complete(_response());
+      await sync;
+      expect(manager.appleMusicSyncProgress('a'), isNull);
+    });
+
+    test('is told to the listeners only when it changes', () {
+      manager.syncAppleMusicLibrary('a');
+      final before = notifications;
+
+      progresses.add(progress('a', 0.4));
+      expect(notifications, before + 1);
+      progresses.add(progress('a', 0.4));
+      expect(notifications, before + 1);
+      progresses.add(progress('a', 0.5));
+      expect(notifications, before + 2);
+    });
+
+    test('is cleared when the flow ends, and again at each retry', () async {
+      final step = Completer<void>();
+      final flow = manager.runAppleMusicSync('a', () async {
+        final first = manager.syncAppleMusicLibrary('a');
+        progresses.add(progress('a', 0.6));
+        expect(manager.appleMusicSyncProgress('a'), 0.6);
+        pending['a']!.complete(_response(AppleMusicSyncFailure.signInRequired));
+        await first;
+        // What the sync that ended told is gone, though the flow goes on.
+        expect(manager.isAppleMusicSyncing('a'), isTrue);
+        expect(manager.appleMusicSyncProgress('a'), isNull);
+        // The retry after a sign-in starts from nothing.
+        final retry = manager.syncAppleMusicLibrary('a');
+        expect(manager.appleMusicSyncProgress('a'), isNull);
+        progresses.add(progress('a', 0.1));
+        expect(manager.appleMusicSyncProgress('a'), 0.1);
+        pending['a']!.complete(_response());
+        await retry;
+        await step.future;
+      });
+
+      await Future<void>.delayed(Duration.zero);
+      expect(manager.isAppleMusicSyncing('a'), isTrue);
+      step.complete();
+      await flow;
+
+      expect(manager.isAppleMusicSyncing('a'), isFalse);
+      expect(manager.appleMusicSyncProgress('a'), isNull);
+      // A late signal of the sync that ended is not kept.
+      progresses.add(progress('a', 0.9));
+      expect(manager.appleMusicSyncProgress('a'), isNull);
+    });
   });
 
   test('a choice saved here yields once the record changes', () async {
