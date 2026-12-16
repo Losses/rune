@@ -19,8 +19,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::OnceLock;
-use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use image::ImageFormat;
@@ -135,18 +134,11 @@ impl Freedesktop {
                 let Some(flavor) = service.flavor(bucket, &order) else {
                     return Ok(None);
                 };
-                if !service.queue(&item.uri, &mime, &flavor) {
+                if service.render(&item.uri, &mime, &flavor, SERVICE_DEADLINE) != Some(true) {
                     return Ok(None);
                 }
                 let file = cache.join(&flavor).join(&name);
-                let started = Instant::now();
-                while started.elapsed() < SERVICE_DEADLINE {
-                    if let Some(thumbnail) = read_current(&file, &item, size) {
-                        return Ok(Some(thumbnail));
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-                Ok(None)
+                Ok(read_current(&file, &item, size))
             }
             Generator::Programs(thumbnailers, sandbox, mimes) => {
                 let Some(mime) = mimes

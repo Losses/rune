@@ -2364,7 +2364,8 @@ impl PlayerInternal {
         sink.set_volume(self.volume);
         // Hold the track until it stands where it starts, so that nothing before that is heard.
         sink.pause();
-        sink.append(self.pcm_tap.wrap(self.realtime_fft.wrap_source(source)));
+        let buffered = crate::buffered_source::BufferedDecoderSource::new(source);
+        sink.append(self.pcm_tap.wrap(self.realtime_fft.wrap_source(buffered)));
         if let Some(start) = start
             && let Err(e) = sink.try_seek(start)
         {
