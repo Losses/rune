@@ -310,6 +310,15 @@ pub async fn remove_track(
     store: &SeaOrmSyncStore,
     file_id: i32,
 ) -> Result<()> {
+    remove_track_without_reconcile(tx, store, file_id).await?;
+    super::resolved_metadata::reconcile_recordings(tx).await
+}
+
+pub(crate) async fn remove_track_without_reconcile(
+    tx: &DatabaseTransaction,
+    store: &SeaOrmSyncStore,
+    file_id: i32,
+) -> Result<()> {
     let file = media_files::Entity::find_by_id(file_id)
         .one(tx)
         .await?
@@ -356,7 +365,6 @@ pub async fn remove_track(
         .exec(tx)
         .await?;
     media_files::Entity::delete_by_id(file_id).exec(tx).await?;
-    super::resolved_metadata::reconcile_recordings(tx).await?;
     remove_term(tx, CollectionQueryType::Track, file_id).await?;
     author_removal(tx, store, Collection::Tracks, track).await
 }

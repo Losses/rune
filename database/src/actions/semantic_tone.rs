@@ -844,11 +844,8 @@ async fn upsert_semantic_tone_row_inner(
     Ok(exec_res.rows_affected() > 0)
 }
 
-/// Conditionally upsert a full Semantic Tone prediction honoring Migration 38 content-identity
-/// gating and atomically cleaning up stale `analysis_version < CURRENT_ANALYSIS_VERSION` rows
-/// for the same `file_id` inside the same transaction.
-pub async fn upsert_semantic_tone_prediction(
-    db: &(impl ConnectionTrait + TransactionTrait),
+async fn upsert_semantic_tone_prediction_on(
+    db: &impl ConnectionTrait,
     file_id: i32,
     content_hash: &str,
     content_size: i64,
@@ -856,10 +853,9 @@ pub async fn upsert_semantic_tone_prediction(
     model_sha256: &str,
     prediction: &SemanticToneFilePrediction,
 ) -> Result<bool> {
-    let txn = db.begin().await?;
     let clean_uuid = non_preview_source_uuid(source_uuid);
     let wrote = upsert_semantic_tone_row_inner(
-        &txn,
+        db,
         file_id,
         content_hash,
         content_size,
@@ -875,11 +871,62 @@ pub async fn upsert_semantic_tone_prediction(
             .filter(
                 media_analysis_semantic_tone::Column::AnalysisVersion.lt(CURRENT_ANALYSIS_VERSION),
             )
-            .exec(&txn)
+            .exec(db)
             .await?;
     }
+    Ok(wrote)
+}
+
+/// Conditionally upsert a full Semantic Tone prediction honoring Migration 38 content-identity
+/// gating and atomically cleaning up stale `analysis_version < CURRENT_ANALYSIS_VERSION` rows
+/// for the same `file_id` inside the same transaction.
+pub async fn upsert_semantic_tone_prediction(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    file_id: i32,
+    content_hash: &str,
+    content_size: i64,
+    source_uuid: &str,
+    model_sha256: &str,
+    prediction: &SemanticToneFilePrediction,
+) -> Result<bool> {
+    let txn = db.begin().await?;
+    let wrote = upsert_semantic_tone_prediction_on(
+        &txn,
+        file_id,
+        content_hash,
+        content_size,
+        source_uuid,
+        model_sha256,
+        prediction,
+    )
+    .await?;
     txn.commit().await?;
     Ok(wrote)
+}
+
+/// Conditionally upsert a `61-D` preview prediction marked with [`PREVIEW_SOURCE_UUID_PREFIX`].
+/// Never overwrites an existing full `285-D` row and never blocks subsequent full analysis.
+async fn upsert_semantic_tone_preview_on(
+    db: &impl ConnectionTrait,
+    file_id: i32,
+    content_hash: &str,
+    content_size: i64,
+    source_uuid: &str,
+    model_sha256: &str,
+    prediction: &SemanticToneFilePrediction,
+) -> Result<bool> {
+    let marked_uuid = preview_source_uuid(source_uuid);
+    upsert_semantic_tone_row_inner(
+        db,
+        file_id,
+        content_hash,
+        content_size,
+        &marked_uuid,
+        model_sha256,
+        prediction,
+        true,
+    )
+    .await
 }
 
 /// Conditionally upsert a `61-D` preview prediction marked with [`PREVIEW_SOURCE_UUID_PREFIX`].
@@ -894,16 +941,14 @@ async fn upsert_semantic_tone_preview(
     prediction: &SemanticToneFilePrediction,
 ) -> Result<bool> {
     let txn = db.begin().await?;
-    let marked_uuid = preview_source_uuid(source_uuid);
-    let wrote = upsert_semantic_tone_row_inner(
+    let wrote = upsert_semantic_tone_preview_on(
         &txn,
         file_id,
         content_hash,
         content_size,
-        &marked_uuid,
+        source_uuid,
         model_sha256,
         prediction,
-        true,
     )
     .await?;
     txn.commit().await?;
@@ -1087,7 +1132,7 @@ where
 
         let txn = main_db.begin().await?;
         for (file_id, content_hash, content_size, source_uuid, pred) in &predictions {
-            if upsert_semantic_tone_preview(
+            if upsert_semantic_tone_preview_on(
                 &txn,
                 *file_id,
                 content_hash,
@@ -1358,7 +1403,7 @@ pub async fn analyze_library_semantic_tone(
                 if pending_writes.len() >= TXN_BATCH_SIZE {
                     let txn = main_db.begin().await?;
                     for (file_id, hash, size, source_uuid, pred) in pending_writes.drain(..) {
-                        if upsert_semantic_tone_prediction(
+                        if upsert_semantic_tone_prediction_on(
                             &txn,
                             file_id,
                             &hash,
@@ -1385,7 +1430,7 @@ pub async fn analyze_library_semantic_tone(
     if !pending_writes.is_empty() {
         let txn = main_db.begin().await?;
         for (file_id, hash, size, source_uuid, pred) in pending_writes.drain(..) {
-            if upsert_semantic_tone_prediction(
+            if upsert_semantic_tone_prediction_on(
                 &txn,
                 file_id,
                 &hash,

@@ -1388,8 +1388,9 @@ impl BodyIntegritySweep {
             return Ok(step);
         }
         let mut spent = 0u64;
+        let mut candidates = Vec::new();
         for (row_id, source_uuid, hash, size, body_len) in rows {
-            if step.verified > 0 && spent + Ord::max(body_len, 0) as u64 > byte_budget {
+            if !candidates.is_empty() && spent + Ord::max(body_len, 0) as u64 > byte_budget {
                 break;
             }
             self.after = Some(row_id);
@@ -1400,22 +1401,58 @@ impl BodyIntegritySweep {
             let (Some(hash), Some(size)) = (hash, size) else {
                 continue;
             };
-            let Some(row) = media_cover_art::Entity::find_by_id(row_id).one(db).await? else {
-                continue;
-            };
-            step.verified += 1;
-            if verify_body(id, &hash, size as u64, &row.binary).is_err() {
-                media_cover_art::Entity::update_many()
-                    .col_expr(media_cover_art::Column::LocalAvailable, Expr::value(false))
-                    .col_expr(
-                        media_cover_art::Column::Binary,
-                        Expr::value(Vec::<u8>::new()),
-                    )
-                    .filter(media_cover_art::Column::Id.eq(row_id))
-                    .exec(db)
-                    .await?;
-                step.failed.push(id);
+            candidates.push((row_id, id, hash, size));
+        }
+
+        if candidates.is_empty() {
+            return Ok(step);
+        }
+
+        let candidate_ids: Vec<i32> = candidates.iter().map(|(row_id, ..)| *row_id).collect();
+        let mut binaries: HashMap<i32, Vec<u8>> = media_cover_art::Entity::find()
+            .select_only()
+            .column(media_cover_art::Column::Id)
+            .column(media_cover_art::Column::Binary)
+            .filter(media_cover_art::Column::Id.is_in(candidate_ids))
+            .into_tuple::<(i32, Vec<u8>)>()
+            .all(db)
+            .await?
+            .into_iter()
+            .collect();
+
+        let to_verify: Vec<(i32, Uuid, String, i64, Vec<u8>)> = candidates
+            .into_iter()
+            .filter_map(|(row_id, id, hash, size)| {
+                let binary = binaries.remove(&row_id)?;
+                Some((row_id, id, hash, size, binary))
+            })
+            .collect();
+        step.verified = to_verify.len();
+
+        let failed_rows = tokio::task::spawn_blocking(move || {
+            let mut failed = Vec::new();
+            for (row_id, id, hash, size, binary) in to_verify {
+                if verify_body(id, &hash, size as u64, &binary).is_err() {
+                    failed.push((row_id, id));
+                }
             }
+            failed
+        })
+        .await
+        .context("Cover art body verification worker panicked")?;
+
+        if !failed_rows.is_empty() {
+            let failed_row_ids: Vec<i32> = failed_rows.iter().map(|(row_id, _)| *row_id).collect();
+            media_cover_art::Entity::update_many()
+                .col_expr(media_cover_art::Column::LocalAvailable, Expr::value(false))
+                .col_expr(
+                    media_cover_art::Column::Binary,
+                    Expr::value(Vec::<u8>::new()),
+                )
+                .filter(media_cover_art::Column::Id.is_in(failed_row_ids))
+                .exec(db)
+                .await?;
+            step.failed = failed_rows.into_iter().map(|(_, id)| id).collect();
         }
         Ok(step)
     }
@@ -1967,6 +2004,63 @@ mod bake_cache_tests {
         assert_eq!(fs::read(&expected_path)?, body);
 
         let _ = fs::remove_file(&expected_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn body_integrity_sweep_step_batches_and_marks_corrupted_rows() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        initialize_db(&db, "cover-art-integrity-sweep-test").await?;
+
+        let valid_body = format!("valid-cover-{}", Uuid::new_v4()).into_bytes();
+        let valid_digest = blake3::hash(&valid_body).to_hex().to_string();
+        let valid_row = media_cover_art::ActiveModel {
+            id: ActiveValue::NotSet,
+            file_hash: Set(format!("fh-valid-{valid_digest}")),
+            binary: Set(valid_body.clone()),
+            primary_color: Set(Some(0x112233)),
+            content_hash: Set(Some(valid_digest.clone())),
+            content_size: Set(Some(valid_body.len() as i64)),
+            local_available: Set(true),
+            source_uuid: Set(catalog_identity::artwork(&valid_digest).to_string()),
+        }
+        .insert(&db)
+        .await?;
+
+        let expected_body = format!("corrupt-cover-{}", Uuid::new_v4()).into_bytes();
+        let expected_digest = blake3::hash(&expected_body).to_hex().to_string();
+        let corrupt_row = media_cover_art::ActiveModel {
+            id: ActiveValue::NotSet,
+            file_hash: Set(format!("fh-corrupt-{expected_digest}")),
+            binary: Set(b"tampered-bytes".to_vec()),
+            primary_color: Set(Some(0x445566)),
+            content_hash: Set(Some(expected_digest.clone())),
+            content_size: Set(Some(expected_body.len() as i64)),
+            local_available: Set(true),
+            source_uuid: Set(catalog_identity::artwork(&expected_digest).to_string()),
+        }
+        .insert(&db)
+        .await?;
+
+        let mut sweep = BodyIntegritySweep::default();
+        let outcome = sweep.step(&db, 1024).await?;
+        assert_eq!(outcome.verified, 2);
+        assert_eq!(
+            outcome.failed,
+            vec![Uuid::parse_str(&corrupt_row.source_uuid)?]
+        );
+
+        let valid_after = media_cover_art::Entity::find_by_id(valid_row.id)
+            .one(&db)
+            .await?
+            .unwrap();
+        let corrupt_after = media_cover_art::Entity::find_by_id(corrupt_row.id)
+            .one(&db)
+            .await?
+            .unwrap();
+        assert!(valid_after.local_available);
+        assert!(!corrupt_after.local_available);
+
         Ok(())
     }
 }

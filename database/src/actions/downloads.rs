@@ -277,7 +277,9 @@ pub async fn cleanup_unselected_downloads(
         fsio.is_dir(&managed_path).await?,
         "managed download path is not a directory"
     );
+    const CLEANUP_BATCH_SIZE: usize = 64;
     let mut report = CleanupReport::default();
+    let mut eligible = Vec::new();
     for row in rows {
         if selected.contains(&row.id) || !is_managed_directory(&row.directory) {
             continue;
@@ -294,32 +296,57 @@ pub async fn cleanup_unselected_downloads(
             report.delete_failures += 1;
             continue;
         }
+        eligible.push((row, path));
+    }
+
+    for chunk in eligible.chunks(CLEANUP_BATCH_SIZE) {
         let tx = db.begin().await?;
         store.lock(&tx).await?;
-        let current = media_files::Entity::find_by_id(row.id).one(&tx).await?;
-        if current.as_ref() != Some(&row) {
-            tx.commit().await?;
-            continue;
+        let ids: Vec<i32> = chunk.iter().map(|(row, _)| row.id).collect();
+        let current_by_id: HashMap<i32, media_files::Model> = media_files::Entity::find()
+            .filter(media_files::Column::Id.is_in(ids))
+            .all(&tx)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+
+        let mut confirmed_ids = Vec::with_capacity(chunk.len());
+        let mut confirmed_uuids = Vec::with_capacity(chunk.len());
+        let mut confirmed_paths = Vec::with_capacity(chunk.len());
+        for (row, path) in chunk {
+            if current_by_id.get(&row.id) != Some(row) {
+                continue;
+            }
+            confirmed_ids.push(row.id);
+            confirmed_uuids.push(row.source_uuid.clone());
+            confirmed_paths.push(path);
         }
-        media_files::Entity::update_many()
-            .col_expr(media_files::Column::LocalAvailable, Expr::value(false))
-            .col_expr(media_files::Column::Directory, Expr::value(""))
-            .col_expr(media_files::Column::FileName, Expr::value(""))
-            .filter(media_files::Column::Id.eq(row.id))
-            .exec(&tx)
-            .await?;
-        sync_download_jobs::Entity::delete_many()
-            .filter(sync_download_jobs::Column::FileUuid.eq(&row.source_uuid))
-            .exec(&tx)
-            .await?;
+
+        if !confirmed_ids.is_empty() {
+            media_files::Entity::update_many()
+                .col_expr(media_files::Column::LocalAvailable, Expr::value(false))
+                .col_expr(media_files::Column::Directory, Expr::value(""))
+                .col_expr(media_files::Column::FileName, Expr::value(""))
+                .filter(media_files::Column::Id.is_in(confirmed_ids))
+                .exec(&tx)
+                .await?;
+            sync_download_jobs::Entity::delete_many()
+                .filter(sync_download_jobs::Column::FileUuid.is_in(confirmed_uuids))
+                .exec(&tx)
+                .await?;
+        }
         tx.commit().await?;
-        report.removed += 1;
-        if let Err(error) = fsio.remove_file(&path).await {
-            log::warn!(
-                "Could not delete downloaded file {}: {error:#}",
-                path.display()
-            );
-            report.delete_failures += 1;
+
+        for path in confirmed_paths {
+            report.removed += 1;
+            if let Err(error) = fsio.remove_file(path).await {
+                log::warn!(
+                    "Could not delete downloaded file {}: {error:#}",
+                    path.display()
+                );
+                report.delete_failures += 1;
+            }
         }
     }
     Ok(report)

@@ -1,6 +1,7 @@
 use crate::actions::{
     file::{
         MANAGED_AUDIO_DIRECTORY, get_file_ids_by_descriptions, is_managed_directory, remove_track,
+        remove_track_without_reconcile,
     },
     logging::{LogLevel, insert_log},
 };
@@ -22,7 +23,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -634,10 +635,12 @@ async fn sync_file_descriptions_inner(
                             .expect("ready index points to Some description");
                         let (sample_rate, duration_in_seconds) =
                             description.get_codec_information(fsio)?;
-                        description.get_crc(fsio).with_context(|| {
-                            format!("Failed to get CRC: {}", description.file_name)
-                        })?;
-                        let new_hash = description.get_crc(fsio)?.clone();
+                        let new_hash = description
+                            .get_crc(fsio)
+                            .with_context(|| {
+                                format!("Failed to get CRC: {}", description.file_name)
+                            })?
+                            .clone();
                         let sample_rate: i32 = sample_rate.try_into()?;
                         let duration = Decimal::from_f64(duration_in_seconds)
                             .expect("Unable to convert track duration");
@@ -1147,14 +1150,10 @@ async fn insert_new_file(
 ) -> Result<media_files::Model> {
     let (sample_rate, duration_in_seconds) = description.get_codec_information(fsio)?;
 
-    description
+    let new_hash = description
         .get_crc(fsio)
-        .with_context(|| format!("Failed to get CRC: {}", description.file_name))?;
-    let new_hash = if let Ok(hash) = description.get_crc(fsio) {
-        hash.clone()
-    } else {
-        bail!("");
-    };
+        .with_context(|| format!("Failed to get CRC: {}", description.file_name))?
+        .clone();
 
     let sample_rate: i32 = sample_rate.try_into()?;
     let duration =
@@ -1451,8 +1450,12 @@ pub async fn confirm_empty_library_cleanup(
         tx.rollback().await?;
         return Ok(false);
     }
+    let had_tracks = !tracks.is_empty();
     for track in tracks {
-        remove_track(&tx, store, track.id).await?;
+        remove_track_without_reconcile(&tx, store, track.id).await?;
+    }
+    if had_tracks {
+        resolved_metadata::reconcile_recordings(&tx).await?;
     }
     if !empty_local_root(fsio, root_path).await || !still_current() || !begin_commit() {
         tx.rollback().await?;
@@ -1616,11 +1619,16 @@ async fn clean_up_database(
                 }
 
                 confirmed_ids = confirmed_missing_ids;
+                let mut removed_any = false;
                 for &file_id in &confirmed_ids {
                     if cancel_token.is_some_and(CancellationToken::is_cancelled) {
                         break;
                     }
-                    remove_track(&tx, store, file_id).await?;
+                    remove_track_without_reconcile(&tx, store, file_id).await?;
+                    removed_any = true;
+                }
+                if removed_any {
+                    resolved_metadata::reconcile_recordings(&tx).await?;
                 }
                 Ok(true)
             }
@@ -2404,5 +2412,149 @@ mod change_token_tests {
         assert!(!change_token_is_current(Some("etag"), None));
         assert!(!change_token_is_current(None, Some("etag")));
         assert!(change_token_is_current(Some("etag"), Some("etag")));
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use crate::entities::music_metadata::track_assets;
+    use crate::test_fixtures::fixtures::{memory_database, open_library};
+    use sea_orm::{ActiveModelTrait, PaginatorTrait, Set};
+
+    #[tokio::test]
+    async fn clean_up_database_reconciles_recordings_after_batch_removal() -> Result<()> {
+        let actor = Uuid::new_v4();
+        let db = memory_database(actor).await?;
+        let library = open_library(db.clone(), actor, None).await?;
+        let store = library.record_store();
+
+        let temp_dir = std::env::temp_dir().join(format!("rune-cleanup-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir)?;
+        let fsio = FsIo::new();
+
+        // Keep one existing file on disk so MissingHostFilePolicy::PurgeMissing
+        // does not treat the entire library as empty.
+        let kept_path = temp_dir.join("kept.flac");
+        std::fs::write(&kept_path, b"kept")?;
+
+        let kept_uuid = Uuid::new_v4().to_string();
+        media_files::ActiveModel {
+            file_name: Set("kept.flac".to_owned()),
+            directory: Set(String::new()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set("hash-kept".to_owned()),
+            last_modified: Set("0".to_owned()),
+            change_token: Set(None),
+            cover_art_uuid: Set(None),
+            cover_art_checked_at: Set(None),
+            sample_rate: Set(44_100),
+            duration: Set(sea_orm::prelude::Decimal::from(10)),
+            local_available: Set(true),
+            content_hash: Set(None),
+            content_size: Set(None),
+            source_uuid: Set(kept_uuid),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+
+        let missing_uuid = Uuid::new_v4().to_string();
+        let missing = media_files::ActiveModel {
+            file_name: Set("missing.flac".to_owned()),
+            directory: Set(String::new()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set("hash-missing".to_owned()),
+            last_modified: Set("0".to_owned()),
+            change_token: Set(None),
+            cover_art_uuid: Set(None),
+            cover_art_checked_at: Set(None),
+            sample_rate: Set(44_100),
+            duration: Set(sea_orm::prelude::Decimal::from(10)),
+            local_available: Set(true),
+            content_hash: Set(None),
+            content_size: Set(None),
+            source_uuid: Set(missing_uuid),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+
+        let tx = db.begin().await?;
+        let missing_meta = ::metadata::resolve::LocalMetadata {
+            album: ::metadata::model::AlbumMetadata {
+                base: Default::default(),
+                title: "Cleanup Album".to_owned(),
+                needs_review: false,
+                source: ::metadata::model::AlbumSource::Local {
+                    directory_path: String::new(),
+                },
+                extra_resources: None,
+                barcode: None,
+                catalog_number: None,
+                labels: None,
+                release_country: None,
+                release_type: None,
+                release_secondary_types: Default::default(),
+                release_status: None,
+                disc_count: None,
+                total_tracks: None,
+                declared_track_count: None,
+                replaygain_album_gain_db: None,
+                replaygain_album_peak: None,
+                replaygain_reference_lufs: None,
+            },
+            disc: ::metadata::model::DiscMetadata {
+                disc_number: 1,
+                ..Default::default()
+            },
+            audio: ::metadata::model::AudioMetadata {
+                title: "Missing Track".to_owned(),
+                track_number: Some(1),
+                disc_number: Some(1),
+                ..Default::default()
+            },
+            diagnostics: Default::default(),
+        };
+        resolved_metadata::store(&tx, &missing, &missing_meta, None).await?;
+        resolved_metadata::reconcile_recordings(&tx).await?;
+        tx.commit().await?;
+
+        assert_eq!(
+            track_assets::Entity::find()
+                .filter(track_assets::Column::FileId.eq(missing.id))
+                .count(&db)
+                .await?,
+            1
+        );
+
+        clean_up_database(
+            &fsio,
+            &db,
+            &temp_dir,
+            MissingHostFilePolicy::RemoveEverywhere,
+            &store,
+            None,
+            HashSet::new(),
+        )
+        .await?;
+
+        assert!(
+            media_files::Entity::find_by_id(missing.id)
+                .one(&db)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            track_assets::Entity::find()
+                .filter(track_assets::Column::FileId.eq(missing.id))
+                .count(&db)
+                .await?,
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        db.close().await?;
+        Ok(())
     }
 }

@@ -611,13 +611,39 @@ async fn import_on(
     parent: &playlists::Model,
     lines: &[String],
 ) -> Result<PlaylistImportResult> {
+    use crate::sync::model::{PendingAuthor, author_sources_on};
+
     let (result, matched_files) = resolve_m3u8_with_models(tx, lines).await?;
+    if result.matched_ids.is_empty() {
+        return Ok(result);
+    }
+
+    let mut active_entries = Vec::with_capacity(result.matched_ids.len());
+    let mut pending_authors = Vec::with_capacity(result.matched_ids.len());
     for (position, id) in result.matched_ids.iter().enumerate() {
         let file = matched_files
             .get(id)
             .ok_or(ExpectedError::NotFound { what: "file" })?;
-        add_on(tx, store, parent, file, i32::try_from(position)?).await?;
+        let source_uuid = Uuid::new_v4();
+        active_entries.push(media_file_playlists::ActiveModel {
+            playlist_uuid: Set(parent.source_uuid.clone()),
+            track_uuid: Set(file.source_uuid.clone()),
+            position: Set(i32::try_from(position)?),
+            source_uuid: Set(source_uuid.to_string()),
+            ..Default::default()
+        });
+        pending_authors.push(PendingAuthor::Source(ObjectKey {
+            collection: Collection::PlaylistEntries,
+            id: source_uuid,
+        }));
     }
+
+    for chunk in active_entries.chunks(500) {
+        media_file_playlists::Entity::insert_many(chunk.to_vec())
+            .exec_without_returning(tx)
+            .await?;
+    }
+    author_sources_on(tx, store, &pending_authors).await?;
     Ok(result)
 }
 
@@ -664,4 +690,102 @@ pub async fn create_m3u8_playlist_from_lines(
     let result = import_on(&tx, store, &row, &lines).await?;
     tx.commit().await?;
     Ok((row, result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::fixtures::{memory_database, open_library};
+    use sea_orm::{ActiveModelTrait, QueryOrder, Set};
+
+    #[tokio::test]
+    async fn import_on_batches_entries_and_preserves_order_and_sync_authors() -> Result<()> {
+        let actor = Uuid::new_v4();
+        let db = memory_database(actor).await?;
+        let library = open_library(db.clone(), actor, None).await?;
+        let store = library.record_store();
+
+        let mut inserted_files = Vec::new();
+        for idx in 0..3 {
+            let file = media_files::ActiveModel {
+                file_name: Set(format!("track_{idx}.flac")),
+                directory: Set("album".to_owned()),
+                extension: Set("flac".to_owned()),
+                file_hash: Set(format!("hash-{idx}")),
+                last_modified: Set("0".to_owned()),
+                change_token: Set(None),
+                cover_art_uuid: Set(None),
+                cover_art_checked_at: Set(None),
+                sample_rate: Set(44_100),
+                duration: Set(sea_orm::prelude::Decimal::from(120)),
+                local_available: Set(true),
+                content_hash: Set(None),
+                content_size: Set(None),
+                source_uuid: Set(Uuid::new_v4().to_string()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?;
+            inserted_files.push(file);
+        }
+
+        // Include reversed order, a duplicate line, and an unmatched line.
+        let lines = vec![
+            "album/track_2.flac".to_owned(),
+            "album/track_0.flac".to_owned(),
+            "album/track_2.flac".to_owned(),
+            "album/missing.flac".to_owned(),
+            "album/track_1.flac".to_owned(),
+        ];
+
+        let (playlist, result) = create_m3u8_playlist_from_lines(
+            &db,
+            &store,
+            "Imported".to_owned(),
+            "Mixes".to_owned(),
+            lines,
+        )
+        .await?;
+
+        assert_eq!(
+            result.matched_ids,
+            vec![
+                inserted_files[2].id,
+                inserted_files[0].id,
+                inserted_files[2].id,
+                inserted_files[1].id,
+            ]
+        );
+        assert_eq!(
+            result.unmatched_paths,
+            vec!["album/missing.flac".to_owned()]
+        );
+
+        let entries = media_file_playlists::Entity::find()
+            .filter(media_file_playlists::Column::PlaylistUuid.eq(&playlist.source_uuid))
+            .order_by_asc(media_file_playlists::Column::Position)
+            .all(&db)
+            .await?;
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].track_uuid, inserted_files[2].source_uuid);
+        assert_eq!(entries[0].position, 0);
+        assert_eq!(entries[1].track_uuid, inserted_files[0].source_uuid);
+        assert_eq!(entries[1].position, 1);
+        assert_eq!(entries[2].track_uuid, inserted_files[2].source_uuid);
+        assert_eq!(entries[2].position, 2);
+        assert_eq!(entries[3].track_uuid, inserted_files[1].source_uuid);
+        assert_eq!(entries[3].position, 3);
+
+        for entry in entries {
+            let key = ObjectKey {
+                collection: Collection::PlaylistEntries,
+                id: entry.source_uuid.parse()?,
+            };
+            let record = store.get_on(&db, &key).await?;
+            assert!(record.is_some_and(|r| r.value.is_some()));
+        }
+
+        db.close().await?;
+        Ok(())
+    }
 }

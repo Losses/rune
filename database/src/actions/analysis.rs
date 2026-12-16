@@ -450,7 +450,9 @@ impl From<media_analysis::Model> for AggregatedAnalysisResult {
 macro_rules! process_field {
     ($sum:expr, $count:expr, $result:expr, $field:ident) => {
         if let Some(value) = $result.$field {
-            $sum.$field += value.to_f64().expect("Unable to convert parameter");
+            $sum.$field += value
+                .to_f64()
+                .context("Unable to convert analysis parameter to f64")?;
             $count.$field += 1.0;
         }
     };
@@ -462,7 +464,9 @@ macro_rules! process_array {
         seq!(N in 0..$size {
             paste! {
                 if let Some(value) = $result.[<$field_prefix N>] {
-                    $sum.[<$field_prefix>][N] += value.to_f64().expect("Unable to convert parameter");
+                    $sum.[<$field_prefix>][N] += value
+                        .to_f64()
+                        .context("Unable to convert analysis parameter to f64")?;
                     $count.[<$field_prefix>][N] += 1.0;
                 }
             }
@@ -644,7 +648,7 @@ pub async fn get_percentile(
     let rank = percentile * (n as f64 - 1.0);
     let index = rank.round() as u64;
 
-    let result = match media_analysis::Entity::find()
+    let result = media_analysis::Entity::find()
         .join(
             JoinType::InnerJoin,
             media_analysis::Relation::MediaFiles.def(),
@@ -658,11 +662,7 @@ pub async fn get_percentile(
         .into_tuple::<f32>()
         .one(main_db)
         .await
-    {
-        Ok(x) => x,
-        Err(_) => Some(0.0),
-    };
-    // .with_context(|| "Unable to get analysis value")?;
+        .context("Unable to get analysis percentile value")?;
 
     Ok(result.unwrap_or_default())
 }
