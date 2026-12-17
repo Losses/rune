@@ -283,38 +283,27 @@ mod tests {
             "growth_view.frag"
         );
 
-        assert_eq!(
-            neon_street::arch_shader_for_tier(DeviceTier::T0),
-            "neon_street_arch_t0.frag"
-        );
-        assert_eq!(
-            neon_street::arch_shader_for_tier(DeviceTier::T1),
-            "neon_street_arch.frag"
-        );
-        assert_eq!(
-            neon_street::street_shader_for_tier(DeviceTier::T0),
-            "neon_street_props_t0.frag"
-        );
-        assert_eq!(
-            neon_street::street_shader_for_tier(DeviceTier::T1),
-            "neon_street_street_lite.frag"
-        );
-        assert_eq!(
-            neon_street::street_shader_for_tier(DeviceTier::T2),
-            "neon_street_street.frag"
-        );
-        assert_eq!(
-            neon_street::street_shader_for_tier(DeviceTier::T3),
-            "neon_street_street.frag"
-        );
-        assert_eq!(
-            neon_street::ground_shader_for_tier(DeviceTier::T0),
-            "neon_street_ground_t0.frag"
-        );
-        assert_eq!(
-            neon_street::ground_shader_for_tier(DeviceTier::T1),
-            "neon_street_ground.frag"
-        );
+        let ns_t0 = neon_street::shaders_for_tier(DeviceTier::T0);
+        assert_eq!(ns_t0.facade.1, "neon_street/facade_t0.frag");
+        assert_eq!(ns_t0.solid_prop.1, "neon_street/solid_prop_t0.frag");
+        assert_eq!(ns_t0.ground.1, "neon_street/ground_t0.frag");
+        assert!(ns_t0.wires.is_none());
+
+        let ns_t1 = neon_street::shaders_for_tier(DeviceTier::T1);
+        assert_eq!(ns_t1.facade.1, "neon_street/facade.frag");
+        assert_eq!(ns_t1.solid_prop.1, "neon_street/solid_prop_lite.frag");
+        assert_eq!(ns_t1.ground.1, "neon_street/ground.frag");
+        assert!(ns_t1.wires.is_some());
+
+        let ns_t2 = neon_street::shaders_for_tier(DeviceTier::T2);
+        assert_eq!(ns_t2.solid_prop.1, "neon_street/solid_prop.frag");
+        assert_eq!(ns_t2.glyph_prop.1, "neon_street/glyph_prop.frag");
+        assert!(ns_t2.wires.is_some());
+
+        let ns_t3 = neon_street::shaders_for_tier(DeviceTier::T3);
+        assert_eq!(ns_t3.solid_prop.1, "neon_street/solid_prop.frag");
+        assert_eq!(ns_t3.glyph_prop.1, "neon_street/glyph_prop.frag");
+        assert!(ns_t3.wires.is_some());
 
         assert_eq!(
             torii_sea::shader_for_tier(DeviceTier::T0),

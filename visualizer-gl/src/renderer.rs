@@ -482,6 +482,7 @@ struct GlResources {
     assets: HashMap<String, Texture>,
     meadow: Option<scenes::meadow::MeadowScene>,
     crt_wall: Option<crate::crt_wall_gl::CrtWallMeshes>,
+    neon_street: Option<crate::neon_street_gl::NeonStreetMeshes>,
     bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
@@ -924,6 +925,80 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    pub(crate) fn ensure_depth_mrt_scene_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_mrt_scene_target(self.gl, key, width, height)
+        }
+    }
+
+    pub(crate) fn take_or_init_neon_street_meshes(
+        &mut self,
+    ) -> Result<crate::neon_street_gl::NeonStreetMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .neon_street
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            // SAFETY: Active GL context guaranteed by `ScenePassContext`.
+            None => unsafe { crate::neon_street_gl::NeonStreetMeshes::new(self.gl) },
+        }
+    }
+
+    pub(crate) fn put_neon_street_meshes(
+        &mut self,
+        meshes: crate::neon_street_gl::NeonStreetMeshes,
+    ) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.neon_street = Some(meshes);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_neon_street_pass(
+        &mut self,
+        meshes: &mut crate::neon_street_gl::NeonStreetMeshes,
+        snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        state_height: u32,
+        out_w: u32,
+        out_h: u32,
+        res: &crate::neon_street_gl::NeonStreetPassResources,
+    ) {
+        let handles = self.gl_handles();
+        let ops = self.ops();
+        let packed = self.packed_frame();
+        // SAFETY: Active GL context, bound depth-enabled FBO, and valid mesh VAOs.
+        unsafe {
+            meshes.draw_pass(
+                self.gl,
+                ops,
+                handles,
+                snapshot,
+                packed,
+                profile,
+                state_height,
+                out_w,
+                out_h,
+                res,
+            );
+        }
+        ops.invalidate_current_depth();
+        ops.mark_vao_dirty();
+        ops.refresh_active_program_binary();
+    }
+
     pub(crate) fn take_or_init_crt_wall_meshes(
         &mut self,
     ) -> Result<crate::crt_wall_gl::CrtWallMeshes> {
@@ -1024,6 +1099,7 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ensure_mrt_target(
         &mut self,
         key: &str,
@@ -1681,6 +1757,9 @@ impl GlVisualizerRenderer {
             if let Some(mut crt_wall) = res.crt_wall.take() {
                 crt_wall.destroy(gl);
             }
+            if let Some(mut neon_street) = res.neon_street.take() {
+                neon_street.destroy(gl);
+            }
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -1736,6 +1815,7 @@ impl GlVisualizerRenderer {
             assets: HashMap::new(),
             meadow: None,
             crt_wall: None,
+            neon_street: None,
             bellamy_backdrop_key: None,
         });
         Ok(())
@@ -1960,6 +2040,7 @@ impl GlVisualizerRenderer {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) unsafe fn ensure_mrt_target(
         &mut self,
         gl: &glow::Context,
@@ -2821,6 +2902,47 @@ mod tests {
                 ("crt_wall/back.vert", "crt_wall/back_t0.frag"),
                 ("crt_wall/back.vert", "crt_wall/back_lite.frag"),
                 ("crt_wall/back.vert", "crt_wall/back.frag"),
+                ("neon_street/facade.vert", "neon_street/facade_t0.frag"),
+                ("neon_street/facade.vert", "neon_street/facade.frag"),
+                ("neon_street/city.vert", "neon_street/city_t0.frag"),
+                ("neon_street/city.vert", "neon_street/city.frag"),
+                (
+                    "neon_street/billboard.vert",
+                    "neon_street/billboard_t0.frag",
+                ),
+                ("neon_street/billboard.vert", "neon_street/billboard.frag"),
+                ("neon_street/sign.vert", "neon_street/sign_t0.frag"),
+                ("neon_street/sign.vert", "neon_street/sign.frag"),
+                (
+                    "neon_street/solid_prop.vert",
+                    "neon_street/solid_prop_t0.frag",
+                ),
+                (
+                    "neon_street/solid_prop.vert",
+                    "neon_street/solid_prop_lite.frag",
+                ),
+                ("neon_street/solid_prop.vert", "neon_street/solid_prop.frag"),
+                (
+                    "neon_street/glyph_prop.vert",
+                    "neon_street/glyph_prop_t0.frag",
+                ),
+                (
+                    "neon_street/glyph_prop.vert",
+                    "neon_street/glyph_prop_lite.frag",
+                ),
+                ("neon_street/glyph_prop.vert", "neon_street/glyph_prop.frag"),
+                (
+                    "neon_street/cutout_prop.vert",
+                    "neon_street/cutout_prop_t0.frag",
+                ),
+                (
+                    "neon_street/cutout_prop.vert",
+                    "neon_street/cutout_prop.frag",
+                ),
+                ("neon_street/ground.vert", "neon_street/ground_t0.frag"),
+                ("neon_street/ground.vert", "neon_street/ground.frag"),
+                ("neon_street/strings.vert", "neon_street/strings.frag"),
+                ("neon_street/wires.vert", "neon_street/wires.frag"),
             ];
             for (idx, (vert_key, frag_key)) in crt_wall_rast_pairs.iter().enumerate() {
                 let vert_src = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)

@@ -286,6 +286,126 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street_grade.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_grade.frag"
         )),
+        "neon_street/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/rast_common.glsl"
+        )),
+        "neon_street/glyphs.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyphs.glsl"
+        )),
+        "neon_street/facade.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade.vert"
+        )),
+        "neon_street/facade_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_frag_body.glsl"
+        )),
+        "neon_street/facade.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade.frag"
+        )),
+        "neon_street/facade_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_t0.frag"
+        )),
+        "neon_street/city.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city.vert"
+        )),
+        "neon_street/city_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city_frag_body.glsl"
+        )),
+        "neon_street/city.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city.frag"
+        )),
+        "neon_street/city_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city_t0.frag"
+        )),
+        "neon_street/billboard.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/billboard.vert"
+        )),
+        "neon_street/billboard_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/billboard_frag_body.glsl"
+        )),
+        "neon_street/billboard.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/billboard.frag"
+        )),
+        "neon_street/billboard_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/billboard_t0.frag"
+        )),
+        "neon_street/sign.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/sign.vert"
+        )),
+        "neon_street/sign_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/sign_frag_body.glsl"
+        )),
+        "neon_street/sign.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/sign.frag"
+        )),
+        "neon_street/sign_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/sign_t0.frag"
+        )),
+        "neon_street/solid_prop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop.vert"
+        )),
+        "neon_street/solid_prop_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop_frag_body.glsl"
+        )),
+        "neon_street/solid_prop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop.frag"
+        )),
+        "neon_street/solid_prop_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop_lite.frag"
+        )),
+        "neon_street/solid_prop_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/solid_prop_t0.frag"
+        )),
+        "neon_street/glyph_prop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop.vert"
+        )),
+        "neon_street/glyph_prop_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop_frag_body.glsl"
+        )),
+        "neon_street/glyph_prop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop.frag"
+        )),
+        "neon_street/glyph_prop_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop_lite.frag"
+        )),
+        "neon_street/glyph_prop_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/glyph_prop_t0.frag"
+        )),
+        "neon_street/cutout_prop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop.vert"
+        )),
+        "neon_street/cutout_prop_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop_frag_body.glsl"
+        )),
+        "neon_street/cutout_prop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop.frag"
+        )),
+        "neon_street/cutout_prop_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop_t0.frag"
+        )),
+        "neon_street/ground.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground.vert"
+        )),
+        "neon_street/ground_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_frag_body.glsl"
+        )),
+        "neon_street/ground.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground.frag"
+        )),
+        "neon_street/ground_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_t0.frag"
+        )),
+        "neon_street/strings.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/strings.vert"
+        )),
+        "neon_street/strings.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/strings.frag"
+        )),
+        "neon_street/wires.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wires.vert"
+        )),
+        "neon_street/wires.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wires.frag"
+        )),
         "paperclip_view.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/paperclip_view.frag"
         )),

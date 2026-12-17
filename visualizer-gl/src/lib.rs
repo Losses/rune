@@ -11,6 +11,7 @@ pub mod fbo;
 pub mod ffi;
 pub mod glsl;
 mod meadow_gl;
+mod neon_street_gl;
 pub mod renderer;
 pub mod scenes;
 pub mod state;
