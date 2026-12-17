@@ -1323,7 +1323,13 @@ impl PaperclipState {
             .sin()
             .atan2((self.pol.0 - self.face_to).cos());
         let settled = clock - self.face_beat > prm(ctx, PM_TURN_BEATS) + 1.5;
-        if off.abs() > TURN && settled && downbeat && !busy && !ctx.frame.first && !paused_seek {
+        if off.abs() > TURN
+            && settled
+            && downbeat
+            && !busy
+            && !ctx.frame.first
+            && ctx.music.playing != 0
+        {
             self.face_from = self.face_to;
             self.face_to += off
                 + if self.view > 4.5 && self.view < 5.5 {
@@ -2821,6 +2827,20 @@ mod tests {
         h.step(t, to, 0.0);
         assert!(idle(&h));
         assert_eq!(h.st.face_to, face_to);
+        // Slow paused drag (< 0.05 s) across a bar line: still no turn.
+        let (_, f) = bar(&h, to);
+        let end = to + (1.0 - f) * 2.0;
+        let a = end - 0.015;
+        h.step(t, a, 0.0);
+        h.step(t, a, 0.0);
+        h.step(t, a + 0.03, 0.0);
+        assert_eq!(h.st.face_to, face_to, "slow paused cross-bar drag turned");
+        assert!(idle(&h), "slow paused cross-bar drag started a turn");
+        h.step(t, a + 0.03, 0.0);
+        assert_eq!(h.st.face_to, face_to);
+        assert!(idle(&h));
+        let to = a + 0.03;
+        let bar0 = bar(&h, to).0;
         // Resume and cross into the next bar: the real turn still happens.
         h.music.playing = 1;
         let mut s = to;
