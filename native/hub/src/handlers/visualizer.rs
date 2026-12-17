@@ -143,7 +143,10 @@ impl Signal for StartVisualizerRequest {
             on_consumer_abandoned: Box::new(on_consumer_abandoned),
         };
         visualizer.set_frame_listener(Some(Arc::new(|snapshot| {
-            if visualizer_gl::state::has_active_renderers() {
+            // Publish GPU-scene snapshots unconditionally (not gated on
+            // `has_active_renderers()`) so the initial still frame emitted
+            // while paused is already present when `RuneGlTextureView` mounts.
+            if !snapshot.is_cover_wall && snapshot.surface.is_none() {
                 visualizer_gl::state::publish_snapshot(Arc::new(snapshot.clone()));
             }
             let (signal, surface_rgba) = VisualizerFrameSignal::from_snapshot(snapshot);
