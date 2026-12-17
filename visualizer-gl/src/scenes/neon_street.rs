@@ -12,13 +12,22 @@
 //! - Pass 3 (0.75x): `neon_street_grade.frag`
 //! - Followed by tier-aware bloom + composite (or SDR bypass on T0/T1).
 
+use std::f32::consts::{PI, TAU};
+
 use anyhow::Result;
-use visualizer::DeviceTier;
+use glow::Texture;
+use visualizer::{DeviceTier, FrameSnapshot};
 
 use crate::fbo::TextureSampling;
-use crate::neon_street_gl::NeonStreetPassResources;
-use crate::renderer::{RenderDestination, ScenePassContext};
+use crate::mesh::{
+    BlendMode, CullFace, DepthTest, DepthWrite, GlMeshCtx, StaticMesh, VERTEX_2F, VERTEX_2F_STRIDE,
+    VERTEX_POS_NORMAL_6F, VERTEX_POS_NORMAL_6F_STRIDE, instance_vec4_attribs,
+};
+use crate::renderer::{
+    GlHandles, GlOps, ProgramId, RenderDestination, ScenePassContext, TierRenderProfile,
+};
 use crate::scenes::{bind_scene_uniforms, pass_size};
+use crate::state::PackedFrameData;
 
 const TRAIL_KEY: &str = "neon_street:trail";
 const DEPTH_T0_KEY: &str = "neon_street:street_depth_t0";
@@ -134,6 +143,586 @@ impl NeonStreetBatch {
         self.strings.clear();
         self.wires.clear();
     }
+}
+
+/// GPU meshes and reusable instance buffers for Neon Street.
+pub(crate) struct NeonStreetMeshes {
+    facade_quad: StaticMesh,
+    city_quad: StaticMesh,
+    billboard_box: StaticMesh,
+    sign_quad: StaticMesh,
+    solid_box: StaticMesh,
+    solid_rod: StaticMesh,
+    solid_sphere: StaticMesh,
+    glyph_box: StaticMesh,
+    glyph_quad: StaticMesh,
+    cutout_quad: StaticMesh,
+    string_quad: StaticMesh,
+    wire_strip: StaticMesh,
+    pub(crate) batch: NeonStreetBatch,
+}
+
+/// Programs and textures needed for the single depth-buffered Neon Street pass.
+struct NeonStreetPassResources {
+    prog_facade: ProgramId,
+    prog_city: ProgramId,
+    prog_billboard: ProgramId,
+    prog_sign: ProgramId,
+    prog_solid_prop: ProgramId,
+    prog_glyph_prop: ProgramId,
+    prog_cutout_prop: ProgramId,
+    prog_ground: ProgramId,
+    prog_strings: ProgramId,
+    prog_wires: Option<ProgramId>,
+    glyphs_tex: Texture,
+    glyphs_a_tex: Texture,
+    has_mrt_depth: bool,
+}
+
+impl NeonStreetMeshes {
+    pub(crate) fn new(ctx: GlMeshCtx<'_>) -> Result<Self> {
+        let (quad_v, quad_i) = build_unit_quad_2f();
+        let (box_v, box_i) = build_unit_box_6f();
+        let (centered_quad_v, centered_quad_i) = build_centered_quad_6f();
+        let (rod_v, rod_i) = build_rod_6f(8);
+        let (sphere_v, sphere_i) = build_sphere_6f(12, 8);
+        let (wire_v, wire_i) = build_wire_strip_2f(8);
+
+        let quad_1 = instance_vec4_attribs::<1>(1);
+        let quad_2 = instance_vec4_attribs::<2>(1);
+        let quad_3 = instance_vec4_attribs::<3>(1);
+        let mesh6_2 = instance_vec4_attribs::<2>(2);
+        let mesh6_4 = instance_vec4_attribs::<4>(2);
+
+        Ok(Self {
+            facade_quad: StaticMesh::new_instanced::<FacadeInstance>(
+                ctx,
+                &quad_v,
+                &quad_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_1,
+            )?,
+            city_quad: StaticMesh::new_instanced::<CityQuadInstance>(
+                ctx,
+                &quad_v,
+                &quad_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_3,
+            )?,
+            billboard_box: StaticMesh::new_instanced::<BillboardInstance>(
+                ctx,
+                &box_v,
+                &box_i,
+                VERTEX_POS_NORMAL_6F_STRIDE,
+                VERTEX_POS_NORMAL_6F,
+                &mesh6_2,
+            )?,
+            sign_quad: StaticMesh::new_instanced::<SignInstance>(
+                ctx,
+                &quad_v,
+                &quad_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_2,
+            )?,
+            solid_box: StaticMesh::new_instanced::<PropInstance>(
+                ctx,
+                &box_v,
+                &box_i,
+                VERTEX_POS_NORMAL_6F_STRIDE,
+                VERTEX_POS_NORMAL_6F,
+                &mesh6_4,
+            )?,
+            solid_rod: StaticMesh::new_instanced::<PropInstance>(
+                ctx,
+                &rod_v,
+                &rod_i,
+                VERTEX_POS_NORMAL_6F_STRIDE,
+                VERTEX_POS_NORMAL_6F,
+                &mesh6_4,
+            )?,
+            solid_sphere: StaticMesh::new_instanced::<PropInstance>(
+                ctx,
+                &sphere_v,
+                &sphere_i,
+                VERTEX_POS_NORMAL_6F_STRIDE,
+                VERTEX_POS_NORMAL_6F,
+                &mesh6_4,
+            )?,
+            glyph_box: StaticMesh::new_instanced::<PropInstance>(
+                ctx,
+                &box_v,
+                &box_i,
+                VERTEX_POS_NORMAL_6F_STRIDE,
+                VERTEX_POS_NORMAL_6F,
+                &mesh6_4,
+            )?,
+            glyph_quad: StaticMesh::new_instanced::<PropInstance>(
+                ctx,
+                &centered_quad_v,
+                &centered_quad_i,
+                VERTEX_POS_NORMAL_6F_STRIDE,
+                VERTEX_POS_NORMAL_6F,
+                &mesh6_4,
+            )?,
+            cutout_quad: StaticMesh::new_instanced::<CutoutPropInstance>(
+                ctx,
+                &quad_v,
+                &quad_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_3,
+            )?,
+            string_quad: StaticMesh::new_instanced::<StringInstance>(
+                ctx,
+                &quad_v,
+                &quad_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_2,
+            )?,
+            wire_strip: StaticMesh::new_instanced::<WireInstance>(
+                ctx,
+                &wire_v,
+                &wire_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_1,
+            )?,
+            batch: NeonStreetBatch::new(),
+        })
+    }
+
+    pub(crate) fn destroy(&mut self, ctx: GlMeshCtx<'_>) {
+        self.facade_quad.destroy(ctx);
+        self.city_quad.destroy(ctx);
+        self.billboard_box.destroy(ctx);
+        self.sign_quad.destroy(ctx);
+        self.solid_box.destroy(ctx);
+        self.solid_rod.destroy(ctx);
+        self.solid_sphere.destroy(ctx);
+        self.glyph_box.destroy(ctx);
+        self.glyph_quad.destroy(ctx);
+        self.cutout_quad.destroy(ctx);
+        self.string_quad.destroy(ctx);
+        self.wire_strip.destroy(ctx);
+    }
+
+    /// Executes the single depth-buffered Neon Street rasterization pass:
+    /// opaque geometry (signs -> props -> facades -> city -> billboards ->
+    /// cutouts) -> wet ground/sky at `z_ndc = 1.0` -> blended lantern strings
+    /// -> blended overhead wires.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pass(
+        &mut self,
+        ops: GlOps<'_>,
+        handles: GlHandles,
+        snapshot: &FrameSnapshot,
+        packed: &PackedFrameData,
+        profile: TierRenderProfile,
+        state_height: u32,
+        out_w: u32,
+        out_h: u32,
+        res: &NeonStreetPassResources,
+    ) {
+        let mut pass = ops.begin_3d_pass(if res.has_mrt_depth { 2 } else { 1 });
+        pass.clear_depth(1.0);
+
+        // 1. Projecting street signs (double-sided thin quads, frontmost occluders).
+        if !self.batch.signs.is_empty() {
+            pass.set_cull_face(CullFace::Disabled);
+            ops.use_program(res.prog_sign);
+            bind_scene_uniforms(
+                ops,
+                res.prog_sign,
+                snapshot,
+                packed,
+                out_w,
+                out_h,
+                profile,
+                state_height,
+            );
+            ops.bind_sampler_2d(res.prog_sign, "uState", 0, handles.state_tex);
+            ops.bind_sampler_2d(res.prog_sign, "uGlyphs", 1, res.glyphs_tex);
+            ops.bind_sampler_2d(res.prog_sign, "uGlyphsA", 2, res.glyphs_a_tex);
+            pass.upload_and_draw_instanced(&mut self.sign_quad, &self.batch.signs);
+        }
+
+        // 2. Solid opaque props (boxes, rods, spheres — closed CCW solids).
+        let has_solid = !self.batch.solid_boxes.is_empty()
+            || !self.batch.solid_rods.is_empty()
+            || !self.batch.solid_spheres.is_empty();
+        if has_solid {
+            pass.set_cull_face(CullFace::Back);
+            ops.use_program(res.prog_solid_prop);
+            bind_scene_uniforms(
+                ops,
+                res.prog_solid_prop,
+                snapshot,
+                packed,
+                out_w,
+                out_h,
+                profile,
+                state_height,
+            );
+            ops.bind_sampler_2d(res.prog_solid_prop, "uState", 0, handles.state_tex);
+            pass.upload_and_draw_instanced(&mut self.solid_box, &self.batch.solid_boxes);
+            pass.upload_and_draw_instanced(&mut self.solid_rod, &self.batch.solid_rods);
+            pass.upload_and_draw_instanced(&mut self.solid_sphere, &self.batch.solid_spheres);
+        }
+
+        // 3. Glyph-textured props (arches, boards, banners, front sign faces).
+        let has_glyph = !self.batch.glyph_boxes.is_empty() || !self.batch.glyph_quads.is_empty();
+        if has_glyph {
+            ops.use_program(res.prog_glyph_prop);
+            bind_scene_uniforms(
+                ops,
+                res.prog_glyph_prop,
+                snapshot,
+                packed,
+                out_w,
+                out_h,
+                profile,
+                state_height,
+            );
+            ops.bind_sampler_2d(res.prog_glyph_prop, "uState", 0, handles.state_tex);
+            ops.bind_sampler_2d(res.prog_glyph_prop, "uGlyphs", 1, res.glyphs_tex);
+            ops.bind_sampler_2d(res.prog_glyph_prop, "uGlyphsA", 2, res.glyphs_a_tex);
+
+            if !self.batch.glyph_boxes.is_empty() {
+                pass.set_cull_face(CullFace::Back);
+                pass.upload_and_draw_instanced(&mut self.glyph_box, &self.batch.glyph_boxes);
+            }
+            if !self.batch.glyph_quads.is_empty() {
+                pass.set_cull_face(CullFace::Disabled);
+                pass.upload_and_draw_instanced(&mut self.glyph_quad, &self.batch.glyph_quads);
+            }
+        }
+
+        // 4. Street-facing building facades (single-sided CCW quads).
+        if !self.batch.facades.is_empty() {
+            pass.set_cull_face(CullFace::Back);
+            ops.use_program(res.prog_facade);
+            bind_scene_uniforms(
+                ops,
+                res.prog_facade,
+                snapshot,
+                packed,
+                out_w,
+                out_h,
+                profile,
+                state_height,
+            );
+            ops.bind_sampler_2d(res.prog_facade, "uState", 0, handles.state_tex);
+            ops.bind_sampler_2d(res.prog_facade, "uGlyphs", 1, res.glyphs_tex);
+            ops.bind_sampler_2d(res.prog_facade, "uGlyphsA", 2, res.glyphs_a_tex);
+            pass.upload_and_draw_instanced(&mut self.facade_quad, &self.batch.facades);
+        }
+
+        // 5. Outer city walls and roofs (CCW outward-facing quads).
+        if !self.batch.city_quads.is_empty() {
+            pass.set_cull_face(CullFace::Back);
+            ops.use_program(res.prog_city);
+            bind_scene_uniforms(
+                ops,
+                res.prog_city,
+                snapshot,
+                packed,
+                out_w,
+                out_h,
+                profile,
+                state_height,
+            );
+            ops.bind_sampler_2d(res.prog_city, "uState", 0, handles.state_tex);
+            pass.upload_and_draw_instanced(&mut self.city_quad, &self.batch.city_quads);
+        }
+
+        // 6. Rooftop billboards (closed CCW boxes).
+        if !self.batch.billboards.is_empty() {
+            pass.set_cull_face(CullFace::Back);
+            ops.use_program(res.prog_billboard);
+            bind_scene_uniforms(
+                ops,
+                res.prog_billboard,
+                snapshot,
+                packed,
+                out_w,
+                out_h,
+                profile,
+                state_height,
+            );
+            ops.bind_sampler_2d(res.prog_billboard, "uState", 0, handles.state_tex);
+            pass.upload_and_draw_instanced(&mut self.billboard_box, &self.batch.billboards);
+        }
+
+        // 7. Alpha-tested cutout props (hero bike wheels, people, parked bikes).
+        if !self.batch.cutouts.is_empty() {
+            pass.set_cull_face(CullFace::Disabled);
+            ops.use_program(res.prog_cutout_prop);
+            bind_scene_uniforms(
+                ops,
+                res.prog_cutout_prop,
+                snapshot,
+                packed,
+                out_w,
+                out_h,
+                profile,
+                state_height,
+            );
+            ops.bind_sampler_2d(res.prog_cutout_prop, "uState", 0, handles.state_tex);
+            pass.upload_and_draw_instanced(&mut self.cutout_quad, &self.batch.cutouts);
+        }
+
+        // 8. Wet ground + sky fullscreen triangle at z_ndc = 1.0 (early-Z rejects covered pixels).
+        pass.set_cull_face(CullFace::Disabled);
+        pass.set_depth_test(DepthTest::LessEqual);
+        pass.set_depth_write(DepthWrite::Disabled);
+        ops.use_program(res.prog_ground);
+        bind_scene_uniforms(
+            ops,
+            res.prog_ground,
+            snapshot,
+            packed,
+            out_w,
+            out_h,
+            profile,
+            state_height,
+        );
+        ops.bind_sampler_2d(res.prog_ground, "uState", 0, handles.state_tex);
+        pass.draw_arrays(handles.vao, 0, 3);
+
+        // 9 & 10. Blended overlays (lantern strings & overhead wires).
+        // Restrict draw_buffers to COLOR_ATTACHMENT0 so COLOR_ATTACHMENT1
+        // (R8 log-depth) is preserved untouched for neon_street_compose.frag.
+        let has_overlays = !self.batch.strings.is_empty()
+            || (res.prog_wires.is_some() && !self.batch.wires.is_empty());
+        if has_overlays {
+            pass.set_color_attachments(1);
+            pass.set_depth_test(DepthTest::Less);
+            pass.set_depth_write(DepthWrite::Disabled);
+
+            // 9. Lantern strings (far-to-near standard alpha blend).
+            if !self.batch.strings.is_empty() {
+                pass.set_blend(BlendMode::Alpha);
+                ops.use_program(res.prog_strings);
+                bind_scene_uniforms(
+                    ops,
+                    res.prog_strings,
+                    snapshot,
+                    packed,
+                    out_w,
+                    out_h,
+                    profile,
+                    state_height,
+                );
+                pass.upload_and_draw_instanced(&mut self.string_quad, &self.batch.strings);
+            }
+
+            // 10. Overhead wires (T1-T3 only; multiplicative darkening).
+            if let Some(prog_wires) = res.prog_wires
+                && profile.tier != DeviceTier::T0
+                && !self.batch.wires.is_empty()
+            {
+                pass.set_blend(BlendMode::MultiplyInverseAlpha);
+                ops.use_program(prog_wires);
+                bind_scene_uniforms(
+                    ops,
+                    prog_wires,
+                    snapshot,
+                    packed,
+                    out_w,
+                    out_h,
+                    profile,
+                    state_height,
+                );
+                pass.upload_and_draw_instanced(&mut self.wire_strip, &self.batch.wires);
+            }
+        }
+    }
+}
+
+fn build_unit_quad_2f() -> (Vec<f32>, Vec<u16>) {
+    let verts = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    (verts, indices)
+}
+
+fn build_centered_quad_6f() -> (Vec<f32>, Vec<u16>) {
+    let verts = vec![
+        -0.5, -0.5, 0.0, 0.0, 0.0, 1.0, // 0
+        0.5, -0.5, 0.0, 0.0, 0.0, 1.0, // 1
+        0.5, 0.5, 0.0, 0.0, 0.0, 1.0, // 2
+        -0.5, 0.5, 0.0, 0.0, 0.0, 1.0, // 3
+    ];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    (verts, indices)
+}
+
+/// Unit box `[-0.5, +0.5]^3` with outward right-handed CCW normals.
+fn build_unit_box_6f() -> (Vec<f32>, Vec<u16>) {
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        // +X
+        (
+            [1.0, 0.0, 0.0],
+            [
+                [0.5, -0.5, 0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, 0.5, -0.5],
+                [0.5, 0.5, 0.5],
+            ],
+        ),
+        // -X
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [-0.5, -0.5, -0.5],
+                [-0.5, -0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+        ),
+        // +Y
+        (
+            [0.0, 1.0, 0.0],
+            [
+                [-0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [0.5, 0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+        ),
+        // -Y
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [-0.5, -0.5, -0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, -0.5, 0.5],
+                [-0.5, -0.5, 0.5],
+            ],
+        ),
+        // +Z
+        (
+            [0.0, 0.0, 1.0],
+            [
+                [-0.5, -0.5, 0.5],
+                [0.5, -0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+            ],
+        ),
+        // -Z
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [0.5, -0.5, -0.5],
+                [-0.5, -0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+                [0.5, 0.5, -0.5],
+            ],
+        ),
+    ];
+    let mut verts = Vec::with_capacity(6 * 4 * 6);
+    let mut indices = Vec::with_capacity(6 * 6);
+    for (fi, (n, corners)) in faces.iter().enumerate() {
+        let base = (fi * 4) as u16;
+        for c in corners {
+            verts.extend_from_slice(&[c[0], c[1], c[2], n[0], n[1], n[2]]);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (verts, indices)
+}
+
+/// Capped cylinder rod along Y in `[-0.5, +0.5]` with radius `1.0` in XZ.
+fn build_rod_6f(sides: usize) -> (Vec<f32>, Vec<u16>) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    for i in 0..sides {
+        let a0 = (i as f32) * TAU / (sides as f32);
+        let a1 = ((i + 1) as f32) * TAU / (sides as f32);
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let base = (verts.len() / 6) as u16;
+        verts.extend_from_slice(&[c0, -0.5, s0, c0, 0.0, s0]);
+        verts.extend_from_slice(&[c0, 0.5, s0, c0, 0.0, s0]);
+        verts.extend_from_slice(&[c1, 0.5, s1, c1, 0.0, s1]);
+        verts.extend_from_slice(&[c1, -0.5, s1, c1, 0.0, s1]);
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    let top_center = (verts.len() / 6) as u16;
+    verts.extend_from_slice(&[0.0, 0.5, 0.0, 0.0, 1.0, 0.0]);
+    for i in 0..sides {
+        let a = (i as f32) * TAU / (sides as f32);
+        let (s, c) = a.sin_cos();
+        verts.extend_from_slice(&[c, 0.5, s, 0.0, 1.0, 0.0]);
+    }
+    for i in 0..sides {
+        let v0 = top_center + 1 + i as u16;
+        let v1 = top_center + 1 + ((i + 1) % sides) as u16;
+        indices.extend_from_slice(&[top_center, v1, v0]);
+    }
+    let bot_center = (verts.len() / 6) as u16;
+    verts.extend_from_slice(&[0.0, -0.5, 0.0, 0.0, -1.0, 0.0]);
+    for i in 0..sides {
+        let a = (i as f32) * TAU / (sides as f32);
+        let (s, c) = a.sin_cos();
+        verts.extend_from_slice(&[c, -0.5, s, 0.0, -1.0, 0.0]);
+    }
+    for i in 0..sides {
+        let v0 = bot_center + 1 + i as u16;
+        let v1 = bot_center + 1 + ((i + 1) % sides) as u16;
+        indices.extend_from_slice(&[bot_center, v0, v1]);
+    }
+    (verts, indices)
+}
+
+/// UV sphere of radius `1.0` with outward CCW winding.
+fn build_sphere_6f(lon: usize, lat: usize) -> (Vec<f32>, Vec<u16>) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    for iy in 0..=lat {
+        let v = iy as f32 / lat as f32;
+        let theta = v * PI;
+        let (st, ct) = theta.sin_cos();
+        for ix in 0..=lon {
+            let u = ix as f32 / lon as f32;
+            let phi = u * TAU;
+            let (sp, cp) = phi.sin_cos();
+            let x = st * cp;
+            let y = ct;
+            let z = st * sp;
+            verts.extend_from_slice(&[x, y, z, x, y, z]);
+        }
+    }
+    let stride = (lon + 1) as u16;
+    for iy in 0..lat {
+        for ix in 0..lon {
+            let i00 = (iy as u16) * stride + (ix as u16);
+            let i10 = i00 + 1;
+            let i01 = i00 + stride;
+            let i11 = i01 + 1;
+            indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+        }
+    }
+    (verts, indices)
+}
+
+/// 8-segment wire strip (`aSeg = (f in [0, 1], side in {-1, +1})`).
+fn build_wire_strip_2f(segments: usize) -> (Vec<f32>, Vec<u16>) {
+    let mut verts = Vec::with_capacity((segments + 1) * 4);
+    let mut indices = Vec::with_capacity(segments * 6);
+    for i in 0..=segments {
+        let f = i as f32 / segments as f32;
+        verts.extend_from_slice(&[f, -1.0, f, 1.0]);
+    }
+    for i in 0..segments {
+        let b = (i * 2) as u16;
+        indices.extend_from_slice(&[b, b + 1, b + 3, b, b + 3, b + 2]);
+    }
+    (verts, indices)
 }
 
 /// Shader pair descriptor selected per tier for Neon Street rasterization.
@@ -1913,24 +2502,27 @@ pub(crate) fn render(
     if tier == DeviceTier::T0 {
         let (street_fbo, street_tex, _depth_tex) =
             ctx.ensure_depth_scene_target(DEPTH_T0_KEY, street_w, street_h)?;
+        let handles = ctx.gl_handles();
         {
             let ops = ctx.ops();
+            let packed = ctx.packed_frame();
             ops.bind_framebuffer(Some(street_fbo));
             ops.invalidate_current_fbo(1);
             ops.viewport(street_w, street_h);
+            meshes.draw_pass(
+                ops,
+                handles,
+                &prep.snapshot,
+                packed,
+                prep.profile,
+                prep.state_height,
+                street_w,
+                street_h,
+                &pass_res,
+            );
         }
-        ctx.draw_neon_street_pass(
-            &mut meshes,
-            &prep.snapshot,
-            prep.profile,
-            prep.state_height,
-            street_w,
-            street_h,
-            &pass_res,
-        );
         ctx.put_neon_street_meshes(meshes);
 
-        let handles = ctx.gl_handles();
         {
             let ops = ctx.ops();
             let packed = ctx.packed_frame();
@@ -1972,21 +2564,25 @@ pub(crate) fn render(
     let (street_fbo, street_tex, street_depth_tex, _hw_depth_tex) =
         ctx.ensure_depth_mrt_scene_target(DEPTH_MRT_KEY, street_w, street_h)?;
 
+    let handles = ctx.gl_handles();
     {
         let ops = ctx.ops();
+        let packed = ctx.packed_frame();
         ops.bind_framebuffer(Some(street_fbo));
         ops.invalidate_current_fbo(2);
         ops.viewport(street_w, street_h);
+        meshes.draw_pass(
+            ops,
+            handles,
+            &prep.snapshot,
+            packed,
+            prep.profile,
+            prep.state_height,
+            street_w,
+            street_h,
+            &pass_res,
+        );
     }
-    ctx.draw_neon_street_pass(
-        &mut meshes,
-        &prep.snapshot,
-        prep.profile,
-        prep.state_height,
-        street_w,
-        street_h,
-        &pass_res,
-    );
     ctx.put_neon_street_meshes(meshes);
 
     let compose_pass = if bypass_compose {

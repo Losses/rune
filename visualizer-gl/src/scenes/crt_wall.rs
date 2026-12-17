@@ -16,8 +16,12 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use anyhow::Result;
 use visualizer::DeviceTier;
 
-use crate::crt_wall_gl::CrtWallPassResources;
 use crate::fbo::{TextureFormat, TextureSampling};
+use crate::mesh::{
+    CullFace, DepthTest, DepthWrite, GlMeshCtx, InstanceBuffer, StaticMesh, VERTEX_2F,
+    VERTEX_2F_STRIDE, VERTEX_3F, VERTEX_3F_STRIDE, VERTEX_POS_NORMAL_6F,
+    VERTEX_POS_NORMAL_6F_STRIDE, VertexAttrib,
+};
 use crate::renderer::{RenderDestination, ScenePassContext};
 use crate::scenes::{bind_scene_uniforms, pass_size};
 
@@ -63,6 +67,93 @@ pub(crate) struct CabinetInstance {
     pub half_model: [f32; 4],
     pub id_pad: [f32; 4],
     pub slot: [f32; 4],
+}
+
+const CABINET_INSTANCE_ATTRIBS: &[VertexAttrib] = &[
+    VertexAttrib::new(2, 4, 0),  // aInstCenterPlinth (vec4)
+    VertexAttrib::new(3, 4, 16), // aInstHalfModel (vec4)
+    VertexAttrib::new(4, 2, 32), // aInstId (vec2)
+    VertexAttrib::new(5, 4, 48), // aInstSlot (vec4)
+];
+
+/// GPU meshes and reusable instance buffers for hardware-rasterized CRT Wall rendering.
+pub(crate) struct CrtWallMeshes {
+    screens: [StaticMesh; MODEL_COUNT],
+    fronts: [StaticMesh; MODEL_COUNT],
+    sides: StaticMesh,
+    instance_buf: InstanceBuffer<CabinetInstance>,
+    buckets: [Vec<CabinetInstance>; MODEL_COUNT],
+    upload_scratch: Vec<CabinetInstance>,
+}
+
+impl CrtWallMeshes {
+    pub(crate) fn new(ctx: GlMeshCtx<'_>) -> Result<Self> {
+        let instance_buf = InstanceBuffer::<CabinetInstance>::new(ctx)?;
+
+        let mut screens_vec = Vec::with_capacity(MODEL_COUNT);
+        let mut fronts_vec = Vec::with_capacity(MODEL_COUNT);
+        for model in 0..MODEL_COUNT {
+            let (s_verts, s_idx) = build_screen_mesh(model);
+            screens_vec.push(StaticMesh::new_with_shared_instances(
+                ctx,
+                &s_verts,
+                &s_idx,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &instance_buf,
+                CABINET_INSTANCE_ATTRIBS,
+            )?);
+            let (f_verts, f_idx) = build_front_mesh(model);
+            fronts_vec.push(StaticMesh::new_with_shared_instances(
+                ctx,
+                &f_verts,
+                &f_idx,
+                VERTEX_3F_STRIDE,
+                VERTEX_3F,
+                &instance_buf,
+                CABINET_INSTANCE_ATTRIBS,
+            )?);
+        }
+        let (side_verts, side_idx) = build_sides_mesh();
+        let sides = StaticMesh::new_with_shared_instances(
+            ctx,
+            &side_verts,
+            &side_idx,
+            VERTEX_POS_NORMAL_6F_STRIDE,
+            VERTEX_POS_NORMAL_6F,
+            &instance_buf,
+            CABINET_INSTANCE_ATTRIBS,
+        )?;
+
+        let screens = screens_vec
+            .try_into()
+            .ok()
+            .expect("exactly MODEL_COUNT screen meshes");
+        let fronts = fronts_vec
+            .try_into()
+            .ok()
+            .expect("exactly MODEL_COUNT front meshes");
+
+        Ok(Self {
+            screens,
+            fronts,
+            sides,
+            instance_buf,
+            buckets: std::array::from_fn(|_| Vec::with_capacity(48)),
+            upload_scratch: Vec::with_capacity(256),
+        })
+    }
+
+    pub(crate) fn destroy(&mut self, ctx: GlMeshCtx<'_>) {
+        for m in &mut self.screens {
+            m.destroy(ctx);
+        }
+        for m in &mut self.fronts {
+            m.destroy(ctx);
+        }
+        self.sides.destroy(ctx);
+        self.instance_buf.destroy(ctx);
+    }
 }
 
 /// Generates the 28 CW perimeter points of the rounded screen aperture in model
@@ -472,7 +563,8 @@ pub(crate) fn render(
     let handles = ctx.gl_handles();
 
     // Pass 1: crt_wall_scope.frag -> scope_buf (0.30x, R8)
-    let (model_ranges, total_visible) = {
+    // Pass 2: Hardware-rasterized cabinets + back wall into out_depth
+    {
         let ops = ctx.ops();
         let packed = ctx.packed_frame();
 
@@ -499,12 +591,12 @@ pub(crate) fn render(
         // Extract visible cabinet instances bucketed by model for Pass 2.
         let frustum = CameraFrustum::from_head(&packed.u_head, out_w, out_h);
         let gaps = packed.u_frame[15];
-        let total =
+        let total_visible =
             extract_visible_instances(&prep.snapshot.state, gaps, &frustum, &mut meshes.buckets);
 
-        let mut ranges = [(0usize, 0usize); MODEL_COUNT];
+        let mut model_ranges = [(0usize, 0usize); MODEL_COUNT];
         meshes.upload_scratch.clear();
-        for (range, bucket) in ranges.iter_mut().zip(meshes.buckets.iter()) {
+        for (range, bucket) in model_ranges.iter_mut().zip(meshes.buckets.iter()) {
             let start = meshes.upload_scratch.len();
             meshes.upload_scratch.extend_from_slice(bucket);
             *range = (start, bucket.len());
@@ -514,33 +606,113 @@ pub(crate) fn render(
         ops.bind_framebuffer(Some(out_fbo));
         ops.invalidate_current_fbo(1);
         ops.viewport(out_w, out_h);
-        (ranges, total)
-    };
 
-    // Pass 2: Hardware-rasterized cabinets + back wall into out_depth
-    let pass_res = CrtWallPassResources {
-        prog_screen,
-        prog_front,
-        prog_sides,
-        prog_back,
-        scope_curr_tex,
-        plastic_tex,
-        plastic_tone_tex,
-    };
-    ctx.draw_crt_wall_pass(
-        &mut meshes,
-        &prep.snapshot,
-        prep.profile,
-        prep.state_height,
-        out_w,
-        out_h,
-        &model_ranges,
-        total_visible,
-        &pass_res,
-    );
+        {
+            let mut pass = ops.begin_3d_pass(1);
+            pass.clear_depth(1.0);
+            pass.set_cull_face(CullFace::Back);
 
-    if !use_trails {
-        ctx.ops().invalidate_fbo(scope_fbo, 1);
+            if total_visible > 0 {
+                pass.upload_instance_buffer(
+                    &mut meshes.instance_buf,
+                    &meshes.upload_scratch[..total_visible],
+                );
+
+                // Pass 2a: CRT screens (instanced per model, 7 models)
+                ops.use_program(prog_screen);
+                bind_scene_uniforms(
+                    ops,
+                    prog_screen,
+                    &prep.snapshot,
+                    packed,
+                    out_w,
+                    out_h,
+                    prep.profile,
+                    prep.state_height,
+                );
+                ops.bind_sampler_2d(prog_screen, "uState", 0, handles.state_tex);
+                ops.bind_sampler_2d(prog_screen, "uScopeBuf", 1, scope_curr_tex);
+                ops.bind_sampler_2d(prog_screen, "uCovers", 2, handles.covers_atlas_tex);
+                for (model, &(start, count)) in model_ranges.iter().enumerate() {
+                    if count > 0 {
+                        pass.draw_instanced_from(
+                            &meshes.screens[model],
+                            &meshes.instance_buf,
+                            start,
+                            count,
+                        );
+                    }
+                }
+
+                // Pass 2b: Front bezels/panels/grilles/knobs (instanced per model, 7 models)
+                ops.use_program(prog_front);
+                bind_scene_uniforms(
+                    ops,
+                    prog_front,
+                    &prep.snapshot,
+                    packed,
+                    out_w,
+                    out_h,
+                    prep.profile,
+                    prep.state_height,
+                );
+                ops.bind_sampler_2d(prog_front, "uState", 0, handles.state_tex);
+                ops.bind_sampler_2d(prog_front, "uCovers", 2, handles.covers_atlas_tex);
+                ops.bind_sampler_2d(prog_front, "uPlastic", 3, plastic_tex);
+                ops.bind_sampler_2d(prog_front, "uPlasticTone", 4, plastic_tone_tex);
+                for (model, &(start, count)) in model_ranges.iter().enumerate() {
+                    if count > 0 {
+                        pass.draw_instanced_from(
+                            &meshes.fronts[model],
+                            &meshes.instance_buf,
+                            start,
+                            count,
+                        );
+                    }
+                }
+
+                // Pass 2c: Cabinet sides/top/bottom (single instanced draw for all visible cabinets)
+                ops.use_program(prog_sides);
+                bind_scene_uniforms(
+                    ops,
+                    prog_sides,
+                    &prep.snapshot,
+                    packed,
+                    out_w,
+                    out_h,
+                    prep.profile,
+                    prep.state_height,
+                );
+                ops.bind_sampler_2d(prog_sides, "uState", 0, handles.state_tex);
+                ops.bind_sampler_2d(prog_sides, "uPlastic", 3, plastic_tex);
+                ops.bind_sampler_2d(prog_sides, "uPlasticTone", 4, plastic_tone_tex);
+                pass.draw_instanced(&meshes.sides, total_visible);
+            }
+
+            // Pass 2d: Back wall + miss fullscreen triangle at z_ndc = 1.0
+            pass.set_cull_face(CullFace::Disabled);
+            pass.set_depth_test(DepthTest::LessEqual);
+            pass.set_depth_write(DepthWrite::Disabled);
+            ops.use_program(prog_back);
+            bind_scene_uniforms(
+                ops,
+                prog_back,
+                &prep.snapshot,
+                packed,
+                out_w,
+                out_h,
+                prep.profile,
+                prep.state_height,
+            );
+            ops.bind_sampler_2d(prog_back, "uState", 0, handles.state_tex);
+            ops.bind_sampler_2d(prog_back, "uPlastic", 3, plastic_tex);
+            ops.bind_sampler_2d(prog_back, "uPlasticTone", 4, plastic_tone_tex);
+            pass.draw_arrays(handles.vao, 0, 3);
+        }
+
+        if !use_trails {
+            ops.invalidate_fbo(scope_fbo, 1);
+        }
     }
 
     ctx.put_crt_wall_meshes(meshes);

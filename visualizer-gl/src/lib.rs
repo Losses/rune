@@ -6,12 +6,11 @@
 
 pub mod cache;
 pub mod covers;
-mod crt_wall_gl;
 pub mod fbo;
 pub mod ffi;
 pub mod glsl;
 mod meadow_gl;
-mod neon_street_gl;
+pub(crate) mod mesh;
 pub mod renderer;
 pub mod scenes;
 pub mod state;

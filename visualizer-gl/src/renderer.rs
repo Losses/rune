@@ -481,8 +481,8 @@ struct GlResources {
     vao_bound: Cell<bool>,
     assets: HashMap<String, Texture>,
     meadow: Option<scenes::meadow::MeadowScene>,
-    crt_wall: Option<crate::crt_wall_gl::CrtWallMeshes>,
-    neon_street: Option<crate::neon_street_gl::NeonStreetMeshes>,
+    crt_wall: Option<scenes::crt_wall::CrtWallMeshes>,
+    neon_street: Option<scenes::neon_street::NeonStreetMeshes>,
     bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
@@ -598,6 +598,19 @@ impl<'a> GlOps<'a> {
         if let Some(program_id) = self.active_program.get() {
             self.maybe_refresh_program_binary(program_id);
         }
+    }
+
+    pub(crate) fn mesh_ctx(&self) -> crate::mesh::GlMeshCtx<'a> {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { crate::mesh::GlMeshCtx::from_active(self.gl) }
+    }
+
+    /// Starts a depth-buffered 3D rasterization pass with RAII state restoration.
+    pub(crate) fn begin_3d_pass(
+        &self,
+        mrt_color_attachments: usize,
+    ) -> crate::mesh::RenderPass3d<'a> {
+        crate::mesh::RenderPass3d::begin(*self, mrt_color_attachments)
     }
 
     /// Bind and invalidate `attachment_count` color attachments on a transient
@@ -939,9 +952,14 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    pub(crate) fn mesh_ctx(&self) -> crate::mesh::GlMeshCtx<'_> {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed by `ScenePassContext`.
+        unsafe { crate::mesh::GlMeshCtx::from_active(self.gl) }
+    }
+
     pub(crate) fn take_or_init_neon_street_meshes(
         &mut self,
-    ) -> Result<crate::neon_street_gl::NeonStreetMeshes> {
+    ) -> Result<scenes::neon_street::NeonStreetMeshes> {
         let existing = self
             .renderer
             .gl_res
@@ -951,57 +969,19 @@ impl<'a> ScenePassContext<'a> {
             .take();
         match existing {
             Some(m) => Ok(m),
-            // SAFETY: Active GL context guaranteed by `ScenePassContext`.
-            None => unsafe { crate::neon_street_gl::NeonStreetMeshes::new(self.gl) },
+            None => scenes::neon_street::NeonStreetMeshes::new(self.mesh_ctx()),
         }
     }
 
-    pub(crate) fn put_neon_street_meshes(
-        &mut self,
-        meshes: crate::neon_street_gl::NeonStreetMeshes,
-    ) {
+    pub(crate) fn put_neon_street_meshes(&mut self, meshes: scenes::neon_street::NeonStreetMeshes) {
         if let Some(gl_res) = self.renderer.gl_res.as_mut() {
             gl_res.neon_street = Some(meshes);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_neon_street_pass(
-        &mut self,
-        meshes: &mut crate::neon_street_gl::NeonStreetMeshes,
-        snapshot: &FrameSnapshot,
-        profile: TierRenderProfile,
-        state_height: u32,
-        out_w: u32,
-        out_h: u32,
-        res: &crate::neon_street_gl::NeonStreetPassResources,
-    ) {
-        let handles = self.gl_handles();
-        let ops = self.ops();
-        let packed = self.packed_frame();
-        // SAFETY: Active GL context, bound depth-enabled FBO, and valid mesh VAOs.
-        unsafe {
-            meshes.draw_pass(
-                self.gl,
-                ops,
-                handles,
-                snapshot,
-                packed,
-                profile,
-                state_height,
-                out_w,
-                out_h,
-                res,
-            );
-        }
-        ops.invalidate_current_depth();
-        ops.mark_vao_dirty();
-        ops.refresh_active_program_binary();
-    }
-
     pub(crate) fn take_or_init_crt_wall_meshes(
         &mut self,
-    ) -> Result<crate::crt_wall_gl::CrtWallMeshes> {
+    ) -> Result<scenes::crt_wall::CrtWallMeshes> {
         let existing = self
             .renderer
             .gl_res
@@ -1011,53 +991,14 @@ impl<'a> ScenePassContext<'a> {
             .take();
         match existing {
             Some(m) => Ok(m),
-            // SAFETY: Active GL context guaranteed by `ScenePassContext`.
-            None => unsafe { crate::crt_wall_gl::CrtWallMeshes::new(self.gl) },
+            None => scenes::crt_wall::CrtWallMeshes::new(self.mesh_ctx()),
         }
     }
 
-    pub(crate) fn put_crt_wall_meshes(&mut self, meshes: crate::crt_wall_gl::CrtWallMeshes) {
+    pub(crate) fn put_crt_wall_meshes(&mut self, meshes: scenes::crt_wall::CrtWallMeshes) {
         if let Some(gl_res) = self.renderer.gl_res.as_mut() {
             gl_res.crt_wall = Some(meshes);
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_crt_wall_pass(
-        &mut self,
-        meshes: &mut crate::crt_wall_gl::CrtWallMeshes,
-        snapshot: &FrameSnapshot,
-        profile: TierRenderProfile,
-        state_height: u32,
-        out_w: u32,
-        out_h: u32,
-        model_ranges: &[(usize, usize); scenes::crt_wall::MODEL_COUNT],
-        total_visible: usize,
-        res: &crate::crt_wall_gl::CrtWallPassResources,
-    ) {
-        let handles = self.gl_handles();
-        let ops = self.ops();
-        let packed = self.packed_frame();
-        // SAFETY: Active GL context, bound depth-enabled FBO, and valid mesh VAOs.
-        unsafe {
-            meshes.draw_pass(
-                self.gl,
-                ops,
-                handles,
-                snapshot,
-                packed,
-                profile,
-                state_height,
-                out_w,
-                out_h,
-                model_ranges,
-                total_visible,
-                res,
-            );
-        }
-        ops.invalidate_current_depth();
-        ops.mark_vao_dirty();
-        ops.refresh_active_program_binary();
     }
 
     pub(crate) fn ensure_target(
@@ -1754,11 +1695,12 @@ impl GlVisualizerRenderer {
             if let Some(mut meadow) = res.meadow.take() {
                 meadow.destroy(gl);
             }
+            let mesh_ctx = crate::mesh::GlMeshCtx::from_active(gl);
             if let Some(mut crt_wall) = res.crt_wall.take() {
-                crt_wall.destroy(gl);
+                crt_wall.destroy(mesh_ctx);
             }
             if let Some(mut neon_street) = res.neon_street.take() {
-                neon_street.destroy(gl);
+                neon_street.destroy(mesh_ctx);
             }
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
