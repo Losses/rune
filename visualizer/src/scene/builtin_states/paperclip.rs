@@ -1173,7 +1173,8 @@ impl PaperclipState {
         let song_switched = ctx.frame.song_seed != 0
             && self.last_song_seed != 0
             && ctx.frame.song_seed != self.last_song_seed;
-        let paused_seek = self.was_paused && ctx.music.playing == 0 && song_dt.abs() > 1e-3;
+        // 50 ms: above a one-frame pause race (8-16 ms), still catches a real paused drag.
+        let paused_seek = self.was_paused && ctx.music.playing == 0 && song_dt.abs() > 0.05;
         let forward_seek = song_dt > wall_dt.max(0.0) + 1.5;
         let jump = ctx.frame.first
             || song_switched
@@ -1188,6 +1189,8 @@ impl PaperclipState {
             self.cuts = ctx.shot.cuts;
             self.glide = 1.0;
         }
+        // Read before the jump rewrites `gate_last`: did the real bar line change?
+        let crossed_bar = now_bar.floor() != self.gate_last;
         if jump {
             self.rec_bar = [-1.0; 4];
             self.move_bar = -1000.0;
@@ -1214,7 +1217,7 @@ impl PaperclipState {
         let downbeat = if ctx.chart.is_some() {
             ctx.music.bars > 0
         } else {
-            changed
+            ctx.frame.first || crossed_bar
         };
         if changed || downbeat {
             let n = now_bar.floor();
@@ -1320,7 +1323,7 @@ impl PaperclipState {
             .sin()
             .atan2((self.pol.0 - self.face_to).cos());
         let settled = clock - self.face_beat > prm(ctx, PM_TURN_BEATS) + 1.5;
-        if off.abs() > TURN && settled && downbeat && !busy && !ctx.frame.first {
+        if off.abs() > TURN && settled && downbeat && !busy && !ctx.frame.first && !paused_seek {
             self.face_from = self.face_to;
             self.face_to += off
                 + if self.view > 4.5 && self.view < 5.5 {
@@ -2345,6 +2348,7 @@ mod tests {
         let (hop0, flip0) = (h.st.dynm[0].hop.x, h.st.dynm[0].flip.x);
         assert_eq!(h.st.rec_move[0], 6.0);
         // Paused 3 s in the background: song stands still, wall time runs on.
+        h.music.playing = 0;
         h.step(song + 3.0, song, 0.1);
         let (hop1, flip1) = (h.st.dynm[0].hop.x, h.st.dynm[0].flip.x);
         eprintln!(
@@ -2354,7 +2358,8 @@ mod tests {
         assert_eq!(h.st.rec_move[0], 6.0, "stall wiped the running move");
         assert!(hop1 > 0.3 && flip1 > 1.0 && flip1 < TAU - 0.5);
 
-        // Real backward seek.
+        // Real backward seek (playback resumes).
+        h.music.playing = 1;
         let t = song + 3.2;
         h.step(t, 4.0, dt);
         let kept = h.st.rec_bar.iter().filter(|b| **b >= 0.0).count();
@@ -2598,6 +2603,7 @@ mod tests {
             h.step(t, t, DT60);
         }
         let t = 299.0 * DT60;
+        h.music.playing = 0;
         let a = h.step(t, t, 0.0);
         let b = h.step(t, t, 0.0);
         let drift = a
@@ -2770,11 +2776,62 @@ mod tests {
         h.step(t + DT60, t + DT60, 0.0);
         h.step(t + DT60, t + DT60, 0.0);
         assert_eq!(h.st.hit_n, hits);
+        // A tiny 8 ms paused position jitter is a pause race, not a drag.
+        h.step(t + DT60, t + DT60 + 0.008, 0.0);
+        assert_eq!(h.st.hit_n, hits, "8 ms paused jitter reset the scene");
         // Drag +0.8 s while paused (< 1.5 s): one-frame snap.
         let to = t + DT60 + 0.8;
         h.step(t + DT60, to, 0.0);
         assert_snapped(&h, "paused drag");
         eprintln!("paused drag: hit_n {}, lift {:.4}", h.st.hit_n, h.st.lift);
+    }
+
+    #[test]
+    fn paperclip_same_bar_paused_drag_does_not_start_turn() {
+        let mut h = H::new();
+        // No chart in the harness; bars are 2 s (120 BPM, meter 4). Play to 10.8 s: bar 5, fract 0.4.
+        let mut t = 0.0f32;
+        while t < 10.8 {
+            h.step(t, t, DT60);
+            t += DT60;
+        }
+        let bar = |h: &H, s: f32| {
+            let c = s * h.inputs[IN_TEMPO] / 60.0 / h.inputs[IN_METER];
+            (c.floor(), c - c.floor())
+        };
+        let (bar0, frac0) = bar(&h, t);
+        assert!(frac0 >= 0.25, "setup: fract {frac0}");
+        // Face far from the camera, ready to turn.
+        h.st.face_to = h.st.pol.0 + 2.0;
+        h.st.face_from = h.st.face_to;
+        h.st.face_beat = h.inputs[IN_CLOCK] - 1000.0;
+        let face_to = h.st.face_to;
+        // Pause and settle.
+        h.music.playing = 0;
+        h.step(t, t, DT60);
+        h.step(t, t, 0.0);
+        // Drag forward 0.3 s inside the same bar.
+        let to = t + 0.3;
+        assert_eq!(bar(&h, to).0, bar0, "drag left the bar");
+        h.step(t, to, 0.0);
+        assert_eq!(h.st.face_to, face_to, "paused drag turned the dancer");
+        // A seek rewinds the turn stamp far into the past; a turn would stamp the clock.
+        let idle = |h: &H| h.st.face_beat < h.inputs[IN_CLOCK] - 500.0;
+        assert!(idle(&h), "paused drag started a turn");
+        h.step(t, to, 0.0);
+        assert!(idle(&h));
+        assert_eq!(h.st.face_to, face_to);
+        // Resume and cross into the next bar: the real turn still happens.
+        h.music.playing = 1;
+        let mut s = to;
+        let mut time = t;
+        while s < (bar0 + 1.0) * 2.0 + 0.2 {
+            s += DT60;
+            time += DT60;
+            h.step(time, s, DT60);
+        }
+        assert!(!idle(&h), "real bar crossing did not turn");
+        assert_ne!(h.st.face_to, face_to);
     }
 
     #[test]
