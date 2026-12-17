@@ -5,6 +5,9 @@ layout(location = 0) out vec4 fragColor;
 layout(location = 1) out vec4 fragDepth;
 #endif
 
+in vec3 vRayDir;
+flat in float vPix;
+
 uniform vec2 uSize;
 uniform vec4 uTimeInfo;
 uniform vec4 uAudio;
@@ -14,6 +17,22 @@ uniform vec4 uAccent;
 uniform sampler2D uState;
 #include "../state_helpers.glsl"
 #include "rast_common.glsl"
+
+float nsPuddleSmoothstep(vec2 p, float lo, float hi) {
+  float sum = 0.0;
+  float amp = 0.5;
+  float rem = 0.6630;
+  vec2 q = p;
+  for (int i = 0; i < 4; i++) {
+    sum += amp * rv_noise(q);
+    rem -= amp * 0.7072;
+    if (sum + rem <= lo) return 0.0;
+    if (sum - rem >= hi) return 1.0;
+    q = q * 2.03 + vec2(17.1, 9.3);
+    amp *= 0.5;
+  }
+  return smoothstep(lo, hi, sum);
+}
 
 vec3 nsSky(vec3 d, float quality) {
   float up = d.y;
@@ -92,12 +111,15 @@ vec3 nsShopSpill(vec3 p, float stDistrict, float stRow0) {
   float n0 = floor(p.z / UNIT);
   for (int ii = -1; ii <= 1; ii++) {
     float n = n0 + float(ii);
+    if (nsCrossing(n)) continue;
+    float outD = max(max(n * UNIT + 0.3 - p.z, p.z - (n * UNIT + UNIT - 0.3)), 0.0);
     for (int k = 0; k < 2; k++) {
       float s = float(k) * 2.0 - 1.0;
+      float maxDx = 5.7 - s * p.x;
+      if (maxDx < 0.0 || outD >= 0.2 + 0.6 * maxDx) continue;
       vec4 sw = nsShopWallCached(n, s, stRow0, stDistrict);
       float dx = sw.w - s * p.x;
       if (dx < 0.0) continue;
-      float outD = max(max(n * UNIT + 0.3 - p.z, p.z - (n * UNIT + UNIT - 0.3)), 0.0);
       float side = 1.0 - smoothstep(0.0, 0.2 + 0.6 * dx, outD);
       if (side > 1e-4) {
         e += sw.rgb * side / (1.0 + 0.3 * dx * dx);
@@ -114,83 +136,131 @@ vec3 nsGroundLight(vec3 p, float stDistrict, vec4 stHero, float stRow0, float st
 struct Blur {
   vec3 o;
   vec3 r;
-  float across;
-  float up;
+  float invAcross;
+  float invUp;
+  float invRx;
+  float invRz;
 };
 
 float nsFacingZ(Blur b, float plane, float x0, float x1, float y0, float y1) {
-  float t = (plane - b.o.z) / b.r.z;
+  float t = (plane - b.o.z) * b.invRz;
   if (t <= 0.05) return 0.0;
-  vec3 h = b.o + b.r * t;
-  vec2 miss = vec2(h.x - clamp(h.x, min(x0, x1), max(x0, x1)), h.y - clamp(h.y, y0, y1)) / t;
-  float cover = min(abs(x1 - x0) / t / (1.8 * b.across), 1.0);
-  vec2 q = miss / vec2(b.across, b.up);
-  return exp(-dot(q, q)) * cover;
+  float invT = 1.0 / t;
+  float hx = b.o.x + b.r.x * t;
+  float hy = b.o.y + b.r.y * t;
+  float qx = (hx - clamp(hx, min(x0, x1), max(x0, x1))) * invT * b.invAcross;
+  float qy = (hy - clamp(hy, y0, y1)) * invT * b.invUp;
+  float d2 = qx * qx + qy * qy;
+  if (d2 >= 9.210341) return 0.0;
+  float cover = min(abs(x1 - x0) * invT * b.invAcross * (1.0 / 1.8), 1.0);
+  return exp(-d2) * cover;
 }
 
 float nsFacingX(Blur b, float plane, float z0, float z1, float y0, float y1) {
-  float t = (plane - b.o.x) / b.r.x;
+  float t = (plane - b.o.x) * b.invRx;
   if (t <= 0.05) return 0.0;
-  vec3 h = b.o + b.r * t;
-  vec2 miss = vec2(h.z - clamp(h.z, z0, z1), h.y - clamp(h.y, y0, y1)) / t;
-  vec2 q = miss / vec2(b.across, b.up);
-  return exp(-dot(q, q));
+  float invT = 1.0 / t;
+  float hz = b.o.z + b.r.z * t;
+  float hy = b.o.y + b.r.y * t;
+  float qx = (hz - clamp(hz, z0, z1)) * invT * b.invAcross;
+  float qy = (hy - clamp(hy, y0, y1)) * invT * b.invUp;
+  float d2 = qx * qx + qy * qy;
+  if (d2 >= 9.210341) return 0.0;
+  return exp(-d2);
 }
 
 vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stM0Base, float stDistrict, float stDark, vec4 stHero) {
+  vec3 r = reflect(-v, n);
+  if (r.y <= 0.0) return vec3(0.0);
+  float across = 0.006 + 0.09 * rough;
+  float up = 0.02 + 0.7 * rough;
   Blur b;
   b.o = p;
-  b.r = reflect(-v, n);
-  b.across = 0.006 + 0.09 * rough;
-  b.up = 0.02 + 0.7 * rough;
-  if (b.r.y <= 0.0) return vec3(0.0);
+  b.r = r;
+  b.invAcross = 1.0 / across;
+  b.invUp = 1.0 / up;
+  b.invRx = (abs(r.x) > 1e-12) ? (1.0 / r.x) : 0.0;
+  b.invRz = (abs(r.z) > 1e-12) ? (1.0 / r.z) : 0.0;
+
   float f1 = max(1.0 - max(dot(n, v), 0.0), 1e-6);
   float f2 = f1 * f1;
   float fresnel = 0.02 + 0.98 * (f2 * f2 * f1);
   vec3 e = vec3(0.0);
+
   float z0 = p.z - UNIT;
-  float z1 = p.z + b.r.z / max(b.r.y, 0.04) * 14.0 + UNIT;
+  float z1 = p.z + r.z / max(r.y, 0.04) * 14.0 + UNIT;
   float zMin = min(z0, z1);
   float zMax = max(z0, z1);
   float first = floor(zMin / UNIT);
   float last = min(floor(zMax / UNIT), first + 11.0);
-  for (int nni = 0; nni < 12; nni++) {
-    float nn = first + float(nni);
-    if (nn > last) break;
-    if (nsCrossing(nn)) continue;
-    float mid = nn * UNIT + 0.5 * UNIT;
-    float fade = sat((mid - zMin) / UNIT + 0.5) * sat((zMax - mid) / UNIT + 0.5);
-    vec3 row = vec3(0.0);
-    for (int k = 0; k < 2; k++) {
-      float s = float(k) * 2.0 - 1.0;
-      vec4 sw = nsShopWallCached(nn, s, stRow0, stDistrict);
-      float w = sw.w;
-      float window = nsFacingX(b, s * w, nn * UNIT + 0.3, nn * UNIT + UNIT - 0.3, 0.2, 2.4);
-      if (window > 1e-4) {
-        row += sw.rgb * 0.8 * window;
-      }
-      vec4 sg = nsSignGeomCached(nn, s, stRow0, stHero);
-      if (sg.y > 0.0) {
-        float x0 = s * (w - 0.12);
-        float seen = nsFacingZ(b, sg.x, x0, x0 - s * sg.y, sg.z, sg.w);
-        if (seen > 1e-4) {
-          row += nsSignColCached(nn, s, stRow0, stDistrict, stDark) * 0.8 * seen;
+
+  float cutAcross = 3.035 * across;
+  if (r.z >= cutAcross) {
+    first = max(first, floor(p.z / UNIT));
+  } else if (r.z <= -cutAcross) {
+    last = min(last, floor(p.z / UNIT));
+  }
+
+  bool wallL = (b.invRx != 0.0) && (max((-HALF - p.x) * b.invRx, (-5.7 - p.x) * b.invRx) > 0.05);
+  bool wallR = (b.invRx != 0.0) && (max((HALF - p.x) * b.invRx, (5.7 - p.x) * b.invRx) > 0.05);
+  bool signL = (b.invRz != 0.0) && !((-p.x <= 2.13) && (-r.x <= -cutAcross));
+  bool signR = (b.invRz != 0.0) && !((p.x <= 2.13) && (r.x <= -cutAcross));
+
+  if (wallL || wallR || signL || signR) {
+    for (int nni = 0; nni < 12; nni++) {
+      float nn = first + float(nni);
+      if (nn > last) break;
+      if (nsCrossing(nn)) continue;
+      float mid = nn * UNIT + 0.5 * UNIT;
+      float fade = sat((mid - zMin) / UNIT + 0.5) * sat((zMax - mid) / UNIT + 0.5);
+      vec3 row = vec3(0.0);
+      for (int k = 0; k < 2; k++) {
+        bool doWall = (k == 0) ? wallL : wallR;
+        bool doSign = (k == 0) ? signL : signR;
+        if (!doWall && !doSign) continue;
+        float s = float(k) * 2.0 - 1.0;
+        vec4 sw = nsShopWallCached(nn, s, stRow0, stDistrict);
+        float w = sw.w;
+        if (doWall) {
+          float window = nsFacingX(b, s * w, nn * UNIT + 0.3, nn * UNIT + UNIT - 0.3, 0.2, 2.4);
+          if (window > 1e-4) {
+            row += sw.rgb * 0.8 * window;
+          }
+        }
+        if (doSign) {
+          vec4 sg = nsSignGeomCached(nn, s, stRow0, stHero);
+          if (sg.y > 0.0) {
+            float x0 = s * (w - 0.12);
+            float seen = nsFacingZ(b, sg.x, x0, x0 - s * sg.y, sg.z, sg.w);
+            if (seen > 1e-4) {
+              row += nsSignColCached(nn, s, stRow0, stDistrict, stDark) * 0.8 * seen;
+            }
+          }
         }
       }
+      e += row * fade;
     }
-    e += row * fade;
   }
-  float m0 = floor((zMin - 2.1) / (2.0 * UNIT));
-  for (int mi = 0; mi < 7; mi++) {
-    float m = m0 + float(mi);
-    float sz = nsStringZ(m);
-    if (sz >= zMax + UNIT) break;
-    vec4 st = nsStringCached(m, stM0Base);
-    if (st.w >= 0.0) {
-      float y = st.w - 0.79;
-      float seen = nsFacingZ(b, sz, -HALF, HALF, y - 0.25, y + 0.25);
-      if (seen > 1e-4) {
-        e += st.rgb * 0.45 * seen;
+
+  if (b.invRz != 0.0) {
+    float m0 = floor((zMin - 2.1) / (2.0 * UNIT));
+    float mLast = m0 + 6.0;
+    if (r.z > 0.0) {
+      m0 = max(m0, floor((p.z + 0.05 * r.z - 2.1) / (2.0 * UNIT)) + 1.0);
+    }
+    for (int mi = 0; mi < 7; mi++) {
+      float m = m0 + float(mi);
+      if (m > mLast) break;
+      float sz = nsStringZ(m);
+      if (sz >= zMax + UNIT) break;
+      if ((sz - p.z) * b.invRz <= 0.05) continue;
+      vec4 st = nsStringCached(m, stM0Base);
+      if (st.w >= 0.0) {
+        float y = st.w - 0.79;
+        float seen = nsFacingZ(b, sz, -HALF, HALF, y - 0.25, y + 0.25);
+        if (seen > 1e-4) {
+          e += st.rgb * 0.45 * seen;
+        }
       }
     }
   }
@@ -201,14 +271,14 @@ void nsGround(vec3 p, float aa, vec4 stHero, out vec3 albedoOut, out vec3 infoOu
   float ax = abs(p.x);
   float n = floor(p.z / UNIT);
   vec3 albedo;
-  vec2 tilt = vec2(0.0);
+  float bw = 0.0;
   if (!nsCrossing(n) && ax < nsWallX(n, (p.x > 0.0) ? 1.0 : -1.0)) {
     vec4 b = nsPaving(p, n, aa);
     albedo = b.rgb;
+    bw = b.w;
     if (nsHeroRow(n, stHero) && stHero.x == HERO_SIGNAL && ax < ROAD) {
       albedo = mix(albedo, vec3(0.55), rv_band(fract(p.x / 0.9), 0.0, 0.5, aa / 0.9) * rv_band(p.z - n * UNIT, 1.7, 4.1, aa));
     }
-    tilt = (vec2(nsH21(vec2(b.w, 1.3)), nsH21(vec2(b.w, 7.1))) - 0.5) * 0.06 * (1.0 - smoothstep(0.01, 0.05, aa)) * step(0.001, b.w);
   } else {
     albedo = vec3(0.045, 0.045, 0.05);
     float zl = p.z - n * UNIT;
@@ -222,26 +292,28 @@ void nsGround(vec3 p, float aa, vec4 stHero, out vec3 albedoOut, out vec3 infoOu
   float puddlesP = rvReadParam(35.0);
   float puddle = 0.0;
   if (puddlesP > 0.0) {
-    puddle = smoothstep(0.08, 0.2, rv_fbm(p.xz * 0.3 + vec2(3.1, 7.7), 4) + puddlesP * 0.25 - 0.2);
-    tilt = mix(tilt, vec2(rv_noise(p.xz * 6.0 + uTimeInfo.z * 0.7), rv_noise(p.zx * 6.0 - uTimeInfo.z * 0.6)) * 0.008, puddle);
+    float bias = puddlesP * 0.25 - 0.2;
+    puddle = nsPuddleSmoothstep(p.xz * 0.3 + vec2(3.1, 7.7), 0.08 - bias, 0.2 - bias);
   }
   albedo *= 1.0 - 0.6 * puddle;
   float wet = mix(0.35 * rvReadParam(34.0), 0.8, puddle);
+  vec2 tilt = vec2(0.0);
+  if (wet > 0.4) {
+    if (puddle < 1.0 && bw >= 0.001) {
+      tilt = (vec2(nsH21(vec2(bw, 1.3)), nsH21(vec2(bw, 7.1))) - 0.5) * 0.06 * (1.0 - smoothstep(0.01, 0.05, aa));
+    }
+    if (puddle > 0.0) {
+      vec2 ripple = vec2(rv_noise(p.xz * 6.0 + uTimeInfo.z * 0.7), rv_noise(p.zx * 6.0 - uTimeInfo.z * 0.6)) * 0.008;
+      tilt = (puddle < 1.0) ? mix(tilt, ripple, puddle) : ripple;
+    }
+  }
   albedoOut = albedo;
   infoOut = vec3(tilt, wet);
 }
 
 void main() {
-  vec2 invSize = 1.0 / max(uSize, vec2(1.0));
-  vec2 coord = FlutterFragCoord().xy;
-  vec2 uv = coord * invSize;
-  vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
-
-  vec3 o;
-  vec3 d;
-  float pix;
-  nsCameraRay(pxP, invSize.y, uHead[0].xyz, uHead[0].w, uHead[1].x, uHead[1].y, uHead[1].z, o, d, pix);
-
+  vec3 o = uHead[0].xyz;
+  vec3 d = vRayDir;
   float len = length(d);
   vec3 dn = d / len;
 
@@ -254,7 +326,7 @@ void main() {
     float dist = tg * len;
     vec3 gAlb;
     vec3 gInfo;
-    nsGround(p, dist * pix / max(-dn.y, 0.04), uHead[5], gAlb, gInfo);
+    nsGround(p, dist * vPix / max(-dn.y, 0.04), uHead[5], gAlb, gInfo);
     col = gAlb * nsGroundLight(p, uHead[3].w, uHead[5], uHead[4].z, uHead[4].w) * (1.0 - rvReadParam(38.0) * gInfo.z);
     float puddle = smoothstep(0.4, 0.8, gInfo.z);
     if (puddle > 0.0) {
@@ -268,7 +340,7 @@ void main() {
     col = nsSky(dn, rvReadCore(24.0));
   }
 
-  float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  float keepUniforms = (uSize.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
   fragColor = rvEncodeHdr(col + keepUniforms);
 #ifndef RV_T0
   fragDepth = vec4(nsEncodeLogDepth(tmax * len), 0.0, 0.0, 1.0);

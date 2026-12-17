@@ -455,7 +455,7 @@ impl NeonStreetMeshes {
                 state_height,
             );
             ops.bind_sampler_2d(res.prog_facade_upper, "uState", 0, handles.state_tex);
-            if res.has_mrt_depth {
+            if profile.tier != DeviceTier::T0 {
                 ops.bind_sampler_2d(res.prog_facade_upper, "uGlyphs", 1, res.glyphs_tex);
                 ops.bind_sampler_2d(res.prog_facade_upper, "uGlyphsA", 2, res.glyphs_a_tex);
             }
@@ -875,6 +875,14 @@ pub(crate) fn can_bypass_compose(u_frame: &[f32]) -> bool {
     let ink_p = u_frame.get(PARAM_INK_P).copied().unwrap_or(0.0);
     let blur_p = u_frame.get(PARAM_BLUR_P).copied().unwrap_or(0.0);
     ink_p <= 0.0 && blur_p <= 0.0
+}
+
+/// Returns `true` when the log-depth MRT attachment is actually read by
+/// `neon_street_compose.frag` (`tier != T0` and `inkP > 0.0`). When `false`,
+/// the scene renders to the single-color-attachment depth FBO so mobile TBDR
+/// GPUs skip allocating, clearing, and writing back the `R8` depth attachment.
+pub(crate) fn needs_mrt_depth(tier: DeviceTier, u_frame: &[f32]) -> bool {
+    tier != DeviceTier::T0 && u_frame.get(PARAM_INK_P).copied().unwrap_or(0.0) > 0.0
 }
 
 // ---- Exact GLSL procedural helpers (using GLSL fract = x - floor(x)) ----
@@ -2512,6 +2520,7 @@ pub(crate) fn render(
 ) -> Result<u32> {
     let prep = ctx.prepare_scene_frame(width, height, "Neon Street");
     let tier = prep.profile.tier;
+    let use_mrt_depth = needs_mrt_depth(tier, &ctx.packed_frame().u_frame);
     let shader_set = shaders_for_tier(tier);
 
     let prog_facade_shop =
@@ -2528,7 +2537,12 @@ pub(crate) fn render(
         ctx.get_or_compile_program_pair(shader_set.glyph_prop.0, shader_set.glyph_prop.1)?;
     let prog_cutout_prop =
         ctx.get_or_compile_program_pair(shader_set.cutout_prop.0, shader_set.cutout_prop.1)?;
-    let prog_ground = ctx.get_or_compile_program_pair(shader_set.ground.0, shader_set.ground.1)?;
+    let ground_frag = if use_mrt_depth {
+        shader_set.ground.1
+    } else {
+        "neon_street/ground_t0.frag"
+    };
+    let prog_ground = ctx.get_or_compile_program_pair(shader_set.ground.0, ground_frag)?;
     let prog_strings =
         ctx.get_or_compile_program_pair(shader_set.strings.0, shader_set.strings.1)?;
     let prog_wires = match shader_set.wires {
@@ -2573,7 +2587,7 @@ pub(crate) fn render(
         prog_wires,
         glyphs_tex,
         glyphs_a_tex,
-        has_mrt_depth: tier != DeviceTier::T0,
+        has_mrt_depth: use_mrt_depth,
     };
 
     if tier == DeviceTier::T0 {
@@ -2638,15 +2652,22 @@ pub(crate) fn render(
     }
 
     let bypass_compose = can_bypass_compose(&ctx.packed_frame().u_frame);
-    let (street_fbo, street_tex, street_depth_tex, _hw_depth_tex) =
-        ctx.ensure_depth_mrt_scene_target(DEPTH_MRT_KEY, street_w, street_h)?;
+    let (street_fbo, street_tex, street_depth_tex, mrt_attachments) = if use_mrt_depth {
+        let (fbo, tex, depth_tex, _hw_depth_tex) =
+            ctx.ensure_depth_mrt_scene_target(DEPTH_MRT_KEY, street_w, street_h)?;
+        (fbo, tex, Some(depth_tex), 2)
+    } else {
+        let (fbo, tex, _hw_depth_tex) =
+            ctx.ensure_depth_scene_target(DEPTH_T0_KEY, street_w, street_h)?;
+        (fbo, tex, None, 1)
+    };
 
     let handles = ctx.gl_handles();
     {
         let ops = ctx.ops();
         let packed = ctx.packed_frame();
         ops.bind_framebuffer(Some(street_fbo));
-        ops.invalidate_current_fbo(2);
+        ops.invalidate_current_fbo(mrt_attachments);
         ops.viewport(street_w, street_h);
         meshes.draw_pass(
             ops,
@@ -2697,7 +2718,12 @@ pub(crate) fn render(
                     prep.state_height,
                 );
                 ops.bind_sampler_2d(prog_compose, "uStreet", 0, street_tex);
-                ops.bind_sampler_2d(prog_compose, "uDepth", 1, street_depth_tex);
+                ops.bind_sampler_2d(
+                    prog_compose,
+                    "uDepth",
+                    1,
+                    street_depth_tex.unwrap_or(handles.fallback_tex),
+                );
                 ops.bind_sampler_2d(prog_compose, "uPrevTrail", 2, trail_prev_tex);
                 ops.draw_fullscreen_triangle(handles.vao);
                 trail_curr_tex
@@ -2723,7 +2749,7 @@ pub(crate) fn render(
         ops.bind_sampler_2d(prog_grade, "uStreet", 1, street_tex);
         ops.draw_fullscreen_triangle(handles.vao);
 
-        ops.invalidate_fbo(street_fbo, 2);
+        ops.invalidate_fbo(street_fbo, mrt_attachments);
     }
 
     if !bypass_compose {
@@ -2782,6 +2808,19 @@ mod tests {
         u_frame[PARAM_INK_P] = 0.0;
         u_frame[PARAM_BLUR_P] = 0.1;
         assert!(!can_bypass_compose(&u_frame));
+    }
+
+    #[test]
+    fn mrt_depth_triggers_only_when_non_t0_and_ink_enabled() {
+        let mut u_frame = vec![0.0_f32; 240];
+        assert!(!needs_mrt_depth(DeviceTier::T0, &u_frame));
+        assert!(!needs_mrt_depth(DeviceTier::T1, &u_frame));
+        assert!(!needs_mrt_depth(DeviceTier::T2, &u_frame));
+
+        u_frame[PARAM_INK_P] = 0.5;
+        assert!(!needs_mrt_depth(DeviceTier::T0, &u_frame));
+        assert!(needs_mrt_depth(DeviceTier::T1, &u_frame));
+        assert!(needs_mrt_depth(DeviceTier::T2, &u_frame));
     }
 
     #[test]
