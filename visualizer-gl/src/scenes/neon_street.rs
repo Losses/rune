@@ -69,6 +69,10 @@ pub(crate) struct FacadeInstance(pub [f32; 4]);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct FacadeUpperInstance(pub [f32; 16]);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CityQuadInstance(pub [f32; 12]);
 
 #[repr(C)]
@@ -98,6 +102,7 @@ pub(crate) struct WireInstance(pub [f32; 4]);
 /// Reusable CPU instance staging buffers for a single Neon Street frame.
 pub(crate) struct NeonStreetBatch {
     pub facades: Vec<FacadeInstance>,
+    pub facades_upper: Vec<FacadeUpperInstance>,
     pub city_quads: Vec<CityQuadInstance>,
     pub billboards: Vec<BillboardInstance>,
     pub signs: Vec<SignInstance>,
@@ -115,6 +120,7 @@ impl NeonStreetBatch {
     pub(crate) fn new() -> Self {
         Self {
             facades: Vec::with_capacity(160),
+            facades_upper: Vec::with_capacity(160),
             city_quads: Vec::with_capacity(512),
             billboards: Vec::with_capacity(32),
             signs: Vec::with_capacity(64),
@@ -131,6 +137,7 @@ impl NeonStreetBatch {
 
     pub(crate) fn clear(&mut self) {
         self.facades.clear();
+        self.facades_upper.clear();
         self.city_quads.clear();
         self.billboards.clear();
         self.signs.clear();
@@ -147,7 +154,8 @@ impl NeonStreetBatch {
 
 /// GPU meshes and reusable instance buffers for Neon Street.
 pub(crate) struct NeonStreetMeshes {
-    facade_quad: StaticMesh,
+    facade_shop_quad: StaticMesh,
+    facade_upper_quad: StaticMesh,
     city_quad: StaticMesh,
     billboard_box: StaticMesh,
     sign_quad: StaticMesh,
@@ -164,7 +172,8 @@ pub(crate) struct NeonStreetMeshes {
 
 /// Programs and textures needed for the single depth-buffered Neon Street pass.
 struct NeonStreetPassResources {
-    prog_facade: ProgramId,
+    prog_facade_shop: ProgramId,
+    prog_facade_upper: ProgramId,
     prog_city: ProgramId,
     prog_billboard: ProgramId,
     prog_sign: ProgramId,
@@ -191,17 +200,26 @@ impl NeonStreetMeshes {
         let quad_1 = instance_vec4_attribs::<1>(1);
         let quad_2 = instance_vec4_attribs::<2>(1);
         let quad_3 = instance_vec4_attribs::<3>(1);
+        let quad_4 = instance_vec4_attribs::<4>(1);
         let mesh6_2 = instance_vec4_attribs::<2>(2);
         let mesh6_4 = instance_vec4_attribs::<4>(2);
 
         Ok(Self {
-            facade_quad: StaticMesh::new_instanced::<FacadeInstance>(
+            facade_shop_quad: StaticMesh::new_instanced::<FacadeInstance>(
                 ctx,
                 &quad_v,
                 &quad_i,
                 VERTEX_2F_STRIDE,
                 VERTEX_2F,
                 &quad_1,
+            )?,
+            facade_upper_quad: StaticMesh::new_instanced::<FacadeUpperInstance>(
+                ctx,
+                &quad_v,
+                &quad_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_4,
             )?,
             city_quad: StaticMesh::new_instanced::<CityQuadInstance>(
                 ctx,
@@ -296,7 +314,8 @@ impl NeonStreetMeshes {
     }
 
     pub(crate) fn destroy(&mut self, ctx: GlMeshCtx<'_>) {
-        self.facade_quad.destroy(ctx);
+        self.facade_shop_quad.destroy(ctx);
+        self.facade_upper_quad.destroy(ctx);
         self.city_quad.destroy(ctx);
         self.billboard_box.destroy(ctx);
         self.sign_quad.destroy(ctx);
@@ -401,13 +420,13 @@ impl NeonStreetMeshes {
             }
         }
 
-        // 4. Street-facing building facades (single-sided CCW quads).
+        // 4a. Street-facing ground-floor shop facades (y in [0, min(hb, 3.1)], single-sided CCW quads).
         if !self.batch.facades.is_empty() {
             pass.set_cull_face(CullFace::Back);
-            ops.use_program(res.prog_facade);
+            ops.use_program(res.prog_facade_shop);
             bind_scene_uniforms(
                 ops,
-                res.prog_facade,
+                res.prog_facade_shop,
                 snapshot,
                 packed,
                 out_w,
@@ -415,10 +434,32 @@ impl NeonStreetMeshes {
                 profile,
                 state_height,
             );
-            ops.bind_sampler_2d(res.prog_facade, "uState", 0, handles.state_tex);
-            ops.bind_sampler_2d(res.prog_facade, "uGlyphs", 1, res.glyphs_tex);
-            ops.bind_sampler_2d(res.prog_facade, "uGlyphsA", 2, res.glyphs_a_tex);
-            pass.upload_and_draw_instanced(&mut self.facade_quad, &self.batch.facades);
+            ops.bind_sampler_2d(res.prog_facade_shop, "uState", 0, handles.state_tex);
+            ops.bind_sampler_2d(res.prog_facade_shop, "uGlyphs", 1, res.glyphs_tex);
+            ops.bind_sampler_2d(res.prog_facade_shop, "uGlyphsA", 2, res.glyphs_a_tex);
+            pass.upload_and_draw_instanced(&mut self.facade_shop_quad, &self.batch.facades);
+        }
+
+        // 4b. Street-facing upper building facades (y in [3.1, hb], single-sided CCW quads).
+        if !self.batch.facades_upper.is_empty() {
+            pass.set_cull_face(CullFace::Back);
+            ops.use_program(res.prog_facade_upper);
+            bind_scene_uniforms(
+                ops,
+                res.prog_facade_upper,
+                snapshot,
+                packed,
+                out_w,
+                out_h,
+                profile,
+                state_height,
+            );
+            ops.bind_sampler_2d(res.prog_facade_upper, "uState", 0, handles.state_tex);
+            if res.has_mrt_depth {
+                ops.bind_sampler_2d(res.prog_facade_upper, "uGlyphs", 1, res.glyphs_tex);
+                ops.bind_sampler_2d(res.prog_facade_upper, "uGlyphsA", 2, res.glyphs_a_tex);
+            }
+            pass.upload_and_draw_instanced(&mut self.facade_upper_quad, &self.batch.facades_upper);
         }
 
         // 5. Outer city walls and roofs (CCW outward-facing quads).
@@ -728,7 +769,8 @@ fn build_wire_strip_2f(segments: usize) -> (Vec<f32>, Vec<u16>) {
 /// Shader pair descriptor selected per tier for Neon Street rasterization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NeonStreetShaderSet {
-    pub facade: (&'static str, &'static str),
+    pub facade_shop: (&'static str, &'static str),
+    pub facade_upper: (&'static str, &'static str),
     pub city: (&'static str, &'static str),
     pub billboard: (&'static str, &'static str),
     pub sign: (&'static str, &'static str),
@@ -743,7 +785,14 @@ pub(crate) struct NeonStreetShaderSet {
 pub(crate) fn shaders_for_tier(tier: DeviceTier) -> NeonStreetShaderSet {
     match tier {
         DeviceTier::T0 => NeonStreetShaderSet {
-            facade: ("neon_street/facade.vert", "neon_street/facade_t0.frag"),
+            facade_shop: (
+                "neon_street/facade_shop.vert",
+                "neon_street/facade_shop_t0.frag",
+            ),
+            facade_upper: (
+                "neon_street/facade_upper.vert",
+                "neon_street/facade_upper_t0.frag",
+            ),
             city: ("neon_street/city.vert", "neon_street/city_t0.frag"),
             billboard: (
                 "neon_street/billboard.vert",
@@ -767,7 +816,14 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> NeonStreetShaderSet {
             wires: None,
         },
         DeviceTier::T1 => NeonStreetShaderSet {
-            facade: ("neon_street/facade.vert", "neon_street/facade.frag"),
+            facade_shop: (
+                "neon_street/facade_shop.vert",
+                "neon_street/facade_shop.frag",
+            ),
+            facade_upper: (
+                "neon_street/facade_upper.vert",
+                "neon_street/facade_upper.frag",
+            ),
             city: ("neon_street/city.vert", "neon_street/city.frag"),
             billboard: ("neon_street/billboard.vert", "neon_street/billboard.frag"),
             sign: ("neon_street/sign.vert", "neon_street/sign.frag"),
@@ -788,7 +844,14 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> NeonStreetShaderSet {
             wires: Some(("neon_street/wires.vert", "neon_street/wires.frag")),
         },
         DeviceTier::T2 | DeviceTier::T3 => NeonStreetShaderSet {
-            facade: ("neon_street/facade.vert", "neon_street/facade.frag"),
+            facade_shop: (
+                "neon_street/facade_shop.vert",
+                "neon_street/facade_shop.frag",
+            ),
+            facade_upper: (
+                "neon_street/facade_upper.vert",
+                "neon_street/facade_upper.frag",
+            ),
             city: ("neon_street/city.vert", "neon_street/city.frag"),
             billboard: ("neon_street/billboard.vert", "neon_street/billboard.frag"),
             sign: ("neon_street/sign.vert", "neon_street/sign.frag"),
@@ -1878,12 +1941,22 @@ pub(crate) fn extract_batch(
             if col_i == 1 || col_i == -1 {
                 let s = col_i as f32;
                 let w = ns_wall_x(n, s);
-                // Street-facing facade quad (backface-culled against camera X).
+                let span = ns_row_span(n, s);
+                // Street-facing facade quads (backface-culled against camera X),
+                // split cleanly at y = 3.1 into ground-floor shop and upper storeys.
                 if (s > 0.0 && cam.pos[0] < w) || (s < 0.0 && cam.pos[0] > -w) {
                     batch.facades.push(FacadeInstance([n, s, w, h]));
+                    if h > 3.1 {
+                        let st = ns_stack_of(n, s);
+                        let bx = ns_big_box_of(n, s, st);
+                        let kind = ns_front_kind(n, s);
+                        batch.facades_upper.push(FacadeUpperInstance([
+                            n, s, w, h, st[0], st[1], st[2], st[3], bx[0], bx[1], bx[2], bx[3],
+                            span.0, span.1, kind, 0.0,
+                        ]));
+                    }
                 }
                 // Rooftop billboard (deduplicated across merged 2-row spans).
-                let span = ns_row_span(n, s);
                 if n == span.0 || row_off == -1 {
                     let bb = ns_billboard_of(n, s);
                     if bb[1] > 0.0 {
@@ -2441,7 +2514,10 @@ pub(crate) fn render(
     let tier = prep.profile.tier;
     let shader_set = shaders_for_tier(tier);
 
-    let prog_facade = ctx.get_or_compile_program_pair(shader_set.facade.0, shader_set.facade.1)?;
+    let prog_facade_shop =
+        ctx.get_or_compile_program_pair(shader_set.facade_shop.0, shader_set.facade_shop.1)?;
+    let prog_facade_upper =
+        ctx.get_or_compile_program_pair(shader_set.facade_upper.0, shader_set.facade_upper.1)?;
     let prog_city = ctx.get_or_compile_program_pair(shader_set.city.0, shader_set.city.1)?;
     let prog_billboard =
         ctx.get_or_compile_program_pair(shader_set.billboard.0, shader_set.billboard.1)?;
@@ -2484,7 +2560,8 @@ pub(crate) fn render(
     }
 
     let pass_res = NeonStreetPassResources {
-        prog_facade,
+        prog_facade_shop,
+        prog_facade_upper,
         prog_city,
         prog_billboard,
         prog_sign,
@@ -2674,14 +2751,16 @@ mod tests {
     #[test]
     fn shader_selection_matches_tier_contracts() {
         let t0 = shaders_for_tier(DeviceTier::T0);
-        assert_eq!(t0.facade.1, "neon_street/facade_t0.frag");
+        assert_eq!(t0.facade_shop.1, "neon_street/facade_shop_t0.frag");
+        assert_eq!(t0.facade_upper.1, "neon_street/facade_upper_t0.frag");
         assert_eq!(t0.solid_prop.1, "neon_street/solid_prop_t0.frag");
         assert_eq!(t0.glyph_prop.1, "neon_street/glyph_prop_t0.frag");
         assert_eq!(t0.ground.1, "neon_street/ground_t0.frag");
         assert!(t0.wires.is_none());
 
         let t1 = shaders_for_tier(DeviceTier::T1);
-        assert_eq!(t1.facade.1, "neon_street/facade.frag");
+        assert_eq!(t1.facade_shop.1, "neon_street/facade_shop.frag");
+        assert_eq!(t1.facade_upper.1, "neon_street/facade_upper.frag");
         assert_eq!(t1.solid_prop.1, "neon_street/solid_prop_lite.frag");
         assert_eq!(t1.glyph_prop.1, "neon_street/glyph_prop_lite.frag");
         assert!(t1.wires.is_some());

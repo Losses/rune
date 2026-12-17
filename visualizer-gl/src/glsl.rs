@@ -398,17 +398,29 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street/glyphs.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/glyphs.glsl"
         )),
-        "neon_street/facade.vert" => Some(include_str!(
-            "../../lib/shaders/visualizer/neon_street/facade.vert"
+        "neon_street/facade_shop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop.vert"
         )),
-        "neon_street/facade_frag_body.glsl" => Some(include_str!(
-            "../../lib/shaders/visualizer/neon_street/facade_frag_body.glsl"
+        "neon_street/facade_shop_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_frag_body.glsl"
         )),
-        "neon_street/facade.frag" => Some(include_str!(
-            "../../lib/shaders/visualizer/neon_street/facade.frag"
+        "neon_street/facade_shop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop.frag"
         )),
-        "neon_street/facade_t0.frag" => Some(include_str!(
-            "../../lib/shaders/visualizer/neon_street/facade_t0.frag"
+        "neon_street/facade_shop_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_t0.frag"
+        )),
+        "neon_street/facade_upper.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper.vert"
+        )),
+        "neon_street/facade_upper_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper_frag_body.glsl"
+        )),
+        "neon_street/facade_upper.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper.frag"
+        )),
+        "neon_street/facade_upper_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper_t0.frag"
         )),
         "neon_street/city.vert" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/city.vert"

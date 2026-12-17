@@ -15,9 +15,18 @@ uniform vec4 uAccent;
 layout(location = 0) in vec2 aQuadPos;
 // (n, s, wall_x, hb)
 layout(location = 1) in vec4 aInst0;
+// nsStackOf(n, s)
+layout(location = 2) in vec4 aInst1;
+// nsBigBoxOf(n, s, st)
+layout(location = 3) in vec4 aInst2;
+// (span.x, span.y, kind, 0.0)
+layout(location = 4) in vec4 aInst3;
 
 out vec3 vWorldPos;
 flat out vec4 vInfo;
+flat out vec4 vStack;
+flat out vec4 vBigBox;
+flat out vec4 vSpanKind;
 
 void main() {
   float n = aInst0.x;
@@ -27,9 +36,12 @@ void main() {
   // s > 0: normal (-1, 0, 0), u along +Z, y along +Y -> (+Z) x (+Y) = (-1, 0, 0) CCW.
   // s < 0: normal (+1, 0, 0), u along -Z, y along +Y -> (-Z) x (+Y) = (+1, 0, 0) CCW.
   float u = (s > 0.0) ? (aQuadPos.x * UNIT) : ((1.0 - aQuadPos.x) * UNIT);
-  float y = aQuadPos.y * hb;
+  float y = (aQuadPos.y > 0.5) ? hb : 3.1;
   vec3 worldPos = vec3(s * wallX, y, n * UNIT + u);
   vWorldPos = worldPos;
   vInfo = aInst0;
+  vStack = aInst1;
+  vBigBox = aInst2;
+  vSpanKind = aInst3;
   gl_Position = nsProjectWorld(worldPos);
 }
