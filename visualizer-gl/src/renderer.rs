@@ -485,6 +485,7 @@ struct GlResources {
     neon_street: Option<scenes::neon_street::NeonStreetMeshes>,
     torii_sea: Option<scenes::torii_sea::ToriiSeaMeshes>,
     armillary: Option<scenes::armillary::ArmillaryMeshes>,
+    growth: Option<scenes::growth::GrowthMeshes>,
     bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
@@ -626,6 +627,19 @@ impl<'a> GlOps<'a> {
         unsafe {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             invalidate_color_attachments(self.gl, attachment_count);
+        }
+    }
+
+    /// Bind and invalidate `GL_DEPTH_ATTACHMENT` on a transient depth-only FBO
+    /// (e.g. shadow map) after its consumer pass finishes sampling it.
+    pub(crate) fn invalidate_fbo_depth(&self, fbo: Framebuffer) {
+        if !self.supports_invalidate {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            invalidate_depth_attachment(self.gl);
         }
     }
 
@@ -969,6 +983,20 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    pub(crate) fn ensure_depth_only_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_only_target(self.gl, key, width, height)
+        }
+    }
+
     pub(crate) fn mesh_ctx(&self) -> crate::mesh::GlMeshCtx<'_> {
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed by `ScenePassContext`.
         unsafe { crate::mesh::GlMeshCtx::from_active(self.gl) }
@@ -1062,6 +1090,20 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    pub(crate) fn take_or_init_growth_meshes(&mut self) -> Result<scenes::growth::GrowthMeshes> {
+        let existing = self.renderer.gl_res.as_mut().expect("gl_res").growth.take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::growth::GrowthMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_growth_meshes(&mut self, meshes: scenes::growth::GrowthMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.growth = Some(meshes);
+        }
+    }
+
     pub(crate) fn ensure_target(
         &mut self,
         key: &str,
@@ -1118,6 +1160,7 @@ impl<'a> ScenePassContext<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) fn ensure_mrt_target_with_formats(
         &mut self,
         key: &str,
@@ -1769,6 +1812,9 @@ impl GlVisualizerRenderer {
             if let Some(mut armillary) = res.armillary.take() {
                 armillary.destroy(mesh_ctx);
             }
+            if let Some(mut growth) = res.growth.take() {
+                growth.destroy(mesh_ctx);
+            }
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -1827,6 +1873,7 @@ impl GlVisualizerRenderer {
             neon_street: None,
             torii_sea: None,
             armillary: None,
+            growth: None,
             bellamy_backdrop_key: None,
         });
         Ok(())
@@ -2069,6 +2116,7 @@ impl GlVisualizerRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) unsafe fn ensure_mrt_target_with_formats(
         &mut self,
         gl: &glow::Context,
@@ -3015,6 +3063,13 @@ mod tests {
                 ("armillary/shape.vert", "armillary/shape_lite.frag"),
                 ("armillary/shape.vert", "armillary/shape.frag"),
                 ("armillary/ascii_planet.vert", "armillary/ascii_planet.frag"),
+                ("growth/shadow.vert", "growth/shadow.frag"),
+                ("growth/plate.vert", "growth/plate_lite.frag"),
+                ("growth/plate.vert", "growth/plate.frag"),
+                ("growth/rod.vert", "growth/rod_lite.frag"),
+                ("growth/rod.vert", "growth/rod.frag"),
+                ("growth/sky.vert", "growth/sky_lite.frag"),
+                ("growth/sky.vert", "growth/sky.frag"),
             ];
             for (idx, (vert_key, frag_key)) in crt_wall_rast_pairs.iter().enumerate() {
                 let vert_src = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)

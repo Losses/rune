@@ -313,6 +313,43 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
             "../../lib/shaders/visualizer/growth_depth.frag"
         )),
         "growth_dof.frag" => Some(include_str!("../../lib/shaders/visualizer/growth_dof.frag")),
+        "growth/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/rast_common.glsl"
+        )),
+        "growth/shadow.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/shadow.vert"
+        )),
+        "growth/shadow.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/shadow.frag"
+        )),
+        "growth/plate.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate.vert"
+        )),
+        "growth/plate_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate_frag_body.glsl"
+        )),
+        "growth/plate.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate.frag"
+        )),
+        "growth/plate_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate_lite.frag"
+        )),
+        "growth/rod.vert" => Some(include_str!("../../lib/shaders/visualizer/growth/rod.vert")),
+        "growth/rod_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/rod_frag_body.glsl"
+        )),
+        "growth/rod.frag" => Some(include_str!("../../lib/shaders/visualizer/growth/rod.frag")),
+        "growth/rod_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/rod_lite.frag"
+        )),
+        "growth/sky.vert" => Some(include_str!("../../lib/shaders/visualizer/growth/sky.vert")),
+        "growth/sky_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/sky_frag_body.glsl"
+        )),
+        "growth/sky.frag" => Some(include_str!("../../lib/shaders/visualizer/growth/sky.frag")),
+        "growth/sky_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/sky_lite.frag"
+        )),
         "neon_street_ground.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_ground.frag"
         )),

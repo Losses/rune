@@ -529,7 +529,9 @@ impl<'a> RenderPass3d<'a> {
         };
         // SAFETY: Active GL context and `GlStateGuard` guaranteed by `GlOps`.
         unsafe {
-            if mrt_color_attachments == 2 {
+            if mrt_color_attachments == 0 {
+                ctx.gl.color_mask(false, false, false, false);
+            } else if mrt_color_attachments == 2 {
                 ctx.gl
                     .draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
             }
@@ -768,7 +770,9 @@ impl Drop for RenderPass3d<'_> {
     fn drop(&mut self) {
         // SAFETY: Active GL context guaranteed by `GlMeshCtx`.
         unsafe {
-            if self.mrt_color_attachments == 2 && self.active_color_attachments != 2 {
+            if self.mrt_color_attachments == 0 {
+                self.ctx.gl.color_mask(true, true, true, true);
+            } else if self.mrt_color_attachments == 2 && self.active_color_attachments != 2 {
                 self.ctx
                     .gl
                     .draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
@@ -783,7 +787,9 @@ impl Drop for RenderPass3d<'_> {
             self.ctx.gl.disable(glow::BLEND);
             self.ctx.gl.bind_buffer(glow::ARRAY_BUFFER, None);
         }
-        self.ops.invalidate_current_depth();
+        if self.mrt_color_attachments > 0 {
+            self.ops.invalidate_current_depth();
+        }
         self.ops.mark_vao_dirty();
         self.ops.refresh_active_program_binary();
     }

@@ -268,19 +268,19 @@ mod tests {
 
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T0),
-            "growth_shade_lite.frag"
+            "growth/plate_lite.frag"
         );
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T1),
-            "growth_shade_lite.frag"
+            "growth/plate_lite.frag"
         );
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T2),
-            "growth_view.frag"
+            "growth/plate.frag"
         );
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T3),
-            "growth_view.frag"
+            "growth/plate.frag"
         );
 
         let ns_t0 = neon_street::shaders_for_tier(DeviceTier::T0);
