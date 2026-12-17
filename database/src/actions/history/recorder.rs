@@ -355,14 +355,10 @@ pub async fn record_playback_event(
     author_source_on(&tx, store, key).await?;
 
     if let Some((source_uuid, _)) = local_file {
-        match outcome {
-            PlayOutcome::PlayedThrough => {
-                dual_write_local_stats(&tx, store, source_uuid, input.device_id, true).await?;
-            }
-            PlayOutcome::Skipped => {
-                dual_write_local_stats(&tx, store, source_uuid, input.device_id, false).await?;
-            }
-            PlayOutcome::Partial => {}
+        if input.ended_naturally || outcome == PlayOutcome::PlayedThrough {
+            dual_write_local_stats(&tx, store, source_uuid, input.device_id, true).await?;
+        } else if outcome == PlayOutcome::Skipped {
+            dual_write_local_stats(&tx, store, source_uuid, input.device_id, false).await?;
         }
     }
 

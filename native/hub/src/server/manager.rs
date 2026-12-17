@@ -756,6 +756,8 @@ impl ServerManager {
         let library_id = library.library_sync.identity().await?.namespace;
         let (_, own) = parse_certificate(&self.certificate)?;
         let entries = super::sync_worker::peer_endpoints(&node, &own).await;
+        let mut saw_access_revoked = false;
+        let mut saw_unreachable = false;
         for hosts in entries {
             for endpoint in hosts {
                 let fingerprint = endpoint.fingerprint;
@@ -780,7 +782,6 @@ impl ServerManager {
                     .await
                     .map_err(RemoteAudioError::unreachable)?;
                     if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
-                        lifetime.cancel();
                         anyhow::bail!(RemoteAudioError::AccessRevoked);
                     }
                     if !response.status().is_success() {
@@ -864,11 +865,17 @@ impl ServerManager {
                                 })
                         }) =>
                     {
-                        return Err(error);
+                        saw_access_revoked = true;
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        saw_unreachable = true;
+                    }
                 }
             }
+        }
+        if saw_access_revoked && !saw_unreachable {
+            lifetime.cancel();
+            anyhow::bail!(RemoteAudioError::AccessRevoked);
         }
         anyhow::bail!(RemoteAudioError::unreachable(
             "no paired device currently has this audio"

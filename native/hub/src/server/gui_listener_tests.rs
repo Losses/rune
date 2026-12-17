@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     sync::{Notify, mpsc},
     task::JoinHandle,
-    time::{pause, resume, sleep},
+    time::sleep,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -113,6 +113,8 @@ struct DelayedRequest {
     failure: u8,
     #[serde(skip)]
     started: Option<Arc<Notify>>,
+    #[serde(skip)]
+    release: Option<Arc<Notify>>,
 }
 
 impl TypedRequest for DelayedRequest {
@@ -154,7 +156,11 @@ impl Signal for DelayedRequest {
         if let Some(started) = &self.started {
             started.notify_one();
         }
-        sleep(Duration::from_millis(self.delay_ms)).await;
+        if let Some(release) = &self.release {
+            release.notified().await;
+        } else if self.delay_ms > 0 {
+            sleep(Duration::from_millis(self.delay_ms)).await;
+        }
         match self.failure {
             1 => Err(ExpectedRequestError::CertificateMismatch.into()),
             2 => Err(anyhow!("listener internal failure")),
@@ -181,6 +187,7 @@ fn delayed(value: f32, delay_ms: u64, failure: u8) -> DelayedRequest {
         delay_ms,
         failure,
         started: None,
+        release: None,
     }
 }
 
@@ -215,19 +222,36 @@ async fn gui_listener_orders_same_type_without_blocking_other_types() -> Result<
     let fixture = fixture(dir.path()).await?;
     let mut slow = start::<DelayedRequest>(&fixture.global_params);
     let mut fast = start::<VolumeRequest>(&fixture.global_params);
-    // Paused time makes the first handler slow deterministically, without wall-clock races.
-    pause();
-    slow.send(delayed(1.0, 1000, 0));
+    // Gate the first slow handler deterministically with a Notify so it stays blocked
+    // until VolumeResponse arrives, without relying on paused simulated time.
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    slow.send(DelayedRequest {
+        value: 1.0,
+        delay_ms: 0,
+        failure: 0,
+        started: Some(started.clone()),
+        release: Some(release.clone()),
+    });
     slow.send(delayed(2.0, 0, 0));
+    tokio_time::timeout(TEST_DEADLINE, started.notified())
+        .await
+        .context("first delayed request did not start")?;
     fast.send(VolumeRequest {
-            call_id: None, volume: 0.63 });
+        call_id: None,
+        volume: 0.63,
+    });
     let response: VolumeResponse = tokio_time::timeout(
         TEST_DEADLINE,
         fast.receive("VolumeResponse"),
     )
     .await?;
     assert_eq!(response.volume, 0.63);
-    tokio_time::advance(Duration::from_secs(1)).await;
+    assert!(
+        slow.output.try_recv().is_err(),
+        "slow request completed before its gate was released"
+    );
+    release.notify_one();
     let first: VolumeResponse = slow.receive("VolumeResponse").await;
     let second: VolumeResponse = slow.receive("VolumeResponse").await;
     assert_eq!(
@@ -237,7 +261,6 @@ async fn gui_listener_orders_same_type_without_blocking_other_types() -> Result<
     );
     slow.stop().await;
     fast.stop().await;
-    resume();
     Ok(())
 }
 
@@ -314,6 +337,7 @@ async fn gui_listener_cancels_idle_pending_and_queued_requests() -> Result<()> {
         delay_ms: 60_000,
         failure: 0,
         started: Some(started.clone()),
+        release: None,
     });
     listener.send(delayed(2.0, 0, 0));
     tokio_time::timeout(TEST_DEADLINE, started.notified())

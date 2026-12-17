@@ -3626,9 +3626,19 @@ impl PlayerInternal {
                 if !self.listen_ended_emitted {
                     self.listen_ended_emitted = true;
                     if let (Some(item), Some(index), Some(path)) = (id, index, path) {
+                        let _ = self
+                            .event_sender
+                            .send(PlayerEvent::TrackEnded(TrackEndedEvent {
+                                item: item.clone(),
+                                origin: self.current_track_origin.clone(),
+                                listened,
+                                started_at,
+                                duration: self.current_track_duration,
+                                ended_naturally: true,
+                            }));
                         self.event_sender
                             .send(PlayerEvent::EndOfTrack {
-                                item: item.clone(),
+                                item,
                                 index,
                                 path,
                                 playback_mode,
@@ -3636,16 +3646,6 @@ impl PlayerInternal {
                                 started_at,
                             })
                             .with_context(|| "Failed to send EndOfTrack event")?;
-                        let _ = self
-                            .event_sender
-                            .send(PlayerEvent::TrackEnded(TrackEndedEvent {
-                                item,
-                                origin: self.current_track_origin.clone(),
-                                listened,
-                                started_at,
-                                duration: self.current_track_duration,
-                                ended_naturally: true,
-                            }));
                     } else {
                         warn!("Sink finished without complete current track metadata");
                     }
@@ -4411,17 +4411,17 @@ impl PlayerInternal {
             let listened = self.listen.heard();
             let started_at = self.listen.started_at();
             self.listen_ended_emitted = true;
-            self.end_of_track(item.clone(), index, path, listened, started_at)?;
             let _ = self
                 .event_sender
                 .send(PlayerEvent::TrackEnded(TrackEndedEvent {
-                    item,
+                    item: item.clone(),
                     origin: self.current_track_origin.clone(),
                     listened,
                     started_at,
                     duration: self.current_track_duration,
                     ended_naturally: true,
                 }));
+            self.end_of_track(item, index, path, listened, started_at)?;
         }
         Ok(true)
     }
