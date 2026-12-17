@@ -4,6 +4,18 @@
 #ifndef MEADOW_T0
 #define MEADOW_T0 0
 #endif
+#ifndef MEADOW_GRASS_BAKE
+#define MEADOW_GRASS_BAKE 0
+#endif
+#ifndef MEADOW_GRASS_CARD_BAKE
+#define MEADOW_GRASS_CARD_BAKE 0
+#endif
+#if MEADOW_GRASS_BAKE || MEADOW_GRASS_CARD_BAKE
+out vec4 oCol;
+void main(){
+  oCol = vec4(0.0);
+}
+#else
 in vec3 vC;
 in float vE;
 #if MEADOW_GRASS_CARD
@@ -62,3 +74,4 @@ void main(){
   oCol = outc(vC, vE);
 #endif
 }
+#endif

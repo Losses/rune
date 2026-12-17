@@ -1,7 +1,7 @@
 //! Meadow native OpenGL scene pipeline.
 
 use std::collections::{HashMap, HashSet};
-use std::f32::consts::PI;
+use std::f32::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -13,10 +13,10 @@ use visualizer::meadow::world::{Terrain, WRAP, Zones};
 
 use crate::meadow_gl::{
     COMMON_UBO_FLOATS, ChunkGpuBuffers, MeadowGl, PROG_BLOB_FAR, PROG_BLOB_FAR_T0, PROG_BLOB_NEAR,
-    PROG_BLUR, PROG_BRIGHT, PROG_FLOWER_FAR, PROG_FLOWER_FAR_T0, PROG_FLOWER_NEAR, PROG_GRASS_CARD,
-    PROG_GRASS_CARD_T0, PROG_GRASS_NEAR, PROG_GROUND, PROG_GROUND_T0, PROG_HM, PROG_PART,
-    PROG_POST, PROG_RAYS, PROG_SHADOW, PROG_SKY, PROG_SKY_T0, PROG_TREE, PROG_TREE_T0,
-    StaticMeshId, UniformSlot, tu,
+    PROG_BLUR, PROG_BRIGHT, PROG_FLOWER_BAKE, PROG_FLOWER_FAR_T0, PROG_GRASS_CARD_BAKE,
+    PROG_GRASS_CARD_T0, PROG_GRASS_NEAR_BAKE, PROG_GROUND, PROG_GROUND_T0, PROG_HM, PROG_PART,
+    PROG_POST, PROG_RAYS, PROG_SHADOW, PROG_SKY, PROG_SKY_T0, PROG_TREE, PROG_TREE_FADE,
+    PROG_TREE_T0, StaticMeshId, UniformSlot, tu,
 };
 use crate::renderer::{RenderDestination, ScenePassContext};
 
@@ -46,6 +46,113 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
     } else {
         [0.0, 0.0, 1.0]
     }
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn grass_cell_max_items(
+    kx: f32,
+    kz: f32,
+    cell: f32,
+    per: f32,
+    cam_mod: [f32; 2],
+    g_r: f32,
+    r_min: f32,
+    r_max: f32,
+    r_fade: f32,
+    den_x: f32,
+    items_per_cell: usize,
+) -> usize {
+    let dx = (kx + 0.5) * cell - cam_mod[0];
+    let dz = (kz + 0.5) * cell - cam_mod[1];
+    let d_ctr = dx.hypot(dz);
+    let half_diag = cell * FRAC_1_SQRT_2;
+    let d_min = (d_ctr - half_diag).max(0.0);
+    if d_min > g_r {
+        return 0;
+    }
+    let d_max = d_ctr + half_diag;
+    let wr_in = smoothstep_f32(r_min - r_fade, r_min, d_max);
+    let wr_out = 1.0 - smoothstep_f32(r_max - r_fade, r_max, d_min);
+    let wr_max = wr_in * wr_out;
+    if wr_max <= 0.0 {
+        return 0;
+    }
+    let want_full_max = 88.0 / (1.0 + (d_min * d_min) / 115.0);
+    let per_c = (cell * cell) / per;
+    let n_c_max = (wr_max * want_full_max * den_x * per_c).min(items_per_cell as f32);
+    if n_c_max <= 0.0 {
+        0
+    } else {
+        (n_c_max.ceil() as usize).min(items_per_cell)
+    }
+}
+
+/// Buckets `cells[start..]` in-place by exact conservative max item count (`1..=max_items`),
+/// dropping cells with 0 live items, reusing caller-owned `buckets` scratch, and returns
+/// contiguous `(offset, count, k)` runs.
+#[allow(clippy::too_many_arguments)]
+fn bucket_grass_cells(
+    cells: &mut Vec<[f32; 2]>,
+    buckets: &mut [Vec<[f32; 2]>; 17],
+    start: usize,
+    cell: f32,
+    per: f32,
+    cam_mod: [f32; 2],
+    g_r: f32,
+    r_min: f32,
+    r_max: f32,
+    r_fade: f32,
+    den_x: f32,
+    items_per_cell: usize,
+) -> Vec<(usize, i32, usize)> {
+    let slice = &cells[start..];
+    if slice.is_empty() || items_per_cell == 0 {
+        return Vec::new();
+    }
+    let max_k = items_per_cell.min(16);
+    for b in &mut buckets[1..=max_k] {
+        b.clear();
+    }
+    for &[kx, kz] in slice {
+        let k = grass_cell_max_items(
+            kx,
+            kz,
+            cell,
+            per,
+            cam_mod,
+            g_r,
+            r_min,
+            r_max,
+            r_fade,
+            den_x,
+            items_per_cell,
+        );
+        if k > 0 {
+            buckets[k.min(max_k)].push([kx, kz]);
+        }
+    }
+    cells.truncate(start);
+    let mut runs = Vec::with_capacity(max_k);
+    // Emit high-k (nearest) buckets first for front-to-back Early-Z
+    for k in (1..=max_k).rev() {
+        let b = &buckets[k];
+        if !b.is_empty() {
+            let off = cells.len();
+            cells.extend_from_slice(b);
+            runs.push((off, b.len() as i32, k));
+        }
+    }
+    runs
 }
 
 fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -549,7 +656,10 @@ pub(crate) struct MeadowScene {
     cell_scratch: Vec<[f32; 2]>,
     vis_chunks_scratch: Vec<(f32, (i32, i32), f32)>,
     sh_chunks_scratch: Vec<((i32, i32), f32)>,
+    sh_chunk_keys_scratch: Vec<(i32, i32)>,
+    last_sh_chunk_keys: Vec<(i32, i32)>,
     old_vis_scratch: Vec<(f32, usize, f32)>,
+    grass_buckets_scratch: [Vec<[f32; 2]>; 17],
     themes_uploaded: bool,
     last_themes: Vec<f32>,
     blended_themes: Vec<f32>,
@@ -642,7 +752,10 @@ impl MeadowScene {
             cell_scratch: Vec::with_capacity(8192),
             vis_chunks_scratch: Vec::with_capacity(128),
             sh_chunks_scratch: Vec::with_capacity(64),
+            sh_chunk_keys_scratch: Vec::with_capacity(64),
+            last_sh_chunk_keys: Vec::with_capacity(64),
             old_vis_scratch: Vec::with_capacity(32),
+            grass_buckets_scratch: std::array::from_fn(|_| Vec::new()),
             themes_uploaded: false,
             last_themes: vec![0.0f32; 672],
             blended_themes: vec![0.0f32; 672],
@@ -1242,25 +1355,31 @@ impl MeadowScene {
         vis_chunks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         old_vis.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-        // Shadow pass (disabled on T0; dirty-skip on T1-T3 when unchanged)
+        // Shadow pass (disabled on T0; dirty-skip on T1-T3 when shadow-box chunks & light unchanged)
+        self.sh_chunk_keys_scratch.clear();
+        for &(key, _) in &sh_chunks {
+            self.sh_chunk_keys_scratch.push(key);
+        }
+        self.sh_chunk_keys_scratch.sort_unstable();
+        let sh_chunks_changed = self.sh_chunk_keys_scratch != self.last_sh_chunk_keys;
         let sun_delta = (sun_dir_light[0] - self.last_sh_sun[0]).abs()
             + (sun_dir_light[1] - self.last_sh_sun[1]).abs()
             + (sun_dir_light[2] - self.last_sh_sun[2]).abs();
         let need_shadow = !is_t0
             && (self.sh_dirty
                 || any_sh_chunk_fading
+                || sh_chunks_changed
                 || sox != self.last_sh_origin[0]
                 || soz != self.last_sh_origin[1]
                 || sun_delta > 0.002
                 || (shadow_strength - self.last_sh_strength).abs() > 0.01
-                || self.chunks_gen != self.last_sh_chunks_gen
                 || sh_size != self.last_sh_size);
         if need_shadow {
             self.gl.set_blend_dither(gl, false, false);
-            self.gl.set_depth_test(gl, false, glow::LESS, true);
+            self.gl.set_depth_test(gl, true, glow::LESS, true);
             self.gl.set_cull_face(gl, false);
             self.gl.bind_fbo(gl, Some(self.gl.sh_fbo), sh_size, sh_size);
-            self.gl.clear_buffers(gl, 0.0, 0.0, 0.0, 1.0, false);
+            self.gl.clear_buffers(gl, 0.0, 0.0, 0.0, 1.0, true);
             self.gl.use_program(gl, PROG_SHADOW);
             self.gl.bind_textures_3d(gl, false);
 
@@ -1272,12 +1391,16 @@ impl MeadowScene {
                     self.gl.draw_chunk_blobs(gl, &c.buffers, false);
                 }
             }
+            self.gl.invalidate_depth_attachment(gl, self.gl.sh_fbo);
             self.sh_dirty = false;
             self.last_sh_origin = [sox, soz];
             self.last_sh_sun = sun_dir_light;
             self.last_sh_strength = shadow_strength;
             self.last_sh_chunks_gen = self.chunks_gen;
             self.last_sh_size = sh_size;
+            self.last_sh_chunk_keys.clear();
+            self.last_sh_chunk_keys
+                .extend_from_slice(&self.sh_chunk_keys_scratch);
         }
 
         // 3D Scene Pass
@@ -1294,7 +1417,9 @@ impl MeadowScene {
         self.gl.clear_buffers(gl, 0.0, 0.0, 0.0, 0.0, true);
         self.gl.bind_textures_3d(gl, !is_t0);
 
-        // 1. Ground pass FIRST (zero discard, zero gl_FragDepth -> primes hill/valley Early-Z)
+        // === PHASE 1: PURE OPAQUE (ZERO discard, ZERO gl_FragDepth -> full PowerVR HSR & Mali Early-Z) ===
+
+        // 1A. Ground pass FIRST (primes hill/valley depth)
         let ground_prog = if is_t0 { PROG_GROUND_T0 } else { PROG_GROUND };
         self.gl.set_cull_face(gl, true);
         self.gl.use_program(gl, ground_prog);
@@ -1318,30 +1443,35 @@ impl MeadowScene {
             None,
         );
 
-        // 2. Trees pass (CULL_FACE BACK CCW, front-to-back sorted trunks/rocks)
+        // 1B. Steady Trees pass (Pure Opaque PROG_TREE / PROG_TREE_T0, ZERO discard, CULL_FACE BACK CCW)
         let tree_prog = if is_t0 { PROG_TREE_T0 } else { PROG_TREE };
         self.gl.use_program(gl, tree_prog);
+        let mut has_fading_trees = !is_t0 && !old_vis.is_empty();
         for &(_, key, hide) in &vis_chunks {
+            if !is_t0 && hide.abs() > 1e-4 {
+                has_fading_trees = true;
+                continue;
+            }
             if let Some(c) = self.chunks.get(&key) {
                 let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
                 self.gl.set_vec3(gl, tree_prog, UniformSlot::Off, off);
-                self.gl.set_f32(gl, tree_prog, UniformSlot::Hide, hide);
                 self.gl.draw_chunk_mesh(gl, &c.buffers);
             }
         }
-        for &(_, idx, hide) in &old_vis {
-            let c = &self.old_chunks[idx];
-            let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
-            self.gl.set_vec3(gl, tree_prog, UniformSlot::Off, off);
-            self.gl.set_f32(gl, tree_prog, UniformSlot::Hide, hide);
-            self.gl.draw_chunk_mesh(gl, &c.buffers);
+        if is_t0 {
+            for &(_, idx, _hide) in &old_vis {
+                let c = &self.old_chunks[idx];
+                let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
+                self.gl.set_vec3(gl, tree_prog, UniformSlot::Off, off);
+                self.gl.draw_chunk_mesh(gl, &c.buffers);
+            }
         }
         self.gl.set_cull_face(gl, false);
 
         // Collect all visible grass + flower cells into one contiguous VBO upload per frame
         self.cell_scratch.clear();
         let g_r = st[274];
-        let mut grass_ranges = [(0usize, 0i32); 3];
+        let mut grass_runs: [Vec<(usize, i32, usize)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         // (cell, u_g_per, mesh_id, max_items, per_item_indices)
         let (card_mesh, card_indices) = if is_t0 {
             (StaticMeshId::GrassCardLite, 6usize)
@@ -1353,7 +1483,7 @@ impl MeadowScene {
             (1.0, CARD_BLADES, card_mesh, 10, card_indices),
             (2.0, CARD_BLADES, card_mesh, 10, card_indices),
         ];
-        for (ri, &(cell, _, _, _, _)) in grass_meta.iter().enumerate() {
+        for (ri, &(cell, per, _, max_items, _)) in grass_meta.iter().enumerate() {
             if is_t0 && ri == 0 {
                 continue;
             }
@@ -1361,6 +1491,8 @@ impl MeadowScene {
             let r_min = st[base + 2];
             let r_max = st[base + 3];
             let r_fade = st[base + 4];
+            let items_per_cell = (st[base + 5].round() as usize).clamp(1, max_items);
+            let den_x = st[base + 6];
             let r_min_eff = (r_min - r_fade - 1.0).max(0.0);
             let r_max_eff = r_max.min(g_r) + 1.0;
             let half_r = (r_max_eff / cell).ceil() as i32;
@@ -1384,7 +1516,20 @@ impl MeadowScene {
                 &planes,
                 &mut self.cell_scratch,
             );
-            grass_ranges[ri] = (start, (self.cell_scratch.len() - start) as i32);
+            grass_runs[ri] = bucket_grass_cells(
+                &mut self.cell_scratch,
+                &mut self.grass_buckets_scratch,
+                start,
+                cell,
+                per,
+                cam_mod,
+                g_r,
+                r_min,
+                r_max,
+                r_fade,
+                den_x,
+                items_per_cell,
+            );
         }
 
         let fl_r = st[279];
@@ -1396,7 +1541,7 @@ impl MeadowScene {
         let flower_passes: [(f32, f32, f32, StaticMeshId, usize); 2] = [
             (1.0, 0.0, 10.0, StaticMeshId::FlowerNear, 96),
             if is_t0 {
-                (0.0, 0.0, fl_r + 1.0, StaticMeshId::FlowerLite, 12)
+                (0.0, 0.0, fl_r + 1.0, StaticMeshId::FlowerLite, 42)
             } else {
                 (0.0, 7.0, fl_r + 1.0, StaticMeshId::Flower, 48)
             },
@@ -1431,66 +1576,105 @@ impl MeadowScene {
         }
         self.gl.upload_cells_safe(gl, &self.cell_scratch);
 
-        // 3. Grass near pass (Ring 0: zero discard, zero gl_FragDepth -> 100% Hardware Early-Z)
+        // 1C. Grass near pass (Ring 0: Pure Opaque, TF-baked once per blade -> drawn instanced)
         let mut grass_tile_runs = 0usize;
         let mut grass_instances = 0i64;
         let mut grass_ring_instances = [0i64; 3];
-        {
-            let (cell, per, mesh_id, max_items, per_item_indices) = grass_meta[0];
-            let (offset, count) = grass_ranges[0];
+        if !grass_runs[0].is_empty() {
+            let (cell, per, _, max_items, _) = grass_meta[0];
+            let base = 250;
+            let r_min = st[base + 2];
+            let r_max = st[base + 3];
+            let r_fade = st[base + 4];
+            let items_per_cell = (st[base + 5].round() as usize).clamp(1, max_items);
+            let den_x = st[base + 6];
+            let den_y = st[base + 7];
+            let g_mask = ((4096.0 / cell).round() as i32) - 1;
+            self.gl.use_program(gl, PROG_GRASS_NEAR_BAKE);
+            self.gl
+                .set_f32(gl, PROG_GRASS_NEAR_BAKE, UniformSlot::GR, g_r);
+            self.gl
+                .set_i32(gl, PROG_GRASS_NEAR_BAKE, UniformSlot::GMask, g_mask);
+            self.gl
+                .set_f32(gl, PROG_GRASS_NEAR_BAKE, UniformSlot::GCell, cell);
+            self.gl.set_vec4(
+                gl,
+                PROG_GRASS_NEAR_BAKE,
+                UniformSlot::GRing,
+                [r_min, r_max, r_fade, items_per_cell as f32],
+            );
+            self.gl
+                .set_vec2(gl, PROG_GRASS_NEAR_BAKE, UniformSlot::GDen, [den_x, den_y]);
+            self.gl
+                .set_f32(gl, PROG_GRASS_NEAR_BAKE, UniformSlot::GId, 0.0);
+            self.gl
+                .set_f32(gl, PROG_GRASS_NEAR_BAKE, UniformSlot::GPer, per);
+            self.gl.bake_and_draw_grass_near(gl, &grass_runs[0]);
+            let r0_cells: i64 = grass_runs[0].iter().map(|&(_, c, _)| i64::from(c)).sum();
+            grass_tile_runs += grass_runs[0].len();
+            grass_ring_instances[0] = r0_cells;
+            grass_instances += r0_cells;
+        }
+
+        // 1D. T0 Flower pass (12-gon contour mesh, ZERO discard -> Pure Opaque!)
+        let mut flower_tile_runs = 0usize;
+        let mut flower_instances = 0i64;
+        let mut flower_pass_instances = [0i64; 2];
+        if is_t0 {
+            let (offset, count) = flower_ranges[1];
             if count > 0 {
-                let base = 250;
-                let r_min = st[base + 2];
-                let r_max = st[base + 3];
-                let r_fade = st[base + 4];
-                let items_per_cell = (st[base + 5].round() as usize).clamp(1, max_items);
-                let den_x = st[base + 6];
-                let den_y = st[base + 7];
-                let g_mask = ((4096.0 / cell).round() as i32) - 1;
-                self.gl.use_program(gl, PROG_GRASS_NEAR);
-                self.gl.set_f32(gl, PROG_GRASS_NEAR, UniformSlot::GR, g_r);
+                let (_, _, _, mesh_id, per_item_indices) = flower_passes[1];
+                self.gl.use_program(gl, PROG_FLOWER_FAR_T0);
                 self.gl
-                    .set_i32(gl, PROG_GRASS_NEAR, UniformSlot::GMask, g_mask);
+                    .set_i32(gl, PROG_FLOWER_FAR_T0, UniformSlot::GMask, fl_mask);
                 self.gl
-                    .set_f32(gl, PROG_GRASS_NEAR, UniformSlot::GCell, cell);
-                self.gl.set_vec4(
-                    gl,
-                    PROG_GRASS_NEAR,
-                    UniformSlot::GRing,
-                    [r_min, r_max, r_fade, items_per_cell as f32],
-                );
+                    .set_f32(gl, PROG_FLOWER_FAR_T0, UniformSlot::GCell, fl_cell);
                 self.gl
-                    .set_vec2(gl, PROG_GRASS_NEAR, UniformSlot::GDen, [den_x, den_y]);
-                self.gl.set_f32(gl, PROG_GRASS_NEAR, UniformSlot::GId, 0.0);
-                self.gl.set_f32(gl, PROG_GRASS_NEAR, UniformSlot::GPer, per);
-                self.gl.draw_static_cells(
-                    gl,
-                    mesh_id,
-                    offset,
-                    count,
-                    per_item_indices * items_per_cell,
-                );
-                grass_tile_runs += 1;
-                grass_ring_instances[0] = i64::from(count);
-                grass_instances += i64::from(count);
+                    .set_f32(gl, PROG_FLOWER_FAR_T0, UniformSlot::GPer, fl_per as f32);
+                self.gl
+                    .set_f32(gl, PROG_FLOWER_FAR_T0, UniformSlot::GR, fl_r);
+                self.gl
+                    .draw_static_cells(gl, mesh_id, offset, count, per_item_indices * fl_per);
+                flower_tile_runs += 1;
+                flower_pass_instances[1] = i64::from(count);
+                flower_instances += i64::from(count);
             }
         }
 
-        // 4. Grass card pass (Ring 1 then Ring 2, front-to-back, O(1) 20 blades/card)
-        let grass_card_prog = if is_t0 {
-            PROG_GRASS_CARD_T0
-        } else {
-            PROG_GRASS_CARD
-        };
-        if grass_ranges[1].1 > 0 || grass_ranges[2].1 > 0 {
-            self.gl.use_program(gl, grass_card_prog);
-            self.gl.set_f32(gl, grass_card_prog, UniformSlot::GR, g_r);
-            for ri in 1..3 {
-                let (cell, per, mesh_id, max_items, per_item_indices) = grass_meta[ri];
-                let (offset, count) = grass_ranges[ri];
-                if count <= 0 {
+        // === PHASE 2: PUNCH-THROUGH (discard / alpha-test passes) ===
+
+        // 2A. Fading Trees pass (dithered fade-in/out chunks only; 0 draws in steady state)
+        if has_fading_trees {
+            self.gl.set_cull_face(gl, true);
+            self.gl.use_program(gl, PROG_TREE_FADE);
+            for &(_, key, hide) in &vis_chunks {
+                if hide.abs() <= 1e-4 {
                     continue;
                 }
+                if let Some(c) = self.chunks.get(&key) {
+                    let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
+                    self.gl.set_vec3(gl, PROG_TREE_FADE, UniformSlot::Off, off);
+                    self.gl.set_f32(gl, PROG_TREE_FADE, UniformSlot::Hide, hide);
+                    self.gl.draw_chunk_mesh(gl, &c.buffers);
+                }
+            }
+            for &(_, idx, hide) in &old_vis {
+                let c = &self.old_chunks[idx];
+                let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
+                self.gl.set_vec3(gl, PROG_TREE_FADE, UniformSlot::Off, off);
+                self.gl.set_f32(gl, PROG_TREE_FADE, UniformSlot::Hide, hide);
+                self.gl.draw_chunk_mesh(gl, &c.buffers);
+            }
+            self.gl.set_cull_face(gl, false);
+        }
+
+        // 2B. Grass card pass (Ring 1 then Ring 2, front-to-back, distance-band bucketed)
+        if !grass_runs[1].is_empty() || !grass_runs[2].is_empty() {
+            for ri in 1..3 {
+                if grass_runs[ri].is_empty() {
+                    continue;
+                }
+                let (cell, per, mesh_id, max_items, per_item_indices) = grass_meta[ri];
                 let base = 250 + ri * 8;
                 let r_min = st[base + 2];
                 let r_max = st[base + 3];
@@ -1499,64 +1683,93 @@ impl MeadowScene {
                 let den_x = st[base + 6];
                 let den_y = st[base + 7];
                 let g_mask = ((4096.0 / cell).round() as i32) - 1;
-                self.gl
-                    .set_i32(gl, grass_card_prog, UniformSlot::GMask, g_mask);
-                self.gl
-                    .set_f32(gl, grass_card_prog, UniformSlot::GCell, cell);
-                self.gl.set_vec4(
-                    gl,
-                    grass_card_prog,
-                    UniformSlot::GRing,
-                    [r_min, r_max, r_fade, items_per_cell as f32],
-                );
-                self.gl
-                    .set_vec2(gl, grass_card_prog, UniformSlot::GDen, [den_x, den_y]);
-                self.gl
-                    .set_f32(gl, grass_card_prog, UniformSlot::GId, ri as f32);
-                self.gl.set_f32(gl, grass_card_prog, UniformSlot::GPer, per);
-                self.gl.draw_static_cells(
-                    gl,
-                    mesh_id,
-                    offset,
-                    count,
-                    per_item_indices * items_per_cell,
-                );
-                grass_tile_runs += 1;
-                grass_ring_instances[ri] = i64::from(count);
-                grass_instances += i64::from(count);
+                if is_t0 {
+                    self.gl.use_program(gl, PROG_GRASS_CARD_T0);
+                    self.gl
+                        .set_f32(gl, PROG_GRASS_CARD_T0, UniformSlot::GR, g_r);
+                    self.gl
+                        .set_i32(gl, PROG_GRASS_CARD_T0, UniformSlot::GMask, g_mask);
+                    self.gl
+                        .set_f32(gl, PROG_GRASS_CARD_T0, UniformSlot::GCell, cell);
+                    self.gl.set_vec4(
+                        gl,
+                        PROG_GRASS_CARD_T0,
+                        UniformSlot::GRing,
+                        [r_min, r_max, r_fade, items_per_cell as f32],
+                    );
+                    self.gl
+                        .set_vec2(gl, PROG_GRASS_CARD_T0, UniformSlot::GDen, [den_x, den_y]);
+                    self.gl
+                        .set_f32(gl, PROG_GRASS_CARD_T0, UniformSlot::GId, ri as f32);
+                    self.gl
+                        .set_f32(gl, PROG_GRASS_CARD_T0, UniformSlot::GPer, per);
+                    let mut ring_cells = 0i64;
+                    for &(offset, count, k) in &grass_runs[ri] {
+                        self.gl
+                            .draw_static_cells(gl, mesh_id, offset, count, per_item_indices * k);
+                        grass_tile_runs += 1;
+                        ring_cells += i64::from(count);
+                    }
+                    grass_ring_instances[ri] = ring_cells;
+                    grass_instances += ring_cells;
+                } else {
+                    self.gl.use_program(gl, PROG_GRASS_CARD_BAKE);
+                    self.gl
+                        .set_f32(gl, PROG_GRASS_CARD_BAKE, UniformSlot::GR, g_r);
+                    self.gl
+                        .set_i32(gl, PROG_GRASS_CARD_BAKE, UniformSlot::GMask, g_mask);
+                    self.gl
+                        .set_f32(gl, PROG_GRASS_CARD_BAKE, UniformSlot::GCell, cell);
+                    self.gl.set_vec4(
+                        gl,
+                        PROG_GRASS_CARD_BAKE,
+                        UniformSlot::GRing,
+                        [r_min, r_max, r_fade, items_per_cell as f32],
+                    );
+                    self.gl
+                        .set_vec2(gl, PROG_GRASS_CARD_BAKE, UniformSlot::GDen, [den_x, den_y]);
+                    self.gl
+                        .set_f32(gl, PROG_GRASS_CARD_BAKE, UniformSlot::GId, ri as f32);
+                    self.gl
+                        .set_f32(gl, PROG_GRASS_CARD_BAKE, UniformSlot::GPer, per);
+                    self.gl.bake_and_draw_grass_card(gl, &grass_runs[ri], per);
+                    let ring_cells: i64 =
+                        grass_runs[ri].iter().map(|&(_, c, _)| i64::from(c)).sum();
+                    grass_tile_runs += grass_runs[ri].len();
+                    grass_ring_instances[ri] = ring_cells;
+                    grass_instances += ring_cells;
+                }
             }
         }
 
-        // 5. Flowers pass (compile-time split PROG_FLOWER_NEAR first, then PROG_FLOWER_FAR)
-        let mut flower_tile_runs = 0usize;
-        let mut flower_instances = 0i64;
-        let mut flower_pass_instances = [0i64; 2];
-        let flower_progs = [
-            PROG_FLOWER_NEAR,
-            if is_t0 {
-                PROG_FLOWER_FAR_T0
-            } else {
-                PROG_FLOWER_FAR
-            },
-        ];
-        for (fi, &(_, _r_min, _r_max, mesh_id, per_item_indices)) in
-            flower_passes.iter().enumerate()
-        {
-            let (offset, count) = flower_ranges[fi];
-            if count <= 0 {
-                continue;
+        // 2C. T1-T3 Flowers pass (TF-baked once per flower -> 30x-62x fewer texture fetches!)
+        if !is_t0 {
+            for fi in 0..2 {
+                let (offset, count) = flower_ranges[fi];
+                if count <= 0 {
+                    continue;
+                }
+                let near = fi == 0;
+                self.gl.use_program(gl, PROG_FLOWER_BAKE);
+                self.gl
+                    .set_i32(gl, PROG_FLOWER_BAKE, UniformSlot::GMask, fl_mask);
+                self.gl
+                    .set_f32(gl, PROG_FLOWER_BAKE, UniformSlot::GCell, fl_cell);
+                self.gl
+                    .set_f32(gl, PROG_FLOWER_BAKE, UniformSlot::GPer, fl_per as f32);
+                self.gl.set_f32(gl, PROG_FLOWER_BAKE, UniformSlot::GR, fl_r);
+                self.gl.set_f32(
+                    gl,
+                    PROG_FLOWER_BAKE,
+                    UniformSlot::GId,
+                    if near { 1.0 } else { 0.0 },
+                );
+                self.gl
+                    .bake_and_draw_flowers(gl, offset, count, fl_per, near);
+                flower_tile_runs += 1;
+                flower_pass_instances[fi] = i64::from(count);
+                flower_instances += i64::from(count);
             }
-            let prog = flower_progs[fi];
-            self.gl.use_program(gl, prog);
-            self.gl.set_i32(gl, prog, UniformSlot::GMask, fl_mask);
-            self.gl.set_f32(gl, prog, UniformSlot::GCell, fl_cell);
-            self.gl.set_f32(gl, prog, UniformSlot::GPer, fl_per as f32);
-            self.gl.set_f32(gl, prog, UniformSlot::GR, fl_r);
-            self.gl
-                .draw_static_cells(gl, mesh_id, offset, count, per_item_indices * fl_per);
-            flower_tile_runs += 1;
-            flower_pass_instances[fi] = i64::from(count);
-            flower_instances += i64::from(count);
         }
 
         // 6. Blobs pass: blob_near first, then blob_far (zero gl_FragDepth -> Hardware Early-Z!)
@@ -1772,8 +1985,6 @@ impl MeadowScene {
             );
         }
         self.gl.draw_tri(gl);
-
-        // Restore depth state before post passes
         self.gl.set_depth_test(gl, false, glow::LESS, true);
 
         let ray_strength = st[125];

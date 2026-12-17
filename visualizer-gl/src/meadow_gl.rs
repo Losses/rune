@@ -1,13 +1,15 @@
 //! Low-level OpenGL / OpenGL ES 3.0 resource and draw helpers for Meadow.
 
+use std::f32::consts::TAU;
+
 use anyhow::{Result, bail};
 use glow::{
-    Buffer, Framebuffer, HasContext, PixelUnpackData, Program, Texture, UniformLocation,
-    VertexArray,
+    Buffer, Framebuffer, HasContext, PixelUnpackData, Program, Renderbuffer, Texture,
+    UniformLocation, VertexArray,
 };
 
 use crate::fbo::{DepthSceneTarget, RenderTarget, TextureFormat, TextureSampling};
-use crate::glsl::{GlslDialect, compile_program_pair, meadow_shader_sources};
+use crate::glsl::{GlslDialect, compile_program_pair_with_tf, meadow_shader_sources};
 
 pub(crate) mod tu {
     pub const NOISE: u32 = 0;
@@ -25,12 +27,12 @@ pub(crate) const UBO_BINDING_THEMES: u32 = 0;
 pub(crate) const UBO_BINDING_COMMON: u32 = 1;
 pub(crate) const COMMON_UBO_FLOATS: usize = 96;
 
-const NUM_PROGRAMS: usize = 22;
+const NUM_PROGRAMS: usize = 26;
 pub(crate) const PROG_HM: usize = 0;
 pub(crate) const PROG_GROUND: usize = 1;
-pub(crate) const PROG_GRASS_NEAR: usize = 2;
+pub(crate) const PROG_GRASS_NEAR_BAKE: usize = 2;
 pub(crate) const PROG_TREE: usize = 3;
-pub(crate) const PROG_FLOWER_NEAR: usize = 4;
+pub(crate) const PROG_FLOWER_BAKE: usize = 4;
 pub(crate) const PROG_BLOB_NEAR: usize = 5;
 pub(crate) const PROG_SHADOW: usize = 6;
 pub(crate) const PROG_PART: usize = 7;
@@ -39,15 +41,19 @@ pub(crate) const PROG_BRIGHT: usize = 9;
 pub(crate) const PROG_BLUR: usize = 10;
 pub(crate) const PROG_RAYS: usize = 11;
 pub(crate) const PROG_POST: usize = 12;
-pub(crate) const PROG_GRASS_CARD: usize = 13;
+pub(crate) const PROG_GRASS_CARD_BAKE: usize = 13;
 pub(crate) const PROG_BLOB_FAR: usize = 14;
-pub(crate) const PROG_FLOWER_FAR: usize = 15;
+pub(crate) const PROG_FLOWER_FAR_DRAW: usize = 15;
 pub(crate) const PROG_GROUND_T0: usize = 16;
 pub(crate) const PROG_TREE_T0: usize = 17;
 pub(crate) const PROG_GRASS_CARD_T0: usize = 18;
 pub(crate) const PROG_BLOB_FAR_T0: usize = 19;
 pub(crate) const PROG_FLOWER_FAR_T0: usize = 20;
 pub(crate) const PROG_SKY_T0: usize = 21;
+pub(crate) const PROG_TREE_FADE: usize = 22;
+pub(crate) const PROG_GRASS_NEAR_DRAW: usize = 23;
+pub(crate) const PROG_GRASS_CARD_DRAW: usize = 24;
+pub(crate) const PROG_FLOWER_NEAR_DRAW: usize = 25;
 
 pub(crate) const MESH_STRIDE: usize = 15;
 pub(crate) const BLOB_STRIDE: usize = 17;
@@ -248,11 +254,11 @@ impl ProgramLocs {
                 l.grid_off = q("uGridOff");
                 l.grid_mod = q("uGridMod");
             }
-            PROG_TREE | PROG_TREE_T0 | PROG_SHADOW => {
+            PROG_TREE | PROG_TREE_T0 | PROG_TREE_FADE | PROG_SHADOW => {
                 l.off = q("uOff");
                 l.hide = q("uHide");
             }
-            PROG_GRASS_NEAR | PROG_GRASS_CARD | PROG_GRASS_CARD_T0 => {
+            PROG_GRASS_NEAR_BAKE | PROG_GRASS_CARD_BAKE | PROG_GRASS_CARD_T0 => {
                 l.g_r = q("uGR");
                 l.g_mask = q("uGMask");
                 l.g_cell = q("uGCell");
@@ -261,7 +267,17 @@ impl ProgramLocs {
                 l.g_id = q("uGId");
                 l.g_per = q("uGPer");
             }
-            PROG_FLOWER_NEAR | PROG_FLOWER_FAR | PROG_FLOWER_FAR_T0 => {
+            PROG_GRASS_CARD_DRAW => {
+                l.g_per = q("uGPer");
+            }
+            PROG_FLOWER_BAKE => {
+                l.g_r = q("uGR");
+                l.g_mask = q("uGMask");
+                l.g_cell = q("uGCell");
+                l.g_per = q("uGPer");
+                l.g_id = q("uGId");
+            }
+            PROG_FLOWER_FAR_T0 => {
                 l.g_r = q("uGR");
                 l.g_mask = q("uGMask");
                 l.g_cell = q("uGCell");
@@ -423,7 +439,16 @@ pub(crate) struct MeadowGl {
     pub water_tex: Texture,
     pub sh_fbo: Framebuffer,
     pub sh_tex: Texture,
+    pub sh_depth_rbo: Renderbuffer,
     pub sh_size: u32,
+    blade_single: StaticMesh,
+    card_single: StaticMesh,
+    flower_single: StaticMesh,
+    flower_near_single: StaticMesh,
+    grass_bake_vao: VertexArray,
+    grass_bake_bl_vbo: Buffer,
+    grass_tf_vbo: Buffer,
+    grass_tf_cap_bytes: usize,
     pub scene_target: Option<DepthSceneTarget>,
     pub bloom_targets: [Option<RenderTarget>; 2],
     pub rays_target: Option<RenderTarget>,
@@ -716,14 +741,90 @@ fn build_flower_geometry(include_petals: bool) -> (Vec<f32>, Vec<u16>) {
     (verts, indices)
 }
 
+fn build_blade_single_geometry() -> (Vec<f32>, Vec<u16>) {
+    let mut verts = Vec::with_capacity(7 * 2);
+    for &(x, y) in &[
+        (-1.0f32, 0.0f32),
+        (1.0, 0.0),
+        (-1.0, 1.0 / 3.0),
+        (1.0, 1.0 / 3.0),
+        (-1.0, 2.0 / 3.0),
+        (1.0, 2.0 / 3.0),
+        (0.0, 1.0),
+    ] {
+        verts.extend_from_slice(&[x, y]);
+    }
+    let indices: Vec<u16> = vec![0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6];
+    (verts, indices)
+}
+
+fn build_card_single_geometry() -> (Vec<f32>, Vec<u16>) {
+    let verts: Vec<f32> = vec![
+        -1.0, 0.0, 1.0, 0.0, -1.0, 0.5, 1.0, 0.5, -1.0, 1.0, 1.0, 1.0,
+    ];
+    let indices: Vec<u16> = vec![0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4];
+    (verts, indices)
+}
+
+fn push_quad_3d_single(verts: &mut Vec<f32>, indices: &mut Vec<u16>, z_tag: f32, y0: f32, y1: f32) {
+    let base = (verts.len() / 3) as u16;
+    for &(x, y) in &[(-1.0, y0), (1.0, y0), (-1.0, y1), (1.0, y1)] {
+        verts.extend_from_slice(&[x, y, z_tag]);
+    }
+    indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
+}
+
+fn build_flower_single_geometry(include_petals: bool) -> (Vec<f32>, Vec<u16>) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    // Stem (2-segment strip, z = 0.0)
+    for &(x, y) in &[
+        (-1.0f32, 0.0f32),
+        (1.0, 0.0),
+        (-1.0, 0.5),
+        (1.0, 0.5),
+        (-1.0, 1.0),
+        (1.0, 1.0),
+    ] {
+        verts.extend_from_slice(&[x, y, 0.0]);
+    }
+    indices.extend_from_slice(&[0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4]);
+    // 2 head cards (z = 1.0, z = 1.2)
+    push_quad_3d_single(&mut verts, &mut indices, 1.0, -1.0, 1.0);
+    push_quad_3d_single(&mut verts, &mut indices, 1.2, -1.0, 1.0);
+    // 4 leaves (z = 2.0, 2.1, 2.2, 2.3)
+    for li in 0..4 {
+        push_quad_3d_single(&mut verts, &mut indices, 2.0 + li as f32 * 0.1, 0.0, 1.0);
+    }
+    // 8 petal strips (z = 3.0..10.0) for near pass
+    if include_petals {
+        for pi in 0..8 {
+            push_quad_3d_single(&mut verts, &mut indices, 3.0 + pi as f32, 0.0, 1.0);
+        }
+    }
+    (verts, indices)
+}
+
 fn build_flower_lite_geometry() -> (Vec<f32>, Vec<u16>) {
     const FLOWERS: usize = 8;
-    let mut verts = Vec::with_capacity(FLOWERS * 8 * 4);
-    let mut indices = Vec::with_capacity(FLOWERS * 12);
+    const SEGS: usize = 12;
+    let r = 0.85_f32.sqrt();
+    let mut verts = Vec::with_capacity(FLOWERS * (4 + 1 + SEGS) * 4);
+    let mut indices = Vec::with_capacity(FLOWERS * (6 + SEGS * 3));
     for f in 0..FLOWERS {
         let bl = f as f32;
         push_quad_3d(&mut verts, &mut indices, 0.0, bl, 0.0, 1.0);
-        push_quad_3d(&mut verts, &mut indices, 1.0, bl, -1.0, 1.0);
+        let center = (verts.len() / 4) as u16;
+        verts.extend_from_slice(&[0.0, 0.0, 1.0, bl]);
+        for s in 0..SEGS {
+            let ang = (s as f32) * TAU / (SEGS as f32);
+            verts.extend_from_slice(&[r * ang.cos(), r * ang.sin(), 1.0, bl]);
+        }
+        for s in 0..SEGS {
+            let v0 = center + 1 + s as u16;
+            let v1 = center + 1 + ((s + 1) % SEGS) as u16;
+            indices.extend_from_slice(&[center, v0, v1]);
+        }
     }
     (verts, indices)
 }
@@ -819,38 +920,73 @@ impl MeadowGl {
         let all = sources.all();
         let mut programs: Vec<ProgramEntry> = Vec::with_capacity(NUM_PROGRAMS);
 
-        let extra: [(&'static str, &'static str, &'static str); 9] = [
-            ("grass_card", sources.grass.0, sources.grass.1),
+        let extra: [(&'static str, &'static str, &'static str); 13] = [
+            ("grass_card_bake", sources.grass.0, sources.grass.1),
             ("blob_far", sources.blob.0, sources.blob.1),
-            ("flower_far", sources.flower.0, sources.flower.1),
+            ("flower_far_draw", sources.flower.0, sources.flower.1),
             ("ground_t0", sources.ground.0, sources.ground.1),
             ("tree_t0", sources.tree.0, sources.tree.1),
             ("grass_card_t0", sources.grass.0, sources.grass.1),
             ("blob_far_t0", sources.blob.0, sources.blob.1),
             ("flower_far_t0", sources.flower.0, sources.flower.1),
             ("sky_t0", sources.sky.0, sources.sky.1),
+            ("tree_fade", sources.tree.0, sources.tree.1),
+            ("grass_near_draw", sources.grass.0, sources.grass.1),
+            ("grass_card_draw", sources.grass.0, sources.grass.1),
+            ("flower_near_draw", sources.flower.0, sources.flower.1),
         ];
 
         for (i, &(base_name, vs_raw, fs_raw)) in all.iter().chain(extra.iter()).enumerate() {
             let (name, vs_buf, fs_buf) = match i {
-                PROG_GRASS_NEAR => (
-                    "grass_near",
-                    inject_define(vs_raw, "#define MEADOW_GRASS_CARD 0"),
-                    inject_define(fs_raw, "#define MEADOW_GRASS_CARD 0"),
+                PROG_GRASS_NEAR_BAKE => (
+                    "grass_near_bake",
+                    inject_define(
+                        vs_raw,
+                        "#define MEADOW_GRASS_CARD 0\n#define MEADOW_GRASS_BAKE 1",
+                    ),
+                    inject_define(
+                        fs_raw,
+                        "#define MEADOW_GRASS_CARD 0\n#define MEADOW_GRASS_BAKE 1",
+                    ),
                 ),
-                PROG_GRASS_CARD => (
-                    "grass_card",
-                    inject_define(vs_raw, "#define MEADOW_GRASS_CARD 1"),
+                PROG_GRASS_CARD_BAKE => (
+                    "grass_card_bake",
+                    inject_define(
+                        vs_raw,
+                        "#define MEADOW_GRASS_CARD 1\n#define MEADOW_GRASS_CARD_BAKE 1",
+                    ),
+                    inject_define(
+                        fs_raw,
+                        "#define MEADOW_GRASS_CARD 1\n#define MEADOW_GRASS_CARD_BAKE 1",
+                    ),
+                ),
+                PROG_GRASS_CARD_DRAW => (
+                    "grass_card_draw",
+                    inject_define(
+                        vs_raw,
+                        "#define MEADOW_GRASS_CARD 1\n#define MEADOW_GRASS_CARD_DRAW 1",
+                    ),
                     inject_define(fs_raw, "#define MEADOW_GRASS_CARD 1"),
                 ),
-                PROG_FLOWER_NEAR => (
-                    "flower_near",
-                    inject_define(vs_raw, "#define MEADOW_FLOWER_NEAR 1"),
+                PROG_FLOWER_BAKE => (
+                    "flower_bake",
+                    inject_define(vs_raw, "#define MEADOW_FLOWER_BAKE 1"),
+                    inject_define(fs_raw, "#define MEADOW_FLOWER_BAKE 1"),
+                ),
+                PROG_FLOWER_NEAR_DRAW => (
+                    "flower_near_draw",
+                    inject_define(
+                        vs_raw,
+                        "#define MEADOW_FLOWER_NEAR 1\n#define MEADOW_FLOWER_DRAW 1",
+                    ),
                     inject_define(fs_raw, "#define MEADOW_FLOWER_NEAR 1"),
                 ),
-                PROG_FLOWER_FAR => (
-                    "flower_far",
-                    inject_define(vs_raw, "#define MEADOW_FLOWER_NEAR 0"),
+                PROG_FLOWER_FAR_DRAW => (
+                    "flower_far_draw",
+                    inject_define(
+                        vs_raw,
+                        "#define MEADOW_FLOWER_NEAR 0\n#define MEADOW_FLOWER_DRAW 1",
+                    ),
                     inject_define(fs_raw, "#define MEADOW_FLOWER_NEAR 0"),
                 ),
                 PROG_BLOB_NEAR => (
@@ -893,6 +1029,19 @@ impl MeadowGl {
                     String::new(),
                     inject_define(fs_raw, "#define MEADOW_T0 1"),
                 ),
+                PROG_TREE_FADE => (
+                    "tree_fade",
+                    String::new(),
+                    inject_define(fs_raw, "#define MEADOW_TREE_FADE 1"),
+                ),
+                PROG_GRASS_NEAR_DRAW => (
+                    "grass_near_draw",
+                    inject_define(
+                        vs_raw,
+                        "#define MEADOW_GRASS_CARD 0\n#define MEADOW_GRASS_DRAW 1",
+                    ),
+                    inject_define(fs_raw, "#define MEADOW_GRASS_CARD 0"),
+                ),
                 _ => (base_name, String::new(), String::new()),
             };
             let vs_src = if vs_buf.is_empty() { vs_raw } else { &vs_buf };
@@ -900,20 +1049,34 @@ impl MeadowGl {
             let attrib_zero = match i {
                 PROG_HM | PROG_GROUND | PROG_GROUND_T0 | PROG_SKY | PROG_SKY_T0 | PROG_BRIGHT
                 | PROG_BLUR | PROG_RAYS | PROG_POST => Some("aP"),
-                PROG_GRASS_NEAR | PROG_GRASS_CARD | PROG_GRASS_CARD_T0 | PROG_FLOWER_NEAR
-                | PROG_FLOWER_FAR | PROG_FLOWER_FAR_T0 => Some("aV"),
-                PROG_TREE | PROG_TREE_T0 | PROG_BLOB_NEAR | PROG_BLOB_FAR | PROG_BLOB_FAR_T0
-                | PROG_SHADOW => Some("aC"),
+                PROG_GRASS_NEAR_DRAW
+                | PROG_GRASS_CARD_DRAW
+                | PROG_GRASS_CARD_T0
+                | PROG_FLOWER_NEAR_DRAW
+                | PROG_FLOWER_FAR_DRAW
+                | PROG_FLOWER_FAR_T0 => Some("aV"),
+                PROG_TREE | PROG_TREE_T0 | PROG_TREE_FADE | PROG_BLOB_NEAR | PROG_BLOB_FAR
+                | PROG_BLOB_FAR_T0 | PROG_SHADOW => Some("aC"),
                 PROG_PART => Some("aQ"),
                 _ => None,
             };
-            let prog = match compile_program_pair(
+            let tf_varyings: &[&str] = match i {
+                PROG_GRASS_NEAR_BAKE | PROG_FLOWER_BAKE => {
+                    &["tf0", "tf1", "tf2", "tf3", "tf4", "tf5", "tf6"]
+                }
+                PROG_GRASS_CARD_BAKE => &[
+                    "tf0", "tf1", "tf2", "tf3", "tf4", "tf5", "tf6", "tf7", "tf8",
+                ],
+                _ => &[],
+            };
+            let prog = match compile_program_pair_with_tf(
                 gl,
                 dialect,
                 &format!("meadow/{name}"),
                 vs_src,
                 fs_src,
                 attrib_zero,
+                tf_varyings,
             ) {
                 Ok(p) => p,
                 Err(err) => {
@@ -933,10 +1096,26 @@ impl MeadowGl {
                     gl.uniform_block_binding(prog, bi, UBO_BINDING_COMMON);
                 }
                 match i {
-                    PROG_HM | PROG_GROUND | PROG_GROUND_T0 | PROG_GRASS_NEAR | PROG_GRASS_CARD
-                    | PROG_GRASS_CARD_T0 | PROG_FLOWER_NEAR | PROG_FLOWER_FAR
-                    | PROG_FLOWER_FAR_T0 | PROG_TREE | PROG_TREE_T0 | PROG_BLOB_NEAR
-                    | PROG_BLOB_FAR | PROG_BLOB_FAR_T0 | PROG_SHADOW | PROG_PART | PROG_SKY
+                    PROG_HM
+                    | PROG_GROUND
+                    | PROG_GROUND_T0
+                    | PROG_GRASS_NEAR_BAKE
+                    | PROG_GRASS_CARD_BAKE
+                    | PROG_GRASS_CARD_DRAW
+                    | PROG_GRASS_CARD_T0
+                    | PROG_FLOWER_BAKE
+                    | PROG_FLOWER_NEAR_DRAW
+                    | PROG_FLOWER_FAR_DRAW
+                    | PROG_FLOWER_FAR_T0
+                    | PROG_TREE
+                    | PROG_TREE_T0
+                    | PROG_TREE_FADE
+                    | PROG_BLOB_NEAR
+                    | PROG_BLOB_FAR
+                    | PROG_BLOB_FAR_T0
+                    | PROG_SHADOW
+                    | PROG_PART
+                    | PROG_SKY
                     | PROG_SKY_T0 => {
                         bind_sampler_once(gl, prog, "uNoise", tu::NOISE as i32);
                         bind_sampler_once(gl, prog, "uHM", tu::HM as i32);
@@ -1261,7 +1440,7 @@ impl MeadowGl {
             }
         }
 
-        // 512x512 R8 shadow FBO
+        // 512x512 R8 shadow FBO + DEPTH_COMPONENT16 renderbuffer for Hardware Early-Z
         let sh_tex = unsafe {
             create_2d_tex(
                 gl,
@@ -1271,9 +1450,14 @@ impl MeadowGl {
                 TextureSampling::linear_clamp(),
             )
         }?;
+        let sh_depth_rbo = unsafe { gl.create_renderbuffer() }
+            .map_err(|e| anyhow::anyhow!("glCreateRenderbuffer (sh_depth) failed: {e}"))?;
         let sh_fbo = unsafe { gl.create_framebuffer() }
             .map_err(|e| anyhow::anyhow!("glCreateFramebuffer (sh) failed: {e}"))?;
         unsafe {
+            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(sh_depth_rbo));
+            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT16, 512, 512);
+            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(sh_fbo));
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
@@ -1282,11 +1466,145 @@ impl MeadowGl {
                 Some(sh_tex),
                 0,
             );
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::RENDERBUFFER,
+                Some(sh_depth_rbo),
+            );
             gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
             let st = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             if st != glow::FRAMEBUFFER_COMPLETE {
                 bail!("Incomplete sh_fbo: 0x{st:x}");
             }
+        }
+
+        // Transform Feedback resources (shared TF VBO for grass_near, grass_card, and flowers)
+        const INITIAL_GRASS_TF_CAP_BYTES: usize = 24_576 * 144;
+        const GRASS_NEAR_TF_STRIDE_BYTES: i32 = 28 * 4;
+        const GRASS_CARD_TF_STRIDE_BYTES: i32 = 36 * 4;
+        const FLOWER_TF_STRIDE_BYTES: i32 = 28 * 4;
+        let grass_tf_vbo = unsafe { gl.create_buffer() }
+            .map_err(|e| anyhow::anyhow!("glCreateBuffer (grass_tf) failed: {e}"))?;
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(grass_tf_vbo));
+            gl.buffer_data_size(
+                glow::ARRAY_BUFFER,
+                INITIAL_GRASS_TF_CAP_BYTES as i32,
+                glow::STREAM_COPY,
+            );
+        }
+
+        let (bs_v, bs_i) = build_blade_single_geometry();
+        let blade_single =
+            unsafe { create_indexed_mesh_f32(gl, &bs_v, None, Some(&bs_i), &[(0, 2, 8, 0)]) }?;
+        unsafe {
+            gl.bind_vertex_array(Some(blade_single.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(grass_tf_vbo));
+            for slot in 0..7u32 {
+                let loc = 1 + slot;
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(
+                    loc,
+                    4,
+                    glow::FLOAT,
+                    false,
+                    GRASS_NEAR_TF_STRIDE_BYTES,
+                    (slot as i32) * 16,
+                );
+                gl.vertex_attrib_divisor(loc, 1);
+            }
+            gl.bind_vertex_array(None);
+        }
+
+        let (cs_v, cs_i) = build_card_single_geometry();
+        let card_single =
+            unsafe { create_indexed_mesh_f32(gl, &cs_v, None, Some(&cs_i), &[(0, 2, 8, 0)]) }?;
+        unsafe {
+            gl.bind_vertex_array(Some(card_single.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(grass_tf_vbo));
+            for slot in 0..9u32 {
+                let loc = 1 + slot;
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(
+                    loc,
+                    4,
+                    glow::FLOAT,
+                    false,
+                    GRASS_CARD_TF_STRIDE_BYTES,
+                    (slot as i32) * 16,
+                );
+                gl.vertex_attrib_divisor(loc, 1);
+            }
+            gl.bind_vertex_array(None);
+        }
+
+        let (fs_v, fs_i) = build_flower_single_geometry(false);
+        let flower_single =
+            unsafe { create_indexed_mesh_f32(gl, &fs_v, None, Some(&fs_i), &[(0, 3, 12, 0)]) }?;
+        unsafe {
+            gl.bind_vertex_array(Some(flower_single.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(grass_tf_vbo));
+            for slot in 0..7u32 {
+                let loc = 1 + slot;
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(
+                    loc,
+                    4,
+                    glow::FLOAT,
+                    false,
+                    FLOWER_TF_STRIDE_BYTES,
+                    (slot as i32) * 16,
+                );
+                gl.vertex_attrib_divisor(loc, 1);
+            }
+            gl.bind_vertex_array(None);
+        }
+
+        let (fns_v, fns_i) = build_flower_single_geometry(true);
+        let flower_near_single =
+            unsafe { create_indexed_mesh_f32(gl, &fns_v, None, Some(&fns_i), &[(0, 3, 12, 0)]) }?;
+        unsafe {
+            gl.bind_vertex_array(Some(flower_near_single.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(grass_tf_vbo));
+            for slot in 0..7u32 {
+                let loc = 1 + slot;
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(
+                    loc,
+                    4,
+                    glow::FLOAT,
+                    false,
+                    FLOWER_TF_STRIDE_BYTES,
+                    (slot as i32) * 16,
+                );
+                gl.vertex_attrib_divisor(loc, 1);
+            }
+            gl.bind_vertex_array(None);
+        }
+
+        let grass_bake_bl: [f32; 16] = [
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        ];
+        let grass_bake_vao = unsafe { gl.create_vertex_array() }
+            .map_err(|e| anyhow::anyhow!("glCreateVertexArray (grass_bake) failed: {e}"))?;
+        let grass_bake_bl_vbo = unsafe { gl.create_buffer() }
+            .map_err(|e| anyhow::anyhow!("glCreateBuffer (grass_bake_bl) failed: {e}"))?;
+        unsafe {
+            gl.bind_vertex_array(Some(grass_bake_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(grass_bake_bl_vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                f32_as_bytes(&grass_bake_bl),
+                glow::STATIC_DRAW,
+            );
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 1, glow::FLOAT, false, 4, 0);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(cell_vbos[0]));
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 8, 0);
+            gl.vertex_attrib_divisor(2, 1);
+            gl.bind_vertex_array(None);
         }
 
         Ok(Self {
@@ -1316,7 +1634,16 @@ impl MeadowGl {
             water_tex,
             sh_fbo,
             sh_tex,
+            sh_depth_rbo,
             sh_size: 512,
+            blade_single,
+            card_single,
+            flower_single,
+            flower_near_single,
+            grass_bake_vao,
+            grass_bake_bl_vbo,
+            grass_tf_vbo,
+            grass_tf_cap_bytes: INITIAL_GRASS_TF_CAP_BYTES,
             scene_target: None,
             bloom_targets: [None, None],
             rays_target: None,
@@ -1570,6 +1897,14 @@ impl MeadowGl {
             gl.delete_texture(self.water_tex);
             gl.delete_framebuffer(self.sh_fbo);
             gl.delete_texture(self.sh_tex);
+            gl.delete_renderbuffer(self.sh_depth_rbo);
+            self.blade_single.destroy(gl);
+            self.card_single.destroy(gl);
+            self.flower_single.destroy(gl);
+            self.flower_near_single.destroy(gl);
+            gl.delete_vertex_array(self.grass_bake_vao);
+            gl.delete_buffer(self.grass_bake_bl_vbo);
+            gl.delete_buffer(self.grass_tf_vbo);
             if let Some(t) = self.scene_target.take() {
                 t.destroy(gl);
             }
@@ -1699,6 +2034,14 @@ impl MeadowGl {
                 glow::UNSIGNED_BYTE,
                 PixelUnpackData::Slice(None),
             );
+            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(self.sh_depth_rbo));
+            gl.renderbuffer_storage(
+                glow::RENDERBUFFER,
+                glow::DEPTH_COMPONENT16,
+                size as i32,
+                size as i32,
+            );
+            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
         }
         self.sh_size = size;
         true
@@ -2159,6 +2502,174 @@ impl MeadowGl {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cell_vbos[self.cell_vbo_idx]));
             gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 8, (cell_offset * 8) as i32);
             gl.draw_elements_instanced(glow::TRIANGLES, draw_count, index_type, 0, instances);
+        }
+    }
+
+    fn ensure_grass_tf_bytes(&mut self, gl: &glow::Context, required_bytes: usize) {
+        if required_bytes <= self.grass_tf_cap_bytes {
+            return;
+        }
+        let new_cap = required_bytes.next_power_of_two().max(24_576 * 144);
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grass_tf_vbo));
+            gl.buffer_data_size(glow::ARRAY_BUFFER, new_cap as i32, glow::STREAM_COPY);
+        }
+        self.grass_tf_cap_bytes = new_cap;
+    }
+
+    pub(crate) fn bake_and_draw_grass_near(
+        &mut self,
+        gl: &glow::Context,
+        runs: &[(usize, i32, usize)],
+    ) {
+        const GRASS_NEAR_TF_STRIDE_BYTES: usize = 28 * 4;
+        let total_blades: usize = runs
+            .iter()
+            .map(|&(_, cnt, k)| (cnt.max(0) as usize) * k)
+            .sum();
+        if total_blades == 0 {
+            return;
+        }
+        self.ensure_grass_tf_bytes(gl, total_blades * GRASS_NEAR_TF_STRIDE_BYTES);
+
+        // Phase A: Bake per-blade geometry & lighting ONCE per blade via Transform Feedback
+        self.bind_vao(gl, self.grass_bake_vao);
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cell_vbos[self.cell_vbo_idx]));
+            gl.enable(glow::RASTERIZER_DISCARD);
+            gl.bind_buffer_base(glow::TRANSFORM_FEEDBACK_BUFFER, 0, Some(self.grass_tf_vbo));
+            gl.begin_transform_feedback(glow::POINTS);
+            for &(cell_offset, cell_count, k) in runs {
+                if cell_count <= 0 || k == 0 {
+                    continue;
+                }
+                gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 8, (cell_offset * 8) as i32);
+                gl.draw_arrays_instanced(glow::POINTS, 0, k as i32, cell_count);
+            }
+            gl.end_transform_feedback();
+            gl.bind_buffer_base(glow::TRANSFORM_FEEDBACK_BUFFER, 0, None);
+            gl.disable(glow::RASTERIZER_DISCARD);
+        }
+
+        // Phase B: Draw 7-vertex blade mesh instanced over the baked TF buffer (ZERO texture fetches!)
+        self.use_program(gl, PROG_GRASS_NEAR_DRAW);
+        self.bind_vao(gl, self.blade_single.vao);
+        unsafe {
+            gl.draw_elements_instanced(
+                glow::TRIANGLES,
+                self.blade_single.index_count,
+                self.blade_single.index_type,
+                0,
+                total_blades as i32,
+            );
+        }
+    }
+
+    pub(crate) fn bake_and_draw_grass_card(
+        &mut self,
+        gl: &glow::Context,
+        runs: &[(usize, i32, usize)],
+        per: f32,
+    ) {
+        const GRASS_CARD_TF_STRIDE_BYTES: usize = 36 * 4;
+        let total_cards: usize = runs
+            .iter()
+            .map(|&(_, cnt, k)| (cnt.max(0) as usize) * k)
+            .sum();
+        if total_cards == 0 {
+            return;
+        }
+        self.ensure_grass_tf_bytes(gl, total_cards * GRASS_CARD_TF_STRIDE_BYTES);
+
+        // Phase A: Bake per-card geometry & lighting ONCE per card via Transform Feedback
+        self.bind_vao(gl, self.grass_bake_vao);
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cell_vbos[self.cell_vbo_idx]));
+            gl.enable(glow::RASTERIZER_DISCARD);
+            gl.bind_buffer_base(glow::TRANSFORM_FEEDBACK_BUFFER, 0, Some(self.grass_tf_vbo));
+            gl.begin_transform_feedback(glow::POINTS);
+            for &(cell_offset, cell_count, k) in runs {
+                if cell_count <= 0 || k == 0 {
+                    continue;
+                }
+                gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 8, (cell_offset * 8) as i32);
+                gl.draw_arrays_instanced(glow::POINTS, 0, k as i32, cell_count);
+            }
+            gl.end_transform_feedback();
+            gl.bind_buffer_base(glow::TRANSFORM_FEEDBACK_BUFFER, 0, None);
+            gl.disable(glow::RASTERIZER_DISCARD);
+        }
+
+        // Phase B: Draw 6-vertex card mesh instanced over the baked TF buffer (ZERO texture fetches!)
+        self.use_program(gl, PROG_GRASS_CARD_DRAW);
+        self.set_f32(gl, PROG_GRASS_CARD_DRAW, UniformSlot::GPer, per);
+        self.bind_vao(gl, self.card_single.vao);
+        unsafe {
+            gl.draw_elements_instanced(
+                glow::TRIANGLES,
+                self.card_single.index_count,
+                self.card_single.index_type,
+                0,
+                total_cards as i32,
+            );
+        }
+    }
+
+    pub(crate) fn bake_and_draw_flowers(
+        &mut self,
+        gl: &glow::Context,
+        cell_offset: usize,
+        cell_count: i32,
+        fl_per: usize,
+        near: bool,
+    ) {
+        const FLOWER_TF_STRIDE_BYTES: usize = 28 * 4;
+        if cell_count <= 0 || fl_per == 0 {
+            return;
+        }
+        let total_flowers = (cell_count as usize) * fl_per;
+        self.ensure_grass_tf_bytes(gl, total_flowers * FLOWER_TF_STRIDE_BYTES);
+
+        // Phase A: Bake per-flower transforms, species, wind & lighting ONCE per flower (30x-62x fewer fetches!)
+        self.bind_vao(gl, self.grass_bake_vao);
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cell_vbos[self.cell_vbo_idx]));
+            gl.enable(glow::RASTERIZER_DISCARD);
+            gl.bind_buffer_base(glow::TRANSFORM_FEEDBACK_BUFFER, 0, Some(self.grass_tf_vbo));
+            gl.begin_transform_feedback(glow::POINTS);
+            gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 8, (cell_offset * 8) as i32);
+            gl.draw_arrays_instanced(glow::POINTS, 0, fl_per as i32, cell_count);
+            gl.end_transform_feedback();
+            gl.bind_buffer_base(glow::TRANSFORM_FEEDBACK_BUFFER, 0, None);
+            gl.disable(glow::RASTERIZER_DISCARD);
+        }
+
+        // Phase B: Draw 30-vert (far) or 62-vert (near) flower mesh instanced over baked TF buffer
+        let (prog, vao, index_count, index_type) = if near {
+            (
+                PROG_FLOWER_NEAR_DRAW,
+                self.flower_near_single.vao,
+                self.flower_near_single.index_count,
+                self.flower_near_single.index_type,
+            )
+        } else {
+            (
+                PROG_FLOWER_FAR_DRAW,
+                self.flower_single.vao,
+                self.flower_single.index_count,
+                self.flower_single.index_type,
+            )
+        };
+        self.use_program(gl, prog);
+        self.bind_vao(gl, vao);
+        unsafe {
+            gl.draw_elements_instanced(
+                glow::TRIANGLES,
+                index_count,
+                index_type,
+                0,
+                total_flowers as i32,
+            );
         }
     }
 

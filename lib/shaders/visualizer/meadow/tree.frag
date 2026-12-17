@@ -1,12 +1,16 @@
 #ifndef MEADOW_T0
 #define MEADOW_T0 0
 #endif
+#ifndef MEADOW_TREE_FADE
+#define MEADOW_TREE_FADE 0
+#endif
 in vec3 vRel;
 in vec3 vN;
 in vec2 vK;
 in vec3 vLoc;
 in vec4 vB;
 out vec4 oCol;
+#if MEADOW_TREE_FADE
 uniform float uHide;
 bool chunkHidden(){
   if (uHide == 0.0) return false;
@@ -15,6 +19,7 @@ bool chunkHidden(){
   float b = (float(((x ^ y) & 1) * 8 + (y & 1) * 4 + ((x ^ y) & 2) + ((y >> 1) & 1)) + 0.5) / 16.0;
   return uHide > 0.0 ? b < uHide : 1.0 - b < -uHide;
 }
+#endif
 #if !MEADOW_T0
 float mcirc(vec2 p, float R, float lw, float rot){
   float r = length(p);
@@ -86,7 +91,9 @@ void main(){
   c = fogit(c, vRel);
   oCol = outc(c, emis);
 #else
+#if MEADOW_TREE_FADE
   if (chunkHidden() || sideHidden(vRel.xz + uCamMod, vRel.y + uCamY)) discard;
+#endif
   vec3 z3 = zw(vRel.z);
   vec3 n = normalize(vN);
   int kind = int(vK.x + 0.5);

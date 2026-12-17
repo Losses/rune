@@ -4,6 +4,15 @@
 #ifndef MEADOW_T0
 #define MEADOW_T0 0
 #endif
+#ifndef MEADOW_FLOWER_BAKE
+#define MEADOW_FLOWER_BAKE 0
+#endif
+#if MEADOW_FLOWER_BAKE
+out vec4 oCol;
+void main(){
+  oCol = vec4(0.0);
+}
+#else
 in vec2 vUV;
 in float vPart;
 in vec3 vLight;
@@ -23,7 +32,6 @@ void main(){
     col = vStem;
   } else {
     float r2 = dot(vUV, vUV);
-    if (r2 > 0.85) discard;
     vec4 A = flA(vSp), B = flB(vSp);
     vec3 alb = r2 < 0.14 ? B.rgb : A.rgb * (0.86 + 0.18 * (1.0 - r2));
     col = alb * vLight + A.rgb * vE * 0.7;
@@ -180,4 +188,5 @@ void main(){
   }
   oCol = outc(fogit(col, vRel), e);
 }
+#endif
 #endif

@@ -36,6 +36,7 @@ flat in float vLodT;
 flat in vec4 vPalAmt;
 flat in vec4 vPalLt;
 flat in vec4 vPalMeta;
+flat in vec4 vToCBack;
 uniform vec3 uLod;
 out vec4 oCol;
 uniform float uHide;
@@ -65,7 +66,7 @@ void main(){
 #else
   if (bt < vLodT) discard;
 #endif
-  if (chunkHidden() || sideHidden(vRel.xz + uCamMod, vRel.y + uCamY)) discard;
+  if (chunkHidden()) discard;
   float r = vL.x;
   int kind = int(vL.y + 0.5);
   float dist = length(vRel);
@@ -144,7 +145,7 @@ void main(){
   int fp = isFruit ? kind - 17 : 0;
   bool fruit = isFruit && leaf && hf2 < FRK[fp] * vPalMeta.y && md < 0.38 * 0.38;
 #endif
-  vec3 toC = normalize(-vCtr);
+  vec3 toC = vToCBack.xyz;
   float nz = clamp(bn.z, 0.0, 1.0);
   vec3 sp = vCtr + (uCamR * lc.x + uCamU * lc.y) * r + toC * best * r;
   bool crown = vG.w > 0.0;
@@ -182,7 +183,7 @@ void main(){
   alb *= 1.0 - 0.25 * uWx.x;
   vec3 amb = mix(uAmbGnd, uAmbSky, n.y * 0.5 + 0.5);
   vec3 c = alb * (amb * ao + uSunCol * d * mix(0.75, 1.0, ao));
-  c += alb * uSunCol * 0.35 * pow(max(dot(-toC, uSunDir), 0.0), 3.0) * (1.0 - nz);
+  c += alb * uSunCol * vToCBack.w * (1.0 - nz);
   c += lt * uBeat.y * 0.08 * smoothstep(0.5, 0.9, tone);
   float emis = 0.0;
   if (kind == 3){

@@ -584,6 +584,26 @@ pub fn compile_program_pair(
     fs_source: &str,
     attrib_zero_name: Option<&str>,
 ) -> Result<glow::Program> {
+    compile_program_pair_with_tf(
+        gl,
+        dialect,
+        name,
+        vs_source,
+        fs_source,
+        attrib_zero_name,
+        &[],
+    )
+}
+
+pub fn compile_program_pair_with_tf(
+    gl: &glow::Context,
+    dialect: GlslDialect,
+    name: &str,
+    vs_source: &str,
+    fs_source: &str,
+    attrib_zero_name: Option<&str>,
+    tf_varyings: &[&str],
+) -> Result<glow::Program> {
     let vs_src = preprocess_raw_glsl_es300(vs_source, dialect);
     let fs_src = preprocess_raw_glsl_es300(fs_source, dialect);
 
@@ -614,6 +634,9 @@ pub fn compile_program_pair(
         gl.attach_shader(program, fs);
         if let Some(attr_name) = attrib_zero_name {
             gl.bind_attrib_location(program, 0, attr_name);
+        }
+        if !tf_varyings.is_empty() {
+            gl.transform_feedback_varyings(program, tf_varyings, glow::INTERLEAVED_ATTRIBS);
         }
         gl.link_program(program);
         gl.detach_shader(program, vs);
