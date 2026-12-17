@@ -266,6 +266,8 @@ pub struct PaperclipState {
     hit_last: f32,
     last_song: f32,
     last_time: f32,
+    last_song_seed: u32,
+    was_paused: bool,
     dynm: [GroupDyn; GROUPS],
     paper: V3,
     pts: [V4; GROUPS * POINTS],
@@ -319,6 +321,8 @@ impl Default for PaperclipState {
             hit_last: -1000.0,
             last_song: 0.0,
             last_time: 0.0,
+            last_song_seed: 0,
+            was_paused: false,
             dynm: [GroupDyn::default(); GROUPS],
             paper: V3::ZERO,
             pts: [V4::default(); GROUPS * POINTS],
@@ -1166,7 +1170,17 @@ impl PaperclipState {
         // keeps the move in progress.
         let song_dt = ctx.frame.song - self.last_song;
         let wall_dt = t - self.last_time;
-        let jump = ctx.frame.first || song_dt < -1.0 || song_dt > 1.5 || wall_dt < -1e-4;
+        let song_switched = ctx.frame.song_seed != 0
+            && self.last_song_seed != 0
+            && ctx.frame.song_seed != self.last_song_seed;
+        let paused_seek = self.was_paused && ctx.music.playing == 0 && song_dt.abs() > 1e-3;
+        let forward_seek = song_dt > wall_dt.max(0.0) + 1.5;
+        let jump = ctx.frame.first
+            || song_switched
+            || paused_seek
+            || song_dt < -1.0
+            || forward_seek
+            || wall_dt < -1e-4;
 
         if ctx.frame.first {
             self.level = 0.5;
@@ -1343,6 +1357,10 @@ impl PaperclipState {
         }
         self.last_song = ctx.frame.song;
         self.last_time = t;
+        if ctx.frame.song_seed != 0 {
+            self.last_song_seed = ctx.frame.song_seed;
+        }
+        self.was_paused = ctx.music.playing == 0;
 
         self.to_state_vec()
     }
@@ -1437,6 +1455,8 @@ mod tests {
     use crate::scene::inputs::MusicValues;
     use crate::scene::rv::{FrameInfo, LookInfo, ShotInfo, UpdateContext, v2, v4};
 
+    /// Brow capsule radius, as in `paperclip_view.frag`.
+    const BROW_R: f32 = 0.012;
     const DT60: f32 = 1.0 / 60.0;
     const DEFAULT_PARAMS: [f32; 16] = [
         1.0, 1.0, 0.7, 0.06, 2.0, 0.3, 2.0, 0.6, 0.0, 0.65, 0.3, 0.0, 16.0, 2.0, 16.0, 1.0,
@@ -1450,6 +1470,7 @@ mod tests {
         post: Vec<f32>,
         shot: ShotInfo,
         frames: u32,
+        song_seed: u32,
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1499,6 +1520,11 @@ mod tests {
             let mut params = [0.0; 30];
             params[..16].copy_from_slice(&DEFAULT_PARAMS);
             let mut inputs = [0.0; 15];
+            // Normal playback, like `Scene::step` passing `song: (t, true)`.
+            let music = MusicValues {
+                playing: 1,
+                ..MusicValues::default()
+            };
             inputs[IN_TEMPO] = 120.0;
             inputs[IN_METER] = 4.0;
             inputs[IN_LOCKED] = 1.0;
@@ -1509,10 +1535,11 @@ mod tests {
                 st: PaperclipState::default(),
                 inputs,
                 params,
-                music: MusicValues::default(),
+                music,
                 post: vec![0.0; 4],
                 shot: ShotInfo::default(),
                 frames: 0,
+                song_seed: 42,
             }
         }
 
@@ -1539,6 +1566,7 @@ mod tests {
                 dt,
                 first,
             );
+            ctx.frame.song_seed = self.song_seed;
             self.st.update(&mut ctx)
         }
 
@@ -2014,8 +2042,12 @@ mod tests {
                         assert!(h.st.dynm[g].hop.x >= 0.0);
                         let pts = &h.st.pts[g * POINTS..(g + 1) * POINTS];
                         for (j, p) in pts.iter().enumerate().take(WIRE) {
-                            worst = worst.min(p.1);
-                            assert!(p.1 >= -1e-4, "mv {mv} m{meter} g{g}: wire {j} y={}", p.1);
+                            worst = worst.min(p.1 - WIRE_R);
+                            assert!(
+                                p.1 - WIRE_R >= -1e-4,
+                                "mv {mv} m{meter} g{g}: wire {j} y={}",
+                                p.1
+                            );
                         }
                         for (j, p) in pts.iter().enumerate().skip(WIRE).take(2) {
                             worst = worst.min(p.1 - super::EYE_R);
@@ -2026,13 +2058,20 @@ mod tests {
                             );
                         }
                         for p in pts.iter().skip(WIRE + 2).take(4) {
-                            assert!(p.1 >= -1e-4, "mv {mv} m{meter} g{g}: brow y={}", p.1);
+                            worst = worst.min(p.1 - BROW_R);
+                            assert!(
+                                p.1 - BROW_R >= -1e-4,
+                                "mv {mv} m{meter} g{g}: brow y={}",
+                                p.1
+                            );
                         }
                     }
                 }
             }
         }
-        eprintln!("lowest wire y / eye bottom over all moves, meters and groups: {worst:.4}");
+        eprintln!(
+            "lowest wire/eye/brow capsule bottom over all moves, meters and groups: {worst:.4}"
+        );
     }
 
     #[test]
@@ -2633,6 +2672,139 @@ mod tests {
                     .all(|v| v.is_finite())
             );
         }
+    }
+
+    /// Warm a harness up with hits and moves; returns the last wall/song time.
+    fn warm_up(h: &mut H, frames: u32) -> f32 {
+        h.inputs[IN_MOVES] = 1.0;
+        h.inputs[IN_LEVEL] = 1.0;
+        let mut t = 0.0;
+        for i in 0..frames {
+            t = i as f32 * DT60;
+            h.inputs[IN_HIT] = if i % 30 == 0 { 1.0 } else { 0.0 };
+            h.step(t, t, DT60);
+        }
+        h.inputs[IN_HIT] = 0.0;
+        t
+    }
+
+    fn assert_snapped(h: &H, what: &str) {
+        for (g, d) in h.st.dynm.iter().enumerate() {
+            assert!(
+                [d.squash, d.sway, d.bow, d.twist, d.spin, d.flip, d.hop]
+                    .iter()
+                    .all(|s| s.v == 0.0),
+                "{what}: spring {g} kept velocity"
+            );
+        }
+        assert_eq!(h.st.hit_n, 0, "{what}: kept stale hits");
+        assert!(
+            h.st.rec_bar.iter().filter(|b| **b >= 0.0).count() <= 1,
+            "{what}: kept stale bars {:?}",
+            h.st.rec_bar
+        );
+        assert!(
+            (h.st.lift - h.st.dynm[0].hop.x).abs() < 1e-6,
+            "{what}: camera lift {} vs hop {}",
+            h.st.lift,
+            h.st.dynm[0].hop.x
+        );
+    }
+
+    #[test]
+    fn paperclip_track_change_resets_even_for_a_short_backward_jump() {
+        let mut h = H::new();
+        let t = warm_up(&mut h, 900);
+        assert!(h.st.hit_n > 0);
+        // Same song, small backward step (-0.6 s, inside the plain seek threshold): no reset.
+        let mut h2 = H::new();
+        warm_up(&mut h2, 900);
+        h2.step(t + DT60, t - 0.6, DT60);
+        assert!(h2.st.hit_n > 0, "same-song small step reset the scene");
+
+        // A new song seed with song time back at 0.6 s -> 0.0 s resets.
+        let mut h = H::new();
+        h.inputs[IN_MOVES] = 1.0;
+        h.inputs[IN_LEVEL] = 1.0;
+        for i in 0..=36 {
+            let t = i as f32 * DT60;
+            h.inputs[IN_HIT] = if i % 6 == 0 { 1.0 } else { 0.0 };
+            h.step(t, t, DT60);
+        }
+        h.inputs[IN_HIT] = 0.0;
+        assert!(h.st.hit_n > 0);
+        h.song_seed = 7;
+        h.step(0.62, 0.0, DT60);
+        assert_snapped(&h, "track change");
+        eprintln!("track change: hit_n {}, lift {:.4}", h.st.hit_n, h.st.lift);
+
+        // song_seed == 0 means unknown: it must not reset.
+        let mut h = H::new();
+        h.inputs[IN_MOVES] = 1.0;
+        h.inputs[IN_LEVEL] = 1.0;
+        for i in 0..=36 {
+            let t = i as f32 * DT60;
+            h.inputs[IN_HIT] = if i % 6 == 0 { 1.0 } else { 0.0 };
+            h.step(t, t, DT60);
+        }
+        h.inputs[IN_HIT] = 0.0;
+        let hits = h.st.hit_n;
+        assert!(hits > 0);
+        h.song_seed = 0;
+        h.step(0.62, 0.0, DT60);
+        assert_eq!(h.st.hit_n, hits, "seed 0 triggered a reset");
+        assert_eq!(h.st.last_song_seed, 42, "seed 0 overwrote the last seed");
+    }
+
+    #[test]
+    fn paperclip_paused_drag_snaps_but_the_press_frame_does_not() {
+        let mut h = H::new();
+        let t = warm_up(&mut h, 900);
+        let hits = h.st.hit_n;
+        assert!(hits > 0);
+        // Press pause: the first paused frame still carries the +16 ms tail.
+        h.music.playing = 0;
+        h.step(t + DT60, t + DT60, DT60);
+        assert_eq!(h.st.hit_n, hits, "pause press frame reset the scene");
+        // Two steady paused frames.
+        h.step(t + DT60, t + DT60, 0.0);
+        h.step(t + DT60, t + DT60, 0.0);
+        assert_eq!(h.st.hit_n, hits);
+        // Drag +0.8 s while paused (< 1.5 s): one-frame snap.
+        let to = t + DT60 + 0.8;
+        h.step(t + DT60, to, 0.0);
+        assert_snapped(&h, "paused drag");
+        eprintln!("paused drag: hit_n {}, lift {:.4}", h.st.hit_n, h.st.lift);
+    }
+
+    #[test]
+    fn paperclip_render_stall_while_playing_keeps_the_move_running() {
+        let mut h = H::new();
+        let dt = DT60;
+        // Meter 8 at 120 BPM: a bar lasts 4 s, bar 4 spans 16..20 s; run 0.44 s into it.
+        h.inputs[IN_METER] = 8.0;
+        h.step(16.2, 16.2, dt);
+        h.set_move(4.0, 6, 1.0, false);
+        let mut song = 16.2;
+        while song < 16.64 {
+            song += dt;
+            h.step(song, song, dt);
+        }
+        assert_eq!(h.st.rec_move[0], 6.0);
+        let (hop0, flip0) = (h.st.dynm[0].hop.x, h.st.dynm[0].flip.x);
+        // Playing, 2 s render hitch: wall and song both advance 2 s; upstream clamps dt to 0.1.
+        assert_eq!(h.music.playing, 1);
+        h.step(song + 2.0, song + 2.0, 0.1);
+        eprintln!(
+            "render stall: hop {hop0:.3}->{:.3}, flip {flip0:.3}->{:.3}, move {}",
+            h.st.dynm[0].hop.x, h.st.dynm[0].flip.x, h.st.rec_move[0]
+        );
+        assert_eq!(h.st.rec_move[0], 6.0, "render stall wiped the move");
+        let flip1 = h.st.dynm[0].flip.x;
+        assert!(
+            flip1 > flip0 + 0.5 && flip1 <= TAU + 1e-3,
+            "back flip did not advance to the current phase: {flip0} -> {flip1}"
+        );
     }
 
     #[test]
