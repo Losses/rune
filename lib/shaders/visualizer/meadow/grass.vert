@@ -157,15 +157,15 @@ void main(){
   vE = e;
   gl_Position = uVP * vec4(rel, 1.0);
 #else
-  vec3 fc = fogC(rel);
-  float ff = fogF(rel);
-  vC = mix(c, fc, ff);
   vE = e;
   {
-    vec3 lbase = uAmbSky + uSunCol * max(uSunDir.y, 0.0) * sh;
     vec2 ffld = flowerField(w, z3);
     int spA = flSpecies(z3, hb.y, int(ffld.y + 0.5) & 7), spB = flSpecies(z3, hb.y, int(hb.x * 7.99));
     float fshare = clamp(ffld.x * 8.0 / max(want, 1.0), 0.0, 0.6) * smoothstep(uGR * 0.3, uGR * 0.42, dist);
+    vec3 fc = fogC(rel);
+    float ff = fogF(rel);
+    vC = mix(c, fc, ff);
+    vec3 lbase = uAmbSky + uSunCol * max(uSunDir.y, 0.0) * sh;
     vFA = vec4(mix(flA(spA).rgb * lbase, fc, ff), fshare * (snow > 0.6 && spA != 20 && spA != 38 && spA != 65 && spA != 66 ? 0.0 : 1.0));
     vFB = mix(flA(spB).rgb * lbase, fc, ff);
   }
