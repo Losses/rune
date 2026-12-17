@@ -15,61 +15,31 @@ uniform vec4 uAccent;
 #include "../state_helpers.glsl"
 #include "rast_common.glsl"
 
-vec3 sky(vec3 d) {
-  float quality = rvReadCore(24.0);
-  float up = max(d.y, 0.0);
-  vec3 c = mix(LIGHT_HORIZON, LIGHT_ZENITH, pow(up, 0.55));
-  c = mix(c, LIGHT_HORIZON * 0.8, smoothstep(0.0, -0.05, d.y));
-  float s = max(dot(d, LIGHT_SKY_SUN), 0.0);
-  float s2 = s * s;
-  float s3 = s2 * s;
-  float s4 = s2 * s2;
-  float s8 = s4 * s4;
-  float s16 = s8 * s8;
-  float s32 = s16 * s16;
-  float s64 = s32 * s32;
-  c += LIGHT_SKY_COLOUR * (smoothstep(0.9993, 0.9997, s) * 6.0 * LIGHT_DISC + s64 * 0.35 + (s3 * s3) * 0.08);
-  if (d.y > 0.01) {
-    vec2 uv = d.xz / (d.y + 0.08) * 0.7 + vec2(uTimeInfo.z * 0.004, 0.0);
-    int dropOct = int(clamp(floor((1.0 - quality) * 4.0 + 0.5), 0.0, 3.0));
-    float n = rv_fbm(uv * 1.3, 5 - dropOct);
-    float cover = smoothstep(0.35 - 0.55 * LIGHT_CLOUDS, 0.6, n + 0.25);
-    vec3 lit = mix(LIGHT_HORIZON * 0.9, LIGHT_SKY_COLOUR * 0.35 + LIGHT_HORIZON * 0.5, s3);
-    c = mix(c, lit * (0.75 + 0.35 * n), cover * smoothstep(0.01, 0.15, d.y) * min(LIGHT_CLOUDS + 0.3, 1.0));
-  }
-  if (LIGHT_NIGHT > 0.0 && d.y > 0.0) {
-    vec2 g = floor(d.xz / (d.y + 0.3) * 180.0);
-    float star = step(0.997, tsHash(g)) * LIGHT_NIGHT * smoothstep(0.05, 0.3, d.y);
-    c += vec3(0.8, 0.85, 1.0) * star * 0.6;
-  }
-  if (d.y > -0.002 && d.y < 0.06) {
-    float az = atan(d.x, d.z);
-    float stacks = rvReadParam(63.0);
-    float big = max(rv_noise(vec2(az * 3.0, 0.5)) - 0.12, 0.0);
-    float small = max(rv_noise(vec2(az * 11.0, 2.5)) - 0.3, 0.0);
-    float h = big * 0.09 * stacks * 2.0 + small * 0.05 * stacks * 2.0;
-    float edge = h + 0.004 * rv_noise(vec2(az * 90.0, 4.0));
-    if (d.y < edge) {
-      vec3 rock = vec3(0.05, 0.05, 0.055) * (LIGHT_AMBIENT + LIGHT_SUN_COLOUR * 0.15);
-      c = mix(rock, LIGHT_HORIZON, 0.55);
-    }
-  }
-  return c;
-}
-
 #ifdef TS_MARKS_ONLY
-float markAt(vec2 at, vec3 p, float size, float px1, float key) {
-  vec3 q = projectPoint(p);
-  if (q.z < 0.5) {
+// Exact mark SDF using precomputed roll trig & focal length.
+float markAtProj(
+  vec2 at,
+  float z,
+  float rx,
+  float ry,
+  float focal,
+  float markSize,
+  float cn,
+  float sn,
+  float px1,
+  float key
+) {
+  if (z < 0.5) {
     return 0.0;
   }
-  float focal = 1.0 / (max(uHead[1].w, 0.05) * 0.8);
-  float trueRad = focal * size / q.z;
+  vec2 q0 = vec2(rx, ry) * (focal / max(z, 1e-3));
+  vec2 q = vec2(cn * q0.x - sn * q0.y, sn * q0.x + cn * q0.y);
+  float trueRad = focal * markSize / z;
   float rad = max(trueRad, px1 * 0.7);
   float tr = trueRad / rad;
   float dim = min(tr * tr, 1.0);
-  vec2 off = at - q.xy;
-  float far = smoothstep(60.0, 160.0, q.z);
+  vec2 off = at - q;
+  float far = smoothstep(60.0, 160.0, z);
   if (far > 0.0) {
     float halfW = rad * mix(1.6, 5.0, far);
     if (abs(off.x) > halfW + px1 || abs(off.y) > rad * 0.6 + px1) {
@@ -82,103 +52,245 @@ float markAt(vec2 at, vec3 p, float size, float px1, float key) {
   }
   float arm = rad * 1.6;
   float thin = max(rad * 0.4, px1 * 0.6);
-  float hh = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + px1, abs(off.y))) * (1.0 - smoothstep(arm, arm + px1, abs(off.x)));
-  float vv = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + px1, abs(off.x))) * (1.0 - smoothstep(arm, arm + px1, abs(off.y)));
+  float hh = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + px1, abs(off.y)))
+           * (1.0 - smoothstep(arm, arm + px1, abs(off.x)));
+  float vv = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + px1, abs(off.x)))
+           * (1.0 - smoothstep(arm, arm + px1, abs(off.y)));
   return max(hh, vv) * dim;
 }
 
 vec3 seaInMarks(vec3 d, float t, vec2 at, float px1) {
-  vec3 p = uHead[0].xyz + d * t;
+  if (t >= 600.0) {
+    return LIGHT_AMBIENT * 0.25;
+  }
+  vec2 pXZ = uHead[0].xz + d.xz * t;
   float markSize = rvReadParam(71.0);
+  float focal = 1.0 / (max(uHead[1].w, 0.05) * 0.8);
+  float nr = -uHead[0].w;
+  float cn = cos(nr);
+  float sn = sin(nr);
+  float keepThresh = smoothstep(30.0, 140.0, t) * 0.85;
   float ink = 0.0;
 #ifdef RV_T0
+  // T0 searches only a 2x2 neighborhood; skip AABB setup so Bifrost keeps
+  // 2-thread occupancy (<= 32 registers) while hoisting roll trig and focal.
   const float GAP = MARK_GAP * 1.5;
-  vec2 c0 = floor(p.xz / GAP);
-  for (int ji = 0; ji <= 1; ji++) {
-    for (int ii = 0; ii <= 1; ii++) {
-#else
-  const float GAP = MARK_GAP;
-  vec2 c0 = floor(p.xz / GAP + 0.5);
-  for (int ji = -1; ji <= 1; ji++) {
-    for (int ii = -1; ii <= 1; ii++) {
-#endif
-      vec2 c = c0 + vec2(float(ii), float(ji));
-      vec2 g = c * GAP;
-      bool keep = tsHash(c + 0.37) > smoothstep(30.0, 140.0, t) * 0.85;
-      if (keep) {
-        ink = max(ink, markAt(at, vec3(g.x, seaH(g, uHead[2].w, uHead[3].w), g.y), markSize, px1, tsHash(c)));
-      }
+  vec2 c0 = floor(pXZ / GAP);
+  for (int k = 0; k < 4; k++) {
+    vec2 c = c0 + vec2(float(k & 1), float(k >> 1));
+    if (tsHash(c + 0.37) <= keepThresh) {
+      continue;
     }
+    vec2 g = c * GAP;
+    float h = seaH(g, uHead[2].w, uHead[3].w);
+    vec3 rel = vec3(g.x - uHead[0].x, h - uHead[0].y, g.y - uHead[0].z);
+    ink = max(
+      ink,
+      markAtProj(
+        at,
+        dot(rel, uHead[1].xyz),
+        dot(rel, uHead[2].xyz),
+        dot(rel, uHead[3].xyz),
+        focal,
+        markSize,
+        cn,
+        sn,
+        px1,
+        tsHash(c)
+      )
+    );
   }
+#else
+  // T1+ searches a 3x3 neighborhood: conservative 2D screen-space AABB
+  // rejection across y in [-maxH, +maxH] skips seaH(g) on ~80-90% of cells
+  // with zero false negatives.
+  vec3 cam = uHead[0].xyz;
+  float seaGen = uHead[2].w;
+  float seaAmp = uHead[3].w;
+  float maxH = abs(seaAmp) * SWELL_MAX * 1.3 + 0.02;
+  vec3 u1 = uHead[1].xyz;
+  vec3 u2 = uHead[2].xyz;
+  vec3 u3 = uHead[3].xyz;
+  float dzMax = maxH * abs(u1.y);
+  const float GAP = MARK_GAP;
+  vec2 c0 = floor(pXZ / GAP + 0.5);
+  for (int k = 0; k < 9; k++) {
+    int ji = k / 3;
+    int ii = k - ji * 3;
+    vec2 c = c0 + vec2(float(ii - 1), float(ji - 1));
+    if (tsHash(c + 0.37) <= keepThresh) {
+      continue;
+    }
+    vec2 g = c * GAP;
+    vec3 rel0 = vec3(g.x - cam.x, -cam.y, g.y - cam.z);
+    float z0 = dot(rel0, u1);
+    float zMax = z0 + dzMax;
+    if (zMax < 0.5) {
+      continue;
+    }
+    float zLo = max(z0 - dzMax, 0.5);
+    float zHi = max(zMax, 0.5);
+    float rx0 = dot(rel0, u2);
+    float ry0 = dot(rel0, u3);
+    float invLo = focal / max(z0 - maxH * u1.y, 0.5);
+    float invHi = focal / max(z0 + maxH * u1.y, 0.5);
+    vec2 qLo0 = vec2(rx0 - maxH * u2.y, ry0 - maxH * u3.y) * invLo;
+    vec2 qHi0 = vec2(rx0 + maxH * u2.y, ry0 + maxH * u3.y) * invHi;
+    vec2 qLo = vec2(cn * qLo0.x - sn * qLo0.y, sn * qLo0.x + cn * qLo0.y);
+    vec2 qHi = vec2(cn * qHi0.x - sn * qHi0.y, sn * qHi0.x + cn * qHi0.y);
+    float maxRad = max(focal * markSize / zLo, px1 * 0.7);
+    float farHi = smoothstep(60.0, 160.0, zHi);
+    float maxHW = maxRad * ((farHi > 0.0) ? mix(1.6, 5.0, farHi) : 1.6) + px1;
+    float maxHH = maxRad * ((zLo > 60.0) ? 0.6 : 1.6) + px1;
+    if (at.x < min(qLo.x, qHi.x) - maxHW || at.x > max(qLo.x, qHi.x) + maxHW ||
+        at.y < min(qLo.y, qHi.y) - maxHH || at.y > max(qLo.y, qHi.y) + maxHH) {
+      continue;
+    }
+    float h = seaH(g, seaGen, seaAmp);
+    ink = max(
+      ink,
+      markAtProj(
+        at,
+        z0 + h * u1.y,
+        rx0 + h * u2.y,
+        ry0 + h * u3.y,
+        focal,
+        markSize,
+        cn,
+        sn,
+        px1,
+        tsHash(c)
+      )
+    );
+  }
+#endif
   vec3 lightCol = uHead[63].xyz;
   vec3 waterCol = uHead[64].xyz;
   vec3 c = waterCol + lightCol * ink * 0.55 * rvReadParam(72.0) * exp(-t / 90.0);
   return mix(c, LIGHT_AMBIENT * 0.25, smoothstep(120.0, 600.0, t));
 }
 #else
-vec3 pillarNear(vec2 xz) {
+// Lightweight pillar distance for faceted sea AO — omits unused kind, broken,
+// askew, angle, and id fields from getGate/getStray/pillarNear.
+float pillarGap(vec2 xz) {
   float spacing = rvReadParam(46.0);
+  float jitter = rvReadParam(51.0);
+  float scatter = rvReadParam(55.0);
+  float through = rvReadParam(41.0);
+  float lineCrooked = rvReadParam(53.0);
+  float grandEvery = rvReadParam(59.0);
+  float missing = rvReadParam(54.0);
+  float strayReach = rvReadParam(57.0);
+  float strays = rvReadParam(58.0);
+  float sunkP = rvReadParam(56.0);
+
   float i = floor(xz.y / spacing + 0.5);
-  vec3 best = vec3(1e9, 0.0, 0.0);
+  float best = 1e9;
   for (int wi = 0; wi < 3; wi++) {
-    float w = float(wi);
-    Gate g;
-    if (wi > 0) {
-      g = getStray(2.0 * i + w - 1.0);
+    float gx;
+    float gz;
+    float gsize;
+    float gbase;
+    float glean;
+    float gturn;
+    bool here;
+    if (wi == 0) {
+      gsize = mix(0.85, 1.5, pow(max(tsHash(vec2(i, 6.6)), 0.0), 1.3));
+      gz = (i + (tsHash(vec2(i, 33.1)) - 0.5) * jitter) * spacing;
+      gx = pathX(gz) + (tsHash(vec2(i, 2.2)) - 0.5) * 2.0 * scatter;
+      gbase = max(-mix(0.3, 1.8, tsHash(vec2(i, 1.3))), through + 1.0 - 4.28 * gsize);
+      glean = (tsHash(vec2(i, 4.8)) - 0.5) * 0.04;
+      gturn = 0.0;
+      if (tsHash(vec2(i, 21.3)) < lineCrooked) {
+        glean = (tsHash(vec2(i, 22.1)) - 0.5) * 0.36;
+        gturn = (tsHash(vec2(i, 23.4)) - 0.5) * 0.6;
+      }
+      bool grand = grandEvery > 0.5 && (i - grandEvery * floor(i / grandEvery)) < 0.5;
+      if (grand) {
+        gsize = 1.8;
+        gbase = -0.6;
+        gx = pathX(gz);
+        glean = 0.0;
+        gturn = 0.0;
+      }
+      here = tsHash(vec2(i, 5.3)) > missing || grand;
     } else {
-      g = getGate(i);
+      float j = 2.0 * i + float(wi) - 1.0;
+      float ii = floor(j * 0.5);
+      float side = (j - 2.0 * ii > 0.5) ? 1.0 : -1.0;
+      float cluster = smoothstep(-0.3, 0.3, sin(ii * 0.23 + side * 2.1) * sin(ii * 0.087 + side * 0.7 + 1.0));
+      here = tsHash(vec2(j, 15.3)) < strays * mix(0.15, 1.4, cluster);
+      if (here) {
+        gsize = mix(0.6, 1.6, tsHash(vec2(j, 16.6)));
+        gz = (ii + tsHash(vec2(j, 12.7)) - 0.5) * spacing;
+        float rDist = max(tsHash(vec2(j, 12.2)), 0.0);
+        gx = pathX(gz) + side * (11.0 + 3.2 * gsize + strayReach * (rDist * sqrt(rDist)));
+        if (tsHash(vec2(j, 19.4)) < sunkP) {
+          gbase = -mix(0.3, 0.65, tsHash(vec2(j, 11.3))) * 5.6 * gsize;
+        } else {
+          gbase = -mix(0.2, 1.8, tsHash(vec2(j, 11.3)));
+        }
+        glean = (tsHash(vec2(j, 14.8)) - 0.5) * 0.6;
+        if (tsHash(vec2(j, 14.1)) < 0.15) {
+          glean = sign(glean) * mix(0.4, 0.7, tsHash(vec2(j, 14.3)));
+        }
+        gturn = (tsHash(vec2(j, 26.1)) - 0.5) * 3.2;
+      }
     }
-    if (g.here < 0.5) {
+    if (!here) {
       continue;
     }
-    float ya = atan(pathDx(g.z)) + g.turn;
+    float ya = rv_atan2(pathDx(gz), 1.0) + gturn;
     float cya = cos(ya);
     float sya = sin(ya);
-    vec2 rel = xz - vec2(g.x, g.z);
+    vec2 rel = xz - vec2(gx, gz);
     float qx = rel.x * cya - rel.y * sya;
     float qz = rel.x * sya + rel.y * cya;
-    float shift = g.base * tan(g.lean);
-    float r = 0.38 * g.size;
+    float shift = gbase * tan(glean);
+    float r = 0.38 * gsize;
     for (int ki = 0; ki < 2; ki++) {
       float k = (ki == 0) ? -1.0 : 1.0;
-      float px = (2.0 * k) * g.size - shift;
+      float px = (2.0 * k) * gsize - shift;
       vec2 dv = vec2(qx - px, qz);
       float d2 = dot(dv, dv);
-      float lim = best.x + r;
+      float lim = best + r;
       if (lim > 0.0 && d2 < lim * lim) {
-        float gap = sqrt(d2) - r;
-        best = vec3(gap, atan(dv.y, dv.x), i * 2.0 + k + w * 0.33);
+        best = sqrt(d2) - r;
       }
     }
   }
   return best;
 }
 
-float pillarGap(vec2 xz) {
-  return pillarNear(xz).x;
-}
-
 struct SeaHit {
   float t;
-  Facet fac;
+  vec3 n;
 };
 
-SeaHit seaHit(vec3 o, vec3 d, float tStop, float facetSize, float seaGen, float seaAmp, float facetRough, float quality) {
+vec3 seaFacetNormal(vec3 pa, vec3 pb, vec3 pc) {
+  vec3 n = normalize(cross(pc - pa, pb - pa));
+  return (n.y < 0.0) ? -n : n;
+}
+
+float cornerHAt(vec2 k) {
+  return cornerH(cornerAt(k, rvReadParam(67.0)), uHead[2].w, uHead[3].w, rvReadParam(68.0));
+}
+
+// Read uniforms directly (rematerializable on Bifrost) and keep only the 4
+// scalar corner heights live across the DDA loop to stay at 0:0 register spills.
+SeaHit seaHit(vec3 d, float tStop) {
   SeaHit h;
   h.t = 1e9;
-  h.fac.n = vec3(0.0, 1.0, 0.0);
-  h.fac.centre = vec3(0.0);
-  h.fac.id = 0.0;
-  h.fac.size = facetSize;
-  float stp = seaTop(seaAmp, facetRough);
-  float t0 = max((o.y - stp) / -d.y, 0.0);
-  float t1 = min((o.y - seaBottom(seaAmp, facetRough)) / -d.y, tStop);
+  h.n = vec3(0.0, 1.0, 0.0);
+  float t0 = max((uHead[0].y - seaTop(uHead[3].w, rvReadParam(68.0))) / -d.y, 0.0);
+  float t1 = min((uHead[0].y - seaBottom(uHead[3].w, rvReadParam(68.0))) / -d.y, tStop);
   if (t0 > t1) {
     return h;
   }
-  vec2 uv0 = gridUv(o.xz + d.xz * t0, facetSize);
-  float dv = d.z / (facetSize * ROOT3 * 0.5);
-  vec2 duv = vec2(d.x / facetSize - 0.5 * dv, dv);
+  float fs = rvReadParam(67.0);
+  vec2 uv0 = gridUv(uHead[0].xz + d.xz * t0, fs);
+  float dv = d.z / (fs * ROOT3 * 0.5);
+  vec2 duv = vec2(d.x / fs - 0.5 * dv, dv);
   vec2 cell = floor(uv0);
   vec2 stepDir = sign(duv);
   bool sxStill = abs(duv.x) < 1e-7;
@@ -189,59 +301,69 @@ SeaHit seaHit(vec3 o, vec3 d, float tStop, float facetSize, float seaGen, float 
     syStill ? 1e9 : ((cell.y + max(stepDir.y, 0.0) - uv0.y) * inv.y + t0)
   );
   vec2 gap = vec2(sxStill ? 1e9 : abs(inv.x), syStill ? 1e9 : abs(inv.y));
-  int walk = walkLimit(quality);
-  vec3 c00 = cornerP(cell, facetSize, seaGen, seaAmp, facetRough);
-  vec3 c10 = cornerP(cell + vec2(1.0, 0.0), facetSize, seaGen, seaAmp, facetRough);
-  vec3 c01 = cornerP(cell + vec2(0.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
-  vec3 c11 = cornerP(cell + vec2(1.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
+
+  float h00 = cornerHAt(cell);
+  float h10 = cornerHAt(cell + vec2(1.0, 0.0));
+  float h01 = cornerHAt(cell + vec2(0.0, 1.0));
+  float h11 = cornerHAt(cell + vec2(1.0, 1.0));
+
   for (int k = 0; k < WALK; k++) {
-    if (k >= walk) break;
+    if (k >= walkLimit(rvReadCore(24.0))) break;
+    float s = rvReadParam(67.0);
+    vec2 a00 = cornerAt(cell, s);
+    float e01x = 0.5 * s;
+    float e01z = s * ROOT3 * 0.5;
+    vec3 c00 = vec3(a00.x, h00, a00.y);
+    vec3 c10 = vec3(a00.x + s, h10, a00.y);
+    vec3 c01 = vec3(a00.x + e01x, h01, a00.y + e01z);
+    vec3 c11 = vec3(a00.x + s + e01x, h11, a00.y + e01z);
     for (int wi = 0; wi < 2; wi++) {
-      float w = float(wi);
-      Facet f = facetFrom(wi > 0 ? c11 : c00, c10, c01, cell, w, facetSize);
-      float dn = dot(d, f.n);
+      vec3 pa = (wi > 0) ? c11 : c00;
+      vec3 fn = seaFacetNormal(pa, c10, c01);
+      float dn = dot(d, fn);
       if (dn < -1e-6) {
-        float t = dot(f.centre - o, f.n) / dn;
-        vec2 q = gridUv(o.xz + d.xz * t, facetSize) - cell;
+        vec3 centre = (pa + c10 + c01) * (1.0 / 3.0);
+        float t = dot(centre - uHead[0].xyz, fn) / dn;
+        vec2 q = gridUv(uHead[0].xz + d.xz * t, s) - cell;
         float sumQ = q.x + q.y;
         bool inQuad = q.x >= -1e-3 && q.y >= -1e-3 && q.x <= 1.001 && q.y <= 1.001;
         bool inside = inQuad && (wi > 0 ? (sumQ >= 0.999) : (sumQ <= 1.001));
         if (inside && t >= t0 - 0.01 && t < h.t) {
           h.t = t;
-          h.fac = f;
+          h.n = fn;
         }
       }
     }
-    if (h.t < 1e8 || k + 1 >= walk || min(nextT.x, nextT.y) > t1) {
+    if (h.t < 1e8 || k + 1 >= walkLimit(rvReadCore(24.0)) || min(nextT.x, nextT.y) > t1) {
       break;
     }
     if (nextT.x < nextT.y) {
       cell.x += stepDir.x;
       nextT.x += gap.x;
       if (stepDir.x > 0.0) {
-        c00 = c10;
-        c01 = c11;
-        c10 = cornerP(cell + vec2(1.0, 0.0), facetSize, seaGen, seaAmp, facetRough);
-        c11 = cornerP(cell + vec2(1.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
+        h00 = h10;
+        h01 = h11;
+        h10 = cornerHAt(cell + vec2(1.0, 0.0));
+        h11 = cornerHAt(cell + vec2(1.0, 1.0));
       } else {
-        c10 = c00;
-        c11 = c01;
-        c00 = cornerP(cell, facetSize, seaGen, seaAmp, facetRough);
-        c01 = cornerP(cell + vec2(0.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
+        h10 = h00;
+        h11 = h01;
+        h00 = cornerHAt(cell);
+        h01 = cornerHAt(cell + vec2(0.0, 1.0));
       }
     } else {
       cell.y += stepDir.y;
       nextT.y += gap.y;
       if (stepDir.y > 0.0) {
-        c00 = c01;
-        c10 = c11;
-        c01 = cornerP(cell + vec2(0.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
-        c11 = cornerP(cell + vec2(1.0, 1.0), facetSize, seaGen, seaAmp, facetRough);
+        h00 = h01;
+        h10 = h11;
+        h01 = cornerHAt(cell + vec2(0.0, 1.0));
+        h11 = cornerHAt(cell + vec2(1.0, 1.0));
       } else {
-        c01 = c00;
-        c11 = c10;
-        c00 = cornerP(cell, facetSize, seaGen, seaAmp, facetRough);
-        c10 = cornerP(cell + vec2(1.0, 0.0), facetSize, seaGen, seaAmp, facetRough);
+        h01 = h00;
+        h11 = h10;
+        h00 = cornerHAt(cell);
+        h10 = cornerHAt(cell + vec2(1.0, 0.0));
       }
     }
   }
@@ -249,28 +371,19 @@ SeaHit seaHit(vec3 o, vec3 d, float tStop, float facetSize, float seaGen, float 
 }
 
 vec3 swellNormal(vec2 xz, float e, float seaGen, float seaAmp) {
-  float hx = 0.0;
-  float hz = 0.0;
-  for (int k = 0; k < 4; k++) {
-    vec2 off = (k == 0) ? vec2(e, 0.0) : ((k == 1) ? vec2(-e, 0.0) : ((k == 2) ? vec2(0.0, e) : vec2(0.0, -e)));
-    float hh = seaH(xz + off, seaGen, seaAmp);
-    if (k == 0) {
-      hx += hh;
-    } else if (k == 1) {
-      hx -= hh;
-    } else if (k == 2) {
-      hz += hh;
-    } else {
-      hz -= hh;
-    }
-  }
+  float hx = seaH(xz + vec2(e, 0.0), seaGen, seaAmp) - seaH(xz - vec2(e, 0.0), seaGen, seaAmp);
+  float hz = seaH(xz + vec2(0.0, e), seaGen, seaAmp) - seaH(xz - vec2(0.0, e), seaGen, seaAmp);
   return normalize(vec3(-hx / (2.0 * e), 1.0, -hz / (2.0 * e)));
 }
 
-vec3 shadeSea(vec3 p, vec3 d, float dist, float pixel, Facet f) {
+vec3 shadeSea(vec3 p, vec3 d, float dist, float pixel, vec3 facN, float facetSize) {
   float across = dist * pixel / max(-d.y, 0.01);
-  float far = smoothstep(0.08, 0.35, across / max(f.size, 1e-4));
-  vec3 n = normalize(mix(f.n, swellNormal(p.xz, clamp(0.5 * across, 0.05 + dist * 0.002, 40.0), uHead[2].w, uHead[3].w), far));
+  float far = smoothstep(0.08, 0.35, across / max(facetSize, 1e-4));
+  vec3 n = facN;
+  if (far > 0.0) {
+    vec3 sn = swellNormal(p.xz, clamp(0.5 * across, 0.05 + dist * 0.002, 40.0), uHead[2].w, uHead[3].w);
+    n = (far >= 1.0) ? sn : normalize(mix(facN, sn, far));
+  }
   vec3 albedo = vec3(0.02, 0.08, 0.15);
   float key = max(dot(n, LIGHT_SUN), 0.0);
   vec3 c = albedo * (LIGHT_SUN_COLOUR * key * 0.9 + LIGHT_AMBIENT * (0.55 + 0.45 * n.y));
@@ -287,41 +400,42 @@ void main() {
 
   vec3 col;
   float invH = invSize.y;
+  float negDy = max(-d.y, 1e-4);
+  vec3 dSea = vec3(d.x, -negDy, d.z);
 #ifdef TS_MARKS_ONLY
-  if (d.y < -1e-4) {
-    float tSea = -uHead[0].y / d.y;
-    for (int k = 0; k < 3; k++) {
-      tSea = (uHead[0].y - seaH((uHead[0].xyz + d * tSea).xz, uHead[2].w, uHead[3].w)) / -d.y;
-    }
-    col = seaInMarks(d, tSea, pxP, invH);
+  float camY = uHead[0].y;
+  float maxH = abs(uHead[3].w) * SWELL_MAX * 1.3 + 0.02;
+  if (camY - maxH >= 600.0 * negDy) {
+    col = LIGHT_AMBIENT * 0.25;
   } else {
-    col = sky(d);
+    float tSea = camY / negDy;
+    for (int k = 0; k < 3; k++) {
+      tSea = (camY - seaH((uHead[0].xyz + dSea * tSea).xz, uHead[2].w, uHead[3].w)) / negDy;
+    }
+    col = seaInMarks(dSea, tSea, pxP, invH);
   }
 #else
-  if (d.y < -1e-4) {
-    float facetSize = rvReadParam(67.0);
-    float facetRough = rvReadParam(68.0);
-    float pixel = max(uHead[1].w, 0.05) * 0.8 * invH;
-    SeaHit sh = seaHit(uHead[0].xyz, d, 0.35 * facetSize * max(-d.y, 0.01) / max(pixel, 1e-6), facetSize, uHead[2].w, uHead[3].w, facetRough, rvReadCore(24.0));
-    float tSea = sh.t;
-    Facet fac = sh.fac;
-    if (tSea > 1e8) {
-      tSea = -uHead[0].y / d.y;
-      for (int k = 0; k < 3; k++) {
-        fac = facetAt((uHead[0].xyz + d * tSea).xz, facetSize, uHead[2].w, uHead[3].w, facetRough);
-        float dn = dot(d, fac.n);
-        if (dn < -1e-5) {
-          tSea = dot(fac.centre - uHead[0].xyz, fac.n) / dn;
-        }
+  float facetSize = rvReadParam(67.0);
+  float facetRough = rvReadParam(68.0);
+  float pixel = max(uHead[1].w, 0.05) * 0.8 * invH;
+  SeaHit sh = seaHit(dSea, 0.35 * facetSize * max(negDy, 0.01) / max(pixel, 1e-6));
+  float tSea = sh.t;
+  vec3 facN = sh.n;
+  if (tSea > 1e8) {
+    tSea = uHead[0].y / negDy;
+    for (int k = 0; k < 3; k++) {
+      Facet fac = facetAt((uHead[0].xyz + dSea * tSea).xz, facetSize, uHead[2].w, uHead[3].w, facetRough);
+      facN = fac.n;
+      float dn = dot(dSea, facN);
+      if (dn < -1e-5) {
+        tSea = dot(fac.centre - uHead[0].xyz, facN) / dn;
       }
-      tSea = max(tSea, max((uHead[0].y - seaTop(uHead[3].w, facetRough)) / -d.y, 0.0));
     }
-    col = shadeSea(uHead[0].xyz + d * tSea, d, tSea, pixel, fac);
-  } else {
-    col = sky(d);
+    tSea = max(tSea, max((uHead[0].y - seaTop(uHead[3].w, facetRough)) / negDy, 0.0));
   }
+  col = shadeSea(uHead[0].xyz + dSea * tSea, dSea, tSea, pixel, facN, facetSize);
 #endif
 
-  float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
+  float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
   fragColor = rvFinishScene(col + keepUniforms, uvInit);
 }

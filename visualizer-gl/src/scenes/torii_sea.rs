@@ -123,6 +123,20 @@ const SPIRIT_FLAKE_INSTANCE_ATTRIBS: &[VertexAttrib] = &[
     VertexAttrib::new(3, 4, 32),
 ];
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct HorizonPolyInstance {
+    v01: [f32; 4],
+    v23: [f32; 4],
+    v4: [f32; 4],
+}
+
+const HORIZON_POLY_INSTANCE_ATTRIBS: &[VertexAttrib] = &[
+    VertexAttrib::new(1, 4, 0),
+    VertexAttrib::new(2, 4, 16),
+    VertexAttrib::new(3, 4, 32),
+];
+
 /// GPU meshes and reusable scratch buffers for hardware-rasterized Torii Sea.
 pub(crate) struct ToriiSeaMeshes {
     unit_box: StaticMesh,
@@ -131,6 +145,8 @@ pub(crate) struct ToriiSeaMeshes {
     pillar_buf: InstanceBuffer<PillarInstance>,
     unit_hex_lantern: StaticMesh,
     lantern_buf: InstanceBuffer<LanternInstance>,
+    horizon_poly: StaticMesh,
+    horizon_buf: InstanceBuffer<HorizonPolyInstance>,
     spirit_ribbon: StaticMesh,
     ribbon_buf: InstanceBuffer<SpiritRibbonInstance>,
     spirit_flake: StaticMesh,
@@ -143,6 +159,7 @@ pub(crate) struct ToriiSeaMeshes {
     pillars_upload: Vec<PillarInstance>,
     lanterns: Vec<(f32, LanternInstance)>,
     lanterns_upload: Vec<LanternInstance>,
+    horizon_upload: Vec<HorizonPolyInstance>,
     ribbons: Vec<(f32, SpiritRibbonInstance)>,
     ribbons_upload: Vec<SpiritRibbonInstance>,
     flakes: Vec<(f32, SpiritFlakeInstance)>,
@@ -187,6 +204,18 @@ impl ToriiSeaMeshes {
             LANTERN_INSTANCE_ATTRIBS,
         )?;
 
+        let horizon_buf = InstanceBuffer::<HorizonPolyInstance>::new(ctx)?;
+        let (hp_v, hp_i) = build_horizon_poly_mesh();
+        let horizon_poly = StaticMesh::new_with_shared_instances(
+            ctx,
+            &hp_v,
+            &hp_i,
+            VERTEX_2F_STRIDE,
+            VERTEX_2F,
+            &horizon_buf,
+            HORIZON_POLY_INSTANCE_ATTRIBS,
+        )?;
+
         let ribbon_buf = InstanceBuffer::<SpiritRibbonInstance>::new(ctx)?;
         let (rib_v, rib_i) = build_unit_quad_01_mesh();
         let spirit_ribbon = StaticMesh::new_with_shared_instances(
@@ -218,6 +247,8 @@ impl ToriiSeaMeshes {
             pillar_buf,
             unit_hex_lantern,
             lantern_buf,
+            horizon_poly,
+            horizon_buf,
             spirit_ribbon,
             ribbon_buf,
             spirit_flake,
@@ -230,6 +261,7 @@ impl ToriiSeaMeshes {
             pillars_upload: Vec::with_capacity(512),
             lanterns: Vec::with_capacity(256),
             lanterns_upload: Vec::with_capacity(256),
+            horizon_upload: Vec::with_capacity(2),
             ribbons: Vec::with_capacity(256),
             ribbons_upload: Vec::with_capacity(256),
             flakes: Vec::with_capacity(200),
@@ -244,6 +276,8 @@ impl ToriiSeaMeshes {
         self.pillar_buf.destroy(ctx);
         self.unit_hex_lantern.destroy(ctx);
         self.lantern_buf.destroy(ctx);
+        self.horizon_poly.destroy(ctx);
+        self.horizon_buf.destroy(ctx);
         self.spirit_ribbon.destroy(ctx);
         self.ribbon_buf.destroy(ctx);
         self.spirit_flake.destroy(ctx);
@@ -266,6 +300,7 @@ struct ToriiSeaShaders {
     torii_frag: &'static str,
     torii_clip_frag: &'static str,
     lantern_frag: &'static str,
+    sky_frag: &'static str,
     sea_frag: &'static str,
     spirit_ribbon_frag: &'static str,
     spirit_flake_frag: &'static str,
@@ -277,6 +312,7 @@ fn shaders_for_mode(tier: DeviceTier, marks: bool) -> ToriiSeaShaders {
             torii_frag: "torii_sea/torii_marks_lite.frag",
             torii_clip_frag: "torii_sea/torii_marks_lite_clip.frag",
             lantern_frag: "torii_sea/lantern_lite.frag",
+            sky_frag: "torii_sea/sky_t0.frag",
             sea_frag: "torii_sea/sea_t0.frag",
             spirit_ribbon_frag: "torii_sea/spirit_ribbon_lite.frag",
             spirit_flake_frag: "torii_sea/spirit_flake_lite.frag",
@@ -287,6 +323,7 @@ fn shaders_for_mode(tier: DeviceTier, marks: bool) -> ToriiSeaShaders {
                     torii_frag: "torii_sea/torii_marks_lite.frag",
                     torii_clip_frag: "torii_sea/torii_marks_lite_clip.frag",
                     lantern_frag: "torii_sea/lantern_lite.frag",
+                    sky_frag: "torii_sea/sky_lite.frag",
                     sea_frag: "torii_sea/sea_marks_lite.frag",
                     spirit_ribbon_frag: "torii_sea/spirit_ribbon_lite.frag",
                     spirit_flake_frag: "torii_sea/spirit_flake_lite.frag",
@@ -296,6 +333,7 @@ fn shaders_for_mode(tier: DeviceTier, marks: bool) -> ToriiSeaShaders {
                     torii_frag: "torii_sea/torii_faceted_lite.frag",
                     torii_clip_frag: "torii_sea/torii_faceted_lite_clip.frag",
                     lantern_frag: "torii_sea/lantern_lite.frag",
+                    sky_frag: "torii_sea/sky_lite.frag",
                     sea_frag: "torii_sea/sea_faceted_lite.frag",
                     spirit_ribbon_frag: "torii_sea/spirit_ribbon_lite.frag",
                     spirit_flake_frag: "torii_sea/spirit_flake_lite.frag",
@@ -308,6 +346,7 @@ fn shaders_for_mode(tier: DeviceTier, marks: bool) -> ToriiSeaShaders {
                     torii_frag: "torii_sea/torii_marks.frag",
                     torii_clip_frag: "torii_sea/torii_marks_clip.frag",
                     lantern_frag: "torii_sea/lantern.frag",
+                    sky_frag: "torii_sea/sky.frag",
                     sea_frag: "torii_sea/sea_marks.frag",
                     spirit_ribbon_frag: "torii_sea/spirit_ribbon.frag",
                     spirit_flake_frag: "torii_sea/spirit_flake.frag",
@@ -317,6 +356,7 @@ fn shaders_for_mode(tier: DeviceTier, marks: bool) -> ToriiSeaShaders {
                     torii_frag: "torii_sea/torii_faceted.frag",
                     torii_clip_frag: "torii_sea/torii_faceted_clip.frag",
                     lantern_frag: "torii_sea/lantern.frag",
+                    sky_frag: "torii_sea/sky.frag",
                     sea_frag: "torii_sea/sea_faceted.frag",
                     spirit_ribbon_frag: "torii_sea/spirit_ribbon.frag",
                     spirit_flake_frag: "torii_sea/spirit_flake.frag",
@@ -564,6 +604,95 @@ fn build_unit_quad_sym_mesh() -> (Vec<f32>, Vec<u16>) {
     let verts = vec![-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
     let idx = vec![0, 1, 2, 0, 2, 3];
     (verts, idx)
+}
+
+/// 5-vertex triangle fan (`3` triangles) indexing `HorizonPolyInstance` corners `0..=4`.
+fn build_horizon_poly_mesh() -> (Vec<f32>, Vec<u16>) {
+    let verts = vec![0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0];
+    let idx = vec![0, 1, 2, 0, 2, 3, 0, 3, 4];
+    (verts, idx)
+}
+
+fn clip_ndc_halfspace(a: f32, b: f32, c: f32, keep_positive: bool) -> Option<HorizonPolyInstance> {
+    let quad = [[-1.0_f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let eval = |p: [f32; 2]| -> f32 {
+        let v = a * p[0] + b * p[1] + c;
+        if keep_positive { v } else { -v }
+    };
+    let mut out = [[0.0_f32; 2]; 5];
+    let mut len = 0usize;
+    for i in 0..4 {
+        let p0 = quad[i];
+        let p1 = quad[(i + 1) % 4];
+        let d0 = eval(p0);
+        let d1 = eval(p1);
+        let in0 = d0 >= 0.0;
+        let in1 = d1 >= 0.0;
+        if in0 && len < 5 {
+            out[len] = p0;
+            len += 1;
+        }
+        if in0 != in1 && len < 5 {
+            // Compute intersection in canonical edge order so Sky and Sea share
+            // bit-identical horizon endpoints with zero cracks or overdraw.
+            let (e0, e1, v0, v1) = if i < (i + 1) % 4 {
+                (p0, p1, a * p0[0] + b * p0[1] + c, a * p1[0] + b * p1[1] + c)
+            } else {
+                (p1, p0, a * p1[0] + b * p1[1] + c, a * p0[0] + b * p0[1] + c)
+            };
+            let denom = v0 - v1;
+            let t = if denom.abs() > 1e-12 {
+                (v0 / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            out[len] = [e0[0] + (e1[0] - e0[0]) * t, e0[1] + (e1[1] - e0[1]) * t];
+            len += 1;
+        }
+    }
+    if len < 3 {
+        return None;
+    }
+    let last = out[len - 1];
+    while len < 5 {
+        out[len] = last;
+        len += 1;
+    }
+    Some(HorizonPolyInstance {
+        v01: [out[0][0], out[0][1], out[1][0], out[1][1]],
+        v23: [out[2][0], out[2][1], out[3][0], out[3][1]],
+        v4: [out[4][0], out[4][1], 0.0, 0.0],
+    })
+}
+
+/// Splits the fullscreen NDC square `[-1, 1]^2` along the exact `d.y = -1e-4`
+/// horizon line into watertight, non-overlapping Sky (`d.y >= -1e-4`) and
+/// Sea (`d.y <= -1e-4`) convex polygons.
+fn clip_horizon_polygons(
+    state: &[f32],
+    out_w: u32,
+    out_h: u32,
+) -> (Option<HorizonPolyInstance>, Option<HorizonPolyInstance>) {
+    let head0 = read_v4(state, 0);
+    let head1 = read_v4(state, 4);
+    let fl = (head1[0] * head1[0] + head1[1] * head1[1] + head1[2] * head1[2])
+        .sqrt()
+        .max(1e-6);
+    let fwd_x = head1[0] / fl;
+    let fwd_y = head1[1] / fl;
+    let fwd_z = head1[2] / fl;
+    let up_y = (fwd_x * fwd_x + fwd_z * fwd_z).sqrt();
+    let lens = head1[3].max(0.05);
+    let roll = head0[3];
+    let aspect = out_w as f32 / (out_h.max(1) as f32);
+    let scale = up_y * lens * 0.8;
+    let a = scale * 0.5 * roll.sin() * aspect;
+    let b = -scale * 0.5 * roll.cos();
+    let c = fwd_y + 1e-4;
+    (
+        clip_ndc_halfspace(a, b, c, true),
+        clip_ndc_halfspace(a, b, c, false),
+    )
 }
 
 // ---- Math Helpers (1:1 with torii_sea_body.glsl) ----
@@ -1541,7 +1670,8 @@ pub(crate) fn render(
         ctx.get_or_compile_program_pair("torii_sea/torii_box.vert", shaders.torii_clip_frag)?;
     let prog_lantern =
         ctx.get_or_compile_program_pair("torii_sea/lantern.vert", shaders.lantern_frag)?;
-    let prog_sea = ctx.get_or_compile_program_pair("torii_sea/sea.vert", shaders.sea_frag)?;
+    let prog_sky = ctx.get_or_compile_program_pair("torii_sea/horizon.vert", shaders.sky_frag)?;
+    let prog_sea = ctx.get_or_compile_program_pair("torii_sea/horizon.vert", shaders.sea_frag)?;
     let prog_ribbon = ctx
         .get_or_compile_program_pair("torii_sea/spirit_ribbon.vert", shaders.spirit_ribbon_frag)?;
     let prog_flake =
@@ -1564,7 +1694,6 @@ pub(crate) fn render(
         ctx.ensure_depth_scene_target("torii_sea:out_depth", out_w, out_h)?;
 
     let mut meshes = ctx.take_or_init_torii_sea_meshes()?;
-    let handles = ctx.gl_handles();
 
     {
         let ops = ctx.ops();
@@ -1582,6 +1711,18 @@ pub(crate) fn render(
             prep.snapshot.song_time,
             &mut meshes,
         );
+        let (sky_poly, sea_poly) = clip_horizon_polygons(&prep.snapshot.state, out_w, out_h);
+        meshes.horizon_upload.clear();
+        let sky_idx = sky_poly.map(|poly| {
+            let idx = meshes.horizon_upload.len();
+            meshes.horizon_upload.push(poly);
+            idx
+        });
+        let sea_idx = sea_poly.map(|poly| {
+            let idx = meshes.horizon_upload.len();
+            meshes.horizon_upload.push(poly);
+            idx
+        });
         extract_spirits(
             &prep.snapshot.state,
             [
@@ -1710,22 +1851,41 @@ pub(crate) fn render(
                 );
             }
 
-            // Pass 2: Fullscreen Sea & Sky at z_ndc = 1.0 (GL_LEQUAL Early-Z skips Pass 1!)
+            // Pass 2: Horizon-split Sky & Sea at z_ndc = 1.0 (GL_LEQUAL Early-Z skips Pass 1!)
             pass.set_depth_test(DepthTest::LessEqual);
             pass.set_depth_write(DepthWrite::Disabled);
             pass.set_cull_face(CullFace::Disabled);
-            ops.use_program(prog_sea);
-            bind_scene_uniforms(
-                ops,
-                prog_sea,
-                &prep.snapshot,
-                packed,
-                out_w,
-                out_h,
-                prep.profile,
-                prep.state_height,
-            );
-            ops.draw_fullscreen_triangle(handles.vao);
+            if !meshes.horizon_upload.is_empty() {
+                pass.upload_instance_buffer(&mut meshes.horizon_buf, &meshes.horizon_upload);
+            }
+            if let Some(idx) = sky_idx {
+                ops.use_program(prog_sky);
+                bind_scene_uniforms(
+                    ops,
+                    prog_sky,
+                    &prep.snapshot,
+                    packed,
+                    out_w,
+                    out_h,
+                    prep.profile,
+                    prep.state_height,
+                );
+                pass.draw_instanced_from(&meshes.horizon_poly, &meshes.horizon_buf, idx, 1);
+            }
+            if let Some(idx) = sea_idx {
+                ops.use_program(prog_sea);
+                bind_scene_uniforms(
+                    ops,
+                    prog_sea,
+                    &prep.snapshot,
+                    packed,
+                    out_w,
+                    out_h,
+                    prep.profile,
+                    prep.state_height,
+                );
+                pass.draw_instanced_from(&meshes.horizon_poly, &meshes.horizon_buf, idx, 1);
+            }
 
             // Pass 3: Waterline-clipped lower torii bases & lying beams
             if boxes_clip_count > 0 || pillars_clip_count > 0 {

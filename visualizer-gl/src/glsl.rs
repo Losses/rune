@@ -570,6 +570,21 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "torii_sea/sea.vert" => Some(include_str!(
             "../../lib/shaders/visualizer/torii_sea/sea.vert"
         )),
+        "torii_sea/horizon.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/horizon.vert"
+        )),
+        "torii_sea/sky_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sky_frag_body.glsl"
+        )),
+        "torii_sea/sky_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sky_t0.frag"
+        )),
+        "torii_sea/sky_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sky_lite.frag"
+        )),
+        "torii_sea/sky.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sky.frag"
+        )),
         "torii_sea/sea_frag_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/torii_sea/sea_frag_body.glsl"
         )),
