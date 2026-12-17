@@ -19,7 +19,7 @@ for arg in "$@"; do
             OUTPUT_DIR="${arg#*=}"
             ;;
         --help)
-            echo "Usage: ./scripts/build_embedded.sh [--arch=arm64|armhf] [--output-dir=path]"
+            echo "Usage: ./scripts/build_embedded.sh [--arch=arm64|armhf|riscv64] [--output-dir=path]"
             exit 0
             ;;
     esac
@@ -49,6 +49,15 @@ case "$ARCH" in
         MULTIARCH="arm-linux-gnueabihf"
         ENGINE_FLAVOR="armv7-generic"
         ;;
+    riscv|riscv64)
+        TARGET_ARCH="riscv64"
+        RUST_TARGET="riscv64gc-unknown-linux-gnu"
+        CC_TARGET="riscv64-linux-gnu-gcc"
+        CXX_TARGET="riscv64-linux-gnu-g++"
+        PKG_ARCH="riscv64"
+        MULTIARCH="riscv64-linux-gnu"
+        ENGINE_FLAVOR="riscv64-generic"
+        ;;
     *)
         echo "Error: Unsupported architecture: $ARCH" >&2
         exit 1
@@ -60,6 +69,8 @@ IS_CROSS=false
 if [ "$HOST_ARCH" != "aarch64" ] && [ "$TARGET_ARCH" = "arm64" ]; then
     IS_CROSS=true
 elif [ "$HOST_ARCH" != "armv7l" ] && [ "$TARGET_ARCH" = "arm" ]; then
+    IS_CROSS=true
+elif [ "$HOST_ARCH" != "riscv64" ] && [ "$TARGET_ARCH" = "riscv64" ]; then
     IS_CROSS=true
 fi
 
@@ -109,6 +120,10 @@ if [ "$IS_CROSS" = true ]; then
         export RUSTFLAGS="-C target-feature=+neon ${RUSTFLAGS:-}"
         export CFLAGS_armv7_unknown_linux_gnueabihf="-mfpu=neon"
         export CXXFLAGS_armv7_unknown_linux_gnueabihf="-mfpu=neon"
+    elif [ "$TARGET_ARCH" = "riscv64" ]; then
+        export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER="$CC_TARGET"
+        export CC_riscv64gc_unknown_linux_gnu="$CC_TARGET"
+        export CXX_riscv64gc_unknown_linux_gnu="$CXX_TARGET"
     else
         export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$CC_TARGET"
         export CC_aarch64_unknown_linux_gnu="$CC_TARGET"
@@ -195,6 +210,8 @@ CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DENABLE_TESTS=OFF)
 if [ "$IS_CROSS" = true ]; then
     if [ "$TARGET_ARCH" = "arm" ]; then
         PROCESSOR="armv7-a"
+    elif [ "$TARGET_ARCH" = "riscv64" ]; then
+        PROCESSOR="riscv64"
     else
         PROCESSOR="aarch64"
     fi

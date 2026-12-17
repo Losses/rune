@@ -838,10 +838,10 @@ jobs:
     name: Build Embedded Linux (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'embedded-linux'
     runs-on: ${{ matrix.runner }}
-    # Debian 12 links the bundle against glibc 2.36, so it runs on Raspberry
-    # Pi OS, DietPi and other bookworm systems; the Ubuntu runners' glibc would
-    # rule them out.
-    container: debian:bookworm
+    # Debian 12 links arm64/armhf against glibc 2.36 so they run on Raspberry
+    # Pi OS, DietPi and other bookworm systems. riscv64 uses Debian 13 (trixie)
+    # where the riscv64 cross-toolchain and dev packages are available.
+    container: ${{ matrix.container }}
     permissions:
       contents: write
     strategy:
@@ -850,16 +850,25 @@ jobs:
         include:
           - arch: arm64
             runner: ubuntu-24.04-arm
+            container: debian:bookworm
             rust_target: aarch64-unknown-linux-gnu
             flutter_arch: arm64
             release_suffix: arm64
             deb_arch: arm64
           - arch: armhf
             runner: ubuntu-24.04
+            container: debian:bookworm
             rust_target: armv7-unknown-linux-gnueabihf
             flutter_arch: armhf
             release_suffix: armhf
             deb_arch: armhf
+          - arch: riscv64
+            runner: ubuntu-24.04
+            container: debian:trixie
+            rust_target: riscv64gc-unknown-linux-gnu
+            flutter_arch: riscv64
+            release_suffix: riscv64
+            deb_arch: riscv64
     steps:
       - name: Install system dependencies
         env:
@@ -868,6 +877,9 @@ jobs:
           if [ "$DEB_ARCH" = armhf ]; then
             dpkg --add-architecture armhf
             CROSS="crossbuild-essential-armhf"
+          elif [ "$DEB_ARCH" = riscv64 ]; then
+            dpkg --add-architecture riscv64
+            CROSS="gcc-riscv64-linux-gnu g++-riscv64-linux-gnu"
           else
             CROSS=""
           fi
@@ -902,7 +914,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.rust_target }}-bookworm
+          key: ${{ matrix.rust_target }}-${{ matrix.container == 'debian:trixie' && 'trixie' || 'bookworm' }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
