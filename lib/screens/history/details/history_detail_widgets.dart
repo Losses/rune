@@ -1,0 +1,783 @@
+import 'dart:math' as math;
+
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:intl/intl.dart';
+import 'package:material_symbols_icons/symbols.dart';
+
+import '../../../bindings/bindings.dart';
+import '../../../utils/l10n.dart';
+import '../collection/history_artwork.dart';
+import '../history_entity_flyout.dart';
+import '../history_route_parameters.dart';
+import '../widgets/history_metro.dart';
+import '../widgets/history_raw_widgets.dart';
+
+/// Dayparts follow the boundaries reported by the player, including the
+/// separate late-night interval. Unknown future names remain visible.
+String historyDaypartName(BuildContext context, HistoryDaypartSummary part) {
+  final s = S.of(context);
+  return switch (part.name.toLowerCase()) {
+    'late night' => s.historyLateNight,
+    'morning' => s.historyMorning,
+    'afternoon' => s.historyAfternoon,
+    'evening' => s.historyEvening,
+    'night' => s.historyNight,
+    _ => part.name,
+  };
+}
+
+/// Localized playback source for the log and source breakdown.
+String historySourceName(
+  BuildContext context,
+  HistoryPlaySourceContext source,
+) {
+  final s = S.of(context);
+  return switch (source) {
+    HistoryPlaySourceContext.album => s.historySourceAlbum,
+    HistoryPlaySourceContext.playlist => s.historySourcePlaylist,
+    HistoryPlaySourceContext.mix => s.historySourceMix,
+    HistoryPlaySourceContext.cosmos => s.historyCosmos,
+    HistoryPlaySourceContext.search => s.search,
+    HistoryPlaySourceContext.queue => s.queue,
+    HistoryPlaySourceContext.unknown => s.historySourceUnknown,
+  };
+}
+
+/// Localized result of one play.
+String historyOutcomeName(BuildContext context, HistoryPlayOutcome outcome) {
+  final s = S.of(context);
+  return switch (outcome) {
+    HistoryPlayOutcome.playedThrough => s.historyPlayedThrough,
+    HistoryPlayOutcome.skipped => s.historySkipped,
+    HistoryPlayOutcome.partial => s.historyPartial,
+  };
+}
+
+/// Full or abbreviated calendar date without a time-zone conversion.
+String historyDetailDate(
+  BuildContext context,
+  String date, {
+  bool short = false,
+}) {
+  final parsed = parseCalendarDateUtc(date);
+  if (parsed == null) return date;
+  final locale = verifiedHistoryDateLocale(context);
+  return (short ? DateFormat.MMMd(locale) : DateFormat.yMMMEd(locale)).format(
+    parsed,
+  );
+}
+
+/// Short strips need the first reading beside its name, above the fold.
+bool historyDetailStrip(BuildContext context) =>
+    MediaQuery.sizeOf(context).height <= 180;
+
+/// Display shares follow the integer labels on the reports. Descriptions
+/// and readouts can still use the precise value from the query.
+String detailPercent(double value) =>
+    value.isFinite ? '${value.round()}%' : '—';
+
+/// Signed values use a true minus and an explicit unchanged state.
+String detailChange(num value) {
+  if (!value.isFinite) return '—';
+  final rounded = value.round();
+  if (rounded == 0) return '±0';
+  return rounded > 0 ? '+$rounded' : '−${-rounded}';
+}
+
+/// Metric and chart sizes use the space left by navigation and the player.
+/// Narrow screens have no fixed pane height and follow one reading order.
+extension HistoryDetailMetrics on HistoryStageLayoutScope {
+  bool get compactDetail => isHorizontal ? compact : paneWidth < 420;
+
+  double get detailHeight => isHorizontal
+      ? (viewportHeight.isFinite ? viewportHeight : availableHeight)
+      : 660;
+
+  double get chartHeight => (detailHeight - 360).clamp(90, 470);
+
+  double get heroSize => compactDetail ? 56 : 72;
+}
+
+/// Shared report section with a vertical heading on a panorama.
+class DetailPane extends StatelessWidget {
+  const DetailPane({
+    super.key,
+    required this.title,
+    required this.children,
+    this.width = 420,
+    this.spacing = 10,
+    this.summary,
+  });
+
+  final String title;
+  final double width;
+  final double spacing;
+  final List<Widget> children;
+  final HistoryFigure? summary;
+
+  @override
+  Widget build(BuildContext context) {
+    final layout = HistoryStageLayoutScope.of(context);
+    final strip = historyDetailStrip(context);
+    if (!layout.isHorizontal && (strip || layout.paneWidth < 155)) {
+      final m = HistoryMetro.of(context);
+      final compact = strip && layout.paneWidth >= 180 ? summary : null;
+      final heading = Text(
+        title,
+        style: m.type(
+          19,
+          weight: FontWeight.w600,
+          height: 1.08,
+          color: m.secondary,
+        ),
+      );
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 18),
+        child: HistoryRawPane(
+          spacing: 8,
+          children: [
+            if (compact == null) ...[
+              Semantics(header: true, child: heading),
+              ?summary,
+            ] else ...[
+              Semantics(
+                header: true,
+                liveRegion: true,
+                label: [title, compact.label, compact.value].join(', '),
+                excludeSemantics: true,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          heading,
+                          Text(
+                            compact.label,
+                            style: m.type(12, color: m.muted),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FittedBox(
+                        alignment: AlignmentDirectional.centerEnd,
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          compact.value,
+                          style: m.type(
+                            42,
+                            weight: FontWeight.w200,
+                            height: 1.1,
+                            tracking: -.03,
+                            tabular: true,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (compact.detail case final detail?)
+                Text(
+                  detail,
+                  style: m.type(13, weight: FontWeight.w600, color: m.accent),
+                ),
+            ],
+            ...children,
+          ],
+        ),
+      );
+    }
+    return HistoryStageSection(
+      title: title,
+      width: width,
+      child: HistoryRawPane(
+        spacing: spacing,
+        children: [
+          if (summary case final figure?)
+            DetailHeadline(
+              value: figure.value,
+              label: figure.label,
+              detail: figure.detail,
+            ),
+          ...children,
+        ],
+      ),
+    );
+  }
+}
+
+/// Caption marking a group of related figures or controls.
+class DetailLabel extends StatelessWidget {
+  const DetailLabel(this.text, {super.key});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    return Semantics(
+      header: true,
+      child: Text(
+        text.toUpperCase(),
+        semanticsLabel: text,
+        style: m.type(
+          12,
+          color: m.muted,
+          weight: FontWeight.w600,
+          tracking: .1,
+          height: 20 / 12,
+        ),
+      ),
+    );
+  }
+}
+
+/// The sentence above a chart shares the prototype's measure and leading.
+class DetailClaim extends StatelessWidget {
+  const DetailClaim(this.text, {super.key, this.top = true});
+
+  final String text;
+  final bool top;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final compact = HistoryStageLayoutScope.of(context).compactDetail;
+    return Align(
+      alignment: AlignmentDirectional.topStart,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 380),
+        margin: EdgeInsets.only(top: top && !compact ? 10 : 0, bottom: 20),
+        child: Text(
+          text,
+          style: m.type(
+            compact ? 17 : 20,
+            weight: FontWeight.w300,
+            color: m.secondary,
+            height: 1.35,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// One large tabular value, optionally headed by its unit.
+class DetailHeadline extends StatelessWidget {
+  const DetailHeadline({
+    super.key,
+    required this.value,
+    required this.label,
+    this.spokenValue,
+    this.showLabel = true,
+    this.detail,
+  });
+
+  final String value;
+  final String label;
+  final String? spokenValue;
+  final String? detail;
+  final bool showLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final layout = HistoryStageLayoutScope.of(context);
+    return Semantics(
+      label: [label, spokenValue ?? value, ?detail].join(', '),
+      liveRegion: true,
+      excludeSemantics: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (showLabel) DetailLabel(label),
+          const SizedBox(height: 5),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: AlignmentDirectional.centerStart,
+            child: Text(
+              value,
+              maxLines: 1,
+              style: m.type(
+                layout.heroSize,
+                height: 1,
+                weight: FontWeight.w200,
+                tracking: -.03,
+                tabular: true,
+              ),
+            ),
+          ),
+          if (detail != null)
+            Padding(
+              padding: EdgeInsets.only(top: layout.compactDetail ? 5 : 10),
+              child: DetailDelta(detail!),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A named figure such as the leading album or sound world.
+class DetailName extends StatelessWidget {
+  const DetailName(this.name, {super.key});
+
+  final String name;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final layout = HistoryStageLayoutScope.of(context);
+    final size = layout.compactDetail
+        ? (layout.paneWidth / 5.4).clamp(17.0, 34.0)
+        : 42.0;
+    return Text(
+      name,
+      maxLines: layout.paneWidth < 180 ? 4 : 3,
+      overflow: TextOverflow.ellipsis,
+      style: m.type(
+        size,
+        weight: FontWeight.w300,
+        tracking: -.02,
+        height: 1.05,
+      ),
+    );
+  }
+}
+
+/// A change against the previous period, with a separate spoken reference.
+class DetailDelta extends StatelessWidget {
+  const DetailDelta(
+    this.value, {
+    super.key,
+    this.reference,
+    this.negative = false,
+  });
+
+  final String value;
+  final String? reference;
+  final bool negative;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    return Wrap(
+      spacing: 10,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text(
+          value,
+          style: m.type(
+            15,
+            color: value.startsWith('±')
+                ? m.secondary
+                : negative
+                ? m.down
+                : m.accent,
+            weight: FontWeight.w600,
+            tabular: true,
+          ),
+        ),
+        if (reference != null)
+          Text(reference!, style: m.type(12, color: m.secondary)),
+      ],
+    );
+  }
+}
+
+/// A flexible row of tiles whose text can grow vertically. The width belongs
+/// to the containing section, not the full application or display.
+class DetailGrid extends StatelessWidget {
+  const DetailGrid({
+    super.key,
+    required this.children,
+    this.minWidth = 110,
+    this.maxColumns = 3,
+    this.spacing = 12,
+  });
+
+  final List<Widget> children;
+  final int maxColumns;
+  final double minWidth;
+  final double spacing;
+
+  @override
+  Widget build(BuildContext context) {
+    if (children.isEmpty) return const SizedBox.shrink();
+    final min = MediaQuery.textScalerOf(context).scale(14) / 14 * minWidth;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final available = constraints.maxWidth;
+        final columns = ((available + spacing) / (min + spacing)).floor().clamp(
+          1,
+          math.min(maxColumns, children.length),
+        );
+        final width = (available - (columns - 1) * spacing) / columns;
+        return Wrap(
+          spacing: spacing,
+          runSpacing: spacing,
+          children: [
+            for (var i = 0; i < children.length; i++)
+              SizedBox(
+                width: width,
+                child: HistoryEntrance(index: i, child: children[i]),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// An artist who leads one time interval. The rank is scoped to this
+/// interval, so the link intentionally omits a global chart position.
+class HistoryArtistHighlight extends StatelessWidget {
+  const HistoryArtistHighlight({
+    super.key,
+    required this.artist,
+    required this.period,
+    this.share,
+  });
+
+  final HistoryRelatedEntityItem artist;
+  final String period;
+  final String? share;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    final label = [
+      period,
+      ?share,
+      s.historyTopArtist,
+      artist.name,
+      s.historyPlaysCount(artist.plays),
+      historySpokenDuration(context, artist.listenedMs),
+    ].join(' · ');
+    final cover = HistoryArtwork(
+      title: artist.name,
+      entityKey: artist.key,
+      kind: HistoryEntityKindSignal.artist,
+      size: 56,
+    );
+    return HistoryEntrance(
+      child: HistoryAction(
+        label: label,
+        tooltip: label,
+        onPressed: () => showHistoryEntity(
+          HistoryEntityParameter(
+            kind: HistoryEntityKindSignal.artist,
+            key: artist.key,
+            displayName: artist.name,
+          ),
+        ),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final showArt =
+                constraints.maxWidth >=
+                62 + MediaQuery.textScalerOf(context).scale(74);
+            return ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
+              child: Row(
+                children: [
+                  if (showArt) ...[cover, const SizedBox(width: 10)],
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        DetailLabel(
+                          share != null ? period : s.historyTopArtist,
+                        ),
+                        Text(
+                          artist.name,
+                          style: m.type(20, weight: FontWeight.w300),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        if (share != null)
+                          Text(share!, style: m.type(12, color: m.muted)),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// Opens day events, session segments, and ranked tracks and albums with
+/// their original history identity, even if the library metadata has changed.
+class DetailEntry extends StatelessWidget {
+  const DetailEntry({
+    super.key,
+    required this.entityKey,
+    required this.title,
+    required this.artist,
+    required this.detail,
+    required this.value,
+    this.kind = HistoryEntityKindSignal.track,
+    this.coverArtUuid,
+    this.showArtwork = false,
+    this.progress,
+  });
+
+  final String entityKey;
+  final HistoryEntityKindSignal kind;
+  final String title;
+  final String artist;
+  final String detail;
+  final String value;
+  final String? coverArtUuid;
+  final bool showArtwork;
+  final double? progress;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final label = [
+      title,
+      artist,
+      detail,
+      value,
+    ].where((e) => e.isNotEmpty).join(' · ');
+    final caption = m.type(13, color: m.muted, height: 1.35);
+    return HistoryAction(
+      label: label,
+      tooltip: label,
+      onPressed: () => showHistoryEntity(
+        HistoryEntityParameter(
+          kind: kind,
+          key: entityKey,
+          displayName: title,
+          contextNote: artist,
+          coverArtUuid: coverArtUuid,
+        ),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+          final stacked = constraints.maxWidth < 220 * scale;
+          final art = showArtwork && constraints.maxWidth >= 180 * scale;
+          final trailing = Text(
+            value,
+            style: m.type(16, color: m.secondary, tabular: true),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          );
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 7),
+            child: Row(
+              children: [
+                if (art) ...[
+                  ExcludeSemantics(
+                    child: HistoryArtwork(
+                      title: title,
+                      artist: artist,
+                      size: 44,
+                      entityKey: entityKey,
+                      kind: kind,
+                      coverArtUuid: coverArtUuid,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                ],
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        style: m.type(18, height: 1.25),
+                        maxLines: stacked ? 3 : 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (artist.isNotEmpty)
+                        Text(
+                          artist,
+                          style: caption,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      Text(detail, style: caption),
+                      if (stacked) trailing,
+                      if (progress != null) ...[
+                        const SizedBox(height: 5),
+                        DetailBar(fraction: progress!),
+                      ],
+                    ],
+                  ),
+                ),
+                if (!stacked) ...[
+                  const SizedBox(width: 8),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: constraints.maxWidth * .34,
+                    ),
+                    child: trailing,
+                  ),
+                ],
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// A thin ratio bar. The row that owns it supplies the accessible value.
+class DetailBar extends StatelessWidget {
+  const DetailBar({super.key, required this.fraction});
+
+  final double fraction;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    return Container(
+      height: 4,
+      color: m.bar,
+      child: FractionallySizedBox(
+        alignment: AlignmentDirectional.centerStart,
+        widthFactor: fraction.isFinite ? fraction.clamp(0, 1) : 0,
+        child: ColoredBox(color: m.accent),
+      ),
+    );
+  }
+}
+
+/// Animates the expansion of an inline detail. Removing the animation when
+/// motion is disabled also prevents a zero-duration relayout during layout.
+class DetailDisclosure extends StatelessWidget {
+  const DetailDisclosure({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context)) {
+      return child;
+    }
+    return AnimatedSize(
+      alignment: AlignmentDirectional.topStart,
+      curve: HistoryMetro.ease,
+      duration: const Duration(milliseconds: 160),
+      child: child,
+    );
+  }
+}
+
+/// Bounded, keyboard-operable pages keep long logs out of a nested scrolling
+/// region and prevent a thousand offscreen artwork requests on first paint.
+class DetailPager extends StatefulWidget {
+  const DetailPager({
+    super.key,
+    required this.itemCount,
+    required this.builder,
+    this.pageSize = 6,
+  });
+
+  final int itemCount;
+  final int pageSize;
+  final IndexedWidgetBuilder builder;
+
+  @override
+  State<DetailPager> createState() => _DetailPagerState();
+}
+
+class _DetailPagerState extends State<DetailPager> {
+  int _page = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.itemCount == 0) return const SizedBox.shrink();
+    final count = (widget.itemCount / widget.pageSize).ceil();
+    final page = _page.clamp(0, count - 1);
+    final from = page * widget.pageSize;
+    final to = math.min(widget.itemCount, from + widget.pageSize);
+    final s = S.of(context);
+    Widget step(bool next) {
+      final target = (page + (next ? 1 : -1)) % count;
+      final label =
+          '${next ? s.historyNextPage : s.historyPreviousPage} · ${target + 1} / $count';
+      return HistoryAction(
+        label: label,
+        tooltip: label,
+        onPressed: () => setState(() => _page = target),
+        child: SizedBox.square(
+          dimension: 44,
+          child: Icon(
+            next ? Symbols.chevron_right : Symbols.chevron_left,
+            size: 22,
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (count > 1)
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              step(false),
+              Semantics(
+                liveRegion: true,
+                child: Text('${from + 1}–$to / ${widget.itemCount}'),
+              ),
+              step(true),
+            ],
+          ),
+        for (var i = from; i < to; i++)
+          HistoryEntrance(
+            key: ValueKey(i),
+            index: i - from,
+            child: widget.builder(context, i),
+          ),
+      ],
+    );
+  }
+}
+
+/// Reveal an updated report pane on either scroll axis after a selection.
+/// Focus stays on the originating chart to permit repeated keyboard use.
+void revealHistoryDetail(GlobalKey anchor) {
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    final context = anchor.currentContext;
+    if (context == null || ModalRoute.of(context)?.isCurrent == false) return;
+    final reduced =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context);
+    // A deep link can arrive during the entrance. Reveal the layout position
+    // outside the translation, or the heading slides behind the navigation
+    // bar when the animation finishes. A long pane must align to its start.
+    var pane = context;
+    context.visitAncestorElements((element) {
+      if (element.widget is! HistoryEntrance) return true;
+      pane = element;
+      return false;
+    });
+    final horizontal = Scrollable.maybeOf(pane)?.widget.axis == Axis.horizontal;
+    Scrollable.ensureVisible(
+      pane,
+      alignment: horizontal ? .08 : 0,
+      duration: reduced ? Duration.zero : const Duration(milliseconds: 300),
+      curve: HistoryMetro.ease,
+    );
+  });
+}

@@ -6443,14 +6443,24 @@ async fn session_f4_nodes_with_matching_sqlite_filenames_keep_queues_separate() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_d5_stats_follow_item_library() -> Result<()> {
+    use crate::messages::HistoryChanged;
+
     let dir = tempfile::tempdir()?;
     let bdir = tempfile::tempdir()?;
-    let a = fixture(dir.path()).await?;
+    let signals = Arc::new(RecordedSignals::default());
+    let a = fixture_with_broadcaster(
+        dir.path(),
+        Uuid::new_v4(),
+        Duration::from_secs(300),
+        signals.clone(),
+    )
+    .await?;
     let id = session_audio(&a, "stats.ogg").await?;
     queue_session(&a, &[id]).await?;
     close_ui(&a.global_params).await?;
     let b = fixture_open_local_library(&a, bdir.path()).await?;
-    session_audio(&b, "collision.ogg").await?;
+    let collision = session_audio(&b, "collision.ogg").await?;
+    assert_eq!(collision, id);
     let duration = media_files::Entity::find_by_id(id)
         .one(&*a.global_params.test_library().main_db)
         .await?
@@ -6482,6 +6492,19 @@ async fn session_d5_stats_follow_item_library() -> Result<()> {
         .all(&*b.global_params.test_library().main_db)
         .await?;
     assert!(wrong.iter().all(|s| s.played_through == 0));
+    // The GUI may have a different library open by the time playback ends.
+    // The message must identify the same library as the committed write.
+    let changed = wait_until("the history change", || async {
+        let events = signals.decoded::<HistoryChanged>("HistoryChanged");
+        Ok((!events.is_empty()).then_some(events))
+    })
+    .await?;
+    let source = a.global_params.test_library();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(
+        changed[0].record_id,
+        source.descriptor.record_id.0.to_string()
+    );
     a.global_params.node.shutdown().await
 }
 

@@ -2,6 +2,15 @@ use requests::NamedLibraries;
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
+/// Local GUI invalidation after a committed history write. No listening
+/// metadata is included or forwarded to paired controllers.
+#[derive(Deserialize, Serialize, RustSignal)]
+pub struct HistoryChanged {
+    pub record_id: String,
+}
+
+crate::implement_rinf_rust_signal_trait!(HistoryChanged);
+
 // ---------------------------------------------------------------------------
 // Shared externally tagged enums & value objects (Rinf 8.11 bincode safe)
 // ---------------------------------------------------------------------------
@@ -97,6 +106,8 @@ pub struct HistoryJumpListYear {
     pub months: Vec<u8>,
     pub plays: i64,
     pub listened_ms: i64,
+    /// January through December, for the month tiles in the period selector.
+    pub month_plays: Option<Vec<i64>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
@@ -107,6 +118,7 @@ pub struct HistoryJumpListResponse {
     pub total_plays: i64,
     #[serde(default)]
     pub call_id: Option<u64>,
+    pub this_week_plays: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -124,6 +136,14 @@ pub struct HistoryOverviewCoreRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
 pub struct HistorySpreadSummary {
+    /// A collaboration contributes one credit per artist, but still just one play.
+    pub artist_credits: i64,
+    /// Plays featuring at least one artist first heard during the period.
+    pub new_artist_plays_pct: Option<f64>,
+    /// Same measure for the comparable period, when it had any plays.
+    pub prev_new_artist_plays_pct: Option<f64>,
+    /// Previous top five's share of all artist credits.
+    pub prev_top_five_artists_pct: Option<f64>,
     pub new_plays: i64,
     pub returning_plays: i64,
     pub new_plays_pct: f64,
@@ -191,6 +211,7 @@ pub struct HistoryOverviewCoreResponse {
     pub unique_albums: u32,
     pub prev_plays: i64,
     pub prev_listened_ms: i64,
+    pub prev_completed_plays: i64,
     pub plays_delta_pct: Option<f64>,
     pub listened_ms_delta_pct: Option<f64>,
     pub top_artists: Vec<HistoryArtistChartEntry>,
@@ -237,19 +258,41 @@ pub struct HistoryOverviewLazyResponse {
     pub longest_streak: u32,
     pub hourly_plays: Vec<u32>,
     pub peak_hour: u8,
+    pub previous_peak_hour: Option<u8>,
+    pub previous_longest_streak: u32,
+    pub previous_sound_world_shares: Vec<HistorySoundWorldShare>,
     pub dayparts: Vec<HistoryDaypartSummary>,
     pub sound_world_shares: Vec<HistorySoundWorldShare>,
+    pub sound_world_timeline: Vec<HistorySoundWorldTimeBucket>,
+    pub days: Vec<HistoryCalendarDayCell>,
+    pub previous_days: Vec<HistoryCalendarDayCell>,
+    pub total_sessions: u32,
+    pub previous_sessions: u32,
+    pub skip_route: Vec<u32>,
     pub completion_rate: f64,
     pub skip_rate: f64,
     pub median_skip_ms: i64,
     pub top_source_context: HistoryPlaySourceContext,
     #[serde(default)]
     pub call_id: Option<u64>,
+    pub busiest_artist: Option<String>,
+    /// Leading artist among plays that started in the local peak hour.
+    pub peak_artist: Option<String>,
+    /// Skips by track progress in 40 equal intervals of 2.5 percent.
+    #[serde(default)]
+    pub skip_band: Vec<u32>,
 }
 
 // ---------------------------------------------------------------------------
 // 4. Deep Page (Activity, TopCharts, Calendar, Clock, Taste, Habits)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, SignalPiece, NamedLibraries)]
+pub enum HistoryArtistGrouping {
+    Week,
+    Dayparts,
+    Seasons,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, SignalPiece, NamedLibraries)]
 pub enum HistoryDeepPageKind {
@@ -259,6 +302,7 @@ pub enum HistoryDeepPageKind {
     Clock { selected_hour: Option<u8> },
     Taste,
     Habits,
+    ArtistLeaders { grouping: HistoryArtistGrouping },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, DartSignal, NamedLibraries)]
@@ -296,6 +340,8 @@ pub struct HistorySessionSummary {
 
 #[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
 pub struct HistoryActivityPayload {
+    pub days: Vec<HistoryCalendarDayCell>,
+    pub previous_days: Vec<HistoryCalendarDayCell>,
     /// Flattened 7x24 heatmap (row-major: `day_of_week * 24 + hour`).
     pub heatmap_7x24: Vec<u32>,
     pub weekday_plays: i64,
@@ -356,6 +402,7 @@ pub struct HistorySelectedDayDetail {
 #[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
 pub struct HistoryCalendarPayload {
     pub active_days: u32,
+    pub previous_active_days: Option<u32>,
     pub longest_streak: u32,
     pub best_gap_days: u32,
     pub gap_end_date: Option<String>,
@@ -381,6 +428,7 @@ pub struct HistoryToneProfile6D {
 pub struct HistorySelectedHourDetail {
     pub hour: u8,
     pub plays: i64,
+    pub completed_plays: i64,
     pub tone_profile: HistoryToneProfile6D,
     pub top_tracks: Vec<HistoryTrackChartEntry>,
 }
@@ -390,6 +438,7 @@ pub struct HistoryClockPayload {
     pub hourly_plays: Vec<u32>,
     pub dayparts: Vec<HistoryDaypartSummary>,
     pub selected_hour: Option<HistorySelectedHourDetail>,
+    pub period_tone: Option<HistoryToneProfile6D>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
@@ -410,11 +459,13 @@ pub struct HistoryReleaseYearBucket {
     pub release_year: i32,
     pub plays: i64,
     pub unique_tracks: u32,
+    pub albums: Vec<HistoryRelatedEntityItem>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
 pub struct HistoryTastePayload {
     pub sound_worlds: Vec<HistorySoundWorldShare>,
+    pub previous_sound_worlds: Vec<HistorySoundWorldShare>,
     pub sound_world_timeline: Vec<HistorySoundWorldTimeBucket>,
     pub seasons: Vec<HistorySeasonSummary>,
     pub release_years: Vec<HistoryReleaseYearBucket>,
@@ -443,6 +494,9 @@ pub struct HistoryHabitsPayload {
     pub played_through: i64,
     pub partial: i64,
     pub skipped: i64,
+    pub previous_played_through: i64,
+    pub previous_partial: i64,
+    pub previous_skipped: i64,
     pub completion_rate: f64,
     pub skip_rate: f64,
     pub source_words: Vec<HistorySourceWordStat>,
@@ -450,6 +504,9 @@ pub struct HistoryHabitsPayload {
     pub median_skip_ms: i64,
     pub skip_stretch_ms: i64,
     pub cover_to_cover_albums: Vec<HistoryCoverToCoverAlbum>,
+    /// Skips by track progress in 40 equal intervals of 2.5 percent.
+    #[serde(default)]
+    pub skip_band: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
@@ -460,6 +517,7 @@ pub enum HistoryDeepPagePayload {
     Clock(HistoryClockPayload),
     Taste(HistoryTastePayload),
     Habits(HistoryHabitsPayload),
+    ArtistLeaders(std::collections::HashMap<u8, HistoryRelatedEntityItem>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
@@ -524,6 +582,8 @@ pub struct HistoryPlayStripBin {
     pub end_date: String,
     pub plays: u32,
     pub listened_ms: i64,
+    pub completed_plays: Option<u32>,
+    pub skipped_plays: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
@@ -532,6 +592,7 @@ pub struct HistoryRelatedEntityItem {
     pub name: String,
     pub plays: i64,
     pub listened_ms: i64,
+    pub completed_plays: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
@@ -546,6 +607,62 @@ pub struct HistoryEntityFlyoutResponse {
     pub last_played_date: Option<String>,
     pub play_strip: Vec<HistoryPlayStripBin>,
     pub top_tracks: Vec<HistoryRelatedEntityItem>,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+    pub period_plays: i64,
+    pub previous_plays: Option<i64>,
+    pub hourly_plays: Vec<u32>,
+    pub sources: Vec<HistorySourceWordStat>,
+    pub artists: Vec<HistoryRelatedEntityItem>,
+    pub albums: Vec<HistoryRelatedEntityItem>,
+    pub individual_plays: Vec<HistoryEntityPlay>,
+    pub rank: Option<i32>,
+    pub sound_world: Option<String>,
+    pub overall_peak_hour: Option<i32>,
+    pub last_played_time: Option<String>,
+    pub skip_median_ms: Option<i64>,
+    pub max_skip_ms: Option<i64>,
+    pub track_count: Option<i32>,
+    pub album_count: Option<i32>,
+    pub daily_plays: Option<Vec<HistoryPlayStripBin>>,
+}
+
+/// A mark on the short per-play strip, oldest first. Longer strips use date bins.
+#[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
+pub struct HistoryEntityPlay {
+    pub local_date: String,
+    pub local_hour: i32,
+    pub title: String,
+    pub listened_ms: i64,
+    pub duration_ms: i64,
+    pub outcome: HistoryPlayOutcome,
+    pub local_minute: Option<i32>,
+}
+
+/// A single visible batch of catalog references and known cover identities.
+/// Journey calculations may skip cover IO to resolve just the track IDs.
+#[derive(Clone, Debug, Serialize, Deserialize, DartSignal, NamedLibraries)]
+pub struct HistoryArtworkRequest {
+    pub entities: Vec<HistoryEntityRefSignal>,
+    pub cover_art_uuids: Vec<String>,
+    pub bake_covers: bool,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// A catalog lookup. Only track items carry a playable file ID.
+#[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
+pub struct HistoryArtworkItem {
+    pub entity: HistoryEntityRefSignal,
+    pub file_id: Option<i32>,
+    pub path: Option<String>,
+}
+
+/// Artwork and file IDs in request order, plus paths keyed by cover UUID.
+#[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
+pub struct HistoryArtworkResponse {
+    pub items: Vec<HistoryArtworkItem>,
+    pub cover_paths: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -566,6 +683,10 @@ pub struct CosmosInitRequest {
     pub today_local_date: Option<String>,
     #[serde(default)]
     pub call_id: Option<u64>,
+    /// The read-only overview samples the local semantic lens. Counts still
+    /// refer to the full map, not the number of packed preview records.
+    #[serde(default)]
+    pub preview_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
@@ -668,6 +789,52 @@ pub struct CosmosSteerResultSignal {
 #[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
 pub struct CosmosSteerResponse {
     pub results: Vec<CosmosSteerResultSignal>,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Find neighbors of one analyzed track in Rune's local eight-trait projection.
+#[derive(Clone, Debug, Serialize, Deserialize, DartSignal, NamedLibraries)]
+pub struct CosmosNearbyRequest {
+    pub seed_file_id: i32,
+    pub weights: Vec<CosmosSteerWeight>,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Up to seven other tracks in descending order of cosine similarity.
+#[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
+pub struct CosmosNearbyResponse {
+    pub file_ids: Vec<i32>,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Monthly centroids and representative tracks for the current map projection.
+#[derive(Clone, Debug, Serialize, Deserialize, DartSignal, NamedLibraries)]
+pub struct CosmosMonthlyJourneyRequest {
+    pub scope: HistoryPeriodScope,
+    pub lens_id: u8,
+    pub today_local_date: Option<String>,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// A stop is weighted by the plays in this month within the requested period.
+#[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]
+pub struct CosmosMonthlyStop {
+    pub year_month: String,
+    pub plays: i64,
+    pub file_id: i32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+/// Chronological stops with at least one track represented on the map.
+#[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
+pub struct CosmosMonthlyJourneyResponse {
+    pub stops: Vec<CosmosMonthlyStop>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }

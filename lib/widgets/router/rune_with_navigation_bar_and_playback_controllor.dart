@@ -84,8 +84,8 @@ class RuneWithNavigationBarAndPlaybackControllorState
     final routeName = settings.name;
     final builder = routes[routeName];
 
-    late final NoEffectPageRoute<Widget> route;
-    route = NoEffectPageRoute(
+    late final RuneContentPageRoute<Widget> route;
+    route = RuneContentPageRoute(
       builder: (context) {
         if (builder == null) {
           return Container();

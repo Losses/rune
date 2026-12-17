@@ -217,6 +217,10 @@ pub struct RequestCapabilities {
     pub history_delete_event_request: RequestCapability,
     pub history_diagnostics_request: RequestCapability,
     pub set_recording_policy_request: RequestCapability,
+    pub history_artwork_request: RequestCapability,
+    pub cosmos_monthly_journey_request: RequestCapability,
+    pub load_with_origin_request: RequestCapability,
+    pub cosmos_nearby_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -227,8 +231,8 @@ impl RequestCapabilities {
     /// request, the two relayed control requests, the request that reads the online lyrics
     /// setting, the collection export request, the local database maintenance request, the two
     /// desktop assistant requests, the requests that sync an Apple Music library and choose
-    /// whether its sync takes Rune's mixes, and the twelve playback history and Cosmos requests.
-    const APPENDED_SINCE_2_0: usize = 31;
+    /// whether its sync takes Rune's mixes, and the sixteen playback history and Cosmos requests.
+    const APPENDED_SINCE_2_0: usize = 35;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -326,7 +330,7 @@ mod tests {
     -> Result<()> {
         let (current, full) = current()?;
         // A device of 2.0 sends the same snapshot without the fields appended since.
-        let appended = rinf::serialize(&[
+        let mut appended = rinf::serialize(&[
             current.fetch_artist_page_request,
             current.fetch_artist_section_albums_request,
             current.pause_reporting_request,
@@ -359,6 +363,12 @@ mod tests {
             current.history_diagnostics_request,
             current.set_recording_policy_request,
         ])?;
+        appended.extend(rinf::serialize(&[
+            current.history_artwork_request,
+            current.cosmos_monthly_journey_request,
+            current.load_with_origin_request,
+            current.cosmos_nearby_request,
+        ])?);
         let old = &full[..full.len() - appended.len()];
 
         assert_eq!(
@@ -395,6 +405,10 @@ mod tests {
                 history_delete_event_request: TOO_OLD,
                 history_diagnostics_request: TOO_OLD,
                 set_recording_policy_request: TOO_OLD,
+                history_artwork_request: TOO_OLD,
+                cosmos_monthly_journey_request: TOO_OLD,
+                load_with_origin_request: TOO_OLD,
+                cosmos_nearby_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -412,7 +426,7 @@ mod tests {
         let (current, full) = current()?;
         // A device of a 2.1 build before them sends the same snapshot without the service
         // library fields appended last.
-        let appended = rinf::serialize(&[
+        let mut appended = rinf::serialize(&[
             current.register_service_library_request,
             current.sign_in_service_library_request,
             current.sign_out_service_library_request,
@@ -442,6 +456,12 @@ mod tests {
             current.history_diagnostics_request,
             current.set_recording_policy_request,
         ])?;
+        appended.extend(rinf::serialize(&[
+            current.history_artwork_request,
+            current.cosmos_monthly_journey_request,
+            current.load_with_origin_request,
+            current.cosmos_nearby_request,
+        ])?);
         let old = &full[..full.len() - appended.len()];
 
         assert_eq!(
@@ -475,7 +495,26 @@ mod tests {
                 history_delete_event_request: TOO_OLD,
                 history_diagnostics_request: TOO_OLD,
                 set_recording_policy_request: TOO_OLD,
+                history_artwork_request: TOO_OLD,
+                cosmos_monthly_journey_request: TOO_OLD,
+                load_with_origin_request: TOO_OLD,
+                cosmos_nearby_request: TOO_OLD,
                 ..current.clone()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_peer_without_nearby_keeps_its_other_history_capabilities() -> Result<()> {
+        let (current, full) = current()?;
+        let field = rinf::serialize(&current.cosmos_nearby_request)?;
+        let previous = &full[..full.len() - field.len()];
+        assert_eq!(
+            RequestCapabilities::from_peer(previous)?,
+            RequestCapabilities {
+                cosmos_nearby_request: TOO_OLD,
+                ..current
             }
         );
         Ok(())
@@ -612,6 +651,22 @@ mod tests {
             },
             RequestCapabilities {
                 set_recording_policy_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                history_artwork_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                cosmos_monthly_journey_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                load_with_origin_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                cosmos_nearby_request: refused,
                 ..current.clone()
             },
         ];

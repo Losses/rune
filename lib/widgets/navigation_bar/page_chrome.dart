@@ -9,6 +9,11 @@ import '../playback_controller/constants/playback_controller_height.dart';
 
 import 'constants/navigation_bar_height.dart';
 
+/// The 5× title uses a single em of line height, plus clearance for the links.
+/// Keep the standard 92px slot when the user reduces the text size.
+double navigationTitleHeight(TextScaler textScaler) =>
+    math.max(92.0, textScaler.scale(17) * 5 + 7);
+
 /// Top clearance needed for the full navigation bar so neither the 5x
 /// [ParentLink] nor the sibling link row is clipped behind page content.
 double effectiveFullNavigationBarHeight({
@@ -19,9 +24,10 @@ double effectiveFullNavigationBarHeight({
   final double scaledFontSize = textScaler.scale(17.0);
   // ParentLink scales 17px text by 5x; CJK line height reaches ~1.4x.
   final double parentVisualBottom = topOffset + scaledFontSize * 1.4 * 5.0;
-  // Sibling links sit below the 92px parent slot with 24px bottom padding.
   final double siblingVisualBottom =
-      topOffset + 92.0 + scaledFontSize * 1.4 + 24.0;
+      topOffset +
+      navigationTitleHeight(textScaler) +
+      math.max(48, scaledFontSize * 1.4 + 24.0);
 
   return math.max(
     fullNavigationBarHeight,

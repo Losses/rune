@@ -51,6 +51,7 @@ class TrackSearchItemState extends SearchCardState<TrackSearchItem> {
     safeOperatePlaybackWithMixQuery(
       context: context,
       queries: const QueryList([]),
+      source: HistoryPlaySourceContext.search,
       playbackMode: null,
       hintPosition: 0,
       initialPlaybackId: widget.item.id,

@@ -26,6 +26,19 @@ class NoEffectPageRoute<T> extends PageRoute<T> with NoEffectRouteTransitionMixi
   String get debugLabel => '${super.debugLabel}(${settings.name})';
 }
 
+/// An ordinary page in the navigator below Rune's persistent header and player.
+///
+/// Its transparent barrier still handles pointer events, but must not block
+/// the semantic nodes painted before the navigator in RuneStack. Root pages
+/// and popup routes keep Flutter's modal barrier and its accessibility scope.
+class RuneContentPageRoute<T> extends NoEffectPageRoute<T> {
+  RuneContentPageRoute({required super.builder, super.settings});
+
+  @override
+  Widget buildModalBarrier() =>
+      ExcludeSemantics(child: super.buildModalBarrier());
+}
+
 mixin NoEffectRouteTransitionMixin<T> on PageRoute<T> {
   @protected
   Widget buildContent(BuildContext context);

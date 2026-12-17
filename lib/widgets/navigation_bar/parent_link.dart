@@ -77,6 +77,7 @@ class ParentLinkState extends State<ParentLink> {
       textPainter.layout();
 
       _cachedScaledWidth = (textPainter.width * 5) + 12;
+      textPainter.dispose();
       _cachedText = widget.text;
       _cachedTextScaler = textScaler;
       _cachedFontFamily = fontFamily;
@@ -113,17 +114,36 @@ class ParentLinkState extends State<ParentLink> {
           onShowFocusHighlight: _handleFocusHighlight,
           onShowHoverHighlight: _handleHoverHighlight,
           actions: {ActivateIntent: ActivateLinkAction(context, _onPressed)},
-          child: SizedBox(
-            height: 80,
-            child: FlipText(
-              key: Key(widget.titleFlipKey),
-              flipKey: widget.titleFlipKey,
-              text: widget.text,
-              scale: 5,
-              alpha: _isFocus ? 255 : _alpha,
-              color: _isFocus ? accentColor : null,
-              glowColor: accentColor,
-              glowRadius: _isFocus ? 10 : 0,
+          child: Semantics(
+            button: true,
+            header: true,
+            // Keep the 5× title's leading out of the sibling links, including
+            // with tall CJK fonts. FlipText uses this style for its flight too.
+            child: DefaultTextStyle.merge(
+              style: const TextStyle(
+                height: 1,
+                leadingDistribution: TextLeadingDistribution.even,
+              ),
+              child: SizedBox(
+                height: 80,
+                child: FlipText(
+                  key: Key(widget.titleFlipKey),
+                  flipKey: widget.titleFlipKey,
+                  text: widget.text,
+                  // The 5× transform would paint a second line over the
+                  // links and the page on a very narrow Zune layout.
+                  maxLines: 1,
+                  scale: 5,
+                  alpha: _isFocus
+                      ? 255
+                      : MediaQuery.highContrastOf(context)
+                      ? 185
+                      : _alpha,
+                  color: _isFocus ? accentColor : null,
+                  glowColor: accentColor,
+                  glowRadius: _isFocus ? 10 : 0,
+                ),
+              ),
             ),
           ),
         ),

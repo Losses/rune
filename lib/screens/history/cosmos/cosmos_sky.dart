@@ -1,0 +1,787 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' show PointMode;
+
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
+import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:intl/intl.dart' show DateFormat;
+import 'package:flutter/semantics.dart' show CustomSemanticsAction;
+import 'package:flutter/services.dart';
+
+import '../../../utils/history/history_formatters.dart';
+import '../../../utils/l10n.dart';
+import '../widgets/history_metro.dart';
+import '../widgets/history_charts.dart' show historyWorldName;
+import 'cosmos_camera.dart';
+import 'cosmos_route.dart';
+import 'cosmos_map.dart';
+
+part 'cosmos_painter.dart';
+
+/// A single adjustable accessibility node for the entire star field. Pointer
+/// picking uses the painted sample. Assistive and keyboard actions can visit
+/// every recording and every occurrence, including overlapping stars.
+class CosmosSky extends StatefulWidget {
+  const CosmosSky({
+    super.key,
+    required this.map,
+    required this.lens,
+    required this.selected,
+    required this.nearby,
+    required this.stops,
+    required this.stop,
+    required this.label,
+    required this.title,
+    required this.hoverTitle,
+    required this.onSelect,
+    required this.onSelectStop,
+    required this.onMove,
+    required this.onActivate,
+    required this.focusNode,
+    this.autofocus = false,
+    this.drawerOpen = false,
+    this.drill = false,
+    this.journey = false,
+    this.pathId,
+    this.categoryRevision = 0,
+    this.hudInset = 0,
+    this.railWidth = 0,
+    this.yaw,
+  });
+
+  final CosmosMap map;
+  final CosmosLens lens;
+  final int selected;
+  final List<int> nearby;
+  final List<CosmosStop> stops;
+  final int stop;
+  final String label;
+  final String? title;
+  final Future<String?> Function(int fileId) hoverTitle;
+  final ValueChanged<int> onSelect;
+  final ValueChanged<int> onSelectStop;
+  final ValueChanged<int> onMove;
+  final VoidCallback? onActivate;
+  final FocusNode focusNode;
+  final bool autofocus;
+  final bool drawerOpen;
+  final bool drill;
+  final bool journey;
+
+  /// Stable identity of the playlist, listening session, or monthly journey.
+  /// A new path begins at its current stop without flying from the old path.
+  final String? pathId;
+
+  /// Refit on deliberate re-entry, including when the same seed is active.
+  final int categoryRevision;
+
+  /// Physical width reserved on the right for the drawer and its grip.
+  final double hudInset;
+
+  /// The transparent rail reserves paint space only. Keep the full viewport
+  /// for projecting stars and the moving optical center.
+  final double railWidth;
+  final ValueNotifier<double>? yaw;
+
+  int get _index => stops.isEmpty ? selected : stop;
+  int get _total => stops.isEmpty ? map.length : stops.length;
+  bool get _canBack => stops.isEmpty ? map.length > 1 : stop > 0;
+  bool get _canForward =>
+      stops.isEmpty ? map.length > 1 : stop < stops.length - 1;
+
+  @override
+  State<CosmosSky> createState() => CosmosSkyState();
+}
+
+/// The camera is shared by keyboard shortcuts, gestures and the map flyout.
+/// Only the painter and compass subscribe to frames. A stationary map stops
+/// the ticker, including when the current track is still playing.
+class CosmosSkyState extends State<CosmosSky>
+    with SingleTickerProviderStateMixin {
+  final _camera = CosmosCamera();
+  final _frame = ValueNotifier(0);
+  final _labels = _LabelCache();
+  late _SkyBuffers _buffers;
+  late final Ticker _ticker;
+  Duration _last = Duration.zero;
+  double _frameInterval = 1 / 60;
+  double? _pendingSeconds;
+  Size _size = Size.zero;
+  bool _reduced = false, _showFocus = false;
+  double _shift = 0, _shiftFrom = 0, _shiftTo = 0, _shiftTime = 1;
+  Map<String, CosmosPosition> _anchors = const {};
+  CosmosMap? _previous;
+  double _morphTime = 1, _blend = 1;
+  Map<int, CosmosPosition>? _interrupted;
+  CosmosRoute? _route;
+  ({int start, List<int> indices, Set<int> stars})? _window;
+  final _cursor = CosmosRouteCursor();
+  List<CosmosPosition>? _oldMonthly;
+  Timer? _hoverTimer;
+  _Hit? _hover;
+  String? _hoverLabel;
+  final _pointers = <int, Offset>{};
+  bool _secondary = false;
+  double _moved = 0, _trackpadScale = 1;
+
+  CosmosViewport get _view => CosmosViewport(_size, shift: _shift);
+
+  /// Read the live pose without exposing the mutable camera to input tests.
+  @visibleForTesting
+  ({
+    double yaw,
+    double pitch,
+    double distance,
+    CosmosPosition focus,
+    double shift,
+    double cursor,
+    bool moving,
+    CosmosProjected? beacon,
+    List<Offset>? highlight,
+    CosmosProjected? Function(int) project,
+  })
+  get debugPose {
+    final projection = _camera.project(_view);
+    final route = _route;
+    final cursor = _cursor.position;
+    return (
+      yaw: _camera.yaw,
+      pitch: _camera.pitch,
+      distance: _camera.distance,
+      focus: _camera.focus,
+      shift: _shift,
+      cursor: cursor,
+      moving: _cursor.moving,
+      beacon: route == null
+          ? null
+          : projection(
+              route.at(_cursor.moving ? cursor : widget.stop.toDouble()),
+            ),
+      highlight: route == null || route.highlightLength(cursor) <= .01
+          ? null
+          : [
+              for (var i = 0; i <= CosmosRoute.highlightSteps; i++)
+                if (projection(route.highlightAt(cursor, i)) case final p?)
+                  p.point,
+            ],
+      project: (int index) => projection(_position(index)),
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_tick);
+    _buffers = _SkyBuffers(widget.map.sample.length);
+    _cursor.reset(widget.stop);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final refresh = View.of(context).display.refreshRate;
+    _frameInterval = (1000000 / (refresh > 0 ? refresh : 60)).round() / 1000000;
+    _reduced =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context);
+    _anchors = _makeAnchors();
+    if (_reduced && _ticker.isActive) {
+      _ticker.stop();
+      _pendingSeconds = null;
+      _cursor.reset(widget.stop);
+      _followCursor();
+      _shift = _shiftTo;
+      _shiftTime = 1;
+      if (_previous != null) {
+        _finishMorph();
+        _fit(preserve: true);
+      }
+      _camera.advance(0, immediate: true);
+      _publishYaw();
+    }
+  }
+
+  Map<String, CosmosPosition> _makeAnchors() {
+    if (widget.map.analyzed == 0) return const {};
+    final s = S.of(context);
+    CosmosPosition orbit(double angle, double r) =>
+        (x: math.cos(angle) * r, y: 0, z: math.sin(angle) * r);
+    return switch (widget.lens) {
+      CosmosLens.semantic => {
+        for (final (i, id) in CosmosMap.worldIds.indexed)
+          if (widget.map.worlds.containsKey(id))
+            historyWorldName(context, id): orbit(i * math.pi / 3, 1.08),
+      },
+      CosmosLens.mood => {
+        s.historyCosmosBright: (x: 1.12, y: 0, z: 0),
+        s.historyCosmosMelancholic: (x: -1.12, y: 0, z: 0),
+        s.historyCosmosHighEnergy: (x: 0, y: .98, z: 0),
+        s.historyCosmosCalm: (x: 0, y: -.98, z: 0),
+        s.historyCosmosAcoustic: (x: 0, y: 0, z: 1.12),
+        s.historyElectronic: (x: 0, y: 0, z: -1.12),
+      },
+      CosmosLens.time => {
+        s.stationMorning: orbit(.35, .24),
+        s.stationDaytime: orbit(1.45, .43),
+        s.stationEvening: orbit(2.55, .62),
+        s.stationNight: orbit(3.75, .81),
+        s.stationMidnight: orbit(5.15, .96),
+      },
+      CosmosLens.instruments => {
+        s.historyCosmosPiano: orbit(.2, 1.04),
+        s.historyCosmosStrings: orbit(1.45, 1.04),
+        s.historyCosmosSynth: orbit(2.85, 1.04),
+        s.historyCosmosAcoustic: orbit(4.15, 1.04),
+      },
+    };
+  }
+
+  @override
+  void didUpdateWidget(CosmosSky oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final lens = oldWidget.map != widget.map;
+    final pathChanged =
+        widget.pathId != oldWidget.pathId ||
+        widget.journey != oldWidget.journey ||
+        widget.stops.length != oldWidget.stops.length;
+    if (pathChanged || _reduced) _cursor.reset(widget.stop);
+    final selection =
+        widget.selected != oldWidget.selected ||
+        widget.stop != oldWidget.stop ||
+        pathChanged ||
+        !identical(widget.stops, oldWidget.stops);
+    if (lens) {
+      // When another switch interrupts the flight, use the visible positions
+      // as our next starting pose. Snapshot only the bounded painted sample.
+      final interrupted = _previous == null
+          ? null
+          : <int, CosmosPosition>{
+              for (final i in [
+                ...oldWidget.map.sample,
+                oldWidget.selected,
+                ...oldWidget.nearby,
+                ...?_window?.indices,
+              ])
+                oldWidget.map.id(i): _position(i, oldWidget.map),
+            };
+      final oldMonths = oldWidget.stops.firstOrNull?.month == null
+          ? null
+          : _route?.stops ?? _monthly(oldWidget.stops);
+      _finishMorph();
+      if (!_reduced) {
+        _interrupted = interrupted;
+        _previous = oldWidget.map;
+        _oldMonthly = oldMonths;
+        _morphTime = _blend = 0;
+      }
+      if (oldWidget.map.sample.length != widget.map.sample.length) {
+        _buffers = _SkyBuffers(widget.map.sample.length);
+      }
+      _anchors = _makeAnchors();
+    }
+    final reentered = oldWidget.categoryRevision != widget.categoryRevision;
+    if (selection ||
+        lens ||
+        reentered ||
+        !listEquals(oldWidget.nearby, widget.nearby)) {
+      _clearHover();
+      if (lens || pathChanged || !identical(widget.stops, oldWidget.stops)) {
+        _route = null;
+        _window = null;
+      }
+      final updatedMonth =
+          widget.stop == oldWidget.stop &&
+          oldWidget.stops.firstOrNull?.month != null &&
+          widget.stops.firstOrNull?.month != null;
+      _fit(preserve: !reentered && (lens || updatedMonth));
+      _wake(currentFrame: true);
+    }
+    // A phone can fold its full-screen list in the same frame as it chooses
+    // a stop. Reserve the returning strip before the 420 ms slide finishes.
+    // If everything still fits, folding changes only the optical center.
+    if (!widget.drawerOpen &&
+        widget.railWidth > 0 &&
+        _shift < widget.hudInset &&
+        (oldWidget.drawerOpen || selection)) {
+      final folded = CosmosViewport(_size, shift: widget.hudInset);
+      final points = _highlights();
+      final route = widget.stops.isNotEmpty;
+      if (_camera.clipsHorizontally(folded, points, route: route)) {
+        _camera.fit(folded, points, route: route, preserveOffsets: true);
+        _wake(currentFrame: true);
+      }
+    }
+  }
+
+  CosmosPosition _position(int index, [CosmosMap? map]) {
+    final current = map ?? widget.map;
+    final to = current.position(index);
+    final from = _previous;
+    if (from == null) return to;
+    final id = current.id(index);
+    final snapshot = _interrupted?[id];
+    if (snapshot != null) return snapshot.toward(to, _blend);
+    final j = index < from.length && from.id(index) == id
+        ? index
+        : from.indexOf(id);
+    return j == null ? to : from.position(j).toward(to, _blend);
+  }
+
+  List<CosmosPosition>? _monthly(List<CosmosStop> stops) {
+    if (stops.isEmpty || stops.first.month == null) return null;
+    return CosmosRoute.monthly([
+      for (final row in stops)
+        if (row.month case final m?) (x: m.x, y: m.y, z: m.z),
+    ]);
+  }
+
+  CosmosRoute _buildRoute(int at) {
+    const capacity = CosmosRoute.radius * 2 + 1;
+    final count = math.min(capacity, widget.stops.length);
+    final start = (at - CosmosRoute.radius).clamp(
+      0,
+      widget.stops.length - count,
+    );
+    final end = start + count;
+    // Resolve track IDs only when entering a new window. During a flight the
+    // same occurrences are projected many times, including duplicate tracks.
+    var window = _window;
+    if (window == null || window.start != start) {
+      final indices = [
+        for (var i = start; i < end; i++)
+          if (widget.map.indexOf(widget.stops[i].fileId) case final index?)
+            index,
+      ];
+      _window = window = (
+        start: start,
+        indices: indices,
+        stars: indices.toSet(),
+      );
+    }
+    final monthly = _monthly(widget.stops);
+    final old = _oldMonthly;
+    if (monthly != null) {
+      return CosmosRoute(
+        0,
+        old == null || old.length != monthly.length
+            ? monthly
+            : [
+                for (var i = 0; i < monthly.length; i++)
+                  old[i].toward(monthly[i], _blend),
+              ],
+      );
+    }
+    return CosmosRoute(start, [for (final i in window.indices) _position(i)]);
+  }
+
+  // A jump across a long playlist still follows every intervening curve.
+  // Only rebuild when the beacon or its next segment leaves this window.
+  void _followCursor() {
+    final route = _route;
+    if (route != null &&
+        (_cursor.position < route.start ||
+            _cursor.position + 1 > route.end &&
+                route.end < widget.stops.length - 1)) {
+      _route = _buildRoute(_cursor.position.floor());
+    }
+  }
+
+  List<CosmosPosition> _highlights() {
+    if (widget.stops.isNotEmpty) {
+      final route = _route ??= _buildRoute(widget.stop);
+      if (widget.stop < route.start || widget.stop > route.end) {
+        _route = _buildRoute(widget.stop);
+      }
+      return _route!.stops;
+    }
+    return [
+      _position(widget.selected),
+      if (widget.nearby.isNotEmpty) _position(widget.nearby.first),
+    ];
+  }
+
+  void _fit({bool preserve = false, bool reset = false}) {
+    _camera.fit(
+      _view,
+      _highlights(),
+      route: widget.stops.isNotEmpty,
+      preserveOffsets: preserve,
+      resetOrientation: reset,
+    );
+  }
+
+  void _layout(Size size) {
+    final initial = _size.isEmpty;
+    final resized = size != _size;
+    _size = size;
+    final target = widget.hudInset;
+    if (target != _shiftTo) {
+      _shiftFrom = _shift;
+      _shiftTo = target;
+      _shiftTime = 0;
+      if (_reduced || _shift >= size.width) {
+        _shift = target;
+        _shiftTime = 1;
+      } else {
+        _wake(currentFrame: !initial);
+      }
+    }
+    if (resized) {
+      _fit(preserve: !initial);
+      _camera.advanceFocus(0, immediate: true);
+      if (initial) _wake();
+    }
+  }
+
+  void _finishMorph() {
+    _previous = null;
+    _interrupted = null;
+    _oldMonthly = null;
+    _morphTime = _blend = 1;
+    _route = null;
+  }
+
+  void _wake({bool currentFrame = false}) {
+    if (_reduced) {
+      _camera.advance(0, immediate: true);
+      _publishYaw();
+      _frame.value++;
+    } else {
+      if (currentFrame) _pendingSeconds ??= _frameInterval;
+      if (!_ticker.isActive) {
+        _last = Duration.zero;
+        _ticker.start();
+      }
+    }
+  }
+
+  void _publishYaw() {
+    if (widget.yaw == null || widget.yaw!.value == _camera.yaw) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.yaw?.value = _camera.yaw;
+      });
+    } else {
+      widget.yaw!.value = _camera.yaw;
+    }
+  }
+
+  void _tick(Duration elapsed) {
+    // A covered or offstage view may skip paint entirely.
+    if (_pendingSeconds != null) _advanceScene();
+    if (!_ticker.isActive) return;
+    final seconds =
+        (elapsed - _last).inMicroseconds / Duration.microsecondsPerSecond;
+    _pendingSeconds = seconds <= 0 ? _frameInterval : seconds;
+    _last = elapsed;
+    _frame.value++;
+  }
+
+  // Tick callbacks run before parent rebuilds. Sample once, immediately
+  // before projection, so an incoming selection or interrupted lens is
+  // already visible on its first frame. Repainting twice cannot advance it.
+  void _advanceScene() {
+    final seconds = _pendingSeconds;
+    if (seconds == null) return;
+    _pendingSeconds = null;
+    final dt = math.min(.05, seconds);
+    if (_shiftTime < 1) {
+      _shiftTime = math.min(1.0, _shiftTime + seconds / .42);
+      final u = 1 - _shiftTime;
+      _shift = _shiftFrom + (_shiftTo - _shiftFrom) * (1 - u * u * u);
+    }
+    if (_morphTime < 1) {
+      _morphTime = math.min(1.0, _morphTime + dt / .60);
+      final t = _morphTime, u = 1 - t;
+      _blend = t < .5 ? 4 * t * t * t : 1 - 4 * u * u * u;
+      _route = null;
+      if (t >= 1) _finishMorph();
+      _fit(preserve: true);
+    }
+    final traveling = _cursor.advance(seconds, widget.stop);
+    _followCursor();
+    final moving = _camera.advance(dt);
+    _publishYaw();
+    if (!traveling && !moving && _morphTime >= 1 && _shiftTime >= 1) {
+      _ticker.stop();
+    }
+  }
+
+  /// Restore the camera orientation and frame the active constellation.
+  void center() {
+    _clearHover();
+    _fit(reset: true);
+    _wake();
+  }
+
+  /// Magnify the view around the current focal point.
+  void zoom(double factor) {
+    _clearHover();
+    _camera.zoom(factor);
+    _wake();
+  }
+
+  void _drag(Offset delta, {bool pan = false}) {
+    _clearHover();
+    _camera.drag(delta, pan: pan);
+    _wake();
+  }
+
+  int _step(int delta) => (widget._index + delta) % widget._total;
+  String _counter(int delta) => '${_step(delta) + 1} / ${widget._total}';
+
+  KeyEventResult _key(FocusNode node, KeyEvent event) {
+    final hardware = HardwareKeyboard.instance;
+    if (event is KeyUpEvent ||
+        hardware.isAltPressed ||
+        hardware.isControlPressed ||
+        hardware.isMetaPressed) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    final arrow = switch (key) {
+      LogicalKeyboardKey.arrowRight => const Offset(1, 0),
+      LogicalKeyboardKey.arrowLeft => const Offset(-1, 0),
+      LogicalKeyboardKey.arrowUp => const Offset(0, -1),
+      LogicalKeyboardKey.arrowDown => const Offset(0, 1),
+      _ => null,
+    };
+    if (arrow != null) {
+      if (hardware.isShiftPressed) {
+        _drag(arrow * 16);
+      } else {
+        widget.onMove((arrow.dx + arrow.dy).toInt());
+      }
+    } else if (key == LogicalKeyboardKey.home ||
+        key == LogicalKeyboardKey.end) {
+      final index = key == LogicalKeyboardKey.home ? 0 : widget._total - 1;
+      (widget.stops.isEmpty ? widget.onSelect : widget.onSelectStop)(index);
+    } else if (key == LogicalKeyboardKey.equal ||
+        key == LogicalKeyboardKey.add ||
+        key == LogicalKeyboardKey.numpadAdd) {
+      zoom(1.25);
+    } else if (key == LogicalKeyboardKey.minus ||
+        key == LogicalKeyboardKey.numpadSubtract) {
+      zoom(.8);
+    } else if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      if (event is KeyDownEvent) widget.onActivate?.call();
+    } else {
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
+
+  void _down(PointerDownEvent event) {
+    widget.focusNode.requestFocus();
+    if (_pointers.isEmpty) {
+      _moved = 0;
+      _secondary = event.buttons & kSecondaryMouseButton != 0;
+    } else {
+      _moved = double.infinity;
+    }
+    _pointers[event.pointer] = event.localPosition;
+  }
+
+  void _move(PointerMoveEvent event) {
+    final old = _pointers[event.pointer];
+    if (old == null) return;
+    final current = event.localPosition;
+    final delta = current - old;
+    _pointers[event.pointer] = current;
+    _moved += delta.distance;
+    if (_pointers.length == 1) {
+      _drag(delta, pan: _secondary || HardwareKeyboard.instance.isShiftPressed);
+    } else if (_pointers.length == 2) {
+      final other = _pointers.entries
+          .firstWhere((e) => e.key != event.pointer)
+          .value;
+      final before = (old - other).distance;
+      final after = (current - other).distance;
+      if (before > 1 && after > 1) _camera.zoom(after / before);
+      _drag(delta * .5, pan: true);
+    }
+  }
+
+  void _up(PointerUpEvent event) {
+    if (_pointers.remove(event.pointer) == null ||
+        _pointers.isNotEmpty ||
+        _moved >= 5) {
+      return;
+    }
+    // Every click resolves against the current frame. A second click never
+    // overrides the selection's framing with a separate zoom operation.
+    final target = _buffers.pick(event.localPosition);
+    if (target == null) return;
+    if (target.stop && target.index >= widget.stops.length) return;
+    if (!target.stop && target.index >= widget.map.length) return;
+    (target.stop ? widget.onSelectStop : widget.onSelect)(target.index);
+    if (target.index == (target.stop ? widget.stop : widget.selected)) {
+      _fit();
+      _wake();
+    }
+  }
+
+  void _wheel(PointerSignalEvent event) {
+    if (event is PointerScaleEvent) {
+      GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+        if (mounted) zoom(event.scale);
+      });
+      return;
+    }
+    if (event is! PointerScrollEvent || event.scrollDelta.dy == 0) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      if (!mounted) return;
+      _clearHover();
+      _camera.wheel(event.scrollDelta.dy);
+      _wake();
+    });
+  }
+
+  void _trackpad(PointerPanZoomUpdateEvent event) {
+    // Native trackpad scrolling is delivered as a pan in content coordinates.
+    // Match the browser's wheel direction, preserving pinch magnification.
+    if (event.scale == 1 &&
+        _trackpadScale == 1 &&
+        !HardwareKeyboard.instance.isShiftPressed) {
+      if (event.panDelta.dy != 0) {
+        _clearHover();
+        _camera.wheel(-event.panDelta.dy);
+        _wake();
+      }
+      return;
+    }
+    _camera.zoom(event.scale / _trackpadScale);
+    _trackpadScale = event.scale;
+    _drag(event.panDelta, pan: true);
+  }
+
+  void _clearHover() {
+    _hoverTimer?.cancel();
+    _hover = null;
+    _hoverLabel = null;
+  }
+
+  void _hoverAt(Offset? at) {
+    final hit = at == null ? null : _buffers.pick(at);
+    if (_hover == hit) return;
+    setState(() {
+      _clearHover();
+      _hover = hit;
+    });
+    if (hit == null ||
+        hit.stop ||
+        hit.index >= widget.map.length ||
+        hit.index == widget.selected) {
+      return;
+    }
+    final fileId = widget.map.id(hit.index);
+    // Coalesce a sweep across a dense cluster into a single metadata read.
+    _hoverTimer = Timer(const Duration(milliseconds: 65), () async {
+      final label = await widget.hoverTitle(fileId);
+      if (mounted && _hover == hit && label != null && label.isNotEmpty) {
+        setState(() => _hoverLabel = label);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final s = S.of(context);
+    final direction = Directionality.of(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final months = <({String short, String full})>[];
+    if (widget.stops.firstOrNull?.month != null) {
+      final locale = verifiedHistoryDateLocale(context);
+      final short = DateFormat.MMM(locale);
+      final full = DateFormat.yMMMM(locale);
+      for (final stop in widget.stops) {
+        final label = stop.month?.yearMonth ?? '';
+        final date = parseCalendarDateUtc('$label-01');
+        months.add((
+          short: date == null ? label : short.format(date).toUpperCase(),
+          full: date == null ? label : full.format(date).toUpperCase(),
+        ));
+      }
+    }
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: _key,
+      child: FocusableActionDetector(
+        focusNode: widget.focusNode,
+        autofocus: widget.autofocus,
+        includeFocusSemantics: false,
+        onFocusChange: (_) => setState(() {}),
+        onShowFocusHighlight: (show) => setState(() => _showFocus = show),
+        child: Semantics(
+          container: true,
+          focusable: true,
+          focused: widget.focusNode.hasPrimaryFocus,
+          label: s.historyCosmosMap,
+          value: '${widget.label}, ${_counter(0)}',
+          hint: '${s.historyCosmosMapHelp} ${s.historyCosmosKeyHelp}',
+          increasedValue: widget._canForward ? _counter(1) : null,
+          decreasedValue: widget._canBack ? _counter(-1) : null,
+          onIncrease: widget._canForward ? () => widget.onMove(1) : null,
+          onDecrease: widget._canBack ? () => widget.onMove(-1) : null,
+          onTap: widget.onActivate,
+          customSemanticsActions: {
+            CustomSemanticsAction(label: s.historyCosmosCenter): center,
+            CustomSemanticsAction(label: s.historyCosmosZoomIn): () =>
+                zoom(1.25),
+            CustomSemanticsAction(label: s.historyCosmosZoomOut): () =>
+                zoom(.8),
+          },
+          child: MouseRegion(
+            cursor: _hover != null
+                ? SystemMouseCursors.click
+                : SystemMouseCursors.grab,
+            onHover: (event) => _hoverAt(event.localPosition),
+            onExit: (_) => _hoverAt(null),
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerSignal: _wheel,
+              onPointerDown: _down,
+              onPointerMove: _move,
+              onPointerUp: _up,
+              onPointerCancel: (event) => _pointers.remove(event.pointer),
+              onPointerPanZoomStart: (_) {
+                widget.focusNode.requestFocus();
+                _trackpadScale = 1;
+              },
+              onPointerPanZoomUpdate: _trackpad,
+              child: RepaintBoundary(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    _layout(constraints.biggest);
+                    return CustomPaint(
+                      painter: _SkyPainter(this, m, direction, scaler, months),
+                      size: constraints.biggest,
+                      isComplex: true,
+                      willChange: _ticker.isActive,
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _hoverTimer?.cancel();
+    _ticker.dispose();
+    _frame.dispose();
+    _labels.dispose();
+    super.dispose();
+  }
+}

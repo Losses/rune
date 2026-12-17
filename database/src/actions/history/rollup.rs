@@ -32,7 +32,7 @@ const OPTIMIZE_EVENT_THRESHOLD: usize = 500;
 /// Lock ordering: `HISTORY_READ_SEMAPHORE` -> `DIRTY_DRAIN_MUTEX` -> SQLite write lock.
 static DIRTY_DRAIN_MUTEX: Mutex<()> = Mutex::const_new(());
 
-async fn begin_immediate(db: &DatabaseConnection) -> Result<DatabaseTransaction> {
+pub(super) async fn begin_immediate(db: &DatabaseConnection) -> Result<DatabaseTransaction> {
     Ok(db
         .begin_with_options(TransactionOptions {
             sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),

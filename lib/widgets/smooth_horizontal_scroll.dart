@@ -1,12 +1,160 @@
+import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../utils/lerp_controller.dart';
 import 'ax_reveal/widgets/reveal_effect_context.dart';
 
+// Share the platform's drag threshold, momentum and in-range deceleration.
+// Apply resistance only to the part of a gesture that goes past an edge.
+class _PanoramaPhysics extends BouncingScrollPhysics {
+  const _PanoramaPhysics({required super.decelerationRate, super.parent});
+
+  @override
+  _PanoramaPhysics applyTo(ScrollPhysics? ancestor) => _PanoramaPhysics(
+    decelerationRate: decelerationRate,
+    parent: buildParent(ancestor),
+  );
+
+  // A wide window can have just a few pixels of travel. A long pull should
+  // still feel elastic without dragging an entire extra column into view.
+  double _limit(ScrollMetrics p) => math.min(100.0, p.viewportDimension * .2);
+
+  // A critically damped spring starting at the edge peaks at speed / (e * rate).
+  // Scale its maximum throw down for small viewports, e.g. the band layout.
+  static const _rate = 18.0;
+  static const _transfer = BouncingScrollSimulation.maxSpringTransferVelocity;
+  static const _spring = SpringDescription(
+    mass: 1,
+    stiffness: _rate * _rate,
+    damping: 2 * _rate,
+  );
+
+  @override
+  SpringDescription get spring => _spring;
+
+  double _gain(double limit) =>
+      math.min(frictionFactor(0), limit * math.e * _rate / _transfer);
+
+  @override
+  double applyPhysicsToUserOffset(ScrollMetrics position, double offset) {
+    final edge = offset > 0
+        ? position.minScrollExtent
+        : position.maxScrollExtent;
+    final distance = (position.pixels - edge) * offset.sign;
+    if (offset.abs() <= distance) return offset;
+
+    final travel = math.max(0.0, distance);
+    final limit = _limit(position);
+    final room = limit + math.min(0.0, distance);
+    if (room <= 0) return offset.sign * travel;
+
+    // Integrate the platform's quadratic resistance over the entire delta.
+    // Splitting a pull into more pointer events gives the same displacement.
+    final remaining = room / limit;
+    final pull = (offset.abs() - travel) * _gain(limit) * remaining * remaining;
+    return offset.sign * (travel + room * pull / (room + pull));
+  }
+
+  @override
+  Simulation? createBallisticSimulation(
+    ScrollMetrics position,
+    double velocity,
+  ) {
+    final limit = _limit(position);
+    final gain = _gain(limit);
+    if (!position.outOfRange) {
+      if (velocity == 0) return null;
+      // Run both directions toward a trailing edge. Flutter caps positive
+      // spring transfer velocity, but a negative fling can exceed that cap.
+      final forward = velocity > 0
+          ? position
+          : position.copyWith(
+              minScrollExtent: -position.maxScrollExtent,
+              maxScrollExtent: -position.minScrollExtent,
+              pixels: -position.pixels,
+            );
+      final glide = super.createBallisticSimulation(forward, velocity.abs());
+      return glide == null
+          ? null
+          : _PanoramaFling(glide, forward.maxScrollExtent, velocity.sign, gain);
+    }
+    final edge = position.pixels.clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    final stretch = position.pixels - edge;
+    final remaining = limit > 0
+        ? math.max(0.0, 1 - stretch.abs() / limit)
+        : 0.0;
+    // Release with the velocity of the stretched content. For a quick reversal,
+    // keep the critically damped return on the original side of the edge.
+    final outward = velocity * stretch.sign;
+    final speed = outward > 0
+        ? math.min(outward, _transfer) * gain * remaining * remaining
+        : math.max(outward, -_rate * stretch.abs());
+    return ScrollSpringSimulation(
+      spring,
+      position.pixels,
+      edge,
+      speed * stretch.sign,
+      tolerance: toleranceFor(position),
+    );
+  }
+}
+
+// Preserve the platform glide in range. Crossing an edge during a fling
+// should meet the same resistance as crossing it with a finger still down.
+class _PanoramaFling extends Simulation {
+  _PanoramaFling(this.glide, this.edge, this.direction, this.gain);
+
+  final Simulation glide;
+  final double edge, direction, gain;
+
+  @override
+  double x(double time) {
+    final x = glide.x(time);
+    return direction * (x > edge ? edge + (x - edge) * gain : x);
+  }
+
+  @override
+  double dx(double time) =>
+      direction * glide.dx(time) * (glide.x(time) > edge ? gain : 1);
+
+  @override
+  bool isDone(double time) => glide.isDone(time);
+}
+
+// SingleChildScrollView corrects its offset on every layout. An artwork or
+// hover update can otherwise snap a stretched strip to its edge mid-gesture.
+class _PanoramaPosition extends ScrollPositionWithSingleContext {
+  _PanoramaPosition({
+    required super.physics,
+    required super.context,
+    required super.initialPixels,
+    required super.keepScrollOffset,
+    required super.oldPosition,
+    required super.debugLabel,
+  });
+
+  @override
+  void correctBy(double correction) {
+    if (hasContentDimensions &&
+        outOfRange &&
+        (isScrollingNotifier.value || activity is HoldScrollActivity) &&
+        correction == pixels.clamp(minScrollExtent, maxScrollExtent) - pixels) {
+      return;
+    }
+    super.correctBy(correction);
+  }
+}
+
+/// Scrolls a panorama with native horizontal input and a smooth wheel fallback.
 class SmoothScrollController extends ScrollController {
   final TickerProvider vsync;
   late final LerpController _lerpController;
+  bool _applyingStep = false;
 
   SmoothScrollController({
     super.initialScrollOffset,
@@ -16,43 +164,113 @@ class SmoothScrollController extends ScrollController {
   }) {
     _lerpController = LerpController(
       initialValue: initialScrollOffset,
-      // The list can be rebuilt while a scroll animates; with no list
-      // attached, the animation just ends.
-      getter: () => hasClients ? offset : _lerpController.value,
-      setter: (value) {
-        if (hasClients) jumpTo(value);
-      },
+      getter: () => offset,
+      setter: _applyStep,
       vsync: vsync,
     );
     addListener(_handleExternalScroll);
   }
 
-  void _handleExternalScroll() {
-    if (!_lerpController.isAnimating) {
-      _lerpController.syncValue(offset);
+  @override
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) {
+    if (axisDirectionToAxis(context.axisDirection) == Axis.horizontal &&
+        physics is BouncingScrollPhysics) {
+      final host = context.storageContext;
+      if (MediaQuery.maybeDisableAnimationsOf(host) == true ||
+          MediaQuery.maybeAccessibleNavigationOf(host) == true) {
+        physics = ClampingScrollPhysics(parent: physics.parent);
+      } else {
+        physics = _PanoramaPhysics(
+          decelerationRate: physics.decelerationRate,
+          parent: physics.parent,
+        );
+      }
+      // Lazy lists must still apply sliver offset corrections.
+      final strip = host.findAncestorWidgetOfExactType<SingleChildScrollView>();
+      if (strip?.controller == this) {
+        return _PanoramaPosition(
+          physics: physics,
+          context: context,
+          initialPixels: initialScrollOffset,
+          keepScrollOffset: keepScrollOffset,
+          oldPosition: oldPosition,
+          debugLabel: debugLabel,
+        );
+      }
     }
+    return super.createScrollPosition(physics, context, oldPosition);
   }
 
   @override
-  void attach(ScrollPosition position) {
-    super.attach(position);
-    // A list rebuilt while a scroll animated starts where it is, not at the
-    // target that animation left behind.
-    if (!_lerpController.isAnimating && position.hasPixels) {
-      _lerpController.syncValue(position.pixels);
+  void detach(ScrollPosition position) {
+    _lerpController.stop();
+    super.detach(position);
+  }
+
+  void _handleExternalScroll() {
+    // Native pointer scrolls, focus traversal and keyboard navigation can
+    // update the position directly, without calling the controller.
+    if (!_applyingStep) _cancelGlide();
+  }
+
+  void _cancelGlide() => _lerpController.stop();
+
+  double _bound(double value) =>
+      value.clamp(position.minScrollExtent, position.maxScrollExtent);
+
+  void _applyStep(double value) {
+    // A newly started keyboard/focus animation may own the position before
+    // its first update has had a chance to notify the controller.
+    if (position.isScrollingNotifier.value) {
+      _cancelGlide();
+      return;
+    }
+    // Use the current layout on every step. A list may grow while loading a
+    // group, or lose part of its scroll range when the window gets wider.
+    final next = _bound(value);
+    if (next != value) _cancelGlide();
+    _applyingStep = true;
+    try {
+      jumpTo(next);
+    } finally {
+      _applyingStep = false;
     }
   }
 
+  /// Accumulate wheel ticks in the same direction, reversing immediately.
   void smoothScrollBy(double delta) {
-    double targetOffset = (_lerpController.value + delta).clamp(
-      0.0,
-      position.maxScrollExtent,
-    );
-    _lerpController.lerp(targetOffset);
+    if (!hasClients || !position.hasContentDimensions || delta == 0) return;
+    final remaining = _lerpController.value - offset;
+    final continuing = _lerpController.isAnimating && remaining * delta > 0;
+    final from = continuing ? _lerpController.value : _bound(offset);
+    scrollTo(_bound(from + delta));
   }
 
+  /// Glide toward a destination which may be in a newly loaded group.
   void scrollTo(double x) {
-    _lerpController.lerp(x);
+    if (!hasClients || !position.hasContentDimensions) return;
+    // Jumping to an overscrolled offset restarts the spring, which would
+    // cancel the first wheel tick. Let a driven scroll take over in place.
+    if (position.outOfRange) {
+      _cancelGlide();
+      position.animateTo(
+        _bound(x),
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+      return;
+    }
+    // End a previous native fling before the first wheel step is scheduled.
+    if (position.isScrollingNotifier.value) position.jumpTo(offset);
+    if (x == offset) {
+      _cancelGlide();
+    } else {
+      _lerpController.lerp(x);
+    }
   }
 
   @override
@@ -63,6 +281,8 @@ class SmoothScrollController extends ScrollController {
   }
 }
 
+/// Lets the innermost scrollable consume a wheel signal first. Unclaimed
+/// vertical ticks advance the horizontal strip under the pointer.
 class SmoothHorizontalScroll extends StatefulWidget {
   final Widget Function(BuildContext, ScrollController) builder;
   final SmoothScrollController? controller;
@@ -125,19 +345,32 @@ class SmoothHorizontalScrollState extends State<SmoothHorizontalScroll>
   }
 
   void _handlePointerSignal(PointerSignalEvent signal) {
-    if (signal is PointerScrollEvent) {
-      double scrollDelta =
-          signal.scrollDelta.dx.abs() > signal.scrollDelta.dy.abs()
-              ? signal.scrollDelta.dx
-              : signal.scrollDelta.dy;
-
-      _scrollController.smoothScrollBy(scrollDelta);
+    if (signal is PointerScrollInertiaCancelEvent) {
+      _scrollController._cancelGlide();
+      return;
     }
+    if (signal is! PointerScrollEvent || !_scrollController.hasClients) return;
+    // Flutter already handles horizontal deltas (including Shift+wheel).
+    // Never start a second animation for the same input.
+    final delta = signal.scrollDelta;
+    if (delta.dy.abs() <= delta.dx.abs()) return;
+    final position = _scrollController.position;
+    if (!position.hasContentDimensions) return;
+    if (delta.dy > 0 ? position.extentAfter == 0 : position.extentBefore == 0) {
+      _scrollController._cancelGlide();
+      return;
+    }
+    GestureBinding.instance.pointerSignalResolver.register(signal, (_) {
+      _scrollController.smoothScrollBy(delta.dy);
+      signal.respond(allowPlatformDefault: false);
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     return Listener(
+      onPointerDown: (_) => _scrollController._cancelGlide(),
+      onPointerPanZoomStart: (_) => _scrollController._cancelGlide(),
       onPointerSignal: _handlePointerSignal,
       child: widget.builder(context, _scrollController),
     );

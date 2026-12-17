@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::actions::analysis::{AggregatedAnalysisResult, current_analysis_condition};
 use crate::actions::file::run_with_verified_content;
+use crate::actions::history::cosmos::project_tone;
 use crate::actions::utils::ParallelMediaFilesResult as BatchResult;
 use crate::connection::MainDbConnection;
 use crate::entities::{media_analysis, media_analysis_semantic_tone, media_files};
@@ -841,7 +842,19 @@ async fn upsert_semantic_tone_row_inner(
         );
 
     let exec_res = db.execute(&insert).await?;
-    Ok(exec_res.rows_affected() > 0)
+    let written = exec_res.rows_affected() > 0;
+    if written {
+        project_tone(
+            db,
+            file_id,
+            non_preview_source_uuid(source_uuid),
+            &prediction.tones,
+            &prediction.channels,
+            &prediction.tags,
+        )
+        .await?;
+    }
+    Ok(written)
 }
 
 async fn upsert_semantic_tone_prediction_on(

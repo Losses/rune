@@ -13,6 +13,7 @@ import '../../providers/request_capabilities.dart';
 import '../../providers/library_open_state.dart';
 import '../../providers/status.dart';
 import '../../screens/collection/utils/is_user_generated.dart';
+import '../../screens/history/widgets/history_scoped_loader.dart';
 import '../../utils/context_menu/offline_selection.dart';
 import '../../utils/l10n.dart';
 import '../../utils/playing_item.dart';
@@ -169,9 +170,13 @@ RequestCapabilities snapshot({
     historyDeepPageRequest: capability,
     historyTimelineRequest: capability,
     historyEntityFlyoutRequest: capability,
+    historyArtworkRequest: capability,
+    loadWithOriginRequest: capability,
+    cosmosMonthlyJourneyRequest: capability,
     cosmosInitRequest: capability,
     cosmosNodeDetailRequest: capability,
     cosmosSteerRequest: capability,
+    cosmosNearbyRequest: capability,
     historyDiagnosticsRequest: capability,
     setRecordingPolicyRequest: capability,
     historyDeleteEventRequest: capability,
@@ -321,6 +326,57 @@ Widget capabilityProbe(
 }
 
 void main() {
+  testWidgets(
+    'History resolves tracks in the library but loads the renderer queue',
+    (tester) async {
+      final changes = StreamController<RequestCapabilities>();
+      final library = snapshot().copyWith(recordId: () => 'local');
+      final renderer = snapshot().copyWith(
+        recordId: () => 'renderer',
+        resolveMixQueryRequest: const RequestCapabilityHidden(),
+      );
+      final grants = RequestCapabilitiesProvider(
+        initial: library,
+        changes: changes.stream,
+      );
+      addTearDown(changes.close);
+      addTearDown(grants.dispose);
+      await tester.pumpWidget(
+        ChangeNotifierProvider<LibraryOpenStateProvider>(
+          create: (_) => _LibraryOpenStateProvider(
+            openRecord: const LibraryRecordSummary(
+              recordId: 'local',
+              alias: 'Music',
+              shareSync: false,
+              kind: LibraryRecordKindSummaryLocal(
+                libraryId: 'library-id',
+                path: '/music',
+              ),
+            ),
+          ),
+          child: capabilityProbe(
+            grants,
+            (context) => '${historyPlaybackAvailable(context)}',
+          ),
+        ),
+      );
+      Future<void> check(RequestCapabilities next, bool expected) async {
+        changes.add(next);
+        await tester.pumpAndSettle();
+        expect(find.text('$expected'), findsOneWidget);
+      }
+
+      const hidden = RequestCapabilityHidden();
+      await check(renderer, true);
+      await check(renderer.copyWith(playlistRevisionRequest: hidden), false);
+      await check(renderer.copyWith(loadResolvedItemsRequest: hidden), false);
+      await check(library.copyWith(fetchMediaFileByIdsRequest: hidden), false);
+      await check(library.copyWith(resolveMixQueryRequest: hidden), false);
+      await check(renderer, false);
+      await check(library, true);
+    },
+  );
+
   group('collection creation', () {
     String creatable(BuildContext context) => [
       for (final type in [CollectionType.mix, CollectionType.playlist])

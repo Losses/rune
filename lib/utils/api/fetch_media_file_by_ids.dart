@@ -9,7 +9,10 @@ Future<List<InternalMediaFile>> fetchMediaFileByIds(
   List<int> ids,
   bool bakeCoverArts,
 ) async {
-  final request = FetchMediaFileByIdsRequest(ids: ids, bakeCoverArts: true);
+  final request = FetchMediaFileByIdsRequest(
+    ids: ids,
+    bakeCoverArts: bakeCoverArts,
+  );
 
   final response = (await awaitResponse(
     'FetchMediaFileByIdsRequest',

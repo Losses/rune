@@ -117,11 +117,14 @@ Future<void> startPlayingQueries(
 Future<QueryList> _buildCollectionQueries(
   CollectionType collectionType,
   int id,
-) async => QueryList(
-  collectionType == CollectionType.album
+) async {
+  final rules = collectionType == CollectionType.album
       ? buildAlbumTrackQuery(id)
-      : await buildQuery(collectionType, id),
-);
+      : await buildQuery(collectionType, id);
+  return collectionType == CollectionType.mix
+      ? QueryList.savedMix(rules)
+      : QueryList(rules);
+}
 
 Future<int> castCollection(
   CollectionType collectionType,

@@ -1,0 +1,782 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:intl/intl.dart' show DateFormat;
+
+import '../../../utils/l10n.dart';
+import '../widgets/cosmos_sidebar.dart';
+import '../widgets/history_metro.dart';
+import '../widgets/history_raw_widgets.dart';
+import 'cosmos_controller.dart';
+import 'cosmos_map.dart';
+
+/// A browser inside the right-hand pane. Only the two lists that can grow
+/// with the library (playlist names and occurrences) need lazy construction.
+class CosmosPanel extends StatefulWidget {
+  const CosmosPanel({
+    super.key,
+    required this.controller,
+    required this.overlay,
+    required this.drillDown,
+  });
+
+  final CosmosController controller;
+  final bool overlay, drillDown;
+
+  @override
+  State<CosmosPanel> createState() => _CosmosPanelState();
+}
+
+class _CosmosPanelState extends State<CosmosPanel> {
+  CosmosController get _c => widget.controller;
+  final _scroll = ScrollController();
+  final _steerFocus = FocusNode(debugLabel: 'Cosmos steering');
+  (String?, int, double)? _visibleStep;
+  late bool _wasEditing;
+
+  @override
+  void initState() {
+    super.initState();
+    _wasEditing = _c.sidebar.editingTraits;
+  }
+
+  @override
+  void didUpdateWidget(CosmosPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A back action from inside the preference rows removes the focused row.
+    final editing = _c.sidebar.editingTraits;
+    if (_wasEditing && !editing && _steerFocus.context != null) {
+      _steerFocus.requestFocus();
+    }
+    _wasEditing = editing;
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    _steerFocus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => switch (_c.sidebar.mode) {
+    CosmosSidebarMode.nearby => _nearby(context),
+    CosmosSidebarMode.routes => _paths(context, sessions: false),
+    CosmosSidebarMode.journeys => _journeys(context),
+  };
+
+  Widget _caption(String text) {
+    final m = HistoryMetro.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Text(text, style: m.type(14, color: m.secondary)),
+    );
+  }
+
+  String _traitName(CosmosTrait trait) {
+    final s = S.of(context);
+    return switch (trait) {
+      CosmosTrait.ambient => s.historyCosmosAmbient,
+      CosmosTrait.piano => s.historyCosmosPiano,
+      CosmosTrait.synth => s.historyCosmosSynth,
+      CosmosTrait.strings => s.historyCosmosStrings,
+      CosmosTrait.melancholic => s.historyCosmosMelancholic,
+      CosmosTrait.loFi => s.historyCosmosLoFi,
+      CosmosTrait.acoustic => s.historyCosmosAcoustic,
+      CosmosTrait.epic => s.historyCosmosEpic,
+    };
+  }
+
+  Widget _steer(BuildContext context) {
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    final editing = _c.sidebar.editingTraits;
+    final summary = _c.weights.isEmpty
+        ? s.historyCosmosAllTraits
+        : _c.weights.entries
+              .map(
+                (e) =>
+                    '${e.value > 0 ? s.historyCosmosFavor : s.historyCosmosAvoid} ${_traitName(e.key)}',
+              )
+              .join(', ');
+    final action = editing ? s.historyCosmosDone : s.historyCosmosChange;
+    return HistoryAction(
+      label: '${s.historyCosmosSteer}, $summary, $action',
+      tooltip: summary,
+      hint: s.historyCosmosSteerHint,
+      focusNode: _steerFocus,
+      expanded: editing,
+      onPressed: _c.sidebar.toggleTraits,
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: m.hairline)),
+        ),
+        padding: const EdgeInsets.only(bottom: 10),
+        alignment: AlignmentDirectional.centerStart,
+        child: LayoutBuilder(
+          builder: (context, limits) {
+            final label = Text(
+              s.historyCosmosSteerLabel.toUpperCase(),
+              style: m.type(11, tracking: .08, color: m.muted),
+            );
+            final text = Text(
+              summary.toLowerCase(),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: m.type(15),
+            );
+            final button = Text(
+              action.toLowerCase(),
+              style: m.type(12, color: m.accent),
+            );
+            if (limits.maxWidth < MediaQuery.textScalerOf(context).scale(210)) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Wrap(spacing: 12, children: [label, button]),
+                  text,
+                ],
+              );
+            }
+            return Row(
+              spacing: 12,
+              children: [
+                label,
+                Expanded(child: text),
+                button,
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _nearby(BuildContext context) {
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    final canSteer = _c.access.steering && _c.map.world(_c.selected) != null;
+    final editing = canSteer && _c.sidebar.editingTraits;
+    final children = <Widget>[
+      if (editing) ...[
+        for (final trait in CosmosTrait.values)
+          HistoryEntrance(
+            index: trait.index,
+            child: _TraitRow(
+              name: _traitName(trait),
+              value: _c.weights[trait] ?? 0,
+              onChanged: (direction) => _c.tune(trait, direction: direction),
+            ),
+          ),
+        if (_c.weights.isNotEmpty)
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: HistoryAction(
+              label: s.historyCosmosReset,
+              onPressed: () {
+                _steerFocus.requestFocus();
+                _c.tune(null);
+              },
+              child: Center(
+                widthFactor: 1,
+                heightFactor: 1,
+                child: Text(
+                  s.historyCosmosReset.toLowerCase(),
+                  style: m.type(12, color: m.muted),
+                ),
+              ),
+            ),
+          ),
+      ] else ...[
+        if (!canSteer && _c.map.world(_c.selected) == null)
+          _caption(s.historyCosmosAnalyze),
+        if (_c.trackError != null)
+          HistoryRawStateBanner(error: _c.trackError, onRetry: _c.refreshTracks)
+        else if (_c.loadingTracks && _c.nearby.isEmpty)
+          const HistoryRawStateBanner(isLoading: true)
+        else if (_c.nearby.isEmpty)
+          _caption(s.historyCosmosNoMatch)
+        else
+          for (final (number, index) in _c.nearby.indexed)
+            HistoryEntrance(
+              index: number,
+              key: ValueKey(_c.map.id(index)),
+              child: _PanelRow(
+                number: number + 1,
+                title: _title(_c.map.id(index)),
+                subtitle: _c.artist(_c.map.id(index)),
+                onPressed: () {
+                  _c.select(index);
+                  if (widget.overlay) _c.sidebar.collapseAll();
+                },
+              ),
+            ),
+      ],
+    ];
+    return LayoutBuilder(
+      builder: (context, limits) {
+        final pinned =
+            canSteer &&
+            limits.maxHeight >= MediaQuery.textScalerOf(context).scale(126);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (pinned) _steer(context),
+            Expanded(
+              // Keep the eight preferences and their return target mounted
+              // even when a short viewport scrolls past the editor's first row.
+              child: SingleChildScrollView(
+                primary: false,
+                padding: const EdgeInsets.only(top: 8, bottom: 28),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (!pinned && canSteer) _steer(context),
+                    ...children,
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  String _title(int id) {
+    final title = _c.title(id);
+    final s = S.of(context);
+    if (title != null && title.isNotEmpty) return title;
+    return _c.loadingTracks ? s.historyLoading : '${s.historyTrack} $id';
+  }
+
+  String _date(String value) {
+    final date = parseCalendarDateUtc(value);
+    return date == null
+        ? value
+        : DateFormat.yMMMd(verifiedHistoryDateLocale(context)).format(date);
+  }
+
+  Widget _journeys(BuildContext context) {
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    final enabled = _c.access.resolve && _c.access.history;
+    final day = _c.pathId == 'date';
+    final detail = widget.drillDown && _c.sidebar.selectedItemId != null;
+    Widget pivot(String label, bool sessions) {
+      final active = !day && _c.bySession == sessions;
+      return HistoryAction(
+        label: label,
+        selected: active,
+        showHoverDecoration: false,
+        onPressed: () => _c.showJourneys(sessions: sessions),
+        child: Center(
+          widthFactor: 1,
+          heightFactor: 1,
+          child: Text(
+            label.toLowerCase(),
+            style: m
+                .type(
+                  20,
+                  weight: FontWeight.w300,
+                  height: 1.3,
+                  color: active ? m.ink : m.muted,
+                )
+                .copyWith(
+                  decoration: m.highContrast && active
+                      ? TextDecoration.underline
+                      : null,
+                ),
+          ),
+        ),
+      );
+    }
+
+    if (!enabled && !_c.access.months) {
+      return SingleChildScrollView(
+        primary: false,
+        child: _caption(s.historyJourneysUnavailable),
+      );
+    }
+    final header = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (_c.access.months && enabled && !detail)
+          Wrap(
+            spacing: 24,
+            children: [
+              pivot(s.historyCosmosMonthly, false),
+              pivot(s.historyCosmosSessions, true),
+            ],
+          ),
+        if (day && _c.date != null)
+          Semantics(
+            header: true,
+            child: Text(
+              _date(_c.date!),
+              style: m.type(20, weight: FontWeight.w300, height: 1.3),
+            ),
+          ),
+        const SizedBox(height: 8),
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, limits) {
+        final pinned =
+            !detail &&
+            limits.maxHeight > MediaQuery.textScalerOf(context).scale(185);
+        final inline = pinned || detail ? null : header;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (pinned) header,
+            Expanded(
+              child: _c.bySession
+                  ? _paths(context, sessions: true, header: inline)
+                  : _stops(context, header: inline),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _paths(
+    BuildContext context, {
+    required bool sessions,
+    Widget? header,
+  }) {
+    final s = S.of(context);
+    final count = sessions ? _c.sessions?.length : _c.playlists?.length;
+    if (count == null || count == 0) {
+      return ListView(
+        primary: false,
+        children: [
+          ?header,
+          if (!sessions && !_c.access.playlists)
+            _caption(s.historyRoutesUnavailable)
+          else if (count == null)
+            HistoryRawStateBanner(
+              isLoading: _c.loadingPanel,
+              error: _c.panelError,
+              onRetry: _c.loadPanel,
+            )
+          else
+            _caption(
+              sessions ? s.historyNoDataForPeriod : s.historyCosmosNoRoutes,
+            ),
+        ],
+      );
+    }
+    if (widget.drillDown && _c.sidebar.selectedItemId != null) {
+      return _stops(context);
+    }
+    Widget option(int index, {bool inline = false}) {
+      final session = sessions ? _c.sessions![index] : null;
+      final playlist = sessions ? null : _c.playlists![index];
+      final id = session?.sessionId ?? '${playlist!.id}';
+      final label =
+          playlist?.name ??
+          '${_date(session!.localDate)} · ${historyRecordedTime(session.startedAt)}';
+      return _PanelRow(
+        title: label.toLowerCase(),
+        amber: sessions,
+        inline: inline,
+        selected: _c.pathId == id,
+        onPressed: () {
+          if (_scroll.hasClients) _scroll.jumpTo(0);
+          unawaited(_c.openPath(id, preview: !widget.drillDown));
+        },
+      );
+    }
+
+    final options = CustomScrollView(
+      primary: false,
+      slivers: [
+        if (header != null) SliverToBoxAdapter(child: header),
+        SliverList.builder(
+          itemCount: count,
+          itemBuilder: (context, i) => option(i),
+        ),
+        const SliverToBoxAdapter(child: SizedBox(height: 28)),
+      ],
+    );
+    if (widget.drillDown) return options;
+    return LayoutBuilder(
+      builder: (context, limits) {
+        final split =
+            !widget.overlay &&
+            limits.maxWidth >= 330 &&
+            MediaQuery.textScalerOf(context).scale(15) <= 22;
+        final rows = _stops(context);
+        if (split) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(
+                width: math.min(156, limits.maxWidth * .35),
+                child: options,
+              ),
+              const SizedBox(width: 24),
+              Expanded(child: rows),
+            ],
+          );
+        }
+        // A short list wraps above the stops. Reserve whole touch rows when
+        // possible so the last visible date does not run into the stops.
+        // Large catalogs keep a bounded, virtualized list.
+        final wrap = count <= 24 && header == null;
+        final rowHeight = math.max(
+          historyActionExtent,
+          MediaQuery.textScalerOf(context).scale(15) * 8 / 3 + 8,
+        );
+        final available = limits.maxHeight * .38;
+        final height = wrap && available >= rowHeight
+            ? (available / rowHeight).floor() * rowHeight
+            : available;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: height),
+              child: wrap
+                  ? SingleChildScrollView(
+                      primary: false,
+                      child: Wrap(
+                        spacing: 20,
+                        children: [
+                          for (var i = 0; i < count; i++)
+                            SizedBox(
+                              height: rowHeight,
+                              child: option(i, inline: true),
+                            ),
+                        ],
+                      ),
+                    )
+                  : options,
+            ),
+            const SizedBox(height: 12),
+            Expanded(child: rows),
+          ],
+        );
+      },
+    );
+  }
+
+  void _revealStep(double extent) {
+    final target = (_c.pathId, _c.stop, extent);
+    if (_c.stops.isEmpty || _visibleStep == target) return;
+    _visibleStep = target;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients || _visibleStep != target) return;
+      final p = _scroll.position;
+      final start = target.$2 * extent;
+      if (start >= p.pixels &&
+          start + extent <= p.pixels + p.viewportDimension) {
+        return;
+      }
+      final offset = (start - (p.viewportDimension - extent) / 2).clamp(
+        0.0,
+        p.maxScrollExtent,
+      );
+      if (MediaQuery.disableAnimationsOf(context) ||
+          MediaQuery.accessibleNavigationOf(context)) {
+        _scroll.jumpTo(offset);
+      } else {
+        _scroll.animateTo(
+          offset,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
+  }
+
+  Widget _stops(BuildContext context, {Widget? header}) {
+    final s = S.of(context);
+    final scale = MediaQuery.textScalerOf(context);
+    final extent = math.max(
+      historyActionExtent,
+      (scale.scale(15) + scale.scale(12)) * 4 / 3 + 16,
+    );
+    final monthFormat = DateFormat.yMMMM(verifiedHistoryDateLocale(context));
+    _revealStep(extent);
+    final path = _c.pathId;
+    return CustomScrollView(
+      controller: _scroll,
+      slivers: [
+        if (header != null) SliverToBoxAdapter(child: header),
+        SliverFixedExtentList.builder(
+          itemExtent: extent,
+          itemCount: _c.stops.length,
+          itemBuilder: (context, index) {
+            final stop = _c.stops[index];
+            final month = stop.month;
+            final date = month == null
+                ? null
+                : parseCalendarDateUtc('${month.yearMonth}-01');
+            final row = _PanelRow(
+              number: index + 1,
+              title: date == null
+                  ? _title(stop.fileId)
+                  : monthFormat.format(date),
+              subtitle: month == null
+                  ? _c.artist(stop.fileId)
+                  : s.historyPlaysCount(month.plays),
+              selected: index == _c.stop,
+              amber: _c.sidebar.mode == CosmosSidebarMode.journeys,
+              onPressed: () {
+                _c.selectStop(index);
+                if (widget.overlay) _c.sidebar.collapseAll();
+              },
+            );
+            // Never fade in every new row while scrolling a long playlist.
+            final key = ValueKey((path, index));
+            return index < 8
+                ? HistoryEntrance(index: index, key: key, child: row)
+                : KeyedSubtree(key: key, child: row);
+          },
+        ),
+        SliverToBoxAdapter(
+          child: _c.loadingPanel || _c.panelError != null
+              ? HistoryRawStateBanner(
+                  isLoading: _c.loadingPanel,
+                  error: _c.panelError,
+                  onRetry: path == null
+                      ? _c.loadPanel
+                      : () => _c.openPath(
+                          path,
+                          append: _c.stops.isNotEmpty,
+                          preview: !widget.drillDown,
+                        ),
+                )
+              : _c.hasMore && path != null
+              ? _PanelRow(
+                  title: s.historyCosmosLoadMore,
+                  onPressed: () => _c.openPath(
+                    path,
+                    append: true,
+                    preview: !widget.drillDown,
+                  ),
+                )
+              : _c.stops.isEmpty
+              ? _caption(s.historyCosmosNoStops)
+              : const SizedBox.shrink(),
+        ),
+        const SliverToBoxAdapter(child: SizedBox(height: 28)),
+      ],
+    );
+  }
+}
+
+class _TraitRow extends StatelessWidget {
+  const _TraitRow({
+    required this.name,
+    required this.value,
+    required this.onChanged,
+  });
+  final String name;
+  final int value;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    final scale = MediaQuery.textScalerOf(context);
+    final width = math.max(52.0, scale.scale(32) + 20);
+    Widget option(int v, String label) {
+      final active = v == value;
+      final color = active
+          ? v == 1
+                ? m.accent
+                : m.down
+          : m.tile;
+      return HistoryAction(
+        label: '$name, $label',
+        hint: s.historyCosmosSteerHint,
+        selected: active,
+        onPressed: () => onChanged(v),
+        child: Center(
+          heightFactor: 1,
+          widthFactor: 1,
+          child: Container(
+            width: width,
+            padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 4),
+            alignment: Alignment.center,
+            color: color,
+            child: Text(
+              label.toLowerCase(),
+              style: m.type(
+                12,
+                color: active ? historyOnColor(color) : m.secondary,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final more = option(1, s.historyCosmosFavor);
+    final less = option(-1, s.historyCosmosAvoid);
+    // Each option already speaks its trait and direction together.
+    final title = ExcludeSemantics(
+      child: Text(
+        name.toLowerCase(),
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: m.type(15),
+      ),
+    );
+    return LayoutBuilder(
+      builder: (context, limits) {
+        if (limits.maxWidth < width * 2 + scale.scale(110)) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              title,
+              Wrap(spacing: 6, children: [more, less]),
+            ],
+          );
+        }
+        return Row(
+          spacing: 6,
+          children: [
+            Expanded(child: title),
+            more,
+            less,
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _PanelRow extends StatefulWidget {
+  const _PanelRow({
+    required this.title,
+    required this.onPressed,
+    this.subtitle,
+    this.number,
+    this.selected,
+    this.amber = false,
+    this.inline = false,
+  });
+  final String title;
+  final String? subtitle;
+  final int? number;
+  final bool? selected;
+  final bool amber, inline;
+  final VoidCallback onPressed;
+
+  @override
+  State<_PanelRow> createState() => _PanelRowState();
+}
+
+class _PanelRowState extends State<_PanelRow> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final selected = widget.selected == true;
+    final color = selected
+        ? (widget.amber ? m.down : m.accent)
+        : _hover || widget.number != null
+        ? m.ink
+        : m.secondary;
+    final label = [
+      if (widget.number != null) '${widget.number}',
+      widget.title,
+      if (widget.subtitle?.isNotEmpty ?? false) widget.subtitle!,
+    ].join(', ');
+    final title = Text(
+      widget.title,
+      maxLines: widget.number != null ? 1 : 2,
+      overflow: TextOverflow.ellipsis,
+      style: m
+          .type(15, color: color, height: 4 / 3)
+          .copyWith(
+            decoration: m.highContrast && selected
+                ? TextDecoration.underline
+                : null,
+          ),
+    );
+    return HistoryAction(
+      label: label,
+      tooltip: label,
+      selected: widget.selected,
+      onPressed: widget.onPressed,
+      showHoverDecoration: false,
+      onHover: (v) => setState(() => _hover = v),
+      child: widget.number == null
+          ? Align(
+              alignment: AlignmentDirectional.centerStart,
+              widthFactor: widget.inline ? 1 : null,
+              heightFactor: 1,
+              child: Padding(
+                padding: EdgeInsets.symmetric(vertical: widget.inline ? 4 : 6),
+                child: title,
+              ),
+            )
+          : LayoutBuilder(
+              builder: (context, limits) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (limits.maxWidth >= 140)
+                        SizedBox(
+                          width: limits.maxWidth < 210 ? 32 : 52,
+                          child: Align(
+                            alignment: AlignmentDirectional.topStart,
+                            heightFactor: 1,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                '${widget.number}',
+                                style: m.type(
+                                  15,
+                                  color: selected ? color : m.muted,
+                                  weight: FontWeight.w300,
+                                  tabular: true,
+                                  height: 4 / 3,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            title,
+                            if (widget.subtitle?.isNotEmpty ?? false)
+                              Text(
+                                widget.subtitle!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: m.type(
+                                  12,
+                                  color: m.muted,
+                                  height: 4 / 3,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}

@@ -3,18 +3,20 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{Result, anyhow};
 use chrono::{Local, NaiveDate};
 use database::actions::history::{
-    ActiveCosmosPipeline, ActivityResponse, AlbumChartEntry, ArtistChartEntry, BiggestDayEntry,
-    CalendarDayCell, CalendarResponse, ClockResponse, ComparableRange, CosmosMemoryIndex,
-    CosmosNodeDetail, CosmosSteerResult, CoverToCoverAlbum, DateRange, DayEventEntry,
-    DaypartSummary, HabitsResponse, HistoryEntityKind, HistoryEntityRef, PeriodScope, PlayOutcome,
-    PlaySourceContext, PlayStripBin, RecordingPolicy, RelatedEntityItem, ReleaseYearBucket,
-    SeasonSummary, SelectedDayDetail, SelectedHourDetail, SessionSegment, SessionSummary,
-    SoundWorldShare, SoundWorldTimeBucket, SourceWordStat, SpreadSummary, TasteResponse,
-    TimelineDayEntry, ToneProfile6D, TopChartsResponse, TrackChartEntry, delete_playback_event,
-    delete_playback_events_in_range, parse_ymd, query_cosmos_init, query_cosmos_node_detail,
-    query_deep_activity, query_deep_calendar, query_deep_clock, query_deep_habits,
-    query_deep_taste, query_deep_top_charts, query_entity_flyout, query_history_diagnostics,
-    query_jump_list, query_overview_core, query_overview_lazy, query_timeline_page,
+    ActiveCosmosPipeline, ActivityResponse, AlbumChartEntry, ArtistChartEntry, ArtistGrouping,
+    BiggestDayEntry, CalendarDayCell, CalendarResponse, ClockResponse, ComparableRange,
+    CosmosJourneyMode, CosmosMemoryIndex, CosmosNearbyIndex, CosmosNodeDetail, CosmosSteerResult,
+    CoverToCoverAlbum, DateRange, DayEventEntry, DaypartSummary, HabitsResponse, HistoryEntityKind,
+    HistoryEntityRef, LOCAL_COSMOS_PIPELINE, PeriodScope, PlayOutcome, PlaySourceContext,
+    PlayStripBin, RecordingPolicy, RelatedEntityItem, ReleaseYearBucket, SeasonSummary,
+    SelectedDayDetail, SelectedHourDetail, SessionSegment, SessionSummary, SoundWorldShare,
+    SoundWorldTimeBucket, SourceWordStat, SpreadSummary, TasteResponse, TimelineDayEntry,
+    ToneProfile6D, TopChartsResponse, TrackChartEntry, delete_playback_event,
+    delete_playback_events_in_range, parse_ymd, query_artist_leaders, query_cosmos_init,
+    query_cosmos_journeys, query_cosmos_node_detail, query_cosmos_preview, query_deep_activity,
+    query_deep_calendar, query_deep_clock, query_deep_habits, query_deep_taste,
+    query_deep_top_charts, query_entity_flyout, query_history_diagnostics, query_jump_list,
+    query_local_cosmos_map, query_overview_core, query_overview_lazy, query_timeline_page,
 };
 use database::library_registry::LibraryAccess;
 use tokio::sync::Semaphore;
@@ -28,6 +30,13 @@ use crate::{
     request_error::ExpectedRequestError,
     utils::{GlobalParams, ParamsExtractor, require_library},
 };
+
+/// Invalidate only the local UI's views of the library that changed.
+pub(crate) fn notify_history_changed(node: &NodeContext, library: &LibraryHandle) {
+    node.gui_broadcaster.broadcast(&HistoryChanged {
+        record_id: library.descriptor.record_id.0.to_string(),
+    });
+}
 
 static HISTORY_READ_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| {
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -225,6 +234,10 @@ impl From<ComparableRange> for HistoryComparableRange {
 impl From<SpreadSummary> for HistorySpreadSummary {
     fn from(s: SpreadSummary) -> Self {
         Self {
+            artist_credits: s.artist_credits,
+            new_artist_plays_pct: s.new_artist_plays_pct.map(finite_f64),
+            prev_new_artist_plays_pct: s.prev_new_artist_plays_pct.map(finite_f64),
+            prev_top_five_artists_pct: s.prev_top_five_artists_pct.map(finite_f64),
             new_plays: s.new_plays,
             returning_plays: s.returning_plays,
             new_plays_pct: finite_f64(s.new_plays_pct),
@@ -349,6 +362,8 @@ impl From<ActivityResponse> for HistoryActivityPayload {
         }
         Self {
             heatmap_7x24: heatmap,
+            days: a.days.into_iter().map(Into::into).collect(),
+            previous_days: a.previous_days.into_iter().map(Into::into).collect(),
             weekday_plays: a.weekday_plays,
             weekend_plays: a.weekend_plays,
             weekday_listened_ms: a.weekday_listened_ms,
@@ -425,6 +440,7 @@ impl From<CalendarResponse> for HistoryCalendarPayload {
     fn from(c: CalendarResponse) -> Self {
         Self {
             active_days: to_u32_clamped(c.active_days),
+            previous_active_days: c.previous_active_days.map(to_u32_clamped),
             longest_streak: to_u32_clamped(c.longest_streak),
             best_gap_days: to_u32_clamped(c.best_gap_days),
             gap_end_date: c.gap_end_date,
@@ -456,6 +472,7 @@ impl From<SelectedHourDetail> for HistorySelectedHourDetail {
         Self {
             hour: h.hour,
             plays: h.plays,
+            completed_plays: h.completed_plays,
             tone_profile: h.tone_profile.into(),
             top_tracks: h.top_tracks.into_iter().map(Into::into).collect(),
         }
@@ -468,6 +485,7 @@ impl From<ClockResponse> for HistoryClockPayload {
             hourly_plays: c.hourly_plays.to_vec(),
             dayparts: c.dayparts.into_iter().map(Into::into).collect(),
             selected_hour: c.selected_hour.map(Into::into),
+            period_tone: c.period_tone.map(Into::into),
         }
     }
 }
@@ -497,6 +515,7 @@ impl From<ReleaseYearBucket> for HistoryReleaseYearBucket {
             release_year: r.release_year,
             plays: r.plays,
             unique_tracks: to_u32_clamped(r.unique_tracks),
+            albums: r.albums.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -505,6 +524,11 @@ impl From<TasteResponse> for HistoryTastePayload {
     fn from(t: TasteResponse) -> Self {
         Self {
             sound_worlds: t.sound_worlds.into_iter().map(Into::into).collect(),
+            previous_sound_worlds: t
+                .previous_sound_worlds
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             sound_world_timeline: t.sound_world_timeline.into_iter().map(Into::into).collect(),
             seasons: t.seasons.into_iter().map(Into::into).collect(),
             release_years: t.release_years.into_iter().map(Into::into).collect(),
@@ -542,10 +566,14 @@ impl From<HabitsResponse> for HistoryHabitsPayload {
             played_through: h.played_through,
             partial: h.partial,
             skipped: h.skipped,
+            previous_played_through: h.previous_played_through,
+            previous_partial: h.previous_partial,
+            previous_skipped: h.previous_skipped,
             completion_rate: finite_f64(h.completion_rate),
             skip_rate: finite_f64(h.skip_rate),
             source_words: h.source_words.into_iter().map(Into::into).collect(),
             skip_route: h.skip_route,
+            skip_band: h.skip_band,
             median_skip_ms: h.median_skip_ms,
             skip_stretch_ms: h.skip_stretch_ms,
             cover_to_cover_albums: h
@@ -581,6 +609,8 @@ impl From<PlayStripBin> for HistoryPlayStripBin {
             end_date: b.end_date,
             plays: b.plays,
             listened_ms: b.listened_ms,
+            completed_plays: Some(b.completed_plays),
+            skipped_plays: Some(b.skipped_plays),
         }
     }
 }
@@ -592,6 +622,7 @@ impl From<RelatedEntityItem> for HistoryRelatedEntityItem {
             name: r.name,
             plays: r.plays,
             listened_ms: r.listened_ms,
+            completed_plays: r.completed_plays,
         }
     }
 }
@@ -681,11 +712,13 @@ impl Signal for HistoryJumpListRequest {
                     months: y.months,
                     plays: y.plays,
                     listened_ms: y.listened_ms,
+                    month_plays: Some(y.month_plays.to_vec()),
                 })
                 .collect(),
             earliest_date: res.earliest_date,
             latest_date: res.latest_date,
             total_plays: res.total_plays,
+            this_week_plays: Some(res.this_week_plays),
             call_id: None,
         }))
     }
@@ -732,6 +765,7 @@ impl Signal for HistoryOverviewCoreRequest {
             unique_albums: to_u32_clamped(res.unique_albums),
             prev_plays: res.prev_plays,
             prev_listened_ms: res.prev_listened_ms,
+            prev_completed_plays: res.prev_completed_plays,
             plays_delta_pct: finite_opt_f64(res.plays_delta_pct),
             listened_ms_delta_pct: finite_opt_f64(res.listened_ms_delta_pct),
             top_artists: res.top_artists.into_iter().map(Into::into).collect(),
@@ -773,15 +807,35 @@ impl Signal for HistoryOverviewLazyRequest {
         let res = query_overview_lazy(&library.main_db, &scope, today).await?;
         Ok(Some(HistoryOverviewLazyResponse {
             active_days: to_u32_clamped(res.active_days),
+            busiest_artist: res.busiest_artist,
+            peak_artist: res.peak_artist,
             longest_streak: to_u32_clamped(res.longest_streak),
             hourly_plays: res.hourly_plays.to_vec(),
             peak_hour: res.peak_hour,
+            previous_peak_hour: res.previous_peak_hour,
+            previous_longest_streak: to_u32_clamped(res.previous_longest_streak),
+            previous_sound_world_shares: res
+                .previous_sound_world_shares
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             dayparts: res.dayparts.into_iter().map(Into::into).collect(),
             sound_world_shares: res.sound_world_shares.into_iter().map(Into::into).collect(),
             completion_rate: finite_f64(res.completion_rate),
             skip_rate: finite_f64(res.skip_rate),
             median_skip_ms: res.median_skip_ms,
             top_source_context: res.top_source_context.into(),
+            sound_world_timeline: res
+                .sound_world_timeline
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            days: res.days.into_iter().map(Into::into).collect(),
+            previous_days: res.previous_days.into_iter().map(Into::into).collect(),
+            total_sessions: res.total_sessions,
+            previous_sessions: res.previous_sessions,
+            skip_route: res.skip_route,
+            skip_band: res.skip_band,
             call_id: None,
         }))
     }
@@ -834,6 +888,17 @@ impl Signal for HistoryDeepPageRequest {
         let _permit = acquire_read_permit().await?;
 
         let payload = match &request.page {
+            HistoryDeepPageKind::ArtistLeaders { grouping } => {
+                let group = match grouping {
+                    HistoryArtistGrouping::Week => ArtistGrouping::Week,
+                    HistoryArtistGrouping::Dayparts => ArtistGrouping::Dayparts,
+                    HistoryArtistGrouping::Seasons => ArtistGrouping::Seasons,
+                };
+                let artists = query_artist_leaders(&library.main_db, &scope, today, group).await?;
+                HistoryDeepPagePayload::ArtistLeaders(
+                    artists.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                )
+            }
             HistoryDeepPageKind::Activity => HistoryDeepPagePayload::Activity(
                 query_deep_activity(&library.main_db, &scope, today)
                     .await?
@@ -965,6 +1030,34 @@ impl Signal for HistoryEntityFlyoutRequest {
             play_strip: res.play_strip.into_iter().map(Into::into).collect(),
             top_tracks: res.top_tracks.into_iter().map(Into::into).collect(),
             call_id: None,
+            period_plays: res.period_plays,
+            rank: res.rank,
+            sound_world: res.sound_world,
+            overall_peak_hour: res.overall_peak_hour,
+            last_played_time: res.last_played_time,
+            skip_median_ms: res.skip_median_ms,
+            max_skip_ms: res.max_skip_ms,
+            track_count: Some(res.track_count),
+            album_count: Some(res.album_count),
+            daily_plays: Some(res.daily_plays.into_iter().map(Into::into).collect()),
+            previous_plays: res.previous_plays,
+            hourly_plays: res.hourly_plays.to_vec(),
+            sources: res.sources.into_iter().map(Into::into).collect(),
+            artists: res.artists.into_iter().map(Into::into).collect(),
+            albums: res.albums.into_iter().map(Into::into).collect(),
+            individual_plays: res
+                .individual_plays
+                .into_iter()
+                .map(|event| HistoryEntityPlay {
+                    local_minute: event.local_minute,
+                    local_date: event.local_date,
+                    local_hour: event.local_hour,
+                    title: event.title,
+                    listened_ms: event.listened_ms,
+                    duration_ms: event.duration_ms,
+                    outcome: event.outcome.into(),
+                })
+                .collect(),
         }))
     }
 }
@@ -972,6 +1065,23 @@ impl Signal for HistoryEntityFlyoutRequest {
 // ---------------------------------------------------------------------------
 // 7. CosmosInitRequest
 // ---------------------------------------------------------------------------
+
+// The built-in projector is versioned by Rust. Explicit pipelines remain
+// addressable without baking model hashes into the UI.
+fn cosmos_pipeline(
+    hash: &str,
+    projection_version: i32,
+    taxonomy_version: i32,
+) -> ActiveCosmosPipeline {
+    if hash == "@local" {
+        return LOCAL_COSMOS_PIPELINE.clone();
+    }
+    ActiveCosmosPipeline {
+        pipeline_sha256: hash.to_owned(),
+        projection_version,
+        taxonomy_version,
+    }
+}
 
 impl ParamsExtractor for CosmosInitRequest {
     type Params = Option<LibraryHandle>;
@@ -996,14 +1106,25 @@ impl Signal for CosmosInitRequest {
         let scope = PeriodScope::from(&request.scope);
         let today = resolve_today(request.today_local_date.as_deref())?;
         validate_scope(&scope, today)?;
-        let pipeline = ActiveCosmosPipeline {
-            pipeline_sha256: request.pipeline_sha256.clone(),
-            projection_version: request.projection_version,
-            taxonomy_version: request.taxonomy_version,
-        };
+        let pipeline = cosmos_pipeline(
+            &request.pipeline_sha256,
+            request.projection_version,
+            request.taxonomy_version,
+        );
         let _permit = acquire_read_permit().await?;
-        let res =
-            query_cosmos_init(&library.main_db, &scope, today, &pipeline, request.lens_id).await?;
+        let res = if request.preview_only {
+            if pipeline != *LOCAL_COSMOS_PIPELINE || request.lens_id != 0 {
+                return Err(anyhow!("The overview uses the local semantic lens"));
+            }
+            query_cosmos_preview(&library.main_db, &scope, today).await?
+        } else if pipeline == *LOCAL_COSMOS_PIPELINE {
+            let (map, index) =
+                query_local_cosmos_map(&library.main_db, &scope, today, request.lens_id).await?;
+            *library.cosmos.lock().await = Some(Arc::new(index));
+            map
+        } else {
+            query_cosmos_init(&library.main_db, &scope, today, &pipeline, request.lens_id).await?
+        };
         Ok(Some(CosmosInitResponse {
             packed_soa_20b: res.packed_soa_20b,
             total_tracks: to_u32_clamped(res.total_tracks),
@@ -1047,11 +1168,11 @@ impl Signal for CosmosNodeDetailRequest {
             .into());
         }
         validate_pipeline(&request.pipeline_sha256)?;
-        let pipeline = ActiveCosmosPipeline {
-            pipeline_sha256: request.pipeline_sha256.clone(),
-            projection_version: request.projection_version,
-            taxonomy_version: request.taxonomy_version,
-        };
+        let pipeline = cosmos_pipeline(
+            &request.pipeline_sha256,
+            request.projection_version,
+            request.taxonomy_version,
+        );
         let _permit = acquire_read_permit().await?;
         let detail = query_cosmos_node_detail(&library.main_db, request.file_id, &pipeline).await?;
         Ok(Some(CosmosNodeDetailResponse {
@@ -1062,7 +1183,7 @@ impl Signal for CosmosNodeDetailRequest {
 }
 
 // ---------------------------------------------------------------------------
-// 9. CosmosSteerRequest
+// 9. CosmosSteerRequest and CosmosNearbyRequest
 // ---------------------------------------------------------------------------
 
 const MAX_COSMOS_STEER_LIMIT: usize = 500;
@@ -1078,6 +1199,20 @@ fn cosmos_index_cache() -> &'static tokio::sync::RwLock<Option<CachedCosmosIndex
     static CACHE: std::sync::OnceLock<tokio::sync::RwLock<Option<CachedCosmosIndex>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+fn cosmos_weights(weights: &[CosmosSteerWeight]) -> Result<Vec<(usize, i8)>> {
+    if weights.len() > MAX_COSMOS_STEER_WEIGHTS {
+        return Err(ExpectedRequestError::invalid_input(format!(
+            "weights count {} exceeds maximum {MAX_COSMOS_STEER_WEIGHTS}",
+            weights.len()
+        ))
+        .into());
+    }
+    Ok(weights
+        .iter()
+        .map(|w| (w.concept_index as usize, w.weight))
+        .collect())
 }
 
 async fn get_or_load_cosmos_index(
@@ -1126,25 +1261,14 @@ impl Signal for CosmosSteerRequest {
     ) -> Result<Option<Self::Response>> {
         let library = require_library(library)?;
         validate_pipeline(&request.pipeline_sha256)?;
-        if request.weights.len() > MAX_COSMOS_STEER_WEIGHTS {
-            return Err(ExpectedRequestError::invalid_input(format!(
-                "weights count {} exceeds maximum {MAX_COSMOS_STEER_WEIGHTS}",
-                request.weights.len()
-            ))
-            .into());
-        }
-        let pipeline = ActiveCosmosPipeline {
-            pipeline_sha256: request.pipeline_sha256.clone(),
-            projection_version: request.projection_version,
-            taxonomy_version: request.taxonomy_version,
-        };
+        let weights = cosmos_weights(&request.weights)?;
+        let pipeline = cosmos_pipeline(
+            &request.pipeline_sha256,
+            request.projection_version,
+            request.taxonomy_version,
+        );
         let _permit = acquire_read_permit().await?;
         let index = get_or_load_cosmos_index(&library, &pipeline).await?;
-        let weights: Vec<(usize, i8)> = request
-            .weights
-            .iter()
-            .map(|w| (w.concept_index as usize, w.weight))
-            .collect();
         let limit = if request.limit == 0 {
             50
         } else {
@@ -1162,11 +1286,7 @@ impl Signal for CosmosSteerRequest {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 10. HistoryDeleteEventRequest
-// ---------------------------------------------------------------------------
-
-impl ParamsExtractor for HistoryDeleteEventRequest {
+impl ParamsExtractor for CosmosNearbyRequest {
     type Params = Option<LibraryHandle>;
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
@@ -1174,13 +1294,115 @@ impl ParamsExtractor for HistoryDeleteEventRequest {
     }
 }
 
-impl Signal for HistoryDeleteEventRequest {
+impl Signal for CosmosNearbyRequest {
     type Params = Option<LibraryHandle>;
-    type Response = HistoryDeleteEventResponse;
+    type Response = CosmosNearbyResponse;
 
     async fn handle(
         &self,
         library: Self::Params,
+        _session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        let library = require_library(library)?;
+        let weights = cosmos_weights(&request.weights)?;
+        let _permit = acquire_read_permit().await?;
+        let index = {
+            let mut snapshot = library.cosmos.lock().await;
+            // A caller can request neighbors before the first interactive map.
+            // Coalesce concurrent cold reads, then rank outside the lock.
+            if let Some(index) = snapshot.as_ref() {
+                Arc::clone(index)
+            } else {
+                let index = Arc::new(
+                    CosmosNearbyIndex::load(&library.main_db, &LOCAL_COSMOS_PIPELINE).await?,
+                );
+                *snapshot = Some(Arc::clone(&index));
+                index
+            }
+        };
+        let seed = request.seed_file_id;
+        let neighbors = tokio::task::spawn_blocking(move || index.nearby(seed, &weights)).await?;
+        Ok(Some(CosmosNearbyResponse {
+            file_ids: neighbors
+                .into_iter()
+                .map(|neighbor| neighbor.file_id)
+                .collect(),
+            call_id: None,
+        }))
+    }
+}
+
+impl ParamsExtractor for CosmosMonthlyJourneyRequest {
+    type Params = Option<LibraryHandle>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        all_params.library.clone()
+    }
+}
+
+impl Signal for CosmosMonthlyJourneyRequest {
+    type Params = Option<LibraryHandle>;
+    type Response = CosmosMonthlyJourneyResponse;
+
+    async fn handle(
+        &self,
+        library: Self::Params,
+        _session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        let library = require_library(library)?;
+        let scope = PeriodScope::from(&request.scope);
+        let today = resolve_today(request.today_local_date.as_deref())?;
+        validate_scope(&scope, today)?;
+        let _permit = acquire_read_permit().await?;
+        let journey = query_cosmos_journeys(
+            &library.main_db,
+            &scope,
+            today,
+            CosmosJourneyMode::ByMonth,
+            &LOCAL_COSMOS_PIPELINE,
+            request.lens_id,
+        )
+        .await?;
+        let stops = journey
+            .points
+            .into_iter()
+            .map(|point| CosmosMonthlyStop {
+                year_month: point.label,
+                plays: point.plays,
+                file_id: point.representative_file_id,
+                x: point.centroid[0],
+                y: point.centroid[1],
+                z: point.centroid[2],
+            })
+            .collect();
+        Ok(Some(CosmosMonthlyJourneyResponse {
+            stops,
+            call_id: None,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. HistoryDeleteEventRequest
+// ---------------------------------------------------------------------------
+
+impl ParamsExtractor for HistoryDeleteEventRequest {
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        (all_params.library.clone(), all_params.node.clone())
+    }
+}
+
+impl Signal for HistoryDeleteEventRequest {
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
+    type Response = HistoryDeleteEventResponse;
+
+    async fn handle(
+        &self,
+        (library, node): Self::Params,
         _session: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
@@ -1223,6 +1445,9 @@ impl Signal for HistoryDeleteEventRequest {
             .into());
         };
 
+        if deleted_count > 0 {
+            notify_history_changed(&node, &library);
+        }
         Ok(Some(HistoryDeleteEventResponse {
             deleted_count,
             call_id: None,
@@ -1364,6 +1589,9 @@ mod tests {
             },
             HistoryDeepPageKind::Taste,
             HistoryDeepPageKind::Habits,
+            HistoryDeepPageKind::ArtistLeaders {
+                grouping: HistoryArtistGrouping::Dayparts,
+            },
         ] {
             let deep = roundtrip(&HistoryDeepPageRequest {
                 scope: HistoryPeriodScope::All,
@@ -1399,6 +1627,7 @@ mod tests {
             lens_id: 3,
             today_local_date: None,
             call_id: Some(8),
+            preview_only: false,
         });
         assert_eq!(cosmos_init.lens_id, 3);
 
@@ -1424,6 +1653,15 @@ mod tests {
         });
         assert_eq!(cosmos_steer.weights.len(), 1);
 
+        let nearby = roundtrip(&CosmosNearbyRequest {
+            seed_file_id: 42,
+            weights: cosmos_steer.weights,
+            call_id: Some(14),
+        });
+        assert_eq!(nearby.seed_file_id, 42);
+        assert_eq!(cosmos_weights(&nearby.weights).unwrap(), vec![(4, -1)]);
+        assert_eq!(nearby.call_id, Some(14));
+
         let del = roundtrip(&HistoryDeleteEventRequest {
             event_uuid: Some("00000000-0000-0000-0000-000000000000".to_string()),
             start_date: None,
@@ -1444,8 +1682,44 @@ mod tests {
 
     #[test]
     fn bincode_roundtrip_all_history_responses_and_deep_payloads() {
+        let lazy = roundtrip(&HistoryOverviewLazyResponse {
+            active_days: 1,
+            longest_streak: 1,
+            hourly_plays: vec![0; 24],
+            peak_hour: 0,
+            previous_peak_hour: None,
+            previous_longest_streak: 0,
+            previous_sound_world_shares: vec![],
+            dayparts: vec![],
+            sound_world_shares: vec![],
+            sound_world_timeline: vec![],
+            days: vec![],
+            previous_days: vec![],
+            total_sessions: 1,
+            previous_sessions: 0,
+            skip_route: vec![2; 36],
+            completion_rate: 0.5,
+            skip_rate: 0.25,
+            median_skip_ms: 12_000,
+            top_source_context: HistoryPlaySourceContext::Queue,
+            call_id: Some(98),
+            busiest_artist: None,
+            peak_artist: Some("Artist".into()),
+            skip_band: (0..40).collect(),
+        });
+        assert_eq!(lazy.skip_band, (0..40).collect::<Vec<_>>());
+        assert_eq!(lazy.skip_route, vec![2; 36]);
+        assert_eq!(lazy.call_id, Some(98));
+        let mut legacy = serde_json::to_value(&lazy).unwrap();
+        legacy.as_object_mut().unwrap().remove("skip_band");
+        let legacy: HistoryOverviewLazyResponse = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.skip_band.is_empty());
+        assert_eq!(legacy.skip_route, lazy.skip_route);
+
         let payloads = vec![
             HistoryDeepPagePayload::Activity(HistoryActivityPayload {
+                days: vec![],
+                previous_days: vec![],
                 heatmap_7x24: vec![0; 168],
                 weekday_plays: 10,
                 weekend_plays: 4,
@@ -1479,6 +1753,7 @@ mod tests {
             }),
             HistoryDeepPagePayload::Calendar(HistoryCalendarPayload {
                 active_days: 1,
+                previous_active_days: Some(4),
                 longest_streak: 1,
                 best_gap_days: 0,
                 gap_end_date: None,
@@ -1488,11 +1763,13 @@ mod tests {
                 selected_day: None,
             }),
             HistoryDeepPagePayload::Clock(HistoryClockPayload {
+                period_tone: None,
                 hourly_plays: vec![0; 24],
                 dayparts: vec![],
                 selected_hour: Some(HistorySelectedHourDetail {
                     hour: 20,
                     plays: 3,
+                    completed_plays: 2,
                     tone_profile: HistoryToneProfile6D {
                         valence: 0.5,
                         arousal: 0.5,
@@ -1508,14 +1785,19 @@ mod tests {
             }),
             HistoryDeepPagePayload::Taste(HistoryTastePayload {
                 sound_worlds: vec![],
+                previous_sound_worlds: vec![],
                 sound_world_timeline: vec![],
                 seasons: vec![],
                 release_years: vec![],
             }),
+            HistoryDeepPagePayload::ArtistLeaders(Default::default()),
             HistoryDeepPagePayload::Habits(HistoryHabitsPayload {
                 played_through: 5,
                 partial: 1,
                 skipped: 2,
+                previous_played_through: 4,
+                previous_partial: 3,
+                previous_skipped: 2,
                 completion_rate: 0.625,
                 skip_rate: 0.25,
                 source_words: vec![HistorySourceWordStat {
@@ -1525,6 +1807,7 @@ mod tests {
                     completion_rate: 0.625,
                 }],
                 skip_route: vec![1, 2],
+                skip_band: (0..40).collect(),
                 median_skip_ms: 12_000,
                 skip_stretch_ms: 24_000,
                 cover_to_cover_albums: vec![],
@@ -1537,6 +1820,14 @@ mod tests {
                 call_id: Some(99),
             });
             assert_eq!(res.call_id, Some(99));
+            if let HistoryDeepPagePayload::Habits(habits) = res.payload {
+                assert_eq!(habits.skip_band, (0..40).collect::<Vec<_>>());
+                let mut legacy = serde_json::to_value(&habits).unwrap();
+                legacy.as_object_mut().unwrap().remove("skip_band");
+                let legacy: HistoryHabitsPayload = serde_json::from_value(legacy).unwrap();
+                assert!(legacy.skip_band.is_empty());
+                assert_eq!(legacy.skip_route, habits.skip_route);
+            }
         }
 
         let node_detail = roundtrip(&CosmosNodeDetailResponse {
@@ -1577,11 +1868,29 @@ mod tests {
             call_id: Some(2),
         });
         assert_eq!(steer.results.len(), 1);
+        let nearby = roundtrip(&CosmosNearbyResponse {
+            file_ids: vec![1, 2, 9],
+            call_id: Some(3),
+        });
+        assert_eq!(nearby.file_ids, [1, 2, 9]);
+        assert_eq!(nearby.call_id, Some(3));
     }
 
     #[test]
     fn boundary_validation_maps_invalid_inputs_to_expected_request_error() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let weights = vec![
+            CosmosSteerWeight {
+                concept_index: 2,
+                weight: 1
+            };
+            MAX_COSMOS_STEER_WEIGHTS + 1
+        ];
+        let err = cosmos_weights(&weights).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ExpectedRequestError>(),
+            Some(ExpectedRequestError::InvalidInput { .. })
+        ));
 
         let err = validate_scope(
             &PeriodScope::Month {

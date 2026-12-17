@@ -550,8 +550,21 @@ pub struct LoadResolvedItemsRequest {
     pub position_seconds: Option<f64>,
     #[serde(default)]
     pub play: LoadPlay,
-    #[serde(default)]
+    // An in-process hint only. A paired device's positional load ends in
+    // play, call_id. Inserting even a None before call_id breaks legacy loads
+    // and consumes the outer request's ID in casts, relays and handoffs.
+    #[serde(skip)]
     pub origin: Option<PlaybackOriginSignal>,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Local UI envelope. The inner load follows the ordinary player routing
+/// and access checks; its origin never changes a remote player's wire format.
+#[derive(Debug, Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
+pub struct LoadWithOriginRequest {
+    pub load: LoadResolvedItemsRequest,
+    pub origin: PlaybackOriginSignal,
     #[serde(default)]
     pub call_id: Option<u64>,
 }

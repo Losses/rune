@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use database::{
-    actions::mixes::ensure_builtin_semantic_stations,
+    actions::{history::CosmosNearbyIndex, mixes::ensure_builtin_semantic_stations},
     connection::{MainDbConnection, RecommendationDbConnection, StorageMode, check_storage_mode},
     credentials::{CredentialRef, CredentialStore},
     error::ExpectedError,
@@ -109,9 +109,14 @@ impl LibraryResources {
     }
 }
 
+// A reopened library gets a new snapshot even when its ID has not changed.
+// The cache owns neither a database connection nor a lease on the library.
+type CosmosSnapshot = Arc<Mutex<Option<Arc<CosmosNearbyIndex>>>>;
+
 struct Entry {
     resources: Arc<LibraryResources>,
     download_rules: Arc<Mutex<DownloadRuleState>>,
+    cosmos: CosmosSnapshot,
     ui_users: usize,
     last_released: Arc<StdMutex<Instant>>,
 }
@@ -139,6 +144,7 @@ pub struct LibraryHandle {
     /// the library counted as in use.
     pooled: Option<Arc<LibraryResources>>,
     pub(crate) download_rules: Arc<Mutex<DownloadRuleState>>,
+    pub(crate) cosmos: CosmosSnapshot,
     last_released: Arc<StdMutex<Instant>>,
     library_use: LibraryUse,
     /// Dropped last so `resources` and `pooled` release their strong counts before waking the
@@ -167,6 +173,7 @@ impl LibraryHandle {
                     .unwrap_or_else(|| self.resources.clone()),
             ),
             download_rules: self.download_rules.clone(),
+            cosmos: self.cosmos.clone(),
             last_released: self.last_released.clone(),
             library_use: self.library_use,
             pool: self.pool.clone(),
@@ -398,6 +405,7 @@ impl LibraryPool {
             resources: entry.resources.clone(),
             pooled: None,
             download_rules: entry.download_rules.clone(),
+            cosmos: entry.cosmos.clone(),
             last_released: entry.last_released.clone(),
             library_use,
             pool: PoolHandle(self.clone()),
@@ -753,6 +761,7 @@ impl LibraryPool {
                 descriptor,
             }),
             download_rules: Arc::default(),
+            cosmos: Arc::default(),
             ui_users: 0,
             last_released: Arc::new(StdMutex::new(Instant::now())),
         };
@@ -817,6 +826,7 @@ impl LibraryPool {
         let entry = Entry {
             resources: Arc::new(resources),
             download_rules: Arc::default(),
+            cosmos: Arc::default(),
             ui_users: 1,
             last_released: Arc::new(StdMutex::new(Instant::now())),
         };

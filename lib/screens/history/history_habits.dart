@@ -1,31 +1,20 @@
+import 'dart:math' as math;
+
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:provider/provider.dart';
+import 'package:intl/intl.dart' show NumberFormat;
 
 import '../../bindings/bindings.dart';
-import '../../providers/history_scope.dart';
-import '../../utils/api/history/history_api.dart';
 import '../../utils/l10n.dart';
-import '../../utils/router/navigation.dart';
+import 'collection/history_artwork.dart';
+import 'details/history_detail_state.dart';
+import 'details/history_detail_widgets.dart';
+import 'details/history_skip_positions.dart';
+import 'history_entity_flyout.dart';
 import 'history_route_parameters.dart';
+import 'widgets/history_metro.dart';
 import 'widgets/history_raw_widgets.dart';
-import 'widgets/history_scoped_loader.dart';
 
-class _SkipRouteBucketRange {
-  const _SkipRouteBucketRange(this.label, this.startIndex, this.endIndex);
-
-  final String label;
-  final int startIndex;
-  final int endIndex;
-}
-
-const List<_SkipRouteBucketRange> _skipRouteBucketRanges = [
-  _SkipRouteBucketRange('0-15s', 0, 3),
-  _SkipRouteBucketRange('15-30s', 3, 6),
-  _SkipRouteBucketRange('30-60s', 6, 12),
-  _SkipRouteBucketRange('1-2m', 12, 24),
-  _SkipRouteBucketRange('2m+', 24, 36),
-];
-
+/// Completion by source, skip positions and album listening habits.
 class HistoryHabitsPage extends StatefulWidget {
   const HistoryHabitsPage({super.key});
 
@@ -33,189 +22,641 @@ class HistoryHabitsPage extends StatefulWidget {
   State<HistoryHabitsPage> createState() => _HistoryHabitsPageState();
 }
 
-class _HistoryHabitsPageState extends State<HistoryHabitsPage>
-    with HistoryScopedLoaderMixin<HistoryHabitsPage, HistoryHabitsPayload> {
-  @override
-  RequestCapability selectCapability(RequestCapabilities capabilities) =>
-      capabilities.historyDeepPageRequest;
+class _HistoryHabitsPageState
+    extends HistoryDetailState<HistoryHabitsPage, HistoryHabitsPayload> {
+  HistoryPlaySourceContext? _expandedSource;
 
   @override
-  Future<HistoryHabitsPayload> loadHistoryData(
-    HistoryPeriodScope scope,
-  ) async {
-    final response = await fetchHistoryDeepPage(
-      scope,
-      const HistoryDeepPageKindHabits(),
-      todayLocalDate: context.read<HistoryScopeProvider>().todayLocalDate,
-    );
-    final payload = response.payload;
-    if (payload is HistoryDeepPagePayloadHabits) {
-      return payload.value;
-    }
-    throw StateError('Unexpected deep-page payload for Habits');
-  }
+  String get reportTitle => S.of(context).historyFinishing;
 
-  int _sumSkipRouteRange(List<int> skipRoute, int start, int end) {
-    if (start >= skipRoute.length) return 0;
-    final clampedEnd = end < skipRoute.length ? end : skipRoute.length;
-    int total = 0;
-    for (int i = start; i < clampedEnd; i++) {
-      total += skipRoute[i];
-    }
-    return total;
-  }
+  @override
+  HistoryDeepPageKind get kind => const HistoryDeepPageKindHabits();
 
-  Widget _buildFinishingPane(BuildContext context) {
+  @override
+  HistoryHabitsPayload unwrap(HistoryDeepPagePayload payload) =>
+      (payload as HistoryDeepPagePayloadHabits).value;
+
+  @override
+  bool hasEntries(HistoryHabitsPayload report) => report.total > 0;
+
+  Widget _finishing(BuildContext context, HistoryHabitsPayload report) {
     final s = S.of(context);
-    final typography = FluentTheme.of(context).typography;
-    final payload = data;
-
-    return HistoryStageSection(
-      title: 'Finishing',
-      child: HistoryRawPane(
-        children: [
-          if (!isRequestAvailable)
-            const HistoryRawStateBanner(isUnavailable: true)
-          else if (isLoading)
-            const HistoryRawStateBanner(isLoading: true)
-          else if (loadError != null)
-            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
-          else if (payload == null)
-            const HistoryRawStateBanner(isEmpty: true)
-          else ...[
-            HistoryRawMetricRow(
-              label: 'Completion rate',
-              value: formatPercent(payload.completionRate),
+    final sources = report.sourceWords.where((word) => word.plays > 0).toList()
+      ..sort((a, b) => b.plays.compareTo(a.plays));
+    final best = sources.isEmpty
+        ? null
+        : sources.reduce(
+            (a, b) => a.completionRate >= b.completionRate ? a : b,
+          );
+    final layout = HistoryStageLayoutScope.of(context);
+    double weight(HistorySourceWordStat word) =>
+        math.sqrt(math.max(.5, word.plays * 100 / report.total));
+    final weights = sources.fold<double>(0, (sum, x) => sum + weight(x));
+    final size =
+        ((layout.chartHeight - 30).clamp(160, 470) - 34) /
+        (1.06 * math.max(1, weights));
+    final priorTotal =
+        report.previousPlayedThrough +
+        report.previousPartial +
+        report.previousSkipped;
+    final delta = priorTotal == 0
+        ? 0
+        : (report.completionRate -
+                  100 * report.previousPlayedThrough / priorTotal)
+              .round();
+    return DetailPane(
+      title: reportTitle,
+      width: 460,
+      summary: HistoryFigure(
+        value: detailPercent(report.completionRate),
+        label: s.historyCompletionRate,
+        size: layout.heroSize,
+      ),
+      children: [
+        if (priorTotal > 0)
+          DetailDelta(
+            s.historyPointsDelta(detailChange(delta), delta.abs()),
+            negative: delta < 0,
+            reference: previousLabel(
+              context,
+              share: detailPercent(
+                report.previousPlayedThrough * 100 / priorTotal,
+              ),
             ),
-            HistoryRawMetricRow(
-              label: 'Skip rate',
-              value: formatPercent(payload.skipRate),
+          ),
+        if (best != null) ...[
+          DetailClaim(
+            s.historyBestSource(
+              historySourceName(context, best.context),
+              detailPercent(best.completionRate),
             ),
-            if (payload.sourceWords.isEmpty)
-              const HistoryRawStateBanner(
-                isEmpty: true,
-                emptyMessage: 'No playback source breakdown recorded',
-              )
-            else ...[
-              const SizedBox(height: 4),
-              Text('By source', style: typography.bodyStrong),
-              for (final source in payload.sourceWords)
-                HistoryRawMetricRow(
-                  label: formatPlaySourceContext(source.context),
-                  value: formatPercent(source.completionRate),
-                  detail: s.historyCompletedRatio(
-                    source.completedPlays,
-                    source.plays,
+          ),
+          DetailLabel(s.historySources),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (index, source) in sources.indexed)
+                HistoryEntrance(
+                  key: ValueKey(source.context),
+                  index: index,
+                  child: _SourceWord(
+                    source: source,
+                    total: report.total,
+                    leading: source == best,
+                    size: (weight(source) * size).clamp(16, 120),
+                    expanded: _expandedSource == source.context,
+                    onPressed: () => setState(() {
+                      _expandedSource = _expandedSource == source.context
+                          ? null
+                          : source.context;
+                    }),
                   ),
                 ),
             ],
-          ],
+          ),
         ],
-      ),
+      ],
     );
   }
 
-  Widget _buildSkipsPane(BuildContext context) {
-    final typography = FluentTheme.of(context).typography;
-    final payload = data;
-
-    return HistoryStageSection(
-      title: 'Skips',
-      child: HistoryRawPane(
-        children: [
-          if (!isRequestAvailable)
-            const HistoryRawStateBanner(isUnavailable: true)
-          else if (isLoading)
-            const HistoryRawStateBanner(isLoading: true)
-          else if (loadError != null)
-            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
-          else if (payload == null)
-            const HistoryRawStateBanner(isEmpty: true)
-          else ...[
-            HistoryRawMetricRow(
-              label: 'Played through',
-              value: '${payload.playedThrough}',
-            ),
-            HistoryRawMetricRow(
-              label: 'Partial',
-              value: '${payload.partial}',
-            ),
-            HistoryRawMetricRow(
-              label: 'Skipped',
-              value: '${payload.skipped}',
-            ),
-            HistoryRawMetricRow(
-              label: 'Median skip time',
-              value: formatDurationMs(payload.medianSkipMs),
-            ),
-            HistoryRawMetricRow(
-              label: 'Skip stretch',
-              value: formatDurationMs(payload.skipStretchMs),
-            ),
-            const SizedBox(height: 4),
-            Text('Skip buckets', style: typography.bodyStrong),
-            for (final range in _skipRouteBucketRanges)
-              HistoryRawMetricRow(
-                label: range.label,
-                value:
-                    '${_sumSkipRouteRange(payload.skipRoute, range.startIndex, range.endIndex)}',
-              ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildCoverToCoverPane(BuildContext context, bool isHorizontal) {
+  Widget _skips(BuildContext context, HistoryHabitsPayload report) {
     final s = S.of(context);
-    final payload = data;
-
-    return HistoryStageSection(
-      title: 'Cover to cover',
-      child: HistoryRawPane(
-        width: isHorizontal ? 380.0 : null,
-        children: [
-          if (!isRequestAvailable)
-            const HistoryRawStateBanner(isUnavailable: true)
-          else if (isLoading)
-            const HistoryRawStateBanner(isLoading: true)
-          else if (loadError != null)
-            HistoryRawStateBanner(error: loadError, onRetry: retryHistoryLoad)
-          else if (payload == null || payload.coverToCoverAlbums.isEmpty)
-            const HistoryRawStateBanner(
-              isEmpty: true,
-              emptyMessage: 'No cover-to-cover albums recorded for this period',
-            )
-          else
-            for (final album in payload.coverToCoverAlbums)
-              HistoryRawInteractiveRow(
-                title: album.title,
-                subtitle:
-                    '${album.artist} · ${s.historyCompletedRatio(album.completedPlays, album.plays)}',
-                trailing: formatPercent(album.completionRate),
-                onTap: () => $push(
-                  historyEntityRoute,
-                  arguments: HistoryEntityParameter(
-                    kind: HistoryEntityKindSignal.album,
-                    key: album.albumKey,
-                    displayName: album.title,
-                    contextNote: album.artist,
-                  ),
-                ),
-              ),
-        ],
+    final outcomes = [
+      (
+        s.historyPlayedThrough,
+        report.playedThrough,
+        report.previousPlayedThrough,
       ),
+      (s.historyPartial, report.partial, report.previousPartial),
+      (s.historySkipped, report.skipped, report.previousSkipped),
+    ];
+    return DetailPane(
+      title: s.historySkips,
+      width: 580,
+      children: [
+        DetailGrid(
+          minWidth: 148,
+          spacing: 28,
+          maxColumns: 2,
+          children: [
+            HistoryFigure(
+              value: '${report.skipped}',
+              label: s.historySkips,
+              size: 42,
+            ),
+            HistoryFigure(
+              value: detailPercent(report.skipRate),
+              label: s.historyOfTotalPlays,
+              size: 42,
+            ),
+          ],
+        ),
+        if (report.skipped > 0) ...[
+          HistorySkipCallouts(
+            skipRoute: report.skipRoute,
+            skipped: report.skipped,
+          ),
+          DetailLabel(s.historySkipPositions),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: SizedBox(
+              width: 540,
+              child: HistorySkipPositions(
+                skipBand: report.skipBand,
+                skipped: report.skipped,
+              ),
+            ),
+          ),
+        ] else
+          Text(s.historyNoSkips),
+        DetailLabel(s.historyOutcomes),
+        DetailGrid(
+          spacing: 6,
+          children: [
+            for (final (name, plays, previous) in outcomes)
+              _Outcome(
+                name: name,
+                count: plays,
+                percent: (100 * plays / report.total).round(),
+                previous: report.previous(context, previous),
+                lead: name == s.historyPlayedThrough,
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _albums(BuildContext context, HistoryHabitsPayload report) {
+    final s = S.of(context);
+    final albums = report.coverToCoverAlbums;
+    return DetailPane(
+      title: s.historyCoverToCover,
+      children: [
+        if (albums.isEmpty)
+          Text(s.historyNoFullAlbums)
+        else ...[
+          DetailName(albums.first.title),
+          DetailDelta(
+            s.historyEntityFinishedShare(
+              detailPercent(albums.first.completionRate),
+            ),
+          ),
+          const SizedBox(height: 10),
+          DetailPager(
+            itemCount: albums.length,
+            pageSize:
+                ((HistoryStageLayoutScope.of(context).detailHeight - 300) ~/ 50)
+                    .clamp(4, 6),
+            builder: (context, i) =>
+                _FinishAlbum(album: albums[i], lead: i == 0),
+          ),
+        ],
+      ],
     );
   }
 
   @override
+  List<Widget> sections(BuildContext context, HistoryHabitsPayload report) => [
+    _finishing(context, report),
+    _skips(context, report),
+    _albums(context, report),
+  ];
+}
+
+extension on HistoryHabitsPayload {
+  int get total => playedThrough + partial + skipped;
+
+  String? previous(BuildContext context, int count) {
+    final previous = previousPlayedThrough + previousPartial + previousSkipped;
+    if (previous <= 0) return null;
+    return '${S.of(context).historyPreviousPeriod} · ${detailPercent(count * 100 / previous)}';
+  }
+}
+
+/// The word's size represents starts. The filled part represents completions.
+/// All values are repeated in text on demand and in the accessible name.
+class _SourceWord extends StatelessWidget {
+  const _SourceWord({
+    required this.source,
+    required this.total,
+    required this.leading,
+    required this.size,
+    required this.expanded,
+    required this.onPressed,
+  });
+
+  final HistorySourceWordStat source;
+  final int total;
+  final bool leading;
+
+  final bool expanded;
+  final VoidCallback onPressed;
+  final double size;
+
+  @override
   Widget build(BuildContext context) {
-    return HistoryStageScrollView(
-      builder: (context, isHorizontal) => [
-        _buildFinishingPane(context),
-        _buildSkipsPane(context),
-        _buildCoverToCoverPane(context, isHorizontal),
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    final share = source.plays / total;
+    final title = historySourceName(context, source.context);
+    final label = [
+      title,
+      s.historyPlaysCount(source.plays),
+      '${s.historyOfPlays} · ${formatPercent(share * 100)}',
+      '${s.historyCompletionRate} · ${formatPercent(source.completionRate)}',
+      s.historyCompletedRatio(source.completedPlays, source.plays),
+    ].join(', ');
+    final text = title.toLowerCase();
+    final reduced =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context);
+    final stats = expanded
+        ? _SourceStats(
+            source: source,
+            share: share,
+            leading: leading,
+            reduced: reduced,
+          )
+        : null;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        HistoryAction(
+          label: label,
+          tooltip: label,
+          expanded: expanded,
+          showHoverDecoration: false,
+          pressure: false,
+          onPressed: onPressed,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final style = m.type(
+                math.min(
+                  size,
+                  constraints.maxWidth / (.56 * math.max(1, text.length)),
+                ),
+                height: 1.06,
+                weight: FontWeight.w600,
+                tracking: -.03,
+              );
+              return Align(
+                alignment: AlignmentDirectional.centerStart,
+                heightFactor: 1,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Stack(
+                    children: [
+                      Text(text, style: style.copyWith(color: m.faint)),
+                      ClipRect(
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          widthFactor: (source.completionRate / 100).clamp(
+                            0,
+                            1,
+                          ),
+                          child: Text(
+                            text,
+                            style: style.copyWith(
+                              color: leading ? m.accent : m.ink,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        // The source button already announces all the values as one control.
+        ExcludeSemantics(
+          child: reduced
+              ? stats ?? const SizedBox.shrink()
+              : AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 160),
+                  switchInCurve: HistoryMetro.ease,
+                  switchOutCurve: HistoryMetro.ease.flipped,
+                  transitionBuilder: _reveal,
+                  child: stats,
+                ),
+        ),
       ],
+    );
+  }
+
+  static Widget _reveal(Widget child, Animation<double> progress) =>
+      SizeTransition(
+        sizeFactor: progress,
+        alignment: AlignmentDirectional.topStart,
+        child: child,
+      );
+}
+
+class _SourceStats extends StatelessWidget {
+  const _SourceStats({
+    required this.source,
+    required this.share,
+    required this.leading,
+    required this.reduced,
+  });
+
+  final HistorySourceWordStat source;
+  final double share;
+  final bool leading;
+  final bool reduced;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    final count = NumberFormat.decimalPattern(
+      verifiedHistoryDateLocale(context),
+    ).format(source.plays);
+    final values = [
+      (count, s.historyPlayUnit(source.plays)),
+      ('${(share * 100).round()}', s.historyEntityShare),
+      ('${source.completionRate.round()}', s.historyPlayedThrough),
+    ];
+    return Container(
+      key: const ValueKey('history-source-statistics'),
+      width: double.infinity,
+      constraints: const BoxConstraints(minHeight: 60),
+      margin: const EdgeInsets.only(top: 10, bottom: 16),
+      child: Wrap(
+        spacing: 32,
+        runSpacing: 14,
+        children: [
+          for (final (index, (number, label)) in values.indexed)
+            _enter(
+              index,
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Text.rich(
+                      TextSpan(
+                        text: number,
+                        children: [
+                          if (index != 0)
+                            TextSpan(
+                              text: '%',
+                              style: m.type(
+                                18,
+                                height: 1,
+                                color: m.muted,
+                                weight: FontWeight.w300,
+                              ),
+                            ),
+                        ],
+                      ),
+                      style: m.type(
+                        30,
+                        height: 1,
+                        tracking: -.02,
+                        weight: FontWeight.w300,
+                        tabular: true,
+                        color: leading && index == 2 ? m.accent : m.ink,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    label.toLowerCase(),
+                    style: m.type(12, color: m.muted, height: 16 / 12),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _enter(int index, Widget child) {
+    if (reduced) return child;
+    final delay = index * 40;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 260.0 + delay),
+      duration: Duration(milliseconds: 260 + delay),
+      builder: (context, time, child) {
+        final elapsed = time - delay;
+        double progress(int duration) =>
+            HistoryMetro.ease.transform((elapsed / duration).clamp(0, 1));
+        return Transform.translate(
+          offset: Offset(24 * (1 - progress(260)), 0),
+          child: Opacity(opacity: progress(160), child: child),
+        );
+      },
+      child: child,
+    );
+  }
+}
+
+class _Outcome extends StatelessWidget {
+  const _Outcome({
+    required this.name,
+    required this.count,
+    required this.percent,
+    required this.previous,
+    required this.lead,
+  });
+
+  final String name;
+  final int count;
+  final int percent;
+  final String? previous;
+  final bool lead;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final ink = lead ? (historyOnColor(m.accentFill)) : m.ink;
+    final caption = lead ? ink : m.muted;
+    final description = [
+      name,
+      S.of(context).historyPlaysCount(count),
+      '$percent%',
+      ?previous,
+    ].join(', ');
+    return Semantics(
+      label: description,
+      excludeSemantics: true,
+      child: Tooltip(
+        message: description,
+        child: Container(
+          color: lead ? m.accentFill : m.tile,
+          padding: const EdgeInsets.fromLTRB(8, 8, 8, 7),
+          constraints: const BoxConstraints(minHeight: 84),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 4,
+            children: [
+              Text(
+                name.toLowerCase(),
+                style: m.type(12, color: ink, height: 16 / 12),
+              ),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text.rich(
+                  TextSpan(
+                    text: '$percent',
+                    children: [
+                      TextSpan(
+                        text: '%',
+                        style: m.type(
+                          14,
+                          color: ink,
+                          weight: FontWeight.w300,
+                          height: 1,
+                        ),
+                      ),
+                    ],
+                  ),
+                  style: m.type(
+                    30,
+                    weight: FontWeight.w200,
+                    height: 1,
+                    tabular: true,
+                    color: ink,
+                  ),
+                ),
+              ),
+              if (previous != null)
+                Text(
+                  previous!,
+                  style: m.type(11, color: caption, height: 1.25),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FinishAlbum extends StatelessWidget {
+  const _FinishAlbum({required this.album, required this.lead});
+  final HistoryCoverToCoverAlbum album;
+  final bool lead;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final s = S.of(context);
+    final rate = detailPercent(album.completionRate);
+    final description = [
+      album.title,
+      album.artist,
+      s.historyCompletedRatio(album.completedPlays, album.plays),
+      rate,
+    ].join(' · ');
+    return HistoryAction(
+      label: description,
+      tooltip: description,
+      onPressed: () => showHistoryEntity(
+        HistoryEntityParameter(
+          kind: HistoryEntityKindSignal.album,
+          key: album.albumKey,
+          displayName: album.title,
+          contextNote: album.artist,
+        ),
+      ),
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final compact =
+              bounds.maxWidth < MediaQuery.textScalerOf(context).scale(255);
+          final caption = m.type(11, color: m.muted);
+          final info = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            spacing: 4,
+            children: [
+              Text(
+                album.title,
+                style: m.type(14),
+                maxLines: compact ? 2 : 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              Text(
+                '${album.artist}, ${s.historyPlaysCount(album.plays)}',
+                style: caption,
+                maxLines: compact ? 2 : 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              Container(
+                height: 3,
+                color: m.hairline,
+                child: FractionallySizedBox(
+                  alignment: AlignmentDirectional.centerStart,
+                  widthFactor: (album.completionRate / 100).clamp(0, 1),
+                  child: ColoredBox(color: lead ? m.accent : m.bar),
+                ),
+              ),
+            ],
+          );
+          final value = Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: compact
+                ? CrossAxisAlignment.start
+                : CrossAxisAlignment.end,
+            children: [
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  rate,
+                  style: m.type(
+                    23,
+                    height: 1,
+                    weight: FontWeight.w300,
+                    color: lead ? m.accent : m.secondary,
+                    tabular: true,
+                  ),
+                ),
+              ),
+              Text(
+                s.historyEntityFinished.toUpperCase(),
+                style: m.type(10, color: m.muted, tracking: .06),
+              ),
+            ],
+          );
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: compact
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 8,
+                    children: [info, value],
+                  )
+                : Row(
+                    spacing: 10,
+                    children: [
+                      HistoryArtwork(
+                        title: album.title,
+                        artist: album.artist,
+                        entityKey: album.albumKey,
+                        kind: HistoryEntityKindSignal.album,
+                        size: 38,
+                      ),
+                      Expanded(child: info),
+                      SizedBox(
+                        width: MediaQuery.textScalerOf(context).scale(64),
+                        child: value,
+                      ),
+                    ],
+                  ),
+          );
+        },
+      ),
     );
   }
 }

@@ -124,13 +124,15 @@ Future<HistoryEntityFlyoutResponse> fetchHistoryEntityFlyout(
 );
 
 /// Fetches the packed Cosmos starfield coordinates and play-count overlays for
-/// [scope] and the requested projection/lens parameters.
+/// [scope] and the requested projection/lens parameters. With [previewOnly]
+/// the local semantic lens returns sampled positions with full map counts.
 Future<CosmosInitResponse> fetchCosmosInit({
   required HistoryPeriodScope scope,
   required String pipelineSha256,
   required int projectionVersion,
   required int taxonomyVersion,
   required int lensId,
+  bool previewOnly = false,
   String? todayLocalDate,
   Duration timeout = _defaultHistoryTimeout,
 }) {
@@ -146,6 +148,7 @@ Future<CosmosInitResponse> fetchCosmosInit({
       projectionVersion: projectionVersion,
       taxonomyVersion: taxonomyVersion,
       lensId: lensId,
+      previewOnly: previewOnly,
       todayLocalDate: todayLocalDate,
       callId: callId,
     ).sendSignalToRust(),

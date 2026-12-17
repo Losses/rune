@@ -10,8 +10,10 @@ import '../l10n/app_localizations.dart';
 import '../main.dart' as app_main;
 import '../providers/full_screen.dart';
 import '../providers/history_scope.dart';
+import '../providers/linux_custom_window_controls.dart';
 import '../providers/responsive_providers.dart';
 import '../providers/router_path.dart';
+import '../screens/history/collection/history_picker.dart';
 import '../screens/history/history_route_parameters.dart';
 import '../screens/history/widgets/cosmos_sidebar.dart';
 import '../screens/history/widgets/history_raw_widgets.dart';
@@ -36,11 +38,15 @@ import '../utils/router/modal_route_wrapper.dart';
 import '../utils/router/navigation.dart';
 import '../utils/router/navigation_history.dart';
 import '../utils/router/router_transition_parameter.dart';
+import '../widgets/ax_reveal/widgets/reveal_effect_context.dart';
+import '../widgets/navigation_bar/flip_animation_manager.dart';
 import '../widgets/navigation_bar/navigation_back_button.dart';
+import '../widgets/navigation_bar/navigation_bar.dart';
 import '../widgets/no_shortcuts.dart';
 import '../widgets/playback_controller/constants/controller_items.dart';
 import '../widgets/playback_controller/cover_wall_button.dart';
 import '../widgets/playback_controller/lyric_button.dart';
+import '../widgets/router/rune_stack.dart';
 import '../widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
 import '../widgets/router/utils/transition_calculatior.dart';
 import '../widgets/section/section_container.dart';
@@ -69,6 +75,25 @@ RouteSettings _page(String name, [Object? parameters]) => RouteSettings(
 );
 
 void main() {
+  test(
+    'History chrome includes the map and timeline without a period picker',
+    () {
+      for (final path in [historyCosmosRoute, historyTimelineRoute]) {
+        expect(isHistoryRoute(path), isTrue);
+        expect(isHistoryPeriodScopedRoute(path), isFalse);
+      }
+      for (final path in [
+        historyRoute,
+        historyEntityRoute,
+        historyActivityRoute,
+      ]) {
+        expect(isHistoryRoute(path), isTrue);
+        expect(isHistoryPeriodScopedRoute(path), isTrue);
+      }
+      expect(isHistoryRoute(null), isFalse);
+      expect(isHistoryRoute('/history-backup'), isFalse);
+    },
+  );
   setUpAll(() {
     app_main.cafeMode = false;
   });
@@ -77,6 +102,122 @@ void main() {
     $history.reset('/library');
     $router.update('/library', null);
   });
+
+  testWidgets(
+    'the header and page share exactly one operable period button across layouts',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      $history.reset(historyRoute);
+      $router.update(historyRoute, null);
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider(
+              create: (_) => ScreenSizeProvider.withWriter(
+                null,
+                (_) async {},
+                persistenceEnabled: false,
+              ),
+            ),
+            ChangeNotifierProvider(
+              create: (context) => ResponsiveProvider(
+                context.read<ScreenSizeProvider>(),
+                () async => null,
+              ),
+            ),
+            ChangeNotifierProvider<HistoryScopeProvider>(
+              create: (_) => _NoIpcHistoryScopeProvider(),
+            ),
+            ChangeNotifierProvider<RouterPathProvider>.value(value: $router),
+            ChangeNotifierProvider<FullScreenProvider>(
+              create: (_) => _FakeFullScreenProvider(),
+            ),
+            ChangeNotifierProvider(
+              create: (_) => LinuxCustomWindowControlsProvider(),
+            ),
+          ],
+          child: FluentApp(
+            navigatorKey:
+                runeWithNavigationBarAndPlaybackControllorNavigatorKey,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            locale: const Locale('en'),
+            builder: (_, child) =>
+                RevealEffectContext(child: FlipAnimationManager(child: child!)),
+            home: RuneStack(
+              children: [
+                DeviceTypeBuilder(
+                  deviceType: const [
+                    DeviceType.band,
+                    DeviceType.dock,
+                    DeviceType.tv,
+                  ],
+                  builder: (context, type) =>
+                      type == DeviceType.band || type == DeviceType.dock
+                      ? const Positioned(
+                          top: -12,
+                          left: -12,
+                          child: NavigationBackButton(),
+                        )
+                      : const NavigationBar(path: historyRoute),
+                ),
+                const HistoryStageScrollView(children: [SizedBox(height: 200)]),
+              ],
+            ),
+          ),
+        ),
+      );
+      for (final size in const [
+        Size(1280, 720),
+        Size(481, 800),
+        Size(480, 800),
+        Size(390, 844),
+        Size(341, 640),
+        Size(340, 620),
+        Size(320, 128),
+        Size(120, 540),
+        Size(460, 230),
+        Size(570, 241),
+        Size(360, 320),
+      ]) {
+        tester.view.physicalSize = size;
+        await tester.pumpAndSettle();
+        if (size.width == 1280) {
+          for (final name in ['Overview', 'Cosmos', 'Timeline']) {
+            final link = tester.getSemantics(find.text(name.toLowerCase()));
+            expect(
+              link,
+              isSemantics(
+                label: name,
+                isButton: true,
+                isSelected: name == 'Overview',
+                hasTapAction: true,
+              ),
+            );
+            expect(link.rect.shortestSide, greaterThanOrEqualTo(48));
+          }
+        }
+        final button = find.text('2026');
+        expect(button, findsOneWidget, reason: '$size');
+        if (size.width >= 341 && size.height >= 640) {
+          expect(
+            find.descendant(of: find.byType(NavigationBar), matching: button),
+            size.width <= 480 ? findsNothing : findsOneWidget,
+            reason: '$size',
+          );
+        }
+        await tester.tapAt(tester.getCenter(button));
+        await tester.pumpAndSettle();
+        expect(find.byType(HistoryPicker), findsOneWidget, reason: '$size');
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.byType(HistoryPicker), findsNothing);
+        expect(tester.takeException(), isNull, reason: '$size');
+      }
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 
   group('Finding #1: Stacked /history/entity Tier 1 ParentLink', () {
     test('returns pop for stacked /history/entity -> /history/entity', () {
@@ -484,15 +625,18 @@ void main() {
   );
 
   group('Batch D: History raw formatting helpers', () {
-    test('normalizes negative zero, sub-second durations, and RFC3339 time', () {
-      expect(formatPercent(-0.0), '0.0%');
-      expect(formatDeltaPct(-0.04), '0.0%');
-      expect(formatDurationMs(500), '<1s');
-      expect(
-        formatLocalTime('2026-12-15T12:30:00Z'),
-        matches(RegExp(r'^\d{2}:\d{2}$')),
-      );
-    });
+    test(
+      'normalizes negative zero, sub-second durations, and RFC3339 time',
+      () {
+        expect(formatPercent(-0.0), '0.0%');
+        expect(formatDeltaPct(-0.04), '0.0%');
+        expect(formatDurationMs(500), '<1s');
+        expect(
+          formatLocalTime('2026-12-15T12:30:00Z'),
+          matches(RegExp(r'^\d{2}:\d{2}$')),
+        );
+      },
+    );
   });
 
   group('Batch F: TransitionCalculatior.compareRoute for History routes', () {
@@ -564,7 +708,10 @@ void main() {
           ),
         );
 
-        final modal = ModalRouteEntry(name: 'history_period_dialog', pop: () {});
+        final modal = ModalRouteEntry(
+          name: 'history_period_dialog',
+          pop: () {},
+        );
         $history.pushModal(modal);
         expect($history.isCurrentModal, isTrue);
 
@@ -595,7 +742,10 @@ void main() {
           ),
         );
 
-        final modal = ModalRouteEntry(name: 'history_period_dialog', pop: () {});
+        final modal = ModalRouteEntry(
+          name: 'history_period_dialog',
+          pop: () {},
+        );
         final menu = ContextMenuRouteEntry(name: 'nested_menu', pop: () {});
         $history.pushModal(modal);
         $history.pushContextMenu(menu);
@@ -762,188 +912,207 @@ void main() {
     }
   });
 
-  group('Full-scope audit: Timeline UTC ISO-week and Calendar scope alignment', () {
-    test('handles spring-forward DST week without off-by-one drift', () {
-      expect(isDateInIsoWeekUtc('2026-03-02', '2026-03-02'), isTrue);
-      expect(isDateInIsoWeekUtc('2026-03-08', '2026-03-02'), isTrue);
-      expect(isDateInIsoWeekUtc('2026-03-09', '2026-03-02'), isFalse);
-      expect(isDateInIsoWeekUtc('2026-03-01', '2026-03-02'), isFalse);
-    });
+  group(
+    'Full-scope audit: Timeline UTC ISO-week and Calendar scope alignment',
+    () {
+      test('handles spring-forward DST week without off-by-one drift', () {
+        expect(isDateInIsoWeekUtc('2026-03-02', '2026-03-02'), isTrue);
+        expect(isDateInIsoWeekUtc('2026-03-08', '2026-03-02'), isTrue);
+        expect(isDateInIsoWeekUtc('2026-03-09', '2026-03-02'), isFalse);
+        expect(isDateInIsoWeekUtc('2026-03-01', '2026-03-02'), isFalse);
+      });
 
-    test('detects out-of-range RollingDays and Custom scopes while keeping All', () {
-      expect(
-        shouldSwitchCalendarScopeForDate(
-          const HistoryPeriodScopeAll(),
-          '2022-05-01',
-          todayLocalDate: '2026-12-15',
-        ),
-        isFalse,
+      test(
+        'detects out-of-range RollingDays and Custom scopes while keeping All',
+        () {
+          expect(
+            shouldSwitchCalendarScopeForDate(
+              const HistoryPeriodScopeAll(),
+              '2022-05-01',
+              todayLocalDate: '2026-12-15',
+            ),
+            isFalse,
+          );
+          expect(
+            shouldSwitchCalendarScopeForDate(
+              const HistoryPeriodScopeRollingDays(days: 7),
+              '2026-12-09',
+              todayLocalDate: '2026-12-15',
+            ),
+            isFalse,
+          );
+          expect(
+            shouldSwitchCalendarScopeForDate(
+              const HistoryPeriodScopeRollingDays(days: 7),
+              '2026-12-08',
+              todayLocalDate: '2026-12-15',
+            ),
+            isTrue,
+          );
+          expect(
+            shouldSwitchCalendarScopeForDate(
+              const HistoryPeriodScopeCustom(
+                startDate: '2026-01-01',
+                endDate: '2026-03-31',
+              ),
+              '2026-03-08',
+              todayLocalDate: '2026-12-15',
+            ),
+            isFalse,
+          );
+          expect(
+            shouldSwitchCalendarScopeForDate(
+              const HistoryPeriodScopeCustom(
+                startDate: '2026-01-01',
+                endDate: '2026-03-31',
+              ),
+              '2026-04-01',
+              todayLocalDate: '2026-12-15',
+            ),
+            isTrue,
+          );
+        },
       );
-      expect(
-        shouldSwitchCalendarScopeForDate(
-          const HistoryPeriodScopeRollingDays(days: 7),
-          '2026-12-09',
-          todayLocalDate: '2026-12-15',
-        ),
-        isFalse,
-      );
-      expect(
-        shouldSwitchCalendarScopeForDate(
-          const HistoryPeriodScopeRollingDays(days: 7),
-          '2026-12-08',
-          todayLocalDate: '2026-12-15',
-        ),
-        isTrue,
-      );
-      expect(
-        shouldSwitchCalendarScopeForDate(
-          const HistoryPeriodScopeCustom(
-            startDate: '2026-01-01',
-            endDate: '2026-03-31',
-          ),
-          '2026-03-08',
-          todayLocalDate: '2026-12-15',
-        ),
-        isFalse,
-      );
-      expect(
-        shouldSwitchCalendarScopeForDate(
-          const HistoryPeriodScopeCustom(
-            startDate: '2026-01-01',
-            endDate: '2026-03-31',
-          ),
-          '2026-04-01',
-          todayLocalDate: '2026-12-15',
-        ),
-        isTrue,
-      );
-    });
-  });
+    },
+  );
 
   group('Global shortcut uniqueness and ControllerAction modal guard', () {
-    test('buildShortcuts has strictly unique SingleActivator keys with zero overwrites', () {
-      final seen = <SingleActivator, String>{};
-      final collisions = <String>[];
+    test(
+      'buildShortcuts has strictly unique SingleActivator keys with zero overwrites',
+      () {
+        final seen = <SingleActivator, String>{};
+        final collisions = <String>[];
 
-      void record(SingleActivator activator, String owner) {
-        final existing = seen[activator];
-        if (existing != null) {
-          collisions.add('$activator claimed by both "$existing" and "$owner"');
-        } else {
-          seen[activator] = owner;
+        void record(SingleActivator activator, String owner) {
+          final existing = seen[activator];
+          if (existing != null) {
+            collisions.add(
+              '$activator claimed by both "$existing" and "$owner"',
+            );
+          } else {
+            seen[activator] = owner;
+          }
         }
-      }
 
-      record(const SingleActivator(LogicalKeyboardKey.goBack), 'base:goBack');
-      record(const SingleActivator(LogicalKeyboardKey.escape), 'base:escape');
-      record(
-        const SingleActivator(LogicalKeyboardKey.backspace),
-        'base:backspace',
-      );
-      record(
-        const SingleActivator(LogicalKeyboardKey.keyO, control: true),
-        'base:open',
-      );
+        record(const SingleActivator(LogicalKeyboardKey.goBack), 'base:goBack');
+        record(const SingleActivator(LogicalKeyboardKey.escape), 'base:escape');
+        record(
+          const SingleActivator(LogicalKeyboardKey.backspace),
+          'base:backspace',
+        );
+        record(
+          const SingleActivator(LogicalKeyboardKey.keyO, control: true),
+          'base:open',
+        );
 
-      void collectNavigation(List<NavigationItem> items) {
-        for (final item in items) {
-          if (item.shortcuts != null) {
-            for (final activator in item.shortcuts!) {
-              record(activator, 'navigation:${item.path}');
+        void collectNavigation(List<NavigationItem> items) {
+          for (final item in items) {
+            if (item.shortcuts != null) {
+              for (final activator in item.shortcuts!) {
+                record(activator, 'navigation:${item.path}');
+              }
+            }
+            if (item.children != null) {
+              collectNavigation(item.children!);
             }
           }
-          if (item.children != null) {
-            collectNavigation(item.children!);
+        }
+
+        collectNavigation(navigationItems);
+
+        for (final entry in controllerItems) {
+          if (entry.shortcuts != null) {
+            for (final activator in entry.shortcuts!) {
+              record(activator, 'controller:${entry.id}');
+            }
           }
         }
-      }
 
-      collectNavigation(navigationItems);
+        expect(
+          collisions,
+          isEmpty,
+          reason: 'Duplicate shortcuts found: ${collisions.join(', ')}',
+        );
 
-      for (final entry in controllerItems) {
-        if (entry.shortcuts != null) {
-          for (final activator in entry.shortcuts!) {
-            record(activator, 'controller:${entry.id}');
-          }
+        final table = buildShortcuts();
+        expect(table.length, seen.length);
+
+        const altL = SingleActivator(LogicalKeyboardKey.keyL, alt: true);
+        const ctrlL = SingleActivator(LogicalKeyboardKey.keyL, control: true);
+        expect(table[altL], isA<NavigationIntent>());
+        expect((table[altL] as NavigationIntent).path, '/library');
+        expect(table[ctrlL], isA<ControllerIntent>());
+        expect((table[ctrlL] as ControllerIntent).entry.id, 'lyric');
+      },
+    );
+
+    test(
+      'ControllerAction blocks modal/nav shortcuts while a modal is active',
+      () {
+        $history.reset('/library');
+        addTearDown(() => $history.reset('/library'));
+
+        var modalShortcutCalls = 0;
+        var transportShortcutCalls = 0;
+
+        ControllerEntry makeEntry(String id, VoidCallback onCall) =>
+            ControllerEntry(
+              id: id,
+              capability: (_, _) => const RequestCapabilityAvailable(),
+              icon: (_) => FluentIcons.play,
+              titleBuilder: (_) => id,
+              subtitleBuilder: (_) => id,
+              shortcuts: const [],
+              onShortcut: (_) => onCall(),
+              tooltipBuilder: (_) => id,
+              controllerButtonBuilder: (_, _) => const SizedBox.shrink(),
+              flyoutEntryBuilder: (_, _) async =>
+                  MenuFlyoutItem(text: Text(id), onPressed: null),
+            );
+
+        final action = ControllerAction(_NoContext());
+        final blockedEntries = [
+          for (final id in [
+            'playlist',
+            'play_on',
+            'cover_wall',
+            'lyric',
+            'visualizer_lab',
+          ])
+            makeEntry(id, () => modalShortcutCalls++),
+        ];
+        final transportEntry = makeEntry(
+          'toggle',
+          () => transportShortcutCalls++,
+        );
+
+        // Without a modal, both modal-opening and transport shortcuts work.
+        for (final entry in blockedEntries) {
+          final intent = ControllerIntent(entry);
+          expect(action.isEnabled(intent), isTrue, reason: entry.id);
         }
-      }
+        expect(action.isEnabled(ControllerIntent(transportEntry)), isTrue);
 
-      expect(
-        collisions,
-        isEmpty,
-        reason: 'Duplicate shortcuts found: ${collisions.join(', ')}',
-      );
+        // Push a modal and a context menu above it.
+        $history.pushModal(ModalRouteEntry(name: 'queue', pop: () {}));
+        $history.pushContextMenu(
+          ContextMenuRouteEntry(name: 'menu', pop: () {}),
+        );
 
-      final table = buildShortcuts();
-      expect(table.length, seen.length);
+        for (final entry in blockedEntries) {
+          final intent = ControllerIntent(entry);
+          expect(action.isEnabled(intent), isFalse, reason: entry.id);
+          action.invoke(intent);
+        }
+        expect(modalShortcutCalls, 0);
 
-      const altL = SingleActivator(LogicalKeyboardKey.keyL, alt: true);
-      const ctrlL = SingleActivator(LogicalKeyboardKey.keyL, control: true);
-      expect(table[altL], isA<NavigationIntent>());
-      expect((table[altL] as NavigationIntent).path, '/library');
-      expect(table[ctrlL], isA<ControllerIntent>());
-      expect((table[ctrlL] as ControllerIntent).entry.id, 'lyric');
-    });
-
-    test('ControllerAction blocks modal/nav shortcuts while a modal is active', () {
-      $history.reset('/library');
-      addTearDown(() => $history.reset('/library'));
-
-      var modalShortcutCalls = 0;
-      var transportShortcutCalls = 0;
-
-      ControllerEntry makeEntry(String id, VoidCallback onCall) =>
-          ControllerEntry(
-            id: id,
-            capability: (_, _) => const RequestCapabilityAvailable(),
-            icon: (_) => FluentIcons.play,
-            titleBuilder: (_) => id,
-            subtitleBuilder: (_) => id,
-            shortcuts: const [],
-            onShortcut: (_) => onCall(),
-            tooltipBuilder: (_) => id,
-            controllerButtonBuilder: (_, _) => const SizedBox.shrink(),
-            flyoutEntryBuilder: (_, _) async =>
-                MenuFlyoutItem(text: Text(id), onPressed: null),
-          );
-
-      final action = ControllerAction(_NoContext());
-      final blockedEntries = [
-        for (final id in [
-          'playlist',
-          'play_on',
-          'cover_wall',
-          'lyric',
-          'visualizer_lab',
-        ])
-          makeEntry(id, () => modalShortcutCalls++),
-      ];
-      final transportEntry = makeEntry('toggle', () => transportShortcutCalls++);
-
-      // Without a modal, both modal-opening and transport shortcuts work.
-      for (final entry in blockedEntries) {
-        final intent = ControllerIntent(entry);
-        expect(action.isEnabled(intent), isTrue, reason: entry.id);
-      }
-      expect(action.isEnabled(ControllerIntent(transportEntry)), isTrue);
-
-      // Push a modal and a context menu above it.
-      $history.pushModal(ModalRouteEntry(name: 'queue', pop: () {}));
-      $history.pushContextMenu(ContextMenuRouteEntry(name: 'menu', pop: () {}));
-
-      for (final entry in blockedEntries) {
-        final intent = ControllerIntent(entry);
-        expect(action.isEnabled(intent), isFalse, reason: entry.id);
-        action.invoke(intent);
-      }
-      expect(modalShortcutCalls, 0);
-
-      // Transport shortcuts remain available while a modal is active.
-      final transportIntent = ControllerIntent(transportEntry);
-      expect(action.isEnabled(transportIntent), isTrue);
-      action.invoke(transportIntent);
-      expect(transportShortcutCalls, 1);
-    });
+        // Transport shortcuts remain available while a modal is active.
+        final transportIntent = ControllerIntent(transportEntry);
+        expect(action.isEnabled(transportIntent), isTrue);
+        action.invoke(transportIntent);
+        expect(transportShortcutCalls, 1);
+      },
+    );
   });
 
   group('Audit Rounds A & B: NavigationBackButton & ModalRouteWrapper', () {
@@ -969,9 +1138,7 @@ void main() {
         await tester.pumpWidget(
           ChangeNotifierProvider<RouterPathProvider>.value(
             value: $router,
-            child: const FluentApp(
-              home: Center(child: NavigationBackButton()),
-            ),
+            child: const FluentApp(home: Center(child: NavigationBackButton())),
           ),
         );
         await tester.pump();
@@ -1149,8 +1316,14 @@ void main() {
             ),
           );
 
-          expect(find.byType(VerticalSectionContainer), findsOneWidget);
-          expect(find.byType(HorizontalSectionContainer), findsNothing);
+          final rotation = tester.widget<RotatedBox>(
+            find.ancestor(
+              of: find.text('DEFAULT'),
+              matching: find.byType(RotatedBox),
+            ),
+          );
+          expect(rotation.quarterTurns, 1);
+          expect(tester.getTopLeft(find.text('Body')).dx, 40);
 
           await tester.pumpWidget(
             const FluentApp(
@@ -1167,8 +1340,9 @@ void main() {
             ),
           );
 
-          expect(find.byType(HorizontalSectionContainer), findsOneWidget);
-          expect(find.byType(VerticalSectionContainer), findsNothing);
+          expect(find.text('Horizontal Desktop'), findsOneWidget);
+          expect(find.byType(RotatedBox), findsNothing);
+          expect(tester.getTopLeft(find.text('Body')).dy, 34);
         },
       );
     },

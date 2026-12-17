@@ -60,7 +60,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    handlers::playback::playing_item_requests,
+    handlers::{history::notify_history_changed, playback::playing_item_requests},
     messages::{
         AttachedControllerInfo, ControllersUpdated, CrashResponse, PlaybackStatus, PlayingItemRef,
         PlaylistItem, PlaylistUnavailableReason, PlaylistUpdate, RealtimeFFT, RequestErrorKind,
@@ -2778,7 +2778,9 @@ async fn handle_track_ended_event(
         .started_at
         .map(DateTime::<Utc>::from)
         .unwrap_or_else(|| ended_at - chrono::Duration::milliseconds(listened_ms.max(0)));
-    let local_tz_offset_min = Local::now().offset().local_minus_utc() / 60;
+    // A session can cross a daylight saving transition. History buckets
+    // the play by its start, so the offset must describe the same instant.
+    let local_tz_offset_min = started_at.with_timezone(&Local).offset().local_minus_utc() / 60;
 
     let origin = ended
         .origin
@@ -2810,8 +2812,10 @@ async fn handle_track_ended_event(
         policy,
     };
 
-    if let Err(error) = record_playback_event(&library.main_db, &store, input).await {
-        log::warn!("Could not record playback history event: {error:#}");
+    match record_playback_event(&library.main_db, &store, input).await {
+        Ok(Some(_)) => notify_history_changed(node, &library),
+        Ok(None) => {}
+        Err(error) => log::warn!("Could not record playback history event: {error:#}"),
     }
 }
 

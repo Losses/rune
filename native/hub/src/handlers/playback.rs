@@ -33,7 +33,7 @@ use crate::macros::RequestSlots;
 use crate::node::{HandoffPause, HandoffPlaybackEvent, HandoffPlaybackReport, HandoffRun};
 use crate::request_error::{ExpectedRequestError, player_command_error};
 use crate::request_owner::{Implementation, refuse_libraries_kept_here};
-use crate::rpc::{NamedLibraries, TargetRequest};
+use crate::rpc::{NamedLibraries, TargetRequest, dispatch_gui_request};
 use crate::server::libraries::{cast_library_state, cast_library_states, parse_library_ids};
 use crate::service::{ServiceBinding, item_slots};
 use crate::{
@@ -1120,6 +1120,32 @@ impl Signal for TakeBackHandoffBlockRequest {
             playing: result.playing,
             revision,
         }))
+    }
+}
+
+impl ParamsExtractor for LoadWithOriginRequest {
+    type Params = GlobalParams;
+
+    fn extract_params(&self, params: &GlobalParams) -> Self::Params {
+        params.clone()
+    }
+}
+
+impl Signal for LoadWithOriginRequest {
+    type Params = GlobalParams;
+    type Response = LoadResolvedItemsResponse;
+
+    async fn handle(
+        &self,
+        params: Self::Params,
+        _session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        // Go through session dispatch so a player switch still cancels a
+        // pending local load, and the active renderer keeps its own grants.
+        let mut load = request.load.clone();
+        load.origin = Some(request.origin.clone());
+        dispatch_gui_request(&params, &load).await
     }
 }
 

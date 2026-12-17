@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:intl/intl.dart' hide TextDirection;
@@ -9,6 +8,9 @@ import 'package:provider/provider.dart';
 import '../../bindings/bindings.dart';
 import '../../providers/history_scope.dart';
 import '../../providers/request_capabilities.dart';
+import '../../screens/history/collection/history_picker.dart';
+import '../../screens/history/details/history_detail_widgets.dart';
+import '../../screens/history/widgets/history_interaction.dart';
 import '../history/history_formatters.dart';
 import '../l10n.dart';
 import '../router/history.dart';
@@ -31,6 +33,7 @@ Future<HistoryPeriodScope?> showHistoryPeriodDialog(
     name: 'history_period_dialog',
     dismissWithEsc: true,
     barrierDismissible: true,
+    staysUsableWhenShrunk: false,
   );
 }
 
@@ -47,7 +50,7 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
   late int _selectedYear;
   int? _lastLibraryGeneration;
   bool _isJumpListAvailable = false;
-  bool _hasInitialized = false;
+  int? _lastHistoryRevision;
 
   @override
   void initState() {
@@ -75,9 +78,11 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
 
     final shouldLoad =
         jumpListAvailable &&
-        (!_hasInitialized || libraryChanged || becameAvailable);
+        (_lastHistoryRevision != scopeProvider.historyRevision ||
+            libraryChanged ||
+            becameAvailable);
 
-    _hasInitialized = true;
+    _lastHistoryRevision = scopeProvider.historyRevision;
     _lastLibraryGeneration = generation;
     _isJumpListAvailable = jumpListAvailable;
 
@@ -100,251 +105,225 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
     widget.close(scope);
   }
 
-  Widget _buildScopeButton({
-    required String label,
-    required bool isSelected,
-    required VoidCallback? onPressed,
-    bool singleLine = false,
-  }) {
-    final child = singleLine
-        ? Text(label, maxLines: 1, overflow: TextOverflow.ellipsis)
-        : Text(label);
-    final Widget button = isSelected
-        ? FilledButton(onPressed: onPressed, child: child)
-        : Button(onPressed: onPressed, child: child);
-    return Semantics(selected: isSelected, child: button);
-  }
-
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
     final theme = FluentTheme.of(context);
-    final typography = theme.typography;
-    final scopeProvider = context.watch<HistoryScopeProvider>();
-    final currentScope = scopeProvider.scope;
-    final jumpList = scopeProvider.jumpList;
-    final localeTag = verifiedHistoryDateLocale(context);
-
-    final List<HistoryJumpListYear> years =
-        jumpList != null && jumpList.years.isNotEmpty
-        ? ([...jumpList.years]..sort((a, b) => b.year.compareTo(a.year)))
-        : [
-            HistoryJumpListYear(
-              year: DateTime.now().year,
-              months: const [],
-              plays: 0,
-              listenedMs: 0,
-            ),
-          ];
-
-    final int selectedYearIndex = years.indexWhere(
-      (entry) => entry.year == _selectedYear,
+    final provider = context.watch<HistoryScopeProvider>();
+    final scope = provider.scope;
+    final list = provider.jumpList;
+    final locale = verifiedHistoryDateLocale(context);
+    final today =
+        parseCalendarDateUtc(provider.todayLocalDate) ?? DateTime.now();
+    final week = HistoryPeriodScopeWeek(
+      isoWeekStart: formatIsoWeekStart(today),
     );
-    final int effectiveYearIndex = selectedYearIndex >= 0
-        ? selectedYearIndex
-        : 0;
-    final HistoryJumpListYear activeYearEntry = years[effectiveYearIndex];
-    final int displayYear = activeYearEntry.year;
-    final Set<int> availableMonths = activeYearEntry.months.toSet();
-
-    final bool isWeekSelected = currentScope is HistoryPeriodScopeWeek;
-    final bool isAllSelected = currentScope is HistoryPeriodScopeAll;
-    final String allTimeLabel = jumpList != null && jumpList.totalPlays > 0
-        ? '${s.historyAllTime} (${jumpList.totalPlays})'
-        : s.historyAllTime;
-
-    return ContentDialog(
-      constraints: const BoxConstraints(maxWidth: 400),
-      title: Text(s.historyPeriodScope),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
+    final years = [...?list?.years]..sort((a, b) => b.year.compareTo(a.year));
+    if (years.isEmpty) {
+      years.add(
+        HistoryJumpListYear(
+          year: today.year,
+          months: const [],
+          plays: 0,
+          listenedMs: 0,
+        ),
+      );
+    }
+    final index = years.indexWhere((e) => e.year == _selectedYear);
+    final active = index < 0 ? 0 : index;
+    final year = years[active];
+    final abbreviated = DateFormat.MMM(locale);
+    final full = DateFormat.yMMMM(locale);
+    final spans = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _Heading(s.historyPeriodSpan),
+        DetailGrid(
+          maxColumns: 2,
+          spacing: 8,
+          minWidth: 100,
           children: [
-            Row(
-              children: [
-                Flexible(
-                  child: Text(
-                    s.historyPeriodSpan,
-                    style: typography.bodyStrong,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+            for (final entry in years)
+              HistoryJumpTile(
+                title: '${entry.year}',
+                selected: scope == HistoryPeriodScopeYear(year: entry.year),
+                plays: list == null ? null : entry.plays,
+                onPressed: () => _selectScope(
+                  provider,
+                  HistoryPeriodScopeYear(year: entry.year),
                 ),
-                if (_isJumpListAvailable &&
-                    scopeProvider.isJumpListLoading &&
-                    jumpList == null) ...[
-                  const SizedBox(width: 8),
-                  const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: ProgressRing(strokeWidth: 2),
-                  ),
-                ],
-              ],
-            ),
-            if (_isJumpListAvailable &&
-                scopeProvider.jumpListError != null &&
-                jumpList == null) ...[
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      s.historyLoadFailed,
-                      style: typography.caption,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Button(
-                    onPressed: () {
-                      unawaited(
-                        scopeProvider.ensureJumpListLoaded(force: true),
-                      );
-                    },
-                    child: Text(s.retry),
-                  ),
-                ],
               ),
-            ],
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 4,
-              runSpacing: 4,
-              children: [
-                for (final yearEntry in years)
-                  _buildScopeButton(
-                    label: yearEntry.plays > 0
-                        ? '${yearEntry.year} (${yearEntry.plays})'
-                        : '${yearEntry.year}',
-                    isSelected:
-                        currentScope ==
-                        HistoryPeriodScopeYear(year: yearEntry.year),
-                    onPressed: () => _selectScope(
-                      scopeProvider,
-                      HistoryPeriodScopeYear(year: yearEntry.year),
-                    ),
-                  ),
-                _buildScopeButton(
-                  label: s.historyThisWeek,
-                  isSelected: isWeekSelected,
-                  onPressed: () => _selectScope(
-                    scopeProvider,
-                    HistoryPeriodScopeWeek(
-                      isoWeekStart: formatIsoWeekStart(DateTime.now()),
-                    ),
-                  ),
-                ),
-                _buildScopeButton(
-                  label: allTimeLabel,
-                  isSelected: isAllSelected,
-                  onPressed: () => _selectScope(
-                    scopeProvider,
-                    const HistoryPeriodScopeAll(),
-                  ),
-                ),
-              ],
+            HistoryJumpTile(
+              title: s.historyThisWeek,
+              selected: scope == week,
+              plays: list?.thisWeekPlays,
+              onPressed: () => _selectScope(provider, week),
             ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    s.historyMonthsInYear(displayYear),
-                    style: typography.bodyStrong,
-                  ),
-                ),
-                if (years.length > 1) ...[
-                  Tooltip(
-                    message: s.previousYear,
-                    child: IconButton(
-                      icon: Transform.flip(
-                        flipX:
-                            Directionality.of(context) == TextDirection.rtl &&
-                            !Symbols.chevron_left.matchTextDirection,
-                        child: const Icon(Symbols.chevron_left, size: 16),
-                      ),
-                      onPressed: effectiveYearIndex < years.length - 1
-                          ? () => setState(() {
-                              _selectedYear =
-                                  years[effectiveYearIndex + 1].year;
-                            })
-                          : null,
-                    ),
-                  ),
-                  Tooltip(
-                    message: s.nextYear,
-                    child: IconButton(
-                      icon: Transform.flip(
-                        flipX:
-                            Directionality.of(context) == TextDirection.rtl &&
-                            !Symbols.chevron_right.matchTextDirection,
-                        child: const Icon(Symbols.chevron_right, size: 16),
-                      ),
-                      onPressed: effectiveYearIndex > 0
-                          ? () => setState(() {
-                              _selectedYear =
-                                  years[effectiveYearIndex - 1].year;
-                            })
-                          : null,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-            const SizedBox(height: 8),
-            LayoutBuilder(
-              builder: (context, constraints) {
-                const int columns = 4;
-                const double spacing = 4;
-                final double itemWidth = math.max(
-                  0.0,
-                  (constraints.maxWidth - spacing * (columns - 1)) / columns,
-                );
-
-                return Wrap(
-                  spacing: spacing,
-                  runSpacing: spacing,
-                  children: [
-                    for (int month = 1; month <= 12; month++)
-                      SizedBox(
-                        width: itemWidth,
-                        child: _buildScopeButton(
-                          label: DateFormat.MMM(
-                            localeTag,
-                          ).format(DateTime(displayYear, month)),
-                          isSelected:
-                              currentScope ==
-                              HistoryPeriodScopeMonth(
-                                year: displayYear,
-                                month: month,
-                              ),
-                          singleLine: true,
-                          onPressed: availableMonths.contains(month)
-                              ? () => _selectScope(
-                                  scopeProvider,
-                                  HistoryPeriodScopeMonth(
-                                    year: displayYear,
-                                    month: month,
-                                  ),
-                                )
-                              : null,
-                        ),
-                      ),
-                  ],
-                );
-              },
+            HistoryJumpTile(
+              title: s.historyAllTime,
+              selected: scope is HistoryPeriodScopeAll,
+              plays: list?.totalPlays,
+              onPressed: () =>
+                  _selectScope(provider, const HistoryPeriodScopeAll()),
             ),
           ],
         ),
-      ),
-      actions: [
-        Button(
-          onPressed: () => widget.close(null),
-          child: Text(s.cancel),
+      ],
+    );
+    Widget arrow(int offset, String label, IconData icon) {
+      final target = active + offset;
+      final child = SizedBox.square(
+        dimension: 50,
+        child: Center(child: Icon(icon, size: 20)),
+      );
+      if (target < 0 || target >= years.length) {
+        return ExcludeSemantics(child: Opacity(opacity: .35, child: child));
+      }
+      return HistoryAction(
+        label: label,
+        tooltip: label,
+        onPressed: () => setState(() => _selectedYear = years[target].year),
+        child: child,
+      );
+    }
+
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final months = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
+          children: [
+            Semantics(
+              liveRegion: true,
+              child: _Heading(s.historyMonthsInYear(year.year)),
+            ),
+            if (years.length > 1)
+              Wrap(
+                children: [
+                  arrow(
+                    1,
+                    s.previousYear,
+                    rtl ? Symbols.chevron_right : Symbols.chevron_left,
+                  ),
+                  arrow(
+                    -1,
+                    s.nextYear,
+                    rtl ? Symbols.chevron_left : Symbols.chevron_right,
+                  ),
+                ],
+              ),
+          ],
+        ),
+        DetailGrid(
+          key: ValueKey(year.year),
+          maxColumns: 4,
+          spacing: 8,
+          minWidth: 86,
+          children: [
+            for (int month = 1; month <= 12; month++)
+              HistoryJumpTile(
+                title: abbreviated.format(DateTime.utc(year.year, month)),
+                fullLabel: full.format(DateTime.utc(year.year, month)),
+                selected:
+                    scope ==
+                    HistoryPeriodScopeMonth(year: year.year, month: month),
+                plays:
+                    year.monthPlays?.elementAtOrNull(month - 1) ??
+                    (year.months.contains(month) ? null : 0),
+                onPressed: year.months.contains(month)
+                    ? () => _selectScope(
+                        provider,
+                        HistoryPeriodScopeMonth(year: year.year, month: month),
+                      )
+                    : null,
+              ),
+          ],
         ),
       ],
     );
+
+    return HistoryPicker(
+      title: s.historyPeriodScope,
+      onClose: () => widget.close(null),
+      maxWidth: 808,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_isJumpListAvailable &&
+              provider.isJumpListLoading &&
+              list == null)
+            Semantics(liveRegion: true, child: Text(s.historyLoading))
+          else if (_isJumpListAvailable && provider.jumpListError != null)
+            Wrap(
+              spacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Semantics(liveRegion: true, child: Text(s.historyLoadFailed)),
+                Button(
+                  onPressed: () =>
+                      unawaited(provider.ensureJumpListLoaded(force: true)),
+                  child: Text(s.retry),
+                ),
+              ],
+            )
+          else if (!_isJumpListAvailable)
+            Text(s.historyFeatureUnavailable, style: theme.typography.caption),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+              if (constraints.maxWidth < 660 * scale) {
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    spans,
+                    const SizedBox(height: 16),
+                    if (list != null) months,
+                  ],
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(flex: 1, child: spans),
+                  if (list != null) ...[
+                    const SizedBox(width: 36),
+                    Expanded(flex: 2, child: months),
+                  ],
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
   }
+}
+
+class _Heading extends StatelessWidget {
+  const _Heading(this.label);
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => ConstrainedBox(
+    constraints: const BoxConstraints(minHeight: 44),
+    child: Align(
+      widthFactor: 1,
+      alignment: AlignmentDirectional.centerStart,
+      child: Semantics(
+        header: true,
+        child: Text(
+          label,
+          style: FluentTheme.of(
+            context,
+          ).typography.subtitle?.copyWith(fontWeight: FontWeight.w300),
+        ),
+      ),
+    ),
+  );
 }

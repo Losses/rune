@@ -1,0 +1,281 @@
+//! Resolve visible History artwork in batches. UUIDs from the history ledger
+//! are portable identities, never file paths or numeric library handles.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Result;
+use database::{
+    actions::cover_art::bake_cover_art_by_cover_art_ids,
+    entities::{audio_artists, media_cover_art, media_files, track_album_sources},
+};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
+    sea_query::{Expr, Func},
+};
+
+use crate::{
+    Session, Signal,
+    library_pool::LibraryHandle,
+    messages::{
+        HistoryArtworkItem, HistoryArtworkRequest, HistoryArtworkResponse,
+        HistoryEntityKindSignal as Kind,
+    },
+    request_error::ExpectedRequestError,
+    utils::{GlobalParams, ParamsExtractor, process_cover_art_map, require_library},
+};
+
+const MAX_BATCH: usize = 128;
+
+#[derive(Default)]
+struct Lookup {
+    tracks: HashMap<String, (i32, Option<i32>)>,
+    artists: HashMap<String, i32>,
+    albums: HashMap<String, i32>,
+    covers: HashMap<String, i32>,
+}
+
+impl Lookup {
+    fn cover_ids(&self) -> Vec<i32> {
+        self.tracks
+            .values()
+            .filter_map(|(_, id)| *id)
+            .chain(self.artists.values().copied())
+            .chain(self.albums.values().copied())
+            .chain(self.covers.values().copied())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn response(
+        self,
+        request: &HistoryArtworkRequest,
+        paths: HashMap<i32, String>,
+    ) -> HistoryArtworkResponse {
+        let items = request
+            .entities
+            .iter()
+            .map(|entity| {
+                let (file_id, cover) = match entity.kind {
+                    Kind::Track => self
+                        .tracks
+                        .get(&entity.key)
+                        .map_or((None, None), |(id, cover)| (Some(*id), *cover)),
+                    Kind::Album => (None, self.albums.get(&entity.key).copied()),
+                    Kind::Artist => (None, self.artists.get(&entity.key).copied()),
+                };
+                HistoryArtworkItem {
+                    entity: entity.clone(),
+                    file_id,
+                    path: cover.and_then(|id| paths.get(&id).cloned()),
+                }
+            })
+            .collect();
+        HistoryArtworkResponse {
+            items,
+            cover_paths: self
+                .covers
+                .into_iter()
+                .filter_map(|(key, id)| paths.get(&id).map(|path| (key, path.clone())))
+                .collect(),
+            call_id: None,
+        }
+    }
+}
+
+/// At most one indexed query per type. Group before reading results to avoid
+/// materializing every track by an artist, or any artwork BLOBs, here.
+async fn lookup(db: &DatabaseConnection, request: &HistoryArtworkRequest) -> Result<Lookup> {
+    use media_cover_art::Column as Art;
+    use media_files::Column as File;
+    let keys = |kind: Kind| {
+        request
+            .entities
+            .iter()
+            .filter(|entity| entity.kind == kind)
+            .map(|entity| entity.key.as_str())
+            .collect::<HashSet<_>>()
+    };
+    let mut result = Lookup::default();
+    let tracks = keys(Kind::Track);
+    if !tracks.is_empty() {
+        let query = media_files::Entity::find()
+            .select_only()
+            .columns([File::SourceUuid, File::Id])
+            .filter(File::SourceUuid.is_in(tracks));
+        if request.bake_covers {
+            result.tracks = query
+                .left_join(media_cover_art::Entity)
+                .column(Art::Id)
+                .into_tuple::<(String, i32, Option<i32>)>()
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|(key, id, art)| (key, (id, art)))
+                .collect();
+        } else {
+            result.tracks = query
+                .into_tuple::<(String, i32)>()
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|(key, id)| (key, (id, None)))
+                .collect();
+        }
+    }
+    if !request.bake_covers {
+        return Ok(result);
+    }
+    let representative = || {
+        media_files::Entity::find()
+            .select_only()
+            .inner_join(media_cover_art::Entity)
+            .filter(Art::LocalAvailable.eq(true))
+            .expr_as(
+                Func::min(Expr::col((media_cover_art::Entity, Art::Id))),
+                "cover_id",
+            )
+    };
+    let artists = keys(Kind::Artist);
+    if !artists.is_empty() {
+        let key = audio_artists::Column::ArtistUuid;
+        result.artists = representative()
+            .inner_join(audio_artists::Entity)
+            .column(key)
+            .filter(key.is_in(artists))
+            .group_by(key)
+            .into_tuple::<(i32, String)>()
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|(id, key)| (key, id))
+            .collect();
+    }
+    let albums = keys(Kind::Album);
+    if !albums.is_empty() {
+        let key = track_album_sources::Column::AlbumUuid;
+        result.albums = representative()
+            .inner_join(track_album_sources::Entity)
+            .column(key)
+            .filter(key.is_in(albums))
+            .group_by(key)
+            .into_tuple::<(i32, String)>()
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|(id, key)| (key, id))
+            .collect();
+    }
+    if !request.cover_art_uuids.is_empty() {
+        result.covers = media_cover_art::Entity::find()
+            .select_only()
+            .columns([Art::SourceUuid, Art::Id])
+            .filter(Art::SourceUuid.is_in(request.cover_art_uuids.iter().map(String::as_str)))
+            .filter(Art::LocalAvailable.eq(true))
+            .into_tuple::<(String, i32)>()
+            .all(db)
+            .await?
+            .into_iter()
+            .collect();
+    }
+    Ok(result)
+}
+
+impl ParamsExtractor for HistoryArtworkRequest {
+    type Params = Option<LibraryHandle>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        all_params.library.clone()
+    }
+}
+
+impl Signal for HistoryArtworkRequest {
+    type Params = Option<LibraryHandle>;
+    type Response = HistoryArtworkResponse;
+
+    async fn handle(
+        &self,
+        library: Self::Params,
+        session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        let library = require_library(library)?;
+        if request.entities.len() + request.cover_art_uuids.len() > MAX_BATCH
+            || request
+                .entities
+                .iter()
+                .any(|entity| entity.key.len() > 1024)
+            || request.cover_art_uuids.iter().any(|key| key.len() > 128)
+        {
+            return Err(
+                ExpectedRequestError::invalid_input("Invalid History artwork batch").into(),
+            );
+        }
+        let found = lookup(&library.main_db, request).await?;
+        let paths =
+            bake_cover_art_by_cover_art_ids(&library.fsio, &library.main_db, found.cover_ids())
+                .await?;
+        let paths = process_cover_art_map(paths, library.library_id, session.as_ref());
+        Ok(Some(found.response(request, paths)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::HistoryEntityRefSignal;
+    use sea_orm::{ConnectionTrait, Database};
+
+    #[tokio::test]
+    async fn batch_resolves_each_identity_and_keeps_missing_items_in_position() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        // Only the columns probed by the resolver. It must not read media
+        // metadata or cover BLOBs, even for artists with multiple tracks.
+        db.execute_unprepared(
+            "CREATE TABLE media_files (id INTEGER, source_uuid TEXT, cover_art_uuid TEXT);
+             CREATE TABLE media_cover_art (id INTEGER, source_uuid TEXT, local_available INTEGER);
+             CREATE TABLE music_metadata_audio_artists (track_uuid TEXT, artist_uuid TEXT);
+             CREATE TABLE music_metadata_track_album_sources (track_uuid TEXT, album_uuid TEXT);
+             INSERT INTO media_files VALUES (10, 'a', NULL), (11, 'b', 'art'), (12, 'c', 'remote');
+             INSERT INTO media_cover_art VALUES (2, 'art', 1), (1, 'remote', 0);
+             INSERT INTO music_metadata_audio_artists VALUES ('a', 'artist'), ('b', 'artist'), ('c', 'artist');
+             INSERT INTO music_metadata_track_album_sources VALUES ('b', 'album');",
+        ).await?;
+        let mut request = HistoryArtworkRequest {
+            entities: [
+                (Kind::Track, "a"),
+                (Kind::Track, "missing"),
+                (Kind::Artist, "artist"),
+                (Kind::Album, "album"),
+                (Kind::Track, "b"),
+            ]
+            .into_iter()
+            .map(|(kind, key)| HistoryEntityRefSignal {
+                kind,
+                key: key.to_owned(),
+            })
+            .collect(),
+            cover_art_uuids: vec!["art".to_owned()],
+            bake_covers: true,
+            call_id: Some(17),
+        };
+        let found = lookup(&db, &request).await?;
+        assert_eq!(found.cover_ids(), vec![2]);
+        let response = found.response(&request, HashMap::from([(2, "/art".to_owned())]));
+        assert_eq!(response.cover_paths["art"], "/art");
+        assert_eq!(response.items.len(), 5);
+        assert_eq!(response.items[0].file_id, Some(10));
+        assert!(response.items[0].path.is_none());
+        assert!(response.items[1].file_id.is_none());
+        for item in &response.items[2..] {
+            assert_eq!(item.path.as_deref(), Some("/art"));
+        }
+        assert!(response.items[3].file_id.is_none());
+        assert_eq!(response.items[4].file_id, Some(11));
+        request.bake_covers = false;
+        let ids = lookup(&db, &request).await?;
+        assert!(ids.cover_ids().is_empty());
+        assert_eq!(ids.tracks["b"], (11, None));
+        Ok(())
+    }
+}

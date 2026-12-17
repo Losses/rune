@@ -9,13 +9,15 @@ import '../../../utils/router/local_state_route_entry.dart';
 import '../../../utils/router/navigation.dart';
 import '../../../utils/router/navigation_history.dart';
 import '../history_route_parameters.dart';
+import 'history_metro.dart';
 import 'history_raw_widgets.dart';
 
+/// The folded strip and Explore page both navigate to these three browsers.
 enum CosmosSidebarMode { nearby, routes, journeys }
 
-/// Controls the 3-level Cosmos sidebar state machine and keeps transient panel
-/// and detail states synchronized with a [NavigationHistory] via
-/// [LocalStateRouteEntry].
+/// Keeps Cosmos' temporary views in Rune's back stack. Folding the panel
+/// preserves the visible map and the last browser, while changing mode drops
+/// the previous browser's detail entry.
 class CosmosSidebarController extends ChangeNotifier {
   CosmosSidebarController({
     CosmosSidebarMode initialMode = CosmosSidebarMode.nearby,
@@ -23,14 +25,20 @@ class CosmosSidebarController extends ChangeNotifier {
     NavigationHistory? history,
   }) : _mode = initialMode,
        _history = history ?? $history {
-    if (openInitially) {
-      openPanel(initialMode);
-    }
+    if (openInitially) openPanel(initialMode);
   }
 
   final NavigationHistory _history;
   CosmosSidebarMode _mode;
+  bool _home = true;
   bool _isPanelOpen = false;
+  bool _editing = false;
+  int _categoryRevision = 0;
+
+  /// A category press starts at its first stop. Folding or restoring the
+  /// browser with the grip leaves the current path and camera alone.
+  int get categoryRevision => _categoryRevision;
+
   String? _selectedItemId;
   LocalStateRouteEntry? _panelEntry;
   LocalStateRouteEntry? _detailEntry;
@@ -38,99 +46,90 @@ class CosmosSidebarController extends ChangeNotifier {
 
   CosmosSidebarMode get mode => _mode;
   bool get isPanelOpen => _isPanelOpen;
+  bool get showingHome => _home;
+  bool get editingTraits => _editing;
   String? get selectedItemId => _selectedItemId;
 
-  /// Current hierarchy level:
-  /// - `0`: Panel closed (rail only)
-  /// - `1`: Panel open (list / mode view)
-  /// - `2`: Detail drill-down open (routes or journeys stops)
-  int get level => !_isPanelOpen ? 0 : (_selectedItemId != null ? 2 : 1);
+  /// Zero for the strip, one for a browser and two for its nested view.
+  int get level => !_isPanelOpen ? 0 : (_detailEntry == null ? 1 : 2);
 
+  /// Opens the supplied category. With no category the grip restores the
+  /// current view, which is Explore until the first category is chosen.
   void openPanel([CosmosSidebarMode? mode]) {
     if (_disposed) return;
-    final targetMode = mode ?? _mode;
-    final modeChanged = _mode != targetMode;
-    _mode = targetMode;
-
-    if (!_isPanelOpen) {
-      _isPanelOpen = true;
-      _selectedItemId = null;
-      _pushPanelEntry();
-      notifyListeners();
+    if (mode != null) {
+      if (_isPanelOpen && !_home && _mode == mode && !_editing) return;
+      _clearDetail();
+      _mode = mode;
+      _home = false;
+    } else if (_isPanelOpen) {
       return;
     }
-
-    if (modeChanged && _selectedItemId != null) {
-      _removeDetailEntry();
-      _selectedItemId = null;
-      notifyListeners();
-    } else if (modeChanged) {
-      notifyListeners();
-    }
-  }
-
-  /// Selects a mode from the persistent left icon rail.
-  ///
-  /// - From Level 0: opens Level 1 in [targetMode] and pushes `cosmos:panel`.
-  /// - Switching modes while Level 2 is open: closes Level 2 first and removes
-  ///   `_detailEntry` from `$history` while keeping `_panelEntry` intact.
-  /// - Clicking the already active mode while open collapses the panel cleanly.
-  void selectMode(CosmosSidebarMode targetMode) {
-    if (_disposed) return;
-
-    if (!_isPanelOpen) {
-      _mode = targetMode;
-      _isPanelOpen = true;
-      _selectedItemId = null;
-      _pushPanelEntry();
-      notifyListeners();
-      return;
-    }
-
-    if (_mode == targetMode) {
-      collapseAll();
-      return;
-    }
-
-    if (_selectedItemId != null) {
-      _removeDetailEntry();
-      _selectedItemId = null;
-    }
-    _mode = targetMode;
+    _isPanelOpen = true;
+    _pushPanelEntry();
+    if (_editing) _pushDetailEntry();
     notifyListeners();
   }
 
-  void togglePanel() {
+  /// Shows the three categories without disturbing the active map path.
+  void showHome() {
+    if (_disposed || _home) return;
+    _clearDetail();
+    _home = true;
+    notifyListeners();
+  }
+
+  /// A category button opens its page even if the map already uses that mode.
+  void selectMode(CosmosSidebarMode mode) {
     if (_disposed) return;
-    if (_isPanelOpen) {
-      collapseAll();
+    _categoryRevision++;
+    if (_isPanelOpen && !_home && _mode == mode && !_editing) {
+      notifyListeners();
     } else {
-      openPanel(_mode);
+      openPanel(mode);
     }
   }
 
-  /// Opens Level 2 detail drill-down for [itemId] (routes or journeys only).
-  void openDetail(String itemId) {
-    if (_disposed) return;
-    if (_mode == CosmosSidebarMode.nearby) return;
-
-    if (!_isPanelOpen) {
-      _isPanelOpen = true;
-      _pushPanelEntry();
+  void togglePanel() {
+    if (_isPanelOpen) {
+      collapseAll();
+    } else {
+      openPanel();
     }
+  }
 
-    if (_selectedItemId == itemId) return;
-
-    final hadDetail = _selectedItemId != null;
-    _selectedItemId = itemId;
-    if (!hadDetail) {
+  /// Makes Escape close the editor before it folds the entire panel.
+  void toggleTraits() {
+    if (_disposed ||
+        !_isPanelOpen ||
+        _home ||
+        _mode != CosmosSidebarMode.nearby) {
+      return;
+    }
+    if (_editing) {
+      _clearDetail();
+    } else {
+      _editing = true;
       _pushDetailEntry();
     }
     notifyListeners();
   }
 
-  /// Steps back one level via the router history, preserving strict LIFO
-  /// ordering: Level 2 -> Level 1 -> Level 0.
+  /// Opens the detail page on compact displays that can show only one list.
+  void openDetail(String itemId) {
+    if (_disposed || _mode == CosmosSidebarMode.nearby) return;
+    if (_isPanelOpen && _selectedItemId == itemId) return;
+    if (!_isPanelOpen) {
+      _isPanelOpen = true;
+      _pushPanelEntry();
+    }
+    _home = false;
+    _selectedItemId = itemId;
+    _pushDetailEntry();
+    notifyListeners();
+  }
+
+  /// Steps back one level, leaving unrelated modal and local states intact.
   void stepBack() {
     if (_disposed || !_isPanelOpen) return;
     final expected = _detailEntry ?? _panelEntry;
@@ -139,137 +138,150 @@ class CosmosSidebarController extends ChangeNotifier {
         $pop();
       } else {
         final (popped, entry) = _history.pop();
-        if (popped && entry is LocalStateRouteEntry) {
-          entry.onPop();
-        }
+        if (popped && entry is LocalStateRouteEntry) entry.onPop();
       }
-      return;
-    }
-    if (_selectedItemId != null) {
-      _removeDetailEntry();
-      _selectedItemId = null;
+    } else if (_detailEntry != null) {
+      _clearDetail();
       notifyListeners();
-      return;
+    } else {
+      collapseAll();
     }
+  }
+
+  void close() => collapseAll();
+
+  /// The grip folds the whole pane in one step, keeping the current category.
+  void collapseAll() {
+    if (_disposed || !_isPanelOpen) return;
+    _clearDetail(keepEditor: true);
     _removePanelEntry();
     _isPanelOpen = false;
     notifyListeners();
   }
 
-  /// Alias for [collapseAll] to close the sidebar completely.
-  void close() => collapseAll();
-
-  /// Collapses the sidebar back to Level 0 and removes both `_detailEntry` and
-  /// `_panelEntry` from [_history].
-  void collapseAll() {
-    _removeDetailEntry();
-    _removePanelEntry();
-
-    if (_isPanelOpen || _selectedItemId != null) {
-      _isPanelOpen = false;
-      _selectedItemId = null;
-      if (!_disposed) {
-        notifyListeners();
-      }
-    }
-  }
-
   void _pushPanelEntry() {
-    if (_panelEntry != null) {
-      if (_history.history.contains(_panelEntry)) return;
-      _panelEntry = null;
-    }
+    if (_panelEntry != null && _history.history.contains(_panelEntry)) return;
     final entry = LocalStateRouteEntry(
       id: 'cosmos:panel',
       ownerRoute: historyCosmosRoute,
-      onPop: _onPanelPoppedFromRouter,
+      onPop: () {
+        _panelEntry = null;
+        if (_disposed) return;
+        _clearDetail();
+        _isPanelOpen = false;
+        notifyListeners();
+      },
     );
     _panelEntry = entry;
     _history.pushLocalState(entry);
   }
 
   void _pushDetailEntry() {
-    if (_detailEntry != null) {
-      if (_history.history.contains(_detailEntry)) return;
-      _detailEntry = null;
-    }
+    if (_detailEntry != null && _history.history.contains(_detailEntry)) return;
     final entry = LocalStateRouteEntry(
       id: 'cosmos:detail',
       ownerRoute: historyCosmosRoute,
-      onPop: _onDetailPoppedFromRouter,
+      onPop: () {
+        _detailEntry = null;
+        if (_disposed) return;
+        _selectedItemId = null;
+        _editing = false;
+        notifyListeners();
+      },
     );
     _detailEntry = entry;
     _history.pushLocalState(entry);
   }
 
-  void _removeDetailEntry() {
+  void _clearDetail({bool keepEditor = false}) {
     final entry = _detailEntry;
-    if (entry != null) {
-      _detailEntry = null;
-      _history.remove(entry);
-    }
+    _detailEntry = null;
+    _selectedItemId = null;
+    if (!keepEditor) _editing = false;
+    if (entry != null) _history.remove(entry);
   }
 
   void _removePanelEntry() {
     final entry = _panelEntry;
-    if (entry != null) {
-      _panelEntry = null;
-      _history.remove(entry);
-    }
-  }
-
-  void _onDetailPoppedFromRouter() {
-    _detailEntry = null;
-    if (_disposed) return;
-    if (_selectedItemId != null) {
-      _selectedItemId = null;
-      notifyListeners();
-    }
-  }
-
-  void _onPanelPoppedFromRouter() {
     _panelEntry = null;
-    _removeDetailEntry();
-    if (_disposed) return;
-    if (_isPanelOpen || _selectedItemId != null) {
-      _isPanelOpen = false;
-      _selectedItemId = null;
-      notifyListeners();
-    }
+    if (entry != null) _history.remove(entry);
   }
 
   @override
   void dispose() {
     _disposed = true;
-    _removeDetailEntry();
+    _clearDetail();
     _removePanelEntry();
     super.dispose();
   }
 }
 
-/// Persistent 72px left icon rail + expandable 3-level sidebar drawer for
-/// Cosmos navigation.
+/// Shared geometry for the pane, the map's optical center and the pivot.
+@immutable
+class CosmosPaneLayout {
+  const CosmosPaneLayout._(this.width, this.grip, this.mobile, this.open);
+
+  /// Leave at least 360 logical pixels for the map on desktop. On a phone the
+  /// opened pane covers the stage, so the underlying sky is centered again.
+  factory CosmosPaneLayout.forSize(
+    double width,
+    double height, {
+    required bool open,
+    required bool twoColumns,
+  }) {
+    final mobile = width <= 760;
+    final compact = width < 272 || height < 160;
+    final grip = compact
+        ? 0.0
+        : mobile
+        ? 24.0
+        : 20.0;
+    final available = math.max(0.0, width - grip);
+    final panel = open
+        ? mobile
+              ? available
+              : (available - 360).clamp(320.0, twoColumns ? 560.0 : 380.0)
+        : compact
+        ? 0.0
+        : mobile
+        ? 56.0
+        : 64.0;
+    return CosmosPaneLayout._(panel, grip, mobile, open);
+  }
+
+  final double width, grip;
+  final bool mobile, open;
+
+  bool get overlay => mobile && open;
+  double get inset => overlay ? 0 : width + grip;
+  double get rail => open ? 0 : inset;
+
+  /// A very small slot cannot expose two independently scrollable lists.
+  static bool drillDown(BuildContext context, double width, double height) =>
+      width < 220 ||
+      height < math.max(235.0, MediaQuery.textScalerOf(context).scale(130));
+}
+
+/// A single acrylic pane attached to the right edge. The icon strip is the
+/// folded state of that same pane, so it disappears when a browser opens.
 class CosmosSidebar extends StatelessWidget {
   const CosmosSidebar({
     super.key,
     required this.controller,
     required this.maxAvailableWidth,
-    this.focusTrackKey,
-    this.focusFileId,
+    this.bodyBuilder,
+    this.backFocus,
+    this.twoColumns = false,
   });
-
-  static const double railWidth = 72.0;
-  static const double gripWidth = 28.0;
-  static const double minPanelWidth = 120.0;
-  static const double level1Width = 360.0;
-  static const double level2Width = 520.0;
 
   final CosmosSidebarController controller;
   final double maxAvailableWidth;
-  final String? focusTrackKey;
-  final int? focusFileId;
+  final WidgetBuilder? bodyBuilder;
+  final FocusNode? backFocus;
+  final bool twoColumns;
 
-  String _modeTitle(BuildContext context, CosmosSidebarMode mode) {
+  /// Localized captions shared by the strip, Explore and the compact flyout.
+  static String modeTitle(BuildContext context, CosmosSidebarMode mode) {
     final s = S.of(context);
     return switch (mode) {
       CosmosSidebarMode.nearby => s.historyNearby,
@@ -278,303 +290,433 @@ class CosmosSidebar extends StatelessWidget {
     };
   }
 
+  /// Match Rune's compact flyout icons.
+  static IconData modeIcon(CosmosSidebarMode mode) => switch (mode) {
+    CosmosSidebarMode.nearby => Symbols.explore,
+    CosmosSidebarMode.routes => Symbols.route,
+    CosmosSidebarMode.journeys => Symbols.timeline,
+  };
+
   @override
-  Widget build(BuildContext context) {
-    final s = S.of(context);
-    final theme = FluentTheme.of(context);
-    final borderColor = theme.resources.dividerStrokeColorDefault;
-    final surfaceColor = theme.micaBackgroundColor;
-    final mediaPadding = MediaQuery.paddingOf(context);
-
-    return AnimatedBuilder(
-      animation: controller,
-      builder: (context, _) {
-        final isPanelOpen = controller.isPanelOpen;
-        final isLevel2 = controller.level == 2;
-        final desiredPanelWidth = isLevel2 ? level2Width : level1Width;
-        final maxPanelBudget = math.max(
-          0.0,
-          maxAvailableWidth -
-              railWidth -
-              gripWidth -
-              mediaPadding.right -
-              8.0,
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: controller,
+    builder: (context, _) => LayoutBuilder(
+      builder: (context, constraints) {
+        final width = math.min(maxAvailableWidth, constraints.maxWidth);
+        final height = constraints.maxHeight;
+        final layout = CosmosPaneLayout.forSize(
+          width,
+          height,
+          open: controller.isPanelOpen,
+          twoColumns: twoColumns,
         );
-        final canShowPanel = isPanelOpen && maxPanelBudget >= minPanelWidth;
-        final effectivePanelWidth = math.min(desiredPanelWidth, maxPanelBudget);
-
-        return Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Container(
-              width: railWidth,
-              padding: EdgeInsets.only(bottom: mediaPadding.bottom),
-              decoration: BoxDecoration(
-                color: surfaceColor,
-                border: Border(
-                  right: BorderSide(color: borderColor, width: 1.0),
-                ),
-              ),
-              child: SingleChildScrollView(
-                primary: false,
-                child: Column(
-                  children: [
-                    const SizedBox(height: 12),
-                    _RailButton(
-                      icon: Symbols.explore,
-                      label: s.historyNearby,
-                      isActive:
-                          isPanelOpen &&
-                          controller.mode == CosmosSidebarMode.nearby,
-                      onPressed: () =>
-                          controller.selectMode(CosmosSidebarMode.nearby),
-                    ),
-                    const SizedBox(height: 8),
-                    _RailButton(
-                      icon: Symbols.route,
-                      label: s.historyRoutes,
-                      isActive:
-                          isPanelOpen &&
-                          controller.mode == CosmosSidebarMode.routes,
-                      onPressed: () =>
-                          controller.selectMode(CosmosSidebarMode.routes),
-                    ),
-                    const SizedBox(height: 8),
-                    _RailButton(
-                      icon: Symbols.timeline,
-                      label: s.historyJourneys,
-                      isActive:
-                          isPanelOpen &&
-                          controller.mode == CosmosSidebarMode.journeys,
-                      onPressed: () =>
-                          controller.selectMode(CosmosSidebarMode.journeys),
-                    ),
-                    const SizedBox(height: 12),
-                  ],
-                ),
-              ),
-            ),
-            if (canShowPanel) ...[
-              Container(
-                width: effectivePanelWidth,
-                decoration: BoxDecoration(
-                  color: surfaceColor,
-                  border: Border(
-                    right: BorderSide(color: borderColor, width: 1.0),
+        final reduced =
+            MediaQuery.disableAnimationsOf(context) ||
+            MediaQuery.accessibleNavigationOf(context);
+        return TweenAnimationBuilder<double>(
+          tween: Tween(begin: 0, end: layout.width),
+          curve: HistoryMetro.ease,
+          duration: reduced ? Duration.zero : const Duration(milliseconds: 300),
+          builder: (context, extent, child) {
+            // Clip a fully laid out page. Relaying out the columns each
+            // animation frame causes text to wrap while the grip is moving.
+            final visible = math.min(width - layout.grip, extent);
+            final hitWidth = layout.grip > 0 ? historyActionExtent : 0.0;
+            final total = math.min(width, visible + hitWidth);
+            if (total <= 0 || height <= 0) return const SizedBox.shrink();
+            return SizedBox(
+              width: total,
+              height: height,
+              child: Stack(
+                children: [
+                  Positioned(
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                    width: visible + layout.grip,
+                    child: const Acrylic(child: SizedBox.expand()),
                   ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _buildPanelHeader(context, isLevel2),
-                    Expanded(
-                      child: _buildPanelBody(
-                        context,
-                        bottomInset: mediaPadding.bottom,
+                  if (layout.grip > 0)
+                    Positioned(
+                      left: 0,
+                      top: 0,
+                      bottom: 0,
+                      width: math.min(total, hitWidth),
+                      child: _Grip(
+                        controller: controller,
+                        width: layout.grip,
+                        offset: math.max(0, total - visible - layout.grip),
                       ),
                     ),
-                  ],
+                  if (layout.width > 0)
+                    Positioned(
+                      right: 0,
+                      top: 0,
+                      bottom: 0,
+                      width: visible,
+                      child: ClipRect(
+                        child: OverflowBox(
+                          alignment: Alignment.centerLeft,
+                          minWidth: layout.width,
+                          maxWidth: layout.width,
+                          child: child,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
+          child: layout.width == 0
+              ? null
+              : FocusTraversalGroup(
+                  policy: WidgetOrderTraversalPolicy(),
+                  child: layout.open
+                      ? _panel(context, layout, height)
+                      : _categories(context, layout, height),
                 ),
-              ),
-              _CollapseGrip(
-                borderColor: borderColor,
-                surfaceColor: surfaceColor,
-                bottomInset: mediaPadding.bottom,
-                tooltip: s.historyCollapseSidebar,
-                onPressed: controller.collapseAll,
-              ),
-            ],
-          ],
         );
       },
-    );
-  }
+    ),
+  );
 
-  Widget _buildPanelHeader(BuildContext context, bool isLevel2) {
-    final s = S.of(context);
-    final theme = FluentTheme.of(context);
-    final modeTitle = _modeTitle(context, controller.mode);
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(
-            color: theme.resources.dividerStrokeColorDefault,
-            width: 1.0,
-          ),
+  Widget _categories(
+    BuildContext context,
+    CosmosPaneLayout layout,
+    double height,
+  ) {
+    final strip = !layout.open;
+    final offset = layout.mobile ? 76.0 : 90.0;
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      label: S.of(context).historyCosmosViews,
+      child: SingleChildScrollView(
+        primary: false,
+        padding: EdgeInsets.only(
+          top: strip
+              ? offset.clamp(
+                  0.0,
+                  math.max(0.0, height - 3 * historyActionExtent),
+                )
+              : 0,
+          bottom: strip ? 0 : 16,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final item in CosmosSidebarMode.values)
+              HistoryEntrance(
+                index: item.index,
+                child: _Category(
+                  item: item,
+                  strip: strip,
+                  active: !controller.showingHome && controller.mode == item,
+                  focusNode: !strip && item == CosmosSidebarMode.nearby
+                      ? backFocus
+                      : null,
+                  onPressed: () => controller.selectMode(item),
+                ),
+              ),
+          ],
         ),
       ),
-      child: Row(
-        children: [
-          Tooltip(
-            message: isLevel2
-                ? s.historyBackToMode(modeTitle)
-                : s.historyClosePanel,
-            child: IconButton(
-              icon: Transform.flip(
-                flipX:
-                    Directionality.of(context) == TextDirection.rtl &&
-                    !Symbols.arrow_back.matchTextDirection,
-                child: const Icon(Symbols.arrow_back, size: 16),
-              ),
-              onPressed: controller.stepBack,
-            ),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              modeTitle,
-              style: theme.typography.bodyStrong,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-        ],
-      ),
     );
   }
 
-  Widget _buildPanelBody(
-    BuildContext context, {
-    required double bottomInset,
-  }) {
+  Widget _panel(BuildContext context, CosmosPaneLayout layout, double height) {
+    final m = HistoryMetro.of(context);
     final s = S.of(context);
-    final typography = FluentTheme.of(context).typography;
-    final secondaryColor = FluentTheme.of(
-      context,
-    ).resources.textFillColorSecondary;
     final mode = controller.mode;
-
-    final unavailableMessage = switch (mode) {
-      CosmosSidebarMode.nearby => s.historyNearbyUnavailable,
-      CosmosSidebarMode.routes => s.historyRoutesUnavailable,
-      CosmosSidebarMode.journeys => s.historyJourneysUnavailable,
-    };
-
-    return SingleChildScrollView(
-      padding: EdgeInsets.fromLTRB(12, 12, 12, 12 + bottomInset),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (mode == CosmosSidebarMode.nearby &&
-              ((focusTrackKey != null && focusTrackKey!.isNotEmpty) ||
-                  focusFileId != null)) ...[
-            Text(
-              'Focused anchor: ${focusTrackKey != null && focusTrackKey!.isNotEmpty ? focusTrackKey! : 'File #$focusFileId'}',
-              style: typography.caption?.copyWith(color: secondaryColor),
+    final home = controller.showingHome;
+    final width = layout.width;
+    final drill =
+        controller.selectedItemId != null &&
+        twoColumns &&
+        CosmosPaneLayout.drillDown(context, width, height);
+    final title = home ? s.explore : modeTitle(context, mode);
+    final compact =
+        height < 260 ||
+        width < 230 ||
+        MediaQuery.textScalerOf(context).scale(26) > 40;
+    final top = compact
+        ? 0.0
+        : layout.mobile
+        ? 20.0
+        : 24.0;
+    final gap = compact ? 0.0 : 20.0;
+    final side = width < 220
+        ? 4.0
+        : layout.mobile
+        ? 16.0
+        : 20.0;
+    final showClose = layout.grip == 0;
+    final heading = math.min(
+      height * .48,
+      compact
+          ? historyActionExtent
+          : math.max(
+              historyActionExtent,
+              MediaQuery.textScalerOf(context).scale(layout.mobile ? 34 : 42) *
+                  1.1,
             ),
-            const SizedBox(height: 8),
-          ],
-          HistoryRawStateBanner(
-            isEmpty: true,
-            emptyMessage: unavailableMessage,
+    );
+    final back = s.historyBackToMode(drill ? title : s.explore);
+    final slots = (home ? 0 : 1) + (showClose ? 1 : 0);
+    final actionWidth = math.min(
+      historyActionExtent,
+      width / math.max(1, slots),
+    );
+    final hasTitle = width - slots * actionWidth > 48;
+    final stackTitle = !hasTitle && height >= 260;
+    final headingText = Semantics(
+      header: true,
+      liveRegion: true,
+      label: title,
+      excludeSemantics: true,
+      child: !hasTitle && !stackTitle
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: EdgeInsetsDirectional.only(
+                start: home || stackTitle ? side : 4,
+                end: side,
+                bottom: stackTitle ? 8 : 0,
+              ),
+              child: HistoryEntrance(
+                key: ValueKey(title),
+                horizontal: true,
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      title.toLowerCase(),
+                      maxLines: 1,
+                      style: m.type(
+                        compact
+                            ? 20
+                            : layout.mobile
+                            ? 34
+                            : 42,
+                        weight: FontWeight.w300,
+                        height: 1.1,
+                        tracking: -.01,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+    );
+    final showContent = !home && bodyBuilder != null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(height: top),
+        SizedBox(
+          height: heading,
+          child: Row(
+            children: [
+              if (!home)
+                Padding(
+                  padding: EdgeInsetsDirectional.only(
+                    start: hasTitle ? math.max(0, side - 12) : 0,
+                  ),
+                  child: HistoryAction(
+                    label: back,
+                    focusNode: backFocus,
+                    tooltip: back,
+                    onPressed: drill
+                        ? controller.stepBack
+                        : controller.showHome,
+                    child: SizedBox(
+                      width: actionWidth,
+                      child: Center(
+                        child: Icon(
+                          Symbols.chevron_left,
+                          size: 24,
+                          color: m.secondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (stackTitle) const Spacer() else Expanded(child: headingText),
+              if (showClose)
+                HistoryAction(
+                  label: s.historyClosePanel,
+                  tooltip: s.historyClosePanel,
+                  onPressed: controller.collapseAll,
+                  child: SizedBox(
+                    width: actionWidth,
+                    child: const Center(child: Icon(Symbols.close, size: 18)),
+                  ),
+                ),
+            ],
           ),
-        ],
-      ),
+        ),
+        if (stackTitle) SizedBox(height: 42, child: headingText),
+        SizedBox(height: gap),
+        Expanded(
+          child: Padding(
+            padding: EdgeInsets.symmetric(horizontal: side),
+            child: HistoryEntrance(
+              horizontal: true,
+              key: ValueKey((home, mode, drill)),
+              child: home
+                  ? _categories(context, layout, height)
+                  : showContent
+                  ? Builder(builder: bodyBuilder!)
+                  : SingleChildScrollView(
+                      primary: false,
+                      child: HistoryRawStateBanner(
+                        isEmpty: true,
+                        emptyMessage: switch (mode) {
+                          CosmosSidebarMode.nearby =>
+                            s.historyNearbyUnavailable,
+                          CosmosSidebarMode.routes =>
+                            s.historyRoutesUnavailable,
+                          CosmosSidebarMode.journeys =>
+                            s.historyJourneysUnavailable,
+                        },
+                      ),
+                    ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
 
-class _RailButton extends StatelessWidget {
-  const _RailButton({
-    required this.icon,
-    required this.label,
-    required this.isActive,
+class _Category extends StatefulWidget {
+  const _Category({
+    required this.item,
+    required this.strip,
+    required this.active,
     required this.onPressed,
+    this.focusNode,
   });
-
-  final IconData icon;
-  final String label;
-  final bool isActive;
+  final CosmosSidebarMode item;
+  final bool strip, active;
   final VoidCallback onPressed;
+  final FocusNode? focusNode;
+
+  @override
+  State<_Category> createState() => _CategoryState();
+}
+
+class _CategoryState extends State<_Category> {
+  bool _hover = false;
 
   @override
   Widget build(BuildContext context) {
-    final theme = FluentTheme.of(context);
-    final activeColor = theme.accentColor;
-
-    return Semantics(
-      button: true,
-      selected: isActive,
+    final m = HistoryMetro.of(context);
+    final label = CosmosSidebar.modeTitle(context, widget.item);
+    final strip = widget.strip;
+    final icon = Icon(
+      CosmosSidebar.modeIcon(widget.item),
+      size: strip ? 20 : 24,
+      color: widget.active || (!strip && _hover)
+          ? m.accent
+          : _hover
+          ? m.ink
+          : strip
+          ? m.muted
+          : m.secondary,
+    );
+    return HistoryAction(
       label: label,
-      onTap: onPressed,
-      excludeSemantics: true,
-      child: Tooltip(
-        message: label,
-        child: SizedBox(
-          width: 60,
-          child: Button(
-            onPressed: onPressed,
-            style: ButtonStyle(
-              padding: WidgetStateProperty.all(
-                const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-              ),
-              backgroundColor: isActive
-                  ? WidgetStateProperty.all(activeColor.withValues(alpha: 0.16))
-                  : null,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
+      tooltip: strip ? label : null,
+      selected: strip ? widget.active : null,
+      focusNode: widget.focusNode,
+      showHoverDecoration: false,
+      onHover: (value) => setState(() => _hover = value),
+      onPressed: widget.onPressed,
+      child: strip
+          ? Center(child: icon)
+          : Row(
               children: [
-                Icon(icon, size: 20, color: isActive ? activeColor : null),
-                const SizedBox(height: 4),
-                Text(
-                  label,
-                  style: theme.typography.caption?.copyWith(
-                    color: isActive ? activeColor : null,
+                icon,
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Text(
+                    label.toLowerCase(),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: m.type(20, weight: FontWeight.w300, height: 1.3),
                   ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
                 ),
               ],
             ),
-          ),
-        ),
-      ),
     );
   }
 }
 
-class _CollapseGrip extends StatelessWidget {
-  const _CollapseGrip({
-    required this.borderColor,
-    required this.surfaceColor,
-    required this.bottomInset,
-    required this.tooltip,
-    required this.onPressed,
+class _Grip extends StatefulWidget {
+  const _Grip({
+    required this.controller,
+    required this.width,
+    required this.offset,
   });
+  final CosmosSidebarController controller;
+  final double width, offset;
+  @override
+  State<_Grip> createState() => _GripState();
+}
 
-  final Color borderColor;
-  final Color surfaceColor;
-  final double bottomInset;
-  final String tooltip;
-  final VoidCallback onPressed;
+class _GripState extends State<_Grip> {
+  bool _hover = false;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: CosmosSidebar.gripWidth,
-      padding: EdgeInsets.only(bottom: bottomInset),
-      decoration: BoxDecoration(
-        color: surfaceColor,
-        border: Border(
-          right: BorderSide(color: borderColor, width: 1.0),
-        ),
-      ),
-      alignment: Alignment.center,
-      child: Tooltip(
-        message: tooltip,
-        child: IconButton(
-          icon: Transform.flip(
-            flipX:
-                Directionality.of(context) == TextDirection.rtl &&
-                !Symbols.chevron_left.matchTextDirection,
-            child: const Icon(Symbols.chevron_left, size: 16),
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    final resources = FluentTheme.of(context).resources;
+    final open = widget.controller.isPanelOpen;
+    final label = open ? s.historyClosePanel : s.historyCosmosViews;
+    return HistoryAction(
+      label: label,
+      tooltip: label,
+      expanded: open,
+      pressure: false,
+      showHoverDecoration: false,
+      onHover: (value) => setState(() => _hover = value),
+      onPressed: widget.controller.togglePanel,
+      child: Stack(
+        children: [
+          Positioned(
+            left: widget.offset,
+            top: 0,
+            bottom: 0,
+            width: widget.width,
+            child: ColoredBox(
+              color: _hover
+                  ? resources.subtleFillColorTertiary
+                  : resources.subtleFillColorSecondary,
+              child: Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: 4,
+                    children: List.generate(
+                      3,
+                      (_) => Container(
+                        width: 4,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: _hover ? m.ink : m.muted,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
-          onPressed: onPressed,
-        ),
+        ],
       ),
     );
   }

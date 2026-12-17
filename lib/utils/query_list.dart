@@ -6,7 +6,16 @@ class QueryList extends ListBase<(String, String)> {
   final List<(String, String)> _inner;
 
   const QueryList([List<(String, String)> elements = const []])
-      : _inner = elements;
+    : _inner = elements,
+      isSavedMix = false;
+
+  /// Preserve the action's source even for a mix with just one album rule.
+  /// This information is local and never changes the library query.
+  const QueryList.savedMix(List<(String, String)> elements)
+    : _inner = elements,
+      isSavedMix = true;
+
+  final bool isSavedMix;
 
   @override
   int get length => _inner.length;
@@ -28,7 +37,7 @@ class QueryList extends ListBase<(String, String)> {
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
     if (other is! QueryList) return false;
-    if (length != other.length) return false;
+    if (length != other.length || isSavedMix != other.isSavedMix) return false;
     for (int i = 0; i < length; i++) {
       if (this[i] != other[i]) return false;
     }
@@ -37,7 +46,7 @@ class QueryList extends ListBase<(String, String)> {
 
   @override
   int get hashCode {
-    return Object.hashAll(_inner);
+    return Object.hash(isSavedMix, Object.hashAll(_inner));
   }
 
   List<MixQuery> toQueryList() {

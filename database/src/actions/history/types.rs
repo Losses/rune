@@ -457,6 +457,7 @@ pub struct JumpListYear {
     pub months: Vec<u8>,
     pub plays: i64,
     pub listened_ms: i64,
+    pub month_plays: [i64; 12],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,10 +466,19 @@ pub struct JumpListResponse {
     pub earliest_date: Option<String>,
     pub latest_date: Option<String>,
     pub total_plays: i64,
+    pub this_week_plays: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpreadSummary {
+    /// A collaboration contributes one credit per artist, but still just one play.
+    pub artist_credits: i64,
+    /// Plays featuring at least one artist first heard during the period.
+    pub new_artist_plays_pct: Option<f64>,
+    /// Same measure for the comparable period, when it had any plays.
+    pub prev_new_artist_plays_pct: Option<f64>,
+    /// Previous top five's share of all artist credits.
+    pub prev_top_five_artists_pct: Option<f64>,
     pub new_plays: i64,
     pub returning_plays: i64,
     pub new_plays_pct: f64,
@@ -495,6 +505,7 @@ pub struct OverviewCoreResponse {
     pub unique_albums: usize,
     pub prev_plays: i64,
     pub prev_listened_ms: i64,
+    pub prev_completed_plays: i64,
     pub plays_delta_pct: Option<f64>,
     pub listened_ms_delta_pct: Option<f64>,
     pub top_artists: Vec<ArtistChartEntry>,
@@ -509,12 +520,28 @@ pub struct OverviewLazyResponse {
     pub longest_streak: usize,
     pub hourly_plays: [u32; 24],
     pub peak_hour: u8,
+    pub previous_peak_hour: Option<u8>,
+    pub previous_longest_streak: usize,
+    pub previous_sound_world_shares: Vec<SoundWorldShare>,
     pub dayparts: Vec<DaypartSummary>,
     pub sound_world_shares: Vec<SoundWorldShare>,
+    pub sound_world_timeline: Vec<SoundWorldTimeBucket>,
+    pub days: Vec<CalendarDayCell>,
+    pub previous_days: Vec<CalendarDayCell>,
+    pub total_sessions: u32,
+    pub previous_sessions: u32,
+    pub skip_route: Vec<u32>,
     pub completion_rate: f64,
     pub skip_rate: f64,
     pub median_skip_ms: i64,
     pub top_source_context: PlaySourceContext,
+    /// Leading artist within the peak volume bucket.
+    pub busiest_artist: Option<String>,
+    /// Leading artist among plays that started in the local peak hour.
+    pub peak_artist: Option<String>,
+    /// Skips by track progress in 40 equal intervals, excluding unknown durations.
+    #[serde(default)]
+    pub skip_band: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,8 +567,19 @@ pub struct SessionSummary {
     pub segments: Vec<SessionSegment>,
 }
 
+/// Group IDs match the two week categories, five dayparts or four seasons
+/// shown on the respective reports, in display order, starting at zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtistGrouping {
+    Week,
+    Dayparts,
+    Seasons,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityResponse {
+    pub days: Vec<CalendarDayCell>,
+    pub previous_days: Vec<CalendarDayCell>,
     pub heatmap_7x24: [[u32; 24]; 7],
     pub weekday_plays: i64,
     pub weekend_plays: i64,
@@ -642,6 +680,7 @@ pub struct SelectedDayDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarResponse {
     pub active_days: usize,
+    pub previous_active_days: Option<usize>,
     pub longest_streak: usize,
     pub best_gap_days: usize,
     pub gap_end_date: Option<String>,
@@ -676,6 +715,7 @@ pub struct ToneProfile6D {
 pub struct SelectedHourDetail {
     pub hour: u8,
     pub plays: i64,
+    pub completed_plays: i64,
     pub tone_profile: ToneProfile6D,
     pub top_tracks: Vec<TrackChartEntry>,
 }
@@ -685,6 +725,8 @@ pub struct ClockResponse {
     pub hourly_plays: [u32; 24],
     pub dayparts: Vec<DaypartSummary>,
     pub selected_hour: Option<SelectedHourDetail>,
+    /// Calculated once on entering the clock, not on every change of hour.
+    pub period_tone: Option<ToneProfile6D>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -713,11 +755,13 @@ pub struct ReleaseYearBucket {
     pub release_year: i32,
     pub plays: i64,
     pub unique_tracks: usize,
+    pub albums: Vec<RelatedEntityItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TasteResponse {
     pub sound_worlds: Vec<SoundWorldShare>,
+    pub previous_sound_worlds: Vec<SoundWorldShare>,
     pub sound_world_timeline: Vec<SoundWorldTimeBucket>,
     pub seasons: Vec<SeasonSummary>,
     pub release_years: Vec<ReleaseYearBucket>,
@@ -746,6 +790,9 @@ pub struct HabitsResponse {
     pub played_through: i64,
     pub partial: i64,
     pub skipped: i64,
+    pub previous_played_through: i64,
+    pub previous_partial: i64,
+    pub previous_skipped: i64,
     pub completion_rate: f64,
     pub skip_rate: f64,
     pub source_words: Vec<SourceWordStat>,
@@ -753,6 +800,9 @@ pub struct HabitsResponse {
     pub median_skip_ms: i64,
     pub skip_stretch_ms: i64,
     pub cover_to_cover_albums: Vec<CoverToCoverAlbum>,
+    /// Skips by track progress in 40 equal intervals, excluding unknown durations.
+    #[serde(default)]
+    pub skip_band: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -782,6 +832,8 @@ pub struct PlayStripBin {
     pub end_date: String,
     pub plays: u32,
     pub listened_ms: i64,
+    pub completed_plays: u32,
+    pub skipped_plays: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,9 +842,23 @@ pub struct RelatedEntityItem {
     pub name: String,
     pub plays: i64,
     pub listened_ms: i64,
+    pub completed_plays: Option<i64>,
 }
 
+/// An individual mark on the entity play strip, including the recorded local
+/// hour and the elapsed fraction of the track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityPlay {
+    pub local_date: String,
+    pub local_hour: i32,
+    pub title: String,
+    pub listened_ms: i64,
+    pub duration_ms: i64,
+    pub outcome: PlayOutcome,
+    pub local_minute: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityFlyoutResponse {
     pub entity: HistoryEntityRef,
     pub display_name: String,
@@ -804,6 +870,26 @@ pub struct EntityFlyoutResponse {
     pub last_played_date: Option<String>,
     pub play_strip: Vec<PlayStripBin>,
     pub top_tracks: Vec<RelatedEntityItem>,
+    pub period_plays: i64,
+    pub previous_plays: Option<i64>,
+    pub hourly_plays: [u32; 24],
+    pub sources: Vec<SourceWordStat>,
+    pub artists: Vec<RelatedEntityItem>,
+    pub albums: Vec<RelatedEntityItem>,
+    /// Limited to small result sets. Longer histories use the date bins.
+    pub individual_plays: Vec<EntityPlay>,
+    /// One-based chart rank, including entries below the chart display limit.
+    pub rank: Option<i32>,
+    /// Sound world of the leading track, when mapped.
+    pub sound_world: Option<String>,
+    pub overall_peak_hour: Option<i32>,
+    pub last_played_time: Option<String>,
+    pub skip_median_ms: Option<i64>,
+    pub max_skip_ms: Option<i64>,
+    pub track_count: i32,
+    pub album_count: i32,
+    /// Nonempty days in order, independent of the bounded play strip.
+    pub daily_plays: Vec<PlayStripBin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -848,6 +934,8 @@ pub struct CosmosJourneyPoint {
     pub label: String,
     pub centroid: [f32; 3],
     pub plays: i64,
+    /// Most played mapped track, with file ID breaking ties.
+    pub representative_file_id: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
