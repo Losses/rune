@@ -52,6 +52,9 @@ pub enum TextureFormat {
     /// linearly filterable in OpenGL 3.3 Core, macOS OpenGL 4.1 Core,
     /// OpenGL ES 3.0+, and ANGLE D3D11.
     R8,
+    /// 4-channel 16-bit half-float RGBA (`GL_RGBA16F`) for linear HDR
+    /// accumulation passes.
+    Rgba16f,
 }
 
 impl TextureFormat {
@@ -59,6 +62,7 @@ impl TextureFormat {
         match self {
             Self::Rgba8 => (glow::RGBA8 as i32, glow::RGBA, glow::UNSIGNED_BYTE),
             Self::R8 => (glow::R8 as i32, glow::RED, glow::UNSIGNED_BYTE),
+            Self::Rgba16f => (glow::RGBA16F as i32, glow::RGBA, glow::HALF_FLOAT),
         }
     }
 }
@@ -540,6 +544,7 @@ pub struct DepthSceneTarget {
     pub depth_texture: Texture,
     pub width: u32,
     pub height: u32,
+    pub format: TextureFormat,
 }
 
 impl DepthSceneTarget {
@@ -551,15 +556,24 @@ impl DepthSceneTarget {
     /// # Safety
     /// Must be called with a valid, current OpenGL / OpenGL ES context.
     pub unsafe fn create(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
-        let color_texture = unsafe {
-            create_texture(
-                gl,
-                width,
-                height,
-                TextureFormat::Rgba8,
-                TextureSampling::linear_clamp(),
-            )
-        }?;
+        unsafe { Self::create_with_format(gl, width, height, TextureFormat::Rgba8) }
+    }
+
+    /// Allocate a color texture with `format` (`LINEAR`, `CLAMP_TO_EDGE`) and
+    /// a `DEPTH_COMPONENT24` depth texture (`NEAREST`, `CLAMP_TO_EDGE`), attach
+    /// them to `COLOR_ATTACHMENT0` and `DEPTH_ATTACHMENT` of a new FBO, and
+    /// verify `FRAMEBUFFER_COMPLETE`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn create_with_format(
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Result<Self> {
+        let color_texture =
+            unsafe { create_texture(gl, width, height, format, TextureSampling::linear_clamp()) }?;
 
         let depth_texture = match unsafe { gl.create_texture() } {
             Ok(tex) => tex,
@@ -647,6 +661,7 @@ impl DepthSceneTarget {
             depth_texture,
             width,
             height,
+            format,
         })
     }
 
@@ -1093,16 +1108,42 @@ impl FboPool {
         width: u32,
         height: u32,
     ) -> Result<(glow::Framebuffer, glow::Texture, glow::Texture)> {
+        unsafe {
+            self.ensure_depth_scene_target_with_format(
+                gl,
+                name,
+                width,
+                height,
+                TextureFormat::Rgba8,
+            )
+        }
+    }
+
+    /// Ensure a `format` + `DEPTH_COMPONENT24` depth-buffered scene FBO exists
+    /// at `width x height`, recreating it if dimensions or format changed.
+    /// Returns `(fbo, color_tex, depth_tex)`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn ensure_depth_scene_target_with_format(
+        &mut self,
+        gl: &glow::Context,
+        name: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Result<(glow::Framebuffer, glow::Texture, glow::Texture)> {
         if let Some(existing) = self.depth_targets.get(name)
             && existing.width == width
             && existing.height == height
+            && existing.format == format
         {
             return Ok((existing.fbo, existing.color_texture, existing.depth_texture));
         }
         if let Some(old) = self.depth_targets.remove(name) {
             unsafe { old.destroy(gl) };
         }
-        let target = unsafe { DepthSceneTarget::create(gl, width, height) }?;
+        let target = unsafe { DepthSceneTarget::create_with_format(gl, width, height, format) }?;
         let triple = (target.fbo, target.color_texture, target.depth_texture);
         self.depth_targets.insert(name.to_string(), target);
         Ok(triple)
@@ -1205,6 +1246,10 @@ mod tests {
         assert_eq!(
             TextureFormat::R8.gl_params(),
             (glow::R8 as i32, glow::RED, glow::UNSIGNED_BYTE)
+        );
+        assert_eq!(
+            TextureFormat::Rgba16f.gl_params(),
+            (glow::RGBA16F as i32, glow::RGBA, glow::HALF_FLOAT)
         );
     }
 }

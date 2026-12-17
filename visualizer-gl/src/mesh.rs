@@ -489,6 +489,8 @@ pub(crate) enum BlendMode {
     Alpha,
     /// Additive (`SRC_ALPHA`, `ONE`).
     Additive,
+    /// Component-wise maximum (`GL_MAX`, ignoring blend factors; shader outputs premultiplied color).
+    Max,
     /// Multiplicative darkening (`ZERO`, `ONE_MINUS_SRC_ALPHA`).
     MultiplyInverseAlpha,
 }
@@ -628,11 +630,20 @@ impl<'a> RenderPass3d<'a> {
         }
         // SAFETY: Active GL context guaranteed by `GlMeshCtx`.
         unsafe {
+            let was_max = self.state.blend == BlendMode::Max;
             match blend {
-                BlendMode::Disabled => self.ctx.gl.disable(glow::BLEND),
+                BlendMode::Disabled => {
+                    if was_max {
+                        self.ctx.gl.blend_equation(glow::FUNC_ADD);
+                    }
+                    self.ctx.gl.disable(glow::BLEND);
+                }
                 BlendMode::Alpha => {
                     if self.state.blend == BlendMode::Disabled {
                         self.ctx.gl.enable(glow::BLEND);
+                    }
+                    if was_max {
+                        self.ctx.gl.blend_equation(glow::FUNC_ADD);
                     }
                     self.ctx
                         .gl
@@ -642,11 +653,24 @@ impl<'a> RenderPass3d<'a> {
                     if self.state.blend == BlendMode::Disabled {
                         self.ctx.gl.enable(glow::BLEND);
                     }
+                    if was_max {
+                        self.ctx.gl.blend_equation(glow::FUNC_ADD);
+                    }
                     self.ctx.gl.blend_func(glow::SRC_ALPHA, glow::ONE);
+                }
+                BlendMode::Max => {
+                    if self.state.blend == BlendMode::Disabled {
+                        self.ctx.gl.enable(glow::BLEND);
+                    }
+                    self.ctx.gl.blend_equation(glow::MAX);
+                    self.ctx.gl.blend_func(glow::ONE, glow::ONE);
                 }
                 BlendMode::MultiplyInverseAlpha => {
                     if self.state.blend == BlendMode::Disabled {
                         self.ctx.gl.enable(glow::BLEND);
+                    }
+                    if was_max {
+                        self.ctx.gl.blend_equation(glow::FUNC_ADD);
                     }
                     self.ctx
                         .gl
@@ -753,6 +777,9 @@ impl Drop for RenderPass3d<'_> {
             self.ctx.gl.depth_func(glow::LESS);
             self.ctx.gl.disable(glow::DEPTH_TEST);
             self.ctx.gl.disable(glow::CULL_FACE);
+            if self.state.blend == BlendMode::Max {
+                self.ctx.gl.blend_equation(glow::FUNC_ADD);
+            }
             self.ctx.gl.disable(glow::BLEND);
             self.ctx.gl.bind_buffer(glow::ARRAY_BUFFER, None);
         }

@@ -89,6 +89,66 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "armillary_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/armillary_body.glsl"
         )),
+        "armillary/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/rast_common.glsl"
+        )),
+        "armillary/planet.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/planet.vert"
+        )),
+        "armillary/planet.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/planet.frag"
+        )),
+        "armillary/sky.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/sky.vert"
+        )),
+        "armillary/sky.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/sky.frag"
+        )),
+        "armillary/mark.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/mark.vert"
+        )),
+        "armillary/mark.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/mark.frag"
+        )),
+        "armillary/ring_line.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ring_line.vert"
+        )),
+        "armillary/ring_line_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ring_line_frag_body.glsl"
+        )),
+        "armillary/ring_line.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ring_line.frag"
+        )),
+        "armillary/ring_line_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ring_line_lite.frag"
+        )),
+        "armillary/shape.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/shape.vert"
+        )),
+        "armillary/shape_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/shape_frag_body.glsl"
+        )),
+        "armillary/shape.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/shape.frag"
+        )),
+        "armillary/shape_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/shape_lite.frag"
+        )),
+        "armillary/ascii_planet.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ascii_planet.vert"
+        )),
+        "armillary/ascii_planet.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/ascii_planet.frag"
+        )),
+        "armillary/resolve_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/resolve_body.glsl"
+        )),
+        "armillary/resolve.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/resolve.frag"
+        )),
+        "armillary/resolve_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/armillary/resolve_lite.frag"
+        )),
         "bellamy.frag" => Some(include_str!("../../lib/shaders/visualizer/bellamy.frag")),
         "bellamy_backdrop.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/bellamy_backdrop.frag"

@@ -484,6 +484,7 @@ struct GlResources {
     crt_wall: Option<scenes::crt_wall::CrtWallMeshes>,
     neon_street: Option<scenes::neon_street::NeonStreetMeshes>,
     torii_sea: Option<scenes::torii_sea::ToriiSeaMeshes>,
+    armillary: Option<scenes::armillary::ArmillaryMeshes>,
     bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
@@ -939,6 +940,21 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    pub(crate) fn ensure_depth_scene_target_with_format(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: crate::fbo::TextureFormat,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_scene_target_with_format(self.gl, key, width, height, format)
+        }
+    }
+
     pub(crate) fn ensure_depth_mrt_scene_target(
         &mut self,
         key: &str,
@@ -1021,6 +1037,28 @@ impl<'a> ScenePassContext<'a> {
     pub(crate) fn put_torii_sea_meshes(&mut self, meshes: scenes::torii_sea::ToriiSeaMeshes) {
         if let Some(gl_res) = self.renderer.gl_res.as_mut() {
             gl_res.torii_sea = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_armillary_meshes(
+        &mut self,
+    ) -> Result<scenes::armillary::ArmillaryMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .armillary
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::armillary::ArmillaryMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_armillary_meshes(&mut self, meshes: scenes::armillary::ArmillaryMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.armillary = Some(meshes);
         }
     }
 
@@ -1728,6 +1766,9 @@ impl GlVisualizerRenderer {
             if let Some(mut torii_sea) = res.torii_sea.take() {
                 torii_sea.destroy(mesh_ctx);
             }
+            if let Some(mut armillary) = res.armillary.take() {
+                armillary.destroy(mesh_ctx);
+            }
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -1785,6 +1826,7 @@ impl GlVisualizerRenderer {
             crt_wall: None,
             neon_street: None,
             torii_sea: None,
+            armillary: None,
             bellamy_backdrop_key: None,
         });
         Ok(())
@@ -2768,6 +2810,8 @@ mod tests {
         let prod_shaders = [
             "armillary.frag",
             "armillary_lite.frag",
+            "armillary/resolve.frag",
+            "armillary/resolve_lite.frag",
             "bellamy.frag",
             "bellamy_backdrop.frag",
             "crt_wall_geom.frag",
@@ -2844,7 +2888,8 @@ mod tests {
             for shader in prod_shaders {
                 let src = preprocess_fragment_shader(&provider, shader, dialect)
                     .unwrap_or_else(|e| panic!("preprocess {shader} ({tag}): {e}"));
-                let frag_path = tmp_dir.join(format!("{tag}_{shader}"));
+                let safe_name = shader.replace('/', "_");
+                let frag_path = tmp_dir.join(format!("{tag}_{safe_name}"));
                 fs::write(&frag_path, src).expect("write prod frag");
                 let out = Command::new("glslangValidator")
                     .arg(&frag_path)
@@ -2962,6 +3007,14 @@ mod tests {
                     "torii_sea/spirit_flake_lite.frag",
                 ),
                 ("torii_sea/spirit_flake.vert", "torii_sea/spirit_flake.frag"),
+                ("armillary/planet.vert", "armillary/planet.frag"),
+                ("armillary/sky.vert", "armillary/sky.frag"),
+                ("armillary/mark.vert", "armillary/mark.frag"),
+                ("armillary/ring_line.vert", "armillary/ring_line_lite.frag"),
+                ("armillary/ring_line.vert", "armillary/ring_line.frag"),
+                ("armillary/shape.vert", "armillary/shape_lite.frag"),
+                ("armillary/shape.vert", "armillary/shape.frag"),
+                ("armillary/ascii_planet.vert", "armillary/ascii_planet.frag"),
             ];
             for (idx, (vert_key, frag_key)) in crt_wall_rast_pairs.iter().enumerate() {
                 let vert_src = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)
