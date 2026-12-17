@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 
 #include <cstdio>
+#include <cstring>
 #include <utility>
 
 #ifndef GL_BGRA_EXT
@@ -183,6 +184,73 @@ void RuneGlTextureIos::RequestFrame() {
   cv_.notify_all();
 }
 
+bool RuneGlTextureIos::StartWarmup(uint32_t tier,
+                                   WarmupProgress* out_progress,
+                                   bool* out_active,
+                                   std::string* error_out) {
+  if (tier > 3u) {
+    if (error_out != nullptr) {
+      *error_out = "Invalid warmup tier (expected 0..=3)";
+    }
+    return false;
+  }
+
+  WarmupProgress snapshot{};
+  bool active = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || disposed_) {
+      if (error_out != nullptr) {
+        *error_out = "RuneGlTextureIos is disposed";
+      }
+      return false;
+    }
+    if (hub_.warmup_begin == nullptr || hub_.warmup_step == nullptr) {
+      warmup_active_ = false;
+      warmup_begin_pending_ = false;
+      warmup_has_progress_ = true;
+      warmup_progress_ = WarmupProgress{0, 0, 1.0f, 0.0f, -1, 1};
+      snapshot = warmup_progress_;
+      active = false;
+    } else {
+      pending_warmup_tier_ = tier;
+      warmup_begin_pending_ = true;
+      warmup_active_ = true;
+      warmup_has_progress_ = true;
+      warmup_progress_ =
+          WarmupProgress{0, tier == 0 ? 9u : 11u, 0.0f, -1.0f, -1, 0};
+      frame_requested_ = true;
+      snapshot = warmup_progress_;
+      active = true;
+    }
+  }
+  if (active) {
+    cv_.notify_all();
+  }
+  if (out_progress != nullptr) {
+    *out_progress = snapshot;
+  }
+  if (out_active != nullptr) {
+    *out_active = active;
+  }
+  return true;
+}
+
+bool RuneGlTextureIos::GetWarmupProgress(WarmupProgress* out_progress,
+                                         bool* out_active) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!warmup_has_progress_) {
+    return false;
+  }
+  if (out_progress != nullptr) {
+    *out_progress = warmup_progress_;
+  }
+  if (out_active != nullptr) {
+    *out_active = warmup_active_;
+  }
+  return true;
+}
+
 void RuneGlTextureIos::Suspend() {
   std::unique_lock<std::mutex> lock(mutex_);
   if (stopping_ || disposed_ || suspend_requested_) {
@@ -266,6 +334,10 @@ bool RuneGlTextureIos::LoadHubSymbols(CreateError* error_out) {
   // succeeds.
   if (ResolveAllHubSymbols(RTLD_DEFAULT, &syms.create, &syms.destroy,
                            &syms.set_scene, &syms.render_to_fbo)) {
+    ResolveSymbol(RTLD_DEFAULT, "rune_gl_warmup_begin", &syms.warmup_begin);
+    ResolveSymbol(RTLD_DEFAULT, "rune_gl_warmup_step", &syms.warmup_step);
+    ResolveSymbol(RTLD_DEFAULT, "rune_gl_warmup_get_progress",
+                  &syms.warmup_get_progress);
     hub_ = syms;
     return true;
   }
@@ -290,6 +362,10 @@ bool RuneGlTextureIos::LoadHubSymbols(CreateError* error_out) {
     }
     if (ResolveAllHubSymbols(handle, &syms.create, &syms.destroy,
                              &syms.set_scene, &syms.render_to_fbo)) {
+      ResolveSymbol(handle, "rune_gl_warmup_begin", &syms.warmup_begin);
+      ResolveSymbol(handle, "rune_gl_warmup_step", &syms.warmup_step);
+      ResolveSymbol(handle, "rune_gl_warmup_get_progress",
+                    &syms.warmup_get_progress);
       syms.handle = handle;
       syms.owns_handle = owns;
       hub_ = syms;
@@ -338,6 +414,12 @@ bool RuneGlTextureIos::CreateEaglContext(CreateError* error_out) {
       kCFAllocatorDefault, nullptr, eagl_ctx_, nullptr, &texture_cache_);
   if (status != kCVReturnSuccess || texture_cache_ == nullptr) {
     texture_cache_ = nullptr;
+#if TARGET_OS_SIMULATOR
+    std::fprintf(stderr,
+                 "[RuneGlTextureIos] CVOpenGLESTextureCacheCreate failed on "
+                 "Simulator (CVReturn %d); will use glReadPixels fallback\n",
+                 static_cast<int>(status));
+#else
     [EAGLContext setCurrentContext:nil];
     eagl_ctx_ = nil;
     if (error_out != nullptr) {
@@ -346,6 +428,7 @@ bool RuneGlTextureIos::CreateEaglContext(CreateError* error_out) {
           FormatCvError("CVOpenGLESTextureCacheCreate failed", status);
     }
     return false;
+#endif
   }
 
   return true;
@@ -399,54 +482,120 @@ bool RuneGlTextureIos::CreateSurfaceSlot(
   }
 
   CVOpenGLESTextureRef cv_texture = nullptr;
-  cv_status = CVOpenGLESTextureCacheCreateTextureFromImage(
-      kCFAllocatorDefault, texture_cache_, pixel_buffer, nullptr,
-      GL_TEXTURE_2D, GL_RGBA, static_cast<GLsizei>(width),
-      static_cast<GLsizei>(height), GL_BGRA_EXT, GL_UNSIGNED_BYTE, 0,
-      &cv_texture);
-  if (cv_status != kCVReturnSuccess || cv_texture == nullptr) {
+  GLuint fbo = 0;
+  std::string zero_copy_err;
+
+  if (texture_cache_ != nullptr) {
+    cv_status = CVOpenGLESTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, texture_cache_, pixel_buffer, nullptr,
+        GL_TEXTURE_2D, GL_RGBA, static_cast<GLsizei>(width),
+        static_cast<GLsizei>(height), GL_BGRA_EXT, GL_UNSIGNED_BYTE, 0,
+        &cv_texture);
+    if (cv_status != kCVReturnSuccess || cv_texture == nullptr) {
+      zero_copy_err = FormatCvError(
+          "CVOpenGLESTextureCacheCreateTextureFromImage failed", cv_status);
+      cv_texture = nullptr;
+    } else {
+      const GLenum target = CVOpenGLESTextureGetTarget(cv_texture);
+      const GLuint tex = CVOpenGLESTextureGetName(cv_texture);
+      glBindTexture(target, tex);
+      glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glBindTexture(target, 0);
+
+      glGenFramebuffers(1, &fbo);
+      if (fbo == 0) {
+        zero_copy_err = "glGenFramebuffers failed for IOSurface slot";
+        CFRelease(cv_texture);
+        cv_texture = nullptr;
+      } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target,
+                               tex, 0);
+        const GLenum fb_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
+          glDeleteFramebuffers(1, &fbo);
+          fbo = 0;
+          CFRelease(cv_texture);
+          cv_texture = nullptr;
+          char buf[128] = {};
+          std::snprintf(buf, sizeof(buf),
+                        "IOSurface FBO incomplete (status 0x%04X)",
+                        static_cast<unsigned int>(fb_status));
+          zero_copy_err = buf;
+        }
+      }
+    }
+  } else {
+    zero_copy_err = "CVOpenGLESTextureCacheRef is unavailable";
+  }
+
+  if (fbo != 0 && cv_texture != nullptr) {
+    auto slot = std::make_unique<SurfaceSlot>();
+    slot->pixel_buffer = pixel_buffer;
+    slot->cv_texture = cv_texture;
+    slot->fbo = fbo;
+    slot->width = width;
+    slot->height = height;
+    *out_slot = std::move(slot);
+    return true;
+  }
+
+#if TARGET_OS_SIMULATOR
+  std::fprintf(stderr,
+               "[RuneGlTextureIos] Simulator zero-copy IOSurface FBO failed "
+               "(%s); falling back to GL_TEXTURE_2D + glReadPixels\n",
+               zero_copy_err.c_str());
+
+  GLuint fallback_tex = 0;
+  glGenTextures(1, &fallback_tex);
+  if (fallback_tex == 0) {
     CVPixelBufferRelease(pixel_buffer);
     if (error_out != nullptr) {
-      *error_out = FormatCvError(
-          "CVOpenGLESTextureCacheCreateTextureFromImage failed", cv_status);
+      *error_out = "glGenTextures failed for Simulator fallback slot";
     }
     return false;
   }
 
-  const GLenum target = CVOpenGLESTextureGetTarget(cv_texture);
-  const GLuint tex = CVOpenGLESTextureGetName(cv_texture);
-  glBindTexture(target, tex);
-  glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glBindTexture(target, 0);
+  glBindTexture(GL_TEXTURE_2D, fallback_tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(width),
+               static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+               nullptr);
+  glBindTexture(GL_TEXTURE_2D, 0);
 
-  GLuint fbo = 0;
   glGenFramebuffers(1, &fbo);
   if (fbo == 0) {
-    CFRelease(cv_texture);
+    glDeleteTextures(1, &fallback_tex);
     CVPixelBufferRelease(pixel_buffer);
     if (error_out != nullptr) {
-      *error_out = "glGenFramebuffers failed for IOSurface slot";
+      *error_out = "glGenFramebuffers failed for Simulator fallback slot";
     }
     return false;
   }
 
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, tex, 0);
-  const GLenum fb_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                         fallback_tex, 0);
+  const GLenum fallback_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-  if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
+  if (fallback_status != GL_FRAMEBUFFER_COMPLETE) {
     glDeleteFramebuffers(1, &fbo);
-    CFRelease(cv_texture);
+    glDeleteTextures(1, &fallback_tex);
     CVPixelBufferRelease(pixel_buffer);
     if (error_out != nullptr) {
       char buf[128] = {};
       std::snprintf(buf, sizeof(buf),
-                    "IOSurface FBO incomplete (status 0x%04X)",
-                    static_cast<unsigned int>(fb_status));
+                    "Simulator fallback FBO incomplete (status 0x%04X)",
+                    static_cast<unsigned int>(fallback_status));
       *error_out = buf;
     }
     return false;
@@ -454,12 +603,21 @@ bool RuneGlTextureIos::CreateSurfaceSlot(
 
   auto slot = std::make_unique<SurfaceSlot>();
   slot->pixel_buffer = pixel_buffer;
-  slot->cv_texture = cv_texture;
+  slot->cv_texture = nullptr;
   slot->fbo = fbo;
+  slot->fallback_texture = fallback_tex;
+  slot->uses_readback = true;
   slot->width = width;
   slot->height = height;
   *out_slot = std::move(slot);
   return true;
+#else
+  CVPixelBufferRelease(pixel_buffer);
+  if (error_out != nullptr) {
+    *error_out = zero_copy_err;
+  }
+  return false;
+#endif
 }
 
 void RuneGlTextureIos::DestroySurfaceSlotOnRenderThread(
@@ -472,6 +630,12 @@ void RuneGlTextureIos::DestroySurfaceSlotOnRenderThread(
     glDeleteFramebuffers(1, &slot->fbo);
     slot->fbo = 0;
   }
+#if TARGET_OS_SIMULATOR
+  if (gl_allowed && eagl_ctx_ != nil && slot->fallback_texture != 0) {
+    glDeleteTextures(1, &slot->fallback_texture);
+    slot->fallback_texture = 0;
+  }
+#endif
   if (slot->cv_texture != nullptr) {
     CFRelease(slot->cv_texture);
     slot->cv_texture = nullptr;
@@ -485,6 +649,98 @@ void RuneGlTextureIos::DestroySurfaceSlotOnRenderThread(
   }
   slot.reset();
 }
+
+#if TARGET_OS_SIMULATOR
+bool RuneGlTextureIos::ReadbackSlotToPixelBuffer(SurfaceSlot* slot) {
+  if (slot == nullptr || slot->fbo == 0 || slot->pixel_buffer == nullptr ||
+      slot->width == 0 || slot->height == 0) {
+    return false;
+  }
+
+  const CVReturn lock_status =
+      CVPixelBufferLockBaseAddress(slot->pixel_buffer, 0);
+  if (lock_status != kCVReturnSuccess) {
+    std::fprintf(stderr,
+                 "[RuneGlTextureIos] CVPixelBufferLockBaseAddress failed "
+                 "(CVReturn %d)\n",
+                 static_cast<int>(lock_status));
+    return false;
+  }
+
+  uint8_t* dst =
+      static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(slot->pixel_buffer));
+  const size_t bytes_per_row = CVPixelBufferGetBytesPerRow(slot->pixel_buffer);
+  const size_t tight_row_bytes = static_cast<size_t>(slot->width) * 4u;
+  if (dst == nullptr || bytes_per_row < tight_row_bytes) {
+    CVPixelBufferUnlockBaseAddress(slot->pixel_buffer, 0);
+    return false;
+  }
+
+  const size_t total_bytes = tight_row_bytes * static_cast<size_t>(slot->height);
+  if (readback_buffer_.size() < total_bytes) {
+    readback_buffer_.resize(total_bytes);
+  }
+
+  glBindFramebuffer(GL_FRAMEBUFFER, slot->fbo);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+  while (glGetError() != GL_NO_ERROR) {
+  }
+
+  bool read_bgra = false;
+  if (readback_bgra_supported_) {
+    glReadPixels(0, 0, static_cast<GLsizei>(slot->width),
+                 static_cast<GLsizei>(slot->height), GL_BGRA_EXT,
+                 GL_UNSIGNED_BYTE, readback_buffer_.data());
+    if (glGetError() == GL_NO_ERROR) {
+      read_bgra = true;
+    } else {
+      readback_bgra_supported_ = false;
+      while (glGetError() != GL_NO_ERROR) {
+      }
+    }
+  }
+
+  if (read_bgra) {
+    for (uint32_t y = 0; y < slot->height; ++y) {
+      const uint8_t* src_row =
+          readback_buffer_.data() + static_cast<size_t>(y) * tight_row_bytes;
+      uint8_t* dst_row = dst + static_cast<size_t>(y) * bytes_per_row;
+      std::memcpy(dst_row, src_row, tight_row_bytes);
+    }
+  } else {
+    glReadPixels(0, 0, static_cast<GLsizei>(slot->width),
+                 static_cast<GLsizei>(slot->height), GL_RGBA, GL_UNSIGNED_BYTE,
+                 readback_buffer_.data());
+    const GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      CVPixelBufferUnlockBaseAddress(slot->pixel_buffer, 0);
+      std::fprintf(stderr,
+                   "[RuneGlTextureIos] Simulator glReadPixels(GL_RGBA) failed "
+                   "(glError=0x%04X)\n",
+                   static_cast<unsigned int>(err));
+      return false;
+    }
+    for (uint32_t y = 0; y < slot->height; ++y) {
+      const uint8_t* src_row =
+          readback_buffer_.data() + static_cast<size_t>(y) * tight_row_bytes;
+      uint8_t* dst_row = dst + static_cast<size_t>(y) * bytes_per_row;
+      for (uint32_t x = 0; x < slot->width; ++x) {
+        const size_t px = static_cast<size_t>(x) * 4u;
+        dst_row[px + 0] = src_row[px + 2];
+        dst_row[px + 1] = src_row[px + 1];
+        dst_row[px + 2] = src_row[px + 0];
+        dst_row[px + 3] = src_row[px + 3];
+      }
+    }
+  }
+
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  CVPixelBufferUnlockBaseAddress(slot->pixel_buffer, 0);
+  return true;
+}
+#endif
 
 bool RuneGlTextureIos::InitializeOnRenderThread(CreateError* error_out) {
   if (!LoadHubSymbols(error_out)) {
@@ -613,6 +869,8 @@ void RuneGlTextureIos::RenderThreadMain() {
     }
   }
 
+  uint64_t render_failure_count = 0;
+
   for (;;) {
     @autoreleasepool {
       uint32_t target_w = 0;
@@ -620,6 +878,9 @@ void RuneGlTextureIos::RenderThreadMain() {
       std::string scene_to_set;
       bool apply_scene = false;
       bool ack_suspend = false;
+      bool run_warmup_begin = false;
+      uint32_t warmup_tier = 2;
+      bool run_warmup_step = false;
 
       {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -630,7 +891,8 @@ void RuneGlTextureIos::RenderThreadMain() {
           if (suspend_requested_) {
             return !suspend_acked_;
           }
-          return frame_requested_ || resize_pending_ || has_pending_scene_;
+          return frame_requested_ || resize_pending_ || has_pending_scene_ ||
+                 warmup_begin_pending_ || warmup_active_;
         });
 
         if (stopping_) {
@@ -650,6 +912,10 @@ void RuneGlTextureIos::RenderThreadMain() {
             has_pending_scene_ = false;
             apply_scene = true;
           }
+          run_warmup_begin = warmup_begin_pending_;
+          warmup_tier = pending_warmup_tier_;
+          warmup_begin_pending_ = false;
+          run_warmup_step = warmup_active_;
         }
       }
 
@@ -667,6 +933,64 @@ void RuneGlTextureIos::RenderThreadMain() {
       if (apply_scene && rust_renderer_ != nullptr &&
           hub_.set_scene != nullptr) {
         hub_.set_scene(rust_renderer_, scene_to_set.c_str());
+      }
+
+      if (run_warmup_step) {
+        const bool context_ready =
+            eagl_ctx_ != nil &&
+            ([EAGLContext currentContext] == eagl_ctx_ ||
+             [EAGLContext setCurrentContext:eagl_ctx_]);
+        WarmupProgress progress{};
+        if (!context_ready || rust_renderer_ == nullptr) {
+          std::fprintf(stderr,
+                       "[RuneGlTextureIos] Aborting warmup: EAGL context or "
+                       "renderer unavailable\n");
+          progress.is_complete = 1;
+          progress.progress = 1.0f;
+          progress.eta_seconds = 0.0f;
+          progress.current_scene_id = -1;
+        } else {
+          if (run_warmup_begin && hub_.warmup_begin != nullptr) {
+            const int32_t begin_rc =
+                hub_.warmup_begin(rust_renderer_, warmup_tier, &progress);
+            if (begin_rc != 0) {
+              std::fprintf(stderr,
+                           "[RuneGlTextureIos] warmup_begin failed (rc=%d)\n",
+                           begin_rc);
+            }
+          }
+          if (hub_.warmup_step != nullptr) {
+            const int32_t step_rc =
+                hub_.warmup_step(rust_renderer_, &ResolveGlProcAddr, &progress);
+            if (step_rc != 0) {
+              std::fprintf(stderr,
+                           "[RuneGlTextureIos] warmup_step failed (rc=%d, "
+                           "glError=0x%04X)\n",
+                           step_rc, static_cast<unsigned int>(glGetError()));
+              progress.is_complete = 1;
+              progress.progress = 1.0f;
+              progress.eta_seconds = 0.0f;
+              progress.current_scene_id = -1;
+            }
+          } else {
+            progress.is_complete = 1;
+            progress.progress = 1.0f;
+            progress.eta_seconds = 0.0f;
+            progress.current_scene_id = -1;
+          }
+        }
+        const bool done = progress.is_complete != 0;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          warmup_progress_ = progress;
+          warmup_has_progress_ = true;
+          if (done && !warmup_begin_pending_) {
+            warmup_active_ = false;
+          }
+        }
+        if (!done) {
+          continue;
+        }
       }
 
       int back_index = 0;
@@ -706,6 +1030,10 @@ void RuneGlTextureIos::RenderThreadMain() {
       GLuint back_fbo = 0;
       uint32_t back_w = 0;
       uint32_t back_h = 0;
+#if TARGET_OS_SIMULATOR
+      SurfaceSlot* back_slot = nullptr;
+      bool back_uses_readback = false;
+#endif
       {
         std::lock_guard<std::mutex> lock(front_mutex_);
         const auto& slot = slots_[back_index];
@@ -713,6 +1041,10 @@ void RuneGlTextureIos::RenderThreadMain() {
           back_fbo = slot->fbo;
           back_w = slot->width;
           back_h = slot->height;
+#if TARGET_OS_SIMULATOR
+          back_slot = slot.get();
+          back_uses_readback = slot->uses_readback;
+#endif
         }
       }
 
@@ -726,20 +1058,44 @@ void RuneGlTextureIos::RenderThreadMain() {
           hub_.render_to_fbo(rust_renderer_, back_fbo, back_w, back_h,
                              kSurfaceFlagNone, &ResolveGlProcAddr);
       if (rc != 0) {
+        ++render_failure_count;
+        const GLenum gl_err = glGetError();
+        if (render_failure_count <= 5 || (render_failure_count % 120) == 0) {
+          std::fprintf(stderr,
+                       "[RuneGlTextureIos] render_to_fbo failed (rc=%d, "
+                       "glError=0x%04X, count=%llu)\n",
+                       rc, static_cast<unsigned int>(gl_err),
+                       static_cast<unsigned long long>(render_failure_count));
+        }
         continue;
       }
 
-      // Wait for this frame's GPU work before promoting the buffer, so
-      // Flutter's Metal compositor never samples a half-written CVPixelBuffer.
-      GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-      if (fence == nullptr) {
-        glFinish();
-      } else {
-        const GLenum wait = glClientWaitSync(
-            fence, GL_SYNC_FLUSH_COMMANDS_BIT, kFrameFenceTimeoutNs);
-        glDeleteSync(fence);
-        if (wait != GL_ALREADY_SIGNALED && wait != GL_CONDITION_SATISFIED) {
+#if TARGET_OS_SIMULATOR
+      if (back_uses_readback) {
+        if (!ReadbackSlotToPixelBuffer(back_slot)) {
           continue;
+        }
+      } else
+#endif
+      {
+        // Wait for this frame's GPU work before promoting the buffer, so
+        // Flutter's Metal compositor never samples a half-written
+        // CVPixelBuffer.
+        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (fence == nullptr) {
+          glFinish();
+        } else {
+          const GLenum wait = glClientWaitSync(
+              fence, GL_SYNC_FLUSH_COMMANDS_BIT, kFrameFenceTimeoutNs);
+          glDeleteSync(fence);
+          if (wait != GL_ALREADY_SIGNALED && wait != GL_CONDITION_SATISFIED) {
+            std::fprintf(stderr,
+                         "[RuneGlTextureIos] glClientWaitSync returned 0x%04X "
+                         "(glError=0x%04X); falling back to glFinish()\n",
+                         static_cast<unsigned int>(wait),
+                         static_cast<unsigned int>(glGetError()));
+            glFinish();
+          }
         }
       }
 

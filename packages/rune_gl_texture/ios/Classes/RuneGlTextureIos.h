@@ -8,6 +8,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/ES3/gl.h>
+#include <TargetConditionals.h>
 
 #include <condition_variable>
 #include <cstdint>
@@ -16,6 +17,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#if TARGET_OS_SIMULATOR
+#include <vector>
+#endif
 
 namespace rune_gl {
 
@@ -31,6 +35,15 @@ struct CreateOptions {
 struct CreateError {
   std::string code;
   std::string message;
+};
+
+struct WarmupProgress {
+  uint32_t completed_steps = 0;
+  uint32_t total_steps = 0;
+  float progress = 0.0f;
+  float eta_seconds = -1.0f;
+  int32_t current_scene_id = -1;
+  uint8_t is_complete = 0;
 };
 
 // Owns a dedicated OpenGL ES 3.0 EAGL context on a background render thread
@@ -55,6 +68,11 @@ class RuneGlTextureIos : public std::enable_shared_from_this<RuneGlTextureIos> {
   void Resize(uint32_t width, uint32_t height);
   bool SetScene(const std::string& scene_id, std::string* error_out);
   void RequestFrame();
+  bool StartWarmup(uint32_t tier,
+                   WarmupProgress* out_progress,
+                   bool* out_active,
+                   std::string* error_out);
+  bool GetWarmupProgress(WarmupProgress* out_progress, bool* out_active);
 
   // iOS terminates apps that submit GL commands while in the background.
   // Suspending blocks until the render thread has finished its current frame
@@ -81,6 +99,9 @@ class RuneGlTextureIos : public std::enable_shared_from_this<RuneGlTextureIos> {
                                           uint32_t,
                                           uint32_t,
                                           GetProcAddrFn);
+  using RuneGlWarmupBeginFn = int32_t (*)(void*, uint32_t, WarmupProgress*);
+  using RuneGlWarmupStepFn = int32_t (*)(void*, GetProcAddrFn, WarmupProgress*);
+  using RuneGlWarmupGetProgressFn = int32_t (*)(const void*, WarmupProgress*);
 
   struct HubSymbols {
     void* handle = nullptr;
@@ -89,12 +110,19 @@ class RuneGlTextureIos : public std::enable_shared_from_this<RuneGlTextureIos> {
     RuneGlDestroyFn destroy = nullptr;
     RuneGlSetSceneFn set_scene = nullptr;
     RuneGlRenderToFboFn render_to_fbo = nullptr;
+    RuneGlWarmupBeginFn warmup_begin = nullptr;
+    RuneGlWarmupStepFn warmup_step = nullptr;
+    RuneGlWarmupGetProgressFn warmup_get_progress = nullptr;
   };
 
   struct SurfaceSlot {
     CVPixelBufferRef pixel_buffer = nullptr;
     CVOpenGLESTextureRef cv_texture = nullptr;
     GLuint fbo = 0;
+#if TARGET_OS_SIMULATOR
+    GLuint fallback_texture = 0;
+    bool uses_readback = false;
+#endif
     uint32_t width = 0;
     uint32_t height = 0;
   };
@@ -113,6 +141,9 @@ class RuneGlTextureIos : public std::enable_shared_from_this<RuneGlTextureIos> {
   // With gl_allowed false only memory is released and no GL command is issued.
   void DestroySurfaceSlotOnRenderThread(std::unique_ptr<SurfaceSlot>& slot,
                                         bool gl_allowed);
+#if TARGET_OS_SIMULATOR
+  bool ReadbackSlotToPixelBuffer(SurfaceSlot* slot);
+#endif
 
   bool InitializeOnRenderThread(CreateError* error_out);
   void ShutdownOnRenderThread(bool gl_allowed);
@@ -146,6 +177,16 @@ class RuneGlTextureIos : public std::enable_shared_from_this<RuneGlTextureIos> {
   bool frame_requested_ = false;
   bool has_pending_scene_ = false;
   std::string pending_scene_id_;
+  bool warmup_begin_pending_ = false;
+  uint32_t pending_warmup_tier_ = 2;
+  bool warmup_active_ = false;
+  bool warmup_has_progress_ = false;
+  WarmupProgress warmup_progress_{};
+
+#if TARGET_OS_SIMULATOR
+  std::vector<uint8_t> readback_buffer_;
+  bool readback_bgra_supported_ = true;
+#endif
 
   // Protects front-buffer swap and CopyPixelBuffer() reads from Flutter's
   // raster thread so CopyPixelBuffer() never blocks on GL rendering.
