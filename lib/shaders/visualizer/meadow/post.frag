@@ -20,8 +20,7 @@ void main(){
   vec2 fc = vec2(gl_FragCoord.x, uScreen.y - gl_FragCoord.y) + uOff;
   ivec2 ap = clamp(ivec2(floor(fc / uScale)), ivec2(0), ivec2(uArt) - 1);
   vec3 c = texelFetch(uScene, ap, 0).rgb;
-  vec3 b = texture(uB, fc / (uScale * uArt)).rgb;
-  c += b * 1.6 * uBloom;
+  if (uBloom > 0.0) c += texture(uB, fc / (uScale * uArt)).rgb * 1.6 * uBloom;
   if (uRayK > 0.5) c += texture(uR, (vec2(ap) + 0.5) / uArt).rgb;
   c += uFlashCol * uFlash;
   c = floor(c * 31.0 + bay4(ap)) / 31.0;

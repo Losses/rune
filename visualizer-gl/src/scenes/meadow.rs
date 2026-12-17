@@ -29,6 +29,9 @@ const LOD_NEAR: f32 = 28.0;
 const LOD_FAR: f32 = 38.0;
 const CARD_BLADES: f32 = 20.0;
 
+type ChunkBatchKey = ((i32, i32), i8);
+type FarChunkBatchKey = ((i32, i32), i8, bool);
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CamMatrices {
     pub vp: [f32; 16],
@@ -576,6 +579,9 @@ fn collect_visible_cells_append(
     }
 }
 
+const MESH_STRIDE: usize = 15;
+const BLOB_STRIDE: usize = 17;
+
 struct ChunkGpu {
     #[allow(dead_code)]
     kx: i32,
@@ -588,6 +594,24 @@ struct ChunkGpu {
     born_t: f32,
     fade_out_t: Option<f32>,
     buffers: ChunkGpuBuffers,
+    mv: Vec<f32>,
+    mi: Vec<u32>,
+    bv: Vec<f32>,
+    bi: Vec<u32>,
+    fv: Vec<f32>,
+    fi: Vec<u32>,
+}
+
+#[inline]
+fn chunk_wrap_sign(oz: f32, cam_z: f32) -> i8 {
+    let dz = oz - cam_z;
+    if dz > WRAP * 0.5 {
+        -1
+    } else if dz < -WRAP * 0.5 {
+        1
+    } else {
+        0
+    }
 }
 
 fn chunk_world_offset(ox: f32, oz: f32, cam_mod: [f32; 2], cam_y: f32) -> [f32; 3] {
@@ -660,6 +684,14 @@ pub(crate) struct MeadowScene {
     last_sh_chunk_keys: Vec<(i32, i32)>,
     old_vis_scratch: Vec<(f32, usize, f32)>,
     grass_buckets_scratch: [Vec<[f32; 2]>; 17],
+    tree_batch_keys: Vec<ChunkBatchKey>,
+    tree_batch_gen: u64,
+    blob_far_batch_keys: Vec<FarChunkBatchKey>,
+    blob_far_batch_gen: u64,
+    batch_keys_scratch: Vec<ChunkBatchKey>,
+    batch_far_keys_scratch: Vec<FarChunkBatchKey>,
+    batch_verts_scratch: Vec<f32>,
+    batch_indices_scratch: Vec<u32>,
     themes_uploaded: bool,
     last_themes: Vec<f32>,
     blended_themes: Vec<f32>,
@@ -756,6 +788,14 @@ impl MeadowScene {
             last_sh_chunk_keys: Vec::with_capacity(64),
             old_vis_scratch: Vec::with_capacity(32),
             grass_buckets_scratch: std::array::from_fn(|_| Vec::new()),
+            tree_batch_keys: Vec::new(),
+            tree_batch_gen: 0,
+            blob_far_batch_keys: Vec::new(),
+            blob_far_batch_gen: 0,
+            batch_keys_scratch: Vec::new(),
+            batch_far_keys_scratch: Vec::new(),
+            batch_verts_scratch: Vec::new(),
+            batch_indices_scratch: Vec::new(),
             themes_uploaded: false,
             last_themes: vec![0.0f32; 672],
             blended_themes: vec![0.0f32; 672],
@@ -967,9 +1007,7 @@ impl MeadowScene {
             if let Ok(buffers) = self.gl.upload_chunk_safe(
                 gl, &mesh.mv, &mesh.mi, &mesh.bv, &mesh.bi, &mesh.fv, &mesh.fi,
             ) {
-                if in_sh_range(mesh.ox, mesh.oz) {
-                    changed = true;
-                }
+                changed = true;
                 if let Some(old) = self.chunks.insert(
                     key,
                     ChunkGpu {
@@ -982,6 +1020,12 @@ impl MeadowScene {
                         born_t: now,
                         fade_out_t: None,
                         buffers,
+                        mv: mesh.mv,
+                        mi: mesh.mi,
+                        bv: mesh.bv,
+                        bi: mesh.bi,
+                        fv: mesh.fv,
+                        fi: mesh.fi,
                     },
                 ) {
                     self.queue_chunk_delete(old.buffers);
@@ -1011,6 +1055,12 @@ impl MeadowScene {
                         born_t: now - 2.0,
                         fade_out_t: None,
                         buffers,
+                        mv: mesh.mv,
+                        mi: mesh.mi,
+                        bv: mesh.bv,
+                        bi: mesh.bi,
+                        fv: mesh.fv,
+                        fi: mesh.fi,
                     },
                 );
                 changed = true;
@@ -1444,18 +1494,74 @@ impl MeadowScene {
         );
 
         // 1B. Steady Trees pass (Pure Opaque PROG_TREE / PROG_TREE_T0, ZERO discard, CULL_FACE BACK CCW)
+        // Batch visible T0 chunks into one cached draw; keep static per-chunk draws on T1/T2 to avoid dynamic VBO rebuild spikes.
         let tree_prog = if is_t0 { PROG_TREE_T0 } else { PROG_TREE };
         self.gl.use_program(gl, tree_prog);
         let mut has_fading_trees = !is_t0 && !old_vis.is_empty();
-        for &(_, key, hide) in &vis_chunks {
-            if !is_t0 && hide.abs() > 1e-4 {
-                has_fading_trees = true;
-                continue;
+        if is_t0 {
+            self.batch_keys_scratch.clear();
+            for &(_, key, _hide) in &vis_chunks {
+                if let Some(c) = self.chunks.get(&key)
+                    && !c.mi.is_empty()
+                {
+                    self.batch_keys_scratch
+                        .push((key, chunk_wrap_sign(c.oz, cam_mod[1])));
+                }
             }
-            if let Some(c) = self.chunks.get(&key) {
-                let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
-                self.gl.set_vec3(gl, tree_prog, UniformSlot::Off, off);
-                self.gl.draw_chunk_mesh(gl, &c.buffers);
+            if !self.batch_keys_scratch.is_empty() {
+                self.batch_keys_scratch.sort_unstable();
+                if self.tree_batch_gen != self.chunks_gen
+                    || self.tree_batch_keys != self.batch_keys_scratch
+                {
+                    self.batch_verts_scratch.clear();
+                    self.batch_indices_scratch.clear();
+                    for &(key, wrap) in &self.batch_keys_scratch {
+                        if let Some(c) = self.chunks.get(&key) {
+                            let base_v = (self.batch_verts_scratch.len() / MESH_STRIDE) as u32;
+                            let ox = c.ox;
+                            let oz = c.oz + (wrap as f32) * WRAP;
+                            let start = self.batch_verts_scratch.len();
+                            self.batch_verts_scratch.extend_from_slice(&c.mv);
+                            let slice = &mut self.batch_verts_scratch[start..];
+                            for v in slice.as_chunks_mut::<MESH_STRIDE>().0 {
+                                v[0] += ox;
+                                v[2] += oz;
+                                v[11] += ox;
+                                v[13] += oz;
+                            }
+                            self.batch_indices_scratch
+                                .extend(c.mi.iter().map(|&idx| idx + base_v));
+                        }
+                    }
+                    self.gl.upload_tree_batch(
+                        gl,
+                        &self.batch_verts_scratch,
+                        &self.batch_indices_scratch,
+                    );
+                    self.tree_batch_keys.clear();
+                    self.tree_batch_keys
+                        .extend_from_slice(&self.batch_keys_scratch);
+                    self.tree_batch_gen = self.chunks_gen;
+                }
+                self.gl.set_vec3(
+                    gl,
+                    tree_prog,
+                    UniformSlot::Off,
+                    [-cam_mod[0], -cam_y, -cam_mod[1]],
+                );
+                self.gl.draw_tree_batch(gl);
+            }
+        } else {
+            for &(_, key, hide) in &vis_chunks {
+                if hide.abs() > 1e-4 {
+                    has_fading_trees = true;
+                    continue;
+                }
+                if let Some(c) = self.chunks.get(&key) {
+                    let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
+                    self.gl.set_vec3(gl, tree_prog, UniformSlot::Off, off);
+                    self.gl.draw_chunk_mesh(gl, &c.buffers);
+                }
             }
         }
         if is_t0 {
@@ -1541,7 +1647,7 @@ impl MeadowScene {
         let flower_passes: [(f32, f32, f32, StaticMeshId, usize); 2] = [
             (1.0, 0.0, 10.0, StaticMeshId::FlowerNear, 96),
             if is_t0 {
-                (0.0, 0.0, fl_r + 1.0, StaticMeshId::FlowerLite, 42)
+                (0.0, 0.0, fl_r + 1.0, StaticMeshId::FlowerLite, 36)
             } else {
                 (0.0, 7.0, fl_r + 1.0, StaticMeshId::Flower, 48)
             },
@@ -1826,16 +1932,89 @@ impl MeadowScene {
                 [1.0, LOD_NEAR, LOD_FAR]
             },
         );
-        for &(d2, key, hide) in &vis_chunks {
-            if let Some(c) = self.chunks.get(&key)
-                && (is_t0 || c.buffers.far_vao.is_some())
-                && d2 > lod_far_min_sq
-            {
-                let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
-                self.gl.set_vec3(gl, blob_far_prog, UniformSlot::Off, off);
-                self.gl.set_f32(gl, blob_far_prog, UniformSlot::Hide, hide);
-                let use_far = c.buffers.far_vao.is_some();
-                self.gl.draw_chunk_blobs(gl, &c.buffers, use_far);
+        if is_t0 {
+            self.batch_far_keys_scratch.clear();
+            for &(d2, key, _hide) in &vis_chunks {
+                if let Some(c) = self.chunks.get(&key)
+                    && d2 > lod_far_min_sq
+                {
+                    let use_far = c.buffers.far_vao.is_some();
+                    let has_data = if use_far {
+                        !c.fi.is_empty()
+                    } else {
+                        !c.bi.is_empty()
+                    };
+                    if has_data {
+                        self.batch_far_keys_scratch.push((
+                            key,
+                            chunk_wrap_sign(c.oz, cam_mod[1]),
+                            use_far,
+                        ));
+                    }
+                }
+            }
+            if !self.batch_far_keys_scratch.is_empty() {
+                self.batch_far_keys_scratch.sort_unstable();
+                if self.blob_far_batch_gen != self.chunks_gen
+                    || self.blob_far_batch_keys != self.batch_far_keys_scratch
+                {
+                    self.batch_verts_scratch.clear();
+                    self.batch_indices_scratch.clear();
+                    for &(key, wrap, use_far) in &self.batch_far_keys_scratch {
+                        if let Some(c) = self.chunks.get(&key) {
+                            let (src_v, src_i) = if use_far {
+                                (&c.fv, &c.fi)
+                            } else {
+                                (&c.bv, &c.bi)
+                            };
+                            let base_v = (self.batch_verts_scratch.len() / BLOB_STRIDE) as u32;
+                            let ox = c.ox;
+                            let oz = c.oz + (wrap as f32) * WRAP;
+                            let start = self.batch_verts_scratch.len();
+                            self.batch_verts_scratch.extend_from_slice(src_v);
+                            let slice = &mut self.batch_verts_scratch[start..];
+                            for v in slice.as_chunks_mut::<BLOB_STRIDE>().0 {
+                                v[0] += ox;
+                                v[2] += oz;
+                                v[9] += ox;
+                                v[11] += oz;
+                                v[13] += ox;
+                                v[15] += oz;
+                            }
+                            self.batch_indices_scratch
+                                .extend(src_i.iter().map(|&idx| idx + base_v));
+                        }
+                    }
+                    self.gl.upload_blob_far_batch(
+                        gl,
+                        &self.batch_verts_scratch,
+                        &self.batch_indices_scratch,
+                    );
+                    self.blob_far_batch_keys.clear();
+                    self.blob_far_batch_keys
+                        .extend_from_slice(&self.batch_far_keys_scratch);
+                    self.blob_far_batch_gen = self.chunks_gen;
+                }
+                self.gl.set_vec3(
+                    gl,
+                    blob_far_prog,
+                    UniformSlot::Off,
+                    [-cam_mod[0], -cam_y, -cam_mod[1]],
+                );
+                self.gl.set_f32(gl, blob_far_prog, UniformSlot::Hide, 0.0);
+                self.gl.draw_blob_far_batch(gl);
+            }
+        } else {
+            for &(d2, key, hide) in &vis_chunks {
+                if let Some(c) = self.chunks.get(&key)
+                    && c.buffers.far_vao.is_some()
+                    && d2 > lod_far_min_sq
+                {
+                    let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
+                    self.gl.set_vec3(gl, blob_far_prog, UniformSlot::Off, off);
+                    self.gl.set_f32(gl, blob_far_prog, UniformSlot::Hide, hide);
+                    self.gl.draw_chunk_blobs(gl, &c.buffers, true);
+                }
             }
         }
         for &(d2, idx, hide) in &old_vis {
@@ -1874,6 +2053,11 @@ impl MeadowScene {
                 .set_vec3(gl, PROG_PART, UniformSlot::PCam, [st[11], st[12], st[13]]);
             for pi in 0..part_count {
                 let p = 963 + pi * 23;
+                let pi_val = st[p + 21];
+                let count = st[p + 22].round() as i32;
+                if count <= 0 || pi_val <= 0.0 {
+                    continue;
+                }
                 self.gl.set_vec4(
                     gl,
                     PROG_PART,
@@ -1910,11 +2094,8 @@ impl MeadowScene {
                     UniformSlot::PC1,
                     [st[p + 18], st[p + 19], st[p + 20]],
                 );
-                let pi_val = st[p + 21];
-                let count = st[p + 22].round() as i32;
                 self.gl.set_f32(gl, PROG_PART, UniformSlot::PI, pi_val);
-                self.gl
-                    .draw_static(gl, StaticMeshId::Part, Some(count.max(0)));
+                self.gl.draw_static(gl, StaticMeshId::Part, Some(count));
             }
         }
 

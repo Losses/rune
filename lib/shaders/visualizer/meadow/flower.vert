@@ -320,19 +320,13 @@ uniform float uGCell;
 uniform float uGR;
 uniform float uGPer;
 out vec2 vUV;
-out float vPart;
-out vec3 vLight;
 out vec3 vRel;
-out vec3 vStem;
-out float vE;
-out vec3 vLd;
-flat out int vSp;
-flat out vec4 vBall;
-flat out vec3 vToC;
-void hideF(){ gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vUV = vec2(0.0); vPart = 0.0; vLight = vec3(0.0); vRel = vec3(0.0); vStem = vec3(0.0); vE = 0.0; vLd = vec3(0.0); vSp = 0; vBall = vec4(0.0); vToC = vec3(0.0); }
 #if MEADOW_T0
+flat out vec3 vCol;
+flat out float vE;
+flat out int vSp;
+void hideF(){ gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vUV = vec2(0.0); vRel = vec3(0.0); vCol = vec3(0.0); vE = -1.0; vSp = 0; }
 void main(){
-  if (aV.z > 1.1){ hideF(); return; }
   ivec2 k = ivec2(floor(aCell + 0.5));
   int bi = int(aBl + 0.5);
   if (float(bi) >= uGPer){ hideF(); return; }
@@ -361,38 +355,47 @@ void main(){
   float snow = clamp(P(2, z3).a + uWx.y, 0.0, 1.0);
   if (pool > 0.3 || waterLFast(w) > gy - 0.03 || bare > 0.5 || (snow > 0.6 && sp != 20 && sp != 38 && sp != 65 && sp != 66)){ hideF(); return; }
   vec3 C = flC(sp).xyz;
-  float stemH = (P(0, z3).a * 0.8 * (1.0 - 0.7 * snow) + C.y * 0.6) * (0.8 + 0.4 * h.y);
+  vec4 p0 = P(0, z3);
+  float stemH = (p0.a * 0.8 * (1.0 - 0.7 * snow) + C.y * 0.6) * (0.8 + 0.4 * h.y);
   if (sp == 12) stemH = C.y * (0.85 + 0.3 * h.y);
   float hs = C.x * (0.85 + 0.3 * hb.z);
-  vE = C.z * (0.45 + 0.4 * uBeat.x);
-  vUV = aV.xy;
-  vSp = sp;
   stemH *= mix(0.12, 1.0, grow);
-  float open = smoothstep(0.35, 1.0, grow);
   vec2 toC = -rx / max(dist, 0.01);
   vec3 side = vec3(-toC.y, 0.0, toC.x);
   vec3 base = vec3(rx.x, gy - uCamY, rx.y);
   float sw = sin(uTime * 1.4 + hb.y * 25.0) * 0.12 * stemH;
+  vec3 n = vec3(toC.x * 0.5, 0.866, toC.y * 0.5);
   vec3 rel;
   if (aV.z < 0.5){
     float W = max(clamp(hs * 0.1, 0.003, 0.022), dist * uPxAng * 0.55);
     rel = base + side * (aV.x * W + sw * aV.y * aV.y) + vec3(0.0, aV.y * stemH, 0.0);
+    vCol = lit(mix(p0.rgb, P(1, z3).rgb, 0.35) * 0.85, n, 1.0);
+    vE = -1.0;
+    vUV = vec2(0.0);
+    vSp = 0;
   } else {
+    float open = smoothstep(0.35, 1.0, grow);
     float hh = max(hs, dist * uPxAng * 1.8) * open;
     vec3 hc = base + side * sw + vec3(0.0, stemH, 0.0);
     rel = hc + side * (aV.x * hh) + vec3(0.0, aV.y * hh, 0.0);
+    vCol = lit(vec3(1.0), n, 1.0) * (1.0 - 0.25 * uWx.x);
+    vE = C.z * (0.45 + 0.4 * uBeat.x);
+    vUV = aV.xy;
+    vSp = sp;
   }
-  vec3 n = vec3(toC.x * 0.5, 0.866, toC.y * 0.5);
-  vLight = lit(vec3(1.0), n, 1.0) * (1.0 - 0.25 * uWx.x);
-  vStem = lit(mix(P(0, z3).rgb, P(1, z3).rgb, 0.35) * 0.85, n, 1.0);
-  vPart = aV.z;
   vRel = rel;
-  vLd = vec3(0.0);
-  vBall = vec4(0.0);
-  vToC = vec3(0.0);
   gl_Position = uVP * vec4(rel, 1.0);
 }
 #else
+out float vPart;
+out vec3 vLight;
+out vec3 vStem;
+out float vE;
+out vec3 vLd;
+flat out int vSp;
+flat out vec4 vBall;
+flat out vec3 vToC;
+void hideF(){ gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vUV = vec2(0.0); vPart = 0.0; vLight = vec3(0.0); vRel = vec3(0.0); vStem = vec3(0.0); vE = 0.0; vLd = vec3(0.0); vSp = 0; vBall = vec4(0.0); vToC = vec3(0.0); }
 void main(){
   ivec2 k = ivec2(floor(aCell + 0.5));
   int bi = int(aBl + 0.5);

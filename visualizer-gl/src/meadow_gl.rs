@@ -76,19 +76,111 @@ impl StaticMesh {
     }
 }
 
+pub(crate) struct DynamicChunkBatch {
+    vao: VertexArray,
+    vbo: Buffer,
+    ibo: Buffer,
+    index_count: i32,
+    index_type: u32,
+}
+
+impl DynamicChunkBatch {
+    unsafe fn create(gl: &glow::Context, attribs: &[(u32, i32, i32, i32)]) -> Result<Self> {
+        let vao = unsafe { gl.create_vertex_array() }
+            .map_err(|e| anyhow::anyhow!("glCreateVertexArray (batch) failed: {e}"))?;
+        let vbo = unsafe { gl.create_buffer() }
+            .map_err(|e| anyhow::anyhow!("glCreateBuffer (batch VBO) failed: {e}"))?;
+        let ibo = unsafe { gl.create_buffer() }
+            .map_err(|e| anyhow::anyhow!("glCreateBuffer (batch IBO) failed: {e}"))?;
+        unsafe {
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            for &(loc, size, stride_bytes, offset_bytes) in attribs {
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(
+                    loc,
+                    size,
+                    glow::FLOAT,
+                    false,
+                    stride_bytes,
+                    offset_bytes,
+                );
+            }
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
+            gl.bind_vertex_array(None);
+        }
+        Ok(Self {
+            vao,
+            vbo,
+            ibo,
+            index_count: 0,
+            index_type: glow::UNSIGNED_SHORT,
+        })
+    }
+
+    unsafe fn upload(
+        &mut self,
+        gl: &glow::Context,
+        verts: &[f32],
+        indices: &[u32],
+        stride_floats: usize,
+    ) {
+        if indices.is_empty() || verts.is_empty() {
+            self.index_count = 0;
+            return;
+        }
+        let vert_count = verts.len() / stride_floats;
+        unsafe {
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, f32_as_bytes(verts), glow::DYNAMIC_DRAW);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ibo));
+            if vert_count <= u16::MAX as usize + 1 {
+                let idx16: Vec<u16> = indices.iter().map(|&i| i as u16).collect();
+                gl.buffer_data_u8_slice(
+                    glow::ELEMENT_ARRAY_BUFFER,
+                    u16_as_bytes(&idx16),
+                    glow::DYNAMIC_DRAW,
+                );
+                self.index_type = glow::UNSIGNED_SHORT;
+            } else {
+                gl.buffer_data_u8_slice(
+                    glow::ELEMENT_ARRAY_BUFFER,
+                    u32_as_bytes(indices),
+                    glow::DYNAMIC_DRAW,
+                );
+                self.index_type = glow::UNSIGNED_INT;
+            }
+            gl.bind_vertex_array(None);
+        }
+        self.index_count = indices.len() as i32;
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_vertex_array(self.vao);
+            gl.delete_buffer(self.vbo);
+            gl.delete_buffer(self.ibo);
+        }
+    }
+}
+
 pub(crate) struct ChunkGpuBuffers {
     pub mesh_vao: Option<VertexArray>,
     pub mesh_vbo: Option<Buffer>,
     pub mesh_ibo: Option<Buffer>,
     pub mesh_count: i32,
+    pub mesh_index_type: u32,
     pub blob_vao: Option<VertexArray>,
     pub blob_vbo: Option<Buffer>,
     pub blob_ibo: Option<Buffer>,
     pub blob_count: i32,
+    pub blob_index_type: u32,
     pub far_vao: Option<VertexArray>,
     pub far_vbo: Option<Buffer>,
     pub far_ibo: Option<Buffer>,
     pub far_count: i32,
+    pub far_index_type: u32,
 }
 
 impl ChunkGpuBuffers {
@@ -449,6 +541,8 @@ pub(crate) struct MeadowGl {
     grass_bake_bl_vbo: Buffer,
     grass_tf_vbo: Buffer,
     grass_tf_cap_bytes: usize,
+    tree_batch: DynamicChunkBatch,
+    blob_far_batch: DynamicChunkBatch,
     pub scene_target: Option<DepthSceneTarget>,
     pub bloom_targets: [Option<RenderTarget>; 2],
     pub rays_target: Option<RenderTarget>,
@@ -809,21 +903,18 @@ fn build_flower_lite_geometry() -> (Vec<f32>, Vec<u16>) {
     const FLOWERS: usize = 8;
     const SEGS: usize = 12;
     let r = 0.85_f32.sqrt();
-    let mut verts = Vec::with_capacity(FLOWERS * (4 + 1 + SEGS) * 4);
-    let mut indices = Vec::with_capacity(FLOWERS * (6 + SEGS * 3));
+    let mut verts = Vec::with_capacity(FLOWERS * (4 + SEGS) * 4);
+    let mut indices = Vec::with_capacity(FLOWERS * (6 + (SEGS - 2) * 3));
     for f in 0..FLOWERS {
         let bl = f as f32;
         push_quad_3d(&mut verts, &mut indices, 0.0, bl, 0.0, 1.0);
-        let center = (verts.len() / 4) as u16;
-        verts.extend_from_slice(&[0.0, 0.0, 1.0, bl]);
+        let first = (verts.len() / 4) as u16;
         for s in 0..SEGS {
             let ang = (s as f32) * TAU / (SEGS as f32);
             verts.extend_from_slice(&[r * ang.cos(), r * ang.sin(), 1.0, bl]);
         }
-        for s in 0..SEGS {
-            let v0 = center + 1 + s as u16;
-            let v1 = center + 1 + ((s + 1) % SEGS) as u16;
-            indices.extend_from_slice(&[center, v0, v1]);
+        for s in 1..(SEGS - 1) {
+            indices.extend_from_slice(&[first, first + s as u16, first + s as u16 + 1]);
         }
     }
     (verts, indices)
@@ -1607,6 +1698,25 @@ impl MeadowGl {
             gl.bind_vertex_array(None);
         }
 
+        let mesh_stride = (MESH_STRIDE * 4) as i32;
+        let mesh_attribs = [
+            (0, 3, mesh_stride, 0),
+            (1, 3, mesh_stride, 12),
+            (2, 3, mesh_stride, 24),
+            (3, 2, mesh_stride, 36),
+            (4, 4, mesh_stride, 44),
+        ];
+        let tree_batch = unsafe { DynamicChunkBatch::create(gl, &mesh_attribs) }?;
+        let blob_stride = (BLOB_STRIDE * 4) as i32;
+        let blob_attribs = [
+            (0, 3, blob_stride, 0),
+            (1, 2, blob_stride, 12),
+            (2, 4, blob_stride, 20),
+            (3, 4, blob_stride, 36),
+            (4, 4, blob_stride, 52),
+        ];
+        let blob_far_batch = unsafe { DynamicChunkBatch::create(gl, &blob_attribs) }?;
+
         Ok(Self {
             programs,
             th_ubos,
@@ -1644,6 +1754,8 @@ impl MeadowGl {
             grass_bake_bl_vbo,
             grass_tf_vbo,
             grass_tf_cap_bytes: INITIAL_GRASS_TF_CAP_BYTES,
+            tree_batch,
+            blob_far_batch,
             scene_target: None,
             bloom_targets: [None, None],
             rays_target: None,
@@ -1782,85 +1894,80 @@ impl MeadowGl {
         fv: &[f32],
         fi: &[u32],
     ) -> Result<ChunkGpuBuffers> {
-        let (mesh_vao, mesh_vbo, mesh_ibo, mesh_count) = if !mi.is_empty() {
-            let stride = (MESH_STRIDE * 4) as i32;
-            let m = unsafe {
-                create_indexed_mesh_f32(
-                    gl,
-                    mv,
-                    Some(mi),
-                    None,
-                    &[
-                        (0, 3, stride, 0),
-                        (1, 3, stride, 12),
-                        (2, 3, stride, 24),
-                        (3, 2, stride, 36),
-                        (4, 4, stride, 44),
-                    ],
-                )
-            }?;
-            (Some(m.vao), Some(m.vbo), Some(m.ibo), m.index_count)
-        } else {
-            (None, None, None, 0)
+        type UploadedPart = (
+            Option<VertexArray>,
+            Option<Buffer>,
+            Option<Buffer>,
+            i32,
+            u32,
+        );
+        let upload_part = |verts: &[f32],
+                           indices: &[u32],
+                           stride_floats: usize,
+                           attribs: &[(u32, i32, i32, i32)]|
+         -> Result<UploadedPart> {
+            if indices.is_empty() || verts.is_empty() {
+                return Ok((None, None, None, 0, glow::UNSIGNED_SHORT));
+            }
+            let vert_count = verts.len() / stride_floats;
+            let m = if vert_count <= u16::MAX as usize + 1 {
+                let idx16: Vec<u16> = indices.iter().map(|&i| i as u16).collect();
+                unsafe { create_indexed_mesh_f32(gl, verts, None, Some(&idx16), attribs) }?
+            } else {
+                unsafe { create_indexed_mesh_f32(gl, verts, Some(indices), None, attribs) }?
+            };
+            Ok((
+                Some(m.vao),
+                Some(m.vbo),
+                Some(m.ibo),
+                m.index_count,
+                m.index_type,
+            ))
         };
 
-        let (blob_vao, blob_vbo, blob_ibo, blob_count) = if !bi.is_empty() {
-            let stride = (BLOB_STRIDE * 4) as i32;
-            let m = unsafe {
-                create_indexed_mesh_f32(
-                    gl,
-                    bv,
-                    Some(bi),
-                    None,
-                    &[
-                        (0, 3, stride, 0),
-                        (1, 2, stride, 12),
-                        (2, 4, stride, 20),
-                        (3, 4, stride, 36),
-                        (4, 4, stride, 52),
-                    ],
-                )
-            }?;
-            (Some(m.vao), Some(m.vbo), Some(m.ibo), m.index_count)
-        } else {
-            (None, None, None, 0)
-        };
+        let mesh_stride = (MESH_STRIDE * 4) as i32;
+        let (mesh_vao, mesh_vbo, mesh_ibo, mesh_count, mesh_index_type) = upload_part(
+            mv,
+            mi,
+            MESH_STRIDE,
+            &[
+                (0, 3, mesh_stride, 0),
+                (1, 3, mesh_stride, 12),
+                (2, 3, mesh_stride, 24),
+                (3, 2, mesh_stride, 36),
+                (4, 4, mesh_stride, 44),
+            ],
+        )?;
 
-        let (far_vao, far_vbo, far_ibo, far_count) = if !fi.is_empty() {
-            let stride = (BLOB_STRIDE * 4) as i32;
-            let m = unsafe {
-                create_indexed_mesh_f32(
-                    gl,
-                    fv,
-                    Some(fi),
-                    None,
-                    &[
-                        (0, 3, stride, 0),
-                        (1, 2, stride, 12),
-                        (2, 4, stride, 20),
-                        (3, 4, stride, 36),
-                        (4, 4, stride, 52),
-                    ],
-                )
-            }?;
-            (Some(m.vao), Some(m.vbo), Some(m.ibo), m.index_count)
-        } else {
-            (None, None, None, 0)
-        };
+        let blob_stride = (BLOB_STRIDE * 4) as i32;
+        let blob_attribs = [
+            (0, 3, blob_stride, 0),
+            (1, 2, blob_stride, 12),
+            (2, 4, blob_stride, 20),
+            (3, 4, blob_stride, 36),
+            (4, 4, blob_stride, 52),
+        ];
+        let (blob_vao, blob_vbo, blob_ibo, blob_count, blob_index_type) =
+            upload_part(bv, bi, BLOB_STRIDE, &blob_attribs)?;
+        let (far_vao, far_vbo, far_ibo, far_count, far_index_type) =
+            upload_part(fv, fi, BLOB_STRIDE, &blob_attribs)?;
 
         Ok(ChunkGpuBuffers {
             mesh_vao,
             mesh_vbo,
             mesh_ibo,
             mesh_count,
+            mesh_index_type,
             blob_vao,
             blob_vbo,
             blob_ibo,
             blob_count,
+            blob_index_type,
             far_vao,
             far_vbo,
             far_ibo,
             far_count,
+            far_index_type,
         })
     }
 
@@ -1905,6 +2012,8 @@ impl MeadowGl {
             gl.delete_vertex_array(self.grass_bake_vao);
             gl.delete_buffer(self.grass_bake_bl_vbo);
             gl.delete_buffer(self.grass_tf_vbo);
+            self.tree_batch.destroy(gl);
+            self.blob_far_batch.destroy(gl);
             if let Some(t) = self.scene_target.take() {
                 t.destroy(gl);
             }
@@ -2673,13 +2782,58 @@ impl MeadowGl {
         }
     }
 
+    pub(crate) fn upload_tree_batch(&mut self, gl: &glow::Context, verts: &[f32], indices: &[u32]) {
+        self.active_vao = None;
+        unsafe {
+            self.tree_batch.upload(gl, verts, indices, MESH_STRIDE);
+        }
+    }
+
+    pub(crate) fn draw_tree_batch(&mut self, gl: &glow::Context) {
+        if self.tree_batch.index_count > 0 {
+            let vao = self.tree_batch.vao;
+            let count = self.tree_batch.index_count;
+            let index_type = self.tree_batch.index_type;
+            self.bind_vao(gl, vao);
+            unsafe {
+                gl.draw_elements(glow::TRIANGLES, count, index_type, 0);
+            }
+        }
+    }
+
+    pub(crate) fn upload_blob_far_batch(
+        &mut self,
+        gl: &glow::Context,
+        verts: &[f32],
+        indices: &[u32],
+    ) {
+        self.active_vao = None;
+        unsafe {
+            self.blob_far_batch.upload(gl, verts, indices, BLOB_STRIDE);
+        }
+    }
+
+    pub(crate) fn draw_blob_far_batch(&mut self, gl: &glow::Context) {
+        let (vao, count, index_type) = (
+            self.blob_far_batch.vao,
+            self.blob_far_batch.index_count,
+            self.blob_far_batch.index_type,
+        );
+        if count > 0 {
+            self.bind_vao(gl, vao);
+            unsafe {
+                gl.draw_elements(glow::TRIANGLES, count, index_type, 0);
+            }
+        }
+    }
+
     pub(crate) fn draw_chunk_mesh(&mut self, gl: &glow::Context, buf: &ChunkGpuBuffers) {
         if let Some(vao) = buf.mesh_vao
             && buf.mesh_count > 0
         {
             self.bind_vao(gl, vao);
             unsafe {
-                gl.draw_elements(glow::TRIANGLES, buf.mesh_count, glow::UNSIGNED_INT, 0);
+                gl.draw_elements(glow::TRIANGLES, buf.mesh_count, buf.mesh_index_type, 0);
             }
         }
     }
@@ -2690,17 +2844,17 @@ impl MeadowGl {
         buf: &ChunkGpuBuffers,
         far: bool,
     ) {
-        let (vao_opt, count) = if far {
-            (buf.far_vao, buf.far_count)
+        let (vao_opt, count, index_type) = if far {
+            (buf.far_vao, buf.far_count, buf.far_index_type)
         } else {
-            (buf.blob_vao, buf.blob_count)
+            (buf.blob_vao, buf.blob_count, buf.blob_index_type)
         };
         if let Some(vao) = vao_opt
             && count > 0
         {
             self.bind_vao(gl, vao);
             unsafe {
-                gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, 0);
+                gl.draw_elements(glow::TRIANGLES, count, index_type, 0);
             }
         }
     }

@@ -20,11 +20,14 @@ in vec3 vC;
 in float vE;
 #if MEADOW_GRASS_CARD
 in vec2 vUV;
+#if !MEADOW_T0
 in float vS;
 in float vPx;
-#if !MEADOW_T0
 in vec4 vFA;
 in vec3 vFB;
+#else
+flat in float vS;
+flat in float vPx;
 #endif
 uniform float uGPer;
 #endif
