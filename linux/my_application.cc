@@ -596,17 +596,17 @@ static void my_application_activate_assistant(MyApplication* self) {
   GdkDisplay* display = gdk_display_get_default();
   g_signal_connect_object(display, "monitor-added",
                           G_CALLBACK(on_assistant_monitors_changed), self,
-                          G_CONNECT_DEFAULT);
+                          static_cast<GConnectFlags>(0));
   g_signal_connect_object(display, "monitor-removed",
                           G_CALLBACK(on_assistant_monitors_changed), self,
-                          G_CONNECT_DEFAULT);
+                          static_cast<GConnectFlags>(0));
   const int monitors = gdk_display_get_n_monitors(display);
   for (int i = 0; i < monitors; i++) {
     GdkMonitor* monitor = gdk_display_get_monitor(display, i);
     if (monitor != nullptr) {
       g_signal_connect_object(monitor, "notify::scale-factor",
                               G_CALLBACK(on_assistant_scale_changed), self,
-                              G_CONNECT_DEFAULT);
+                              static_cast<GConnectFlags>(0));
     }
   }
 
