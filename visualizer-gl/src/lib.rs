@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod covers;
+mod crt_wall_gl;
 pub mod fbo;
 pub mod ffi;
 pub mod glsl;

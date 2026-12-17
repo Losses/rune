@@ -103,7 +103,7 @@ int pileModel(Pile p, int i) {
   return packedAt(p.m, i < 6 ? i : 6);
 }
 
-#if !defined(RV_LITE) || defined(CW_GEOM_PASS)
+#if (!defined(RV_LITE) || defined(CW_GEOM_PASS)) && !defined(RV_NO_STATE)
 int bayCount(Bay b) {
   return packedAt(b.w, 5);
 }

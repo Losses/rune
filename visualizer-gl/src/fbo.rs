@@ -89,6 +89,7 @@ pub fn supports_invalidate_framebuffer(gl: &glow::Context) -> bool {
 
 const COLOR_ATTACHMENTS_1: [u32; 1] = [glow::COLOR_ATTACHMENT0];
 const COLOR_ATTACHMENTS_2: [u32; 2] = [glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1];
+const DEPTH_ATTACHMENT_1: [u32; 1] = [glow::DEPTH_ATTACHMENT];
 
 /// Invalidate `count` color attachments (`1` or `2`) on the currently bound
 /// `GL_FRAMEBUFFER` if supported by the active GL / GLES context.
@@ -111,6 +112,20 @@ pub unsafe fn invalidate_color_attachments(gl: &glow::Context, count: usize) {
         _ => return,
     };
     unsafe { gl.invalidate_framebuffer(glow::FRAMEBUFFER, attachments) };
+}
+
+/// Invalidate `GL_DEPTH_ATTACHMENT` on the currently bound `GL_FRAMEBUFFER` if
+/// supported by the active GL / GLES context so tile-based GPUs skip depth
+/// tile write-back to DRAM.
+///
+/// # Safety
+/// Must be called with a valid, current OpenGL / OpenGL ES context and a
+/// non-default offscreen FBO with a depth attachment bound to `GL_FRAMEBUFFER`.
+pub unsafe fn invalidate_depth_attachment(gl: &glow::Context) {
+    if !supports_invalidate_framebuffer(gl) {
+        return;
+    }
+    unsafe { gl.invalidate_framebuffer(glow::FRAMEBUFFER, &DEPTH_ATTACHMENT_1) };
 }
 
 /// Allocate a 2D color attachment texture with the requested format and

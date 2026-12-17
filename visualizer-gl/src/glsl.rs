@@ -138,6 +138,90 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "crt_wall_view_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall_view_body.glsl"
         )),
+        "crt_wall/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/rast_common.glsl"
+        )),
+        "crt_wall/cabinet_skin.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/cabinet_skin.glsl"
+        )),
+        "crt_wall/screen_vert_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_vert_body.glsl"
+        )),
+        "crt_wall/screen_lite.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_lite.vert"
+        )),
+        "crt_wall/screen.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen.vert"
+        )),
+        "crt_wall/front_vert_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_vert_body.glsl"
+        )),
+        "crt_wall/front_lite.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_lite.vert"
+        )),
+        "crt_wall/front.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front.vert"
+        )),
+        "crt_wall/sides_vert_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_vert_body.glsl"
+        )),
+        "crt_wall/sides_lite.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_lite.vert"
+        )),
+        "crt_wall/sides.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides.vert"
+        )),
+        "crt_wall/back.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back.vert"
+        )),
+        "crt_wall/screen_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_frag_body.glsl"
+        )),
+        "crt_wall/screen_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_t0.frag"
+        )),
+        "crt_wall/screen_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen_lite.frag"
+        )),
+        "crt_wall/screen.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/screen.frag"
+        )),
+        "crt_wall/front_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_frag_body.glsl"
+        )),
+        "crt_wall/front_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_t0.frag"
+        )),
+        "crt_wall/front_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front_lite.frag"
+        )),
+        "crt_wall/front.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/front.frag"
+        )),
+        "crt_wall/sides_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_frag_body.glsl"
+        )),
+        "crt_wall/sides_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_t0.frag"
+        )),
+        "crt_wall/sides_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides_lite.frag"
+        )),
+        "crt_wall/sides.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/sides.frag"
+        )),
+        "crt_wall/back_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back_frag_body.glsl"
+        )),
+        "crt_wall/back_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back_t0.frag"
+        )),
+        "crt_wall/back_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back_lite.frag"
+        )),
+        "crt_wall/back.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back.frag"
+        )),
         "emoji_tunnel.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel.frag"
         )),
@@ -684,6 +768,56 @@ pub fn preprocess_fragment_shader(
     dialect: GlslDialect,
 ) -> Result<String> {
     preprocess_fragment_shader_with_deps(provider, entry_path, dialect).map(|p| p.source)
+}
+
+/// Preprocess a vertex shader with `#include` expansion into standard GLES 3.00
+/// (`highp` float/int/sampler2D) or GL 3.30 Core, skipping fragment-only shims.
+pub fn preprocess_vertex_shader_with_deps(
+    provider: &impl ShaderSourceProvider,
+    entry_path: &str,
+    dialect: GlslDialect,
+) -> Result<PreprocessedShader> {
+    let mut stack = Vec::new();
+    let mut dependencies = Vec::new();
+    // Mark frag-coord shim already handled so vertex shaders never receive
+    // `FlutterFragCoord()` (which references `gl_FragCoord`).
+    let mut skip_frag_coord = true;
+    let body = expand_file(
+        provider,
+        entry_path,
+        &mut stack,
+        &mut dependencies,
+        &mut skip_frag_coord,
+    )?;
+
+    let mut out = String::with_capacity(body.len() + 256);
+    match dialect {
+        GlslDialect::Es300 => {
+            out.push_str("#version 300 es\n");
+            out.push_str("precision highp float;\n");
+            out.push_str("precision highp int;\n");
+            out.push_str("precision highp sampler2D;\n");
+        }
+        GlslDialect::Core330 => {
+            out.push_str("#version 330 core\n");
+            out.push_str("#define noise2 rv_noise2_fn\n");
+        }
+    }
+
+    out.push_str(&body);
+    Ok(PreprocessedShader {
+        source: out,
+        dependencies,
+    })
+}
+
+/// Preprocess a vertex shader into standard GLES 3.00 or GL 3.30 Core.
+pub fn preprocess_vertex_shader(
+    provider: &impl ShaderSourceProvider,
+    entry_path: &str,
+    dialect: GlslDialect,
+) -> Result<String> {
+    preprocess_vertex_shader_with_deps(provider, entry_path, dialect).map(|p| p.source)
 }
 
 fn expand_file(

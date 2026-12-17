@@ -23,11 +23,12 @@ use crate::cache::{ProgramBinaryState, ProgramCache};
 use crate::covers::CoverAtlasGpu;
 use crate::fbo::{
     FboPool, TextureFormat, TextureSampling, invalidate_color_attachments,
-    supports_invalidate_framebuffer,
+    invalidate_depth_attachment, supports_invalidate_framebuffer,
 };
 use crate::glsl::{
     DirShaderProvider, FallbackShaderProvider, GlslDialect, MemoryShaderProvider, ShaderWatch,
     fullscreen_vertex_shader, preprocess_fragment_shader_with_deps,
+    preprocess_vertex_shader_with_deps,
 };
 use crate::scenes;
 pub use crate::scenes::ActiveScene;
@@ -453,6 +454,8 @@ impl CommonUniforms {
 
 struct LoadedProgram {
     key: String,
+    vert_key: Option<String>,
+    frag_key: String,
     program: Program,
     watch: Option<ShaderWatch>,
     common_uniforms: CommonUniforms,
@@ -478,6 +481,7 @@ struct GlResources {
     vao_bound: Cell<bool>,
     assets: HashMap<String, Texture>,
     meadow: Option<scenes::meadow::MeadowScene>,
+    crt_wall: Option<crate::crt_wall_gl::CrtWallMeshes>,
     bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
@@ -569,6 +573,30 @@ impl<'a> GlOps<'a> {
         }
         // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
         unsafe { invalidate_color_attachments(self.gl, attachment_count) };
+    }
+
+    /// Invalidate `GL_DEPTH_ATTACHMENT` on the currently bound depth-buffered
+    /// FBO so TBDR GPUs skip depth tile write-back to DRAM.
+    pub(crate) fn invalidate_current_depth(&self) {
+        if !self.supports_invalidate {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { invalidate_depth_attachment(self.gl) };
+    }
+
+    /// Mark the fullscreen `empty_vao` binding cache dirty after custom mesh
+    /// VAO draws so subsequent fullscreen passes re-bind `empty_vao`.
+    pub(crate) fn mark_vao_dirty(&self) {
+        self.vao_bound.set(false);
+    }
+
+    /// Trigger post-draw program binary cache refresh for the currently bound
+    /// program after custom geometry draws.
+    pub(crate) fn refresh_active_program_binary(&self) {
+        if let Some(program_id) = self.active_program.get() {
+            self.maybe_refresh_program_binary(program_id);
+        }
     }
 
     /// Bind and invalidate `attachment_count` color attachments on a transient
@@ -868,6 +896,93 @@ impl<'a> ScenePassContext<'a> {
     pub(crate) fn get_or_compile_program(&mut self, key: &str) -> Result<ProgramId> {
         // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
         unsafe { self.renderer.get_or_compile_program(self.gl, key, None) }
+    }
+
+    pub(crate) fn get_or_compile_program_pair(
+        &mut self,
+        vert_key: &str,
+        frag_key: &str,
+    ) -> Result<ProgramId> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .get_or_compile_program_pair(self.gl, vert_key, frag_key)
+        }
+    }
+
+    pub(crate) fn ensure_depth_scene_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_scene_target(self.gl, key, width, height)
+        }
+    }
+
+    pub(crate) fn take_or_init_crt_wall_meshes(
+        &mut self,
+    ) -> Result<crate::crt_wall_gl::CrtWallMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .crt_wall
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            // SAFETY: Active GL context guaranteed by `ScenePassContext`.
+            None => unsafe { crate::crt_wall_gl::CrtWallMeshes::new(self.gl) },
+        }
+    }
+
+    pub(crate) fn put_crt_wall_meshes(&mut self, meshes: crate::crt_wall_gl::CrtWallMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.crt_wall = Some(meshes);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_crt_wall_pass(
+        &mut self,
+        meshes: &mut crate::crt_wall_gl::CrtWallMeshes,
+        snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        state_height: u32,
+        out_w: u32,
+        out_h: u32,
+        model_ranges: &[(usize, usize); scenes::crt_wall::MODEL_COUNT],
+        total_visible: usize,
+        res: &crate::crt_wall_gl::CrtWallPassResources,
+    ) {
+        let handles = self.gl_handles();
+        let ops = self.ops();
+        let packed = self.packed_frame();
+        // SAFETY: Active GL context, bound depth-enabled FBO, and valid mesh VAOs.
+        unsafe {
+            meshes.draw_pass(
+                self.gl,
+                ops,
+                handles,
+                snapshot,
+                packed,
+                profile,
+                state_height,
+                out_w,
+                out_h,
+                model_ranges,
+                total_visible,
+                res,
+            );
+        }
+        ops.invalidate_current_depth();
+        ops.mark_vao_dirty();
+        ops.refresh_active_program_binary();
     }
 
     pub(crate) fn ensure_target(
@@ -1289,19 +1404,26 @@ impl GlVisualizerRenderer {
         let Some(res) = self.gl_res.as_mut() else {
             return 0;
         };
-        let changed_indices: Vec<(ProgramId, String)> = res
+        let changed_indices: Vec<(ProgramId, String, Option<String>, String)> = res
             .programs
             .iter()
             .enumerate()
             .filter(|(_, loaded)| loaded.watch.as_ref().is_some_and(ShaderWatch::has_changed))
-            .map(|(idx, loaded)| (ProgramId(idx), loaded.key.clone()))
+            .map(|(idx, loaded)| {
+                (
+                    ProgramId(idx),
+                    loaded.key.clone(),
+                    loaded.vert_key.clone(),
+                    loaded.frag_key.clone(),
+                )
+            })
             .collect();
         if changed_indices.is_empty() {
             return 0;
         }
 
         let dialect = res.dialect;
-        let vert = fullscreen_vertex_shader(dialect);
+        let fullscreen_vert = fullscreen_vertex_shader(dialect);
         // Use DirShaderProvider (not FallbackShaderProvider) so a transiently
         // missing/empty file during an editor's atomic save fails cleanly and
         // keeps the previous working program alive instead of silently
@@ -1309,17 +1431,27 @@ impl GlVisualizerRenderer {
         let provider = DirShaderProvider::new(&self.shader_dir);
         let mut reloaded = 0_usize;
 
-        for (prog_id, key) in changed_indices {
-            let result = preprocess_fragment_shader_with_deps(&provider, &key, dialect).and_then(
-                |preprocessed| {
-                    let (prog, binary_state) = unsafe {
-                        res.cache
-                            .compile_or_load_program_with_state(gl, vert, &preprocessed.source)
+        for (prog_id, key, vert_key, frag_key) in changed_indices {
+            let result = (|| -> Result<_> {
+                let (vert_src, mut deps) = if let Some(vk) = vert_key.as_deref() {
+                    let vp = preprocess_vertex_shader_with_deps(&provider, vk, dialect)?;
+                    (vp.source, vp.dependencies)
+                } else {
+                    (fullscreen_vert.to_string(), Vec::new())
+                };
+                let fp = preprocess_fragment_shader_with_deps(&provider, &frag_key, dialect)?;
+                for d in fp.dependencies {
+                    if !deps.contains(&d) {
+                        deps.push(d);
                     }
-                    .with_context(|| format!("Failed to compile hot-reloaded shader '{key}'"))?;
-                    Ok((prog, binary_state, preprocessed.dependencies))
-                },
-            );
+                }
+                let (prog, binary_state) = unsafe {
+                    res.cache
+                        .compile_or_load_program_with_state(gl, &vert_src, &fp.source)
+                }
+                .with_context(|| format!("Failed to compile hot-reloaded shader '{key}'"))?;
+                Ok((prog, binary_state, deps))
+            })();
 
             match result {
                 Ok((new_prog, new_binary_state, deps)) => {
@@ -1546,6 +1678,9 @@ impl GlVisualizerRenderer {
             if let Some(mut meadow) = res.meadow.take() {
                 meadow.destroy(gl);
             }
+            if let Some(mut crt_wall) = res.crt_wall.take() {
+                crt_wall.destroy(gl);
+            }
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -1600,6 +1735,7 @@ impl GlVisualizerRenderer {
             vao_bound: Cell::new(false),
             assets: HashMap::new(),
             meadow: None,
+            crt_wall: None,
             bellamy_backdrop_key: None,
         });
         Ok(())
@@ -1721,6 +1857,8 @@ impl GlVisualizerRenderer {
         let prog_id = ProgramId(res.programs.len());
         res.programs.push(LoadedProgram {
             key: key.to_string(),
+            vert_key: None,
+            frag_key: key.to_string(),
             program: prog,
             watch,
             common_uniforms,
@@ -1729,6 +1867,54 @@ impl GlVisualizerRenderer {
             binary_state: RefCell::new(binary_state),
         });
         res.program_indices.insert(key.to_string(), prog_id);
+        Ok(prog_id)
+    }
+
+    pub(crate) unsafe fn get_or_compile_program_pair(
+        &mut self,
+        gl: &glow::Context,
+        vert_key: &str,
+        frag_key: &str,
+    ) -> Result<ProgramId> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        let combined_key = format!("{vert_key}+{frag_key}");
+        if let Some(&prog_id) = res.program_indices.get(&combined_key) {
+            return Ok(prog_id);
+        }
+        let dialect = res.dialect;
+        let provider = FallbackShaderProvider::new(&self.shader_dir);
+        let vert_pre = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)?;
+        let frag_pre = preprocess_fragment_shader_with_deps(&provider, frag_key, dialect)?;
+        let watch = if self.hot_reload_enabled {
+            let mut deps = vert_pre.dependencies;
+            for d in frag_pre.dependencies {
+                if !deps.contains(&d) {
+                    deps.push(d);
+                }
+            }
+            Some(ShaderWatch::capture(&self.shader_dir, &deps))
+        } else {
+            None
+        };
+        let (prog, binary_state) = unsafe {
+            res.cache
+                .compile_or_load_program_with_state(gl, &vert_pre.source, &frag_pre.source)
+        }
+        .with_context(|| format!("Failed to build program pair '{combined_key}'"))?;
+        let common_uniforms = unsafe { CommonUniforms::query(gl, prog) };
+        let prog_id = ProgramId(res.programs.len());
+        res.programs.push(LoadedProgram {
+            key: combined_key.clone(),
+            vert_key: Some(vert_key.to_string()),
+            frag_key: frag_key.to_string(),
+            program: prog,
+            watch,
+            common_uniforms,
+            uniform_locations: RefCell::new(HashMap::new()),
+            sampler_units: RefCell::new(Vec::new()),
+            binary_state: RefCell::new(binary_state),
+        });
+        res.program_indices.insert(combined_key, prog_id);
         Ok(prog_id)
     }
 
@@ -2617,6 +2803,44 @@ mod tests {
                 assert!(
                     out.status.success(),
                     "glslangValidator failed for {shader} ({tag}):\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+
+            let crt_wall_rast_pairs = [
+                ("crt_wall/screen_lite.vert", "crt_wall/screen_t0.frag"),
+                ("crt_wall/screen_lite.vert", "crt_wall/screen_lite.frag"),
+                ("crt_wall/screen.vert", "crt_wall/screen.frag"),
+                ("crt_wall/front_lite.vert", "crt_wall/front_t0.frag"),
+                ("crt_wall/front_lite.vert", "crt_wall/front_lite.frag"),
+                ("crt_wall/front.vert", "crt_wall/front.frag"),
+                ("crt_wall/sides_lite.vert", "crt_wall/sides_t0.frag"),
+                ("crt_wall/sides_lite.vert", "crt_wall/sides_lite.frag"),
+                ("crt_wall/sides.vert", "crt_wall/sides.frag"),
+                ("crt_wall/back.vert", "crt_wall/back_t0.frag"),
+                ("crt_wall/back.vert", "crt_wall/back_lite.frag"),
+                ("crt_wall/back.vert", "crt_wall/back.frag"),
+            ];
+            for (idx, (vert_key, frag_key)) in crt_wall_rast_pairs.iter().enumerate() {
+                let vert_src = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {vert_key} ({tag}): {e}"))
+                    .source;
+                let frag_src = preprocess_fragment_shader(&provider, frag_key, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {frag_key} ({tag}): {e}"));
+                let vp = tmp_dir.join(format!("{tag}_cw_{idx}.vert"));
+                let fp = tmp_dir.join(format!("{tag}_cw_{idx}.frag"));
+                fs::write(&vp, vert_src).expect("write cw vert");
+                fs::write(&fp, frag_src).expect("write cw frag");
+                let out = Command::new("glslangValidator")
+                    .arg("-l")
+                    .arg(&vp)
+                    .arg(&fp)
+                    .output()
+                    .expect("run glslangValidator on crt_wall rast pair");
+                assert!(
+                    out.status.success(),
+                    "glslangValidator link failed for ({vert_key}, {frag_key}) ({tag}):\nstdout: {}\nstderr: {}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );

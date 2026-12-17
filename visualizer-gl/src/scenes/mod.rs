@@ -212,46 +212,42 @@ mod tests {
         assert_eq!(armillary::shader_for_tier(DeviceTier::T2), "armillary.frag");
         assert_eq!(armillary::shader_for_tier(DeviceTier::T3), "armillary.frag");
 
+        let cw_t0 = crt_wall::shaders_for_tier(DeviceTier::T0);
         assert_eq!(
-            crt_wall::geom_shader_for_tier(DeviceTier::T0),
-            "crt_wall_geom_t0.frag"
+            cw_t0.screen,
+            ("crt_wall/screen_lite.vert", "crt_wall/screen_t0.frag")
         );
         assert_eq!(
-            crt_wall::geom_shader_for_tier(DeviceTier::T1),
-            "crt_wall_geom.frag"
+            cw_t0.front,
+            ("crt_wall/front_lite.vert", "crt_wall/front_t0.frag")
         );
         assert_eq!(
-            crt_wall::geom_shader_for_tier(DeviceTier::T2),
-            "crt_wall_geom.frag"
+            cw_t0.sides,
+            ("crt_wall/sides_lite.vert", "crt_wall/sides_t0.frag")
         );
-        assert_eq!(
-            crt_wall::geom_shader_for_tier(DeviceTier::T3),
-            "crt_wall_geom.frag"
-        );
+        assert_eq!(cw_t0.back, ("crt_wall/back.vert", "crt_wall/back_t0.frag"));
+        assert_eq!(cw_t0.scale, 0.75);
 
+        let cw_t1 = crt_wall::shaders_for_tier(DeviceTier::T1);
         assert_eq!(
-            crt_wall::view_shaders_and_scale(DeviceTier::T0),
-            (
-                &[
-                    "crt_wall_sides_t0.frag",
-                    "crt_wall_front_t0.frag",
-                    "crt_wall_screen_t0.frag"
-                ][..],
-                0.75
-            )
+            cw_t1.screen,
+            ("crt_wall/screen_lite.vert", "crt_wall/screen_lite.frag")
         );
+        assert_eq!(cw_t1.scale, 1.0);
+
+        let cw_t2 = crt_wall::shaders_for_tier(DeviceTier::T2);
         assert_eq!(
-            crt_wall::view_shaders_and_scale(DeviceTier::T1),
-            (&["crt_wall_view_lite.frag"][..], 1.0)
+            cw_t2.screen,
+            ("crt_wall/screen.vert", "crt_wall/screen.frag")
         );
+        assert_eq!(cw_t2.scale, 1.0);
+
+        let cw_t3 = crt_wall::shaders_for_tier(DeviceTier::T3);
         assert_eq!(
-            crt_wall::view_shaders_and_scale(DeviceTier::T2),
-            (&["crt_wall_view.frag"][..], 1.0)
+            cw_t3.screen,
+            ("crt_wall/screen.vert", "crt_wall/screen.frag")
         );
-        assert_eq!(
-            crt_wall::view_shaders_and_scale(DeviceTier::T3),
-            (&["crt_wall_view.frag"][..], 1.0)
-        );
+        assert_eq!(cw_t3.scale, 1.0);
 
         assert_eq!(
             emoji_tunnel::shader_and_scale(DeviceTier::T0),

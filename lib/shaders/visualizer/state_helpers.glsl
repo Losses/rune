@@ -114,6 +114,7 @@ float rvReadWaveform(float u) {
 }
 #endif
 
+#ifndef RV_VERTEX_SHADER
 // T0/T1 (uTierInfo.x < 1.5): apply AgX tone-mapping, vignette, and IGN
 // dithering directly so cross-pass HDR encoding and composite.frag can be
 // skipped. T2/T3 (uTierInfo.x >= 1.5): encode linear HDR into RGBA8.
@@ -147,3 +148,4 @@ vec4 rvFinishScene(vec3 linearCol, vec2 uv) {
   return rvEncodeHdr(linearCol);
 #endif
 }
+#endif
