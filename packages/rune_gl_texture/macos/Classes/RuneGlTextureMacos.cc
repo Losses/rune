@@ -183,6 +183,73 @@ void RuneGlTextureMacos::RequestFrame() {
   cv_.notify_one();
 }
 
+bool RuneGlTextureMacos::StartWarmup(uint32_t tier,
+                                     WarmupProgress* out_progress,
+                                     bool* out_active,
+                                     std::string* error_out) {
+  if (tier > 3u) {
+    if (error_out != nullptr) {
+      *error_out = "Invalid warmup tier (expected 0..=3)";
+    }
+    return false;
+  }
+
+  WarmupProgress snapshot{};
+  bool active = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || disposed_) {
+      if (error_out != nullptr) {
+        *error_out = "RuneGlTextureMacos is disposed";
+      }
+      return false;
+    }
+    if (hub_.warmup_begin == nullptr || hub_.warmup_step == nullptr) {
+      warmup_active_ = false;
+      warmup_begin_pending_ = false;
+      warmup_has_progress_ = true;
+      warmup_progress_ = WarmupProgress{0, 0, 1.0f, 0.0f, -1, 1};
+      snapshot = warmup_progress_;
+      active = false;
+    } else {
+      pending_warmup_tier_ = tier;
+      warmup_begin_pending_ = true;
+      warmup_active_ = true;
+      warmup_has_progress_ = true;
+      warmup_progress_ =
+          WarmupProgress{0, tier == 0 ? 9u : 11u, 0.0f, -1.0f, -1, 0};
+      frame_requested_ = true;
+      snapshot = warmup_progress_;
+      active = true;
+    }
+  }
+  if (active) {
+    cv_.notify_one();
+  }
+  if (out_progress != nullptr) {
+    *out_progress = snapshot;
+  }
+  if (out_active != nullptr) {
+    *out_active = active;
+  }
+  return true;
+}
+
+bool RuneGlTextureMacos::GetWarmupProgress(WarmupProgress* out_progress,
+                                           bool* out_active) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!warmup_has_progress_) {
+    return false;
+  }
+  if (out_progress != nullptr) {
+    *out_progress = warmup_progress_;
+  }
+  if (out_active != nullptr) {
+    *out_active = warmup_active_;
+  }
+  return true;
+}
+
 void RuneGlTextureMacos::Dispose() {
   {
     std::lock_guard<std::mutex> front_lock(front_mutex_);
@@ -237,6 +304,10 @@ bool RuneGlTextureMacos::LoadHubSymbols(CreateError* error_out) {
   // linked directly into the Runner binary or already loaded globally.
   if (ResolveAllHubSymbols(RTLD_DEFAULT, &syms.create, &syms.destroy,
                            &syms.set_scene, &syms.render_to_fbo)) {
+    ResolveSymbol(RTLD_DEFAULT, "rune_gl_warmup_begin", &syms.warmup_begin);
+    ResolveSymbol(RTLD_DEFAULT, "rune_gl_warmup_step", &syms.warmup_step);
+    ResolveSymbol(RTLD_DEFAULT, "rune_gl_warmup_get_progress",
+                  &syms.warmup_get_progress);
     hub_ = syms;
     return true;
   }
@@ -264,6 +335,10 @@ bool RuneGlTextureMacos::LoadHubSymbols(CreateError* error_out) {
     }
     if (ResolveAllHubSymbols(handle, &syms.create, &syms.destroy,
                              &syms.set_scene, &syms.render_to_fbo)) {
+      ResolveSymbol(handle, "rune_gl_warmup_begin", &syms.warmup_begin);
+      ResolveSymbol(handle, "rune_gl_warmup_step", &syms.warmup_step);
+      ResolveSymbol(handle, "rune_gl_warmup_get_progress",
+                    &syms.warmup_get_progress);
       syms.handle = handle;
       syms.owns_handle = owns;
       hub_ = syms;
@@ -636,12 +711,15 @@ void RuneGlTextureMacos::RenderThreadMain() {
     uint32_t target_h = 0;
     std::string scene_to_set;
     bool apply_scene = false;
+    bool run_warmup_begin = false;
+    uint32_t warmup_tier = 2;
+    bool run_warmup_step = false;
 
     {
       std::unique_lock<std::mutex> lock(mutex_);
       cv_.wait(lock, [this]() {
         return stopping_ || frame_requested_ || resize_pending_ ||
-               has_pending_scene_;
+               has_pending_scene_ || warmup_begin_pending_ || warmup_active_;
       });
 
       if (stopping_) {
@@ -658,10 +736,48 @@ void RuneGlTextureMacos::RenderThreadMain() {
         has_pending_scene_ = false;
         apply_scene = true;
       }
+      run_warmup_begin = warmup_begin_pending_;
+      warmup_tier = pending_warmup_tier_;
+      warmup_begin_pending_ = false;
+      run_warmup_step = warmup_active_;
     }
 
     if (apply_scene && rust_renderer_ != nullptr && hub_.set_scene != nullptr) {
       hub_.set_scene(rust_renderer_, scene_to_set.c_str());
+    }
+
+    if (run_warmup_step && rust_renderer_ != nullptr) {
+      WarmupProgress progress{};
+      if (run_warmup_begin && hub_.warmup_begin != nullptr) {
+        hub_.warmup_begin(rust_renderer_, warmup_tier, &progress);
+      }
+      if (hub_.warmup_step != nullptr) {
+        const int32_t step_rc =
+            hub_.warmup_step(rust_renderer_, &ResolveGlProcAddr, &progress);
+        if (step_rc != 0) {
+          progress.is_complete = 1;
+          progress.progress = 1.0f;
+          progress.eta_seconds = 0.0f;
+          progress.current_scene_id = -1;
+        }
+      } else {
+        progress.is_complete = 1;
+        progress.progress = 1.0f;
+        progress.eta_seconds = 0.0f;
+        progress.current_scene_id = -1;
+      }
+      const bool done = progress.is_complete != 0;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        warmup_progress_ = progress;
+        warmup_has_progress_ = true;
+        if (done && !warmup_begin_pending_) {
+          warmup_active_ = false;
+        }
+      }
+      if (!done) {
+        continue;
+      }
     }
 
     int back_index = 0;

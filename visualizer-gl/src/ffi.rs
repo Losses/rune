@@ -7,8 +7,10 @@ use std::path::PathBuf;
 use std::ptr;
 
 use log::error;
+use visualizer::DeviceTier;
 
-use crate::renderer::GlVisualizerRenderer;
+use crate::renderer::{ActiveScene, GlVisualizerRenderer};
+use crate::warmup::WarmupProgress;
 
 /// Function pointer type matching `eglGetProcAddress` / `glXGetProcAddress`.
 pub type GetProcAddrFn = unsafe extern "C" fn(*const c_char) -> *const c_void;
@@ -282,6 +284,159 @@ pub unsafe extern "C" fn rune_gl_render_to_fbo(
     result.unwrap_or(-99)
 }
 
+/// C-compatible foreground shader warmup progress snapshot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RuneGlWarmupProgress {
+    pub completed_steps: u32,
+    pub total_steps: u32,
+    /// Weighted progress in `0.0..=1.0`.
+    pub progress: f32,
+    /// Calibrated remaining seconds, or `-1.0` when not yet calibrated.
+    pub eta_seconds: f32,
+    /// Stable scene index (`0..=9`), or `-1` when warmup is complete.
+    pub current_scene_id: i32,
+    /// `1` when all warmup steps are complete, `0` otherwise.
+    pub is_complete: u8,
+}
+
+fn scene_to_ffi_id(scene: ActiveScene) -> i32 {
+    match scene {
+        ActiveScene::Validation => 0,
+        ActiveScene::Growth => 1,
+        ActiveScene::Armillary => 2,
+        ActiveScene::Bellamy => 3,
+        ActiveScene::CrtWall => 4,
+        ActiveScene::EmojiTunnel => 5,
+        ActiveScene::Meadow => 6,
+        ActiveScene::NeonStreet => 7,
+        ActiveScene::Paperclip => 8,
+        ActiveScene::ToriiSea => 9,
+    }
+}
+
+fn tier_from_ffi(tier: u32) -> Option<DeviceTier> {
+    match tier {
+        0 => Some(DeviceTier::T0),
+        1 => Some(DeviceTier::T1),
+        2 => Some(DeviceTier::T2),
+        3 => Some(DeviceTier::T3),
+        _ => None,
+    }
+}
+
+fn to_ffi_warmup_progress(progress: WarmupProgress) -> RuneGlWarmupProgress {
+    RuneGlWarmupProgress {
+        completed_steps: progress.completed_steps as u32,
+        total_steps: progress.total_steps as u32,
+        progress: progress.progress,
+        eta_seconds: progress.eta_seconds.unwrap_or(-1.0),
+        current_scene_id: progress.current_scene.map(scene_to_ffi_id).unwrap_or(-1),
+        is_complete: u8::from(progress.is_complete),
+    }
+}
+
+/// Begin a stepped foreground shader warmup session for `tier` (`0 = T0`,
+/// `1 = T1`, `2 = T2`, `3 = T3`).
+///
+/// Writes initial progress into `*out_progress` if non-null.
+/// Returns `0` on success, `-1` if `ctx` is null, `-2` if `tier` is out of range.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle returned by [`rune_gl_create`], and
+/// `out_progress` must be null or point to writable storage for
+/// [`RuneGlWarmupProgress`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_warmup_begin(
+    ctx: *mut RuneGlRenderer,
+    tier: u32,
+    out_progress: *mut RuneGlWarmupProgress,
+) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let Some(device_tier) = tier_from_ffi(tier) else {
+        return -2;
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let renderer = unsafe { &mut (*ctx).inner };
+        let progress = renderer.begin_warmup(device_tier);
+        if !out_progress.is_null() {
+            unsafe { *out_progress = to_ffi_warmup_progress(progress) };
+        }
+        0
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Execute one stepped foreground warmup render (`32x32` offscreen FBO) on the
+/// current GL context and write updated progress into `*out_progress` if non-null.
+///
+/// Returns `0` on success, `-1` if `ctx` is null, `-2` if `get_proc_addr` is
+/// missing, `-3` on warmup/render error.
+///
+/// # Safety
+/// Must be called with a valid, current GL context. `ctx` and `get_proc_addr`
+/// must be valid, and `out_progress` must be null or point to writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_warmup_step(
+    ctx: *mut RuneGlRenderer,
+    get_proc_addr: Option<GetProcAddrFn>,
+    out_progress: *mut RuneGlWarmupProgress,
+) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let Some(loader) = get_proc_addr else {
+        return -2;
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
+        match unsafe { renderer.step_warmup(gl) } {
+            Ok(progress) => {
+                if !out_progress.is_null() {
+                    unsafe { *out_progress = to_ffi_warmup_progress(progress) };
+                }
+                0
+            }
+            Err(err) => {
+                error!("rune_gl_warmup_step failed: {err:#}");
+                -3
+            }
+        }
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Read the current foreground warmup progress without running a warmup step.
+///
+/// Returns `0` if a warmup session exists and `*out_progress` was populated,
+/// `1` if no warmup session has been started, or `-1` if either pointer is null.
+///
+/// # Safety
+/// `ctx` must be a valid renderer handle and `out_progress` must point to
+/// writable storage for [`RuneGlWarmupProgress`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_gl_warmup_get_progress(
+    ctx: *const RuneGlRenderer,
+    out_progress: *mut RuneGlWarmupProgress,
+) -> i32 {
+    if ctx.is_null() || out_progress.is_null() {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let renderer = unsafe { &(*ctx).inner };
+        match renderer.warmup_progress() {
+            Some(progress) => {
+                unsafe { *out_progress = to_ffi_warmup_progress(progress) };
+                0
+            }
+            None => 1,
+        }
+    }));
+    result.unwrap_or(-99)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +490,51 @@ mod tests {
     #[test]
     fn surface_flip_flag_bit_is_nonzero_and_stable() {
         assert_eq!(RUNE_GL_SURFACE_FLAG_FLIP_Y, 1);
+    }
+
+    #[test]
+    fn warmup_ffi_validates_arguments_and_reports_initial_progress() {
+        unsafe {
+            let mut progress = RuneGlWarmupProgress::default();
+            assert_eq!(rune_gl_warmup_begin(ptr::null_mut(), 1, &mut progress), -1);
+            assert_eq!(
+                rune_gl_warmup_step(ptr::null_mut(), None, &mut progress),
+                -1
+            );
+            assert_eq!(rune_gl_warmup_get_progress(ptr::null(), &mut progress), -1);
+
+            let shader_dir = CString::new("").unwrap();
+            let asset_dir = CString::new("").unwrap();
+            let handle = rune_gl_create(shader_dir.as_ptr(), asset_dir.as_ptr(), ptr::null());
+            assert!(!handle.is_null());
+
+            // No session started yet => returns 1.
+            assert_eq!(rune_gl_warmup_get_progress(handle, &mut progress), 1);
+
+            // Invalid tier => returns -2.
+            assert_eq!(rune_gl_warmup_begin(handle, 99, &mut progress), -2);
+
+            // Valid begin for T2 => returns 0 and populates initial progress.
+            assert_eq!(rune_gl_warmup_begin(handle, 2, &mut progress), 0);
+            assert_eq!(progress.completed_steps, 0);
+            assert!(progress.total_steps >= 9);
+            assert_eq!(progress.progress, 0.0);
+            assert_eq!(progress.eta_seconds, -1.0);
+            assert_eq!(progress.is_complete, 0);
+            assert_eq!(
+                progress.current_scene_id,
+                scene_to_ffi_id(ActiveScene::Paperclip)
+            );
+
+            // Progress getter matches begin output.
+            let mut queried = RuneGlWarmupProgress::default();
+            assert_eq!(rune_gl_warmup_get_progress(handle, &mut queried), 0);
+            assert_eq!(queried, progress);
+
+            // Step without loader => returns -2.
+            assert_eq!(rune_gl_warmup_step(handle, None, &mut progress), -2);
+
+            rune_gl_destroy(handle, None);
+        }
     }
 }

@@ -5,6 +5,48 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+/// Progress snapshot reported by native stepped shader warmup.
+@immutable
+class RuneGlWarmupProgress {
+  const RuneGlWarmupProgress({
+    required this.active,
+    required this.completedSteps,
+    required this.totalSteps,
+    required this.progress,
+    required this.etaSeconds,
+    required this.currentSceneId,
+    required this.isComplete,
+  });
+
+  final bool active;
+  final int completedSteps;
+  final int totalSteps;
+
+  /// Weighted progress in `0.0..=1.0`.
+  final double progress;
+
+  /// Calibrated remaining seconds, or `null` before calibration completes.
+  final double? etaSeconds;
+
+  /// Native scene index (`0..=9`), or `-1` when complete.
+  final int currentSceneId;
+  final bool isComplete;
+
+  static RuneGlWarmupProgress? fromMap(Map<Object?, Object?>? map) {
+    if (map == null) return null;
+    final rawEta = (map['etaSeconds'] as num?)?.toDouble() ?? -1.0;
+    return RuneGlWarmupProgress(
+      active: map['active'] == true,
+      completedSteps: (map['completedSteps'] as num?)?.toInt() ?? 0,
+      totalSteps: (map['totalSteps'] as num?)?.toInt() ?? 0,
+      progress: ((map['progress'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 1.0),
+      etaSeconds: rawEta >= 0.0 ? rawEta : null,
+      currentSceneId: (map['currentSceneId'] as num?)?.toInt() ?? -1,
+      isComplete: map['isComplete'] == true,
+    );
+  }
+}
+
 /// Controller managing a native OpenGL texture registered via `FlTextureGL`.
 class RuneGlTextureController {
   static const MethodChannel _channel = MethodChannel('rune_gl_texture');
@@ -89,6 +131,62 @@ class RuneGlTextureController {
     });
   }
 
+  /// Query the host platform's default shader cache directory when Dart cannot
+  /// resolve it directly (for example Android `context.cacheDir`).
+  Future<String?> getCacheDir() async {
+    if (_disposed) return null;
+    try {
+      final dir = await _channel.invokeMethod<String>('getCacheDir');
+      return (dir != null && dir.isNotEmpty) ? dir : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Start a stepped foreground shader warmup session for [tier] (`0..=3`).
+  ///
+  /// Returns `null` if the host platform does not implement stepped warmup.
+  Future<RuneGlWarmupProgress?> startWarmup(int tier) async {
+    final id = _textureId;
+    if (_disposed || id == null) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'startWarmup',
+        <String, Object>{
+          'textureId': id,
+          'tier': tier.clamp(0, 3),
+        },
+      );
+      return RuneGlWarmupProgress.fromMap(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Query the current foreground shader warmup progress, or `null` if no
+  /// warmup session has been started.
+  Future<RuneGlWarmupProgress?> getWarmupProgress() async {
+    final id = _textureId;
+    if (_disposed || id == null) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'getWarmupProgress',
+        <String, Object>{
+          'textureId': id,
+        },
+      );
+      return RuneGlWarmupProgress.fromMap(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   /// Unregister and destroy the native GL texture and its renderer handle.
   Future<void> dispose() async {
     if (_disposed) return;
@@ -122,6 +220,9 @@ class RuneGlTextureView extends StatefulWidget {
     this.onTextureIdChanged,
     this.onFrameRendered,
     this.onError,
+    this.warmupOnFirstOpen = false,
+    this.warmupTier = 2,
+    this.onWarmupProgress,
   });
 
   /// Native GL scene identifier (`"armillary"`, `"growth"`, `"validation"`, etc.).
@@ -176,6 +277,45 @@ class RuneGlTextureView extends StatefulWidget {
   /// Optional callback invoked when native GL texture creation fails.
   final void Function(Object error)? onError;
 
+  /// When `true`, automatically starts stepped foreground shader warmup on
+  /// first open if `<cache_dir>/warmup_manifest.json` does not exist yet.
+  final bool warmupOnFirstOpen;
+
+  /// Target tier (`0..=3`) passed to native `startWarmup`.
+  final int warmupTier;
+
+  /// Optional callback invoked as stepped foreground warmup advances.
+  final ValueChanged<RuneGlWarmupProgress>? onWarmupProgress;
+
+  /// Resolve the default persistent shader cache directory for the host OS.
+  static String resolveDefaultCacheDir() {
+    if (Platform.isAndroid) {
+      return '';
+    }
+    final sep = Platform.pathSeparator;
+    if (Platform.isWindows) {
+      final localAppData = Platform.environment['LOCALAPPDATA'];
+      if (localAppData != null && localAppData.isNotEmpty) {
+        return '$localAppData${sep}Rune${sep}shader_cache';
+      }
+    } else if (Platform.isLinux) {
+      final xdgCache = Platform.environment['XDG_CACHE_HOME'];
+      if (xdgCache != null && xdgCache.isNotEmpty) {
+        return '$xdgCache${sep}rune${sep}gl_program_cache';
+      }
+      final home = Platform.environment['HOME'];
+      if (home != null && home.isNotEmpty) {
+        return '$home$sep.cache${sep}rune${sep}gl_program_cache';
+      }
+    } else if (Platform.isMacOS || Platform.isIOS) {
+      final home = Platform.environment['HOME'];
+      if (home != null && home.isNotEmpty) {
+        return '$home${sep}Library${sep}Caches${sep}Rune${sep}gl_program_cache';
+      }
+    }
+    return '${Directory.systemTemp.path}${sep}rune_gl_program_cache';
+  }
+
   @override
   State<RuneGlTextureView> createState() => _RuneGlTextureViewState();
 }
@@ -189,6 +329,9 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
   int? _textureId;
   bool _creating = false;
   bool _frameInFlight = false;
+  bool _warmingUp = false;
+  bool _warmupNotifiedActive = false;
+  bool _warmupPollInFlight = false;
   int _sceneEpoch = 0;
   int _lastWidth = 0;
   int _lastHeight = 0;
@@ -278,6 +421,62 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
 
   void _onTick(Duration _) {
     if (!widget.active || _textureId == null) return;
+    if (_warmingUp) {
+      if (!_frameInFlight) {
+        _frameInFlight = true;
+        unawaited(
+          _controller
+              .markFrameAvailable()
+              .catchError((Object err) {
+                debugPrint('RuneGlTextureView: warmup step tick failed: $err');
+              })
+              .whenComplete(() {
+                _frameInFlight = false;
+              }),
+        );
+      }
+      if (!_warmupPollInFlight) {
+        _warmupPollInFlight = true;
+        unawaited(
+          _controller
+              .getWarmupProgress()
+              .then((progress) {
+                if (!mounted || _controller.isDisposed) return;
+                if (progress == null ||
+                    progress.isComplete ||
+                    !progress.active) {
+                  _warmingUp = false;
+                  if (progress == null && _warmupNotifiedActive) {
+                    _warmupNotifiedActive = false;
+                    widget.onWarmupProgress?.call(
+                      const RuneGlWarmupProgress(
+                        active: false,
+                        completedSteps: 0,
+                        totalSteps: 0,
+                        progress: 1.0,
+                        etaSeconds: 0.0,
+                        currentSceneId: -1,
+                        isComplete: true,
+                      ),
+                    );
+                    return;
+                  }
+                  _warmupNotifiedActive = false;
+                } else {
+                  _warmupNotifiedActive = true;
+                }
+                if (progress != null) {
+                  widget.onWarmupProgress?.call(progress);
+                }
+              })
+              .whenComplete(() {
+                _warmupPollInFlight = false;
+              }),
+        );
+      }
+      return;
+    }
+
     final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
     final due = widget.shouldRenderFrame?.call(frameTime) ?? true;
     if (due && !_frameInFlight) {
@@ -379,18 +578,46 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
     if (widget.cacheDir != null && widget.cacheDir!.isNotEmpty) {
       return widget.cacheDir!;
     }
+    return RuneGlTextureView.resolveDefaultCacheDir();
+  }
+
+  void _startFirstOpenWarmupForDir(String cacheDir) {
+    if (cacheDir.isEmpty) return;
+    final manifestPath =
+        '$cacheDir${Platform.pathSeparator}warmup_manifest.json';
+    if (File(manifestPath).existsSync()) return;
+
+    _warmingUp = true;
+    unawaited(
+      _controller.startWarmup(widget.warmupTier).then((progress) {
+        if (!mounted || _controller.isDisposed) return;
+        if (progress == null || progress.isComplete || !progress.active) {
+          _warmingUp = false;
+          _warmupNotifiedActive = false;
+        } else {
+          _warmupNotifiedActive = true;
+        }
+        if (progress != null) {
+          widget.onWarmupProgress?.call(progress);
+        }
+      }),
+    );
+  }
+
+  void _maybeStartFirstOpenWarmup(String cacheDir) {
+    if (!widget.warmupOnFirstOpen) return;
+    if (cacheDir.isNotEmpty) {
+      _startFirstOpenWarmupForDir(cacheDir);
+      return;
+    }
     if (Platform.isAndroid) {
-      // Let the Android plugin resolve Context.cacheDir for program caching.
-      return '';
+      unawaited(
+        _controller.getCacheDir().then((platformDir) {
+          if (!mounted || _controller.isDisposed || platformDir == null) return;
+          _startFirstOpenWarmupForDir(platformDir);
+        }),
+      );
     }
-    final sep = Platform.pathSeparator;
-    if (Platform.isWindows) {
-      final localAppData = Platform.environment['LOCALAPPDATA'];
-      if (localAppData != null && localAppData.isNotEmpty) {
-        return '$localAppData${sep}Rune${sep}shader_cache';
-      }
-    }
-    return '${Directory.systemTemp.path}${sep}rune_gl_program_cache';
   }
 
   void _ensureSize(int width, int height) {
@@ -401,6 +628,7 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
       _lastWidth = width;
       _lastHeight = height;
       final createdSceneId = widget.sceneId;
+      final resolvedCacheDir = _resolveCacheDir();
       unawaited(
         _controller
             .create(
@@ -408,7 +636,7 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
               height: height,
               shaderDir: _resolveShaderDir(),
               assetDir: _resolveAssetDir(),
-              cacheDir: _resolveCacheDir(),
+              cacheDir: resolvedCacheDir,
               sceneId: createdSceneId,
             )
             .then((id) {
@@ -418,6 +646,7 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
                 _creating = false;
               });
               widget.onTextureIdChanged?.call(id);
+              _maybeStartFirstOpenWarmup(resolvedCacheDir);
               _syncTicker();
               if (widget.sceneId != createdSceneId) {
                 _applyScene(widget.sceneId);

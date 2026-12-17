@@ -35,6 +35,10 @@ pub use crate::scenes::ActiveScene;
 use crate::state::{
     PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot_into,
 };
+use crate::warmup::{
+    CompileProgressEstimator, WARMUP_RENDER_SIZE, WarmupBackend, WarmupManifest,
+    WarmupManifestCheck, WarmupProgress, WarmupStep, build_warmup_plan,
+};
 
 const SAVED_TEXTURE_UNITS: usize = 9;
 const HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(500);
@@ -467,6 +471,7 @@ struct LoadedProgram {
 struct GlResources {
     dialect: GlslDialect,
     supports_invalidate: bool,
+    parallel_shader_compile_supported: bool,
     cache: ProgramCache,
     empty_vao: VertexArray,
     fallback_tex: Texture,
@@ -881,6 +886,10 @@ impl<'a> ScenePassContext<'a> {
     #[allow(dead_code)]
     pub(crate) fn dialect(&self) -> GlslDialect {
         self.renderer.gl_res.as_ref().expect("gl_res").dialect
+    }
+
+    pub(crate) fn program_cache(&self) -> &ProgramCache {
+        &self.renderer.gl_res.as_ref().expect("gl_res").cache
     }
 
     #[allow(dead_code)]
@@ -1469,6 +1478,13 @@ fn should_enable_hot_reload(shader_dir: &Path) -> bool {
         .unwrap_or(true)
 }
 
+struct WarmupSession {
+    tier: DeviceTier,
+    steps: Vec<WarmupStep>,
+    next_step: usize,
+    estimator: CompileProgressEstimator,
+}
+
 /// Multi-pass native OpenGL visualizer renderer.
 pub struct GlVisualizerRenderer {
     shader_dir: PathBuf,
@@ -1483,6 +1499,8 @@ pub struct GlVisualizerRenderer {
     cached_packed_key: Option<(u64, u32, u32, DeviceTier)>,
     packed_scratch: PackedFrameData,
     current_snapshot: Option<Arc<FrameSnapshot>>,
+    warmup_snapshot_override: Option<Arc<FrameSnapshot>>,
+    warmup_session: Option<WarmupSession>,
     gl_res: Option<GlResources>,
 }
 
@@ -1503,8 +1521,157 @@ impl GlVisualizerRenderer {
             cached_packed_key: None,
             packed_scratch: PackedFrameData::default(),
             current_snapshot: None,
+            warmup_snapshot_override: None,
+            warmup_session: None,
             gl_res: None,
         }
+    }
+
+    /// Returns whether the active GL context advertises
+    /// `GL_KHR_parallel_shader_compile` or `GL_ARB_parallel_shader_compile`.
+    pub fn parallel_shader_compile_supported(&self) -> bool {
+        self.gl_res
+            .as_ref()
+            .is_some_and(|res| res.parallel_shader_compile_supported)
+    }
+
+    /// Begin a stepped foreground shader warmup session covering all 9 GPU
+    /// scenes for `tier`.
+    pub fn begin_warmup(&mut self, tier: DeviceTier) -> WarmupProgress {
+        let backend = self
+            .gl_res
+            .as_ref()
+            .map(|res| {
+                WarmupBackend::detect(
+                    res.cache.gl_vendor(),
+                    res.cache.gl_renderer(),
+                    res.cache.gl_version(),
+                )
+            })
+            .unwrap_or(WarmupBackend::MesaGles);
+        let steps = build_warmup_plan(tier);
+        let estimator = CompileProgressEstimator::from_plan(&steps, backend);
+        let progress = estimator.snapshot();
+        self.warmup_session = Some(WarmupSession {
+            tier,
+            steps,
+            next_step: 0,
+            estimator,
+        });
+        progress
+    }
+
+    /// Execute one foreground warmup step at `32x32` into an offscreen FBO so
+    /// real FBO formats, VAO layouts, transform-feedback varyings, and
+    /// post-draw `ProgramBinaryState` refreshes all run identically to live
+    /// rendering.
+    ///
+    /// Updates [`CompileProgressEstimator`] and persists
+    /// `<cache_dir>/warmup_manifest.json` upon completing the final step.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn step_warmup(&mut self, gl: &glow::Context) -> Result<WarmupProgress> {
+        unsafe { self.ensure_gl_initialized(gl) }?;
+
+        // Reconcile the weight backend if `begin_warmup` was called before GL
+        // initialization completed.
+        if let (Some(res), Some(session)) = (self.gl_res.as_ref(), self.warmup_session.as_mut()) {
+            let detected = WarmupBackend::detect(
+                res.cache.gl_vendor(),
+                res.cache.gl_renderer(),
+                res.cache.gl_version(),
+            );
+            session
+                .estimator
+                .reconfigure_backend(&session.steps, detected);
+        }
+
+        let (tier, scene, snapshot) = {
+            let Some(session) = self.warmup_session.as_ref() else {
+                bail!("Warmup session has not been started; call begin_warmup first");
+            };
+            if session.next_step >= session.steps.len() {
+                return Ok(session.estimator.snapshot());
+            }
+            let step = &session.steps[session.next_step];
+            (session.tier, step.scene, Arc::new(step.snapshot.clone()))
+        };
+
+        let prev_scene = self.active_scene;
+        let prev_tier_override = self.tier_override;
+        let prev_snapshot = self.current_snapshot.take();
+
+        self.active_scene = scene;
+        self.tier_override = Some(tier);
+        self.warmup_snapshot_override = Some(snapshot);
+        self.pending_ping_pong_clear = true;
+        self.cached_packed_key = None;
+
+        let started = Instant::now();
+        let render_result = unsafe {
+            self.render_with_destination(
+                gl,
+                WARMUP_RENDER_SIZE,
+                WARMUP_RENDER_SIZE,
+                RenderDestination::InternalTexture,
+            )
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        self.warmup_snapshot_override = None;
+        self.active_scene = prev_scene;
+        self.tier_override = prev_tier_override;
+        self.current_snapshot = prev_snapshot;
+        self.pending_ping_pong_clear = true;
+        self.cached_packed_key = None;
+
+        render_result?;
+
+        let (progress, finished_tier) = {
+            let session = self
+                .warmup_session
+                .as_mut()
+                .expect("warmup_session active during step");
+            session.next_step += 1;
+            let progress = session.estimator.record_step(elapsed_ms);
+            (progress, progress.is_complete.then_some(session.tier))
+        };
+
+        if let (Some(done_tier), Some(cache_dir), Some(res)) = (
+            finished_tier,
+            self.cache_dir.as_deref(),
+            self.gl_res.as_ref(),
+        ) {
+            let manifest = WarmupManifest::new(
+                res.cache.gl_vendor(),
+                res.cache.gl_renderer(),
+                res.cache.gl_version(),
+                res.dialect,
+                done_tier,
+            );
+            if let Err(err) = manifest.write_atomic(cache_dir) {
+                warn!("Failed to persist warmup manifest: {err:#}");
+            }
+        }
+
+        Ok(progress)
+    }
+
+    /// Return the current foreground warmup progress snapshot, if a warmup
+    /// session has been started.
+    pub fn warmup_progress(&self) -> Option<WarmupProgress> {
+        self.warmup_session
+            .as_ref()
+            .map(|session| session.estimator.snapshot())
+    }
+
+    /// Dump measured normalized warmup weights as JSON for `--dump-weights`,
+    /// if a warmup session has been started.
+    pub fn warmup_weights_json(&self) -> Option<String> {
+        self.warmup_session
+            .as_ref()
+            .map(|session| session.estimator.dump_weights_json())
     }
 
     /// Override the device tier used for shader routing and post-processing
@@ -1748,7 +1915,10 @@ impl GlVisualizerRenderer {
         }
 
         self.gl_res.as_ref().expect("gl_res").reset_frame_state();
-        self.current_snapshot = latest_snapshot().map(|p| p.snapshot);
+        self.current_snapshot = self
+            .warmup_snapshot_override
+            .clone()
+            .or_else(|| latest_snapshot().map(|p| p.snapshot));
 
         match self.active_scene {
             ActiveScene::Validation => unsafe {
@@ -1859,11 +2029,59 @@ impl GlVisualizerRenderer {
             GlslDialect::Core330
         };
         let supports_invalidate = supports_invalidate_framebuffer(gl);
+        let exts = gl.supported_extensions();
+        let parallel_shader_compile_supported = exts.contains("GL_KHR_parallel_shader_compile")
+            || exts.contains("GL_ARB_parallel_shader_compile");
+        if parallel_shader_compile_supported {
+            unsafe { gl.max_shader_compiler_threads(0xFFFF_FFFF) };
+            debug!(
+                "Enabled parallel GL shader compilation (max_shader_compiler_threads = 0xFFFFFFFF)"
+            );
+        }
         debug!(
-            "Initialized visualizer-gl with dialect={dialect:?} invalidate_fbo={supports_invalidate} (GL version: {version})"
+            "Initialized visualizer-gl with dialect={dialect:?} invalidate_fbo={supports_invalidate} parallel_compile={parallel_shader_compile_supported} (GL version: {version})"
         );
 
         let cache = unsafe { ProgramCache::from_gl(gl, self.cache_dir.clone()) };
+        if let Some(ref cache_dir) = self.cache_dir {
+            match WarmupManifest::verify_against(
+                cache_dir,
+                cache.gl_vendor(),
+                cache.gl_renderer(),
+                cache.gl_version(),
+                dialect,
+            ) {
+                WarmupManifestCheck::Matched(manifest) => {
+                    debug!(
+                        "Warmup manifest matched active GL context (tier={}, completed_at={})",
+                        manifest.tier, manifest.completed_at_unix_secs
+                    );
+                }
+                WarmupManifestCheck::Missing => {
+                    debug!(
+                        "No warmup manifest found in {} (cold or un-warmed cache)",
+                        cache_dir.display()
+                    );
+                }
+                WarmupManifestCheck::Mismatch { mismatches, .. } => {
+                    let details = mismatches
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    warn!(
+                        "Warmup manifest in {} drifted from active GL context: {details}",
+                        cache_dir.display()
+                    );
+                }
+                WarmupManifestCheck::Corrupt(err) => {
+                    warn!(
+                        "Warmup manifest in {} is unreadable or corrupt: {err}",
+                        cache_dir.display()
+                    );
+                }
+            }
+        }
         let empty_vao = unsafe { gl.create_vertex_array() }
             .map_err(|e| anyhow::anyhow!("glCreateVertexArray failed: {e}"))?;
         let fallback_tex = unsafe { create_1x1_solid_texture(gl, [0, 0, 0, 255]) }?;
@@ -1873,6 +2091,7 @@ impl GlVisualizerRenderer {
         self.gl_res = Some(GlResources {
             dialect,
             supports_invalidate,
+            parallel_shader_compile_supported,
             cache,
             empty_vao,
             fallback_tex,
@@ -1904,17 +2123,21 @@ impl GlVisualizerRenderer {
         height: u32,
         scene_display_name: &str,
     ) -> SceneFramePrep {
-        let published = latest_snapshot();
-        let (generation, snapshot) = match published {
-            Some(p) => (p.generation, p.snapshot),
-            None => (
-                0,
-                Arc::new(default_scene_snapshot(
-                    scene_display_name,
-                    self.start_instant.elapsed().as_secs_f32(),
-                )),
-            ),
-        };
+        let (generation, snapshot) =
+            if let Some(override_snap) = self.warmup_snapshot_override.as_ref() {
+                (0, Arc::clone(override_snap))
+            } else {
+                match latest_snapshot() {
+                    Some(p) => (p.generation, p.snapshot),
+                    None => (
+                        0,
+                        Arc::new(default_scene_snapshot(
+                            scene_display_name,
+                            self.start_instant.elapsed().as_secs_f32(),
+                        )),
+                    ),
+                }
+            };
 
         let effective_tier = self.tier_override.unwrap_or(snapshot.tier);
         let profile = TierRenderProfile::from_tier(effective_tier);

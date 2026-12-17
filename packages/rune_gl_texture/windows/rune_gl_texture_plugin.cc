@@ -102,6 +102,10 @@ class RuneGlTexturePlugin : public flutter::Plugin {
       HandleSetScene(args, std::move(result));
     } else if (method == "markFrameAvailable") {
       HandleMarkFrameAvailable(args, std::move(result));
+    } else if (method == "startWarmup") {
+      HandleStartWarmup(args, std::move(result));
+    } else if (method == "getWarmupProgress") {
+      HandleGetWarmupProgress(args, std::move(result));
     } else if (method == "dispose") {
       HandleDispose(args, std::move(result));
     } else {
@@ -210,6 +214,82 @@ class RuneGlTexturePlugin : public flutter::Plugin {
       it->second->RequestFrame();
     }
     result->Success();
+  }
+
+  static flutter::EncodableValue EncodeWarmupProgress(const WarmupProgress& p,
+                                                      bool active) {
+    flutter::EncodableMap map;
+    map[flutter::EncodableValue("active")] = flutter::EncodableValue(active);
+    map[flutter::EncodableValue("completedSteps")] =
+        flutter::EncodableValue(static_cast<int32_t>(p.completed_steps));
+    map[flutter::EncodableValue("totalSteps")] =
+        flutter::EncodableValue(static_cast<int32_t>(p.total_steps));
+    map[flutter::EncodableValue("progress")] =
+        flutter::EncodableValue(static_cast<double>(p.progress));
+    map[flutter::EncodableValue("etaSeconds")] =
+        flutter::EncodableValue(static_cast<double>(p.eta_seconds));
+    map[flutter::EncodableValue("currentSceneId")] =
+        flutter::EncodableValue(p.current_scene_id);
+    map[flutter::EncodableValue("isComplete")] =
+        flutter::EncodableValue(p.is_complete != 0);
+    return flutter::EncodableValue(std::move(map));
+  }
+
+  void HandleStartWarmup(
+      const flutter::EncodableMap* args,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    int64_t texture_id = -1;
+    int64_t tier = 2;
+    if (args == nullptr || !LookupInt(*args, "textureId", &texture_id)) {
+      result->Error("INVALID_ARGS", "startWarmup requires textureId");
+      return;
+    }
+    LookupInt(*args, "tier", &tier);
+    if (tier < 0 || tier > 3) {
+      result->Error("INVALID_ARGS", "startWarmup tier must be in 0..=3");
+      return;
+    }
+
+    const auto it = textures_.find(texture_id);
+    if (it == textures_.end() || it->second == nullptr) {
+      result->Error("NOT_FOUND", "Unknown textureId");
+      return;
+    }
+
+    WarmupProgress progress{};
+    bool active = false;
+    std::string err;
+    if (!it->second->StartWarmup(static_cast<uint32_t>(tier), &progress,
+                                 &active, &err)) {
+      result->Error("WARMUP_FAILED",
+                    err.empty() ? "Failed to start warmup" : err);
+      return;
+    }
+    result->Success(EncodeWarmupProgress(progress, active));
+  }
+
+  void HandleGetWarmupProgress(
+      const flutter::EncodableMap* args,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    int64_t texture_id = -1;
+    if (args == nullptr || !LookupInt(*args, "textureId", &texture_id)) {
+      result->Error("INVALID_ARGS", "getWarmupProgress requires textureId");
+      return;
+    }
+
+    const auto it = textures_.find(texture_id);
+    if (it == textures_.end() || it->second == nullptr) {
+      result->Success();
+      return;
+    }
+
+    WarmupProgress progress{};
+    bool active = false;
+    if (!it->second->GetWarmupProgress(&progress, &active)) {
+      result->Success();
+      return;
+    }
+    result->Success(EncodeWarmupProgress(progress, active));
   }
 
   void HandleDispose(

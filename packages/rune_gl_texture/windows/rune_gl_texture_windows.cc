@@ -205,6 +205,73 @@ void RuneGlTextureWindows::RequestFrame() {
   cv_.notify_one();
 }
 
+bool RuneGlTextureWindows::StartWarmup(uint32_t tier,
+                                       WarmupProgress* out_progress,
+                                       bool* out_active,
+                                       std::string* error_out) {
+  if (tier > 3u) {
+    if (error_out != nullptr) {
+      *error_out = "Invalid warmup tier (expected 0..=3)";
+    }
+    return false;
+  }
+
+  WarmupProgress snapshot{};
+  bool active = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || disposed_) {
+      if (error_out != nullptr) {
+        *error_out = "RuneGlTextureWindows is disposed";
+      }
+      return false;
+    }
+    if (hub_.warmup_begin == nullptr || hub_.warmup_step == nullptr) {
+      warmup_active_ = false;
+      warmup_begin_pending_ = false;
+      warmup_has_progress_ = true;
+      warmup_progress_ = WarmupProgress{0, 0, 1.0f, 0.0f, -1, 1};
+      snapshot = warmup_progress_;
+      active = false;
+    } else {
+      pending_warmup_tier_ = tier;
+      warmup_begin_pending_ = true;
+      warmup_active_ = true;
+      warmup_has_progress_ = true;
+      warmup_progress_ =
+          WarmupProgress{0, tier == 0 ? 9u : 11u, 0.0f, -1.0f, -1, 0};
+      frame_requested_ = true;
+      snapshot = warmup_progress_;
+      active = true;
+    }
+  }
+  if (active) {
+    cv_.notify_one();
+  }
+  if (out_progress != nullptr) {
+    *out_progress = snapshot;
+  }
+  if (out_active != nullptr) {
+    *out_active = active;
+  }
+  return true;
+}
+
+bool RuneGlTextureWindows::GetWarmupProgress(WarmupProgress* out_progress,
+                                             bool* out_active) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!warmup_has_progress_) {
+    return false;
+  }
+  if (out_progress != nullptr) {
+    *out_progress = warmup_progress_;
+  }
+  if (out_active != nullptr) {
+    *out_active = warmup_active_;
+  }
+  return true;
+}
+
 void RuneGlTextureWindows::Dispose() {
   int64_t id_to_unregister = -1;
   void* user_data_to_free = nullptr;
@@ -278,6 +345,10 @@ bool RuneGlTextureWindows::LoadHubSymbols(CreateError* error_out) {
     }
     return false;
   }
+
+  LoadHubProc(mod, "rune_gl_warmup_begin", &syms.warmup_begin);
+  LoadHubProc(mod, "rune_gl_warmup_step", &syms.warmup_step);
+  LoadHubProc(mod, "rune_gl_warmup_get_progress", &syms.warmup_get_progress);
 
   hub_ = syms;
   return true;
@@ -736,11 +807,15 @@ void RuneGlTextureWindows::RenderThreadMain() {
     uint32_t target_h = 0;
     std::string scene_to_set;
     bool apply_scene = false;
+    bool run_warmup_begin = false;
+    uint32_t warmup_tier = 2;
+    bool run_warmup_step = false;
 
     {
       std::unique_lock<std::mutex> lock(mutex_);
       cv_.wait(lock, [this]() {
         return stopping_ || frame_requested_ || has_pending_scene_ ||
+               warmup_begin_pending_ || warmup_active_ ||
                has_reapable_retired_ || desired_width_ != active_width_ ||
                desired_height_ != active_height_;
       });
@@ -750,6 +825,7 @@ void RuneGlTextureWindows::RenderThreadMain() {
       }
 
       const bool should_render = frame_requested_ || has_pending_scene_ ||
+                                 warmup_begin_pending_ || warmup_active_ ||
                                  desired_width_ != active_width_ ||
                                  desired_height_ != active_height_;
       frame_requested_ = false;
@@ -761,6 +837,10 @@ void RuneGlTextureWindows::RenderThreadMain() {
         has_pending_scene_ = false;
         apply_scene = true;
       }
+      run_warmup_begin = warmup_begin_pending_;
+      warmup_tier = pending_warmup_tier_;
+      warmup_begin_pending_ = false;
+      run_warmup_step = warmup_active_;
       has_reapable_retired_ = false;
       ReapRetiredSlotsLocked();
       if (!should_render) {
@@ -770,6 +850,57 @@ void RuneGlTextureWindows::RenderThreadMain() {
 
     if (apply_scene && rust_renderer_ != nullptr && hub_.set_scene != nullptr) {
       hub_.set_scene(rust_renderer_, scene_to_set.c_str());
+    }
+
+    if (run_warmup_step && rust_renderer_ != nullptr) {
+      std::shared_ptr<SurfaceSlot> ctx_slot;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ctx_slot = slots_[0] != nullptr ? slots_[0] : slots_[1];
+      }
+      if (ctx_slot != nullptr && ctx_slot->egl_surface != kEglNoSurface &&
+          angle_.eglMakeCurrent(egl_display_, ctx_slot->egl_surface,
+                                ctx_slot->egl_surface,
+                                egl_context_) == kEglTrue) {
+        WarmupProgress progress{};
+        if (run_warmup_begin && hub_.warmup_begin != nullptr) {
+          hub_.warmup_begin(rust_renderer_, warmup_tier, &progress);
+        }
+        if (hub_.warmup_step != nullptr) {
+          const int32_t step_rc = hub_.warmup_step(
+              rust_renderer_, &ResolveCurrentThreadGlProc, &progress);
+          if (step_rc != 0) {
+            progress.is_complete = 1;
+            progress.progress = 1.0f;
+            progress.eta_seconds = 0.0f;
+            progress.current_scene_id = -1;
+          }
+        } else {
+          progress.is_complete = 1;
+          progress.progress = 1.0f;
+          progress.eta_seconds = 0.0f;
+          progress.current_scene_id = -1;
+        }
+        const bool done = progress.is_complete != 0;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          warmup_progress_ = progress;
+          warmup_has_progress_ = true;
+          if (done && !warmup_begin_pending_) {
+            warmup_active_ = false;
+          }
+        }
+        if (!done) {
+          continue;
+        }
+      } else {
+        std::lock_guard<std::mutex> lock(mutex_);
+        warmup_progress_ = WarmupProgress{0, 0, 1.0f, 0.0f, -1, 1};
+        warmup_has_progress_ = true;
+        if (!warmup_begin_pending_) {
+          warmup_active_ = false;
+        }
+      }
     }
 
     if (target_w != active_width_ || target_h != active_height_) {

@@ -14,5 +14,6 @@ pub(crate) mod mesh;
 pub mod renderer;
 pub mod scenes;
 pub mod state;
+pub mod warmup;
 
 pub use renderer::TierRenderProfile;
