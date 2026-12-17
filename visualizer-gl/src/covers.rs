@@ -126,12 +126,94 @@ fn blit_cell_raw(atlas: &mut [u8], slot: usize, raw: &[u8]) {
 }
 
 /// GPU-side 8x8 cover atlas and playing-cover textures.
-#[derive(Default)]
 pub struct CoverAtlasGpu {
     last_playing_generation: u64,
     last_library_generation: u64,
     atlas_tex: Option<Texture>,
     playing_tex: Option<Texture>,
+    /// Precomputed 4-tap linear-RGB average for each of the 64 atlas slots
+    /// (matching `channelGlow` in `crt_wall/rast_common.glsl`), updated only
+    /// when cover uploads occur.
+    slot_avg_linear: [[f32; 3]; COVER_MAX_CELLS],
+    /// Whether slot 0 (now-playing cell) has alpha > 0.5 at its center.
+    covers_playing: bool,
+}
+
+impl Default for CoverAtlasGpu {
+    fn default() -> Self {
+        Self {
+            last_playing_generation: 0,
+            last_library_generation: 0,
+            atlas_tex: None,
+            playing_tex: None,
+            slot_avg_linear: [[0.0; 3]; COVER_MAX_CELLS],
+            covers_playing: false,
+        }
+    }
+}
+
+#[inline]
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).max(1e-12).powf(2.4)
+    }
+}
+
+fn sample_rgba_bilinear(
+    rgba: &[u8],
+    stride_px: usize,
+    origin_x: usize,
+    origin_y: usize,
+    cell_size: usize,
+    u: f32,
+    v: f32,
+) -> [f32; 4] {
+    let fx = (u * cell_size as f32 - 0.5).clamp(0.0, (cell_size - 1) as f32);
+    let fy = (v * cell_size as f32 - 0.5).clamp(0.0, (cell_size - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(cell_size - 1);
+    let y1 = (y0 + 1).min(cell_size - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let idx = |x: usize, y: usize| ((origin_y + y) * stride_px + (origin_x + x)) * 4;
+    let i00 = idx(x0, y0);
+    let i10 = idx(x1, y0);
+    let i01 = idx(x0, y1);
+    let i11 = idx(x1, y1);
+
+    let inv255 = 1.0 / 255.0;
+    let mut out = [0.0_f32; 4];
+    for c in 0..4 {
+        let p00 = rgba[i00 + c] as f32 * inv255;
+        let p10 = rgba[i10 + c] as f32 * inv255;
+        let p01 = rgba[i01 + c] as f32 * inv255;
+        let p11 = rgba[i11 + c] as f32 * inv255;
+        let top = p00 + (p10 - p00) * tx;
+        let bot = p01 + (p11 - p01) * tx;
+        out[c] = top + (bot - top) * ty;
+    }
+    out
+}
+
+fn compute_cell_avg_linear(
+    rgba: &[u8],
+    stride_px: usize,
+    origin_x: usize,
+    origin_y: usize,
+) -> [f32; 3] {
+    const TAPS: [(f32, f32); 4] = [(0.3, 0.3), (0.7, 0.3), (0.3, 0.7), (0.7, 0.7)];
+    let mut sum = [0.0_f32; 3];
+    for (u, v) in TAPS {
+        let s = sample_rgba_bilinear(rgba, stride_px, origin_x, origin_y, COVER_CELL_SIZE, u, v);
+        sum[0] += srgb_to_linear_channel(s[0]);
+        sum[1] += srgb_to_linear_channel(s[1]);
+        sum[2] += srgb_to_linear_channel(s[2]);
+    }
+    [sum[0] * 0.25, sum[1] * 0.25, sum[2] * 0.25]
 }
 
 impl CoverAtlasGpu {
@@ -187,6 +269,8 @@ impl CoverAtlasGpu {
             if let Some(tex) = self.atlas_tex.take() {
                 unsafe { gl.delete_texture(tex) };
             }
+            self.slot_avg_linear = [[0.0; 3]; COVER_MAX_CELLS];
+            self.covers_playing = false;
         } else if library_changed || self.atlas_tex.is_none() {
             let empty_atlas;
             let base_bytes: &[u8] = match published.library_atlas_rgba.as_deref() {
@@ -205,6 +289,17 @@ impl CoverAtlasGpu {
                     base_bytes,
                 );
             }
+            // Recompute CPU 4-tap linear-RGB average for all 64 atlas slots.
+            for slot in 0..COVER_MAX_CELLS {
+                let gx = slot % COVER_GRID_SIDE;
+                let gy = slot / COVER_GRID_SIDE;
+                self.slot_avg_linear[slot] = compute_cell_avg_linear(
+                    base_bytes,
+                    COVER_ATLAS_SIZE,
+                    gx * COVER_CELL_SIZE,
+                    gy * COVER_CELL_SIZE,
+                );
+            }
             if let (Some(tex), Some(cell_bytes)) =
                 (self.atlas_tex, published.playing_cell_rgba.as_deref())
             {
@@ -219,20 +314,57 @@ impl CoverAtlasGpu {
                         cell_bytes,
                     );
                 }
+                self.slot_avg_linear[0] =
+                    compute_cell_avg_linear(cell_bytes, COVER_CELL_SIZE, 0, 0);
+                let center = sample_rgba_bilinear(
+                    cell_bytes,
+                    COVER_CELL_SIZE,
+                    0,
+                    0,
+                    COVER_CELL_SIZE,
+                    0.5,
+                    0.5,
+                );
+                self.covers_playing = center[3] > 0.5;
+            } else {
+                let center = sample_rgba_bilinear(
+                    base_bytes,
+                    COVER_ATLAS_SIZE,
+                    0,
+                    0,
+                    COVER_CELL_SIZE,
+                    0.5,
+                    0.5,
+                );
+                self.covers_playing = center[3] > 0.5;
             }
         } else if playing_changed && let Some(tex) = self.atlas_tex {
             match published.playing_cell_rgba.as_deref() {
-                Some(cell_bytes) => unsafe {
-                    upload_sub_rgba(
-                        gl,
-                        tex,
-                        0,
-                        0,
-                        COVER_CELL_SIZE as u32,
-                        COVER_CELL_SIZE as u32,
+                Some(cell_bytes) => {
+                    unsafe {
+                        upload_sub_rgba(
+                            gl,
+                            tex,
+                            0,
+                            0,
+                            COVER_CELL_SIZE as u32,
+                            COVER_CELL_SIZE as u32,
+                            cell_bytes,
+                        );
+                    }
+                    self.slot_avg_linear[0] =
+                        compute_cell_avg_linear(cell_bytes, COVER_CELL_SIZE, 0, 0);
+                    let center = sample_rgba_bilinear(
                         cell_bytes,
+                        COVER_CELL_SIZE,
+                        0,
+                        0,
+                        COVER_CELL_SIZE,
+                        0.5,
+                        0.5,
                     );
-                },
+                    self.covers_playing = center[3] > 0.5;
+                }
                 None => {
                     let transparent_cell = vec![0_u8; COVER_CELL_SIZE * COVER_CELL_SIZE * 4];
                     unsafe {
@@ -246,6 +378,8 @@ impl CoverAtlasGpu {
                             &transparent_cell,
                         );
                     }
+                    self.slot_avg_linear[0] = [0.0; 3];
+                    self.covers_playing = false;
                 }
             }
         }
@@ -268,6 +402,16 @@ impl CoverAtlasGpu {
         }
     }
 
+    /// Precomputed 4-tap linear-RGB average colors for all 64 cover atlas slots.
+    pub fn slot_avg_linear(&self) -> &[[f32; 3]; COVER_MAX_CELLS] {
+        &self.slot_avg_linear
+    }
+
+    /// Returns `true` when slot 0 (now-playing cell) has alpha > 0.5 at its center.
+    pub fn covers_playing(&self) -> bool {
+        self.covers_playing
+    }
+
     /// Release GPU cover textures.
     ///
     /// # Safety
@@ -279,6 +423,8 @@ impl CoverAtlasGpu {
         if let Some(tex) = self.playing_tex.take() {
             unsafe { gl.delete_texture(tex) };
         }
+        self.slot_avg_linear = [[0.0; 3]; COVER_MAX_CELLS];
+        self.covers_playing = false;
     }
 }
 

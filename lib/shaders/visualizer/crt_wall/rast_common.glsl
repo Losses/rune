@@ -269,10 +269,10 @@ vec3 screenGlow(Screen sc, float sLight, bool coversPlaying) {
 #endif
 
 #ifndef RV_VERTEX_SHADER
-vec3 poolOf(vec2 cell) {
-  vec2 at = (cell + 0.5 + (vec2(cwHash(cell + 0.17), cwHash(cell + 0.59)) - 0.5) * 0.6) * POOL_CELL;
-  return vec3(at, 0.6 + 0.6 * cwHash(cell + 0.83));
-}
+#ifndef RV_T0
+uniform sampler2D uPoolTex;
+uniform vec4 uPoolOriginScale;
+#endif
 
 float samplePool(vec3 p) {
 #ifdef RV_T0
@@ -282,16 +282,9 @@ float samplePool(vec3 p) {
   if (poolsP <= 0.0) {
     return 1.0;
   }
-  vec2 base = floor(p.xy / POOL_CELL);
-  float sum = 0.0;
-  for (int ji = -1; ji <= 1; ji++) {
-    for (int ii = -1; ii <= 1; ii++) {
-      vec3 c = poolOf(base + vec2(float(ii), float(ji)));
-      vec2 d = p.xy - c.xy;
-      sum += c.z * exp(-dot(d, d) / 1.8);
-    }
-  }
-  return mix(1.0, 0.45 + 0.7 * min(sum, 1.2), poolsP);
+  vec2 uv = (p.xy - uPoolOriginScale.xy) * uPoolOriginScale.zw;
+  float sum = textureLod(uPoolTex, uv, 0.0).r * 1.2;
+  return mix(1.0, 0.45 + 0.7 * sum, poolsP);
 #endif
 }
 

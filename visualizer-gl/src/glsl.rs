@@ -282,6 +282,15 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "crt_wall/back.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall/back.frag"
         )),
+        "crt_wall/scope_decay.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/scope_decay.frag"
+        )),
+        "crt_wall/scope_line.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/scope_line.vert"
+        )),
+        "crt_wall/scope_line.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/scope_line.frag"
+        )),
         "emoji_tunnel.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel.frag"
         )),

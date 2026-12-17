@@ -16,10 +16,12 @@ layout(location = 0) in vec3 aLocalPos;
 layout(location = 1) in vec3 aLocalNormal;
 layout(location = 2) in vec4 aInstCenterPlinth;
 layout(location = 3) in vec4 aInstHalfModel;
-layout(location = 4) in vec2 aInstId;
+layout(location = 4) in vec4 aInstIdMeta;
 #ifndef RV_LITE
 layout(location = 5) in vec4 aInstSlot;
 #endif
+layout(location = 6) in vec4 aInstFinAlbedoShine;
+layout(location = 7) in vec4 aInstFinSharpWoodAge;
 
 out vec3 vWorldPos;
 out vec3 vQ;
@@ -34,22 +36,17 @@ flat out vec4 vSlot;
 void main() {
   vec3 centre = aInstCenterPlinth.xyz;
   vec3 halfSz = aInstHalfModel.xyz;
-  int model = int(floor(aInstHalfModel.w + 0.5));
-  vec2 id = aInstId;
 
   vec3 q = aLocalPos * halfSz;
   vec3 worldPos = centre + q;
   gl_Position = cwProjectWorld(worldPos);
 
-  float wearP = rvReadParam(17.0);
-  Finish fin = finishOfFor(model, id, wearP);
-
   vWorldPos = worldPos;
   vQ = q;
   vNormal = aLocalNormal;
-  vHalfSzAge = vec4(halfSz, fin.age);
-  vFinAlbedoShine = vec4(fin.albedo, fin.shine);
-  vFinSharpWoodId = vec4(fin.sharp, fin.wood ? 1.0 : 0.0, id.x, id.y);
+  vHalfSzAge = vec4(halfSz, aInstFinSharpWoodAge.z);
+  vFinAlbedoShine = aInstFinAlbedoShine;
+  vFinSharpWoodId = vec4(aInstFinSharpWoodAge.x, aInstFinSharpWoodAge.y, aInstIdMeta.x, aInstIdMeta.y);
 #ifndef RV_LITE
   vSlot = aInstSlot;
 #endif

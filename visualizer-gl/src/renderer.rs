@@ -923,6 +923,24 @@ impl<'a> ScenePassContext<'a> {
         self.renderer.gl_handles()
     }
 
+    pub(crate) fn cover_slot_avg_linear(&self) -> &[[f32; 3]; 64] {
+        self.renderer
+            .gl_res
+            .as_ref()
+            .expect("gl_res")
+            .covers
+            .slot_avg_linear()
+    }
+
+    pub(crate) fn covers_playing(&self) -> bool {
+        self.renderer
+            .gl_res
+            .as_ref()
+            .expect("gl_res")
+            .covers
+            .covers_playing()
+    }
+
     pub(crate) fn get_or_compile_program(&mut self, key: &str) -> Result<ProgramId> {
         // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
         unsafe { self.renderer.get_or_compile_program(self.gl, key, None) }
@@ -2865,6 +2883,7 @@ mod tests {
             "crt_wall_geom.frag",
             "crt_wall_geom_t0.frag",
             "crt_wall_scope.frag",
+            "crt_wall/scope_decay.frag",
             "crt_wall_view.frag",
             "crt_wall_view_lite.frag",
             "crt_wall_sides_t0.frag",
@@ -2964,6 +2983,7 @@ mod tests {
                 ("crt_wall/back.vert", "crt_wall/back_t0.frag"),
                 ("crt_wall/back.vert", "crt_wall/back_lite.frag"),
                 ("crt_wall/back.vert", "crt_wall/back.frag"),
+                ("crt_wall/scope_line.vert", "crt_wall/scope_line.frag"),
                 ("neon_street/facade.vert", "neon_street/facade_t0.frag"),
                 ("neon_street/facade.vert", "neon_street/facade.frag"),
                 ("neon_street/city.vert", "neon_street/city_t0.frag"),
