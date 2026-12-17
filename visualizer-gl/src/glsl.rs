@@ -422,6 +422,99 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "torii_sea_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/torii_sea_body.glsl"
         )),
+        "torii_sea/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/rast_common.glsl"
+        )),
+        "torii_sea/torii_box.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_box.vert"
+        )),
+        "torii_sea/pillar.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/pillar.vert"
+        )),
+        "torii_sea/torii_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_frag_body.glsl"
+        )),
+        "torii_sea/torii_marks_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_marks_lite.frag"
+        )),
+        "torii_sea/torii_marks_lite_clip.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_marks_lite_clip.frag"
+        )),
+        "torii_sea/torii_faceted_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_faceted_lite.frag"
+        )),
+        "torii_sea/torii_faceted_lite_clip.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_faceted_lite_clip.frag"
+        )),
+        "torii_sea/torii_marks.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_marks.frag"
+        )),
+        "torii_sea/torii_marks_clip.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_marks_clip.frag"
+        )),
+        "torii_sea/torii_faceted.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_faceted.frag"
+        )),
+        "torii_sea/torii_faceted_clip.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/torii_faceted_clip.frag"
+        )),
+        "torii_sea/lantern.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/lantern.vert"
+        )),
+        "torii_sea/lantern_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/lantern_frag_body.glsl"
+        )),
+        "torii_sea/lantern_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/lantern_lite.frag"
+        )),
+        "torii_sea/lantern.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/lantern.frag"
+        )),
+        "torii_sea/sea.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea.vert"
+        )),
+        "torii_sea/sea_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_frag_body.glsl"
+        )),
+        "torii_sea/sea_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_t0.frag"
+        )),
+        "torii_sea/sea_marks_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_marks_lite.frag"
+        )),
+        "torii_sea/sea_faceted_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_faceted_lite.frag"
+        )),
+        "torii_sea/sea_marks.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_marks.frag"
+        )),
+        "torii_sea/sea_faceted.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_faceted.frag"
+        )),
+        "torii_sea/spirit_ribbon.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_ribbon.vert"
+        )),
+        "torii_sea/spirit_ribbon_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_ribbon_frag_body.glsl"
+        )),
+        "torii_sea/spirit_ribbon_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_ribbon_lite.frag"
+        )),
+        "torii_sea/spirit_ribbon.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_ribbon.frag"
+        )),
+        "torii_sea/spirit_flake.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_flake.vert"
+        )),
+        "torii_sea/spirit_flake_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_flake_frag_body.glsl"
+        )),
+        "torii_sea/spirit_flake_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_flake_lite.frag"
+        )),
+        "torii_sea/spirit_flake.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/spirit_flake.frag"
+        )),
         "bloom_pass.frag" => Some(include_str!("../../lib/shaders/visualizer/bloom_pass.frag")),
         "bloom_up.frag" => Some(include_str!("../../lib/shaders/visualizer/bloom_up.frag")),
         "composite.frag" => Some(include_str!("../../lib/shaders/visualizer/composite.frag")),

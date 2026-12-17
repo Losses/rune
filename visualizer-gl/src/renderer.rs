@@ -483,6 +483,7 @@ struct GlResources {
     meadow: Option<scenes::meadow::MeadowScene>,
     crt_wall: Option<scenes::crt_wall::CrtWallMeshes>,
     neon_street: Option<scenes::neon_street::NeonStreetMeshes>,
+    torii_sea: Option<scenes::torii_sea::ToriiSeaMeshes>,
     bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
@@ -998,6 +999,28 @@ impl<'a> ScenePassContext<'a> {
     pub(crate) fn put_crt_wall_meshes(&mut self, meshes: scenes::crt_wall::CrtWallMeshes) {
         if let Some(gl_res) = self.renderer.gl_res.as_mut() {
             gl_res.crt_wall = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_torii_sea_meshes(
+        &mut self,
+    ) -> Result<scenes::torii_sea::ToriiSeaMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .torii_sea
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::torii_sea::ToriiSeaMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_torii_sea_meshes(&mut self, meshes: scenes::torii_sea::ToriiSeaMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.torii_sea = Some(meshes);
         }
     }
 
@@ -1702,6 +1725,9 @@ impl GlVisualizerRenderer {
             if let Some(mut neon_street) = res.neon_street.take() {
                 neon_street.destroy(mesh_ctx);
             }
+            if let Some(mut torii_sea) = res.torii_sea.take() {
+                torii_sea.destroy(mesh_ctx);
+            }
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -1758,6 +1784,7 @@ impl GlVisualizerRenderer {
             meadow: None,
             crt_wall: None,
             neon_street: None,
+            torii_sea: None,
             bellamy_backdrop_key: None,
         });
         Ok(())
@@ -2885,6 +2912,56 @@ mod tests {
                 ("neon_street/ground.vert", "neon_street/ground.frag"),
                 ("neon_street/strings.vert", "neon_street/strings.frag"),
                 ("neon_street/wires.vert", "neon_street/wires.frag"),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_marks_lite.frag",
+                ),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_marks_lite_clip.frag",
+                ),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_faceted_lite.frag",
+                ),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_faceted_lite_clip.frag",
+                ),
+                ("torii_sea/torii_box.vert", "torii_sea/torii_marks.frag"),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_marks_clip.frag",
+                ),
+                ("torii_sea/torii_box.vert", "torii_sea/torii_faceted.frag"),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_faceted_clip.frag",
+                ),
+                ("torii_sea/pillar.vert", "torii_sea/torii_marks.frag"),
+                ("torii_sea/pillar.vert", "torii_sea/torii_marks_clip.frag"),
+                ("torii_sea/pillar.vert", "torii_sea/torii_faceted.frag"),
+                ("torii_sea/pillar.vert", "torii_sea/torii_faceted_clip.frag"),
+                ("torii_sea/lantern.vert", "torii_sea/lantern_lite.frag"),
+                ("torii_sea/lantern.vert", "torii_sea/lantern.frag"),
+                ("torii_sea/sea.vert", "torii_sea/sea_t0.frag"),
+                ("torii_sea/sea.vert", "torii_sea/sea_marks_lite.frag"),
+                ("torii_sea/sea.vert", "torii_sea/sea_faceted_lite.frag"),
+                ("torii_sea/sea.vert", "torii_sea/sea_marks.frag"),
+                ("torii_sea/sea.vert", "torii_sea/sea_faceted.frag"),
+                (
+                    "torii_sea/spirit_ribbon.vert",
+                    "torii_sea/spirit_ribbon_lite.frag",
+                ),
+                (
+                    "torii_sea/spirit_ribbon.vert",
+                    "torii_sea/spirit_ribbon.frag",
+                ),
+                (
+                    "torii_sea/spirit_flake.vert",
+                    "torii_sea/spirit_flake_lite.frag",
+                ),
+                ("torii_sea/spirit_flake.vert", "torii_sea/spirit_flake.frag"),
             ];
             for (idx, (vert_key, frag_key)) in crt_wall_rast_pairs.iter().enumerate() {
                 let vert_src = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)
