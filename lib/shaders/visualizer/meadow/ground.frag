@@ -88,7 +88,7 @@ void main(){
     vec3 grassCol = mix(P(0, z3).rgb * 0.75 + tipc * 0.1, tipc, 0.5 + 0.1 * rr) * (0.94 + 0.12 * big);
     grassCol = mix(grassCol, P(2, z3).rgb, 0.08);
     grassCol *= mix(0.88, 1.0, smoothstep(2.0, 16.0, dist));
-    {
+    if (dist > 18.0) {
       vec2 ffl = flowerField(w, z3);
       int fsp = flSpecies(z3, h2(w * 0.5), int(ffl.y + 0.5) & 7);
       grassCol = mix(grassCol, flA(fsp).rgb, ffl.x * 0.32 * smoothstep(18.0, 45.0, dist));

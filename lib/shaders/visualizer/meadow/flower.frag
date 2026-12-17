@@ -52,6 +52,7 @@ void main(){
   gl_FragDepth = gl_FragCoord.z;
   if (vPart < 0.5){
     col = vStem;
+#if MEADOW_FLOWER_NEAR
   } else if (vPart > 2.5){
     vec4 A = flA(vSp), B = flB(vSp);
     int pat = int(A.w + 0.5);
@@ -64,6 +65,7 @@ void main(){
     if (pat == 0) alb = mix(B.rgb, alb, smoothstep(0.08, 0.3, v));
     col = alb * vLight + A.rgb * vE * 0.7;
     e = vE;
+#endif
   } else if (vPart > 1.5){
     vec2 q = vUV;
     float y = clamp(q.y, 0.0, 1.0);

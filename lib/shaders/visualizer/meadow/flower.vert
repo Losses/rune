@@ -162,6 +162,7 @@ void main(){
   vBall = vec4(0.0);
   vToC = vec3(toC, hb.z * 37.0);
   bool sunF = pat == 1 && bw > 13.0;
+#if MEADOW_FLOWER_NEAR
   if (aV.z > 2.5){
     int pi = int(aV.z - 3.0 + 0.5);
     int np = pat == 3 ? 6 : clamp(int(bw + 0.5), 4, 8);
@@ -195,6 +196,9 @@ void main(){
     n = front ? pn : -pn;
     back = front ? 1.0 : 0.74;
   } else if (aV.z < 0.5){
+#else
+  if (aV.z < 0.5){
+#endif
     vec2 a = arc(phi, aV.y) * stemH;
     float W = max(clamp(hs * (sunF ? 0.16 : 0.1), 0.0025, 0.022), dist * uPxAng * 0.5);
     rel = base + side * aV.x * W + vec3(dir.x * a.x, a.y, dir.y * a.x);
@@ -472,6 +476,7 @@ void main(){
   vBall = vec4(0.0);
   vToC = vec3(toC, hb.z * 37.0);
   bool sunF = pat == 1 && bw > 13.0;
+#if MEADOW_FLOWER_NEAR
   if (aV.z > 2.5){
     int pi = int(aV.z - 3.0 + 0.5);
     int np = pat == 3 ? 6 : clamp(int(bw + 0.5), 4, 8);
@@ -505,6 +510,9 @@ void main(){
     n = front ? pn : -pn;
     back = front ? 1.0 : 0.74;
   } else if (aV.z < 0.5){
+#else
+  if (aV.z < 0.5){
+#endif
     vec2 a = arc(phi, aV.y) * stemH;
     float W = max(clamp(hs * (sunF ? 0.16 : 0.1), 0.0025, 0.022), dist * uPxAng * 0.5);
     rel = base + side * aV.x * W + vec3(dir.x * a.x, a.y, dir.y * a.x);
