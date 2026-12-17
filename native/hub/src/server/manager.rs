@@ -759,6 +759,10 @@ impl ServerManager {
         let mut saw_access_revoked = false;
         let mut saw_unreachable = false;
         for hosts in entries {
+            if hosts.is_empty() {
+                continue;
+            }
+            let mut peer_revoked = false;
             for endpoint in hosts {
                 let fingerprint = endpoint.fingerprint;
                 let host = endpoint.host;
@@ -865,12 +869,16 @@ impl ServerManager {
                                 })
                         }) =>
                     {
-                        saw_access_revoked = true;
+                        peer_revoked = true;
+                        break;
                     }
-                    Err(_) => {
-                        saw_unreachable = true;
-                    }
+                    Err(_) => {}
                 }
+            }
+            if peer_revoked {
+                saw_access_revoked = true;
+            } else {
+                saw_unreachable = true;
             }
         }
         if saw_access_revoked && !saw_unreachable {
