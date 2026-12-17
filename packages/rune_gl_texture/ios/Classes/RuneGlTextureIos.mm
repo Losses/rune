@@ -1,5 +1,6 @@
 #include "RuneGlTextureIos.h"
 
+#import <Foundation/Foundation.h>
 #import <OpenGLES/ES3/glext.h>
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -197,6 +198,28 @@ bool RuneGlTextureIos::StartWarmup(uint32_t tier,
 
   WarmupProgress snapshot{};
   bool active = false;
+#if TARGET_OS_SIMULATOR
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || disposed_) {
+      if (error_out != nullptr) {
+        *error_out = "RuneGlTextureIos is disposed";
+      }
+      return false;
+    }
+    warmup_active_ = false;
+    warmup_begin_pending_ = false;
+    warmup_has_progress_ = true;
+    warmup_progress_ = WarmupProgress{0, 0, 1.0f, 0.0f, -1, 1};
+    snapshot = warmup_progress_;
+    active = false;
+  }
+  static dispatch_once_t warmup_skip_log_once;
+  dispatch_once(&warmup_skip_log_once, ^{
+    NSLog(@"[RuneGlTextureIos] Skipping full 9-scene shader warmup on iOS "
+          @"Simulator software GLRendererFloat compiler");
+  });
+#else
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopping_ || disposed_) {
@@ -224,6 +247,7 @@ bool RuneGlTextureIos::StartWarmup(uint32_t tier,
       active = true;
     }
   }
+#endif
   if (active) {
     cv_.notify_all();
   }
@@ -415,10 +439,9 @@ bool RuneGlTextureIos::CreateEaglContext(CreateError* error_out) {
   if (status != kCVReturnSuccess || texture_cache_ == nullptr) {
     texture_cache_ = nullptr;
 #if TARGET_OS_SIMULATOR
-    std::fprintf(stderr,
-                 "[RuneGlTextureIos] CVOpenGLESTextureCacheCreate failed on "
-                 "Simulator (CVReturn %d); will use glReadPixels fallback\n",
-                 static_cast<int>(status));
+    NSLog(@"[RuneGlTextureIos] CVOpenGLESTextureCacheCreate failed on "
+          @"Simulator (CVReturn %d); will use glReadPixels fallback",
+          static_cast<int>(status));
 #else
     [EAGLContext setCurrentContext:nil];
     eagl_ctx_ = nil;
@@ -546,10 +569,9 @@ bool RuneGlTextureIos::CreateSurfaceSlot(
   }
 
 #if TARGET_OS_SIMULATOR
-  std::fprintf(stderr,
-               "[RuneGlTextureIos] Simulator zero-copy IOSurface FBO failed "
-               "(%s); falling back to GL_TEXTURE_2D + glReadPixels\n",
-               zero_copy_err.c_str());
+  NSLog(@"[RuneGlTextureIos] Simulator zero-copy IOSurface FBO failed "
+        @"(%s); falling back to GL_TEXTURE_2D + glReadPixels",
+        zero_copy_err.c_str());
 
   GLuint fallback_tex = 0;
   glGenTextures(1, &fallback_tex);
@@ -660,10 +682,9 @@ bool RuneGlTextureIos::ReadbackSlotToPixelBuffer(SurfaceSlot* slot) {
   const CVReturn lock_status =
       CVPixelBufferLockBaseAddress(slot->pixel_buffer, 0);
   if (lock_status != kCVReturnSuccess) {
-    std::fprintf(stderr,
-                 "[RuneGlTextureIos] CVPixelBufferLockBaseAddress failed "
-                 "(CVReturn %d)\n",
-                 static_cast<int>(lock_status));
+    NSLog(@"[RuneGlTextureIos] CVPixelBufferLockBaseAddress failed "
+          @"(CVReturn %d)",
+          static_cast<int>(lock_status));
     return false;
   }
 
@@ -716,10 +737,9 @@ bool RuneGlTextureIos::ReadbackSlotToPixelBuffer(SurfaceSlot* slot) {
     if (err != GL_NO_ERROR) {
       glBindFramebuffer(GL_FRAMEBUFFER, 0);
       CVPixelBufferUnlockBaseAddress(slot->pixel_buffer, 0);
-      std::fprintf(stderr,
-                   "[RuneGlTextureIos] Simulator glReadPixels(GL_RGBA) failed "
-                   "(glError=0x%04X)\n",
-                   static_cast<unsigned int>(err));
+      NSLog(@"[RuneGlTextureIos] Simulator glReadPixels(GL_RGBA) failed "
+            @"(glError=0x%04X)",
+            static_cast<unsigned int>(err));
       return false;
     }
     for (uint32_t y = 0; y < slot->height; ++y) {
@@ -738,6 +758,12 @@ bool RuneGlTextureIos::ReadbackSlotToPixelBuffer(SurfaceSlot* slot) {
 
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   CVPixelBufferUnlockBaseAddress(slot->pixel_buffer, 0);
+  static dispatch_once_t readback_log_once;
+  dispatch_once(&readback_log_once, ^{
+    NSLog(@"[RuneGlTextureIos] ReadbackSlotToPixelBuffer active (%ux%u, "
+          @"format=%s)",
+          slot->width, slot->height, read_bgra ? "GL_BGRA_EXT" : "GL_RGBA");
+  });
   return true;
 }
 #endif
@@ -942,9 +968,8 @@ void RuneGlTextureIos::RenderThreadMain() {
              [EAGLContext setCurrentContext:eagl_ctx_]);
         WarmupProgress progress{};
         if (!context_ready || rust_renderer_ == nullptr) {
-          std::fprintf(stderr,
-                       "[RuneGlTextureIos] Aborting warmup: EAGL context or "
-                       "renderer unavailable\n");
+          NSLog(@"[RuneGlTextureIos] Aborting warmup: EAGL context or "
+                @"renderer unavailable");
           progress.is_complete = 1;
           progress.progress = 1.0f;
           progress.eta_seconds = 0.0f;
@@ -954,19 +979,17 @@ void RuneGlTextureIos::RenderThreadMain() {
             const int32_t begin_rc =
                 hub_.warmup_begin(rust_renderer_, warmup_tier, &progress);
             if (begin_rc != 0) {
-              std::fprintf(stderr,
-                           "[RuneGlTextureIos] warmup_begin failed (rc=%d)\n",
-                           begin_rc);
+              NSLog(@"[RuneGlTextureIos] warmup_begin failed (rc=%d)",
+                    begin_rc);
             }
           }
           if (hub_.warmup_step != nullptr) {
             const int32_t step_rc =
                 hub_.warmup_step(rust_renderer_, &ResolveGlProcAddr, &progress);
             if (step_rc != 0) {
-              std::fprintf(stderr,
-                           "[RuneGlTextureIos] warmup_step failed (rc=%d, "
-                           "glError=0x%04X)\n",
-                           step_rc, static_cast<unsigned int>(glGetError()));
+              NSLog(@"[RuneGlTextureIos] warmup_step failed (rc=%d, "
+                    @"glError=0x%04X)",
+                    step_rc, static_cast<unsigned int>(glGetError()));
               progress.is_complete = 1;
               progress.progress = 1.0f;
               progress.eta_seconds = 0.0f;
@@ -1009,10 +1032,9 @@ void RuneGlTextureIos::RenderThreadMain() {
         std::unique_ptr<SurfaceSlot> new_slot;
         std::string slot_err;
         if (!CreateSurfaceSlot(target_w, target_h, &new_slot, &slot_err)) {
-          std::fprintf(stderr,
-                       "[RuneGlTextureIos] Failed to create %ux%u surface "
-                       "slot: %s\n",
-                       target_w, target_h, slot_err.c_str());
+          NSLog(@"[RuneGlTextureIos] Failed to create %ux%u surface "
+                @"slot: %s",
+                target_w, target_h, slot_err.c_str());
           continue;
         }
 
@@ -1061,11 +1083,10 @@ void RuneGlTextureIos::RenderThreadMain() {
         ++render_failure_count;
         const GLenum gl_err = glGetError();
         if (render_failure_count <= 5 || (render_failure_count % 120) == 0) {
-          std::fprintf(stderr,
-                       "[RuneGlTextureIos] render_to_fbo failed (rc=%d, "
-                       "glError=0x%04X, count=%llu)\n",
-                       rc, static_cast<unsigned int>(gl_err),
-                       static_cast<unsigned long long>(render_failure_count));
+          NSLog(@"[RuneGlTextureIos] render_to_fbo failed (rc=%d, "
+                @"glError=0x%04X, count=%llu)",
+                rc, static_cast<unsigned int>(gl_err),
+                static_cast<unsigned long long>(render_failure_count));
         }
         continue;
       }
@@ -1089,11 +1110,10 @@ void RuneGlTextureIos::RenderThreadMain() {
               fence, GL_SYNC_FLUSH_COMMANDS_BIT, kFrameFenceTimeoutNs);
           glDeleteSync(fence);
           if (wait != GL_ALREADY_SIGNALED && wait != GL_CONDITION_SATISFIED) {
-            std::fprintf(stderr,
-                         "[RuneGlTextureIos] glClientWaitSync returned 0x%04X "
-                         "(glError=0x%04X); falling back to glFinish()\n",
-                         static_cast<unsigned int>(wait),
-                         static_cast<unsigned int>(glGetError()));
+            NSLog(@"[RuneGlTextureIos] glClientWaitSync returned 0x%04X "
+                  @"(glError=0x%04X); falling back to glFinish()",
+                  static_cast<unsigned int>(wait),
+                  static_cast<unsigned int>(glGetError()));
             glFinish();
           }
         }
