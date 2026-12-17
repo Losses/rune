@@ -17,7 +17,7 @@ use crate::mesh::{
     VERTEX_2F_STRIDE, VERTEX_POS_NORMAL_6F, VERTEX_POS_NORMAL_6F_STRIDE, VertexAttrib,
 };
 use crate::renderer::{RenderDestination, ScenePassContext};
-use crate::scenes::{bind_scene_uniforms, pass_size};
+use crate::scenes::bind_scene_uniforms;
 
 const SWELL_MAX: f32 = 1.5;
 const ROUGH_MAX: f32 = 1.6;
@@ -1689,7 +1689,7 @@ pub(crate) fn render(
         (None, None)
     };
 
-    let (out_w, out_h) = pass_size(width, height, 0.75);
+    let (out_w, out_h) = (width.max(2), height.max(2));
     let (out_fbo, out_tex, _depth_tex) =
         ctx.ensure_depth_scene_target("torii_sea:out_depth", out_w, out_h)?;
 

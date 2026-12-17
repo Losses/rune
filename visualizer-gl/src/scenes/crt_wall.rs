@@ -1276,7 +1276,7 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> CrtWallShaderSet {
             front: ("crt_wall/front_lite.vert", "crt_wall/front_t0.frag"),
             sides: ("crt_wall/sides_lite.vert", "crt_wall/sides_t0.frag"),
             back: ("crt_wall/back.vert", "crt_wall/back_t0.frag"),
-            scale: 0.75,
+            scale: 1.0,
         },
         DeviceTier::T1 => CrtWallShaderSet {
             screen: ("crt_wall/screen_lite.vert", "crt_wall/screen_lite.frag"),

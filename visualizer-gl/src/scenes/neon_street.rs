@@ -26,7 +26,7 @@ use crate::mesh::{
 use crate::renderer::{
     GlHandles, GlOps, ProgramId, RenderDestination, ScenePassContext, TierRenderProfile,
 };
-use crate::scenes::{bind_scene_uniforms, pass_size};
+use crate::scenes::bind_scene_uniforms;
 use crate::state::PackedFrameData;
 
 const TRAIL_KEY: &str = "neon_street:trail";
@@ -2542,7 +2542,7 @@ pub(crate) fn render(
     let glyphs_a_tex =
         ctx.get_or_load_asset_texture("neon_street/glyphs_a.png", TextureSampling::linear_clamp());
 
-    let (street_w, street_h) = pass_size(width, height, 0.75);
+    let (street_w, street_h) = (width.max(2), height.max(2));
     let (out_fbo, out_tex) = ctx.ensure_target("neon_street:out", street_w, street_h)?;
 
     let mut meshes = ctx.take_or_init_neon_street_meshes()?;

@@ -61,11 +61,8 @@ pub(crate) fn sky_shader_for_tier(tier: DeviceTier) -> &'static str {
     }
 }
 
-pub(crate) fn view_scale_for_tier(tier: DeviceTier) -> f32 {
-    match tier {
-        DeviceTier::T0 => 0.50,
-        DeviceTier::T1 | DeviceTier::T2 | DeviceTier::T3 => 0.67,
-    }
+pub(crate) fn view_scale_for_tier(_tier: DeviceTier) -> f32 {
+    1.0
 }
 
 pub(crate) fn shadow_map_size_for_tier(tier: DeviceTier) -> u32 {
@@ -1607,7 +1604,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn growth_t0_uses_half_scale_lite_and_higher_tiers_keep_067() {
+    fn growth_all_tiers_use_native_scale() {
         assert_eq!(
             view_shader_for_tier(DeviceTier::T0),
             "growth/plate_lite.frag"
@@ -1619,13 +1616,13 @@ mod tests {
         assert_eq!(view_shader_for_tier(DeviceTier::T2), "growth/plate.frag");
         assert_eq!(view_shader_for_tier(DeviceTier::T3), "growth/plate.frag");
 
-        assert_eq!(view_scale_for_tier(DeviceTier::T0), 0.50);
-        assert_eq!(view_scale_for_tier(DeviceTier::T1), 0.67);
-        assert_eq!(view_scale_for_tier(DeviceTier::T2), 0.67);
-        assert_eq!(view_scale_for_tier(DeviceTier::T3), 0.67);
+        assert_eq!(view_scale_for_tier(DeviceTier::T0), 1.0);
+        assert_eq!(view_scale_for_tier(DeviceTier::T1), 1.0);
+        assert_eq!(view_scale_for_tier(DeviceTier::T2), 1.0);
+        assert_eq!(view_scale_for_tier(DeviceTier::T3), 1.0);
         assert_eq!(
             pass_size(224, 168, view_scale_for_tier(DeviceTier::T0)),
-            (112, 84)
+            (224, 168)
         );
         assert_eq!(shadow_map_size_for_tier(DeviceTier::T0), 256);
         assert_eq!(shadow_map_size_for_tier(DeviceTier::T1), 384);

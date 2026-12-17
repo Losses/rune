@@ -22,7 +22,7 @@ use crate::mesh::{
     VertexAttrib, instance_vec4_attribs,
 };
 use crate::renderer::{RenderDestination, ScenePassContext};
-use crate::scenes::{bind_scene_uniforms, pass_size};
+use crate::scenes::bind_scene_uniforms;
 
 const LIT_LINE: f32 = 6.0;
 const LIT_DOTS: f32 = 7.0;
@@ -563,7 +563,7 @@ pub(crate) fn render(
         "armillary/resolve.frag"
     })?;
 
-    let (out_w, out_h) = pass_size(width, height, 0.75);
+    let (out_w, out_h) = (width.max(2), height.max(2));
     let (hdr_fbo, hdr_tex, _hdr_depth) = ctx.ensure_depth_scene_target_with_format(
         "armillary:hdr",
         out_w,

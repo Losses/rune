@@ -226,7 +226,7 @@ mod tests {
             ("crt_wall/sides_lite.vert", "crt_wall/sides_t0.frag")
         );
         assert_eq!(cw_t0.back, ("crt_wall/back.vert", "crt_wall/back_t0.frag"));
-        assert_eq!(cw_t0.scale, 0.75);
+        assert_eq!(cw_t0.scale, 1.0);
 
         let cw_t1 = crt_wall::shaders_for_tier(DeviceTier::T1);
         assert_eq!(
