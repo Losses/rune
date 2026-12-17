@@ -1,6 +1,6 @@
 #version 460 core
 #define RV_NO_STATE 1
-#include "../prelude.glsl"
+#include "../prelude_min.glsl"
 
 uniform vec2 uSize;
 uniform vec4 uTimeInfo;
@@ -8,7 +8,7 @@ uniform vec4 uAudio;
 uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
-#include "../state_helpers.glsl"
+#include "../state_uniforms.glsl"
 uniform sampler2D uPrevScopeBuf;
 
 out vec4 fragColor;

@@ -1,6 +1,6 @@
 #version 460 core
 #define RV_NO_STATE 1
-#include "../prelude.glsl"
+#include "../prelude_min.glsl"
 
 layout(location = 0) out vec4 fragColor;
 
@@ -10,8 +10,33 @@ uniform vec4 uAudio;
 uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
-#include "../state_helpers.glsl"
-#include "rast_common.glsl"
+#include "../state_uniforms.glsl"
+
+const float UNIT = 4.5;
+const float BLOCK = 9.0;
+const float FAR = 180.0;
+
+float nsH21(vec2 p) {
+  vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+bool nsLanternBlock(float n) {
+  return nsH21(vec2(floor(n / BLOCK), 12.1)) < 0.35;
+}
+
+void nsCameraRay(vec2 pxP, float invSizeY, vec3 stPos, float yaw, float pitch, float roll, float lens, out vec3 oOut, out vec3 dOut, out float pixOut) {
+  vec2 p2 = rv_rotate(pxP, roll) * lens * 0.72;
+  vec3 d = vec3(p2.x, p2.y, 1.0);
+  vec2 dyz = rv_rotate(d.yz, -pitch);
+  d = vec3(d.x, dyz.x, dyz.y);
+  vec2 dxz = rv_rotate(d.xz, yaw);
+  d = vec3(dxz.x, d.y, dxz.y);
+  oOut = stPos;
+  dOut = d;
+  pixOut = lens * 0.72 * invSizeY * 1.2;
+}
 
 flat in vec3 vWire;
 

@@ -1,6 +1,6 @@
 #version 460 core
 #define RV_NO_STATE 1
-#include "../prelude.glsl"
+#include "../prelude_min.glsl"
 
 layout(location = 0) out vec4 fragColor;
 
@@ -10,8 +10,15 @@ uniform vec4 uAudio;
 uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
-#include "../state_helpers.glsl"
-#include "rast_common.glsl"
+#include "../state_uniforms.glsl"
+
+const float HALF = 3.6;
+
+float nsH21(vec2 p) {
+  vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
 
 in vec3 vWorldPos;
 flat in vec4 vMeta;

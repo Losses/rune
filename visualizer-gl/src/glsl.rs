@@ -78,6 +78,18 @@ impl ShaderSourceProvider for MemoryShaderProvider {
 pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
     match normalize_rel_path(relative_path).as_str() {
         "prelude.glsl" => Some(include_str!("../../lib/shaders/visualizer/prelude.glsl")),
+        "prelude_vert.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/prelude_vert.glsl"
+        )),
+        "prelude_min.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/prelude_min.glsl"
+        )),
+        "state_uniforms.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/state_uniforms.glsl"
+        )),
+        "state_finish.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/state_finish.glsl"
+        )),
         "state_helpers.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/state_helpers.glsl"
         )),
@@ -197,6 +209,15 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         )),
         "crt_wall_view_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall_view_body.glsl"
+        )),
+        "crt_wall/vert_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/vert_common.glsl"
+        )),
+        "crt_wall/lit_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/lit_common.glsl"
+        )),
+        "crt_wall/back_lite_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/crt_wall/back_lite_body.glsl"
         )),
         "crt_wall/rast_common.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/crt_wall/rast_common.glsl"
@@ -392,6 +413,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street_grade.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_grade.frag"
         )),
+        "neon_street/vert_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/vert_common.glsl"
+        )),
         "neon_street/rast_common.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/rast_common.glsl"
         )),
@@ -539,6 +563,12 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         )),
         "torii_sea_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/torii_sea_body.glsl"
+        )),
+        "torii_sea/vert_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/vert_common.glsl"
+        )),
+        "torii_sea/light_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/light_common.glsl"
         )),
         "torii_sea/rast_common.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/torii_sea/rast_common.glsl"

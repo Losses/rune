@@ -12,7 +12,8 @@ uniform vec4 uAudio;
 uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
-#include "../state_helpers.glsl"
+#include "../state_uniforms.glsl"
+#include "../state_finish.glsl"
 #include "rast_common.glsl"
 
 #ifdef TS_MARKS_ONLY

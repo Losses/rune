@@ -1,7 +1,7 @@
 #version 460 core
 #define RV_NO_STATE 1
 #define RV_VERTEX_SHADER 1
-#include "../prelude.glsl"
+#include "../prelude_vert.glsl"
 
 uniform vec2 uSize;
 uniform vec4 uTimeInfo;
@@ -9,8 +9,8 @@ uniform vec4 uAudio;
 uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
-#include "../state_helpers.glsl"
-#include "rast_common.glsl"
+#include "../state_uniforms.glsl"
+#include "vert_common.glsl"
 
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;

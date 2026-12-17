@@ -28,6 +28,7 @@ vec3 sizeOf(int m) {
   return vec3(0.52, 0.7, 0.48);
 }
 
+#define CW_HAS_CAMERA_RAY 1
 // Reconstruct world-space primary ray from CPU-precomputed camera basis in uHead[13..15].
 vec3 cwCameraRay(vec2 pxP) {
   return normalize(uHead[13].xyz + uHead[14].xyz * pxP.x + uHead[15].xyz * pxP.y);

@@ -1,7 +1,7 @@
 #ifdef RV_LITE
 #define RV_NO_STATE 1
 #endif
-#include "../prelude.glsl"
+#include "../prelude_min.glsl"
 
 layout(location = 0) out vec4 fragColor;
 

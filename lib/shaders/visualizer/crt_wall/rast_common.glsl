@@ -1,5 +1,7 @@
-// Shared constants, projection, material/screen helpers, and full-tier
-// shadow/spill helpers for hardware-rasterized CRT Wall passes.
+// Shared constants, screen/material helpers, and full-tier shadow/spill
+// helpers for hardware-rasterized CRT Wall fragment passes.
+
+#include "vert_common.glsl"
 
 const vec2 POOL_CELL = vec2(3.2, 2.8);
 
@@ -10,55 +12,6 @@ const float SLIP_GAP = 0.1;
 const float LINE_MIN = 0.012;
 const float GHOST = 0.3;
 const float COVER_AT = 1000.0;
-const float TONE_KEY = 0.2;
-const vec3 KEY_DIR = vec3(-0.42, 0.74, -0.53);
-
-const float CW_Z_NEAR = 0.05;
-const float CW_Z_FAR = 64.0;
-const float CW_PROJ_A = (CW_Z_FAR + CW_Z_NEAR) / (CW_Z_FAR - CW_Z_NEAR);
-const float CW_PROJ_B = -2.0 * CW_Z_FAR * CW_Z_NEAR / (CW_Z_FAR - CW_Z_NEAR);
-
-#ifdef RV_VERTEX_SHADER
-// Exact algebraic inverse of cwCameraRay(pxP) with row 0 = top (ndc.y = -1).
-vec4 cwProjectWorld(vec3 worldPos) {
-  vec3 v = worldPos - uHead[0].xyz;
-  float twoLens = max(uHead[13].w, 1e-4);
-  float invTwoLens = 1.0 / twoLens;
-  float lens = 0.5 * twoLens;
-  float aspect = uSize.x / max(uSize.y, 1.0);
-
-  vec3 F = uHead[13].xyz;
-  vec3 R = uHead[14].xyz * invTwoLens;
-  vec3 U = uHead[15].xyz * invTwoLens;
-
-  float zCam = dot(v, F);
-  float xCam = dot(v, R);
-  float yCam = dot(v, U);
-
-  float clipX = xCam / (lens * aspect);
-  float clipY = -yCam / lens;
-  float clipZ = CW_PROJ_A * zCam + CW_PROJ_B;
-  return vec4(clipX, clipY, clipZ, zCam);
-}
-#endif
-
-vec4 modelScreen(int m) {
-  if (m == 0) return vec4(0.03, 0.04, 0.345, 0.36);
-  if (m == 1) return vec4(0.04, 0.05, 0.5, 0.49);
-  if (m == 2) return vec4(0.05, 0.16, 0.81, 0.62);
-  if (m == 3) return vec4(0.025, 0.07, 0.315, 0.3);
-  if (m == 4) return vec4(0.3, 0.05, 0.77, 0.51);
-  if (m == 5) return vec4(0.04, 0.12, 0.54, 0.47);
-  return vec4(0.05, 0.3, 0.47, 0.66);
-}
-
-float modelRound(int m) {
-  if (m == 3) return 0.08;
-  if (m == 4) return 0.2;
-  if (m == 5) return 0.06;
-  if (m == 6) return 0.3;
-  return 0.16;
-}
 
 float rrect(vec2 p, vec2 b, float r) {
   vec2 q = abs(p) - b + r;
@@ -76,65 +29,6 @@ struct Finish {
   bool wood;
   float age;
 };
-
-#ifdef RV_VERTEX_SHADER
-Finish baseFinishFor(int model, vec2 id) {
-  float h = cwHash(id + 0.53);
-  int f = 0;
-  if (model == 0) {
-    f = (h > 0.75) ? 5 : ((h > 0.4) ? 1 : 0);
-  } else if (model == 1) {
-    f = (h > 0.8) ? 1 : ((h > 0.45) ? 0 : 2);
-  } else if (model == 2) {
-    f = (h > 0.6) ? 0 : 3;
-  } else if (model == 3) {
-    f = (h > 0.8) ? 4 : ((h > 0.5) ? 2 : 1);
-  } else if (model == 4) {
-    f = 3;
-  } else if (model == 5) {
-    f = (h > 0.5) ? 4 : 2;
-  } else {
-    f = (h > 0.5) ? 1 : 3;
-  }
-  if (cwHash(id + 0.19) < rvReadParam(18.0)) {
-    f = 5;
-  }
-  Finish fin;
-  fin.age = 0.0;
-  if (f == 1) {
-    fin.albedo = vec3(0.42, 0.37, 0.28); fin.shine = 0.3; fin.sharp = 30.0; fin.wood = false;
-  } else if (f == 2) {
-    fin.albedo = vec3(0.2, 0.21, 0.22); fin.shine = 0.45; fin.sharp = 40.0; fin.wood = false;
-  } else if (f == 3) {
-    fin.albedo = vec3(0.17, 0.08, 0.035); fin.shine = 0.35; fin.sharp = 30.0; fin.wood = true;
-  } else if (f == 4) {
-    fin.albedo = vec3(0.012); fin.shine = 1.2; fin.sharp = 120.0; fin.wood = false;
-  } else if (f == 5) {
-    fin.albedo = vec3(0.3, 0.045, 0.03); fin.shine = 0.35; fin.sharp = 30.0; fin.wood = false;
-  } else {
-    fin.albedo = vec3(rvReadParam(16.0)); fin.shine = 0.25; fin.sharp = 24.0; fin.wood = false;
-  }
-  return fin;
-}
-
-Finish finishOfFor(int model, vec2 id, float wearP) {
-  Finish f = baseFinishFor(model, id);
-  Finish a = f;
-  a.age = ageOfId(id, wearP);
-  float tint = cwHash(id + 0.67) - 0.5;
-  a.albedo *= (0.8 + 0.4 * cwHash(id + 0.61)) * vec3(1.0 + 0.12 * tint, 1.0, 1.0 - 0.12 * tint);
-  if (!f.wood) {
-    float light = smoothstep(0.05, 0.2, rv_luma(f.albedo));
-    a.albedo = mix(a.albedo, a.albedo * vec3(1.06, 0.94, 0.66), a.age * light);
-    a.albedo += vec3(0.022, 0.019, 0.015) * a.age * (1.0 - light);
-  } else {
-    a.albedo = mix(a.albedo, a.albedo * 1.4 + vec3(0.015, 0.01, 0.005), a.age * 0.35);
-  }
-  a.shine *= 1.0 - 0.6 * a.age;
-  a.sharp *= 1.0 - 0.4 * a.age;
-  return a;
-}
-#endif
 
 struct Screen {
   int chan;
@@ -268,25 +162,7 @@ vec3 screenGlow(Screen sc, float sLight, bool coversPlaying) {
 }
 #endif
 
-#ifndef RV_VERTEX_SHADER
-#ifndef RV_T0
-uniform sampler2D uPoolTex;
-uniform vec4 uPoolOriginScale;
-#endif
-
-float samplePool(vec3 p) {
-#ifdef RV_T0
-  return 1.0;
-#else
-  float poolsP = rvReadParam(24.0);
-  if (poolsP <= 0.0) {
-    return 1.0;
-  }
-  vec2 uv = (p.xy - uPoolOriginScale.xy) * uPoolOriginScale.zw;
-  float sum = textureLod(uPoolTex, uv, 0.0).r * 1.2;
-  return mix(1.0, 0.45 + 0.7 * sum, poolsP);
-#endif
-}
+#include "lit_common.glsl"
 
 #ifndef RV_LITE
 bool boxHitsInv(vec3 ro, vec3 invRd, vec3 c, vec3 s) {
@@ -362,37 +238,3 @@ float keylit(vec3 p, vec3 n, int kind, vec4 slot) {
   return 1.0 - shadowsP * (occluded ? 1.0 : 0.0);
 #endif
 }
-
-vec3 lit(vec3 albedo, vec3 n, vec3 d, float key, float open, float shine, float sharp, vec3 extra) {
-  vec3 stKey = uHead[7].xyz;
-  float diffuse = max(dot(n, KEY_DIR), 0.0) * key;
-  vec3 h = normalize(KEY_DIR - d);
-  float spec = pow(max(dot(n, h), 0.0), sharp) * (sharp + 8.0) / 25.0 * shine * key * (dot(n, KEY_DIR) > 0.0 ? 1.0 : 0.0);
-  vec3 fillCol = vec3(0.6, 0.65, 0.75) * rvReadParam(25.0) * (0.4 + 0.6 * max(n.y, 0.0)) * open;
-  return albedo * (stKey * diffuse + fillCol + extra) + stKey * spec;
-}
-
-vec3 atLightness(vec3 c, float l) {
-  return c / max(rv_luma(c), 1e-4) * l;
-}
-
-vec3 rampCol(float t, vec3 r0, vec3 r1, vec3 r2, vec3 r3) {
-  float x = sat(t) * 3.0;
-  if (x < 1.0) return mix(r0, r1, x);
-  if (x < 2.0) return mix(r1, r2, x - 1.0);
-  return mix(r2, r3, x - 2.0);
-}
-
-vec3 grade(vec3 c) {
-  float colour = uHead[5].z;
-  float l = rv_luma(c);
-  vec3 outCol = vec3(0.0);
-  if (colour < 0.999) {
-    outCol = uHead[18].xyz * (l * (1.0 - colour));
-  }
-  if (colour > 0.001) {
-    outCol += atLightness(rampCol(l / (l + TONE_KEY), uHead[8].xyz, uHead[9].xyz, uHead[10].xyz, uHead[11].xyz), l) * colour;
-  }
-  return outCol;
-}
-#endif

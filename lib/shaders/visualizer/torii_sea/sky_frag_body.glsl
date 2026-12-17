@@ -10,8 +10,9 @@ uniform vec4 uAudio;
 uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
-#include "../state_helpers.glsl"
-#include "rast_common.glsl"
+#include "../state_uniforms.glsl"
+#include "../state_finish.glsl"
+#include "light_common.glsl"
 
 // Bounded-octave fBm matching rv_fbm(p, octaves) 1:1 while avoiding Bifrost
 // unrolling dead octaves beyond the tier's maximum (2 on T0, 3 on T1, 5 on T2+).

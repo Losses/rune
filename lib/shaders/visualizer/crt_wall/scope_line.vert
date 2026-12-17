@@ -1,6 +1,5 @@
 #version 460 core
 #define RV_VERTEX_SHADER 1
-#include "../prelude.glsl"
 
 layout(location = 0) in vec2 aCorner;
 layout(location = 1) in vec4 aSeg;

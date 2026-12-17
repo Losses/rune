@@ -43,32 +43,6 @@ float nsPoleX(float s) { return s * (HALF - 0.3); }
 float nsSignalPole(float s) { return s * (HALF - 0.35); }
 float nsSignalHead(float s) { return s * (HALF - 2.75); }
 
-#ifdef RV_VERTEX_SHADER
-// Exact algebraic inverse of nsCameraRay(pxP) with row 0 = top (ndc.y = -1).
-vec4 nsProjectWorld(vec3 worldPos) {
-  vec3 v = worldPos - uHead[0].xyz;
-  float yaw = uHead[0].w;
-  float pitch = uHead[1].x;
-  float roll = uHead[1].y;
-  float lens = max(uHead[1].z, 1e-4);
-
-  vec2 vxz = rv_rotate(v.xz, -yaw);
-  v = vec3(vxz.x, v.y, vxz.y);
-  vec2 vyz = rv_rotate(v.yz, pitch);
-  v = vec3(v.x, vyz.x, vyz.y);
-
-  float zCam = v.z;
-  vec2 q = rv_rotate(v.xy, -roll);
-
-  float scale = lens * 0.72;
-  float aspect = uSize.x / max(uSize.y, 1.0);
-  float clipX = 2.0 * q.x / (scale * aspect);
-  float clipY = -2.0 * q.y / scale;
-  float clipZ = NS_PROJ_A * zCam + NS_PROJ_B;
-  return vec4(clipX, clipY, clipZ, zCam);
-}
-#endif
-
 float nsH21(vec2 p) {
   vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);

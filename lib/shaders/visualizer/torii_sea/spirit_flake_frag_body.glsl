@@ -1,6 +1,6 @@
 #define RV_NO_STATE 1
 #define TS_MARKS_ONLY 1
-#include "../prelude.glsl"
+#include "../prelude_min.glsl"
 
 layout(location = 0) out vec4 fragColor;
 
@@ -10,8 +10,9 @@ uniform vec4 uAudio;
 uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
-#include "../state_helpers.glsl"
-#include "rast_common.glsl"
+#include "../state_uniforms.glsl"
+#include "../state_finish.glsl"
+#include "light_common.glsl"
 
 flat in vec4 vFlakePos;
 flat in vec4 vFlakeN;

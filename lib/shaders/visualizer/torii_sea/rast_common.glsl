@@ -1,95 +1,17 @@
-// Shared constants, projection, lighting, sea height/facet, and full-tier
-// self-shadow helpers for hardware-rasterized Torii Sea passes.
+// Shared constants, lighting, sea height/facet, and full-tier self-shadow
+// helpers for hardware-rasterized Torii Sea fragment passes.
+
+#include "light_common.glsl"
 
 const float FAR = 1500.0;
-const float TS_Z_NEAR = 0.1;
-const float TS_Z_FAR = 1500.0;
-const float TS_PROJ_A = (TS_Z_FAR + TS_Z_NEAR) / (TS_Z_FAR - TS_Z_NEAR);
-const float TS_PROJ_B = -2.0 * TS_Z_FAR * TS_Z_NEAR / (TS_Z_FAR - TS_Z_NEAR);
-
 const int SPIRITS = 5;
 const float ROOT3 = 1.7320508;
 const float SWELL_MAX = 1.5;
 const float ROUGH_MAX = 1.6;
 const int WALK = 16;
 const float MARK_GAP = 1.6;
-const vec3 LANTERN = vec3(1.0, 0.52, 0.2);
 
 #define stSpirit(h) uHead[5 + (h)]
-
-#define LIGHT_SUN        (uHead[55].xyz)
-#define LIGHT_CLOUDS     (uHead[55].w)
-#define LIGHT_SUN_COLOUR (uHead[56].xyz)
-#define LIGHT_NIGHT      (uHead[56].w)
-#define LIGHT_ZENITH     (uHead[57].xyz)
-#define LIGHT_DISC       (uHead[57].w)
-#define LIGHT_HORIZON    (uHead[58].xyz)
-#define LIGHT_AMBIENT    (uHead[59].xyz)
-#define LIGHT_SKY_SUN    (uHead[60].xyz)
-#define LIGHT_SKY_COLOUR (uHead[61].xyz)
-
-float tsHash(vec2 p) {
-  vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-
-float tsBand(int i) {
-  if (i == 1) return rvReadInput(22.0);
-  if (i == 2) return rvReadInput(23.0);
-  return rvReadInput(21.0);
-}
-
-vec3 spiritColour() {
-  return uHead[62].xyz;
-}
-
-float lanternGlow(float i) {
-  int bi = int(mod(floor(abs(i) + 0.5), 3.0));
-  float b = clamp(tsBand(bi) / 1.5, 0.0, 1.0);
-  float lanterns = rvReadParam(3.0);
-  float energy = rvReadInput(25.0);
-  return lanterns * mix(1.0, 1.6, LIGHT_NIGHT) * mix(0.3, 1.8, energy) * (0.6 + 0.8 * b);
-}
-
-#ifdef RV_VERTEX_SHADER
-// Exact algebraic inverse of Torii Sea's camera ray with row 0 = top (ndc.y = -1).
-vec4 tsProjectWorld(vec3 worldPos) {
-  vec3 rel = worldPos - uHead[0].xyz;
-  vec3 fwd = normalize(uHead[1].xyz);
-  vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
-  vec3 up = cross(fwd, right);
-  float lens = max(uHead[1].w, 0.05);
-  float roll = uHead[0].w;
-  float aspect = uSize.x / max(uSize.y, 1.0);
-
-  float zCam = dot(rel, fwd);
-  vec2 q = vec2(dot(rel, right), dot(rel, up)) / (lens * 0.8);
-  vec2 pxUnscaled = rv_rotate(q, -roll);
-
-  float clipX = 2.0 * pxUnscaled.x / aspect;
-  float clipY = -2.0 * pxUnscaled.y;
-  float clipZ = TS_PROJ_A * zCam + TS_PROJ_B;
-  return vec4(clipX, clipY, clipZ, zCam);
-}
-
-vec4 tsProjectScreenPoint(vec2 pxP, float zCam) {
-  float aspect = uSize.x / max(uSize.y, 1.0);
-  float clipX = (2.0 * pxP.x / aspect) * zCam;
-  float clipY = (-2.0 * pxP.y) * zCam;
-  float clipZ = TS_PROJ_A * zCam + TS_PROJ_B;
-  return vec4(clipX, clipY, clipZ, zCam);
-}
-#endif
-
-#ifndef RV_VERTEX_SHADER
-vec3 tsViewDir(vec2 pxP) {
-  vec3 fwd = normalize(uHead[1].xyz);
-  vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
-  vec3 up = cross(fwd, right);
-  vec2 p2 = rv_rotate(pxP, uHead[0].w) * max(uHead[1].w, 0.05) * 0.8;
-  return normalize(fwd + right * p2.x + up * p2.y);
-}
 
 vec3 projectPoint(vec3 p) {
   vec3 rel = p - uHead[0].xyz;
@@ -210,21 +132,6 @@ vec3 spiritLight(vec3 p, vec3 n) {
     c += tint * s.w * max(dot(n, to * inversesqrt(max(d2, 1e-4))), 0.0) / (1.0 + d2 * 0.6);
   }
   return c * spLight;
-}
-
-vec3 paperLit(vec3 n0, vec3 d, vec3 glow) {
-  vec3 n = (dot(n0, d) > 0.0) ? -n0 : n0;
-  vec3 paper = vec3(0.93, 0.9, 0.84);
-  float sun = max(dot(n, LIGHT_SUN), 0.0) + 0.3 * max(dot(-n, LIGHT_SUN), 0.0);
-  vec3 c = paper * (LIGHT_SUN_COLOUR * sun * 0.8 + LIGHT_AMBIENT * (0.55 + 0.45 * n.y)) + glow;
-  float sp = max(dot(reflect(d, n), LIGHT_SUN), 0.0);
-  float sp2 = sp * sp;
-  float sp3 = sp2 * sp;
-  float sp6 = sp3 * sp3;
-  float sp12 = sp6 * sp6;
-  float sp24 = sp12 * sp12;
-  c += LIGHT_SUN_COLOUR * sp24 * 0.25;
-  return c;
 }
 
 #if defined(TS_NEEDS_GATES)
@@ -622,5 +529,4 @@ float sunlit(vec3 p, vec3 n, float strength, float slot) {
   float ht = gateShadowHit(p + n * 0.08 + LIGHT_SUN * 0.02, LIGHT_SUN, g, i);
   return 1.0 - strength * (ht < 1e8 ? 1.0 : 0.0);
 }
-#endif
 #endif
