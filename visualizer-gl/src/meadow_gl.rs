@@ -2,14 +2,15 @@
 
 use std::f32::consts::TAU;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use glow::{
     Buffer, Framebuffer, HasContext, PixelUnpackData, Program, Renderbuffer, Texture,
     UniformLocation, VertexArray,
 };
 
+use crate::cache::{ProgramBinaryState, ProgramCache};
 use crate::fbo::{DepthSceneTarget, RenderTarget, TextureFormat, TextureSampling};
-use crate::glsl::{GlslDialect, compile_program_pair_with_tf, meadow_shader_sources};
+use crate::glsl::{GlslDialect, meadow_shader_sources, preprocess_raw_glsl_es300};
 
 pub(crate) mod tu {
     pub const NOISE: u32 = 0;
@@ -503,10 +504,13 @@ impl ProgramLocs {
 pub(crate) struct ProgramEntry {
     pub program: Program,
     pub locs: ProgramLocs,
+    pub binary_state: ProgramBinaryState,
 }
 
 pub(crate) struct MeadowGl {
-    pub programs: Vec<ProgramEntry>,
+    dialect: GlslDialect,
+    cache: ProgramCache,
+    pub programs: [Option<ProgramEntry>; NUM_PROGRAMS],
     pub th_ubos: [Buffer; 3],
     pub th_ubo_idx: usize,
     pub common_ubos: [Buffer; 3],
@@ -1006,251 +1010,198 @@ const FLOWER_LUT_DATA: [f32; 70 * 3 * 4] = [
     0.00, 0.0, 0.110, 0.400, 0.00, 0.0, 0.120, 1.000, 0.00, 0.0,
 ];
 
-impl MeadowGl {
-    pub(crate) unsafe fn new(gl: &glow::Context, dialect: GlslDialect) -> Result<Self> {
-        let sources = meadow_shader_sources();
-        let all = sources.all();
-        let mut programs: Vec<ProgramEntry> = Vec::with_capacity(NUM_PROGRAMS);
+struct ProgramSpec {
+    name: &'static str,
+    vs_raw: String,
+    fs_raw: String,
+    attrib_zero: Option<&'static str>,
+    tf_varyings: &'static [&'static str],
+}
 
-        let extra: [(&'static str, &'static str, &'static str); 14] = [
-            ("grass_card_bake", sources.grass.0, sources.grass.1),
-            ("blob_far", sources.blob.0, sources.blob.1),
-            ("flower_far_draw", sources.flower.0, sources.flower.1),
-            ("ground_t0", sources.ground.0, sources.ground.1),
-            ("tree_t0", sources.tree.0, sources.tree.1),
-            ("grass_card_t0", sources.grass.0, sources.grass.1),
-            ("blob_far_t0", sources.blob.0, sources.blob.1),
-            ("flower_far_t0", sources.flower.0, sources.flower.1),
-            ("sky_t0", sources.sky.0, sources.sky.1),
-            ("tree_fade", sources.tree.0, sources.tree.1),
-            ("grass_near_draw", sources.grass.0, sources.grass.1),
-            ("grass_card_draw", sources.grass.0, sources.grass.1),
-            ("flower_near_draw", sources.flower.0, sources.flower.1),
-            ("tree_prop", sources.tree.0, sources.tree.1),
-        ];
-
-        for (i, &(base_name, vs_raw, fs_raw)) in all.iter().chain(extra.iter()).enumerate() {
-            let (name, vs_buf, fs_buf) = match i {
-                PROG_GRASS_NEAR_BAKE => (
-                    "grass_near_bake",
-                    inject_define(
-                        vs_raw,
-                        "#define MEADOW_GRASS_CARD 0\n#define MEADOW_GRASS_BAKE 1",
-                    ),
-                    inject_define(
-                        fs_raw,
-                        "#define MEADOW_GRASS_CARD 0\n#define MEADOW_GRASS_BAKE 1",
-                    ),
-                ),
-                PROG_GRASS_CARD_BAKE => (
-                    "grass_card_bake",
-                    inject_define(
-                        vs_raw,
-                        "#define MEADOW_GRASS_CARD 1\n#define MEADOW_GRASS_CARD_BAKE 1",
-                    ),
-                    inject_define(
-                        fs_raw,
-                        "#define MEADOW_GRASS_CARD 1\n#define MEADOW_GRASS_CARD_BAKE 1",
-                    ),
-                ),
-                PROG_GRASS_CARD_DRAW => (
-                    "grass_card_draw",
-                    inject_define(
-                        vs_raw,
-                        "#define MEADOW_GRASS_CARD 1\n#define MEADOW_GRASS_CARD_DRAW 1",
-                    ),
-                    inject_define(fs_raw, "#define MEADOW_GRASS_CARD 1"),
-                ),
-                PROG_FLOWER_BAKE => (
-                    "flower_bake",
-                    inject_define(vs_raw, "#define MEADOW_FLOWER_BAKE 1"),
-                    inject_define(fs_raw, "#define MEADOW_FLOWER_BAKE 1"),
-                ),
-                PROG_FLOWER_NEAR_DRAW => (
-                    "flower_near_draw",
-                    inject_define(
-                        vs_raw,
-                        "#define MEADOW_FLOWER_NEAR 1\n#define MEADOW_FLOWER_DRAW 1",
-                    ),
-                    inject_define(fs_raw, "#define MEADOW_FLOWER_NEAR 1"),
-                ),
-                PROG_FLOWER_FAR_DRAW => (
-                    "flower_far_draw",
-                    inject_define(
-                        vs_raw,
-                        "#define MEADOW_FLOWER_NEAR 0\n#define MEADOW_FLOWER_DRAW 1",
-                    ),
-                    inject_define(fs_raw, "#define MEADOW_FLOWER_NEAR 0"),
-                ),
-                PROG_BLOB_NEAR => (
-                    "blob_near",
-                    inject_define(vs_raw, "#define MEADOW_BLOB_FAR 0"),
-                    inject_define(fs_raw, "#define MEADOW_BLOB_FAR 0"),
-                ),
-                PROG_BLOB_FAR => (
-                    "blob_far",
-                    inject_define(vs_raw, "#define MEADOW_BLOB_FAR 1"),
-                    inject_define(fs_raw, "#define MEADOW_BLOB_FAR 1"),
-                ),
-                PROG_GROUND_T0 => (
-                    "ground_t0",
-                    String::new(),
-                    inject_define(fs_raw, "#define MEADOW_T0 1"),
-                ),
-                PROG_TREE_T0 => (
-                    "tree_t0",
-                    String::new(),
-                    inject_define(fs_raw, "#define MEADOW_T0 1"),
-                ),
-                PROG_GRASS_CARD_T0 => (
-                    "grass_card_t0",
-                    inject_define(vs_raw, "#define MEADOW_GRASS_CARD 1\n#define MEADOW_T0 1"),
-                    inject_define(fs_raw, "#define MEADOW_GRASS_CARD 1\n#define MEADOW_T0 1"),
-                ),
-                PROG_BLOB_FAR_T0 => (
-                    "blob_far_t0",
-                    inject_define(vs_raw, "#define MEADOW_BLOB_FAR 1\n#define MEADOW_T0 1"),
-                    inject_define(fs_raw, "#define MEADOW_BLOB_FAR 1\n#define MEADOW_T0 1"),
-                ),
-                PROG_FLOWER_FAR_T0 => (
-                    "flower_far_t0",
-                    inject_define(vs_raw, "#define MEADOW_FLOWER_NEAR 0\n#define MEADOW_T0 1"),
-                    inject_define(fs_raw, "#define MEADOW_FLOWER_NEAR 0\n#define MEADOW_T0 1"),
-                ),
-                PROG_SKY_T0 => (
-                    "sky_t0",
-                    String::new(),
-                    inject_define(fs_raw, "#define MEADOW_T0 1"),
-                ),
-                PROG_TREE => (
-                    "tree",
-                    String::new(),
-                    inject_define(fs_raw, "#define MEADOW_TREE_WOOD 1"),
-                ),
-                PROG_TREE_PROP => (
-                    "tree_prop",
-                    String::new(),
-                    inject_define(fs_raw, "#define MEADOW_TREE_PROP 1"),
-                ),
-                PROG_TREE_FADE => (
-                    "tree_fade",
-                    String::new(),
-                    inject_define(fs_raw, "#define MEADOW_TREE_FADE 1"),
-                ),
-                PROG_GRASS_NEAR_DRAW => (
-                    "grass_near_draw",
-                    inject_define(
-                        vs_raw,
-                        "#define MEADOW_GRASS_CARD 0\n#define MEADOW_GRASS_DRAW 1",
-                    ),
-                    inject_define(fs_raw, "#define MEADOW_GRASS_CARD 0"),
-                ),
-                _ => (base_name, String::new(), String::new()),
-            };
-            let vs_src = if vs_buf.is_empty() { vs_raw } else { &vs_buf };
-            let fs_src = if fs_buf.is_empty() { fs_raw } else { &fs_buf };
-            let attrib_zero = match i {
-                PROG_HM | PROG_GROUND | PROG_GROUND_T0 | PROG_SKY | PROG_SKY_T0 | PROG_BRIGHT
-                | PROG_BLUR | PROG_RAYS | PROG_POST => Some("aP"),
-                PROG_GRASS_NEAR_DRAW
-                | PROG_GRASS_CARD_DRAW
-                | PROG_GRASS_CARD_T0
-                | PROG_FLOWER_NEAR_DRAW
-                | PROG_FLOWER_FAR_DRAW
-                | PROG_FLOWER_FAR_T0 => Some("aV"),
-                PROG_TREE | PROG_TREE_PROP | PROG_TREE_T0 | PROG_TREE_FADE | PROG_BLOB_NEAR
-                | PROG_BLOB_FAR | PROG_BLOB_FAR_T0 | PROG_SHADOW => Some("aC"),
-                PROG_PART => Some("aQ"),
-                _ => None,
-            };
-            let tf_varyings: &[&str] = match i {
-                PROG_GRASS_NEAR_BAKE => &["tf0", "tf1", "tf2", "tf3", "tf4", "tf5"],
-                PROG_FLOWER_BAKE => &["tf0", "tf1", "tf2", "tf3", "tf4", "tf5", "tf6"],
-                PROG_GRASS_CARD_BAKE => &[
-                    "tf0", "tf1", "tf2", "tf3", "tf4", "tf5", "tf6", "tf7", "tf8",
-                ],
-                _ => &[],
-            };
-            let prog = match compile_program_pair_with_tf(
-                gl,
-                dialect,
-                &format!("meadow/{name}"),
-                vs_src,
-                fs_src,
-                attrib_zero,
-                tf_varyings,
-            ) {
-                Ok(p) => p,
-                Err(err) => {
-                    for entry in &programs {
-                        unsafe { gl.delete_program(entry.program) };
-                    }
-                    return Err(err);
-                }
-            };
-
-            let locs = unsafe {
-                gl.use_program(Some(prog));
-                if let Some(bi) = gl.get_uniform_block_index(prog, "Themes") {
-                    gl.uniform_block_binding(prog, bi, UBO_BINDING_THEMES);
-                }
-                if let Some(bi) = gl.get_uniform_block_index(prog, "Common") {
-                    gl.uniform_block_binding(prog, bi, UBO_BINDING_COMMON);
-                }
-                match i {
-                    PROG_HM
-                    | PROG_GROUND
-                    | PROG_GROUND_T0
-                    | PROG_GRASS_NEAR_BAKE
-                    | PROG_GRASS_CARD_BAKE
-                    | PROG_GRASS_CARD_DRAW
-                    | PROG_GRASS_CARD_T0
-                    | PROG_FLOWER_BAKE
-                    | PROG_FLOWER_NEAR_DRAW
-                    | PROG_FLOWER_FAR_DRAW
-                    | PROG_FLOWER_FAR_T0
-                    | PROG_TREE
-                    | PROG_TREE_PROP
-                    | PROG_TREE_T0
-                    | PROG_TREE_FADE
-                    | PROG_BLOB_NEAR
-                    | PROG_BLOB_FAR
-                    | PROG_BLOB_FAR_T0
-                    | PROG_SHADOW
-                    | PROG_PART
-                    | PROG_SKY
-                    | PROG_SKY_T0 => {
-                        bind_sampler_once(gl, prog, "uNoise", tu::NOISE as i32);
-                        bind_sampler_once(gl, prog, "uHM", tu::HM as i32);
-                        bind_sampler_once(gl, prog, "uShadow", tu::SHADOW as i32);
-                        bind_sampler_once(gl, prog, "uWater", tu::WATER as i32);
-                        bind_sampler_once(gl, prog, "uFlowerLut", tu::FLOWER_LUT as i32);
-                    }
-                    PROG_BRIGHT => {
-                        bind_sampler_once(gl, prog, "uSrc", tu::SCENE as i32);
-                    }
-                    PROG_BLUR => {
-                        bind_sampler_once(gl, prog, "uSrc", tu::BLOOM as i32);
-                    }
-                    PROG_RAYS => {
-                        bind_sampler_once(gl, prog, "uSrc", tu::SCENE as i32);
-                        bind_sampler_once(gl, prog, "uDepth", tu::DEPTH as i32);
-                    }
-                    PROG_POST => {
-                        bind_sampler_once(gl, prog, "uScene", tu::SCENE as i32);
-                        bind_sampler_once(gl, prog, "uB", tu::BLOOM as i32);
-                        bind_sampler_once(gl, prog, "uR", tu::RAYS as i32);
-                    }
-                    _ => {}
-                }
-                ProgramLocs::query_for_program(gl, prog, i)
-            };
-
-            programs.push(ProgramEntry {
-                program: prog,
-                locs,
-            });
+fn program_spec(prog_idx: usize) -> Result<ProgramSpec> {
+    let sources = meadow_shader_sources();
+    let (base_name, base_vs, base_fs) = match prog_idx {
+        PROG_HM => ("hm", sources.hm.0, sources.hm.1),
+        PROG_GROUND | PROG_GROUND_T0 => ("ground", sources.ground.0, sources.ground.1),
+        PROG_GRASS_NEAR_BAKE | PROG_GRASS_CARD_BAKE | PROG_GRASS_CARD_T0 | PROG_GRASS_NEAR_DRAW
+        | PROG_GRASS_CARD_DRAW => ("grass", sources.grass.0, sources.grass.1),
+        PROG_TREE | PROG_TREE_T0 | PROG_TREE_FADE | PROG_TREE_PROP => {
+            ("tree", sources.tree.0, sources.tree.1)
         }
+        PROG_FLOWER_BAKE | PROG_FLOWER_FAR_DRAW | PROG_FLOWER_FAR_T0 | PROG_FLOWER_NEAR_DRAW => {
+            ("flower", sources.flower.0, sources.flower.1)
+        }
+        PROG_BLOB_NEAR | PROG_BLOB_FAR | PROG_BLOB_FAR_T0 => {
+            ("blob", sources.blob.0, sources.blob.1)
+        }
+        PROG_SHADOW => ("shadow", sources.shadow.0, sources.shadow.1),
+        PROG_PART => ("part", sources.part.0, sources.part.1),
+        PROG_SKY | PROG_SKY_T0 => ("sky", sources.sky.0, sources.sky.1),
+        PROG_BRIGHT => ("bright", sources.bright.0, sources.bright.1),
+        PROG_BLUR => ("blur", sources.blur.0, sources.blur.1),
+        PROG_RAYS => ("rays", sources.rays.0, sources.rays.1),
+        PROG_POST => ("post", sources.post.0, sources.post.1),
+        _ => bail!("Invalid Meadow program index: {prog_idx}"),
+    };
+
+    let (name, vs_raw, fs_raw) = match prog_idx {
+        PROG_GRASS_NEAR_BAKE => (
+            "grass_near_bake",
+            inject_define(
+                base_vs,
+                "#define MEADOW_GRASS_CARD 0\n#define MEADOW_GRASS_BAKE 1",
+            ),
+            inject_define(
+                base_fs,
+                "#define MEADOW_GRASS_CARD 0\n#define MEADOW_GRASS_BAKE 1",
+            ),
+        ),
+        PROG_GRASS_CARD_BAKE => (
+            "grass_card_bake",
+            inject_define(
+                base_vs,
+                "#define MEADOW_GRASS_CARD 1\n#define MEADOW_GRASS_CARD_BAKE 1",
+            ),
+            inject_define(
+                base_fs,
+                "#define MEADOW_GRASS_CARD 1\n#define MEADOW_GRASS_CARD_BAKE 1",
+            ),
+        ),
+        PROG_GRASS_CARD_DRAW => (
+            "grass_card_draw",
+            inject_define(
+                base_vs,
+                "#define MEADOW_GRASS_CARD 1\n#define MEADOW_GRASS_CARD_DRAW 1",
+            ),
+            inject_define(base_fs, "#define MEADOW_GRASS_CARD 1"),
+        ),
+        PROG_FLOWER_BAKE => (
+            "flower_bake",
+            inject_define(base_vs, "#define MEADOW_FLOWER_BAKE 1"),
+            inject_define(base_fs, "#define MEADOW_FLOWER_BAKE 1"),
+        ),
+        PROG_FLOWER_NEAR_DRAW => (
+            "flower_near_draw",
+            inject_define(
+                base_vs,
+                "#define MEADOW_FLOWER_NEAR 1\n#define MEADOW_FLOWER_DRAW 1",
+            ),
+            inject_define(base_fs, "#define MEADOW_FLOWER_NEAR 1"),
+        ),
+        PROG_FLOWER_FAR_DRAW => (
+            "flower_far_draw",
+            inject_define(
+                base_vs,
+                "#define MEADOW_FLOWER_NEAR 0\n#define MEADOW_FLOWER_DRAW 1",
+            ),
+            inject_define(base_fs, "#define MEADOW_FLOWER_NEAR 0"),
+        ),
+        PROG_BLOB_NEAR => (
+            "blob_near",
+            inject_define(base_vs, "#define MEADOW_BLOB_FAR 0"),
+            inject_define(base_fs, "#define MEADOW_BLOB_FAR 0"),
+        ),
+        PROG_BLOB_FAR => (
+            "blob_far",
+            inject_define(base_vs, "#define MEADOW_BLOB_FAR 1"),
+            inject_define(base_fs, "#define MEADOW_BLOB_FAR 1"),
+        ),
+        PROG_GROUND_T0 => (
+            "ground_t0",
+            base_vs.to_string(),
+            inject_define(base_fs, "#define MEADOW_T0 1"),
+        ),
+        PROG_TREE_T0 => (
+            "tree_t0",
+            base_vs.to_string(),
+            inject_define(base_fs, "#define MEADOW_T0 1"),
+        ),
+        PROG_GRASS_CARD_T0 => (
+            "grass_card_t0",
+            inject_define(base_vs, "#define MEADOW_GRASS_CARD 1\n#define MEADOW_T0 1"),
+            inject_define(base_fs, "#define MEADOW_GRASS_CARD 1\n#define MEADOW_T0 1"),
+        ),
+        PROG_BLOB_FAR_T0 => (
+            "blob_far_t0",
+            inject_define(base_vs, "#define MEADOW_BLOB_FAR 1\n#define MEADOW_T0 1"),
+            inject_define(base_fs, "#define MEADOW_BLOB_FAR 1\n#define MEADOW_T0 1"),
+        ),
+        PROG_FLOWER_FAR_T0 => (
+            "flower_far_t0",
+            inject_define(base_vs, "#define MEADOW_FLOWER_NEAR 0\n#define MEADOW_T0 1"),
+            inject_define(base_fs, "#define MEADOW_FLOWER_NEAR 0\n#define MEADOW_T0 1"),
+        ),
+        PROG_SKY_T0 => (
+            "sky_t0",
+            base_vs.to_string(),
+            inject_define(base_fs, "#define MEADOW_T0 1"),
+        ),
+        PROG_TREE => (
+            "tree",
+            base_vs.to_string(),
+            inject_define(base_fs, "#define MEADOW_TREE_WOOD 1"),
+        ),
+        PROG_TREE_PROP => (
+            "tree_prop",
+            base_vs.to_string(),
+            inject_define(base_fs, "#define MEADOW_TREE_PROP 1"),
+        ),
+        PROG_TREE_FADE => (
+            "tree_fade",
+            base_vs.to_string(),
+            inject_define(base_fs, "#define MEADOW_TREE_FADE 1"),
+        ),
+        PROG_GRASS_NEAR_DRAW => (
+            "grass_near_draw",
+            inject_define(
+                base_vs,
+                "#define MEADOW_GRASS_CARD 0\n#define MEADOW_GRASS_DRAW 1",
+            ),
+            inject_define(base_fs, "#define MEADOW_GRASS_CARD 0"),
+        ),
+        _ => (base_name, base_vs.to_string(), base_fs.to_string()),
+    };
+
+    let attrib_zero = match prog_idx {
+        PROG_HM | PROG_GROUND | PROG_GROUND_T0 | PROG_SKY | PROG_SKY_T0 | PROG_BRIGHT
+        | PROG_BLUR | PROG_RAYS | PROG_POST => Some("aP"),
+        PROG_GRASS_NEAR_DRAW
+        | PROG_GRASS_CARD_DRAW
+        | PROG_GRASS_CARD_T0
+        | PROG_FLOWER_NEAR_DRAW
+        | PROG_FLOWER_FAR_DRAW
+        | PROG_FLOWER_FAR_T0 => Some("aV"),
+        PROG_TREE | PROG_TREE_PROP | PROG_TREE_T0 | PROG_TREE_FADE | PROG_BLOB_NEAR
+        | PROG_BLOB_FAR | PROG_BLOB_FAR_T0 | PROG_SHADOW => Some("aC"),
+        PROG_PART => Some("aQ"),
+        _ => None,
+    };
+
+    let tf_varyings: &'static [&'static str] = match prog_idx {
+        PROG_GRASS_NEAR_BAKE => &["tf0", "tf1", "tf2", "tf3", "tf4", "tf5"],
+        PROG_FLOWER_BAKE => &["tf0", "tf1", "tf2", "tf3", "tf4", "tf5", "tf6"],
+        PROG_GRASS_CARD_BAKE => &[
+            "tf0", "tf1", "tf2", "tf3", "tf4", "tf5", "tf6", "tf7", "tf8",
+        ],
+        _ => &[],
+    };
+
+    Ok(ProgramSpec {
+        name,
+        vs_raw,
+        fs_raw,
+        attrib_zero,
+        tf_varyings,
+    })
+}
+
+impl MeadowGl {
+    pub(crate) unsafe fn new(
+        gl: &glow::Context,
+        dialect: GlslDialect,
+        cache: ProgramCache,
+    ) -> Result<Self> {
+        let programs: [Option<ProgramEntry>; NUM_PROGRAMS] = std::array::from_fn(|_| None);
 
         // 3-slot ring-buffered Themes UBOs (168 * 16 bytes)
         let th_ubos = [
@@ -1740,6 +1691,8 @@ impl MeadowGl {
         let blob_far_batch = unsafe { DynamicChunkBatch::create(gl, &blob_attribs) }?;
 
         Ok(Self {
+            dialect,
+            cache,
             programs,
             th_ubos,
             th_ubo_idx: 0,
@@ -1995,10 +1948,12 @@ impl MeadowGl {
 
     pub(crate) unsafe fn destroy(&mut self, gl: &glow::Context) {
         unsafe {
-            for entry in &self.programs {
-                gl.delete_program(entry.program);
+            for slot in &mut self.programs {
+                if let Some(entry) = slot.take() {
+                    gl.delete_program(entry.program);
+                }
             }
-            self.programs.clear();
+            self.active_program = None;
             for &ubo in &self.th_ubos {
                 gl.delete_buffer(ubo);
             }
@@ -2119,8 +2074,12 @@ pub(crate) enum StaticMeshId {
 }
 
 impl MeadowGl {
-    pub(crate) fn create(gl: &glow::Context, dialect: GlslDialect) -> Result<Self> {
-        unsafe { Self::new(gl, dialect) }
+    pub(crate) fn create(
+        gl: &glow::Context,
+        dialect: GlslDialect,
+        cache: ProgramCache,
+    ) -> Result<Self> {
+        unsafe { Self::new(gl, dialect, cache) }
     }
 
     pub(crate) fn upload_noise_safe(&self, gl: &glow::Context, noise: &[u8]) {
@@ -2288,12 +2247,127 @@ impl MeadowGl {
         unsafe { self.destroy(gl) };
     }
 
-    pub(crate) fn use_program(&mut self, gl: &glow::Context, prog_idx: usize) {
-        if self.active_program == Some(prog_idx) {
+    fn ensure_program(&mut self, gl: &glow::Context, prog_idx: usize) -> Result<()> {
+        if self.programs[prog_idx].is_some() {
+            return Ok(());
+        }
+        let spec = program_spec(prog_idx)?;
+        let vs_pre = preprocess_raw_glsl_es300(&spec.vs_raw, self.dialect);
+        let fs_pre = preprocess_raw_glsl_es300(&spec.fs_raw, self.dialect);
+        let (prog, binary_state) = unsafe {
+            self.cache.compile_or_load_program_with_state_and_tf(
+                gl,
+                &vs_pre,
+                &fs_pre,
+                spec.attrib_zero,
+                spec.tf_varyings,
+            )
+        }
+        .with_context(|| format!("Failed to compile meadow/{}", spec.name))?;
+
+        let locs = unsafe {
+            gl.use_program(Some(prog));
+            if let Some(bi) = gl.get_uniform_block_index(prog, "Themes") {
+                gl.uniform_block_binding(prog, bi, UBO_BINDING_THEMES);
+            }
+            if let Some(bi) = gl.get_uniform_block_index(prog, "Common") {
+                gl.uniform_block_binding(prog, bi, UBO_BINDING_COMMON);
+            }
+            match prog_idx {
+                PROG_HM
+                | PROG_GROUND
+                | PROG_GROUND_T0
+                | PROG_GRASS_NEAR_BAKE
+                | PROG_GRASS_CARD_BAKE
+                | PROG_GRASS_CARD_DRAW
+                | PROG_GRASS_CARD_T0
+                | PROG_FLOWER_BAKE
+                | PROG_FLOWER_NEAR_DRAW
+                | PROG_FLOWER_FAR_DRAW
+                | PROG_FLOWER_FAR_T0
+                | PROG_TREE
+                | PROG_TREE_PROP
+                | PROG_TREE_T0
+                | PROG_TREE_FADE
+                | PROG_BLOB_NEAR
+                | PROG_BLOB_FAR
+                | PROG_BLOB_FAR_T0
+                | PROG_SHADOW
+                | PROG_PART
+                | PROG_SKY
+                | PROG_SKY_T0 => {
+                    bind_sampler_once(gl, prog, "uNoise", tu::NOISE as i32);
+                    bind_sampler_once(gl, prog, "uHM", tu::HM as i32);
+                    bind_sampler_once(gl, prog, "uShadow", tu::SHADOW as i32);
+                    bind_sampler_once(gl, prog, "uWater", tu::WATER as i32);
+                    bind_sampler_once(gl, prog, "uFlowerLut", tu::FLOWER_LUT as i32);
+                }
+                PROG_BRIGHT => {
+                    bind_sampler_once(gl, prog, "uSrc", tu::SCENE as i32);
+                }
+                PROG_BLUR => {
+                    bind_sampler_once(gl, prog, "uSrc", tu::BLOOM as i32);
+                }
+                PROG_RAYS => {
+                    bind_sampler_once(gl, prog, "uSrc", tu::SCENE as i32);
+                    bind_sampler_once(gl, prog, "uDepth", tu::DEPTH as i32);
+                }
+                PROG_POST => {
+                    bind_sampler_once(gl, prog, "uScene", tu::SCENE as i32);
+                    bind_sampler_once(gl, prog, "uB", tu::BLOOM as i32);
+                    bind_sampler_once(gl, prog, "uR", tu::RAYS as i32);
+                }
+                _ => {}
+            }
+            ProgramLocs::query_for_program(gl, prog, prog_idx)
+        };
+
+        self.active_program = Some(prog_idx);
+        self.programs[prog_idx] = Some(ProgramEntry {
+            program: prog,
+            locs,
+            binary_state,
+        });
+        Ok(())
+    }
+
+    fn maybe_refresh_active_program_binary(&mut self, gl: &glow::Context) {
+        if !self.cache.is_enabled() {
             return;
         }
+        let Some(prog_idx) = self.active_program else {
+            return;
+        };
+        let Some(entry) = self.programs[prog_idx].as_mut() else {
+            return;
+        };
+        if entry.binary_state.is_post_draw_checked() {
+            return;
+        }
+        unsafe {
+            self.cache.refresh_program_binary_after_draw(
+                gl,
+                entry.program,
+                &mut entry.binary_state,
+            );
+        }
+    }
+
+    pub(crate) fn use_program(&mut self, gl: &glow::Context, prog_idx: usize) -> Result<()> {
+        if self.programs[prog_idx].is_none() {
+            self.ensure_program(gl, prog_idx)?;
+            return Ok(());
+        }
+        if self.active_program == Some(prog_idx) {
+            return Ok(());
+        }
         self.active_program = Some(prog_idx);
-        unsafe { gl.use_program(Some(self.programs[prog_idx].program)) };
+        let program = self.programs[prog_idx]
+            .as_ref()
+            .expect("program ensured")
+            .program;
+        unsafe { gl.use_program(Some(program)) };
+        Ok(())
     }
 
     #[inline]
@@ -2307,14 +2381,20 @@ impl MeadowGl {
 
     #[inline]
     pub(crate) fn set_f32(&self, gl: &glow::Context, prog_idx: usize, slot: UniformSlot, v: f32) {
-        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+        if let Some(loc) = self.programs[prog_idx]
+            .as_ref()
+            .and_then(|e| e.locs.get(slot))
+        {
             unsafe { gl.uniform_1_f32(Some(loc), v) };
         }
     }
 
     #[inline]
     pub(crate) fn set_i32(&self, gl: &glow::Context, prog_idx: usize, slot: UniformSlot, v: i32) {
-        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+        if let Some(loc) = self.programs[prog_idx]
+            .as_ref()
+            .and_then(|e| e.locs.get(slot))
+        {
             unsafe { gl.uniform_1_i32(Some(loc), v) };
         }
     }
@@ -2327,7 +2407,10 @@ impl MeadowGl {
         slot: UniformSlot,
         v: [f32; 2],
     ) {
-        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+        if let Some(loc) = self.programs[prog_idx]
+            .as_ref()
+            .and_then(|e| e.locs.get(slot))
+        {
             unsafe { gl.uniform_2_f32(Some(loc), v[0], v[1]) };
         }
     }
@@ -2340,7 +2423,10 @@ impl MeadowGl {
         slot: UniformSlot,
         v: [f32; 3],
     ) {
-        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+        if let Some(loc) = self.programs[prog_idx]
+            .as_ref()
+            .and_then(|e| e.locs.get(slot))
+        {
             unsafe { gl.uniform_3_f32(Some(loc), v[0], v[1], v[2]) };
         }
     }
@@ -2353,7 +2439,10 @@ impl MeadowGl {
         slot: UniformSlot,
         v: [f32; 4],
     ) {
-        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+        if let Some(loc) = self.programs[prog_idx]
+            .as_ref()
+            .and_then(|e| e.locs.get(slot))
+        {
             unsafe { gl.uniform_4_f32(Some(loc), v[0], v[1], v[2], v[3]) };
         }
     }
@@ -2366,7 +2455,10 @@ impl MeadowGl {
         slot: UniformSlot,
         v: &[f32],
     ) {
-        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+        if let Some(loc) = self.programs[prog_idx]
+            .as_ref()
+            .and_then(|e| e.locs.get(slot))
+        {
             unsafe { gl.uniform_1_f32_slice(Some(loc), v) };
         }
     }
@@ -2379,7 +2471,10 @@ impl MeadowGl {
         slot: UniformSlot,
         v: &[f32],
     ) {
-        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+        if let Some(loc) = self.programs[prog_idx]
+            .as_ref()
+            .and_then(|e| e.locs.get(slot))
+        {
             unsafe { gl.uniform_3_f32_slice(Some(loc), v) };
         }
     }
@@ -2392,7 +2487,10 @@ impl MeadowGl {
         slot: UniformSlot,
         v: &[f32],
     ) {
-        if let Some(loc) = self.programs[prog_idx].locs.get(slot) {
+        if let Some(loc) = self.programs[prog_idx]
+            .as_ref()
+            .and_then(|e| e.locs.get(slot))
+        {
             unsafe { gl.uniform_4_f32_slice(Some(loc), v) };
         }
     }
@@ -2537,6 +2635,7 @@ impl MeadowGl {
         unsafe {
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
+        self.maybe_refresh_active_program_binary(gl);
     }
 
     pub(crate) fn draw_static(
@@ -2596,14 +2695,20 @@ impl MeadowGl {
             return;
         }
         self.bind_vao(gl, vao);
+        let mut drew = false;
         unsafe {
             if let Some(count) = instances {
                 if count > 0 {
                     gl.draw_elements_instanced(glow::TRIANGLES, index_count, index_type, 0, count);
+                    drew = true;
                 }
             } else {
                 gl.draw_elements(glow::TRIANGLES, index_count, index_type, 0);
+                drew = true;
             }
+        }
+        if drew {
+            self.maybe_refresh_active_program_binary(gl);
         }
     }
 
@@ -2661,6 +2766,7 @@ impl MeadowGl {
             gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 8, (cell_offset * 8) as i32);
             gl.draw_elements_instanced(glow::TRIANGLES, draw_count, index_type, 0, instances);
         }
+        self.maybe_refresh_active_program_binary(gl);
     }
 
     fn ensure_tf_bytes(&mut self, gl: &glow::Context, slot: usize, required_bytes: usize) {
@@ -2700,6 +2806,7 @@ impl MeadowGl {
             gl.bind_buffer_base(glow::TRANSFORM_FEEDBACK_BUFFER, 0, None);
             gl.disable(glow::RASTERIZER_DISCARD);
         }
+        self.maybe_refresh_active_program_binary(gl);
         item_count
     }
 
@@ -2713,11 +2820,11 @@ impl MeadowGl {
         self.bake_tf_items(gl, 0, GRASS_NEAR_TF_STRIDE_BYTES, item_offset, item_count)
     }
 
-    pub(crate) fn draw_grass_near(&mut self, gl: &glow::Context, total_blades: i32) {
+    pub(crate) fn draw_grass_near(&mut self, gl: &glow::Context, total_blades: i32) -> Result<()> {
         if total_blades <= 0 {
-            return;
+            return Ok(());
         }
-        self.use_program(gl, PROG_GRASS_NEAR_DRAW);
+        self.use_program(gl, PROG_GRASS_NEAR_DRAW)?;
         self.bind_vao(gl, self.blade_single.vao);
         unsafe {
             gl.draw_elements_instanced(
@@ -2728,6 +2835,8 @@ impl MeadowGl {
                 total_blades,
             );
         }
+        self.maybe_refresh_active_program_binary(gl);
+        Ok(())
     }
 
     pub(crate) fn bake_grass_card(
@@ -2753,11 +2862,11 @@ impl MeadowGl {
         ring_idx: usize,
         total_cards: i32,
         per: f32,
-    ) {
+    ) -> Result<()> {
         if total_cards <= 0 {
-            return;
+            return Ok(());
         }
-        self.use_program(gl, PROG_GRASS_CARD_DRAW);
+        self.use_program(gl, PROG_GRASS_CARD_DRAW)?;
         self.set_f32(gl, PROG_GRASS_CARD_DRAW, UniformSlot::GPer, per);
         let mesh = &self.card_single[ring_idx];
         let vao = mesh.vao;
@@ -2767,6 +2876,8 @@ impl MeadowGl {
         unsafe {
             gl.draw_elements_instanced(glow::TRIANGLES, index_count, index_type, 0, total_cards);
         }
+        self.maybe_refresh_active_program_binary(gl);
+        Ok(())
     }
 
     pub(crate) fn bake_flowers(
@@ -2781,9 +2892,14 @@ impl MeadowGl {
         self.bake_tf_items(gl, slot, FLOWER_TF_STRIDE_BYTES, item_offset, item_count)
     }
 
-    pub(crate) fn draw_flowers(&mut self, gl: &glow::Context, total_flowers: i32, near: bool) {
+    pub(crate) fn draw_flowers(
+        &mut self,
+        gl: &glow::Context,
+        total_flowers: i32,
+        near: bool,
+    ) -> Result<()> {
         if total_flowers <= 0 {
-            return;
+            return Ok(());
         }
         let (prog, vao, index_count, index_type) = if near {
             (
@@ -2800,11 +2916,13 @@ impl MeadowGl {
                 self.flower_single.index_type,
             )
         };
-        self.use_program(gl, prog);
+        self.use_program(gl, prog)?;
         self.bind_vao(gl, vao);
         unsafe {
             gl.draw_elements_instanced(glow::TRIANGLES, index_count, index_type, 0, total_flowers);
         }
+        self.maybe_refresh_active_program_binary(gl);
+        Ok(())
     }
 
     pub(crate) fn upload_tree_batch(&mut self, gl: &glow::Context, verts: &[f32], indices: &[u32]) {
@@ -2823,6 +2941,7 @@ impl MeadowGl {
             unsafe {
                 gl.draw_elements(glow::TRIANGLES, count, index_type, 0);
             }
+            self.maybe_refresh_active_program_binary(gl);
         }
     }
 
@@ -2839,6 +2958,7 @@ impl MeadowGl {
             unsafe {
                 gl.draw_elements(glow::TRIANGLES, count, index_type, start_idx * elem_bytes);
             }
+            self.maybe_refresh_active_program_binary(gl);
         }
     }
 
@@ -2865,6 +2985,7 @@ impl MeadowGl {
             unsafe {
                 gl.draw_elements(glow::TRIANGLES, count, index_type, 0);
             }
+            self.maybe_refresh_active_program_binary(gl);
         }
     }
 
@@ -2876,6 +2997,7 @@ impl MeadowGl {
             unsafe {
                 gl.draw_elements(glow::TRIANGLES, buf.mesh_count, buf.mesh_index_type, 0);
             }
+            self.maybe_refresh_active_program_binary(gl);
         }
     }
 
@@ -2897,6 +3019,42 @@ impl MeadowGl {
             unsafe {
                 gl.draw_elements(glow::TRIANGLES, count, index_type, 0);
             }
+            self.maybe_refresh_active_program_binary(gl);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::cache::compute_cache_key;
+
+    #[test]
+    fn all_program_specs_produce_unique_cache_keys_and_tf_assignments() {
+        for dialect in [GlslDialect::Es300, GlslDialect::Core330] {
+            let mut keys = HashSet::with_capacity(NUM_PROGRAMS);
+            let mut tf_programs = Vec::new();
+            for idx in 0..NUM_PROGRAMS {
+                let spec = program_spec(idx).expect("valid meadow program spec");
+                let vs = preprocess_raw_glsl_es300(&spec.vs_raw, dialect);
+                let fs = preprocess_raw_glsl_es300(&spec.fs_raw, dialect);
+                let key = compute_cache_key(&vs, &fs, spec.tf_varyings, "Mesa", "Radeon", "3.3");
+                assert!(
+                    keys.insert(key),
+                    "Duplicate cache key for meadow/{} (idx={idx}, dialect={dialect:?})",
+                    spec.name
+                );
+                if !spec.tf_varyings.is_empty() {
+                    tf_programs.push(idx);
+                }
+            }
+            assert_eq!(keys.len(), NUM_PROGRAMS);
+            assert_eq!(
+                tf_programs,
+                vec![PROG_GRASS_NEAR_BAKE, PROG_FLOWER_BAKE, PROG_GRASS_CARD_BAKE]
+            );
         }
     }
 }

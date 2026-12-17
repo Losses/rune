@@ -1074,7 +1074,7 @@ impl Drop for MeadowScene {
 
 impl MeadowScene {
     pub(crate) fn new(ctx: &ScenePassContext<'_>, seed: u32) -> Result<Self> {
-        let gl = MeadowGl::create(ctx.gl(), ctx.dialect())?;
+        let gl = MeadowGl::create(ctx.gl(), ctx.dialect(), ctx.program_cache().clone())?;
         let terrain = Arc::new(Terrain::new(seed));
         let zones = Arc::new(Zones::new(seed, 0.0));
         let forest = Arc::new(Forest::new(seed));
@@ -1658,7 +1658,7 @@ impl MeadowScene {
             self.gl.set_cull_face(gl, false);
             self.gl.bind_fbo(gl, Some(self.gl.hm_fbo), 256, 256);
             self.gl.invalidate_color_attachments(gl, 2);
-            self.gl.use_program(gl, PROG_HM);
+            self.gl.use_program(gl, PROG_HM)?;
             self.gl.bind_textures_hm(gl);
             self.gl
                 .set_vec2(gl, PROG_HM, UniformSlot::Orig, self.hm_orig);
@@ -1774,7 +1774,7 @@ impl MeadowScene {
             self.gl.set_cull_face(gl, false);
             self.gl.bind_fbo(gl, Some(self.gl.sh_fbo), sh_size, sh_size);
             self.gl.clear_buffers(gl, 0.0, 0.0, 0.0, 1.0, true);
-            self.gl.use_program(gl, PROG_SHADOW);
+            self.gl.use_program(gl, PROG_SHADOW)?;
             self.gl.bind_textures_3d(gl, false);
 
             for &(key, hide) in &sh_chunks {
@@ -1994,7 +1994,7 @@ impl MeadowScene {
                 let den_x = st[base + 6];
                 let den_y = st[base + 7];
                 let g_mask = ((4096.0 / cell).round() as i32) - 1;
-                self.gl.use_program(gl, PROG_GRASS_NEAR_BAKE);
+                self.gl.use_program(gl, PROG_GRASS_NEAR_BAKE)?;
                 self.gl
                     .set_f32(gl, PROG_GRASS_NEAR_BAKE, UniformSlot::GR, g_r);
                 self.gl
@@ -2030,7 +2030,7 @@ impl MeadowScene {
                 let den_x = st[base + 6];
                 let den_y = st[base + 7];
                 let g_mask = ((4096.0 / cell).round() as i32) - 1;
-                self.gl.use_program(gl, PROG_GRASS_CARD_BAKE);
+                self.gl.use_program(gl, PROG_GRASS_CARD_BAKE)?;
                 self.gl
                     .set_f32(gl, PROG_GRASS_CARD_BAKE, UniformSlot::GR, g_r);
                 self.gl
@@ -2062,7 +2062,7 @@ impl MeadowScene {
                     continue;
                 }
                 let near = fi == 0;
-                self.gl.use_program(gl, PROG_FLOWER_BAKE);
+                self.gl.use_program(gl, PROG_FLOWER_BAKE)?;
                 self.gl
                     .set_i32(gl, PROG_FLOWER_BAKE, UniformSlot::GMask, fl_mask);
                 self.gl
@@ -2100,7 +2100,7 @@ impl MeadowScene {
         // Batch all steady visible chunks into one cached draw call across all tiers.
         let tree_prog = if is_t0 { PROG_TREE_T0 } else { PROG_TREE };
         self.gl.set_cull_face(gl, true);
-        self.gl.use_program(gl, tree_prog);
+        self.gl.use_program(gl, tree_prog)?;
         let mut has_fading_trees = !is_t0 && !old_vis.is_empty();
         self.batch_keys_scratch.clear();
         for &(_, key, hide) in &vis_chunks {
@@ -2175,7 +2175,7 @@ impl MeadowScene {
                         .draw_tree_batch_range(gl, 0, self.tree_batch_wood_count);
                 }
                 if self.tree_batch_prop_count > 0 {
-                    self.gl.use_program(gl, PROG_TREE_PROP);
+                    self.gl.use_program(gl, PROG_TREE_PROP)?;
                     self.gl
                         .set_vec3(gl, PROG_TREE_PROP, UniformSlot::Off, batch_off);
                     self.gl.draw_tree_batch_range(
@@ -2203,7 +2203,7 @@ impl MeadowScene {
         let mut grass_instances = 0i64;
         let mut grass_ring_instances = [0i64; 3];
         if baked_grass_near > 0 {
-            self.gl.draw_grass_near(gl, baked_grass_near);
+            self.gl.draw_grass_near(gl, baked_grass_near)?;
             let r0_cells: i64 = grass_runs[0].iter().map(|&(_, c, _)| i64::from(c)).sum();
             grass_tile_runs += grass_runs[0].len();
             grass_ring_instances[0] = r0_cells;
@@ -2213,7 +2213,7 @@ impl MeadowScene {
         // 1C. Ground pass (Pure Opaque, CULL_FACE BACK CCW; Early-Z skips pixels occluded by trees & near grass)
         let ground_prog = if is_t0 { PROG_GROUND_T0 } else { PROG_GROUND };
         self.gl.set_cull_face(gl, true);
-        self.gl.use_program(gl, ground_prog);
+        self.gl.use_program(gl, ground_prog)?;
         let gx = (cam_mod[0] / 8.0).floor() * 8.0;
         let gz = (cam_mod[1] / 8.0).floor() * 8.0;
         self.gl.set_vec2(
@@ -2243,7 +2243,7 @@ impl MeadowScene {
             let (offset, count) = flower_ranges[1];
             if count > 0 {
                 let (_, _, _, mesh_id, per_item_indices) = flower_passes[1];
-                self.gl.use_program(gl, PROG_FLOWER_FAR_T0);
+                self.gl.use_program(gl, PROG_FLOWER_FAR_T0)?;
                 self.gl
                     .set_i32(gl, PROG_FLOWER_FAR_T0, UniformSlot::GMask, fl_mask);
                 self.gl
@@ -2265,7 +2265,7 @@ impl MeadowScene {
         // 2A. Fading Trees pass (dithered fade-in/out chunks only; 0 draws in steady state)
         if has_fading_trees {
             self.gl.set_cull_face(gl, true);
-            self.gl.use_program(gl, PROG_TREE_FADE);
+            self.gl.use_program(gl, PROG_TREE_FADE)?;
             for &(_, key, hide) in &vis_chunks {
                 if hide.abs() <= 1e-4 {
                     continue;
@@ -2303,7 +2303,7 @@ impl MeadowScene {
                 let den_y = st[base + 7];
                 let g_mask = ((4096.0 / cell).round() as i32) - 1;
                 if is_t0 {
-                    self.gl.use_program(gl, PROG_GRASS_CARD_T0);
+                    self.gl.use_program(gl, PROG_GRASS_CARD_T0)?;
                     self.gl
                         .set_f32(gl, PROG_GRASS_CARD_T0, UniformSlot::GR, g_r);
                     self.gl
@@ -2333,7 +2333,7 @@ impl MeadowScene {
                     grass_instances += ring_cells;
                 } else {
                     self.gl
-                        .draw_grass_card(gl, ri - 1, baked_grass_cards[ri - 1], per);
+                        .draw_grass_card(gl, ri - 1, baked_grass_cards[ri - 1], per)?;
                     let ring_cells: i64 =
                         grass_runs[ri].iter().map(|&(_, c, _)| i64::from(c)).sum();
                     grass_tile_runs += grass_runs[ri].len();
@@ -2350,7 +2350,7 @@ impl MeadowScene {
                 if baked_flowers[fi] <= 0 {
                     continue;
                 }
-                self.gl.draw_flowers(gl, baked_flowers[fi], fi == 0);
+                self.gl.draw_flowers(gl, baked_flowers[fi], fi == 0)?;
                 flower_tile_runs += 1;
                 flower_pass_instances[fi] = i64::from(count);
                 flower_instances += i64::from(count);
@@ -2367,7 +2367,7 @@ impl MeadowScene {
         };
 
         if !is_t0 {
-            self.gl.use_program(gl, PROG_BLOB_NEAR);
+            self.gl.use_program(gl, PROG_BLOB_NEAR)?;
             self.gl.set_vec3(
                 gl,
                 PROG_BLOB_NEAR,
@@ -2400,7 +2400,7 @@ impl MeadowScene {
         } else {
             PROG_BLOB_FAR
         };
-        self.gl.use_program(gl, blob_far_prog);
+        self.gl.use_program(gl, blob_far_prog)?;
         self.gl.set_vec3(
             gl,
             blob_far_prog,
@@ -2533,7 +2533,7 @@ impl MeadowScene {
             shadow_rendered: need_shadow,
         };
         if part_count > 0 && st.len() >= 963 + part_count * 23 {
-            self.gl.use_program(gl, PROG_PART);
+            self.gl.use_program(gl, PROG_PART)?;
             self.gl
                 .set_vec3(gl, PROG_PART, UniformSlot::PCam, [st[11], st[12], st[13]]);
             for pi in 0..part_count {
@@ -2587,7 +2587,7 @@ impl MeadowScene {
         // Sky pass (LEQUAL, depth_mask false, uZ = 0.99999)
         let sky_prog = if is_t0 { PROG_SKY_T0 } else { PROG_SKY };
         self.gl.set_depth_test(gl, true, glow::LEQUAL, false);
-        self.gl.use_program(gl, sky_prog);
+        self.gl.use_program(gl, sky_prog)?;
         self.gl.set_f32(gl, sky_prog, UniformSlot::Z, 0.99999);
         self.gl
             .set_vec3(gl, sky_prog, UniformSlot::Zen, [st[79], st[80], st[81]]);
@@ -2670,7 +2670,7 @@ impl MeadowScene {
             // Bright pass -> b0
             self.gl.bind_fbo(gl, Some(b0_fbo), bw, bh);
             self.gl.invalidate_color_attachments(gl, 1);
-            self.gl.use_program(gl, PROG_BRIGHT);
+            self.gl.use_program(gl, PROG_BRIGHT)?;
             self.gl.set_f32(gl, PROG_BRIGHT, UniformSlot::Z, 0.0);
             self.gl.set_vec2(
                 gl,
@@ -2682,7 +2682,7 @@ impl MeadowScene {
             self.gl.draw_tri(gl);
 
             // Blur H: b0 -> b1, Blur V: b1 -> b0
-            self.gl.use_program(gl, PROG_BLUR);
+            self.gl.use_program(gl, PROG_BLUR)?;
             self.gl.set_f32(gl, PROG_BLUR, UniformSlot::Z, 0.0);
             self.gl.bind_fbo(gl, Some(b1_fbo), bw, bh);
             self.gl.invalidate_color_attachments(gl, 1);
@@ -2708,7 +2708,7 @@ impl MeadowScene {
             let rtex = self.gl.rays_target.as_ref().expect("rays").texture;
             self.gl.bind_fbo(gl, Some(rfbo), bw, bh);
             self.gl.invalidate_color_attachments(gl, 1);
-            self.gl.use_program(gl, PROG_RAYS);
+            self.gl.use_program(gl, PROG_RAYS)?;
             self.gl.set_f32(gl, PROG_RAYS, UniformSlot::Z, 0.0);
             self.gl.bind_tex(gl, tu::SCENE, Some(scene_tex));
             self.gl.bind_tex(gl, tu::DEPTH, Some(depth_tex));
@@ -2738,7 +2738,7 @@ impl MeadowScene {
         let post_tex = self.gl.post_target.as_ref().expect("post").texture;
         self.gl.bind_fbo(gl, Some(post_fbo), post_w, post_h);
         self.gl.invalidate_color_attachments(gl, 1);
-        self.gl.use_program(gl, PROG_POST);
+        self.gl.use_program(gl, PROG_POST)?;
         self.gl.set_f32(gl, PROG_POST, UniformSlot::Z, 0.0);
         self.gl.bind_tex(gl, tu::SCENE, Some(scene_tex));
         self.gl.bind_tex(gl, tu::BLOOM, Some(bloom_tex));

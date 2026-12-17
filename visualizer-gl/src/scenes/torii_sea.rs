@@ -1666,8 +1666,6 @@ pub(crate) fn render(
 
     let prog_box =
         ctx.get_or_compile_program_pair("torii_sea/torii_box.vert", shaders.torii_frag)?;
-    let prog_box_clip =
-        ctx.get_or_compile_program_pair("torii_sea/torii_box.vert", shaders.torii_clip_frag)?;
     let prog_lantern =
         ctx.get_or_compile_program_pair("torii_sea/lantern.vert", shaders.lantern_frag)?;
     let prog_sky = ctx.get_or_compile_program_pair("torii_sea/horizon.vert", shaders.sky_frag)?;
@@ -1678,15 +1676,10 @@ pub(crate) fn render(
         ctx.get_or_compile_program_pair("torii_sea/spirit_flake.vert", shaders.spirit_flake_frag)?;
 
     // Only compile pillar programs on T2/T3 when detailed gates can exist.
-    let (prog_pillar, prog_pillar_clip) = if !low_quality {
-        (
-            Some(ctx.get_or_compile_program_pair("torii_sea/pillar.vert", shaders.torii_frag)?),
-            Some(
-                ctx.get_or_compile_program_pair("torii_sea/pillar.vert", shaders.torii_clip_frag)?,
-            ),
-        )
+    let prog_pillar = if !low_quality {
+        Some(ctx.get_or_compile_program_pair("torii_sea/pillar.vert", shaders.torii_frag)?)
     } else {
-        (None, None)
+        None
     };
 
     let (out_w, out_h) = (width.max(2), height.max(2));
@@ -1695,79 +1688,105 @@ pub(crate) fn render(
 
     let mut meshes = ctx.take_or_init_torii_sea_meshes()?;
 
+    extract_torii_and_lanterns(
+        &prep.snapshot.state,
+        prep.snapshot.quality,
+        low_quality,
+        marks,
+        prep.snapshot.params[3],
+        prep.snapshot.params[4],
+        prep.snapshot.params[47],
+        prep.snapshot.params[68],
+        prep.snapshot.song_time,
+        &mut meshes,
+    );
+    let (sky_poly, sea_poly) = clip_horizon_polygons(&prep.snapshot.state, out_w, out_h);
+    meshes.horizon_upload.clear();
+    let sky_idx = sky_poly.map(|poly| {
+        let idx = meshes.horizon_upload.len();
+        meshes.horizon_upload.push(poly);
+        idx
+    });
+    let sea_idx = sea_poly.map(|poly| {
+        let idx = meshes.horizon_upload.len();
+        meshes.horizon_upload.push(poly);
+        idx
+    });
+    extract_spirits(
+        &prep.snapshot.state,
+        [
+            prep.snapshot.inputs[21],
+            prep.snapshot.inputs[22],
+            prep.snapshot.inputs[23],
+        ],
+        prep.snapshot.params[26],
+        &mut meshes,
+    );
+
+    let boxes_above_count = meshes.boxes_above.len();
+    let boxes_clip_count = meshes.boxes_clip.len();
+    meshes.boxes_upload.clear();
+    meshes
+        .boxes_upload
+        .extend(meshes.boxes_above.iter().map(|(_, inst)| *inst));
+    meshes
+        .boxes_upload
+        .extend(meshes.boxes_clip.iter().map(|(_, inst)| *inst));
+
+    let pillars_above_count = meshes.pillars_above.len();
+    let pillars_clip_count = meshes.pillars_clip.len();
+    meshes.pillars_upload.clear();
+    meshes
+        .pillars_upload
+        .extend(meshes.pillars_above.iter().map(|(_, inst)| *inst));
+    meshes
+        .pillars_upload
+        .extend(meshes.pillars_clip.iter().map(|(_, inst)| *inst));
+
+    meshes.lanterns_upload.clear();
+    meshes
+        .lanterns_upload
+        .extend(meshes.lanterns.iter().map(|(_, inst)| *inst));
+
+    meshes.ribbons_upload.clear();
+    meshes
+        .ribbons_upload
+        .extend(meshes.ribbons.iter().map(|(_, inst)| *inst));
+
+    meshes.flakes_upload.clear();
+    meshes
+        .flakes_upload
+        .extend(meshes.flakes.iter().map(|(_, inst)| *inst));
+
+    // Lazily compile waterline-clipped variants only when clipped instances exist.
+    let clip_progs = (|| -> Result<_> {
+        let prog_box_clip =
+            if boxes_clip_count > 0 {
+                Some(ctx.get_or_compile_program_pair(
+                    "torii_sea/torii_box.vert",
+                    shaders.torii_clip_frag,
+                )?)
+            } else {
+                None
+            };
+        let prog_pillar_clip = if !low_quality && pillars_clip_count > 0 {
+            Some(ctx.get_or_compile_program_pair("torii_sea/pillar.vert", shaders.torii_clip_frag)?)
+        } else {
+            None
+        };
+        Ok((prog_box_clip, prog_pillar_clip))
+    })();
+    let (prog_box_clip, prog_pillar_clip) = match clip_progs {
+        Ok(progs) => progs,
+        Err(err) => {
+            ctx.put_torii_sea_meshes(meshes);
+            return Err(err);
+        }
+    };
+
     {
         let ops = ctx.ops();
         let packed = ctx.packed_frame();
-
-        extract_torii_and_lanterns(
-            &prep.snapshot.state,
-            prep.snapshot.quality,
-            low_quality,
-            marks,
-            prep.snapshot.params[3],
-            prep.snapshot.params[4],
-            prep.snapshot.params[47],
-            prep.snapshot.params[68],
-            prep.snapshot.song_time,
-            &mut meshes,
-        );
-        let (sky_poly, sea_poly) = clip_horizon_polygons(&prep.snapshot.state, out_w, out_h);
-        meshes.horizon_upload.clear();
-        let sky_idx = sky_poly.map(|poly| {
-            let idx = meshes.horizon_upload.len();
-            meshes.horizon_upload.push(poly);
-            idx
-        });
-        let sea_idx = sea_poly.map(|poly| {
-            let idx = meshes.horizon_upload.len();
-            meshes.horizon_upload.push(poly);
-            idx
-        });
-        extract_spirits(
-            &prep.snapshot.state,
-            [
-                prep.snapshot.inputs[21],
-                prep.snapshot.inputs[22],
-                prep.snapshot.inputs[23],
-            ],
-            prep.snapshot.params[26],
-            &mut meshes,
-        );
-
-        let boxes_above_count = meshes.boxes_above.len();
-        let boxes_clip_count = meshes.boxes_clip.len();
-        meshes.boxes_upload.clear();
-        meshes
-            .boxes_upload
-            .extend(meshes.boxes_above.iter().map(|(_, inst)| *inst));
-        meshes
-            .boxes_upload
-            .extend(meshes.boxes_clip.iter().map(|(_, inst)| *inst));
-
-        let pillars_above_count = meshes.pillars_above.len();
-        let pillars_clip_count = meshes.pillars_clip.len();
-        meshes.pillars_upload.clear();
-        meshes
-            .pillars_upload
-            .extend(meshes.pillars_above.iter().map(|(_, inst)| *inst));
-        meshes
-            .pillars_upload
-            .extend(meshes.pillars_clip.iter().map(|(_, inst)| *inst));
-
-        meshes.lanterns_upload.clear();
-        meshes
-            .lanterns_upload
-            .extend(meshes.lanterns.iter().map(|(_, inst)| *inst));
-
-        meshes.ribbons_upload.clear();
-        meshes
-            .ribbons_upload
-            .extend(meshes.ribbons.iter().map(|(_, inst)| *inst));
-
-        meshes.flakes_upload.clear();
-        meshes
-            .flakes_upload
-            .extend(meshes.flakes.iter().map(|(_, inst)| *inst));
 
         ops.bind_framebuffer(Some(out_fbo));
         ops.invalidate_current_fbo(1);
@@ -1893,7 +1912,9 @@ pub(crate) fn render(
                 pass.set_depth_write(DepthWrite::Enabled);
                 pass.set_cull_face(CullFace::Back);
 
-                if boxes_clip_count > 0 {
+                if boxes_clip_count > 0
+                    && let Some(prog_box_clip) = prog_box_clip
+                {
                     ops.use_program(prog_box_clip);
                     bind_scene_uniforms(
                         ops,
