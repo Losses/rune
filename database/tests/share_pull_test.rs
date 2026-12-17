@@ -5574,9 +5574,37 @@ async fn pull_joins_with_empty_base_then_adds_library_through_new_base() -> Resu
         .context("the first push pass published no head")?;
     ensure!(head.bases.len() == 1, "the first push did not cut a base");
 
-    // Add 50 playlists to ensure the tail is large enough to exceed manifest/4
-    for i in 0..50 {
-        add_playlist(&device, 8888 + i, &format!("added library {}", i)).await?;
+    // Read the actual empty base manifest size so the test remains resilient to schema growth.
+    let prefix = DevicePrefix {
+        stream: head.stream,
+        generation: head.generation,
+    }
+    .to_string();
+    let base_key = share::base_key(&prefix, &head.bases[0].base_id)?;
+    let manifest_bytes = store
+        .get(&base_key)
+        .await
+        .map_err(|error| anyhow::anyhow!("reading base manifest failed: {error:?}"))?
+        .bytes
+        .len();
+
+    // Add enough high-entropy playlists so the compressed update unambiguously exceeds
+    // manifest_bytes / 4 regardless of schema size.
+    add_playlist(&device, 8888, "added library 0").await?;
+    let mut rng = StdRng::seed_from_u64(0x5eed_8888);
+    let extra_playlists = (manifest_bytes / 64).max(64);
+    for i in 1..=extra_playlists {
+        let suffix: String = (&mut rng)
+            .sample_iter(Alphanumeric)
+            .take(64)
+            .map(char::from)
+            .collect();
+        add_playlist(
+            &device,
+            8888 + i as u128,
+            &format!("added library {i} {suffix}"),
+        )
+        .await?;
     }
 
     // Second push: tail has candidates, should cut a new base containing the library
@@ -5610,6 +5638,114 @@ async fn pull_joins_with_empty_base_then_adds_library_through_new_base() -> Resu
 
     ensure!(
         playlist.value == support::playlist("added library 0"),
+        "the joined device read a different playlist: {:?}",
+        playlist.value
+    );
+
+    Ok(())
+}
+
+/// Regression test for the keeper `TailFraction` cut path on an empty base after incremental
+/// candidate pushes: once published segments carrying candidates exceed `manifest_bytes / 4`,
+/// a quiet push pass (with no new local journal entries) must still recognize that the published
+/// tail carries candidates and cut a new base.
+#[tokio::test]
+async fn keeper_cuts_new_base_on_quiet_push_after_incremental_candidate_tail() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let capabilities = memory_store_capabilities(true);
+
+    // First push: empty library cuts a contentless base.
+    let mut head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the first push pass published no head")?;
+    ensure!(head.bases.len() == 1, "the first push did not cut a base");
+
+    let prefix = DevicePrefix {
+        stream: head.stream,
+        generation: head.generation,
+    }
+    .to_string();
+    let base_key = share::base_key(&prefix, &head.bases[0].base_id)?;
+    let manifest_bytes = store
+        .get(&base_key)
+        .await
+        .map_err(|error| anyhow::anyhow!("reading base manifest failed: {error:?}"))?
+        .bytes
+        .len() as u64;
+
+    // Push small incremental candidate edits one at a time until the published segment tail
+    // exceeds manifest_bytes / 4 while still on the single empty base.
+    let mut rng = StdRng::seed_from_u64(0x5eed_9900);
+    let mut next_id = 9900_u128;
+    loop {
+        let suffix: String = (&mut rng)
+            .sample_iter(Alphanumeric)
+            .take(96)
+            .map(char::from)
+            .collect();
+        let name = if next_id == 9900 {
+            "incremental library 0".to_owned()
+        } else {
+            format!("incremental {next_id} {suffix}")
+        };
+        add_playlist(&device, next_id, &name).await?;
+        next_id += 1;
+
+        head = device
+            .sync_store
+            .push_share(store.clone(), namespace, cache_path(), capabilities)
+            .await?
+            .context("incremental push published no head")?;
+        ensure!(
+            head.bases.len() == 1,
+            "expected incremental pushes to stay on the empty base until tail crosses threshold, got {} bases",
+            head.bases.len()
+        );
+        let tail_bytes: u64 = head.segments.iter().map(|segment| segment.bytes).sum();
+        if tail_bytes.saturating_mul(4) > manifest_bytes {
+            break;
+        }
+        ensure!(
+            next_id < 9900 + 256,
+            "incremental tail never exceeded manifest_bytes / 4 (tail={tail_bytes}, manifest={manifest_bytes})"
+        );
+    }
+
+    // Quiet push pass with no new local journal entries: keeper must still see that the
+    // published segments carry candidates and cut a new base via TailFraction.
+    let cut_head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("quiet push pass with candidate tail over threshold did not cut a new base")?;
+    ensure!(
+        cut_head.bases.len() == 2 && cut_head.segments.is_empty(),
+        "expected keeper to cut a second base and clear tail segments, got bases={} segments={}",
+        cut_head.bases.len(),
+        cut_head.segments.len()
+    );
+
+    // Verify a joining device reads the first playlist cleanly from the new base.
+    let joining = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    joining
+        .sync_store
+        .pull_share(store.clone(), namespace, cache_path(), capabilities)
+        .await
+        .context("joining the share after quiet keeper cut failed")?;
+    let playlist = joining
+        .sync_store
+        .get(&ObjectKey {
+            collection: Collection::Playlists,
+            id: Uuid::from_u128(9900),
+        })
+        .await?
+        .context("the joined device is missing the incremental playlist")?;
+    ensure!(
+        playlist.value == support::playlist("incremental library 0"),
         "the joined device read a different playlist: {:?}",
         playlist.value
     );

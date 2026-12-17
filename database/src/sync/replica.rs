@@ -6,8 +6,8 @@ use super::references::collect;
 use super::share::{
     BaseCutRequest, LostCreation, PublishJournalRequest, ShareCapabilities, SharePullError,
     SharePullRequest, SharePullResult, SharePushError, SharePushResult, ShareWriter,
-    base_gzip_sizes, collect_own_prefix, cut_base, discard_lost_creation, load_or_create_state,
-    publish_journal, pull, push_store_error,
+    base_gzip_sizes, collect_own_prefix, cut_base, discard_lost_creation, event_has_candidates,
+    load_or_create_state, publish_journal, pull, push_store_error, segments_have_candidates,
 };
 use crate::sync::{import, legacy};
 use anyhow::{Result, ensure};
@@ -962,10 +962,28 @@ impl LibrarySyncStore {
             .iter()
             .map(|segment| segment.bytes)
             .sum();
-        let tail_has_candidates = entries.iter().any(|entry| match &entry.event {
-            sync::Event::Key(delta) => !delta.added.is_empty(),
-            sync::Event::Merge(delta) => !delta.added.is_empty(),
-        });
+        let tail_has_candidates = if matches!(
+            newest,
+            NewestBase::Present {
+                has_candidates: false,
+                ..
+            }
+        ) {
+            entries
+                .iter()
+                .any(|entry| event_has_candidates(&entry.event))
+                || segments_have_candidates::<RuneModel>(
+                    &*store,
+                    &mut state,
+                    &own_prefix,
+                    &current_head.segments,
+                    capabilities,
+                    now_ms as i64,
+                )
+                .await?
+        } else {
+            false
+        };
         let keeper = plan_keeper(
             state.stream,
             now_ms,

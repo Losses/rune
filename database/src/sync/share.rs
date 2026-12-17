@@ -142,6 +142,11 @@ pub enum OwnContents {
         /// The anchor of the checkpoint at its last event.
         #[serde(with = "digest_serde")]
         last_anchor: Digest,
+        /// Whether any event in the segment adds a candidate (catalog content), which tells a
+        /// tail carrying catalog additions from one carrying only context or removals. `None`
+        /// for a segment recorded before this flag was kept.
+        #[serde(default)]
+        has_candidates: Option<bool>,
         /// The size of the stored segment.
         bytes: u64,
     },
@@ -180,6 +185,7 @@ impl OwnContents {
                 Ok(Self::Segment {
                     prev_anchor: segment.prev_anchor,
                     last_anchor: segment.last_anchor,
+                    has_candidates: Some(segment_has_candidates(&segment)),
                     bytes: bytes.len() as u64,
                 })
             }
@@ -858,6 +864,7 @@ pub(crate) async fn collect_own_prefix(
                         prev_anchor,
                         last_anchor,
                         bytes,
+                        ..
                     }) => SegmentRef {
                         level: 0,
                         first,
@@ -1956,6 +1963,7 @@ pub async fn publish_journal<M: SyncModel>(
             Some(OwnContents::Segment {
                 prev_anchor: group.previous_anchor,
                 last_anchor: group.last_anchor,
+                has_candidates: Some(segment_has_candidates(&segment)),
                 bytes: bytes.len() as u64,
             }),
         )
@@ -2028,6 +2036,7 @@ pub async fn publish_journal<M: SyncModel>(
             Some(OwnContents::Segment {
                 prev_anchor: rollup.previous_anchor,
                 last_anchor: rollup.last_anchor,
+                has_candidates: Some(segment_has_candidates(&rolled)),
                 bytes: bytes.len() as u64,
             }),
         )
@@ -2368,6 +2377,9 @@ async fn own_contents<M: SyncModel>(
                     OwnContents::Manifest {
                         has_candidates: None,
                         ..
+                    } | OwnContents::Segment {
+                        has_candidates: None,
+                        ..
                     }
                 );
                 if resolved {
@@ -2375,8 +2387,8 @@ async fn own_contents<M: SyncModel>(
                 }
             }
             // Confirmed, but nothing is recorded for these bytes, as after an earlier build, or
-            // the recorded manifest does not yet say whether it holds candidates. Read the bytes
-            // so the flag is resolved before anything decides with the contents.
+            // the recorded manifest or segment does not yet say whether it holds candidates. Read
+            // the bytes so the flag is resolved before anything decides with the contents.
             match store.get(key).await {
                 Ok(value) => {
                     state.observe_tag(object.clone(), value.tag.clone(), now_ms);
@@ -2535,6 +2547,62 @@ fn record_base_gzip_sizes(
         *recorded_content = content_gzip_bytes;
         *recorded_manifest = manifest_gzip_bytes;
     }
+}
+
+pub(crate) fn event_has_candidates<M: SyncModel>(event: &Event<M>) -> bool {
+    match event {
+        Event::Key(delta) => !delta.added.is_empty(),
+        Event::Merge(delta) => !delta.added.is_empty(),
+    }
+}
+
+fn segment_has_candidates<M: SyncModel>(segment: &Segment<M>) -> bool {
+    segment
+        .links
+        .iter()
+        .any(|link| event_has_candidates(&link.event))
+}
+
+/// Whether any published segment in the retained tail carries candidate additions. A segment
+/// written by this build records the flag in `state.own_objects`; a segment recorded by an
+/// earlier build is read once via `own_contents` to resolve the flag.
+pub(crate) async fn segments_have_candidates<M: SyncModel>(
+    store: &dyn ObjectStore,
+    state: &mut ShareState,
+    prefix: &DevicePrefix,
+    segments: &[SegmentRef],
+    capabilities: ShareCapabilities,
+    now_ms: i64,
+) -> SharePushResult<bool> {
+    let prefix_text = prefix.to_string();
+    for segment in segments {
+        let object = ObjectKey::Segment {
+            prefix: prefix.clone(),
+            first: segment.first,
+            last: segment.last,
+            hash16: segment.name.clone(),
+        };
+        if let Some(OwnContents::Segment {
+            has_candidates: Some(has_candidates),
+            ..
+        }) = state.recorded(&object)
+        {
+            if *has_candidates {
+                return Ok(true);
+            }
+            continue;
+        }
+        let key = segment_key(&prefix_text, segment.first, segment.last, &segment.name)
+            .map_err(|error| SharePushError::Failed(error.to_string()))?;
+        if let Some(OwnContents::Segment {
+            has_candidates: Some(true),
+            ..
+        }) = own_contents::<M>(store, state, &object, &key, None, capabilities, now_ms).await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct BaseCandidate {
