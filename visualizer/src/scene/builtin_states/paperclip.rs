@@ -152,6 +152,10 @@ impl GroupDyn {
     }
 
     fn step(&mut self, t: &Pose, dt: f32, tempo_scale: f32) {
+        // Frozen frame (paused): springs, previous poses and the brow lag must not move.
+        if dt <= 0.0 {
+            return;
+        }
         // E-class visual feel tuning: 18 Hz pose spring (about 14 ms lag), zeta 0.78 keeps a
         // hair of overshoot without ringing.
         let omega_p = TAU * 18.0 * tempo_scale;
@@ -268,6 +272,8 @@ pub struct PaperclipState {
     last_time: f32,
     last_song_seed: u32,
     was_paused: bool,
+    /// Song position when the pause began (or the last paused snap): slow drags accumulate against it.
+    pause_anchor: f32,
     dynm: [GroupDyn; GROUPS],
     paper: V3,
     pts: [V4; GROUPS * POINTS],
@@ -323,6 +329,7 @@ impl Default for PaperclipState {
             last_time: 0.0,
             last_song_seed: 0,
             was_paused: false,
+            pause_anchor: 0.0,
             dynm: [GroupDyn::default(); GROUPS],
             paper: V3::ZERO,
             pts: [V4::default(); GROUPS * POINTS],
@@ -1174,7 +1181,9 @@ impl PaperclipState {
             && self.last_song_seed != 0
             && ctx.frame.song_seed != self.last_song_seed;
         // 50 ms: above a one-frame pause race (8-16 ms), still catches a real paused drag.
-        let paused_seek = self.was_paused && ctx.music.playing == 0 && song_dt.abs() > 0.05;
+        let paused_seek = self.was_paused
+            && ctx.music.playing == 0
+            && (ctx.frame.song - self.pause_anchor).abs() > 0.05;
         let forward_seek = song_dt > wall_dt.max(0.0) + 1.5;
         let jump = ctx.frame.first
             || song_switched
@@ -1352,12 +1361,20 @@ impl PaperclipState {
         }
         self.paper = paper;
 
+        // Paused: springs and the camera freeze (a snap on `jump` still applies).
+        let spring_dt = if ctx.music.playing == 0 {
+            0.0
+        } else {
+            frame_dt
+        };
         for g in 0..GROUPS {
-            self.pose_group(ctx, g, frame_dt, jump);
+            self.pose_group(ctx, g, spring_dt, jump);
         }
         // The camera follows the lead dancer's actual (sprung) height.
         let lead_hop = self.dynm[0].hop.x;
-        self.lift += (lead_hop - self.lift) * (1.0 - (-dt / 0.15).exp());
+        if ctx.music.playing != 0 {
+            self.lift += (lead_hop - self.lift) * (1.0 - (-dt / 0.15).exp());
+        }
         self.aim = self.aim_base + v3(0.0, 0.6 * self.lift, 0.0);
         if jump {
             // A seek must not leave the camera easing down from a stale jump height.
@@ -1368,6 +1385,9 @@ impl PaperclipState {
         self.last_time = t;
         if ctx.frame.song_seed != 0 {
             self.last_song_seed = ctx.frame.song_seed;
+        }
+        if ctx.music.playing == 0 && (!self.was_paused || jump) {
+            self.pause_anchor = ctx.frame.song;
         }
         self.was_paused = ctx.music.playing == 0;
 
@@ -1690,6 +1710,7 @@ mod tests {
             let z = zeta as f64;
             let acc = |x: f64, v: f64| -w * w * (x - 0.3) - 2.0 * z * w * v;
             let mut worst = 0.0f64;
+            let mut worst_v = 0.0f64;
             for k in 1..=50_000 {
                 let k1 = (v, acc(x, v));
                 let k2 = (
@@ -1708,11 +1729,18 @@ mod tests {
                     let mut s = Spring1D { x: 1.0, v: -2.0 };
                     s.step(0.3, omega, zeta, k as f32 * h as f32);
                     worst = worst.max((s.x as f64 - x).abs());
+                    worst_v = worst_v.max((s.v as f64 - v).abs());
                 }
             }
             exact.step(0.3, omega, zeta, 1.0);
-            eprintln!("spring zeta={zeta}: worst |exact - rk4| = {worst:.2e}");
+            eprintln!("spring zeta={zeta}: worst |exact - rk4| = {worst:.2e}, v {worst_v:.2e}");
             assert!(worst < 2e-4, "zeta {zeta}: {worst}");
+            assert!(worst_v < 1e-3, "zeta {zeta}: velocity {worst_v}");
+            assert!(
+                (exact.v as f64 - v).abs() < 1e-3,
+                "zeta {zeta}: final velocity {} vs {v}",
+                exact.v
+            );
             assert!((exact.x - 0.3).abs() < 1e-3 && exact.v.abs() < 1e-2);
         }
         // Slow frames of any size stay bounded; dt = 0 holds the state.
@@ -1831,6 +1859,9 @@ mod tests {
         let b = sway_run(&hits, true, 300);
         eprintln!("rapid hits: max per-frame sway step {:.4}", max_step(&b));
         assert!(max_step(&b) < 0.13, "rapid hits jumped {}", max_step(&b));
+        let peak_b = b.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        eprintln!("rapid hits: peak |sway| {peak_b:.4}");
+        assert!(peak_b > 0.2, "rapid hits produced no real sway: {peak_b}");
     }
 
     #[test]
@@ -2398,6 +2429,7 @@ mod tests {
         let mut spin_log: Vec<f32> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         let mut start_clock: Vec<f32> = Vec::new();
+        let mut start_delta: Vec<f32> = Vec::new();
         let (mut big_bars, mut checked_bars, mut last_bar) = (0, 0, -1.0f32);
         let mut prev_face = h.st.face_beat;
         for i in 0..4200u32 {
@@ -2423,6 +2455,7 @@ mod tests {
                 );
                 starts.push(spin_log.len() - 1);
                 start_clock.push(h.st.face_beat);
+                start_delta.push(wrap(h.st.face_to - h.st.face_from));
             }
             prev_face = h.st.face_beat;
             if bar != last_bar {
@@ -2452,7 +2485,7 @@ mod tests {
             start_clock.iter().any(|c| c.fract().abs() > 1e-3),
             "all turns began on whole beats"
         );
-        for &s in &starts {
+        for (&s, &delta) in starts.iter().zip(&start_delta) {
             let first = wrap(spin_log[s] - spin_log[s - 1]).abs();
             let worst = spin_log[s - 1..s + 60]
                 .windows(2)
@@ -2461,6 +2494,17 @@ mod tests {
             eprintln!("  turn at frame {s}: first-frame step {first:.4}, max step {worst:.4}");
             assert!(first < 0.03, "first frame jumped {first}");
             assert!(worst < 0.2, "turn whipped {worst} rad in one frame");
+            // The turn must really rotate the dancer toward its target.
+            let end = (s + 120).min(spin_log.len() - 1);
+            let net: f32 = spin_log[s - 1..=end]
+                .windows(2)
+                .map(|w| wrap(w[1] - w[0]))
+                .sum();
+            eprintln!("  turn at frame {s}: target {delta:.3}, net spin {net:.3}");
+            assert!(
+                net * delta > 0.0 && net.abs() > 0.4_f32.min(0.5 * delta.abs()),
+                "turn at {s} went {net} for target {delta}"
+            );
         }
     }
 
@@ -2619,6 +2663,38 @@ mod tests {
             .fold(0.0, f32::max);
         eprintln!("pause drift {drift:.2e}");
         assert!(drift < 1e-6);
+
+        // Paused with springs still moving: positive-dt redraws (window resize) freeze them.
+        let mut h = H::new();
+        h.inputs[IN_MOVES] = 1.0;
+        h.inputs[IN_LEVEL] = 1.0;
+        let mut t = 0.0;
+        for i in 0..300 {
+            t = i as f32 * DT60;
+            h.inputs[IN_HIT] = if i % 30 == 0 { 1.0 } else { 0.0 };
+            h.step(t, t, DT60);
+        }
+        h.inputs[IN_HIT] = 0.0;
+        h.music.playing = 0;
+        let a = h.step(t, t, DT60);
+        let moving = h.st.dynm.iter().any(|d| {
+            [d.squash, d.sway, d.bow, d.twist, d.spin, d.flip, d.hop]
+                .iter()
+                .any(|s| s.v.abs() > 1e-3)
+        });
+        assert!(moving, "setup: springs were already at rest");
+        for dt in [0.05, 0.1, 0.05] {
+            let b = h.step(t, t, dt);
+            // Only the dancers (points) are frozen; the orbit camera may keep drifting.
+            let n = GROUPS * POINTS * 4;
+            let drift = a[a.len() - n..]
+                .iter()
+                .zip(&b[b.len() - n..])
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max);
+            eprintln!("paused redraw dt {dt}: drift {drift:.2e}");
+            assert!(drift < 1e-6, "paused frame with dt {dt} drifted {drift}");
+        }
     }
 
     #[test]
@@ -2790,6 +2866,33 @@ mod tests {
         h.step(t + DT60, to, 0.0);
         assert_snapped(&h, "paused drag");
         eprintln!("paused drag: hit_n {}, lift {:.4}", h.st.hit_n, h.st.lift);
+    }
+
+    #[test]
+    fn paperclip_slow_paused_drag_accumulates_to_a_snap() {
+        let mut h = H::new();
+        let t = warm_up(&mut h, 900);
+        let hits = h.st.hit_n;
+        assert!(hits > 0);
+        h.music.playing = 0;
+        let mut song = t + DT60;
+        h.step(t + DT60, song, DT60);
+        h.step(t + DT60, song, 0.0);
+        // Jitter below 50 ms does not reset.
+        h.step(t + DT60, song + 0.008, 0.0);
+        assert_eq!(h.st.hit_n, hits, "8 ms jitter reset the scene");
+        // Three slow drag frames of +30 ms: 90 ms in total from the pause anchor.
+        let base = song;
+        for k in 1..=3 {
+            song = base + 0.03 * k as f32;
+            h.step(t + DT60, song, 0.0);
+            if k < 2 {
+                assert_eq!(h.st.hit_n, hits, "30 ms drag already reset");
+            }
+        }
+        assert_snapped(&h, "accumulated slow paused drag");
+        // The anchor moved: the next 30 ms frame alone does not snap again.
+        assert_eq!(h.st.pause_anchor, base + 0.06);
     }
 
     #[test]
