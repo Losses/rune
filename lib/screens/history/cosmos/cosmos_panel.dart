@@ -193,7 +193,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
         if (!canSteer && _c.map.world(_c.selected) == null)
           _caption(s.historyCosmosAnalyze),
         if (_c.trackError != null)
-          HistoryRawStateBanner(error: _c.trackError, onRetry: _c.refreshTracks)
+          HistoryRawStateBanner(error: _c.trackError, onRetry: _c.retryMap)
         else if (_c.loadingTracks && _c.nearby.isEmpty)
           const HistoryRawStateBanner(isLoading: true)
         else if (_c.nearby.isEmpty)
@@ -549,7 +549,10 @@ class _CosmosPanelState extends State<CosmosPanel> {
                       ? _c.loadPanel
                       : () => _c.openPath(
                           path,
-                          append: _c.stops.isNotEmpty,
+                          // Only a failed playlist page has a continuation.
+                          // A lens refresh leaves old month markers visible.
+                          append: _c.hasMore,
+                          preserveStep: path == 'months' && _c.stops.isNotEmpty,
                           preview: !widget.drillDown,
                         ),
                 )

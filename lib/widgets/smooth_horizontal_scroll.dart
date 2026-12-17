@@ -155,6 +155,7 @@ class SmoothScrollController extends ScrollController {
   final TickerProvider vsync;
   late final LerpController _lerpController;
   bool _applyingStep = false;
+  bool _reduceMotion = false;
 
   SmoothScrollController({
     super.initialScrollOffset,
@@ -177,11 +178,15 @@ class SmoothScrollController extends ScrollController {
     ScrollContext context,
     ScrollPosition? oldPosition,
   ) {
+    // Listen through the Scrollable so a change replaces its physics and
+    // stops the old ticker on detach, including on clamping platforms.
+    final host = context.storageContext;
+    _reduceMotion =
+        MediaQuery.maybeDisableAnimationsOf(host) == true ||
+        MediaQuery.maybeAccessibleNavigationOf(host) == true;
     if (axisDirectionToAxis(context.axisDirection) == Axis.horizontal &&
         physics is BouncingScrollPhysics) {
-      final host = context.storageContext;
-      if (MediaQuery.maybeDisableAnimationsOf(host) == true ||
-          MediaQuery.maybeAccessibleNavigationOf(host) == true) {
+      if (_reduceMotion) {
         physics = ClampingScrollPhysics(parent: physics.parent);
       } else {
         physics = _PanoramaPhysics(
@@ -229,10 +234,15 @@ class SmoothScrollController extends ScrollController {
       _cancelGlide();
       return;
     }
-    // Use the current layout on every step. A list may grow while loading a
-    // group, or lose part of its scroll range when the window gets wider.
-    final next = _bound(value);
-    if (next != value) _cancelGlide();
+    // A lazy list estimates its end from the groups it has already built.
+    // Reaching that estimate can lay out a much wider group. Stop only
+    // when another layout cannot move us any farther.
+    final next = _bound(_reduceMotion ? _lerpController.value : value);
+    if (next == offset) {
+      _cancelGlide();
+      return;
+    }
+    if (_reduceMotion && next == _lerpController.value) _cancelGlide();
     _applyingStep = true;
     try {
       jumpTo(next);
@@ -253,6 +263,11 @@ class SmoothScrollController extends ScrollController {
   /// Glide toward a destination which may be in a newly loaded group.
   void scrollTo(double x) {
     if (!hasClients || !position.hasContentDimensions) return;
+    if (_reduceMotion && (position.outOfRange || _bound(x) == x)) {
+      _cancelGlide();
+      position.jumpTo(_bound(x));
+      return;
+    }
     // Jumping to an overscrolled offset restarts the spring, which would
     // cancel the first wheel tick. Let a driven scroll take over in place.
     if (position.outOfRange) {

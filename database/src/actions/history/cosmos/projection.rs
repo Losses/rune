@@ -6,17 +6,15 @@
 use std::{collections::HashMap, f32::consts::TAU, sync::LazyLock};
 
 use anyhow::Result;
+use futures::TryStreamExt;
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, RelationTrait, Select,
-    sea_query::{OnConflict, SelectStatement, UnionType},
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, JoinType,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait, Select, StreamTrait,
+    sea_query::{Expr, OnConflict, SelectStatement, UnionType},
 };
 
-use super::{
-    ActiveCosmosPipeline, AtomicOrdering, COSMOS_COORDS_EPOCH, UpsertCosmosCoordsInput,
-    write_coordinates,
-};
+use super::{ActiveCosmosPipeline, UpsertCosmosCoordsInput, cosmos_revision, write_coordinates};
 use crate::actions::history::compute_pipeline_sha256;
 use crate::actions::history::queries::HybridRangeParts;
 use crate::actions::history::rollup::begin_immediate;
@@ -74,7 +72,8 @@ pub(crate) async fn project_tone(
         vec![point],
         Some(&LOCAL_COSMOS_PIPELINE.pipeline_sha256),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 fn project(
@@ -193,6 +192,10 @@ async fn coverage(db: &impl ConnectionTrait) -> Result<Coverage> {
     })
 }
 
+pub(super) async fn is_complete(db: &impl ConnectionTrait) -> Result<bool> {
+    Ok(matches!(coverage(db).await?, Coverage::Complete))
+}
+
 async fn set_marker(tx: &impl ConnectionTrait, marker: String) -> Result<()> {
     meta::Entity::insert(meta::ActiveModel {
         key: Set(PROJECTION_KEY.to_owned()),
@@ -217,13 +220,10 @@ async fn prepare_generation(tx: &impl ConnectionTrait) -> Result<bool> {
         Coverage::Partial => return Ok(false),
         Coverage::Missing => {}
         Coverage::Obsolete(digest) => {
-            let removed = map::Entity::delete_many()
+            map::Entity::delete_many()
                 .filter(map::Column::PipelineSha256.eq(digest))
                 .exec(tx)
                 .await?;
-            if removed.rows_affected > 0 {
-                COSMOS_COORDS_EPOCH.fetch_add(1, AtomicOrdering::Release);
-            }
         }
     }
     let digest = &LOCAL_COSMOS_PIPELINE.pipeline_sha256;
@@ -238,7 +238,42 @@ pub(super) fn missing_predictions() -> Select<tone::Entity> {
         .join(JoinType::InnerJoin, tone::Relation::MediaFiles.def())
         .join(JoinType::LeftJoin, map::Relation::MediaFiles.def().rev())
         .filter(current_semantic_tone_condition())
-        .filter(map::Column::FileId.is_null())
+        .filter(media_files::Column::SourceUuid.ne(""))
+        .filter(
+            Condition::any().add(map::Column::FileId.is_null()).add(
+                Condition::all()
+                    .add(map::Column::PipelineSha256.eq(&LOCAL_COSMOS_PIPELINE.pipeline_sha256))
+                    .add(
+                        Expr::col((map::Entity, map::Column::TrackUuid)).ne(Expr::col((
+                            media_files::Entity,
+                            media_files::Column::SourceUuid,
+                        ))),
+                    ),
+            ),
+        )
+}
+
+// An invalid or empty tone head has no position. Check before taking the
+// writer, and use the same rule for the read-only preview's population.
+// Stream only the small tone head and retain just IDs, never embeddings.
+pub(super) async fn projectable_ids(
+    db: &(impl ConnectionTrait + StreamTrait),
+    query: Select<tone::Entity>,
+) -> Result<Vec<i32>> {
+    let mut rows = query
+        .select_only()
+        .column(tone::Column::FileId)
+        .column(tone::Column::TonesJson)
+        .into_tuple::<(i32, String)>()
+        .stream(db)
+        .await?;
+    let mut ids = Vec::new();
+    while let Some((id, json)) = rows.try_next().await? {
+        if serde_json::from_str::<Scores>(&json).is_ok_and(|tones| !tones.is_empty()) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 pub(super) async fn read_points(
@@ -337,16 +372,18 @@ async fn ensure_projections(db: &DatabaseConnection, files: Option<SelectStateme
     // ORDER BY on each batch can make SQLite rescan and sort the entire
     // analysis-version index for every 64 tracks. IN probes the unique
     // (file_id, analysis_version) index and rechecks validity under the lock.
-    let whole_library = files.is_none();
-    let mut query = missing_predictions()
-        .select_only()
-        .column(tone::Column::FileId);
+    let mut expected_revision = if files.is_none() {
+        Some(cosmos_revision(db).await?)
+    } else {
+        None
+    };
+    let mut query = missing_predictions();
     if let Some(files) = files {
         query = query.filter(tone::Column::FileId.in_subquery(files));
     } else {
         query = query.order_by_asc(tone::Column::FileId);
     }
-    let ids: Vec<i32> = query.into_tuple().all(db).await?;
+    let ids = projectable_ids(db, query).await?;
     let digest = &LOCAL_COSMOS_PIPELINE.pipeline_sha256;
     for batch in ids.chunks(BATCH) {
         // Release the writer between batches so short History requests and
@@ -359,13 +396,19 @@ async fn ensure_projections(db: &DatabaseConnection, files: Option<SelectStateme
         }
         let query = missing_predictions().filter(tone::Column::FileId.is_in(batch.iter().copied()));
         let points = read_points(&tx, query).await?;
-        write_coordinates(&tx, points, Some(digest)).await?;
+        let written = write_coordinates(&tx, points, Some(digest)).await?;
         tx.commit().await?;
+        if let Some(revision) = &mut expected_revision {
+            *revision += written;
+        }
     }
-    if whole_library {
+    if let Some(expected) = expected_revision {
         let _guard = PROJECTION_LOCK.lock().await;
         let tx = begin_immediate(db).await?;
-        if !prepare_generation(&tx).await? {
+        // Each committed point advances the revision once. If another writer
+        // changed membership during discovery, it may have invalidated an ID
+        // outside our batch. Leave coverage partial for a fresh pass.
+        if !prepare_generation(&tx).await? && cosmos_revision(&tx).await? == expected {
             set_marker(&tx, digest.clone()).await?;
         }
         tx.commit().await?;

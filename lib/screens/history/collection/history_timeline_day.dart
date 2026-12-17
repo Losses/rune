@@ -395,6 +395,19 @@ class _DayAction extends StatelessWidget {
   bool get _hasAlbum => day.topAlbumUuid?.isNotEmpty == true;
   bool get _hasTrack => day.topTrackKey?.isNotEmpty == true;
 
+  // Match the calendar's rounded minutes once seconds are no longer shown.
+  String _duration(BuildContext context, {required bool spoken}) {
+    final ms = day.listenedMs;
+    if (ms < Duration.millisecondsPerHour) {
+      return spoken
+          ? historySpokenDuration(context, ms)
+          : historyDuration(context, ms);
+    }
+    return spoken
+        ? historySpokenHours(context, ms)
+        : historyHours(context, ms, compact: true);
+  }
+
   void _open(BuildContext context, _Destination target) {
     // Browsing the timeline is independent of the period. Each destination
     // reads that period, so only widen it when the chosen day falls outside.
@@ -438,6 +451,11 @@ class _DayAction extends StatelessWidget {
 
   Future<void> _options(BuildContext context) async {
     final s = S.of(context);
+    String summary(BuildContext context, {required bool spoken}) => [
+      s.historyPlaysCount(day.plays),
+      _duration(context, spoken: spoken),
+      if (peak) s.historyMonthPeak,
+    ].join(' · ');
     final chosen = await $showModal<_Destination>(
       context,
       (context, close) => HistoryPicker(
@@ -448,11 +466,8 @@ class _DayAction extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              [
-                s.historyPlaysCount(day.plays),
-                historyDuration(context, day.listenedMs),
-                if (peak) s.historyMonthPeak,
-              ].join(' · '),
+              summary(context, spoken: false),
+              semanticsLabel: summary(context, spoken: true),
             ),
             const SizedBox(height: 14),
             if (_hasAlbum || day.topAlbumTitle?.isNotEmpty == true)
@@ -491,7 +506,7 @@ class _DayAction extends StatelessWidget {
     final label = [
       historyDetailDate(context, day.localDate),
       s.historyPlaysCount(day.plays),
-      historySpokenDuration(context, day.listenedMs),
+      _duration(context, spoken: true),
       title,
       if (peak) s.historyMonthPeak,
     ].join(', ');

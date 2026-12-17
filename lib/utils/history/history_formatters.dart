@@ -1,3 +1,4 @@
+import 'package:clock/clock.dart';
 import 'package:flutter/widgets.dart';
 import 'package:intl/intl.dart';
 
@@ -15,7 +16,11 @@ String formatLocalDate(DateTime date) {
 /// Formats the Monday of the ISO week containing [date] as `YYYY-MM-DD`.
 String formatIsoWeekStart(DateTime date) {
   final offsetFromMonday = date.weekday - DateTime.monday;
-  final monday = DateTime(date.year, date.month, date.day - offsetFromMonday);
+  final monday = DateTime.utc(
+    date.year,
+    date.month,
+    date.day - offsetFromMonday,
+  );
   return formatLocalDate(monday);
 }
 
@@ -127,13 +132,23 @@ String formatHistoryPeriodScope(
     HistoryPeriodScopeMonth(:final year, :final month) => DateFormat.yMMM(
       localeTag,
     ).format(DateTime(year, month)),
-    HistoryPeriodScopeWeek() => s.historyThisWeek,
+    HistoryPeriodScopeWeek(:final isoWeekStart) =>
+      isoWeekStart == formatIsoWeekStart(clock.now())
+          ? s.historyThisWeek
+          : _weekRange(isoWeekStart, localeTag),
     HistoryPeriodScopeAll() => s.historyAllTime,
     HistoryPeriodScopeRollingDays(:final days) => s.historyLastDays(days),
     HistoryPeriodScopeCustom(:final startDate, :final endDate) =>
       '$startDate – $endDate',
     _ => s.historyAllTime,
   };
+}
+
+String _weekRange(String isoWeekStart, String locale) {
+  final first = parseCalendarDateUtc(isoWeekStart);
+  if (first == null) return isoWeekStart;
+  final format = DateFormat.yMMMd(locale);
+  return '${format.format(first)} – ${format.format(first.add(const Duration(days: 6)))}';
 }
 
 /// Compact localized duration for history figures, tooltips and speech.
@@ -265,46 +280,8 @@ String formatDeltaPct(double? pct) {
   return '${pct.toStringAsFixed(1)}%';
 }
 
-/// Formats a chart rank change or marks brand-new entries.
-String formatRankDelta(int? delta, bool isNewEver, {String newLabel = 'New'}) {
-  if (isNewEver) return newLabel;
-  if (delta == null) return '\u2014';
-  if (delta > 0) return '+$delta';
-  if (delta < 0) return '$delta';
-  return '=';
-}
-
 /// Formats an hour in 0..23 as `HH:00`.
 String formatHourLabel(int hour) {
   final clamped = hour.clamp(0, 23);
   return '${clamped.toString().padLeft(2, '0')}:00';
-}
-
-/// Formats a 0-based Monday-first weekday index (`0` = Mon .. `6` = Sun).
-String formatWeekdayLabel(int dow) {
-  const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  if (dow < 0 || dow >= names.length) return 'Day $dow';
-  return names[dow];
-}
-
-/// Formats [HistoryPlaySourceContext] into a concise English label.
-String formatPlaySourceContext(HistoryPlaySourceContext sourceContext) {
-  return switch (sourceContext) {
-    HistoryPlaySourceContext.album => 'Album',
-    HistoryPlaySourceContext.playlist => 'Playlist',
-    HistoryPlaySourceContext.mix => 'Mix',
-    HistoryPlaySourceContext.cosmos => 'Cosmos',
-    HistoryPlaySourceContext.search => 'Search',
-    HistoryPlaySourceContext.queue => 'Queue',
-    HistoryPlaySourceContext.unknown => 'Unknown',
-  };
-}
-
-/// Formats [HistoryPlayOutcome] into a concise English label.
-String formatPlayOutcome(HistoryPlayOutcome outcome) {
-  return switch (outcome) {
-    HistoryPlayOutcome.playedThrough => 'Completed',
-    HistoryPlayOutcome.partial => 'Partial',
-    HistoryPlayOutcome.skipped => 'Skipped',
-  };
 }

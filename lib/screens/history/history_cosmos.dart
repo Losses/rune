@@ -144,7 +144,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                   ),
                 )
               : _Stage(
-                  key: ValueKey((map, access)),
+                  key: ValueKey(map),
                   header: overPivot ? pageChromeOf(context).header : 0,
                   map: map,
                   parameter: _parameter,
@@ -211,7 +211,6 @@ class _StageState extends State<_Stage> {
         ? null
         : param!.focusDate;
     _sidebar.addListener(_restoreFocus);
-    if (mode != null) _sidebar.openPanel(mode);
     _c = CosmosController(
       library: widget.library,
       scope: widget.scope,
@@ -232,6 +231,9 @@ class _StageState extends State<_Stage> {
         explicit: explicit,
       ),
     );
+    // Start the list independently of the player lookup, after subscribing
+    // the controller. A calendar jump already opened its own panel.
+    if (mode != null && !_sidebar.isPanelOpen) _sidebar.openPanel(mode);
   }
 
   void _restoreFocus() {
@@ -248,6 +250,12 @@ class _StageState extends State<_Stage> {
       final focus = _sidebar.isPanelOpen ? _panelFocus : _mapFocus;
       if (focus.canRequestFocus && focus.context != null) focus.requestFocus();
     });
+  }
+
+  @override
+  void didUpdateWidget(_Stage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.access != oldWidget.access) _c.updateAccess(widget.access);
   }
 
   // Header and page are siblings of RuneStack. Publish only changes in
@@ -300,12 +308,16 @@ class _StageState extends State<_Stage> {
       _sidebar.togglePanel();
     } else if (key == LogicalKeyboardKey.keyR) {
       _sky.currentState?.center();
-    } else if (_c.stops.isNotEmpty &&
+    } else if (_panelFocus.hasPrimaryFocus &&
+        _c.stops.isNotEmpty &&
         (key == LogicalKeyboardKey.arrowLeft ||
             key == LogicalKeyboardKey.arrowRight)) {
       // A picked waypoint puts focus on the drawer. Keep horizontal route
       // navigation active there as well as on the map itself.
-      _c.move(key == LogicalKeyboardKey.arrowRight ? 1 : -1);
+      final right = key == LogicalKeyboardKey.arrowRight;
+      _c.move(
+        right == (Directionality.of(context) == TextDirection.ltr) ? 1 : -1,
+      );
     } else {
       const digits = [
         LogicalKeyboardKey.digit1,
@@ -434,7 +446,9 @@ class _StageState extends State<_Stage> {
               map: _c.map,
               lens: _c.lens,
               selected: _c.selected,
+              inspecting: _c.inspecting,
               nearby: _c.nearby,
+              awaitingNeighbors: _c.awaitingNeighbors,
               stops: _c.stops,
               stop: _c.stop,
               pathId: _c.pathId,

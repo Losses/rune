@@ -198,6 +198,7 @@ class HistoryFigure extends StatelessWidget {
     super.key,
     required this.value,
     required this.label,
+    this.spokenValue,
     this.detail,
     this.denominator,
     this.size = 42,
@@ -205,6 +206,10 @@ class HistoryFigure extends StatelessWidget {
 
   final String value;
   final String label;
+
+  /// Full wording of an abbreviated value for screen readers.
+  final String? spokenValue;
+
   final String? detail;
   final String? denominator;
   final double size;
@@ -213,10 +218,11 @@ class HistoryFigure extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
     final large = size >= 50;
+    final reading = spokenValue ?? value;
     return Semantics(
       label: [
         label,
-        denominator == null ? value : '$value / $denominator',
+        denominator == null ? reading : '$reading / $denominator',
         ?detail,
       ].join(', '),
       excludeSemantics: true,

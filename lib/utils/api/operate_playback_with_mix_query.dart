@@ -81,11 +81,16 @@ playbackStartItems({
 }
 
 /// Classify an action without persisting search text, paths or catalog row IDs.
-/// Saved mixes and roaming take precedence over their seed album or playlist.
+/// Explicit casts omit local hints. Otherwise a supplied [source] takes
+/// precedence, followed by saved mixes and roaming, then seed collections.
 HistoryPlaySourceContext? playbackSourceFor(
   QueryList queries,
-  PlaylistOperateMode mode,
-) {
+  PlaylistOperateMode mode, {
+  CastTarget? castTo,
+  HistoryPlaySourceContext? source,
+}) {
+  if (castTo != null) return null;
+  if (source != null) return source;
   if (queries.isSavedMix || queries.any((q) => q.$1 == 'pipe::recommend')) {
     return HistoryPlaySourceContext.mix;
   }
@@ -205,16 +210,15 @@ Future<List<PlayingItem>> operatePlaybackWithMixQuery({
       );
       onCastResult?.call(response.message.result);
     } else {
-      // The UI envelope is local only. Casts and older devices continue to
-      // receive their original positional load, without private source hints.
-      final capability =
-          RequestCapabilities.latestRustSignal?.message.loadWithOriginRequest;
-      final origin =
-          castTo == null &&
-              previousRenderer == null &&
-              (capability == null || capability is RequestCapabilityAvailable)
-          ? source ?? playbackSourceFor(queries, operateMode)
-          : null;
+      // LoadWithOrigin is handled on this node even if the last capability
+      // snapshot came from a peer. The hub selects the current player and
+      // omits the hint when forwarding the inner load to another device.
+      final origin = playbackSourceFor(
+        queries,
+        operateMode,
+        castTo: castTo,
+        source: source,
+      );
       final response = await awaitResponse(
         origin == null ? 'LoadResolvedItemsRequest' : 'LoadWithOriginRequest',
         LoadResolvedItemsResponse.rustSignalStream,

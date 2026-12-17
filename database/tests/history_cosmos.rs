@@ -6,23 +6,26 @@ use chrono::{Duration, TimeZone, Utc};
 use database::{
     actions::{
         history::{
-            CosmosJourneyMode, CosmosMemoryIndex, CosmosNearbyIndex, LOCAL_COSMOS_PIPELINE,
-            MediaSourceKind, PeriodScope, RecordPlayInput, RecordingPolicy, decode_cosmos_soa_20b,
-            query_cosmos_init, query_cosmos_journeys, query_cosmos_node_detail,
-            query_cosmos_preview, query_deep_clock, query_deep_taste, query_local_cosmos_map,
-            query_overview_core, query_overview_lazy, record_playback_event,
+            CosmosJourneyMode, CosmosMemoryIndex, CosmosNearbyIndex, CosmosPreviewCache,
+            LOCAL_COSMOS_PIPELINE, MediaSourceKind, PeriodScope, RecordPlayInput, RecordingPolicy,
+            decode_cosmos_soa_20b, query_cosmos_init, query_cosmos_journeys,
+            query_cosmos_node_detail, query_cosmos_preview, query_cosmos_preview_cached,
+            query_deep_clock, query_deep_taste, query_local_cosmos_map, query_overview_core,
+            query_overview_lazy, record_playback_event,
         },
         semantic_tone::{SemanticToneFilePrediction, upsert_semantic_tone_prediction},
     },
     entities::{
-        history_rollup_meta as meta, media_analysis_semantic_tone as tone, media_files,
-        media_semantic_map_coords,
+        history_monthly_track_rollups as monthly, history_rollup_meta as meta,
+        media_analysis_semantic_tone as tone, media_files, media_semantic_map_coords,
     },
     test_fixtures::causal_library::{SqlLibrary, local_file},
 };
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder,
+    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Statement,
+    TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -131,7 +134,12 @@ async fn local_nearby_preserves_the_eight_trait_controls_and_excludes_replaced_a
     }
     let scope = PeriodScope::All;
     let today = Utc::now().date_naive();
-    let (_, index) = query_local_cosmos_map(db, &scope, today, 0).await?;
+    let (initial, index) = query_local_cosmos_map(db, &scope, today, 0).await?;
+    let cache = CosmosPreviewCache::default();
+    assert_eq!(
+        query_cosmos_preview_cached(db, &scope, today, &cache, None).await?,
+        initial
+    );
     let standalone = CosmosNearbyIndex::load(db, &LOCAL_COSMOS_PIPELINE).await?;
     for (i, tag) in tags.into_iter().enumerate() {
         let rows = index.nearby(1, &[(i, 1)]);
@@ -146,12 +154,360 @@ async fn local_nearby_preserves_the_eight_trait_controls_and_excludes_replaced_a
         .into_active_model();
     replaced.content_hash = Set(Some("changed".into()));
     replaced.update(db).await?;
+    assert!(!index.is_current(db).await?);
+    assert!(!standalone.is_current(db).await?);
     // A fresh map drops the invalid prediction while the original snapshot
     // remains stable for a ranking that may already be in flight.
-    let (_, updated) = query_local_cosmos_map(db, &scope, today, 1).await?;
+    let (updated_map, updated) = query_local_cosmos_map(db, &scope, today, 0).await?;
+    assert_eq!(
+        query_cosmos_preview_cached(db, &scope, today, &cache, Some(&index)).await?,
+        updated_map
+    );
     assert_eq!(index.nearby(1, &[]).len(), 7);
+    assert!(updated.is_current(db).await?);
     assert!(updated.nearby(1, &[(0, 1)]).is_empty());
     assert!(updated.nearby(2, &[]).iter().all(|r| r.file_id != 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_projection_follows_catalog_identity_even_after_a_complete_backfill() -> Result<()> {
+    use media_semantic_map_coords::Entity as Map;
+    let library = SqlLibrary::new(Uuid::new_v4(), Uuid::new_v4()).await?;
+    let db = &library.db;
+    let track = analyzed_file(db, 1).await?;
+    analyzed_file(db, 2).await?;
+    let today = Utc::now().date_naive();
+    let scope = PeriodScope::All;
+    let (initial, index) = query_local_cosmos_map(db, &scope, today, 0).await?;
+    assert!(index.is_current(db).await?);
+    let mut file = track.clone().into_active_model();
+    file.source_uuid = Set(Uuid::new_v4().to_string());
+    let current = file.update(db).await?;
+    assert!(!index.is_current(db).await?);
+    // Preview sees the pending point without mutating it. Even a standalone
+    // neighbor request must repair the identity before its first ranking.
+    assert_eq!(query_cosmos_preview(db, &scope, today).await?, initial);
+    assert_eq!(
+        Map::find_by_id(1).one(db).await?.unwrap().track_uuid,
+        track.source_uuid
+    );
+    let refreshed = CosmosNearbyIndex::load(db, &LOCAL_COSMOS_PIPELINE).await?;
+    assert_eq!(refreshed.nearby(1, &[])[0].file_id, 2);
+    assert_eq!(
+        Map::find_by_id(1).one(db).await?.unwrap().track_uuid,
+        current.source_uuid
+    );
+    assert!(refreshed.is_current(db).await?);
+
+    // The analyzer may have started before a rescan. Content is unchanged,
+    // so the analysis is usable, but the caller's UUID is no longer current.
+    assert!(
+        upsert_semantic_tone_prediction(
+            db,
+            1,
+            &track.file_name,
+            42_000,
+            &track.source_uuid,
+            "v4",
+            &piano()
+        )
+        .await?
+    );
+    let detail = query_cosmos_node_detail(db, 1, &LOCAL_COSMOS_PIPELINE)
+        .await?
+        .unwrap();
+    assert_eq!(detail.track_uuid, current.source_uuid);
+
+    // The recording can also be restored after a pass that had nothing
+    // projectable for this file. There is then no map row left to invalidate.
+    let mut unavailable = current.into_active_model();
+    unavailable.content_hash = Set(None);
+    let unavailable = unavailable.update(db).await?;
+    Map::delete_by_id(1).exec(db).await?;
+    let incomplete = CosmosNearbyIndex::load(db, &LOCAL_COSMOS_PIPELINE).await?;
+    assert!(incomplete.is_current(db).await?);
+    assert!(incomplete.nearby(1, &[]).is_empty());
+    let mut restored = unavailable.into_active_model();
+    restored.content_hash = Set(track.content_hash);
+    restored.update(db).await?;
+    assert!(!incomplete.is_current(db).await?);
+    let fresh = CosmosNearbyIndex::load(db, &LOCAL_COSMOS_PIPELINE).await?;
+    assert_eq!(fresh.nearby(1, &[])[0].file_id, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cosmos_revision_migration_repairs_prior_mismatches_and_preserves_imports() -> Result<()> {
+    use media_semantic_map_coords::Entity as Map;
+    use sea_orm_migration::{MigratorTrait, SchemaManager};
+    let library = SqlLibrary::new(Uuid::new_v4(), Uuid::new_v4()).await?;
+    let db = &library.db;
+    let manager = SchemaManager::new(db);
+    let migration = migration::Migrator::migrations()
+        .into_iter()
+        .find(|m| m.name() == "m20261217_000049_track_cosmos_changes")
+        .unwrap();
+    let first = analyzed_file(db, 1).await?;
+    let second = analyzed_file(db, 2).await?;
+    let mut foreign = Map::find_by_id(2)
+        .one(db)
+        .await?
+        .unwrap()
+        .into_active_model();
+    foreign.pipeline_sha256 = Set("external".repeat(8));
+    let imported = foreign.update(db).await?;
+    CosmosNearbyIndex::load(db, &LOCAL_COSMOS_PIPELINE).await?;
+    let hooks = Statement::from_string(
+        db.get_database_backend(),
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'cosmos_*'",
+    );
+    let hook_count = db.query_all_raw(hooks.clone()).await?.len();
+    assert!(hook_count > 0);
+    migration.down(&manager).await?;
+    assert!(db.query_all_raw(hooks.clone()).await?.is_empty());
+    assert!(
+        meta::Entity::find_by_id("cosmos_revision")
+            .one(db)
+            .await?
+            .is_none()
+    );
+    for file in [first, second] {
+        let mut renamed = file.into_active_model();
+        renamed.source_uuid = Set(Uuid::new_v4().to_string());
+        renamed.update(db).await?;
+    }
+    let marker = meta::Entity::find_by_id("cosmos_projection")
+        .one(db)
+        .await?
+        .unwrap();
+    assert_eq!(marker.value, LOCAL_COSMOS_PIPELINE.pipeline_sha256);
+    // Fail late in installation, after the revision row, coverage repair
+    // and map triggers were written. Retrying must start from the old state.
+    db.execute_unprepared("ALTER TABLE media_analysis_semantic_tone RENAME TO hidden_tone")
+        .await?;
+    assert!(migration.up(&manager).await.is_err());
+    assert!(db.query_all_raw(hooks.clone()).await?.is_empty());
+    assert_eq!(
+        meta::Entity::find_by_id("cosmos_projection")
+            .one(db)
+            .await?,
+        Some(marker)
+    );
+    assert!(
+        meta::Entity::find_by_id("cosmos_revision")
+            .one(db)
+            .await?
+            .is_none()
+    );
+    db.execute_unprepared("ALTER TABLE hidden_tone RENAME TO media_analysis_semantic_tone")
+        .await?;
+    migration.up(&manager).await?;
+    assert_eq!(db.query_all_raw(hooks).await?.len(), hook_count);
+    let index = CosmosNearbyIndex::load(db, &LOCAL_COSMOS_PIPELINE).await?;
+    assert!(index.is_current(db).await?);
+    assert_eq!(
+        Map::find_by_id(1).one(db).await?.unwrap().track_uuid,
+        media_files::Entity::find_by_id(1)
+            .one(db)
+            .await?
+            .unwrap()
+            .source_uuid
+    );
+    assert_eq!(Map::find_by_id(2).one(db).await?, Some(imported));
+    Ok(())
+}
+
+#[tokio::test]
+async fn nearby_refreshes_for_committed_changes_and_rejects_non_finite_traits() -> Result<()> {
+    use media_semantic_map_coords::Entity as Map;
+    let library = SqlLibrary::new(Uuid::new_v4(), Uuid::new_v4()).await?;
+    let db = &library.db;
+    for id in 1..=3 {
+        analyzed_file(db, id).await?;
+    }
+    Map::delete_many().exec(db).await?;
+    let index = CosmosNearbyIndex::load(db, &LOCAL_COSMOS_PIPELINE).await?;
+    assert_eq!(index.nearby(1, &[]).len(), 2);
+    let tx = db.begin().await?;
+    Map::delete_by_id(2).exec(&tx).await?;
+    tx.rollback().await?;
+    let mut metadata = media_files::Entity::find_by_id(2)
+        .one(db)
+        .await?
+        .unwrap()
+        .into_active_model();
+    metadata.file_name = Set("renamed.flac".into());
+    metadata.update(db).await?;
+    assert!(index.is_current(db).await?);
+
+    // A valid 8-D header followed by a half-precision NaN. The timestamp,
+    // total rows and maximum file id all stay the same across this update.
+    let mut row = Map::find_by_id(2).one(db).await?.unwrap();
+    row.sae_concepts_blob[4..6].copy_from_slice(&0x7e00_u16.to_le_bytes());
+    let mut changed = row.into_active_model();
+    changed.reset(media_semantic_map_coords::Column::SaeConceptsBlob);
+    changed.update(db).await?;
+    assert!(!index.is_current(db).await?);
+    let clean = CosmosNearbyIndex::load(db, &LOCAL_COSMOS_PIPELINE).await?;
+    assert!(clean.nearby(2, &[]).is_empty());
+    // The bad trait must not erase the star from previews or their totals.
+    let preview = query_cosmos_preview_cached(
+        db,
+        &PeriodScope::All,
+        Utc::now().date_naive(),
+        &CosmosPreviewCache::default(),
+        Some(&clean),
+    )
+    .await?;
+    assert_eq!(preview.total_tracks, 3);
+    let matches = clean.nearby(1, &[]);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].file_id, 3);
+    assert!(matches[0].score.is_finite());
+    media_files::Entity::delete_by_id(3).exec(db).await?;
+    assert!(!clean.is_current(db).await?);
+    assert!(
+        CosmosNearbyIndex::load(db, &LOCAL_COSMOS_PIPELINE)
+            .await?
+            .nearby(1, &[])
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unprojectable_heads_do_not_take_a_writer_or_inflate_the_preview() -> Result<()> {
+    let device = Uuid::new_v4();
+    let library = SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &library.db;
+    let today = Utc::now().date_naive();
+    let scope = PeriodScope::All;
+    for (id, json) in [(1, "{}"), (2, "not json"), (3, r#"{"energy":null}"#)] {
+        let track = analyzed_file(db, id).await?;
+        if id == 1 {
+            play(&library, device, &track, 1, 1).await?;
+        }
+        let mut head = tone::Entity::find()
+            .filter(tone::Column::FileId.eq(id))
+            .one(db)
+            .await?
+            .unwrap()
+            .into_active_model();
+        head.tones_json = Set(json.into());
+        head.update(db).await?;
+    }
+    query_overview_core(db, &scope, today).await?;
+    media_semantic_map_coords::Entity::delete_many()
+        .exec(db)
+        .await?;
+    meta::Entity::delete_by_id("cosmos_projection")
+        .exec(db)
+        .await?;
+    db.execute_unprepared("PRAGMA query_only = ON").await?;
+    let preview = query_cosmos_preview(db, &scope, today).await?;
+    assert!(
+        query_overview_lazy(db, &scope, today)
+            .await?
+            .sound_world_shares
+            .is_empty()
+    );
+    assert!(
+        query_deep_taste(db, &scope, today)
+            .await?
+            .sound_worlds
+            .is_empty()
+    );
+    db.execute_unprepared("PRAGMA query_only = OFF").await?;
+    assert_eq!((preview.total_tracks, preview.lit_tracks), (1, 1));
+    assert_eq!(decode_cosmos_soa_20b(&preview.packed_soa_20b)?[0].flags, 3);
+    let (map, _) = query_local_cosmos_map(db, &scope, today, 0).await?;
+    assert_eq!(preview, map);
+    assert_eq!(query_cosmos_preview(db, &scope, today).await?, map);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reopened_preview_shares_only_map_membership_between_periods() -> Result<()> {
+    let device = Uuid::new_v4();
+    let library = SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &library.db;
+    let first = analyzed_file(db, 1).await?;
+    let second = analyzed_file(db, 2).await?;
+    let today = Utc
+        .with_ymd_and_hms(2026, 3, 1, 0, 0, 0)
+        .unwrap()
+        .date_naive();
+    let january = PeriodScope::Month {
+        year: 2026,
+        month: 1,
+    };
+    let february = PeriodScope::Month {
+        year: 2026,
+        month: 2,
+    };
+    // Complete projection in a prior session, then start with no nearby index.
+    query_local_cosmos_map(db, &PeriodScope::All, today, 0).await?;
+    let cache = CosmosPreviewCache::default();
+    play(&library, device, &first, 1, 15).await?;
+    let jan = query_cosmos_preview_cached(db, &january, today, &cache, None).await?;
+    assert_eq!(
+        (jan.total_tracks, jan.lit_tracks, jan.brightest_file_id),
+        (2, 1, Some(1))
+    );
+    play(&library, device, &second, 2, 15).await?;
+    let feb = query_cosmos_preview_cached(db, &february, today, &cache, None).await?;
+    assert_eq!(
+        (feb.total_tracks, feb.lit_tracks, feb.brightest_file_id),
+        (2, 1, Some(2))
+    );
+    analyzed_file(db, 3).await?;
+    let added = query_cosmos_preview_cached(db, &january, today, &cache, None).await?;
+    assert_eq!(added.total_tracks, 3);
+    media_files::Entity::delete_by_id(3).exec(db).await?;
+    assert_eq!(
+        query_cosmos_preview_cached(db, &january, today, &cache, None).await?,
+        jan
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_play_rollups_neither_light_stars_nor_create_empty_stops() -> Result<()> {
+    let device = Uuid::new_v4();
+    let library = SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &library.db;
+    let today = Utc::now().date_naive();
+    let scope = PeriodScope::All;
+    let first = analyzed_file(db, 1).await?;
+    let second = analyzed_file(db, 2).await?;
+    for track in [&first, &second] {
+        play(&library, device, track, 1, 15).await?;
+    }
+    play(&library, device, &second, 2, 15).await?;
+    query_overview_core(db, &scope, today).await?;
+    // Real rollups start at one. A corrupt zero count must not be counted
+    // just because a matching file exists or leave a sentinel ID in a stop.
+    let changed = monthly::Entity::update_many()
+        .col_expr(monthly::Column::Plays, Expr::val(0))
+        .filter(monthly::Column::YearMonth.eq("2026-01"))
+        .exec(db)
+        .await?;
+    assert_eq!(changed.rows_affected, 2);
+    let (map, _) = query_local_cosmos_map(db, &scope, today, 0).await?;
+    assert_eq!(query_cosmos_preview(db, &scope, today).await?, map);
+    assert_eq!((map.total_tracks, map.lit_tracks), (2, 1));
+    let path = query_cosmos_journeys(
+        db,
+        &scope,
+        today,
+        CosmosJourneyMode::ByMonth,
+        &LOCAL_COSMOS_PIPELINE,
+        0,
+    )
+    .await?;
+    assert_eq!(path.points.len(), 1);
+    assert_eq!(path.points[0].representative_file_id, 2);
     Ok(())
 }
 
@@ -339,6 +695,17 @@ async fn bench_cosmos_legacy_library_100k() -> Result<()> {
         let start = Instant::now();
         let (sky, index) = query_local_cosmos_map(db, &scope, today, lens).await?;
         eprintln!("[BENCH] 100k map lens {lens} {:?}", start.elapsed());
+        let start = Instant::now();
+        let warm = query_cosmos_preview_cached(
+            db,
+            &scope,
+            today,
+            &CosmosPreviewCache::default(),
+            Some(&index),
+        )
+        .await?;
+        eprintln!("[BENCH] 100k warm preview {:?}", start.elapsed());
+        assert_eq!(warm, preview);
         assert_eq!(sky.packed_soa_20b.len(), 100_000 * 20);
         assert_eq!(sky.brightest_file_id, preview.brightest_file_id);
         assert_eq!(
@@ -353,8 +720,16 @@ async fn bench_cosmos_legacy_library_100k() -> Result<()> {
         }
         eprintln!("[BENCH] 100k nearby x50 {:?}", start.elapsed());
     }
-    let after = query_cosmos_preview(db, &scope, today).await?;
-    assert_eq!(preview.packed_soa_20b, after.packed_soa_20b);
+    let cache = CosmosPreviewCache::default();
+    for pass in 1..=3 {
+        let start = Instant::now();
+        let after = query_cosmos_preview_cached(db, &scope, today, &cache, None).await?;
+        eprintln!(
+            "[BENCH] 100k preview after reopen #{pass} {:?}",
+            start.elapsed()
+        );
+        assert_eq!(after, preview);
+    }
     Ok(())
 }
 

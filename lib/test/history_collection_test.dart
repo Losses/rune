@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -86,7 +87,13 @@ Future<HistoryTimelineResponse> _timeline({int? year}) async {
         HistoryTimelineDayEntry(
           localDate: formatLocalDate(DateTime.utc(y, 2, day)),
           plays: day == 2 || day == 7 ? 8 : 3,
-          listenedMs: 481000,
+          listenedMs: day == 7
+              ? const Duration(
+                  hours: 1,
+                  minutes: 14,
+                  seconds: 45,
+                ).inMilliseconds
+              : 481000,
           topAlbumUuid: 'album:$day',
           topAlbumTitle: 'Album $day',
           topTrackKey: 'track:$day',
@@ -672,9 +679,19 @@ void main() {
         ),
       );
       expect(next.focusNode!.hasFocus, isTrue);
+      // Keep seconds for short listens, and match the calendar when only
+      // hours and minutes are displayed.
+      expect(action.label, contains('8 minutes 1 second'));
+      expect(next.label, contains('1 hour 15 minutes'));
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(find.byType(HistoryPicker), findsOneWidget);
+      final summary = find.text('8 plays · 1h 15m');
+      expect(summary, findsOneWidget);
+      expect(
+        tester.getSemantics(summary).getSemanticsData().label,
+        contains('1 hour 15 minutes'),
+      );
       expect(find.text('Track 7'), findsOneWidget);
       expect(find.text('Album 7'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -945,6 +962,151 @@ void main() {
     },
   );
 
+  testWidgets(
+    'the open picker keeps this week selected across Monday midnight',
+    (tester) async {
+      var now = DateTime(2026, 3, 8, 23, 59, 50);
+      var requests = 0;
+      const sunday = HistoryPeriodScopeWeek(isoWeekStart: '2026-03-02');
+      const monday = HistoryPeriodScopeWeek(isoWeekStart: '2026-03-09');
+      final next = Completer<HistoryJumpListResponse>();
+      final scope = withClock(
+        Clock(() => now),
+        () => HistoryScopeProvider(
+          initialScope: _year,
+          loadJumpList: () async =>
+              ++requests == 1 ? _Scope.counts : next.future,
+        ),
+      );
+      final harness = _Harness(tester, provider: scope);
+      const anchor = ValueKey('host');
+      await harness.show(const SizedBox.expand(key: anchor));
+      final context = tester.element(find.byKey(anchor));
+      final result = showHistoryPeriodDialog(context);
+      await tester.pumpAndSettle();
+      final week = find.byWidgetPredicate(
+        (w) => w is HistoryJumpTile && w.title == 'This week',
+      );
+      await tester.tap(week);
+      await tester.pumpAndSettle();
+      expect(await result, sunday);
+      scope.setSelectedCalendarDate('2026-03-08');
+      scope.setSelectedClockHour(23);
+      final reopened = showHistoryPeriodDialog(context);
+      await tester.pumpAndSettle();
+      HistoryJumpTile tile() => tester.widget<HistoryJumpTile>(week);
+      expect(tile().selected, isTrue);
+      expect(tile().plays, 3);
+      expect(requests, 1);
+      now = DateTime(2026, 3, 9);
+      await tester.pump(const Duration(seconds: 10));
+      await tester.pump();
+      expect(scope.scope, monday);
+      expect(scope.selectedCalendarDate, isNull);
+      expect(scope.selectedClockHour, isNull);
+      expect(requests, 2);
+      expect(tile().selected, isTrue);
+      expect(tile().plays, isNull);
+      next.complete(_Scope.counts.copyWith(thisWeekPlays: () => 0));
+      await tester.pumpAndSettle();
+      expect(tile().plays, 0);
+      expect(tile().selected, isTrue);
+      await tester.tap(week);
+      await tester.pumpAndSettle();
+      expect(await reopened, monday);
+    },
+  );
+
+  testWidgets(
+    'resume catches up the current week but leaves fixed dates alone',
+    (tester) async {
+      var now = DateTime(2025, 12, 28, 18);
+      final localClock = Clock(() => now);
+      const current = HistoryPeriodScopeWeek(isoWeekStart: '2025-12-22');
+      final scope = withClock(
+        localClock,
+        () => HistoryScopeProvider(initialScope: current),
+      );
+      final harness = _Harness(tester, provider: scope);
+      await harness.show(
+        Consumer<HistoryScopeProvider>(
+          builder: (context, provider, _) => Text(
+            withClock(
+              localClock,
+              () => formatHistoryPeriodScope(context, provider.scope),
+            ),
+          ),
+        ),
+      );
+      Future<void> resumeAt(DateTime target) async {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        now = target;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pump();
+      }
+
+      expect(find.text('This week'), findsOneWidget);
+      await resumeAt(DateTime(2026, 1, 4));
+      expect(scope.todayLocalDate, '2026-01-04');
+      expect(
+        scope.scope,
+        const HistoryPeriodScopeWeek(isoWeekStart: '2025-12-29'),
+      );
+      expect(find.text('This week'), findsOneWidget);
+      expect(scope.historyRevision, 1);
+      await resumeAt(DateTime(2026, 1, 4, 15));
+      expect(scope.historyRevision, 1);
+
+      scope.setScope(current);
+      scope.setSelectedCalendarDate('2025-12-25');
+      await resumeAt(DateTime(2026, 1, 6));
+      expect(scope.scope, current);
+      expect(scope.selectedCalendarDate, '2025-12-25');
+      expect(find.text('Dec 22, 2025 – Dec 28, 2025'), findsOneWidget);
+      scope.setScope(_year);
+      await resumeAt(DateTime(2027, 1, 1));
+      expect(scope.scope, _year);
+    },
+  );
+
+  testWidgets('calendar rollover uses local midnights across DST changes', (
+    tester,
+  ) async {
+    var now = DateTime(2026, 3, 8);
+    final scope = withClock(
+      Clock(() => now),
+      () => HistoryScopeProvider(
+        initialScope: const HistoryPeriodScopeWeek(isoWeekStart: '2026-03-02'),
+      ),
+    );
+    void listen() {}
+    scope.addListener(listen);
+    try {
+      for (final start in [DateTime(2026, 3, 8), DateTime(2026, 11, 1)]) {
+        now = start;
+        scope.didChangeAppLifecycleState(AppLifecycleState.resumed);
+        final end = DateTime(start.year, start.month, start.day + 1);
+        now = end.subtract(const Duration(seconds: 1));
+        await tester.pump(now.difference(start));
+        expect(scope.todayLocalDate, formatLocalDate(start));
+        now = end;
+        await tester.pump(const Duration(seconds: 1));
+        expect(scope.todayLocalDate, formatLocalDate(end));
+        expect(
+          scope.scope,
+          HistoryPeriodScopeWeek(isoWeekStart: formatLocalDate(end)),
+        );
+      }
+    } finally {
+      scope.removeListener(listen);
+      scope.dispose();
+    }
+  });
+
   testWidgets('the open picker refreshes without losing the focused month', (
     tester,
   ) async {
@@ -1090,6 +1252,31 @@ void main() {
       expect(calls, 1);
     },
   );
+
+  testWidgets('Timeline keeps every visible year across an unrelated rebuild', (
+    tester,
+  ) async {
+    final requests = <int, int>{};
+    final harness = _Harness(
+      tester,
+      size: const Size(14000, 570),
+      timeline: ({int? year}) async {
+        final result = await _timeline(year: year);
+        requests.update(result.year, (n) => n + 1, ifAbsent: () => 1);
+        return result.copyWith(
+          availableYears: [for (var year = 2020; year <= 2026; year++) year],
+        );
+      },
+    );
+    await harness.show(
+      const HistoryTimelinePage(),
+      arguments: const HistoryTimelineParameter(year: 2020),
+    );
+    expect(requests.length, greaterThanOrEqualTo(5));
+    harness.scope.setSelectedClockHour(12);
+    await tester.pumpAndSettle();
+    expect(requests.values, everyElement(1));
+  });
 
   testWidgets(
     'Long histories summarize the volume without dropping any strip bins',

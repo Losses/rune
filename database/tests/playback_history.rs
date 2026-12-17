@@ -804,6 +804,16 @@ async fn mn_artist_spread_sums_to_100_without_double_counting() -> Result<()> {
     assert_eq!(overview.plays, 2);
     assert_eq!(overview.unique_artists, 3);
     assert_eq!(overview.spread.artist_credits, 4);
+    let leaders = query_artist_leaders(
+        db,
+        &PeriodScope::Year { year: 2026 },
+        NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+        ArtistGrouping::Dayparts,
+    )
+    .await?;
+    assert_eq!(leaders[&2].key, artist_b.to_string());
+    assert_eq!(leaders[&2].plays, 2);
+    assert_eq!(leaders[&2].listened_ms, 400_000);
     for artist in &overview.top_artists {
         let stats = query_entity_flyout(
             db,
@@ -906,6 +916,21 @@ async fn new_song_does_not_reset_artist_or_album_first_listen() -> Result<()> {
     assert_eq!(core.spread.new_artist_plays_pct, Some(0.0));
     assert_eq!(core.spread.prev_new_artist_plays_pct, None);
     assert_eq!(core.spread.prev_top_five_artists_pct, None);
+    let next_year = PeriodScope::Year { year: 2027 };
+    let next_today = NaiveDate::from_ymd_opt(2027, 3, 20).unwrap();
+    let empty = query_overview_core(db, &next_year, next_today).await?;
+    assert_eq!(empty.spread.new_artist_plays_pct, None);
+    assert_eq!(empty.spread.prev_new_artist_plays_pct, Some(0.0));
+    // The empty-period fast path must still load the comparison and
+    // preserve the histogram axes expected by the client.
+    let lazy = query_overview_lazy(db, &next_year, next_today).await?;
+    assert_eq!(lazy.active_days, 0);
+    assert_eq!(lazy.previous_days.len(), 1);
+    assert_eq!(lazy.previous_days[0].plays, 2);
+    assert!(lazy.previous_sessions > 0);
+    assert_eq!(lazy.peak_artist, None);
+    assert_eq!(lazy.skip_route, vec![0; 36]);
+    assert_eq!(lazy.skip_band, vec![0; 40]);
     let charts = query_deep_top_charts(db, &scope, today).await?;
     assert_eq!(charts.albums.len(), 2);
     assert!(charts.artists.iter().all(|a| !a.is_new_ever));
@@ -1387,8 +1412,17 @@ async fn hybrid_rolling_and_custom_range_accuracy_and_entity_flyout_play_strip()
             .count();
         assert_eq!(bin.plays as usize, expected);
     }
-    let jump = query_jump_list(db).await?;
+    let jump = query_jump_list(db, today).await?;
     assert_eq!(&jump.years[0].month_plays[..4], &[2, 1, 2, 0]);
+    assert_eq!(jump.this_week_plays, 0);
+    let sunday = NaiveDate::from_ymd_opt(2026, 3, 22).unwrap();
+    assert_eq!(query_jump_list(db, sunday).await?.this_week_plays, 1);
+    assert_eq!(
+        query_jump_list(db, sunday.succ_opt().unwrap())
+            .await?
+            .this_week_plays,
+        0
+    );
 
     // Verify latest-timestamp snap_artist tie-break in Top Charts over Custom range
     let charts = query_deep_top_charts(db, &custom_scope, today).await?;
@@ -1534,7 +1568,7 @@ async fn full_q1_to_q12_and_cosmos_pipeline_end_to_end() -> Result<()> {
         &[(artist_uuid, "Celestial")],
         Some((album_uuid, "Nebula LP")),
         None,
-        Some("2018-05-01"),
+        Some("1968-05-01"),
     )
     .await?;
     let fid_b = seed_local_track(
@@ -1722,7 +1756,7 @@ async fn full_q1_to_q12_and_cosmos_pipeline_end_to_end() -> Result<()> {
     let scope = PeriodScope::Year { year: 2026 };
     let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
 
-    let jump = query_jump_list(db).await?;
+    let jump = query_jump_list(db, today).await?;
     assert_eq!(jump.total_plays, 10);
     assert_eq!(jump.years[0].year, 2026);
     assert_eq!(jump.years[0].months, vec![4]);
@@ -1779,7 +1813,8 @@ async fn full_q1_to_q12_and_cosmos_pipeline_end_to_end() -> Result<()> {
     assert_eq!(seasons.len(), 1);
     assert_eq!(seasons[&0].plays, taste.seasons[0].plays);
     assert_eq!(taste.release_years.len(), 2);
-    assert_eq!(taste.release_years[0].release_year, 2018);
+    // A release date before the Unix epoch is still a valid listening credit.
+    assert_eq!(taste.release_years[0].release_year, 1968);
     assert_eq!(taste.release_years[0].albums[0].key, album_uuid.to_string());
     assert_eq!(taste.release_years[0].albums[0].name, "Nebula LP");
     assert_eq!(taste.release_years[0].albums[0].plays, 4);
@@ -2363,7 +2398,7 @@ async fn red_team_bench_50k_and_explain_plans() -> Result<()> {
     }
 
     eprintln!("\n=== 50k-Row Query Latencies ===");
-    bench!("query_jump_list", query_jump_list(db).await);
+    bench!("query_jump_list", query_jump_list(db, today).await);
     bench!(
         "query_overview_core (Year 2026)",
         query_overview_core(db, &y2026, today).await
@@ -3088,7 +3123,7 @@ async fn round6_empty_db_and_single_zero_ms_skipped_event_all_endpoints_finite()
         },
         PeriodScope::RollingDays { days: 30 },
     ] {
-        let jl = query_jump_list(db).await?;
+        let jl = query_jump_list(db, today).await?;
         assert_eq!(jl.total_plays, 0);
         assert!(jl.years.is_empty());
 
@@ -3678,7 +3713,7 @@ async fn round6_rollup_vs_raw_parity_after_mixed_inserts_tail_deletes_and_taste_
     .await?;
 
     // Initialize rollup_version first on an empty DB so subsequent inserts test dirty-date marking!
-    let _ = query_jump_list(db).await?;
+    let _ = query_jump_list(db, today).await?;
 
     // Midnight-crossing session: e1 on 2026-07-10 23:55, e2 on 2026-07-11 00:05
     let e1 = Uuid::new_v4();

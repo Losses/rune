@@ -119,18 +119,20 @@ class _HistoryTimelineViewState extends State<HistoryTimelineView> {
     ];
   }
 
-  Future<_Year> _load(int year) {
+  Future<_Year> _load(int year, int capacity) {
     final cached = _pending.remove(year);
     if (cached != null) return _pending[year] = cached;
-    if (_pending.length >= 3) _pending.remove(_pending.keys.first);
+    while (_pending.length >= capacity) {
+      _pending.remove(_pending.keys.first);
+    }
     return _pending[year] = widget.query(year: year).then(_Year.new);
   }
 
-  Widget _year(int year, Widget Function(_Year) builder) {
+  Widget _year(int year, Widget Function(_Year) builder, {int capacity = 3}) {
     if (year == widget.response.year) return builder(_first);
     return FutureBuilder<_Year>(
       key: ValueKey(year),
-      future: _load(year),
+      future: _load(year, capacity),
       builder: (context, snapshot) {
         if (snapshot.data case final result?) return builder(result);
         return SingleChildScrollView(
@@ -210,6 +212,11 @@ class _HistoryTimelineViewState extends State<HistoryTimelineView> {
         final cell = widget.horizontal
             ? ((height - label - 20 - 24) / 7).floorToDouble().clamp(22.0, 88.0)
             : (width - 24) / 7;
+        // A full year spans at least 52 week cells. Keep partial years at
+        // both edges too, so a wide viewport cannot evict its own requests
+        // on every rebuild. Ordinary screens still cache just three years.
+        final extent = widget.horizontal ? width : height;
+        final capacity = 2 + (extent / (52 * cell)).ceil();
         return _MonthList(
           key: ValueKey(widget.horizontal),
           horizontal: widget.horizontal,
@@ -221,7 +228,7 @@ class _HistoryTimelineViewState extends State<HistoryTimelineView> {
           years: _years,
           today: widget.today,
           focusDate: widget.focusDate,
-          year: _year,
+          year: (year, builder) => _year(year, builder, capacity: capacity),
           onChooseYear: _chooseYear,
           onVisible: (date) => _visible = date,
         );

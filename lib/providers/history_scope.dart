@@ -1,6 +1,8 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/widgets.dart';
 
 import '../bindings/bindings.dart';
 import '../utils/api/history/history_api.dart';
@@ -11,27 +13,34 @@ export '../utils/history/history_formatters.dart'
 
 /// Manages the active playback history period scope, transient deep-page
 /// selections, and cached jump-list metadata.
-class HistoryScopeProvider extends ChangeNotifier {
+class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
   HistoryScopeProvider({
     HistoryPeriodScope? initialScope,
     String? initialLibraryRecordId,
     Stream<String>? historyChanges,
-    Future<HistoryJumpListResponse> Function() loadJumpList =
-        fetchHistoryJumpList,
-  }) : _fetchJumpList = loadJumpList,
-       _scope =
-           initialScope ?? HistoryPeriodScopeYear(year: DateTime.now().year),
-       _activeYear = _yearFromScope(initialScope) ?? DateTime.now().year,
-       _lastLibraryRecordId = initialLibraryRecordId {
+    Future<HistoryJumpListResponse> Function()? loadJumpList,
+  }) : _lastLibraryRecordId = initialLibraryRecordId {
+    final now = _clock.now();
+    _day = formatLocalDate(now);
+    _activeYear = _yearFromScope(initialScope) ?? now.year;
+    _scope = initialScope ?? HistoryPeriodScopeYear(year: _activeYear);
+    _followsWeek = _isCurrentWeek(_scope);
+    _fetchJumpList =
+        loadJumpList ??
+        () => fetchHistoryJumpList(todayLocalDate: todayLocalDate);
     _historyChanges = historyChanges?.listen(_historyChanged);
   }
 
+  final _clock = clock;
+  late String _day;
+  late bool _followsWeek;
+  Timer? _midnight;
   late final StreamSubscription<String>? _historyChanges;
-  final Future<HistoryJumpListResponse> Function() _fetchJumpList;
+  late final Future<HistoryJumpListResponse> Function() _fetchJumpList;
   int _historyRevision = 0;
   int? _jumpListRevision;
-  HistoryPeriodScope _scope;
-  int _activeYear;
+  late HistoryPeriodScope _scope;
+  late int _activeYear;
   String? _selectedCalendarDate;
   int? _selectedClockHour;
   HistoryJumpListResponse? _jumpList;
@@ -63,8 +72,8 @@ class HistoryScopeProvider extends ChangeNotifier {
   int get activeYear => _activeYear;
   int get libraryGeneration => _generation;
 
-  /// Advances on committed writes to the current library. Unlike a library
-  /// switch this does not invalidate selections, focus or navigation state.
+  /// Advances on committed writes and local date changes so visible reports
+  /// refresh their current and comparison ranges even without a new play.
   int get historyRevision => _historyRevision;
 
   String? get selectedCalendarDate => _selectedCalendarDate;
@@ -74,7 +83,63 @@ class HistoryScopeProvider extends ChangeNotifier {
   Object? get jumpListError => _jumpListError;
 
   /// Current local date formatted as `YYYY-MM-DD`.
-  String get todayLocalDate => formatLocalDate(DateTime.now());
+  String get todayLocalDate => _day;
+
+  bool _isCurrentWeek(HistoryPeriodScope scope) =>
+      scope is HistoryPeriodScopeWeek &&
+      scope.isoWeekStart == formatIsoWeekStart(_clock.now());
+
+  @override
+  void addListener(VoidCallback listener) {
+    if (!hasListeners) {
+      WidgetsBinding.instance.addObserver(this);
+      _syncDay();
+    }
+    super.addListener(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    super.removeListener(listener);
+    if (!hasListeners) _stopCalendar();
+  }
+
+  void _stopCalendar() {
+    if (_midnight == null) return;
+    _midnight!.cancel();
+    _midnight = null;
+    WidgetsBinding.instance.removeObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && hasListeners) _syncDay();
+  }
+
+  void _syncDay() {
+    final now = _clock.now();
+    // Recompute the local boundary on resume and after every midnight.
+    // Calendar days can be 23 or 25 hours across DST changes.
+    _midnight?.cancel();
+    final next = DateTime(now.year, now.month, now.day + 1);
+    _midnight = Timer(next.difference(now), _syncDay);
+    final day = formatLocalDate(now);
+    if (_day == day) return;
+    final monday = formatIsoWeekStart(now);
+    if (!isDateInIsoWeekUtc(_day, monday)) {
+      if (_followsWeek) {
+        _scope = HistoryPeriodScopeWeek(isoWeekStart: monday);
+        _selectedCalendarDate = null;
+        _selectedClockHour = null;
+      }
+      // Keep month tiles mounted but never show last week's play count.
+      _jumpList = _jumpList?.copyWith(thisWeekPlays: () => null);
+    }
+    _day = day;
+    _historyRevision++;
+    _invalidateJumpListRequest();
+    notifyListeners();
+  }
 
   void setScope(HistoryPeriodScope scope) {
     if (_disposed) return;
@@ -87,6 +152,7 @@ class HistoryScopeProvider extends ChangeNotifier {
     if (!changed) return;
 
     _scope = scope;
+    _followsWeek = _isCurrentWeek(scope);
     _activeYear = nextActiveYear;
     _selectedCalendarDate = null;
     _selectedClockHour = null;
@@ -194,8 +260,9 @@ class HistoryScopeProvider extends ChangeNotifier {
   void _resetStateForLibraryChange() {
     _generation++;
     _invalidateJumpListRequest();
-    final currentYear = DateTime.now().year;
+    final currentYear = _clock.now().year;
     _scope = HistoryPeriodScopeYear(year: currentYear);
+    _followsWeek = false;
     _activeYear = currentYear;
     _selectedCalendarDate = null;
     _selectedClockHour = null;
@@ -220,6 +287,7 @@ class HistoryScopeProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _stopCalendar();
     _cosmosPane.dispose();
     unawaited(_historyChanges?.cancel());
     super.dispose();

@@ -13,10 +13,11 @@ use database::actions::history::{
     SoundWorldTimeBucket, SourceWordStat, SpreadSummary, TasteResponse, TimelineDayEntry,
     ToneProfile6D, TopChartsResponse, TrackChartEntry, delete_playback_event,
     delete_playback_events_in_range, parse_ymd, query_artist_leaders, query_cosmos_init,
-    query_cosmos_journeys, query_cosmos_node_detail, query_cosmos_preview, query_deep_activity,
-    query_deep_calendar, query_deep_clock, query_deep_habits, query_deep_taste,
-    query_deep_top_charts, query_entity_flyout, query_history_diagnostics, query_jump_list,
-    query_local_cosmos_map, query_overview_core, query_overview_lazy, query_timeline_page,
+    query_cosmos_journeys, query_cosmos_node_detail, query_cosmos_preview_cached,
+    query_deep_activity, query_deep_calendar, query_deep_clock, query_deep_habits,
+    query_deep_taste, query_deep_top_charts, query_entity_flyout, query_history_diagnostics,
+    query_jump_list, query_local_cosmos_map, query_overview_core, query_overview_lazy,
+    query_timeline_page,
 };
 use database::library_registry::LibraryAccess;
 use tokio::sync::Semaphore;
@@ -53,7 +54,7 @@ async fn acquire_read_permit() -> Result<tokio::sync::SemaphorePermit<'static>> 
         .map_err(|_| anyhow!("History read semaphore closed"))
 }
 
-const MAX_ENTITY_KEY_LEN: usize = 1024;
+pub(super) const MAX_ENTITY_KEY_LEN: usize = 1024;
 const MAX_PIPELINE_SHA256_LEN: usize = 128;
 const MAX_COSMOS_STEER_WEIGHTS: usize = 1024;
 
@@ -698,11 +699,12 @@ impl Signal for HistoryJumpListRequest {
         &self,
         library: Self::Params,
         _session: Option<Session>,
-        _request: &Self,
+        request: &Self,
     ) -> Result<Option<Self::Response>> {
         let library = require_library(library)?;
+        let today = resolve_today(request.today_local_date.as_deref())?;
         let _permit = acquire_read_permit().await?;
-        let res = query_jump_list(&library.main_db).await?;
+        let res = query_jump_list(&library.main_db, today).await?;
         Ok(Some(HistoryJumpListResponse {
             years: res
                 .years
@@ -1083,6 +1085,16 @@ fn cosmos_pipeline(
     }
 }
 
+fn validate_preview_lens(pipeline: &ActiveCosmosPipeline, lens_id: u8) -> Result<()> {
+    if pipeline != &*LOCAL_COSMOS_PIPELINE || lens_id != 0 {
+        return Err(ExpectedRequestError::invalid_input(
+            "The overview uses the local semantic lens",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl ParamsExtractor for CosmosInitRequest {
     type Params = Option<LibraryHandle>;
 
@@ -1111,16 +1123,29 @@ impl Signal for CosmosInitRequest {
             request.projection_version,
             request.taxonomy_version,
         );
+        if request.preview_only {
+            validate_preview_lens(&pipeline, request.lens_id)?;
+        }
         let _permit = acquire_read_permit().await?;
         let res = if request.preview_only {
-            if pipeline != *LOCAL_COSMOS_PIPELINE || request.lens_id != 0 {
-                return Err(anyhow!("The overview uses the local semantic lens"));
-            }
-            query_cosmos_preview(&library.main_db, &scope, today).await?
+            let index = library
+                .cosmos
+                .nearby
+                .try_lock()
+                .ok()
+                .and_then(|entry| entry.clone());
+            query_cosmos_preview_cached(
+                &library.main_db,
+                &scope,
+                today,
+                &library.cosmos.preview,
+                index.as_deref(),
+            )
+            .await?
         } else if pipeline == *LOCAL_COSMOS_PIPELINE {
             let (map, index) =
                 query_local_cosmos_map(&library.main_db, &scope, today, request.lens_id).await?;
-            *library.cosmos.lock().await = Some(Arc::new(index));
+            *library.cosmos.nearby.lock().await = Some(Arc::new(index));
             map
         } else {
             query_cosmos_init(&library.main_db, &scope, today, &pipeline, request.lens_id).await?
@@ -1308,10 +1333,12 @@ impl Signal for CosmosNearbyRequest {
         let weights = cosmos_weights(&request.weights)?;
         let _permit = acquire_read_permit().await?;
         let index = {
-            let mut snapshot = library.cosmos.lock().await;
+            let mut snapshot = library.cosmos.nearby.lock().await;
             // A caller can request neighbors before the first interactive map.
             // Coalesce concurrent cold reads, then rank outside the lock.
-            if let Some(index) = snapshot.as_ref() {
+            if let Some(index) = snapshot.as_ref()
+                && index.is_current(library.main_db.as_ref()).await?
+            {
                 Arc::clone(index)
             } else {
                 let index = Arc::new(
@@ -1575,8 +1602,12 @@ mod tests {
             assert_eq!(lazy_req.scope, *scope);
         }
 
-        let jump = roundtrip(&HistoryJumpListRequest { call_id: Some(1) });
+        let jump = roundtrip(&HistoryJumpListRequest {
+            call_id: Some(1),
+            today_local_date: Some("2026-12-15".to_string()),
+        });
         assert_eq!(jump.call_id, Some(1));
+        assert_eq!(jump.today_local_date.as_deref(), Some("2026-12-15"));
 
         for page in [
             HistoryDeepPageKind::Activity,
@@ -1879,6 +1910,16 @@ mod tests {
     #[test]
     fn boundary_validation_maps_invalid_inputs_to_expected_request_error() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        assert!(validate_preview_lens(&LOCAL_COSMOS_PIPELINE, 0).is_ok());
+        for invalid in [
+            validate_preview_lens(&LOCAL_COSMOS_PIPELINE, 1),
+            validate_preview_lens(&cosmos_pipeline("imported", 1, 1), 0),
+        ] {
+            assert!(matches!(
+                invalid.unwrap_err().downcast_ref::<ExpectedRequestError>(),
+                Some(ExpectedRequestError::InvalidInput { .. })
+            ));
+        }
         let weights = vec![
             CosmosSteerWeight {
                 concept_index: 2,

@@ -150,6 +150,14 @@ class CosmosSidebarController extends ChangeNotifier {
 
   void close() => collapseAll();
 
+  /// Remove an unavailable detail without popping a different route or
+  /// opening a folded drawer.
+  void dismissDetail() {
+    if (_disposed || (!_editing && _selectedItemId == null)) return;
+    _clearDetail();
+    notifyListeners();
+  }
+
   /// The grip folds the whole pane in one step, keeping the current category.
   void collapseAll() {
     if (_disposed || !_isPanelOpen) return;

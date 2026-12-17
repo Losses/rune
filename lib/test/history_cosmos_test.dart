@@ -15,10 +15,13 @@ import '../l10n/app_localizations.dart';
 import '../main.dart' as app_main;
 import '../providers/app_scale.dart';
 import '../providers/history_scope.dart';
+import '../providers/request_capabilities.dart';
 import '../providers/responsive_providers.dart';
 import '../screens/history/cosmos/cosmos_camera.dart';
 import '../screens/history/cosmos/cosmos_controller.dart';
+import '../screens/history/cosmos/cosmos_label_bounds.dart';
 import '../screens/history/cosmos/cosmos_map.dart';
+import '../screens/history/cosmos/cosmos_panel.dart';
 import '../screens/history/cosmos/cosmos_route.dart';
 import '../screens/history/cosmos/cosmos_sky.dart';
 import '../screens/history/history_cosmos.dart';
@@ -43,6 +46,39 @@ const _access = (
   history: true,
   playback: true,
 );
+
+class _Grants extends Fake implements RequestCapabilities {
+  _Grants({this.playback = true, this.playlists = true});
+  final bool playback, playlists;
+  static const _allowed = RequestCapabilityAvailable();
+
+  @override
+  String? get recordId => null;
+  @override
+  RequestCapability get cosmosInitRequest => _allowed;
+  @override
+  RequestCapability get fetchMediaFileByIdsRequest => _allowed;
+  @override
+  RequestCapability get historyArtworkRequest => _allowed;
+  @override
+  RequestCapability get cosmosNearbyRequest => _allowed;
+  @override
+  RequestCapability get fetchAllPlaylistsRequest =>
+      playlists ? _allowed : const RequestCapabilityHidden();
+  @override
+  RequestCapability get fetchPlaylistOccurrencesRequest => _allowed;
+  @override
+  RequestCapability get cosmosMonthlyJourneyRequest => _allowed;
+  @override
+  RequestCapability get historyDeepPageRequest => _allowed;
+  @override
+  RequestCapability get resolveMixQueryRequest => _allowed;
+  @override
+  RequestCapability get playlistRevisionRequest => _allowed;
+  @override
+  RequestCapability get loadResolvedItemsRequest =>
+      playback ? _allowed : const RequestCapabilityHidden();
+}
 
 CosmosInitResponse _signal({
   int count = 220,
@@ -73,6 +109,18 @@ CosmosInitResponse _signal({
   );
 }
 
+CosmosMap _acrossMap() {
+  final signal = _signal(count: 2);
+  final bytes = ByteData.sublistView(signal.packedSoa20b as Uint8List);
+  for (var i = 0; i < 2; i++) {
+    bytes
+      ..setFloat32(20 * i + 4, i == 0 ? -.89 : .89, Endian.little)
+      ..setFloat32(20 * i + 8, 0, Endian.little)
+      ..setFloat32(20 * i + 12, i == 0 ? -.46 : .46, Endian.little);
+  }
+  return CosmosMap.decode(signal);
+}
+
 InternalMediaFile _track(int id) => InternalMediaFile(
   id: id,
   track: 'uuid-$id',
@@ -97,6 +145,7 @@ class _Library extends CosmosLibrary {
   final seeds = <int>[];
   bool fail = false;
   bool failResolve = false;
+  bool failMonths = false;
   Completer<Map<String, int>>? pendingResolve;
   final resolvedKeys = <String>[];
   int sessionCalls = 0;
@@ -172,17 +221,19 @@ class _Library extends CosmosLibrary {
     HistoryPeriodScope scope,
     String today,
     int lens,
-  ) async => [
-    for (var i = 1; i <= 3; i++)
-      CosmosMonthlyStop(
-        yearMonth: '2026-0$i',
-        plays: 60 * i,
-        fileId: i + 1,
-        x: i * .2,
-        y: lens * .1,
-        z: 0,
-      ),
-  ];
+  ) async => failMonths
+      ? throw StateError('months unavailable')
+      : [
+          for (var i = 1; i <= 3; i++)
+            CosmosMonthlyStop(
+              yearMonth: '2026-0$i',
+              plays: 60 * i,
+              fileId: i + 1,
+              x: i * .2,
+              y: lens * .1,
+              z: 0,
+            ),
+        ];
 
   @override
   Future<List<HistorySessionSummary>> sessions(
@@ -335,6 +386,31 @@ void main() {
   });
   setUp(() => $history.reset(historyCosmosRoute));
   tearDown(() => $history.reset('/library'));
+
+  test('label grid matches exact overlap checks and resets between frames', () {
+    final grid = CosmosLabelBounds();
+    final random = math.Random(254);
+    Rect next() => Rect.fromLTWH(
+      random.nextInt(1300) - 40.0,
+      random.nextInt(900) - 40.0,
+      random.nextDouble() * 52 + 8,
+      random.nextDouble() * 20 + 8,
+    );
+    for (final count in [257, 4, 512]) {
+      grid.clear();
+      final occupied = <Rect>[const Rect.fromLTWH(1080, 0, 460, 800)];
+      grid.add(occupied.first);
+      for (var i = 0; i < count; i++) {
+        final marker = next();
+        occupied.add(marker);
+        grid.add(marker);
+        for (var j = 0; j < 8; j++) {
+          final label = next();
+          expect(grid.overlaps(label), occupied.any(label.overlaps));
+        }
+      }
+    }
+  });
 
   test(
     'perspective fit and near-plane clipping match the reference camera',
@@ -608,6 +684,85 @@ void main() {
     },
   );
 
+  testWidgets('a delayed ranking never frames the new star on its own', (
+    tester,
+  ) async {
+    final library = _Library();
+    await _page(tester, library: library);
+    final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+    final before = state.debugPose;
+    final ranking = library.pendingNeighbors[73] = Completer();
+    _sky(tester).onSelect(72);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(_sky(tester).selected, 72);
+    expect(_sky(tester).nearby, isEmpty);
+    expect(state.debugPose.distance, before.distance);
+    expect(state.debugPose.focus, before.focus);
+    ranking.complete([2, 3, 4]);
+    await tester.pumpAndSettle();
+    expect(_sky(tester).nearby, [1, 2, 3]);
+    expect(state.debugPose.focus, isNot(before.focus));
+  });
+
+  testWidgets(
+    'a ranking received while the phone drawer folds clears the final rail',
+    (tester) async {
+      final focus = FocusNode();
+      addTearDown(focus.dispose);
+      final map = _acrossMap();
+      late StateSetter update;
+      var open = true, pending = false;
+      await _page(
+        tester,
+        library: _Library(),
+        size: const Size(390, 760),
+        child: StatefulBuilder(
+          builder: (context, set) {
+            update = set;
+            return CosmosSky(
+              map: map,
+              lens: CosmosLens.semantic,
+              selected: open ? 0 : 1,
+              nearby: open || pending ? const [] : const [0],
+              awaitingNeighbors: pending,
+              stops: const [],
+              stop: 0,
+              drawerOpen: open,
+              hudInset: open ? 0 : 80,
+              railWidth: open ? 0 : 80,
+              label: 'Map',
+              title: 'Track',
+              hoverTitle: (_) async => null,
+              onSelect: (_) {},
+              onSelectStop: (_) {},
+              onMove: (_) {},
+              onActivate: null,
+              focusNode: focus,
+            );
+          },
+        ),
+      );
+      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final before = state.debugPose;
+      update(() {
+        open = false;
+        pending = true;
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(state.debugPose.focus, before.focus);
+      expect(state.debugPose.distance, before.distance);
+      update(() => pending = false);
+      await tester.pumpAndSettle();
+      final pose = state.debugPose;
+      expect(pose.shift, 80);
+      for (final id in [0, 1]) {
+        expect(pose.project(id)!.point.dx, inInclusiveRange(26, 390 - 80 - 26));
+      }
+    },
+  );
+
   testWidgets(
     'a new selection moves the camera in the same frame as the highlight',
     (tester) async {
@@ -696,15 +851,7 @@ void main() {
       (tester) async {
         final focus = FocusNode();
         addTearDown(focus.dispose);
-        final signal = _signal(count: 2);
-        final bytes = ByteData.sublistView(signal.packedSoa20b as Uint8List);
-        for (var i = 0; i < 2; i++) {
-          bytes
-            ..setFloat32(20 * i + 4, i == 0 ? -.89 : .89, Endian.little)
-            ..setFloat32(20 * i + 8, 0, Endian.little)
-            ..setFloat32(20 * i + 12, i == 0 ? -.46 : .46, Endian.little);
-        }
-        final map = CosmosMap.decode(signal);
+        final map = _acrossMap();
         late StateSetter update;
         var open = true;
         await _page(
@@ -1528,6 +1675,267 @@ void main() {
     expect(sidebar.level, 1);
     expect(tester.takeException(), isNull);
   });
+
+  for (final monthly in [false, true]) {
+    testWidgets(
+      'a background star keeps the route and gets a beacon, monthly $monthly',
+      (tester) async {
+        await _page(
+          tester,
+          library: _Library(count: 40),
+          reduce: true,
+          parameter: HistoryCosmosParameter(
+            initialMode: monthly ? 'journeys' : 'routes',
+          ),
+        );
+        final sky = find.byType(CosmosSky);
+        final state = tester.state<CosmosSkyState>(sky);
+        state.zoom(monthly ? .55 : .85);
+        await tester.pumpAndSettle();
+        final before = state.debugPose;
+        final size = tester.getSize(sky);
+        final visible = Rect.fromLTRB(
+          40,
+          170,
+          size.width - _sky(tester).hudInset - 40,
+          size.height - 120,
+        );
+        // For a month the selected file itself is a background star, separate
+        // from the marker at the month's weighted centroid.
+        final index = monthly
+            ? _sky(tester).selected
+            : List.generate(40, (i) => i).firstWhere((i) {
+                final p = before.project(i)?.point;
+                return p != null &&
+                    visible.contains(p) &&
+                    [2, 3].every(
+                      (j) => (p - before.project(j)!.point).distance > 50,
+                    );
+              });
+        final point = before.project(index)!.point;
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.descendant(of: sky, matching: find.byType(RepaintBoundary)),
+        );
+        Future<int?> ringPixels() => tester.runAsync(() async {
+          final image = await boundary.toImage();
+          final bytes = (await image.toByteData())!;
+          final stride = image.width * 4;
+          image.dispose();
+          var count = 0;
+          for (var y = -10; y <= 10; y++) {
+            for (var x = -10; x <= 10; x++) {
+              final offset =
+                  (point.dy.round() + y) * stride +
+                  (point.dx.round() + x) * 4 +
+                  3;
+              if (x * x + y * y >= 36 && bytes.getUint8(offset) > 96) count++;
+            }
+          }
+          return count;
+        });
+        final initial = await ringPixels();
+        await tester.tapAt(tester.getTopLeft(sky) + point);
+        await tester.pumpAndSettle();
+        expect(_sky(tester).selected, index);
+        expect(_sky(tester).pathId, monthly ? 'months' : '25');
+        expect(_sky(tester).stop, 0);
+        expect(_sky(tester).inspecting, isTrue);
+        expect(state.debugPose.distance, before.distance);
+        expect(await ringPixels(), greaterThan(initial! + 15));
+        _sky(tester).onSelectStop(0);
+        await tester.pumpAndSettle();
+        expect(_sky(tester).inspecting, isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'playback grants preserve the camera and playlist revocation drops late pages',
+    (tester) async {
+      final changes = StreamController<RequestCapabilities>();
+      addTearDown(changes.close);
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        child: ChangeNotifierProvider(
+          create: (_) => RequestCapabilitiesProvider(
+            changes: changes.stream,
+            initial: _Grants(),
+          ),
+          child: HistoryCosmosPage(
+            library: library,
+            parameter: const HistoryCosmosParameter(initialMode: 'routes'),
+          ),
+        ),
+      );
+      final sky = find.byType(CosmosSky);
+      final state = tester.state<CosmosSkyState>(sky);
+      final controller = tester
+          .widget<CosmosPanel>(find.byType(CosmosPanel))
+          .controller;
+      await controller.changeLens(CosmosLens.time);
+      controller.selectStop(2);
+      await tester.pumpAndSettle();
+      state.zoom(1.25);
+      await tester.pumpAndSettle();
+      final distance = state.debugPose.distance;
+      final requests = library.seeds.length;
+      changes.add(_Grants(playback: false));
+      await tester.pumpAndSettle();
+      expect(tester.state<CosmosSkyState>(sky), same(state));
+      expect(controller.access.playback, isFalse);
+      expect(_sky(tester).lens, CosmosLens.time);
+      expect(_sky(tester).stop, 2);
+      expect(state.debugPose.distance, distance);
+      expect(library.seeds, hasLength(requests));
+      final page = library.pendingRoute = Completer();
+      final pending = controller.openPath('25', append: true);
+      changes.add(_Grants(playlists: false));
+      await tester.pumpAndSettle();
+      expect(controller.stops, isEmpty);
+      expect(controller.playlists, isNull);
+      expect(controller.sidebar.level, 1);
+      page.complete(PlaylistOccurrencePage([_track(15)], null));
+      await pending;
+      expect(controller.stops, isEmpty);
+      library.pendingRoute = null;
+      changes.add(_Grants());
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops.map((s) => s.fileId), [4, 3, 4]);
+      expect(_sky(tester).lens, CosmosLens.time);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a failed monthly lens refresh retries in place without duplicate stops',
+    (tester) async {
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        parameter: const HistoryCosmosParameter(initialMode: 'journeys'),
+      );
+      _sky(tester).onMove(1);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      library.failMonths = true;
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit3);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops, hasLength(3));
+      library.failMonths = false;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      final sky = _sky(tester);
+      expect(sky.stop, 1);
+      expect(sky.stops.map((s) => s.fileId), [2, 3, 4]);
+      expect(sky.stops.every((s) => s.month!.y == .2), isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a failed playlist continuation still retries only the missing page',
+    (tester) async {
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        parameter: const HistoryCosmosParameter(initialMode: 'routes'),
+      );
+      final pending = library.pendingRoute = Completer();
+      await tester.tap(_button('Load more stops'));
+      await tester.pump();
+      pending.completeError(StateError('temporarily unavailable'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops.map((s) => s.fileId), [4, 3, 4]);
+      library.pendingRoute = null;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops.map((s) => s.fileId), [4, 3, 4, 12]);
+      expect(_button('Load more stops'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a mobile Nearby drawer retries the original key over a covered map',
+    (tester) async {
+      final library = _Library()..failResolve = true;
+      await _page(
+        tester,
+        size: const Size(320, 600),
+        library: library,
+        parameter: const HistoryCosmosParameter(
+          initialMode: 'nearby',
+          focusTrackKey: 'uuid-12',
+        ),
+      );
+      expect(library.metadata, isEmpty);
+      library.failResolve = false;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(library.resolvedKeys, ['uuid-12', 'uuid-12']);
+      expect(_sky(tester).selected, 11);
+      expect(find.text('Retry'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('a deep-linked route does not wait for the player track lookup', (
+    tester,
+  ) async {
+    final library = _Library()..pendingResolve = Completer();
+    await _page(
+      tester,
+      library: library,
+      parameter: const HistoryCosmosParameter(
+        initialMode: 'routes',
+        focusTrackKey: 'uuid-12',
+      ),
+    );
+    expect(find.text('night drive'), findsOneWidget);
+    expect(_sky(tester).pathId, '25');
+    library.pendingResolve!.complete({'uuid-12': 12});
+    await tester.pumpAndSettle();
+    expect(_sky(tester).selected, 3);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'RTL map and drawer arrows follow reading order and leave rows alone',
+    (tester) async {
+      await _page(
+        tester,
+        library: _Library(),
+        rtl: true,
+        parameter: const HistoryCosmosParameter(initialMode: 'routes'),
+      );
+      final sky = _sky(tester);
+      expect(sky.stop, 0);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      final row = Focus.of(tester.element(find.text('night drive')));
+      row.requestFocus();
+      await tester.pumpAndSettle();
+      expect(row.hasPrimaryFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      sky.focusNode.requestFocus();
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 0);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'date focus reconstructs a chronological journey; listening-only mode hides lenses',

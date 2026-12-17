@@ -98,6 +98,9 @@ pub struct HistoryComparableRange {
 pub struct HistoryJumpListRequest {
     #[serde(default)]
     pub call_id: Option<u64>,
+    /// Local day used to compute the same week as the period selector.
+    #[serde(default)]
+    pub today_local_date: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, SignalPiece)]

@@ -975,18 +975,17 @@ void main() {
     },
   );
 
-  testWidgets('a failed refresh preserves the last matching snapshot', (
+  testWidgets('a failed core refresh preserves the last matching snapshot', (
     tester,
   ) async {
     var calls = 0;
     await tester.pumpWidget(
       _home(
-        core: (scope, {required todayLocalDate}) async =>
-            ++calls == 1 ? overviewCore : overviewCore.copyWith(plays: 68),
-        lazy: (scope, {required todayLocalDate}) async {
-          if (calls == 2) throw StateError('Lazy phase failed');
-          return overviewBreakdown;
+        core: (scope, {required todayLocalDate}) async {
+          if (++calls == 2) throw StateError('Core phase failed');
+          return calls == 1 ? overviewCore : overviewCore.copyWith(plays: 68);
         },
+        lazy: (scope, {required todayLocalDate}) async => overviewBreakdown,
       ),
     );
     await tester.pumpAndSettle();
@@ -1003,6 +1002,75 @@ void main() {
     await tester.pumpAndSettle();
     expect(snapshot().core.plays, 68);
     expect(snapshot().refreshError, isNull);
+  });
+
+  testWidgets(
+    'a failed breakdown refresh reveals the new core and retries only details',
+    (tester) async {
+      var cores = 0;
+      var details = 0;
+      final retry = Completer<HistoryOverviewLazyResponse>();
+      final latest = overviewCore.copyWith(plays: 68);
+      await tester.pumpWidget(
+        _home(
+          core: (scope, {required todayLocalDate}) async =>
+              ++cores == 1 ? overviewCore : latest,
+          lazy: (scope, {required todayLocalDate}) async {
+            if (++details == 1) return overviewBreakdown;
+            if (details == 2) throw StateError('Lazy phase failed');
+            return retry.future;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      HistoryOverview snapshot() =>
+          tester.widget<HistoryOverview>(find.byType(HistoryOverview));
+      snapshot().onRefresh!();
+      await tester.pumpAndSettle();
+      expect(snapshot().core, same(latest));
+      expect(snapshot().breakdown, isNull);
+      expect(snapshot().refreshing, isFalse);
+      expect(snapshot().refreshError, isNull);
+      expect(find.text('Retry'), findsOneWidget);
+      await tester.ensureVisible(find.text('Retry'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Retry'));
+      await tester.pump();
+      expect(snapshot().core, same(latest));
+      expect(snapshot().breakdown, isNull);
+      retry.complete(overviewBreakdown.copyWith(totalSessions: 12));
+      await tester.pumpAndSettle();
+      expect(cores, 2);
+      expect(details, 3);
+      expect(snapshot().core, same(latest));
+      expect(snapshot().breakdown?.totalSessions, 12);
+      expect(find.text('Retry'), findsNothing);
+    },
+  );
+
+  testWidgets('a stale credit total cannot produce a negative long tail', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      overviewHarness(
+        HistoryOverview(
+          scope: historyYear,
+          todayLocalDate: '2026-12-08',
+          core: overviewCore.copyWith(
+            spread: overviewCore.spread.copyWith(artistCredits: 100),
+          ),
+          breakdown: overviewBreakdown,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Long tail, 0%'), findsOneWidget);
+    expect(
+      find.bySemanticsLabel(
+        'Top 5 artists share, Share of artist credits, 38%',
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets(

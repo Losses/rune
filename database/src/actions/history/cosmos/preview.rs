@@ -6,17 +6,61 @@ use std::collections::HashMap;
 use anyhow::Result;
 use chrono::NaiveDate;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
 };
+use tokio::sync::Mutex;
 
 use super::{
-    ComparableRange, CosmosInitPayload, LOCAL_COSMOS_PIPELINE, MapTrack, PeriodScope, TrackPlayAgg,
-    active_cosmos_query, aggregate_track_plays_hybrid, drain_dirty_dates_for_range,
-    listening_position, media_files, media_semantic_map_coords as map, pack_tracks, projection,
-    sector_id_to_u8, select_lens_coords, tone,
+    ComparableRange, CosmosInitPayload, CosmosNearbyIndex, LOCAL_COSMOS_PIPELINE, MapTrack,
+    PeriodScope, TrackPlayAgg, active_cosmos_query, aggregate_track_plays_hybrid, cosmos_revision,
+    drain_dirty_dates_for_range, listening_position, media_files, media_semantic_map_coords as map,
+    pack_tracks, projection, sector_id_to_u8, select_lens_coords, tone,
 };
 
 const MAX_POINTS: usize = 1000;
+
+/// Per-open-library fallback for a preview before the first interactive map.
+/// Keep only file IDs (four bytes per track), never period-specific activity.
+#[derive(Default)]
+pub struct CosmosPreviewCache {
+    mapped: Mutex<Option<(u64, Vec<i32>)>>,
+}
+
+impl CosmosPreviewCache {
+    async fn ids(
+        &self,
+        tx: &DatabaseTransaction,
+        snapshot: Option<&CosmosNearbyIndex>,
+    ) -> Result<Vec<i32>> {
+        let revision = cosmos_revision(tx).await?;
+        if let Some(ids) = snapshot.and_then(|index| index.local_ids(revision)) {
+            return Ok(ids);
+        }
+        // Coalesce concurrent first previews. The query uses this transaction's
+        // own connection, and the ranking index has an independent lock.
+        let mut slot = self.mapped.lock().await;
+        if let Some((version, ids)) = slot.as_ref()
+            && *version == revision
+        {
+            return Ok(ids.clone());
+        }
+        let ids = mapped_ids(tx).await?;
+        if slot.as_ref().is_none_or(|(version, _)| *version < revision) {
+            *slot = Some((revision, ids.clone()));
+        }
+        Ok(ids)
+    }
+}
+
+async fn mapped_ids(tx: &DatabaseTransaction) -> Result<Vec<i32>> {
+    Ok(active_cosmos_query(&LOCAL_COSMOS_PIPELINE)
+        .select_only()
+        .column(map::Column::FileId)
+        .into_tuple()
+        .all(tx)
+        .await?)
+}
 
 /// The overview shows at most 20 KB of stars. Counts refer to the full map,
 /// including valid legacy predictions not yet projected. The most played
@@ -25,6 +69,18 @@ pub async fn query_cosmos_preview(
     db: &DatabaseConnection,
     scope: &PeriodScope,
     today: NaiveDate,
+) -> Result<CosmosInitPayload> {
+    query_cosmos_preview_cached(db, scope, today, &CosmosPreviewCache::default(), None).await
+}
+
+/// Reuse an interactive map from the same library when its rows are still
+/// current. A cold preview never needs to build or wait for a ranking index.
+pub async fn query_cosmos_preview_cached(
+    db: &DatabaseConnection,
+    scope: &PeriodScope,
+    today: NaiveDate,
+    cache: &CosmosPreviewCache,
+    snapshot: Option<&CosmosNearbyIndex>,
 ) -> Result<CosmosInitPayload> {
     let range = ComparableRange::resolve(scope, today)?.current;
     drain_dirty_dates_for_range(
@@ -48,25 +104,24 @@ pub async fn query_cosmos_preview(
             .all(&tx)
             .await?;
         for (id, uuid) in files {
-            if let Some(&counts) = stats.get(&uuid) {
+            if let Some(&counts) = stats.get(&uuid)
+                && counts.plays > 0
+            {
                 played.insert(id, (uuid, counts));
             }
         }
     }
-    let mut unplayed: Vec<i32> = active_cosmos_query(&LOCAL_COSMOS_PIPELINE)
-        .select_only()
-        .column(map::Column::FileId)
-        .into_tuple()
-        .all(&tx)
-        .await?;
-    let legacy: Vec<i32> = projection::missing_predictions()
-        .select_only()
-        .column(tone::Column::FileId)
-        .filter(tone::Column::TonesJson.ne("{}"))
-        .filter(media_files::Column::SourceUuid.ne(""))
-        .into_tuple()
-        .all(&tx)
-        .await?;
+    let complete = projection::is_complete(&tx).await?;
+    let mut unplayed = if complete {
+        cache.ids(&tx, snapshot).await?
+    } else {
+        mapped_ids(&tx).await?
+    };
+    let legacy = if complete {
+        Vec::new()
+    } else {
+        projection::projectable_ids(&tx, projection::missing_predictions()).await?
+    };
     let pending = !legacy.is_empty();
     unplayed.extend(legacy);
     unplayed.retain(|id| !played.contains_key(id));

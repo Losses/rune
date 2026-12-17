@@ -85,6 +85,7 @@ class _HistoryActivityPageState
           : NumberFormat.decimalPattern(
               verifiedHistoryDateLocale(context),
             ).format(plays),
+      spokenValue: _byTime ? historySpokenHours(context, ms) : null,
       label: _byTime ? s.historyListened : s.historyPlays,
       size: layout.heroSize,
     );

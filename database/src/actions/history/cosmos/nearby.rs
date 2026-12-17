@@ -1,9 +1,12 @@
 //! Compact, immutable ranking data for a single library's displayed map.
 
 use anyhow::Result;
-use sea_orm::{DatabaseConnection, QuerySelect};
+use sea_orm::{ConnectionTrait, DatabaseConnection, QuerySelect};
 
-use super::{ActiveCosmosPipeline, active_cosmos_query, decode_sae_concepts_blob};
+use super::{
+    ActiveCosmosPipeline, LOCAL_COSMOS_PIPELINE, active_cosmos_query, cosmos_revision,
+    decode_sae_concepts_blob, ensure_local_projections, projection,
+};
 use crate::entities::media_semantic_map_coords::Column;
 
 const TRAIT_COUNT: usize = 8;
@@ -46,11 +49,18 @@ pub struct CosmosNeighbor {
 #[derive(Debug, Default)]
 pub struct CosmosNearbyIndex {
     traits: Vec<NearbyTraits>,
+    revision: Option<u64>,
+    covers_local_map: bool,
 }
 
 impl CosmosNearbyIndex {
     /// Read the traits alone when a caller has not opened the full map first.
     pub async fn load(db: &DatabaseConnection, pipeline: &ActiveCosmosPipeline) -> Result<Self> {
+        if pipeline == &*LOCAL_COSMOS_PIPELINE {
+            ensure_local_projections(db).await?;
+        }
+        let mut index = Self::default();
+        index.capture_revision(db, pipeline).await?;
         let rows: Vec<(i32, Vec<u8>)> = active_cosmos_query(pipeline)
             .select_only()
             .column(Column::FileId)
@@ -58,17 +68,42 @@ impl CosmosNearbyIndex {
             .into_tuple()
             .all(db)
             .await?;
-        let mut index = Self::with_capacity(rows.len());
+        index.reserve(rows.len());
         for (id, blob) in rows {
             index.push(id, &blob);
         }
         Ok(index)
     }
 
-    pub(super) fn with_capacity(count: usize) -> Self {
-        Self {
-            traits: Vec::with_capacity(count),
+    /// Check a snapshot against its original library without rescanning the map.
+    pub async fn is_current(&self, db: &impl ConnectionTrait) -> Result<bool> {
+        Ok(self.revision == Some(cosmos_revision(db).await?))
+    }
+
+    // Preview counts all mapped tracks, including unrankable corrupt traits.
+    // Use the indexed IDs only if all active local rows survived decoding.
+    pub(super) fn local_ids(&self, revision: u64) -> Option<Vec<i32>> {
+        (self.covers_local_map && self.revision == Some(revision))
+            .then(|| self.traits.iter().map(|entry| entry.file_id).collect())
+    }
+
+    // Capture before reading traits. A concurrent edit can make the snapshot
+    // expire early, but can never label old traits with a newer revision.
+    pub(super) async fn capture_revision(
+        &mut self,
+        db: &DatabaseConnection,
+        pipeline: &ActiveCosmosPipeline,
+    ) -> Result<()> {
+        let revision = cosmos_revision(db).await?;
+        self.covers_local_map = pipeline == &*LOCAL_COSMOS_PIPELINE;
+        if !self.covers_local_map || projection::is_complete(db).await? {
+            self.revision = Some(revision);
         }
+        Ok(())
+    }
+
+    pub(super) fn reserve(&mut self, count: usize) {
+        self.traits.reserve(count);
     }
 
     pub(super) fn push(&mut self, file_id: i32, blob: &[u8]) {
@@ -78,6 +113,8 @@ impl CosmosNearbyIndex {
             && let Ok(values) = concepts.as_slice().try_into()
         {
             self.traits.push(NearbyTraits::new(file_id, values));
+        } else {
+            self.covers_local_map = false;
         }
     }
 

@@ -9,7 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use database::{
-    actions::{history::CosmosNearbyIndex, mixes::ensure_builtin_semantic_stations},
+    actions::{
+        history::{CosmosNearbyIndex, CosmosPreviewCache},
+        mixes::ensure_builtin_semantic_stations,
+    },
     connection::{MainDbConnection, RecommendationDbConnection, StorageMode, check_storage_mode},
     credentials::{CredentialRef, CredentialStore},
     error::ExpectedError,
@@ -111,12 +114,16 @@ impl LibraryResources {
 
 // A reopened library gets a new snapshot even when its ID has not changed.
 // The cache owns neither a database connection nor a lease on the library.
-type CosmosSnapshot = Arc<Mutex<Option<Arc<CosmosNearbyIndex>>>>;
+#[derive(Default)]
+pub(crate) struct CosmosSnapshot {
+    pub(crate) nearby: Mutex<Option<Arc<CosmosNearbyIndex>>>,
+    pub(crate) preview: CosmosPreviewCache,
+}
 
 struct Entry {
     resources: Arc<LibraryResources>,
     download_rules: Arc<Mutex<DownloadRuleState>>,
-    cosmos: CosmosSnapshot,
+    cosmos: Arc<CosmosSnapshot>,
     ui_users: usize,
     last_released: Arc<StdMutex<Instant>>,
 }
@@ -144,7 +151,7 @@ pub struct LibraryHandle {
     /// the library counted as in use.
     pooled: Option<Arc<LibraryResources>>,
     pub(crate) download_rules: Arc<Mutex<DownloadRuleState>>,
-    pub(crate) cosmos: CosmosSnapshot,
+    pub(crate) cosmos: Arc<CosmosSnapshot>,
     last_released: Arc<StdMutex<Instant>>,
     library_use: LibraryUse,
     /// Dropped last so `resources` and `pooled` release their strong counts before waking the

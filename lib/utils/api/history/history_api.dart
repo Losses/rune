@@ -28,13 +28,17 @@ Future<TRes> _callHistory<TRes>(
 /// Fetches the available years, date bounds, and total play count for the
 /// playback history jump list.
 Future<HistoryJumpListResponse> fetchHistoryJumpList({
+  String? todayLocalDate,
   Duration timeout = _defaultHistoryTimeout,
 }) => _callHistory(
   'HistoryJumpListRequest',
   HistoryJumpListResponse.rustSignalStream,
   timeout: timeout,
   callIdOf: (message) => message.callId,
-  send: (callId) => HistoryJumpListRequest(callId: callId).sendSignalToRust(),
+  send: (callId) => HistoryJumpListRequest(
+    callId: callId,
+    todayLocalDate: todayLocalDate,
+  ).sendSignalToRust(),
 );
 
 /// Fetches the fast core overview metrics and top charts for [scope].

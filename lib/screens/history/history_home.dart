@@ -37,6 +37,7 @@ class _HistoryHomePageState extends State<HistoryHomePage>
     with
         HistoryScopedLoaderMixin<HistoryHomePage, HistoryOverviewCoreResponse> {
   late String _today;
+  late String _requestedDay;
   int _revision = 0;
 
   @override
@@ -47,11 +48,11 @@ class _HistoryHomePageState extends State<HistoryHomePage>
   Future<HistoryOverviewCoreResponse> loadHistoryData(
     HistoryPeriodScope scope,
   ) {
-    _today = context.read<HistoryScopeProvider>().todayLocalDate;
+    _requestedDay = context.read<HistoryScopeProvider>().todayLocalDate;
     final query =
         context.read<HistoryOverviewQuery<HistoryOverviewCoreResponse>?>() ??
         fetchHistoryOverviewCore;
-    return query(scope, todayLocalDate: _today);
+    return query(scope, todayLocalDate: _requestedDay);
   }
 
   void _refresh() {
@@ -66,6 +67,7 @@ class _HistoryHomePageState extends State<HistoryHomePage>
 
   @override
   void onDataLoaded(HistoryOverviewCoreResponse data) {
+    _today = _requestedDay;
     _revision++;
     if (libraryRequestAvailable(context, (p) => p.historyJumpListRequest)) {
       unawaited(context.read<HistoryScopeProvider>().ensureJumpListLoaded());
@@ -206,6 +208,10 @@ class _HistoryBreakdownState extends State<_HistoryBreakdown>
   late String _pairedDay;
   late int _pairedRevision;
 
+  // Keep the previous pair only until the new breakdown settles. On failure
+  // show the fresh core with an inline retry for just the missing details.
+  bool get _hasPair => data != null && loadError == null;
+
   @override
   void onDataLoaded(HistoryOverviewLazyResponse data) {
     _pairedCore = widget.core;
@@ -217,23 +223,22 @@ class _HistoryBreakdownState extends State<_HistoryBreakdown>
   void didUpdateWidget(_HistoryBreakdown oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.revision != oldWidget.revision) {
-      reloadHistoryData(notify: false, retainData: true);
+      reloadHistoryData(notify: false, retainData: _hasPair);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final paired = data != null;
-    final refreshError = widget.refreshError ?? (paired ? loadError : null);
+    final paired = _hasPair;
     return HistoryOverview(
       scope: activeScope ?? context.read<HistoryScopeProvider>().scope,
       todayLocalDate: paired ? _pairedDay : widget.today,
       core: paired ? _pairedCore : widget.core,
       revision: paired ? _pairedRevision : widget.revision,
-      breakdown: data,
+      breakdown: paired ? data : null,
       onRefresh: widget.onRefresh,
       refreshing: widget.refreshing || (paired && isLoading),
-      refreshError: refreshError,
+      refreshError: widget.refreshError,
       pending: HistoryRawStateBanner(
         isUnavailable: !isRequestAvailable,
         isLoading: isLoading,

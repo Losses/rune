@@ -20,9 +20,20 @@ import 'page_chrome.dart';
 /// Two levels of pivots. Switching peers replaces the selected pane, while
 /// opening a report preserves the overview beneath it for a return trip.
 class HistoryNavigation extends StatelessWidget {
-  const HistoryNavigation({super.key, required this.path});
+  const HistoryNavigation({
+    super.key,
+    required this.path,
+    this.searchButton,
+    this.controlsWidth = 0,
+  });
 
   final String path;
+
+  /// The shell's search action, when it is not already in the window frame.
+  final Widget? searchButton;
+
+  /// Native window buttons occupy physical left space even in RTL.
+  final double controlsWidth;
 
   void _overview() {
     if (path == historyRoute) return;
@@ -107,11 +118,13 @@ class HistoryNavigation extends StatelessWidget {
     final reduced =
         MediaQuery.disableAnimationsOf(context) ||
         MediaQuery.accessibleNavigationOf(context);
-    return Align(
+    // Keep the period and pivots at full width. Only the title shares a
+    // row with search, and both move out of the way of the Cosmos drawer.
+    final header = Align(
       alignment: Alignment.topCenter,
       child: Padding(
         padding: EdgeInsets.fromLTRB(
-          safe.left + edge,
+          safe.left + math.max(edge, controlsWidth + 4),
           safe.top,
           safe.right + edge + right,
           0,
@@ -123,40 +136,45 @@ class HistoryNavigation extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SizedBox(
-                  height: titleHeight,
-                  child: AnimatedSwitcher(
-                    layoutBuilder: (current, previous) => Stack(
-                      alignment: AlignmentDirectional.topStart,
-                      children: [...previous, ?current],
-                    ),
-                    duration: reduced
-                        ? Duration.zero
-                        : const Duration(milliseconds: 300),
-                    switchInCurve: HistoryMetro.ease,
-                    transitionBuilder: (child, value) => FadeTransition(
-                      opacity: value,
-                      child: SlideTransition(
-                        position: Tween(
-                          begin: const Offset(.11, 0),
-                          end: Offset.zero,
-                        ).animate(value),
-                        child: child,
+                Padding(
+                  padding: EdgeInsets.only(
+                    right: searchButton == null ? 0 : math.max(0, 68 - edge),
+                  ),
+                  child: SizedBox(
+                    height: titleHeight,
+                    child: AnimatedSwitcher(
+                      layoutBuilder: (current, previous) => Stack(
+                        alignment: AlignmentDirectional.topStart,
+                        children: [...previous, ?current],
                       ),
-                    ),
-                    child: _Pivot(
-                      key: ValueKey(heading),
-                      text: heading,
-                      title: true,
-                      cropped: full,
-                      hint: path == historyRoute
-                          ? s.library
-                          : s.historyOverview,
-                      activate: path == historyRoute
-                          ? () {
-                              if (!$popTo('/library')) $replace('/library');
-                            }
-                          : _overview,
+                      duration: reduced
+                          ? Duration.zero
+                          : const Duration(milliseconds: 300),
+                      switchInCurve: HistoryMetro.ease,
+                      transitionBuilder: (child, value) => FadeTransition(
+                        opacity: value,
+                        child: SlideTransition(
+                          position: Tween(
+                            begin: const Offset(.11, 0),
+                            end: Offset.zero,
+                          ).animate(value),
+                          child: child,
+                        ),
+                      ),
+                      child: _Pivot(
+                        key: ValueKey(heading),
+                        text: heading,
+                        title: true,
+                        cropped: full,
+                        hint: path == historyRoute
+                            ? s.library
+                            : s.historyOverview,
+                        activate: path == historyRoute
+                            ? () {
+                                if (!$popTo('/library')) $replace('/library');
+                              }
+                            : _overview,
+                      ),
                     ),
                   ),
                 ),
@@ -211,6 +229,19 @@ class HistoryNavigation extends StatelessWidget {
           ),
         ),
       ),
+    );
+    if (searchButton == null) return header;
+    return Stack(
+      children: [
+        header,
+        Positioned(
+          top: safe.top + (titleHeight - 48).clamp(0.0, 12.0),
+          right: safe.right + right + 12,
+          width: 48,
+          height: 48,
+          child: searchButton!,
+        ),
+      ],
     );
   }
 }

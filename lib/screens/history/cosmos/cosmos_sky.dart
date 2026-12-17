@@ -16,6 +16,7 @@ import '../../../utils/l10n.dart';
 import '../widgets/history_metro.dart';
 import '../widgets/history_charts.dart' show historyWorldName;
 import 'cosmos_camera.dart';
+import 'cosmos_label_bounds.dart';
 import 'cosmos_route.dart';
 import 'cosmos_map.dart';
 
@@ -42,6 +43,8 @@ class CosmosSky extends StatefulWidget {
     required this.onActivate,
     required this.focusNode,
     this.autofocus = false,
+    this.awaitingNeighbors = false,
+    this.inspecting = false,
     this.drawerOpen = false,
     this.drill = false,
     this.journey = false,
@@ -67,6 +70,12 @@ class CosmosSky extends StatefulWidget {
   final VoidCallback? onActivate;
   final FocusNode focusNode;
   final bool autofocus;
+
+  /// Postpone automatic framing until the new selection's ranking settles.
+  final bool awaitingNeighbors;
+
+  /// Show a picked background star alongside the active route waypoint.
+  final bool inspecting;
   final bool drawerOpen;
   final bool drill;
   final bool journey;
@@ -128,6 +137,13 @@ class CosmosSkyState extends State<CosmosSky>
   double _moved = 0, _trackpadScale = 1;
 
   CosmosViewport get _view => CosmosViewport(_size, shift: _shift);
+  bool get _railReturning =>
+      !widget.drawerOpen && widget.railWidth > 0 && _shift < widget.hudInset;
+
+  // A phone's rail can reappear before a neighbor lookup finishes. Frame
+  // against its final position while the painted optical center glides.
+  CosmosViewport get _framingView =>
+      _railReturning ? CosmosViewport(_size, shift: widget.hudInset) : _view;
 
   /// Read the live pose without exposing the mutable camera to input tests.
   @visibleForTesting
@@ -250,6 +266,7 @@ class CosmosSkyState extends State<CosmosSky>
     if (pathChanged || _reduced) _cursor.reset(widget.stop);
     final selection =
         widget.selected != oldWidget.selected ||
+        widget.inspecting != oldWidget.inspecting ||
         widget.stop != oldWidget.stop ||
         pathChanged ||
         !identical(widget.stops, oldWidget.stops);
@@ -286,6 +303,7 @@ class CosmosSkyState extends State<CosmosSky>
     if (selection ||
         lens ||
         reentered ||
+        (oldWidget.awaitingNeighbors && !widget.awaitingNeighbors) ||
         !listEquals(oldWidget.nearby, widget.nearby)) {
       _clearHover();
       if (lens || pathChanged || !identical(widget.stops, oldWidget.stops)) {
@@ -296,17 +314,20 @@ class CosmosSkyState extends State<CosmosSky>
           widget.stop == oldWidget.stop &&
           oldWidget.stops.firstOrNull?.month != null &&
           widget.stops.firstOrNull?.month != null;
-      _fit(preserve: !reentered && (lens || updatedMonth));
+      // Picking a background star keeps the route and any deliberate pan or
+      // zoom. Refitting the route could move the picked star out of view.
+      if (!widget.inspecting || _route == null || reentered) {
+        _fit(preserve: !reentered && (lens || updatedMonth));
+      }
       _wake(currentFrame: true);
     }
-    // A phone can fold its full-screen list in the same frame as it chooses
-    // a stop. Reserve the returning strip before the 420 ms slide finishes.
-    // If everything still fits, folding changes only the optical center.
-    if (!widget.drawerOpen &&
-        widget.railWidth > 0 &&
-        _shift < widget.hudInset &&
-        (oldWidget.drawerOpen || selection)) {
-      final folded = CosmosViewport(_size, shift: widget.hudInset);
+    // Closing without choosing a new star only changes the optical center
+    // if the existing selection still fits. Never fit a pending seed alone.
+    if (oldWidget.drawerOpen &&
+        _railReturning &&
+        !selection &&
+        !widget.awaitingNeighbors) {
+      final folded = _framingView;
       final points = _highlights();
       final route = widget.stops.isNotEmpty;
       if (_camera.clipsHorizontally(folded, points, route: route)) {
@@ -404,8 +425,11 @@ class CosmosSkyState extends State<CosmosSky>
   }
 
   void _fit({bool preserve = false, bool reset = false}) {
+    // Never zoom into a temporary one-star selection, then zoom back out
+    // when the nearest neighbor arrives. An explicit reset still takes effect.
+    if (widget.awaitingNeighbors && !reset) return;
     _camera.fit(
-      _view,
+      _framingView,
       _highlights(),
       route: widget.stops.isNotEmpty,
       preserveOffsets: preserve,
@@ -554,7 +578,8 @@ class CosmosSkyState extends State<CosmosSky>
       if (hardware.isShiftPressed) {
         _drag(arrow * 16);
       } else {
-        widget.onMove((arrow.dx + arrow.dy).toInt());
+        final rtl = Directionality.of(context) == TextDirection.rtl;
+        widget.onMove(((rtl ? -arrow.dx : arrow.dx) + arrow.dy).toInt());
       }
     } else if (key == LogicalKeyboardKey.home ||
         key == LogicalKeyboardKey.end) {
@@ -620,7 +645,8 @@ class CosmosSkyState extends State<CosmosSky>
     if (target.stop && target.index >= widget.stops.length) return;
     if (!target.stop && target.index >= widget.map.length) return;
     (target.stop ? widget.onSelectStop : widget.onSelect)(target.index);
-    if (target.index == (target.stop ? widget.stop : widget.selected)) {
+    if ((target.stop || widget.stops.isEmpty) &&
+        target.index == (target.stop ? widget.stop : widget.selected)) {
       _fit();
       _wake();
     }

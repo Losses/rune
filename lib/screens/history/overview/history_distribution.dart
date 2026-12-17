@@ -19,8 +19,7 @@ class _Distribution extends StatelessWidget {
     final s = S.of(context);
     final foot = HistoryStageLayoutScope.of(context).chartHeight;
     final artists = core.topArtists;
-    final total = core.spread.artistCredits;
-    if (artists.isEmpty || total <= 0) {
+    if (artists.isEmpty || core.spread.artistCredits <= 0) {
       return HistoryRawStateBanner(
         isEmpty: true,
         emptyMessage: s.historyNoArtistData,
@@ -28,6 +27,9 @@ class _Distribution extends StatelessWidget {
     }
     final five = artists.take(5).fold<int>(0, (n, t) => n + t.plays);
     final twenty = artists.take(20).fold<int>(0, (n, t) => n + t.plays);
+    // If rankings and totals straddle an update, the observed credits are
+    // still a lower bound for the chart and its spoken percentages.
+    final total = math.max(core.spread.artistCredits, twenty);
     final values = [
       artists.first.plays,
       five - artists.first.plays,

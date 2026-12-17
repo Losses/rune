@@ -802,7 +802,7 @@ void main() {
       _action((a) => a.label == 'Hours'),
       LogicalKeyboardKey.space,
     );
-    expect(find.bySemanticsLabel(RegExp('^Listening time, ')), findsOneWidget);
+    expect(find.bySemanticsLabel('Listening time, 45 minutes'), findsOneWidget);
     expect(
       tester.widget<HistoryColumns>(find.byType(HistoryColumns)).items[3].value,
       closeTo(2720000 / 3600000, .001),
@@ -883,6 +883,12 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('First event 0'), findsOneWidget);
+      expect(
+        find.bySemanticsLabel(
+          RegExp(r'^Plays, 10\s+Listening time, 27 minutes$'),
+        ),
+        findsOneWidget,
+      );
       final month = _action((a) => a.label.startsWith('Apr 2026'));
       final original = tester.element(month);
       revision++;

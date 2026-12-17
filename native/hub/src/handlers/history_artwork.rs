@@ -24,7 +24,10 @@ use crate::{
     utils::{GlobalParams, ParamsExtractor, process_cover_art_map, require_library},
 };
 
+use super::history::MAX_ENTITY_KEY_LEN;
+
 const MAX_BATCH: usize = 128;
+const MAX_COVER_KEY_LEN: usize = 128;
 
 #[derive(Default)]
 struct Lookup {
@@ -88,11 +91,16 @@ impl Lookup {
 async fn lookup(db: &DatabaseConnection, request: &HistoryArtworkRequest) -> Result<Lookup> {
     use media_cover_art::Column as Art;
     use media_files::Column as File;
+    if request.entities.len() + request.cover_art_uuids.len() > MAX_BATCH {
+        return Err(ExpectedRequestError::invalid_input("Invalid History artwork batch").into());
+    }
+    // A long snapshot name is a miss for that slot. Keep it out of SQL
+    // without dropping the other visible covers or shifting their indices.
     let keys = |kind: Kind| {
         request
             .entities
             .iter()
-            .filter(|entity| entity.kind == kind)
+            .filter(|entity| entity.kind == kind && entity.key.len() <= MAX_ENTITY_KEY_LEN)
             .map(|entity| entity.key.as_str())
             .collect::<HashSet<_>>()
     };
@@ -166,11 +174,17 @@ async fn lookup(db: &DatabaseConnection, request: &HistoryArtworkRequest) -> Res
             .map(|(id, key)| (key, id))
             .collect();
     }
-    if !request.cover_art_uuids.is_empty() {
+    let covers: HashSet<_> = request
+        .cover_art_uuids
+        .iter()
+        .filter(|key| key.len() <= MAX_COVER_KEY_LEN)
+        .map(String::as_str)
+        .collect();
+    if !covers.is_empty() {
         result.covers = media_cover_art::Entity::find()
             .select_only()
             .columns([Art::SourceUuid, Art::Id])
-            .filter(Art::SourceUuid.is_in(request.cover_art_uuids.iter().map(String::as_str)))
+            .filter(Art::SourceUuid.is_in(covers))
             .filter(Art::LocalAvailable.eq(true))
             .into_tuple::<(String, i32)>()
             .all(db)
@@ -200,17 +214,6 @@ impl Signal for HistoryArtworkRequest {
         request: &Self,
     ) -> Result<Option<Self::Response>> {
         let library = require_library(library)?;
-        if request.entities.len() + request.cover_art_uuids.len() > MAX_BATCH
-            || request
-                .entities
-                .iter()
-                .any(|entity| entity.key.len() > 1024)
-            || request.cover_art_uuids.iter().any(|key| key.len() > 128)
-        {
-            return Err(
-                ExpectedRequestError::invalid_input("Invalid History artwork batch").into(),
-            );
-        }
         let found = lookup(&library.main_db, request).await?;
         let paths =
             bake_cover_art_by_cover_art_ids(&library.fsio, &library.main_db, found.cover_ids())
@@ -276,6 +279,22 @@ mod tests {
         let ids = lookup(&db, &request).await?;
         assert!(ids.cover_ids().is_empty());
         assert_eq!(ids.tracks["b"], (11, None));
+
+        request.bake_covers = true;
+        request.entities[1].key = "艺".repeat(MAX_ENTITY_KEY_LEN / 3 + 1);
+        request
+            .cover_art_uuids
+            .push("c".repeat(MAX_COVER_KEY_LEN + 1));
+        let partial = lookup(&db, &request)
+            .await?
+            .response(&request, HashMap::from([(2, "/art".to_owned())]));
+        assert_eq!(partial.cover_paths["art"], "/art");
+        assert_eq!(partial.items.len(), request.entities.len());
+        assert!(partial.items[1].file_id.is_none());
+        assert_eq!(partial.items[4].path.as_deref(), Some("/art"));
+
+        request.cover_art_uuids = vec!["art".to_owned(); MAX_BATCH];
+        assert!(lookup(&db, &request).await.is_err());
         Ok(())
     }
 }

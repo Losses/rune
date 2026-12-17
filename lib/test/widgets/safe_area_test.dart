@@ -300,7 +300,7 @@ void main() {
 
   group('pageChromeFor', () {
     // What the navigation bar, the controller and the disk take in each
-    // layout, as the page frame and the lists reserved before.
+    // layout, including the sibling links' 48px touch targets.
     final cases = <(String, Size, DeviceType, double, double, EdgeInsets)>[
       (
         'dock',
@@ -346,7 +346,7 @@ void main() {
         'fish',
         const Size(800, 280),
         DeviceType.fish,
-        carNavigationBarHeight,
+        navigationBackParentHeight - 44 + 48,
         0,
         const EdgeInsets.only(right: 280 / 3),
       ),
@@ -354,14 +354,14 @@ void main() {
         'car',
         const Size(800, 320),
         DeviceType.car,
-        carNavigationBarHeight,
+        92 - 44 + 48,
         0,
         const EdgeInsets.only(right: 320 / 3),
       ),
     ];
 
     for (final (name, size, type, header, controller, disk) in cases) {
-      testWidgets('takes what it took before in $name', (tester) async {
+      testWidgets('reserves the visible controls in $name', (tester) async {
         final (sizes, responsive) = await _pump(
           tester,
           size: size,
@@ -373,6 +373,20 @@ void main() {
         expect(chrome.header, header);
         expect(chrome.controller, controller);
         expect(chrome.disk, disk);
+        if (type == DeviceType.fish || type == DeviceType.car) {
+          final android = pageChromeFor(
+            responsive,
+            sizes.screenSize,
+            isAndroid: true,
+          );
+          expect(android.header, header + 44);
+          final large = pageChromeFor(
+            responsive,
+            sizes.screenSize,
+            textScaler: TextScaler.linear(2),
+          );
+          expect(large.header, greaterThan(header));
+        }
       });
     }
   });
@@ -555,7 +569,7 @@ void main() {
         );
 
         const remaining = EdgeInsets.fromLTRB(0, 0, 48 + 360 / 3, 200);
-        expect(_framePadding(tester).top, carNavigationBarHeight + 24);
+        expect(_framePadding(tester).top, 92 - 44 + 48 + 24);
         expect(_framePadding(tester).bottom, 0);
         expect(_inside.padding, remaining);
         expect(_inside.viewPadding, remaining);

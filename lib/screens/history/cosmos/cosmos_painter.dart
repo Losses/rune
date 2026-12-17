@@ -135,7 +135,7 @@ class _SkyPainter extends CustomPainter {
   final TextDirection direction;
   final TextScaler scaler;
   final List<({String short, String full})> months;
-  final _boxes = <Rect>[];
+  final _boxes = CosmosLabelBounds();
   final _stroke = Paint()..style = PaintingStyle.stroke;
   final _fill = Paint();
   late Size _size;
@@ -195,8 +195,10 @@ class _SkyPainter extends CustomPainter {
     }
     _stars(canvas, route);
     _reserveHud(size);
-    if (route == null && seed != null) {
+    if (seed != null && (route == null || sky.inspecting)) {
       _beacon(canvas, seed, active: true, route: false);
+    }
+    if (route == null && seed != null) {
       _label(
         canvas,
         'title',
@@ -649,7 +651,7 @@ class _SkyPainter extends CustomPainter {
       final box = Rect.fromLTWH(pos.dx - 5, pos.dy - 3, w + 10, h + 6);
       if (!margin.contains(box.topLeft) ||
           !margin.contains(box.bottomRight) ||
-          _boxes.any(box.overlaps)) {
+          _boxes.overlaps(box)) {
         continue;
       }
       _boxes.add(box);

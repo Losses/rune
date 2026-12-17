@@ -8027,7 +8027,7 @@ fn playlist_revision_and_load_requests_decode_the_layout_before_the_relayed_requ
         call_id: Some(23),
     };
     let load_wire = rinf::serialize(&master_load)?;
-    let load: LoadResolvedItemsRequest = rinf::deserialize(&load_wire)?;
+    let mut load: LoadResolvedItemsRequest = rinf::deserialize(&load_wire)?;
     assert_eq!(load.call_id, Some(23));
     assert_eq!(load.start_index, Some(2));
     assert_eq!(load.mode, PlaylistOperateMode::PlayNext);
@@ -8045,6 +8045,13 @@ fn playlist_revision_and_load_requests_decode_the_layout_before_the_relayed_requ
     // The current encoding of the plain requests is the layout the master minor had: encoding
     // the decoded requests again produces the master payload byte for byte.
     assert_eq!(rinf::serialize(&revision)?, revision_wire);
+    assert_eq!(rinf::serialize(&load)?, load_wire);
+    // A local History hint can be present when player routing chooses a
+    // peer. The renderer must receive exactly the original positional load.
+    load.origin = Some(crate::messages::PlaybackOriginSignal {
+        context: "cosmos".to_owned(),
+        entity_uuid: Some(Uuid::new_v4().to_string()),
+    });
     assert_eq!(rinf::serialize(&load)?, load_wire);
     Ok(())
 }

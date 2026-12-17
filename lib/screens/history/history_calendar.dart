@@ -424,6 +424,7 @@ class _HistoryCalendarPageState
               ),
               HistoryFigure(
                 value: historyHours(context, day.listenedMs),
+                spokenValue: historySpokenHours(context, day.listenedMs),
                 label: s.historyListened,
                 size: 42,
               ),

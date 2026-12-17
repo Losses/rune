@@ -671,7 +671,9 @@ async fn load_first_listens(
     let Some(period) = &range.current else {
         return Ok(FirstListens::default());
     };
-    if current.is_empty() {
+    // Artist discovery is compared for both periods. Even if the current
+    // period is silent, the previous one can still contain returning artists.
+    if meta.is_empty() {
         return Ok(FirstListens::default());
     }
     let keys: Vec<_> = current.keys().cloned().collect();
@@ -1604,8 +1606,11 @@ fn rank_map(mut rows: Vec<(String, i64, i64)>) -> HashMap<String, usize> {
         .collect()
 }
 
-/// Q1: Available years/months jump list for navigation.
-pub async fn query_jump_list(db: &DatabaseConnection) -> Result<JumpListResponse> {
+/// Q1: Available years/months and the week through the listener's local date.
+pub async fn query_jump_list(
+    db: &DatabaseConnection,
+    today: NaiveDate,
+) -> Result<JumpListResponse> {
     drain_dirty_dates_for_range(db, None, None).await?;
 
     let rows: Vec<(String, i32, i32, i32, i64)> = history_daily_rollups::Entity::find()
@@ -1623,7 +1628,6 @@ pub async fn query_jump_list(db: &DatabaseConnection) -> Result<JumpListResponse
     let earliest_date = rows.first().map(|r| r.0.clone());
     let latest_date = rows.last().map(|r| r.0.clone());
 
-    let today = chrono::Local::now().date_naive();
     let week_start =
         format_ymd(today - Duration::days(i64::from(today.weekday().num_days_from_monday())));
     let week_end = format_ymd(today);
@@ -1916,20 +1920,49 @@ pub async fn query_overview_lazy(
         .max_by_key(|ctx| source_totals[ctx.index()].0)
         .unwrap_or(PlaySourceContext::Unknown);
 
-    let (sound_world_shares, sound_world_timeline) =
-        sound_world_history(db, resolved.current.as_ref()).await?;
     let (_, days) = calendar_cells(
         daily
             .iter()
             .map(|r| (r.local_date.clone(), r.plays, r.listened_ms)),
     );
-    let total_sessions = count_sessions(db, resolved.current.as_ref()).await?;
-    let previous = previous_overview(db, resolved.previous.as_ref()).await?;
+    // Use at most two connections. Keep both periods' projection work in
+    // sequence, overlapping only the independent, read-only queries.
+    let range = resolved.current.as_ref();
+    let periods = async {
+        let worlds = if daily.is_empty() {
+            Default::default()
+        } else {
+            sound_world_history(db, range).await?
+        };
+        let previous = previous_overview(db, resolved.previous.as_ref()).await?;
+        Ok::<_, anyhow::Error>((worlds, previous))
+    };
+    let activity = async {
+        if daily.is_empty() {
+            return Ok((0, SkipDistribution::empty(), None, None));
+        }
+        let sessions = count_sessions(db, range).await?;
+        let skips = if total_skipped == 0 {
+            SkipDistribution::empty()
+        } else {
+            query_skip_distribution(db, range).await?
+        };
+        let busiest = credits::busiest_artist(db, scope, &days).await?;
+        let peak = if total_plays > 0 {
+            credits::leading_artist(db, range, Some(peak_hour)).await?
+        } else {
+            None
+        };
+        Ok((sessions, skips, busiest, peak))
+    };
+    let ((worlds, previous), activity) = tokio::try_join!(periods, activity)?;
+    let (sound_world_shares, sound_world_timeline) = worlds;
+    let (total_sessions, skips, busiest_artist, peak_artist) = activity;
     let SkipDistribution {
         mut skipped_ms,
         skip_route,
         skip_band,
-    } = query_skip_distribution(db, resolved.current.as_ref()).await?;
+    } = skips;
     let median_skip_ms = compute_median_i64(&mut skipped_ms);
 
     let completion_rate = if total_plays > 0 {
@@ -1944,12 +1977,8 @@ pub async fn query_overview_lazy(
     };
 
     Ok(OverviewLazyResponse {
-        busiest_artist: credits::busiest_artist(db, scope, &days).await?,
-        peak_artist: if total_plays > 0 {
-            credits::leading_artist(db, resolved.current.as_ref(), Some(peak_hour)).await?
-        } else {
-            None
-        },
+        busiest_artist,
+        peak_artist,
         active_days: daily.len(),
         longest_streak,
         hourly_plays,
@@ -3018,6 +3047,16 @@ struct SkipDistribution {
     skip_band: Vec<u32>,
 }
 
+impl SkipDistribution {
+    fn empty() -> Self {
+        Self {
+            skipped_ms: Vec::new(),
+            skip_route: vec![0; 36],
+            skip_band: vec![0; 40],
+        }
+    }
+}
+
 /// Read each skip once and retain only the times needed for the median and IQR.
 /// The recorded duration survives edits and removal of a track from the library.
 async fn query_skip_distribution(
@@ -3035,26 +3074,22 @@ async fn query_skip_distribution(
             .filter(playback_history_events::Column::LocalDate.lte(&r.end_date));
     }
     let mut rows = q.into_tuple::<(i64, i64)>().stream(db).await?;
-    let mut skipped_ms = Vec::new();
-    let mut skip_route = vec![0_u32; 36];
-    let mut skip_band = vec![0_u32; 40];
+    let mut distribution = SkipDistribution::empty();
     while let Some((ms, duration_ms)) = rows.try_next().await? {
-        skipped_ms.push(ms);
+        distribution.skipped_ms.push(ms);
         let bucket = (ms.max(0) / 5_000).min(35) as usize;
-        skip_route[bucket] = skip_route[bucket].saturating_add(1);
+        let route = &mut distribution.skip_route[bucket];
+        *route = route.saturating_add(1);
         if duration_ms > 0 {
             // Integer division gives floor at each 2.5% boundary. A skip at
             // or past the end of the recording belongs in the final interval.
             let progress = i128::from(ms.max(0)) * 40 / i128::from(duration_ms);
             let bucket = progress.min(39) as usize;
-            skip_band[bucket] = skip_band[bucket].saturating_add(1);
+            let band = &mut distribution.skip_band[bucket];
+            *band = band.saturating_add(1);
         }
     }
-    Ok(SkipDistribution {
-        skipped_ms,
-        skip_route,
-        skip_band,
-    })
+    Ok(distribution)
 }
 
 fn source_stats(source_totals: &[(i64, i64); 7]) -> Vec<SourceWordStat> {

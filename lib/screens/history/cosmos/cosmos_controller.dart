@@ -27,10 +27,11 @@ class CosmosController extends ChangeNotifier {
     required this.scope,
     required this.today,
     required this.map,
-    required this.access,
+    required CosmosAccess access,
     required this.sidebar,
     this.date,
-  }) : selected = map.brightest {
+  }) : _access = access,
+       selected = map.brightest {
     sidebar.addListener(_panelChanged);
   }
 
@@ -39,13 +40,20 @@ class CosmosController extends ChangeNotifier {
   final String today;
   final CosmosSidebarController sidebar;
   final String? date;
-  final CosmosAccess access;
+  CosmosAccess _access;
+
+  /// Permissions for the current library and active playback device.
+  CosmosAccess get access => _access;
   CosmosMap map;
   CosmosLens lens = CosmosLens.semantic;
   CosmosLens? pendingLens;
   CosmosLens? _failedLens;
   String? _failedFocusKey;
   int selected;
+
+  /// A monthly centroid and its representative track can have the same ID
+  /// but different coordinates. Track which of the two the user picked.
+  bool inspecting = false;
   List<int> nearby = [];
   final weights = <CosmosTrait, int>{};
   // Cache file IDs, not row indices, across lens changes. A trit for each of
@@ -63,6 +71,15 @@ class CosmosController extends ChangeNotifier {
   bool missing = false;
   bool loadingPanel = false;
   bool loadingTracks = false;
+
+  /// A new seed can be highlighted immediately, before its camera pair exists.
+  bool get awaitingNeighbors =>
+      loadingTracks &&
+      stops.isEmpty &&
+      nearby.isEmpty &&
+      access.steering &&
+      map.world(selected) != null;
+
   Object? trackError;
   Object? panelError;
   Object? lensError;
@@ -73,6 +90,8 @@ class CosmosController extends ChangeNotifier {
       _failedFocusKey != null || trackError != null || lensError != null;
 
   int _selection = 0;
+  int _metadataGeneration = 0;
+  bool _resolving = false;
   int _route = 0;
   int _projection = 0;
   bool _disposed = false;
@@ -94,6 +113,62 @@ class CosmosController extends ChangeNotifier {
   bool _openingPath = false;
   int _categoryRevision = 0;
   CosmosSidebarMode _mode = CosmosSidebarMode.nearby;
+
+  /// Refresh only affected data. Switching playback devices, for example,
+  /// must not reset the lens, drawer, selection or camera.
+  void updateAccess(CosmosAccess next) {
+    if (_disposed || access == next) return;
+    final old = access;
+    final hadSessions = _canListSessions;
+    final wasSession = bySession || pathId == 'date';
+    _access = next;
+    if (!next.metadata && old.metadata) {
+      _metadataGeneration++;
+      _metadata.clear();
+      if (pathId == 'date') _pathLabels.clear();
+    }
+    if (!next.steering) {
+      weights.clear();
+      _matches.clear();
+      if (sidebar.editingTraits) sidebar.dismissDetail();
+    }
+    if (!next.playlists) {
+      playlists = null;
+      _playlistId = null;
+    }
+    if (!_canListSessions) {
+      sessions = null;
+      _sessionId = null;
+      _bySession = false;
+    } else if (_mode == CosmosSidebarMode.journeys &&
+        wasSession &&
+        pathId != 'date' &&
+        hadSessions) {
+      // Sessions may have been the only available pivot before this update.
+      _bySession = true;
+    }
+    final lostPath = switch (_mode) {
+      CosmosSidebarMode.nearby => false,
+      CosmosSidebarMode.routes => old.playlists && !next.playlists,
+      CosmosSidebarMode.journeys =>
+        wasSession
+            ? hadSessions && !_canListSessions
+            : old.months && !next.months,
+    };
+    if (lostPath) {
+      _clearPath();
+      sidebar.dismissDetail();
+    }
+    if (!sidebar.showingHome && sidebar.level == 1) _ensurePath();
+    final rerank = old.steering != next.steering && stops.isEmpty;
+    if (!_resolving &&
+        _failedFocusKey == null &&
+        (lostPath || rerank || old.metadata != next.metadata)) {
+      unawaited(refreshTracks(keepNeighbors: !rerank));
+    } else {
+      notifyListeners();
+    }
+  }
 
   /// Metadata is fetched only for the active selection and its neighbors.
   InternalMediaFile? get track => _metadata[map.id(selected)];
@@ -118,22 +193,28 @@ class CosmosController extends ChangeNotifier {
     }
     final generation = ++_selection;
     _failedFocusKey = null;
+    trackError = null;
     missing = false;
     if (fileId == null && key != null && key.isNotEmpty && access.resolve) {
+      _resolving = true;
       loadingTracks = true;
       notifyListeners();
       try {
-        fileId = (await library.resolve([key]))[key];
-      } catch (_) {
+        final resolved = await library.resolve([key]);
+        if (access.resolve) fileId = resolved[key];
+      } catch (error) {
         if (_disposed || generation != _selection) return;
         if (explicit) {
           // Keep the original key for retry. Loading the brightest track's
           // controls here could offer playback of a different recording.
           _failedFocusKey = key;
+          trackError = error;
           loadingTracks = false;
           _panelChanged();
           return;
         }
+      } finally {
+        if (generation == _selection) _resolving = false;
       }
     }
     if (_disposed || generation != _selection) return;
@@ -197,9 +278,10 @@ class CosmosController extends ChangeNotifier {
         notifyListeners();
       } else {
         stops = stops.where((row) => map.indexOf(row.fileId) != null).toList();
+        if (nextSelection == null || stops.isEmpty) inspecting = false;
         if (stops.isNotEmpty) {
           stop = stop.clamp(0, stops.length - 1);
-          selected = map.indexOf(stops[stop].fileId)!;
+          if (!inspecting) selected = map.indexOf(stops[stop].fileId)!;
         }
         await refreshTracks();
       }
@@ -226,6 +308,7 @@ class CosmosController extends ChangeNotifier {
       sidebar.collapseAll();
     }
     selected = index;
+    inspecting = stops.isNotEmpty;
     _failedFocusKey = null;
     missing = false;
     unawaited(refreshTracks());
@@ -276,9 +359,10 @@ class CosmosController extends ChangeNotifier {
   Future<String?> hoverTitle(int fileId) async {
     final known = title(fileId);
     if (known != null || !access.metadata || _disposed) return known;
+    final generation = _metadataGeneration;
     try {
       final rows = await library.tracks([fileId]);
-      if (_disposed) return null;
+      if (_disposed || generation != _metadataGeneration) return null;
       for (final row in rows) {
         _remember(row);
       }
@@ -300,6 +384,7 @@ class CosmosController extends ChangeNotifier {
   /// projection change, never while rotating, zooming or laying out the map.
   Future<void> refreshTracks({bool keepNeighbors = false}) async {
     final generation = ++_selection;
+    _resolving = false;
     trackError = null;
     loadingTracks = true;
     if (!keepNeighbors) nearby = [];
@@ -414,6 +499,7 @@ class CosmosController extends ChangeNotifier {
 
   void _clearPath() {
     _route++;
+    inspecting = false;
     stop = 0;
     pathId = null;
     _openingPath = false;
@@ -460,6 +546,10 @@ class CosmosController extends ChangeNotifier {
     bool preserveStep = false,
     bool preview = false,
   }) async {
+    if (append &&
+        (_mode != CosmosSidebarMode.routes || id != pathId || !hasMore)) {
+      return;
+    }
     final generation = ++_route;
     final previousStep = stop;
     if (!append) {
@@ -468,6 +558,7 @@ class CosmosController extends ChangeNotifier {
       stops = preserveStep
           ? stops.where((row) => map.indexOf(row.fileId) != null).toList()
           : [];
+      if (stops.isEmpty) inspecting = false;
       _pathLabels.clear();
       _more = null;
       stop = stops.isEmpty ? 0 : previousStep.clamp(0, stops.length - 1);
@@ -536,11 +627,13 @@ class CosmosController extends ChangeNotifier {
             .toSet()
             .toList();
         if (access.metadata) {
+          final metadataGeneration = _metadataGeneration;
           for (var i = 0; i < unlabeled.length; i += 128) {
             final rows = await library.tracks(
               unlabeled.skip(i).take(128).toList(),
             );
             if (_disposed || generation != _route) return;
+            if (metadataGeneration != _metadataGeneration) break;
             for (final file in rows) {
               _pathLabels[file.id] = (title: file.title, artist: file.artist);
             }
@@ -571,6 +664,7 @@ class CosmosController extends ChangeNotifier {
     final match = map.indexOf(stops[index].fileId);
     if (match == null) return;
     stop = index;
+    inspecting = false;
     selected = match;
     _failedFocusKey = null;
     missing = false;

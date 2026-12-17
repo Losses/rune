@@ -1,7 +1,9 @@
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
 import '../bindings/bindings.dart';
@@ -42,6 +44,8 @@ import '../widgets/ax_reveal/widgets/reveal_effect_context.dart';
 import '../widgets/navigation_bar/flip_animation_manager.dart';
 import '../widgets/navigation_bar/navigation_back_button.dart';
 import '../widgets/navigation_bar/navigation_bar.dart';
+import '../widgets/navigation_bar/page_chrome.dart';
+import '../widgets/navigation_bar/slibing_link.dart';
 import '../widgets/no_shortcuts.dart';
 import '../widgets/playback_controller/constants/controller_items.dart';
 import '../widgets/playback_controller/cover_wall_button.dart';
@@ -52,6 +56,19 @@ import '../widgets/router/utils/transition_calculatior.dart';
 import '../widgets/section/section_container.dart';
 
 class _NoContext extends Fake implements BuildContext {}
+
+class _WindowControls extends Fake
+    with ChangeNotifier
+    implements LinuxCustomWindowControlsProvider {
+  @override
+  bool enabled = false;
+
+  @override
+  Future<void> setEnabled(bool value) async {
+    enabled = value;
+    notifyListeners();
+  }
+}
 
 class _FakeFullScreenProvider extends Fake
     with ChangeNotifier
@@ -104,8 +121,9 @@ void main() {
   });
 
   testWidgets(
-    'the header and page share exactly one operable period button across layouts',
+    'History keeps search and period actions operable across shell layouts',
     (tester) async {
+      final searchInFrame = defaultTargetPlatform == TargetPlatform.windows;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       $history.reset(historyRoute);
@@ -133,8 +151,8 @@ void main() {
             ChangeNotifierProvider<FullScreenProvider>(
               create: (_) => _FakeFullScreenProvider(),
             ),
-            ChangeNotifierProvider(
-              create: (_) => LinuxCustomWindowControlsProvider(),
+            ChangeNotifierProvider<LinuxCustomWindowControlsProvider>(
+              create: (_) => _WindowControls(),
             ),
           ],
           child: FluentApp(
@@ -143,6 +161,7 @@ void main() {
             localizationsDelegates: AppLocalizations.localizationsDelegates,
             supportedLocales: AppLocalizations.supportedLocales,
             locale: const Locale('en'),
+            routes: {'/search': (_) => const SizedBox.shrink()},
             builder: (_, child) =>
                 RevealEffectContext(child: FlipAnimationManager(child: child!)),
             home: RuneStack(
@@ -160,7 +179,7 @@ void main() {
                           left: -12,
                           child: NavigationBackButton(),
                         )
-                      : const NavigationBar(path: historyRoute),
+                      : const NavigationBar(path: null),
                 ),
                 const HistoryStageScrollView(children: [SizedBox(height: 200)]),
               ],
@@ -170,6 +189,8 @@ void main() {
       );
       for (final size in const [
         Size(1280, 720),
+        Size(800, 280),
+        Size(800, 320),
         Size(481, 800),
         Size(480, 800),
         Size(390, 844),
@@ -183,6 +204,39 @@ void main() {
       ]) {
         tester.view.physicalSize = size;
         await tester.pumpAndSettle();
+        if (size.width == 800) {
+          final bar = tester.element(find.byType(NavigationBar));
+          final bottom = pageChromeFor(
+            bar.read<ResponsiveProvider>(),
+            size,
+          ).header;
+          final link = find.byType(SlibingLink).first;
+          expect(tester.getSize(link).height, greaterThanOrEqualTo(48));
+          expect(
+            tester.getBottomLeft(link).dy,
+            lessThanOrEqualTo(bottom),
+            reason: '$size',
+          );
+        }
+        if (searchInFrame) {
+          expect(find.byIcon(Symbols.search), findsNothing);
+        } else if (size.height >= 640 && size.width >= 341) {
+          final search = find.byIcon(Symbols.search);
+          expect(search.hitTestable(), findsOneWidget, reason: '$size');
+          final node = tester.getSemantics(search);
+          expect(node.label, 'Search');
+          expect(node.rect.shortestSide, greaterThanOrEqualTo(48));
+          if (defaultTargetPlatform == TargetPlatform.macOS) {
+            expect(
+              tester.getTopLeft(find.text('history')).dx,
+              greaterThanOrEqualTo(24),
+            );
+          }
+          expect(
+            tester.getRect(search).overlaps(tester.getRect(find.text('2026'))),
+            isFalse,
+          );
+        }
         if (size.width == 1280) {
           for (final name in ['Overview', 'Cosmos', 'Timeline']) {
             final link = tester.getSemantics(find.text(name.toLowerCase()));
@@ -215,8 +269,39 @@ void main() {
         expect(find.byType(HistoryPicker), findsNothing);
         expect(tester.takeException(), isNull, reason: '$size');
       }
+      if (searchInFrame) return;
+      tester.view.physicalSize = const Size(1280, 720);
+      $router.update(historyCosmosRoute, null);
+      await tester.pumpAndSettle();
+      final bar = tester.element(find.byType(NavigationBar));
+      final scope = bar.read<HistoryScopeProvider>();
+      final owner = Object();
+      scope.reportCosmosPane(owner, right: 320);
+      await tester.pumpAndSettle();
+      final search = find.byIcon(Symbols.search);
+      expect(tester.getTopRight(search).dx, lessThan(960));
+      scope.reportCosmosPane(owner, right: 320, overlay: true);
+      await tester.pump();
+      expect(search, findsNothing);
+      scope.reportCosmosPane(owner);
+      await tester.pumpAndSettle();
+      if (defaultTargetPlatform == TargetPlatform.linux) {
+        final controls = bar.read<LinuxCustomWindowControlsProvider>();
+        await controls.setEnabled(true);
+        await tester.pumpAndSettle();
+        expect(search, findsNothing);
+        await controls.setEnabled(false);
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(search);
+      await tester.pumpAndSettle();
+      expect($router.path, '/search');
     },
-    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    variant: const TargetPlatformVariant({
+      TargetPlatform.macOS,
+      TargetPlatform.linux,
+      TargetPlatform.windows,
+    }),
   );
 
   group('Finding #1: Stacked /history/entity Tier 1 ParentLink', () {

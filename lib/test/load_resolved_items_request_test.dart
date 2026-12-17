@@ -49,6 +49,21 @@ void main() {
     );
   });
 
+  test('explicit sources survive local routing and stay out of casts', () {
+    const album = QueryList([('lib::album', '17')]);
+    const replace = PlaylistOperateMode.replace;
+    const source = HistoryPlaySourceContext.cosmos;
+    expect(playbackSourceFor(album, replace, source: source), source);
+    for (final attach in [true, false]) {
+      final cast = CastTarget(fingerprint: 'renderer', attach: attach);
+      expect(playbackSourceFor(album, replace, castTo: cast), isNull);
+      expect(
+        playbackSourceFor(album, replace, castTo: cast, source: source),
+        isNull,
+      );
+    }
+  });
+
   test('a local source survives IPC without altering the inner load', () {
     final plain = build(PlaybackMode.shuffle);
     final local = LoadWithOriginRequest(

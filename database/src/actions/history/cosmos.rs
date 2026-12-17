@@ -2,9 +2,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, Utc};
 use sea_orm::sea_query::{Expr, Func, OnConflict};
 use sea_orm::{
@@ -28,16 +27,16 @@ use crate::actions::history::types::{
 };
 use crate::actions::semantic_tone::current_semantic_tone_condition;
 use crate::entities::{
-    audio_artists, history_monthly_track_rollups, media_analysis_semantic_tone as tone,
-    media_files, media_semantic_map_coords, music_metadata, playback_history_events,
-    portable_albums, portable_artists, track_album_sources,
+    audio_artists, history_monthly_track_rollups, history_rollup_meta,
+    media_analysis_semantic_tone as tone, media_files, media_semantic_map_coords, music_metadata,
+    playback_history_events, portable_albums, portable_artists, track_album_sources,
 };
 
 mod nearby;
 mod preview;
 mod projection;
 pub use nearby::{CosmosNearbyIndex, CosmosNeighbor};
-pub use preview::query_cosmos_preview;
+pub use preview::{CosmosPreviewCache, query_cosmos_preview, query_cosmos_preview_cached};
 pub use projection::LOCAL_COSMOS_PIPELINE;
 use projection::ensure_local_projections;
 pub(super) use projection::ensure_played_projections;
@@ -84,17 +83,23 @@ pub fn sector_id_to_u8(sector_id: &str) -> u8 {
     }
 }
 
-/// Process-local monotonic counter incremented on every `upsert_cosmos_coords` call
-/// so in-place coordinate/concept/sector updates always invalidate cached indexes even
-/// when they occur within the same timestamp tick.
-static COSMOS_COORDS_EPOCH: AtomicU64 = AtomicU64::new(0);
+// Migration 49 tracks both coordinate writes and changes to the validity
+// joins. A single primary-key lookup is enough on the hot path for a tap.
+async fn cosmos_revision(db: &impl ConnectionTrait) -> Result<u64> {
+    let row = history_rollup_meta::Entity::find_by_id("cosmos_revision")
+        .one(db)
+        .await?
+        .context("Missing Cosmos revision")?;
+    Ok(row.value.parse()?)
+}
 
 /// Upsert a track's Cosmos coordinates and SAE blobs into `media_semantic_map_coords`.
 pub async fn upsert_cosmos_coords(
     db: &impl ConnectionTrait,
     input: UpsertCosmosCoordsInput,
 ) -> Result<()> {
-    write_coordinates(db, vec![input], None).await
+    write_coordinates(db, vec![input], None).await?;
+    Ok(())
 }
 
 // A new prediction may update a previously generated local point. It must
@@ -103,11 +108,11 @@ async fn write_coordinates(
     db: &impl ConnectionTrait,
     inputs: Vec<UpsertCosmosCoordsInput>,
     only_replace: Option<&str>,
-) -> Result<()> {
+) -> Result<u64> {
     use media_semantic_map_coords::Column as C;
 
     if inputs.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let mut conflict = OnConflict::column(C::FileId);
     conflict.update_columns([
@@ -134,10 +139,7 @@ async fn write_coordinates(
         .on_conflict(conflict)
         .exec_without_returning(db)
         .await?;
-    if affected > 0 {
-        COSMOS_COORDS_EPOCH.fetch_add(1, AtomicOrdering::Release);
-    }
-    Ok(())
+    Ok(affected)
 }
 
 fn coordinate_model(
@@ -270,6 +272,9 @@ async fn map_tracks(
     if pipeline == &*LOCAL_COSMOS_PIPELINE {
         ensure_local_projections(db).await?;
     }
+    if let Some(index) = nearby.as_deref_mut() {
+        index.capture_revision(db, pipeline).await?;
+    }
     use media_semantic_map_coords::Column as C;
     // Collect the compact neighbor index in exactly the same scan as the
     // stars. Journey-only requests and non-local maps skip the trait BLOBs.
@@ -289,7 +294,7 @@ async fn map_tracks(
     .all(db)
     .await?;
     if let Some(index) = nearby.as_deref_mut() {
-        *index = CosmosNearbyIndex::with_capacity(rows.len());
+        index.reserve(rows.len());
     }
     let mut tracks = Vec::with_capacity(rows.len().max(track_plays.len()));
     for (file_id, track_uuid, sector, blob, traits) in rows {
@@ -308,6 +313,7 @@ async fn map_tracks(
         });
     }
     if pipeline == &*LOCAL_COSMOS_PIPELINE && !track_plays.is_empty() {
+        track_plays.retain(|_, stats| stats.plays > 0);
         let keys: Vec<&str> = track_plays.keys().map(String::as_str).collect();
         for chunk in keys.chunks(400) {
             let matches: Vec<(i32, String)> = media_files::Entity::find()
@@ -641,9 +647,15 @@ pub async fn query_cosmos_journeys(
     }
     let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
     let mut add = |label: String, key: &str, count: i64| {
+        if count <= 0 {
+            return;
+        }
         let Some(&(id, xyz)) = tracks.get(key) else {
             return;
         };
+        if id <= 0 {
+            return;
+        }
         let bucket = buckets.entry(label).or_default();
         for (axis, value) in bucket.sum.iter_mut().zip(xyz) {
             *axis += f64::from(value) * count as f64;
@@ -747,7 +759,7 @@ pub struct CosmosMemoryIndex {
 }
 
 impl CosmosMemoryIndex {
-    /// Lightweight fingerprint `(row_count, max_file_id, max_updated_at, coords_epoch)` for
+    /// Lightweight fingerprint `(row_count, max_file_id, max_updated_at, revision)` for
     /// cache validation. Uses `idx_msmc_pipeline` without decoding BLOBs and invalidates on
     /// inserts, deletes, in-place coordinate/concept/sector upserts, and DB reopens.
     pub async fn pipeline_fingerprint(
@@ -759,7 +771,7 @@ impl CosmosMemoryIndex {
         if pipeline == &*LOCAL_COSMOS_PIPELINE {
             ensure_local_projections(db).await?;
         }
-        let epoch = COSMOS_COORDS_EPOCH.load(AtomicOrdering::Acquire);
+        let epoch = cosmos_revision(db).await?;
         let row: Option<(i64, Option<i32>, Option<String>)> = active_cosmos_query(pipeline)
             .select_only()
             .expr_as(Func::count(Expr::col((Map, C::FileId))), "cnt")

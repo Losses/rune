@@ -42,6 +42,74 @@ Future<void> _wheel(WidgetTester tester, Offset delta) async {
 }
 
 void main() {
+  for (final reduced in [false, true]) {
+    testWidgets(
+      'a group jump outlives a lazy extent estimate (reduced: $reduced)',
+      (tester) async {
+        late SmoothScrollController controller;
+        await tester.pumpWidget(
+          MediaQuery(
+            data: MediaQueryData(disableAnimations: reduced),
+            child: Directionality(
+              textDirection: TextDirection.ltr,
+              child: SmoothHorizontalScroll(
+                builder: (_, scroll) {
+                  controller = scroll as SmoothScrollController;
+                  return ListView.builder(
+                    controller: scroll,
+                    scrollDirection: Axis.horizontal,
+                    itemCount: 10,
+                    itemBuilder: (_, index) => SizedBox(
+                      key: ValueKey(index),
+                      width: index < 6 ? 200 : 16000,
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        // Only the narrow groups are laid out initially. The first animation
+        // step already exceeds the resulting estimate of the whole strip.
+        const target = 6 * 200.0 + 16000;
+        expect(controller.position.maxScrollExtent, lessThan(target * .1));
+        controller.scrollTo(target);
+        await tester.pumpAndSettle();
+        expect(controller.offset, closeTo(target, .01));
+        expect(
+          tester.getTopLeft(find.byKey(const ValueKey(7))).dx,
+          closeTo(0, .01),
+        );
+      },
+    );
+  }
+
+  testWidgets('changing reduced motion updates an attached wheel and spring', (
+    tester,
+  ) async {
+    final dispatcher = tester.binding.platformDispatcher;
+    addTearDown(dispatcher.clearAccessibilityFeaturesTestValue);
+    final controller = await _show(tester);
+    expect(controller.position.physics, isA<BouncingScrollPhysics>());
+    await _wheel(tester, const Offset(0, 400));
+    dispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(
+      disableAnimations: true,
+    );
+    await tester.pumpAndSettle();
+    expect(controller.position.physics, isA<ClampingScrollPhysics>());
+    final before = controller.offset;
+    await _wheel(tester, const Offset(0, 300));
+    expect(controller.offset, closeTo(before + 300, .01));
+    dispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures();
+    await tester.pumpAndSettle();
+    expect(controller.position.physics, isA<BouncingScrollPhysics>());
+    await _wheel(tester, const Offset(0, 300));
+    expect(controller.offset, lessThan(before + 600));
+    await tester.pumpAndSettle();
+    expect(controller.offset, closeTo(before + 600, .01));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
   testWidgets('each horizontal wheel delta is consumed only once', (
     tester,
   ) async {
