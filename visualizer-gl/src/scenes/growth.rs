@@ -1,6 +1,8 @@
 //! Growth scene pipeline:
-//! - T0: 1 pass only (`growth_view_lite.frag` at 0.50x, skipping depth + DoF)
-//! - T1: 1 pass only (`growth_view_lite.frag` at 0.67x, skipping depth + DoF)
+//! - T0: 2 passes (`growth_geom_lite.frag` -> `Rgba8` cell G-Buffer at 0.50x ->
+//!   `growth_shade_lite.frag` at 0.50x, skipping depth + DoF)
+//! - T1: 2 passes (`growth_geom_lite.frag` -> `Rgba8` cell G-Buffer at 0.67x ->
+//!   `growth_shade_lite.frag` at 0.67x, skipping depth + DoF)
 //! - T2/T3: 2 passes (`growth_view.frag` MRT at 0.67x -> `growth_dof.frag` at
 //!   1.0x, eliminating the separate `growth_depth.frag` pass)
 //! - Followed by tier-aware bloom + composite (or SDR bypass on T0/T1).
@@ -14,7 +16,7 @@ use crate::scenes::{bind_scene_uniforms, pass_size};
 
 pub(crate) fn view_shader_for_tier(tier: DeviceTier) -> &'static str {
     match tier {
-        DeviceTier::T0 | DeviceTier::T1 => "growth_view_lite.frag",
+        DeviceTier::T0 | DeviceTier::T1 => "growth_shade_lite.frag",
         DeviceTier::T2 | DeviceTier::T3 => "growth_view.frag",
     }
 }
@@ -45,13 +47,41 @@ pub(crate) fn render(
     let (lit_w, lit_h) = pass_size(width, height, view_scale_for_tier(prep.profile.tier));
 
     if !use_dof {
-        // T0/T1: 1 pass only (`growth_view_lite.frag` finishes with `rvFinishScene`).
+        // T0/T1: 2-pass RGBA8 G-Buffer split (`growth_geom_lite.frag` ->
+        // `growth_shade_lite.frag`, which finishes with `rvFinishScene`).
+        let prog_geom = ctx.get_or_compile_program("growth_geom_lite.frag")?;
+        let (geom_fbo, geom_tex) = ctx.ensure_target_with_format(
+            "growth:geom",
+            lit_w,
+            lit_h,
+            TextureFormat::Rgba8,
+            TextureSampling::nearest_clamp(),
+        )?;
         let (lit_fbo, lit_tex) = ctx.ensure_target("growth:lit", lit_w, lit_h)?;
         let handles = ctx.gl_handles();
         {
             let ops = ctx.ops();
             let packed = ctx.packed_frame();
 
+            // Pass 1: growth_geom_lite.frag -> growth:geom (RGBA8 nearest cell G-Buffer)
+            ops.bind_framebuffer(Some(geom_fbo));
+            ops.invalidate_current_fbo(1);
+            ops.viewport(lit_w, lit_h);
+            ops.use_program(prog_geom);
+            bind_scene_uniforms(
+                ops,
+                prog_geom,
+                &prep.snapshot,
+                packed,
+                lit_w,
+                lit_h,
+                prep.profile,
+                prep.state_height,
+            );
+            ops.bind_sampler_2d(prog_geom, "uState", 0, handles.state_tex);
+            ops.draw_fullscreen_triangle(handles.vao);
+
+            // Pass 2: growth_shade_lite.frag -> growth:lit (shadow + plate shading + haze/rod/dust)
             ops.bind_framebuffer(Some(lit_fbo));
             ops.invalidate_current_fbo(1);
             ops.viewport(lit_w, lit_h);
@@ -69,7 +99,11 @@ pub(crate) fn render(
             ops.bind_sampler_2d(prog_view, "uState", 0, handles.state_tex);
             ops.bind_sampler_2d(prog_view, "uSurface", 1, surface_tex);
             ops.bind_sampler_2d(prog_view, "uSurfaceTone", 2, surface_tone_tex);
+            ops.bind_sampler_2d(prog_view, "uGeom", 3, geom_tex);
             ops.draw_fullscreen_triangle(handles.vao);
+
+            // Invalidate transient G-Buffer after Pass 2 finishes reading it.
+            ops.invalidate_fbo(geom_fbo, 1);
         }
 
         return ctx.finish_hdr_post(
@@ -171,11 +205,11 @@ mod tests {
     fn growth_t0_uses_half_scale_lite_and_higher_tiers_keep_067() {
         assert_eq!(
             view_shader_for_tier(DeviceTier::T0),
-            "growth_view_lite.frag"
+            "growth_shade_lite.frag"
         );
         assert_eq!(
             view_shader_for_tier(DeviceTier::T1),
-            "growth_view_lite.frag"
+            "growth_shade_lite.frag"
         );
         assert_eq!(view_shader_for_tier(DeviceTier::T2), "growth_view.frag");
         assert_eq!(view_shader_for_tier(DeviceTier::T3), "growth_view.frag");

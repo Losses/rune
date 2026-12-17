@@ -478,6 +478,7 @@ struct GlResources {
     vao_bound: Cell<bool>,
     assets: HashMap<String, Texture>,
     meadow: Option<scenes::meadow::MeadowScene>,
+    bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
 impl GlResources {
@@ -979,6 +980,22 @@ impl<'a> ScenePassContext<'a> {
         self.renderer.swap_ping_pong(key);
     }
 
+    pub(crate) fn bellamy_backdrop_key(&self) -> Option<(u32, u32, [u32; 4])> {
+        self.renderer
+            .gl_res
+            .as_ref()
+            .expect("gl_res")
+            .bellamy_backdrop_key
+    }
+
+    pub(crate) fn set_bellamy_backdrop_key(&mut self, key: Option<(u32, u32, [u32; 4])>) {
+        self.renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .bellamy_backdrop_key = key;
+    }
+
     pub(crate) fn get_or_load_asset_texture(
         &mut self,
         rel_path: &str,
@@ -1317,6 +1334,9 @@ impl GlVisualizerRenderer {
                     if res.active_program.get() == Some(prog_id) {
                         res.active_program.set(None);
                     }
+                    if key == "bellamy_backdrop.frag" {
+                        res.bellamy_backdrop_key = None;
+                    }
                     unsafe { gl.delete_program(old_prog) };
                     reloaded += 1;
                     info!("Hot-reloaded GL shader '{key}'");
@@ -1580,6 +1600,7 @@ impl GlVisualizerRenderer {
             vao_bound: Cell::new(false),
             assets: HashMap::new(),
             meadow: None,
+            bellamy_backdrop_key: None,
         });
         Ok(())
     }
@@ -2512,6 +2533,7 @@ mod tests {
             "armillary.frag",
             "armillary_lite.frag",
             "bellamy.frag",
+            "bellamy_backdrop.frag",
             "crt_wall_geom.frag",
             "crt_wall_geom_t0.frag",
             "crt_wall_scope.frag",
@@ -2524,6 +2546,8 @@ mod tests {
             "emoji_tunnel_lite.frag",
             "growth_view.frag",
             "growth_view_lite.frag",
+            "growth_geom_lite.frag",
+            "growth_shade_lite.frag",
             "growth_depth.frag",
             "growth_dof.frag",
             "neon_street_ground.frag",

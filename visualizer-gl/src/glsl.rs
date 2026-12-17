@@ -90,6 +90,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
             "../../lib/shaders/visualizer/armillary_body.glsl"
         )),
         "bellamy.frag" => Some(include_str!("../../lib/shaders/visualizer/bellamy.frag")),
+        "bellamy_backdrop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/bellamy_backdrop.frag"
+        )),
         "bellamy_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/bellamy_body.glsl"
         )),
@@ -155,6 +158,12 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         )),
         "growth_view_lite.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/growth_view_lite.frag"
+        )),
+        "growth_geom_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_geom_lite.frag"
+        )),
+        "growth_shade_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth_shade_lite.frag"
         )),
         "growth_depth.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/growth_depth.frag"
@@ -833,6 +842,7 @@ mod tests {
         "armillary.frag",
         "armillary_lite.frag",
         "bellamy.frag",
+        "bellamy_backdrop.frag",
         "crt_wall_geom.frag",
         "crt_wall_geom_t0.frag",
         "crt_wall_scope.frag",
@@ -845,6 +855,8 @@ mod tests {
         "emoji_tunnel_lite.frag",
         "growth_view.frag",
         "growth_view_lite.frag",
+        "growth_geom_lite.frag",
+        "growth_shade_lite.frag",
         "growth_depth.frag",
         "growth_dof.frag",
         "neon_street_ground.frag",
