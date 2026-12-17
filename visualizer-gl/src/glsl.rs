@@ -533,6 +533,15 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street/ground.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/ground.frag"
         )),
+        "neon_street/ground_nomrt.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_nomrt.frag"
+        )),
+        "neon_street/ground_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_t1.frag"
+        )),
+        "neon_street/ground_t1_nomrt.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/ground_t1_nomrt.frag"
+        )),
         "neon_street/ground_t0.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/ground_t0.frag"
         )),

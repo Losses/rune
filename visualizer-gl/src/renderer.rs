@@ -3259,7 +3259,13 @@ mod tests {
                     "neon_street/cutout_prop.frag",
                 ),
                 ("neon_street/ground.vert", "neon_street/ground_t0.frag"),
+                ("neon_street/ground.vert", "neon_street/ground_t1.frag"),
+                (
+                    "neon_street/ground.vert",
+                    "neon_street/ground_t1_nomrt.frag",
+                ),
                 ("neon_street/ground.vert", "neon_street/ground.frag"),
+                ("neon_street/ground.vert", "neon_street/ground_nomrt.frag"),
                 ("neon_street/strings.vert", "neon_street/strings.frag"),
                 ("neon_street/wires.vert", "neon_street/wires.frag"),
                 (

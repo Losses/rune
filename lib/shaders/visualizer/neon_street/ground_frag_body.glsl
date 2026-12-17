@@ -1,8 +1,25 @@
 #include "../prelude.glsl"
 
 layout(location = 0) out vec4 fragColor;
-#ifndef RV_T0
+#ifndef NS_GROUND_NO_MRT
 layout(location = 1) out vec4 fragDepth;
+#endif
+
+#if defined(RV_T0)
+#define NS_PUDDLE_OCTAVES 2
+#define NS_PUDDLE_REM 0.5304
+#define NS_SHEEN_ROWS 6
+#define NS_SHEEN_STRINGS 3
+#elif defined(RV_T1)
+#define NS_PUDDLE_OCTAVES 3
+#define NS_PUDDLE_REM 0.6188
+#define NS_SHEEN_ROWS 8
+#define NS_SHEEN_STRINGS 4
+#else
+#define NS_PUDDLE_OCTAVES 4
+#define NS_PUDDLE_REM 0.6630
+#define NS_SHEEN_ROWS 12
+#define NS_SHEEN_STRINGS 7
 #endif
 
 in vec3 vRayDir;
@@ -21,9 +38,9 @@ uniform sampler2D uState;
 float nsPuddleSmoothstep(vec2 p, float lo, float hi) {
   float sum = 0.0;
   float amp = 0.5;
-  float rem = 0.6630;
+  float rem = NS_PUDDLE_REM;
   vec2 q = p;
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < NS_PUDDLE_OCTAVES; i++) {
     sum += amp * rv_noise(q);
     rem -= amp * 0.7072;
     if (sum + rem <= lo) return 0.0;
@@ -191,15 +208,33 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stM0
   float z1 = p.z + r.z / max(r.y, 0.04) * 14.0 + UNIT;
   float zMin = min(z0, z1);
   float zMax = max(z0, z1);
+  float cutAcross = 3.035 * across;
+#if defined(RV_T0) || defined(RV_T1)
+  float first = floor(zMin / UNIT);
+  float last = floor(zMax / UNIT);
+  if (r.z >= cutAcross) {
+    first = max(first, floor(p.z / UNIT));
+    last = min(last, first + float(NS_SHEEN_ROWS - 1));
+  } else if (r.z <= -cutAcross) {
+    last = min(last, floor(p.z / UNIT));
+    first = max(first, last - float(NS_SHEEN_ROWS - 1));
+  } else {
+    last = min(last, first + float(NS_SHEEN_ROWS - 1));
+  }
+  float zMinFade = max(zMin, first * UNIT);
+  float zMaxFade = min(zMax, (last + 1.0) * UNIT);
+#else
   float first = floor(zMin / UNIT);
   float last = min(floor(zMax / UNIT), first + 11.0);
 
-  float cutAcross = 3.035 * across;
   if (r.z >= cutAcross) {
     first = max(first, floor(p.z / UNIT));
   } else if (r.z <= -cutAcross) {
     last = min(last, floor(p.z / UNIT));
   }
+  float zMinFade = zMin;
+  float zMaxFade = zMax;
+#endif
 
   bool wallL = (b.invRx != 0.0) && (max((-HALF - p.x) * b.invRx, (-5.7 - p.x) * b.invRx) > 0.05);
   bool wallR = (b.invRx != 0.0) && (max((HALF - p.x) * b.invRx, (5.7 - p.x) * b.invRx) > 0.05);
@@ -207,12 +242,12 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stM0
   bool signR = (b.invRz != 0.0) && !((p.x <= 2.13) && (r.x <= -cutAcross));
 
   if (wallL || wallR || signL || signR) {
-    for (int nni = 0; nni < 12; nni++) {
+    for (int nni = 0; nni < NS_SHEEN_ROWS; nni++) {
       float nn = first + float(nni);
       if (nn > last) break;
       if (nsCrossing(nn)) continue;
       float mid = nn * UNIT + 0.5 * UNIT;
-      float fade = sat((mid - zMin) / UNIT + 0.5) * sat((zMax - mid) / UNIT + 0.5);
+      float fade = sat((mid - zMinFade) / UNIT + 0.5) * sat((zMaxFade - mid) / UNIT + 0.5);
       vec3 row = vec3(0.0);
       for (int k = 0; k < 2; k++) {
         bool doWall = (k == 0) ? wallL : wallR;
@@ -244,11 +279,18 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stM0
 
   if (b.invRz != 0.0) {
     float m0 = floor((zMin - 2.1) / (2.0 * UNIT));
+#if defined(RV_T0) || defined(RV_T1)
+    if (r.z > 0.0) {
+      m0 = max(m0, floor((p.z + 0.05 * r.z - 2.1) / (2.0 * UNIT)) + 1.0);
+    }
+    float mLast = m0 + float(NS_SHEEN_STRINGS - 1);
+#else
     float mLast = m0 + 6.0;
     if (r.z > 0.0) {
       m0 = max(m0, floor((p.z + 0.05 * r.z - 2.1) / (2.0 * UNIT)) + 1.0);
     }
-    for (int mi = 0; mi < 7; mi++) {
+#endif
+    for (int mi = 0; mi < NS_SHEEN_STRINGS; mi++) {
       float m = m0 + float(mi);
       if (m > mLast) break;
       float sz = nsStringZ(m);
@@ -302,10 +344,14 @@ void nsGround(vec3 p, float aa, vec4 stHero, out vec3 albedoOut, out vec3 infoOu
     if (puddle < 1.0 && bw >= 0.001) {
       tilt = (vec2(nsH21(vec2(bw, 1.3)), nsH21(vec2(bw, 7.1))) - 0.5) * 0.06 * (1.0 - smoothstep(0.01, 0.05, aa));
     }
+#ifdef RV_T0
+    tilt *= (1.0 - puddle);
+#else
     if (puddle > 0.0) {
       vec2 ripple = vec2(rv_noise(p.xz * 6.0 + uTimeInfo.z * 0.7), rv_noise(p.zx * 6.0 - uTimeInfo.z * 0.6)) * 0.008;
       tilt = (puddle < 1.0) ? mix(tilt, ripple, puddle) : ripple;
     }
+#endif
   }
   albedoOut = albedo;
   infoOut = vec3(tilt, wet);
@@ -342,7 +388,7 @@ void main() {
 
   float keepUniforms = (uSize.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
   fragColor = rvEncodeHdr(col + keepUniforms);
-#ifndef RV_T0
+#ifndef NS_GROUND_NO_MRT
   fragDepth = vec4(nsEncodeLogDepth(tmax * len), 0.0, 0.0, 1.0);
 #endif
 }

@@ -839,7 +839,7 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> NeonStreetShaderSet {
                 "neon_street/cutout_prop.vert",
                 "neon_street/cutout_prop.frag",
             ),
-            ground: ("neon_street/ground.vert", "neon_street/ground.frag"),
+            ground: ("neon_street/ground.vert", "neon_street/ground_t1.frag"),
             strings: ("neon_street/strings.vert", "neon_street/strings.frag"),
             wires: Some(("neon_street/wires.vert", "neon_street/wires.frag")),
         },
@@ -883,6 +883,18 @@ pub(crate) fn can_bypass_compose(u_frame: &[f32]) -> bool {
 /// GPUs skip allocating, clearing, and writing back the `R8` depth attachment.
 pub(crate) fn needs_mrt_depth(tier: DeviceTier, u_frame: &[f32]) -> bool {
     tier != DeviceTier::T0 && u_frame.get(PARAM_INK_P).copied().unwrap_or(0.0) > 0.0
+}
+
+/// Select the ground fragment shader matching both the active quality tier
+/// (T0/T1/T2-T3 LOD) and whether MRT log-depth output is required.
+pub(crate) fn ground_frag_for_tier(tier: DeviceTier, use_mrt_depth: bool) -> &'static str {
+    match (tier, use_mrt_depth) {
+        (DeviceTier::T0, _) => "neon_street/ground_t0.frag",
+        (DeviceTier::T1, true) => "neon_street/ground_t1.frag",
+        (DeviceTier::T1, false) => "neon_street/ground_t1_nomrt.frag",
+        (DeviceTier::T2 | DeviceTier::T3, true) => "neon_street/ground.frag",
+        (DeviceTier::T2 | DeviceTier::T3, false) => "neon_street/ground_nomrt.frag",
+    }
 }
 
 // ---- Exact GLSL procedural helpers (using GLSL fract = x - floor(x)) ----
@@ -2537,11 +2549,7 @@ pub(crate) fn render(
         ctx.get_or_compile_program_pair(shader_set.glyph_prop.0, shader_set.glyph_prop.1)?;
     let prog_cutout_prop =
         ctx.get_or_compile_program_pair(shader_set.cutout_prop.0, shader_set.cutout_prop.1)?;
-    let ground_frag = if use_mrt_depth {
-        shader_set.ground.1
-    } else {
-        "neon_street/ground_t0.frag"
-    };
+    let ground_frag = ground_frag_for_tier(tier, use_mrt_depth);
     let prog_ground = ctx.get_or_compile_program_pair(shader_set.ground.0, ground_frag)?;
     let prog_strings =
         ctx.get_or_compile_program_pair(shader_set.strings.0, shader_set.strings.1)?;
@@ -2821,6 +2829,42 @@ mod tests {
         assert!(!needs_mrt_depth(DeviceTier::T0, &u_frame));
         assert!(needs_mrt_depth(DeviceTier::T1, &u_frame));
         assert!(needs_mrt_depth(DeviceTier::T2, &u_frame));
+    }
+
+    #[test]
+    fn ground_frag_separates_t0_t1_and_t2_t3_with_and_without_mrt() {
+        assert_eq!(
+            ground_frag_for_tier(DeviceTier::T0, false),
+            "neon_street/ground_t0.frag"
+        );
+        assert_eq!(
+            ground_frag_for_tier(DeviceTier::T0, true),
+            "neon_street/ground_t0.frag"
+        );
+        assert_eq!(
+            ground_frag_for_tier(DeviceTier::T1, true),
+            "neon_street/ground_t1.frag"
+        );
+        assert_eq!(
+            ground_frag_for_tier(DeviceTier::T1, false),
+            "neon_street/ground_t1_nomrt.frag"
+        );
+        assert_eq!(
+            ground_frag_for_tier(DeviceTier::T2, true),
+            "neon_street/ground.frag"
+        );
+        assert_eq!(
+            ground_frag_for_tier(DeviceTier::T2, false),
+            "neon_street/ground_nomrt.frag"
+        );
+        assert_eq!(
+            ground_frag_for_tier(DeviceTier::T3, true),
+            "neon_street/ground.frag"
+        );
+        assert_eq!(
+            ground_frag_for_tier(DeviceTier::T3, false),
+            "neon_street/ground_nomrt.frag"
+        );
     }
 
     #[test]
