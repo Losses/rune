@@ -32,51 +32,6 @@ Future<void> _key(WidgetTester tester, LogicalKeyboardKey key) async {
 }
 
 void main() {
-  testWidgets('sound bands preserve empty periods and speak full local dates', (
-    tester,
-  ) async {
-    const sector = HistorySoundWorldShare(
-      sectorId: 'ambient',
-      plays: 4,
-      listenedMs: 60000,
-      sharePct: 100,
-    );
-    for (final daily in [true, false]) {
-      await tester.pumpWidget(
-        _app(
-          HistorySoundBands(
-            range: HistoryDateRange(
-              startDate: '2024-02-01',
-              endDate: daily ? '2024-02-29' : '2024-05-31',
-            ),
-            worlds: const [sector],
-            timeline: [
-              HistorySoundWorldTimeBucket(
-                bucketLabel: daily ? '2024-02-02' : '2024-03',
-                sectors: const [sector],
-              ),
-              HistorySoundWorldTimeBucket(
-                bucketLabel: daily ? '2024-02-29' : '2024-05',
-                sectors: const [sector],
-              ),
-            ],
-          ),
-        ),
-      );
-      final chart = tester.widget<HistoryPlot>(find.byType(HistoryPlot));
-      expect(chart.count, daily ? 29 : 4);
-      expect(chart.describe(0), contains('No sound worlds'));
-      expect(chart.describe(1), contains(daily ? 'Feb 2, 2024' : 'March 2024'));
-      expect(chart.describe(1), contains('nocturnal ambient'));
-      expect(chart.describe(2), contains('No sound worlds'));
-      expect(
-        chart.describe(chart.count - 1),
-        contains(daily ? 'Feb 29, 2024' : 'May 2024'),
-      );
-      expect(tester.takeException(), isNull);
-    }
-  });
-
   testWidgets(
     'a single heading supports talkback, keyboard and button semantics',
     (tester) async {

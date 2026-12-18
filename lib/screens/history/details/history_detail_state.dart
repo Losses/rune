@@ -23,14 +23,18 @@ typedef HistoryDetailQuery =
 /// scope picker available while showing one accessible status for the page.
 abstract class HistoryDetailState<W extends StatefulWidget, D extends Object>
     extends State<W>
-    with HistoryScopedLoaderMixin<W, D> {
+    with HistoryScopedLoaderMixin<W, ({D report, String today})> {
   @override
   RequestCapability selectCapability(RequestCapabilities capabilities) =>
       capabilities.historyDeepPageRequest;
 
-  /// The scope's local day when loading began. A second request made after
-  /// midnight should still compare the same two intervals.
-  late String today;
+  /// The currently committed report payload.
+  D? get report => data?.report;
+
+  /// The scope's local day committed with the active report. A second request
+  /// made after midnight still compares the same two intervals.
+  String get today =>
+      data?.today ?? context.read<HistoryScopeProvider>().todayLocalDate;
 
   ({String name, bool partial})? _comparison(BuildContext context) {
     final scope = activeScope;
@@ -78,16 +82,32 @@ abstract class HistoryDetailState<W extends StatefulWidget, D extends Object>
   /// Loads a report, optionally taking a day or hour as its initial selection.
   HistoryDeepPageKind get kind;
 
+  /// Builds the request kind for a specific [scope] and local day without
+  /// mutating committed state before the loader accepts the payload.
+  HistoryDeepPageKind kindFor(
+    HistoryPeriodScope scope,
+    String todayLocalDate,
+  ) => kind;
+
+  /// Optional hook invoked inside `setState` once a report and its query day
+  /// have been committed.
+  void onReportLoaded(D report) {}
+
   /// Unwraps and validates the response variant for this report.
   D unwrap(HistoryDeepPagePayload payload);
 
   /// Fetches a single report without subscribing to unrelated provider changes.
   Future<HistoryDeepPagePayload> request(
     HistoryPeriodScope scope,
-    HistoryDeepPageKind kind,
-  ) async {
+    HistoryDeepPageKind kind, {
+    String? todayLocalDate,
+  }) async {
     final query = context.read<HistoryDetailQuery?>() ?? fetchHistoryDeepPage;
-    return (await query(scope, kind, todayLocalDate: today)).payload;
+    return (await query(
+      scope,
+      kind,
+      todayLocalDate: todayLocalDate ?? today,
+    )).payload;
   }
 
   /// Render the primary figures while the slower artist aggregation runs.
@@ -97,7 +117,7 @@ abstract class HistoryDetailState<W extends StatefulWidget, D extends Object>
     Widget Function(Map<int, HistoryRelatedEntityItem> artists) builder,
   ) => DetailLookup<Map<int, HistoryRelatedEntityItem>>(
     key: ValueKey((activeLibraryGeneration, activeScope, grouping)),
-    report: data,
+    report: report,
     load: () async {
       final payload = await request(
         activeScope!,
@@ -110,19 +130,44 @@ abstract class HistoryDetailState<W extends StatefulWidget, D extends Object>
   );
 
   @override
-  Future<D> loadHistoryData(HistoryPeriodScope scope) async {
-    today = context.read<HistoryScopeProvider>().todayLocalDate;
-    return unwrap(await request(scope, kind));
+  Future<({D report, String today})> loadHistoryData(
+    HistoryPeriodScope scope,
+  ) async {
+    final queryToday = context.read<HistoryScopeProvider>().todayLocalDate;
+    final loaded = unwrap(
+      await request(
+        scope,
+        kindFor(scope, queryToday),
+        todayLocalDate: queryToday,
+      ),
+    );
+    return (report: loaded, today: queryToday);
+  }
+
+  @override
+  void onDataLoaded(({D report, String today}) data) {
+    onReportLoaded(data.report);
   }
 
   @override
   Widget build(BuildContext context) {
-    final report = data;
+    final current = report;
     return HistoryStageScrollView(
       key: ValueKey((activeLibraryGeneration, activeScope)),
-      builder: (context, _) {
-        if (report != null && hasEntries(report)) {
-          return sections(context, report);
+      builder: (context, horizontal) {
+        if (current != null && hasEntries(current)) {
+          return [
+            if (loadError != null)
+              SizedBox(
+                width: horizontal ? 360 : null,
+                child: HistoryRawStateBanner(
+                  error: loadError,
+                  isLoading: isLoading,
+                  onRetry: () => retryHistoryLoad(retainData: true),
+                ),
+              ),
+            ...sections(context, current),
+          ];
         }
         return [
           DetailPane(
@@ -193,7 +238,11 @@ class _DetailLookupState<T extends Object> extends State<DetailLookup<T>> {
     initialData: widget.initial,
     future: _future,
     builder: (context, snapshot) {
-      final result = widget.initial ?? snapshot.data;
+      final result =
+          widget.initial ??
+          (snapshot.connectionState == ConnectionState.done
+              ? snapshot.data
+              : null);
       final placeholder = widget.placeholder;
       if (placeholder != null) {
         return Column(

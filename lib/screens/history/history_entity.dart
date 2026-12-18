@@ -97,6 +97,8 @@ class _HistoryEntityPageState extends State<HistoryEntityPage>
   final _sourceFocus = FocusNode(debugLabel: 'History flyout source');
   _Visit? get _current => _stack.lastOrNull;
   bool get _nested => _stack.length > 1;
+  final _loadedMeta = Expando<({int revision, String day})>();
+  ({int revision, String day})? _committed;
   bool _initialized = false;
   bool _startingPlayback = false;
   _Motion _motion = _Motion.enter;
@@ -150,7 +152,7 @@ class _HistoryEntityPageState extends State<HistoryEntityPage>
   @override
   Future<HistoryEntityFlyoutResponse> loadHistoryData(
     HistoryPeriodScope scope,
-  ) {
+  ) async {
     final visit = _current!;
     final param = visit.parameter;
     final provider = context.read<HistoryScopeProvider>();
@@ -161,28 +163,39 @@ class _HistoryEntityPageState extends State<HistoryEntityPage>
         saved.library == provider.libraryGeneration &&
         saved.revision == provider.historyRevision &&
         saved.day == provider.todayLocalDate) {
-      return Future.value(saved.report);
+      _loadedMeta[saved.report] = (revision: saved.revision, day: saved.day);
+      return saved.report;
     }
+    final revision = provider.historyRevision;
+    final day = provider.todayLocalDate;
     final query =
         context.read<HistoryEntityQuery?>() ?? fetchHistoryEntityFlyout;
-    return query(
+    final result = await query(
       HistoryEntityRefSignal(kind: param.kind, key: param.key),
       scope,
-      todayLocalDate: provider.todayLocalDate,
+      todayLocalDate: day,
     );
+    _loadedMeta[result] = (revision: revision, day: day);
+    return result;
   }
 
   void _open(HistoryEntityKindSignal kind, HistoryRelatedEntityItem item) {
     final provider = context.read<HistoryScopeProvider>();
     final visit = _current!;
+    final committed = _committed;
     if (_stack.length >= 3) _stack[_stack.length - 3].saved = null;
-    if (data != null && !isLoading && loadError == null) {
+    if (data != null &&
+        !isLoading &&
+        loadError == null &&
+        committed != null &&
+        committed.revision == provider.historyRevision &&
+        committed.day == provider.todayLocalDate) {
       visit.saved = (
         report: data!,
         scope: activeScope!,
         library: activeLibraryGeneration!,
-        revision: provider.historyRevision,
-        day: provider.todayLocalDate,
+        revision: committed.revision,
+        day: committed.day,
       );
     }
     visit
@@ -221,6 +234,7 @@ class _HistoryEntityPageState extends State<HistoryEntityPage>
 
   @override
   void onDataLoaded(HistoryEntityFlyoutResponse report) {
+    _committed = _loadedMeta[report];
     final visit = _current;
     if (_motion != _Motion.pop || visit?.source == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -280,8 +294,7 @@ class _HistoryEntityPageState extends State<HistoryEntityPage>
         );
         return;
       }
-      await safeOperatePlaybackWithMixQuery(
-        context: context,
+      await operatePlaybackWithMixQuery(
         queries: const QueryList([]),
         source: HistoryPlaySourceContext.queue,
         playbackMode: null,
@@ -437,7 +450,15 @@ class _HistoryEntityPageState extends State<HistoryEntityPage>
               onRetry: retryHistoryLoad,
             ),
           ]
-        : _sections(context, parameter, name, report, color, short);
+        : <Widget>[
+            if (loadError != null)
+              HistoryRawStateBanner(
+                error: loadError,
+                isLoading: isLoading,
+                onRetry: () => retryHistoryLoad(retainData: true),
+              ),
+            ..._sections(context, parameter, name, report, color, short),
+          ];
     final showReport = report != null;
     Widget body = Padding(
       key: ValueKey(showReport),

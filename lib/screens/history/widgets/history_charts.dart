@@ -90,8 +90,7 @@ class _PlotState extends State<HistoryPlot> {
   @override
   void didUpdateWidget(HistoryPlot oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.count != widget.count ||
-        oldWidget.initial != widget.initial) {
+    if (oldWidget.count != widget.count) {
       _cursor = null;
       _hover = null;
       _dismissed = false;

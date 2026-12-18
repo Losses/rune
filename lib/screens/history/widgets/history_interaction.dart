@@ -47,10 +47,13 @@ class HistoryEntrance extends StatelessWidget {
           offset:
               (horizontal ? Offset(rtl ? -40 : 40, 0) : const Offset(0, 24)) *
               (1 - t),
-          child: Opacity(
-            opacity: t,
-            alwaysIncludeSemantics: true,
-            child: child,
+          child: IgnorePointer(
+            ignoring: t == 0,
+            child: Opacity(
+              opacity: t,
+              alwaysIncludeSemantics: true,
+              child: child,
+            ),
           ),
         );
       },

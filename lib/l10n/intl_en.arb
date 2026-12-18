@@ -4059,6 +4059,7 @@
   "historyMappedPlays": "Plays with a sound world",
   "historySourcePlaylist": "Playlist",
   "historyOfTotalPlays": "of plays",
+  "historyOfMappedPlays": "of mapped plays",
   "historyComparedWith": "vs {period}",
   "@historyComparedWith": {
     "placeholders": {
@@ -4233,7 +4234,7 @@
   "@historyEntityEarlySkips": {
     "description": "History detail flyout · early skips."
   },
-  "historyEntityTypicalSkip": "Skips came at {time} on average.",
+  "historyEntityTypicalSkip": "Skips typically came at {time}.",
   "@historyEntityTypicalSkip": {
     "description": "History detail flyout · typical skip.",
     "placeholders": {
@@ -4611,6 +4612,7 @@
   },
   "historySpreadLabel": "Top 5 artists share",
   "historySpreadWide": "Listening is spread wide: no single artist dominates.",
+  "historySpreadBalanced": "A small group of artists leads the listening.",
   "historySpreadNarrow": "A few artists carry most of the listening.",
   "historyDaysMusic": "days with music",
   "historyDaysStreak": "day streak",

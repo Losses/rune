@@ -702,6 +702,21 @@ class _DetailPagerState extends State<DetailPager> {
   int _page = 0;
 
   @override
+  void didUpdateWidget(DetailPager oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.itemCount <= 0) {
+      _page = 0;
+      return;
+    }
+    if (oldWidget.pageSize != widget.pageSize) {
+      final firstVisible = _page * oldWidget.pageSize;
+      _page = firstVisible ~/ widget.pageSize;
+    }
+    final maxPage = (widget.itemCount / widget.pageSize).ceil() - 1;
+    if (_page > maxPage) _page = maxPage;
+  }
+
+  @override
   Widget build(BuildContext context) {
     if (widget.itemCount == 0) return const SizedBox.shrink();
     final count = (widget.itemCount / widget.pageSize).ceil();

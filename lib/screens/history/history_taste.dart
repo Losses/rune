@@ -44,7 +44,7 @@ class _HistoryTastePageState
       report.soundWorlds.isNotEmpty;
 
   @override
-  void onDataLoaded(HistoryTastePayload data) {
+  void onReportLoaded(HistoryTastePayload data) {
     _series = HistoryWorldSeries(
       data,
       currentHistoryRange(activeScope!, today),

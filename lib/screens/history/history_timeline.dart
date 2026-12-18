@@ -96,10 +96,14 @@ class _HistoryTimelinePageState extends State<HistoryTimelinePage>
     final query = _query;
     final response = await query(year: _selectedYear);
     // A saved scope or deep link can refer to an empty or deleted year.
-    if (response.days.isEmpty &&
-        response.availableYears.isNotEmpty &&
-        !response.availableYears.contains(response.year)) {
-      return query(year: response.availableYears.first);
+    if (response.days.isEmpty && response.availableYears.isNotEmpty) {
+      final fallback = response.availableYears.firstWhere(
+        (year) => year != response.year,
+        orElse: () => response.year,
+      );
+      if (fallback != response.year) {
+        return query(year: fallback);
+      }
     }
     return response;
   }
@@ -172,15 +176,30 @@ class _HistoryTimelinePageState extends State<HistoryTimelinePage>
                     constraints: BoxConstraints(
                       maxWidth: horizontal ? double.infinity : 620,
                     ),
-                    child: HistoryTimelineView(
-                      key: ValueKey(activeLibraryGeneration),
-                      response: response,
-                      horizontal: horizontal,
-                      initial: initial?.year == response.year ? initial : null,
-                      startOfYear: _initialYear == response.year,
-                      focusDate: _focusDate,
-                      today: today,
-                      query: _query,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (loadError != null)
+                          HistoryRawStateBanner(
+                            error: loadError,
+                            isLoading: isLoading,
+                            onRetry: () => retryHistoryLoad(retainData: true),
+                          ),
+                        Expanded(
+                          child: HistoryTimelineView(
+                            key: ValueKey(activeLibraryGeneration),
+                            response: response,
+                            horizontal: horizontal,
+                            initial: initial?.year == response.year
+                                ? initial
+                                : null,
+                            startOfYear: _initialYear == response.year,
+                            focusDate: _focusDate,
+                            today: today,
+                            query: _query,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),

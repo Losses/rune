@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, listEquals;
 import 'package:intl/intl.dart' show DateFormat, NumberFormat;
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
@@ -836,7 +836,7 @@ class HistoryOverview extends StatelessWidget {
         ),
         _ChangeLine(
           detailPercent(first.sharePct),
-          reference: s.historyOfTotalPlays,
+          reference: s.historyOfMappedPlays,
         ),
         DetailClaim(
           prior == null || series.previousShares.isEmpty
@@ -864,19 +864,22 @@ class HistoryOverview extends StatelessWidget {
     final s = S.of(context);
     void openHabits() => $push(historyHabitsRoute);
     final prior = _previousName(context);
+    final completionRate = core.plays > 0
+        ? core.completedPlays * 100 / core.plays
+        : 0.0;
 
     return HistoryRawPane(
       spacing: 10,
       children: [
         DetailHeadline(
-          value: detailPercent(data.completionRate),
+          value: detailPercent(completionRate),
           label: s.historyPlayedFully,
           spokenValue: s.historyCompletedRatio(core.completedPlays, core.plays),
         ),
         if (core.prevPlays > 0 && prior != null)
           _ChangeLine.points(
             context,
-            data.completionRate,
+            completionRate,
             core.prevCompletedPlays * 100 / core.prevPlays,
             prior,
           ),
@@ -1043,6 +1046,8 @@ class _RefreshOnIntentState extends State<_RefreshOnIntent> {
                     hover ||
                         focus ||
                         widget.visible ||
+                        defaultTargetPlatform == TargetPlatform.android ||
+                        defaultTargetPlatform == TargetPlatform.iOS ||
                         MediaQuery.highContrastOf(context)
                     ? 1
                     : 0,

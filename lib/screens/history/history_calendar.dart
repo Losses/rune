@@ -38,12 +38,26 @@ class _HistoryCalendarPageState
   final _years = <int>[];
   bool _initialRequest = true;
   bool _keepSelection = false;
+  HistoryPeriodScope? _lastScope;
+  int? _lastLibrary;
   HistoryRange? _range;
   late DateTime _month;
   late int _year;
   String? _date;
   bool _showMonth = false;
   int _plays = 0;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_lastScope != null &&
+        (_lastScope != activeScope ||
+            _lastLibrary != activeLibraryGeneration)) {
+      _initialRequest = false;
+    }
+    _lastScope = activeScope;
+    _lastLibrary = activeLibraryGeneration;
+  }
 
   @override
   void dispose() {
@@ -98,13 +112,20 @@ class _HistoryCalendarPageState
   String get reportTitle => S.of(context).historyDays;
 
   @override
-  HistoryDeepPageKind get kind {
-    _range = currentHistoryRange(activeScope!, today);
-    _keepSelection = data != null && _byMonth.isNotEmpty;
+  HistoryDeepPageKind get kind => kindFor(activeScope!, today);
+
+  @override
+  HistoryDeepPageKind kindFor(
+    HistoryPeriodScope scope,
+    String todayLocalDate,
+  ) {
+    final range = currentHistoryRange(scope, todayLocalDate);
+    _keepSelection = report != null && _byMonth.isNotEmpty;
     if (_keepSelection) {
       final current = parseCalendarDateUtc(_date);
       return HistoryDeepPageKindCalendar(
-        selectedDate: current != null && _inRange(current) ? _date : null,
+        selectedDate:
+            current != null && _inRange(current, range) ? _date : null,
       );
     }
     final parameter = _initialRequest
@@ -112,18 +133,17 @@ class _HistoryCalendarPageState
             ModalRoute.of(context)?.settings.arguments ?? $router.parameter,
           )
         : null;
-    _initialRequest = false;
     final provider = context.read<HistoryScopeProvider>();
     final selected = parameter?.selectedDate ?? provider.selectedCalendarDate;
     final target = parseCalendarDateUtc(selected);
-    _date = target != null && _inRange(target) ? selected : null;
+    _date = target != null && _inRange(target, range) ? selected : null;
     return HistoryDeepPageKindCalendar(selectedDate: _date);
   }
 
-  bool _inRange(DateTime date) {
-    final range = _range;
-    return range == null ||
-        (!date.isBefore(range.start) && !date.isAfter(range.end));
+  bool _inRange(DateTime date, [HistoryRange? range]) {
+    final bounds = range ?? _range;
+    return bounds == null ||
+        (!date.isBefore(bounds.start) && !date.isAfter(bounds.end));
   }
 
   @override
@@ -134,7 +154,9 @@ class _HistoryCalendarPageState
   bool hasEntries(HistoryCalendarPayload report) => _byMonth.isNotEmpty;
 
   @override
-  void onDataLoaded(HistoryCalendarPayload data) {
+  void onReportLoaded(HistoryCalendarPayload data) {
+    _range = currentHistoryRange(activeScope!, today);
+    _initialRequest = false;
     _plays = 0;
     _byMonth.clear();
     _years.clear();
@@ -152,8 +174,7 @@ class _HistoryCalendarPageState
     if (latest == null) return;
     _years.addAll(_byMonth.keys.map((m) => m.year).toSet().toList()..sort());
     final target = parseCalendarDateUtc(_date);
-    final explicit =
-        target != null && _inRange(target) && _years.contains(target.year);
+    final explicit = target != null && _inRange(target);
     // A play may finish while the user is inspecting a different month.
     // Preserve that viewport, including any selection made during the query.
     if (_keepSelection &&

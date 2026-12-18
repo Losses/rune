@@ -205,7 +205,7 @@ class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
     int jumpListGen,
   ) async {
     try {
-      final response = await _fetchJumpList();
+      final response = await Future.sync(_fetchJumpList);
       if (_disposed ||
           generation != _generation ||
           jumpListGen != _jumpListGeneration) {

@@ -37,11 +37,12 @@ class _HistoryClockPageState
 
   @override
   HistoryDeepPageKind get kind {
-    _keepSelection = data != null && hasEntries(data!);
+    _keepSelection = report != null && hasEntries(report!);
     return HistoryDeepPageKindClock(
       selectedHour: _keepSelection
           ? _hour
           : context.read<HistoryScopeProvider>().selectedClockHour,
+      includePeriodTone: true,
     );
   }
 
@@ -54,7 +55,7 @@ class _HistoryClockPageState
       report.hourlyPlays.any((n) => n > 0);
 
   @override
-  void onDataLoaded(HistoryClockPayload data) {
+  void onReportLoaded(HistoryClockPayload data) {
     _peak = _busiest(data.hourlyPlays, 0, 23);
     if (_keepSelection) return;
     final requested = context.read<HistoryScopeProvider>().selectedClockHour;
@@ -80,7 +81,10 @@ class _HistoryClockPageState
 
   Future<HistorySelectedHourDetail> _loadHour(int hour) async {
     final result = unwrap(
-      await request(activeScope!, HistoryDeepPageKindClock(selectedHour: hour)),
+      await request(
+        activeScope!,
+        HistoryDeepPageKindClock(selectedHour: hour, includePeriodTone: false),
+      ),
     );
     final selected = result.selectedHour;
     if (selected == null || selected.hour != hour) {
@@ -136,7 +140,7 @@ class _HistoryClockPageState
         : hour.topTracks;
     final analyzed = profile.analyzedPlays;
     final bpm = profile.avgBpm;
-    final baseline = data?.periodTone;
+    final baseline = report?.periodTone;
     final compare = baseline != null && baseline.analyzedPlays > 0;
     final tones = [
       (s.toneMood, profile.valence, baseline?.valence),
@@ -307,7 +311,7 @@ class _HistoryClockPageState
           count,
           if (lead != null) ...[s.historyTopArtist, lead.name],
         ].join(' · '),
-        hint: lead == null
+        hint: lead == null && part.plays > 0
             ? '${s.historyPeakHour} · ${formatHourLabel(best)}'
             : null,
         selected: selected,

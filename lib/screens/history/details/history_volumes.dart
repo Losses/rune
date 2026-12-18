@@ -125,6 +125,7 @@ class HistoryVolumes {
     required List<HistoryCalendarDayCell> days,
     List<HistoryCalendarDayCell>? previousDays,
   }) {
+    _today = parseCalendarDateUtc(todayLocalDate);
     final range = currentHistoryRange(scope, todayLocalDate);
     final count = range == null
         ? 0
@@ -148,6 +149,7 @@ class HistoryVolumes {
   }
 
   final HistoryPeriodScope scope;
+  late final DateTime? _today;
   late final List<HistoryVolumeBucket> buckets;
   late final List<HistoryVolumeBucket>? _previous;
 
@@ -248,11 +250,17 @@ class HistoryVolumes {
   List<double>? previousValues({bool byTime = false}) =>
       _previous?.map((b) => b.value(byTime)).toList(growable: false);
 
-  /// Mean height of all columns, including silent intervals.
-  double average({bool byTime = false}) => buckets.isEmpty
-      ? 0
-      : buckets.fold<double>(0, (sum, b) => sum + b.value(byTime)) /
-            buckets.length;
+  /// Mean height of elapsed columns, including silent intervals.
+  double average({bool byTime = false}) {
+    final today = _today;
+    final elapsed = today == null
+        ? buckets
+        : buckets.where((b) => !b.start.isAfter(today)).toList();
+    return elapsed.isEmpty
+        ? 0
+        : elapsed.fold<double>(0, (sum, b) => sum + b.value(byTime)) /
+              elapsed.length;
+  }
 
   /// Drill down to the pressed year or month, or inspect a single day's log.
   void open(BuildContext context, int index) {

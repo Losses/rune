@@ -514,16 +514,18 @@ void main() {
     'high contrast keeps each vertical heading outside the data column',
     (tester) async {
       _size(tester, const Size(1512, 900));
-      for (final page in const [
-        HistoryActivityPage(),
-        HistoryCalendarPage(),
-        HistoryClockPage(),
-        HistoryTastePage(),
-        HistoryHabitsPage(),
+      for (final (page, expectedPanes) in const [
+        (HistoryActivityPage(), 3),
+        (HistoryCalendarPage(), 3),
+        (HistoryClockPage(), 3),
+        (HistoryTastePage(), 3),
+        (HistoryHabitsPage(), 3),
       ]) {
         await tester.pumpWidget(_harness(page, reduced: true));
         await tester.pumpAndSettle();
-        for (final pane in find.byType(DetailPane).evaluate()) {
+        final panes = find.byType(DetailPane).evaluate().toList();
+        expect(panes, hasLength(expectedPanes), reason: '$page');
+        for (final pane in panes) {
           final widget = pane.widget as DetailPane;
           final root = find.byWidget(widget);
           final heading = find.descendant(

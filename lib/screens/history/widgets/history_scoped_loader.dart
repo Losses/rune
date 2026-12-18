@@ -149,7 +149,7 @@ mixin HistoryScopedLoaderMixin<TPage extends StatefulWidget, TData>
 
   Future<void> _executeLoad(HistoryPeriodScope scope, int generation) async {
     try {
-      final result = await loadHistoryData(scope);
+      final result = await Future.sync(() => loadHistoryData(scope));
       if (!mounted || generation != _requestGeneration) return;
       setState(() {
         _data = result;
@@ -179,5 +179,6 @@ mixin HistoryScopedLoaderMixin<TPage extends StatefulWidget, TData>
 
   /// Retries loading data for the active scope when the request capability is
   /// currently available.
-  void retryHistoryLoad() => reloadHistoryData(notify: true);
+  void retryHistoryLoad({bool retainData = false}) =>
+      reloadHistoryData(notify: true, retainData: retainData);
 }

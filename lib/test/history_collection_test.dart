@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show SemanticsAction;
 
 import 'package:clock/clock.dart';
 import 'package:fluent_ui/fluent_ui.dart';
@@ -1171,7 +1172,19 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('7 plays'), findsOneWidget);
-      expect(find.bySemanticsLabel('January 2026, 0 plays'), findsOneWidget);
+      final silentMonth = find.bySemanticsLabel('January 2026, 0 plays');
+      expect(silentMonth, findsOneWidget);
+      expect(
+        tester
+            .getSemantics(silentMonth)
+            .getSemanticsData()
+            .hasAction(SemanticsAction.tap),
+        isFalse,
+      );
+      await tester.tap(silentMonth, warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect($history.hasModal, isTrue);
+      expect(harness.scope.scope, const HistoryPeriodScopeYear(year: 2026));
       await tester.tap(
         find.byWidgetPredicate(
           (w) => w is HistoryAction && w.label == 'Previous year',

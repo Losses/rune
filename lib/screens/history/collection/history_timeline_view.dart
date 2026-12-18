@@ -72,6 +72,7 @@ class _HistoryTimelineViewState extends State<HistoryTimelineView> {
   // A whole year has different starting points in the ascending calendar
   // and descending day list. Only an actual month or day pins both views.
   late int _selectedYear = widget.response.year;
+  int _yearJumpSeq = 0;
   DateTime? _visible;
   int get _visibleYear => _visible?.year ?? _selectedYear;
   final _pending = <int, Future<_Year>>{};
@@ -135,10 +136,11 @@ class _HistoryTimelineViewState extends State<HistoryTimelineView> {
       future: _load(year, capacity),
       builder: (context, snapshot) {
         if (snapshot.data case final result?) return builder(result);
+        final waiting = snapshot.connectionState == ConnectionState.waiting;
         return SingleChildScrollView(
           child: HistoryRawStateBanner(
-            isLoading: !snapshot.hasError,
-            error: snapshot.error,
+            isLoading: waiting || !snapshot.hasError,
+            error: waiting ? null : snapshot.error,
             onRetry: () => setState(() {
               _pending.remove(year);
             }),
@@ -148,7 +150,7 @@ class _HistoryTimelineViewState extends State<HistoryTimelineView> {
     );
   }
 
-  Future<void> _chooseYear(ValueChanged<int> onChosen) async {
+  Future<void> _chooseYear() async {
     final chosen = await $showModal<int>(
       context,
       (context, close) => HistoryPicker(
@@ -172,7 +174,13 @@ class _HistoryTimelineViewState extends State<HistoryTimelineView> {
       barrierDismissible: true,
       staysUsableWhenShrunk: false,
     );
-    if (mounted && chosen != null) onChosen(chosen);
+    if (mounted && chosen != null) {
+      setState(() {
+        _selectedYear = chosen;
+        _visible = null;
+        _yearJumpSeq++;
+      });
+    }
   }
 
   @override
@@ -195,14 +203,7 @@ class _HistoryTimelineViewState extends State<HistoryTimelineView> {
               months: data.months,
               initial: _visible,
               focusDate: widget.focusDate,
-              onYear: () => _chooseYear((y) {
-                if (mounted && _visibleYear != y) {
-                  setState(() {
-                    _selectedYear = y;
-                    _visible = null;
-                  });
-                }
-              }),
+              onYear: _chooseYear,
               onVisible: (date) => _visible = date,
             ),
           );
@@ -224,6 +225,8 @@ class _HistoryTimelineViewState extends State<HistoryTimelineView> {
           compact: compact,
           scale: scale,
           initial: _visible ?? DateTime.utc(_selectedYear),
+          selectedYear: _selectedYear,
+          yearJumpSeq: _yearJumpSeq,
           months: _months,
           years: _years,
           today: widget.today,
@@ -266,6 +269,8 @@ class _MonthList extends StatefulWidget {
     required this.compact,
     required this.scale,
     required this.initial,
+    required this.selectedYear,
+    required this.yearJumpSeq,
     required this.months,
     required this.years,
     required this.today,
@@ -280,12 +285,14 @@ class _MonthList extends StatefulWidget {
   final bool compact;
   final double scale;
   final DateTime initial;
+  final int selectedYear;
+  final int yearJumpSeq;
   final List<DateTime> months;
   final List<int> years;
   final String today;
   final String? focusDate;
   final Widget Function(int, Widget Function(_Year)) year;
-  final void Function(ValueChanged<int>) onChooseYear;
+  final VoidCallback onChooseYear;
   final ValueChanged<DateTime> onVisible;
 
   @override
@@ -381,6 +388,11 @@ class _MonthListState extends State<_MonthList>
         if (mounted) _jump(keep, immediate: true);
       });
     }
+    if (widget.yearJumpSeq != oldWidget.yearJumpSeq) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _jumpYear(widget.selectedYear);
+      });
+    }
   }
 
   @override
@@ -452,12 +464,19 @@ class _MonthListState extends State<_MonthList>
     final position = _scroll.position;
     final focus = center ? parseCalendarDateUtc(widget.focusDate) : null;
     final week = (widget.months[i].weekday - 2 + (focus?.day ?? 1)) ~/ 7;
+    final lead = widget.horizontal
+        ? _readingLine(.4)
+        : position.viewportDimension * .23;
     final target = focus != null && widget.horizontal
         ? _offsets[i] +
               week * (widget.cell + 4) +
               widget.cell / 2 -
               _readingLine(.5)
-        : _offsets[i];
+        : i == 0
+        ? 0.0
+        : i == widget.months.length - 1
+        ? position.maxScrollExtent
+        : _offsets[i] - lead;
     final value = target.clamp(0.0, position.maxScrollExtent);
     if (immediate ||
         MediaQuery.disableAnimationsOf(context) ||
@@ -519,9 +538,7 @@ class _MonthListState extends State<_MonthList>
           : '${s.historyYears} $year',
       tooltip: active ? s.historyChooseYear : '$year',
       header: true,
-      onPressed: active
-          ? () => widget.onChooseYear(_jumpYear)
-          : () => _jumpYear(year),
+      onPressed: active ? widget.onChooseYear : () => _jumpYear(year),
       child: Padding(
         padding: const EdgeInsets.only(bottom: 4),
         child: Align(
@@ -641,7 +658,7 @@ class _MonthListState extends State<_MonthList>
                           label: '${s.historyChooseYear}, $year',
                           tooltip: s.historyChooseYear,
                           header: true,
-                          onPressed: () => widget.onChooseYear(_jumpYear),
+                          onPressed: widget.onChooseYear,
                           child: FittedBox(
                             fit: BoxFit.scaleDown,
                             child: Row(

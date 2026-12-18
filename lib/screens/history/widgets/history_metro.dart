@@ -58,7 +58,7 @@ class HistoryMetro {
   Color get bar =>
       highContrast ? secondary : ink.withValues(alpha: dark ? .22 : .32);
   Color get title =>
-      highContrast ? ink : ink.withValues(alpha: dark ? .13 : .15);
+      highContrast ? ink : ink.withValues(alpha: dark ? .50 : .54);
   Color get verticalTitle => highContrast ? ink : ink.withValues(alpha: .09);
   Color get down => dark ? const Color(0xffffb900) : const Color(0xff8b4800);
 

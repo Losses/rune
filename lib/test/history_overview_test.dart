@@ -668,7 +668,7 @@ void main() {
     expect(album.left - artist.right, 10);
     expect(track.top - artist.bottom, 10);
     expect(artist.left - pane.left, 480);
-    expect(artist.top - pane.top, 34);
+    expect(artist.top - pane.top, 48);
     expect(find.textContaining('led by Kaytranada.'), findsOneWidget);
     expect(find.textContaining('Bicep owns this hour'), findsOneWidget);
     expect(tester.takeException(), isNull);

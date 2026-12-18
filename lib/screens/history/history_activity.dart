@@ -47,7 +47,7 @@ class _HistoryActivityPageState
   late HistoryVolumes _volumes;
 
   @override
-  void onDataLoaded(HistoryActivityPayload data) {
+  void onReportLoaded(HistoryActivityPayload data) {
     _volumes = HistoryVolumes(
       scope: activeScope!,
       todayLocalDate: today,
@@ -146,7 +146,7 @@ class _HistoryActivityPageState
             negative: current < prior,
             reference: previousLabel(context),
           ),
-        if (peak != null)
+        if (peak != null && peak.value(_byTime) > 0)
           DetailClaim(
             s.historyPeakReading(
               period.format(peak.start),

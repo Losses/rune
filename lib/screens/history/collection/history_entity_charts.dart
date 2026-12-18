@@ -265,9 +265,11 @@ class HistoryEntityHours extends StatelessWidget {
     final peak = _peak(hours);
     final all = report.overallPeakHour;
     final hour = formatHourLabel(peak);
+    final diff = all == null ? 0 : (all - peak).abs();
+    final distance = diff < 24 - diff ? diff : 24 - diff;
     final claim = all == null || all < 0 || all > 23
         ? s.historyEntityPeak(hour)
-        : (all - peak).abs() > 1
+        : distance > 1
         ? s.historyEntityComparedPeak(hour, formatHourLabel(all))
         : s.historyEntitySamePeak(hour);
     return HistoryEntitySection(

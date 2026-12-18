@@ -64,7 +64,11 @@ class _Distribution extends StatelessWidget {
         if (previous != null && prior != null)
           _ChangeLine.points(context, topShare, previous, prior),
         DetailClaim(
-          topShare < 30 ? s.historySpreadWide : s.historySpreadNarrow,
+          topShare < 30
+              ? s.historySpreadWide
+              : topShare <= 50
+              ? s.historySpreadBalanced
+              : s.historySpreadNarrow,
         ),
         LayoutBuilder(
           builder: (context, bounds) {

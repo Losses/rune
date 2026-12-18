@@ -101,26 +101,40 @@ class _HistoryTimelineGridState extends State<HistoryTimelineGrid> {
   KeyEventResult _handle(FocusNode _, KeyEvent event) {
     if (event is KeyUpEvent) return KeyEventResult.ignored;
     final rtl = Directionality.of(context) == TextDirection.rtl;
-    final dx = widget.horizontal ? 7 : 1;
-    final dy = widget.horizontal ? 1 : 7;
-    final step = switch (event.logicalKey) {
-      LogicalKeyboardKey.arrowLeft => rtl ? dx : -dx,
-      LogicalKeyboardKey.arrowRight => rtl ? -dx : dx,
-      LogicalKeyboardKey.arrowUp => -dy,
-      LogicalKeyboardKey.arrowDown => dy,
-      _ => 0,
+    final (dx, dy) = switch (event.logicalKey) {
+      LogicalKeyboardKey.arrowLeft => (rtl ? 1 : -1, 0),
+      LogicalKeyboardKey.arrowRight => (rtl ? -1 : 1, 0),
+      LogicalKeyboardKey.arrowUp => (0, -1),
+      LogicalKeyboardKey.arrowDown => (0, 1),
+      _ => (0, 0),
     };
-    if (step == 0) return KeyEventResult.ignored;
+    if (dx == 0 && dy == 0) return KeyEventResult.ignored;
     final current = _nodes.entries
         .where((pair) => pair.value.hasFocus)
         .firstOrNull
         ?.key;
     if (current == null) return KeyEventResult.ignored;
-    final candidates =
-        _nodes.keys.where((day) => (day - current) * step > 0).toList()..sort(
-          (a, b) =>
-              (a - current - step).abs().compareTo((b - current - step).abs()),
-        );
+    final first = widget.month;
+    (int x, int y) coords(int day) {
+      final position = first.weekday - 2 + day;
+      return widget.horizontal
+          ? (position ~/ 7, position % 7)
+          : (position % 7, position ~/ 7);
+    }
+
+    final (cx, cy) = coords(current);
+    final candidates = _nodes.keys.where((day) {
+      final (x, y) = coords(day);
+      if (dx != 0) return y == cy && (x - cx) * dx > 0;
+      return x == cx && (y - cy) * dy > 0;
+    }).toList()
+      ..sort((a, b) {
+        final (ax, ay) = coords(a);
+        final (bx, by) = coords(b);
+        final da = dx != 0 ? (ax - cx).abs() : (ay - cy).abs();
+        final db = dx != 0 ? (bx - cx).abs() : (by - cy).abs();
+        return da.compareTo(db);
+      });
     if (candidates.isEmpty) return KeyEventResult.ignored;
     final next = _nodes[candidates.first]!;
     _nodes[current]!.skipTraversal = true;
@@ -264,12 +278,14 @@ class _HistoryTimelineDayListState extends State<HistoryTimelineDayList> {
       final initial = widget.initial;
       if (!_controller.hasClients || initial == null) return;
       final month = formatLocalDate(initial).substring(0, 7);
-      final index = _days.indexWhere(
-        (day) => widget.focusDate == null
-            ? day.localDate.startsWith(month)
-            : day.localDate == widget.focusDate,
-      );
-      if (index > 0 || index == 0 && widget.focusDate != null) {
+      final focus = widget.focusDate;
+      final focusIndex = focus != null && focus.startsWith(month)
+          ? _days.indexWhere((day) => day.localDate == focus)
+          : -1;
+      final index = focusIndex >= 0
+          ? focusIndex
+          : _days.indexWhere((day) => day.localDate.startsWith(month));
+      if (index > 0 || (index == 0 && focusIndex >= 0)) {
         _controller.jumpTo(
           (48 + index * _extent).clamp(
             0.0,

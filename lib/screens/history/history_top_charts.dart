@@ -171,7 +171,7 @@ class _ArtistCloud extends StatefulWidget {
 }
 
 class _ArtistCloudState extends State<_ArtistCloud> {
-  final _selected = ValueNotifier<int>(0);
+  final _selected = ValueNotifier<String?>(null);
   // A report refresh can change counts and ranks without changing any name.
   // Avoid remeasuring text or solving the line breaks on those rebuilds.
   (TextStyle, TextDirection, double, double)? _lastMetrics;
@@ -203,26 +203,31 @@ class _ArtistCloudState extends State<_ArtistCloud> {
       tooltip: label,
       onPressed: () => entry.open(context),
       onFocusChange: (focus) {
-        if (focus) _selected.value = i;
+        if (focus) _selected.value = entry.key;
       },
       onHover: (hover) {
-        if (hover) _selected.value = i;
+        if (hover) _selected.value = entry.key;
       },
-      child: ValueListenableBuilder<int>(
+      child: ValueListenableBuilder<String?>(
         valueListenable: _selected,
-        builder: (context, current, _) => AnimatedDefaultTextStyle(
-          duration: Duration(milliseconds: reduced ? 0 : 120),
-          style: m.type(
-            size,
-            weight: FontWeight.w700,
-            tracking: -.025,
-            height: 1.04,
-            color: i == current.clamp(0, widget.entries.length - 1)
-                ? m.accent
-                : i.isOdd
-                ? m.muted
-                : m.ink,
-          ),
+        builder: (context, current, _) {
+          final activeKey =
+              current != null && widget.entries.any((e) => e.key == current)
+              ? current
+              : widget.entries.firstOrNull?.key;
+          return AnimatedDefaultTextStyle(
+            duration: Duration(milliseconds: reduced ? 0 : 120),
+            style: m.type(
+              size,
+              weight: FontWeight.w700,
+              tracking: -.025,
+              height: 1.04,
+              color: entry.key == activeKey
+                  ? m.accent
+                  : i.isOdd
+                  ? m.muted
+                  : m.ink,
+            ),
           child: justified
               ? FittedBox(
                   fit: BoxFit.scaleDown,
@@ -230,7 +235,8 @@ class _ArtistCloudState extends State<_ArtistCloud> {
                   child: Text(entry.name, maxLines: 1),
                 )
               : Text(entry.name, maxLines: 2, overflow: TextOverflow.ellipsis),
-        ),
+          );
+        },
       ),
     );
   }

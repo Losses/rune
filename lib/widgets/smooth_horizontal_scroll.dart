@@ -128,7 +128,30 @@ class _PanoramaFling extends Simulation {
 
 // SingleChildScrollView corrects its offset on every layout. An artwork or
 // hover update can otherwise snap a stretched strip to its edge mid-gesture.
-class _PanoramaPosition extends ScrollPositionWithSingleContext {
+class _SettlingScrollPosition extends ScrollPositionWithSingleContext {
+  _SettlingScrollPosition({
+    required super.physics,
+    required super.context,
+    required super.initialPixels,
+    required super.keepScrollOffset,
+    required super.oldPosition,
+    required super.debugLabel,
+    required this.settleOverscroll,
+  });
+
+  final bool settleOverscroll;
+
+  @override
+  void absorb(ScrollPosition other) {
+    super.absorb(other);
+    if (settleOverscroll && hasContentDimensions && outOfRange) {
+      correctPixels(pixels.clamp(minScrollExtent, maxScrollExtent));
+      goIdle();
+    }
+  }
+}
+
+class _PanoramaPosition extends _SettlingScrollPosition {
   _PanoramaPosition({
     required super.physics,
     required super.context,
@@ -136,6 +159,7 @@ class _PanoramaPosition extends ScrollPositionWithSingleContext {
     required super.keepScrollOffset,
     required super.oldPosition,
     required super.debugLabel,
+    required super.settleOverscroll,
   });
 
   @override
@@ -156,6 +180,8 @@ class SmoothScrollController extends ScrollController {
   late final LerpController _lerpController;
   bool _applyingStep = false;
   bool _reduceMotion = false;
+  double? _recoveryTarget;
+  int _recoveryGeneration = 0;
 
   SmoothScrollController({
     super.initialScrollOffset,
@@ -204,6 +230,18 @@ class SmoothScrollController extends ScrollController {
           keepScrollOffset: keepScrollOffset,
           oldPosition: oldPosition,
           debugLabel: debugLabel,
+          settleOverscroll: _reduceMotion,
+        );
+      }
+      if (_reduceMotion && oldPosition != null) {
+        return _SettlingScrollPosition(
+          physics: physics,
+          context: context,
+          initialPixels: initialScrollOffset,
+          keepScrollOffset: keepScrollOffset,
+          oldPosition: oldPosition,
+          debugLabel: debugLabel,
+          settleOverscroll: true,
         );
       }
     }
@@ -222,7 +260,11 @@ class SmoothScrollController extends ScrollController {
     if (!_applyingStep) _cancelGlide();
   }
 
-  void _cancelGlide() => _lerpController.stop();
+  void _cancelGlide() {
+    _lerpController.stop();
+    _recoveryTarget = null;
+    _recoveryGeneration++;
+  }
 
   double _bound(double value) =>
       value.clamp(position.minScrollExtent, position.maxScrollExtent);
@@ -254,6 +296,16 @@ class SmoothScrollController extends ScrollController {
   /// Accumulate wheel ticks in the same direction, reversing immediately.
   void smoothScrollBy(double delta) {
     if (!hasClients || !position.hasContentDimensions || delta == 0) return;
+    if (_recoveryTarget != null && !position.isScrollingNotifier.value) {
+      _recoveryTarget = null;
+    }
+    if (_recoveryTarget case final target?) {
+      final remaining = target - offset;
+      final continuing = remaining * delta > 0;
+      final from = continuing ? target : _bound(offset);
+      scrollTo(_bound(from + delta));
+      return;
+    }
     final remaining = _lerpController.value - offset;
     final continuing = _lerpController.isAnimating && remaining * delta > 0;
     final from = continuing ? _lerpController.value : _bound(offset);
@@ -263,20 +315,41 @@ class SmoothScrollController extends ScrollController {
   /// Glide toward a destination which may be in a newly loaded group.
   void scrollTo(double x) {
     if (!hasClients || !position.hasContentDimensions) return;
-    if (_reduceMotion && (position.outOfRange || _bound(x) == x)) {
+    if (_reduceMotion) {
       _cancelGlide();
-      position.jumpTo(_bound(x));
+      if (_bound(x) == x) {
+        position.jumpTo(x);
+        return;
+      }
+      if (position.outOfRange) {
+        position.jumpTo(_bound(x));
+      }
+      _lerpController.lerp(x);
       return;
     }
     // Jumping to an overscrolled offset restarts the spring, which would
     // cancel the first wheel tick. Let a driven scroll take over in place.
     if (position.outOfRange) {
       _cancelGlide();
-      position.animateTo(
-        _bound(x),
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-      );
+      final target = _bound(x);
+      final generation = ++_recoveryGeneration;
+      _recoveryTarget = target;
+      position
+          .animateTo(
+            target,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          )
+          .whenComplete(() {
+            if (_recoveryGeneration != generation) return;
+            _recoveryTarget = null;
+            if (hasClients &&
+                position.hasContentDimensions &&
+                x != target &&
+                _bound(x) != offset) {
+              _lerpController.lerp(x);
+            }
+          });
       return;
     }
     // End a previous native fling before the first wheel step is scheduled.

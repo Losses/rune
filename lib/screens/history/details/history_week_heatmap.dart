@@ -33,21 +33,21 @@ class _HistoryWeekHeatmapState extends State<HistoryWeekHeatmap> {
   @override
   void initState() {
     super.initState();
-    _resetSelection();
+    _updatePeak();
+    _slot = _peak;
   }
 
   @override
   void didUpdateWidget(HistoryWeekHeatmap oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.plays, widget.plays)) _resetSelection();
+    if (!identical(oldWidget.plays, widget.plays)) _updatePeak();
   }
 
-  void _resetSelection() {
+  void _updatePeak() {
     _peak = 0;
     for (var i = 1; i < math.min(168, widget.plays.length); i++) {
       if (widget.plays[i] > widget.plays[_peak]) _peak = i;
     }
-    _slot = _peak;
   }
 
   @override
@@ -77,13 +77,21 @@ class _HistoryWeekHeatmapState extends State<HistoryWeekHeatmap> {
       if (event is KeyDownEvent) _open();
       return KeyEventResult.handled;
     }
-    final dx = tall ? 24 : 1;
-    final dy = tall ? 1 : 24;
+    final day = _slot ~/ 24;
+    final hour = _slot % 24;
     final next = switch (key) {
-      LogicalKeyboardKey.arrowLeft => _slot - dx,
-      LogicalKeyboardKey.arrowRight => _slot + dx,
-      LogicalKeyboardKey.arrowUp => _slot - dy,
-      LogicalKeyboardKey.arrowDown => _slot + dy,
+      LogicalKeyboardKey.arrowLeft => tall
+          ? (day > 0 ? _slot - 24 : _slot)
+          : (hour > 0 ? _slot - 1 : _slot),
+      LogicalKeyboardKey.arrowRight => tall
+          ? (day < 6 ? _slot + 24 : _slot)
+          : (hour < 23 ? _slot + 1 : _slot),
+      LogicalKeyboardKey.arrowUp => tall
+          ? (hour > 0 ? _slot - 1 : _slot)
+          : (day > 0 ? _slot - 24 : _slot),
+      LogicalKeyboardKey.arrowDown => tall
+          ? (hour < 23 ? _slot + 1 : _slot)
+          : (day < 6 ? _slot + 24 : _slot),
       LogicalKeyboardKey.home => 0,
       LogicalKeyboardKey.end => 167,
       _ => null,

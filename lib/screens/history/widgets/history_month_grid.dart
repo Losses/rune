@@ -192,7 +192,11 @@ class HistoryMonthGrid extends StatelessWidget {
                       hitTest: (p, size) {
                         final row =
                             (p.dy / rowHeight).floor() - (weekdays ? 1 : 0);
-                        final i = row * 7 + (p.dx / pitch).floor() - offset;
+                        final col = (p.dx / pitch).floor();
+                        if (row < 0 || row > 5 || col < 0 || col > 6) {
+                          return null;
+                        }
+                        final i = row * 7 + col - offset;
                         return i >= 0 && i < count ? i : null;
                       },
                       painter: (cursor) => cursor == null

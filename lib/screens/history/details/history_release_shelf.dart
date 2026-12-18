@@ -144,8 +144,27 @@ class _HistoryReleaseShelfState extends State<HistoryReleaseShelf> {
             height: math.min(height, math.max(120, _span * 30 * scale)),
             label: s.historyChooseYear,
             describe: describe,
-            hitTest: (point, size) =>
-                size.height <= 0 ? null : _nearest(point.dy / size.height),
+            hitTest: (point, size) {
+              if (size.height <= 0) return null;
+              final margin = math.min(40 * scale, size.width * .56);
+              final width = math.min(14.0, size.width * .16);
+              if (point.dx < margin || point.dx > margin + width) {
+                final labels = _layoutShelfLabels(
+                  years: years,
+                  priority: _priority,
+                  start: _start,
+                  span: _span,
+                  peak: _peak,
+                  highlighted: _selected,
+                  scale: scale,
+                  size: size,
+                );
+                for (final entry in labels) {
+                  if (entry.bounds.contains(point)) return entry.index;
+                }
+              }
+              return _nearest(point.dy / size.height);
+            },
             onSelected: _open,
             painter: (cursor) => _ShelfPainter(
               years: years,
@@ -204,6 +223,35 @@ class _HistoryReleaseShelfState extends State<HistoryReleaseShelf> {
       ],
     );
   }
+}
+
+List<({int index, Rect bounds, double fontSize})> _layoutShelfLabels({
+  required List<HistoryReleaseYearBucket> years,
+  required List<int> priority,
+  required int start,
+  required int span,
+  required int peak,
+  required int highlighted,
+  required double scale,
+  required Size size,
+}) {
+  final step = size.height / span;
+  double y(int year) => (year - start + .5) * step;
+  final occupied = <Rect>[];
+  final placed = <({int index, Rect bounds, double fontSize})>[];
+  // Place the selected year first, then the most played years that fit.
+  for (final index in [highlighted, ...priority]) {
+    final item = years[index];
+    final center = y(item.releaseYear);
+    final fontSize = (12 + 8 * math.sqrt(item.plays / peak)) * scale;
+    final height = math.min(size.height, fontSize * 1.35);
+    final top = (center - height / 2).clamp(0.0, size.height - height);
+    final bounds = Rect.fromLTWH(0, top, size.width, height);
+    if (occupied.any((rect) => rect.overlaps(bounds))) continue;
+    occupied.add(bounds);
+    placed.add((index: index, bounds: bounds, fontSize: fontSize));
+  }
+  return placed;
 }
 
 class _ShelfPainter extends CustomPainter {
@@ -268,18 +316,23 @@ class _ShelfPainter extends CustomPainter {
                 ),
       );
     }
-    final occupied = <Rect>[];
-    // Place the selected year first, then the most played years that fit.
-    for (final index in [highlighted, ...priority]) {
+    final labels = _layoutShelfLabels(
+      years: years,
+      priority: priority,
+      start: start,
+      span: span,
+      peak: peak,
+      highlighted: highlighted,
+      scale: scale,
+      size: size,
+    );
+    for (final entry in labels) {
+      final index = entry.index;
       final item = years[index];
-      final center = y(item.releaseYear);
       final lit = index == highlighted;
-      final fontSize = (12 + 8 * math.sqrt(item.plays / peak)) * scale;
-      final height = math.min(size.height, fontSize * 1.35);
-      final top = (center - height / 2).clamp(0.0, size.height - height);
-      final bounds = Rect.fromLTWH(0, top, size.width, height);
-      if (occupied.any((rect) => rect.overlaps(bounds))) continue;
-      occupied.add(bounds);
+      final fontSize = entry.fontSize;
+      final top = entry.bounds.top;
+      final height = entry.bounds.height;
       void label(String text, double x, double maxWidth, double fontSize) {
         if (maxWidth < fontSize) return;
         final painter = TextPainter(

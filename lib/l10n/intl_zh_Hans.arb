@@ -2365,7 +2365,9 @@
   "historySecondsShort": "秒",
   "historyMappedPlays": "已分类的播放",
   "historySourcePlaylist": "歌单",
+  "retry": "重试",
   "historyOfTotalPlays": "占总播放次数",
+  "historyOfMappedPlays": "占已映射播放",
   "historyComparedWith": "与 {period} 相比",
   "historyInspectChart": "调整数值或用方向键浏览。",
   "historyShowChartValue": "显示当前数值",
@@ -2379,7 +2381,7 @@
   "@historyEntityOn": {
     "description": "History detail flyout · on."
   },
-  "historyEntityIn": "音域",
+  "historyEntityIn": "声音世界",
   "@historyEntityIn": {
     "description": "History detail flyout · in."
   },
@@ -2913,6 +2915,7 @@
   },
   "historySpreadLabel": "前五位艺人占比",
   "historySpreadWide": "收听较分散，没有哪位艺人占主导。",
+  "historySpreadBalanced": "少数艺人占据了较高的播放占比。",
   "historySpreadNarrow": "大部分播放集中在几位艺人身上。",
   "historyDaysMusic": "听歌天数",
   "historyDaysStreak": "连续天数",
@@ -2935,8 +2938,8 @@
       }
     }
   },
-  "historyWorldTop": "最常听的音域",
-  "historyWorldSteady": "你收听的各个音域占比保持稳定。",
+  "historyWorldTop": "最常听的声音世界",
+  "historyWorldSteady": "你收听的各个声音世界占比保持稳定。",
   "historyWorldIncreased": "{world}增加最多，较{period}增长 {change} 个百分点。",
   "@historyWorldIncreased": {
     "placeholders": {

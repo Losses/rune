@@ -407,4 +407,30 @@ void main() {
     await tester.pumpAndSettle();
     expect(controller.offset, 0);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets(
+    'enabling reduced motion settles an active overscroll return immediately',
+    (tester) async {
+      final dispatcher = tester.binding.platformDispatcher;
+      addTearDown(dispatcher.clearAccessibilityFeaturesTestValue);
+      final controller = await _show(tester);
+      final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+      const at = Offset(90, 70);
+      await pad.panZoomStart(at);
+      await pad.panZoomUpdate(at, pan: const Offset(30, 0));
+      await pad.panZoomUpdate(at, pan: const Offset(180, 0));
+      await pad.panZoomEnd();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(controller.offset, lessThan(0));
+      dispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      await tester.pump();
+      expect(controller.offset, 0);
+      expect(controller.position.isScrollingNotifier.value, isFalse);
+      await tester.pumpAndSettle();
+      expect(controller.offset, 0);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 }

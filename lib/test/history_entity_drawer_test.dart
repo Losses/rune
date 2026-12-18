@@ -42,7 +42,10 @@ class _Scope extends HistoryScopeProvider {
   String get todayLocalDate => '2026-12-14';
 }
 
-HistoryEntityFlyoutResponse _report(HistoryEntityRefSignal entity) {
+HistoryEntityFlyoutResponse _report(
+  HistoryEntityRefSignal entity, {
+  int plays = 200,
+}) {
   final artist = entity.kind == HistoryEntityKindSignal.artist;
   final track = entity.kind == HistoryEntityKindSignal.track;
   const values = [7, 9, 12, 27, 37, 23, 28, 12, 17, 6, 13, 9];
@@ -65,7 +68,7 @@ HistoryEntityFlyoutResponse _report(HistoryEntityRefSignal entity) {
         : track
         ? _track.displayName
         : '99.9%',
-    plays: 200,
+    plays: plays,
     listenedMs: 48060000,
     completedPlays: 164,
     skippedPlays: 24,
@@ -646,20 +649,25 @@ void main() {
     'Changing period invalidates cached parent data and opens the selected day',
     (tester) async {
       final harness = _Harness(tester);
-      var loads = 0;
+      final artistScopes = <HistoryPeriodScope>[];
+      const mayScope = HistoryPeriodScopeMonth(year: 2026, month: 5);
       await harness.show(
         query: (ref, scope, {todayLocalDate}) async {
-          if (ref.kind == HistoryEntityKindSignal.artist) loads++;
-          return _report(ref);
+          if (ref.kind == HistoryEntityKindSignal.artist) {
+            artistScopes.add(scope);
+          }
+          return _report(ref, plays: scope == mayScope ? 37 : 200);
         },
       );
       await harness.press('Track, Glowed Up');
-      harness.scope.setScope(
-        const HistoryPeriodScopeMonth(year: 2026, month: 5),
-      );
+      harness.scope.setScope(mayScope);
       await tester.pumpAndSettle();
       await harness.key(LogicalKeyboardKey.escape);
-      expect(loads, 2);
+      expect(artistScopes, const [
+        HistoryPeriodScopeYear(year: 2026),
+        mayScope,
+      ]);
+      expect(find.text('37'), findsOneWidget);
       expect(find.text('plays in May 2026'), findsOneWidget);
       final chart = find.byType(HistoryColumns).first;
       expect(tester.widget<HistoryColumns>(chart).items, hasLength(31));

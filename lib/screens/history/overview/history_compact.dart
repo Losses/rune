@@ -197,7 +197,9 @@ List<Widget> _compactPanes(BuildContext context, HistoryOverview view) {
       ),
       tile(
         s.historyHabits,
-        formatPercent(data.completionRate),
+        formatPercent(
+          core.plays > 0 ? core.completedPlays * 100 / core.plays : 0.0,
+        ),
         Symbols.done_all,
         () => $push(historyHabitsRoute),
         detail: s.historyCompletionRate,

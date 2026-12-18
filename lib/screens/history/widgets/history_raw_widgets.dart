@@ -367,6 +367,7 @@ class HistoryStageSection extends StatelessWidget {
   static ({double size, double slot, bool overlap}) headingMetrics(
     BuildContext context, {
     SectionTitleOrientation orientation = SectionTitleOrientation.horizontal,
+    bool actionable = true,
   }) {
     final layout = HistoryStageLayoutScope.maybeOf(context);
     final horizontal = layout?.isHorizontal ?? false;
@@ -389,11 +390,14 @@ class HistoryStageSection extends StatelessWidget {
         (horizontal ||
             (paneWidth >= 280 &&
                 orientation == SectionTitleOrientation.horizontal));
-    final slot = vertical
+    final rawSlot = vertical
         ? 0.0
         : overlap
         ? em * (compact ? 28 / 60 : 34 / 72)
         : math.max(48.0, em * 1.08 + 3);
+    final slot = horizontal && !vertical && overlap && actionable
+        ? math.max(historyActionExtent, rawSlot)
+        : rawSlot;
     return (size: size, slot: slot, overlap: overlap);
   }
 
@@ -408,6 +412,7 @@ class HistoryStageSection extends StatelessWidget {
     final (:size, :slot, :overlap) = headingMetrics(
       context,
       orientation: desktopOrientation,
+      actionable: onTitleTap != null,
     );
     final em = MediaQuery.textScalerOf(context).scale(size);
     final gap = vertical ? (metro.highContrast ? em + 8 : 40.0) : 0.0;
@@ -418,10 +423,15 @@ class HistoryStageSection extends StatelessWidget {
     final leading = !horizontal && overlap && onTitleTap != null
         ? (historyActionExtent - slot).clamp(0.0, spacing)
         : 0.0;
+    final compact = layout?.compact ?? false;
+    final visualSlot = em * (compact ? 28 / 60 : 34 / 72);
+    final headingLeading = horizontal && !vertical && overlap && onTitleTap != null
+        ? (slot - visualSlot).clamp(0.0, historyActionExtent)
+        : leading;
     final heading = _StageHeading(
       title: title,
       onPressed: onTitleTap,
-      leading: leading,
+      leading: headingLeading,
       vertical: vertical,
       overlap: overlap,
       fontSize: size,

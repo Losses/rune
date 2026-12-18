@@ -212,9 +212,12 @@ String historyHours(BuildContext context, int ms, {bool compact = false}) {
     final unit = strings.historyMinutesShort;
     return "$minutes ${unit == 'm' ? 'min' : unit}";
   }
-  final amount = NumberFormat.decimalPattern(
-    Localizations.localeOf(context).toString(),
-  ).format(hours);
+  final locale = Intl.verifiedLocale(
+    verifiedHistoryDateLocale(context),
+    NumberFormat.localeExists,
+    onFailure: (_) => 'en',
+  );
+  final amount = NumberFormat.decimalPattern(locale).format(hours);
   final part = (minutes % 60).toString().padLeft(2, '0');
   return '$amount ${strings.historyHoursShort} $part';
 }
