@@ -19,7 +19,7 @@ The `visualizer` crate drives Rune's eight built-in music visualizers (`Armillar
 
 ## Scene presets and switching
 
-- The built-in presets live under `visualizer/scenes/<kebab-name>/scene.toml`; static image textures (`plastic.png`, `emoji.png`, `crests.png`, `surface.png`, `glyphs.png`) live under `assets/visualizer/`.
+- The built-in presets live under `visualizer/scenes/<kebab-name>/scene.toml`; static image textures (`plastic.png`, `emoji.webp`, `emoji_sdf.webp`, `crests.png`, `surface.png`, `glyphs.png`; the emoji atlas is Fluent Emoji (3D) under the MIT licence, see `assets/NOTICE`) live under `assets/visualizer/`.
 - `Location::CoverWall` (`app:cover-wall`) keeps the Flutter cover wall visible with shader rendering paused; built-in scenes use `builtin:<name>`.
 - Switching scenes triggers short fade/cut transitions or Lab-requested transitions (`LabCommand::NextScene`). When the visualizer reopens, it resumes the last selected scene (`Visualizer::resume_from`).
 

@@ -99,8 +99,8 @@ These limits shaped the port. They hold for the narrowest targets Rune builds (S
 
 ### Assets
 
-- Store PNG files with straight alpha. A PNG stored premultiplied is multiplied again on decode, and its edges turn dark (Emoji Tunnel's atlas did this).
-- The shader samples level 0 of an image. A texture drawn much smaller than its size aliases; filter by the pixel's footprint in the shader (Emoji Tunnel uses a four-tap rotated grid).
+- Store PNG and WebP files with straight alpha (WebP: save with `exact`, or the encoder rewrites the colour under `a = 0`). An image stored premultiplied is multiplied again on decode, and its edges turn dark (Emoji Tunnel's atlas did this).
+- Upload a mip chain with `TextureSampling::linear_mipmap_clamp(max_level)` and read it with `textureLod` by the pixel's footprint. A texture drawn much smaller than its size aliases at level 0. Emoji Tunnel's 256 px cells use `max_level = 3`, so no level mixes two cells.
 
 ### HDR
 

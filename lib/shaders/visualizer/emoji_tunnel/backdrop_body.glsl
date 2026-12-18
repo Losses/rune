@@ -55,6 +55,31 @@ void main() {
     float oo = dot(o.xy, o.xy);
     float b2 = b * b;
 
+    // The wall light pulse at a structural boundary: outward from the core (ET_RING_S > 0) or
+    // inward into it (ET_RING_S < 0). The CPU writes 0 otherwise, so this frame-uniform branch
+    // costs nothing between boundaries. No beat signal is read here.
+    float ringS = ET_RING_S;
+    float ringE = abs(ringS);
+    if (ringE > 0.004) {
+      float wallR = rvReadParam(16.0) + 1.0;
+      float tR = (-b + sqrt(max(b2 - a * (oo - wallR * wallR), 0.0))) * invA;
+      vec3 pR = o + d * tR;
+      float dz = pR.z - ET_RING_Z;
+      float sigma = (ringS > 0.0) ? (0.48 + tR * 0.095) : (0.68 + tR * 0.125);
+      float invSig = 1.0 / sigma;
+      float ringBand = exp(-0.5 * dz * dz * invSig * invSig);
+      vec2 wispP = pR.xy * 0.55 + vec2(pR.z * 0.08, -pR.z * 0.06);
+#ifdef RV_T0
+      float wispN = 0.5 * rvLiteNoise(wispP);
+#else
+      float wispN = rvLiteFbm(wispP, 2);
+#endif
+      float wisp = smoothstep(0.0, 0.45, wispN + 0.18);
+      float ringFade = exp(-tR * 0.016) * smoothstep(3.0, 8.0, tR);
+      float ringGain = (ringS > 0.0) ? 0.26 : 0.22;
+      c += stCol(5) * ringBand * wisp * ringFade * ringE * mix(0.72, 1.0, ET_COLOUR) * ringGain;
+    }
+
     float radius = 4.5;
 #ifdef RV_T0
     for (int wi = 0; wi < 2; wi++) {

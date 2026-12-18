@@ -99,7 +99,7 @@ mod tests {
     }
 
     #[test]
-    fn credits_come_back_under_their_scene_and_name_twemoji() {
+    fn credits_come_back_under_their_scene_and_name_fluent_emoji() {
         let credits = credits();
         assert!(!credits.is_empty());
         let names: Vec<_> = scenes().into_iter().map(|s| s.name).collect();
@@ -108,17 +108,41 @@ mod tests {
             assert!(!credit.assets.is_empty());
             assert!(credit.assets.iter().all(|line| !line.trim().is_empty()));
         }
-        // Twemoji's licence asks for credit where its graphics are shown.
-        let twemoji = credits
+        // Fluent Emoji's MIT licence asks that the copyright notice travels with the graphics.
+        let emoji = credits
             .iter()
-            .find(|credit| credit.assets.iter().any(|line| line.contains("Twemoji")))
-            .expect("a scene credits Twemoji");
-        let line = twemoji
+            .find(|credit| {
+                credit
+                    .assets
+                    .iter()
+                    .any(|line| line.contains("Fluent Emoji"))
+            })
+            .expect("a scene credits Fluent Emoji");
+        let line = emoji
             .assets
             .iter()
-            .find(|l| l.contains("Twemoji"))
+            .find(|l| l.contains("Fluent Emoji"))
             .unwrap();
-        assert!(line.contains("CC-BY 4.0"));
+        assert!(line.contains("MIT License"));
+        // The licence text itself travels with the credit (MIT asks that the notice does), and
+        // it is the file that ships next to the atlas, byte for byte.
+        const LICENSE: &str =
+            include_str!("../../assets/visualizer/emoji_tunnel/LICENSE-FluentEmoji.txt");
+        assert_eq!(LICENSE.len(), 1141);
+        assert!(LICENSE.starts_with("    MIT License"));
+        assert!(LICENSE.contains("Copyright (c) Microsoft Corporation."));
+        for text in LICENSE.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            assert!(
+                line.contains(text),
+                "the credit lacks the licence line {text:?}"
+            );
+        }
+        // The old Twemoji atlas is gone: no credit may still name it.
+        assert!(
+            credits
+                .iter()
+                .all(|credit| credit.assets.iter().all(|line| !line.contains("Twemoji")))
+        );
         // A scene with no outside assets has no entry.
         assert!(credits.len() < scenes().len());
     }

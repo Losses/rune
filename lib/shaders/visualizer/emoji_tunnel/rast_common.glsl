@@ -27,6 +27,10 @@ const float GREY_TINT = 0.07;
 #define CAM_UP uHead[4].xyz
 #define stCol(k) uHead[5 + (k)].xyz
 #define stRamp(k) uHead[29 + (k)].xyz
+// Spare .w lanes of the camera vec4s (CPU: builtin_states/emoji_tunnel.rs to_state_vec).
+#define ET_RING_Z uHead[1].w
+#define ET_FOCUS_ZC uHead[2].w
+#define ET_RING_S uHead[3].w
 
 #ifdef RV_VERTEX_SHADER
 // Exact algebraic inverse of Emoji Tunnel's camera ray with row 0 = top (ndc.y = -1).

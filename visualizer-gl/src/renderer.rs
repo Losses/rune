@@ -493,6 +493,8 @@ struct GlResources {
     armillary: Option<scenes::armillary::ArmillaryMeshes>,
     growth: Option<scenes::growth::GrowthMeshes>,
     emoji_tunnel: Option<scenes::emoji_tunnel::EmojiTunnelMeshes>,
+    /// Set after a failed emoji atlas load or upload; no retry before this instant.
+    emoji_atlas_retry_after: Option<Instant>,
     bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
@@ -1330,6 +1332,12 @@ impl<'a> ScenePassContext<'a> {
             self.renderer
                 .get_or_load_asset_texture(self.gl, rel_path, sampling)
         }
+    }
+
+    /// (emoji, sdf) atlas textures of Emoji Tunnel; they load together or not at all.
+    pub(crate) fn get_or_load_emoji_atlas_pair(&mut self) -> (Texture, Texture) {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe { self.renderer.get_or_load_emoji_atlas_pair(self.gl) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2507,6 +2515,7 @@ impl GlVisualizerRenderer {
             armillary: None,
             growth: None,
             emoji_tunnel: None,
+            emoji_atlas_retry_after: None,
             bellamy_backdrop_key: None,
         });
         Ok(())
@@ -2868,6 +2877,75 @@ impl GlVisualizerRenderer {
             warn!("Could not load asset texture {rel_path}: no disk path or embedded fallback");
         }
         res.fallback_tex
+    }
+
+    /// (emoji, sdf). Cached under both relative paths, inserted together or not at all.
+    pub(crate) unsafe fn get_or_load_emoji_atlas_pair(
+        &mut self,
+        gl: &glow::Context,
+    ) -> (Texture, Texture) {
+        {
+            let res = self.gl_res.as_ref().expect("gl_res initialized");
+            let emoji = res.assets.get(EMOJI_ATLAS_REL).copied();
+            let sdf = res.assets.get(EMOJI_SDF_REL).copied();
+            debug_assert_eq!(emoji.is_some(), sdf.is_some(), "atlas pair cached halfway");
+            if let (Some(emoji), Some(sdf)) = (emoji, sdf) {
+                return (emoji, sdf);
+            }
+        }
+        let (transparent, retry_after) = {
+            let res = self.gl_res.as_ref().expect("gl_res initialized");
+            (res.transparent_fallback_tex, res.emoji_atlas_retry_after)
+        };
+        if !should_retry_after(retry_after, Instant::now()) {
+            return (transparent, transparent);
+        }
+        let backoff = Instant::now() + EMOJI_ATLAS_RETRY_COOLDOWN;
+        let pair = match load_emoji_atlas_pair(&self.asset_dir) {
+            Ok((pair, _source)) => pair,
+            Err(err) => {
+                warn!("Could not load the Emoji Tunnel atlas pair: {err:#}");
+                self.gl_res
+                    .as_mut()
+                    .expect("gl_res initialized")
+                    .emoji_atlas_retry_after = Some(backoff);
+                return (transparent, transparent);
+            }
+        };
+        let emoji_sampling =
+            TextureSampling::linear_mipmap_clamp(scenes::emoji_tunnel::EMOJI_ATLAS_MAX_LOD);
+        let emoji = match unsafe { upload_rgba_texture(gl, &pair.emoji, emoji_sampling) } {
+            Ok(tex) => tex,
+            Err(err) => {
+                warn!("Could not upload the emoji atlas: {err:#}");
+                self.gl_res
+                    .as_mut()
+                    .expect("gl_res initialized")
+                    .emoji_atlas_retry_after = Some(backoff);
+                return (transparent, transparent);
+            }
+        };
+        let sdf =
+            match unsafe { upload_rgba_texture(gl, &pair.sdf, TextureSampling::linear_clamp()) } {
+                Ok(tex) => tex,
+                Err(err) => {
+                    warn!("Could not upload the emoji distance-field atlas: {err:#}");
+                    unsafe { gl.delete_texture(emoji) };
+                    self.gl_res
+                        .as_mut()
+                        .expect("gl_res initialized")
+                        .emoji_atlas_retry_after = Some(backoff);
+                    // Transparent, not the opaque black `fallback_tex`: the cards vanish instead of
+                    // turning into black squares. Not cached: `destroy` deletes every cached texture
+                    // and the fallback is shared.
+                    return (transparent, transparent);
+                }
+            };
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        res.assets.insert(EMOJI_ATLAS_REL.to_string(), emoji);
+        res.assets.insert(EMOJI_SDF_REL.to_string(), sdf);
+        res.emoji_atlas_retry_after = None;
+        (emoji, sdf)
     }
 
     /// Shared post-processing pipeline: optional Dual Kawase Bloom (0 levels on
@@ -3535,6 +3613,75 @@ unsafe fn create_1x1_solid_texture(gl: &glow::Context, pixel: [u8; 4]) -> Result
     Ok(texture)
 }
 
+/// Emoji Tunnel's picture atlas and its distance-field atlas. They are made together by
+/// `scripts/visualizer_emoji_atlas.py`, so they load, validate and fall back together.
+pub(crate) const EMOJI_ATLAS_REL: &str = "emoji_tunnel/emoji.webp";
+pub(crate) const EMOJI_SDF_REL: &str = "emoji_tunnel/emoji_sdf.webp";
+pub(crate) const EMOJI_ATLAS_DIM: u32 = 2048;
+pub(crate) const EMOJI_SDF_DIM: u32 = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmojiAtlasSource {
+    Disk,
+    Embedded,
+}
+
+pub(crate) struct EmojiAtlasPair {
+    pub emoji: image::RgbaImage,
+    pub sdf: image::RgbaImage,
+}
+
+fn decode_emoji_atlas(name: &str, bytes: &[u8], dim: u32) -> Result<image::RgbaImage> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
+        .with_context(|| format!("{name}: not a decodable WebP image"))?
+        .to_rgba8();
+    if img.dimensions() != (dim, dim) {
+        bail!(
+            "{name}: expected {dim}x{dim} pixels, got {}x{}",
+            img.width(),
+            img.height()
+        );
+    }
+    Ok(img)
+}
+
+/// Decodes both WebP images and checks their sizes; any failure fails the whole pair.
+pub(crate) fn decode_emoji_atlas_pair(emoji: &[u8], sdf: &[u8]) -> Result<EmojiAtlasPair> {
+    Ok(EmojiAtlasPair {
+        emoji: decode_emoji_atlas(EMOJI_ATLAS_REL, emoji, EMOJI_ATLAS_DIM)?,
+        sdf: decode_emoji_atlas(EMOJI_SDF_REL, sdf, EMOJI_SDF_DIM)?,
+    })
+}
+
+/// The pair compiled into the binary.
+pub(crate) fn embedded_emoji_atlas_pair() -> Result<EmojiAtlasPair> {
+    let emoji = embedded_asset_bytes(EMOJI_ATLAS_REL)
+        .context("the emoji atlas is not embedded in the binary")?;
+    let sdf = embedded_asset_bytes(EMOJI_SDF_REL)
+        .context("the emoji distance-field atlas is not embedded in the binary")?;
+    decode_emoji_atlas_pair(emoji, sdf)
+}
+
+/// Both files from `asset_dir` when both read and decode, else both embedded.
+pub(crate) fn load_emoji_atlas_pair(
+    asset_dir: &Path,
+) -> Result<(EmojiAtlasPair, EmojiAtlasSource)> {
+    if !asset_dir.as_os_str().is_empty() {
+        let read = |rel: &str| {
+            let path = asset_dir.join(rel);
+            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))
+        };
+        let disk = read(EMOJI_ATLAS_REL)
+            .and_then(|emoji| Ok((emoji, read(EMOJI_SDF_REL)?)))
+            .and_then(|(emoji, sdf)| decode_emoji_atlas_pair(&emoji, &sdf));
+        match disk {
+            Ok(pair) => return Ok((pair, EmojiAtlasSource::Disk)),
+            Err(err) => warn!("Using the embedded Emoji Tunnel atlas pair: {err:#}"),
+        }
+    }
+    Ok((embedded_emoji_atlas_pair()?, EmojiAtlasSource::Embedded))
+}
+
 pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
     let normalized = rel_path.replace('\\', "/");
     match normalized.trim_start_matches('/') {
@@ -3548,8 +3695,11 @@ pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
         "crt_wall/plastic_tone.png" => Some(include_bytes!(
             "../../assets/visualizer/crt_wall/plastic_tone.png"
         )),
-        "emoji_tunnel/emoji.png" => Some(include_bytes!(
-            "../../assets/visualizer/emoji_tunnel/emoji.png"
+        "emoji_tunnel/emoji.webp" => Some(include_bytes!(
+            "../../assets/visualizer/emoji_tunnel/emoji.webp"
+        )),
+        "emoji_tunnel/emoji_sdf.webp" => Some(include_bytes!(
+            "../../assets/visualizer/emoji_tunnel/emoji_sdf.webp"
         )),
         "emoji_tunnel/crests.png" => Some(include_bytes!(
             "../../assets/visualizer/emoji_tunnel/crests.png"
@@ -3565,6 +3715,14 @@ pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// How long a failed emoji atlas load or upload blocks the next attempt.
+const EMOJI_ATLAS_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// True when no cooldown is active at `now`.
+fn should_retry_after(retry_after: Option<Instant>, now: Instant) -> bool {
+    retry_after.is_none_or(|until| now >= until)
+}
+
 unsafe fn upload_rgba_texture(
     gl: &glow::Context,
     img: &image::RgbaImage,
@@ -3574,6 +3732,12 @@ unsafe fn upload_rgba_texture(
     let texture = unsafe { gl.create_texture() }
         .map_err(|e| anyhow::anyhow!("glCreateTexture (PNG) failed: {e}"))?;
     unsafe {
+        // Drain stale errors (bounded: a lost context can report one forever).
+        for _ in 0..16 {
+            if gl.get_error() == glow::NO_ERROR {
+                break;
+            }
+        }
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         gl.tex_parameter_i32(
             glow::TEXTURE_2D,
@@ -3610,6 +3774,13 @@ unsafe fn upload_rgba_texture(
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max_level);
             gl.generate_mipmap(glow::TEXTURE_2D);
+        }
+        let err = gl.get_error();
+        if err != glow::NO_ERROR {
+            gl.delete_texture(texture);
+            return Err(anyhow::anyhow!(
+                "texture upload failed ({w}x{h}) (GL error 0x{err:x})"
+            ));
         }
     }
     Ok(texture)
@@ -3657,6 +3828,18 @@ mod tests {
     use crate::state::pack_frame_snapshot;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn emoji_atlas_retry_respects_cooldown() {
+        let now = Instant::now();
+        assert!(should_retry_after(None, now));
+        assert!(!should_retry_after(
+            Some(now + EMOJI_ATLAS_RETRY_COOLDOWN),
+            now
+        ));
+        assert!(should_retry_after(Some(now), now));
+        assert!(should_retry_after(Some(now), now + Duration::from_secs(1)));
+    }
 
     #[test]
     fn glslang_validates_all_production_validation_and_vertex_shaders() {
@@ -4006,7 +4189,8 @@ mod tests {
             "growth/surface_tone.png",
             "crt_wall/plastic.png",
             "crt_wall/plastic_tone.png",
-            "emoji_tunnel/emoji.png",
+            "emoji_tunnel/emoji.webp",
+            "emoji_tunnel/emoji_sdf.webp",
             "emoji_tunnel/crests.png",
             "neon_street/glyphs.png",
             "neon_street/glyphs_a.png",
@@ -4019,6 +4203,195 @@ mod tests {
                 .to_rgba8();
             assert!(img.width() > 0 && img.height() > 0);
         }
+    }
+
+    #[test]
+    fn emoji_atlases_match_their_contract() {
+        let atlas_bytes = embedded_asset_bytes(EMOJI_ATLAS_REL).unwrap();
+        let sdf_bytes = embedded_asset_bytes(EMOJI_SDF_REL).unwrap();
+        assert!(
+            atlas_bytes.len() <= 524_288,
+            "emoji.webp {}",
+            atlas_bytes.len()
+        );
+        assert!(
+            sdf_bytes.len() <= 131_072,
+            "emoji_sdf.webp {}",
+            sdf_bytes.len()
+        );
+        assert!(
+            atlas_bytes.len() + sdf_bytes.len() <= 662_862,
+            "the pair is larger than the PNG atlas it replaced"
+        );
+        let pair = decode_emoji_atlas_pair(atlas_bytes, sdf_bytes).unwrap();
+        let (atlas, sdf) = (pair.emoji, pair.sdf);
+        assert_eq!(atlas.dimensions(), (2048, 2048));
+        assert_eq!(sdf.dimensions(), (256, 256));
+        let px = |x: usize, y: usize| atlas.get_pixel(x as u32, y as u32).0;
+
+        // Where the dome height is zero the rim normal stays neutral (~128, 128); a premultiplied
+        // resize or a WebP encoder that rewrites the colour under a = 0 would turn it into 0, 0.
+        let flat: Vec<_> = sdf.pixels().filter(|p| p.0[3] == 0).collect();
+        assert!(!flat.is_empty());
+        let neutral = flat
+            .iter()
+            .filter(|p| (110..=146).contains(&p.0[0]) && (110..=146).contains(&p.0[1]))
+            .count();
+        assert!(
+            neutral * 100 >= flat.len() * 95,
+            "only {neutral} of {} zero-height texels keep a neutral normal",
+            flat.len()
+        );
+
+        // Every picture sits inside its cell with at least 16 px of padding. The threshold is
+        // 8, not 0, to tolerate the faint noise of lossy alpha.
+        for k in 0..64usize {
+            let (ox, oy) = ((k % 8) * 256, (k / 8) * 256);
+            let (mut x0, mut y0, mut x1, mut y1) = (256, 256, 0, 0);
+            for y in 0..256 {
+                for x in 0..256 {
+                    if px(ox + x, oy + y)[3] > 8 {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+            assert!(x0 <= x1, "cell {k} is empty");
+            assert!(
+                x0 >= 16 && y0 >= 16 && x1 < 240 && y1 < 240,
+                "cell {k} box ({x0},{y0})-({x1},{y1}) leaves no padding"
+            );
+        }
+
+        // The colour under transparent texels next to the picture is bled from it.
+        let solid: Vec<bool> = atlas.pixels().map(|p| p.0[3] > 128).collect();
+        let (mut near, mut bled) = (0usize, 0usize);
+        for y in 2..2046usize {
+            for x in 2..2046usize {
+                let p = px(x, y);
+                if p[3] > 2 {
+                    continue;
+                }
+                let mut close = false;
+                'scan: for dy in 0..5 {
+                    for dx in 0..5 {
+                        if solid[(y + dy - 2) * 2048 + x + dx - 2] {
+                            close = true;
+                            break 'scan;
+                        }
+                    }
+                }
+                if close {
+                    near += 1;
+                    bled += (p[0].max(p[1]).max(p[2]) > 0) as usize;
+                }
+            }
+        }
+        assert!(near > 1000, "{near}");
+        assert!(bled * 100 >= near * 95, "bled {bled} of {near}");
+
+        // The alpha is straight: where it is partial the colour is stronger than it.
+        let (mut partial, mut straight) = (0usize, 0usize);
+        for p in atlas.pixels() {
+            let a = p.0[3];
+            if a > 0 && a < 255 {
+                partial += 1;
+                straight += (p.0[0].max(p.0[1]).max(p.0[2]) > a) as usize;
+            }
+        }
+        assert!(partial > 10_000);
+        assert!(straight * 2 >= partial, "straight {straight} of {partial}");
+
+        // The distance field's edge (B = 0.5) agrees with the picture's alpha, per 8x8 block.
+        let (mut checked, mut agree) = (0usize, 0usize);
+        for sy in 0..256usize {
+            for sx in 0..256usize {
+                let mut sum = 0u32;
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        sum += px(sx * 8 + dx, sy * 8 + dy)[3] as u32;
+                    }
+                }
+                let a = sum as f32 / (64.0 * 255.0);
+                let b = sdf.get_pixel(sx as u32, sy as u32).0[2] as f32 / 255.0;
+                if a > 0.75 {
+                    checked += 1;
+                    agree += (b >= 0.5) as usize;
+                } else if a < 0.25 {
+                    checked += 1;
+                    agree += (b < 0.5) as usize;
+                }
+            }
+        }
+        assert!(agree * 100 >= checked * 97, "agree {agree} of {checked}");
+    }
+
+    #[test]
+    fn emoji_atlas_pair_embedded_decodes() {
+        let pair = embedded_emoji_atlas_pair().unwrap();
+        assert_eq!(pair.emoji.dimensions(), (EMOJI_ATLAS_DIM, EMOJI_ATLAS_DIM));
+        assert_eq!(pair.sdf.dimensions(), (EMOJI_SDF_DIM, EMOJI_SDF_DIM));
+    }
+
+    #[test]
+    fn emoji_atlas_pair_rejects_bad_inputs() {
+        let emoji = embedded_asset_bytes(EMOJI_ATLAS_REL).unwrap();
+        let sdf = embedded_asset_bytes(EMOJI_SDF_REL).unwrap();
+        let crests = embedded_asset_bytes("emoji_tunnel/crests.png").unwrap();
+        assert!(decode_emoji_atlas_pair(emoji, sdf).is_ok());
+        assert!(decode_emoji_atlas_pair(&emoji[..emoji.len() / 2], sdf).is_err());
+        assert!(decode_emoji_atlas_pair(sdf, emoji).is_err());
+        assert!(decode_emoji_atlas_pair(crests, sdf).is_err());
+        assert!(decode_emoji_atlas_pair(&[], sdf).is_err());
+        assert!(decode_emoji_atlas_pair(emoji, &[]).is_err());
+    }
+
+    fn write_atlas_file(dir: &Path, rel: &str, bytes: &[u8]) {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn emoji_atlas_pair_falls_back_together_when_one_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_atlas_file(
+            dir.path(),
+            EMOJI_ATLAS_REL,
+            embedded_asset_bytes(EMOJI_ATLAS_REL).unwrap(),
+        );
+        let (_, source) = load_emoji_atlas_pair(dir.path()).unwrap();
+        assert_eq!(source, EmojiAtlasSource::Embedded);
+    }
+
+    #[test]
+    fn emoji_atlas_pair_falls_back_together_when_one_file_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        write_atlas_file(
+            dir.path(),
+            EMOJI_ATLAS_REL,
+            embedded_asset_bytes(EMOJI_ATLAS_REL).unwrap(),
+        );
+        write_atlas_file(dir.path(), EMOJI_SDF_REL, &[0xA5; 16]);
+        let (pair, source) = load_emoji_atlas_pair(dir.path()).unwrap();
+        assert_eq!(source, EmojiAtlasSource::Embedded);
+        let embedded = embedded_emoji_atlas_pair().unwrap();
+        assert_eq!(pair.emoji.as_raw(), embedded.emoji.as_raw());
+        assert_eq!(pair.sdf.as_raw(), embedded.sdf.as_raw());
+    }
+
+    #[test]
+    fn emoji_atlas_pair_loads_from_disk_when_both_are_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        for rel in [EMOJI_ATLAS_REL, EMOJI_SDF_REL] {
+            write_atlas_file(dir.path(), rel, embedded_asset_bytes(rel).unwrap());
+        }
+        let (_, source) = load_emoji_atlas_pair(dir.path()).unwrap();
+        assert_eq!(source, EmojiAtlasSource::Disk);
+        let (_, source) = load_emoji_atlas_pair(Path::new("")).unwrap();
+        assert_eq!(source, EmojiAtlasSource::Embedded);
     }
 
     #[test]
