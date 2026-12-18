@@ -12,21 +12,15 @@ uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 uniform sampler2D uState;
-#ifndef RV_T0
-uniform sampler2D uGlyphs;
-uniform sampler2D uGlyphsA;
-#endif
 #include "../state_helpers.glsl"
 #include "rast_common.glsl"
-#ifndef RV_T0
-#include "glyphs.glsl"
-#endif
 
 in vec3 vWorldPos;
 flat in vec4 vInfo;
-flat in vec4 vStack;
-flat in vec4 vBigBox;
-flat in vec4 vSpanKind;
+flat in vec3 vSpanKind;
+flat in vec3 vShopLight;
+flat in vec3 vSignLight;
+flat in vec3 vSignSpan;
 
 vec3 nsBigScreenUpper(vec2 id, float x, float y, float w, float h, float aa, float stChanges, float stRingTime, float stRingGap, float stScroll, float stDistrict, float stDark) {
   float mode = floor(nsH21(id + vec2(floor(stChanges / 16.0), 4.2)) * 3.0);
@@ -112,168 +106,68 @@ vec3 nsStoreys(vec2 id, float k, float u, float y, float hb, vec3 light, float a
   return c;
 }
 
-float nsFacadeAa() {
+void main() {
   vec3 rel = vWorldPos - uHead[0].xyz;
   float dist = length(rel);
-  float dnx = rel.x / max(dist, 1e-5);
+  vec3 dn = rel / max(dist, 1e-5);
   float pix = uHead[1].z * 0.72 / max(uSize.y, 1.0) * 1.2;
-  return dist * pix / max(abs(dnx), 0.08);
-}
+  float aa = dist * pix / max(abs(dn.x), 0.08);
 
-void main() {
-  float aa = nsFacadeAa();
   float y = vWorldPos.y;
   vec2 span = vSpanKind.xy;
   float width = span.y * UNIT;
   float ub = vWorldPos.z - span.x * UNIT;
-  float ab = (vInfo.y > 0.0) ? (width - ub) : ub;
+  float s = vInfo.y;
+  float hb = vInfo.w;
+  float ab = (s > 0.0) ? (width - ub) : ub;
+
+  vec2 bid = vec2(span.x, s);
+  float stDistrict = uHead[3].w;
+  float stDark = uHead[3].y;
+  float nearSign = exp(-abs(vWorldPos.z - vSignSpan.x) * 0.9)
+    * smoothstep(vSignSpan.y - 2.0, vSignSpan.y, y)
+    * smoothstep(vSignSpan.z + 2.0, vSignSpan.z, y);
+  vec3 light = rvReadParam(30.0) * vec3(0.9, 0.95, 1.1)
+    + vShopLight * 0.12 * exp(-max(y - 2.5, 0.0) * 0.45)
+    + vSignLight * 0.08 * nearSign;
 
   vec3 col = vec3(0.0);
-  {
-    float n = vInfo.x;
-    float s = vInfo.y;
-    float hb = vInfo.w;
-    float u = vWorldPos.z - n * UNIT;
-    vec2 bid = vec2(span.x, s);
-    float stDistrict = uHead[3].w;
-    float stDark = uHead[3].y;
-    vec4 sg = nsSignAt(n, s, uHead[4].z, uHead[5]);
-    float nearSign = (sg.y > 0.0) ? (exp(-abs(vWorldPos.z - sg.x) * 0.9) * smoothstep(sg.z - 2.0, sg.z, y) * smoothstep(sg.w + 2.0, sg.w, y)) : 0.0;
-    vec3 light = rvReadParam(30.0) * vec3(0.9, 0.95, 1.1) + nsShopLight(n, s, stDistrict) * 0.12 * exp(-max(y - 2.5, 0.0) * 0.45) + nsSignLight(n, s, stDistrict, stDark) * 0.08 * nearSign;
-    float kind = vSpanKind.z;
-    float windows = -1.0;
-    if (kind < 0.16 && hb > 12.0) {
-      float top = min(hb - 1.2, 3.4 + 4.0 * STOREY);
-      col = nsAlbedoOf(bid) * light * 0.5;
-      if (y > 3.4 && y < top && ab > 0.3 && ab < width - 0.3) {
-        col = nsBigScreenUpper(bid, ab - 0.3, top - y, width - 0.6, top - 3.4, aa, uHead[3].z, uHead[2].x, uHead[2].y, uHead[2].w, stDistrict, stDark);
-      }
-    } else if (kind < 0.32) {
-      windows = 0.2;
-    } else if (kind < 0.47) {
-      windows = 0.65;
-    } else if (kind < 0.6) {
-      windows = 0.95;
-    } else {
-      float fl = floor((y - 3.1) / STOREY);
-      float fy = (y - 3.1) / STOREY - fl;
-      vec2 fid = vec2(n * 7.0 + fl, s * 13.0 + 1.0);
-#ifndef RV_T0
-      if (nsH21(fid) < 0.22 && fl < 3.0 && y < hb - 0.6) {
-        float along = (s > 0.0) ? (UNIT - u) : u;
-        col = nsPanel(fid, along - 0.25, (0.88 - fy) * STOREY, UNIT - 0.5, 0.76 * STOREY, aa, stDistrict, stDark);
-      } else
-#endif
-      {
-        windows = nsH21(bid + 3.1);
-      }
+  float kind = vSpanKind.z;
+  float windows = -1.0;
+  if (kind < 0.16 && hb > 12.0) {
+    float top = min(hb - 1.2, 3.4 + 4.0 * STOREY);
+    col = nsAlbedoOf(bid) * light * 0.5;
+    if (y > 3.4 && y < top && ab > 0.3 && ab < width - 0.3) {
+      col = nsBigScreenUpper(bid, ab - 0.3, top - y, width - 0.6, top - 3.4, aa, uHead[3].z, uHead[2].x, uHead[2].y, uHead[2].w, stDistrict, stDark);
     }
-    if (windows >= 0.0) {
-      col = nsStoreys(bid, windows, ub, y - 0.1, hb, light, aa);
-      if (kind < 0.32) {
-        col *= 0.5;
-        float k = floor(ub / 0.75);
-        float x = fract(ub / 0.75) - 0.5;
-        float tube = smoothstep(0.06 + aa, 0.0, abs(x)) * rv_band(y, 3.3, hb - 0.8, aa) * step(0.5, k) * step(k, width / 0.75 - 1.5);
-        col += nsNeon(nsH21(vec2(k, span.x) + 5.5), stDistrict) * 3.0 * tube * nsSignLit(bid, stDark);
-      } else if (kind >= 0.47 && kind < 0.6) {
-        float fy = fract((y - 0.1) / STOREY);
-        float ac = rv_band(fract(ub / 1.5), 0.55, 0.85, aa / 1.5) * rv_band(fy, 0.24, 0.4, aa / STOREY)
-          * step(nsH21(vec2(floor(ub / 1.5), floor((y - 0.1) / STOREY)) + bid), 0.5);
-        col = mix(col, vec3(0.5, 0.5, 0.48) * light * 2.0 + vec3(0.006), ac);
-      }
-    }
-    float corner = 0.7 + 0.3 * smoothstep(0.0, 0.4, min(ub, width - ub));
-    float under = 0.6 + 0.4 * smoothstep(3.1, 3.7, y);
-    col *= (0.3 + 0.7 * rv_band(ub, 0.08, width - 0.08, aa)) * corner * under;
+  } else if (kind < 0.32) {
+    windows = 0.2;
+  } else if (kind < 0.47) {
+    windows = 0.65;
+  } else if (kind < 0.6) {
+    windows = 0.95;
+  } else {
+    windows = nsH21(bid + 3.1);
   }
-
-#ifndef RV_T0
-  {
-    vec4 st = vStack;
-    bool inStack = st.y > 0.0 && ab > st.x && ab < st.x + st.y && y > st.z && y < st.w;
-    bool inBig = false;
-    vec4 bx = vBigBox;
-    float bigShape = 0.0;
-    float bigCover = 1.0;
-    float ringMask = 0.0;
-    float edgeDark = 0.0;
-    vec2 bid = vec2(span.x, vInfo.y);
-    if (!inStack) {
-      if (bx.z > 0.0 && ab > bx.x && ab < bx.x + bx.z && y < bx.y && y > bx.y - bx.w) {
-        bigShape = nsBigShape(bid);
-        bool bigBoxed = bigShape < 0.5 || bigShape > 2.5;
-        if (bigBoxed) {
-          inBig = true;
-        } else {
-          vec2 q = vec2(ab - bx.x, bx.y - y) - 0.5 * bx.zw;
-          float r = 0.5 * bx.z;
-          float bigSd = (bigShape < 1.5) ? (length(q) - r) : ((abs(q.x) + abs(q.y) - r) * 0.7071);
-          bigCover = smoothstep(aa, -aa, bigSd);
-          inBig = bigCover > 0.0;
-          ringMask = smoothstep(0.022 + aa, 0.0, abs(bigSd + 0.1));
-          edgeDark = smoothstep(-0.05 - aa, -0.05, bigSd);
-        }
-      }
-    }
-    if (inStack || inBig) {
-      vec2 lid;
-      float lword;
-      float lfr;
-      float lx;
-      float ly;
-      float lw;
-      float lh;
-      float linset;
-      if (inStack) {
-        float sh = st.w - st.z;
-        float count = max(floor(sh / 1.7), 1.0);
-        float seg = sh / count;
-        float k = min(floor((st.w - y) / seg), count - 1.0);
-        float v = (st.w - y) - k * seg;
-        lid = vec2(span.x * 5.0 + k, vInfo.y * 3.0 + 41.0);
-        lword = (nsH21(lid + 9.9) < 0.3) ? nsBigWord(lid, nsH21(lid + 9.7) < 0.4) : nsWordFor(lid, 4.0);
-        lfr = (nsH21(lid + 13.1) < 0.15) ? 2.0 : 1.0;
-        lx = ab - st.x;
-        ly = v - 0.05;
-        lw = st.y;
-        lh = seg - 0.1;
-        linset = 0.0;
-        edgeDark = 1.0 - rv_band(v, 0.05, seg - 0.05, aa);
-      } else {
-        bool bigBoxed = bigShape < 0.5 || bigShape > 2.5;
-        lid = bid;
-        lword = nsBigWord(bid, bigShape > 2.5);
-        lfr = bigBoxed ? ((nsH21(bid + 13.1) < 0.3) ? 2.0 : 1.0) : 0.0;
-        lx = ab - bx.x;
-        ly = bx.y - y;
-        lw = bx.z;
-        lh = bx.w;
-        linset = bigBoxed ? 0.0 : ((bigShape < 1.5) ? 0.15 : 0.25) * bx.z;
-      }
-      vec3 signCol = nsLettered(lid, nsNeon(nsH21(lid + 4.7), uHead[3].w), lword, nsFaceOf(lid), true, lx, ly, lw, lh, floor(nsH21(lid + 3.6) * 4.0), lfr, linset, aa);
-      float lglow = nsGlowNow() * ((inStack ? 0.75 : 0.8) + (inStack ? 0.4 : 0.35) * nsH21(lid + 2.8)) * nsFlicker(lid);
-      signCol *= lglow;
-      if (inStack) {
-        signCol = mix(signCol * 0.03 + vec3(0.01), signCol, nsSignLit(lid, uHead[3].y));
-        col = mix(signCol, vec3(0.03), edgeDark);
-      } else {
-        if (ringMask > 0.0) {
-          signCol = mix(signCol, vec3(1.6, 1.55, 1.45) * lglow, ringMask);
-        }
-        if (edgeDark > 0.0) {
-          signCol = mix(signCol, vec3(0.035), edgeDark);
-        }
-        signCol = mix(signCol * 0.03 + vec3(0.01), signCol, nsSignLit(lid, uHead[3].y));
-        col = (bigCover >= 1.0) ? signCol : mix(col, signCol, bigCover);
-      }
+  if (windows >= 0.0) {
+    col = nsStoreys(bid, windows, ub, y - 0.1, hb, light, aa);
+    if (kind < 0.32) {
+      col *= 0.5;
+      float k = floor(ub / 0.75);
+      float x = fract(ub / 0.75) - 0.5;
+      float tube = smoothstep(0.06 + aa, 0.0, abs(x)) * rv_band(y, 3.3, hb - 0.8, aa) * step(0.5, k) * step(k, width / 0.75 - 1.5);
+      col += nsNeon(nsH21(vec2(k, span.x) + 5.5), stDistrict) * 3.0 * tube * nsSignLit(bid, stDark);
+    } else if (kind >= 0.47 && kind < 0.6) {
+      float fy = fract((y - 0.1) / STOREY);
+      float ac = rv_band(fract(ub / 1.5), 0.55, 0.85, aa / 1.5) * rv_band(fy, 0.24, 0.4, aa / STOREY)
+        * step(nsH21(vec2(floor(ub / 1.5), floor((y - 0.1) / STOREY)) + bid), 0.5);
+      col = mix(col, vec3(0.5, 0.5, 0.48) * light * 2.0 + vec3(0.006), ac);
     }
   }
-#endif
+  float corner = 0.7 + 0.3 * smoothstep(0.0, 0.4, min(ub, width - ub));
+  float under = 0.6 + 0.4 * smoothstep(3.1, 3.7, y);
+  col *= (0.3 + 0.7 * rv_band(ub, 0.08, width - 0.08, aa)) * corner * under;
 
-  vec3 rel = vWorldPos - uHead[0].xyz;
-  float dist = length(rel);
-  vec3 dn = rel / max(dist, 1e-5);
   col = nsFogged(col, dist, dn);
   float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
   fragColor = rvEncodeHdr(col + keepUniforms);

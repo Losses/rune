@@ -3274,11 +3274,19 @@ mod tests {
                 ("crt_wall/scope_line.vert", "crt_wall/scope_line.frag"),
                 (
                     "neon_street/facade_shop.vert",
-                    "neon_street/facade_shop_t0.frag",
+                    "neon_street/facade_shop_lower_t0.frag",
                 ),
                 (
                     "neon_street/facade_shop.vert",
-                    "neon_street/facade_shop.frag",
+                    "neon_street/facade_shop_lower.frag",
+                ),
+                (
+                    "neon_street/facade_shop.vert",
+                    "neon_street/facade_shop_fascia_t0.frag",
+                ),
+                (
+                    "neon_street/facade_shop.vert",
+                    "neon_street/facade_shop_fascia.frag",
                 ),
                 (
                     "neon_street/facade_upper.vert",
@@ -3291,6 +3299,11 @@ mod tests {
                 (
                     "neon_street/facade_upper.vert",
                     "neon_street/facade_upper_t1.frag",
+                ),
+                ("neon_street/wall_sign.vert", "neon_street/wall_sign.frag"),
+                (
+                    "neon_street/wall_sign.vert",
+                    "neon_street/wall_sign_alpha.frag",
                 ),
                 ("neon_street/city.vert", "neon_street/city_t0.frag"),
                 ("neon_street/city.vert", "neon_street/city.frag"),

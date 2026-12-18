@@ -518,14 +518,23 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street/facade_shop.vert" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/facade_shop.vert"
         )),
-        "neon_street/facade_shop_frag_body.glsl" => Some(include_str!(
-            "../../lib/shaders/visualizer/neon_street/facade_shop_frag_body.glsl"
+        "neon_street/facade_shop_lower_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_lower_frag_body.glsl"
         )),
-        "neon_street/facade_shop.frag" => Some(include_str!(
-            "../../lib/shaders/visualizer/neon_street/facade_shop.frag"
+        "neon_street/facade_shop_lower.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_lower.frag"
         )),
-        "neon_street/facade_shop_t0.frag" => Some(include_str!(
-            "../../lib/shaders/visualizer/neon_street/facade_shop_t0.frag"
+        "neon_street/facade_shop_lower_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_lower_t0.frag"
+        )),
+        "neon_street/facade_shop_fascia_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_fascia_frag_body.glsl"
+        )),
+        "neon_street/facade_shop_fascia.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_fascia.frag"
+        )),
+        "neon_street/facade_shop_fascia_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_shop_fascia_t0.frag"
         )),
         "neon_street/facade_upper.vert" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/facade_upper.vert"
@@ -541,6 +550,18 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         )),
         "neon_street/facade_upper_t1.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/facade_upper_t1.frag"
+        )),
+        "neon_street/wall_sign.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wall_sign.vert"
+        )),
+        "neon_street/wall_sign_frag_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wall_sign_frag_body.glsl"
+        )),
+        "neon_street/wall_sign.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wall_sign.frag"
+        )),
+        "neon_street/wall_sign_alpha.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wall_sign_alpha.frag"
         )),
         "neon_street/city.vert" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/city.vert"

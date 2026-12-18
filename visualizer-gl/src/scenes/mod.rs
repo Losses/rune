@@ -291,15 +291,32 @@ mod tests {
         );
 
         let ns_t0 = neon_street::shaders_for_tier(DeviceTier::T0);
-        assert_eq!(ns_t0.facade_shop.1, "neon_street/facade_shop_t0.frag");
+        assert_eq!(
+            ns_t0.facade_shop_lower.1,
+            "neon_street/facade_shop_lower_t0.frag"
+        );
+        assert_eq!(
+            ns_t0.facade_shop_fascia.1,
+            "neon_street/facade_shop_fascia_t0.frag"
+        );
         assert_eq!(ns_t0.facade_upper.1, "neon_street/facade_upper_t0.frag");
+        assert!(ns_t0.wall_sign.is_none());
         assert_eq!(ns_t0.solid_prop.1, "neon_street/solid_prop_t0.frag");
         assert_eq!(ns_t0.ground.1, "neon_street/ground_t0.frag");
         assert!(ns_t0.wires.is_none());
 
         let ns_t1 = neon_street::shaders_for_tier(DeviceTier::T1);
-        assert_eq!(ns_t1.facade_shop.1, "neon_street/facade_shop.frag");
+        assert_eq!(
+            ns_t1.facade_shop_lower.1,
+            "neon_street/facade_shop_lower.frag"
+        );
+        assert_eq!(
+            ns_t1.facade_shop_fascia.1,
+            "neon_street/facade_shop_fascia.frag"
+        );
         assert_eq!(ns_t1.facade_upper.1, "neon_street/facade_upper_t1.frag");
+        assert!(ns_t1.wall_sign.is_some());
+        assert!(ns_t1.wall_sign_alpha.is_some());
         assert_eq!(ns_t1.city.1, "neon_street/city_t1.frag");
         assert_eq!(ns_t1.solid_prop.1, "neon_street/solid_prop_lite.frag");
         assert_eq!(ns_t1.cutout_prop.1, "neon_street/cutout_prop_t1.frag");

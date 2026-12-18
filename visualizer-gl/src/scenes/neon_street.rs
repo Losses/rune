@@ -67,11 +67,15 @@ const HERO_LAMP: f32 = 3.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FacadeInstance(pub [f32; 4]);
+pub(crate) struct FacadeShopInstance(pub [f32; 16]);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FacadeUpperInstance(pub [f32; 16]);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WallSignInstance(pub [f32; 12]);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -103,8 +107,11 @@ pub(crate) struct WireInstance(pub [f32; 4]);
 
 /// Reusable CPU instance staging buffers for a single Neon Street frame.
 pub(crate) struct NeonStreetBatch {
-    pub facades: Vec<FacadeInstance>,
+    pub facades_shop_lower: Vec<FacadeShopInstance>,
+    pub facades_shop_fascia: Vec<FacadeShopInstance>,
     pub facades_upper: Vec<FacadeUpperInstance>,
+    pub wall_signs_opaque: Vec<WallSignInstance>,
+    pub wall_signs_alpha: Vec<WallSignInstance>,
     pub city_quads: Vec<CityQuadInstance>,
     pub billboards: Vec<BillboardInstance>,
     pub signs: Vec<SignInstance>,
@@ -121,8 +128,11 @@ pub(crate) struct NeonStreetBatch {
 impl NeonStreetBatch {
     pub(crate) fn new() -> Self {
         Self {
-            facades: Vec::with_capacity(160),
+            facades_shop_lower: Vec::with_capacity(160),
+            facades_shop_fascia: Vec::with_capacity(96),
             facades_upper: Vec::with_capacity(160),
+            wall_signs_opaque: Vec::with_capacity(128),
+            wall_signs_alpha: Vec::with_capacity(32),
             city_quads: Vec::with_capacity(512),
             billboards: Vec::with_capacity(32),
             signs: Vec::with_capacity(64),
@@ -138,8 +148,11 @@ impl NeonStreetBatch {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.facades.clear();
+        self.facades_shop_lower.clear();
+        self.facades_shop_fascia.clear();
         self.facades_upper.clear();
+        self.wall_signs_opaque.clear();
+        self.wall_signs_alpha.clear();
         self.city_quads.clear();
         self.billboards.clear();
         self.signs.clear();
@@ -156,8 +169,11 @@ impl NeonStreetBatch {
 
 /// GPU meshes and reusable instance buffers for Neon Street.
 pub(crate) struct NeonStreetMeshes {
-    facade_shop_quad: StaticMesh,
+    facade_shop_lower_quad: StaticMesh,
+    facade_shop_fascia_quad: StaticMesh,
     facade_upper_quad: StaticMesh,
+    wall_sign_opaque_quad: StaticMesh,
+    wall_sign_alpha_quad: StaticMesh,
     city_quad: StaticMesh,
     billboard_box: StaticMesh,
     sign_quad: StaticMesh,
@@ -174,8 +190,11 @@ pub(crate) struct NeonStreetMeshes {
 
 /// Programs and textures needed for the single depth-buffered Neon Street pass.
 struct NeonStreetPassResources {
-    prog_facade_shop: ProgramId,
+    prog_facade_shop_lower: ProgramId,
+    prog_facade_shop_fascia: ProgramId,
     prog_facade_upper: ProgramId,
+    prog_wall_sign: Option<ProgramId>,
+    prog_wall_sign_alpha: Option<ProgramId>,
     prog_city: ProgramId,
     prog_billboard: ProgramId,
     prog_sign: ProgramId,
@@ -207,13 +226,21 @@ impl NeonStreetMeshes {
         let mesh6_4 = instance_vec4_attribs::<4>(2);
 
         Ok(Self {
-            facade_shop_quad: StaticMesh::new_instanced::<FacadeInstance>(
+            facade_shop_lower_quad: StaticMesh::new_instanced::<FacadeShopInstance>(
                 ctx,
                 &quad_v,
                 &quad_i,
                 VERTEX_2F_STRIDE,
                 VERTEX_2F,
-                &quad_1,
+                &quad_4,
+            )?,
+            facade_shop_fascia_quad: StaticMesh::new_instanced::<FacadeShopInstance>(
+                ctx,
+                &quad_v,
+                &quad_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_4,
             )?,
             facade_upper_quad: StaticMesh::new_instanced::<FacadeUpperInstance>(
                 ctx,
@@ -222,6 +249,22 @@ impl NeonStreetMeshes {
                 VERTEX_2F_STRIDE,
                 VERTEX_2F,
                 &quad_4,
+            )?,
+            wall_sign_opaque_quad: StaticMesh::new_instanced::<WallSignInstance>(
+                ctx,
+                &quad_v,
+                &quad_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_3,
+            )?,
+            wall_sign_alpha_quad: StaticMesh::new_instanced::<WallSignInstance>(
+                ctx,
+                &quad_v,
+                &quad_i,
+                VERTEX_2F_STRIDE,
+                VERTEX_2F,
+                &quad_3,
             )?,
             city_quad: StaticMesh::new_instanced::<CityQuadInstance>(
                 ctx,
@@ -316,8 +359,11 @@ impl NeonStreetMeshes {
     }
 
     pub(crate) fn destroy(&mut self, ctx: GlMeshCtx<'_>) {
-        self.facade_shop_quad.destroy(ctx);
+        self.facade_shop_lower_quad.destroy(ctx);
+        self.facade_shop_fascia_quad.destroy(ctx);
         self.facade_upper_quad.destroy(ctx);
+        self.wall_sign_opaque_quad.destroy(ctx);
+        self.wall_sign_alpha_quad.destroy(ctx);
         self.city_quad.destroy(ctx);
         self.billboard_box.destroy(ctx);
         self.sign_quad.destroy(ctx);
@@ -422,13 +468,14 @@ impl NeonStreetMeshes {
             }
         }
 
-        // 4a. Street-facing ground-floor shop facades (y in [0, min(hb, 3.1)], single-sided CCW quads).
-        if !self.batch.facades.is_empty() {
+        // 4a. Street-facing ground-floor shop facades without glyphs (y in [0, 2.45]
+        // for glyph-bearing shops, y in [0, min(hb, 3.1)] for non-glyph shops).
+        if !self.batch.facades_shop_lower.is_empty() {
             pass.set_cull_face(CullFace::Back);
-            ops.use_program(res.prog_facade_shop);
+            ops.use_program(res.prog_facade_shop_lower);
             bind_scene_uniforms(
                 ops,
-                res.prog_facade_shop,
+                res.prog_facade_shop_lower,
                 snapshot,
                 packed,
                 out_w,
@@ -436,13 +483,36 @@ impl NeonStreetMeshes {
                 profile,
                 state_height,
             );
-            ops.bind_sampler_2d(res.prog_facade_shop, "uState", 0, handles.state_tex);
-            ops.bind_sampler_2d(res.prog_facade_shop, "uGlyphs", 1, res.glyphs_tex);
-            ops.bind_sampler_2d(res.prog_facade_shop, "uGlyphsA", 2, res.glyphs_a_tex);
-            pass.upload_and_draw_instanced(&mut self.facade_shop_quad, &self.batch.facades);
+            pass.upload_and_draw_instanced(
+                &mut self.facade_shop_lower_quad,
+                &self.batch.facades_shop_lower,
+            );
         }
 
-        // 4b. Street-facing upper building facades (y in [3.1, hb], single-sided CCW quads).
+        // 4b. Street-facing ground-floor shop glyph fascia strips (y in [2.45, min(hb, 3.1)]).
+        if !self.batch.facades_shop_fascia.is_empty() {
+            pass.set_cull_face(CullFace::Back);
+            ops.use_program(res.prog_facade_shop_fascia);
+            bind_scene_uniforms(
+                ops,
+                res.prog_facade_shop_fascia,
+                snapshot,
+                packed,
+                out_w,
+                out_h,
+                profile,
+                state_height,
+            );
+            ops.bind_sampler_2d(res.prog_facade_shop_fascia, "uState", 0, handles.state_tex);
+            ops.bind_sampler_2d(res.prog_facade_shop_fascia, "uGlyphs", 1, res.glyphs_tex);
+            ops.bind_sampler_2d(res.prog_facade_shop_fascia, "uGlyphsA", 2, res.glyphs_a_tex);
+            pass.upload_and_draw_instanced(
+                &mut self.facade_shop_fascia_quad,
+                &self.batch.facades_shop_fascia,
+            );
+        }
+
+        // 4c. Street-facing upper building facades (y in [3.1, hb], no glyphs).
         if !self.batch.facades_upper.is_empty() {
             pass.set_cull_face(CullFace::Back);
             ops.use_program(res.prog_facade_upper);
@@ -457,11 +527,74 @@ impl NeonStreetMeshes {
                 state_height,
             );
             ops.bind_sampler_2d(res.prog_facade_upper, "uState", 0, handles.state_tex);
-            if profile.tier != DeviceTier::T0 {
-                ops.bind_sampler_2d(res.prog_facade_upper, "uGlyphs", 1, res.glyphs_tex);
-                ops.bind_sampler_2d(res.prog_facade_upper, "uGlyphsA", 2, res.glyphs_a_tex);
-            }
             pass.upload_and_draw_instanced(&mut self.facade_upper_quad, &self.batch.facades_upper);
+        }
+
+        // 4d. Wall-mounted upper-facade glyph signs (T1-T3 only, coplanar with
+        // facade_upper using clip-space depth bias and GL_LEQUAL, zero discard).
+        if profile.tier != DeviceTier::T0
+            && (!self.batch.wall_signs_opaque.is_empty() || !self.batch.wall_signs_alpha.is_empty())
+        {
+            pass.set_cull_face(CullFace::Back);
+            pass.set_depth_test(DepthTest::LessEqual);
+            pass.set_depth_write(DepthWrite::Disabled);
+
+            if let Some(prog_wall_sign) = res.prog_wall_sign
+                && !self.batch.wall_signs_opaque.is_empty()
+            {
+                ops.use_program(prog_wall_sign);
+                bind_scene_uniforms(
+                    ops,
+                    prog_wall_sign,
+                    snapshot,
+                    packed,
+                    out_w,
+                    out_h,
+                    profile,
+                    state_height,
+                );
+                ops.bind_sampler_2d(prog_wall_sign, "uState", 0, handles.state_tex);
+                ops.bind_sampler_2d(prog_wall_sign, "uGlyphs", 1, res.glyphs_tex);
+                ops.bind_sampler_2d(prog_wall_sign, "uGlyphsA", 2, res.glyphs_a_tex);
+                pass.upload_and_draw_instanced(
+                    &mut self.wall_sign_opaque_quad,
+                    &self.batch.wall_signs_opaque,
+                );
+            }
+
+            if let Some(prog_wall_sign_alpha) = res.prog_wall_sign_alpha
+                && !self.batch.wall_signs_alpha.is_empty()
+            {
+                if res.has_mrt_depth {
+                    pass.set_color_attachments(1);
+                }
+                pass.set_blend(BlendMode::Alpha);
+                ops.use_program(prog_wall_sign_alpha);
+                bind_scene_uniforms(
+                    ops,
+                    prog_wall_sign_alpha,
+                    snapshot,
+                    packed,
+                    out_w,
+                    out_h,
+                    profile,
+                    state_height,
+                );
+                ops.bind_sampler_2d(prog_wall_sign_alpha, "uState", 0, handles.state_tex);
+                ops.bind_sampler_2d(prog_wall_sign_alpha, "uGlyphs", 1, res.glyphs_tex);
+                ops.bind_sampler_2d(prog_wall_sign_alpha, "uGlyphsA", 2, res.glyphs_a_tex);
+                pass.upload_and_draw_instanced(
+                    &mut self.wall_sign_alpha_quad,
+                    &self.batch.wall_signs_alpha,
+                );
+                pass.set_blend(BlendMode::Disabled);
+                if res.has_mrt_depth {
+                    pass.set_color_attachments(2);
+                }
+            }
+
+            pass.set_depth_test(DepthTest::Less);
+            pass.set_depth_write(DepthWrite::Enabled);
         }
 
         // 5. Outer city walls and roofs (CCW outward-facing quads).
@@ -771,8 +904,11 @@ fn build_wire_strip_2f(segments: usize) -> (Vec<f32>, Vec<u16>) {
 /// Shader pair descriptor selected per tier for Neon Street rasterization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NeonStreetShaderSet {
-    pub facade_shop: (&'static str, &'static str),
+    pub facade_shop_lower: (&'static str, &'static str),
+    pub facade_shop_fascia: (&'static str, &'static str),
     pub facade_upper: (&'static str, &'static str),
+    pub wall_sign: Option<(&'static str, &'static str)>,
+    pub wall_sign_alpha: Option<(&'static str, &'static str)>,
     pub city: (&'static str, &'static str),
     pub billboard: (&'static str, &'static str),
     pub sign: (&'static str, &'static str),
@@ -787,14 +923,20 @@ pub(crate) struct NeonStreetShaderSet {
 pub(crate) fn shaders_for_tier(tier: DeviceTier) -> NeonStreetShaderSet {
     match tier {
         DeviceTier::T0 => NeonStreetShaderSet {
-            facade_shop: (
+            facade_shop_lower: (
                 "neon_street/facade_shop.vert",
-                "neon_street/facade_shop_t0.frag",
+                "neon_street/facade_shop_lower_t0.frag",
+            ),
+            facade_shop_fascia: (
+                "neon_street/facade_shop.vert",
+                "neon_street/facade_shop_fascia_t0.frag",
             ),
             facade_upper: (
                 "neon_street/facade_upper.vert",
                 "neon_street/facade_upper_t0.frag",
             ),
+            wall_sign: None,
+            wall_sign_alpha: None,
             city: ("neon_street/city.vert", "neon_street/city_t0.frag"),
             billboard: (
                 "neon_street/billboard.vert",
@@ -818,14 +960,23 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> NeonStreetShaderSet {
             wires: None,
         },
         DeviceTier::T1 => NeonStreetShaderSet {
-            facade_shop: (
+            facade_shop_lower: (
                 "neon_street/facade_shop.vert",
-                "neon_street/facade_shop.frag",
+                "neon_street/facade_shop_lower.frag",
+            ),
+            facade_shop_fascia: (
+                "neon_street/facade_shop.vert",
+                "neon_street/facade_shop_fascia.frag",
             ),
             facade_upper: (
                 "neon_street/facade_upper.vert",
                 "neon_street/facade_upper_t1.frag",
             ),
+            wall_sign: Some(("neon_street/wall_sign.vert", "neon_street/wall_sign.frag")),
+            wall_sign_alpha: Some((
+                "neon_street/wall_sign.vert",
+                "neon_street/wall_sign_alpha.frag",
+            )),
             city: ("neon_street/city.vert", "neon_street/city_t1.frag"),
             billboard: ("neon_street/billboard.vert", "neon_street/billboard.frag"),
             sign: ("neon_street/sign.vert", "neon_street/sign.frag"),
@@ -846,14 +997,23 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> NeonStreetShaderSet {
             wires: Some(("neon_street/wires_lite.vert", "neon_street/wires_lite.frag")),
         },
         DeviceTier::T2 | DeviceTier::T3 => NeonStreetShaderSet {
-            facade_shop: (
+            facade_shop_lower: (
                 "neon_street/facade_shop.vert",
-                "neon_street/facade_shop.frag",
+                "neon_street/facade_shop_lower.frag",
+            ),
+            facade_shop_fascia: (
+                "neon_street/facade_shop.vert",
+                "neon_street/facade_shop_fascia.frag",
             ),
             facade_upper: (
                 "neon_street/facade_upper.vert",
                 "neon_street/facade_upper.frag",
             ),
+            wall_sign: Some(("neon_street/wall_sign.vert", "neon_street/wall_sign.frag")),
+            wall_sign_alpha: Some((
+                "neon_street/wall_sign.vert",
+                "neon_street/wall_sign_alpha.frag",
+            )),
             city: ("neon_street/city.vert", "neon_street/city.frag"),
             billboard: ("neon_street/billboard.vert", "neon_street/billboard.frag"),
             sign: ("neon_street/sign.vert", "neon_street/sign.frag"),
@@ -1965,17 +2125,180 @@ pub(crate) fn extract_batch(
                 let w = ns_wall_x(n, s);
                 let span = ns_row_span(n, s);
                 // Street-facing facade quads (backface-culled against camera X),
-                // split cleanly at y = 3.1 into ground-floor shop and upper storeys.
+                // split at y = 2.45 (glyph-bearing shop fascia) and y = 3.1 (upper storeys).
                 if (s > 0.0 && cam.pos[0] < w) || (s < 0.0 && cam.pos[0] > -w) {
-                    batch.facades.push(FacadeInstance([n, s, w, h]));
+                    let row_idx = (row_off + 2) * 2 + usize::from(s > 0.0) as i32;
+                    let (shop_col, sign_col, sg) = if (0..96).contains(&row_idx) {
+                        let idx = row_idx as usize;
+                        let sh = state_v4(state, 1748 + idx * 4);
+                        let sc = state_v4(state, 2132 + idx * 4);
+                        let g = state_v4(state, 2516 + idx * 4);
+                        let sign_rgb = if g[1] > 0.0 {
+                            [sc[0], sc[1], sc[2]]
+                        } else {
+                            [0.0; 3]
+                        };
+                        ([sh[0], sh[1], sh[2]], sign_rgb, g)
+                    } else {
+                        ([0.0; 3], [0.0; 3], [0.0; 4])
+                    };
+
+                    let shop_kind = (ns_h21(n + 8.3, s + 8.3) * 9.0).floor();
+                    let shop_has_glyph_fascia = matches!(shop_kind as i32, 1 | 2 | 4 | 5 | 6);
+                    let shop_top = h.min(3.1);
+                    if shop_has_glyph_fascia {
+                        let lower_top = shop_top.min(2.45);
+                        if lower_top > 0.0 {
+                            batch.facades_shop_lower.push(FacadeShopInstance([
+                                n,
+                                s,
+                                w,
+                                lower_top,
+                                0.0,
+                                shop_kind,
+                                sg[0],
+                                0.0,
+                                shop_col[0],
+                                shop_col[1],
+                                shop_col[2],
+                                sg[2],
+                                sign_col[0],
+                                sign_col[1],
+                                sign_col[2],
+                                sg[3],
+                            ]));
+                        }
+                        if shop_top > 2.45 {
+                            batch.facades_shop_fascia.push(FacadeShopInstance([
+                                n,
+                                s,
+                                w,
+                                shop_top,
+                                2.45,
+                                shop_kind,
+                                sg[0],
+                                0.0,
+                                shop_col[0],
+                                shop_col[1],
+                                shop_col[2],
+                                sg[2],
+                                sign_col[0],
+                                sign_col[1],
+                                sign_col[2],
+                                sg[3],
+                            ]));
+                        }
+                    } else {
+                        batch.facades_shop_lower.push(FacadeShopInstance([
+                            n,
+                            s,
+                            w,
+                            shop_top,
+                            0.0,
+                            shop_kind,
+                            sg[0],
+                            0.0,
+                            shop_col[0],
+                            shop_col[1],
+                            shop_col[2],
+                            sg[2],
+                            sign_col[0],
+                            sign_col[1],
+                            sign_col[2],
+                            sg[3],
+                        ]));
+                    }
+
                     if h > 3.1 {
-                        let st = ns_stack_of(n, s);
-                        let bx = ns_big_box_of(n, s, st);
                         let kind = ns_front_kind(n, s);
                         batch.facades_upper.push(FacadeUpperInstance([
-                            n, s, w, h, st[0], st[1], st[2], st[3], bx[0], bx[1], bx[2], bx[3],
-                            span.0, span.1, kind, 0.0,
+                            n,
+                            s,
+                            w,
+                            h,
+                            span.0,
+                            span.1,
+                            kind,
+                            sg[0],
+                            shop_col[0],
+                            shop_col[1],
+                            shop_col[2],
+                            sg[2],
+                            sign_col[0],
+                            sign_col[1],
+                            sign_col[2],
+                            sg[3],
                         ]));
+
+                        if tier != DeviceTier::T0 {
+                            // Wall-mounted nsPanel floor strips (kind >= 0.6, per row).
+                            if kind >= 0.6 {
+                                for fl_i in 0..3 {
+                                    let fl = fl_i as f32;
+                                    let y0 = 3.1 + fl * STOREY;
+                                    let y1 = (y0 + STOREY).min(h - 0.6);
+                                    if y1 <= y0 {
+                                        continue;
+                                    }
+                                    if ns_h21(n * 7.0 + fl, s * 13.0 + 1.0) < 0.22 {
+                                        batch.wall_signs_opaque.push(WallSignInstance([
+                                            s,
+                                            w,
+                                            n * UNIT,
+                                            (n + 1.0) * UNIT,
+                                            y0,
+                                            y1,
+                                            0.0,
+                                            n,
+                                            span.0,
+                                            span.1,
+                                            fl,
+                                            0.0,
+                                        ]));
+                                    }
+                                }
+                            }
+
+                            // Span-deduplicated vStack and vBigBox wall signs.
+                            if n == span.0 || row_off == -1 {
+                                let st = ns_stack_of(n, s);
+                                let width = span.1 * UNIT;
+                                if st[1] > 0.0 {
+                                    let (sz0, sz1) =
+                                        ns_front_z(span.0, width, s, st[0], st[0] + st[1]);
+                                    batch.wall_signs_opaque.push(WallSignInstance([
+                                        s, w, sz0, sz1, st[2], st[3], 1.0, st[0], span.0, span.1,
+                                        st[1], 0.0,
+                                    ]));
+                                }
+                                let bx = ns_big_box_of(n, s, st);
+                                if bx[2] > 0.0 {
+                                    let (bz0, bz1) =
+                                        ns_front_z(span.0, width, s, bx[0], bx[0] + bx[2]);
+                                    let big_shape = ns_big_shape(span.0, s);
+                                    let big_boxed = !(0.5..=2.5).contains(&big_shape);
+                                    let inst = WallSignInstance([
+                                        s,
+                                        w,
+                                        bz0,
+                                        bz1,
+                                        bx[1] - bx[3],
+                                        bx[1],
+                                        if big_boxed { 2.0 } else { 3.0 },
+                                        bx[0],
+                                        span.0,
+                                        span.1,
+                                        bx[2],
+                                        bx[3],
+                                    ]);
+                                    if big_boxed {
+                                        batch.wall_signs_opaque.push(inst);
+                                    } else {
+                                        batch.wall_signs_alpha.push(inst);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 // Rooftop billboard (deduplicated across merged 2-row spans).
@@ -2537,10 +2860,24 @@ pub(crate) fn render(
     let use_mrt_depth = needs_mrt_depth(tier, &ctx.packed_frame().u_frame);
     let shader_set = shaders_for_tier(tier);
 
-    let prog_facade_shop =
-        ctx.get_or_compile_program_pair(shader_set.facade_shop.0, shader_set.facade_shop.1)?;
+    let prog_facade_shop_lower = ctx.get_or_compile_program_pair(
+        shader_set.facade_shop_lower.0,
+        shader_set.facade_shop_lower.1,
+    )?;
+    let prog_facade_shop_fascia = ctx.get_or_compile_program_pair(
+        shader_set.facade_shop_fascia.0,
+        shader_set.facade_shop_fascia.1,
+    )?;
     let prog_facade_upper =
         ctx.get_or_compile_program_pair(shader_set.facade_upper.0, shader_set.facade_upper.1)?;
+    let prog_wall_sign = match shader_set.wall_sign {
+        Some((v, f)) => Some(ctx.get_or_compile_program_pair(v, f)?),
+        None => None,
+    };
+    let prog_wall_sign_alpha = match shader_set.wall_sign_alpha {
+        Some((v, f)) => Some(ctx.get_or_compile_program_pair(v, f)?),
+        None => None,
+    };
     let prog_city = ctx.get_or_compile_program_pair(shader_set.city.0, shader_set.city.1)?;
     let prog_billboard =
         ctx.get_or_compile_program_pair(shader_set.billboard.0, shader_set.billboard.1)?;
@@ -2610,8 +2947,11 @@ pub(crate) fn render(
     }
 
     let pass_res = NeonStreetPassResources {
-        prog_facade_shop,
+        prog_facade_shop_lower,
+        prog_facade_shop_fascia,
         prog_facade_upper,
+        prog_wall_sign,
+        prog_wall_sign_alpha,
         prog_city,
         prog_billboard,
         prog_sign,
@@ -2823,16 +3163,40 @@ mod tests {
     #[test]
     fn shader_selection_matches_tier_contracts() {
         let t0 = shaders_for_tier(DeviceTier::T0);
-        assert_eq!(t0.facade_shop.1, "neon_street/facade_shop_t0.frag");
+        assert_eq!(
+            t0.facade_shop_lower.1,
+            "neon_street/facade_shop_lower_t0.frag"
+        );
+        assert_eq!(
+            t0.facade_shop_fascia.1,
+            "neon_street/facade_shop_fascia_t0.frag"
+        );
         assert_eq!(t0.facade_upper.1, "neon_street/facade_upper_t0.frag");
+        assert!(t0.wall_sign.is_none());
+        assert!(t0.wall_sign_alpha.is_none());
         assert_eq!(t0.solid_prop.1, "neon_street/solid_prop_t0.frag");
         assert_eq!(t0.glyph_prop.1, "neon_street/glyph_prop_t0.frag");
         assert_eq!(t0.ground.1, "neon_street/ground_t0.frag");
         assert!(t0.wires.is_none());
 
         let t1 = shaders_for_tier(DeviceTier::T1);
-        assert_eq!(t1.facade_shop.1, "neon_street/facade_shop.frag");
+        assert_eq!(t1.facade_shop_lower.1, "neon_street/facade_shop_lower.frag");
+        assert_eq!(
+            t1.facade_shop_fascia.1,
+            "neon_street/facade_shop_fascia.frag"
+        );
         assert_eq!(t1.facade_upper.1, "neon_street/facade_upper_t1.frag");
+        assert_eq!(
+            t1.wall_sign,
+            Some(("neon_street/wall_sign.vert", "neon_street/wall_sign.frag"))
+        );
+        assert_eq!(
+            t1.wall_sign_alpha,
+            Some((
+                "neon_street/wall_sign.vert",
+                "neon_street/wall_sign_alpha.frag"
+            ))
+        );
         assert_eq!(t1.city.1, "neon_street/city_t1.frag");
         assert_eq!(t1.solid_prop.1, "neon_street/solid_prop_lite.frag");
         assert_eq!(t1.glyph_prop.1, "neon_street/glyph_prop_lite.frag");
@@ -2843,7 +3207,23 @@ mod tests {
         );
 
         let t2 = shaders_for_tier(DeviceTier::T2);
+        assert_eq!(t2.facade_shop_lower.1, "neon_street/facade_shop_lower.frag");
+        assert_eq!(
+            t2.facade_shop_fascia.1,
+            "neon_street/facade_shop_fascia.frag"
+        );
         assert_eq!(t2.facade_upper.1, "neon_street/facade_upper.frag");
+        assert_eq!(
+            t2.wall_sign,
+            Some(("neon_street/wall_sign.vert", "neon_street/wall_sign.frag"))
+        );
+        assert_eq!(
+            t2.wall_sign_alpha,
+            Some((
+                "neon_street/wall_sign.vert",
+                "neon_street/wall_sign_alpha.frag"
+            ))
+        );
         assert_eq!(t2.city.1, "neon_street/city.frag");
         assert_eq!(t2.solid_prop.1, "neon_street/solid_prop.frag");
         assert_eq!(t2.glyph_prop.1, "neon_street/glyph_prop.frag");
@@ -2933,12 +3313,17 @@ mod tests {
 
         let mut batch = NeonStreetBatch::new();
         extract_batch(&state, &u_frame, 1.0, DeviceTier::T0, 224, 168, &mut batch);
-        assert!(!batch.facades.is_empty());
+        assert!(!batch.facades_shop_lower.is_empty());
+        assert!(!batch.facades_shop_fascia.is_empty());
+        assert!(batch.wall_signs_opaque.is_empty());
+        assert!(batch.wall_signs_alpha.is_empty());
         assert!(!batch.city_quads.is_empty());
         assert!(batch.wires.is_empty());
 
         extract_batch(&state, &u_frame, 1.0, DeviceTier::T2, 640, 480, &mut batch);
-        assert!(!batch.facades.is_empty());
+        assert!(!batch.facades_shop_lower.is_empty());
+        assert!(!batch.facades_shop_fascia.is_empty());
+        assert!(!batch.wall_signs_opaque.is_empty());
         assert!(!batch.wires.is_empty());
     }
 }

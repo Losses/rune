@@ -15,18 +15,19 @@ uniform vec4 uAccent;
 layout(location = 0) in vec2 aQuadPos;
 // (n, s, wall_x, hb)
 layout(location = 1) in vec4 aInst0;
-// nsStackOf(n, s)
+// (span.x, span.y, kind, sg.x)
 layout(location = 2) in vec4 aInst1;
-// nsBigBoxOf(n, s, st)
+// (shop_col.rgb, sg.z)
 layout(location = 3) in vec4 aInst2;
-// (span.x, span.y, kind, 0.0)
+// (sign_col.rgb, sg.w) — sign_col is zeroed when sg.y <= 0.0
 layout(location = 4) in vec4 aInst3;
 
 out vec3 vWorldPos;
 flat out vec4 vInfo;
-flat out vec4 vStack;
-flat out vec4 vBigBox;
-flat out vec4 vSpanKind;
+flat out vec3 vSpanKind;
+flat out vec3 vShopLight;
+flat out vec3 vSignLight;
+flat out vec3 vSignSpan;
 
 void main() {
   float n = aInst0.x;
@@ -38,10 +39,12 @@ void main() {
   float u = (s > 0.0) ? (aQuadPos.x * UNIT) : ((1.0 - aQuadPos.x) * UNIT);
   float y = (aQuadPos.y > 0.5) ? hb : 3.1;
   vec3 worldPos = vec3(s * wallX, y, n * UNIT + u);
+  float bright = rvReadInput(16.0) * (1.0 + rvReadInput(17.0));
   vWorldPos = worldPos;
   vInfo = aInst0;
-  vStack = aInst1;
-  vBigBox = aInst2;
-  vSpanKind = aInst3;
+  vSpanKind = aInst1.xyz;
+  vShopLight = aInst2.rgb * (0.8 * bright);
+  vSignLight = aInst3.rgb * (0.85 * bright);
+  vSignSpan = vec3(aInst1.w, aInst2.w, aInst3.w);
   gl_Position = nsProjectWorld(worldPos);
 }

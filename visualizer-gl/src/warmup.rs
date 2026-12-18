@@ -136,8 +136,11 @@ const MESA_GLES_WEIGHTS: &[(&str, f64)] = &[
     ("meadow/part", 2.5),
     ("meadow/rays", 3.0),
     ("meadow/post", 3.0),
-    ("neon_street/facade_shop.frag", 7.0),
-    ("neon_street/facade_upper.frag", 6.0),
+    ("neon_street/facade_shop_lower.frag", 3.5),
+    ("neon_street/facade_shop_fascia.frag", 5.5),
+    ("neon_street/facade_upper.frag", 3.5),
+    ("neon_street/wall_sign.frag", 5.5),
+    ("neon_street/wall_sign_alpha.frag", 5.0),
     ("neon_street/city_quad.frag", 4.0),
     ("neon_street/billboard.frag", 4.5),
     ("neon_street/sign.frag", 5.5),
@@ -221,8 +224,11 @@ const ANGLE_D3D11_WEIGHTS: &[(&str, f64)] = &[
     ("meadow/part", 3.2),
     ("meadow/rays", 4.5),
     ("meadow/post", 4.0),
-    ("neon_street/facade_shop.frag", 12.0),
-    ("neon_street/facade_upper.frag", 9.5),
+    ("neon_street/facade_shop_lower.frag", 6.0),
+    ("neon_street/facade_shop_fascia.frag", 9.5),
+    ("neon_street/facade_upper.frag", 5.5),
+    ("neon_street/wall_sign.frag", 9.0),
+    ("neon_street/wall_sign_alpha.frag", 8.0),
     ("neon_street/city_quad.frag", 5.5),
     ("neon_street/billboard.frag", 6.5),
     ("neon_street/sign.frag", 8.5),
@@ -594,7 +600,8 @@ pub fn build_warmup_plan(tier: DeviceTier) -> Vec<WarmupStep> {
     {
         let snap = build_neon_street_snapshot(tier);
         let mut shaders = vec![
-            "neon_street/facade_shop.frag",
+            "neon_street/facade_shop_lower.frag",
+            "neon_street/facade_shop_fascia.frag",
             "neon_street/facade_upper.frag",
             "neon_street/city_quad.frag",
             "neon_street/billboard.frag",
@@ -606,6 +613,8 @@ pub fn build_warmup_plan(tier: DeviceTier) -> Vec<WarmupStep> {
             "neon_street_grade.frag",
         ];
         if !is_t0 {
+            shaders.push("neon_street/wall_sign.frag");
+            shaders.push("neon_street/wall_sign_alpha.frag");
             shaders.push("neon_street/wire.frag");
             shaders.push("neon_street_compose.frag");
         }
@@ -1557,12 +1566,12 @@ mod tests {
         // Listed shader uses backend-specific static weight table.
         let w_mesa = weight_for_shader(
             WarmupBackend::MesaGles,
-            "neon_street/facade_shop.frag",
+            "neon_street/facade_shop_fascia.frag",
             None,
         );
         let w_angle = weight_for_shader(
             WarmupBackend::AngleD3d11,
-            "neon_street/facade_shop.frag",
+            "neon_street/facade_shop_fascia.frag",
             None,
         );
         assert!(w_angle > w_mesa);
