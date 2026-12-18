@@ -3309,6 +3309,11 @@ mod tests {
                 ("torii_sea/horizon.vert", "torii_sea/sea_marks.frag"),
                 ("torii_sea/horizon.vert", "torii_sea/sea_faceted.frag"),
                 (
+                    "torii_sea/sea_mesh.vert",
+                    "torii_sea/sea_mesh_faceted_lite.frag",
+                ),
+                ("torii_sea/sea_mesh.vert", "torii_sea/sea_mesh_faceted.frag"),
+                (
                     "torii_sea/spirit_ribbon.vert",
                     "torii_sea/spirit_ribbon_lite.frag",
                 ),

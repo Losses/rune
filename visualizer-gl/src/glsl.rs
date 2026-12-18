@@ -663,6 +663,15 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "torii_sea/sea_faceted.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/torii_sea/sea_faceted.frag"
         )),
+        "torii_sea/sea_mesh.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_mesh.vert"
+        )),
+        "torii_sea/sea_mesh_faceted.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_mesh_faceted.frag"
+        )),
+        "torii_sea/sea_mesh_faceted_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/torii_sea/sea_mesh_faceted_lite.frag"
+        )),
         "torii_sea/spirit_ribbon.vert" => Some(include_str!(
             "../../lib/shaders/visualizer/torii_sea/spirit_ribbon.vert"
         )),

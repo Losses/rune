@@ -250,6 +250,107 @@ impl TextureR8 {
     }
 }
 
+/// Safe `GL_RGBA32F` 2D nearest-clamped data texture owned by a scene (for
+/// compact per-row lookup tables such as Torii Sea's precomputed pillar circles).
+pub(crate) struct TextureRgba32f {
+    texture: Texture,
+    width: i32,
+    height: i32,
+}
+
+impl TextureRgba32f {
+    pub(crate) fn new(
+        ctx: GlMeshCtx<'_>,
+        width: u32,
+        height: u32,
+        initial_floats: &[f32],
+    ) -> Result<Self> {
+        debug_assert_eq!(initial_floats.len(), (width * height * 4) as usize);
+        // SAFETY: Active GL context guaranteed by `GlMeshCtx`.
+        unsafe {
+            let texture = ctx
+                .gl
+                .create_texture()
+                .map_err(|e| anyhow::anyhow!("create RGBA32F texture: {e}"))?;
+            ctx.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            ctx.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            ctx.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            ctx.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            ctx.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            let bytes = std::slice::from_raw_parts(
+                initial_floats.as_ptr() as *const u8,
+                std::mem::size_of_val(initial_floats),
+            );
+            ctx.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA32F as i32,
+                width as i32,
+                height as i32,
+                0,
+                glow::RGBA,
+                glow::FLOAT,
+                PixelUnpackData::Slice(Some(bytes)),
+            );
+            ctx.gl.bind_texture(glow::TEXTURE_2D, None);
+            Ok(Self {
+                texture,
+                width: width as i32,
+                height: height as i32,
+            })
+        }
+    }
+
+    pub(crate) fn update(&self, ctx: GlMeshCtx<'_>, floats: &[f32]) {
+        debug_assert_eq!(floats.len(), (self.width * self.height * 4) as usize);
+        // SAFETY: Active GL context guaranteed by `GlMeshCtx`.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(
+                floats.as_ptr() as *const u8,
+                std::mem::size_of_val(floats),
+            );
+            ctx.gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            ctx.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width,
+                self.height,
+                glow::RGBA,
+                glow::FLOAT,
+                PixelUnpackData::Slice(Some(bytes)),
+            );
+            ctx.gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+
+    pub(crate) fn texture(&self) -> Texture {
+        self.texture
+    }
+
+    pub(crate) fn destroy(&mut self, ctx: GlMeshCtx<'_>) {
+        // SAFETY: Active GL context guaranteed by `GlMeshCtx`.
+        unsafe { ctx.gl.delete_texture(self.texture) };
+    }
+}
+
 /// Static indexed OpenGL mesh (VAO + VBO + EBO) with optional per-instance
 /// streaming buffer and `glVertexAttribDivisor` attribute bindings.
 pub(crate) struct StaticMesh {
