@@ -28,6 +28,8 @@ struct BenchConfig {
     save_ref_dir: Option<PathBuf>,
     check_ref_dir: Option<PathBuf>,
     skip_bench: bool,
+    no_fixed_2x: bool,
+    flip_y: bool,
 }
 
 fn parse_args() -> Result<BenchConfig> {
@@ -38,6 +40,8 @@ fn parse_args() -> Result<BenchConfig> {
         save_ref_dir: None,
         check_ref_dir: None,
         skip_bench: false,
+        no_fixed_2x: false,
+        flip_y: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -79,6 +83,12 @@ fn parse_args() -> Result<BenchConfig> {
                 let dir = args.next().context("--check-ref requires a directory")?;
                 cfg.check_ref_dir = Some(PathBuf::from(dir));
                 cfg.verify = true;
+            }
+            "--no-fixed-2x" => {
+                cfg.no_fixed_2x = true;
+            }
+            "--flip-y" => {
+                cfg.flip_y = true;
             }
             other => {
                 bail!("Unknown argument: {other}");
@@ -440,9 +450,16 @@ fn run_bench() -> Result<()> {
         "- **Clock warmup / per-algo warmup / measured frames**: {GPU_CLOCK_WARMUP_FRAMES} / {WARMUP_FRAMES} / {MEASURED_FRAMES}"
     );
     println!("- **Sharpness**: {DEFAULT_SHARPNESS:.2}");
+    println!(
+        "- **Fixed-2x specialization**: `{}` (flip_y: `{}`)",
+        !cfg.no_fixed_2x, cfg.flip_y
+    );
     println!();
 
     let mut pipeline = UpscalerPipeline::new();
+    if cfg.no_fixed_2x {
+        pipeline.set_fixed_2x_enabled(false);
+    }
     let timer_query = if use_gpu_timer {
         Some(unsafe { gl.create_query() }.map_err(|e| anyhow::anyhow!("glCreateQuery: {e}"))?)
     } else {
@@ -523,7 +540,7 @@ fn run_bench() -> Result<()> {
                             in_size,
                             out_size,
                             Some(dst_target.fbo),
-                            false,
+                            cfg.flip_y,
                             DEFAULT_SHARPNESS,
                         )
                         .map_err(|e| anyhow::anyhow!("{} failed: {e}", algo.as_str()))?;
@@ -599,7 +616,7 @@ fn run_bench() -> Result<()> {
                                 in_size,
                                 out_size,
                                 Some(dst_target.fbo),
-                                false,
+                                cfg.flip_y,
                                 DEFAULT_SHARPNESS,
                             )
                             .map_err(|e| anyhow::anyhow!("{} failed: {e}", algo.as_str()))?;
@@ -619,7 +636,7 @@ fn run_bench() -> Result<()> {
                                 in_size,
                                 out_size,
                                 Some(dst_target.fbo),
-                                false,
+                                cfg.flip_y,
                                 DEFAULT_SHARPNESS,
                             )
                             .map_err(|e| anyhow::anyhow!("{} failed: {e}", algo.as_str()))?;

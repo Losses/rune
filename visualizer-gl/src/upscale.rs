@@ -45,6 +45,8 @@ const FSR1_EASU_FRAG_SRC: &str =
     include_str!("../../lib/shaders/visualizer/upscale/fsr1_easu.frag");
 const FSR1_RCAS_FRAG_SRC: &str =
     include_str!("../../lib/shaders/visualizer/upscale/fsr1_rcas.frag");
+const ANIME4K_CORE_GLSL: &str =
+    include_str!("../../lib/shaders/visualizer/upscale/anime4k_core.glsl");
 const ANIME4K_CONV0_FRAG_SRC: &str =
     include_str!("../../lib/shaders/visualizer/upscale/anime4k_conv0.frag");
 const ANIME4K_CONV1_FRAG_SRC: &str =
@@ -53,6 +55,14 @@ const ANIME4K_CONV2_FRAG_SRC: &str =
     include_str!("../../lib/shaders/visualizer/upscale/anime4k_conv2.frag");
 const ANIME4K_D2S_FRAG_SRC: &str =
     include_str!("../../lib/shaders/visualizer/upscale/anime4k_d2s.frag");
+
+const ANIME4K_CORE_INCLUDE_MARKER: &str = "// @include anime4k_core.glsl";
+
+/// Inline `anime4k_core.glsl` into an Anime4K shader so all convolution
+/// weights, biases, activations, and NaN/Inf guards live in one source file.
+pub fn assemble_anime4k_shader(source: &str) -> String {
+    source.replace(ANIME4K_CORE_INCLUDE_MARKER, ANIME4K_CORE_GLSL)
+}
 
 const FBO_FSR1_EASU: &str = "upscale_fsr1_easu";
 const FBO_A4K_CONV0: &str = "upscale_a4k_conv0";
@@ -281,14 +291,32 @@ impl CachedProgram {
 }
 
 /// Lazy-compiling GPU upscaling pipeline with pooled intermediate FBOs.
+///
+/// Automatically selects the single-source `UPSCALE_FIXED_2X` specialized
+/// shader variant for [`UpscaleAlgorithm::Sgsr1`] whenever
+/// `out_size == (in_size.0 * 2, in_size.1 * 2)`, compiling it lazily on first
+/// use and falling back seamlessly to the generic variant for any non-2x
+/// scale. (`Cas` remains on its generic single-pass shader because
+/// `textureLodOffset` regresses on Mali-G52 Bifrost.)
+///
+/// [`UpscaleAlgorithm::Anime4kX2`] stays on the 4-pass fragment pipeline
+/// sharing a single-source convolution core (`anime4k_core.glsl`). A 2-stage
+/// GLES 3.1 compute + shared-memory fusion (`conv0+conv1` and `conv2+d2s`) was
+/// benchmarked on Mali-G52 r1 (Panfrost Mesa 22.3.6) and rejected: even at
+/// 2 threads with zero spills, halo recomputation, L1/L2-backed shared-memory
+/// LS pressure (`12.0 ldst`), `imageStore` + blit overhead, and a Panfrost
+/// Mesa 22.3.6 shared-memory race regressed `512x384 -> 1024x768` from
+/// `12.04 ms` to `15.10–16.43 ms`.
 #[derive(Default)]
 pub struct UpscalerPipeline {
     fbo_pool: FboPool,
     vao: Option<NativeVertexArray>,
+    disable_fixed_2x: bool,
     bilinear: Option<CachedProgram>,
     sharp_bilinear: Option<CachedProgram>,
     cas: Option<CachedProgram>,
     sgsr1: Option<CachedProgram>,
+    sgsr1_2x: Option<CachedProgram>,
     sgsr1_edge: Option<CachedProgram>,
     fsr1_easu: Option<CachedProgram>,
     fsr1_rcas: Option<CachedProgram>,
@@ -296,6 +324,28 @@ pub struct UpscalerPipeline {
     anime4k_conv1: Option<CachedProgram>,
     anime4k_conv2: Option<CachedProgram>,
     anime4k_d2s: Option<CachedProgram>,
+}
+
+/// Preprocessor directive injected after `#version` to compile exact-2x
+/// specialized variants from the single-source `.frag` shaders.
+pub const UPSCALE_FIXED_2X_DEFINE: &str = "#define UPSCALE_FIXED_2X 1";
+
+/// Returns `true` when `out_size` is an exact 2x upscale of `in_size`.
+pub const fn is_exact_2x(in_size: (u32, u32), out_size: (u32, u32)) -> bool {
+    in_size.0 > 0
+        && in_size.1 > 0
+        && out_size.0 == in_size.0.saturating_mul(2)
+        && out_size.1 == in_size.1.saturating_mul(2)
+}
+
+/// Inject a preprocessor directive immediately after the `#version` line so a
+/// single `.frag` source file can be compiled into specialized variants.
+pub fn inject_glsl_define(source: &str, define_line: &str) -> String {
+    if let Some((first, rest)) = source.split_once('\n') {
+        format!("{first}\n{define_line}\n{rest}")
+    } else {
+        format!("{source}\n{define_line}\n")
+    }
 }
 
 /// Promote `#version 300 es` to `#version 310 es` on OpenGL ES 3.1+ contexts
@@ -310,7 +360,18 @@ pub fn promote_es310(source: &str) -> String {
 
 impl UpscalerPipeline {
     pub fn new() -> Self {
-        Self::default()
+        let disable_fixed_2x =
+            std::env::var("RUNE_UPSCALE_NO_FIXED_2X").ok().as_deref() == Some("1");
+        Self {
+            disable_fixed_2x,
+            ..Self::default()
+        }
+    }
+
+    /// Enable or disable automatic `UPSCALE_FIXED_2X` fast-path selection
+    /// (useful for A/B benchmarking and pixel-parity verification).
+    pub fn set_fixed_2x_enabled(&mut self, enabled: bool) {
+        self.disable_fixed_2x = !enabled;
     }
 
     fn dialect_for_context(gl: &glow::Context) -> GlslDialect {
@@ -445,6 +506,7 @@ impl UpscalerPipeline {
 
         let dialect = Self::dialect_for_context(gl);
         let use_es310 = Self::is_gles31_plus(gl);
+        let use_fixed_2x = !self.disable_fixed_2x && is_exact_2x(in_size, out_size);
         let vao = unsafe { self.ensure_vao(gl) }?;
         let flip_h = if flip_y { out_size.1 as f32 } else { 0.0 };
         let in_w = in_size.0 as f32;
@@ -563,20 +625,38 @@ impl UpscalerPipeline {
                 }
             }
             UpscaleAlgorithm::Sgsr1 => {
-                if self.sgsr1.is_none() {
-                    self.sgsr1 = Some(unsafe {
-                        CachedProgram::compile(
-                            gl,
-                            dialect,
-                            use_es310,
-                            "upscale_sgsr1",
-                            SGSR1_FRAG_SRC,
-                            "uTex",
-                            None,
-                        )?
-                    });
-                }
-                let prog = self.sgsr1.as_ref().unwrap();
+                let prog = if use_fixed_2x {
+                    if self.sgsr1_2x.is_none() {
+                        let src_2x = inject_glsl_define(SGSR1_FRAG_SRC, UPSCALE_FIXED_2X_DEFINE);
+                        self.sgsr1_2x = Some(unsafe {
+                            CachedProgram::compile(
+                                gl,
+                                dialect,
+                                use_es310,
+                                "upscale_sgsr1_2x",
+                                &src_2x,
+                                "uTex",
+                                None,
+                            )?
+                        });
+                    }
+                    self.sgsr1_2x.as_ref().unwrap()
+                } else {
+                    if self.sgsr1.is_none() {
+                        self.sgsr1 = Some(unsafe {
+                            CachedProgram::compile(
+                                gl,
+                                dialect,
+                                use_es310,
+                                "upscale_sgsr1",
+                                SGSR1_FRAG_SRC,
+                                "uTex",
+                                None,
+                            )?
+                        });
+                    }
+                    self.sgsr1.as_ref().unwrap()
+                };
                 let sgsr_sharp = (sharpness.clamp(0.0, 1.0) * 2.0).max(0.0);
                 unsafe {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
@@ -748,39 +828,42 @@ impl UpscalerPipeline {
             }
             UpscaleAlgorithm::Anime4kX2 => {
                 if self.anime4k_conv0.is_none() {
+                    let src = assemble_anime4k_shader(ANIME4K_CONV0_FRAG_SRC);
                     self.anime4k_conv0 = Some(unsafe {
                         CachedProgram::compile(
                             gl,
                             dialect,
                             false,
                             "upscale_anime4k_conv0",
-                            ANIME4K_CONV0_FRAG_SRC,
+                            &src,
                             "uInput",
                             None,
                         )?
                     });
                 }
                 if self.anime4k_conv1.is_none() {
+                    let src = assemble_anime4k_shader(ANIME4K_CONV1_FRAG_SRC);
                     self.anime4k_conv1 = Some(unsafe {
                         CachedProgram::compile(
                             gl,
                             dialect,
                             false,
                             "upscale_anime4k_conv1",
-                            ANIME4K_CONV1_FRAG_SRC,
+                            &src,
                             "uConv0",
                             None,
                         )?
                     });
                 }
                 if self.anime4k_conv2.is_none() {
+                    let src = assemble_anime4k_shader(ANIME4K_CONV2_FRAG_SRC);
                     self.anime4k_conv2 = Some(unsafe {
                         CachedProgram::compile(
                             gl,
                             dialect,
                             false,
                             "upscale_anime4k_conv2",
-                            ANIME4K_CONV2_FRAG_SRC,
+                            &src,
                             "uConv1",
                             None,
                         )?
@@ -910,6 +993,7 @@ impl UpscalerPipeline {
             &mut self.sharp_bilinear,
             &mut self.cas,
             &mut self.sgsr1,
+            &mut self.sgsr1_2x,
             &mut self.sgsr1_edge,
             &mut self.fsr1_easu,
             &mut self.fsr1_rcas,
@@ -1076,5 +1160,91 @@ mod tests {
             assert_eq!(t1.algorithm, UpscaleAlgorithm::Cas);
             assert!((t1.sharpness - 0.25).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn exact_2x_detection_and_define_injection_work() {
+        assert!(is_exact_2x((512, 384), (1024, 768)));
+        assert!(is_exact_2x((224, 168), (448, 336)));
+        assert!(!is_exact_2x((0, 0), (0, 0)));
+        assert!(!is_exact_2x((512, 384), (1024, 767)));
+        assert!(!is_exact_2x((512, 384), (1536, 1152)));
+
+        let injected = inject_glsl_define(SGSR1_FRAG_SRC, UPSCALE_FIXED_2X_DEFINE);
+        let mut lines = injected.lines();
+        assert_eq!(lines.next(), Some("#version 300 es"));
+        assert_eq!(lines.next(), Some(UPSCALE_FIXED_2X_DEFINE));
+
+        let promoted = promote_es310(&injected);
+        let mut plines = promoted.lines();
+        assert_eq!(plines.next(), Some("#version 310 es"));
+        assert_eq!(plines.next(), Some(UPSCALE_FIXED_2X_DEFINE));
+    }
+
+    #[test]
+    fn glslang_validates_upscale_generic_and_fixed_2x_variants() {
+        use std::process::Command;
+
+        let has_glslang = Command::new("glslangValidator")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !has_glslang {
+            if std::env::var_os("RUNE_REQUIRE_GLSLANG").is_some() {
+                panic!("glslangValidator not found in PATH");
+            }
+            return;
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "visualizer_gl_upscale_glslang_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let sgsr1_2x = inject_glsl_define(SGSR1_FRAG_SRC, UPSCALE_FIXED_2X_DEFINE);
+        let a4k_conv0 = assemble_anime4k_shader(ANIME4K_CONV0_FRAG_SRC);
+        let a4k_conv1 = assemble_anime4k_shader(ANIME4K_CONV1_FRAG_SRC);
+        let a4k_conv2 = assemble_anime4k_shader(ANIME4K_CONV2_FRAG_SRC);
+
+        let variants = [
+            ("cas_generic", CAS_FRAG_SRC),
+            ("sgsr1_generic", SGSR1_FRAG_SRC),
+            ("sgsr1_fixed_2x", sgsr1_2x.as_str()),
+            ("anime4k_conv0", a4k_conv0.as_str()),
+            ("anime4k_conv1", a4k_conv1.as_str()),
+            ("anime4k_conv2", a4k_conv2.as_str()),
+            ("anime4k_d2s", ANIME4K_D2S_FRAG_SRC),
+        ];
+
+        for (label, raw) in variants {
+            let dialects = [
+                ("es300", preprocess_raw_glsl_es300(raw, GlslDialect::Es300)),
+                (
+                    "es310",
+                    promote_es310(&preprocess_raw_glsl_es300(raw, GlslDialect::Es300)),
+                ),
+                (
+                    "core330",
+                    preprocess_raw_glsl_es300(raw, GlslDialect::Core330),
+                ),
+            ];
+            for (dialect_label, src) in dialects {
+                let path = tmp_dir.join(format!("{label}_{dialect_label}.frag"));
+                std::fs::write(&path, &src).expect("write shader");
+                let out = Command::new("glslangValidator")
+                    .arg(&path)
+                    .output()
+                    .expect("run glslangValidator");
+                assert!(
+                    out.status.success(),
+                    "glslangValidator failed for {label} ({dialect_label}):\n{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

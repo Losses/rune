@@ -30,6 +30,10 @@ precision highp int;
 
 // Optional edge-direction weighting mode (enabled in sgsr1_edge.frag).
 // #define SGSR_EDGE_DIR 1
+//
+// Optional exact-2x specialization (injected by UpscalerPipeline when
+// out_w == 2 * in_w && out_h == 2 * in_h):
+// #define UPSCALE_FIXED_2X 1
 
 // Flat-region early-out threshold (upstream default: 8.0 / 255.0).
 #ifndef SGSR_EDGE_THRESHOLD
@@ -136,16 +140,26 @@ void main() {
 
 #if SGSR_OPERATION_MODE != 4
     highp vec2 invSize = uViewportInfo.xy;
+#if defined(UPSCALE_FIXED_2X)
+    // Exact 2x specialization (out_w == 2 * in_w, out_h == 2 * in_h):
+    // Since uInvOutSize * inSize == 0.5, imgCoord = fragPx * 0.5 + (-0.5, 0.5)
+    // runs in parallel with uv = fragPx * uInvOutSize without reading inSize.
+    // Its fractional part pl = imgCoord - floor(imgCoord) is strictly in {0.25, 0.75}.
+    highp vec2 imgCoord = fragPx * 0.5 + vec2(-0.5, 0.5);
+    highp vec2 imgCoordPixel = floor(imgCoord);
+    mediump vec2 pl = vec2(imgCoord - imgCoordPixel);
+#else
     highp vec2 inSize = uViewportInfo.zw;
     highp vec2 imgCoord = uv * inSize + vec2(-0.5, 0.5);
     highp vec2 imgCoordPixel = floor(imgCoord);
     mediump vec2 pl = vec2(imgCoord - imgCoordPixel);
+#endif
 
     mediump float centerComp = sgsrSelectComp(color);
 
 #if defined(SGSR_NO_GATHER)
     highp ivec2 px = ivec2(imgCoordPixel);
-    highp ivec2 maxCoord = ivec2(inSize) - ivec2(1);
+    highp ivec2 maxCoord = ivec2(uViewportInfo.zw) - ivec2(1);
     mediump vec4 left = vec4(
         sgsrFetchComp(px + ivec2(-1,  0), maxCoord),
         sgsrFetchComp(px + ivec2( 0,  0), maxCoord),
@@ -194,6 +208,19 @@ void main() {
         mediump vec4 absSum = abs(left) + abs(right) + abs(upDown);
         mediump float sum = max(dot(absSum, vec4(1.0)), 1e-5);
 
+#if defined(UPSCALE_FIXED_2X) && !defined(SGSR_EDGE_DIR)
+        mediump float std = 2.181818 / sum;
+
+        // At exact 2x, pl is strictly in {0.25, 0.75}, so 0.55 * (vec4(-2,-1,0,1) + pl)^2
+        // only ever takes two exact mirrored constant vectors (kD2 and kD2.wzyx).
+        const mediump vec4 kD2 = vec4(0.859375, 0.034375, 0.309375, 1.684375);
+        mediump vec4 dxs = (pl.x > 0.5) ? kD2 : kD2.wzyx;
+        mediump vec4 dys = (pl.y > 0.5) ? kD2 : kD2.wzyx;
+
+        mediump vec2 aWY = sgsrWeightY4(dxs.zyyz + dys.wwxx, upDown, std);
+        aWY += sgsrWeightY4(dxs.wzzw + dys.yyzz, left, std);
+        aWY += sgsrWeightY4(dxs.yxxy + dys.yyzz, right, std);
+#else
         // Precompute reusable 1D offsets: x=(pl-2, pl-1, pl, pl+1), y=(pl-2, pl-1, pl, pl+1).
         mediump vec4 dx = vec4(-2.0, -1.0, 0.0, 1.0) + pl.x;
         mediump vec4 dy = vec4(-2.0, -1.0, 0.0, 1.0) + pl.y;
@@ -219,6 +246,7 @@ void main() {
         mediump vec2 aWY = sgsrWeightY4(dxs.zyyz + dys.wwxx, upDown, std);
         aWY += sgsrWeightY4(dxs.wzzw + dys.yyzz, left, std);
         aWY += sgsrWeightY4(dxs.yxxy + dys.yyzz, right, std);
+#endif
 #endif
 
         // Guard against near-zero total weight (negative Lanczos2 sidelobes).

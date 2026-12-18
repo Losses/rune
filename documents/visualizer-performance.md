@@ -421,3 +421,34 @@ Headroom comparison at T0 (`224 x 168`):
   - At **30 fps (`33.33 ms`)**: Heaviest scenes (`emoji-tunnel`, `torii-sea`) approach or exceed `33.33 ms` p95 once compositing is included and risk uneven 30/15 fps pacing on a 60 Hz display.
 
 **Recommendation**: Keep the global T0 production cap at **20 fps** until either (1) real Allwinner A133P hardware measurements confirm 30 fps p95 clearance with `flutter-pi` compositing, or (2) RK3566 / Mali-G52-class devices are mapped to a 30 fps tier/override after full-stack `flutter-pi` `rune_gl_texture` scanout verification on-device.
+
+### Single-source `UPSCALE_FIXED_2X` spatial upscaler specialization
+
+`UpscalerPipeline` (`visualizer-gl/src/upscale.rs`) automatically selects a lazily compiled exact-2x shader variant whenever `out_w == in_w * 2 && out_h == in_h * 2` (falling back to the generic shader for any non-2x scale, and overridable with `--no-fixed-2x` in `upscale-bench` or `RUNE_UPSCALE_NO_FIXED_2X=1`). Specialization is single-source: `inject_glsl_define` prepends `#define UPSCALE_FIXED_2X 1` right after `#version` without duplicating `.frag` files.
+
+- **`sgsr1.frag` (kept)**: At exact 2x, `uInvOutSize * inSize == 0.5`, so `imgCoord = fragPx * 0.5 + vec2(-0.5, 0.5)` runs in parallel with `uv = fragPx * uInvOutSize` without reading `uViewportInfo.zw`, and its fractional part `pl` is strictly in `{0.25, 0.75}`. Inside the edge branch, `0.55 * (vec4(-2, -1, 0, 1) + pl)^2` collapses to a mirrored FP16 constant select (`(pl > 0.5) ? kD2 : kD2.wzyx` with `kD2 = vec4(0.859375, 0.034375, 0.309375, 1.684375)`), replacing 8 FP16 adds and 16 FP16 muls.
+  - **Pixel parity (`512x384 -> 1024x768`, both `flip_y=false` and `flip_y=true`)**: `max_channel_diff = 1/255` (`mad = 0.00148`, `0` bad alpha, zero NaNs) on both AMD Radeon 780M and Mali-G52.
+  - **Radxa ZERO 3W (`Mali-G52 r1`, Panfrost Mesa 22.3.6, GPU 800 MHz, DMC 1056 MHz)**: Bifrost `shaderdb` improved from `202 inst, 152 tuples, 24 clauses, 6.083 cyc, 130 qw, 0:0 spills:fills` to `203 inst, 146 tuples, 23 clauses, 5.833 cyc (-4.1%), 128 qw, 0:0 spills:fills`. Wall-clock timing improved at `224x168 -> 448x336` (`1.801 -> 1.754 ms` avg, `p95 1.854 -> 1.799 ms`), `256x192 -> 512x384` (`2.409 -> 2.125 ms` avg, `p50 2.241 -> 2.132 ms`), and `512x384 -> 1024x768` (`6.185 -> 5.798 ms` avg `-6.3%`, `p95 6.677 -> 5.842 ms` `-12.5%`).
+  - **Linux (`AMD Radeon 780M`, Mesa 26.1.8)**: `512x384 -> 1024x768` measured `122.3 -> 125.2 us` avg (`p95 123.2 -> 126.0 us`, +2.9 us, negligible; T2/T3 use `Bilinear`, so `Sgsr1` only runs on T0/T1).
+- **`cas.frag` (reverted)**: Replacing `textureLod(uSrcTex, uv + offset, 0.0)` with `textureLodOffset(uSrcTex, uv, 0.0, ivec2(...))` passed parity (`0/255` on AMD 780M, `1/255` on Mali-G52) and slightly helped AMD 780M (`115.5 -> 114.7 us` at `512x384`), but regressed on Mali-G52 Bifrost (`128 -> 132 inst`, `91 -> 96 tuples`, `84 -> 92 qw`, `3.708 -> 3.750 cyc`; `1.421 -> 1.529 ms` at `224x168`, `6.623 -> 6.762 ms` at `512x384`) because Panfrost packs an explicit offset operand into `TEXC`. Reverted to keep `cas.frag` optimal on mobile TBDR GPUs.
+
+### Anime4K single-source core & GLES 3.1 compute fusion evaluation
+
+All verbatim Anime4K v4.0 3DGraphics x2 CNN weights, biases, CReLU/ReLU activations, and NaN/Inf guards were consolidated into a single shared GLSL snippet (`lib/shaders/visualizer/upscale/anime4k_core.glsl`, inlined via `assemble_anime4k_shader` in `visualizer-gl/src/upscale.rs`) with zero regression on the 4-pass fragment pipeline.
+
+A 2-stage GLES 3.1 compute + shared-memory fusion pipeline was implemented and benchmarked at `512x384 -> 1024x768` across `8x8`, `16x8`, and `16x16` workgroups and both packed FP16 (`uvec2` `packHalf2x16`) and `mediump vec4` shared tiles:
+- **Stage A (`anime4k_conv01.comp`)**: Fuses `conv0` + `conv1` via a `(WG_X+2) x (WG_Y+2)` workgroup `shared` halo tile -> `RGBA16F` `imageStore`.
+- **Stage B (`anime4k_conv2_d2s.comp`)**: Fuses `conv2` + `d2s` (each input-resolution thread computes all 4 sub-pixel residuals, blends with `GL_LINEAR` `uInput`, and writes the `2x2` output block via `RGBA8` `imageStore` honoring `flip_y`, followed by `glBlitFramebuffer` to `target_fbo`).
+
+**Benchmark results (`512x384 -> 1024x768`)**:
+- **Pixel parity**:
+  - Linux (`AMD Radeon 780M`, Mesa 26.1.8, GLES 3.2): `max_channel_diff = 0/255` (`diff_px = 0`, `mad = 0.00000`, bit-exact for both `flip_y = false` and `flip_y = true`) across every compute and hybrid configuration.
+  - Radxa ZERO 3W (`Mali-G52 r1`, Panfrost Mesa 22.3.6, GLES 3.1): `conv2_d2s.comp` alone (`hybrid_2d2s`) achieved `max_channel_diff = 0/255` (`diff_px = 0`), while `conv01.comp` hit a non-deterministic Panfrost Mesa 22.3.6 shared-memory race (`max_diff = 135/255`, `mad = 9.45`) even with explicit `memoryBarrierShared(); barrier();` and both packed `uvec2` and unpacked `mediump vec4` tiles.
+- **Radxa ZERO 3W (`Mali-G52 r1`, GPU 800 MHz, DMC 1056 MHz)**:
+  - **4-pass Fragment baseline (kept)**: `12.036 ms` avg (`p50 12.165 ms`, `p95 12.787 ms`). Bifrost `shaderdb` (all `2 threads`, `0:0 spills:fills`, `0.000 ldst`): `conv0` `117 inst / 4.500 cyc`, `conv1` `280 inst / 9.208 cyc`, `conv2` `154 inst / 4.958 cyc`, `d2s` `58 inst / 1.625 cyc`.
+  - **Full 2-stage Compute (`conv01.comp` + `conv2_d2s.comp` + blit, rejected)**: `16.392–16.427 ms` avg (`p95 16.498–16.554 ms`, **+36.2% slower**). Both compute shaders stayed at `2 threads, 0:0 spills:fills` (`conv01`: `535 inst / 15.708 cyc / 12.000 ldst / 1 loops` packed FP16, `479 inst / 14.875 cyc / 12.000 ldst` vec4; `conv2_d2s`: `316 inst / 9.000 cyc / 8.000 ldst`).
+  - **Hybrid Stage A (`conv01.comp` + `conv2.frag` + `d2s.frag`, zero blit, rejected)**: `15.099–15.243 ms` avg (`p95 15.244–15.359 ms`, **+25.4% slower**).
+  - **Hybrid Stage B (`conv0.frag` + `conv1.frag` + `conv2_d2s.comp` + blit, rejected)**: `12.922–13.495 ms` avg (`p95 13.983–14.046 ms`, **+7.4% to +12.1% slower**).
+- **Linux (`AMD Radeon 780M`, Mesa 26.1.8)**: Fragment baseline `293.2 us` avg (`p95 303.9 us`); `hybrid_01` `16x16` `281.4 us` (`-4.0%`); `comp` `325.2–346.8 us`; `hybrid_2d2s` `323.7–324.0 us`.
+
+**Decision**: Keep the single-source `anime4k_core.glsl` refactor and **revert** the compute dispatch/shaders. On Mali-G52 Bifrost, `shared` memory is L1/L2-backed rather than dedicated scratchpad SRAM (`12.0 ldst` cycles/thread + `1.27x–1.56x` halo recomputation + barrier stalls), `imageStore` bypasses TBDR tile write-out (`8.0 ldst` + blit copy), and Panfrost Mesa 22.3.6 exhibits shared-memory corruption on `conv01.comp`. The 4-pass fragment pipeline with `glInvalidateFramebuffer` remains both faster and bit-exact on Mali-G52.
