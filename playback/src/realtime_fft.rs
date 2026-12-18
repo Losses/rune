@@ -592,6 +592,12 @@ struct WorkerControl {
     paused: AtomicBool,
     #[cfg(test)]
     worker_parked: AtomicBool,
+    #[cfg(test)]
+    disabled_parked: AtomicBool,
+    #[cfg(test)]
+    emitted_frames: AtomicU64,
+    #[cfg(test)]
+    completed_ticks: AtomicU64,
 }
 
 type SubscriberCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -619,6 +625,12 @@ impl RealTimeFFT {
             paused: AtomicBool::new(false),
             #[cfg(test)]
             worker_parked: AtomicBool::new(false),
+            #[cfg(test)]
+            disabled_parked: AtomicBool::new(false),
+            #[cfg(test)]
+            emitted_frames: AtomicU64::new(0),
+            #[cfg(test)]
+            completed_ticks: AtomicU64::new(0),
         });
         Self {
             tap: FftTap::new(),
@@ -809,6 +821,8 @@ fn run_worker(
                 analyzer.reset();
                 last_epoch = Some(current_epoch);
             }
+            #[cfg(test)]
+            control.disabled_parked.store(true, Ordering::SeqCst);
             while !tap.is_enabled() && !control.shutdown.load(Ordering::Acquire) {
                 #[cfg(test)]
                 if control.paused.load(Ordering::SeqCst) {
@@ -816,6 +830,8 @@ fn run_worker(
                 }
                 thread::park();
             }
+            #[cfg(test)]
+            control.disabled_parked.store(false, Ordering::SeqCst);
             continue;
         }
 
@@ -860,8 +876,13 @@ fn run_worker(
                     epoch: active_epoch,
                     values: spectrum,
                 });
+                #[cfg(test)]
+                control.emitted_frames.fetch_add(1, Ordering::SeqCst);
             }
         }
+
+        #[cfg(test)]
+        control.completed_ticks.fetch_add(1, Ordering::SeqCst);
 
         if tap.is_enabled() && !control.shutdown.load(Ordering::Acquire) {
             if ingested {
@@ -900,6 +921,60 @@ mod tests {
     use super::*;
 
     const DEADLINE: Duration = Duration::from_secs(5);
+
+    impl RealTimeFFT {
+        fn emitted_frames(&self) -> u64 {
+            self.control.emitted_frames.load(Ordering::SeqCst)
+        }
+
+        fn completed_ticks(&self) -> u64 {
+            self.control.completed_ticks.load(Ordering::SeqCst)
+        }
+
+        async fn wait_for_emissions(&self, target: u64) {
+            tokio_time::timeout(DEADLINE, async {
+                while self.emitted_frames() < target {
+                    thread::yield_now();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("timed out waiting for FFT worker to emit frames");
+        }
+
+        async fn wait_for_ticks(&self, target: u64) {
+            tokio_time::timeout(DEADLINE, async {
+                while self.completed_ticks() < target {
+                    thread::yield_now();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("timed out waiting for FFT worker to complete ticks");
+        }
+
+        async fn wait_until_idle(&self) {
+            tokio_time::timeout(DEADLINE, async {
+                while !self.tap.worker_idle.load(Ordering::SeqCst) {
+                    thread::yield_now();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("timed out waiting for FFT worker to become idle");
+        }
+
+        async fn wait_until_disabled_parked(&self) {
+            tokio_time::timeout(DEADLINE, async {
+                while !self.control.disabled_parked.load(Ordering::SeqCst) {
+                    thread::yield_now();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("timed out waiting for disabled FFT worker to park");
+        }
+    }
 
     fn sine_interleaved(
         hz: f32,
@@ -1073,18 +1148,31 @@ mod tests {
     async fn disabled_fft_emits_nothing_and_does_no_tap_work() {
         let fft = RealTimeFFT::new();
         assert!(!fft.is_enabled());
-        let receiver = fft.subscribe();
+        let _receiver = fft.subscribe();
 
         let pcm = sine_interleaved(440.0, 48_000, 2, 8_192, 0.5);
         let played: Vec<f32> = fft
             .wrap_source(pcm_source(2, 48_000, pcm.clone()))
             .collect();
-        assert_eq!(played.len(), pcm.len());
-
+        assert_eq!(played, pcm);
         assert!(
-            tokio_time::timeout(Duration::from_millis(80), receiver.recv())
-                .await
-                .is_err(),
+            fft.worker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "disabled FFT must not spawn a worker thread"
+        );
+        assert!(
+            fft.tap
+                .producer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "disabled FFT must not allocate a PCM ring buffer"
+        );
+        assert_eq!(
+            fft.emitted_frames(),
+            0,
             "disabled FFT must not emit spectrum frames"
         );
     }
@@ -1095,53 +1183,60 @@ mod tests {
         let receiver = fft.subscribe();
         fft.set_enabled(true).unwrap();
 
-        // 440 Hz stereo at 48 kHz.
+        // 440 Hz stereo at 48 kHz: hold worker while feeding so all chunks drain in one pass.
+        fft.hold_worker();
         let pcm_440 = sine_interleaved(440.0, 48_000, 2, 4_096, 0.5);
         let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, pcm_440)).collect();
-        let _ = wait_for_active_flame(&receiver).await;
+        fft.release_worker();
 
-        // Drain any remaining frame from the first burst, then confirm idle emits nothing.
-        while tokio_time::timeout(Duration::from_millis(60), receiver.recv())
-            .await
-            .is_ok()
-        {}
-        assert!(
-            tokio_time::timeout(Duration::from_millis(100), receiver.recv())
-                .await
-                .is_err(),
+        let _ = wait_for_active_flame(&receiver).await;
+        fft.wait_until_idle().await;
+        assert_eq!(fft.emitted_frames(), 1);
+
+        // Waking an idle worker with no new PCM must emit nothing.
+        let ticks_at_idle = fft.completed_ticks();
+        let emitted_at_idle = fft.emitted_frames();
+        fft.tap.unpark_worker();
+        fft.wait_for_ticks(ticks_at_idle + 1).await;
+        fft.wait_until_idle().await;
+        assert_eq!(
+            fft.emitted_frames(),
+            emitted_at_idle,
             "idle FFT should stop emitting once PCM stops arriving"
         );
 
         // Format change to 733 Hz mono at 44.1 kHz.
+        fft.hold_worker();
         let pcm_733 = sine_interleaved(733.0, 44_100, 1, 4_096, 0.5);
         let _: Vec<f32> = fft.wrap_source(pcm_source(1, 44_100, pcm_733)).collect();
+        fft.release_worker();
         let _ = wait_for_active_flame(&receiver).await;
+        fft.wait_until_idle().await;
+        assert_eq!(fft.emitted_frames(), emitted_at_idle + 1);
 
         // Disabling stops emissions and clears stale state before re-enabling.
         fft.set_enabled(false).unwrap();
-        tokio_time::sleep(Duration::from_millis(40)).await;
-        while tokio_time::timeout(Duration::from_millis(30), receiver.recv())
-            .await
-            .is_ok()
-        {}
+        fft.wait_until_disabled_parked().await;
+        let emitted_when_disabled = fft.emitted_frames();
 
         let pcm_ignored = sine_interleaved(500.0, 48_000, 2, 4_096, 0.5);
         let _: Vec<f32> = fft
             .wrap_source(pcm_source(2, 48_000, pcm_ignored))
             .collect();
-        assert!(
-            tokio_time::timeout(Duration::from_millis(80), receiver.recv())
-                .await
-                .is_err(),
+        assert_eq!(
+            fft.emitted_frames(),
+            emitted_when_disabled,
             "FFT must not emit while disabled"
         );
 
         // Re-enable and feed short silence so any un-cleared pre-disable audio would be detected.
         fft.set_enabled(true).unwrap();
+        fft.hold_worker();
         let short_silence = vec![0.0_f32; 512 * 2];
         let _: Vec<f32> = fft
             .wrap_source(pcm_source(2, 48_000, short_silence))
             .collect();
+        fft.release_worker();
         let after_reenable = tokio_time::timeout(DEADLINE, receiver.recv())
             .await
             .expect("timed out waiting for post-reenable spectrum")
@@ -1161,20 +1256,22 @@ mod tests {
         fft.set_enabled(true).unwrap();
 
         // Warm analyzer with a loud 440 Hz stereo 48 kHz track.
+        fft.hold_worker();
         let track1 = sine_interleaved(440.0, 48_000, 2, 4_096, 0.8);
         let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, track1)).collect();
+        fft.release_worker();
         let _ = wait_for_active_flame(&receiver).await;
-        while tokio_time::timeout(Duration::from_millis(40), receiver.recv())
-            .await
-            .is_ok()
-        {}
+        fft.wait_until_idle().await;
+        assert_eq!(fft.emitted_frames(), 1);
 
         // Install a same-format 48 kHz stereo track with short silence:
         // previous track audio must NOT carry over into the new track's spectrum.
+        fft.hold_worker();
         let track2_silence = vec![0.0_f32; 512 * 2];
         let _: Vec<f32> = fft
             .wrap_source(pcm_source(2, 48_000, track2_silence))
             .collect();
+        fft.release_worker();
         let spec = tokio_time::timeout(DEADLINE, receiver.recv())
             .await
             .expect("timed out waiting for new track spectrum")
@@ -1200,12 +1297,12 @@ mod tests {
         let mut source = fft.wrap_source(pcm_source(2, 48_000, pcm));
 
         // Pull the first 3000 frames (440 Hz tone) and confirm the analyzer emits an active flame.
+        fft.hold_worker();
         let _: Vec<f32> = source.by_ref().take(3_000 * 2).collect();
+        fft.release_worker();
         let _ = wait_for_active_flame(&receiver).await;
-        while tokio_time::timeout(Duration::from_millis(40), receiver.recv())
-            .await
-            .is_ok()
-        {}
+        fft.wait_until_idle().await;
+        assert_eq!(fft.emitted_frames(), 1);
 
         // Hold the worker deterministically before enqueuing a pre-seek loud batch + 1 extra
         // sample (mid-frame seek), then seek into the silent second half and enqueue short silence
@@ -1237,16 +1334,19 @@ mod tests {
         // Hold the worker deterministically, enqueue loud PCM, reset, and release -> queued PCM
         // must be discarded with zero emissions.
         fft.hold_worker();
+        let ticks_before_reset = fft.completed_ticks();
+        let emitted_before_reset = fft.emitted_frames();
         let loud = sine_interleaved(440.0, 48_000, 2, 1_024, 0.8);
         let mut reset_source = fft.wrap_source(pcm_source(2, 48_000, loud));
         let _: Vec<f32> = reset_source.by_ref().take(512 * 2).collect();
         fft.reset();
         fft.release_worker();
 
-        assert!(
-            tokio_time::timeout(Duration::from_millis(80), receiver.recv())
-                .await
-                .is_err(),
+        fft.wait_for_ticks(ticks_before_reset + 1).await;
+        fft.wait_until_idle().await;
+        assert_eq!(
+            fft.emitted_frames(),
+            emitted_before_reset,
             "reset did not discard queued PCM"
         );
 
@@ -1258,24 +1358,34 @@ mod tests {
         let mut same_source = fft.wrap_source(pcm_source(2, 48_000, combined));
 
         fft.hold_worker();
+        let ticks_before_toggle = fft.completed_ticks();
+        let emitted_before_toggle = fft.emitted_frames();
         let _: Vec<f32> = same_source.by_ref().take(1_024 * 2).collect();
         fft.set_enabled(false).unwrap();
         fft.set_enabled(true).unwrap();
         let _: Vec<f32> = same_source.collect();
         fft.release_worker();
 
-        let mut received = 0;
-        let deadline = tokio_time::Instant::now() + Duration::from_millis(100);
-        while let Ok(Ok(frame)) = tokio_time::timeout_at(deadline, receiver.recv()).await {
+        fft.wait_for_ticks(ticks_before_toggle + 1).await;
+        fft.wait_until_idle().await;
+        let emitted_count = fft.emitted_frames() - emitted_before_toggle;
+        assert!(
+            emitted_count >= 1,
+            "expected post-reenable silence spectrum"
+        );
+
+        for _ in 0..emitted_count {
+            let frame = tokio_time::timeout(DEADLINE, receiver.recv())
+                .await
+                .expect("timed out reading post-reenable silence spectrum")
+                .expect("channel closed");
             assert!(fft.is_current_epoch(frame.epoch));
             assert!(
                 frame.values.iter().all(|&v| v == 0.0),
                 "stale queued PCM survived rapid disable/re-enable: {:?}",
                 frame.values
             );
-            received += 1;
         }
-        assert!(received >= 1, "expected post-reenable silence spectrum");
     }
 
     #[tokio::test]
@@ -1284,21 +1394,30 @@ mod tests {
         let receiver = fft.subscribe();
         fft.set_enabled(true).unwrap();
 
-        // Produce a valid Track A spectrum frame and leave it queued in SimpleChannel.
+        // Produce a valid Track A spectrum frame and confirm the channel is drained afterward.
+        fft.hold_worker();
         let track_a = sine_interleaved(440.0, 48_000, 2, 4_096, 0.8);
         let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, track_a)).collect();
+        fft.release_worker();
         let frame_a = wait_for_active_flame(&receiver).await;
         assert!(fft.is_current_epoch(frame_a.epoch));
+        fft.wait_until_idle().await;
+        assert_eq!(fft.emitted_frames(), 1);
 
-        // Enqueue another Track A frame, wait until the worker has published it into the channel,
-        // then install Track B BEFORE the consumer reads it.
+        // Enqueue another Track A frame and wait deterministically until the worker has published
+        // exactly one frame into SimpleChannel, then install Track B BEFORE the consumer reads it.
+        fft.hold_worker();
+        let emitted_before_a2 = fft.emitted_frames();
         let track_a_more = sine_interleaved(440.0, 48_000, 2, 2_048, 0.8);
         let mut src_a2 = fft.wrap_source(pcm_source(2, 48_000, track_a_more));
         let _: Vec<f32> = src_a2.by_ref().collect();
-        // Wait for the worker to complete at least one tick and queue Track A's frame.
-        tokio_time::sleep(Duration::from_millis(40)).await;
+        fft.release_worker();
+        fft.wait_for_emissions(emitted_before_a2 + 1).await;
+        fft.wait_until_idle().await;
+        assert_eq!(fft.emitted_frames(), emitted_before_a2 + 1);
 
         // Installing Track B advances the epoch without draining SimpleChannel.
+        fft.hold_worker();
         let track_b = sine_interleaved(733.0, 48_000, 2, 4_096, 0.8);
         let src_b = fft.wrap_source(pcm_source(2, 48_000, track_b));
 
@@ -1314,6 +1433,7 @@ mod tests {
 
         // Track B's own emitted frame passes `is_current_epoch`, then becomes stale on `reset()`.
         let _: Vec<f32> = src_b.collect();
+        fft.release_worker();
         let frame_b = wait_for_active_flame(&receiver).await;
         assert!(fft.is_current_epoch(frame_b.epoch));
 
@@ -1429,20 +1549,27 @@ mod tests {
         );
 
         // With external subscriber_check returning false, no frames are emitted.
+        fft.hold_worker();
+        let ticks_before_unsubscribed = fft.completed_ticks();
+        let emitted_before_unsubscribed = fft.emitted_frames();
         let pcm = sine_interleaved(440.0, 48_000, 2, 4_096, 0.5);
         let _: Vec<f32> = fft
             .wrap_source(pcm_source(2, 48_000, pcm.clone()))
             .collect();
-        assert!(
-            tokio_time::timeout(Duration::from_millis(80), receiver.recv())
-                .await
-                .is_err(),
+        fft.release_worker();
+        fft.wait_for_ticks(ticks_before_unsubscribed + 1).await;
+        fft.wait_until_idle().await;
+        assert_eq!(
+            fft.emitted_frames(),
+            emitted_before_unsubscribed,
             "FFT should not emit when external subscriber_check is false"
         );
 
         // Once an external subscriber attaches, frames are emitted.
         subscribed.store(true, Ordering::Release);
+        fft.hold_worker();
         let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, pcm)).collect();
+        fft.release_worker();
         let _ = wait_for_active_flame(&receiver).await;
 
         // Disabling reclaims the producer ring slot.
@@ -1464,13 +1591,7 @@ mod tests {
         fft.set_enabled(true).unwrap();
 
         // Wait until the worker has drained the empty ring and parked indefinitely.
-        tokio_time::timeout(DEADLINE, async {
-            while !fft.tap.worker_idle.load(Ordering::SeqCst) {
-                tokio_time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("worker did not enter idle state");
+        fft.wait_until_idle().await;
 
         // Feed audio while playback_active is false so only `wake_if_idle` (`unpark`) can wake it.
         let pcm = sine_interleaved(440.0, 48_000, 2, 4_096, 0.5);
