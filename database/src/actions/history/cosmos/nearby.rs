@@ -91,7 +91,7 @@ impl CosmosNearbyIndex {
     // expire early, but can never label old traits with a newer revision.
     pub(super) async fn capture_revision(
         &mut self,
-        db: &DatabaseConnection,
+        db: &impl sea_orm::ConnectionTrait,
         pipeline: &ActiveCosmosPipeline,
     ) -> Result<()> {
         let revision = cosmos_revision(db).await?;

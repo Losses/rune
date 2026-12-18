@@ -14,7 +14,7 @@ use database::actions::history::{
     ToneProfile6D, TopChartsResponse, TrackChartEntry, delete_playback_event,
     delete_playback_events_in_range, parse_ymd, query_artist_leaders, query_cosmos_init,
     query_cosmos_journeys, query_cosmos_node_detail, query_cosmos_preview_cached,
-    query_deep_activity, query_deep_calendar, query_deep_clock, query_deep_habits,
+    query_deep_activity, query_deep_calendar, query_deep_clock_with_baseline, query_deep_habits,
     query_deep_taste, query_deep_top_charts, query_entity_flyout, query_history_diagnostics,
     query_jump_list, query_local_cosmos_map, query_overview_core, query_overview_lazy,
     query_timeline_page,
@@ -879,6 +879,7 @@ impl Signal for HistoryDeepPageRequest {
             }
             HistoryDeepPageKind::Clock {
                 selected_hour: Some(hour),
+                ..
             } if *hour >= 24 => {
                 return Err(ExpectedRequestError::invalid_input(format!(
                     "Invalid selected_hour {hour}: expected 0..=23"
@@ -916,10 +917,19 @@ impl Signal for HistoryDeepPageRequest {
                     .await?
                     .into(),
             ),
-            HistoryDeepPageKind::Clock { selected_hour } => HistoryDeepPagePayload::Clock(
-                query_deep_clock(&library.main_db, &scope, today, *selected_hour)
-                    .await?
-                    .into(),
+            HistoryDeepPageKind::Clock {
+                selected_hour,
+                include_period_tone,
+            } => HistoryDeepPagePayload::Clock(
+                query_deep_clock_with_baseline(
+                    &library.main_db,
+                    &scope,
+                    today,
+                    *selected_hour,
+                    include_period_tone.unwrap_or(selected_hour.is_none()),
+                )
+                .await?
+                .into(),
             ),
             HistoryDeepPageKind::Taste => HistoryDeepPagePayload::Taste(
                 query_deep_taste(&library.main_db, &scope, today)
@@ -1617,6 +1627,7 @@ mod tests {
             },
             HistoryDeepPageKind::Clock {
                 selected_hour: Some(21),
+                include_period_tone: Some(true),
             },
             HistoryDeepPageKind::Taste,
             HistoryDeepPageKind::Habits,

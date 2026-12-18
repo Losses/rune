@@ -47,6 +47,7 @@ use ::discovery::{
 };
 
 use crate::{
+    handlers::history::notify_history_changed,
     library_pool::LibraryHandle,
     messages::{
         LibraryContentChanged, MediaServerFailure, MediaServerStatus, MediaServerStatusUpdated,
@@ -658,6 +659,7 @@ impl ServerManager {
                         node.broadcaster.broadcast(&LibraryContentChanged {
                             path: library.display_name.clone(),
                         });
+                        notify_history_changed(&node, library);
                     }
                 });
             }

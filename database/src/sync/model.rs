@@ -398,6 +398,12 @@ fn validate_playback_history_event(
             "playback history local_tz_offset_min must be in -720..=840".into(),
         ));
     }
+    let started_offset_sec = started.offset().local_minus_utc();
+    if started_offset_sec != 0 && started_offset_sec != value.local_tz_offset_min * 60 {
+        return Err(DbErr::Custom(
+            "playback history started_at offset must be UTC or match local_tz_offset_min".into(),
+        ));
+    }
     if !(0..=23).contains(&value.local_hour) {
         return Err(DbErr::Custom(
             "playback history local_hour must be in 0..=23".into(),
@@ -1717,6 +1723,16 @@ mod tests {
                 "expected out-of-range tz offset to fail: {bad_tz}"
             );
         }
+
+        let mut matching_offset = valid.clone();
+        matching_offset.started_at = "2026-12-15T12:00:00+02:00".into();
+        matching_offset.ended_at = "2026-12-15T12:03:00+02:00".into();
+        matching_offset.local_tz_offset_min = 120;
+        assert!(validate_playback_history_event(id, Some(&matching_offset)).is_ok());
+
+        let mut mismatched_offset = matching_offset.clone();
+        mismatched_offset.local_tz_offset_min = 0;
+        assert!(validate_playback_history_event(id, Some(&mismatched_offset)).is_err());
     }
 
     #[tokio::test]

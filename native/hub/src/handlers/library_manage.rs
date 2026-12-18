@@ -29,6 +29,7 @@ use ::database::actions::{
 
 use crate::{
     Session, Signal,
+    handlers::history::notify_history_changed,
     library_pool::LibraryHandle,
     messages::*,
     node::NodeContext,
@@ -327,6 +328,11 @@ impl Signal for ScanAudioLibraryRequest {
             if let Some(state) = state {
                 worker_broadcaster.broadcast(&LibraryTaskStateChanged { state });
             }
+            if matches!(outcome, ScanOutcome::Finished) {
+                worker_broadcaster.broadcast(&HistoryChanged {
+                    record_id: worker_record_id.clone(),
+                });
+            }
         });
         owner
             .lock()
@@ -474,6 +480,7 @@ impl Signal for EmptyLibraryCleanupRequest {
                 params.broadcaster.broadcast(&LibraryContentChanged {
                     path: library.media_root.clone(),
                 });
+                notify_history_changed(&params.node, &library);
             }
             let outcome = match &result {
                 Ok(true) => ScanOutcome::Finished,

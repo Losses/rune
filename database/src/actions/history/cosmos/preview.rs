@@ -111,7 +111,12 @@ pub async fn query_cosmos_preview_cached(
             }
         }
     }
-    let complete = projection::is_complete(&tx).await?;
+    let coverage = projection::coverage(&tx).await?;
+    let complete = matches!(coverage, projection::Coverage::Complete);
+    let obsolete = match &coverage {
+        projection::Coverage::Obsolete(digest) => Some(digest.as_str()),
+        _ => None,
+    };
     let mut unplayed = if complete {
         cache.ids(&tx, snapshot).await?
     } else {
@@ -120,7 +125,7 @@ pub async fn query_cosmos_preview_cached(
     let legacy = if complete {
         Vec::new()
     } else {
-        projection::projectable_ids(&tx, projection::missing_predictions()).await?
+        projection::projectable_ids(&tx, projection::missing_predictions(obsolete)).await?
     };
     let pending = !legacy.is_empty();
     unplayed.extend(legacy);
@@ -148,7 +153,7 @@ pub async fn query_cosmos_preview_cached(
         if pending {
             // Compute only visible legacy points, without writing them or
             // decoding audio or embeddings.
-            let missing = projection::missing_predictions()
+            let missing = projection::missing_predictions(obsolete)
                 .filter(tone::Column::FileId.is_in(chunk.iter().copied()));
             let points = projection::read_points(&tx, missing).await?;
             for point in points {

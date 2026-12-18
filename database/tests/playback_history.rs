@@ -4091,3 +4091,87 @@ async fn cosmos_fingerprint_invalidates_on_inplace_upsert_and_load_skips_corrupt
 
     Ok(())
 }
+
+#[tokio::test]
+async fn cosmos_nearby_index_skips_eight_trait_nan_corrupt_row() -> Result<()> {
+    let device = Uuid::new_v4();
+    let local = support::SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &local.db;
+    let t1 = Uuid::new_v4();
+    let t2 = Uuid::new_v4();
+    let f1 = seed_local_track(db, t1, "Eight Trait A", &[], None, None, Some("2024")).await?;
+    let f2 = seed_local_track(db, t2, "Eight Trait B", &[], None, None, Some("2024")).await?;
+
+    let pipeline = ActiveCosmosPipeline {
+        pipeline_sha256: "e".repeat(64),
+        projection_version: 1,
+        taxonomy_version: 1,
+    };
+
+    for (file_id, track_uuid, concepts) in [
+        (f1, t1, vec![0.1, 0.9, 0.2, 0.3, 0.1, 0.2, 0.4, 0.1]),
+        (f2, t2, vec![0.1, 0.85, 0.25, 0.3, 0.1, 0.2, 0.4, 0.1]),
+    ] {
+        upsert_cosmos_coords(
+            db,
+            UpsertCosmosCoordsInput {
+                file_id,
+                track_uuid: track_uuid.to_string(),
+                pipeline: pipeline.clone(),
+                sector_id: "ambient".into(),
+                sector_confidence: 0.9,
+                coords: vec![(0, [0.5, 0.5, 0.0])],
+                sae_top_atoms: vec![(1, 0.9)],
+                sae_concepts: concepts,
+                neighbors: vec![],
+            },
+        )
+        .await?;
+    }
+
+    // Verify both 8-trait tracks are visible to each other before corruption.
+    let healthy = CosmosNearbyIndex::load(db, &pipeline).await?;
+    let n1: Vec<i32> = healthy
+        .nearby(f1, &[(1, 1)])
+        .into_iter()
+        .map(|n| n.file_id)
+        .collect();
+    let n2: Vec<i32> = healthy
+        .nearby(f2, &[(1, 1)])
+        .into_iter()
+        .map(|n| n.file_id)
+        .collect();
+    assert_eq!(n1, vec![f2]);
+    assert_eq!(n2, vec![f1]);
+
+    // Corrupt one coefficient of f2's 8-trait blob with f16 NaN (0x7E00) while preserving length.
+    let mut corrupt_blob = media_semantic_map_coords::Entity::find_by_id(f2)
+        .one(db)
+        .await?
+        .unwrap()
+        .sae_concepts_blob;
+    assert_eq!(corrupt_blob.len(), 4 + 8 * 2);
+    corrupt_blob[6] = 0x00;
+    corrupt_blob[7] = 0x7E;
+    media_semantic_map_coords::Entity::update_many()
+        .col_expr(
+            media_semantic_map_coords::Column::SaeConceptsBlob,
+            Expr::value(corrupt_blob),
+        )
+        .filter(media_semantic_map_coords::Column::FileId.eq(f2))
+        .exec(db)
+        .await?;
+
+    let after = CosmosNearbyIndex::load(db, &pipeline).await?;
+    assert!(after.nearby(f1, &[(1, 1)]).is_empty());
+    assert!(after.nearby(f2, &[(1, 1)]).is_empty());
+
+    let mem = CosmosMemoryIndex::load(db, &pipeline).await?;
+    assert_eq!(mem.len(), 1);
+    let steered = mem.steer(&[(1, 1)], 10);
+    assert_eq!(steered.len(), 1);
+    assert_eq!(steered[0].file_id, f1);
+    assert!(steered[0].score.is_finite());
+
+    Ok(())
+}

@@ -301,11 +301,19 @@ pub enum HistoryArtistGrouping {
 pub enum HistoryDeepPageKind {
     Activity,
     TopCharts,
-    Calendar { selected_date: Option<String> },
-    Clock { selected_hour: Option<u8> },
+    Calendar {
+        selected_date: Option<String>,
+    },
+    Clock {
+        selected_hour: Option<u8>,
+        #[serde(default)]
+        include_period_tone: Option<bool>,
+    },
     Taste,
     Habits,
-    ArtistLeaders { grouping: HistoryArtistGrouping },
+    ArtistLeaders {
+        grouping: HistoryArtistGrouping,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, DartSignal, NamedLibraries)]

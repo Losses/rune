@@ -62,6 +62,11 @@ pub(crate) async fn project_tone(
     tags: &Scores,
 ) -> Result<()> {
     let Some(point) = project(file_id, track_uuid, tones, channels, tags) else {
+        map::Entity::delete_many()
+            .filter(map::Column::FileId.eq(file_id))
+            .filter(map::Column::PipelineSha256.eq(&LOCAL_COSMOS_PIPELINE.pipeline_sha256))
+            .exec(db)
+            .await?;
         return Ok(());
     };
     // Analysis can precede the first History visit. Record ownership inside
@@ -168,14 +173,14 @@ static PROJECTION_LOCK: Mutex<()> = Mutex::const_new(());
 // all older predictions have been considered. A partial marker only records
 // ownership, so a later visit or a cancelled upgrade can fill the remaining
 // holes without mistaking a local generation for an imported projection.
-enum Coverage {
+pub(super) enum Coverage {
     Missing,
     Partial,
     Complete,
     Obsolete(String),
 }
 
-async fn coverage(db: &impl ConnectionTrait) -> Result<Coverage> {
+pub(super) async fn coverage(db: &impl ConnectionTrait) -> Result<Coverage> {
     let Some(row) = meta::Entity::find_by_id(PROJECTION_KEY.to_owned())
         .one(db)
         .await?
@@ -233,24 +238,26 @@ async fn prepare_generation(tx: &impl ConnectionTrait) -> Result<bool> {
 
 // Keep the validity and ownership tests identical for the candidate query
 // and the recheck under the write lock. Never read the embedding blobs.
-pub(super) fn missing_predictions() -> Select<tone::Entity> {
+pub(super) fn missing_predictions(obsolete: Option<&str>) -> Select<tone::Entity> {
+    let mut missing = Condition::any().add(map::Column::FileId.is_null()).add(
+        Condition::all()
+            .add(map::Column::PipelineSha256.eq(&LOCAL_COSMOS_PIPELINE.pipeline_sha256))
+            .add(
+                Expr::col((map::Entity, map::Column::TrackUuid)).ne(Expr::col((
+                    media_files::Entity,
+                    media_files::Column::SourceUuid,
+                ))),
+            ),
+    );
+    if let Some(digest) = obsolete {
+        missing = missing.add(map::Column::PipelineSha256.eq(digest));
+    }
     tone::Entity::find()
         .join(JoinType::InnerJoin, tone::Relation::MediaFiles.def())
         .join(JoinType::LeftJoin, map::Relation::MediaFiles.def().rev())
         .filter(current_semantic_tone_condition())
         .filter(media_files::Column::SourceUuid.ne(""))
-        .filter(
-            Condition::any().add(map::Column::FileId.is_null()).add(
-                Condition::all()
-                    .add(map::Column::PipelineSha256.eq(&LOCAL_COSMOS_PIPELINE.pipeline_sha256))
-                    .add(
-                        Expr::col((map::Entity, map::Column::TrackUuid)).ne(Expr::col((
-                            media_files::Entity,
-                            media_files::Column::SourceUuid,
-                        ))),
-                    ),
-            ),
-        )
+        .filter(missing)
 }
 
 // An invalid or empty tone head has no position. Check before taking the
@@ -377,7 +384,7 @@ async fn ensure_projections(db: &DatabaseConnection, files: Option<SelectStateme
     } else {
         None
     };
-    let mut query = missing_predictions();
+    let mut query = missing_predictions(None);
     if let Some(files) = files {
         query = query.filter(tone::Column::FileId.in_subquery(files));
     } else {
@@ -394,7 +401,8 @@ async fn ensure_projections(db: &DatabaseConnection, files: Option<SelectStateme
             tx.commit().await?;
             return Ok(());
         }
-        let query = missing_predictions().filter(tone::Column::FileId.is_in(batch.iter().copied()));
+        let query =
+            missing_predictions(None).filter(tone::Column::FileId.is_in(batch.iter().copied()));
         let points = read_points(&tx, query).await?;
         let written = write_coordinates(&tx, points, Some(digest)).await?;
         tx.commit().await?;

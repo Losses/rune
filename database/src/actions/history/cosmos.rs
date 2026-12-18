@@ -8,7 +8,7 @@ use chrono::{NaiveDate, Utc};
 use sea_orm::sea_query::{Expr, Func, OnConflict};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType,
-    QueryFilter, QueryOrder, QuerySelect, RelationTrait,
+    QueryFilter, QueryOrder, QuerySelect, RelationTrait, TransactionTrait,
 };
 
 use crate::actions::history::codec::{
@@ -266,12 +266,22 @@ async fn map_tracks(
     db: &DatabaseConnection,
     pipeline: &ActiveCosmosPipeline,
     lens_id: u8,
-    mut track_plays: HashMap<String, TrackPlayAgg>,
-    mut nearby: Option<&mut CosmosNearbyIndex>,
+    track_plays: HashMap<String, TrackPlayAgg>,
+    nearby: Option<&mut CosmosNearbyIndex>,
 ) -> Result<Vec<MapTrack>> {
     if pipeline == &*LOCAL_COSMOS_PIPELINE {
         ensure_local_projections(db).await?;
     }
+    map_tracks_on(db, pipeline, lens_id, track_plays, nearby).await
+}
+
+async fn map_tracks_on<C: ConnectionTrait>(
+    db: &C,
+    pipeline: &ActiveCosmosPipeline,
+    lens_id: u8,
+    mut track_plays: HashMap<String, TrackPlayAgg>,
+    mut nearby: Option<&mut CosmosNearbyIndex>,
+) -> Result<Vec<MapTrack>> {
     if let Some(index) = nearby.as_deref_mut() {
         index.capture_revision(db, pipeline).await?;
     }
@@ -630,41 +640,24 @@ pub async fn query_cosmos_journeys(
         drain_dirty_dates_for_range(db, None, None).await?;
     }
 
-    let plays = aggregate_track_plays_hybrid(db, resolved.current.as_ref()).await?;
-    let tracks: HashMap<_, _> = map_tracks(db, pipeline, lens_id, plays, None)
-        .await?
-        .into_iter()
-        .filter(|track| track.plays > 0)
-        .map(|track| (track.track_uuid, (track.file_id, track.coords)))
-        .collect();
-
-    #[derive(Default)]
-    struct Bucket {
-        sum: [f64; 3],
-        plays: i64,
-        top_plays: i64,
-        file_id: i32,
+    if pipeline == &*LOCAL_COSMOS_PIPELINE {
+        ensure_local_projections(db).await?;
     }
-    let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
-    let mut add = |label: String, key: &str, count: i64| {
+
+    let tx = db.begin().await?;
+    let mut plays: HashMap<String, TrackPlayAgg> = HashMap::new();
+    let mut grouped_rows: Vec<(String, String, i64)> = Vec::new();
+    let mut record_row = |label: String, key: String, count: i64, listened_ms: i64| {
         if count <= 0 {
             return;
         }
-        let Some(&(id, xyz)) = tracks.get(key) else {
-            return;
-        };
-        if id <= 0 {
-            return;
-        }
-        let bucket = buckets.entry(label).or_default();
-        for (axis, value) in bucket.sum.iter_mut().zip(xyz) {
-            *axis += f64::from(value) * count as f64;
-        }
-        bucket.plays += count;
-        if count > bucket.top_plays || (count == bucket.top_plays && id < bucket.file_id) {
-            bucket.top_plays = count;
-            bucket.file_id = id;
-        }
+        let entry = plays.entry(key.clone()).or_insert(TrackPlayAgg {
+            plays: 0,
+            listened_ms: 0,
+        });
+        entry.plays += count;
+        entry.listened_ms += listened_ms;
+        grouped_rows.push((label, key, count));
     };
 
     if mode == CosmosJourneyMode::ByMonth {
@@ -674,7 +667,8 @@ pub async fn query_cosmos_journeys(
             .select_only()
             .column(history_monthly_track_rollups::Column::YearMonth)
             .column(history_monthly_track_rollups::Column::TrackKey)
-            .column(history_monthly_track_rollups::Column::Plays);
+            .column(history_monthly_track_rollups::Column::Plays)
+            .column(history_monthly_track_rollups::Column::ListenedMs);
         let mut include_monthly = true;
         if let Some(range) = resolved.current.as_ref() {
             let HybridRangeParts {
@@ -689,16 +683,21 @@ pub async fn query_cosmos_journeys(
                 include_monthly = false;
             }
             for boundary in boundaries {
-                let rows = aggregate_track_plays_hybrid(db, Some(&boundary)).await?;
+                let rows = aggregate_track_plays_hybrid(&tx, Some(&boundary)).await?;
                 for (key, stats) in rows {
-                    add(boundary.start_date[..7].to_owned(), &key, stats.plays);
+                    record_row(
+                        boundary.start_date[..7].to_owned(),
+                        key,
+                        stats.plays,
+                        stats.listened_ms,
+                    );
                 }
             }
         }
         if include_monthly {
-            let rows: Vec<(String, String, i32)> = monthly.into_tuple().all(db).await?;
-            for (month, key, count) in rows {
-                add(month, &key, i64::from(count));
+            let rows: Vec<(String, String, i32, i64)> = monthly.into_tuple().all(&tx).await?;
+            for (month, key, count, listened_ms) in rows {
+                record_row(month, key, i64::from(count), listened_ms);
             }
         }
     } else {
@@ -715,6 +714,10 @@ pub async fn query_cosmos_journeys(
                 Func::count(Expr::col(playback_history_events::Column::Id)),
                 "plays",
             )
+            .expr_as(
+                Func::sum(Expr::col(playback_history_events::Column::ListenedMs)),
+                "listened_ms",
+            )
             .group_by(label)
             .group_by(playback_history_events::Column::TrackKey);
         if let Some(cur) = resolved.current.as_ref() {
@@ -722,9 +725,43 @@ pub async fn query_cosmos_journeys(
                 .filter(playback_history_events::Column::LocalDate.gte(&cur.start_date))
                 .filter(playback_history_events::Column::LocalDate.lte(&cur.end_date));
         }
-        let rows: Vec<(String, String, i64)> = q.into_tuple().all(db).await?;
-        for (label, key, count) in rows {
-            add(label, &key, count);
+        let rows: Vec<(String, String, i64, i64)> = q.into_tuple().all(&tx).await?;
+        for (label, key, count, listened_ms) in rows {
+            record_row(label, key, count, listened_ms);
+        }
+    }
+
+    let tracks: HashMap<_, _> = map_tracks_on(&tx, pipeline, lens_id, plays, None)
+        .await?
+        .into_iter()
+        .filter(|track| track.plays > 0)
+        .map(|track| (track.track_uuid, (track.file_id, track.coords)))
+        .collect();
+    tx.commit().await?;
+
+    #[derive(Default)]
+    struct Bucket {
+        sum: [f64; 3],
+        plays: i64,
+        top_plays: i64,
+        file_id: i32,
+    }
+    let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+    for (label, key, count) in grouped_rows {
+        let Some(&(id, xyz)) = tracks.get(&key) else {
+            continue;
+        };
+        if id <= 0 {
+            continue;
+        }
+        let bucket = buckets.entry(label).or_default();
+        for (axis, value) in bucket.sum.iter_mut().zip(xyz) {
+            *axis += f64::from(value) * count as f64;
+        }
+        bucket.plays += count;
+        if count > bucket.top_plays || (count == bucket.top_plays && id < bucket.file_id) {
+            bucket.top_plays = count;
+            bucket.file_id = id;
         }
     }
 

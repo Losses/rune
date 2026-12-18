@@ -38,7 +38,7 @@ impl Credit {
 /// *before* joining a many-to-many credit. SQLite's single MAX() selects
 /// the snapshot from the most recent row, just as in the main chart query.
 async fn credits(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     range: Option<&DateRange>,
     kind: HistoryEntityKind,
     hour: Option<u8>,
@@ -57,7 +57,7 @@ async fn credits(
                 if artist { M::SnapArtist } else { M::SnapAlbum },
                 "snapshot",
             )
-            .expr_as(Func::max(Expr::col(M::YearMonth)), "last_at")
+            .expr_as(Func::max(Expr::cust("year_month || '|~'")), "last_at")
             .expr_as(Func::sum(Expr::col(M::Plays)), "n")
             .expr_as(Func::sum(Expr::col(M::ListenedMs)), "ms")
             .group_by(M::TrackKey);
@@ -76,7 +76,10 @@ async fn credits(
                 if artist { E::SnapArtist } else { E::SnapAlbum },
                 "snapshot",
             )
-            .expr_as(Func::max(Expr::col(E::StartedAt)), "last_at")
+            .expr_as(
+                Func::max(Expr::cust("substr(local_date, 1, 7) || '|' || started_at")),
+                "last_at",
+            )
             .expr_as(Func::count(Expr::col(E::Id)), "n")
             .expr_as(Func::sum(Expr::col(E::ListenedMs)), "ms")
             .group_by(E::TrackKey)
@@ -157,7 +160,7 @@ async fn credits(
 }
 
 pub(super) async fn rank(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     entity: &HistoryEntityRef,
     range: Option<&DateRange>,
     plays: i64,

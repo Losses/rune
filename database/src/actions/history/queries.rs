@@ -7,8 +7,8 @@ use chrono::{Datelike, Duration, NaiveDate};
 use futures::TryStreamExt;
 use sea_orm::sea_query::{Alias, Expr, Func};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, JoinType, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, JoinType,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use serde::Deserialize;
 
@@ -87,6 +87,31 @@ async fn drain_for_comparable(db: &DatabaseConnection, range: &ComparableRange) 
         }
     }
     Ok(())
+}
+
+async fn has_dirty_dates_for_comparable(
+    db: &impl ConnectionTrait,
+    range: &ComparableRange,
+) -> Result<bool> {
+    let mut query = history_dirty_dates::Entity::find()
+        .select_only()
+        .column(history_dirty_dates::Column::LocalDate);
+    match (&range.current, &range.previous) {
+        (None, _) => {}
+        (Some(cur), Some(prev)) => {
+            let start = cur.start_date.as_str().min(prev.start_date.as_str());
+            let end = cur.end_date.as_str().max(prev.end_date.as_str());
+            query = query
+                .filter(history_dirty_dates::Column::LocalDate.gte(start))
+                .filter(history_dirty_dates::Column::LocalDate.lte(end));
+        }
+        (Some(cur), None) => {
+            query = query
+                .filter(history_dirty_dates::Column::LocalDate.gte(&cur.start_date))
+                .filter(history_dirty_dates::Column::LocalDate.lte(&cur.end_date));
+        }
+    }
+    Ok(query.into_tuple::<String>().one(db).await?.is_some())
 }
 
 async fn load_daily_rollups(
@@ -256,7 +281,7 @@ type BoundaryEventRow = (
 /// On `All Time`, executes a covering-index `GROUP BY track_key` scan on `idx_hmtr_track_cov`
 /// with zero table lookups and zero temp B-tree.
 pub(crate) async fn aggregate_track_plays_hybrid(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     range: Option<&DateRange>,
 ) -> Result<HashMap<String, TrackPlayAgg>> {
     let mut map: HashMap<String, TrackPlayAgg> = HashMap::new();
@@ -357,7 +382,7 @@ pub(crate) async fn aggregate_tracks_hybrid(
 
 /// Hybrid interior-month + boundary-day track aggregator with an optional candidate `track_key` filter.
 async fn aggregate_tracks_hybrid_for_keys(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     range: Option<&DateRange>,
     track_keys_filter: Option<&[String]>,
 ) -> Result<HashMap<String, TrackAgg>> {
@@ -512,9 +537,9 @@ async fn aggregate_tracks_hybrid_for_keys(
 }
 
 fn merge_monthly_agg(map: &mut HashMap<String, TrackAgg>, row: MonthlyTrackAggRow) {
-    // Use year_month + "-32" sentinel so a later month wins over an earlier month,
-    // while exact event timestamps in boundary months compare chronologically.
-    let ts_key = format!("{}-32T00:00:00Z", row.latest_ym);
+    // Compare monthly and boundary snapshots in the same local-month-first
+    // domain (`year_month || '|~'` vs `substr(local_date, 1, 7) || '|' || started_at`).
+    let ts_key = format!("{}|~", row.latest_ym);
     map.entry(row.track_key)
         .and_modify(|acc| {
             acc.plays += row.plays;
@@ -557,6 +582,8 @@ fn merge_event_tuple(map: &mut HashMap<String, TrackAgg>, ev: BoundaryEventRow) 
     let outcome = PlayOutcome::from_str_lossy(&outcome_str);
     let completed = i64::from(outcome == PlayOutcome::PlayedThrough);
     let skipped = i64::from(outcome == PlayOutcome::Skipped);
+    let ym = local_date.get(..7).unwrap_or(&local_date);
+    let ts_key = format!("{ym}|{started_at}");
     map.entry(track_key)
         .and_modify(|acc| {
             acc.plays += 1;
@@ -566,8 +593,8 @@ fn merge_event_tuple(map: &mut HashMap<String, TrackAgg>, ev: BoundaryEventRow) 
             if local_date < acc.first_local_date {
                 acc.first_local_date = local_date.clone();
             }
-            if started_at >= acc.latest_ts {
-                acc.latest_ts = started_at.clone();
+            if ts_key >= acc.latest_ts {
+                acc.latest_ts = ts_key.clone();
                 acc.latest_monthly_ym = None;
                 acc.snap_title = snap_title.clone();
                 acc.snap_artist = snap_artist.clone();
@@ -580,7 +607,7 @@ fn merge_event_tuple(map: &mut HashMap<String, TrackAgg>, ev: BoundaryEventRow) 
             completed_plays: completed,
             skipped_plays: skipped,
             first_local_date: local_date,
-            latest_ts: started_at,
+            latest_ts: ts_key,
             latest_monthly_ym: None,
             snap_title,
             snap_artist,
@@ -661,11 +688,13 @@ impl FirstListens {
 async fn load_first_listens(
     db: &DatabaseConnection,
     current: &HashMap<String, TrackAgg>,
-    meta: &HashMap<String, ResolvedTrackMeta>,
+    cur_meta: &HashMap<String, ResolvedTrackMeta>,
+    prev_meta: &HashMap<String, ResolvedTrackMeta>,
     range: &ComparableRange,
 ) -> Result<FirstListens> {
     use audio_artists::{Column as A, Entity as Artists};
     use history_monthly_track_rollups::{Column as R, Entity as Rollups};
+    use playback_history_events::{Column as E, Entity as Events};
     use track_album_sources::{Column as L, Entity as Albums};
 
     let Some(period) = &range.current else {
@@ -673,7 +702,7 @@ async fn load_first_listens(
     };
     // Artist discovery is compared for both periods. Even if the current
     // period is silent, the previous one can still contain returning artists.
-    if meta.is_empty() {
+    if cur_meta.is_empty() && prev_meta.is_empty() {
         return Ok(FirstListens::default());
     }
     let keys: Vec<_> = current.keys().cloned().collect();
@@ -688,7 +717,7 @@ async fn load_first_listens(
     let mut albums = BTreeSet::new();
     let mut snap_artists = false;
     let mut snap_albums = false;
-    for m in meta.values() {
+    for m in cur_meta.values().chain(prev_meta.values()) {
         for (key, _) in &m.artist_entries {
             if key.starts_with("snap_artist:") {
                 snap_artists = true;
@@ -756,32 +785,32 @@ async fn load_first_listens(
     }
 
     // Deleted and non-local items use the same snapshot keys as chart entries.
-    // Snapshot names are not indexed. Group once instead of scanning per name.
+    // Query events directly so each snapshot name gets its own earliest date
+    // even when a track's snapshot changed mid-month.
     for (needed, col, prefix, dates) in [
         (
             snap_artists,
-            R::SnapArtist,
+            E::SnapArtist,
             "snap_artist:",
             &mut first.artists,
         ),
-        (snap_albums, R::SnapAlbum, "snap_album:", &mut first.albums),
+        (snap_albums, E::SnapAlbum, "snap_album:", &mut first.albums),
     ] {
         if !needed {
             continue;
         }
-        let rows = Rollups::find()
+        let rows = Events::find()
             .select_only()
             .column(col)
-            .expr_as(earliest(), "min_date")
-            .filter(R::YearMonth.lte(&before[..7]))
-            .filter(R::FirstLocalDate.lt(before))
+            .expr_as(Func::min(Expr::col((Events, E::LocalDate))), "min_date")
+            .filter(E::LocalDate.lt(before))
             .group_by(col)
             .into_tuple::<(String, String)>()
             .all(db)
             .await?;
         for (mut name, date) in rows {
             if name.is_empty() {
-                if matches!(col, R::SnapAlbum) {
+                if matches!(col, E::SnapAlbum) {
                     continue;
                 }
                 name = "Unknown Artist".into();
@@ -792,39 +821,17 @@ async fn load_first_listens(
     Ok(first)
 }
 
-/// Resolve live catalog metadata for `tracks`, falling back to `snap_*` when
-/// a track was deleted or originates from a non-local source.
-async fn resolve_track_metadata(
-    db: &DatabaseConnection,
-    tracks: &HashMap<String, TrackAgg>,
-) -> Result<HashMap<String, ResolvedTrackMeta>> {
-    resolve_track_metadata_union(db, tracks, None).await
+struct LiveCatalogMeta {
+    file_by_uuid: HashMap<String, (i32, String, Option<String>)>,
+    title_by_file_id: HashMap<i32, String>,
+    artists_by_track: HashMap<String, Vec<(String, String)>>,
+    album_by_track: HashMap<String, (String, String)>,
 }
 
-/// Resolve live catalog metadata for the union of `primary` and optional `secondary` track maps
-/// without deep-cloning either map.
-async fn resolve_track_metadata_union(
-    db: &DatabaseConnection,
-    primary: &HashMap<String, TrackAgg>,
-    secondary: Option<&HashMap<String, TrackAgg>>,
-) -> Result<HashMap<String, ResolvedTrackMeta>> {
-    let mut all_refs: Vec<(&String, &TrackAgg)> =
-        Vec::with_capacity(primary.len() + secondary.map_or(0, HashMap::len));
-    for (k, v) in primary {
-        all_refs.push((k, v));
-    }
-    if let Some(sec) = secondary {
-        for (k, v) in sec {
-            if !primary.contains_key(k) {
-                all_refs.push((k, v));
-            }
-        }
-    }
-    if all_refs.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let keys: Vec<&str> = all_refs.iter().map(|(k, _)| k.as_str()).collect();
-
+async fn load_live_catalog_meta(
+    db: &impl ConnectionTrait,
+    keys: &[&str],
+) -> Result<LiveCatalogMeta> {
     // 1. Live media_files by source_uuid
     let mut file_by_uuid: HashMap<String, (i32, String, Option<String>)> = HashMap::new();
     let mut file_ids = Vec::new();
@@ -880,6 +887,10 @@ async fn resolve_track_metadata_union(
             }
         }
     }
+    for list in artists_by_track.values_mut() {
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list.dedup_by(|a, b| a.0 == b.0);
+    }
 
     // 4. Live album via track_album_sources -> portable_albums
     let mut album_by_track: HashMap<String, (String, String)> = HashMap::new();
@@ -896,13 +907,31 @@ async fn resolve_track_metadata_union(
         }
     }
 
+    Ok(LiveCatalogMeta {
+        file_by_uuid,
+        title_by_file_id,
+        artists_by_track,
+        album_by_track,
+    })
+}
+
+async fn resolve_period_metadata(
+    db: &impl ConnectionTrait,
+    tracks: &HashMap<String, TrackAgg>,
+    live: &LiveCatalogMeta,
+) -> Result<HashMap<String, ResolvedTrackMeta>> {
+    if tracks.is_empty() {
+        return Ok(HashMap::new());
+    }
+
     // 5a. Lazy fallback snap_artist / snap_album from history_monthly_track_rollups ONLY
     //     for tracks missing live artist/album whose latest aggregation came from monthly rollups.
     let mut monthly_snap_targets: HashMap<&str, &str> = HashMap::new();
-    for &(tk, agg) in &all_refs {
+    for (tk, agg) in tracks {
         let needs_artist =
-            !artists_by_track.contains_key(tk.as_str()) && agg.snap_artist.is_empty();
-        let needs_album = !album_by_track.contains_key(tk.as_str()) && agg.snap_album.is_empty();
+            !live.artists_by_track.contains_key(tk.as_str()) && agg.snap_artist.is_empty();
+        let needs_album =
+            !live.album_by_track.contains_key(tk.as_str()) && agg.snap_album.is_empty();
         if (needs_artist || needs_album)
             && let Some(ym) = agg.latest_monthly_ym.as_deref()
         {
@@ -938,14 +967,15 @@ async fn resolve_track_metadata_union(
     // 5b. Fallback snap_title / snap_artist / snap_album lookup for tracks missing live
     //     metadata whose snapshots were not already populated from boundary or monthly rollups.
     //     Uses GROUP BY track_key with MAX(local_date) on idx_phe_track_date (no temp B-tree).
-    let missing_snap_keys: Vec<&str> = all_refs
+    let missing_snap_keys: Vec<&str> = tracks
         .iter()
         .filter(|(k, agg)| {
-            let needs_title = !file_by_uuid.contains_key(k.as_str()) && agg.snap_title.is_empty();
-            let needs_artist = !artists_by_track.contains_key(k.as_str())
+            let needs_title =
+                !live.file_by_uuid.contains_key(k.as_str()) && agg.snap_title.is_empty();
+            let needs_artist = !live.artists_by_track.contains_key(k.as_str())
                 && agg.snap_artist.is_empty()
                 && !monthly_snap_by_track.contains_key(k.as_str());
-            let needs_album = !album_by_track.contains_key(k.as_str())
+            let needs_album = !live.album_by_track.contains_key(k.as_str())
                 && agg.snap_album.is_empty()
                 && !monthly_snap_by_track.contains_key(k.as_str());
             needs_title || needs_artist || needs_album
@@ -975,12 +1005,13 @@ async fn resolve_track_metadata_union(
         }
     }
 
-    let mut out = HashMap::with_capacity(all_refs.len());
-    for (track_key, agg) in all_refs {
+    let mut out = HashMap::with_capacity(tracks.len());
+    for (track_key, agg) in tracks {
         let event_snap = snap_event_by_track.get(track_key);
         let (title, cover_art_uuid) =
-            if let Some((fid, file_name, cover)) = file_by_uuid.get(track_key) {
-                let resolved_title = title_by_file_id
+            if let Some((fid, file_name, cover)) = live.file_by_uuid.get(track_key) {
+                let resolved_title = live
+                    .title_by_file_id
                     .get(fid)
                     .cloned()
                     .or_else(|| (!agg.snap_title.is_empty()).then(|| agg.snap_title.clone()))
@@ -1018,12 +1049,8 @@ async fn resolve_track_metadata_union(
             event_snap.map(|(_, _, alb)| alb.as_str()).unwrap_or("")
         };
 
-        let artist_entries = match artists_by_track.remove(track_key) {
-            Some(mut list) if !list.is_empty() => {
-                list.sort_by(|a, b| a.0.cmp(&b.0));
-                list.dedup_by(|a, b| a.0 == b.0);
-                list
-            }
+        let artist_entries = match live.artists_by_track.get(track_key) {
+            Some(list) if !list.is_empty() => list.clone(),
             _ => {
                 let name = if fallback_artist.is_empty() {
                     "Unknown Artist".to_owned()
@@ -1034,16 +1061,17 @@ async fn resolve_track_metadata_union(
             }
         };
 
-        let (album_key, album_title) = if let Some((aid, aname)) = album_by_track.get(track_key) {
-            (Some(aid.clone()), Some(aname.clone()))
-        } else if !fallback_album.is_empty() {
-            (
-                Some(format!("snap_album:{fallback_album}")),
-                Some(fallback_album.to_owned()),
-            )
-        } else {
-            (None, None)
-        };
+        let (album_key, album_title) =
+            if let Some((aid, aname)) = live.album_by_track.get(track_key) {
+                (Some(aid.clone()), Some(aname.clone()))
+            } else if !fallback_album.is_empty() {
+                (
+                    Some(format!("snap_album:{fallback_album}")),
+                    Some(fallback_album.to_owned()),
+                )
+            } else {
+                (None, None)
+            };
 
         out.insert(
             track_key.clone(),
@@ -1058,6 +1086,49 @@ async fn resolve_track_metadata_union(
     }
 
     Ok(out)
+}
+
+/// Resolve live catalog metadata for `tracks`, falling back to `snap_*` when
+/// a track was deleted or originates from a non-local source.
+async fn resolve_track_metadata(
+    db: &impl ConnectionTrait,
+    tracks: &HashMap<String, TrackAgg>,
+) -> Result<HashMap<String, ResolvedTrackMeta>> {
+    let (cur, _) = resolve_track_metadata_pair(db, tracks, None).await?;
+    Ok(cur)
+}
+
+/// Resolve live catalog metadata once across `primary` and optional `secondary`,
+/// while keeping period-specific snapshot fallbacks independent for each period.
+async fn resolve_track_metadata_pair(
+    db: &impl ConnectionTrait,
+    primary: &HashMap<String, TrackAgg>,
+    secondary: Option<&HashMap<String, TrackAgg>>,
+) -> Result<(
+    HashMap<String, ResolvedTrackMeta>,
+    HashMap<String, ResolvedTrackMeta>,
+)> {
+    let mut keys: Vec<&str> = Vec::with_capacity(primary.len() + secondary.map_or(0, HashMap::len));
+    for k in primary.keys() {
+        keys.push(k.as_str());
+    }
+    if let Some(sec) = secondary {
+        for k in sec.keys() {
+            if !primary.contains_key(k) {
+                keys.push(k.as_str());
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let live = load_live_catalog_meta(db, &keys).await?;
+    let primary_meta = resolve_period_metadata(db, primary, &live).await?;
+    let secondary_meta = match secondary {
+        Some(sec) if !sec.is_empty() => resolve_period_metadata(db, sec, &live).await?,
+        _ => HashMap::new(),
+    };
+    Ok((primary_meta, secondary_meta))
 }
 
 fn delta_pct(current: i64, previous: i64) -> Option<f64> {
@@ -1146,11 +1217,18 @@ pub async fn query_artist_leaders(
         .select_only()
         .expr_as(group, "artist_period")
         .column(Event::TrackKey)
-        .column(Event::SnapArtist)
         .expr_as(Func::count(Expr::col((Events, Event::TrackKey))), "plays")
         .expr_as(
             Func::sum(Expr::col((Events, Event::ListenedMs))),
             "duration",
+        );
+    let mut latest_snap_query = Events::find()
+        .select_only()
+        .column(Event::TrackKey)
+        .column(Event::SnapArtist)
+        .expr_as(
+            Func::max(Expr::cust("substr(local_date, 1, 7) || '|' || started_at")),
+            "last_at",
         );
     if !matches!(grouping, ArtistGrouping::Dayparts) {
         query = query.join(
@@ -1163,12 +1241,14 @@ pub async fn query_artist_leaders(
     }
     if let Some(r) = range {
         query = query.filter(Event::LocalDate.between(&r.start_date, &r.end_date));
+        latest_snap_query =
+            latest_snap_query.filter(Event::LocalDate.between(&r.start_date, &r.end_date));
     }
     let grouped = query
         .group_by(Expr::col(Alias::new("artist_period")))
         .group_by(Event::TrackKey)
-        .group_by(Event::SnapArtist)
         .into_query();
+    let latest_snap = latest_snap_query.group_by(Event::TrackKey).into_query();
 
     #[derive(FromQueryResult)]
     struct Total {
@@ -1179,16 +1259,27 @@ pub async fn query_artist_leaders(
         listened_ms: i64,
     }
     let field = |name: &str| Expr::col((Alias::new("grouped"), Alias::new(name)));
+    let snap_field = |name: &str| Expr::col((Alias::new("latest_snap"), Alias::new(name)));
     let totals = Query::select()
         .expr_as(field("artist_period"), "artist_period")
         .expr_as(Expr::col((Artists, Artist::SourceUuid)), "artist_key")
         .expr_as(
-            Func::coalesce([Expr::col((Artists, Artist::Name)), field("snap_artist")]),
+            Func::coalesce([
+                Expr::col((Artists, Artist::Name)),
+                snap_field("snap_artist"),
+                Expr::val(""),
+            ]),
             "artist_name",
         )
         .expr_as(Func::sum(field("plays")), "plays")
         .expr_as(Func::sum(field("duration")), "listened_ms")
         .from_subquery(grouped, "grouped")
+        .join_subquery(
+            JoinType::LeftJoin,
+            latest_snap,
+            Alias::new("latest_snap"),
+            snap_field("track_key").eq(field("track_key")),
+        )
         .left_join(
             Links,
             Expr::col((Links, Link::TrackUuid)).eq(field("track_key")),
@@ -1346,6 +1437,7 @@ fn build_charts_and_spread(
     current_tracks: &HashMap<String, TrackAgg>,
     prev_tracks: &HashMap<String, TrackAgg>,
     meta: &HashMap<String, ResolvedTrackMeta>,
+    prev_meta: &HashMap<String, ResolvedTrackMeta>,
     first: &FirstListens,
     range: &ComparableRange,
     limits: ChartLimits,
@@ -1376,7 +1468,7 @@ fn build_charts_and_spread(
     let mut prev_track_scores: Vec<(String, i64, i64)> = Vec::new();
     for (tk, agg) in prev_tracks {
         prev_track_scores.push((tk.clone(), agg.plays, agg.listened_ms));
-        if let Some(m) = meta.get(tk) {
+        if let Some(m) = prev_meta.get(tk) {
             for (akey, _) in &m.artist_entries {
                 let entry = prev_artist_scores.entry(akey.clone()).or_insert((0, 0));
                 entry.0 += agg.plays;
@@ -1445,7 +1537,7 @@ fn build_charts_and_spread(
     let prev_new_artist_plays_pct = range
         .previous
         .as_ref()
-        .and_then(|prev| first.new_artist_share(prev_tracks, meta, &prev.start_date));
+        .and_then(|prev| first.new_artist_share(prev_tracks, prev_meta, &prev.start_date));
 
     let total_spread_plays = new_plays + returning_plays;
     let (new_plays_pct, returning_plays_pct) = if total_spread_plays > 0 {
@@ -1702,17 +1794,18 @@ pub async fn query_overview_core(
         None => HashMap::new(),
     };
 
-    let meta = resolve_track_metadata_union(
+    let (meta, prev_meta) = resolve_track_metadata_pair(
         db,
         &cur_tracks,
         (!prev_tracks.is_empty()).then_some(&prev_tracks),
     )
     .await?;
-    let first = load_first_listens(db, &cur_tracks, &meta, &resolved).await?;
+    let first = load_first_listens(db, &cur_tracks, &meta, &prev_meta, &resolved).await?;
     let (charts, spread, unique_artists, unique_albums) = build_charts_and_spread(
         &cur_tracks,
         &prev_tracks,
         &meta,
+        &prev_meta,
         &first,
         &resolved,
         ChartLimits {
@@ -2005,8 +2098,7 @@ pub async fn query_overview_lazy(
 // Keep the original instant and expose its recorded wall clock, matching the
 // date and hour rollups after a time zone change or sync to another device.
 fn recorded_timestamp(timestamp: String, offset_minutes: i32) -> String {
-    if offset_minutes != 0
-        && let Some(offset) = chrono::FixedOffset::east_opt(offset_minutes.saturating_mul(60))
+    if let Some(offset) = chrono::FixedOffset::east_opt(offset_minutes.saturating_mul(60))
         && let Ok(time) = chrono::DateTime::parse_from_rfc3339(&timestamp)
     {
         return time.with_timezone(&offset).to_rfc3339();
@@ -2189,17 +2281,18 @@ pub async fn query_deep_top_charts(
         None => HashMap::new(),
     };
 
-    let meta = resolve_track_metadata_union(
+    let (meta, prev_meta) = resolve_track_metadata_pair(
         db,
         &cur_tracks,
         (!prev_tracks.is_empty()).then_some(&prev_tracks),
     )
     .await?;
-    let first = load_first_listens(db, &cur_tracks, &meta, &resolved).await?;
+    let first = load_first_listens(db, &cur_tracks, &meta, &prev_meta, &resolved).await?;
     let (charts, _, _, _) = build_charts_and_spread(
         &cur_tracks,
         &prev_tracks,
         &meta,
+        &prev_meta,
         &first,
         &resolved,
         ChartLimits {
@@ -2421,7 +2514,7 @@ async fn clock_tones(
 ) -> Result<(ToneProfile6D, Option<ToneProfile6D>)> {
     let mut hour_tone = WeightedTone::default();
     let mut period_tone = WeightedTone::default();
-    if hour.is_empty()
+    if (!include_period && hour.is_empty())
         || media_analysis_semantic_tone::Entity::find()
             .select_only()
             .column(media_analysis_semantic_tone::Column::Id)
@@ -2496,12 +2589,32 @@ async fn clock_tones(
 }
 
 /// Q7: The initial clock opens at its busiest hour with a period baseline.
-/// Explicit selections return just that hour's tone and top tracks.
+/// Explicit selections return just that hour's tone and top tracks unless
+/// `include_period_tone` is requested via `query_deep_clock_with_baseline`.
 pub async fn query_deep_clock(
     db: &DatabaseConnection,
     scope: &PeriodScope,
     today_local_date: NaiveDate,
     selected_hour: Option<u8>,
+) -> Result<ClockResponse> {
+    query_deep_clock_with_baseline(
+        db,
+        scope,
+        today_local_date,
+        selected_hour,
+        selected_hour.is_none(),
+    )
+    .await
+}
+
+/// Q7 variant allowing full Clock report loads to request `period_tone` even
+/// when `selected_hour` is preserved across refreshes or has zero plays.
+pub async fn query_deep_clock_with_baseline(
+    db: &DatabaseConnection,
+    scope: &PeriodScope,
+    today_local_date: NaiveDate,
+    selected_hour: Option<u8>,
+    include_period_tone: bool,
 ) -> Result<ClockResponse> {
     let resolved = ComparableRange::resolve(scope, today_local_date)?;
     drain_for_comparable(db, &resolved).await?;
@@ -2557,7 +2670,7 @@ pub async fn query_deep_clock(
             db,
             &hour_rows,
             resolved.current.as_ref(),
-            selected_hour.is_none(),
+            include_period_tone,
         )
         .await?;
         period_tone = baseline;
@@ -2628,6 +2741,11 @@ pub async fn query_deep_clock(
     } else {
         None
     };
+
+    if period_tone.is_none() && include_period_tone && hourly_plays.iter().any(|&c| c > 0) {
+        let (_, baseline) = clock_tones(db, &[], resolved.current.as_ref(), true).await?;
+        period_tone = baseline;
+    }
 
     Ok(ClockResponse {
         hourly_plays,
@@ -2926,13 +3044,13 @@ async fn release_history(
             .all(db)
             .await?;
         for row in rows {
-            let year = row
-                .original_release_date
-                .as_deref()
-                .and_then(extract_year)
-                .or_else(|| row.release_date.as_deref().and_then(extract_year));
+            let valid_year = |raw: Option<&str>| {
+                raw.and_then(extract_year)
+                    .filter(|year| (1..=current_year).contains(year))
+            };
+            let year = valid_year(row.original_release_date.as_deref())
+                .or_else(|| valid_year(row.release_date.as_deref()));
             if let Some(year) = year
-                && (1..=current_year).contains(&year)
                 && let Some(agg) = tracks.get(&row.source_uuid)
             {
                 let entry = totals.entry(year).or_default();

@@ -944,6 +944,38 @@ async fn upgrading_complete_or_partial_maps_retires_only_the_old_local_digest() 
             .unwrap()
             .date_naive();
         let scope = PeriodScope::RollingDays { days: 1 };
+        // Read-only preview must include obsolete-digest projectable tracks (1 and 3)
+        // without mutating the database, while excluding unrelated imported coordinates (4).
+        let preview = query_cosmos_preview(db, &scope, today).await?;
+        // Once dirty dates are drained, a repeated preview must stay strictly read-only.
+        db.execute_unprepared("PRAGMA query_only = ON").await?;
+        let preview_ro = query_cosmos_preview(db, &scope, today).await?;
+        db.execute_unprepared("PRAGMA query_only = OFF").await?;
+        assert_eq!(preview.total_tracks, preview_ro.total_tracks);
+        assert_eq!(preview.lit_tracks, preview_ro.lit_tracks);
+        assert_eq!((preview.total_tracks, preview.lit_tracks), (4, 3));
+        let nodes = decode_cosmos_soa_20b(&preview.packed_soa_20b)?;
+        assert_eq!(nodes.len(), 4);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.file_id == 1 && n.sector_id != u8::MAX)
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.file_id == 3 && n.sector_id != u8::MAX)
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.file_id == 4 && n.sector_id == u8::MAX)
+        );
+        assert_eq!(
+            Map::find_by_id(1).one(db).await?.unwrap().pipeline_sha256,
+            old
+        );
+
         let chart = query_overview_lazy(db, &scope, today).await?;
         assert_eq!(chart.sound_world_shares[0].plays, 2);
         assert_eq!(
@@ -986,5 +1018,59 @@ async fn upgrading_complete_or_partial_maps_retires_only_the_old_local_digest() 
             imported
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_tone_update_deletes_only_local_projection_and_preserves_imports() -> Result<()> {
+    use media_semantic_map_coords::Entity as Map;
+
+    let device = Uuid::new_v4();
+    let library = SqlLibrary::new(Uuid::new_v4(), device).await?;
+    let db = &library.db;
+    let imported = "b".repeat(64);
+
+    let local_track = analyzed_file(db, 1).await?;
+    let imported_track = analyzed_file(db, 2).await?;
+    let mut row = Map::find_by_id(2)
+        .one(db)
+        .await?
+        .unwrap()
+        .into_active_model();
+    row.pipeline_sha256 = Set(imported.clone());
+    row.update(db).await?;
+
+    let mut empty = piano();
+    empty.tones.clear();
+    assert!(
+        upsert_semantic_tone_prediction(
+            db,
+            1,
+            &local_track.file_name,
+            42_000,
+            &local_track.source_uuid,
+            "v4",
+            &empty,
+        )
+        .await?
+    );
+    assert!(
+        upsert_semantic_tone_prediction(
+            db,
+            2,
+            &imported_track.file_name,
+            42_000,
+            &imported_track.source_uuid,
+            "v4",
+            &empty,
+        )
+        .await?
+    );
+
+    assert!(Map::find_by_id(1).one(db).await?.is_none());
+    assert_eq!(
+        Map::find_by_id(2).one(db).await?.unwrap().pipeline_sha256,
+        imported
+    );
     Ok(())
 }
