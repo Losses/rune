@@ -492,6 +492,8 @@ struct GlResources {
     armillary: Option<scenes::armillary::ArmillaryMeshes>,
     growth: Option<scenes::growth::GrowthMeshes>,
     emoji_tunnel: Option<scenes::emoji_tunnel::EmojiTunnelMeshes>,
+    /// Set after a failed emoji atlas load or upload; no retry before this instant.
+    emoji_atlas_retry_after: Option<Instant>,
     bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
@@ -2178,6 +2180,7 @@ impl GlVisualizerRenderer {
             armillary: None,
             growth: None,
             emoji_tunnel: None,
+            emoji_atlas_retry_after: None,
             bellamy_backdrop_key: None,
         });
         Ok(())
@@ -2555,15 +2558,22 @@ impl GlVisualizerRenderer {
                 return (emoji, sdf);
             }
         }
-        let transparent = self
-            .gl_res
-            .as_ref()
-            .expect("gl_res initialized")
-            .transparent_fallback_tex;
+        let (transparent, retry_after) = {
+            let res = self.gl_res.as_ref().expect("gl_res initialized");
+            (res.transparent_fallback_tex, res.emoji_atlas_retry_after)
+        };
+        if !should_retry_after(retry_after, Instant::now()) {
+            return (transparent, transparent);
+        }
+        let backoff = Instant::now() + EMOJI_ATLAS_RETRY_COOLDOWN;
         let pair = match load_emoji_atlas_pair(&self.asset_dir) {
             Ok((pair, _source)) => pair,
             Err(err) => {
                 warn!("Could not load the Emoji Tunnel atlas pair: {err:#}");
+                self.gl_res
+                    .as_mut()
+                    .expect("gl_res initialized")
+                    .emoji_atlas_retry_after = Some(backoff);
                 return (transparent, transparent);
             }
         };
@@ -2573,6 +2583,10 @@ impl GlVisualizerRenderer {
             Ok(tex) => tex,
             Err(err) => {
                 warn!("Could not upload the emoji atlas: {err:#}");
+                self.gl_res
+                    .as_mut()
+                    .expect("gl_res initialized")
+                    .emoji_atlas_retry_after = Some(backoff);
                 return (transparent, transparent);
             }
         };
@@ -2582,6 +2596,10 @@ impl GlVisualizerRenderer {
                 Err(err) => {
                     warn!("Could not upload the emoji distance-field atlas: {err:#}");
                     unsafe { gl.delete_texture(emoji) };
+                    self.gl_res
+                        .as_mut()
+                        .expect("gl_res initialized")
+                        .emoji_atlas_retry_after = Some(backoff);
                     // Transparent, not the opaque black `fallback_tex`: the cards vanish instead of
                     // turning into black squares. Not cached: `destroy` deletes every cached texture
                     // and the fallback is shared.
@@ -2591,6 +2609,7 @@ impl GlVisualizerRenderer {
         let res = self.gl_res.as_mut().expect("gl_res initialized");
         res.assets.insert(EMOJI_ATLAS_REL.to_string(), emoji);
         res.assets.insert(EMOJI_SDF_REL.to_string(), sdf);
+        res.emoji_atlas_retry_after = None;
         (emoji, sdf)
     }
 
@@ -3182,6 +3201,14 @@ pub fn embedded_asset_bytes(rel_path: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// How long a failed emoji atlas load or upload blocks the next attempt.
+const EMOJI_ATLAS_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// True when no cooldown is active at `now`.
+fn should_retry_after(retry_after: Option<Instant>, now: Instant) -> bool {
+    retry_after.is_none_or(|until| now >= until)
+}
+
 unsafe fn upload_rgba_texture(
     gl: &glow::Context,
     img: &image::RgbaImage,
@@ -3191,6 +3218,12 @@ unsafe fn upload_rgba_texture(
     let texture = unsafe { gl.create_texture() }
         .map_err(|e| anyhow::anyhow!("glCreateTexture (PNG) failed: {e}"))?;
     unsafe {
+        // Drain stale errors (bounded: a lost context can report one forever).
+        for _ in 0..16 {
+            if gl.get_error() == glow::NO_ERROR {
+                break;
+            }
+        }
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         gl.tex_parameter_i32(
             glow::TEXTURE_2D,
@@ -3227,6 +3260,13 @@ unsafe fn upload_rgba_texture(
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max_level);
             gl.generate_mipmap(glow::TEXTURE_2D);
+        }
+        let err = gl.get_error();
+        if err != glow::NO_ERROR {
+            gl.delete_texture(texture);
+            return Err(anyhow::anyhow!(
+                "texture upload failed ({w}x{h}) (GL error 0x{err:x})"
+            ));
         }
     }
     Ok(texture)
@@ -3274,6 +3314,18 @@ mod tests {
     use crate::state::pack_frame_snapshot;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn emoji_atlas_retry_respects_cooldown() {
+        let now = Instant::now();
+        assert!(should_retry_after(None, now));
+        assert!(!should_retry_after(
+            Some(now + EMOJI_ATLAS_RETRY_COOLDOWN),
+            now
+        ));
+        assert!(should_retry_after(Some(now), now));
+        assert!(should_retry_after(Some(now), now + Duration::from_secs(1)));
+    }
 
     #[test]
     fn glslang_validates_all_production_validation_and_vertex_shaders() {

@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = [
 #   "pillow==11.3.0",
 #   "numpy==2.3.4",
@@ -42,7 +42,9 @@ expression pops): do not reorder EMOJIS.
 import argparse
 import hashlib
 import io
+import os
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -286,24 +288,31 @@ def main():
         sdf[row * SDF_CELL:(row + 1) * SDF_CELL, col * SDF_CELL:(col + 1) * SDF_CELL] = (small * 255 + 0.5).clip(0, 255).astype(np.uint8)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    # exact=True keeps the RGB under alpha 0 (the edge bleed and the neutral SDF normals).
-    Image.fromarray(atlas).save(
-        args.out / "emoji.webp", "WEBP", quality=90, alpha_quality=95, method=6, exact=True)
-    Image.fromarray(sdf).save(
-        args.out / "emoji_sdf.webp", "WEBP", lossless=True, quality=100, method=6, exact=True)
-    (args.out / "LICENSE-FluentEmoji.txt").write_bytes(licence)
-    verify(args.out, atlas, sdf)
+    # Build and verify in a staging directory on the same filesystem; the published assets stay
+    # untouched unless every check passes.
+    with tempfile.TemporaryDirectory(dir=args.out, prefix=".stage-") as stage_name:
+        stage = Path(stage_name)
+        # exact=True keeps the RGB under alpha 0 (the edge bleed and the neutral SDF normals).
+        Image.fromarray(atlas).save(
+            stage / "emoji.webp", "WEBP", quality=90, alpha_quality=95, method=6, exact=True)
+        Image.fromarray(sdf).save(
+            stage / "emoji_sdf.webp", "WEBP", lossless=True, quality=100, method=6, exact=True)
+        (stage / "LICENSE-FluentEmoji.txt").write_bytes(licence)
+        verify(stage, atlas, sdf)
 
-    total = 0
-    for file, budget in (("emoji.webp", EMOJI_BUDGET), ("emoji_sdf.webp", SDF_BUDGET)):
-        size = (args.out / file).stat().st_size
-        total += size
-        print(f"{file} {size} bytes (budget {budget})")
-        if size > budget:
-            sys.exit(f"{file} is over its budget")
-    print(f"pair {total} bytes (budget {PAIR_BUDGET})")
-    if total > PAIR_BUDGET:
-        sys.exit("the pair is over its budget")
+        total = 0
+        for file, budget in (("emoji.webp", EMOJI_BUDGET), ("emoji_sdf.webp", SDF_BUDGET)):
+            size = (stage / file).stat().st_size
+            total += size
+            print(f"{file} {size} bytes (budget {budget})")
+            if size > budget:
+                sys.exit(f"{file} is over its budget")
+        print(f"pair {total} bytes (budget {PAIR_BUDGET})")
+        if total > PAIR_BUDGET:
+            sys.exit("the pair is over its budget")
+
+        for file in ("emoji.webp", "emoji_sdf.webp", "LICENSE-FluentEmoji.txt"):
+            os.replace(stage / file, args.out / file)
     print(f"LICENSE-FluentEmoji.txt {len(licence)} bytes")
 
 

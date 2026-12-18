@@ -46,7 +46,9 @@ void main() {
   vQ = vec2(aPos.x * flip, aPos.y);
 
   float pixel = 1.0 / (ET_FOCAL * max(uSize.y, 1.0));
-  float foot = clamp(zc * pixel / sz, 0.0, 0.25);
+  // A tilted card is foreshortened: more texels fall under one pixel, so widen the footprint.
+  float cosView = abs(dot(toCard / max(dist, 1e-4), aInstRz.xyz));
+  float foot = clamp(zc * pixel / (sz * max(cosView, 0.25)), 0.0, 0.25);
   float texPerPx = foot * 128.0;
   float lod = clamp(log2(max(texPerPx, 1.0)), 0.0, ET_MAX_LOD);
 
@@ -75,6 +77,6 @@ void main() {
 
   float nearFade = isHero ? 1.0 : smoothstep(1.2, 2.2, zc);
   float farFade = 1.0 - smoothstep(55.0, 95.0, dist);
-  float graze = smoothstep(0.05, 0.20, abs(dot(toCard / max(dist, 1e-4), aInstRz.xyz)));
+  float graze = smoothstep(0.05, 0.20, cosView);
   vMisc = vec4(nearFade * farFade * graze, 0.05 + 0.08 * pop, flip, 0.0);
 }
