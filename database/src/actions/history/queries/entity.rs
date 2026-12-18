@@ -554,7 +554,9 @@ pub async fn query_entity_flyout(
     let (meta, prev_meta) = resolve_track_metadata_pair(
         &tx,
         &all_tracks,
+        resolved.current.as_ref(),
         (!previous_tracks.is_empty()).then_some(&previous_tracks),
+        resolved.previous.as_ref(),
     )
     .await?;
     let matches = |tk: &str, m: &ResolvedTrackMeta| match entity.kind {

@@ -66,6 +66,7 @@ use sha2::{Digest, Sha256};
 use std::future as std_future;
 use std::path::PathBuf;
 use std::result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time as std_time;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -234,28 +235,44 @@ async fn share_sync_pass(
     pass: SharePass,
     notify: impl Fn(),
 ) -> Result<bool, ShareSyncFailure> {
-    let pulled = library_sync
-        .pull_share(
+    let committed = AtomicBool::new(false);
+    let pulled = match library_sync
+        .pull_share_with_commit_flag(
             session.store.clone(),
             library_id,
             cache_path.clone(),
             session.capabilities,
+            Some(&committed),
         )
         .await
-        .map_err(share_pull_failure)?;
-    if !pulled.is_empty() {
+    {
+        Ok(pulled) => pulled,
+        Err(error) => {
+            if committed.load(Ordering::Acquire) {
+                notify();
+            }
+            return Err(share_pull_failure(error));
+        }
+    };
+    if !pulled.is_empty() || committed.swap(false, Ordering::AcqRel) {
         notify();
     }
     if pass == SharePass::PullAndPush {
-        library_sync
-            .push_share(
+        let push_result = library_sync
+            .push_share_with_commit_flag(
                 session.store.clone(),
                 library_id,
                 cache_path,
                 session.capabilities,
+                Some(&committed),
             )
-            .await
-            .map_err(share_push_failure)?;
+            .await;
+        if committed.load(Ordering::Acquire) {
+            notify();
+        }
+        if let Err(error) = push_result {
+            return Err(share_push_failure(error));
+        }
     }
     Ok(!pulled.is_empty())
 }
@@ -591,7 +608,7 @@ impl Default for PeerSession {
 
 pub async fn run(
     global: Weak<NodeContext>,
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     own_fingerprint: String,
     private_key: String,
     cancel: CancellationToken,
@@ -721,7 +738,7 @@ async fn share_library_pass(
     state: &mut ShareWorkerState,
     factory: &dyn ShareStoreFactory,
     timers: &ShareWorkerTimers,
-    notify: &Arc<dyn Fn() + Send + Sync>,
+    notify: &Arc<dyn Fn(Uuid) + Send + Sync>,
     force: bool,
 ) -> Result<Option<bool>, ShareSyncFailure> {
     // Asked of the registry before acquiring, so that this worker never opens a library that
@@ -844,7 +861,7 @@ fn report_share_sync_success(global: &NodeContext, id: Uuid) {
 
 async fn run_share_worker(
     global: Weak<NodeContext>,
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     cancel: CancellationToken,
     factory: Arc<dyn ShareStoreFactory>,
     timers: ShareWorkerTimers,
@@ -1016,7 +1033,7 @@ async fn scheduled_share_libraries(global: &NodeContext, served: Vec<Uuid>) -> V
 async fn flush_share_worker(
     global: &Weak<NodeContext>,
     sessions: &HashMap<Uuid, ShareStoreSession>,
-    notify: &Arc<dyn Fn() + Send + Sync>,
+    notify: &Arc<dyn Fn(Uuid) + Send + Sync>,
 ) {
     let Some(global) = global.upgrade() else {
         return;
@@ -1230,7 +1247,7 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
 fn pass_notification(
     global: &Arc<NodeContext>,
     library: &LibraryHandle,
-    ui_notify: &Arc<dyn Fn() + Send + Sync>,
+    ui_notify: &Arc<dyn Fn(Uuid) + Send + Sync>,
 ) -> Arc<dyn Fn() + Send + Sync> {
     let weak = Arc::downgrade(global);
     let library_id = library.library_id;
@@ -1250,7 +1267,7 @@ fn pass_notification(
                 .and_then(|params| params.library_id)
                 == Some(library_id)
             {
-                ui_notify();
+                ui_notify(library_id);
             } else {
                 fallback();
             }
@@ -1264,7 +1281,7 @@ const MANAGED_AUDIO_ACTIVE_POLL: Duration = Duration::from_secs(1);
 
 async fn verify_managed_audio(
     global: Weak<NodeContext>,
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     cancel: tokio_util_sync::CancellationToken,
 ) {
     let (mut registry_changes, library_opened) = match global.upgrade() {
@@ -1438,7 +1455,7 @@ fn publish_peer_metadata_progress(
 
 async fn run_loop(
     global: Weak<NodeContext>,
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     credentials: LocalCredentials,
     cancel: tokio_util_sync::CancellationToken,
     metadata: bool,

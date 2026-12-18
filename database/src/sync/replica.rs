@@ -16,6 +16,7 @@ use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, TransactionTrait,
     sea_query::{Alias, Expr, Query},
 };
+use std::sync::atomic::AtomicBool;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -602,6 +603,17 @@ impl LibrarySyncStore {
         cache_path: PathBuf,
         capabilities: ShareCapabilities,
     ) -> SharePullResult<Vec<sync::ReceiveProgress>> {
+        self.pull_share_with_commit_flag(store, library_id, cache_path, capabilities, None)
+            .await
+    }
+    pub async fn pull_share_with_commit_flag(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        library_id: Uuid,
+        cache_path: PathBuf,
+        capabilities: ShareCapabilities,
+        committed: Option<&AtomicBool>,
+    ) -> SharePullResult<Vec<sync::ReceiveProgress>> {
         let result = pull::<RuneModel>(SharePullRequest {
             db: &self.db,
             local: &self.endpoint,
@@ -615,6 +627,7 @@ impl LibrarySyncStore {
             limits: super::session_limits(),
             cache_path,
             capabilities,
+            committed,
         })
         .await;
         if matches!(result, Err(SharePullError::ShareChanged)) {
@@ -630,8 +643,25 @@ impl LibrarySyncStore {
         cache_path: PathBuf,
         capabilities: ShareCapabilities,
     ) -> SharePushResult<Option<Head>> {
+        self.push_share_with_commit_flag(store, library_id, cache_path, capabilities, None)
+            .await
+    }
+    pub async fn push_share_with_commit_flag(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        library_id: Uuid,
+        cache_path: PathBuf,
+        capabilities: ShareCapabilities,
+        committed: Option<&AtomicBool>,
+    ) -> SharePushResult<Option<Head>> {
         let result = self
-            .push_share_pass(store.clone(), library_id, cache_path, capabilities)
+            .push_share_pass(
+                store.clone(),
+                library_id,
+                cache_path,
+                capabilities,
+                committed,
+            )
             .await;
         if matches!(result, Err(SharePushError::ShareChanged)) {
             self.discard_lost_share_creation(&*store, library_id).await;
@@ -657,19 +687,26 @@ impl LibrarySyncStore {
         library_id: Uuid,
         cache_path: PathBuf,
         capabilities: ShareCapabilities,
+        committed: Option<&AtomicBool>,
     ) -> SharePushResult<Option<Head>> {
-        self.pull_share(store.clone(), library_id, cache_path.clone(), capabilities)
-            .await
-            .map_err(|error| match error {
-                SharePullError::ShareChanged => SharePushError::ShareChanged,
-                SharePullError::SchemaMismatch { remote, local } => {
-                    SharePushError::SchemaMismatch { remote, local }
-                }
-                SharePullError::ReadOnly => SharePushError::ReadOnly,
-                SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
-                SharePullError::MissingObject(_) => SharePushError::MissingObject,
-                other => SharePushError::Failed(other.to_string()),
-            })?;
+        self.pull_share_with_commit_flag(
+            store.clone(),
+            library_id,
+            cache_path.clone(),
+            capabilities,
+            committed,
+        )
+        .await
+        .map_err(|error| match error {
+            SharePullError::ShareChanged => SharePushError::ShareChanged,
+            SharePullError::SchemaMismatch { remote, local } => {
+                SharePushError::SchemaMismatch { remote, local }
+            }
+            SharePullError::ReadOnly => SharePushError::ReadOnly,
+            SharePullError::CredentialsRejected => SharePushError::CredentialsRejected,
+            SharePullError::MissingObject(_) => SharePushError::MissingObject,
+            other => SharePushError::Failed(other.to_string()),
+        })?;
 
         let identity = SyncPeer::identity(&self.endpoint)
             .await

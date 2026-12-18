@@ -382,6 +382,10 @@ pub struct SessionSnapshotResponse {
     pub playback_mode: PlaybackMode,
     pub playing: bool,
     pub revision: u64,
+    // Local-only per-entry origins preserved for handoff rollback recovery.
+    // Skipped on the wire so remote SessionSnapshotResponse encoding stays unchanged.
+    #[serde(skip)]
+    pub item_origins: Vec<Option<PlaybackOriginSignal>>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -530,6 +534,15 @@ pub struct PlaybackOriginSignal {
 
 impl From<PlaybackOriginSignal> for player::PlaybackOrigin {
     fn from(origin: PlaybackOriginSignal) -> Self {
+        Self {
+            context: origin.context,
+            entity_uuid: origin.entity_uuid,
+        }
+    }
+}
+
+impl From<player::PlaybackOrigin> for PlaybackOriginSignal {
+    fn from(origin: player::PlaybackOrigin) -> Self {
         Self {
             context: origin.context,
             entity_uuid: origin.entity_uuid,

@@ -926,6 +926,7 @@ async fn resolve_period_metadata(
     db: &impl ConnectionTrait,
     tracks: &HashMap<String, TrackAgg>,
     live: &LiveCatalogMeta,
+    range: Option<&DateRange>,
 ) -> Result<HashMap<String, ResolvedTrackMeta>> {
     if tracks.is_empty() {
         return Ok(HashMap::new());
@@ -991,22 +992,27 @@ async fn resolve_period_metadata(
         .collect();
     let mut snap_event_by_track: HashMap<String, (String, String, String)> = HashMap::new();
     for chunk in missing_snap_keys.chunks(SQLITE_IN_CHUNK) {
-        let rows: Vec<(String, String, String, String, String)> =
-            playback_history_events::Entity::find()
-                .select_only()
-                .column(playback_history_events::Column::TrackKey)
-                .column(playback_history_events::Column::SnapTitle)
-                .column(playback_history_events::Column::SnapArtist)
-                .column(playback_history_events::Column::SnapAlbum)
-                .expr_as(
-                    Func::max(Expr::col(playback_history_events::Column::LocalDate)),
-                    "max_date",
-                )
-                .filter(playback_history_events::Column::TrackKey.is_in(chunk.iter().copied()))
-                .group_by(playback_history_events::Column::TrackKey)
-                .into_tuple()
-                .all(db)
-                .await?;
+        let mut query = playback_history_events::Entity::find()
+            .select_only()
+            .column(playback_history_events::Column::TrackKey)
+            .column(playback_history_events::Column::SnapTitle)
+            .column(playback_history_events::Column::SnapArtist)
+            .column(playback_history_events::Column::SnapAlbum)
+            .expr_as(
+                Func::max(Expr::col(playback_history_events::Column::LocalDate)),
+                "max_date",
+            )
+            .filter(playback_history_events::Column::TrackKey.is_in(chunk.iter().copied()));
+        if let Some(r) = range {
+            query = query
+                .filter(playback_history_events::Column::LocalDate.gte(r.start_date.as_str()))
+                .filter(playback_history_events::Column::LocalDate.lte(r.end_date.as_str()));
+        }
+        let rows: Vec<(String, String, String, String, String)> = query
+            .group_by(playback_history_events::Column::TrackKey)
+            .into_tuple()
+            .all(db)
+            .await?;
         for (track_key, snap_title, snap_artist, snap_album, _) in rows {
             snap_event_by_track.insert(track_key, (snap_title, snap_artist, snap_album));
         }
@@ -1096,17 +1102,20 @@ async fn resolve_period_metadata(
 async fn resolve_track_metadata(
     db: &impl ConnectionTrait,
     tracks: &HashMap<String, TrackAgg>,
+    range: Option<&DateRange>,
 ) -> Result<HashMap<String, ResolvedTrackMeta>> {
-    let (cur, _) = resolve_track_metadata_pair(db, tracks, None).await?;
+    let (cur, _) = resolve_track_metadata_pair(db, tracks, range, None, None).await?;
     Ok(cur)
 }
 
 /// Resolve live catalog metadata once across `primary` and optional `secondary`,
-/// while keeping period-specific snapshot fallbacks independent for each period.
+/// while keeping period-specific snapshot fallbacks bounded to each period.
 async fn resolve_track_metadata_pair(
     db: &impl ConnectionTrait,
     primary: &HashMap<String, TrackAgg>,
+    primary_range: Option<&DateRange>,
     secondary: Option<&HashMap<String, TrackAgg>>,
+    secondary_range: Option<&DateRange>,
 ) -> Result<(
     HashMap<String, ResolvedTrackMeta>,
     HashMap<String, ResolvedTrackMeta>,
@@ -1126,9 +1135,11 @@ async fn resolve_track_metadata_pair(
         return Ok((HashMap::new(), HashMap::new()));
     }
     let live = load_live_catalog_meta(db, &keys).await?;
-    let primary_meta = resolve_period_metadata(db, primary, &live).await?;
+    let primary_meta = resolve_period_metadata(db, primary, &live, primary_range).await?;
     let secondary_meta = match secondary {
-        Some(sec) if !sec.is_empty() => resolve_period_metadata(db, sec, &live).await?,
+        Some(sec) if !sec.is_empty() => {
+            resolve_period_metadata(db, sec, &live, secondary_range).await?
+        }
         _ => HashMap::new(),
     };
     Ok((primary_meta, secondary_meta))
@@ -1800,7 +1811,9 @@ pub async fn query_overview_core(
     let (meta, prev_meta) = resolve_track_metadata_pair(
         db,
         &cur_tracks,
+        resolved.current.as_ref(),
         (!prev_tracks.is_empty()).then_some(&prev_tracks),
+        resolved.previous.as_ref(),
     )
     .await?;
     let first = load_first_listens(db, &cur_tracks, &meta, &prev_meta, &resolved).await?;
@@ -2287,7 +2300,9 @@ pub async fn query_deep_top_charts(
     let (meta, prev_meta) = resolve_track_metadata_pair(
         db,
         &cur_tracks,
+        resolved.current.as_ref(),
         (!prev_tracks.is_empty()).then_some(&prev_tracks),
+        resolved.previous.as_ref(),
     )
     .await?;
     let first = load_first_listens(db, &cur_tracks, &meta, &prev_meta, &resolved).await?;
@@ -2538,7 +2553,13 @@ async fn clock_tones(
         None
     };
     let keys: Vec<&str> = if let Some(all) = &period {
-        all.keys().map(String::as_str).collect()
+        let mut union: Vec<&str> = all.keys().map(String::as_str).collect();
+        for &key in weights.keys() {
+            if !all.contains_key(key) {
+                union.push(key);
+            }
+        }
+        union
     } else {
         weights.keys().copied().collect()
     };
@@ -2708,7 +2729,7 @@ pub async fn query_deep_clock_with_baseline(
                 )
             })
             .collect();
-        let meta = resolve_track_metadata(db, &top_agg).await?;
+        let meta = resolve_track_metadata(db, &top_agg, resolved.current.as_ref()).await?;
 
         let top_tracks = top_keys
             .into_iter()
@@ -3283,7 +3304,7 @@ pub async fn query_deep_habits(
 
     // Cover-to-Cover albums (`plays >= 8`)
     let tracks = aggregate_tracks_hybrid(db, resolved.current.as_ref()).await?;
-    let meta = resolve_track_metadata(db, &tracks).await?;
+    let meta = resolve_track_metadata(db, &tracks, resolved.current.as_ref()).await?;
     let mut album_acc: HashMap<&str, AlbumAcc<'_>> = HashMap::new();
     for (tk, agg) in &tracks {
         if let Some(m) = meta.get(tk)
@@ -3620,4 +3641,122 @@ pub async fn query_history_diagnostics(db: &DatabaseConnection) -> Result<Histor
         earliest_date,
         latest_date,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnectionTrait, Database};
+
+    async fn setup_history_test_db() -> Result<DatabaseConnection> {
+        use migration::{Migrator, MigratorTrait};
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        Ok(db)
+    }
+
+    #[tokio::test]
+    async fn previous_period_event_fallback_stays_within_period_bounds() -> Result<()> {
+        let db = setup_history_test_db().await?;
+        // Deleted track (not in media_files): prior period play had blank artist/album,
+        // while a later play in the current period recorded non-empty artist/album snapshots.
+        db.execute_unprepared(
+            "INSERT INTO playback_history_events
+                (event_uuid, media_source_kind, track_key, device_id, started_at, ended_at, local_tz_offset_min, local_date, local_hour, listened_ms, track_duration_ms, outcome, source_context, session_id, snap_title, snap_artist, snap_album)
+             VALUES
+                ('ev-prev', 'local', 'deleted-track', 'dev-1', '2026-01-10T09:57:00Z', '2026-01-10T10:00:00Z', 0, '2026-01-10', 10, 180000, 180000, 'completed', 'unknown', 'sess-1', 'Old Title', '', ''),
+                ('ev-curr', 'local', 'deleted-track', 'dev-1', '2026-02-10T09:57:00Z', '2026-02-10T10:00:00Z', 0, '2026-02-10', 10, 180000, 180000, 'completed', 'unknown', 'sess-2', 'New Title', 'Later Artist', 'Later Album');",
+        )
+        .await?;
+
+        let prev_range = DateRange {
+            start_date: "2026-01-01".to_owned(),
+            end_date: "2026-01-31".to_owned(),
+        };
+        let curr_range = DateRange {
+            start_date: "2026-02-01".to_owned(),
+            end_date: "2026-02-28".to_owned(),
+        };
+        let blank_agg = TrackAgg {
+            plays: 1,
+            listened_ms: 180_000,
+            completed_plays: 1,
+            skipped_plays: 0,
+            first_local_date: "2026-01-10".to_owned(),
+            latest_ts: "2026-01-10T10:00:00Z".to_owned(),
+            latest_monthly_ym: None,
+            snap_title: String::new(),
+            snap_artist: String::new(),
+            snap_album: String::new(),
+        };
+        let curr_tracks = HashMap::from([("deleted-track".to_owned(), blank_agg.clone())]);
+        let prev_tracks = HashMap::from([("deleted-track".to_owned(), blank_agg)]);
+
+        let (curr_meta, prev_meta) = resolve_track_metadata_pair(
+            &db,
+            &curr_tracks,
+            Some(&curr_range),
+            Some(&prev_tracks),
+            Some(&prev_range),
+        )
+        .await?;
+
+        let curr = &curr_meta["deleted-track"];
+        assert_eq!(curr.title, "New Title");
+        assert_eq!(
+            curr.artist_entries,
+            vec![(
+                "snap_artist:Later Artist".to_owned(),
+                "Later Artist".to_owned()
+            )]
+        );
+        assert_eq!(curr.album_title.as_deref(), Some("Later Album"));
+
+        let prev = &prev_meta["deleted-track"];
+        assert_eq!(prev.title, "Old Title");
+        assert_eq!(
+            prev.artist_entries,
+            vec![(
+                "snap_artist:Unknown Artist".to_owned(),
+                "Unknown Artist".to_owned()
+            )]
+        );
+        assert_eq!(prev.album_title, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clock_tones_includes_selected_hour_track_missing_from_period_rollup() -> Result<()> {
+        let db = setup_history_test_db().await?;
+        let version = semantic_tone::CURRENT_ANALYSIS_VERSION;
+        let tones_json = r#"{"valence":0.8,"arousal":0.7,"energy":0.6,"danceability":0.5,"acousticness":0.4,"instrumentalness":0.3}"#;
+        db.execute_unprepared(&format!(
+            "INSERT INTO media_files (id, directory, file_name, extension, file_hash, last_modified, sample_rate, duration, local_available, source_uuid, content_hash, content_size)
+             VALUES (1, '', 'hour.flac', 'flac', 'h1', '2026-03-01', 44100, 180.0, 1, 'track-hour-only', 'h1', 100);
+             INSERT INTO media_analysis_semantic_tone (id, file_id, analysis_version, source_hash, source_size, source_uuid, model_sha256, bpm, bpm_confidence, feel_hz, key_id, tones_json, channels_json, tags_json, embedding_dim, embedding_blob, updated_at)
+             VALUES (1, 1, {version}, 'h1', 100, 'tone-hour-only', 'sha', 120.0, 0.9, 2.0, 0, '{tones_json}', '{{}}', '[]', 0, X'', '2026-03-01T00:00:00Z');"
+        ))
+        .await?;
+
+        let hour_rows = vec![HourTrackCountRow {
+            track_key: "track-hour-only".to_owned(),
+            plays: 2,
+            listened_ms: 360_000,
+            completed_plays: 2,
+        }];
+        // Range has no events or rollups (simulating a play committed after the rollup drain
+        // that appears in the selected hour but not in the period aggregate).
+        let range = DateRange {
+            start_date: "2026-03-01".to_owned(),
+            end_date: "2026-03-31".to_owned(),
+        };
+        let (hour_tone, period_tone) = clock_tones(&db, &hour_rows, Some(&range), true).await?;
+
+        assert_eq!(hour_tone.analyzed_plays, 2);
+        assert!((hour_tone.valence - 0.8).abs() < 1e-6);
+        assert!((hour_tone.avg_bpm - 120.0).abs() < 1e-6);
+        let period_tone = period_tone.expect("period tone should be returned");
+        assert_eq!(period_tone.analyzed_plays, 0);
+        Ok(())
+    }
 }

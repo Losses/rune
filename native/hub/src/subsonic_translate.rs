@@ -1665,6 +1665,7 @@ async fn jukebox_session_snapshot_request(
         playback_mode: PlaybackMode::Sequential,
         playing: jukebox.status.playing,
         revision,
+        item_origins: Vec::new(),
         call_id: request.call_id,
     }))
 }

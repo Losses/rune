@@ -1,7 +1,10 @@
 //! Resolve visible History artwork in batches. UUIDs from the history ledger
 //! are portable identities, never file paths or numeric library handles.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+};
 
 use anyhow::Result;
 use database::{
@@ -215,11 +218,48 @@ impl Signal for HistoryArtworkRequest {
     ) -> Result<Option<Self::Response>> {
         let library = require_library(library)?;
         let found = lookup(&library.main_db, request).await?;
-        let paths =
-            bake_cover_art_by_cover_art_ids(&library.fsio, &library.main_db, found.cover_ids())
-                .await?;
+        let paths = bake_cover_ids_with(found.cover_ids(), |ids| {
+            bake_cover_art_by_cover_art_ids(&library.fsio, &library.main_db, ids)
+        })
+        .await;
         let paths = process_cover_art_map(paths, library.library_id, session.as_ref());
         Ok(Some(found.response(request, paths)))
+    }
+}
+
+async fn bake_cover_ids_with<F, Fut>(cover_ids: Vec<i32>, mut bake: F) -> HashMap<i32, String>
+where
+    F: FnMut(Vec<i32>) -> Fut,
+    Fut: Future<Output = Result<HashMap<i32, String>>>,
+{
+    if cover_ids.is_empty() {
+        return HashMap::new();
+    }
+    match bake(cover_ids.clone()).await {
+        Ok(paths) => paths,
+        Err(batch_error) => {
+            if cover_ids.len() == 1 {
+                log::warn!(
+                    "Failed to bake history cover art {}: {batch_error:#}",
+                    cover_ids[0]
+                );
+                return HashMap::new();
+            }
+            log::warn!(
+                "Batch cover art bake failed for {} history covers; retrying individually: {batch_error:#}",
+                cover_ids.len()
+            );
+            let mut paths = HashMap::new();
+            for cover_id in cover_ids {
+                match bake(vec![cover_id]).await {
+                    Ok(baked) => paths.extend(baked),
+                    Err(error) => {
+                        log::warn!("Failed to bake history cover art {cover_id}: {error:#}");
+                    }
+                }
+            }
+            paths
+        }
     }
 }
 
@@ -296,5 +336,28 @@ mod tests {
         request.cover_art_uuids = vec!["art".to_owned(); MAX_BATCH];
         assert!(lookup(&db, &request).await.is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_cover_bake_error_preserves_other_paths_and_keeps_failed_cover_retryable() {
+        let mut calls = Vec::new();
+        let baked = bake_cover_ids_with(vec![1, 2, 3], |ids| {
+            calls.push(ids.clone());
+            async move {
+                if ids.contains(&2) {
+                    anyhow::bail!("simulated write failure for cover 2");
+                }
+                Ok(ids
+                    .into_iter()
+                    .map(|id| (id, format!("/cache/{id}.img")))
+                    .collect())
+            }
+        })
+        .await;
+
+        assert_eq!(calls, vec![vec![1, 2, 3], vec![1], vec![2], vec![3]]);
+        assert_eq!(baked.get(&1).map(String::as_str), Some("/cache/1.img"));
+        assert!(!baked.contains_key(&2));
+        assert_eq!(baked.get(&3).map(String::as_str), Some("/cache/3.img"));
     }
 }

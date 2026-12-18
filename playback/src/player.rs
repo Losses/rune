@@ -786,6 +786,9 @@ pub struct PlaylistEdit {
     pub load: Option<PlaylistLoad>,
     pub block: Option<HandoffBlockId>,
     pub origin: Option<PlaybackOrigin>,
+    /// Optional per-entry origins aligned with `tracks`. When non-empty, each
+    /// inserted track takes its corresponding entry instead of uniform `origin`.
+    pub item_origins: Vec<Option<PlaybackOrigin>>,
     /// When set, the player answers here whether applying the edit started playback — an
     /// explicit load that plays, or a PlayNext insertion it starts on its own. The answer is
     /// the player's own decision where the edit applies, not a reading of its state from
