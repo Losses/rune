@@ -27,7 +27,9 @@ use visualizer::{BeatTracker, DeviceTier, Engine, FrameSnapshot};
 use visualizer_gl::fbo::{RenderTarget, TextureSampling};
 use visualizer_gl::renderer::{GlVisualizerRenderer, TierRenderProfile};
 use visualizer_gl::scenes::ActiveScene;
-use visualizer_gl::upscale::{UpscaleAlgorithm, UpscalerPipeline, default_policy_for_scene};
+use visualizer_gl::upscale::{
+    UpscaleAlgorithm, UpscalerPipeline, default_policy_for_scene, halfres_policy_for_scene,
+};
 
 const SAMPLE_RATE: u32 = 48_000;
 const DT_PAIR: f64 = 1.0 / 30.0;
@@ -138,6 +140,7 @@ struct CaptureConfig {
     hr_tier: DeviceTier,
     seed: u64,
     dump_baselines: bool,
+    render_compare: bool,
 }
 
 fn parse_size(raw: &str, flag: &str) -> Result<(u32, u32)> {
@@ -193,6 +196,7 @@ fn print_usage() {
          \x20 --hr-tier <0..3>   Device tier for HR frames (default: 3)\n\
          \x20 --seed <u64>       Deterministic PRNG seed (default: 42)\n\
          \x20 --dump-baselines   Also write sgsr1.bin and anime4k.bin RGB8 frames\n\
+         \x20 --render-compare   Render Before/After/Target raw RGB8 frames for all 9 scenes\n\
          \x20 -h, --help         Show this help text"
     );
 }
@@ -207,6 +211,7 @@ fn parse_args() -> Result<Option<CaptureConfig>> {
     let mut hr_tier = DeviceTier::T3;
     let mut seed: u64 = 42;
     let mut dump_baselines = false;
+    let mut render_compare = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -261,6 +266,9 @@ fn parse_args() -> Result<Option<CaptureConfig>> {
             "--dump-baselines" => {
                 dump_baselines = true;
             }
+            "--render-compare" => {
+                render_compare = true;
+            }
             other => bail!("Unknown argument: {other}"),
         }
     }
@@ -278,6 +286,7 @@ fn parse_args() -> Result<Option<CaptureConfig>> {
         hr_tier,
         seed,
         dump_baselines,
+        render_compare,
     }))
 }
 
@@ -668,6 +677,7 @@ fn run(cfg: CaptureConfig) -> Result<()> {
     println!("GL Renderer: {gl_renderer} | {gl_version}");
 
     let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+    renderer.set_internal_halfres_enabled(false);
     renderer.set_scene(cfg.scene.slug())?;
 
     let lr_target = unsafe {
@@ -984,16 +994,348 @@ fn run(cfg: CaptureConfig) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct CompareEntry {
+    scene: &'static str,
+    display_name: &'static str,
+    tier_label: &'static str,
+    pixel_art: bool,
+    policy_label: &'static str,
+    lr_size: [u32; 2],
+    hr_size: [u32; 2],
+    lr_path: String,
+    before_path: String,
+    after_path: String,
+    target_path: String,
+}
+
+#[derive(Serialize)]
+struct CompareManifest {
+    lr_size: [u32; 2],
+    hr_size: [u32; 2],
+    seed: u64,
+    entries: Vec<CompareEntry>,
+}
+
+const ALL_BUILTIN_SCENES: &[ActiveScene] = &[
+    ActiveScene::Armillary,
+    ActiveScene::Bellamy,
+    ActiveScene::CrtWall,
+    ActiveScene::EmojiTunnel,
+    ActiveScene::Growth,
+    ActiveScene::Meadow,
+    ActiveScene::NeonStreet,
+    ActiveScene::Paperclip,
+    ActiveScene::ToriiSea,
+];
+
+fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
+    let started = Instant::now();
+    let raw_root = cfg.out_dir.join("raw");
+    fs::create_dir_all(&raw_root)
+        .with_context(|| format!("Failed to create output dir {}", raw_root.display()))?;
+
+    let headless =
+        platform::HeadlessGl::create().context("Failed to create headless EGL/GLES 3.0 context")?;
+    let gl = headless.create_glow_context();
+
+    let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+    renderer.set_ab_slicing_enabled(false);
+    let mut upscaler = UpscalerPipeline::new();
+
+    let lr_target = unsafe {
+        RenderTarget::create(
+            &gl,
+            cfg.lr_size.0,
+            cfg.lr_size.1,
+            TextureSampling::linear_clamp(),
+        )?
+    };
+    let hr_target = unsafe {
+        RenderTarget::create(
+            &gl,
+            cfg.hr_size.0,
+            cfg.hr_size.1,
+            TextureSampling::linear_clamp(),
+        )?
+    };
+    let before_target = unsafe {
+        RenderTarget::create(
+            &gl,
+            cfg.hr_size.0,
+            cfg.hr_size.1,
+            TextureSampling::linear_clamp(),
+        )?
+    };
+    let after_target = unsafe {
+        RenderTarget::create(
+            &gl,
+            cfg.hr_size.0,
+            cfg.hr_size.1,
+            TextureSampling::linear_clamp(),
+        )?
+    };
+
+    let mut rgba_scratch = Vec::new();
+    let mut rgb_scratch = Vec::new();
+    let mut entries = Vec::new();
+
+    let tiers: &[(&'static str, DeviceTier)] = &[
+        ("t0", DeviceTier::T0),
+        ("t1", DeviceTier::T1),
+        ("t2_halfres", DeviceTier::T2),
+    ];
+
+    for (scene_idx, &scene) in ALL_BUILTIN_SCENES.iter().enumerate() {
+        let slug = scene.slug();
+        let pixel_art = matches!(scene, ActiveScene::Paperclip | ActiveScene::Meadow);
+        renderer.set_scene(slug)?;
+
+        let mut engine = Engine::new(SAMPLE_RATE)?;
+        engine.load_builtin(scene.display_name())?;
+        engine.set_song_seed(Some(
+            ((cfg.seed as usize + scene_idx * 7) & 0xFFFF_FFFF) as u32,
+        ));
+        let hr_profile = TierRenderProfile::from_tier(DeviceTier::T3);
+        engine.set_viewport(
+            cfg.hr_size.0,
+            cfg.hr_size.1,
+            hr_profile.frame_quality,
+            DeviceTier::T3,
+        );
+        engine.set_accent(ACCENT_PALETTE[(cfg.seed as usize + scene_idx) % ACCENT_PALETTE.len()]);
+
+        let mut tracker = BeatTracker::new(SAMPLE_RATE);
+        let mut audio_gen = SyntheticAudioGen::new(cfg.seed + scene_idx as u64);
+        let mut pcm_buf = Vec::with_capacity(SAMPLES_PER_STEP * 2);
+        let base_wall = Instant::now();
+        let mut sim_time = 0.0_f64;
+
+        // Warm up with energetic audio so geometry, trails, and lighting are active.
+        let mut snap = None;
+        for step in 0..50usize {
+            let regime = if step < 25 {
+                AudioRegime::SpectralSweep
+            } else {
+                AudioRegime::FullSaturation
+            };
+            audio_gen.fill_interleaved_stereo(regime, SAMPLES_PER_STEP, &mut pcm_buf);
+            tracker.push(&pcm_buf, 2);
+            engine.push_pcm(&pcm_buf, 2);
+            engine.set_rhythm(&tracker.rhythm());
+            sim_time += DT_PAIR;
+            engine.set_song(sim_time, true);
+            let wall = base_wall + Duration::from_secs_f64(sim_time);
+            snap = Some(engine.step_at(sim_time, wall)?);
+        }
+        let mut snap = snap.expect("at least one warmup step");
+        sanitize_snapshot_for_capture(&mut snap);
+        let snap_arc = Arc::new(snap);
+
+        let scene_dir = raw_root.join(slug);
+        fs::create_dir_all(&scene_dir)?;
+
+        // Target: T3 1.0x at hr_size (1024x768).
+        renderer.set_internal_halfres_enabled(false);
+        unsafe {
+            renderer.render_snapshot_to_fbo(
+                &gl,
+                Arc::clone(&snap_arc),
+                DeviceTier::T3,
+                hr_target.fbo.0.get(),
+                cfg.hr_size.0,
+                cfg.hr_size.1,
+                false,
+            )?;
+            gl.finish();
+            readback_rgb8(
+                &gl,
+                hr_target.fbo,
+                cfg.hr_size,
+                &mut rgba_scratch,
+                &mut rgb_scratch,
+            );
+        }
+        let target_rel = format!("raw/{slug}/target.rgb");
+        fs::write(cfg.out_dir.join(&target_rel), &rgb_scratch)?;
+
+        for &(tier_label, tier) in tiers {
+            let policy = halfres_policy_for_scene(slug, tier);
+            let policy_label: &'static str = if pixel_art {
+                "nearest_blit"
+            } else {
+                policy.algorithm.as_str()
+            };
+
+            let tier_dir = scene_dir.join(tier_label);
+            fs::create_dir_all(&tier_dir)?;
+
+            // Render 512x384 LR at this tier (direct, no double halfres).
+            renderer.set_internal_halfres_enabled(false);
+            unsafe {
+                renderer.render_snapshot_to_fbo(
+                    &gl,
+                    Arc::clone(&snap_arc),
+                    tier,
+                    lr_target.fbo.0.get(),
+                    cfg.lr_size.0,
+                    cfg.lr_size.1,
+                    false,
+                )?;
+                gl.finish();
+                readback_rgb8(
+                    &gl,
+                    lr_target.fbo,
+                    cfg.lr_size,
+                    &mut rgba_scratch,
+                    &mut rgb_scratch,
+                );
+            }
+            let lr_rel = format!("raw/{slug}/{tier_label}/lr.rgb");
+            fs::write(cfg.out_dir.join(&lr_rel), &rgb_scratch)?;
+
+            // Before: Bilinear 2x from 512x384 -> 1024x768.
+            unsafe {
+                upscaler
+                    .draw(
+                        &gl,
+                        UpscaleAlgorithm::Bilinear,
+                        lr_target.texture,
+                        cfg.lr_size,
+                        cfg.hr_size,
+                        Some(before_target.fbo),
+                        false,
+                        0.0,
+                    )
+                    .map_err(|e| anyhow::anyhow!("Bilinear failed for {slug}/{tier_label}: {e}"))?;
+                gl.finish();
+                readback_rgb8(
+                    &gl,
+                    before_target.fbo,
+                    cfg.hr_size,
+                    &mut rgba_scratch,
+                    &mut rgb_scratch,
+                );
+            }
+            let before_rel = format!("raw/{slug}/{tier_label}/before.rgb");
+            fs::write(cfg.out_dir.join(&before_rel), &rgb_scratch)?;
+
+            // After: actual integrated GLSL policy.
+            if pixel_art {
+                // Pixel-art scenes preserve nearest_blit at full target size.
+                renderer.set_internal_halfres_enabled(true);
+                unsafe {
+                    renderer.render_snapshot_to_fbo(
+                        &gl,
+                        Arc::clone(&snap_arc),
+                        tier,
+                        after_target.fbo.0.get(),
+                        cfg.hr_size.0,
+                        cfg.hr_size.1,
+                        false,
+                    )?;
+                    gl.finish();
+                    readback_rgb8(
+                        &gl,
+                        after_target.fbo,
+                        cfg.hr_size,
+                        &mut rgba_scratch,
+                        &mut rgb_scratch,
+                    );
+                }
+            } else {
+                unsafe {
+                    upscaler
+                        .draw_for_scene(
+                            &gl,
+                            policy.algorithm,
+                            slug,
+                            tier,
+                            lr_target.texture,
+                            cfg.lr_size,
+                            cfg.hr_size,
+                            Some(after_target.fbo),
+                            false,
+                            policy.sharpness,
+                        )
+                        .map_err(|e| {
+                            anyhow::anyhow!("After upscale failed for {slug}/{tier_label}: {e}")
+                        })?;
+                    gl.finish();
+                    readback_rgb8(
+                        &gl,
+                        after_target.fbo,
+                        cfg.hr_size,
+                        &mut rgba_scratch,
+                        &mut rgb_scratch,
+                    );
+                }
+            }
+            let after_rel = format!("raw/{slug}/{tier_label}/after.rgb");
+            fs::write(cfg.out_dir.join(&after_rel), &rgb_scratch)?;
+
+            entries.push(CompareEntry {
+                scene: slug,
+                display_name: scene.display_name(),
+                tier_label,
+                pixel_art,
+                policy_label,
+                lr_size: [cfg.lr_size.0, cfg.lr_size.1],
+                hr_size: [cfg.hr_size.0, cfg.hr_size.1],
+                lr_path: lr_rel,
+                before_path: before_rel,
+                after_path: after_rel,
+                target_path: target_rel.clone(),
+            });
+        }
+        println!("Rendered compare frames for {slug}");
+    }
+
+    let manifest = CompareManifest {
+        lr_size: [cfg.lr_size.0, cfg.lr_size.1],
+        hr_size: [cfg.hr_size.0, cfg.hr_size.1],
+        seed: cfg.seed,
+        entries,
+    };
+    fs::write(
+        cfg.out_dir.join("compare_manifest.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+
+    unsafe {
+        upscaler.destroy(&gl);
+        after_target.destroy(&gl);
+        before_target.destroy(&gl);
+        lr_target.destroy(&gl);
+        hr_target.destroy(&gl);
+        renderer.destroy(&gl);
+    }
+
+    println!(
+        "Rendered all 9 scenes (T0/T1/T2-halfres) in {:.2}s -> {}",
+        started.elapsed().as_secs_f64(),
+        cfg.out_dir.display()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     match parse_args() {
         Ok(None) => ExitCode::SUCCESS,
-        Ok(Some(cfg)) => match run(cfg) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("upscale-capture error: {err:#}");
-                ExitCode::FAILURE
+        Ok(Some(cfg)) => {
+            let res = if cfg.render_compare {
+                run_render_compare(cfg)
+            } else {
+                run(cfg)
+            };
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("upscale-capture error: {err:#}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Err(err) => {
             eprintln!("upscale-capture argument error: {err:#}");
             ExitCode::FAILURE

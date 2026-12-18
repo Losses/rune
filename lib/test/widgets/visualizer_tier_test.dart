@@ -95,11 +95,12 @@ void main() {
       final t2 = TierProfile.forTier(VisualizerTier.t2);
       final t3 = TierProfile.forTier(VisualizerTier.t3);
 
-      expect(t0.renderScale, 0.35);
-      // Every third refresh of a 60 Hz screen.
-      expect(t0.targetFps, 20);
-      expect(t0.maxWidth, 640);
-      expect(t0.maxHeight, 480);
+      expect(t0.renderScale, 0.50);
+      expect(t0.targetFps, 30);
+      expect(t0.supportsAbTimeSlicing, isTrue);
+      expect(t0.usesGlInternalHalfRes, isTrue);
+      expect(t0.maxWidth, 1920);
+      expect(t0.maxHeight, 1080);
       expect(t0.bloomLevels, 0);
       expect(t0.maxRaymarchSteps, 16);
       expect(t0.enableTrailPasses, isFalse);
@@ -107,10 +108,12 @@ void main() {
       expect(t0.enableHdrPipeline, isFalse);
       expect(t0.maxPassCount, 2);
 
-      expect(t1.renderScale, 0.55);
+      expect(t1.renderScale, 0.50);
       expect(t1.targetFps, 30);
-      expect(t1.maxWidth, 960);
-      expect(t1.maxHeight, 540);
+      expect(t1.supportsAbTimeSlicing, isFalse);
+      expect(t1.usesGlInternalHalfRes, isTrue);
+      expect(t1.maxWidth, 1920);
+      expect(t1.maxHeight, 1080);
       expect(t1.bloomLevels, 0);
       expect(t1.enableHdrPipeline, isFalse);
 
@@ -154,8 +157,8 @@ void main() {
 
     test('resolveRenderSize caps below 1080p and preserves aspect ratio', () {
       const uhd = Size(3840, 2160);
-      expect(TierProfile.t0Profile.resolveRenderSize(uhd, 1.0), (640, 360));
-      expect(TierProfile.t1Profile.resolveRenderSize(uhd, 1.0), (960, 540));
+      expect(TierProfile.t0Profile.resolveRenderSize(uhd, 1.0), (1920, 1080));
+      expect(TierProfile.t1Profile.resolveRenderSize(uhd, 1.0), (1920, 1080));
       expect(TierProfile.t2Profile.resolveRenderSize(uhd, 1.0), (1600, 900));
       expect(TierProfile.t3Profile.resolveRenderSize(uhd, 1.0), (1920, 1080));
 
@@ -167,8 +170,8 @@ void main() {
 
       const portrait = Size(400, 900);
       final (pw, ph) = TierProfile.t0Profile.resolveRenderSize(portrait, 3.0);
-      expect(pw, lessThanOrEqualTo(640));
-      expect(ph, lessThanOrEqualTo(480));
+      expect(pw, lessThanOrEqualTo(1920));
+      expect(ph, lessThanOrEqualTo(1080));
       expect((pw / ph - 400 / 900).abs(), lessThan(0.02));
     });
 

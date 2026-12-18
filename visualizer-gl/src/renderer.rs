@@ -35,7 +35,7 @@ pub use crate::scenes::ActiveScene;
 use crate::state::{
     PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot_into,
 };
-use crate::upscale::{UpscaleAlgorithm, UpscalerPipeline, default_policy_for_scene};
+use crate::upscale::{UpscaleAlgorithm, UpscalerPipeline, halfres_policy_for_scene};
 use crate::warmup::{
     CompileProgressEstimator, WARMUP_RENDER_SIZE, WarmupBackend, WarmupManifest,
     WarmupManifestCheck, WarmupProgress, WarmupStep, build_warmup_plan,
@@ -863,6 +863,8 @@ impl<'a> GlOps<'a> {
 pub(crate) struct ScenePassContext<'a> {
     renderer: &'a mut GlVisualizerRenderer,
     gl: &'a glow::Context,
+    target_width: u32,
+    target_height: u32,
 }
 
 impl<'a> ScenePassContext<'a> {
@@ -870,8 +872,18 @@ impl<'a> ScenePassContext<'a> {
     /// Caller must guarantee that `gl` is bound to a valid, current OpenGL /
     /// OpenGL ES context, `GlStateGuard` is held, and `renderer.gl_res` is
     /// initialized for the lifetime `'a`.
-    unsafe fn new(renderer: &'a mut GlVisualizerRenderer, gl: &'a glow::Context) -> Self {
-        Self { renderer, gl }
+    unsafe fn new(
+        renderer: &'a mut GlVisualizerRenderer,
+        gl: &'a glow::Context,
+        target_width: u32,
+        target_height: u32,
+    ) -> Self {
+        Self {
+            renderer,
+            gl,
+            target_width,
+            target_height,
+        }
     }
 
     pub(crate) fn ops(&self) -> GlOps<'_> {
@@ -1329,8 +1341,8 @@ impl<'a> ScenePassContext<'a> {
         out_tex: Texture,
         out_w: u32,
         out_h: u32,
-        width: u32,
-        height: u32,
+        _width: u32,
+        _height: u32,
         bloom_scale: f32,
         destination: RenderDestination,
     ) -> Result<u32> {
@@ -1344,8 +1356,8 @@ impl<'a> ScenePassContext<'a> {
                 out_tex,
                 out_w,
                 out_h,
-                width,
-                height,
+                self.target_width,
+                self.target_height,
                 bloom_scale,
                 false,
                 false,
@@ -1363,8 +1375,8 @@ impl<'a> ScenePassContext<'a> {
         out_tex: Texture,
         out_w: u32,
         out_h: u32,
-        width: u32,
-        height: u32,
+        _width: u32,
+        _height: u32,
         nearest_blit: bool,
         destination: RenderDestination,
     ) -> Result<u32> {
@@ -1378,8 +1390,8 @@ impl<'a> ScenePassContext<'a> {
                 out_tex,
                 out_w,
                 out_h,
-                width,
-                height,
+                self.target_width,
+                self.target_height,
                 0.0,
                 true,
                 nearest_blit,
@@ -1412,7 +1424,7 @@ impl TierRenderProfile {
                 tier,
                 tier_number: 0.0,
                 max_raymarch_steps: 16.0,
-                render_scale: 0.35,
+                render_scale: 0.50,
                 frame_quality: 0.15,
                 enable_hdr: false,
                 bloom_levels: 0,
@@ -1424,7 +1436,7 @@ impl TierRenderProfile {
                 tier,
                 tier_number: 1.0,
                 max_raymarch_steps: 28.0,
-                render_scale: 0.55,
+                render_scale: 0.50,
                 frame_quality: 0.45,
                 enable_hdr: false,
                 bloom_levels: 0,
@@ -1594,6 +1606,32 @@ impl PendingAbFrame {
     }
 }
 
+/// Compute the internal offscreen scene dimensions for `(scene, tier)`.
+///
+/// On `T0` and `T1`, non-pixel-art continuous 3D scenes render internally at
+/// `0.5x` (`(width / 2).max(2) x (height / 2).max(2)`) so `finish_post`
+/// upscales 2x via `SceneCnn` (and activates T0 AB-frame time-slicing).
+/// Pixel-art scenes (`Paperclip`, `Meadow`) keep their own internal grids.
+pub(crate) fn internal_scene_dimensions(
+    scene: ActiveScene,
+    tier: DeviceTier,
+    width: u32,
+    height: u32,
+    halfres_enabled: bool,
+) -> (u32, u32) {
+    if halfres_enabled
+        && matches!(tier, DeviceTier::T0 | DeviceTier::T1)
+        && !matches!(
+            scene,
+            ActiveScene::Paperclip | ActiveScene::Meadow | ActiveScene::Validation
+        )
+    {
+        ((width / 2).max(2), (height / 2).max(2))
+    } else {
+        (width, height)
+    }
+}
+
 /// Returns whether a render tick should defer upscale/post/present to Phase B
 /// of T0 AB-frame offscreen time-slicing.
 ///
@@ -1646,6 +1684,7 @@ pub struct GlVisualizerRenderer {
     active_scene: ActiveScene,
     tier_override: Option<DeviceTier>,
     ab_slicing_enabled: bool,
+    internal_halfres_enabled: bool,
     pending_ab_frame: Option<PendingAbFrame>,
     pending_ping_pong_clear: bool,
     start_instant: Instant,
@@ -1671,6 +1710,7 @@ impl GlVisualizerRenderer {
             active_scene: ActiveScene::Growth,
             tier_override: None,
             ab_slicing_enabled: true,
+            internal_halfres_enabled: true,
             pending_ab_frame: None,
             pending_ping_pong_clear: false,
             start_instant: now,
@@ -1696,6 +1736,19 @@ impl GlVisualizerRenderer {
     /// Returns whether T0 AB-frame offscreen time-slicing is enabled.
     pub fn ab_slicing_enabled(&self) -> bool {
         self.ab_slicing_enabled
+    }
+
+    /// Enable or disable GL-side `0.5x` internal rendering for continuous 3D
+    /// scenes on T0 and T1. Disabling renders scenes directly at target
+    /// dimensions (used by offline dataset capture).
+    pub fn set_internal_halfres_enabled(&mut self, enabled: bool) {
+        self.internal_halfres_enabled = enabled;
+        self.pending_ab_frame = None;
+    }
+
+    /// Returns whether GL-side `0.5x` internal rendering is enabled on T0/T1.
+    pub fn internal_halfres_enabled(&self) -> bool {
+        self.internal_halfres_enabled
     }
 
     /// Returns `true` when Phase A has rendered a low-res scene into the
@@ -2249,25 +2302,32 @@ impl GlVisualizerRenderer {
                 self.render_validation(gl, width, height, destination)
             },
             scene => {
+                let (scene_w, scene_h) = internal_scene_dimensions(
+                    scene,
+                    effective_tier,
+                    width,
+                    height,
+                    self.internal_halfres_enabled,
+                );
                 // SAFETY: `gl` is current, `_guard` is active for this scope,
                 // and `ensure_gl_initialized` succeeded above.
-                let mut ctx = unsafe { ScenePassContext::new(self, gl) };
+                let mut ctx = unsafe { ScenePassContext::new(self, gl, width, height) };
                 match scene {
                     ActiveScene::Validation => unreachable!(),
                     ActiveScene::Growth => {
-                        scenes::growth::render(&mut ctx, width, height, destination)
+                        scenes::growth::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::Armillary => {
-                        scenes::armillary::render(&mut ctx, width, height, destination)
+                        scenes::armillary::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::Bellamy => {
-                        scenes::bellamy::render(&mut ctx, width, height, destination)
+                        scenes::bellamy::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::CrtWall => {
-                        scenes::crt_wall::render(&mut ctx, width, height, destination)
+                        scenes::crt_wall::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::EmojiTunnel => {
-                        scenes::emoji_tunnel::render(&mut ctx, width, height, destination)
+                        scenes::emoji_tunnel::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::Meadow => {
                         let mut meadow =
@@ -2278,20 +2338,20 @@ impl GlVisualizerRenderer {
                                     scenes::meadow::MeadowScene::new(&ctx, seed)?
                                 }
                             };
-                        let res = meadow.render(&mut ctx, width, height, destination);
+                        let res = meadow.render(&mut ctx, scene_w, scene_h, destination);
                         if let Some(gl_res) = ctx.renderer.gl_res.as_mut() {
                             gl_res.meadow = Some(meadow);
                         }
                         res
                     }
                     ActiveScene::NeonStreet => {
-                        scenes::neon_street::render(&mut ctx, width, height, destination)
+                        scenes::neon_street::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::Paperclip => {
-                        scenes::paperclip::render(&mut ctx, width, height, destination)
+                        scenes::paperclip::render(&mut ctx, scene_w, scene_h, destination)
                     }
                     ActiveScene::ToriiSea => {
-                        scenes::torii_sea::render(&mut ctx, width, height, destination)
+                        scenes::torii_sea::render(&mut ctx, scene_w, scene_h, destination)
                     }
                 }
             }
@@ -2913,7 +2973,7 @@ impl GlVisualizerRenderer {
             };
             let supports_invalidate = self.gl_res.as_ref().expect("gl_res").supports_invalidate;
             let upscale_policy = if !nearest_blit && (out_w < width || out_h < height) {
-                let policy = default_policy_for_scene(self.active_scene.slug(), profile.tier);
+                let policy = halfres_policy_for_scene(self.active_scene.slug(), profile.tier);
                 (policy.algorithm != UpscaleAlgorithm::Bilinear).then_some(policy)
             } else {
                 None
@@ -2934,9 +2994,11 @@ impl GlVisualizerRenderer {
                         }
                         let upscaled = if let Some(policy) = upscale_policy {
                             let res = unsafe {
-                                self.upscaler.draw(
+                                self.upscaler.draw_for_scene(
                                     gl,
                                     policy.algorithm,
+                                    self.active_scene.slug(),
+                                    profile.tier,
                                     out_tex,
                                     (out_w, out_h),
                                     (width, height),
@@ -2989,9 +3051,11 @@ impl GlVisualizerRenderer {
                 RenderDestination::BoundSurface { flip_y } => {
                     let upscaled = if let Some(policy) = upscale_policy {
                         let res = unsafe {
-                            self.upscaler.draw(
+                            self.upscaler.draw_for_scene(
                                 gl,
                                 policy.algorithm,
+                                self.active_scene.slug(),
+                                profile.tier,
                                 out_tex,
                                 (out_w, out_h),
                                 (width, height),
@@ -3048,9 +3112,11 @@ impl GlVisualizerRenderer {
                 RenderDestination::ExternalFbo { fbo, flip_y } => {
                     let upscaled = if let Some(policy) = upscale_policy {
                         let res = unsafe {
-                            self.upscaler.draw(
+                            self.upscaler.draw_for_scene(
                                 gl,
                                 policy.algorithm,
+                                self.active_scene.slug(),
+                                profile.tier,
                                 out_tex,
                                 (out_w, out_h),
                                 (width, height),
@@ -3990,7 +4056,7 @@ mod tests {
         let t0 = TierRenderProfile::from_tier(DeviceTier::T0);
         assert_eq!(t0.tier_number, 0.0);
         assert_eq!(t0.max_raymarch_steps, 16.0);
-        assert_eq!(t0.render_scale, 0.35);
+        assert_eq!(t0.render_scale, 0.50);
         assert_eq!(t0.frame_quality, 0.15);
         assert!(!t0.enable_hdr);
         assert_eq!(t0.bloom_levels, 0);
@@ -4001,7 +4067,7 @@ mod tests {
         let t1 = TierRenderProfile::from_tier(DeviceTier::T1);
         assert_eq!(t1.tier_number, 1.0);
         assert_eq!(t1.max_raymarch_steps, 28.0);
-        assert_eq!(t1.render_scale, 0.55);
+        assert_eq!(t1.render_scale, 0.50);
         assert_eq!(t1.frame_quality, 0.45);
         assert!(!t1.enable_hdr);
         assert_eq!(t1.bloom_levels, 0);
@@ -4030,6 +4096,55 @@ mod tests {
         assert_eq!(t3.rcas_strength, 0.0);
         assert!(t3.enable_dof);
         assert!(t3.enable_trail_passes);
+    }
+
+    #[test]
+    fn internal_scene_dimensions_halves_t0_t1_continuous_scenes() {
+        for scene in [
+            ActiveScene::Armillary,
+            ActiveScene::Bellamy,
+            ActiveScene::CrtWall,
+            ActiveScene::EmojiTunnel,
+            ActiveScene::Growth,
+            ActiveScene::NeonStreet,
+            ActiveScene::ToriiSea,
+        ] {
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T0, 1024, 768, true),
+                (512, 384)
+            );
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T1, 1024, 768, true),
+                (512, 384)
+            );
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T2, 1024, 768, true),
+                (1024, 768)
+            );
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T3, 1024, 768, true),
+                (1024, 768)
+            );
+            assert_eq!(
+                internal_scene_dimensions(scene, DeviceTier::T0, 512, 384, false),
+                (512, 384)
+            );
+        }
+
+        for pixel_art in [
+            ActiveScene::Paperclip,
+            ActiveScene::Meadow,
+            ActiveScene::Validation,
+        ] {
+            assert_eq!(
+                internal_scene_dimensions(pixel_art, DeviceTier::T0, 1024, 768, true),
+                (1024, 768)
+            );
+            assert_eq!(
+                internal_scene_dimensions(pixel_art, DeviceTier::T1, 1024, 768, true),
+                (1024, 768)
+            );
+        }
     }
 
     #[test]

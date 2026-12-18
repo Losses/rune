@@ -17,9 +17,9 @@ The renderer has four tiers. A device gets its tier from `gpu-catalog`, a databa
 
 | | T0 | T1 | T2 | T3 |
 |---|---|---|---|---|
-| Render scale | 0.35 | 0.55 | 0.85 | 1.0 |
-| Size cap | 640 x 480 | 960 x 540 | 1600 x 900 | 1920 x 1080 |
-| Frame rate | 20 | 30 | 60 | 60 |
+| Render scale (internal GL) | 0.50 | 0.50 | 0.85 | 1.0 |
+| Target texture cap | 1920 x 1080 | 1920 x 1080 | 1600 x 900 | 1920 x 1080 |
+| Frame rate | 30 (AB-frame) | 30 | 60 | 60 |
 | Bloom levels | 0 | 0 | 2 | 3 |
 | HDR pipeline | off | off | on | on |
 | Max raymarch steps | 16 | 28 | 48 | 64 |
@@ -460,5 +460,15 @@ On `DeviceTier::T0` (`30 fps` logical cadence on a 60 Hz display), whenever a sc
 - **Phase A (odd VSync)**: Runs the scene pass into the offscreen scene FBO, caches `PendingAbFrame` metadata (`scene`, `tier`, `width`, `height`, `destination_kind`, `flip_y`, `out_fbo`, `out_tex`, `out_w`, `out_h`, `snapshot`, `profile`, `normalized_post`, `bloom_scale`, `bypass_tone_map`, `nearest_blit`), calls `gl.flush()`, skips `invalidate_fbo(out_fbo)`, and returns `RenderFrameOutcome::DeferredPhaseA` (`RUNE_GL_RENDER_DEFERRED = 0` over C FFI). Host runners skip swap/present (`markTextureFrameAvailable` / `eglSwapBuffers` / fence promotion; pull-based Linux `FlTextureGL` / `flutter-pi` holds the previous presented texture).
 - **Phase B (even VSync)**: Skips scene rendering, restores `normalized_post`, executes `finish_post_now` (upscale + screen-space stylization/composite + Y-flip + `invalidate_fbo(out_fbo)`) into the current tick's target destination, clears `pending_ab_frame`, and returns `RenderFrameOutcome::Presented` (`RUNE_GL_RENDER_PRESENTED = 1`). Host runners present/swap as usual.
 - **Safety & invalidation**: `pending_ab_frame` is invalidated cleanly (and its offscreen FBO discarded) if `(width, height)`, `tier`, `active_scene`, `destination_kind`, `flip_y`, shader hot-reload, or ping-pong clear state changes before Phase B runs, or on `set_scene`, `set_tier_override`, `set_ab_slicing_enabled(false)`, `step_warmup`, `render_snapshot_to_fbo`, or `destroy`. T1/T2/T3 and any 1:1 non-downscaled pass (`out_w == width && out_h == height`) bypass AB-slicing completely and execute the single-tick path unchanged.
-- **Dart ticker pacing**: `TierProfile.supportsAbTimeSlicing` (`tier == t0 && targetFps == 30`) lets `VisualizerSurface` run `RuneGlTextureView` at 60 Hz VSync ticks when AB-slicing is active (currently `paperclip` on T0, yielding 30 presented fps), while non-downscaled T0 scenes keep `TierFramePace.shared` 30 Hz pacing.
-- **Secondary per-scene scale audit**: All 8 non-pixel-art GPU scenes (`armillary`, `bellamy`, `crt_wall`, `emoji_tunnel`, `growth`, `neon_street`, `torii_sea`, plus `meadow`'s `1.0x` post pass) render at `1.0x` native tier resolution across T0-T3 with zero redundant `0.75x`/`0.50x` double-downscales on top of `TierProfile.resolveRenderSize()`. Intentional non-1:1 internal buffers are preserved: `paperclip` (`0.25x` with `nearest_blit = true` and `spec.pixelArt` skipping tier downscale), `meadow` (pixel-art grid with `nearest_blit = true`), and `crt_wall`'s `0.30x` oscilloscope sub-texture drawn inside the CRT screens.
+- **Dart ticker pacing & T0/T1 GL-side `0.5x` rendering**: `TierProfile.usesGlInternalHalfRes` (`t0` and `t1`) supplies a display-sized Flutter target texture (capped at `1920x1080`, even dimensions) instead of shrinking the Flutter texture to `0.35x`/`0.55x`. `GlVisualizerRenderer` renders all 7 continuous 3D scenes internally at `0.5x` (`(width / 2).max(2) x (height / 2).max(2)`) and upscales 2x in `finish_post` via `SceneCnn`. `TierProfile.supportsAbTimeSlicing` (`tier == t0 && targetFps == 30`) runs `RuneGlTextureView` at 60 Hz VSync across **all T0 native GL scenes**, so odd ticks execute Phase A (`0.5x` scene render + `glFlush`, no present) and even ticks execute Phase B (`SceneCnn` 2x upscale/post + present) for smooth **30 fps AB-frame** coverage.
+- **Secondary per-scene scale audit**: Continuous 3D scenes keep a single clean `0.5x` internal GL scale on T0/T1 (and `1.0x` on T2/T3) with zero redundant per-scene double-downscales. Intentional non-1:1 internal buffers are preserved: `paperclip` (`0.25x` with `nearest_blit = true` and `spec.pixelArt` skipping tier downscale), `meadow` (pixel-art grid with `nearest_blit = true`), and `crt_wall`'s `0.30x` oscilloscope sub-texture drawn inside the CRT screens.
+
+### Per-scene 2-layer luma-residual CNN (`SceneCnn`)
+
+`UpscaleAlgorithm::SceneCnn` (`visualizer-gl/src/upscale.rs`, `visualizer-gl/src/upscale_cnn_weights.rs`) integrates trained per-scene, per-tier 2-layer luma-residual CNN weights (`404` FP16 parameters per blob, `824 bytes` in `RCNN` v1 format) into a single shared 3-pass GLSL pipeline:
+
+- **Shaders**: `lib/shaders/visualizer/upscale/scene_cnn_conv0.frag` (`3 -> 4` 3x3 conv at `inW x inH` into pooled `RGBA16F`), `scene_cnn_conv1.frag` (`8` CReLU channels `-> 4` 3x3 conv at `inW x inH` into pooled `RGBA16F`), and `scene_cnn_d2s.frag` (2x Depth-to-Space luma residual added to `GL_LINEAR` upsampled input RGB at `outW x outH`, honoring `uFlipYHeight` and discarding transient intermediates via `glInvalidateFramebuffer`).
+- **Embedded weights**: 19 winning FP16 blobs (`15,656 bytes` total in `visualizer-gl/assets/upscale_cnn/`): all 7 continuous scenes for `t0` and `t1`, plus 5 winning `high` blobs (`armillary`, `bellamy`, `emoji-tunnel`, `growth`, `torii-sea`). Non-winning `crt-wall_high` and `neon-street_high` are pruned.
+- **Per-scene policy**:
+  - **T0 / T1**: All 7 continuous 3D scenes (`armillary`, `bellamy`, `crt-wall`, `emoji-tunnel`, `growth`, `neon-street`, `torii-sea`) use `SceneCnn` with their tier-specific `t0` / `t1` weights (falling back to `Sgsr1` / `Cas` / `Bilinear` automatically if `out != 2*in` or weights are absent). `paperclip` and `meadow` use `Bilinear` (`nearest_blit` preserved).
+  - **T2 / T3**: `Bilinear` by default at full native resolution; when half-res is active (`halfres_policy_for_scene`), the 5 winning scenes use `SceneCnn` (`high` weights) while `crt-wall` and `neon-street` use `Cas` (`0.25`).

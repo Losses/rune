@@ -7,12 +7,14 @@
 //! - Qualcomm Snapdragon Game Super Resolution v1 (`Sgsr1`, `Sgsr1Edge`)
 //! - AMD FidelityFX Super Resolution 1.0 (`Fsr1Easu`, `Fsr1Full`)
 //! - Anime4K v4.0 3DGraphics x2 CNN (`Anime4kX2`)
+//! - Per-scene 2-layer luma-residual CNN (`SceneCnn`)
 
 use glow::{HasContext, NativeProgram, NativeUniformLocation, NativeVertexArray, PixelUnpackData};
 use visualizer::DeviceTier;
 
 use crate::fbo::{FboPool, TextureFormat, TextureSampling, invalidate_color_attachments};
 use crate::glsl::{GlslDialect, compile_program_pair, fullscreen_vertex_shader};
+use crate::upscale_cnn_weights::{SceneCnnWeights, load_scene_cnn_weights};
 
 const BILINEAR_FRAG_SRC: &str = r#"#version 300 es
 precision mediump float;
@@ -55,6 +57,12 @@ const ANIME4K_CONV2_FRAG_SRC: &str =
     include_str!("../../lib/shaders/visualizer/upscale/anime4k_conv2.frag");
 const ANIME4K_D2S_FRAG_SRC: &str =
     include_str!("../../lib/shaders/visualizer/upscale/anime4k_d2s.frag");
+const SCENE_CNN_CONV0_FRAG_SRC: &str =
+    include_str!("../../lib/shaders/visualizer/upscale/scene_cnn_conv0.frag");
+const SCENE_CNN_CONV1_FRAG_SRC: &str =
+    include_str!("../../lib/shaders/visualizer/upscale/scene_cnn_conv1.frag");
+const SCENE_CNN_D2S_FRAG_SRC: &str =
+    include_str!("../../lib/shaders/visualizer/upscale/scene_cnn_d2s.frag");
 
 const ANIME4K_CORE_INCLUDE_MARKER: &str = "// @include anime4k_core.glsl";
 
@@ -88,6 +96,8 @@ pub enum UpscaleAlgorithm {
     Fsr1Full,
     /// Anime4K v4.0 3DGraphics CNN x2 (4-pass, requires exact 2x scale).
     Anime4kX2,
+    /// Per-scene 2-layer luma-residual CNN x2 (3-pass, requires exact 2x scale).
+    SceneCnn,
 }
 
 impl UpscaleAlgorithm {
@@ -101,6 +111,7 @@ impl UpscaleAlgorithm {
         Self::Fsr1Easu,
         Self::Fsr1Full,
         Self::Anime4kX2,
+        Self::SceneCnn,
     ];
 
     /// Short canonical identifier for logs, tables, and config files.
@@ -114,12 +125,13 @@ impl UpscaleAlgorithm {
             Self::Fsr1Easu => "fsr1_easu",
             Self::Fsr1Full => "fsr1_full",
             Self::Anime4kX2 => "anime4k_x2",
+            Self::SceneCnn => "scene_cnn",
         }
     }
 
     /// Returns `true` if the algorithm requires `out_size == (2 * in_w, 2 * in_h)`.
     pub const fn requires_fixed_2x(self) -> bool {
-        matches!(self, Self::Anime4kX2)
+        matches!(self, Self::Anime4kX2 | Self::SceneCnn)
     }
 
     /// Number of fullscreen render passes executed per frame.
@@ -132,6 +144,7 @@ impl UpscaleAlgorithm {
             | Self::Sgsr1Edge
             | Self::Fsr1Easu => 1,
             Self::Fsr1Full => 2,
+            Self::SceneCnn => 3,
             Self::Anime4kX2 => 4,
         }
     }
@@ -146,42 +159,89 @@ pub struct UpscalePolicy {
     pub sharpness: f32,
 }
 
-/// Resolve the default [`UpscalePolicy`] for a scene slug and device tier.
-///
-/// - T2 / T3 always return `Bilinear` (the existing HDR/composite pipeline
-///   handles T2 RCAS and T3 native resolution).
-/// - On T0 / T1:
-///   - `"paperclip"` and `"meadow"` return `Bilinear` so `nearest_blit`
-///     preserves their pixel-art grid undistorted.
-///   - `"armillary"`, `"emoji-tunnel"`, `"growth"`, and `"torii-sea"` use
-///     `Sgsr1` (crisp 1-pass with early-out on Mali-G52 and ANGLE, sharpness `2.0`).
-///   - `"bellamy"`, `"crt-wall"`, and `"neon-street"` use `Cas` (gentle
-///     sharpening preserving ink, grain, CRT shadow mask, and halftone dots;
-///     sharpness `0.35` on T0, `0.25` on T1).
-pub fn default_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePolicy {
-    match tier {
-        DeviceTier::T2 | DeviceTier::T3 => UpscalePolicy {
+/// Fallback analytical policy when `SceneCnn` cannot run (non-2x scale or no
+/// trained weight blob for `(scene_name, tier)`).
+pub fn fallback_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePolicy {
+    match scene_name {
+        "paperclip" | "meadow" => UpscalePolicy {
             algorithm: UpscaleAlgorithm::Bilinear,
             sharpness: 0.0,
         },
+        "armillary" | "emoji-tunnel" | "growth" | "torii-sea" => UpscalePolicy {
+            algorithm: UpscaleAlgorithm::Sgsr1,
+            sharpness: 2.0,
+        },
+        "bellamy" | "crt-wall" | "neon-street" => UpscalePolicy {
+            algorithm: UpscaleAlgorithm::Cas,
+            sharpness: if tier == DeviceTier::T0 { 0.35 } else { 0.25 },
+        },
+        _ => UpscalePolicy {
+            algorithm: UpscaleAlgorithm::Bilinear,
+            sharpness: 0.0,
+        },
+    }
+}
+
+/// Resolve the spatial upscale policy when a scene renders at half-resolution
+/// (`0.5x`) and upscales 2x to the output target.
+///
+/// - On `T0` / `T1`: all 7 continuous 3D scenes use `SceneCnn` with their
+///   tier-specific (`t0` / `t1`) FP16 weights; `paperclip` and `meadow` use
+///   `Bilinear` (`nearest_blit` preserved).
+/// - On `T2` / `T3` half-res: the 5 winning continuous scenes (`armillary`,
+///   `bellamy`, `emoji-tunnel`, `growth`, `torii-sea`) use `SceneCnn` (`high`
+///   weights); `crt-wall` and `neon-street` use `Cas` (`0.25`).
+pub fn halfres_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePolicy {
+    match tier {
         DeviceTier::T0 | DeviceTier::T1 => match scene_name {
             "paperclip" | "meadow" => UpscalePolicy {
                 algorithm: UpscaleAlgorithm::Bilinear,
                 sharpness: 0.0,
             },
-            "armillary" | "emoji-tunnel" | "growth" | "torii-sea" => UpscalePolicy {
-                algorithm: UpscaleAlgorithm::Sgsr1,
-                sharpness: 2.0,
-            },
-            "bellamy" | "crt-wall" | "neon-street" => UpscalePolicy {
-                algorithm: UpscaleAlgorithm::Cas,
-                sharpness: if tier == DeviceTier::T0 { 0.35 } else { 0.25 },
+            "armillary" | "bellamy" | "crt-wall" | "emoji-tunnel" | "growth" | "neon-street"
+            | "torii-sea" => UpscalePolicy {
+                algorithm: UpscaleAlgorithm::SceneCnn,
+                sharpness: 0.0,
             },
             _ => UpscalePolicy {
                 algorithm: UpscaleAlgorithm::Bilinear,
                 sharpness: 0.0,
             },
         },
+        DeviceTier::T2 | DeviceTier::T3 => match scene_name {
+            "armillary" | "bellamy" | "emoji-tunnel" | "growth" | "torii-sea" => UpscalePolicy {
+                algorithm: UpscaleAlgorithm::SceneCnn,
+                sharpness: 0.0,
+            },
+            "crt-wall" | "neon-street" => UpscalePolicy {
+                algorithm: UpscaleAlgorithm::Cas,
+                sharpness: 0.25,
+            },
+            _ => UpscalePolicy {
+                algorithm: UpscaleAlgorithm::Bilinear,
+                sharpness: 0.0,
+            },
+        },
+    }
+}
+
+/// Resolve the default [`UpscalePolicy`] for a scene slug and device tier.
+///
+/// - T2 / T3 return `Bilinear` by default (full native resolution); use
+///   [`halfres_policy_for_scene`] when half-res scaling is active on T2 / T3.
+/// - On T0 / T1:
+///   - `"paperclip"` and `"meadow"` return `Bilinear` so `nearest_blit`
+///     preserves their pixel-art grid undistorted.
+///   - All 7 continuous 3D scenes (`"armillary"`, `"bellamy"`, `"crt-wall"`,
+///     `"emoji-tunnel"`, `"growth"`, `"neon-street"`, `"torii-sea"`) use
+///     `SceneCnn` with their dedicated per-scene, per-tier FP16 weights.
+pub fn default_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePolicy {
+    match tier {
+        DeviceTier::T2 | DeviceTier::T3 => UpscalePolicy {
+            algorithm: UpscaleAlgorithm::Bilinear,
+            sharpness: 0.0,
+        },
+        DeviceTier::T0 | DeviceTier::T1 => halfres_policy_for_scene(scene_name, tier),
     }
 }
 
@@ -240,6 +300,10 @@ struct CachedProgram {
     u_con3: Option<NativeUniformLocation>,
     u_rcas_con: Option<NativeUniformLocation>,
     u_conv_tex: Option<NativeUniformLocation>,
+    u_w0: Option<NativeUniformLocation>,
+    u_b0: Option<NativeUniformLocation>,
+    u_w1: Option<NativeUniformLocation>,
+    u_b1: Option<NativeUniformLocation>,
 }
 
 impl CachedProgram {
@@ -279,6 +343,10 @@ impl CachedProgram {
                 u_con3: gl.get_uniform_location(program, "uCon3"),
                 u_rcas_con: gl.get_uniform_location(program, "uRcasCon"),
                 u_conv_tex: conv_sampler_name.and_then(|s| gl.get_uniform_location(program, s)),
+                u_w0: gl.get_uniform_location(program, "uW0"),
+                u_b0: gl.get_uniform_location(program, "uB0"),
+                u_w1: gl.get_uniform_location(program, "uW1"),
+                u_b1: gl.get_uniform_location(program, "uB1"),
                 program,
             }
         };
@@ -324,6 +392,11 @@ pub struct UpscalerPipeline {
     anime4k_conv1: Option<CachedProgram>,
     anime4k_conv2: Option<CachedProgram>,
     anime4k_d2s: Option<CachedProgram>,
+    scene_cnn_conv0: Option<CachedProgram>,
+    scene_cnn_conv1: Option<CachedProgram>,
+    scene_cnn_d2s: Option<CachedProgram>,
+    cached_cnn_key: Option<(String, DeviceTier)>,
+    cached_cnn_weights: Option<SceneCnnWeights>,
 }
 
 /// Preprocessor directive injected after `#version` to compile exact-2x
@@ -975,9 +1048,244 @@ impl UpscalerPipeline {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                 }
             }
+            UpscaleAlgorithm::SceneCnn => {
+                unsafe {
+                    gl.bind_vertex_array(None);
+                }
+                return Err(
+                    "UpscaleAlgorithm::SceneCnn requires per-scene weights; call draw_for_scene or draw_scene_cnn_with_weights"
+                        .to_string(),
+                );
+            }
         }
 
         unsafe {
+            gl.bind_vertex_array(None);
+        }
+        Ok(())
+    }
+
+    /// Upscale `src_tex` for a specific `(scene_slug, tier)`.
+    ///
+    /// When `algo == UpscaleAlgorithm::SceneCnn`, uses the embedded FP16
+    /// weights for `(scene_slug, tier)` if `out_size == (2 * in_w, 2 * in_h)`
+    /// and a weight blob exists; otherwise automatically falls back to
+    /// [`fallback_policy_for_scene`] (`Sgsr1`, `Cas`, or `Bilinear`).
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES 3.0+ context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_for_scene(
+        &mut self,
+        gl: &glow::Context,
+        algo: UpscaleAlgorithm,
+        scene_slug: &str,
+        tier: DeviceTier,
+        src_tex: glow::Texture,
+        in_size: (u32, u32),
+        out_size: (u32, u32),
+        target_fbo: Option<glow::Framebuffer>,
+        flip_y: bool,
+        sharpness: f32,
+    ) -> Result<(), String> {
+        if algo != UpscaleAlgorithm::SceneCnn {
+            return unsafe {
+                self.draw(
+                    gl, algo, src_tex, in_size, out_size, target_fbo, flip_y, sharpness,
+                )
+            };
+        }
+
+        if is_exact_2x(in_size, out_size) {
+            let needs_reload = match &self.cached_cnn_key {
+                Some((cached_slug, cached_tier)) => {
+                    cached_slug != scene_slug || *cached_tier != tier
+                }
+                None => true,
+            };
+            if needs_reload {
+                self.cached_cnn_weights = load_scene_cnn_weights(scene_slug, tier);
+                self.cached_cnn_key = Some((scene_slug.to_string(), tier));
+            }
+            if let Some(weights) = self.cached_cnn_weights.clone() {
+                return unsafe {
+                    self.draw_scene_cnn_with_weights(
+                        gl, &weights, src_tex, in_size, out_size, target_fbo, flip_y,
+                    )
+                };
+            }
+        }
+
+        let fallback = fallback_policy_for_scene(scene_slug, tier);
+        unsafe {
+            self.draw(
+                gl,
+                fallback.algorithm,
+                src_tex,
+                in_size,
+                out_size,
+                target_fbo,
+                flip_y,
+                fallback.sharpness,
+            )
+        }
+    }
+
+    /// Execute the 3-pass `SceneCnn` 2x upscaler directly with decoded
+    /// [`SceneCnnWeights`].
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES 3.0+ context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_scene_cnn_with_weights(
+        &mut self,
+        gl: &glow::Context,
+        weights: &SceneCnnWeights,
+        src_tex: glow::Texture,
+        in_size: (u32, u32),
+        out_size: (u32, u32),
+        target_fbo: Option<glow::Framebuffer>,
+        flip_y: bool,
+    ) -> Result<(), String> {
+        if !is_exact_2x(in_size, out_size) {
+            return Err(format!(
+                "Algorithm 'scene_cnn' requires exact 2x scale (got {in_size:?} -> {out_size:?})"
+            ));
+        }
+
+        let dialect = Self::dialect_for_context(gl);
+        let vao = unsafe { self.ensure_vao(gl) }?;
+        let flip_h = if flip_y { out_size.1 as f32 } else { 0.0 };
+        let inv_in = [1.0 / (in_size.0 as f32), 1.0 / (in_size.1 as f32)];
+        let inv_out = [1.0 / (out_size.0 as f32), 1.0 / (out_size.1 as f32)];
+
+        if self.scene_cnn_conv0.is_none() {
+            self.scene_cnn_conv0 = Some(unsafe {
+                CachedProgram::compile(
+                    gl,
+                    dialect,
+                    false,
+                    "upscale_scene_cnn_conv0",
+                    SCENE_CNN_CONV0_FRAG_SRC,
+                    "uInput",
+                    None,
+                )?
+            });
+        }
+        if self.scene_cnn_conv1.is_none() {
+            self.scene_cnn_conv1 = Some(unsafe {
+                CachedProgram::compile(
+                    gl,
+                    dialect,
+                    false,
+                    "upscale_scene_cnn_conv1",
+                    SCENE_CNN_CONV1_FRAG_SRC,
+                    "uConv0",
+                    None,
+                )?
+            });
+        }
+        if self.scene_cnn_d2s.is_none() {
+            self.scene_cnn_d2s = Some(unsafe {
+                CachedProgram::compile(
+                    gl,
+                    dialect,
+                    false,
+                    "upscale_scene_cnn_d2s",
+                    SCENE_CNN_D2S_FRAG_SRC,
+                    "uInput",
+                    Some("uConv1"),
+                )?
+            });
+        }
+
+        // Reuse the pooled RGBA16F input-resolution intermediate targets.
+        let (c0_fbo, c0_tex) = unsafe {
+            self.fbo_pool
+                .ensure_target_with_format(
+                    gl,
+                    FBO_A4K_CONV0,
+                    in_size.0,
+                    in_size.1,
+                    TextureFormat::Rgba16f,
+                    TextureSampling::nearest_clamp(),
+                )
+                .map_err(|e| e.to_string())?
+        };
+        let (c1_fbo, c1_tex) = unsafe {
+            self.fbo_pool
+                .ensure_target_with_format(
+                    gl,
+                    FBO_A4K_CONV1,
+                    in_size.0,
+                    in_size.1,
+                    TextureFormat::Rgba16f,
+                    TextureSampling::nearest_clamp(),
+                )
+                .map_err(|e| e.to_string())?
+        };
+
+        let conv0_prog = self.scene_cnn_conv0.as_ref().unwrap();
+        let conv1_prog = self.scene_cnn_conv1.as_ref().unwrap();
+        let d2s_prog = self.scene_cnn_d2s.as_ref().unwrap();
+
+        unsafe {
+            gl.bind_vertex_array(Some(vao));
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::CULL_FACE);
+
+            // Pass 0: RGB input -> conv0 (4 signed channels, RGBA16F at in_size)
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c0_fbo));
+            invalidate_color_attachments(gl, 1);
+            gl.viewport(0, 0, in_size.0 as i32, in_size.1 as i32);
+            gl.use_program(Some(conv0_prog.program));
+            bind_tex_unit(gl, 0, src_tex, conv0_prog.u_src_tex.as_ref());
+            gl.uniform_2_f32(conv0_prog.u_inv_size.as_ref(), inv_in[0], inv_in[1]);
+            gl.uniform_4_f32_slice(conv0_prog.u_w0.as_ref(), &weights.conv0_weights);
+            gl.uniform_4_f32(
+                conv0_prog.u_b0.as_ref(),
+                weights.conv0_bias[0],
+                weights.conv0_bias[1],
+                weights.conv0_bias[2],
+                weights.conv0_bias[3],
+            );
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+            // Pass 1: CReLU(conv0) -> conv1 (4 luma residuals, RGBA16F at in_size)
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c1_fbo));
+            invalidate_color_attachments(gl, 1);
+            gl.use_program(Some(conv1_prog.program));
+            bind_tex_unit(gl, 0, c0_tex, conv1_prog.u_src_tex.as_ref());
+            gl.uniform_2_f32(conv1_prog.u_inv_size.as_ref(), inv_in[0], inv_in[1]);
+            gl.uniform_4_f32_slice(conv1_prog.u_w1.as_ref(), &weights.conv1_weights);
+            gl.uniform_4_f32(
+                conv1_prog.u_b1.as_ref(),
+                weights.conv1_bias[0],
+                weights.conv1_bias[1],
+                weights.conv1_bias[2],
+                weights.conv1_bias[3],
+            );
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+            // Discard conv0 now that conv1 has consumed it.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c0_fbo));
+            invalidate_color_attachments(gl, 1);
+
+            // Pass 2: Depth-to-Space 2x + GL_LINEAR base blend -> target_fbo (out_size)
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+            gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
+            gl.use_program(Some(d2s_prog.program));
+            bind_tex_unit(gl, 0, src_tex, d2s_prog.u_src_tex.as_ref());
+            bind_tex_unit(gl, 1, c1_tex, d2s_prog.u_conv_tex.as_ref());
+            gl.uniform_2_f32(d2s_prog.u_inv_out_size.as_ref(), inv_out[0], inv_out[1]);
+            gl.uniform_1_f32(d2s_prog.u_flip_y_height.as_ref(), flip_h);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+            // Discard conv1 now that d2s has consumed it.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c1_fbo));
+            invalidate_color_attachments(gl, 1);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
             gl.bind_vertex_array(None);
         }
         Ok(())
@@ -1001,11 +1309,16 @@ impl UpscalerPipeline {
             &mut self.anime4k_conv1,
             &mut self.anime4k_conv2,
             &mut self.anime4k_d2s,
+            &mut self.scene_cnn_conv0,
+            &mut self.scene_cnn_conv1,
+            &mut self.scene_cnn_d2s,
         ] {
             if let Some(prog) = slot.take() {
                 unsafe { prog.destroy(gl) };
             }
         }
+        self.cached_cnn_key = None;
+        self.cached_cnn_weights = None;
         if let Some(vao) = self.vao.take() {
             unsafe { gl.delete_vertex_array(vao) };
         }
@@ -1035,11 +1348,13 @@ mod tests {
 
     #[test]
     fn algorithm_metadata_is_consistent() {
-        assert_eq!(UpscaleAlgorithm::ALL.len(), 8);
+        assert_eq!(UpscaleAlgorithm::ALL.len(), 9);
         assert!(UpscaleAlgorithm::Anime4kX2.requires_fixed_2x());
+        assert!(UpscaleAlgorithm::SceneCnn.requires_fixed_2x());
         assert!(!UpscaleAlgorithm::Fsr1Full.requires_fixed_2x());
         assert_eq!(UpscaleAlgorithm::Bilinear.pass_count(), 1);
         assert_eq!(UpscaleAlgorithm::Fsr1Full.pass_count(), 2);
+        assert_eq!(UpscaleAlgorithm::SceneCnn.pass_count(), 3);
         assert_eq!(UpscaleAlgorithm::Anime4kX2.pass_count(), 4);
     }
 
@@ -1079,6 +1394,9 @@ mod tests {
             ("anime4k_conv1", ANIME4K_CONV1_FRAG_SRC),
             ("anime4k_conv2", ANIME4K_CONV2_FRAG_SRC),
             ("anime4k_d2s", ANIME4K_D2S_FRAG_SRC),
+            ("scene_cnn_conv0", SCENE_CNN_CONV0_FRAG_SRC),
+            ("scene_cnn_conv1", SCENE_CNN_CONV1_FRAG_SRC),
+            ("scene_cnn_d2s", SCENE_CNN_D2S_FRAG_SRC),
         ];
 
         for (name, src) in sources {
@@ -1118,47 +1436,73 @@ mod tests {
     #[test]
     fn default_policy_covers_all_scenes_and_tiers() {
         let pixel_art = ["paperclip", "meadow"];
-        let sgsr_scenes = ["armillary", "emoji-tunnel", "growth", "torii-sea"];
-        let cas_scenes = ["bellamy", "crt-wall", "neon-street"];
+        let cnn_high_winners = [
+            "armillary",
+            "bellamy",
+            "emoji-tunnel",
+            "growth",
+            "torii-sea",
+        ];
+        let cnn_high_pruned = ["crt-wall", "neon-street"];
+        let continuous = [
+            "armillary",
+            "bellamy",
+            "crt-wall",
+            "emoji-tunnel",
+            "growth",
+            "neon-street",
+            "torii-sea",
+        ];
 
-        for scene in pixel_art
-            .iter()
-            .chain(sgsr_scenes.iter())
-            .chain(cas_scenes.iter())
-        {
+        for scene in pixel_art.iter().chain(continuous.iter()) {
             for tier in [DeviceTier::T2, DeviceTier::T3] {
                 let p = default_policy_for_scene(scene, tier);
                 assert_eq!(
                     p.algorithm,
                     UpscaleAlgorithm::Bilinear,
-                    "{scene} on {tier:?} should use Bilinear"
+                    "{scene} on {tier:?} should default to Bilinear at native resolution"
                 );
             }
         }
 
         for scene in pixel_art {
-            for tier in [DeviceTier::T0, DeviceTier::T1] {
+            for tier in [
+                DeviceTier::T0,
+                DeviceTier::T1,
+                DeviceTier::T2,
+                DeviceTier::T3,
+            ] {
                 let p = default_policy_for_scene(scene, tier);
                 assert_eq!(p.algorithm, UpscaleAlgorithm::Bilinear);
+                let hp = halfres_policy_for_scene(scene, tier);
+                assert_eq!(hp.algorithm, UpscaleAlgorithm::Bilinear);
             }
         }
 
-        for scene in sgsr_scenes {
+        for scene in continuous {
             for tier in [DeviceTier::T0, DeviceTier::T1] {
                 let p = default_policy_for_scene(scene, tier);
-                assert_eq!(p.algorithm, UpscaleAlgorithm::Sgsr1);
-                assert!((p.sharpness - 2.0).abs() < 1e-6);
+                assert_eq!(
+                    p.algorithm,
+                    UpscaleAlgorithm::SceneCnn,
+                    "{scene} on {tier:?} should use SceneCnn"
+                );
             }
         }
 
-        for scene in cas_scenes {
-            let t0 = default_policy_for_scene(scene, DeviceTier::T0);
-            assert_eq!(t0.algorithm, UpscaleAlgorithm::Cas);
-            assert!((t0.sharpness - 0.35).abs() < 1e-6);
+        for scene in cnn_high_winners {
+            for tier in [DeviceTier::T2, DeviceTier::T3] {
+                let hp = halfres_policy_for_scene(scene, tier);
+                assert_eq!(hp.algorithm, UpscaleAlgorithm::SceneCnn);
+            }
+        }
 
-            let t1 = default_policy_for_scene(scene, DeviceTier::T1);
-            assert_eq!(t1.algorithm, UpscaleAlgorithm::Cas);
-            assert!((t1.sharpness - 0.25).abs() < 1e-6);
+        for scene in cnn_high_pruned {
+            for tier in [DeviceTier::T2, DeviceTier::T3] {
+                let hp = halfres_policy_for_scene(scene, tier);
+                assert_eq!(hp.algorithm, UpscaleAlgorithm::Cas);
+                assert!((hp.sharpness - 0.25).abs() < 1e-6);
+            }
         }
     }
 
@@ -1215,6 +1559,9 @@ mod tests {
             ("anime4k_conv1", a4k_conv1.as_str()),
             ("anime4k_conv2", a4k_conv2.as_str()),
             ("anime4k_d2s", ANIME4K_D2S_FRAG_SRC),
+            ("scene_cnn_conv0", SCENE_CNN_CONV0_FRAG_SRC),
+            ("scene_cnn_conv1", SCENE_CNN_CONV1_FRAG_SRC),
+            ("scene_cnn_d2s", SCENE_CNN_D2S_FRAG_SRC),
         ];
 
         for (label, raw) in variants {

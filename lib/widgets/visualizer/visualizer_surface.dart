@@ -774,13 +774,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         _pixelRatio,
         profile,
       );
-      // T0 AB-frame offscreen time-slicing activates when the native GL
-      // renderer renders into a downscaled offscreen FBO (`out_w < width ||
-      // out_h < height`, e.g. Paperclip's 0.25x offscreen pass at full target
-      // size). In that mode, tick at 60 Hz VSync so odd ticks run Phase A
-      // (scene render + flush, no present) and even ticks run Phase B
-      // (upscale/post + present), yielding 30 presented fps.
-      final usesAbTimeSlicing = profile.supportsAbTimeSlicing && spec.pixelArt;
+      // T0 AB-frame offscreen time-slicing activates across all T0 native GL
+      // scenes: continuous 3D scenes render internally at 0.5x and upscale 2x
+      // via SceneCnn, while pixel-art scenes keep their internal downscaled
+      // grids. Tick at 60 Hz VSync so odd ticks run Phase A (low-res scene
+      // render + glFlush, no present) and even ticks run Phase B (SceneCnn 2x
+      // upscale/post + present), yielding smooth 30 presented fps.
+      final usesAbTimeSlicing = profile.supportsAbTimeSlicing;
       return ColoredBox(
         key: const ValueKey('visualizer_native_gl'),
         color: Colors.black,

@@ -15,6 +15,7 @@ pub mod renderer;
 pub mod scenes;
 pub mod state;
 pub mod upscale;
+pub mod upscale_cnn_weights;
 pub mod warmup;
 
 pub use renderer::TierRenderProfile;

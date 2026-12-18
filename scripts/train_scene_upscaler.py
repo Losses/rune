@@ -15,9 +15,12 @@ import argparse
 import json
 import math
 import os
+import shutil
+import struct
+import subprocess
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
 
@@ -509,6 +512,33 @@ def predict_model_pairs(
     return torch.cat(outs, dim=0)
 
 
+RCNN_MAGIC = b"RCNN"
+RCNN_VERSION = 1
+RCNN_FLAG_FP16 = 1
+RCNN_CONV0_COUNT = 112  # 4 * 3 * 3 * 3 + 4
+RCNN_CONV1_COUNT = 292  # 4 * 8 * 3 * 3 + 4
+RCNN_TOTAL_PARAMS = RCNN_CONV0_COUNT + RCNN_CONV1_COUNT  # 404
+RCNN_HEADER_STRUCT = struct.Struct("<4sHHHHI")
+RCNN_FILE_SIZE = RCNN_HEADER_STRUCT.size + RCNN_TOTAL_PARAMS * 2  # 824 bytes
+
+DEFAULT_CONTINUOUS_SCENES = [
+    "armillary",
+    "bellamy",
+    "crt-wall",
+    "emoji-tunnel",
+    "growth",
+    "neon-street",
+    "torii-sea",
+]
+
+TIER_SPEC_MAP = {
+    "t0": 0,
+    "t1": 1,
+    "t2": 2,
+    "high": 3,
+}
+
+
 def export_tiny_cnn_weights(model: Tiny2LayerCnn, out_path: Path) -> None:
     payload = {
         "rgb_residual": model.rgb_residual,
@@ -521,6 +551,283 @@ def export_tiny_cnn_weights(model: Tiny2LayerCnn, out_path: Path) -> None:
     out_path.write_text(json.dumps(payload, indent=2))
 
 
+def export_rcnn_fp16_bin(model: Tiny2LayerCnn, out_path: Path) -> int:
+    """Export 404-param luma-residual Tiny2LayerCnn to compact 824-byte RCNN binary."""
+    if model.rgb_residual:
+        raise ValueError("RCNN binary format only supports luma-residual (404-param) Tiny2LayerCnn")
+    c0_w = model.conv0.weight.detach().cpu().numpy().astype("<f2", copy=False).reshape(-1)
+    c0_b = model.conv0.bias.detach().cpu().numpy().astype("<f2", copy=False).reshape(-1)
+    c1_w = model.conv1.weight.detach().cpu().numpy().astype("<f2", copy=False).reshape(-1)
+    c1_b = model.conv1.bias.detach().cpu().numpy().astype("<f2", copy=False).reshape(-1)
+
+    if c0_w.size + c0_b.size != RCNN_CONV0_COUNT:
+        raise ValueError(f"Unexpected conv0 param count: {c0_w.size + c0_b.size}")
+    if c1_w.size + c1_b.size != RCNN_CONV1_COUNT:
+        raise ValueError(f"Unexpected conv1 param count: {c1_w.size + c1_b.size}")
+
+    header = RCNN_HEADER_STRUCT.pack(
+        RCNN_MAGIC,
+        RCNN_VERSION,
+        RCNN_FLAG_FP16,
+        RCNN_CONV0_COUNT,
+        RCNN_CONV1_COUNT,
+        0,
+    )
+    payload = np.concatenate([c0_w, c0_b, c1_w, c1_b]).astype("<f2", copy=False).tobytes()
+    blob = header + payload
+    if len(blob) != RCNN_FILE_SIZE:
+        raise ValueError(f"Expected {RCNN_FILE_SIZE} bytes, got {len(blob)}")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(blob)
+    return len(blob)
+
+
+def load_rcnn_fp16_bin(bin_path: Path) -> Tiny2LayerCnn:
+    """Load an 824-byte RCNN FP16 binary back into a Tiny2LayerCnn for exact FP16 evaluation."""
+    blob = bin_path.read_bytes()
+    if len(blob) != RCNN_FILE_SIZE:
+        raise ValueError(f"Expected {RCNN_FILE_SIZE} bytes in {bin_path}, got {len(blob)}")
+    magic, version, flags, conv0_count, conv1_count, reserved = RCNN_HEADER_STRUCT.unpack_from(blob, 0)
+    if magic != RCNN_MAGIC:
+        raise ValueError(f"Bad RCNN magic: {magic!r}")
+    if version != RCNN_VERSION:
+        raise ValueError(f"Unsupported RCNN version: {version}")
+    if (flags & RCNN_FLAG_FP16) == 0:
+        raise ValueError(f"Expected FP16 flag set, got flags={flags}")
+    if conv0_count != RCNN_CONV0_COUNT or conv1_count != RCNN_CONV1_COUNT or reserved != 0:
+        raise ValueError(
+            f"Unexpected header counts: conv0={conv0_count}, conv1={conv1_count}, reserved={reserved}"
+        )
+
+    vals = np.frombuffer(blob, dtype="<f2", offset=RCNN_HEADER_STRUCT.size).astype(np.float32)
+    if vals.size != RCNN_TOTAL_PARAMS:
+        raise ValueError(f"Expected {RCNN_TOTAL_PARAMS} floats, got {vals.size}")
+
+    model = Tiny2LayerCnn(rgb_residual=False)
+    idx = 0
+    with torch.no_grad():
+        c0_w = vals[idx : idx + 108].reshape(4, 3, 3, 3)
+        idx += 108
+        c0_b = vals[idx : idx + 4].reshape(4)
+        idx += 4
+        c1_w = vals[idx : idx + 288].reshape(4, 8, 3, 3)
+        idx += 288
+        c1_b = vals[idx : idx + 4].reshape(4)
+        idx += 4
+
+        model.conv0.weight.copy_(torch.from_numpy(c0_w))
+        model.conv0.bias.copy_(torch.from_numpy(c0_b))
+        model.conv1.weight.copy_(torch.from_numpy(c1_w))
+        model.conv1.bias.copy_(torch.from_numpy(c1_b))
+    model.eval()
+    return model
+
+
+def run_batch_training(args: argparse.Namespace) -> None:
+    """Batch-capture and train FP16 Tiny 2-Layer Luma-Residual CNN weights across scenes and tiers."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(
+        f"Batch device: {device}"
+        + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""),
+        flush=True,
+    )
+
+    scenes: List[str] = [s.strip() for s in args.scenes.split(",") if s.strip()]
+    tier_names: List[str] = [t.strip() for t in args.tiers.split(",") if t.strip()]
+    for t in tier_names:
+        if t not in TIER_SPEC_MAP:
+            raise ValueError(f"Unknown tier '{t}'. Supported: {list(TIER_SPEC_MAP.keys())}")
+
+    capture_bin: Path = args.capture_bin
+    if not capture_bin.exists():
+        raise FileNotFoundError(f"Capture binary not found: {capture_bin}")
+
+    weights_dir: Path = args.weights_dir
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    report_path: Path = args.report_json
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+
+    total_t0 = time.perf_counter()
+    entries: List[dict] = []
+    total_jobs = len(scenes) * len(tier_names)
+    job_idx = 0
+
+    for scene in scenes:
+        for tier_name in tier_names:
+            job_idx += 1
+            lr_tier = TIER_SPEC_MAP[tier_name]
+            tmp_dir = Path(f"/tmp/upscale_capture_{scene}_{tier_name}")
+            out_bin = weights_dir / f"{scene}_{tier_name}.bin"
+
+            print(
+                f"\n[{job_idx}/{total_jobs}] scene={scene} tier={tier_name} "
+                f"(T{lr_tier} {args.lr_size} -> T{args.hr_tier} {args.hr_size}, pairs={args.pairs})",
+                flush=True,
+            )
+
+            job_t0 = time.perf_counter()
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+            try:
+                cap_t0 = time.perf_counter()
+                cmd = [
+                    str(capture_bin),
+                    "--scene",
+                    scene,
+                    "--out",
+                    str(tmp_dir),
+                    "--pairs",
+                    str(args.pairs),
+                    "--lr-size",
+                    args.lr_size,
+                    "--hr-size",
+                    args.hr_size,
+                    "--lr-tier",
+                    str(lr_tier),
+                    "--hr-tier",
+                    str(args.hr_tier),
+                    "--seed",
+                    str(args.seed),
+                ]
+                subprocess.run(cmd, check=True)
+                capture_sec = time.perf_counter() - cap_t0
+
+                manifest, train_lr, train_hr, val_lr, val_hr, _, _ = load_dataset(
+                    tmp_dir, args.val_pairs
+                )
+
+                val_bilinear = bilinear_2x(
+                    val_lr.reshape(-1, 3, val_lr.shape[-2], val_lr.shape[-1])
+                ).reshape_as(val_hr)
+                bilinear_metrics = evaluate_predictions(val_bilinear, val_hr, device)
+
+                set_seed(args.seed)
+                model = Tiny2LayerCnn(rgb_residual=False)
+                train_sec = train_model_on_pairs(
+                    model,
+                    train_lr,
+                    train_hr,
+                    device=device,
+                    epochs=args.epochs_cnn,
+                    batch_pairs=args.batch_pairs,
+                    lr_patch=args.lr_patch,
+                    lr_rate=4e-3,
+                )
+
+                val_pred_fp32 = predict_model_pairs(model, val_lr, device)
+                fp32_metrics = evaluate_predictions(val_pred_fp32, val_hr, device)
+
+                file_bytes = export_rcnn_fp16_bin(model, out_bin)
+                model_fp16 = load_rcnn_fp16_bin(out_bin).to(device)
+                val_pred_fp16 = predict_model_pairs(model_fp16, val_lr, device)
+                fp16_metrics = evaluate_predictions(val_pred_fp16, val_hr, device)
+
+                job_sec = time.perf_counter() - job_t0
+                psnr_delta = fp16_metrics["psnr_db"] - bilinear_metrics["psnr_db"]
+                ssim_delta = fp16_metrics["ssim"] - bilinear_metrics["ssim"]
+                fp16_quant_loss_db = fp16_metrics["psnr_db"] - fp32_metrics["psnr_db"]
+                beats_bilinear = (
+                    fp16_metrics["psnr_db"] > bilinear_metrics["psnr_db"]
+                    and fp16_metrics["ssim"] > bilinear_metrics["ssim"]
+                )
+
+                entry = {
+                    "scene": scene,
+                    "tier": tier_name,
+                    "lr_tier": lr_tier,
+                    "hr_tier": args.hr_tier,
+                    "lr_size": manifest["lr_size"],
+                    "hr_size": manifest["hr_size"],
+                    "train_pairs": int(train_lr.shape[0]),
+                    "val_pairs": int(val_lr.shape[0]),
+                    "weights_file": str(out_bin),
+                    "file_bytes": file_bytes,
+                    "capture_sec": round(capture_sec, 2),
+                    "train_sec": round(train_sec, 2),
+                    "total_job_sec": round(job_sec, 2),
+                    "bilinear": bilinear_metrics,
+                    "fp32": fp32_metrics,
+                    "fp16": fp16_metrics,
+                    "psnr_delta_db": round(psnr_delta, 4),
+                    "ssim_delta": round(ssim_delta, 6),
+                    "fp16_quant_loss_db": round(fp16_quant_loss_db, 4),
+                    "beats_bilinear": beats_bilinear,
+                }
+                entries.append(entry)
+
+                print(
+                    f"  Bilinear: PSNR={bilinear_metrics['psnr_db']:.2f} dB, "
+                    f"SSIM={bilinear_metrics['ssim']:.4f}, "
+                    f"TempL1={bilinear_metrics['temporal_diff_l1']:.5f}",
+                    flush=True,
+                )
+                print(
+                    f"  CNN FP16: PSNR={fp16_metrics['psnr_db']:.2f} dB ({psnr_delta:+.2f} dB, "
+                    f"quant {fp16_quant_loss_db:+.4f} dB), "
+                    f"SSIM={fp16_metrics['ssim']:.4f} ({ssim_delta:+.4f}), "
+                    f"TempL1={fp16_metrics['temporal_diff_l1']:.5f} | "
+                    f"bytes={file_bytes} | cap={capture_sec:.1f}s train={train_sec:.1f}s",
+                    flush=True,
+                )
+
+                # Free GPU memory cleanly between scenes
+                del train_lr, train_hr, val_lr, val_hr, val_bilinear, val_pred_fp32, val_pred_fp16
+                del model, model_fp16
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+            finally:
+                if tmp_dir.exists():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+            # Write incremental report after each model
+            report_payload = {
+                "format": {
+                    "magic": RCNN_MAGIC.decode("ascii"),
+                    "version": RCNN_VERSION,
+                    "flags": RCNN_FLAG_FP16,
+                    "conv0_count": RCNN_CONV0_COUNT,
+                    "conv1_count": RCNN_CONV1_COUNT,
+                    "total_params": RCNN_TOTAL_PARAMS,
+                    "file_bytes": RCNN_FILE_SIZE,
+                },
+                "completed_models": len(entries),
+                "total_models": total_jobs,
+                "total_bytes": sum(e["file_bytes"] for e in entries),
+                "total_wall_sec": round(time.perf_counter() - total_t0, 2),
+                "models": entries,
+            }
+            report_path.write_text(json.dumps(report_payload, indent=2))
+
+    total_wall_sec = time.perf_counter() - total_t0
+    total_bytes = sum(e["file_bytes"] for e in entries)
+    print("\n=== Phase A Batch Training Summary ===", flush=True)
+    header = (
+        f"{'Scene':<14} | {'Tier':<4} | {'Bil PSNR':>8} | {'Bil SSIM':>8} | "
+        f"{'CNN PSNR':>8} | {'dPSNR':>7} | {'CNN SSIM':>8} | {'TempL1':>8} | {'Q-Loss':>7}"
+    )
+    print(header, flush=True)
+    print("-" * len(header), flush=True)
+    for e in entries:
+        print(
+            f"{e['scene']:<14} | {e['tier']:<4} | "
+            f"{e['bilinear']['psnr_db']:>8.2f} | {e['bilinear']['ssim']:>8.4f} | "
+            f"{e['fp16']['psnr_db']:>8.2f} | {e['psnr_delta_db']:>+7.2f} | "
+            f"{e['fp16']['ssim']:>8.4f} | {e['fp16']['temporal_diff_l1']:>8.5f} | "
+            f"{e['fp16_quant_loss_db']:>+7.4f}",
+            flush=True,
+        )
+    print(
+        f"\nCompleted {len(entries)}/{total_jobs} models | "
+        f"Total size: {total_bytes} bytes ({total_bytes / 1024.0:.2f} KB) | "
+        f"Total wall time: {total_wall_sec:.1f}s",
+        flush=True,
+    )
+    print(f"Report written to {report_path}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train & evaluate scene-specific (T0 -> T3) upscaler prototypes.")
     parser.add_argument("--data-dir", type=Path, default=Path("/tmp/upscale_capture_armillary_240"))
@@ -531,7 +838,41 @@ def main() -> None:
     parser.add_argument("--batch-pairs", type=int, default=16)
     parser.add_argument("--lr-patch", type=int, default=64)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--batch-all",
+        action="store_true",
+        help="Batch-capture and train FP16 Tiny 2-Layer Luma-Residual CNN weights for all scenes and tiers.",
+    )
+    parser.add_argument(
+        "--capture-bin",
+        type=Path,
+        default=Path("target/release/upscale-capture"),
+    )
+    parser.add_argument(
+        "--weights-dir",
+        type=Path,
+        default=Path("visualizer-gl/assets/upscale_cnn"),
+    )
+    parser.add_argument(
+        "--report-json",
+        type=Path,
+        default=Path("/tmp/upscale_cnn_training_report.json"),
+    )
+    parser.add_argument("--pairs", type=int, default=200)
+    parser.add_argument("--lr-size", type=str, default="512x384")
+    parser.add_argument("--hr-size", type=str, default="1024x768")
+    parser.add_argument("--hr-tier", type=int, default=3)
+    parser.add_argument(
+        "--scenes",
+        type=str,
+        default=",".join(DEFAULT_CONTINUOUS_SCENES),
+    )
+    parser.add_argument("--tiers", type=str, default="t0,t1,high")
     args = parser.parse_args()
+
+    if args.batch_all:
+        run_batch_training(args)
+        return
 
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

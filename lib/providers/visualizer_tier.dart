@@ -115,11 +115,18 @@ class TierProfile {
   bool get supportsAbTimeSlicing =>
       tier == VisualizerTier.t0 && targetFps == 30;
 
+  /// Whether the native GL renderer executes non-pixel-art scenes internally
+  /// at `0.5x` and upscales 2x on GPU (`SceneCnn`), so Dart supplies the full
+  /// display-sized target texture (capped at 1920x1080) instead of shrinking
+  /// the Flutter texture.
+  bool get usesGlInternalHalfRes =>
+      tier == VisualizerTier.t0 || tier == VisualizerTier.t1;
+
   static const TierProfile t0Profile = TierProfile(
     tier: VisualizerTier.t0,
-    renderScale: 0.35,
-    maxWidth: 640,
-    maxHeight: 480,
+    renderScale: 0.50,
+    maxWidth: 1920,
+    maxHeight: 1080,
     targetFps: 30,
     bloomLevels: 0,
     maxRaymarchSteps: 16,
@@ -132,9 +139,9 @@ class TierProfile {
 
   static const TierProfile t1Profile = TierProfile(
     tier: VisualizerTier.t1,
-    renderScale: 0.55,
-    maxWidth: 960,
-    maxHeight: 540,
+    renderScale: 0.50,
+    maxWidth: 1920,
+    maxHeight: 1080,
     targetFps: 30,
     bloomLevels: 0,
     maxRaymarchSteps: 28,
@@ -175,11 +182,15 @@ class TierProfile {
     maxPassCount: 8,
   );
 
-  /// Compute the tier-scaled, aspect-preserving render dimensions, capped at
-  /// both the legacy 1920x1080 ceiling and this tier's `(maxWidth, maxHeight)`.
+  /// Compute the tier-scaled, aspect-preserving target texture dimensions,
+  /// capped at both the 1920x1080 ceiling and this tier's `(maxWidth, maxHeight)`.
+  ///
+  /// For T0 and T1 (`usesGlInternalHalfRes`), returns the display-sized target
+  /// texture (capped at 1920x1080) so `GlVisualizerRenderer` renders internally
+  /// at `0.5x` and upscales 2x via `SceneCnn` (with AB-frame time-slicing on T0).
   (int, int) resolveRenderSize(Size logicalSize, double devicePixelRatio) {
     final (baseW, baseH) = visualizerRenderSize(logicalSize, devicePixelRatio);
-    final scale = renderScale.clamp(0.25, 1.0);
+    final scale = usesGlInternalHalfRes ? 1.0 : renderScale.clamp(0.25, 1.0);
     final scaledW = baseW * scale;
     final scaledH = baseH * scale;
     final fit = math.min(
