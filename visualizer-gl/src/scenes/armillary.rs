@@ -748,7 +748,7 @@ mod tests {
         };
 
         let mut front_checked = 0usize;
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let p0 = [
                 verts[tri[0] as usize * 3],
                 verts[tri[0] as usize * 3 + 1],

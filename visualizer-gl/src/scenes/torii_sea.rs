@@ -2593,7 +2593,7 @@ mod tests {
     }
 
     fn verify_mesh_ccw_in_ndc(name: &str, verts: &[f32], idx: &[u16]) {
-        for tri in idx.chunks_exact(3) {
+        for tri in idx.as_chunks::<3>().0 {
             let v = |k: usize| -> ([f32; 3], [f32; 3]) {
                 let o = tri[k] as usize * 6;
                 (
@@ -2685,7 +2685,7 @@ mod tests {
         params[59] = 5.0; // grandEvery
 
         let (circles, count) = pillar_circles_for_row(3.0, &params);
-        assert!(count >= 2 && count <= 6);
+        assert!((2..=6).contains(&count));
 
         // Verify the algebraic identity directly against the rotated-frame distance formula.
         let gx = 4.25_f32;

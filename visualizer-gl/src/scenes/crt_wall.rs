@@ -1699,7 +1699,7 @@ mod tests {
         for model in 0..MODEL_COUNT {
             let (sv, si) = build_screen_mesh(model);
             assert_eq!(si.len() % 3, 0);
-            for tri in si.chunks_exact(3) {
+            for tri in si.as_chunks::<3>().0 {
                 let p0 = [sv[tri[0] as usize * 2], sv[tri[0] as usize * 2 + 1], -0.4];
                 let p1 = [sv[tri[1] as usize * 2], sv[tri[1] as usize * 2 + 1], -0.4];
                 let p2 = [sv[tri[2] as usize * 2], sv[tri[2] as usize * 2 + 1], -0.4];
@@ -1713,7 +1713,7 @@ mod tests {
 
             let (fv, fi) = build_front_mesh(model);
             assert_eq!(fi.len() % 3, 0);
-            for tri in fi.chunks_exact(3) {
+            for tri in fi.as_chunks::<3>().0 {
                 let p0 = [fv[tri[0] as usize * 3], fv[tri[0] as usize * 3 + 1], -0.4];
                 let p1 = [fv[tri[1] as usize * 3], fv[tri[1] as usize * 3 + 1], -0.4];
                 let p2 = [fv[tri[2] as usize * 3], fv[tri[2] as usize * 3 + 1], -0.4];
@@ -1744,7 +1744,8 @@ mod tests {
         let r = [1.0, 0.0, 0.0];
         let u = [0.0, 1.0, 0.0];
 
-        let view_cams: [([f32; 3], [f32; 3], [f32; 3], [f32; 3]); 4] = [
+        type ViewCam = ([f32; 3], [f32; 3], [f32; 3], [f32; 3]);
+        let view_cams: [ViewCam; 4] = [
             ([-4.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], u), // looking at -X (R x U = F)
             ([4.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], u),  // looking at +X (R x U = F)
             ([0.0, -4.0, 0.0], [0.0, 1.0, 0.0], r, [0.0, 0.0, -1.0]), // looking at -Y (R x U = F)
