@@ -23,22 +23,38 @@ extension CosmosVector on CosmosPosition {
 /// The drawer is always on the physical right. Only the optical center and
 /// available framing area move, so opening it never stretches the star field.
 class CosmosViewport {
-  CosmosViewport(Size size, {double shift = 0})
-    : focal = size.shortestSide * .88,
-      safeWidth = math.max(
+  factory CosmosViewport(Size size, {double shift = 0}) {
+    final topBand = math.min(240.0, size.height * .24);
+    final bottomBand = math.min(58.0, size.height * .08);
+    final safeHeight = math.max(
+      math.min(180.0, size.height),
+      size.height - topBand - bottomBand,
+    );
+    final top = size.height < 220
+        ? (size.height - math.min(size.height, 180.0)) * .5
+        : math.min(
+            topBand,
+            math.max(0.0, size.height - safeHeight - bottomBand),
+          );
+    return CosmosViewport._(
+      focal: size.shortestSide * .88,
+      safeWidth: math.max(
         math.min(220.0, math.max(0.0, size.width - shift)),
         size.width - 40 - shift,
       ),
-      safeHeight = math.max(
-        math.min(180.0, size.height),
-        size.height -
-            math.min(240.0, size.height * .24) -
-            math.min(58.0, size.height * .08),
-      ),
-      centerX = math.max(0.0, size.width - shift) * .5,
-      _top = size.height < 220
-          ? (size.height - math.min(size.height, 180.0)) * .5
-          : math.min(240.0, size.height * .24);
+      safeHeight: safeHeight,
+      centerX: math.max(0.0, size.width - shift) * .5,
+      top: top,
+    );
+  }
+
+  const CosmosViewport._({
+    required this.focal,
+    required this.safeWidth,
+    required this.safeHeight,
+    required this.centerX,
+    required double top,
+  }) : _top = top;
 
   final double focal, safeWidth, safeHeight, centerX, _top;
   double get centerY => _top + safeHeight * .5;

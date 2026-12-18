@@ -31,8 +31,10 @@ class CosmosPanel extends StatefulWidget {
 class _CosmosPanelState extends State<CosmosPanel> {
   CosmosController get _c => widget.controller;
   final _scroll = ScrollController();
+  final _headerKey = GlobalKey();
   final _steerFocus = FocusNode(debugLabel: 'Cosmos steering');
-  (String?, int, double)? _visibleStep;
+  (String?, int, double, bool)? _visibleStep;
+  double _headerHeight = 0;
   late bool _wasEditing;
 
   @override
@@ -466,14 +468,23 @@ class _CosmosPanelState extends State<CosmosPanel> {
     );
   }
 
-  void _revealStep(double extent) {
-    final target = (_c.pathId, _c.stop, extent);
+  double _inlineHeaderHeight(bool hasHeader) {
+    if (!hasHeader) return 0;
+    final box = _headerKey.currentContext?.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      _headerHeight = box.size.height;
+    }
+    return _headerHeight;
+  }
+
+  void _revealStep(double extent, {required bool hasHeader}) {
+    final target = (_c.pathId, _c.stop, extent, hasHeader);
     if (_c.stops.isEmpty || _visibleStep == target) return;
     _visibleStep = target;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients || _visibleStep != target) return;
       final p = _scroll.position;
-      final start = target.$2 * extent;
+      final start = _inlineHeaderHeight(hasHeader) + target.$2 * extent;
       if (start >= p.pixels &&
           start + extent <= p.pixels + p.viewportDimension) {
         return;
@@ -503,12 +514,15 @@ class _CosmosPanelState extends State<CosmosPanel> {
       (scale.scale(15) + scale.scale(12)) * 4 / 3 + 16,
     );
     final monthFormat = DateFormat.yMMMM(verifiedHistoryDateLocale(context));
-    _revealStep(extent);
+    _revealStep(extent, hasHeader: header != null);
     final path = _c.pathId;
     return CustomScrollView(
       controller: _scroll,
       slivers: [
-        if (header != null) SliverToBoxAdapter(child: header),
+        if (header != null)
+          SliverToBoxAdapter(
+            child: KeyedSubtree(key: _headerKey, child: header),
+          ),
         SliverFixedExtentList.builder(
           itemExtent: extent,
           itemCount: _c.stops.length,
@@ -552,7 +566,9 @@ class _CosmosPanelState extends State<CosmosPanel> {
                           // Only a failed playlist page has a continuation.
                           // A lens refresh leaves old month markers visible.
                           append: _c.hasMore,
-                          preserveStep: path == 'months' && _c.stops.isNotEmpty,
+                          preserveStep:
+                              path == 'months' &&
+                              (_c.stops.isNotEmpty || _c.preservingMonth),
                           preview: !widget.drillDown,
                         ),
                 )

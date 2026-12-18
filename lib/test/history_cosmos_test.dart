@@ -584,11 +584,15 @@ void main() {
       final bounds = tester.getRect(find.byType(CosmosSky));
       final at = bounds.topLeft + state.debugPose.project(1)!.point;
       await tester.tapAt(at);
-      await tester.pump();
+      await tester.pumpAndSettle();
       expect(_sky(tester).selected, 1);
+      final settled = state.debugPose;
       await tester.tapAt(at);
-      await tester.pump();
-      expect(state.debugPose.distance, isNot(closeTo(1.95, 1e-9)));
+      await tester.pumpAndSettle();
+      expect(state.debugPose.distance, closeTo(settled.distance, 1e-9));
+      expect(state.debugPose.focus.x, closeTo(settled.focus.x, 1e-9));
+      expect(state.debugPose.focus.y, closeTo(settled.focus.y, 1e-9));
+      expect(state.debugPose.focus.z, closeTo(settled.focus.z, 1e-9));
       final other = bounds.topLeft + state.debugPose.project(0)!.point;
       await tester.tapAt(other);
       await tester.pump();
@@ -2270,6 +2274,23 @@ void main() {
         find.textContaining('8,200/70,000', findRichText: true),
         findsOneWidget,
       );
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, -400),
+      );
+      await tester.pumpAndSettle();
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, 1200),
+      );
+      await tester.pumpAndSettle();
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, -900),
+      );
+      await tester.pumpAndSettle();
+      expect(library.calls, [0]);
+      expect(library.previewCalls, 1);
       expect(tester.takeException(), isNull);
     },
   );

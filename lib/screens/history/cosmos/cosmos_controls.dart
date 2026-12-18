@@ -31,6 +31,7 @@ String cosmosSelection(BuildContext context, CosmosController c) {
   final id = c.map.id(c.selected);
   final track = c.track;
   final title = c.title(id);
+  final artist = c.artist(id);
   final world = c.map.world(c.selected);
   return [
     if (title != null && title.isNotEmpty)
@@ -39,7 +40,7 @@ String cosmosSelection(BuildContext context, CosmosController c) {
       s.historyLoading
     else
       '${s.historyTrack} $id',
-    if (track != null && track.artist.isNotEmpty) track.artist,
+    if (artist != null && artist.isNotEmpty) artist,
     if (track != null && track.album.isNotEmpty) track.album,
     if (world != null)
       historyWorldName(context, world)
@@ -76,15 +77,16 @@ class _CosmosIdentityState extends State<CosmosIdentity> {
     final c = widget.controller;
     final m = HistoryMetro.of(context);
     final s = S.of(context);
+    final id = c.map.id(c.selected);
     final track = c.track;
     final label = cosmosSelection(context, c);
-    final title = c.title(c.map.id(c.selected));
+    final title = c.title(id);
     final name = title != null && title.isNotEmpty
         ? title
         : c.loadingTracks
         ? s.historyLoading
-        : '${s.historyTrack} ${c.map.id(c.selected)}';
-    final artist = track?.artist ?? '', album = track?.album ?? '';
+        : '${s.historyTrack} $id';
+    final artist = c.artist(id) ?? '', album = track?.album ?? '';
     final body = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,

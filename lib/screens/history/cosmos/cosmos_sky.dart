@@ -126,10 +126,12 @@ class CosmosSkyState extends State<CosmosSky>
   double _morphTime = 1, _blend = 1;
   Map<int, CosmosPosition>? _interrupted;
   CosmosRoute? _route;
-  ({int start, List<int> indices, Set<int> stars})? _window;
+  ({int start, List<int> indices, List<int> stopIndices, Set<int> stars})?
+  _window;
   final _cursor = CosmosRouteCursor();
   List<CosmosPosition>? _oldMonthly;
   Timer? _hoverTimer;
+  int _hoverGeneration = 0;
   _Hit? _hover;
   String? _hoverLabel;
   final _pointers = <int, Offset>{};
@@ -171,12 +173,15 @@ class CosmosSkyState extends State<CosmosSky>
       shift: _shift,
       cursor: cursor,
       moving: _cursor.moving,
-      beacon: route == null
+      beacon: route == null || route.stops.isEmpty
           ? null
           : projection(
               route.at(_cursor.moving ? cursor : widget.stop.toDouble()),
             ),
-      highlight: route == null || route.highlightLength(cursor) <= .01
+      highlight:
+          route == null ||
+              route.stops.length < 2 ||
+              route.highlightLength(cursor) <= .01
           ? null
           : [
               for (var i = 0; i <= CosmosRoute.highlightSteps; i++)
@@ -371,14 +376,18 @@ class CosmosSkyState extends State<CosmosSky>
     // same occurrences are projected many times, including duplicate tracks.
     var window = _window;
     if (window == null || window.start != start) {
-      final indices = [
-        for (var i = start; i < end; i++)
-          if (widget.map.indexOf(widget.stops[i].fileId) case final index?)
-            index,
-      ];
+      final indices = <int>[];
+      final stopIndices = <int>[];
+      for (var i = start; i < end; i++) {
+        if (widget.map.indexOf(widget.stops[i].fileId) case final index?) {
+          indices.add(index);
+          stopIndices.add(i);
+        }
+      }
       _window = window = (
         start: start,
         indices: indices,
+        stopIndices: stopIndices,
         stars: indices.toSet(),
       );
     }
@@ -395,7 +404,11 @@ class CosmosSkyState extends State<CosmosSky>
               ],
       );
     }
-    return CosmosRoute(start, [for (final i in window.indices) _position(i)]);
+    return CosmosRoute(
+      start,
+      [for (final i in window.indices) _position(i)],
+      indices: window.stopIndices,
+    );
   }
 
   // A jump across a long playlist still follows every intervening curve.
@@ -687,6 +700,7 @@ class CosmosSkyState extends State<CosmosSky>
   }
 
   void _clearHover() {
+    _hoverGeneration++;
     _hoverTimer?.cancel();
     _hover = null;
     _hoverLabel = null;
@@ -708,8 +722,13 @@ class CosmosSkyState extends State<CosmosSky>
     final fileId = widget.map.id(hit.index);
     // Coalesce a sweep across a dense cluster into a single metadata read.
     _hoverTimer = Timer(const Duration(milliseconds: 65), () async {
+      final token = _hoverGeneration;
       final label = await widget.hoverTitle(fileId);
-      if (mounted && _hover == hit && label != null && label.isNotEmpty) {
+      if (mounted &&
+          token == _hoverGeneration &&
+          _hover == hit &&
+          label != null &&
+          label.isNotEmpty) {
         setState(() => _hoverLabel = label);
       }
     });

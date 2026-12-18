@@ -43,14 +43,19 @@ class CosmosRouteCursor {
 /// A bounded window of a journey, preserving both endpoints for each leg.
 /// The base stroke and moving highlight share one natural cubic in world space.
 class CosmosRoute {
-  CosmosRoute(this.start, this.stops);
+  CosmosRoute(this.start, this.stops, {List<int>? indices})
+    : assert(indices == null || indices.length == stops.length),
+      indices =
+          indices ??
+          List.generate(stops.length, (i) => start + i, growable: false);
 
   static const subdivisions = 32;
   static const highlightSteps = 48;
   static const radius = 128;
   final int start;
   final List<CosmosPosition> stops;
-  int get end => start + stops.length - 1;
+  final List<int> indices;
+  int get end => indices.isEmpty ? start - 1 : indices.last;
   late final _spline = _solve(stops);
 
   /// Length of the one-leg highlight in stop units, shortened on arrival.
@@ -66,16 +71,38 @@ class CosmosRoute {
       ? stops
       : List.generate(
           (stops.length - 1) * subdivisions + 1,
-          (i) => at(start + i / subdivisions),
+          (i) => _atLocal(i / subdivisions),
           growable: false,
         );
 
   /// Evaluate the exact cubic at any fractional, absolute route position.
   /// The 48-step highlight can cross a knot between consecutive frames.
   CosmosPosition at(double position) {
-    if (position <= start) return stops.first;
-    if (position >= end) return stops.last;
-    final local = position - start;
+    if (position <= indices.first) return stops.first;
+    if (position >= indices.last) return stops.last;
+    if (indices.last - indices.first == stops.length - 1) {
+      return _atLocal(position - indices.first);
+    }
+    var low = 0;
+    var high = indices.length - 1;
+    while (low + 1 < high) {
+      final mid = (low + high) >> 1;
+      if (indices[mid] <= position) {
+        low = mid;
+      } else {
+        high = mid;
+      }
+    }
+    final span = indices[high] - indices[low];
+    final local = span <= 0
+        ? low.toDouble()
+        : low + (position - indices[low]) / span;
+    return _atLocal(local);
+  }
+
+  CosmosPosition _atLocal(double local) {
+    if (local <= 0) return stops.first;
+    if (local >= stops.length - 1) return stops.last;
     final i = local.floor();
     final t = local - i, u = 1 - t;
     if (t == 0) return stops[i];

@@ -498,12 +498,13 @@ class _SkyPainter extends CustomPainter {
   }
 
   void _waypoints(Canvas canvas, CosmosRoute route) {
+    if (route.stops.isEmpty) return;
     final bounds = (Offset.zero & _size).inflate(22);
     final moving = state._cursor.moving;
     for (final (j, p) in route.stops.indexed) {
       final point = _project(p)?.point;
       if (point == null || !bounds.contains(point)) continue;
-      final i = route.start + j;
+      final i = route.indices[j];
       buffers.stops[i] = point;
       if (moving || i != sky.stop) {
         _beacon(canvas, point, active: false, route: true);

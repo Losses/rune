@@ -51,7 +51,6 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     with HistoryScopedLoaderMixin<HistoryCosmosPage, CosmosMap> {
   HistoryCosmosParameter? _parameter;
   int? _source;
-  late String _today;
 
   // Keep this exploration session stable while listening. A new projection
   // would reset the camera, selected track and any active journey.
@@ -81,8 +80,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
 
   @override
   Future<CosmosMap> loadHistoryData(HistoryPeriodScope scope) async {
-    _today = context.read<HistoryScopeProvider>().todayLocalDate;
-    final response = await widget.library.map(scope, _today, 0);
+    final today = context.read<HistoryScopeProvider>().todayLocalDate;
+    final response = await widget.library.map(scope, today, 0);
     return CosmosMap.fromSignal(response);
   }
 
@@ -105,6 +104,9 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   @override
   Widget build(BuildContext context) {
     final map = data;
+    final today = context.select<HistoryScopeProvider, String>(
+      (scope) => scope.todayLocalDate,
+    );
     final access = _access(context);
     final s = S.of(context);
     // On full layouts the pane reaches above the pivot. Rune's smaller
@@ -150,7 +152,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                   parameter: _parameter,
                   library: widget.library,
                   scope: activeScope!,
-                  today: _today,
+                  today: today,
                   access: access,
                 ),
         ),
@@ -255,6 +257,7 @@ class _StageState extends State<_Stage> {
   @override
   void didUpdateWidget(_Stage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.today != oldWidget.today) _c.updateToday(widget.today);
     if (widget.access != oldWidget.access) _c.updateAccess(widget.access);
   }
 

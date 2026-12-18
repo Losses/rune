@@ -120,7 +120,14 @@ class CosmosLibrary {
     final day =
         (response.payload as HistoryDeepPagePayloadCalendar).value.selectedDay;
     final events = [...?day?.events]
-      ..sort((a, b) => a.startedAt.compareTo(b.startedAt));
+      ..sort((a, b) {
+        final left = DateTime.tryParse(a.startedAt);
+        final right = DateTime.tryParse(b.startedAt);
+        if (left != null && right != null) {
+          return left.compareTo(right);
+        }
+        return a.startedAt.compareTo(b.startedAt);
+      });
     return [for (final event in events) event.trackKey];
   }
 }
