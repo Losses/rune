@@ -166,7 +166,7 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> EmojiTunnelShaders {
             emoji: ("emoji_tunnel/emoji.vert", "emoji_tunnel/emoji_t0.frag"),
             fx: ("emoji_tunnel/fx.vert", "emoji_tunnel/fx.frag"),
             resolve: "emoji_tunnel/resolve_lite.frag",
-            scale: 0.75,
+            scale: 1.0,
         },
         DeviceTier::T1 => EmojiTunnelShaders {
             badge: ("emoji_tunnel/badge.vert", "emoji_tunnel/badge.frag"),

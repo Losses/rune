@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(et_t0.backdrop.1, "emoji_tunnel/backdrop_t0.frag");
         assert_eq!(et_t0.emoji.1, "emoji_tunnel/emoji_t0.frag");
         assert_eq!(et_t0.resolve, "emoji_tunnel/resolve_lite.frag");
-        assert_eq!(et_t0.scale, 0.75);
+        assert_eq!(et_t0.scale, 1.0);
 
         let et_t1 = emoji_tunnel::shaders_for_tier(DeviceTier::T1);
         assert_eq!(et_t1.backdrop.1, "emoji_tunnel/backdrop_lite.frag");
