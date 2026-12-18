@@ -31,7 +31,7 @@ uint32_t ClampDimension(uint32_t value) {
   if (value > 8192u) {
     return 8192u;
   }
-  return value;
+  return value & ~1u;
 }
 
 std::string FormatCvError(const char* prefix, CVReturn status) {

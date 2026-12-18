@@ -71,7 +71,7 @@ uint32_t ClampDimension(int32_t value) {
   if (value > 8192) {
     return 8192u;
   }
-  return static_cast<uint32_t>(value);
+  return static_cast<uint32_t>(value) & ~1u;
 }
 
 std::string JStringToStdString(JNIEnv* env, jstring jstr) {

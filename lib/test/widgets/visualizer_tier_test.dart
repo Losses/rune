@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:rune_gl_texture/rune_gl_texture.dart';
 
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/constants/configurations.dart';
@@ -99,8 +100,8 @@ void main() {
       expect(t0.targetFps, 30);
       expect(t0.supportsAbTimeSlicing, isTrue);
       expect(t0.usesGlInternalHalfRes, isTrue);
-      expect(t0.maxWidth, 1920);
-      expect(t0.maxHeight, 1080);
+      expect(t0.maxWidth, 1024);
+      expect(t0.maxHeight, 768);
       expect(t0.bloomLevels, 0);
       expect(t0.maxRaymarchSteps, 16);
       expect(t0.enableTrailPasses, isFalse);
@@ -155,9 +156,9 @@ void main() {
       );
     });
 
-    test('resolveRenderSize caps below 1080p and preserves aspect ratio', () {
+    test('resolveRenderSize caps below tier budget and preserves aspect ratio', () {
       const uhd = Size(3840, 2160);
-      expect(TierProfile.t0Profile.resolveRenderSize(uhd, 1.0), (1920, 1080));
+      expect(TierProfile.t0Profile.resolveRenderSize(uhd, 1.0), (1024, 576));
       expect(TierProfile.t1Profile.resolveRenderSize(uhd, 1.0), (1920, 1080));
       expect(TierProfile.t2Profile.resolveRenderSize(uhd, 1.0), (1600, 900));
       expect(TierProfile.t3Profile.resolveRenderSize(uhd, 1.0), (1920, 1080));
@@ -170,9 +171,53 @@ void main() {
 
       const portrait = Size(400, 900);
       final (pw, ph) = TierProfile.t0Profile.resolveRenderSize(portrait, 3.0);
-      expect(pw, lessThanOrEqualTo(1920));
-      expect(ph, lessThanOrEqualTo(1080));
+      expect(pw, lessThanOrEqualTo(1024));
+      expect(ph, lessThanOrEqualTo(768));
+      expect(pw.isEven, isTrue);
+      expect(ph.isEven, isTrue);
       expect((pw / ph - 400 / 900).abs(), lessThan(0.02));
+    });
+
+    test('T0 AB-slicing gates out meadow and validation while T1 stays 30 fps', () {
+      final t0 = TierProfile.t0Profile;
+      final t1 = TierProfile.t1Profile;
+      final t2 = TierProfile.t2Profile;
+
+      for (final scene in ['torii_sea', 'armillary', 'emoji_tunnel', 'growth', 'paperclip']) {
+        expect(t0.usesAbTimeSlicingForScene(scene), isTrue, reason: 'T0 $scene');
+        expect(t1.usesAbTimeSlicingForScene(scene), isFalse, reason: 'T1 $scene');
+        expect(t2.usesAbTimeSlicingForScene(scene), isFalse, reason: 'T2 $scene');
+      }
+
+      for (final fullResScene in ['meadow', 'validation']) {
+        expect(
+          t0.usesAbTimeSlicingForScene(fullResScene),
+          isFalse,
+          reason: 'T0 $fullResScene renders 1:1 and must stay on 30 fps pacing',
+        );
+        expect(t1.usesAbTimeSlicingForScene(fullResScene), isFalse);
+      }
+      expect(t0.usesAbTimeSlicingForScene(null), isFalse);
+      expect(t1.targetFps, 30);
+    });
+
+    test('even-dimension clamping rounds odd sizes down to even >= 2', () {
+      expect(clampRuneGlDimension(641), 640);
+      expect(clampRuneGlDimension(481), 480);
+      expect(clampRuneGlDimension(640), 640);
+      expect(clampRuneGlDimension(480), 480);
+      expect(clampRuneGlDimension(1), 2);
+      expect(clampRuneGlDimension(0), 2);
+      expect(clampRuneGlDimension(3), 2);
+      expect(clampRuneGlDimension(8193), 8192);
+      expect(clampRuneGlDimension(8191), 8190);
+
+      const oddSize = Size(641, 481);
+      for (final tier in VisualizerTier.values) {
+        final (w, h) = TierProfile.forTier(tier).resolveRenderSize(oddSize, 1.0);
+        expect(w.isEven, isTrue, reason: '$tier width $w must be even');
+        expect(h.isEven, isTrue, reason: '$tier height $h must be even');
+      }
     });
 
     test('every tier draws at a rate a 60 Hz screen shows evenly', () {
@@ -293,7 +338,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tierProvider.overrideTier, VisualizerTier.t0);
       expect(tierProvider.effectiveTier, VisualizerTier.t0);
-      expect(find.text('T0  scale 0.35  20 fps'), findsOneWidget);
+      expect(find.text('T0  scale 0.50  30 fps'), findsOneWidget);
 
       await tester.tap(find.text('T3'));
       await tester.pumpAndSettle();

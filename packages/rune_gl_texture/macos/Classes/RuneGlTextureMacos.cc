@@ -21,7 +21,7 @@ uint32_t ClampDimension(uint32_t value) {
   if (value > 8192u) {
     return 8192u;
   }
-  return value;
+  return value & ~1u;
 }
 
 std::string FormatCglError(const char* prefix, CGLError err) {
@@ -706,6 +706,8 @@ void RuneGlTextureMacos::RenderThreadMain() {
     return;
   }
 
+  uint64_t render_error_count = 0;
+
   for (;;) {
     uint32_t target_w = 0;
     uint32_t target_h = 0;
@@ -847,13 +849,36 @@ void RuneGlTextureMacos::RenderThreadMain() {
                                           &ResolveGlProcAddr);
     // rc == 1: frame presented; rc == 0: T0 AB-frame Phase A deferred (skip
     // flush/present); rc < 0: render error.
+    if (rc < 0) {
+      ++render_error_count;
+      if (render_error_count <= 5u || (render_error_count % 60u) == 0u) {
+        std::fprintf(
+            stderr,
+            "[RuneGlTextureMacos] rune_gl_render_to_fbo failed (rc=%d, "
+            "count=%llu)\n",
+            rc, static_cast<unsigned long long>(render_error_count));
+      }
+      continue;
+    }
     if (rc != 1) {
       continue;
     }
 
-    // Flush the CGL command stream so the IOSurface backing store is coherent
-    // before Flutter's Metal compositor samples the CVPixelBuffer.
-    glFlush();
+    // Synchronize OpenGL commands before Flutter's Metal compositor samples
+    // the shared IOSurface backing store.
+    constexpr GLuint64 kSyncTimeoutNs = 1000000000ull;
+    bool synced = false;
+    GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (sync != nullptr) {
+      const GLenum wait_res =
+          glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, kSyncTimeoutNs);
+      glDeleteSync(sync);
+      synced = (wait_res == GL_ALREADY_SIGNALED ||
+                wait_res == GL_CONDITION_SATISFIED);
+    }
+    if (!synced) {
+      glFinish();
+    }
 
     FrameAvailableCallback notify_cb;
     {

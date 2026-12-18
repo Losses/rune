@@ -358,6 +358,6 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
         }
 
-        private fun clampDimension(value: Int): Int = value.coerceIn(2, 8192)
+        private fun clampDimension(value: Int): Int = value.coerceIn(2, 8192) and 1.inv()
     }
 }

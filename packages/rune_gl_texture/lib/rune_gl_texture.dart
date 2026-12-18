@@ -6,6 +6,11 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+/// Clamps a physical texture dimension to `[2, 8192]` and rounds odd values
+/// down to an even integer so native 2x upscalers (`is_exact_2x`) hold
+/// consistently across all platforms.
+int clampRuneGlDimension(int value) => value.clamp(2, 8192) & ~1;
+
 /// Progress snapshot reported by native stepped shader warmup.
 @immutable
 class RuneGlWarmupProgress {
@@ -75,8 +80,8 @@ class RuneGlTextureController {
       throw StateError('RuneGlTextureController is already disposed');
     }
     final id = await _channel.invokeMethod<int>('create', <String, Object?>{
-      'width': width.clamp(2, 8192),
-      'height': height.clamp(2, 8192),
+      'width': clampRuneGlDimension(width),
+      'height': clampRuneGlDimension(height),
       'shaderDir': shaderDir,
       'assetDir': assetDir,
       'cacheDir': cacheDir,
@@ -108,8 +113,8 @@ class RuneGlTextureController {
     if (_disposed || id == null) return;
     await _channel.invokeMethod<void>('resize', <String, Object>{
       'textureId': id,
-      'width': width.clamp(2, 8192),
-      'height': height.clamp(2, 8192),
+      'width': clampRuneGlDimension(width),
+      'height': clampRuneGlDimension(height),
     });
   }
 
@@ -695,10 +700,12 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
       builder: (context, constraints) {
         final size = constraints.biggest;
         if (size.width > 0 && size.height > 0 && size.isFinite) {
-          final physW = (widget.targetWidth ?? (size.width * dpr).round())
-              .clamp(2, 8192);
-          final physH = (widget.targetHeight ?? (size.height * dpr).round())
-              .clamp(2, 8192);
+          final physW = clampRuneGlDimension(
+            widget.targetWidth ?? (size.width * dpr).round(),
+          );
+          final physH = clampRuneGlDimension(
+            widget.targetHeight ?? (size.height * dpr).round(),
+          );
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted) return;
             _ensureSize(physW, physH);

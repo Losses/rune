@@ -65,6 +65,7 @@ struct rune_gl_entry {
     uint32_t last_tex_id;
     uint32_t last_width;
     uint32_t last_height;
+    GLuint placeholder_tex;
     char *pending_scene_id;
     bool pending_destroy;
     bool destroy_task_posted;
@@ -90,7 +91,27 @@ static uint32_t clamp_dim(int64_t value) {
     if (value > (int64_t) RUNE_GL_MAX_DIM) {
         return RUNE_GL_MAX_DIM;
     }
-    return (uint32_t) value;
+    return ((uint32_t) value) & ~1u;
+}
+
+static GLuint ensure_black_placeholder_tex(GLuint *tex_slot) {
+    if (*tex_slot != 0) {
+        return *tex_slot;
+    }
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if (tex != 0) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        static const uint8_t black[4] = {0, 0, 0, 255};
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        *tex_slot = tex;
+    }
+    return *tex_slot;
 }
 
 static const void *resolve_gl_proc_addr(const char *name) {
@@ -160,6 +181,12 @@ static void rune_gl_entry_unref(struct rune_gl_entry *entry) {
         return;
     }
 
+    if (entry->placeholder_tex != 0) {
+        if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
+            glDeleteTextures(1, &entry->placeholder_tex);
+        }
+        entry->placeholder_tex = 0;
+    }
     if (entry->renderer != NULL && entry->syms.destroy != NULL) {
         rune_get_proc_addr_fn loader = (eglGetCurrentContext() != EGL_NO_CONTEXT) ? &resolve_gl_proc_addr : NULL;
         entry->syms.destroy(entry->renderer, loader);
@@ -231,6 +258,10 @@ static int on_resolve_texture_frame(size_t fl_width, size_t fl_height, void *use
 
     if (pending_destroy) {
         free(scene_id);
+        if (entry->placeholder_tex != 0) {
+            glDeleteTextures(1, &entry->placeholder_tex);
+            entry->placeholder_tex = 0;
+        }
         if (renderer != NULL && destroy_fn != NULL) {
             destroy_fn(renderer, &resolve_gl_proc_addr);
         }
@@ -255,23 +286,33 @@ static int on_resolve_texture_frame(size_t fl_width, size_t fl_height, void *use
             free(scene_id);
             return -1;
         }
-        entry->last_tex_id = 0;
-        entry->last_width = 0;
-        entry->last_height = 0;
         free(scene_id);
     }
 
     uint32_t tex_id = 0;
     int32_t rc = render_fn(renderer, req_w, req_h, &resolve_gl_proc_addr, &tex_id);
     if (rc == 0) {
-        // T0 AB-frame Phase A completed offscreen render and flushed; hold the
-        // previous presented texture until Phase B presents on the next VSync.
-        if (entry->last_tex_id != 0 && entry->last_width == req_w && entry->last_height == req_h) {
+        // T0 AB-frame Phase A completed offscreen render and flushed; preserve
+        // the previous presented texture across setScene/resize until Phase B
+        // presents on the next VSync, or return a 1x1 black placeholder before
+        // the first frame has presented.
+        if (entry->last_tex_id != 0) {
             frame_out->gl.target = GL_TEXTURE_2D;
             frame_out->gl.name = entry->last_tex_id;
             frame_out->gl.format = GL_RGBA8_OES;
             frame_out->gl.width = entry->last_width;
             frame_out->gl.height = entry->last_height;
+            frame_out->destroy = on_resolved_frame_destroy;
+            frame_out->userdata = rune_gl_entry_ref(entry);
+            return 0;
+        }
+        GLuint placeholder = ensure_black_placeholder_tex(&entry->placeholder_tex);
+        if (placeholder != 0) {
+            frame_out->gl.target = GL_TEXTURE_2D;
+            frame_out->gl.name = placeholder;
+            frame_out->gl.format = GL_RGBA8_OES;
+            frame_out->gl.width = 1;
+            frame_out->gl.height = 1;
             frame_out->destroy = on_resolved_frame_destroy;
             frame_out->userdata = rune_gl_entry_ref(entry);
             return 0;

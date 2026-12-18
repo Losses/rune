@@ -198,6 +198,9 @@ class RuneGlTextureWindows
   uint32_t desired_height_ = 2;
   uint32_t active_width_ = 0;
   uint32_t active_height_ = 0;
+  uint32_t failed_resize_width_ = 0;
+  uint32_t failed_resize_height_ = 0;
+  uint64_t resize_error_log_count_ = 0;
   std::string pending_scene_id_;
   bool has_pending_scene_ = false;
   bool warmup_begin_pending_ = false;

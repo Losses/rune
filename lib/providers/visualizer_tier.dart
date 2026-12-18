@@ -115,18 +115,30 @@ class TierProfile {
   bool get supportsAbTimeSlicing =>
       tier == VisualizerTier.t0 && targetFps == 30;
 
+  /// Whether T0 AB-frame offscreen time-slicing activates for [sceneId].
+  ///
+  /// Only enabled on T0 when the active native GL scene downscales into an
+  /// offscreen scene FBO (`out_w < width || out_h < height`). `meadow` and
+  /// `validation` render their final pass at 1:1 (`out_w == width`) so they
+  /// never defer Phase A and must stay on 30 fps `TierFramePace.shared`.
+  bool usesAbTimeSlicingForScene(String? sceneId) =>
+      supportsAbTimeSlicing &&
+      sceneId != null &&
+      sceneId != 'meadow' &&
+      sceneId != 'validation';
+
   /// Whether the native GL renderer executes non-pixel-art scenes internally
-  /// at `0.5x` and upscales 2x on GPU (`SceneCnn`), so Dart supplies the full
-  /// display-sized target texture (capped at 1920x1080) instead of shrinking
-  /// the Flutter texture.
+  /// at `0.5x` and upscales 2x on GPU (`SceneCnn`), so Dart supplies the
+  /// tier-capped display target texture (1024x768 on T0, 1920x1080 on T1)
+  /// instead of shrinking the Flutter texture.
   bool get usesGlInternalHalfRes =>
       tier == VisualizerTier.t0 || tier == VisualizerTier.t1;
 
   static const TierProfile t0Profile = TierProfile(
     tier: VisualizerTier.t0,
     renderScale: 0.50,
-    maxWidth: 1920,
-    maxHeight: 1080,
+    maxWidth: 1024,
+    maxHeight: 768,
     targetFps: 30,
     bloomLevels: 0,
     maxRaymarchSteps: 16,

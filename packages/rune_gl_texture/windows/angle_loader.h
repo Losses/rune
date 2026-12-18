@@ -87,6 +87,16 @@ constexpr unsigned int kGlVendor = 0x1F00;
 constexpr unsigned int kGlRenderer = 0x1F01;
 constexpr unsigned int kGlVersion = 0x1F02;
 
+// GLES 3.0 sync objects for cross-API synchronization (ANGLE Vulkan -> D3D11).
+using GLsync = struct __GLsync*;
+using GLenum = unsigned int;
+using GLbitfield = unsigned int;
+using GLuint64 = uint64_t;
+constexpr GLenum kGlSyncGpuCommandsComplete = 0x9117;
+constexpr GLbitfield kGlSyncFlushCommandsBit = 0x00000001;
+constexpr GLenum kGlAlreadySignaled = 0x911A;
+constexpr GLenum kGlConditionSatisfied = 0x911C;
+
 using PFNEGLCREATEDEVICEANGLEPROC = EGLDeviceEXT(__stdcall*)(EGLint,
                                                              void*,
                                                              const EGLAttrib*);
@@ -129,6 +139,9 @@ using PfnEglSetBlobCacheFuncsAndroid = void(__stdcall*)(EGLDisplay,
 using PfnGlFlush = void(__stdcall*)();
 using PfnGlFinish = void(__stdcall*)();
 using PfnGlGetString = const unsigned char*(__stdcall*)(unsigned int);
+using PfnGlFenceSync = GLsync(__stdcall*)(GLenum, GLbitfield);
+using PfnGlClientWaitSync = GLenum(__stdcall*)(GLsync, GLbitfield, GLuint64);
+using PfnGlDeleteSync = void(__stdcall*)(GLsync);
 
 // Dynamically loads ANGLE (`libEGL.dll` + `libGLESv2.dll`) and provides
 // an on-disk `EGL_ANDROID_blob_cache` for compiled DXBC shaders.
@@ -171,6 +184,9 @@ class AngleLoader {
   PfnGlFlush glFlush = nullptr;
   PfnGlFinish glFinish = nullptr;
   PfnGlGetString glGetString = nullptr;
+  PfnGlFenceSync glFenceSync = nullptr;
+  PfnGlClientWaitSync glClientWaitSync = nullptr;
+  PfnGlDeleteSync glDeleteSync = nullptr;
 
  private:
   HMODULE egl_module_ = nullptr;

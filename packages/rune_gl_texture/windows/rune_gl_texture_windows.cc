@@ -98,7 +98,7 @@ uint32_t ClampDimension(uint32_t value) {
   if (value > 8192u) {
     return 8192u;
   }
-  return value;
+  return value & ~1u;
 }
 
 std::string FormatEglError(const char* prefix, EGLint err) {
@@ -244,6 +244,11 @@ void RuneGlTextureWindows::Resize(uint32_t width, uint32_t height) {
     }
     desired_width_ = clamped_w;
     desired_height_ = clamped_h;
+    if (clamped_w != failed_resize_width_ ||
+        clamped_h != failed_resize_height_) {
+      failed_resize_width_ = 0;
+      failed_resize_height_ = 0;
+    }
     frame_requested_ = true;
   }
   cv_.notify_one();
@@ -1015,6 +1020,8 @@ bool RuneGlTextureWindows::InitializeOnRenderThread(CreateError* error_out) {
 
   rust_renderer_ = hub_.create(shader_dir, asset_dir, cache_dir);
   if (rust_renderer_ == nullptr) {
+    angle_.eglMakeCurrent(egl_display_, kEglNoSurface, kEglNoSurface,
+                          kEglNoContext);
     DestroySlotEglSurface(initial_slots[0].get());
     DestroySlotEglSurface(initial_slots[1].get());
     if (error_out != nullptr) {
@@ -1031,6 +1038,8 @@ bool RuneGlTextureWindows::InitializeOnRenderThread(CreateError* error_out) {
       hub_.destroy(rust_renderer_, &ResolveCurrentThreadGlProc);
       g_tls_angle_loader = nullptr;
       rust_renderer_ = nullptr;
+      angle_.eglMakeCurrent(egl_display_, kEglNoSurface, kEglNoSurface,
+                            kEglNoContext);
       DestroySlotEglSurface(initial_slots[0].get());
       DestroySlotEglSurface(initial_slots[1].get());
       if (error_out != nullptr) {
@@ -1140,6 +1149,7 @@ void RuneGlTextureWindows::RenderThreadMain() {
   }
 
   g_tls_angle_loader = &angle_;
+  uint64_t render_error_count = 0;
 
   for (;;) {
     uint32_t target_w = 0;
@@ -1149,24 +1159,30 @@ void RuneGlTextureWindows::RenderThreadMain() {
     bool run_warmup_begin = false;
     uint32_t warmup_tier = 2;
     bool run_warmup_step = false;
+    bool should_resize = false;
 
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      cv_.wait(lock, [this]() {
+      const auto has_pending_resize = [this]() {
+        return (desired_width_ != active_width_ ||
+                desired_height_ != active_height_) &&
+               (desired_width_ != failed_resize_width_ ||
+                desired_height_ != failed_resize_height_);
+      };
+      cv_.wait(lock, [this, &has_pending_resize]() {
         return stopping_ || frame_requested_ || has_pending_scene_ ||
                warmup_begin_pending_ || warmup_active_ ||
-               has_reapable_retired_ || desired_width_ != active_width_ ||
-               desired_height_ != active_height_;
+               has_reapable_retired_ || has_pending_resize();
       });
 
       if (stopping_) {
         break;
       }
 
+      should_resize = has_pending_resize();
       const bool should_render = frame_requested_ || has_pending_scene_ ||
                                  warmup_begin_pending_ || warmup_active_ ||
-                                 desired_width_ != active_width_ ||
-                                 desired_height_ != active_height_;
+                                 should_resize;
       frame_requested_ = false;
       target_w = desired_width_;
       target_h = desired_height_;
@@ -1242,7 +1258,7 @@ void RuneGlTextureWindows::RenderThreadMain() {
       }
     }
 
-    if (target_w != active_width_ || target_h != active_height_) {
+    if (should_resize) {
       std::shared_ptr<SurfaceSlot> new_slots[2];
       std::string resize_err;
       if (CreateDoubleBufferedSlots(target_w, target_h, new_slots,
@@ -1264,8 +1280,23 @@ void RuneGlTextureWindows::RenderThreadMain() {
         }
         active_width_ = target_w;
         active_height_ = target_h;
+        failed_resize_width_ = 0;
+        failed_resize_height_ = 0;
         front_index_ = 0;
         has_rendered_frame_ = false;
+      } else {
+        uint64_t err_count = 0;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          failed_resize_width_ = target_w;
+          failed_resize_height_ = target_h;
+          err_count = ++resize_error_log_count_;
+        }
+        if (err_count <= 5u || (err_count % 60u) == 0u) {
+          LogAngleInfo("Resize to " + std::to_string(target_w) + "x" +
+                       std::to_string(target_h) + " failed (count=" +
+                       std::to_string(err_count) + "): " + resize_err);
+        }
       }
     }
 
@@ -1295,13 +1326,42 @@ void RuneGlTextureWindows::RenderThreadMain() {
         &ResolveCurrentThreadGlProc);
     // rc == 1: frame presented; rc == 0: T0 AB-frame Phase A deferred (skip
     // swap/present); rc < 0: render error.
+    if (rc < 0) {
+      ++render_error_count;
+      if (render_error_count <= 5u || (render_error_count % 60u) == 0u) {
+        LogAngleInfo("rune_gl_render_to_surface failed (rc=" +
+                     std::to_string(rc) + ", count=" +
+                     std::to_string(render_error_count) + ")");
+      }
+      continue;
+    }
     if (rc != 1) {
       continue;
     }
 
-    // Flush ANGLE's D3D11 device context so the shared texture commands are
-    // visible to Flutter's D3D11 device before notifying the registrar.
-    if (angle_.glFlush != nullptr) {
+    if (angle_backend_name_ != "D3D11") {
+      // Cross-API sync (ANGLE Vulkan -> Flutter D3D11 compositor): wait for
+      // GPU commands on the shared texture to complete before presenting.
+      constexpr GLuint64 kSyncTimeoutNs = 1000000000ull;
+      bool synced = false;
+      if (angle_.glFenceSync != nullptr &&
+          angle_.glClientWaitSync != nullptr &&
+          angle_.glDeleteSync != nullptr) {
+        GLsync sync = angle_.glFenceSync(kGlSyncGpuCommandsComplete, 0u);
+        if (sync != nullptr) {
+          const GLenum wait_res = angle_.glClientWaitSync(
+              sync, kGlSyncFlushCommandsBit, kSyncTimeoutNs);
+          angle_.glDeleteSync(sync);
+          synced = (wait_res == kGlAlreadySignaled ||
+                    wait_res == kGlConditionSatisfied);
+        }
+      }
+      if (!synced && angle_.glFinish != nullptr) {
+        angle_.glFinish();
+      }
+    } else if (angle_.glFlush != nullptr) {
+      // Flush ANGLE's D3D11 device context so the shared texture commands are
+      // visible to Flutter's D3D11 device before notifying the registrar.
       angle_.glFlush();
     }
 

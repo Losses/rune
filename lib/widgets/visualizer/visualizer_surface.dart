@@ -513,7 +513,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     // so their art scales by whole physical pixels; Paperclip uses the
     // 1920x1080-capped screen render size (`scaleOfScreen: true`); all other
     // GPU scenes keep the tier's render-scale budget.
-    final spec = SceneRegistry.byName(_latestFrame?.sceneName ?? '');
+    final spec = SceneRegistry.byName(
+      _preparedSceneId ?? _latestFrame?.sceneName ?? '',
+    );
     final (width, height) = spec.rendersAtPhysicalSize
         ? visualizerPhysicalSize(size, pixelRatio)
         : spec.pixelArt
@@ -774,13 +776,14 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         _pixelRatio,
         profile,
       );
-      // T0 AB-frame offscreen time-slicing activates across all T0 native GL
-      // scenes: continuous 3D scenes render internally at 0.5x and upscale 2x
-      // via SceneCnn, while pixel-art scenes keep their internal downscaled
-      // grids. Tick at 60 Hz VSync so odd ticks run Phase A (low-res scene
-      // render + glFlush, no present) and even ticks run Phase B (SceneCnn 2x
-      // upscale/post + present), yielding smooth 30 presented fps.
-      final usesAbTimeSlicing = profile.supportsAbTimeSlicing;
+      // T0 AB-frame offscreen time-slicing activates only for T0 scenes that
+      // downscale into an offscreen FBO (continuous 3D scenes at 0.5x upscaled
+      // via SceneCnn, and Paperclip at 0.25x). Tick at 60 Hz VSync so odd
+      // ticks run Phase A (low-res render + glFlush, no present) and even
+      // ticks run Phase B (upscale/post + present), yielding 30 presented fps.
+      // Scenes that render at 1:1 (`meadow`, `validation`) never defer Phase A
+      // and must stay on 30 fps `TierFramePace.shared`.
+      final usesAbTimeSlicing = profile.usesAbTimeSlicingForScene(nativeScene);
       return ColoredBox(
         key: const ValueKey('visualizer_native_gl'),
         color: Colors.black,

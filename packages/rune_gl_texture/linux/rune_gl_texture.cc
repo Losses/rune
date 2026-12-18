@@ -82,6 +82,16 @@ bool load_hub_symbols(HubSymbols* out, GError** error) {
   return true;
 }
 
+uint32_t clamp_dim(uint32_t value) {
+  if (value < 2u) {
+    return 2u;
+  }
+  if (value > 8192u) {
+    return 8192u;
+  }
+  return value & ~1u;
+}
+
 GLuint ensure_black_placeholder_tex(GLuint* tex_slot) {
   if (*tex_slot != 0) {
     return *tex_slot;
@@ -180,8 +190,8 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
   g_mutex_lock(&self->mutex);
   self->in_populate = TRUE;
   gboolean pending_destroy = self->pending_destroy;
-  uint32_t req_w = self->width < 2 ? 2 : self->width;
-  uint32_t req_h = self->height < 2 ? 2 : self->height;
+  uint32_t req_w = clamp_dim(self->width);
+  uint32_t req_h = clamp_dim(self->height);
   gchar* scene_id = self->pending_scene_id;
   self->pending_scene_id = nullptr;
   gboolean warmup_begin_pending = self->warmup_begin_pending;
@@ -239,9 +249,6 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
       g_free(scene_id);
       return FALSE;
     }
-    self->last_tex_id = 0;
-    self->last_width = 0;
-    self->last_height = 0;
     g_free(scene_id);
   }
 
@@ -292,10 +299,10 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
   uint32_t tex_id = 0;
   int32_t rc = render_fn(renderer, req_w, req_h, &resolve_gl_proc_addr, &tex_id);
   if (rc == 0) {
-    // T0 AB-frame Phase A completed offscreen render and flushed; hold the
-    // previous presented texture until Phase B presents on the next VSync.
-    if (self->last_tex_id != 0 && self->last_width == req_w &&
-        self->last_height == req_h) {
+    // T0 AB-frame Phase A completed offscreen render and flushed; preserve the
+    // previous presented texture across setScene/resize until Phase B presents
+    // on the next VSync.
+    if (self->last_tex_id != 0) {
       *target = GL_TEXTURE_2D;
       *name = self->last_tex_id;
       *width = self->last_width;
@@ -339,6 +346,8 @@ static void rune_gl_texture_dispose(GObject* object) {
   }
   void* renderer = self->renderer;
   self->renderer = nullptr;
+  GLuint placeholder_tex = self->warmup_placeholder_tex;
+  self->warmup_placeholder_tex = 0;
   RuneGlDestroyFn destroy_fn = self->syms.destroy;
   void* dl_handle = self->syms.handle;
   self->syms.handle = nullptr;
@@ -356,6 +365,9 @@ static void rune_gl_texture_dispose(GObject* object) {
     cb_notify(cb_data);
   }
   // Fallback teardown if the window/engine closed before a final populate().
+  if (placeholder_tex != 0 && eglGetCurrentContext() != EGL_NO_CONTEXT) {
+    glDeleteTextures(1, &placeholder_tex);
+  }
   if (renderer != nullptr && destroy_fn != nullptr) {
     GetProcAddrFn loader = eglGetCurrentContext() != EGL_NO_CONTEXT
                                ? &resolve_gl_proc_addr
@@ -446,8 +458,8 @@ RuneGlTexture* rune_gl_texture_new(uint32_t width,
       RUNE_GL_TEXTURE(g_object_new(rune_gl_texture_get_type(), nullptr));
   self->syms = syms;
   self->renderer = renderer;
-  self->width = width < 2 ? 2 : width;
-  self->height = height < 2 ? 2 : height;
+  self->width = clamp_dim(width);
+  self->height = clamp_dim(height);
   self->pending_scene_id = nullptr;
   self->pending_destroy = FALSE;
   self->destroy_idle_posted = FALSE;
@@ -459,8 +471,8 @@ void rune_gl_texture_resize(RuneGlTexture* self,
                             uint32_t height) {
   g_return_if_fail(RUNE_IS_GL_TEXTURE(self));
   g_mutex_lock(&self->mutex);
-  self->width = width < 2 ? 2 : width;
-  self->height = height < 2 ? 2 : height;
+  self->width = clamp_dim(width);
+  self->height = clamp_dim(height);
   g_mutex_unlock(&self->mutex);
 }
 
