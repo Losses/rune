@@ -1614,7 +1614,9 @@ impl MeadowScene {
         }
 
         let is_t0 = matches!(prep.profile.tier, DeviceTier::T0);
-        let chunk_upload_budget = if is_t0 { 1 } else { 2 };
+        let is_t1 = matches!(prep.profile.tier, DeviceTier::T1);
+        let is_low_tier = is_t0 || is_t1;
+        let chunk_upload_budget = if is_low_tier { 1 } else { 2 };
 
         let cam_y = st[4];
         let cam_f = [st[8], st[9], st[10]];
@@ -1684,8 +1686,8 @@ impl MeadowScene {
         let cam_m = matrices(cam_f, aspect, art_h);
         let planes = frustum_planes(&cam_m.vp);
 
-        // Snap shadow origin to 5.0m (exact texel multiple for 512) with 50m forward bias
-        let sh_size: u32 = 512;
+        // Snap shadow origin to 5.0m (exact texel multiple for 256/512) with 50m forward bias
+        let sh_size: u32 = if is_t1 { 256 } else { 512 };
         if self.gl.ensure_shadow_size_safe(gl, sh_size) {
             self.sh_dirty = true;
         }
@@ -1761,11 +1763,11 @@ impl MeadowScene {
             + (sun_dir_light[2] - self.last_sh_sun[2]).abs();
         let need_shadow = !is_t0
             && (self.sh_dirty
-                || any_sh_chunk_fading
+                || (!is_t1 && any_sh_chunk_fading)
                 || sh_chunks_changed
                 || sox != self.last_sh_origin[0]
                 || soz != self.last_sh_origin[1]
-                || sun_delta > 0.002
+                || sun_delta > if is_t1 { 0.005 } else { 0.002 }
                 || (shadow_strength - self.last_sh_strength).abs() > 0.01
                 || sh_size != self.last_sh_size);
         if need_shadow {
@@ -1782,7 +1784,8 @@ impl MeadowScene {
                     let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
                     self.gl.set_vec3(gl, PROG_SHADOW, UniformSlot::Off, off);
                     self.gl.set_f32(gl, PROG_SHADOW, UniformSlot::Hide, hide);
-                    self.gl.draw_chunk_blobs(gl, &c.buffers, false);
+                    let sh_use_far = is_t1 && c.buffers.far_vao.is_some();
+                    self.gl.draw_chunk_blobs(gl, &c.buffers, sh_use_far);
                 }
             }
             self.gl.invalidate_depth_attachment(gl, self.gl.sh_fbo);
@@ -1802,7 +1805,7 @@ impl MeadowScene {
         let g_r = st[274];
         let mut grass_runs: [Vec<(usize, i32, usize)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         // (cell, u_g_per, mesh_id, max_items, per_item_indices)
-        let (card_mesh, card_indices) = if is_t0 {
+        let (card_mesh, card_indices) = if is_low_tier {
             (StaticMeshId::GrassCardLite, 6usize)
         } else {
             (StaticMeshId::GrassCard, 12usize)
@@ -1813,7 +1816,7 @@ impl MeadowScene {
             (2.0, CARD_BLADES, card_mesh, 10, card_indices),
         ];
         for (ri, &(cell, per, _, max_items, _)) in grass_meta.iter().enumerate() {
-            if is_t0 && ri == 0 {
+            if is_low_tier && ri == 0 {
                 continue;
             }
             let base = 250 + ri * 8;
@@ -1869,7 +1872,7 @@ impl MeadowScene {
         // (u_f_mode, r_min, r_max, mesh_id, per_item_indices)
         let flower_passes: [(f32, f32, f32, StaticMeshId, usize); 2] = [
             (1.0, 0.0, 10.0, StaticMeshId::FlowerNear, 96),
-            if is_t0 {
+            if is_low_tier {
                 (0.0, 0.0, fl_r + 1.0, StaticMeshId::FlowerLite, 36)
             } else {
                 (0.0, 7.0, fl_r + 1.0, StaticMeshId::Flower, 48)
@@ -1877,7 +1880,7 @@ impl MeadowScene {
         ];
         let mut flower_ranges = [(0usize, 0i32); 2];
         for (fi, &(_, r_min, r_max, _, _)) in flower_passes.iter().enumerate() {
-            if (is_t0 && fi == 0) || r_max <= r_min.max(0.0) {
+            if (is_low_tier && fi == 0) || r_max <= r_min.max(0.0) {
                 continue;
             }
             let half_r = (r_max / fl_cell).ceil() as i32;
@@ -1909,7 +1912,7 @@ impl MeadowScene {
         let mut baked_grass_near = 0i32;
         let mut baked_grass_cards = [0i32; 2];
         let mut baked_flowers = [0i32; 2];
-        if is_t0 {
+        if is_low_tier {
             self.gl.upload_cells_safe(gl, &self.cell_scratch);
         } else {
             let fwl = (cam_m.f[0] + 1e-5).hypot(cam_m.f[2]).max(1e-8);
@@ -2235,11 +2238,11 @@ impl MeadowScene {
         );
         self.gl.set_cull_face(gl, false);
 
-        // 1D. T0 Flower pass (12-gon contour mesh, ZERO discard -> Pure Opaque!)
+        // 1D. T0-T1 Flower pass (12-gon contour mesh, ZERO discard -> Pure Opaque!)
         let mut flower_tile_runs = 0usize;
         let mut flower_instances = 0i64;
         let mut flower_pass_instances = [0i64; 2];
-        if is_t0 {
+        if is_low_tier {
             let (offset, count) = flower_ranges[1];
             if count > 0 {
                 let (_, _, _, mesh_id, per_item_indices) = flower_passes[1];
@@ -2302,7 +2305,7 @@ impl MeadowScene {
                 let den_x = st[base + 6];
                 let den_y = st[base + 7];
                 let g_mask = ((4096.0 / cell).round() as i32) - 1;
-                if is_t0 {
+                if is_low_tier {
                     self.gl.use_program(gl, PROG_GRASS_CARD_T0)?;
                     self.gl
                         .set_f32(gl, PROG_GRASS_CARD_T0, UniformSlot::GR, g_r);
@@ -2343,8 +2346,8 @@ impl MeadowScene {
             }
         }
 
-        // 2C. T1-T3 Flowers pass (pre-baked via TF -> drawn instanced)
-        if !is_t0 {
+        // 2C. T2-T3 Flowers pass (pre-baked via TF -> drawn instanced)
+        if !is_low_tier {
             for fi in 0..2 {
                 let (_, count) = flower_ranges[fi];
                 if baked_flowers[fi] <= 0 {
@@ -2360,13 +2363,13 @@ impl MeadowScene {
         // 6. Blobs pass: blob_near first, then blob_far (zero gl_FragDepth -> Hardware Early-Z!)
         let lod_half = CHUNK * 0.75;
         let lod_near_max_sq = (LOD_FAR + lod_half).powi(2);
-        let lod_far_min_sq = if is_t0 {
+        let lod_far_min_sq = if is_low_tier {
             -1.0
         } else {
             (LOD_NEAR - lod_half).max(0.0).powi(2)
         };
 
-        if !is_t0 {
+        if !is_low_tier {
             self.gl.use_program(gl, PROG_BLOB_NEAR)?;
             self.gl.set_vec3(
                 gl,
@@ -2395,7 +2398,7 @@ impl MeadowScene {
             }
         }
 
-        let blob_far_prog = if is_t0 {
+        let blob_far_prog = if is_low_tier {
             PROG_BLOB_FAR_T0
         } else {
             PROG_BLOB_FAR
@@ -2405,7 +2408,7 @@ impl MeadowScene {
             gl,
             blob_far_prog,
             UniformSlot::Lod,
-            if is_t0 {
+            if is_low_tier {
                 [1.0, 0.0, 0.0]
             } else {
                 [1.0, LOD_NEAR, LOD_FAR]
@@ -2413,12 +2416,12 @@ impl MeadowScene {
         );
         self.batch_far_keys_scratch.clear();
         for &(d2, key, hide) in &vis_chunks {
-            if !is_t0 && hide.abs() > 1e-4 {
+            if !is_low_tier && hide.abs() > 1e-4 {
                 continue;
             }
             if let Some(c) = self.chunks.get(&key)
                 && d2 > lod_far_min_sq
-                && (is_t0 || c.buffers.far_vao.is_some())
+                && (is_low_tier || c.buffers.far_vao.is_some())
             {
                 let use_far = c.buffers.far_vao.is_some();
                 let has_data = if use_far {
@@ -2486,7 +2489,7 @@ impl MeadowScene {
             self.gl.set_f32(gl, blob_far_prog, UniformSlot::Hide, 0.0);
             self.gl.draw_blob_far_batch(gl);
         }
-        if !is_t0 {
+        if !is_low_tier {
             for &(d2, key, hide) in &vis_chunks {
                 if hide.abs() <= 1e-4 {
                     continue;
@@ -2504,7 +2507,7 @@ impl MeadowScene {
         }
         for &(d2, idx, hide) in &old_vis {
             let c = &self.old_chunks[idx];
-            if (is_t0 || c.buffers.far_vao.is_some()) && d2 > lod_far_min_sq {
+            if (is_low_tier || c.buffers.far_vao.is_some()) && d2 > lod_far_min_sq {
                 let off = self.wrapped_chunk_offset(c, cam_mod, cam_y);
                 self.gl.set_vec3(gl, blob_far_prog, UniformSlot::Off, off);
                 self.gl.set_f32(gl, blob_far_prog, UniformSlot::Hide, hide);
