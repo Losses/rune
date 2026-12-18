@@ -43,6 +43,8 @@ const PARAM_ROOF_TORII: usize = 25;
 const PARAM_DETAIL: usize = 27;
 /// `rvReadParam(33.0)` (`blurP`) in `neon_street_compose.frag`.
 const PARAM_BLUR_P: usize = 33;
+/// `rvReadParam(42.0)` (`paletteP`) in `neon_street_grade.frag`.
+const PARAM_PALETTE_P: usize = 42;
 /// `rvReadParam(45.0)` (`inkP`) in `neon_street_compose.frag`.
 const PARAM_INK_P: usize = 45;
 /// `rvReadCore(24.0)` (`quality`) = `uFrame[208 + 24]`.
@@ -822,9 +824,9 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> NeonStreetShaderSet {
             ),
             facade_upper: (
                 "neon_street/facade_upper.vert",
-                "neon_street/facade_upper.frag",
+                "neon_street/facade_upper_t1.frag",
             ),
-            city: ("neon_street/city.vert", "neon_street/city.frag"),
+            city: ("neon_street/city.vert", "neon_street/city_t1.frag"),
             billboard: ("neon_street/billboard.vert", "neon_street/billboard.frag"),
             sign: ("neon_street/sign.vert", "neon_street/sign.frag"),
             solid_prop: (
@@ -837,11 +839,11 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> NeonStreetShaderSet {
             ),
             cutout_prop: (
                 "neon_street/cutout_prop.vert",
-                "neon_street/cutout_prop.frag",
+                "neon_street/cutout_prop_t1.frag",
             ),
             ground: ("neon_street/ground.vert", "neon_street/ground_t1.frag"),
             strings: ("neon_street/strings.vert", "neon_street/strings.frag"),
-            wires: Some(("neon_street/wires.vert", "neon_street/wires.frag")),
+            wires: Some(("neon_street/wires_lite.vert", "neon_street/wires_lite.frag")),
         },
         DeviceTier::T2 | DeviceTier::T3 => NeonStreetShaderSet {
             facade_shop: (
@@ -2557,7 +2559,33 @@ pub(crate) fn render(
         Some((v, f)) => Some(ctx.get_or_compile_program_pair(v, f)?),
         None => None,
     };
-    let prog_grade = ctx.get_or_compile_program("neon_street_grade.frag")?;
+    let (grade_shader, fuses_ink) = {
+        let u = &ctx.packed_frame().u_frame;
+        let palette_p = (u.get(PARAM_PALETTE_P).copied().unwrap_or(0.0) + 0.5).floor() as i32;
+        let ink_p = u.get(PARAM_INK_P).copied().unwrap_or(0.0);
+        let blur_p = u.get(PARAM_BLUR_P).copied().unwrap_or(0.0);
+        let is_lite = matches!(tier, DeviceTier::T0 | DeviceTier::T1);
+        if palette_p == 0 {
+            if tier != DeviceTier::T0 && ink_p > 0.0 && blur_p <= 0.0 {
+                let s = if is_lite {
+                    "neon_street_grade_ink_p0_lite.frag"
+                } else {
+                    "neon_street_grade_ink_p0.frag"
+                };
+                (s, true)
+            } else {
+                let s = if is_lite {
+                    "neon_street_grade_p0_lite.frag"
+                } else {
+                    "neon_street_grade_p0.frag"
+                };
+                (s, false)
+            }
+        } else {
+            ("neon_street_grade.frag", false)
+        }
+    };
+    let prog_grade = ctx.get_or_compile_program(grade_shader)?;
 
     let glyphs_tex =
         ctx.get_or_load_asset_texture("neon_street/glyphs.png", TextureSampling::linear_clamp());
@@ -2639,7 +2667,7 @@ pub(crate) fn render(
                 prep.profile,
                 prep.state_height,
             );
-            ops.bind_sampler_2d(prog_grade, "uTrail", 0, handles.fallback_tex);
+            ops.bind_sampler_2d(prog_grade, "uTrail", 0, street_tex);
             ops.bind_sampler_2d(prog_grade, "uStreet", 1, street_tex);
             ops.draw_fullscreen_triangle(handles.vao);
             ops.invalidate_fbo(street_fbo, 1);
@@ -2659,7 +2687,7 @@ pub(crate) fn render(
         );
     }
 
-    let bypass_compose = can_bypass_compose(&ctx.packed_frame().u_frame);
+    let bypass_compose = can_bypass_compose(&ctx.packed_frame().u_frame) || fuses_ink;
     let (street_fbo, street_tex, street_depth_tex, mrt_attachments) = if use_mrt_depth {
         let (fbo, tex, depth_tex, _hw_depth_tex) =
             ctx.ensure_depth_mrt_scene_target(DEPTH_MRT_KEY, street_w, street_h)?;
@@ -2753,8 +2781,18 @@ pub(crate) fn render(
             prep.profile,
             prep.state_height,
         );
-        ops.bind_sampler_2d(prog_grade, "uTrail", 0, grade_trail_tex);
-        ops.bind_sampler_2d(prog_grade, "uStreet", 1, street_tex);
+        if fuses_ink {
+            ops.bind_sampler_2d(prog_grade, "uStreet", 0, street_tex);
+            ops.bind_sampler_2d(
+                prog_grade,
+                "uDepth",
+                1,
+                street_depth_tex.unwrap_or(handles.fallback_tex),
+            );
+        } else {
+            ops.bind_sampler_2d(prog_grade, "uTrail", 0, grade_trail_tex);
+            ops.bind_sampler_2d(prog_grade, "uStreet", 1, street_tex);
+        }
         ops.draw_fullscreen_triangle(handles.vao);
 
         ops.invalidate_fbo(street_fbo, mrt_attachments);
@@ -2794,15 +2832,26 @@ mod tests {
 
         let t1 = shaders_for_tier(DeviceTier::T1);
         assert_eq!(t1.facade_shop.1, "neon_street/facade_shop.frag");
-        assert_eq!(t1.facade_upper.1, "neon_street/facade_upper.frag");
+        assert_eq!(t1.facade_upper.1, "neon_street/facade_upper_t1.frag");
+        assert_eq!(t1.city.1, "neon_street/city_t1.frag");
         assert_eq!(t1.solid_prop.1, "neon_street/solid_prop_lite.frag");
         assert_eq!(t1.glyph_prop.1, "neon_street/glyph_prop_lite.frag");
-        assert!(t1.wires.is_some());
+        assert_eq!(t1.cutout_prop.1, "neon_street/cutout_prop_t1.frag");
+        assert_eq!(
+            t1.wires,
+            Some(("neon_street/wires_lite.vert", "neon_street/wires_lite.frag"))
+        );
 
         let t2 = shaders_for_tier(DeviceTier::T2);
+        assert_eq!(t2.facade_upper.1, "neon_street/facade_upper.frag");
+        assert_eq!(t2.city.1, "neon_street/city.frag");
         assert_eq!(t2.solid_prop.1, "neon_street/solid_prop.frag");
         assert_eq!(t2.glyph_prop.1, "neon_street/glyph_prop.frag");
-        assert!(t2.wires.is_some());
+        assert_eq!(t2.cutout_prop.1, "neon_street/cutout_prop.frag");
+        assert_eq!(
+            t2.wires,
+            Some(("neon_street/wires.vert", "neon_street/wires.frag"))
+        );
     }
 
     #[test]

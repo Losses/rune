@@ -292,10 +292,15 @@ mod tests {
 
         let ns_t1 = neon_street::shaders_for_tier(DeviceTier::T1);
         assert_eq!(ns_t1.facade_shop.1, "neon_street/facade_shop.frag");
-        assert_eq!(ns_t1.facade_upper.1, "neon_street/facade_upper.frag");
+        assert_eq!(ns_t1.facade_upper.1, "neon_street/facade_upper_t1.frag");
+        assert_eq!(ns_t1.city.1, "neon_street/city_t1.frag");
         assert_eq!(ns_t1.solid_prop.1, "neon_street/solid_prop_lite.frag");
+        assert_eq!(ns_t1.cutout_prop.1, "neon_street/cutout_prop_t1.frag");
         assert_eq!(ns_t1.ground.1, "neon_street/ground_t1.frag");
-        assert!(ns_t1.wires.is_some());
+        assert_eq!(
+            ns_t1.wires,
+            Some(("neon_street/wires_lite.vert", "neon_street/wires_lite.frag"))
+        );
 
         let ns_t2 = neon_street::shaders_for_tier(DeviceTier::T2);
         assert_eq!(ns_t2.solid_prop.1, "neon_street/solid_prop.frag");

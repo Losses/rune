@@ -289,7 +289,11 @@ vec4 nsShopWallCached(float n, float s, float stRow0, float stDistrict) {
     int idx = int(floor(i + 0.5)) * 2 + ((s > 0.0) ? 1 : 0);
     return rvReadStateV4Aligned(1748 + idx * 4);
   }
+#if defined(RV_T0) || defined(RV_T1) || defined(RV_LITE)
+  return vec4(0.0, 0.0, 0.0, HALF);
+#else
   return vec4(nsShopColour(n, s, stDistrict), nsWallX(n, s));
+#endif
 }
 
 vec3 nsSignColCached(float n, float s, float stRow0, float stDistrict, float stDark) {
@@ -298,7 +302,11 @@ vec3 nsSignColCached(float n, float s, float stRow0, float stDistrict, float stD
     int idx = int(floor(i + 0.5)) * 2 + ((s > 0.0) ? 1 : 0);
     return rvReadStateV4Aligned(2132 + idx * 4).rgb;
   }
+#if defined(RV_T0) || defined(RV_T1) || defined(RV_LITE)
+  return vec3(0.0);
+#else
   return nsSignColour(n, s, stDistrict, stDark);
+#endif
 }
 
 vec4 nsSignGeomCached(float n, float s, float stRow0, vec4 stHero) {
@@ -307,7 +315,11 @@ vec4 nsSignGeomCached(float n, float s, float stRow0, vec4 stHero) {
     int idx = int(floor(i + 0.5)) * 2 + ((s > 0.0) ? 1 : 0);
     return rvReadStateV4Aligned(2516 + idx * 4);
   }
+#if defined(RV_T0) || defined(RV_T1) || defined(RV_LITE)
+  return vec4(0.0);
+#else
   return nsSignAt(n, s, stRow0, stHero);
+#endif
 }
 
 vec4 nsStringCached(float m, float stM0Base) {
@@ -316,10 +328,14 @@ vec4 nsStringCached(float m, float stM0Base) {
     int idx = int(floor(j + 0.5));
     return rvReadStateV4Aligned(2900 + idx * 4);
   }
+#if defined(RV_T0) || defined(RV_T1) || defined(RV_LITE)
+  return vec4(0.0, 0.0, 0.0, -1.0);
+#else
   if (!nsStringOn(m)) {
     return vec4(0.0, 0.0, 0.0, -1.0);
   }
   return vec4(nsLanternColour(m), 5.2 + 0.9 * nsH21(vec2(m, 2.3)));
+#endif
 }
 
 vec3 nsLanternLight(vec3 p, float stM0Base) {
@@ -353,12 +369,16 @@ vec3 nsHeroLight(vec3 p, vec4 stHero) {
 vec3 nsStreetLight(vec3 p, bool shops, float stRow0, float stM0Base, float stDistrict, float stDark, vec4 stHero, float quality) {
   vec3 e = rvReadParam(30.0) * vec3(0.9, 0.95, 1.1);
   float n0 = floor(p.z / UNIT);
-  int rows = (quality < 0.5) ? 1 : 2;
   float bright = rvReadInput(16.0) * (1.0 + rvReadInput(17.0));
   float shopGain = 0.8 * bright;
   float signGain = 0.85 * bright;
+#if defined(RV_T0) || defined(RV_T1) || defined(RV_LITE)
+  for (int ii = -1; ii <= 1; ii++) {
+#else
+  int rows = (quality < 0.5) ? 1 : 2;
   for (int ii = -2; ii <= 2; ii++) {
     if (abs(float(ii)) > float(rows)) continue;
+#endif
     float n = n0 + float(ii);
     for (int k = 0; k < 2; k++) {
       float s = float(k) * 2.0 - 1.0;

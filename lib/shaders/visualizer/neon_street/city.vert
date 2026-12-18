@@ -26,6 +26,7 @@ flat out vec4 vMeta;
 void main() {
   vec3 worldPos = aInst0.xyz + aQuadPos.x * aInst1.xyz + aQuadPos.y * aInst2.xyz;
   vWorldPos = worldPos;
-  vMeta = vec4(aInst1.w, aInst2.w, aInst0.w, 0.0);
+  float hb = (aInst0.w > 2.5) ? aInst0.y : aInst2.y;
+  vMeta = vec4(aInst1.w, aInst2.w, aInst0.w, hb);
   gl_Position = nsProjectWorld(worldPos);
 }

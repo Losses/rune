@@ -428,6 +428,21 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street_grade.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_grade.frag"
         )),
+        "neon_street_grade_p0_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_p0_body.glsl"
+        )),
+        "neon_street_grade_p0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_p0.frag"
+        )),
+        "neon_street_grade_p0_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_p0_lite.frag"
+        )),
+        "neon_street_grade_ink_p0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_ink_p0.frag"
+        )),
+        "neon_street_grade_ink_p0_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street_grade_ink_p0_lite.frag"
+        )),
         "neon_street/vert_common.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/vert_common.glsl"
         )),
@@ -461,6 +476,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street/facade_upper_t0.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/facade_upper_t0.frag"
         )),
+        "neon_street/facade_upper_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/facade_upper_t1.frag"
+        )),
         "neon_street/city.vert" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/city.vert"
         )),
@@ -472,6 +490,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         )),
         "neon_street/city_t0.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/city_t0.frag"
+        )),
+        "neon_street/city_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/city_t1.frag"
         )),
         "neon_street/billboard.vert" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/billboard.vert"
@@ -539,6 +560,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "neon_street/cutout_prop_t0.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/cutout_prop_t0.frag"
         )),
+        "neon_street/cutout_prop_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/cutout_prop_t1.frag"
+        )),
         "neon_street/ground.vert" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/ground.vert"
         )),
@@ -571,6 +595,12 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         )),
         "neon_street/wires.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street/wires.frag"
+        )),
+        "neon_street/wires_lite.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wires_lite.vert"
+        )),
+        "neon_street/wires_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/neon_street/wires_lite.frag"
         )),
         "paperclip_view.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/paperclip_view.frag"
@@ -1436,6 +1466,10 @@ mod tests {
         "neon_street_props_t0.frag",
         "neon_street_compose.frag",
         "neon_street_grade.frag",
+        "neon_street_grade_p0.frag",
+        "neon_street_grade_p0_lite.frag",
+        "neon_street_grade_ink_p0.frag",
+        "neon_street_grade_ink_p0_lite.frag",
         "paperclip_view.frag",
         "paperclip_pixel.frag",
         "torii_sea.frag",

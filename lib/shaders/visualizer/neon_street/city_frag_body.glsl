@@ -39,7 +39,7 @@ vec3 nsStoreysCity(vec2 id, float k, float u, float y, float hb, vec3 light, flo
     vec3 glass = mix(vec3(0.01, 0.014, 0.025), vec3(0.55, 0.65, 0.8) * 0.5, office);
     return mix(c * 0.6, glass, mull);
   }
-#ifdef RV_T0
+#if defined(RV_T0) || defined(RV_T1)
   c *= 0.97;
 #else
   c *= 1.0 - 0.2 * smoothstep(0.55, 0.85, rv_value_noise(vec2(u * 2.5 + id.x * 13.0, y * 0.12 + id.y)));
@@ -53,7 +53,7 @@ vec3 nsStoreysCity(vec2 id, float k, float u, float y, float hb, vec3 light, flo
   float wi = floor(u / 1.5);
   float win = rv_band(fract(u / 1.5), 0.15, 0.85, aa / 1.5) * rv_band(fy, 0.25, 0.8, ay);
   float on = nsH21(vec2(id.x * 5.0 + wi + id.y * 7.0, fl * 3.0));
-#ifdef RV_T0
+#if defined(RV_T0) || defined(RV_T1)
   float curtain = 0.775;
 #else
   float curtain = 0.55 + 0.45 * rv_value_noise(vec2(u * 3.0, fl * 7.0 + id.x));
@@ -108,7 +108,7 @@ void main() {
   } else {
     float grazing = (kind < 1.5) ? abs(dn.x) : abs(dn.z);
     float aa = dist * pix / max(grazing, 0.08);
-    float hb = nsHeightOf(i, n);
+    float hb = vMeta.w;
     vec2 id = vec2(float(i) * 7.3, (i > 1 || i < -1) ? floor(n * 0.5) : n);
     float u = (kind < 1.5) ? vWorldPos.z : abs(vWorldPos.x);
     vec3 light = rvReadParam(30.0) * vec3(0.9, 0.95, 1.1) + vec3(0.025, 0.018, 0.012) * exp(-vWorldPos.y * 0.08);

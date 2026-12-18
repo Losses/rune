@@ -8,13 +8,13 @@ layout(location = 1) out vec4 fragDepth;
 #if defined(RV_T0)
 #define NS_PUDDLE_OCTAVES 2
 #define NS_PUDDLE_REM 0.5304
-#define NS_SHEEN_ROWS 6
-#define NS_SHEEN_STRINGS 3
+#define NS_SHEEN_ROWS 4
+#define NS_SHEEN_STRINGS 2
 #elif defined(RV_T1)
-#define NS_PUDDLE_OCTAVES 3
-#define NS_PUDDLE_REM 0.6188
-#define NS_SHEEN_ROWS 8
-#define NS_SHEEN_STRINGS 4
+#define NS_PUDDLE_OCTAVES 2
+#define NS_PUDDLE_REM 0.5304
+#define NS_SHEEN_ROWS 5
+#define NS_SHEEN_STRINGS 3
 #else
 #define NS_PUDDLE_OCTAVES 4
 #define NS_PUDDLE_REM 0.6630
@@ -66,12 +66,18 @@ vec4 nsPaving(vec3 p, float n, float aa) {
   float ax = abs(p.x);
   float far = smoothstep(0.01, 0.06, aa);
   if (ax > ROAD && ax < ROAD + 0.24) {
-    float slot = rv_band(fract(p.z / 0.035), 0.25, 0.75, aa / 0.035);
     float fr = 1.0 - rv_band(ax, ROAD + 0.025, ROAD + 0.215, aa);
+    if (far >= 0.999) {
+      return vec4(mix(vec3(0.11, 0.105, 0.1), vec3(0.2, 0.19, 0.18), fr), 0.0);
+    }
+    float slot = rv_band(fract(p.z / 0.035), 0.25, 0.75, aa / 0.035);
     vec3 steel = mix(vec3(0.11, 0.105, 0.1), vec3(0.012), slot * (1.0 - far) * 0.85);
     return vec4(mix(steel, vec3(0.2, 0.19, 0.18), fr), 0.0);
   }
   if (p.x > 1.55 && p.x < 1.85) {
+    if (far >= 0.999) {
+      return vec4(vec3(0.62, 0.45, 0.04) * 0.85, 0.0);
+    }
     float tile = smoothstep(0.004, 0.01 + aa, min(abs(fract(p.z / 0.3) - 0.5), 0.5 - abs(p.x - 1.7) / 0.3) * 0.3);
     bool warn = nsCrossing(n + 1.0) && p.z > (n + 1.0) * UNIT - 0.9;
     float bump;
@@ -256,7 +262,7 @@ vec3 nsStreetSheen(vec3 p, vec3 v, vec3 n, float rough, float stRow0, float stM0
         float s = float(k) * 2.0 - 1.0;
         vec4 sw = nsShopWallCached(nn, s, stRow0, stDistrict);
         float w = sw.w;
-        if (doWall) {
+        if (doWall && (sw.r + sw.g + sw.b) > 0.0) {
           float window = nsFacingX(b, s * w, nn * UNIT + 0.3, nn * UNIT + UNIT - 0.3, 0.2, 2.4);
           if (window > 1e-4) {
             row += sw.rgb * 0.8 * window;
