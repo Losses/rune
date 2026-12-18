@@ -29,6 +29,16 @@ std::string LookupStdString(NSDictionary* args, NSString* key) {
   return utf8 != nullptr ? std::string(utf8) : std::string();
 }
 
+uint32_t ClampDim(int64_t value) {
+  if (value < 2) {
+    return 2u;
+  }
+  if (value > 8192) {
+    return 8192u;
+  }
+  return static_cast<uint32_t>(value);
+}
+
 }  // namespace
 
 @interface RuneGlTextureHolder : NSObject <FlutterTexture> {
@@ -201,8 +211,8 @@ std::string LookupStdString(NSDictionary* args, NSString* key) {
   LookupInt64(args, @"height", &height);
 
   rune_gl::CreateOptions opts;
-  opts.width = static_cast<uint32_t>(width > 2 ? width : 2);
-  opts.height = static_cast<uint32_t>(height > 2 ? height : 2);
+  opts.width = ClampDim(width);
+  opts.height = ClampDim(height);
   opts.shader_dir = LookupStdString(args, @"shaderDir");
   opts.asset_dir = LookupStdString(args, @"assetDir");
   opts.cache_dir = LookupStdString(args, @"cacheDir");
@@ -277,8 +287,7 @@ std::string LookupStdString(NSDictionary* args, NSString* key) {
 
   auto renderer = [holder renderer];
   if (renderer != nullptr) {
-    renderer->Resize(static_cast<uint32_t>(width > 2 ? width : 2),
-                     static_cast<uint32_t>(height > 2 ? height : 2));
+    renderer->Resize(ClampDim(width), ClampDim(height));
   }
   result(nil);
 }

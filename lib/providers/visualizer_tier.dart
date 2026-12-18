@@ -115,17 +115,34 @@ class TierProfile {
   bool get supportsAbTimeSlicing =>
       tier == VisualizerTier.t0 && targetFps == 30;
 
+  static const Set<String> _abTimeSlicedGlScenes = {
+    'armillary',
+    'bellamy',
+    'crt_wall',
+    'emoji_tunnel',
+    'growth',
+    'neon_street',
+    'paperclip',
+    'torii_sea',
+  };
+
   /// Whether T0 AB-frame offscreen time-slicing activates for [sceneId].
   ///
-  /// Only enabled on T0 when the active native GL scene downscales into an
-  /// offscreen scene FBO (`out_w < width || out_h < height`). `meadow` and
-  /// `validation` render their final pass at 1:1 (`out_w == width`) so they
-  /// never defer Phase A and must stay on 30 fps `TierFramePace.shared`.
-  bool usesAbTimeSlicingForScene(String? sceneId) =>
-      supportsAbTimeSlicing &&
-      sceneId != null &&
-      sceneId != 'meadow' &&
-      sceneId != 'validation';
+  /// Only enabled on T0 for the 8 native GL scenes that render into a
+  /// downscaled offscreen scene FBO (`out_w < width || out_h < height`).
+  /// `meadow`, `validation`, and non-GL/unknown scenes never defer Phase A and
+  /// must stay on 30 fps `TierFramePace.shared`.
+  bool usesAbTimeSlicingForScene(String? sceneId) {
+    if (!supportsAbTimeSlicing || sceneId == null) {
+      return false;
+    }
+    var normalized = sceneId.trim().toLowerCase();
+    if (normalized.startsWith('builtin:')) {
+      normalized = normalized.substring('builtin:'.length);
+    }
+    normalized = normalized.replaceAll('-', '_');
+    return _abTimeSlicedGlScenes.contains(normalized);
+  }
 
   /// Whether the native GL renderer executes non-pixel-art scenes internally
   /// at `0.5x` and upscales 2x on GPU (`SceneCnn`), so Dart supplies the
@@ -198,8 +215,9 @@ class TierProfile {
   /// capped at both the 1920x1080 ceiling and this tier's `(maxWidth, maxHeight)`.
   ///
   /// For T0 and T1 (`usesGlInternalHalfRes`), returns the display-sized target
-  /// texture (capped at 1920x1080) so `GlVisualizerRenderer` renders internally
-  /// at `0.5x` and upscales 2x via `SceneCnn` (with AB-frame time-slicing on T0).
+  /// texture (capped at 1024x768 on T0, 1920x1080 on T1) so
+  /// `GlVisualizerRenderer` renders internally at `0.5x` and upscales 2x via
+  /// `SceneCnn` (with AB-frame time-slicing on T0).
   (int, int) resolveRenderSize(Size logicalSize, double devicePixelRatio) {
     final (baseW, baseH) = visualizerRenderSize(logicalSize, devicePixelRatio);
     final scale = usesGlInternalHalfRes ? 1.0 : renderScale.clamp(0.25, 1.0);

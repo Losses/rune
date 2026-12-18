@@ -935,8 +935,13 @@ impl<'a> ScenePassContext<'a> {
     ) -> SceneFramePrep {
         // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
         unsafe {
-            self.renderer
-                .prepare_scene_frame(self.gl, width, height, scene_display_name)
+            self.renderer.prepare_scene_frame(
+                self.gl,
+                width,
+                height,
+                self.target_width,
+                scene_display_name,
+            )
         }
     }
 
@@ -1640,6 +1645,21 @@ pub(crate) fn internal_scene_dimensions(
     }
 }
 
+/// Compute the effective internal render scale uploaded in `uTierInfo.z` and
+/// packed into `uFrame`, reflecting whether the current pass actually renders
+/// at half-res (`< 0.75`) or native `1.0x`.
+pub(crate) fn effective_render_scale(
+    scene_w: u32,
+    target_width: u32,
+    internal_halfres_enabled: bool,
+) -> f32 {
+    if !internal_halfres_enabled {
+        1.0
+    } else {
+        (scene_w as f32 / target_width.max(1) as f32).clamp(0.0, 1.0)
+    }
+}
+
 /// Returns whether a render tick should defer upscale/post/present to Phase B
 /// of T0 AB-frame offscreen time-slicing.
 ///
@@ -1696,7 +1716,7 @@ pub struct GlVisualizerRenderer {
     pending_ab_frame: Option<PendingAbFrame>,
     pending_ping_pong_clear: bool,
     start_instant: Instant,
-    cached_packed_key: Option<(u64, u32, u32, DeviceTier)>,
+    cached_packed_key: Option<(u64, u32, u32, DeviceTier, u32)>,
     packed_scratch: PackedFrameData,
     current_snapshot: Option<Arc<FrameSnapshot>>,
     warmup_snapshot_override: Option<Arc<FrameSnapshot>>,
@@ -1752,6 +1772,7 @@ impl GlVisualizerRenderer {
     pub fn set_internal_halfres_enabled(&mut self, enabled: bool) {
         self.internal_halfres_enabled = enabled;
         self.pending_ab_frame = None;
+        self.cached_packed_key = None;
     }
 
     /// Returns whether GL-side `0.5x` internal rendering is enabled on T0/T1.
@@ -2526,6 +2547,7 @@ impl GlVisualizerRenderer {
         gl: &glow::Context,
         width: u32,
         height: u32,
+        target_width: u32,
         scene_display_name: &str,
     ) -> SceneFramePrep {
         let (generation, snapshot) =
@@ -2545,19 +2567,23 @@ impl GlVisualizerRenderer {
             };
 
         let effective_tier = self.tier_override.unwrap_or(snapshot.tier);
-        let profile = TierRenderProfile::from_tier(effective_tier);
+        let mut profile = TierRenderProfile::from_tier(effective_tier);
+        profile.render_scale =
+            effective_render_scale(width, target_width, self.internal_halfres_enabled);
         let snapshot = effective_frame_snapshot(snapshot, self.tier_override, profile);
         self.current_snapshot = Some(Arc::clone(&snapshot));
         let aspect = width as f32 / height.max(1) as f32;
+        let scale_bits = profile.render_scale.to_bits();
 
         let need_repack = !matches!(
             self.cached_packed_key,
-            Some((cached_gen, cached_w, cached_h, cached_tier))
+            Some((cached_gen, cached_w, cached_h, cached_tier, cached_scale_bits))
                 if generation != 0
                     && cached_gen == generation
                     && cached_w == width
                     && cached_h == height
                     && cached_tier == effective_tier
+                    && cached_scale_bits == scale_bits
         );
         if need_repack {
             pack_frame_snapshot_into(
@@ -2568,7 +2594,7 @@ impl GlVisualizerRenderer {
                 aspect,
                 &mut self.packed_scratch,
             );
-            self.cached_packed_key = Some((generation, width, height, effective_tier));
+            self.cached_packed_key = Some((generation, width, height, effective_tier, scale_bits));
         }
 
         let state_height = {
@@ -4524,6 +4550,34 @@ mod tests {
                 (1024, 768)
             );
         }
+    }
+
+    #[test]
+    fn effective_render_scale_distinguishes_halfres_from_native() {
+        let (t0_w, _) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T0, 1024, 768, true);
+        assert!((effective_render_scale(t0_w, 1024, true) - 0.5).abs() < 1e-6);
+
+        let (t1_w, _) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T1, 1920, 1080, true);
+        assert!((effective_render_scale(t1_w, 1920, true) - 0.5).abs() < 1e-6);
+
+        let (t2_w, _) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T2, 1600, 900, true);
+        assert!((effective_render_scale(t2_w, 1600, true) - 1.0).abs() < 1e-6);
+
+        let (t3_w, _) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T3, 1920, 1080, true);
+        assert!((effective_render_scale(t3_w, 1920, true) - 1.0).abs() < 1e-6);
+
+        // Native 1.0x capture on T0/T1 (internal_halfres_enabled == false) reports 1.0.
+        assert!((effective_render_scale(512, 1024, false) - 1.0).abs() < 1e-6);
+        assert!((effective_render_scale(1024, 1024, false) - 1.0).abs() < 1e-6);
+
+        // Pixel-art scenes render 1:1 even when internal_halfres_enabled == true.
+        let (meadow_w, _) =
+            internal_scene_dimensions(ActiveScene::Meadow, DeviceTier::T0, 1024, 768, true);
+        assert!((effective_render_scale(meadow_w, 1024, true) - 1.0).abs() < 1e-6);
     }
 
     #[test]

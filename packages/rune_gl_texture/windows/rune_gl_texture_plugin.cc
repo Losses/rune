@@ -50,6 +50,16 @@ bool LookupString(const flutter::EncodableMap& map,
   return false;
 }
 
+uint32_t ClampDim(int64_t value) {
+  if (value < 2) {
+    return 2u;
+  }
+  if (value > 8192) {
+    return 8192u;
+  }
+  return static_cast<uint32_t>(value);
+}
+
 class RuneGlTexturePlugin : public flutter::Plugin {
  public:
   static void RegisterWithRegistrar(
@@ -127,8 +137,8 @@ class RuneGlTexturePlugin : public flutter::Plugin {
     LookupInt(*args, "height", &height);
 
     CreateOptions opts;
-    opts.width = static_cast<uint32_t>(width > 2 ? width : 2);
-    opts.height = static_cast<uint32_t>(height > 2 ? height : 2);
+    opts.width = ClampDim(width);
+    opts.height = ClampDim(height);
     LookupString(*args, "shaderDir", &opts.shader_dir);
     LookupString(*args, "assetDir", &opts.asset_dir);
     LookupString(*args, "cacheDir", &opts.cache_dir);
@@ -169,8 +179,7 @@ class RuneGlTexturePlugin : public flutter::Plugin {
       return;
     }
 
-    it->second->Resize(static_cast<uint32_t>(width > 2 ? width : 2),
-                       static_cast<uint32_t>(height > 2 ? height : 2));
+    it->second->Resize(ClampDim(width), ClampDim(height));
     result->Success();
   }
 

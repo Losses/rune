@@ -34,6 +34,16 @@ bool lookup_int(FlValue* map, const char* key, int64_t* out) {
   return true;
 }
 
+uint32_t clamp_dim_i64(int64_t value) {
+  if (value < 2) {
+    return 2u;
+  }
+  if (value > 8192) {
+    return 8192u;
+  }
+  return static_cast<uint32_t>(value);
+}
+
 }  // namespace
 
 struct _RuneGlTexturePlugin {
@@ -60,8 +70,7 @@ static FlMethodResponse* handle_create(RuneGlTexturePlugin* self,
 
   g_autoptr(GError) error = nullptr;
   RuneGlTexture* texture = rune_gl_texture_new(
-      static_cast<uint32_t>(w > 2 ? w : 2),
-      static_cast<uint32_t>(h > 2 ? h : 2), shader_dir, asset_dir, cache_dir,
+      clamp_dim_i64(w), clamp_dim_i64(h), shader_dir, asset_dir, cache_dir,
       scene_id, &error);
   if (texture == nullptr) {
     return FL_METHOD_RESPONSE(fl_method_error_response_new(
@@ -104,8 +113,7 @@ static FlMethodResponse* handle_resize(RuneGlTexturePlugin* self,
         "NOT_FOUND", "Unknown textureId", nullptr));
   }
 
-  rune_gl_texture_resize(texture, static_cast<uint32_t>(w > 2 ? w : 2),
-                         static_cast<uint32_t>(h > 2 ? h : 2));
+  rune_gl_texture_resize(texture, clamp_dim_i64(w), clamp_dim_i64(h));
   return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
 }
 

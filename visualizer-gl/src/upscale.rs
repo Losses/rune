@@ -9,7 +9,12 @@
 //! - Anime4K v4.0 3DGraphics x2 CNN (`Anime4kX2`)
 //! - Per-scene 2-layer luma-residual CNN (`SceneCnn`)
 
-use glow::{HasContext, NativeProgram, NativeUniformLocation, NativeVertexArray, PixelUnpackData};
+use std::num::NonZeroU32;
+
+use glow::{
+    HasContext, NativeFramebuffer, NativeProgram, NativeTexture, NativeUniformLocation,
+    NativeVertexArray, PixelUnpackData,
+};
 use log::warn;
 use visualizer::DeviceTier;
 
@@ -555,7 +560,21 @@ impl UpscalerPipeline {
     }
 
     unsafe fn probe_format_renderable(gl: &glow::Context, format: TextureFormat) -> bool {
-        while unsafe { gl.get_error() } != glow::NO_ERROR {}
+        for _ in 0..8 {
+            if unsafe { gl.get_error() } == glow::NO_ERROR {
+                break;
+            }
+        }
+        let prev_draw_fbo =
+            NonZeroU32::new(unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) } as u32)
+                .map(NativeFramebuffer);
+        let prev_read_fbo =
+            NonZeroU32::new(unsafe { gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) } as u32)
+                .map(NativeFramebuffer);
+        let prev_tex =
+            NonZeroU32::new(unsafe { gl.get_parameter_i32(glow::TEXTURE_BINDING_2D) } as u32)
+                .map(NativeTexture);
+
         let (internal_format, pixel_format, pixel_type) = format.gl_params();
         let tex = match unsafe { gl.create_texture() } {
             Ok(t) => t,
@@ -612,13 +631,18 @@ impl UpscalerPipeline {
             gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             let err = gl.get_error();
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_draw_fbo);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, prev_read_fbo);
+            gl.bind_texture(glow::TEXTURE_2D, prev_tex);
             gl.delete_framebuffer(fbo);
             gl.delete_texture(tex);
             err == glow::NO_ERROR && status == glow::FRAMEBUFFER_COMPLETE
         };
-        while unsafe { gl.get_error() } != glow::NO_ERROR {}
+        for _ in 0..8 {
+            if unsafe { gl.get_error() } == glow::NO_ERROR {
+                break;
+            }
+        }
         renderable
     }
 

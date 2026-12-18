@@ -178,24 +178,60 @@ void main() {
       expect((pw / ph - 400 / 900).abs(), lessThan(0.02));
     });
 
-    test('T0 AB-slicing gates out meadow and validation while T1 stays 30 fps', () {
+    test('T0 AB-slicing allowlists only the 8 downscaled native GL scenes', () {
       final t0 = TierProfile.t0Profile;
       final t1 = TierProfile.t1Profile;
       final t2 = TierProfile.t2Profile;
 
-      for (final scene in ['torii_sea', 'armillary', 'emoji_tunnel', 'growth', 'paperclip']) {
+      const abSlicedScenes = [
+        'armillary',
+        'bellamy',
+        'crt_wall',
+        'emoji_tunnel',
+        'growth',
+        'neon_street',
+        'paperclip',
+        'torii_sea',
+      ];
+      for (final scene in abSlicedScenes) {
         expect(t0.usesAbTimeSlicingForScene(scene), isTrue, reason: 'T0 $scene');
         expect(t1.usesAbTimeSlicingForScene(scene), isFalse, reason: 'T1 $scene');
         expect(t2.usesAbTimeSlicingForScene(scene), isFalse, reason: 'T2 $scene');
       }
 
-      for (final fullResScene in ['meadow', 'validation']) {
+      // Hyphenated, builtin-prefixed, mixed-case, and whitespace-padded forms.
+      for (final variant in [
+        'crt-wall',
+        'emoji-tunnel',
+        'neon-street',
+        'torii-sea',
+        'builtin:torii_sea',
+        'builtin:crt-wall',
+        '  Builtin:Torii-Sea  ',
+        'ARMILLARY',
+      ]) {
+        expect(t0.usesAbTimeSlicingForScene(variant), isTrue, reason: variant);
+        expect(t1.usesAbTimeSlicingForScene(variant), isFalse, reason: variant);
+      }
+
+      // 1:1 native GL scenes, CPU/unknown scenes, empty, and null must be false.
+      for (final excluded in [
+        'meadow',
+        'builtin:meadow',
+        'validation',
+        'VALIDATION',
+        'milkdrop',
+        'spectrum',
+        'cpu_bars',
+        '',
+        '   ',
+      ]) {
         expect(
-          t0.usesAbTimeSlicingForScene(fullResScene),
+          t0.usesAbTimeSlicingForScene(excluded),
           isFalse,
-          reason: 'T0 $fullResScene renders 1:1 and must stay on 30 fps pacing',
+          reason: 'T0 $excluded must stay on 30 fps pacing',
         );
-        expect(t1.usesAbTimeSlicingForScene(fullResScene), isFalse);
+        expect(t1.usesAbTimeSlicingForScene(excluded), isFalse);
       }
       expect(t0.usesAbTimeSlicingForScene(null), isFalse);
       expect(t1.targetFps, 30);
@@ -208,6 +244,8 @@ void main() {
       expect(clampRuneGlDimension(480), 480);
       expect(clampRuneGlDimension(1), 2);
       expect(clampRuneGlDimension(0), 2);
+      expect(clampRuneGlDimension(-1), 2);
+      expect(clampRuneGlDimension(-100), 2);
       expect(clampRuneGlDimension(3), 2);
       expect(clampRuneGlDimension(8193), 8192);
       expect(clampRuneGlDimension(8191), 8190);

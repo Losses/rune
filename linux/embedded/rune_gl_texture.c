@@ -31,6 +31,16 @@
 #include "egl.h"
 #include "gles.h"
 
+#ifndef GL_PIXEL_UNPACK_BUFFER
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#endif
+#ifndef GL_PIXEL_UNPACK_BUFFER_BINDING
+#define GL_PIXEL_UNPACK_BUFFER_BINDING 0x88EF
+#endif
+#ifndef GL_UNPACK_ROW_LENGTH
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#endif
+
 #define RUNE_GL_CHANNEL "rune_gl_texture"
 #define RUNE_GL_MIN_DIM 2u
 #define RUNE_GL_MAX_DIM 8192u
@@ -94,6 +104,18 @@ static uint32_t clamp_dim(int64_t value) {
     return ((uint32_t) value) & ~1u;
 }
 
+static bool has_es3_unpack_state(void) {
+    const char *version = (const char *) glGetString(GL_VERSION);
+    if (version == NULL) {
+        return false;
+    }
+    const char *es = strstr(version, "OpenGL ES ");
+    if (es != NULL) {
+        return es[10] >= '3' && es[10] <= '9';
+    }
+    return version[0] >= '2' && version[0] <= '9';
+}
+
 static GLuint ensure_black_placeholder_tex(GLuint *tex_slot) {
     if (*tex_slot != 0) {
         return *tex_slot;
@@ -101,6 +123,28 @@ static GLuint ensure_black_placeholder_tex(GLuint *tex_slot) {
     GLuint tex = 0;
     glGenTextures(1, &tex);
     if (tex != 0) {
+        GLint prev_tex = 0;
+        GLint prev_unpack_alignment = 4;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack_alignment);
+
+        bool es3_unpack = has_es3_unpack_state();
+        GLint prev_pbo = 0;
+        GLint prev_row_length = 0;
+        if (es3_unpack) {
+            glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_pbo);
+            glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_length);
+            if (prev_pbo != 0) {
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            }
+            if (prev_row_length != 0) {
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            }
+        }
+        if (prev_unpack_alignment != 1) {
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        }
+
         glBindTexture(GL_TEXTURE_2D, tex);
         static const uint8_t black[4] = {0, 0, 0, 255};
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -108,7 +152,19 @@ static GLuint ensure_black_placeholder_tex(GLuint *tex_slot) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
-        glBindTexture(GL_TEXTURE_2D, 0);
+
+        glBindTexture(GL_TEXTURE_2D, (GLuint) prev_tex);
+        if (prev_unpack_alignment != 1) {
+            glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack_alignment);
+        }
+        if (es3_unpack) {
+            if (prev_row_length != 0) {
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_length);
+            }
+            if (prev_pbo != 0) {
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint) prev_pbo);
+            }
+        }
         *tex_slot = tex;
     }
     return *tex_slot;
@@ -293,10 +349,11 @@ static int on_resolve_texture_frame(size_t fl_width, size_t fl_height, void *use
     int32_t rc = render_fn(renderer, req_w, req_h, &resolve_gl_proc_addr, &tex_id);
     if (rc == 0) {
         // T0 AB-frame Phase A completed offscreen render and flushed; preserve
-        // the previous presented texture across setScene/resize until Phase B
-        // presents on the next VSync, or return a 1x1 black placeholder before
-        // the first frame has presented.
-        if (entry->last_tex_id != 0) {
+        // the previous presented texture across same-size ticks and setScene
+        // until Phase B presents on the next VSync. On a dimension change,
+        // Phase A may have destroyed or recycled the previous FBO texture, so
+        // clear last_tex_id and return the 1x1 black placeholder instead.
+        if (entry->last_tex_id != 0 && req_w == entry->last_width && req_h == entry->last_height) {
             frame_out->gl.target = GL_TEXTURE_2D;
             frame_out->gl.name = entry->last_tex_id;
             frame_out->gl.format = GL_RGBA8_OES;
@@ -305,6 +362,11 @@ static int on_resolve_texture_frame(size_t fl_width, size_t fl_height, void *use
             frame_out->destroy = on_resolved_frame_destroy;
             frame_out->userdata = rune_gl_entry_ref(entry);
             return 0;
+        }
+        if (req_w != entry->last_width || req_h != entry->last_height) {
+            entry->last_tex_id = 0;
+            entry->last_width = 0;
+            entry->last_height = 0;
         }
         GLuint placeholder = ensure_black_placeholder_tex(&entry->placeholder_tex);
         if (placeholder != 0) {

@@ -1019,6 +1019,8 @@ def main() -> None:
         batch_pairs=args.batch_pairs,
         lr_patch=args.lr_patch,
         lr_rate=3e-3,
+        val_lr=val_lr,
+        val_hr=val_hr,
     )
     val_srlut_teacher = predict_model_pairs(srlut_net, val_lr, device)
     results["srlut_cnn_teacher"] = {
@@ -1078,6 +1080,8 @@ def main() -> None:
         batch_pairs=args.batch_pairs,
         lr_patch=args.lr_patch,
         lr_rate=4e-3,
+        val_lr=val_lr,
+        val_hr=val_hr,
     )
     val_b1 = predict_model_pairs(tiny_luma, val_lr, device)
     export_tiny_cnn_weights(tiny_luma, args.out_dir / "tiny2_luma_weights.json")
@@ -1100,6 +1104,8 @@ def main() -> None:
         batch_pairs=args.batch_pairs,
         lr_patch=args.lr_patch,
         lr_rate=4e-3,
+        val_lr=val_lr,
+        val_hr=val_hr,
     )
     val_b2 = predict_model_pairs(tiny_rgb, val_lr, device)
     export_tiny_cnn_weights(tiny_rgb, args.out_dir / "tiny2_rgb_weights.json")

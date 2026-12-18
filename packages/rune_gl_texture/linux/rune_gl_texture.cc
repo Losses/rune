@@ -2,7 +2,18 @@
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <cstring>
 #include <dlfcn.h>
+
+#ifndef GL_PIXEL_UNPACK_BUFFER
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#endif
+#ifndef GL_PIXEL_UNPACK_BUFFER_BINDING
+#define GL_PIXEL_UNPACK_BUFFER_BINDING 0x88EF
+#endif
+#ifndef GL_UNPACK_ROW_LENGTH
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#endif
 
 namespace {
 
@@ -92,6 +103,18 @@ uint32_t clamp_dim(uint32_t value) {
   return value & ~1u;
 }
 
+bool has_es3_unpack_state() {
+  const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+  if (version == nullptr) {
+    return false;
+  }
+  const char* es = std::strstr(version, "OpenGL ES ");
+  if (es != nullptr) {
+    return es[10] >= '3' && es[10] <= '9';
+  }
+  return version[0] >= '2' && version[0] <= '9';
+}
+
 GLuint ensure_black_placeholder_tex(GLuint* tex_slot) {
   if (*tex_slot != 0) {
     return *tex_slot;
@@ -99,6 +122,28 @@ GLuint ensure_black_placeholder_tex(GLuint* tex_slot) {
   GLuint tex = 0;
   glGenTextures(1, &tex);
   if (tex != 0) {
+    GLint prev_tex = 0;
+    GLint prev_unpack_alignment = 4;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack_alignment);
+
+    const bool es3_unpack = has_es3_unpack_state();
+    GLint prev_pbo = 0;
+    GLint prev_row_length = 0;
+    if (es3_unpack) {
+      glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_pbo);
+      glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_length);
+      if (prev_pbo != 0) {
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+      }
+      if (prev_row_length != 0) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+      }
+    }
+    if (prev_unpack_alignment != 1) {
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    }
+
     glBindTexture(GL_TEXTURE_2D, tex);
     const uint8_t black[4] = {0, 0, 0, 255};
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -107,7 +152,19 @@ GLuint ensure_black_placeholder_tex(GLuint* tex_slot) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                  black);
-    glBindTexture(GL_TEXTURE_2D, 0);
+
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
+    if (prev_unpack_alignment != 1) {
+      glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack_alignment);
+    }
+    if (es3_unpack) {
+      if (prev_row_length != 0) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_length);
+      }
+      if (prev_pbo != 0) {
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(prev_pbo));
+      }
+    }
     *tex_slot = tex;
   }
   return *tex_slot;
@@ -300,14 +357,22 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
   int32_t rc = render_fn(renderer, req_w, req_h, &resolve_gl_proc_addr, &tex_id);
   if (rc == 0) {
     // T0 AB-frame Phase A completed offscreen render and flushed; preserve the
-    // previous presented texture across setScene/resize until Phase B presents
-    // on the next VSync.
-    if (self->last_tex_id != 0) {
+    // previous presented texture across same-size ticks and setScene until
+    // Phase B presents on the next VSync. On a dimension change, Phase A may
+    // have destroyed or recycled the previous FBO texture, so clear
+    // last_tex_id and return the 1x1 black placeholder instead.
+    if (self->last_tex_id != 0 && req_w == self->last_width &&
+        req_h == self->last_height) {
       *target = GL_TEXTURE_2D;
       *name = self->last_tex_id;
       *width = self->last_width;
       *height = self->last_height;
       return TRUE;
+    }
+    if (req_w != self->last_width || req_h != self->last_height) {
+      self->last_tex_id = 0;
+      self->last_width = 0;
+      self->last_height = 0;
     }
     GLuint placeholder =
         ensure_black_placeholder_tex(&self->warmup_placeholder_tex);
