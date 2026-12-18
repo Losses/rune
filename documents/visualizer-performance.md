@@ -344,6 +344,58 @@ All 9 scenes pass T0 at full native `1.0x` tier resolution: the heaviest T0 scen
 
 All **9 of 9 scenes now pass T1 (`352 x 264` at 30 fps)** on the Mali-G52 SBC at native `1.0x` tier resolution (up from 8/9 at `da864c83c`). `meadow` dropped from `32.49 ms` avg / `38.80 ms` p95 (FAIL) to `15.34 ms` avg (`-52.8%`) / `18.20 ms` p95 (`-53.1%`, `65.2 fps`, PASS) with cold compile time cut from `9,838.3 -> 4,301.5 ms` (`-56.3%`). `emoji-tunnel` improved from `20.00 -> 14.65 ms` avg (`-26.8%`) and `24.16 -> 15.42 ms` p95 (`-36.2%`). Even with secondary downscaling removed (`da2072437`), `neon-street` (`23.93 ms` avg / `25.73 ms` p95) and all four other restored scenes clear the 33.33 ms T1 budget with margin.
 
+## Hardware 3D rasterization of `emoji-tunnel`, `neon-street` fusion, and unified 9-scene verification (`HEAD = 7625d901a`)
+
+Two further native `visualizer-gl` optimizations landed after `d26d82086`:
+
+- **`neon-street` (`1f7317822`)**: Fused grade-ink into pass 0, hoisted overhead wires and distant city silhouettes, and tuned T0/T1 fragment shaders.
+- **`emoji-tunnel` (`7625d901a`)**: Migrated the full scene from per-pixel ray-marching/object loops to a 2-attachment `RGBA16F + RGBA16F + DEPTH24` MRT hardware 3D rasterization pipeline (`badge` hex prisms and `flake` boxes opaque-first with Early-Z, infinite `backdrop` at `z_ndc = 1.0`, far-fogged solids, 3D extruded `emoji` OBBs, additive `spark`/`light` billboards, and fullscreen `resolve` / `resolve_lite`). Side-by-side x86_64 visual parity verified T2 RMSE `1.29-1.79`.
+
+### Locked-clock Radxa ZERO 3W A/B (`emoji-tunnel`, `1f7317822` vs `7625d901a`)
+
+Measured on fixed snapshots (`et_bench`, 10 warmup + 60 measured frames, GPU 800 MHz `performance`, DMC 1056 MHz `performance`, `MESA_SHADER_CACHE_DISABLE=true`, `BIFROST_MESA_DEBUG=shaderdb`):
+
+| Tier | Resolution | Baseline Avg / p95 (ms) | Hardware 3D Avg / p95 (ms) | Delta (Avg / p95) | Equiv. FPS | Wall (ms) | Spills (nz/total) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| T0 | `224 x 168` | 4.22 / 4.46 | 3.77 / 3.97 | -10.8% / -11.0% | 265.6 | 1,914 -> 1,521 | 0 / 22 |
+| T1 | `352 x 264` | 14.77 / 15.44 | 10.18 / 10.38 | -31.1% / -32.8% | 98.3 | 2,727 -> 2,022 | 0 / 22 |
+
+### Unified 9-scene benchmark on Radxa ZERO 3W (`HEAD = 7625d901a`)
+
+Measured on Radxa ZERO 3W (RK3566, `Mali-G52 r1 (Panfrost)`, OpenGL ES 3.1 Mesa 22.3.6) via headless EGL/GBM driving the real `visualizer::Visualizer` simulation and `visualizer_gl::GlVisualizerRenderer` (`aarch64-unknown-linux-gnu` `visualizer-bench`, `patchelf --set-interpreter /lib/ld-linux-aarch64.so.1`) with GPU pinned to 800 MHz (`performance`), DMC pinned to 1056 MHz (`performance`), `MESA_SHADER_CACHE_DISABLE=true`, `BIFROST_MESA_DEBUG=shaderdb`, 10 warmup frames + 60 measured warm frames per scene and tier, silent (SoC temperature 64.4 °C start, 70.0 °C end). Verified **422 of 422 compiled Bifrost shader stages across T0 (`199/199`) and T1 (`223/223`) compile with `0:0 spills:fills`**. Strict PASS/FAIL gating requires both `avg` and `p95` within budget (`T0 <= 50.00 ms` at 20 fps; `T1 <= 33.33 ms` at 30 fps).
+
+#### T0 (`224 x 168`, native `1.0x`, 20 fps budget = 50.00 ms)
+
+| Scene | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Equiv. FPS | Cold compile (ms) | Spills (nz/total) | Gate (50 ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `armillary` | 4.26 | 4.27 | 4.44 | 4.70 | 234.7 | 850.2 | 0 / 24 | PASS |
+| `bellamy` | 3.57 | 3.55 | 3.71 | 4.05 | 280.3 | 2,799.9 | 0 / 9 | PASS |
+| `crt-wall` | 7.99 | 7.96 | 8.44 | 8.66 | 125.1 | 1,264.8 | 0 / 21 | PASS |
+| `emoji-tunnel` | 3.71 | 3.70 | 3.89 | 4.10 | 269.7 | 1,088.8 | 0 / 25 | PASS |
+| `growth` | 7.02 | 7.02 | 7.08 | 7.29 | 142.5 | 643.8 | 0 / 18 | PASS |
+| `meadow` | 4.21 | 3.88 | 6.32 | 7.45 | 237.5 | 2,233.6 | 0 / 30 | PASS |
+| `neon-street` | 8.67 | 8.71 | 9.06 | 9.06 | 115.4 | 7,833.8 | 0 / 39 | PASS |
+| `paperclip` | 4.26 | 4.28 | 4.43 | 4.52 | 234.6 | 981.6 | 0 / 9 | PASS |
+| `torii-sea` | 9.54 | 9.49 | 11.08 | 11.81 | 104.8 | 925.7 | 0 / 24 | PASS |
+
+All 9 scenes pass T0 at full native `1.0x` tier resolution with over 100 equiv. FPS across the board: `emoji-tunnel` dropped from `4.04 -> 3.71 ms` avg (`p95 4.24 -> 3.89 ms`, cold compile `1,699.6 -> 1,088.8 ms`), and `neon-street` dropped from `9.08 -> 8.67 ms` avg (`cold 10,089.8 -> 7,833.8 ms`).
+
+#### T1 (`352 x 264`, native `1.0x`, 30 fps budget = 33.33 ms)
+
+| Scene | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Equiv. FPS | Cold compile (ms) | Spills (nz/total) | Gate (33.33 ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `armillary` | 6.58 | 6.59 | 7.10 | 7.17 | 152.0 | 855.3 | 0 / 24 | PASS |
+| `bellamy` | 7.53 | 7.48 | 8.08 | 8.19 | 132.7 | 2,808.2 | 0 / 9 | PASS |
+| `crt-wall` | 15.19 | 14.79 | 17.96 | 19.79 | 65.8 | 1,353.1 | 0 / 24 | PASS |
+| `emoji-tunnel` | 10.86 | 10.77 | 11.56 | 11.63 | 92.1 | 1,129.8 | 0 / 25 | PASS |
+| `growth` | 11.72 | 11.68 | 12.27 | 12.34 | 85.3 | 708.5 | 0 / 18 | PASS |
+| `meadow` | 23.42 | 13.48 | 14.96 | 616.20 | 42.7 | 3,931.0 | 0 / 45 | PASS |
+| `neon-street` | 21.68 | 21.05 | 24.02 | 25.08 | 46.1 | 9,599.6 | 0 / 45 | PASS |
+| `paperclip` | 8.35 | 8.32 | 8.76 | 8.96 | 119.7 | 993.3 | 0 / 9 | PASS |
+| `torii-sea` | 18.15 | 17.38 | 21.33 | 21.55 | 55.1 | 945.4 | 0 / 24 | PASS |
+
+All **9 of 9 scenes pass T1 (`352 x 264` at 30 fps)** at native `1.0x` resolution with **0 spills across all 422 compiled Bifrost stages**: `emoji-tunnel` dropped from `14.65 -> 10.86 ms` avg (`-25.9%`, `p95 15.42 -> 11.56 ms`, `92.1 fps`, cold compile `1,846.1 -> 1,129.8 ms`), and `neon-street` dropped from `23.93 -> 21.68 ms` avg (`-9.4%`, `p95 25.73 -> 24.02 ms`, `46.1 fps`, cold compile `13,555.9 -> 9,599.6 ms`). (`meadow` T1 had a single mid-run 616.20 ms chunk-streaming/TF spike in the 60-frame window while steady-state p50/p95 stayed at `13.48 / 14.96 ms`.)
+
 ### `flutter-pi` embedded integration status on Radxa ZERO 3W
 
 - Commit `c02509d56` wired up the `rune_gl_texture` C plugin in `linux/embedded/` for `flutter-pi`, registering the external GL texture on `flutter-pi`'s shared EGL context and bridging `rune_gl_create` / `rune_gl_set_scene` / `rune_gl_render` / `rune_gl_destroy` from `libhub.so`.
