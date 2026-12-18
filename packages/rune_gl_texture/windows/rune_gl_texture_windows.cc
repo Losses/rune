@@ -1,6 +1,7 @@
 #include "rune_gl_texture_windows.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <utility>
 
@@ -11,6 +12,84 @@ namespace {
 constexpr uint32_t kSurfaceFlagFlipY = 1u;
 
 thread_local const AngleLoader* g_tls_angle_loader = nullptr;
+
+enum class AngleBackendPreference {
+  kAuto,
+  kVulkan,
+  kD3d11,
+};
+
+void LogAngleInfo(const std::string& msg) {
+  std::fprintf(stderr, "[rune_gl_texture] %s\n", msg.c_str());
+  std::fflush(stderr);
+  std::string line = "[rune_gl_texture] " + msg + "\n";
+  OutputDebugStringA(line.c_str());
+}
+
+AngleBackendPreference ReadAngleBackendPreference(std::string* mode_name_out) {
+  char buf[64] = {};
+  const DWORD len = GetEnvironmentVariableA(
+      "RUNE_ANGLE_BACKEND", buf, static_cast<DWORD>(sizeof(buf)));
+  if (len == 0 || len >= sizeof(buf)) {
+    if (mode_name_out != nullptr) {
+      *mode_name_out = "auto";
+    }
+    return AngleBackendPreference::kAuto;
+  }
+
+  std::string raw(buf, len);
+  size_t start = 0;
+  while (start < raw.size() &&
+         std::isspace(static_cast<unsigned char>(raw[start]))) {
+    ++start;
+  }
+  size_t end = raw.size();
+  while (end > start &&
+         std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+    --end;
+  }
+  std::string trimmed = raw.substr(start, end - start);
+  for (char& ch : trimmed) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+
+  if (trimmed.empty() || trimmed == "auto") {
+    if (mode_name_out != nullptr) {
+      *mode_name_out = "auto";
+    }
+    return AngleBackendPreference::kAuto;
+  }
+  if (trimmed == "vulkan") {
+    if (mode_name_out != nullptr) {
+      *mode_name_out = "vulkan";
+    }
+    return AngleBackendPreference::kVulkan;
+  }
+  if (trimmed == "d3d11") {
+    if (mode_name_out != nullptr) {
+      *mode_name_out = "d3d11";
+    }
+    return AngleBackendPreference::kD3d11;
+  }
+
+  LogAngleInfo("Unknown RUNE_ANGLE_BACKEND='" + trimmed +
+               "', defaulting to auto");
+  if (mode_name_out != nullptr) {
+    *mode_name_out = "auto";
+  }
+  return AngleBackendPreference::kAuto;
+}
+
+std::string SafeGlString(const AngleLoader& angle, unsigned int token) {
+  if (angle.glGetString == nullptr) {
+    return "<unavailable>";
+  }
+  const unsigned char* s = angle.glGetString(token);
+  if (s == nullptr) {
+    return "<null>";
+  }
+  return reinterpret_cast<const char*>(s);
+}
 
 uint32_t ClampDimension(uint32_t value) {
   if (value < 2u) {
@@ -495,6 +574,324 @@ bool RuneGlTextureWindows::CreateDoubleBufferedSlots(
   return true;
 }
 
+bool RuneGlTextureWindows::ChooseEs3ConfigAndContext(EGLDisplay display,
+                                                     EGLConfig* out_config,
+                                                     EGLContext* out_context,
+                                                     int* out_gles_minor,
+                                                     std::string* error_out) {
+  const EGLint config_attribs[] = {
+      kEglSurfaceType,
+      kEglPbufferBit,
+      kEglBindToTextureRgba,
+      static_cast<EGLint>(kEglTrue),
+      kEglRenderableType,
+      kEglOpenglEs3Bit,
+      kEglRedSize,
+      8,
+      kEglGreenSize,
+      8,
+      kEglBlueSize,
+      8,
+      kEglAlphaSize,
+      8,
+      kEglNone,
+  };
+  EGLConfig config = nullptr;
+  EGLint num_configs = 0;
+  if (angle_.eglChooseConfig(display, config_attribs, &config, 1,
+                             &num_configs) != kEglTrue ||
+      num_configs < 1 || config == nullptr) {
+    if (error_out != nullptr) {
+      *error_out =
+          FormatEglError("eglChooseConfig (ES3) failed", angle_.eglGetError());
+    }
+    return false;
+  }
+
+  // Prefer OpenGL ES 3.1; fall back to 3.0 if 3.1 is unavailable.
+  int gles_minor = 1;
+  const EGLint ctx_attribs_31[] = {
+      kEglContextMajorVersion,
+      3,
+      kEglContextMinorVersion,
+      1,
+      kEglNone,
+  };
+  EGLContext context = angle_.eglCreateContext(display, config, kEglNoContext,
+                                               ctx_attribs_31);
+  if (context == kEglNoContext) {
+    gles_minor = 0;
+    const EGLint ctx_attribs_30[] = {
+        kEglContextMajorVersion,
+        3,
+        kEglContextMinorVersion,
+        0,
+        kEglNone,
+    };
+    context = angle_.eglCreateContext(display, config, kEglNoContext,
+                                      ctx_attribs_30);
+  }
+  if (context == kEglNoContext) {
+    if (error_out != nullptr) {
+      *error_out = FormatEglError("eglCreateContext (ES3.1/3.0) failed",
+                                  angle_.eglGetError());
+    }
+    return false;
+  }
+
+  *out_config = config;
+  *out_context = context;
+  if (out_gles_minor != nullptr) {
+    *out_gles_minor = gles_minor;
+  }
+  return true;
+}
+
+bool RuneGlTextureWindows::ProbeD3d11SharedHandleInterop(
+    EGLDisplay display,
+    EGLConfig config,
+    EGLContext context,
+    std::string* error_out) {
+  if (d3d_device_ == nullptr ||
+      angle_.eglCreatePbufferFromClientBuffer == nullptr) {
+    if (error_out != nullptr) {
+      *error_out =
+          "D3D11 device or eglCreatePbufferFromClientBuffer unavailable";
+    }
+    return false;
+  }
+
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = 1;
+  desc.Height = 1;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.SampleDesc.Quality = 0;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  desc.CPUAccessFlags = 0;
+  desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+  ID3D11Texture2D* tex = nullptr;
+  HRESULT hr = d3d_device_->CreateTexture2D(&desc, nullptr, &tex);
+  if (FAILED(hr) || tex == nullptr) {
+    if (error_out != nullptr) {
+      *error_out = FormatHresultError("1x1 probe CreateTexture2D failed", hr);
+    }
+    return false;
+  }
+
+  IDXGIResource* dxgi_resource = nullptr;
+  hr = tex->QueryInterface(__uuidof(IDXGIResource),
+                           reinterpret_cast<void**>(&dxgi_resource));
+  if (FAILED(hr) || dxgi_resource == nullptr) {
+    tex->Release();
+    if (error_out != nullptr) {
+      *error_out = FormatHresultError(
+          "1x1 probe QueryInterface(IDXGIResource) failed", hr);
+    }
+    return false;
+  }
+
+  HANDLE shared_handle = nullptr;
+  hr = dxgi_resource->GetSharedHandle(&shared_handle);
+  dxgi_resource->Release();
+  if (FAILED(hr) || shared_handle == nullptr) {
+    tex->Release();
+    if (error_out != nullptr) {
+      *error_out = FormatHresultError(
+          "1x1 probe IDXGIResource::GetSharedHandle failed", hr);
+    }
+    return false;
+  }
+
+  const EGLint pbuffer_attribs[] = {
+      kEglWidth,
+      1,
+      kEglHeight,
+      1,
+      kEglTextureFormat,
+      kEglTextureRgba,
+      kEglTextureTarget,
+      kEglTexture2D,
+      kEglNone,
+  };
+
+  EGLSurface probe_surface = angle_.eglCreatePbufferFromClientBuffer(
+      display, kEglD3DTexture2DShareHandleAngle,
+      static_cast<EGLClientBuffer>(shared_handle), config, pbuffer_attribs);
+  if (probe_surface == kEglNoSurface) {
+    const EGLint egl_err = angle_.eglGetError();
+    tex->Release();
+    if (error_out != nullptr) {
+      *error_out = FormatEglError(
+          "1x1 probe eglCreatePbufferFromClientBuffer failed", egl_err);
+    }
+    return false;
+  }
+
+  if (angle_.eglMakeCurrent(display, probe_surface, probe_surface, context) !=
+      kEglTrue) {
+    const EGLint egl_err = angle_.eglGetError();
+    angle_.eglDestroySurface(display, probe_surface);
+    tex->Release();
+    if (error_out != nullptr) {
+      *error_out = FormatEglError("1x1 probe eglMakeCurrent failed", egl_err);
+    }
+    return false;
+  }
+
+  angle_.eglMakeCurrent(display, kEglNoSurface, kEglNoSurface, kEglNoContext);
+  angle_.eglDestroySurface(display, probe_surface);
+  tex->Release();
+  return true;
+}
+
+bool RuneGlTextureWindows::TryInitializeVulkanBackend(int* out_gles_minor,
+                                                      std::string* reason_out) {
+  if (angle_.eglGetPlatformDisplayEXT == nullptr) {
+    if (reason_out != nullptr) {
+      *reason_out = "eglGetPlatformDisplayEXT is unavailable";
+    }
+    return false;
+  }
+
+  const EGLint display_attribs[] = {
+      kEglPlatformAngleTypeAngle,
+      kEglPlatformAngleTypeVulkanAngle,
+      kEglNone,
+  };
+  EGLDisplay display = angle_.eglGetPlatformDisplayEXT(
+      kEglPlatformAngleAngle, kEglDefaultDisplay, display_attribs);
+  if (display == kEglNoDisplay) {
+    if (reason_out != nullptr) {
+      *reason_out = FormatEglError(
+          "eglGetPlatformDisplayEXT(Vulkan) failed", angle_.eglGetError());
+    }
+    return false;
+  }
+
+  EGLint major = 0;
+  EGLint minor = 0;
+  if (angle_.eglInitialize(display, &major, &minor) != kEglTrue) {
+    if (reason_out != nullptr) {
+      *reason_out = FormatEglError("eglInitialize(Vulkan) failed",
+                                   angle_.eglGetError());
+    }
+    return false;
+  }
+
+  EGLConfig config = nullptr;
+  EGLContext context = kEglNoContext;
+  int gles_minor = 0;
+  std::string err;
+  if (!ChooseEs3ConfigAndContext(display, &config, &context, &gles_minor,
+                                 &err)) {
+    angle_.eglTerminate(display);
+    if (reason_out != nullptr) {
+      *reason_out = "Vulkan " + err;
+    }
+    return false;
+  }
+
+  if (!ProbeD3d11SharedHandleInterop(display, config, context, &err)) {
+    angle_.eglMakeCurrent(display, kEglNoSurface, kEglNoSurface, kEglNoContext);
+    angle_.eglDestroyContext(display, context);
+    angle_.eglTerminate(display);
+    if (reason_out != nullptr) {
+      *reason_out = err;
+    }
+    return false;
+  }
+
+  egl_display_ = display;
+  owns_egl_display_ = true;
+  egl_config_ = config;
+  egl_context_ = context;
+  angle_backend_name_ = "Vulkan";
+  gles_minor_version_ = gles_minor;
+  if (out_gles_minor != nullptr) {
+    *out_gles_minor = gles_minor;
+  }
+  return true;
+}
+
+bool RuneGlTextureWindows::InitializeD3d11Backend(int* out_gles_minor,
+                                                  CreateError* error_out) {
+  owns_egl_display_ = false;
+  if (angle_.eglCreateDeviceANGLE != nullptr &&
+      angle_.eglGetPlatformDisplayEXT != nullptr) {
+    egl_device_ = angle_.eglCreateDeviceANGLE(kEglD3d11DeviceAngle,
+                                              d3d_device_, nullptr);
+    if (egl_device_ != kEglNoDeviceExt) {
+      egl_display_ = angle_.eglGetPlatformDisplayEXT(kEglPlatformDeviceExt,
+                                                     egl_device_, nullptr);
+      if (egl_display_ != kEglNoDisplay) {
+        owns_egl_display_ = true;
+      } else {
+        if (angle_.eglReleaseDeviceANGLE != nullptr) {
+          angle_.eglReleaseDeviceANGLE(egl_device_);
+        }
+        egl_device_ = kEglNoDeviceExt;
+      }
+    }
+  }
+  if (egl_display_ == kEglNoDisplay &&
+      angle_.eglGetPlatformDisplayEXT != nullptr) {
+    const EGLint display_attribs[] = {
+        kEglPlatformAngleTypeAngle,
+        kEglPlatformAngleTypeD3D11Angle,
+        kEglNone,
+    };
+    egl_display_ = angle_.eglGetPlatformDisplayEXT(
+        kEglPlatformAngleAngle, kEglDefaultDisplay, display_attribs);
+  }
+  if (egl_display_ == kEglNoDisplay) {
+    egl_display_ = angle_.eglGetDisplay(kEglDefaultDisplay);
+  }
+  if (egl_display_ == kEglNoDisplay) {
+    if (error_out != nullptr) {
+      error_out->code = "EGL_INIT_FAILED";
+      error_out->message = FormatEglError(
+          "eglGetPlatformDisplayEXT(D3D11) failed", angle_.eglGetError());
+    }
+    return false;
+  }
+
+  EGLint major = 0;
+  EGLint minor = 0;
+  if (angle_.eglInitialize(egl_display_, &major, &minor) != kEglTrue) {
+    if (error_out != nullptr) {
+      error_out->code = "EGL_INIT_FAILED";
+      error_out->message =
+          FormatEglError("eglInitialize(D3D11) failed", angle_.eglGetError());
+    }
+    egl_display_ = kEglNoDisplay;
+    owns_egl_display_ = false;
+    return false;
+  }
+
+  int gles_minor = 0;
+  std::string err;
+  if (!ChooseEs3ConfigAndContext(egl_display_, &egl_config_, &egl_context_,
+                                 &gles_minor, &err)) {
+    if (error_out != nullptr) {
+      error_out->code = "EGL_CONTEXT_FAILED";
+      error_out->message = err;
+    }
+    return false;
+  }
+
+  angle_backend_name_ = "D3D11";
+  gles_minor_version_ = gles_minor;
+  if (out_gles_minor != nullptr) {
+    *out_gles_minor = gles_minor;
+  }
+  return true;
+}
+
 bool RuneGlTextureWindows::InitializeOnRenderThread(CreateError* error_out) {
   std::string angle_err;
   if (!angle_.Load(&angle_err)) {
@@ -539,108 +936,38 @@ bool RuneGlTextureWindows::InitializeOnRenderThread(CreateError* error_out) {
     return false;
   }
 
-  owns_egl_display_ = false;
-  if (angle_.eglCreateDeviceANGLE != nullptr &&
-      angle_.eglGetPlatformDisplayEXT != nullptr) {
-    egl_device_ = angle_.eglCreateDeviceANGLE(kEglD3d11DeviceAngle,
-                                              d3d_device_, nullptr);
-    if (egl_device_ != kEglNoDeviceExt) {
-      egl_display_ = angle_.eglGetPlatformDisplayEXT(kEglPlatformDeviceExt,
-                                                     egl_device_, nullptr);
-      if (egl_display_ != kEglNoDisplay) {
-        owns_egl_display_ = true;
-      } else {
-        if (angle_.eglReleaseDeviceANGLE != nullptr) {
-          angle_.eglReleaseDeviceANGLE(egl_device_);
-        }
-        egl_device_ = kEglNoDeviceExt;
+  std::string mode_name;
+  const AngleBackendPreference pref = ReadAngleBackendPreference(&mode_name);
+  std::string fallback_reason;
+  int gles_minor = 0;
+
+  if (pref == AngleBackendPreference::kAuto) {
+    if (!TryInitializeVulkanBackend(&gles_minor, &fallback_reason)) {
+      LogAngleInfo("ANGLE Vulkan unavailable (" + fallback_reason +
+                   "); falling back to D3D11");
+      if (!InitializeD3d11Backend(&gles_minor, error_out)) {
+        return false;
       }
     }
-  }
-  if (egl_display_ == kEglNoDisplay &&
-      angle_.eglGetPlatformDisplayEXT != nullptr) {
-    const EGLint display_attribs[] = {
-        kEglPlatformAngleTypeAngle,
-        kEglPlatformAngleTypeD3D11Angle,
-        kEglNone,
-    };
-    egl_display_ = angle_.eglGetPlatformDisplayEXT(
-        kEglPlatformAngleAngle, kEglDefaultDisplay, display_attribs);
-  }
-  if (egl_display_ == kEglNoDisplay) {
-    egl_display_ = angle_.eglGetDisplay(kEglDefaultDisplay);
-  }
-  if (egl_display_ == kEglNoDisplay) {
-    if (error_out != nullptr) {
-      error_out->code = "EGL_INIT_FAILED";
-      error_out->message = FormatEglError("eglGetPlatformDisplayEXT failed",
-                                          angle_.eglGetError());
+  } else if (pref == AngleBackendPreference::kVulkan) {
+    std::string vulkan_err;
+    if (!TryInitializeVulkanBackend(&gles_minor, &vulkan_err)) {
+      LogAngleInfo("ANGLE Vulkan forced via RUNE_ANGLE_BACKEND=vulkan failed: " +
+                   vulkan_err);
+      if (error_out != nullptr) {
+        error_out->code = "ANGLE_VULKAN_FAILED";
+        error_out->message = vulkan_err;
+      }
+      return false;
     }
-    return false;
-  }
-
-  EGLint major = 0;
-  EGLint minor = 0;
-  if (angle_.eglInitialize(egl_display_, &major, &minor) != kEglTrue) {
-    if (error_out != nullptr) {
-      error_out->code = "EGL_INIT_FAILED";
-      error_out->message =
-          FormatEglError("eglInitialize failed", angle_.eglGetError());
+  } else {
+    if (!InitializeD3d11Backend(&gles_minor, error_out)) {
+      return false;
     }
-    egl_display_ = kEglNoDisplay;
-    owns_egl_display_ = false;
-    return false;
   }
 
   if (!options_.cache_dir.empty()) {
     angle_.ConfigureBlobCache(egl_display_, options_.cache_dir);
-  }
-
-  const EGLint config_attribs[] = {
-      kEglSurfaceType,
-      kEglPbufferBit,
-      kEglBindToTextureRgba,
-      static_cast<EGLint>(kEglTrue),
-      kEglRenderableType,
-      kEglOpenglEs3Bit,
-      kEglRedSize,
-      8,
-      kEglGreenSize,
-      8,
-      kEglBlueSize,
-      8,
-      kEglAlphaSize,
-      8,
-      kEglNone,
-  };
-  EGLint num_configs = 0;
-  if (angle_.eglChooseConfig(egl_display_, config_attribs, &egl_config_, 1,
-                             &num_configs) != kEglTrue ||
-      num_configs < 1 || egl_config_ == nullptr) {
-    if (error_out != nullptr) {
-      error_out->code = "EGL_CONFIG_FAILED";
-      error_out->message =
-          FormatEglError("eglChooseConfig (ES3) failed", angle_.eglGetError());
-    }
-    return false;
-  }
-
-  const EGLint context_attribs[] = {
-      kEglContextMajorVersion,
-      3,
-      kEglContextMinorVersion,
-      0,
-      kEglNone,
-  };
-  egl_context_ = angle_.eglCreateContext(egl_display_, egl_config_,
-                                         kEglNoContext, context_attribs);
-  if (egl_context_ == kEglNoContext) {
-    if (error_out != nullptr) {
-      error_out->code = "EGL_CONTEXT_FAILED";
-      error_out->message =
-          FormatEglError("eglCreateContext (ES3) failed", angle_.eglGetError());
-    }
-    return false;
   }
 
   std::shared_ptr<SurfaceSlot> initial_slots[2];
@@ -666,6 +993,18 @@ bool RuneGlTextureWindows::InitializeOnRenderThread(CreateError* error_out) {
     }
     return false;
   }
+
+  const std::string gl_renderer = SafeGlString(angle_, kGlRenderer);
+  const std::string gl_version = SafeGlString(angle_, kGlVersion);
+  std::string summary = "ANGLE backend=" + angle_backend_name_ +
+                        " (RUNE_ANGLE_BACKEND=" + mode_name + "), GLES 3." +
+                        std::to_string(gles_minor);
+  if (!fallback_reason.empty()) {
+    summary += ", fallback_reason=\"" + fallback_reason + "\"";
+  }
+  summary += ", GL_RENDERER=\"" + gl_renderer + "\", GL_VERSION=\"" +
+             gl_version + "\"";
+  LogAngleInfo(summary);
 
   const char* shader_dir =
       options_.shader_dir.empty() ? nullptr : options_.shader_dir.c_str();

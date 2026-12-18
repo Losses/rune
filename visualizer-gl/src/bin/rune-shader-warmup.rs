@@ -754,6 +754,7 @@ mod platform {
     type EglConfig = *mut c_void;
     type EglSurface = *mut c_void;
     type EglContext = *mut c_void;
+    type EglClientBuffer = *mut c_void;
     type EglDeviceExt = *mut c_void;
     type EglNativeDisplayType = *mut c_void;
     type EglSizeiAndroid = isize;
@@ -769,6 +770,12 @@ mod platform {
     const D3D_FEATURE_LEVEL_10_1: u32 = 0xa100;
     const D3D_FEATURE_LEVEL_10_0: u32 = 0xa000;
 
+    const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+    const D3D11_USAGE_DEFAULT: u32 = 0;
+    const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
+    const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
+    const D3D11_RESOURCE_MISC_SHARED: u32 = 0x2;
+
     const EGL_TRUE: EglBoolean = 1;
     const EGL_NO_DISPLAY: EglDisplay = ptr::null_mut();
     const EGL_NO_SURFACE: EglSurface = ptr::null_mut();
@@ -783,10 +790,15 @@ mod platform {
     const EGL_ALPHA_SIZE: EglInt = 0x3021;
     const EGL_SURFACE_TYPE: EglInt = 0x3033;
     const EGL_PBUFFER_BIT: EglInt = 0x0001;
+    const EGL_BIND_TO_TEXTURE_RGBA: EglInt = 0x303A;
     const EGL_RENDERABLE_TYPE: EglInt = 0x3040;
     const EGL_OPENGL_ES3_BIT: EglInt = 0x0040;
     const EGL_WIDTH: EglInt = 0x3057;
     const EGL_HEIGHT: EglInt = 0x3056;
+    const EGL_TEXTURE_FORMAT: EglInt = 0x3080;
+    const EGL_TEXTURE_TARGET: EglInt = 0x3081;
+    const EGL_TEXTURE_RGBA: EglInt = 0x305E;
+    const EGL_TEXTURE_2D: EglInt = 0x305F;
     const EGL_EXTENSIONS: EglInt = 0x3055;
     const EGL_CONTEXT_MAJOR_VERSION: EglInt = 0x3098;
     const EGL_CONTEXT_MINOR_VERSION: EglInt = 0x30FB;
@@ -796,6 +808,61 @@ mod platform {
     const EGL_PLATFORM_ANGLE_ANGLE: EglEnum = 0x3202;
     const EGL_PLATFORM_ANGLE_TYPE_ANGLE: EglInt = 0x3203;
     const EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE: EglInt = 0x3208;
+    const EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE: EglInt = 0x3450;
+    const EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE: EglEnum = 0x3200;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const IID_IDXGI_RESOURCE: Guid = Guid {
+        data1: 0x035f_3ab4,
+        data2: 0x482e,
+        data3: 0x4e50,
+        data4: [0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b],
+    };
+
+    #[repr(C)]
+    struct D3d11Texture2dDesc {
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        array_size: u32,
+        format: u32,
+        sample_count: u32,
+        sample_quality: u32,
+        usage: u32,
+        bind_flags: u32,
+        cpu_access_flags: u32,
+        misc_flags: u32,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AngleBackendPreference {
+        Auto,
+        Vulkan,
+        D3d11,
+    }
+
+    fn read_angle_backend_preference() -> (AngleBackendPreference, &'static str) {
+        let raw = std::env::var("RUNE_ANGLE_BACKEND").unwrap_or_default();
+        let trimmed = raw.trim().to_ascii_lowercase();
+        match trimmed.as_str() {
+            "" | "auto" => (AngleBackendPreference::Auto, "auto"),
+            "vulkan" => (AngleBackendPreference::Vulkan, "vulkan"),
+            "d3d11" => (AngleBackendPreference::D3d11, "d3d11"),
+            other => {
+                eprintln!(
+                    "[rune-shader-warmup] Unknown RUNE_ANGLE_BACKEND='{other}', defaulting to auto"
+                );
+                (AngleBackendPreference::Auto, "auto")
+            }
+        }
+    }
 
     const BLOB_FILE_MAGIC: u32 = 0x424C_4252; // 'RBLB' matching angle_loader.cc
     const MAX_BLOB_KEY_BYTES: usize = 64 * 1024;
@@ -835,6 +902,13 @@ mod platform {
     type FnEglDestroyContext = unsafe extern "system" fn(EglDisplay, EglContext) -> EglBoolean;
     type FnEglCreatePbufferSurface =
         unsafe extern "system" fn(EglDisplay, EglConfig, *const EglInt) -> EglSurface;
+    type FnEglCreatePbufferFromClientBuffer = unsafe extern "system" fn(
+        EglDisplay,
+        EglEnum,
+        EglClientBuffer,
+        EglConfig,
+        *const EglInt,
+    ) -> EglSurface;
     type FnEglDestroySurface = unsafe extern "system" fn(EglDisplay, EglSurface) -> EglBoolean;
     type FnEglMakeCurrent =
         unsafe extern "system" fn(EglDisplay, EglSurface, EglSurface, EglContext) -> EglBoolean;
@@ -1060,6 +1134,78 @@ mod platform {
         }
     }
 
+    unsafe fn d3d11_create_shared_1x1_texture(
+        d3d_device: *mut c_void,
+    ) -> std::result::Result<(*mut c_void, Handle), String> {
+        let desc = D3d11Texture2dDesc {
+            width: 1,
+            height: 1,
+            mip_levels: 1,
+            array_size: 1,
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            sample_count: 1,
+            sample_quality: 0,
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            cpu_access_flags: 0,
+            misc_flags: D3D11_RESOURCE_MISC_SHARED,
+        };
+
+        let mut tex: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            let vtable = *(d3d_device as *const *const *const c_void);
+            let create_tex_fn: unsafe extern "system" fn(
+                *mut c_void,
+                *const D3d11Texture2dDesc,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> Hresult = transmute(*vtable.add(5));
+            create_tex_fn(d3d_device, &desc, ptr::null(), &mut tex)
+        };
+        if hr < 0 || tex.is_null() {
+            return Err(format!(
+                "1x1 probe CreateTexture2D failed (HRESULT 0x{:08X})",
+                hr as u32
+            ));
+        }
+
+        let mut dxgi_resource: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            let vtable = *(tex as *const *const *const c_void);
+            let qi_fn: unsafe extern "system" fn(
+                *mut c_void,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> Hresult = transmute(*vtable);
+            qi_fn(tex, &IID_IDXGI_RESOURCE, &mut dxgi_resource)
+        };
+        if hr < 0 || dxgi_resource.is_null() {
+            unsafe { com_release(tex) };
+            return Err(format!(
+                "1x1 probe QueryInterface(IDXGIResource) failed (HRESULT 0x{:08X})",
+                hr as u32
+            ));
+        }
+
+        let mut shared_handle: Handle = ptr::null_mut();
+        let hr = unsafe {
+            let vtable = *(dxgi_resource as *const *const *const c_void);
+            let get_handle_fn: unsafe extern "system" fn(*mut c_void, *mut Handle) -> Hresult =
+                transmute(*vtable.add(8));
+            get_handle_fn(dxgi_resource, &mut shared_handle)
+        };
+        unsafe { com_release(dxgi_resource) };
+        if hr < 0 || shared_handle.is_null() {
+            unsafe { com_release(tex) };
+            return Err(format!(
+                "1x1 probe IDXGIResource::GetSharedHandle failed (HRESULT 0x{:08X})",
+                hr as u32
+            ));
+        }
+
+        Ok((tex, shared_handle))
+    }
+
     struct AngleProcs {
         get_display: FnEglGetDisplay,
         get_platform_display_ext: Option<FnEglGetPlatformDisplayExt>,
@@ -1071,6 +1217,7 @@ mod platform {
         create_context: FnEglCreateContext,
         destroy_context: FnEglDestroyContext,
         create_pbuffer_surface: FnEglCreatePbufferSurface,
+        create_pbuffer_from_client_buffer: FnEglCreatePbufferFromClientBuffer,
         destroy_surface: FnEglDestroySurface,
         make_current: FnEglMakeCurrent,
         get_error: FnEglGetError,
@@ -1078,6 +1225,140 @@ mod platform {
         query_string: FnEglQueryString,
         release_thread: Option<FnEglReleaseThread>,
         set_blob_cache: Option<FnEglSetBlobCacheFuncsAndroid>,
+    }
+
+    impl AngleProcs {
+        fn choose_es3_config_and_context(
+            &self,
+            display: EglDisplay,
+        ) -> std::result::Result<(EglConfig, EglContext, i32), String> {
+            let cfg_attribs = [
+                EGL_SURFACE_TYPE,
+                EGL_PBUFFER_BIT,
+                EGL_BIND_TO_TEXTURE_RGBA,
+                EGL_TRUE as EglInt,
+                EGL_RENDERABLE_TYPE,
+                EGL_OPENGL_ES3_BIT,
+                EGL_RED_SIZE,
+                8,
+                EGL_GREEN_SIZE,
+                8,
+                EGL_BLUE_SIZE,
+                8,
+                EGL_ALPHA_SIZE,
+                8,
+                EGL_NONE,
+            ];
+            let mut config: EglConfig = ptr::null_mut();
+            let mut num_configs: EglInt = 0;
+            let ok = unsafe {
+                (self.choose_config)(
+                    display,
+                    cfg_attribs.as_ptr(),
+                    &mut config,
+                    1,
+                    &mut num_configs,
+                ) == EGL_TRUE
+                    && num_configs >= 1
+                    && !config.is_null()
+            };
+            if !ok {
+                let err = unsafe { (self.get_error)() };
+                return Err(format!(
+                    "eglChooseConfig (ES3) failed (EGL error 0x{err:04X})"
+                ));
+            }
+
+            let mut gles_minor = 1;
+            let ctx_attribs_31 = [
+                EGL_CONTEXT_MAJOR_VERSION,
+                3,
+                EGL_CONTEXT_MINOR_VERSION,
+                1,
+                EGL_NONE,
+            ];
+            let mut context = unsafe {
+                (self.create_context)(display, config, EGL_NO_CONTEXT, ctx_attribs_31.as_ptr())
+            };
+            if context == EGL_NO_CONTEXT {
+                gles_minor = 0;
+                let ctx_attribs_30 = [
+                    EGL_CONTEXT_MAJOR_VERSION,
+                    3,
+                    EGL_CONTEXT_MINOR_VERSION,
+                    0,
+                    EGL_NONE,
+                ];
+                context = unsafe {
+                    (self.create_context)(display, config, EGL_NO_CONTEXT, ctx_attribs_30.as_ptr())
+                };
+            }
+            if context == EGL_NO_CONTEXT {
+                let err = unsafe { (self.get_error)() };
+                return Err(format!(
+                    "eglCreateContext (ES3.1/3.0) failed (EGL error 0x{err:04X})"
+                ));
+            }
+            Ok((config, context, gles_minor))
+        }
+
+        fn probe_d3d11_shared_handle_interop(
+            &self,
+            d3d_device: *mut c_void,
+            display: EglDisplay,
+            config: EglConfig,
+            context: EglContext,
+        ) -> std::result::Result<(), String> {
+            let (tex, shared_handle) = unsafe { d3d11_create_shared_1x1_texture(d3d_device)? };
+            let pbuffer_attribs = [
+                EGL_WIDTH,
+                1,
+                EGL_HEIGHT,
+                1,
+                EGL_TEXTURE_FORMAT,
+                EGL_TEXTURE_RGBA,
+                EGL_TEXTURE_TARGET,
+                EGL_TEXTURE_2D,
+                EGL_NONE,
+            ];
+            let probe_surface = unsafe {
+                (self.create_pbuffer_from_client_buffer)(
+                    display,
+                    EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE,
+                    shared_handle,
+                    config,
+                    pbuffer_attribs.as_ptr(),
+                )
+            };
+            if probe_surface == EGL_NO_SURFACE {
+                let err = unsafe { (self.get_error)() };
+                unsafe { com_release(tex) };
+                return Err(format!(
+                    "1x1 probe eglCreatePbufferFromClientBuffer failed (EGL error 0x{err:04X})"
+                ));
+            }
+
+            let made_current = unsafe {
+                (self.make_current)(display, probe_surface, probe_surface, context) == EGL_TRUE
+            };
+            if !made_current {
+                let err = unsafe { (self.get_error)() };
+                unsafe {
+                    (self.destroy_surface)(display, probe_surface);
+                    com_release(tex);
+                }
+                return Err(format!(
+                    "1x1 probe eglMakeCurrent failed (EGL error 0x{err:04X})"
+                ));
+            }
+
+            unsafe {
+                (self.make_current)(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                (self.destroy_surface)(display, probe_surface);
+                com_release(tex);
+            }
+            Ok(())
+        }
     }
 
     pub struct HeadlessGl {
@@ -1149,6 +1430,10 @@ mod platform {
                         egl_mod,
                         "eglCreatePbufferSurface",
                     )?),
+                    create_pbuffer_from_client_buffer: transmute(load_proc(
+                        egl_mod,
+                        "eglCreatePbufferFromClientBuffer",
+                    )?),
                     destroy_surface: transmute(load_proc(egl_mod, "eglDestroySurface")?),
                     make_current: transmute(load_proc(egl_mod, "eglMakeCurrent")?),
                     get_error: transmute(load_proc(egl_mod, "eglGetError")?),
@@ -1215,60 +1500,182 @@ mod platform {
                 bail!("D3D11CreateDevice failed (HRESULT 0x{:08X})", hr as u32);
             }
 
-            if let (Some(create_dev), Some(get_platform)) = (
-                state.procs.create_device_angle,
-                state.procs.get_platform_display_ext,
-            ) {
-                state.egl_device =
-                    unsafe { create_dev(EGL_D3D11_DEVICE_ANGLE, state.d3d_device, ptr::null()) };
-                if state.egl_device != EGL_NO_DEVICE_EXT {
-                    state.display = unsafe {
-                        get_platform(EGL_PLATFORM_DEVICE_EXT, state.egl_device, ptr::null())
-                    };
-                    if state.display != EGL_NO_DISPLAY {
-                        state.owns_display = true;
-                    } else {
-                        if let Some(release_dev) = state.procs.release_device_angle {
-                            unsafe { release_dev(state.egl_device) };
-                        }
-                        state.egl_device = EGL_NO_DEVICE_EXT;
-                    }
-                }
-            }
-            if state.display == EGL_NO_DISPLAY
-                && let Some(get_platform) = state.procs.get_platform_display_ext
-            {
+            let try_init_vulkan = |procs: &AngleProcs,
+                                   d3d_device: *mut c_void|
+             -> std::result::Result<
+                (EglDisplay, EglConfig, EglContext, i32),
+                String,
+            > {
+                let Some(get_platform) = procs.get_platform_display_ext else {
+                    return Err("eglGetPlatformDisplayEXT is unavailable".to_string());
+                };
                 let attribs = [
                     EGL_PLATFORM_ANGLE_TYPE_ANGLE,
-                    EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
+                    EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
                     EGL_NONE,
                 ];
-                state.display = unsafe {
+                let display = unsafe {
                     get_platform(
                         EGL_PLATFORM_ANGLE_ANGLE,
                         EGL_DEFAULT_DISPLAY,
                         attribs.as_ptr(),
                     )
                 };
-            }
-            if state.display == EGL_NO_DISPLAY {
-                state.display = unsafe { (state.procs.get_display)(EGL_DEFAULT_DISPLAY) };
-            }
-            if state.display == EGL_NO_DISPLAY {
-                let err = unsafe { (state.procs.get_error)() };
-                bail!("ANGLE eglGetPlatformDisplayEXT failed (EGL error 0x{err:04X})");
-            }
+                if display == EGL_NO_DISPLAY {
+                    let err = unsafe { (procs.get_error)() };
+                    return Err(format!(
+                        "eglGetPlatformDisplayEXT(Vulkan) failed (EGL error 0x{err:04X})"
+                    ));
+                }
 
-            let mut major = 0;
-            let mut minor = 0;
-            if unsafe { (state.procs.initialize)(state.display, &mut major, &mut minor) }
-                != EGL_TRUE
-            {
-                let err = unsafe { (state.procs.get_error)() };
-                state.display = EGL_NO_DISPLAY;
+                let mut major = 0;
+                let mut minor = 0;
+                if unsafe { (procs.initialize)(display, &mut major, &mut minor) } != EGL_TRUE {
+                    let err = unsafe { (procs.get_error)() };
+                    return Err(format!(
+                        "eglInitialize(Vulkan) failed (EGL error 0x{err:04X})"
+                    ));
+                }
+
+                let (config, context, gles_minor) =
+                    match procs.choose_es3_config_and_context(display) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            unsafe { (procs.terminate)(display) };
+                            return Err(format!("Vulkan {e}"));
+                        }
+                    };
+
+                if let Err(probe_err) =
+                    procs.probe_d3d11_shared_handle_interop(d3d_device, display, config, context)
+                {
+                    unsafe {
+                        (procs.make_current)(
+                            display,
+                            EGL_NO_SURFACE,
+                            EGL_NO_SURFACE,
+                            EGL_NO_CONTEXT,
+                        );
+                        (procs.destroy_context)(display, context);
+                        (procs.terminate)(display);
+                    }
+                    return Err(probe_err);
+                }
+
+                Ok((display, config, context, gles_minor))
+            };
+
+            let init_d3d11 = |state: &mut Self| -> Result<(EglConfig, i32)> {
                 state.owns_display = false;
-                bail!("ANGLE eglInitialize failed (EGL error 0x{err:04X})");
-            }
+                if let (Some(create_dev), Some(get_platform)) = (
+                    state.procs.create_device_angle,
+                    state.procs.get_platform_display_ext,
+                ) {
+                    state.egl_device = unsafe {
+                        create_dev(EGL_D3D11_DEVICE_ANGLE, state.d3d_device, ptr::null())
+                    };
+                    if state.egl_device != EGL_NO_DEVICE_EXT {
+                        state.display = unsafe {
+                            get_platform(EGL_PLATFORM_DEVICE_EXT, state.egl_device, ptr::null())
+                        };
+                        if state.display != EGL_NO_DISPLAY {
+                            state.owns_display = true;
+                        } else {
+                            if let Some(release_dev) = state.procs.release_device_angle {
+                                unsafe { release_dev(state.egl_device) };
+                            }
+                            state.egl_device = EGL_NO_DEVICE_EXT;
+                        }
+                    }
+                }
+                if state.display == EGL_NO_DISPLAY
+                    && let Some(get_platform) = state.procs.get_platform_display_ext
+                {
+                    let attribs = [
+                        EGL_PLATFORM_ANGLE_TYPE_ANGLE,
+                        EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
+                        EGL_NONE,
+                    ];
+                    state.display = unsafe {
+                        get_platform(
+                            EGL_PLATFORM_ANGLE_ANGLE,
+                            EGL_DEFAULT_DISPLAY,
+                            attribs.as_ptr(),
+                        )
+                    };
+                }
+                if state.display == EGL_NO_DISPLAY {
+                    state.display = unsafe { (state.procs.get_display)(EGL_DEFAULT_DISPLAY) };
+                }
+                if state.display == EGL_NO_DISPLAY {
+                    let err = unsafe { (state.procs.get_error)() };
+                    bail!("ANGLE eglGetPlatformDisplayEXT(D3D11) failed (EGL error 0x{err:04X})");
+                }
+
+                let mut major = 0;
+                let mut minor = 0;
+                if unsafe { (state.procs.initialize)(state.display, &mut major, &mut minor) }
+                    != EGL_TRUE
+                {
+                    let err = unsafe { (state.procs.get_error)() };
+                    state.display = EGL_NO_DISPLAY;
+                    state.owns_display = false;
+                    bail!("ANGLE eglInitialize(D3D11) failed (EGL error 0x{err:04X})");
+                }
+
+                let (config, context, gles_minor) = state
+                    .procs
+                    .choose_es3_config_and_context(state.display)
+                    .map_err(|e| anyhow::anyhow!("D3D11 {e}"))?;
+                state.context = context;
+                Ok((config, gles_minor))
+            };
+
+            let (pref, mode_name) = read_angle_backend_preference();
+            let config = match pref {
+                AngleBackendPreference::Auto => {
+                    match try_init_vulkan(&state.procs, state.d3d_device) {
+                        Ok((display, cfg, ctx, gles_minor)) => {
+                            state.display = display;
+                            state.owns_display = true;
+                            state.context = ctx;
+                            eprintln!(
+                                "[rune-shader-warmup] ANGLE backend=Vulkan (RUNE_ANGLE_BACKEND={mode_name}), GLES 3.{gles_minor}, 1x1 D3D11 shared handle probe=PASS"
+                            );
+                            cfg
+                        }
+                        Err(reason) => {
+                            eprintln!(
+                                "[rune-shader-warmup] ANGLE Vulkan unavailable ({reason}); falling back to D3D11"
+                            );
+                            let (cfg, gles_minor) = init_d3d11(&mut state)?;
+                            eprintln!(
+                                "[rune-shader-warmup] ANGLE backend=D3D11 (RUNE_ANGLE_BACKEND={mode_name}), GLES 3.{gles_minor}"
+                            );
+                            cfg
+                        }
+                    }
+                }
+                AngleBackendPreference::Vulkan => {
+                    let (display, cfg, ctx, gles_minor) =
+                        try_init_vulkan(&state.procs, state.d3d_device)
+                            .map_err(|e| anyhow::anyhow!("Forced ANGLE Vulkan failed: {e}"))?;
+                    state.display = display;
+                    state.owns_display = true;
+                    state.context = ctx;
+                    eprintln!(
+                        "[rune-shader-warmup] ANGLE backend=Vulkan (RUNE_ANGLE_BACKEND={mode_name}), GLES 3.{gles_minor}, 1x1 D3D11 shared handle probe=PASS"
+                    );
+                    cfg
+                }
+                AngleBackendPreference::D3d11 => {
+                    let (cfg, gles_minor) = init_d3d11(&mut state)?;
+                    eprintln!(
+                        "[rune-shader-warmup] ANGLE backend=D3D11 (RUNE_ANGLE_BACKEND={mode_name}), GLES 3.{gles_minor}"
+                    );
+                    cfg
+                }
+            };
 
             // Configure EGL_ANDROID_blob_cache under `<cache_dir>\angle_blob_cache`.
             if let Some(set_blob_cache) = state.procs.set_blob_cache {
@@ -1293,59 +1700,6 @@ mod platform {
                         }
                     }
                 }
-            }
-
-            let cfg_attribs = [
-                EGL_SURFACE_TYPE,
-                EGL_PBUFFER_BIT,
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_ES3_BIT,
-                EGL_RED_SIZE,
-                8,
-                EGL_GREEN_SIZE,
-                8,
-                EGL_BLUE_SIZE,
-                8,
-                EGL_ALPHA_SIZE,
-                8,
-                EGL_NONE,
-            ];
-            let mut config: EglConfig = ptr::null_mut();
-            let mut num_configs: EglInt = 0;
-            if unsafe {
-                (state.procs.choose_config)(
-                    state.display,
-                    cfg_attribs.as_ptr(),
-                    &mut config,
-                    1,
-                    &mut num_configs,
-                )
-            } != EGL_TRUE
-                || num_configs < 1
-                || config.is_null()
-            {
-                let err = unsafe { (state.procs.get_error)() };
-                bail!("ANGLE eglChooseConfig (ES 3.0) failed (EGL error 0x{err:04X})");
-            }
-
-            let ctx_attribs = [
-                EGL_CONTEXT_MAJOR_VERSION,
-                3,
-                EGL_CONTEXT_MINOR_VERSION,
-                0,
-                EGL_NONE,
-            ];
-            state.context = unsafe {
-                (state.procs.create_context)(
-                    state.display,
-                    config,
-                    EGL_NO_CONTEXT,
-                    ctx_attribs.as_ptr(),
-                )
-            };
-            if state.context == EGL_NO_CONTEXT {
-                let err = unsafe { (state.procs.get_error)() };
-                bail!("ANGLE eglCreateContext (ES 3.0) failed (EGL error 0x{err:04X})");
             }
 
             let pbuffer_attribs = [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];

@@ -48,7 +48,8 @@ struct WarmupProgress {
   uint8_t is_complete = 0;
 };
 
-// Dedicated ANGLE D3D11 + DXGI shared handle texture producer for Windows.
+// Dedicated ANGLE (Vulkan with D3D11 fallback) + DXGI shared handle texture
+// producer for Windows.
 //
 // Owns an independent D3D11 device, independent ANGLE EGLDisplay/EGLContext,
 // double-buffered DXGI shared textures, and a dedicated background render
@@ -132,6 +133,18 @@ class RuneGlTextureWindows
   bool LoadHubSymbols(CreateError* error_out);
   void UnloadHubSymbols();
 
+  bool ChooseEs3ConfigAndContext(EGLDisplay display,
+                                 EGLConfig* out_config,
+                                 EGLContext* out_context,
+                                 int* out_gles_minor,
+                                 std::string* error_out);
+  bool ProbeD3d11SharedHandleInterop(EGLDisplay display,
+                                     EGLConfig config,
+                                     EGLContext context,
+                                     std::string* error_out);
+  bool TryInitializeVulkanBackend(int* out_gles_minor, std::string* reason_out);
+  bool InitializeD3d11Backend(int* out_gles_minor, CreateError* error_out);
+
   bool CreateDoubleBufferedSlots(uint32_t width,
                                  uint32_t height,
                                  std::shared_ptr<SurfaceSlot> out_slots[2],
@@ -163,6 +176,8 @@ class RuneGlTextureWindows
   bool owns_egl_display_ = false;
   EGLConfig egl_config_ = nullptr;
   EGLContext egl_context_ = kEglNoContext;
+  std::string angle_backend_name_;
+  int gles_minor_version_ = 0;
   void* rust_renderer_ = nullptr;
 
   std::thread render_thread_;

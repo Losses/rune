@@ -73,13 +73,19 @@ constexpr EGLint kEglExtensions = 0x3055;
 constexpr EGLenum kEglPlatformDeviceExt = 0x313F;
 constexpr EGLint kEglD3d11DeviceAngle = 0x33A1;
 
-// EGL_ANGLE_platform_angle + EGL_ANGLE_platform_angle_d3d
+// EGL_ANGLE_platform_angle + EGL_ANGLE_platform_angle_d3d / vulkan
 constexpr EGLenum kEglPlatformAngleAngle = 0x3202;
 constexpr EGLint kEglPlatformAngleTypeAngle = 0x3203;
 constexpr EGLint kEglPlatformAngleTypeD3D11Angle = 0x3208;
+constexpr EGLint kEglPlatformAngleTypeVulkanAngle = 0x3450;
 
 // EGL_ANGLE_surface_d3d_texture_2d_share_handle
 constexpr EGLenum kEglD3DTexture2DShareHandleAngle = 0x3200;
+
+// GL string query tokens for diagnostics.
+constexpr unsigned int kGlVendor = 0x1F00;
+constexpr unsigned int kGlRenderer = 0x1F01;
+constexpr unsigned int kGlVersion = 0x1F02;
 
 using PFNEGLCREATEDEVICEANGLEPROC = EGLDeviceEXT(__stdcall*)(EGLint,
                                                              void*,
@@ -122,6 +128,7 @@ using PfnEglSetBlobCacheFuncsAndroid = void(__stdcall*)(EGLDisplay,
                                                         EGLGetBlobFuncANDROID);
 using PfnGlFlush = void(__stdcall*)();
 using PfnGlFinish = void(__stdcall*)();
+using PfnGlGetString = const unsigned char*(__stdcall*)(unsigned int);
 
 // Dynamically loads ANGLE (`libEGL.dll` + `libGLESv2.dll`) and provides
 // an on-disk `EGL_ANDROID_blob_cache` for compiled DXBC shaders.
@@ -163,6 +170,7 @@ class AngleLoader {
   PfnEglSetBlobCacheFuncsAndroid eglSetBlobCacheFuncsANDROID = nullptr;
   PfnGlFlush glFlush = nullptr;
   PfnGlFinish glFinish = nullptr;
+  PfnGlGetString glGetString = nullptr;
 
  private:
   HMODULE egl_module_ = nullptr;

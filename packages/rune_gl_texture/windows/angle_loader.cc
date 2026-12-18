@@ -373,7 +373,8 @@ bool AngleLoader::Load(std::string* error_out) {
       LoadProc(egl_mod, "eglQueryString", &eglQueryString) &&
       LoadProc(egl_mod, "eglReleaseThread", &eglReleaseThread) &&
       LoadProc(gles_mod, "glFlush", &glFlush) &&
-      LoadProc(gles_mod, "glFinish", &glFinish);
+      LoadProc(gles_mod, "glFinish", &glFinish) &&
+      LoadProc(gles_mod, "glGetString", &glGetString);
 
   if (!ok) {
     FreeLibrary(gles_mod);
@@ -422,6 +423,7 @@ void AngleLoader::Unload() {
   eglSetBlobCacheFuncsANDROID = nullptr;
   glFlush = nullptr;
   glFinish = nullptr;
+  glGetString = nullptr;
 
   if (gles_module_ != nullptr) {
     FreeLibrary(gles_module_);
