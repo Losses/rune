@@ -123,18 +123,29 @@ class _HistoryTimelineGridState extends State<HistoryTimelineGrid> {
     }
 
     final (cx, cy) = coords(current);
-    final candidates = _nodes.keys.where((day) {
+    int primary(int day) {
       final (x, y) = coords(day);
-      if (dx != 0) return y == cy && (x - cx) * dx > 0;
-      return x == cx && (y - cy) * dy > 0;
-    }).toList()
-      ..sort((a, b) {
-        final (ax, ay) = coords(a);
-        final (bx, by) = coords(b);
-        final da = dx != 0 ? (ax - cx).abs() : (ay - cy).abs();
-        final db = dx != 0 ? (bx - cx).abs() : (by - cy).abs();
-        return da.compareTo(db);
-      });
+      return dx != 0 ? (x - cx) * dx : (y - cy) * dy;
+    }
+
+    int cross(int day) {
+      final (x, y) = coords(day);
+      return dx != 0 ? (y - cy).abs() : (x - cx).abs();
+    }
+
+    final aligned = _nodes.keys
+        .where((day) => primary(day) > 0 && cross(day) == 0)
+        .toList();
+    final candidates =
+        (aligned.isNotEmpty
+              ? aligned
+              : _nodes.keys.where((day) => primary(day) > 0).toList())
+          ..sort((a, b) {
+            final p = primary(a).compareTo(primary(b));
+            if (p != 0) return p;
+            final c = cross(a).compareTo(cross(b));
+            return c != 0 ? c : a.compareTo(b);
+          });
     if (candidates.isEmpty) return KeyEventResult.ignored;
     final next = _nodes[candidates.first]!;
     _nodes[current]!.skipTraversal = true;

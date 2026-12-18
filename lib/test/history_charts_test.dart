@@ -595,4 +595,86 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<Opacity>(opacity).opacity, 1);
   });
+
+  testWidgets(
+    'month grid updates plot cursor on selection and preserves it across peak refreshes',
+    (tester) async {
+      String selected = '2026-03-01';
+      List<HistoryCalendarDayCell> days = const [
+        HistoryCalendarDayCell(
+          localDate: '2026-03-01',
+          plays: 5,
+          listenedMs: 60000,
+          quantile: 4,
+        ),
+        HistoryCalendarDayCell(
+          localDate: '2026-03-10',
+          plays: 2,
+          listenedMs: 30000,
+          quantile: 2,
+        ),
+        HistoryCalendarDayCell(
+          localDate: '2026-03-20',
+          plays: 1,
+          listenedMs: 15000,
+          quantile: 1,
+        ),
+      ];
+      late StateSetter rebuild;
+      await tester.pumpWidget(
+        _app(
+          StatefulBuilder(
+            builder: (context, setState) {
+              rebuild = setState;
+              return HistoryMonthGrid(
+                month: DateTime.utc(2026, 3),
+                maxGridHeight: 160,
+                showTitle: false,
+                showReadout: true,
+                selected: selected,
+                days: days,
+                onSelected: (day) => setState(() => selected = day),
+              );
+            },
+          ),
+        ),
+      );
+      expect(find.textContaining('Mar 1'), findsOneWidget);
+      // Move keyboard cursor to day 20 without changing selected date.
+      await _key(tester, LogicalKeyboardKey.tab);
+      for (var i = 0; i < 19; i++) {
+        await _key(tester, LogicalKeyboardKey.arrowRight);
+      }
+      expect(find.textContaining('Mar 20'), findsOneWidget);
+      // Refresh play counts/peaks while selected stays unchanged: cursor stays on Mar 20.
+      rebuild(() {
+        days = const [
+          HistoryCalendarDayCell(
+            localDate: '2026-03-01',
+            plays: 1,
+            listenedMs: 10000,
+            quantile: 1,
+          ),
+          HistoryCalendarDayCell(
+            localDate: '2026-03-10',
+            plays: 9,
+            listenedMs: 90000,
+            quantile: 4,
+          ),
+          HistoryCalendarDayCell(
+            localDate: '2026-03-20',
+            plays: 4,
+            listenedMs: 40000,
+            quantile: 2,
+          ),
+        ];
+      });
+      await tester.pump();
+      expect(find.textContaining('Mar 20'), findsOneWidget);
+      // Explicit selection change updates the cursor to the newly selected day.
+      rebuild(() => selected = '2026-03-10');
+      await tester.pump();
+      expect(find.textContaining('Mar 10'), findsOneWidget);
+    },
+  );
 }

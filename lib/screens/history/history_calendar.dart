@@ -177,10 +177,7 @@ class _HistoryCalendarPageState
     final explicit = target != null && _inRange(target);
     // A play may finish while the user is inspecting a different month.
     // Preserve that viewport, including any selection made during the query.
-    if (_keepSelection &&
-        explicit &&
-        _years.contains(_year) &&
-        _months.contains(_month)) {
+    if (_keepSelection && explicit && _months.contains(_month)) {
       return;
     }
     final selected = explicit ? target : parseCalendarDateUtc(latest)!;
@@ -250,7 +247,8 @@ class _HistoryCalendarPageState
     final locale = verifiedHistoryDateLocale(context);
     final title = DateFormat.yMMM(locale);
     final multiyear =
-        _years.length > 1 && months.first.year == months.last.year;
+        (_years.length > 1 || (_years.isNotEmpty && !_years.contains(_year))) &&
+        months.first.year == months.last.year;
     final full = _showMonth || (months.length == 1 && !multiyear);
     final hasControls = (full && months.length > 1) || multiyear;
     final layout = HistoryStageLayoutScope.of(context);

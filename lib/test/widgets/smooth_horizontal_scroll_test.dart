@@ -433,4 +433,44 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
+
+  testWidgets(
+    'overscroll recovery accumulates wheel ticks and still yields to external drag',
+    (tester) async {
+      final controller = await _show(tester);
+      final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+      const at = Offset(90, 70);
+      await pad.panZoomStart(at);
+      await pad.panZoomUpdate(at, pan: const Offset(30, 0));
+      await pad.panZoomUpdate(at, pan: const Offset(180, 0));
+      await pad.panZoomEnd();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 32));
+      expect(controller.offset, lessThan(0));
+      await _wheel(tester, const Offset(0, 120));
+      await tester.pump(const Duration(milliseconds: 32));
+      // Second wheel tick during recovery should accumulate on top of 120.
+      await _wheel(tester, const Offset(0, 120));
+      await tester.pumpAndSettle();
+      expect(controller.offset, closeTo(240, .01));
+
+      // Now overscroll again and interrupt recovery with a genuine external drag.
+      controller.jumpTo(0);
+      await tester.pump();
+      await pad.panZoomStart(at);
+      await pad.panZoomUpdate(at, pan: const Offset(30, 0));
+      await pad.panZoomUpdate(at, pan: const Offset(180, 0));
+      await pad.panZoomEnd();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 32));
+      await _wheel(tester, const Offset(0, 200));
+      await tester.pump(const Duration(milliseconds: 32));
+      final drag = await tester.startGesture(at);
+      await drag.moveBy(const Offset(-20, 0));
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(controller.offset, lessThan(180));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 }

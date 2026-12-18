@@ -815,7 +815,14 @@ async fn load_first_listens(
                 }
                 name = "Unknown Artist".into();
             }
-            dates.insert(format!("{prefix}{name}"), date);
+            dates
+                .entry(format!("{prefix}{name}"))
+                .and_modify(|existing| {
+                    if date < *existing {
+                        *existing = date.clone();
+                    }
+                })
+                .or_insert(date);
         }
     }
     Ok(first)

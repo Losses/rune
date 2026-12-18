@@ -1309,4 +1309,70 @@ void main() {
     expect(find.text('共跳过 4 次，其中 3 次有歌曲时长。'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'calendar preserves silent-year viewport on refresh and keeps year navigation enabled',
+    (tester) async {
+      _size(tester, const Size(1280, 800));
+      final changes = StreamController<String>.broadcast(sync: true);
+      addTearDown(changes.close);
+      final scope = _Scope(historyChanges: changes.stream);
+      scope.setScope(
+        const HistoryPeriodScopeCustom(
+          startDate: '2025-01-01',
+          endDate: '2026-12-31',
+        ),
+      );
+      scope.setSelectedCalendarDate('2025-06-15');
+      var calls = 0;
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider(
+              create: (_) => ScreenSizeProvider.withWriter(
+                null,
+                (_) async {},
+                persistenceEnabled: false,
+              ),
+            ),
+            ChangeNotifierProvider(
+              create: (context) => ResponsiveProvider(
+                context.read<ScreenSizeProvider>(),
+                () async => null,
+              ),
+            ),
+            ChangeNotifierProvider<HistoryScopeProvider>.value(value: scope),
+            Provider<HistoryDetailQuery>.value(
+              value: (s, kind, {required todayLocalDate}) async {
+                calls++;
+                final date = (kind as HistoryDeepPageKindCalendar).selectedDate;
+                return HistoryDeepPageResponse(
+                  payload: HistoryDeepPagePayloadCalendar(
+                    value: _calendar(date ?? '2025-06-15'),
+                  ),
+                );
+              },
+            ),
+          ],
+          child: const FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: HistoryCalendarPage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('2025'), findsWidgets);
+      // Year navigation controls must be enabled even when only 2026 has plays.
+      final nextYear = _action((a) => a.label.contains('2026'));
+      expect(nextYear, findsWidgets);
+      // Background refresh must preserve the silent-year viewport.
+      final beforeCalls = calls;
+      changes.add('a');
+      await tester.pumpAndSettle();
+      expect(calls, greaterThan(beforeCalls));
+      expect(find.textContaining('Jun 2025'), findsWidgets);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

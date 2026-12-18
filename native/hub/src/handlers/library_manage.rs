@@ -7,7 +7,10 @@ use fsio::is_document_root_unavailable;
 use std::time::Instant;
 use std::{
     path::Path,
-    sync::{Arc, Mutex as StdMutex, PoisonError},
+    sync::{
+        Arc, Mutex as StdMutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -149,6 +152,8 @@ impl Signal for ScanAudioLibraryRequest {
         let blocking_run_id = run_id.clone();
         let worker_broadcaster = broadcaster.clone();
         let worker = task::spawn(async move {
+            let catalog_committed = Arc::new(AtomicBool::new(false));
+            let blocking_catalog_committed = Arc::clone(&catalog_committed);
             let blocking_owner = worker_owner.clone();
             let result = task::spawn(async move {
                 let _library = library;
@@ -220,6 +225,7 @@ impl Signal for ScanAudioLibraryRequest {
                     let sync_result =
                         sync_recommendation(&_library.main_db, &_library.recommend_db).await;
                     let file_processed = scan_result?;
+                    blocking_catalog_committed.store(true, Ordering::Release);
                     sync_result?;
 
                     if new_token.is_cancelled() {
@@ -328,7 +334,8 @@ impl Signal for ScanAudioLibraryRequest {
             if let Some(state) = state {
                 worker_broadcaster.broadcast(&LibraryTaskStateChanged { state });
             }
-            if matches!(outcome, ScanOutcome::Finished) {
+            if matches!(outcome, ScanOutcome::Finished) || catalog_committed.load(Ordering::Acquire)
+            {
                 worker_broadcaster.broadcast(&HistoryChanged {
                     record_id: worker_record_id.clone(),
                 });

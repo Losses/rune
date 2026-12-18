@@ -634,14 +634,13 @@ pub async fn query_cosmos_journeys(
     lens_id: u8,
 ) -> Result<CosmosJourney> {
     let resolved = ComparableRange::resolve(scope, today_local_date)?;
+    if pipeline == &*LOCAL_COSMOS_PIPELINE {
+        ensure_local_projections(db).await?;
+    }
     if let Some(cur) = resolved.current.as_ref() {
         drain_dirty_dates_for_range(db, Some(&cur.start_date), Some(&cur.end_date)).await?;
     } else {
         drain_dirty_dates_for_range(db, None, None).await?;
-    }
-
-    if pipeline == &*LOCAL_COSMOS_PIPELINE {
-        ensure_local_projections(db).await?;
     }
 
     let tx = db.begin().await?;

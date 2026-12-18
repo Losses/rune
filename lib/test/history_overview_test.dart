@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
@@ -1616,6 +1617,46 @@ void main() {
         provider.scope,
         const HistoryPeriodScopeMonth(year: 2026, month: 2),
       );
+    },
+  );
+
+  testWidgets(
+    'overdue paused rolling tile flips immediately on resume instead of restarting hold',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1865, 1031);
+      addTearDown(tester.view.reset);
+      var now = DateTime.utc(2026, 6, 1, 12, 0, 0);
+      await withClock(Clock(() => now), () async {
+        await tester.pumpWidget(
+          TickerMode(enabled: true, child: overviewHarness(overview())),
+        );
+        final artist = find.byWidgetPredicate(
+          (w) => w is HistoryAction && w.label.startsWith('Top artist,'),
+        );
+        final faces = find.descendant(
+          of: artist,
+          matching: find.byType(SlideTransition),
+        );
+        double front() =>
+            tester.widget<SlideTransition>(faces.first).position.value.dy;
+        expect(front(), 0);
+        // Advance clock past the initial 7s hold without firing the timer, then pause.
+        now = now.add(const Duration(seconds: 10));
+        await tester.pumpWidget(
+          TickerMode(enabled: false, child: overviewHarness(overview())),
+        );
+        // Resume: remaining is Duration.zero (overdue), so it should flip immediately.
+        await tester.pumpWidget(
+          TickerMode(enabled: true, child: overviewHarness(overview())),
+        );
+        await tester.pump(Duration.zero);
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(front(), inExclusiveRange(-1, 0));
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(front(), -1);
+      });
+      expect(tester.takeException(), isNull);
     },
   );
 }

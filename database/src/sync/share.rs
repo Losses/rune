@@ -1678,6 +1678,10 @@ pub async fn pull<M: SyncModel>(
         // skipped for this stream in this pull only: an object can be missing just while the
         // share recovers, so the next pull tries the base again. Each attempt rereads the
         // checkpoint, which a failed attempt may have advanced.
+        let before = local
+            .checkpoint(&checkpoint)
+            .await
+            .map_err(|error| SharePullError::Store(error.to_string()))?;
         let mut unavailable_bases = BTreeSet::new();
         let (done, selected_base) = 'selection: loop {
             let applied = local
@@ -1752,7 +1756,13 @@ pub async fn pull<M: SyncModel>(
                 "share coordinator exceeded its work bound".into(),
             ));
         };
-        progress.push(done);
+        let after = local
+            .checkpoint(&checkpoint)
+            .await
+            .map_err(|error| SharePullError::Store(error.to_string()))?;
+        if after != before {
+            progress.push(done);
+        }
         if let Some(base) = selected_base {
             adopt_manifest_covers(db, &local_identity, &base.manifest, &scope).await?;
         }

@@ -700,7 +700,7 @@ class CosmosController extends ChangeNotifier {
     loadingPanel = false;
     _openingPath = false;
     if (stops.isNotEmpty) {
-      selectStop(stop);
+      _activateStop(stop, clearPreserved: panelError == null);
     } else {
       await refreshTracks();
     }
@@ -721,12 +721,16 @@ class CosmosController extends ChangeNotifier {
   }
 
   /// Activate an occurrence, including repeated visits to the same track.
-  void selectStop(int index) {
+  void selectStop(int index) => _activateStop(index, clearPreserved: true);
+
+  void _activateStop(int index, {required bool clearPreserved}) {
     if (index < 0 || index >= stops.length) return;
     final match = map.indexOf(stops[index].fileId);
     if (match == null) return;
-    _preservedMonth = null;
-    _preservedStep = null;
+    if (clearPreserved) {
+      _preservedMonth = null;
+      _preservedStep = null;
+    }
     stop = index;
     inspecting = false;
     selected = match;

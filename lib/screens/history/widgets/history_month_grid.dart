@@ -181,6 +181,7 @@ class HistoryMonthGrid extends StatelessWidget {
                               readoutWidth ?? pitch * 7,
                             ),
                       initial: initial,
+                      selected: current,
                       stride: 7,
                       onInspect: showReadout ? revealDay : null,
                       onSelected: onSelected == null

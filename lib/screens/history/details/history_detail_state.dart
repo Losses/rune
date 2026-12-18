@@ -156,9 +156,11 @@ abstract class HistoryDetailState<W extends StatefulWidget, D extends Object>
       key: ValueKey((activeLibraryGeneration, activeScope)),
       builder: (context, horizontal) {
         if (current != null && hasEntries(current)) {
+          final panes = sections(context, current);
           return [
             if (loadError != null)
               SizedBox(
+                key: const ValueKey('history-detail-refresh-error'),
                 width: horizontal ? 360 : null,
                 child: HistoryRawStateBanner(
                   error: loadError,
@@ -166,7 +168,14 @@ abstract class HistoryDetailState<W extends StatefulWidget, D extends Object>
                   onRetry: () => retryHistoryLoad(retainData: true),
                 ),
               ),
-            ...sections(context, current),
+            for (var i = 0; i < panes.length; i++)
+              if (panes[i].key != null)
+                panes[i]
+              else
+                KeyedSubtree(
+                  key: ValueKey(('history-detail-section', i)),
+                  child: panes[i],
+                ),
           ];
         }
         return [

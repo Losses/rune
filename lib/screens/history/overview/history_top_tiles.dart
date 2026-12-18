@@ -537,8 +537,8 @@ class _RollingTileState extends State<_RollingTile>
     with SingleTickerProviderStateMixin {
   late final AnimationController _roll = AnimationController(vsync: this);
   Timer? _timer;
-  final _hold = Stopwatch();
-  Duration _remaining = Duration.zero;
+  late final _hold = clock.stopwatch();
+  Duration? _remaining;
   bool _hover = false;
   bool _focus = false;
   bool _disabled = false;
@@ -577,7 +577,7 @@ class _RollingTileState extends State<_RollingTile>
     _hold
       ..stop()
       ..reset();
-    _remaining = Duration.zero;
+    _remaining = null;
     _roll.reset();
     _towardBack = true;
     _started = false;
@@ -591,9 +591,10 @@ class _RollingTileState extends State<_RollingTile>
         _timer!.cancel();
         _timer = null;
         _hold.stop();
-        _remaining = _hold.elapsed >= _remaining
+        final remaining = _remaining ?? Duration.zero;
+        _remaining = _hold.elapsed >= remaining
             ? Duration.zero
-            : _remaining - _hold.elapsed;
+            : remaining - _hold.elapsed;
       }
       _roll.stop();
     } else if (!_roll.isAnimating && _timer == null) {
@@ -605,13 +606,12 @@ class _RollingTileState extends State<_RollingTile>
             : _towardBack
             ? 4800
             : 4000;
-        if (_remaining == Duration.zero) {
-          _remaining = Duration(milliseconds: hold);
-        }
+        final delay = _remaining ?? Duration(milliseconds: hold);
+        _remaining = delay;
         _hold
           ..reset()
           ..start();
-        _timer = Timer(_remaining, _flip);
+        _timer = Timer(delay, _flip);
       }
     }
   }
@@ -619,7 +619,7 @@ class _RollingTileState extends State<_RollingTile>
   void _flip() {
     _timer = null;
     _hold.stop();
-    _remaining = Duration.zero;
+    _remaining = null;
     if (_paused) return;
     _started = true;
     final target = _towardBack ? 1.0 : 0.0;

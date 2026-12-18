@@ -814,7 +814,7 @@ async fn share_library_pass(
     if !pull_due && !push_due {
         return Ok(Some(false));
     }
-    let pass_notify = pass_notification(global, &library, notify).await;
+    let pass_notify = pass_notification(global, &library, notify);
     let pulled = share_sync_pass(
         &library.library_sync,
         library.library_id,
@@ -1039,7 +1039,7 @@ async fn flush_share_worker(
         let cache_path = PathBuf::from(global.config_path.as_str())
             .join("share-cache")
             .join(id.to_string());
-        let pass_notify = pass_notification(&global, &library, notify).await;
+        let pass_notify = pass_notification(&global, &library, notify);
         if let Err(error) = share_sync_pass(
             &library.library_sync,
             library.library_id,
@@ -1227,22 +1227,35 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
     }
 }
 
-async fn pass_notification(
-    global: &NodeContext,
+fn pass_notification(
+    global: &Arc<NodeContext>,
     library: &LibraryHandle,
     ui_notify: &Arc<dyn Fn() + Send + Sync>,
 ) -> Arc<dyn Fn() + Send + Sync> {
-    if global
-        .current_ui()
-        .await
-        .ok()
-        .and_then(|params| params.library_id)
-        == Some(library.library_id)
-    {
-        ui_notify.clone()
-    } else {
-        library_notification(global, &library.display_name.clone())
-    }
+    let weak = Arc::downgrade(global);
+    let library_id = library.library_id;
+    let ui_notify = ui_notify.clone();
+    let fallback = library_notification(global, library);
+    Arc::new(move || {
+        let Some(node) = weak.upgrade() else {
+            return;
+        };
+        let ui_notify = ui_notify.clone();
+        let fallback = fallback.clone();
+        tokio::spawn(async move {
+            if node
+                .current_ui()
+                .await
+                .ok()
+                .and_then(|params| params.library_id)
+                == Some(library_id)
+            {
+                ui_notify();
+            } else {
+                fallback();
+            }
+        });
+    })
 }
 
 const MANAGED_AUDIO_CYCLE_COOLDOWN: Duration = Duration::from_secs(300);
@@ -1314,7 +1327,7 @@ async fn verify_managed_audio(
                     )
                     .await?;
                 if step.invalidated {
-                    (pass_notification(&global, &library, &notify).await)();
+                    (pass_notification(&global, &library, &notify))();
                 }
                 Ok::<_, anyhow::Error>(Some(step))
             };
@@ -1491,7 +1504,7 @@ async fn run_loop(
                     return (key, Duration::from_secs(30), true);
                 }
             };
-            let notify = pass_notification(&global, &library, &notify).await;
+            let notify = pass_notification(&global, &library, &notify);
             // Keep the sweep in the map while the pass runs so cancellation and
             // endpoint failures release the guard without discarding progress.
             let progress = if metadata {

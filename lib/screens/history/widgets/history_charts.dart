@@ -37,6 +37,7 @@ class HistoryPlot extends StatefulWidget {
     this.readoutWidth,
     this.expandReadout = false,
     this.initial = 0,
+    this.selected,
     this.stride = 1,
     this.onInspect,
     this.onSelected,
@@ -46,6 +47,7 @@ class HistoryPlot extends StatefulWidget {
   final FocusNode? focusNode;
   final int count;
   final int initial;
+  final int? selected;
   final int stride;
   final String Function(int) describe;
   final int? Function(Offset, Size) hitTest;
@@ -96,6 +98,10 @@ class _PlotState extends State<HistoryPlot> {
       _cursor = null;
       _hover = null;
       _dismissed = false;
+    } else if (oldWidget.selected != widget.selected) {
+      _cursor = widget.selected?.clamp(0, widget.count - 1);
+      _hover = null;
+      _dismissed = false;
     }
   }
 
@@ -113,6 +119,11 @@ class _PlotState extends State<HistoryPlot> {
   // Hiding it keeps the current bin so the next adjustment starts there.
   void _activate(int index) {
     if (widget.onSelected case final select?) {
+      setState(() {
+        _hover = null;
+        _dismissed = false;
+        _cursor = index.clamp(0, widget.count - 1);
+      });
       select(index);
     } else if (_canToggle &&
         !_dismissed &&

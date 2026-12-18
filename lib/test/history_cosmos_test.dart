@@ -2294,4 +2294,65 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'monthly lens refresh error preserves target month across shifted retry indices',
+    (tester) async {
+      final library = _ShiftedMonthsLibrary();
+      await _page(
+        tester,
+        library: library,
+        parameter: const HistoryCosmosParameter(initialMode: 'journeys'),
+      );
+      // Select 2026-02 (index 1).
+      _sky(tester).onMove(1);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      expect(_sky(tester).stops[1].month?.yearMonth, '2026-02');
+      // Fail lens switch to lens 2, then retry with shifted month order where 2026-02 is index 0.
+      library.failMonths = true;
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit3);
+      await tester.pumpAndSettle();
+      library.failMonths = false;
+      library.shifted = true;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      final sky = _sky(tester);
+      expect(sky.stop, 0);
+      expect(sky.stops[sky.stop].month?.yearMonth, '2026-02');
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
+
+class _ShiftedMonthsLibrary extends _Library {
+  bool shifted = false;
+
+  @override
+  Future<List<CosmosMonthlyStop>> months(
+    HistoryPeriodScope scope,
+    String today,
+    int lens,
+  ) async {
+    if (failMonths) throw StateError('months unavailable');
+    if (!shifted) return super.months(scope, today, lens);
+    return [
+      CosmosMonthlyStop(
+        yearMonth: '2026-02',
+        plays: 120,
+        fileId: 3,
+        x: .4,
+        y: lens * .1,
+        z: 0,
+      ),
+      CosmosMonthlyStop(
+        yearMonth: '2026-03',
+        plays: 180,
+        fileId: 4,
+        x: .6,
+        y: lens * .1,
+        z: 0,
+      ),
+    ];
+  }
 }

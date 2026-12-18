@@ -1371,4 +1371,65 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'Timeline arrow keys reach sparse diagonal days while preferring aligned axis',
+    (tester) async {
+      final harness = _Harness(
+        tester,
+        timeline: ({int? year}) async => HistoryTimelineResponse(
+          year: year ?? 2026,
+          availableYears: const [2026],
+          days: const [
+            HistoryTimelineDayEntry(
+              localDate: '2026-06-01',
+              plays: 2,
+              listenedMs: 240000,
+              topAlbumUuid: 'album:1',
+              topAlbumTitle: 'Day One',
+              topTrackKey: 'track:1',
+              topTrackTitle: 'Track 1',
+              topTrackArtist: 'Artist',
+            ),
+            HistoryTimelineDayEntry(
+              localDate: '2026-06-09',
+              plays: 2,
+              listenedMs: 240000,
+              topAlbumUuid: 'album:9',
+              topAlbumTitle: 'Day Nine',
+              topTrackKey: 'track:9',
+              topTrackTitle: 'Track 9',
+              topTrackArtist: 'Artist',
+            ),
+          ],
+        ),
+      );
+      await harness.show(
+        const HistoryTimelinePage(),
+        arguments: const HistoryTimelineParameter(focusDate: '2026-06-01'),
+      );
+      final dayOne = tester.widget<HistoryAction>(
+        find.byWidgetPredicate(
+          (w) => w is HistoryAction && w.label.contains('Day One'),
+        ),
+      );
+      final dayNine = tester.widget<HistoryAction>(
+        find.byWidgetPredicate(
+          (w) => w is HistoryAction && w.label.contains('Day Nine'),
+        ),
+      );
+      expect(dayOne.focusNode!.skipTraversal, isFalse);
+      expect(dayNine.focusNode!.skipTraversal, isTrue);
+      dayOne.focusNode!.requestFocus();
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(dayNine.focusNode!.hasFocus, isTrue);
+      expect(dayNine.focusNode!.skipTraversal, isFalse);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(dayOne.focusNode!.hasFocus, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

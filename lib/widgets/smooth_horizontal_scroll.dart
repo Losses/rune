@@ -141,6 +141,8 @@ class _SettlingScrollPosition extends ScrollPositionWithSingleContext {
 
   final bool settleOverscroll;
 
+  ScrollActivity? get currentActivity => activity;
+
   @override
   void absorb(ScrollPosition other) {
     super.absorb(other);
@@ -181,6 +183,7 @@ class SmoothScrollController extends ScrollController {
   bool _applyingStep = false;
   bool _reduceMotion = false;
   double? _recoveryTarget;
+  ScrollActivity? _recoveryActivity;
   int _recoveryGeneration = 0;
 
   SmoothScrollController({
@@ -245,24 +248,44 @@ class SmoothScrollController extends ScrollController {
         );
       }
     }
-    return super.createScrollPosition(physics, context, oldPosition);
+    return _SettlingScrollPosition(
+      physics: physics,
+      context: context,
+      initialPixels: initialScrollOffset,
+      keepScrollOffset: keepScrollOffset,
+      oldPosition: oldPosition,
+      debugLabel: debugLabel,
+      settleOverscroll: false,
+    );
+  }
+
+  ScrollActivity? get _currentActivity {
+    if (!hasClients) return null;
+    final current = position;
+    return current is _SettlingScrollPosition ? current.currentActivity : null;
   }
 
   @override
   void detach(ScrollPosition position) {
-    _lerpController.stop();
+    _cancelGlide();
     super.detach(position);
   }
 
   void _handleExternalScroll() {
     // Native pointer scrolls, focus traversal and keyboard navigation can
     // update the position directly, without calling the controller.
-    if (!_applyingStep) _cancelGlide();
+    if (_applyingStep) return;
+    if (_recoveryActivity != null &&
+        identical(_currentActivity, _recoveryActivity)) {
+      return;
+    }
+    _cancelGlide();
   }
 
   void _cancelGlide() {
     _lerpController.stop();
     _recoveryTarget = null;
+    _recoveryActivity = null;
     _recoveryGeneration++;
   }
 
@@ -334,22 +357,29 @@ class SmoothScrollController extends ScrollController {
       final target = _bound(x);
       final generation = ++_recoveryGeneration;
       _recoveryTarget = target;
-      position
-          .animateTo(
-            target,
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-          )
-          .whenComplete(() {
-            if (_recoveryGeneration != generation) return;
-            _recoveryTarget = null;
-            if (hasClients &&
-                position.hasContentDimensions &&
-                x != target &&
-                _bound(x) != offset) {
-              _lerpController.lerp(x);
-            }
-          });
+      late final Future<void> recovery;
+      _applyingStep = true;
+      try {
+        recovery = position.animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+        _recoveryActivity = _currentActivity;
+      } finally {
+        _applyingStep = false;
+      }
+      recovery.whenComplete(() {
+        if (_recoveryGeneration != generation) return;
+        _recoveryTarget = null;
+        _recoveryActivity = null;
+        if (hasClients &&
+            position.hasContentDimensions &&
+            x != target &&
+            _bound(x) != offset) {
+          _lerpController.lerp(x);
+        }
+      });
       return;
     }
     // End a previous native fling before the first wheel step is scheduled.
