@@ -10,18 +10,23 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
 import '../bindings/bindings.dart';
-import '../config/route_paths.dart';
 import '../l10n/app_localizations.dart';
+import '../main.dart' as app;
 import '../providers/history_scope.dart';
 import '../providers/request_capabilities.dart';
 import '../providers/responsive_providers.dart';
+import '../providers/router_path.dart';
 import '../screens/history/details/history_skip_positions.dart';
 import '../screens/history/history_home.dart';
+import '../screens/history/history_route_parameters.dart';
 import '../screens/history/overview/history_overview.dart';
 import '../screens/history/widgets/history_charts.dart';
 import '../screens/history/widgets/history_metro.dart';
 import '../screens/history/widgets/history_raw_widgets.dart';
+import '../utils/router/history.dart';
+import '../utils/router/navigation.dart';
 import '../widgets/navigation_bar/history_navigation.dart';
+import '../widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
 import '../widgets/smooth_horizontal_scroll.dart';
 
 class _Offline extends Fake implements RequestCapabilities {
@@ -1295,29 +1300,53 @@ void main() {
       final march = overviewBreakdown.days
           .where((d) => d.localDate.startsWith('2026-03'))
           .toList();
+      app.cafeMode = false;
+      $history.reset(historyRoute);
+      $router.update(historyRoute, null);
+      addTearDown(() {
+        $history.reset('/library');
+        $router.update('/library', null);
+      });
+      final marchOverview = HistoryOverview(
+        scope: const HistoryPeriodScopeMonth(year: 2026, month: 3),
+        todayLocalDate: '2026-12-08',
+        core: overviewCore.copyWith(
+          resolvedRange: const HistoryComparableRange(
+            current: HistoryDateRange(
+              startDate: '2026-03-01',
+              endDate: '2026-03-31',
+            ),
+            previous: HistoryDateRange(
+              startDate: '2026-02-01',
+              endDate: '2026-02-28',
+            ),
+          ),
+        ),
+        breakdown: overviewBreakdown.copyWith(
+          days: march,
+          activeDays: march.length,
+          previousDays: overviewBreakdown.days
+              .where((d) => d.localDate.startsWith('2026-02'))
+              .toList(),
+        ),
+      );
       await tester.pumpWidget(
         overviewHarness(
-          HistoryOverview(
-            scope: const HistoryPeriodScopeMonth(year: 2026, month: 3),
-            todayLocalDate: '2026-12-08',
-            core: overviewCore.copyWith(
-              resolvedRange: const HistoryComparableRange(
-                current: HistoryDateRange(
-                  startDate: '2026-03-01',
-                  endDate: '2026-03-31',
-                ),
-                previous: HistoryDateRange(
-                  startDate: '2026-02-01',
-                  endDate: '2026-02-28',
-                ),
-              ),
-            ),
-            breakdown: overviewBreakdown.copyWith(
-              days: march,
-              activeDays: march.length,
-              previousDays: overviewBreakdown.days
-                  .where((d) => d.localDate.startsWith('2026-02'))
-                  .toList(),
+          Navigator(
+            key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
+            onGenerateRoute: (settings) => FluentPageRoute<void>(
+              settings: settings,
+              builder: (_) {
+                if (settings.name == Navigator.defaultRouteName) {
+                  return marchOverview;
+                }
+                expect(settings.name, historyCalendarRoute);
+                final day =
+                    extractHistoryRouteParameter<HistoryCalendarParameter>(
+                      settings.arguments,
+                    );
+                return Text('Calendar ${day?.selectedDate}');
+              },
             ),
           ),
           scale: scale,
@@ -1338,7 +1367,24 @@ void main() {
         expect(plot.describe(30), contains('Mar 31'));
         await tester.ensureVisible(chart);
         await tester.pumpAndSettle();
-        expect(chart.hitTestable(), findsOneWidget);
+        final area = find
+            .descendant(of: chart, matching: find.byType(GestureDetector))
+            .first;
+        Focus.of(tester.element(area)).requestFocus();
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.end);
+        await tester.pumpAndSettle();
+        expect(tester.getSemantics(chart).value, contains('Mar 31'));
+        // March 31 is the Tuesday of the last row, below any weekday header.
+        const lastDay = Alignment(-4 / 7, 5 / 6);
+        final bounds = tester.getSize(area);
+        expect(plot.hitTest(lastDay.alongSize(bounds), bounds), 30);
+        expect(area.hitTestable(at: lastDay), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(find.text('Calendar 2026-03-31'), findsOneWidget);
+        expect($pop(), isTrue);
+        await tester.pumpAndSettle();
       }
       expect(tester.takeException(), isNull);
     });
@@ -1758,39 +1804,41 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('rolling tiles pause when clipped by the enclosing scroll viewport', (
-    tester,
-  ) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(1865, 1031);
-    addTearDown(tester.view.reset);
-    await tester.pumpWidget(
-      TickerMode(
-        enabled: true,
-        child: overviewHarness(
-          Row(
-            children: [
-              const SizedBox(width: 400),
-              Expanded(child: overview()),
-            ],
+  testWidgets(
+    'rolling tiles pause when clipped by the enclosing scroll viewport',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1865, 1031);
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        TickerMode(
+          enabled: true,
+          child: overviewHarness(
+            Row(
+              children: [
+                const SizedBox(width: 400),
+                Expanded(child: overview()),
+              ],
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
-    final artist = find.byWidgetPredicate(
-      (w) => w is HistoryAction && w.label.startsWith('Top artist,'),
-    );
-    bool tickersEnabled() => TickerMode.valuesOf(tester.element(artist)).enabled;
-    expect(tickersEnabled(), isTrue);
-    final scrollable = tester.state<ScrollableState>(
-      find.ancestor(of: artist, matching: find.byType(Scrollable)).first,
-    );
-    // Scroll tiles past the left edge of the horizontal Scrollable while still
-    // inside the 400px left-side window margin.
-    scrollable.position.jumpTo(scrollable.position.maxScrollExtent);
-    await tester.pump();
-    await tester.pump();
-    expect(tickersEnabled(), isFalse);
-  });
+      );
+      await tester.pump();
+      final artist = find.byWidgetPredicate(
+        (w) => w is HistoryAction && w.label.startsWith('Top artist,'),
+      );
+      bool tickersEnabled() =>
+          TickerMode.valuesOf(tester.element(artist)).enabled;
+      expect(tickersEnabled(), isTrue);
+      final scrollable = tester.state<ScrollableState>(
+        find.ancestor(of: artist, matching: find.byType(Scrollable)).first,
+      );
+      // Scroll tiles past the left edge of the horizontal Scrollable while still
+      // inside the 400px left-side window margin.
+      scrollable.position.jumpTo(scrollable.position.maxScrollExtent);
+      await tester.pump();
+      await tester.pump();
+      expect(tickersEnabled(), isFalse);
+    },
+  );
 }

@@ -7,15 +7,15 @@ use anyhow::Result;
 use chrono::NaiveDate;
 use sea_orm::{
     ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
-    TransactionTrait,
 };
 use tokio::sync::Mutex;
 
 use super::{
     ComparableRange, CosmosInitPayload, CosmosNearbyIndex, LOCAL_COSMOS_PIPELINE, MapTrack,
-    PeriodScope, TrackPlayAgg, active_cosmos_query, aggregate_track_plays_hybrid, cosmos_revision,
-    drain_dirty_dates_for_range, listening_position, media_files, media_semantic_map_coords as map,
-    pack_tracks, projection, sector_id_to_u8, select_lens_coords, tone,
+    PeriodScope, TrackPlayAgg, active_cosmos_query, aggregate_track_plays_hybrid,
+    begin_rollup_read, cosmos_revision, listening_position, media_files,
+    media_semantic_map_coords as map, pack_tracks, projection, sector_id_to_u8, select_lens_coords,
+    tone,
 };
 
 const MAX_POINTS: usize = 1000;
@@ -83,17 +83,16 @@ pub async fn query_cosmos_preview_cached(
     snapshot: Option<&CosmosNearbyIndex>,
 ) -> Result<CosmosInitPayload> {
     let range = ComparableRange::resolve(scope, today)?.current;
-    drain_dirty_dates_for_range(
+    // Keep play counts, file IDs and sampled positions in one read snapshot.
+    let tx = begin_rollup_read(
         db,
         range.as_ref().map(|r| r.start_date.as_str()),
         range.as_ref().map(|r| r.end_date.as_str()),
     )
     .await?;
-    let stats = aggregate_track_plays_hybrid(db, range.as_ref()).await?;
+    let stats = aggregate_track_plays_hybrid(&tx, range.as_ref()).await?;
     let keys: Vec<_> = stats.keys().map(String::as_str).collect();
     let mut played = HashMap::with_capacity(keys.len());
-    // Keep the list of ids and their sampled positions in one read snapshot.
-    let tx = db.begin().await?;
     for chunk in keys.chunks(400) {
         let files: Vec<(i32, String)> = media_files::Entity::find()
             .select_only()

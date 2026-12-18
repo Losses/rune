@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow, bail};
 use ring::digest::{Context, SHA256};
 
 /// Current rollup schema version tracked in `history_rollup_meta`.
-pub const ROLLUP_VERSION: u32 = 1;
+pub const ROLLUP_VERSION: u32 = 2;
 
 const BLOB_FORMAT_VERSION: u8 = 1;
 const BLOB_HEADER_BYTES: usize = 4;

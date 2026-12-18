@@ -51,6 +51,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     with HistoryScopedLoaderMixin<HistoryCosmosPage, CosmosMap> {
   HistoryCosmosParameter? _parameter;
   int? _source;
+  String? _requestedDay;
 
   // Keep this exploration session stable while listening. A new projection
   // would reset the camera, selected track and any active journey.
@@ -76,11 +77,19 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     }
     _source = generation;
     super.didChangeDependencies();
+    // Only a populated stage owns a controller that can refresh in place.
+    // A midnight during the first request must invalidate its older result.
+    if ((data == null || data!.length == 0) &&
+        _requestedDay != context.read<HistoryScopeProvider>().todayLocalDate &&
+        ModalRoute.isCurrentOf(context) != false) {
+      reloadHistoryData(notify: false);
+    }
   }
 
   @override
   Future<CosmosMap> loadHistoryData(HistoryPeriodScope scope) async {
     final today = context.read<HistoryScopeProvider>().todayLocalDate;
+    _requestedDay = today;
     final response = await widget.library.map(scope, today, 0);
     return CosmosMap.fromSignal(response);
   }

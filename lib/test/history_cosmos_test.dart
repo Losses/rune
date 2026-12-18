@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show SemanticsAction;
 
+import 'package:clock/clock.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
@@ -139,6 +140,8 @@ class _Library extends CosmosLibrary {
   final int count;
   final calls = <int>[];
   final mapDates = <String>[];
+  final monthDates = <String>[];
+  Completer<List<CosmosMonthlyStop>>? pendingMonths;
   int previewCalls = 0;
   final pending = <int, Completer<CosmosInitResponse>>{};
   final metadata = <List<int>>[];
@@ -150,6 +153,8 @@ class _Library extends CosmosLibrary {
   Completer<Map<String, int>>? pendingResolve;
   final resolvedKeys = <String>[];
   int sessionCalls = 0;
+  bool failSessions = false;
+  bool emptySessions = false;
   Completer<PlaylistOccurrencePage>? pendingRoute;
   final pendingNeighbors = <int, Completer<List<int>>>{};
 
@@ -223,19 +228,22 @@ class _Library extends CosmosLibrary {
     HistoryPeriodScope scope,
     String today,
     int lens,
-  ) async => failMonths
-      ? throw StateError('months unavailable')
-      : [
-          for (var i = 1; i <= 3; i++)
-            CosmosMonthlyStop(
-              yearMonth: '2026-0$i',
-              plays: 60 * i,
-              fileId: i + 1,
-              x: i * .2,
-              y: lens * .1,
-              z: 0,
-            ),
-        ];
+  ) async {
+    monthDates.add(today);
+    if (failMonths) throw StateError('months unavailable');
+    if (pendingMonths case final pending?) return pending.future;
+    return [
+      for (var i = 1; i <= 3; i++)
+        CosmosMonthlyStop(
+          yearMonth: '2026-0$i',
+          plays: 60 * i,
+          fileId: i + 1,
+          x: i * .2,
+          y: lens * .1,
+          z: 0,
+        ),
+    ];
+  }
 
   @override
   Future<List<HistorySessionSummary>> sessions(
@@ -243,6 +251,8 @@ class _Library extends CosmosLibrary {
     String today,
   ) async {
     sessionCalls++;
+    if (failSessions) throw StateError('sessions unavailable');
+    if (emptySessions) return [];
     return [
       HistorySessionSummary(
         sessionId: 'late',
@@ -288,13 +298,13 @@ class _ManyPathsLibrary extends _Library {
   ];
 }
 
-CosmosController _controller(_Library library) {
+CosmosController _controller(_Library library, {CosmosMap? map}) {
   final sidebar = CosmosSidebarController();
   final controller = CosmosController(
     library: library,
     scope: _scope,
     today: '2026-12-15',
-    map: CosmosMap.decode(_signal()),
+    map: map ?? CosmosMap.decode(_signal()),
     access: _access,
     sidebar: sidebar,
   );
@@ -312,6 +322,7 @@ Finder _button(String text) => find.byWidgetPredicate(
 Future<void> _page(
   WidgetTester tester, {
   required _Library library,
+  HistoryScopeProvider? history,
   Size size = const Size(1280, 800),
   HistoryCosmosParameter? parameter,
   bool reduce = false,
@@ -330,7 +341,7 @@ Future<void> _page(
     persistenceEnabled: false,
   );
   final responsive = ResponsiveProvider(screen, () async => null);
-  final scope = HistoryScopeProvider(initialScope: _scope);
+  final scope = history ?? HistoryScopeProvider(initialScope: _scope);
   addTearDown(() {
     scope.dispose();
     responsive.dispose();
@@ -577,31 +588,23 @@ void main() {
     },
   );
 
-  testWidgets(
-    'every click picks the current projection without a double-click zoom',
-    (tester) async {
-      final library = _Library(count: 2, analyzed: false);
-      await _page(tester, library: library, reduce: true);
-      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
-      final bounds = tester.getRect(find.byType(CosmosSky));
-      final at = bounds.topLeft + state.debugPose.project(1)!.point;
-      await tester.tapAt(at);
-      await tester.pumpAndSettle();
-      expect(_sky(tester).selected, 1);
-      final settled = state.debugPose;
-      await tester.tapAt(at);
-      await tester.pumpAndSettle();
-      expect(state.debugPose.distance, closeTo(settled.distance, 1e-9));
-      expect(state.debugPose.focus.x, closeTo(settled.focus.x, 1e-9));
-      expect(state.debugPose.focus.y, closeTo(settled.focus.y, 1e-9));
-      expect(state.debugPose.focus.z, closeTo(settled.focus.z, 1e-9));
-      final other = bounds.topLeft + state.debugPose.project(0)!.point;
-      await tester.tapAt(other);
-      await tester.pump();
-      expect(_sky(tester).selected, 0);
-      expect(tester.takeException(), isNull);
-    },
-  );
+  testWidgets('each click picks a star in the current projection', (
+    tester,
+  ) async {
+    final library = _Library(count: 2, analyzed: false);
+    await _page(tester, library: library, reduce: true);
+    final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+    final bounds = tester.getRect(find.byType(CosmosSky));
+    final at = bounds.topLeft + state.debugPose.project(1)!.point;
+    await tester.tapAt(at);
+    await tester.pumpAndSettle();
+    expect(_sky(tester).selected, 1);
+    final other = bounds.topLeft + state.debugPose.project(0)!.point;
+    await tester.tapAt(other);
+    await tester.pump();
+    expect(_sky(tester).selected, 0);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'a secondary click picks under five pixels of travel and otherwise pans',
@@ -993,6 +996,53 @@ void main() {
     );
   }
 
+  testWidgets('double-clicking the same star does not zoom', (tester) async {
+    final picks = <int>[];
+    final focus = FocusNode();
+    addTearDown(focus.dispose);
+    await _page(
+      tester,
+      library: _Library(),
+      child: CosmosSky(
+        map: CosmosMap.decode(_signal(count: 1)),
+        lens: CosmosLens.semantic,
+        selected: 0,
+        nearby: const [],
+        stops: const [],
+        stop: 0,
+        drawerOpen: false,
+        hudInset: 0,
+        railWidth: 0,
+        label: 'Map',
+        title: 'Track',
+        hoverTitle: (_) async => null,
+        onSelect: picks.add,
+        onSelectStop: (_) {},
+        onMove: (_) {},
+        onActivate: null,
+        focusNode: focus,
+      ),
+    );
+    final sky = find.byType(CosmosSky);
+    final state = tester.state<CosmosSkyState>(sky);
+    final before = state.debugPose;
+    final index = _sky(tester).selected;
+    Offset position() =>
+        tester.getTopLeft(sky) + state.debugPose.project(index)!.point;
+    final at = position();
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.down(at);
+    await mouse.up();
+    await tester.pump(kDoubleTapTimeout ~/ 2);
+    expect(picks, [index]);
+    await mouse.down(at);
+    await mouse.up();
+    await tester.pumpAndSettle();
+    expect(picks, [index, index]);
+    expect(state.debugPose.distance, closeTo(before.distance, 1e-9));
+    expect(state.debugPose.focus, before.focus);
+  });
+
   testWidgets(
     'pointer orbit, two-finger pan, wheel and reset settle without a library query',
     (tester) async {
@@ -1005,6 +1055,8 @@ void main() {
       final startYaw = yaw.value;
       final draggedYaw = startYaw + 80 * .007;
       final calls = library.metadata.length;
+      final mapRequests = library.calls.length;
+      final rankings = library.seeds.length;
       final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
       await mouse.down(rect.center);
       await mouse.moveBy(const Offset(80, 10));
@@ -1067,6 +1119,8 @@ void main() {
       reference.advance(0, immediate: true);
       expect(yaw.value, reference.yaw);
       expect(library.metadata, hasLength(calls));
+      expect(library.calls, hasLength(mapRequests));
+      expect(library.seeds, hasLength(rankings));
       expect(tester.binding.hasScheduledFrame, isFalse);
       expect(tester.takeException(), isNull);
     },
@@ -1294,6 +1348,194 @@ void main() {
       expect(library.metadata.every((ids) => ids.length <= 9), isTrue);
     },
   );
+
+  testWidgets('a midweek resume refreshes the visible sky in place', (
+    tester,
+  ) async {
+    var now = DateTime(2026, 12, 15, 21);
+    final changes = StreamController<String>.broadcast(sync: true);
+    addTearDown(changes.close);
+    final history = withClock(
+      Clock(() => now),
+      () => HistoryScopeProvider(
+        initialScope: const HistoryPeriodScopeWeek(isoWeekStart: '2026-12-14'),
+        initialLibraryRecordId: 'library',
+        historyChanges: changes.stream,
+      ),
+    );
+    final library = _Library();
+    await _page(tester, library: library, history: history, reduce: true);
+    _sky(tester).onSelect(72);
+    await tester.pumpAndSettle();
+    final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+    final original = _sky(tester).map;
+    final yaw = state.debugPose.yaw;
+    changes.add('library');
+    await tester.pumpAndSettle();
+    expect(library.mapDates, ['2026-12-15']);
+    final pending = library.pending[0] = Completer();
+    now = DateTime(2026, 12, 16, 7);
+    history.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(library.mapDates, ['2026-12-15', '2026-12-16']);
+    expect(_sky(tester).map, same(original));
+    pending.complete(_signal(count: 224));
+    await tester.pumpAndSettle();
+    expect(tester.state<CosmosSkyState>(find.byType(CosmosSky)), same(state));
+    expect(_sky(tester).map.length, 224);
+    expect(_sky(tester).selected, 72);
+    expect(state.debugPose.yaw, closeTo(yaw, .000001));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an empty sky can recover across two midnights during a load', (
+    tester,
+  ) async {
+    var now = DateTime(2026, 12, 15);
+    final history = withClock(
+      Clock(() => now),
+      () => HistoryScopeProvider(
+        initialScope: const HistoryPeriodScopeWeek(isoWeekStart: '2026-12-14'),
+      ),
+    );
+    final library = _Library(count: 0);
+    await _page(tester, library: library, history: history, reduce: true);
+    expect(find.byType(CosmosSky), findsNothing);
+    final previous = library.pending[0] = Completer();
+    now = DateTime(2026, 12, 16);
+    history.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    final latest = library.pending[0] = Completer();
+    now = DateTime(2026, 12, 17);
+    history.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(library.mapDates, ['2026-12-15', '2026-12-16', '2026-12-17']);
+    latest.complete(_signal(count: 3));
+    await tester.pumpAndSettle();
+    expect(_sky(tester).map.length, 3);
+    previous.complete(_signal(count: 0));
+    await tester.pumpAndSettle();
+    expect(_sky(tester).map.length, 3);
+  });
+
+  test('a late map cannot replace a newer calendar day', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start();
+    final first = library.pending[0] = Completer();
+    c.updateToday('2026-12-16');
+    library.pending.clear();
+    c.updateToday('2026-12-17');
+    await Future<void>.delayed(Duration.zero);
+    final latest = c.map;
+    first.complete(_signal(count: 1));
+    await Future<void>.delayed(Duration.zero);
+    expect(c.map, same(latest));
+    expect(c.today, '2026-12-17');
+    expect(library.mapDates, ['2026-12-16', '2026-12-17']);
+  });
+
+  test('midnight keeps the old date until the new map is ready', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start(fileId: 12);
+    await c.changeLens(CosmosLens.mood);
+    final pending = library.pending[2] = Completer();
+    c.updateToday('2026-12-16');
+    expect(library.mapDates, ['2026-12-15', '2026-12-16']);
+    expect(c.today, '2026-12-15');
+    expect(c.track?.id, 12);
+    c.sidebar.openPanel(CosmosSidebarMode.journeys);
+    await Future<void>.delayed(Duration.zero);
+    expect(library.monthDates, isNot(contains('2026-12-16')));
+    pending.complete(_signal(lens: 2));
+    await Future<void>.delayed(Duration.zero);
+    expect(c.today, '2026-12-16');
+    expect(c.lens, CosmosLens.mood);
+    expect(c.sidebar.isPanelOpen, isTrue);
+    expect(library.monthDates.last, '2026-12-16');
+    expect(c.stops, hasLength(3));
+  });
+
+  test(
+    'a failed midnight map reload is retryable in listening-only mode',
+    () async {
+      final library = _Library(analyzed: false)..fail = true;
+      final c = _controller(
+        library,
+        map: CosmosMap.decode(_signal(analyzed: false)),
+      );
+      await c.start(fileId: 12);
+      final original = c.map;
+      c.updateToday('2026-12-16');
+      await Future<void>.delayed(Duration.zero);
+      expect(c.canRetryMap, isTrue);
+      expect(c.today, '2026-12-15');
+      expect(c.map, same(original));
+      library.fail = false;
+      await c.retryMap();
+      expect(c.today, '2026-12-16');
+      expect(c.track?.id, 12);
+      expect(c.canRetryMap, isFalse);
+    },
+  );
+
+  test('a new monthly representative refreshes a stale map once', () async {
+    final library = _Library();
+    final c = _controller(library, map: CosmosMap.decode(_signal(count: 1)));
+    await c.start();
+    c.sidebar.openPanel(CosmosSidebarMode.journeys);
+    await Future<void>.delayed(Duration.zero);
+    expect(c.stops.map((stop) => stop.fileId), [2, 3, 4]);
+    expect(library.calls, [0]);
+    expect(library.monthDates, ['2026-12-15']);
+  });
+
+  test('midnight reloads sessions and clears a vanished journey', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start();
+    c.sidebar.openPanel(CosmosSidebarMode.journeys);
+    c.showJourneys(sessions: true);
+    await Future<void>.delayed(Duration.zero);
+    expect(c.pathId, 'late');
+    c.selectStop(1);
+    c.updateToday('2026-12-16');
+    await Future<void>.delayed(Duration.zero);
+    expect(c.pathId, 'late');
+    expect(c.stop, 1);
+    library.failSessions = true;
+    c.updateToday('2026-12-17');
+    await Future<void>.delayed(Duration.zero);
+    expect(c.sessions, isNull);
+    expect(c.panelError, isNotNull);
+    library.failSessions = false;
+    library.emptySessions = true;
+    await c.loadPanel();
+    expect(c.stops, isEmpty);
+    expect(c.pathId, isNull);
+    expect(c.sessions, isEmpty);
+    expect(c.panelError, isNull);
+    expect(library.sessionCalls, 4);
+  });
+
+  test('the last user-selected month wins during a lens reload', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start();
+    c.sidebar.openPanel(CosmosSidebarMode.journeys);
+    await Future<void>.delayed(Duration.zero);
+    final reordered = [c.stops[1].month!, c.stops[0].month!, c.stops[2].month!];
+    final pending = library.pendingMonths = Completer();
+    final reload = c.changeLens(CosmosLens.instruments);
+    await Future<void>.delayed(Duration.zero);
+    expect(c.loadingPanel, isTrue);
+    c.selectStop(1);
+    pending.complete(reordered);
+    await reload;
+    expect(c.stops[c.stop].month!.yearMonth, '2026-02');
+    expect(c.track?.id, 3);
+  });
 
   test(
     'route steps retain duplicate tracks, skip unavailable IDs, and append in order',
@@ -1554,7 +1796,20 @@ void main() {
     (tester) async {
       final library = _Library();
       await _page(tester, library: library);
-      await tester.tap(_button('Map lens'));
+      HistoryAction? focused() => tester
+          .binding
+          .focusManager
+          .primaryFocus
+          ?.context
+          ?.findAncestorWidgetOfExactType<HistoryAction>();
+      final trigger = tester.widget<HistoryAction>(_button('Map lens'));
+      for (var i = 0; i < 20 && focused()?.label != trigger.label; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+      }
+      expect(focused()?.label, trigger.label);
+      expect(find.byType(MenuFlyout), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(find.byType(MenuFlyout), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);

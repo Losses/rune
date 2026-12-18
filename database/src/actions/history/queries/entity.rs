@@ -1,5 +1,4 @@
 //! Period-scoped details for artist, album and track flyouts.
-use sea_orm::TransactionTrait;
 
 use super::*;
 
@@ -172,12 +171,48 @@ fn combine(target: &mut PlayStripBin, source: &PlayStripBin) {
     target.skipped_plays = target.skipped_plays.saturating_add(source.skipped_plays);
 }
 
+/// A recorded artist highlight is event-scoped. Chart and catalog keys
+/// continue to use their track-level identity, including full-month rollups.
+async fn recorded_artist_tracks(
+    db: &impl ConnectionTrait,
+    range: Option<&DateRange>,
+    name: &str,
+) -> Result<HashMap<String, TrackAgg>> {
+    let rows = event_track_totals(range)
+        .filter(playback_history_events::Column::SnapArtist.eq(name))
+        .into_model::<TrackTotalsRow>()
+        .all(db)
+        .await?;
+    let mut tracks = HashMap::new();
+    merge_track_totals(&mut tracks, rows);
+    Ok(tracks)
+}
+
+fn matching_events(
+    keys: &[String],
+    range: Option<&DateRange>,
+    recorded_artist: Option<&str>,
+) -> sea_orm::Select<playback_history_events::Entity> {
+    use playback_history_events::Column as E;
+    let mut query = playback_history_events::Entity::find()
+        .select_only()
+        .filter(E::TrackKey.is_in(keys.iter().map(String::as_str)));
+    if let Some(r) = range {
+        query = query.filter(E::LocalDate.between(&r.start_date, &r.end_date));
+    }
+    if let Some(name) = recorded_artist {
+        query = query.filter(E::SnapArtist.eq(name));
+    }
+    query
+}
+
 /// One SQL row per active day and outcome. The full strip and the calendar
 /// then share the same counts with no per-event fetch for long histories.
 async fn play_bins(
     db: &impl ConnectionTrait,
     keys: &[String],
     range: &DateRange,
+    recorded_artist: Option<&str>,
 ) -> Result<(Vec<PlayStripBin>, Vec<PlayStripBin>)> {
     use playback_history_events::Column as E;
     let (start, end) = range.parse_bounds()?;
@@ -198,13 +233,10 @@ async fn play_bins(
     }
     let mut days = BTreeMap::new();
     for chunk in keys.chunks(SQLITE_IN_CHUNK) {
-        let rows = playback_history_events::Entity::find()
-            .select_only()
+        let rows = matching_events(chunk, Some(range), recorded_artist)
             .columns([E::LocalDate, E::Outcome])
             .expr_as(Func::count(Expr::col(E::Id)), "plays")
             .expr_as(Func::sum(Expr::col(E::ListenedMs)), "ms")
-            .filter(E::TrackKey.is_in(chunk.iter().map(String::as_str)))
-            .filter(E::LocalDate.between(&range.start_date, &range.end_date))
             .group_by(E::LocalDate)
             .group_by(E::Outcome)
             .into_tuple::<(String, String, i64, i64)>()
@@ -273,25 +305,8 @@ async fn leading_world(db: &impl ConnectionTrait, track_key: &str) -> Result<Opt
         .await?)
 }
 
-struct LastPlay {
-    started_at: String,
-    local_date: String,
-    local_time: Option<String>,
-}
-
-fn is_later_instant(candidate: &str, existing: &str) -> bool {
-    match (
-        chrono::DateTime::parse_from_rfc3339(candidate),
-        chrono::DateTime::parse_from_rfc3339(existing),
-    ) {
-        (Ok(a), Ok(b)) => a.to_utc() > b.to_utc(),
-        _ => candidate > existing,
-    }
-}
-
 #[derive(Default)]
 struct EntityEvents {
-    last_play: Option<LastPlay>,
     skip_median_ms: Option<i64>,
     max_skip_ms: Option<i64>,
     first: Option<String>,
@@ -310,20 +325,6 @@ impl EntityEvents {
         stat.0 += count;
         if outcome == PlayOutcome::PlayedThrough {
             stat.1 += count;
-        }
-    }
-
-    fn record_last_play(&mut self, started_at: &str, date: &str, hour: i32, minute: Option<i32>) {
-        if self
-            .last_play
-            .as_ref()
-            .is_none_or(|prev| is_later_instant(started_at, &prev.started_at))
-        {
-            self.last_play = Some(LastPlay {
-                started_at: started_at.to_owned(),
-                local_date: date.to_owned(),
-                local_time: minute.map(|m| format!("{hour:02}:{m:02}")),
-            });
         }
     }
 
@@ -346,6 +347,7 @@ async fn entity_events(
     range: Option<&DateRange>,
     plays: i64,
     skipped_plays: i64,
+    recorded_artist: Option<&str>,
 ) -> Result<EntityEvents> {
     use playback_history_events::Column as E;
     // The widest drawer has 496 usable pixels. Each mark takes three
@@ -354,14 +356,7 @@ async fn entity_events(
     let mut skip_samples = Vec::new();
     let mut events = EntityEvents::default();
     for chunk in keys.chunks(SQLITE_IN_CHUNK) {
-        let mut query = playback_history_events::Entity::find()
-            .select_only()
-            .filter(E::TrackKey.is_in(chunk.iter().map(String::as_str)));
-        if let Some(r) = range {
-            query = query
-                .filter(E::LocalDate.gte(&r.start_date))
-                .filter(E::LocalDate.lte(&r.end_date));
-        }
+        let query = matching_events(chunk, range, recorded_artist);
         if plays <= INDIVIDUAL_LIMIT as i64 {
             let rows = query
                 .columns([
@@ -375,8 +370,7 @@ async fn entity_events(
                     E::StartedAt,
                     E::LocalTzOffsetMin,
                 ])
-                .order_by_asc(E::StartedAt)
-                .order_by_asc(E::Id)
+                .order_by_asc(play_order())
                 .limit(INDIVIDUAL_LIMIT)
                 .into_tuple::<(String, i32, String, i64, i64, String, String, String, i32)>()
                 .all(db)
@@ -397,7 +391,6 @@ async fn entity_events(
                 events.dates(&local_date, &local_date);
                 events.add(local_hour, &source, outcome, 1);
                 let local_minute = minute_at(&started_at, offset);
-                events.record_last_play(&started_at, &local_date, local_hour, local_minute);
                 if outcome == PlayOutcome::Skipped {
                     skip_samples.push(listened_ms);
                 }
@@ -412,23 +405,6 @@ async fn entity_events(
                 });
             }
         } else {
-            if let Some((date, hour, stamp, offset)) = query
-                .clone()
-                .columns([
-                    E::LocalDate,
-                    E::LocalHour,
-                    E::StartedAt,
-                    E::LocalTzOffsetMin,
-                ])
-                .order_by_desc(E::StartedAt)
-                .order_by_desc(E::Id)
-                .into_tuple::<(String, i32, String, i32)>()
-                .one(db)
-                .await?
-            {
-                let minute = minute_at(&stamp, offset);
-                events.record_last_play(&stamp, &date, hour, minute);
-            }
             if skipped_plays > 0 {
                 let skips = query
                     .clone()
@@ -526,37 +502,57 @@ pub async fn query_entity_flyout(
     today_local_date: NaiveDate,
 ) -> Result<EntityFlyoutResponse> {
     let resolved = ComparableRange::resolve(scope, today_local_date)?;
-    drain_for_comparable(db, &resolved).await?;
-    let mut tx = db.begin().await?;
-    if has_dirty_dates_for_comparable(&tx, &resolved).await? {
-        tx.commit().await?;
-        drain_for_comparable(db, &resolved).await?;
-        tx = db.begin().await?;
-    }
+    let (start, end) = comparable_bounds(&resolved);
+    let tx = begin_rollup_read(db, start, end).await?;
 
-    let candidate_keys =
-        resolve_entity_candidate_track_keys(&tx, entity, resolved.current.as_ref()).await?;
-    let all_tracks =
-        aggregate_tracks_hybrid_for_keys(&tx, resolved.current.as_ref(), candidate_keys.as_deref())
-            .await?;
-    let previous_tracks = if let Some(previous) = resolved.previous.as_ref() {
-        // A snapshot name can belong to a different set of tracks in a
-        // previous partial month. Live UUIDs use the same catalog candidates.
-        let previous_keys = if entity.key.starts_with("snap_") {
-            resolve_entity_candidate_track_keys(&tx, entity, Some(previous)).await?
-        } else {
-            candidate_keys
+    let recorded_artist = match entity.kind {
+        HistoryEntityKind::Artist => entity.key.strip_prefix(RECORDED_ARTIST_PREFIX),
+        _ => None,
+    };
+    let (all_tracks, previous_tracks) = if let Some(name) = recorded_artist {
+        let current = recorded_artist_tracks(&tx, resolved.current.as_ref(), name).await?;
+        let previous = match resolved.previous.as_ref() {
+            Some(r) => recorded_artist_tracks(&tx, Some(r), name).await?,
+            None => HashMap::new(),
         };
-        aggregate_tracks_hybrid_for_keys(&tx, Some(previous), previous_keys.as_deref()).await?
+        (current, previous)
     } else {
-        HashMap::new()
+        let candidate_keys =
+            resolve_entity_candidate_track_keys(&tx, entity, resolved.current.as_ref()).await?;
+        let all_tracks = aggregate_tracks_hybrid_for_keys(
+            &tx,
+            resolved.current.as_ref(),
+            candidate_keys.as_deref(),
+        )
+        .await?;
+        let previous_tracks = if let Some(previous) = resolved.previous.as_ref() {
+            // A snapshot name can belong to a different set of tracks in a
+            // previous partial month. Live UUIDs use the same catalog candidates.
+            let previous_keys = if entity.key.starts_with("snap_") {
+                resolve_entity_candidate_track_keys(&tx, entity, Some(previous)).await?
+            } else {
+                candidate_keys
+            };
+            aggregate_tracks_hybrid_for_keys(&tx, Some(previous), previous_keys.as_deref()).await?
+        } else {
+            HashMap::new()
+        };
+        (all_tracks, previous_tracks)
+    };
+    // A matching snapshot on a live artist's track belongs to its catalog
+    // UUID, not to the recorded fallback credit.
+    let fallback = recorded_artist.map(|name| HistoryEntityRef {
+        kind: HistoryEntityKind::Artist,
+        key: format!("snap_artist:{name}"),
+    });
+    let chart_entity = fallback.as_ref().unwrap_or(entity);
+    let artist_matches = |key: &str, name: &str| {
+        key == chart_entity.key || (recorded_artist.is_none() && name == chart_entity.key)
     };
     let (meta, prev_meta) = resolve_track_metadata_pair(
         &tx,
         &all_tracks,
-        resolved.current.as_ref(),
         (!previous_tracks.is_empty()).then_some(&previous_tracks),
-        resolved.previous.as_ref(),
     )
     .await?;
     let matches = |tk: &str, m: &ResolvedTrackMeta| match entity.kind {
@@ -564,7 +560,7 @@ pub async fn query_entity_flyout(
         HistoryEntityKind::Artist => m
             .artist_entries
             .iter()
-            .any(|(akey, aname)| akey == &entity.key || aname == &entity.key),
+            .any(|(key, name)| artist_matches(key, name)),
         HistoryEntityKind::Album => {
             m.album_key.as_deref() == Some(entity.key.as_str())
                 || m.album_title.as_deref() == Some(entity.key.as_str())
@@ -580,7 +576,7 @@ pub async fn query_entity_flyout(
     let (period_plays, overall_peak_hour) = overall_stats(&tx, resolved.current.as_ref()).await?;
 
     let mut matched_tracks: Vec<(String, TrackAgg, ResolvedTrackMeta)> = Vec::new();
-    let mut display_name = entity.key.clone();
+    let mut display_name = recorded_artist.unwrap_or(&entity.key).to_owned();
 
     for (tk, agg) in all_tracks {
         let Some(m) = meta.get(&tk) else { continue };
@@ -591,7 +587,7 @@ pub async fn query_entity_flyout(
                     if let Some((_, name)) = m
                         .artist_entries
                         .iter()
-                        .find(|(akey, aname)| akey == &entity.key || aname == &entity.key)
+                        .find(|(key, name)| artist_matches(key, name))
                     {
                         display_name = name.clone();
                     }
@@ -622,9 +618,17 @@ pub async fn query_entity_flyout(
         resolved.current.as_ref(),
         plays,
         skipped_plays,
+        recorded_artist,
     )
     .await?;
-    let rank = credits::rank(&tx, entity, resolved.current.as_ref(), plays, listened_ms).await?;
+    let rank = credits::rank(
+        &tx,
+        chart_entity,
+        resolved.current.as_ref(),
+        plays,
+        listened_ms,
+    )
+    .await?;
     let album_count = matched_tracks
         .iter()
         .filter_map(|(_, _, meta)| meta.album_key.as_deref())
@@ -635,8 +639,34 @@ pub async fn query_entity_flyout(
     sources.retain(|s| s.plays > 0);
     sources.sort_by_key(|s| std::cmp::Reverse(s.plays));
     let first_played_date = events.first;
-    let last_played_date = events.last_play.as_ref().map(|p| p.local_date.clone());
-    let last_played_time = events.last_play.and_then(|p| p.local_time);
+    // Track totals already selected the latest instant, with the event ID
+    // breaking ties. A long history needs just one primary-key lookup, even
+    // when its tracks span several SQL chunks.
+    let last = if let Some(play) = events.individual.last() {
+        Some((play.local_date.clone(), play.local_hour, play.local_minute))
+    } else if let Some((_, track, _)) = matched_tracks
+        .iter()
+        .max_by_key(|(_, agg, _)| &agg.last_play_order)
+    {
+        use playback_history_events::Column as E;
+        playback_history_events::Entity::find_by_id(track.last_event_id()?)
+            .select_only()
+            .columns([
+                E::LocalDate,
+                E::LocalHour,
+                E::StartedAt,
+                E::LocalTzOffsetMin,
+            ])
+            .into_tuple::<(String, i32, String, i32)>()
+            .one(&tx)
+            .await?
+            .map(|(date, hour, stamp, offset)| (date, hour, minute_at(&stamp, offset)))
+    } else {
+        None
+    };
+    let last_played_date = last.as_ref().map(|(date, _, _)| date.clone());
+    let last_played_time =
+        last.and_then(|(_, hour, minute)| minute.map(|m| format!("{hour:02}:{m:02}")));
     let artists = if entity.kind != HistoryEntityKind::Artist {
         related_entities(&matched_tracks, HistoryEntityKind::Artist)
     } else {
@@ -659,7 +689,9 @@ pub async fn query_entity_flyout(
     });
 
     let (play_strip, daily_plays) = match strip_range {
-        Some(sr) if !matched_keys.is_empty() => play_bins(&tx, &matched_keys, &sr).await?,
+        Some(sr) if !matched_keys.is_empty() => {
+            play_bins(&tx, &matched_keys, &sr, recorded_artist).await?
+        }
         _ => (vec![], vec![]),
     };
 

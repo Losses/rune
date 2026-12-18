@@ -64,6 +64,7 @@ mod m20261215_000046_add_playback_history;
 mod m20261216_000047_add_media_files_file_name_index;
 mod m20261217_000048_cover_history_skip_progress;
 mod m20261217_000049_track_cosmos_changes;
+mod m20261218_000050_history_last_play_order;
 mod retired;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
@@ -184,6 +185,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261216_000047_add_media_files_file_name_index::Migration),
             Box::new(m20261217_000048_cover_history_skip_progress::Migration),
             Box::new(m20261217_000049_track_cosmos_changes::Migration),
+            Box::new(m20261218_000050_history_last_play_order::Migration),
         ]
     }
 }

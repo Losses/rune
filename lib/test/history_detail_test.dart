@@ -166,23 +166,27 @@ const _tone = HistoryToneProfile6D(
   analyzedPlays: 4,
 );
 
+// Same inclusive hour ranges as build_dayparts in the history query.
+HistoryDaypartSummary _daypart(String name, int start, int end) {
+  final plays = _hours.getRange(start, end + 1).reduce((a, b) => a + b);
+  final total = _hours.reduce((a, b) => a + b);
+  return HistoryDaypartSummary(
+    name: name,
+    startHour: start,
+    endHour: end,
+    plays: plays,
+    sharePct: total == 0 ? 0 : 100 * plays / total,
+  );
+}
+
 HistoryClockPayload _clock(int hour) => HistoryClockPayload(
   hourlyPlays: _hours,
-  dayparts: const [
-    HistoryDaypartSummary(
-      name: 'Evening',
-      startHour: 18,
-      endHour: 21,
-      plays: 12,
-      sharePct: 70.59,
-    ),
-    HistoryDaypartSummary(
-      name: 'Night',
-      startHour: 22,
-      endHour: 23,
-      plays: 5,
-      sharePct: 29.41,
-    ),
+  dayparts: [
+    _daypart('Late Night', 0, 4),
+    _daypart('Morning', 5, 11),
+    _daypart('Afternoon', 12, 16),
+    _daypart('Evening', 17, 20),
+    _daypart('Night', 21, 23),
   ],
   periodTone: _tone,
   selectedHour: HistorySelectedHourDetail(
@@ -665,11 +669,20 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Hour 21 track'), findsOneWidget);
       expect(find.byType(HistoryArtistHighlight), findsNothing);
-      final evening = _action((a) => a.label.startsWith('Evening ·'));
-      await tester.ensureVisible(evening);
+      final dial = tester.widget<HistoryPlot>(
+        find.descendant(
+          of: find.byType(HistoryHourDial),
+          matching: find.byType(HistoryPlot),
+        ),
+      );
+      expect(dial.describe(21), '21:00 · 12 plays · Night 100%');
+      final night = _action((a) => a.label.startsWith('Night · 21:00–23:00'));
+      expect(tester.widget<HistoryAction>(night).label, contains('17 plays'));
+      expect(tester.widget<HistoryAction>(night).selected, isTrue);
+      await tester.ensureVisible(night);
       await tester.pumpAndSettle();
       final target = find
-          .descendant(of: evening, matching: find.byType(GestureDetector))
+          .descendant(of: night, matching: find.byType(GestureDetector))
           .first;
       Focus.of(tester.element(target)).requestFocus();
       await tester.pump();
@@ -677,7 +690,7 @@ void main() {
       expect(focus, isNotNull);
       pending.complete(
         const HistoryDeepPageResponse(
-          payload: HistoryDeepPagePayloadArtistLeaders(value: {0: _lead}),
+          payload: HistoryDeepPagePayloadArtistLeaders(value: {4: _lead}),
         ),
       );
       await tester.pumpAndSettle();
@@ -1363,15 +1376,31 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('2025'), findsWidgets);
-      // Year navigation controls must be enabled even when only 2026 has plays.
-      final nextYear = _action((a) => a.label.contains('2026'));
-      expect(nextYear, findsWidgets);
       // Background refresh must preserve the silent-year viewport.
       final beforeCalls = calls;
       changes.add('a');
       await tester.pumpAndSettle();
       expect(calls, greaterThan(beforeCalls));
       expect(find.textContaining('Jun 2025'), findsWidgets);
+      // Expand the silent year, then actually navigate to the year with plays.
+      final yearView = _action((a) => a.label == 'Calendar · 2025');
+      await tester.ensureVisible(yearView);
+      await tester.pumpAndSettle();
+      await tester.tap(yearView);
+      await tester.pumpAndSettle();
+      final nextYear = _action((a) => a.label == 'Next year · 2026');
+      await tester.ensureVisible(nextYear);
+      await tester.pumpAndSettle();
+      await tester.tap(nextYear);
+      await tester.pumpAndSettle();
+      final visibleMonths = tester
+          .widgetList<HistoryMonthGrid>(find.byType(HistoryMonthGrid))
+          .map((grid) => grid.month);
+      expect(visibleMonths, [
+        for (var i = 1; i <= 12; i++) DateTime.utc(2026, i),
+      ]);
+      expect(_action((a) => a.label.startsWith('Apr 2026 ·')), findsOneWidget);
+      expect(_action((a) => a.label.startsWith('Jun 2025 ·')), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );

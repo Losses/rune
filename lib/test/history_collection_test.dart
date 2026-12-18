@@ -665,9 +665,7 @@ void main() {
       expect(active, findsOneWidget);
       expect(
         tester
-            .getSemantics(
-              find.ancestor(of: active, matching: grid).first,
-            )
+            .getSemantics(find.ancestor(of: active, matching: grid).first)
             .getSemanticsData()
             .hint,
         contains('Shift+Arrow'),
@@ -1096,10 +1094,18 @@ void main() {
     void listen() {}
     scope.addListener(listen);
     try {
-      for (final start in [DateTime(2026, 3, 8), DateTime(2026, 11, 1)]) {
+      for (final (start, hours) in [
+        (DateTime(2026, 3, 8), 23),
+        (DateTime(2026, 11, 1), 25),
+      ]) {
+        final end = DateTime(start.year, start.month, start.day + 1);
+        // Also run on developers' local clocks. CI repeats this case with
+        // the named zone and requires both transitions to actually occur.
+        if (const bool.fromEnvironment('RUNE_TEST_DST')) {
+          expect(end.difference(start), Duration(hours: hours));
+        }
         now = start;
         scope.didChangeAppLifecycleState(AppLifecycleState.resumed);
-        final end = DateTime(start.year, start.month, start.day + 1);
         now = end.subtract(const Duration(seconds: 1));
         await tester.pump(now.difference(start));
         expect(scope.todayLocalDate, formatLocalDate(start));

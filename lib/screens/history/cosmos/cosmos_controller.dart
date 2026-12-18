@@ -37,7 +37,10 @@ class CosmosController extends ChangeNotifier {
 
   final CosmosLibrary library;
   final HistoryPeriodScope scope;
+
+  /// The date of the displayed map. Journeys use it until the next map commits.
   String today;
+  late String _requestedDay = today;
   final CosmosSidebarController sidebar;
   final String? date;
   CosmosAccess _access;
@@ -101,6 +104,8 @@ class CosmosController extends ChangeNotifier {
   String? _sessionId;
   String? _preservedMonth;
   int? _preservedStep;
+  String? get _selectedMonth =>
+      stop >= 0 && stop < stops.length ? stops[stop].month?.yearMonth : null;
   bool get preservingMonth => _preservedMonth != null;
 
   /// A calendar jump has its own heading and neither journey pivot selected.
@@ -117,10 +122,11 @@ class CosmosController extends ChangeNotifier {
   int _categoryRevision = 0;
   CosmosSidebarMode _mode = CosmosSidebarMode.nearby;
 
-  /// Propagate midnight date rollovers to future requests without reloading.
+  /// Update the current lens in place while preserving the exploration session.
   void updateToday(String next) {
-    if (_disposed || today == next) return;
-    today = next;
+    if (_disposed || _requestedDay == next) return;
+    _requestedDay = next;
+    unawaited(_loadProjection(pendingLens ?? lens));
   }
 
   /// Refresh only affected data. Switching playback devices, for example,
@@ -234,12 +240,12 @@ class CosmosController extends ChangeNotifier {
     await refreshTracks();
   }
 
-  /// Repeat the operation behind the map's status without reloading the map.
+  /// Retry only the failed operation, preserving the visible map until success.
   Future<void> retryMap() async {
     if (_failedFocusKey case final key?) {
       await start(key: key, explicit: true);
-    } else if (lensError != null) {
-      retryLens();
+    } else if (lensError != null && _failedLens != null) {
+      await _loadProjection(_failedLens!);
     } else if (trackError != null) {
       await refreshTracks();
     }
@@ -249,47 +255,41 @@ class CosmosController extends ChangeNotifier {
   /// when a second shortcut arrives before the first query completes.
   Future<void> changeLens(CosmosLens next) async {
     if (map.analyzed == 0 || pendingLens == next) return;
+    await _loadProjection(next);
+  }
+
+  Future<void> _loadProjection(CosmosLens next) async {
+    final day = _requestedDay;
     final generation = ++_projection;
-    pendingLens = next == lens ? null : next;
+    pendingLens = next == lens && today == day ? null : next;
     lensError = null;
+    _failedLens = null;
     notifyListeners();
     if (pendingLens == null) return;
     try {
-      final raw = await library.map(scope, today, next.index);
+      final raw = await library.map(scope, day, next.index);
       if (_disposed || generation != _projection) return;
       final newMap = await CosmosMap.fromSignal(raw);
       if (_disposed || generation != _projection) return;
       if (newMap.length == 0) throw const FormatException('Empty projection');
-      // A lens moves stars, including all highlighted neighbors. Keep the
-      // current group by file ID even when songs are removed mid-request.
-      // Read it here so a selection made during the request wins.
-      final nextSelection = newMap.indexOf(map.id(selected));
-      final nextNearby = [
-        for (final index in nearby)
-          if (newMap.indexOf(map.id(index)) case final nextIndex?) nextIndex,
-      ];
-      final keptNearby =
-          nextSelection != null &&
-          stops.isEmpty &&
-          !loadingTracks &&
-          trackError == null &&
-          nearby.isNotEmpty &&
-          nextNearby.length == nearby.length;
-      selected = nextSelection ?? newMap.brightest;
-      map = newMap;
-      nearby = nextNearby;
-      // A fresh projection may exclude replaced recordings or include new
-      // analyses. Keep the visible group, but rank new selections afresh.
-      _matches.clear();
+      final changedDay = day != today;
+      final keptNearby = _replaceMap(newMap);
+      today = day;
       lens = next;
       pendingLens = null;
+      if (changedDay) sessions = null;
       if (pathId == 'months') {
         await openPath('months', preserveStep: true);
-      } else if (keptNearby) {
+      } else if (changedDay &&
+          _mode == CosmosSidebarMode.journeys &&
+          bySession &&
+          _canListSessions) {
+        await loadPanel();
+      } else if (_resolving || _failedFocusKey != null || keptNearby) {
         notifyListeners();
       } else {
         stops = stops.where((row) => map.indexOf(row.fileId) != null).toList();
-        if (nextSelection == null || stops.isEmpty) inspecting = false;
+        if (stops.isEmpty) inspecting = false;
         if (stops.isNotEmpty) {
           stop = stop.clamp(0, stops.length - 1);
           if (!inspecting) selected = map.indexOf(stops[stop].fileId)!;
@@ -305,9 +305,27 @@ class CosmosController extends ChangeNotifier {
     }
   }
 
-  /// Retry a failed lens change without losing the current selection.
-  void retryLens() {
-    if (_failedLens case final lens?) unawaited(changeLens(lens));
+  // Remap the latest selection by file ID, including clicks during the request.
+  // A new projection may contain a different set of recordings.
+  bool _replaceMap(CosmosMap next) {
+    final nextSelection = next.indexOf(map.id(selected));
+    final nextNearby = [
+      for (final index in nearby)
+        if (next.indexOf(map.id(index)) case final i?) i,
+    ];
+    final keptNearby =
+        nextSelection != null &&
+        stops.isEmpty &&
+        !loadingTracks &&
+        trackError == null &&
+        nearby.isNotEmpty &&
+        nextNearby.length == nearby.length;
+    if (nextSelection == null) inspecting = false;
+    selected = nextSelection ?? next.brightest;
+    map = next;
+    nearby = nextNearby;
+    _matches.clear();
+    return keptNearby;
   }
 
   /// Inspect a background star without replacing a drawn itinerary. Route
@@ -540,6 +558,23 @@ class CosmosController extends ChangeNotifier {
         final rows = await library.sessions(scope, today);
         if (_disposed || generation != _route) return;
         sessions = rows;
+        if (_sessionId != null &&
+            !rows.any((row) => row.sessionId == _sessionId)) {
+          _sessionId = null;
+        }
+        if (bySession && pathId != null) {
+          final id = pathId!;
+          if (rows.any((session) => session.sessionId == id)) {
+            await openPath(id, preserveStep: true);
+            return;
+          }
+          _sessionId = null;
+          _clearPath();
+          sidebar.dismissDetail();
+          _ensurePath();
+          if (pathId == null) await refreshTracks();
+          return;
+        }
       }
     } catch (error) {
       if (_disposed || generation != _route) return;
@@ -564,19 +599,10 @@ class CosmosController extends ChangeNotifier {
       return;
     }
     final generation = ++_route;
-    final previousStep = preserveStep && id == 'months'
-        ? (_preservedStep ?? stop)
-        : stop;
-    final previousMonth = preserveStep && id == 'months'
-        ? (_preservedMonth ??
-              (stop >= 0 && stop < stops.length
-                  ? stops[stop].month?.yearMonth
-                  : null))
-        : null;
     if (!append) {
       if (preserveStep && id == 'months') {
-        _preservedMonth = previousMonth;
-        _preservedStep = previousStep;
+        _preservedMonth ??= _selectedMonth;
+        _preservedStep ??= stop;
       } else {
         _preservedMonth = null;
         _preservedStep = null;
@@ -592,8 +618,8 @@ class CosmosController extends ChangeNotifier {
       stop = _restoreStop(
         stops,
         preserveStep: preserveStep,
-        month: previousMonth,
-        fallback: previousStep,
+        month: _preservedMonth,
+        fallback: _preservedStep ?? stop,
       );
       pathId = id;
     }
@@ -623,6 +649,23 @@ class CosmosController extends ChangeNotifier {
       } else if (id == 'months') {
         final rows = await library.months(scope, today, lens.index);
         if (_disposed || generation != _route) return;
+        // A listening-only track can first appear after the map was loaded.
+        // Refresh at most once on a miss, without restarting the journey.
+        if (pendingLens == null &&
+            rows.any(
+              (row) => row.fileId > 0 && map.indexOf(row.fileId) == null,
+            )) {
+          final projection = _projection;
+          final raw = await library.map(scope, today, lens.index);
+          if (_disposed || generation != _route) return;
+          if (projection == _projection) {
+            final fresh = await CosmosMap.fromSignal(raw);
+            if (_disposed || generation != _route) return;
+            if (projection == _projection && fresh.length > 0) {
+              _replaceMap(fresh);
+            }
+          }
+        }
         for (final row in rows) {
           if (map.indexOf(row.fileId) != null &&
               row.x.isFinite &&
@@ -677,6 +720,9 @@ class CosmosController extends ChangeNotifier {
         for (final row in mapped)
           if (map.indexOf(row.fileId) != null) row,
       ];
+      // An explicit selection while waiting clears the saved step. Resolve
+      // that newer month against the incoming rows before replacing the list.
+      final month = _preservedMonth ?? _selectedMonth;
       stops = append
           ? [
               for (final row in stops)
@@ -687,8 +733,8 @@ class CosmosController extends ChangeNotifier {
       stop = _restoreStop(
         stops,
         preserveStep: preserveStep,
-        month: previousMonth,
-        fallback: preserveStep ? previousStep : stop,
+        month: month,
+        fallback: _preservedStep ?? stop,
       );
       _preservedMonth = null;
       _preservedStep = null;

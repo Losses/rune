@@ -8,7 +8,7 @@ use chrono::{NaiveDate, Utc};
 use sea_orm::sea_query::{Expr, Func, OnConflict};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType,
-    QueryFilter, QueryOrder, QuerySelect, RelationTrait, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, RelationTrait,
 };
 
 use crate::actions::history::codec::{
@@ -20,10 +20,10 @@ use crate::actions::history::queries::{
     HybridRangeParts, TrackPlayAgg, aggregate_track_plays_hybrid, split_hybrid_range,
 };
 
-use crate::actions::history::rollup::drain_dirty_dates_for_range;
+use crate::actions::history::rollup::begin_rollup_read;
 use crate::actions::history::types::{
     ComparableRange, CosmosInitPayload, CosmosJourney, CosmosJourneyMode, CosmosJourneyPoint,
-    CosmosNodeDetail, CosmosRoute, CosmosSteerResult, PeriodScope,
+    CosmosNodeDetail, CosmosRoute, CosmosSteerResult, DateRange, PeriodScope,
 };
 use crate::actions::semantic_tone::current_semantic_tone_condition;
 use crate::entities::{
@@ -260,19 +260,22 @@ fn listening_position(file_id: i32, stats: TrackPlayAgg) -> [f32; 3] {
     ]
 }
 
-// Both the initial map and a monthly path must use the very same projection,
-// including unanalysed local tracks and the scope for their listening metrics.
-async fn map_tracks(
+// Projection backfill can take a while and must never run inside a read
+// transaction. Check the rollup snapshot after it, for both maps and journeys.
+async fn begin_map_read(
     db: &DatabaseConnection,
     pipeline: &ActiveCosmosPipeline,
-    lens_id: u8,
-    track_plays: HashMap<String, TrackPlayAgg>,
-    nearby: Option<&mut CosmosNearbyIndex>,
-) -> Result<Vec<MapTrack>> {
+    range: Option<&DateRange>,
+) -> Result<sea_orm::DatabaseTransaction> {
     if pipeline == &*LOCAL_COSMOS_PIPELINE {
         ensure_local_projections(db).await?;
     }
-    map_tracks_on(db, pipeline, lens_id, track_plays, nearby).await
+    begin_rollup_read(
+        db,
+        range.map(|r| r.start_date.as_str()),
+        range.map(|r| r.end_date.as_str()),
+    )
+    .await
 }
 
 async fn map_tracks_on<C: ConnectionTrait>(
@@ -394,13 +397,10 @@ async fn load_map(
     nearby: Option<&mut CosmosNearbyIndex>,
 ) -> Result<CosmosInitPayload> {
     let resolved = ComparableRange::resolve(scope, today_local_date)?;
-    if let Some(cur) = resolved.current.as_ref() {
-        drain_dirty_dates_for_range(db, Some(&cur.start_date), Some(&cur.end_date)).await?;
-    } else {
-        drain_dirty_dates_for_range(db, None, None).await?;
-    }
-    let plays = aggregate_track_plays_hybrid(db, resolved.current.as_ref()).await?;
-    let tracks = map_tracks(db, pipeline, lens_id, plays, nearby).await?;
+    let tx = begin_map_read(db, pipeline, resolved.current.as_ref()).await?;
+    let plays = aggregate_track_plays_hybrid(&tx, resolved.current.as_ref()).await?;
+    let tracks = map_tracks_on(&tx, pipeline, lens_id, plays, nearby).await?;
+    tx.commit().await?;
     Ok(pack_tracks(tracks))
 }
 
@@ -634,16 +634,7 @@ pub async fn query_cosmos_journeys(
     lens_id: u8,
 ) -> Result<CosmosJourney> {
     let resolved = ComparableRange::resolve(scope, today_local_date)?;
-    if pipeline == &*LOCAL_COSMOS_PIPELINE {
-        ensure_local_projections(db).await?;
-    }
-    if let Some(cur) = resolved.current.as_ref() {
-        drain_dirty_dates_for_range(db, Some(&cur.start_date), Some(&cur.end_date)).await?;
-    } else {
-        drain_dirty_dates_for_range(db, None, None).await?;
-    }
-
-    let tx = db.begin().await?;
+    let tx = begin_map_read(db, pipeline, resolved.current.as_ref()).await?;
     let mut plays: HashMap<String, TrackPlayAgg> = HashMap::new();
     let mut grouped_rows: Vec<(String, String, i64)> = Vec::new();
     let mut record_row = |label: String, key: String, count: i64, listened_ms: i64| {

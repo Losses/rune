@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use chrono::{Datelike, Utc};
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, Statement,
-    TransactionOptions, TransactionTrait,
+    EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode,
+    Statement, TransactionOptions, TransactionTrait,
 };
 use tokio::sync::Mutex;
 
@@ -24,6 +24,21 @@ const ROLLUP_VERSION_KEY: &str = "rollup_version";
 const DEFAULT_CHUNK_SIZE: usize = 100;
 const SQLITE_IN_CHUNK: usize = 400;
 const OPTIMIZE_EVENT_THRESHOLD: usize = 500;
+
+/// A sortable UTC instant followed by the event ID for exact ties. Local
+/// calendar fields determine inclusion in the report, never playback order.
+/// SQLite date functions round fractions to milliseconds. Convert only the
+/// minute (RFC 3339 offsets are whole minutes), then append the seconds with
+/// nine fractional digits, the precision accepted by the recorder and sync.
+pub(super) fn play_order() -> Expr {
+    // RAW SQL JUSTIFICATION: SeaQuery has no SQLite strftime/printf builder.
+    Expr::cust(
+        "coalesce(strftime('%Y%m%d%H%M', upper(substr(started_at, 1, 16)) ||
+           CASE WHEN substr(started_at, -1) IN ('Z', 'z') THEN '' ELSE substr(started_at, -6) END),
+           '000000000000') ||
+         printf('%012.9f#%010d', cast(substr(started_at, 18, 12) AS REAL), id)",
+    )
+}
 
 /// Serializes dirty-date rollup draining across concurrent history readers so
 /// two tasks never rebuild the same dates simultaneously or contend on SQLite
@@ -41,7 +56,7 @@ pub(super) async fn begin_immediate(db: &DatabaseConnection) -> Result<DatabaseT
         .await?)
 }
 
-async fn rollup_version_matches(db: &DatabaseConnection) -> Result<bool> {
+async fn rollup_version_matches(db: &impl ConnectionTrait) -> Result<bool> {
     let expected = ROLLUP_VERSION.to_string();
     let current = history_rollup_meta::Entity::find_by_id(ROLLUP_VERSION_KEY.to_owned())
         .one(db)
@@ -51,7 +66,7 @@ async fn rollup_version_matches(db: &DatabaseConnection) -> Result<bool> {
 }
 
 async fn has_dirty_dates_in_range(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     start_date: Option<&str>,
     end_date: Option<&str>,
 ) -> Result<bool> {
@@ -66,6 +81,30 @@ async fn has_dirty_dates_in_range(
     }
     let found: Option<String> = query.limit(1).into_tuple().one(db).await?;
     Ok(found.is_some())
+}
+
+/// Pin the snapshot that will serve both the rollups and the event rows.
+/// A writer may invalidate a date between *any* drain and the next read.
+/// Never wait for the drain mutex while holding a connection or read lock.
+pub(super) async fn begin_rollup_read(
+    db: &DatabaseConnection,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+) -> Result<DatabaseTransaction> {
+    const MAX_DRAINS: usize = 4;
+    for attempt in 0..=MAX_DRAINS {
+        let tx = db.begin().await?;
+        if rollup_version_matches(&tx).await?
+            && !has_dirty_dates_in_range(&tx, start_date, end_date).await?
+        {
+            return Ok(tx);
+        }
+        tx.commit().await?;
+        if attempt < MAX_DRAINS {
+            drain_dirty_dates_for_range(db, start_date, end_date).await?;
+        }
+    }
+    anyhow::bail!("Playback history kept changing during refresh, please retry")
 }
 
 async fn ensure_rollup_version_locked(db: &DatabaseConnection) -> Result<bool> {
@@ -419,9 +458,33 @@ async fn rebuild_dirty_chunk_tx(tx: &DatabaseTransaction, dirty_dates: &[String]
 
         let month_start = format!("{ym}-01");
         let month_end = format!("{ym}-31");
+        #[derive(FromQueryResult)]
+        struct MonthlyEvent {
+            track_key: String,
+            local_date: String,
+            started_at: String,
+            play_order: String,
+            listened_ms: i64,
+            outcome: String,
+            snap_artist: String,
+            snap_album: String,
+        }
+        use playback_history_events::Column as E;
         let month_events = playback_history_events::Entity::find()
+            .select_only()
+            .columns([
+                E::TrackKey,
+                E::LocalDate,
+                E::StartedAt,
+                E::ListenedMs,
+                E::Outcome,
+                E::SnapArtist,
+                E::SnapAlbum,
+            ])
+            .expr_as(play_order(), "play_order")
             .filter(playback_history_events::Column::LocalDate.gte(&month_start))
             .filter(playback_history_events::Column::LocalDate.lte(&month_end))
+            .into_model::<MonthlyEvent>()
             .all(tx)
             .await?;
 
@@ -432,7 +495,8 @@ async fn rebuild_dirty_chunk_tx(tx: &DatabaseTransaction, dirty_dates: &[String]
             skipped_plays: i32,
             first_local_date: String,
             first_started_at: String,
-            latest_key: (String, i32),
+            first_play_order: String,
+            last_play_order: String,
             snap_artist: String,
             snap_album: String,
         }
@@ -442,7 +506,6 @@ async fn rebuild_dirty_chunk_tx(tx: &DatabaseTransaction, dirty_dates: &[String]
             let outcome = PlayOutcome::from_str_lossy(&ev.outcome);
             let completed = i32::from(outcome == PlayOutcome::PlayedThrough);
             let skipped = i32::from(outcome == PlayOutcome::Skipped);
-            let ts_key = (ev.started_at.clone(), ev.id);
 
             acc_map
                 .entry(ev.track_key)
@@ -454,11 +517,12 @@ async fn rebuild_dirty_chunk_tx(tx: &DatabaseTransaction, dirty_dates: &[String]
                     if ev.local_date < acc.first_local_date {
                         acc.first_local_date = ev.local_date.clone();
                     }
-                    if ev.started_at < acc.first_started_at {
+                    if ev.play_order < acc.first_play_order {
+                        acc.first_play_order.clone_from(&ev.play_order);
                         acc.first_started_at = ev.started_at.clone();
                     }
-                    if ts_key >= acc.latest_key {
-                        acc.latest_key = ts_key.clone();
+                    if ev.play_order > acc.last_play_order {
+                        acc.last_play_order.clone_from(&ev.play_order);
                         acc.snap_artist = ev.snap_artist.clone();
                         acc.snap_album = ev.snap_album.clone();
                     }
@@ -470,7 +534,8 @@ async fn rebuild_dirty_chunk_tx(tx: &DatabaseTransaction, dirty_dates: &[String]
                     skipped_plays: skipped,
                     first_local_date: ev.local_date,
                     first_started_at: ev.started_at,
-                    latest_key: ts_key,
+                    first_play_order: ev.play_order.clone(),
+                    last_play_order: ev.play_order,
                     snap_artist: ev.snap_artist,
                     snap_album: ev.snap_album,
                 });
@@ -488,13 +553,16 @@ async fn rebuild_dirty_chunk_tx(tx: &DatabaseTransaction, dirty_dates: &[String]
                     skipped_plays: Set(acc.skipped_plays),
                     first_local_date: Set(acc.first_local_date),
                     first_started_at: Set(acc.first_started_at),
+                    last_play_order: Set(acc.last_play_order),
                     snap_artist: Set(acc.snap_artist),
                     snap_album: Set(acc.snap_album),
                 },
             )
             .collect();
 
-        for batch in models.chunks(100) {
+        // Eleven bound columns per row, including last_play_order. Stay
+        // within the 999-variable limit on older SQLite builds.
+        for batch in models.chunks(90) {
             history_monthly_track_rollups::Entity::insert_many(batch.iter().cloned())
                 .exec(tx)
                 .await?;

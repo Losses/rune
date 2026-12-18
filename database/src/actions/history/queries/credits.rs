@@ -57,7 +57,7 @@ async fn credits(
                 if artist { M::SnapArtist } else { M::SnapAlbum },
                 "snapshot",
             )
-            .expr_as(Func::max(Expr::cust("year_month || '|~'")), "last_at")
+            .expr_as(Func::max(Expr::col(M::LastPlayOrder)), "last_at")
             .expr_as(Func::sum(Expr::col(M::Plays)), "n")
             .expr_as(Func::sum(Expr::col(M::ListenedMs)), "ms")
             .group_by(M::TrackKey);
@@ -76,10 +76,7 @@ async fn credits(
                 if artist { E::SnapArtist } else { E::SnapAlbum },
                 "snapshot",
             )
-            .expr_as(
-                Func::max(Expr::cust("substr(local_date, 1, 7) || '|' || started_at")),
-                "last_at",
-            )
+            .expr_as(Func::max(play_order()), "last_at")
             .expr_as(Func::count(Expr::col(E::Id)), "n")
             .expr_as(Func::sum(Expr::col(E::ListenedMs)), "ms")
             .group_by(E::TrackKey)
@@ -203,6 +200,12 @@ pub(super) async fn rank(
         let Some(target) = target else {
             return Ok(None);
         };
+        // A historical highlight may include only some of the plays that
+        // the chart assigns to the track's latest credit. Do not invent a
+        // chart rank for a different total.
+        if (target.plays, target.listened_ms) != (plays, listened_ms) {
+            return Ok(None);
+        }
         let target_key = target.key(entity.kind);
         rows.iter()
             .filter(|r| entity.kind == HistoryEntityKind::Artist || !r.credit_name.is_empty())

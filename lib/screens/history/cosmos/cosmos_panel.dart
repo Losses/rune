@@ -560,7 +560,11 @@ class _CosmosPanelState extends State<CosmosPanel> {
               ? HistoryRawStateBanner(
                   isLoading: _c.loadingPanel,
                   error: _c.panelError,
-                  onRetry: path == null
+                  onRetry:
+                      path == null ||
+                          (_c.sidebar.mode == CosmosSidebarMode.journeys &&
+                              _c.bySession &&
+                              _c.sessions == null)
                       ? _c.loadPanel
                       : () => _c.openPath(
                           path,
