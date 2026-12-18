@@ -297,6 +297,53 @@ All 9 scenes pass T0 with large headroom: the heaviest T0 scenes (`torii-sea`, 7
 
 8 of 9 scenes pass T1 (`352 x 264` at 30 fps) on the T0-class Mali-G52 SBC, with major Round 3 T1 wins in `crt-wall` (`28.05 -> 15.22 ms`), `growth` (`20.12 -> 9.21 ms`), and `neon-street` (`25.32 -> 16.68 ms`, eliminating the last remaining Bifrost spill). `meadow` clears T1 avg (`32.49 ms` steady-state, and `33.53 ms` avg / `35.46 ms` p95 on the fixed-snapshot R3E A/B vs `41.76 ms` / `50.12 ms` baseline) while p95 remains above the 33.33 ms T1 budget on Mali-G52 (and dense random seeds or mid-run chunk streaming can spike higher).
 
+## Native 1.0x scaling restoration and unified 9-scene verification (`HEAD = d26d82086`)
+
+After removing secondary per-scene resolution scaling in `da2072437` (restoring native `1.0x` tier resolution on `armillary`, `growth`, `torii-sea`, `neon-street`, and `crt-wall`), a follow-up batch of architectural and T0/T1 optimizations landed across the renderer:
+
+- `neon-street`: Lossless wet-ground and MRT depth optimization (`426c4142c`) plus visual-preserving T0/T1 ground LOD (`d3a2985a0`).
+- `torii-sea`: Hardware sea mesh and precomputed pillar table (`d727252a8`).
+- `emoji-tunnel`: Tier-specialized shaders and mipmapped atlas (`482d887cb`).
+- `growth`: T0/T1 volumetric dust LOD and early-outs (`f571d0641`).
+- `crt-wall`: Glare, ghosting, RG8 noise, and idle scope pass optimizations (`7f42ce393`).
+- `meadow`: Dedicated T1 LOD budget and lite render path (`d26d82086`).
+
+### Unified 9-scene benchmark on Radxa ZERO 3W (`HEAD = d26d82086`)
+
+Measured on Radxa ZERO 3W (RK3566, `Mali-G52 r1 (Panfrost)`, OpenGL ES 3.1 Mesa 22.3.6) via headless EGL/GBM driving the real `visualizer::Visualizer` simulation and `visualizer_gl::GlVisualizerRenderer` (`aarch64-unknown-linux-gnu` `visualizer-bench`, `patchelf --set-interpreter /lib/ld-linux-aarch64.so.1`) with GPU pinned to 800 MHz (`performance`), DMC pinned to 1056 MHz (`performance`), `MESA_SHADER_CACHE_DISABLE=true`, `BIFROST_MESA_DEBUG=shaderdb`, 10 warmup frames + 60 measured warm frames per scene and tier, silent (SoC temperature 65.6 °C start, 73.3 °C end). Verified **392 of 392 compiled Bifrost shader stages across T0 (`184/184`) and T1 (`208/208`) compile with `0:0 spills:fills`**. Strict PASS/FAIL gating requires both `avg` and `p95` within budget (`T0 <= 50.00 ms` at 20 fps; `T1 <= 33.33 ms` at 30 fps).
+
+#### T0 (`224 x 168`, native `1.0x`, 20 fps budget = 50.00 ms)
+
+| Scene | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Equiv. FPS | Cold compile (ms) | Spills (nz/total) | Gate (50 ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `armillary` | 3.89 | 3.89 | 4.00 | 4.14 | 257.2 | 1,079.9 | 0 / 24 | PASS |
+| `bellamy` | 3.50 | 3.48 | 3.78 | 3.81 | 285.6 | 3,080.4 | 0 / 9 | PASS |
+| `crt-wall` | 8.13 | 8.13 | 8.35 | 8.50 | 123.0 | 1,505.3 | 0 / 21 | PASS |
+| `emoji-tunnel` | 4.04 | 4.01 | 4.24 | 4.49 | 247.7 | 1,699.6 | 0 / 10 | PASS |
+| `growth` | 7.24 | 7.25 | 7.37 | 7.42 | 138.1 | 888.2 | 0 / 18 | PASS |
+| `meadow` | 5.10 | 3.78 | 12.93 | 16.41 | 195.9 | 2,480.4 | 0 / 30 | PASS |
+| `neon-street` | 9.08 | 9.10 | 9.23 | 9.39 | 110.1 | 10,089.8 | 0 / 39 | PASS |
+| `paperclip` | 3.05 | 3.03 | 3.28 | 3.36 | 327.4 | 1,208.5 | 0 / 9 | PASS |
+| `torii-sea` | 8.37 | 8.34 | 8.63 | 8.68 | 119.5 | 1,201.7 | 0 / 24 | PASS |
+
+All 9 scenes pass T0 at full native `1.0x` tier resolution: the heaviest T0 scene (`neon-street`, 9.08 ms avg / 9.23 ms p95; `meadow` p95 12.93 ms during chunk updates) remains well under a 60 fps (`16.67 ms`) GPU frame budget, while `emoji-tunnel` dropped from `6.89 -> 4.04 ms` avg (`-41.4%`) and `meadow` T0 cold compile dropped from `9,780.0 -> 2,480.4 ms` (`-74.6%`).
+
+#### T1 (`352 x 264`, native `1.0x`, 30 fps budget = 33.33 ms)
+
+| Scene | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Equiv. FPS | Cold compile (ms) | Spills (nz/total) | Gate (33.33 ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `armillary` | 6.23 | 6.20 | 6.41 | 6.57 | 160.4 | 1,081.4 | 0 / 24 | PASS |
+| `bellamy` | 7.49 | 7.48 | 7.66 | 7.68 | 133.5 | 3,101.9 | 0 / 9 | PASS |
+| `crt-wall` | 15.49 | 14.89 | 17.61 | 18.20 | 64.6 | 1,590.7 | 0 / 24 | PASS |
+| `emoji-tunnel` | 14.65 | 14.54 | 15.42 | 15.58 | 68.3 | 1,846.1 | 0 / 10 | PASS |
+| `growth` | 11.70 | 11.70 | 11.82 | 11.83 | 85.5 | 939.8 | 0 / 18 | PASS |
+| `meadow` | 15.34 | 15.01 | 18.20 | 22.13 | 65.2 | 4,301.5 | 0 / 45 | PASS |
+| `neon-street` | 23.93 | 23.28 | 25.73 | 27.05 | 41.8 | 13,555.9 | 0 / 45 | PASS |
+| `paperclip` | 6.42 | 6.40 | 6.64 | 6.74 | 155.8 | 1,280.3 | 0 / 9 | PASS |
+| `torii-sea` | 16.86 | 16.62 | 18.84 | 20.22 | 59.3 | 1,187.7 | 0 / 24 | PASS |
+
+All **9 of 9 scenes now pass T1 (`352 x 264` at 30 fps)** on the Mali-G52 SBC at native `1.0x` tier resolution (up from 8/9 at `da864c83c`). `meadow` dropped from `32.49 ms` avg / `38.80 ms` p95 (FAIL) to `15.34 ms` avg (`-52.8%`) / `18.20 ms` p95 (`-53.1%`, `65.2 fps`, PASS) with cold compile time cut from `9,838.3 -> 4,301.5 ms` (`-56.3%`). `emoji-tunnel` improved from `20.00 -> 14.65 ms` avg (`-26.8%`) and `24.16 -> 15.42 ms` p95 (`-36.2%`). Even with secondary downscaling removed (`da2072437`), `neon-street` (`23.93 ms` avg / `25.73 ms` p95) and all four other restored scenes clear the 33.33 ms T1 budget with margin.
+
 ### `flutter-pi` embedded integration status on Radxa ZERO 3W
 
 - Commit `c02509d56` wired up the `rune_gl_texture` C plugin in `linux/embedded/` for `flutter-pi`, registering the external GL texture on `flutter-pi`'s shared EGL context and bridging `rune_gl_create` / `rune_gl_set_scene` / `rune_gl_render` / `rune_gl_destroy` from `libhub.so`.
