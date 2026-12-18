@@ -290,10 +290,15 @@ impl CoverAtlasGpu {
                 );
             }
             // Recompute CPU 4-tap linear-RGB average for all 64 atlas slots.
-            for slot in 0..COVER_MAX_CELLS {
+            for (slot, avg_linear) in self
+                .slot_avg_linear
+                .iter_mut()
+                .enumerate()
+                .take(COVER_MAX_CELLS)
+            {
                 let gx = slot % COVER_GRID_SIDE;
                 let gy = slot / COVER_GRID_SIDE;
-                self.slot_avg_linear[slot] = compute_cell_avg_linear(
+                *avg_linear = compute_cell_avg_linear(
                     base_bytes,
                     COVER_ATLAS_SIZE,
                     gx * COVER_CELL_SIZE,

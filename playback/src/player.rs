@@ -1022,6 +1022,7 @@ impl Player {
                                 status.path = Some(path);
                                 status.playback_mode = playback_mode;
                                 status.position = position;
+                                status.ready = true;
                                 status.state = PlaybackState::Playing;
                                 status.host_buffering = false;
                             }
@@ -1037,6 +1038,7 @@ impl Player {
                                 status.path = Some(path);
                                 status.playback_mode = playback_mode;
                                 status.position = position;
+                                status.ready = true;
                                 status.state = PlaybackState::Paused;
                                 status.host_buffering = false;
                             }

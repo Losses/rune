@@ -941,7 +941,6 @@ mod access_policy_tests {
             position_seconds: None,
             play: LoadPlay::Pause,
             call_id: None,
-            origin: None,
         }
     }
 

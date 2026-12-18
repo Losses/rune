@@ -702,7 +702,6 @@ impl MixPlaybackTestRequest {
             mode: self.operate_mode,
             expected_revision: self.expected_revision,
             playback_mode: self.instantly_play.then_some(self.playback_mode),
-            origin: None,
         };
         match &self.cast_to {
             Some(target) if !target.attach => {
@@ -1096,7 +1095,6 @@ async fn subsonic_open_search_fetch_and_unsupported_requests() -> Result<()> {
         position_seconds: Some(0.0),
         play: LoadPlay::Play,
         call_id: None,
-        origin: None,
     };
     dispatch_gui_request(&fixture.global_params, &load).await?;
     let playing = wait_player(&fixture, |status| {
@@ -1684,7 +1682,6 @@ async fn play_clicked_track(
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: None,
-            origin: None,
         },
     )
     .await?;
@@ -1758,7 +1755,6 @@ async fn local_load_starts_the_selected_track_after_the_catalog_drops_an_earlier
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         },
     )
     .await?;
@@ -1804,7 +1800,6 @@ async fn local_load_maps_duplicate_occurrences_and_rejects_a_removed_selection()
         playback_mode: None,
         position_seconds: None,
         play: LoadPlay::Auto,
-        origin: None,
     };
 
     let duplicated = vec![
@@ -5768,7 +5763,6 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
             playback_mode: Some(WirePlaybackMode::Shuffle),
             position_seconds: Some(7.25),
             play: LoadPlay::Pause,
-            origin: None,
         },
     };
     let error = match dispatch_gui_request(&controller_replica.global_params, &stale_cast).await {
@@ -5788,7 +5782,6 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
             playback_mode: Some(WirePlaybackMode::Shuffle),
             position_seconds: Some(7.25),
             play: LoadPlay::Pause,
-            origin: None,
         },
     };
     dispatch_gui_request(&controller_replica.global_params, &targeted_load).await?;
@@ -5839,7 +5832,6 @@ async fn chosen_renderer_cast_preserves_local_playback_and_can_switch_targets() 
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         },
     };
     dispatch_gui_request(&controller_replica.global_params, &play_next_when_idle).await?;
@@ -7348,7 +7340,6 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         },
     };
     let response: CastResolvedItemsResponse =
@@ -7394,7 +7385,6 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         })?,
     )
     .await?;
@@ -7436,7 +7426,6 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         },
         call_id: None,
     };
@@ -7482,7 +7471,6 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
         playback_mode: None,
         position_seconds: None,
         play: LoadPlay::Auto,
-        origin: None,
     };
     let queue_before_stale = renderer.global_params.player.lock().await.get_playlist();
     let (name, payload, _) = controller_request(
@@ -7547,7 +7535,6 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         })?,
     )
     .await?;
@@ -7605,7 +7592,6 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         })?,
     )
     .await?;
@@ -7651,7 +7637,6 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         })?,
     )
     .await?;
@@ -7704,7 +7689,6 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         })?,
     )
     .await?;
@@ -7768,7 +7752,6 @@ async fn relayed_cast_and_revision_check_the_controller_not_only_the_intermediar
         playback_mode: None,
         position_seconds: None,
         play: LoadPlay::Auto,
-        origin: None,
     };
     let cast = CastResolvedItemsRequest {
         call_id: None,
@@ -7911,7 +7894,6 @@ async fn relaying_to_a_target_older_than_the_relayed_requests_fails_closed() -> 
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         },
     };
     let (name, payload, _) = controller_request(
@@ -8044,7 +8026,6 @@ fn cast_resolved_items_request_serializes_one_complete_load() -> Result<()> {
             playback_mode: Some(WirePlaybackMode::Shuffle),
             position_seconds: Some(12.5),
             play: LoadPlay::Play,
-            origin: None,
         },
         call_id: Some(23),
     };
@@ -8288,7 +8269,6 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
         playback_mode: None,
         position_seconds: None,
         play: LoadPlay::Auto,
-        origin: None,
     };
     link.call(&append_without_switch).await?;
     wait_player(&renderer, |status| status.playlist.len() == 2).await?;
@@ -8334,7 +8314,6 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         };
         link.call(&request).await?;
         wait_player(&renderer, |status| {
@@ -8369,7 +8348,6 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
         playback_mode: None,
         position_seconds: None,
         play: LoadPlay::Auto,
-        origin: None,
     };
     let error = match link.call(&invalid).await {
         Ok(_) => anyhow::bail!("malformed cast load unexpectedly succeeded"),
@@ -8400,7 +8378,6 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
         playback_mode: None,
         position_seconds: None,
         play: LoadPlay::Auto,
-        origin: None,
     };
     let error = match link.call(&not_held).await {
         Ok(_) => anyhow::bail!("cast to a library the renderer does not hold succeeded"),
@@ -8474,7 +8451,6 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
         playback_mode: Some(WirePlaybackMode::Shuffle),
         position_seconds: Some(1.25),
         play: LoadPlay::Play,
-        origin: None,
     };
     link.call(&handoff).await?;
     let merged = wait_player(&renderer, |status| {
@@ -8520,7 +8496,6 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
         playback_mode: None,
         position_seconds: Some(0.9),
         play: LoadPlay::Play,
-        origin: None,
     };
     link.call(&idle_handoff).await?;
     let idle_merged = wait_player(&renderer, |status| {
@@ -8554,7 +8529,6 @@ async fn renderer_link_request_round_trip_errors_and_cast_start_modes() -> Resul
         playback_mode: None,
         position_seconds: Some(0.7),
         play: LoadPlay::Play,
-        origin: None,
     };
     link.call(&empty_handoff).await?;
     let empty_loaded = wait_player(&renderer, |status| {
@@ -10622,7 +10596,6 @@ async fn handoff_unplayable_and_decode_failures_roll_back_and_resume_source() ->
                 playback_mode: None,
                 position_seconds: None,
                 play: LoadPlay::Auto,
-                origin: None,
             })
             .await?;
         wait_player(&target, |status| {
@@ -11643,7 +11616,6 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
             playback_mode: None,
             position_seconds: Some(0.0),
             play: LoadPlay::Play,
-            origin: None,
         })
         .await?;
     let after_insert = wait_player(&b, |status| {
@@ -11709,7 +11681,6 @@ async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Res
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Auto,
-            origin: None,
         })
         .await?;
     let mut expected_target_queue = target_queue.clone();
@@ -12621,7 +12592,6 @@ async fn typed_renderer_call_rejects_wrong_reply_name() -> Result<()> {
         playback_mode: None,
         position_seconds: None,
         play: LoadPlay::Auto,
-        origin: None,
     };
     let error = match timeout(TEST_DEADLINE, link.call(&request))
         .await
@@ -13425,7 +13395,6 @@ async fn rr_library_routes_gui_edits_events_and_lifecycle_between_real_nodes() -
             mode: PlaylistOperateMode::Replace,
             expected_revision: None,
             playback_mode: Some(WirePlaybackMode::Sequential),
-            origin: None,
         },
     )
     .await?;
@@ -14261,7 +14230,6 @@ async fn assert_opendal_library_scan(service_kind: OpenDalServiceKind) -> Result
             playback_mode: Some(WirePlaybackMode::Sequential),
             position_seconds: Some(0.0),
             play: LoadPlay::Play,
-            origin: None,
         };
         dispatch_gui_request(&fixture.global_params, &load).await?;
         let played = wait_player(&fixture, |status| {
@@ -14939,7 +14907,6 @@ async fn a_local_load_still_pending_when_a_renderer_becomes_current_never_plays(
                 position_seconds: None,
                 play: LoadPlay::Play,
                 call_id: None,
-                origin: None,
             },
         )
         .await
@@ -15326,7 +15293,6 @@ pub(super) async fn play_subsonic_track_here(
         playback_mode: Some(WirePlaybackMode::Sequential),
         position_seconds: Some(0.0),
         play: LoadPlay::Play,
-        origin: None,
     };
     dispatch_gui_request(&fixture.global_params, &load).await?;
     Ok(item)
@@ -16060,7 +16026,6 @@ async fn subsonic_visualizer_covers_use_the_bounded_server_cover_cache() -> Resu
         playback_mode: Some(WirePlaybackMode::Sequential),
         position_seconds: Some(0.0),
         play: LoadPlay::Play,
-        origin: None,
     };
     dispatch_gui_request(&fixture.global_params, &load).await?;
     wait_player(&fixture, |status| {
@@ -19689,7 +19654,6 @@ async fn a_load_keeps_the_playback_mode_unless_it_names_one_and_follows_play() -
         playback_mode,
         position_seconds,
         play,
-        origin: None,
     };
 
     // No mode named: the player's own mode stays. Pause: the track is loaded but not started.
@@ -20422,7 +20386,6 @@ async fn stale_queue_snapshot_does_not_remove_wrong_track() -> Result<()> {
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Pause,
-            origin: None,
         },
     )
     .await?;
@@ -20587,7 +20550,6 @@ async fn restart_restores_the_queue_under_its_persisted_revision() -> Result<()>
             playback_mode: None,
             position_seconds: None,
             play: LoadPlay::Pause,
-            origin: None,
         },
     )
     .await?;

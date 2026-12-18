@@ -1169,7 +1169,7 @@ impl Signal for LoadResolvedItemsRequest {
                                         Duration::try_from_secs_f64(seconds).ok()
                                     }),
                                     play: request.play,
-                                    origin: request.origin.clone().map(Into::into),
+                                    origin: None,
                                 },
                             );
                             edit.started_playback = Some(started_report);
@@ -1312,7 +1312,7 @@ impl Signal for LoadResolvedItemsRequest {
                                 playback_mode: request.playback_mode,
                                 position,
                                 play: request.play,
-                                origin: request.origin.clone().map(Into::into),
+                                origin: None,
                             },
                         );
                         edit.started_playback = Some(started_report);
@@ -1688,7 +1688,7 @@ async fn apply_resolved_items_load(
                 position,
                 play,
                 playback_mode: request.playback_mode.map(Into::into),
-                origin: request.origin.clone().map(Into::into),
+                origin: None,
                 initiator: load_initiator(session),
             })
             .await?;
@@ -1707,7 +1707,7 @@ async fn apply_resolved_items_load(
                             playback_mode: request.playback_mode,
                             position,
                             play: request.play,
-                            origin: request.origin.clone().map(Into::into),
+                            origin: None,
                         },
                     );
                     edit.started_playback = Some(started_report);
@@ -2514,7 +2514,6 @@ fn handoff_load(
         } else {
             LoadPlay::Pause
         },
-        origin: None,
     }
 }
 

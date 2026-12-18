@@ -1014,11 +1014,7 @@ impl CameraFrustum {
         let yc = vx * self.u[0] + vy * self.u[1] + vz * self.u[2];
         let ey = half[0] * self.u[0].abs() + half[1] * self.u[1].abs() + half[2] * self.u[2].abs();
         let max_y = z_max * self.lens_y;
-        if yc + ey < -max_y || yc - ey > max_y {
-            return false;
-        }
-
-        true
+        !(yc + ey < -max_y || yc - ey > max_y)
     }
 }
 

@@ -6,10 +6,11 @@ import 'package:rune/widgets/visualizer/engine/scene_uniforms.dart';
 const _shaderDir = 'lib/shaders/visualizer';
 
 final _helpers = File('$_shaderDir/state_helpers.glsl').readAsStringSync();
+final _uniforms = File('$_shaderDir/state_uniforms.glsl').readAsStringSync();
 
 int _arrayFloats(String name) {
-  final match = RegExp('uniform vec4 $name\\[(\\d+)\\];').firstMatch(_helpers);
-  expect(match, isNotNull, reason: 'state_helpers.glsl declares $name');
+  final match = RegExp('uniform vec4 $name\\[(\\d+)\\];').firstMatch(_uniforms);
+  expect(match, isNotNull, reason: 'state_uniforms.glsl declares $name');
   return int.parse(match!.group(1)!) * 4;
 }
 
@@ -17,8 +18,8 @@ int _arrayFloats(String name) {
 int _frameOffset(String reader) {
   final match = RegExp(
     '#define $reader\\(idx\\) RV_FRAME\\((?:(\\d+) \\+ )?int\\(idx\\)\\)',
-  ).firstMatch(_helpers);
-  expect(match, isNotNull, reason: 'state_helpers.glsl defines $reader');
+  ).firstMatch(_uniforms);
+  expect(match, isNotNull, reason: 'state_uniforms.glsl defines $reader');
   return int.parse(match!.group(1) ?? '0');
 }
 
@@ -36,7 +37,8 @@ final _floatUniform = RegExp(
 );
 
 void main() {
-  test('uniform arrays in state_helpers.glsl match SceneUniforms', () {
+  test('uniform arrays in state_uniforms.glsl match SceneUniforms', () {
+    expect(_helpers, contains('#include "state_uniforms.glsl"'));
     expect(_arrayFloats('uFrame'), kSceneFrameFloats);
     expect(_arrayFloats('uHead'), kSceneHeadFloats);
   });

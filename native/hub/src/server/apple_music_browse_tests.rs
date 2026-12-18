@@ -4775,7 +4775,6 @@ fn load_items(
         position_seconds: Some(position),
         play,
         call_id: None,
-        origin: None,
     }
 }
 

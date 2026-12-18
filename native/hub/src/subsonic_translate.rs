@@ -5141,7 +5141,6 @@ mod tests {
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: None,
-            origin: None,
         }
         .translate(&binding)
         .await
@@ -6309,7 +6308,6 @@ mod tests {
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: Some(17),
-            origin: None,
         }
     }
 
@@ -6333,7 +6331,6 @@ mod tests {
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: None,
-            origin: None,
         }
     }
 

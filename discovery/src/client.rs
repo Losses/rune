@@ -195,15 +195,21 @@ impl CertValidator {
         let cached_entries = Arc::new(RwLock::new(initial_entries));
         let cache_epoch = Arc::new(AtomicU64::new(0));
 
-        // Set up background task to monitor storage updates and refresh cache
+        // Set up background task to monitor storage updates and refresh cache.
+        // Hold a weak reference to `storage` so dropping `CertValidator` drops
+        // `PersistentDataManager`, closes the broadcast channel, and terminates
+        // both this task and the underlying filesystem watcher threads.
         let mut subscriber = storage.subscribe();
         let cached_clone = cached_entries.clone();
         let epoch_clone = cache_epoch.clone();
-        let storage_clone = storage.clone();
+        let storage_weak = Arc::downgrade(&storage);
         tokio::spawn(async move {
             loop {
                 match subscriber.recv().await {
                     Ok(_) => {
+                        let Some(storage_clone) = storage_weak.upgrade() else {
+                            break;
+                        };
                         let seen_epoch = epoch_clone.load(Ordering::Acquire);
                         let latest = storage_clone.read().await.entries.clone();
                         if let Ok(mut cache) = cached_clone.write()
@@ -216,6 +222,9 @@ impl CertValidator {
                         warn!(
                             "CertValidator storage subscriber lagged by {skipped} updates; resyncing cache"
                         );
+                        let Some(storage_clone) = storage_weak.upgrade() else {
+                            break;
+                        };
                         let seen_epoch = epoch_clone.load(Ordering::Acquire);
                         let latest = storage_clone.read().await.entries.clone();
                         if let Ok(mut cache) = cached_clone.write()

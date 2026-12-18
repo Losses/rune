@@ -628,10 +628,7 @@ impl CameraBasis {
         let ry = half[0] * self.u_rot[0].abs()
             + half[1] * self.u_rot[1].abs()
             + half[2] * self.u_rot[2].abs();
-        if y.abs() - ry > z_max * self.half_k {
-            return false;
-        }
-        true
+        y.abs() - ry <= z_max * self.half_k
     }
 
     /// Precomputed dot-product rows for `grProjectWorld` in vertex shaders.
