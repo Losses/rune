@@ -42,27 +42,40 @@ float markAtProj(
   vec2 q0 = vec2(rx, ry) * (focal / max(z, 1e-3));
   vec2 q = vec2(cn * q0.x - sn * q0.y, sn * q0.x + cn * q0.y);
   float trueRad = focal * markSize / z;
+#ifdef RV_LITE
+  // Half-res T0/T1: tighten minimum radius, arm floor, and AA feather so 0.5x
+  // sea marks do not double in screen thickness before 2x upscaling while
+  // preserving >= 0.5 coverage at half-pixel offsets to prevent flicker.
+  float pxAa = px1 * 0.65;
+  float rad = max(trueRad, px1 * 0.45);
+#else
+  float pxAa = px1;
   float rad = max(trueRad, px1 * 0.7);
+#endif
   float tr = trueRad / rad;
   float dim = min(tr * tr, 1.0);
   vec2 off = at - q;
   float far = smoothstep(60.0, 160.0, z);
   if (far > 0.0) {
     float halfW = rad * mix(1.6, 5.0, far);
-    if (abs(off.x) > halfW + px1 || abs(off.y) > rad * 0.6 + px1) {
+    if (abs(off.x) > halfW + pxAa || abs(off.y) > rad * 0.6 + pxAa) {
       return 0.0;
     }
     float cell = floor((off.x + halfW) / (2.0 * halfW) * 4.0);
     bool on = tsHash(vec2(key, cell)) > 0.35;
-    float ink = 1.0 - smoothstep(rad * 0.5, rad * 0.5 + px1, abs(off.y));
+    float ink = 1.0 - smoothstep(rad * 0.5, rad * 0.5 + pxAa, abs(off.y));
     return ink * (on ? 1.0 : 0.0) * mix(dim, 0.6, far);
   }
   float arm = rad * 1.6;
+#ifdef RV_LITE
+  float thin = max(rad * 0.4, px1 * 0.36);
+#else
   float thin = max(rad * 0.4, px1 * 0.6);
-  float hh = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + px1, abs(off.y)))
-           * (1.0 - smoothstep(arm, arm + px1, abs(off.x)));
-  float vv = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + px1, abs(off.x)))
-           * (1.0 - smoothstep(arm, arm + px1, abs(off.y)));
+#endif
+  float hh = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + pxAa, abs(off.y)))
+           * (1.0 - smoothstep(arm, arm + pxAa, abs(off.x)));
+  float vv = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + pxAa, abs(off.x)))
+           * (1.0 - smoothstep(arm, arm + pxAa, abs(off.y)));
   return max(hh, vv) * dim;
 }
 
@@ -81,11 +94,8 @@ vec3 seaInMarks(vec3 d, float t, vec2 at, float px1) {
 #ifdef RV_LITE
   // T0/T1 search a 2x2 neighborhood without AABB setup so Bifrost keeps
   // 2-thread occupancy (<= 32 registers) while hoisting roll trig and focal.
-#ifdef RV_T0
-  const float GAP = MARK_GAP * 1.5;
-#else
-  const float GAP = MARK_GAP * 1.25;
-#endif
+  // Keep GAP equal to MARK_GAP (1.6 m) so T0/T1 sea marks align 1:1 with T2/T3.
+  const float GAP = MARK_GAP;
   vec2 c0 = floor(pXZ / GAP);
   for (int k = 0; k < 4; k++) {
     vec2 c = c0 + vec2(float(k & 1), float(k >> 1));

@@ -28,19 +28,11 @@ const BELLAMY_T0: &[u8] = include_bytes!("../assets/upscale_cnn/bellamy_t0.bin")
 const BELLAMY_T1: &[u8] = include_bytes!("../assets/upscale_cnn/bellamy_t1.bin");
 const BELLAMY_HIGH: &[u8] = include_bytes!("../assets/upscale_cnn/bellamy_high.bin");
 
-const CRT_WALL_T0: &[u8] = include_bytes!("../assets/upscale_cnn/crt-wall_t0.bin");
-const CRT_WALL_T1: &[u8] = include_bytes!("../assets/upscale_cnn/crt-wall_t1.bin");
-
 const EMOJI_TUNNEL_T0: &[u8] = include_bytes!("../assets/upscale_cnn/emoji-tunnel_t0.bin");
 const EMOJI_TUNNEL_T1: &[u8] = include_bytes!("../assets/upscale_cnn/emoji-tunnel_t1.bin");
 const EMOJI_TUNNEL_HIGH: &[u8] = include_bytes!("../assets/upscale_cnn/emoji-tunnel_high.bin");
 
-const GROWTH_T0: &[u8] = include_bytes!("../assets/upscale_cnn/growth_t0.bin");
-const GROWTH_T1: &[u8] = include_bytes!("../assets/upscale_cnn/growth_t1.bin");
 const GROWTH_HIGH: &[u8] = include_bytes!("../assets/upscale_cnn/growth_high.bin");
-
-const NEON_STREET_T0: &[u8] = include_bytes!("../assets/upscale_cnn/neon-street_t0.bin");
-const NEON_STREET_T1: &[u8] = include_bytes!("../assets/upscale_cnn/neon-street_t1.bin");
 
 const TORII_SEA_T0: &[u8] = include_bytes!("../assets/upscale_cnn/torii-sea_t0.bin");
 const TORII_SEA_T1: &[u8] = include_bytes!("../assets/upscale_cnn/torii-sea_t1.bin");
@@ -197,21 +189,11 @@ pub fn embedded_scene_cnn_bytes(scene_slug: &str, tier: DeviceTier) -> Option<&'
         ("bellamy", DeviceTier::T1) => Some(BELLAMY_T1),
         ("bellamy", DeviceTier::T2 | DeviceTier::T3) => Some(BELLAMY_HIGH),
 
-        ("crt-wall", DeviceTier::T0) => Some(CRT_WALL_T0),
-        ("crt-wall", DeviceTier::T1) => Some(CRT_WALL_T1),
-        ("crt-wall", DeviceTier::T2 | DeviceTier::T3) => None,
-
         ("emoji-tunnel", DeviceTier::T0) => Some(EMOJI_TUNNEL_T0),
         ("emoji-tunnel", DeviceTier::T1) => Some(EMOJI_TUNNEL_T1),
         ("emoji-tunnel", DeviceTier::T2 | DeviceTier::T3) => Some(EMOJI_TUNNEL_HIGH),
 
-        ("growth", DeviceTier::T0) => Some(GROWTH_T0),
-        ("growth", DeviceTier::T1) => Some(GROWTH_T1),
         ("growth", DeviceTier::T2 | DeviceTier::T3) => Some(GROWTH_HIGH),
-
-        ("neon-street", DeviceTier::T0) => Some(NEON_STREET_T0),
-        ("neon-street", DeviceTier::T1) => Some(NEON_STREET_T1),
-        ("neon-street", DeviceTier::T2 | DeviceTier::T3) => None,
 
         ("torii-sea", DeviceTier::T0) => Some(TORII_SEA_T0),
         ("torii-sea", DeviceTier::T1) => Some(TORII_SEA_T1),
@@ -224,7 +206,8 @@ pub fn embedded_scene_cnn_bytes(scene_slug: &str, tier: DeviceTier) -> Option<&'
 /// Load and decode the embedded `SceneCnn` weights for `(scene_slug, tier)`.
 ///
 /// Returns `None` for pixel-art scenes (`paperclip`, `meadow`), unknown scenes,
-/// and pruned non-winning `(crt-wall, T2/T3)` and `(neon-street, T2/T3)`.
+/// and pruned non-winning `(crt-wall, *)`, `(neon-street, *)`, and
+/// `(growth, T0/T1)`.
 pub fn load_scene_cnn_weights(scene_slug: &str, tier: DeviceTier) -> Option<SceneCnnWeights> {
     let bytes = embedded_scene_cnn_bytes(scene_slug, tier)?;
     decode_rcnn_weights(bytes).ok()
@@ -253,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn all_19_embedded_blobs_decode_cleanly_with_finite_weights() {
+    fn all_13_embedded_blobs_decode_cleanly_with_finite_weights() {
         let cases: &[(&str, DeviceTier, bool)] = &[
             ("armillary", DeviceTier::T0, true),
             ("armillary", DeviceTier::T1, true),
@@ -263,20 +246,20 @@ mod tests {
             ("bellamy", DeviceTier::T1, true),
             ("bellamy", DeviceTier::T2, true),
             ("bellamy", DeviceTier::T3, true),
-            ("crt-wall", DeviceTier::T0, true),
-            ("crt-wall", DeviceTier::T1, true),
+            ("crt-wall", DeviceTier::T0, false),
+            ("crt-wall", DeviceTier::T1, false),
             ("crt-wall", DeviceTier::T2, false),
             ("crt-wall", DeviceTier::T3, false),
             ("emoji-tunnel", DeviceTier::T0, true),
             ("emoji-tunnel", DeviceTier::T1, true),
             ("emoji-tunnel", DeviceTier::T2, true),
             ("emoji-tunnel", DeviceTier::T3, true),
-            ("growth", DeviceTier::T0, true),
-            ("growth", DeviceTier::T1, true),
+            ("growth", DeviceTier::T0, false),
+            ("growth", DeviceTier::T1, false),
             ("growth", DeviceTier::T2, true),
             ("growth", DeviceTier::T3, true),
-            ("neon-street", DeviceTier::T0, true),
-            ("neon-street", DeviceTier::T1, true),
+            ("neon-street", DeviceTier::T0, false),
+            ("neon-street", DeviceTier::T1, false),
             ("neon-street", DeviceTier::T2, false),
             ("neon-street", DeviceTier::T3, false),
             ("torii-sea", DeviceTier::T0, true),
@@ -325,7 +308,7 @@ mod tests {
                 assert!(load_scene_cnn_weights(scene, tier).is_none());
             }
         }
-        assert_eq!(unique_blobs, 19);
+        assert_eq!(unique_blobs, 13);
     }
 
     #[test]

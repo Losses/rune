@@ -185,9 +185,11 @@ pub fn fallback_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscaleP
 /// Resolve the spatial upscale policy when a scene renders at half-resolution
 /// (`0.5x`) and upscales 2x to the output target.
 ///
-/// - On `T0` / `T1`: all 7 continuous 3D scenes use `SceneCnn` with their
-///   tier-specific (`t0` / `t1`) FP16 weights; `paperclip` and `meadow` use
-///   `Bilinear` (`nearest_blit` preserved).
+/// - On `T0` / `T1`: the 4 winning continuous 3D scenes (`armillary`,
+///   `bellamy`, `emoji-tunnel`, `torii-sea`) use `SceneCnn` with their
+///   same-tier (`t0` / `t1`) FP16 weights; `growth` uses `Sgsr1` (`2.0`);
+///   `crt-wall` and `neon-street` use `Cas` (`0.35` on `T0`, `0.25` on `T1`);
+///   `paperclip` and `meadow` use `Bilinear` (`nearest_blit` preserved).
 /// - On `T2` / `T3` half-res: the 5 winning continuous scenes (`armillary`,
 ///   `bellamy`, `emoji-tunnel`, `growth`, `torii-sea`) use `SceneCnn` (`high`
 ///   weights); `crt-wall` and `neon-street` use `Cas` (`0.25`).
@@ -198,11 +200,11 @@ pub fn halfres_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePo
                 algorithm: UpscaleAlgorithm::Bilinear,
                 sharpness: 0.0,
             },
-            "armillary" | "bellamy" | "crt-wall" | "emoji-tunnel" | "growth" | "neon-street"
-            | "torii-sea" => UpscalePolicy {
+            "armillary" | "bellamy" | "emoji-tunnel" | "torii-sea" => UpscalePolicy {
                 algorithm: UpscaleAlgorithm::SceneCnn,
                 sharpness: 0.0,
             },
+            "growth" | "crt-wall" | "neon-street" => fallback_policy_for_scene(scene_name, tier),
             _ => UpscalePolicy {
                 algorithm: UpscaleAlgorithm::Bilinear,
                 sharpness: 0.0,
@@ -232,9 +234,9 @@ pub fn halfres_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePo
 /// - On T0 / T1:
 ///   - `"paperclip"` and `"meadow"` return `Bilinear` so `nearest_blit`
 ///     preserves their pixel-art grid undistorted.
-///   - All 7 continuous 3D scenes (`"armillary"`, `"bellamy"`, `"crt-wall"`,
-///     `"emoji-tunnel"`, `"growth"`, `"neon-street"`, `"torii-sea"`) use
-///     `SceneCnn` with their dedicated per-scene, per-tier FP16 weights.
+///   - Winning same-tier scenes (`"armillary"`, `"bellamy"`, `"emoji-tunnel"`,
+///     `"torii-sea"`) use `SceneCnn`; `"growth"` uses `Sgsr1`; `"crt-wall"` and
+///     `"neon-street"` use `Cas`.
 pub fn default_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePolicy {
     match tier {
         DeviceTier::T2 | DeviceTier::T3 => UpscalePolicy {
@@ -1479,7 +1481,8 @@ mod tests {
             }
         }
 
-        for scene in continuous {
+        let cnn_t0_t1_winners = ["armillary", "bellamy", "emoji-tunnel", "torii-sea"];
+        for scene in cnn_t0_t1_winners {
             for tier in [DeviceTier::T0, DeviceTier::T1] {
                 let p = default_policy_for_scene(scene, tier);
                 assert_eq!(
@@ -1488,6 +1491,21 @@ mod tests {
                     "{scene} on {tier:?} should use SceneCnn"
                 );
             }
+        }
+
+        for tier in [DeviceTier::T0, DeviceTier::T1] {
+            let p = default_policy_for_scene("growth", tier);
+            assert_eq!(p.algorithm, UpscaleAlgorithm::Sgsr1);
+            assert!((p.sharpness - 2.0).abs() < 1e-6);
+        }
+
+        for scene in ["crt-wall", "neon-street"] {
+            let p0 = default_policy_for_scene(scene, DeviceTier::T0);
+            assert_eq!(p0.algorithm, UpscaleAlgorithm::Cas);
+            assert!((p0.sharpness - 0.35).abs() < 1e-6);
+            let p1 = default_policy_for_scene(scene, DeviceTier::T1);
+            assert_eq!(p1.algorithm, UpscaleAlgorithm::Cas);
+            assert!((p1.sharpness - 0.25).abs() < 1e-6);
         }
 
         for scene in cnn_high_winners {

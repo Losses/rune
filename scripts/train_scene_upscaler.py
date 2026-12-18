@@ -139,13 +139,22 @@ def pair_l1_temporal_loss(
     pred_pairs: torch.Tensor,
     gt_pairs: torch.Tensor,
     temporal_weight: float = 0.1,
+    grad_weight: float = 0.15,
 ) -> torch.Tensor:
-    """L1 + temporal_weight * temporal-diff L1 on [B, 2, 3, H, W] pairs."""
+    """L1 + temporal-diff L1 + edge-preserving spatial gradient L1 on [B, 2, 3, H, W] pairs."""
     spatial_l1 = F.l1_loss(pred_pairs, gt_pairs)
     pred_diff = pred_pairs[:, 1] - pred_pairs[:, 0]
     gt_diff = gt_pairs[:, 1] - gt_pairs[:, 0]
     temporal_l1 = F.l1_loss(pred_diff, gt_diff)
-    return spatial_l1 + temporal_weight * temporal_l1
+    loss = spatial_l1 + temporal_weight * temporal_l1
+    if grad_weight > 0.0:
+        pred_dx = pred_pairs[..., :, 1:] - pred_pairs[..., :, :-1]
+        gt_dx = gt_pairs[..., :, 1:] - gt_pairs[..., :, :-1]
+        pred_dy = pred_pairs[..., 1:, :] - pred_pairs[..., :-1, :]
+        gt_dy = gt_pairs[..., 1:, :] - gt_pairs[..., :-1, :]
+        grad_l1 = F.l1_loss(pred_dx, gt_dx) + F.l1_loss(pred_dy, gt_dy)
+        loss = loss + grad_weight * grad_l1
+    return loss
 
 
 class SrLutNet(nn.Module):
@@ -657,12 +666,13 @@ def run_batch_training(args: argparse.Namespace) -> None:
         for tier_name in tier_names:
             job_idx += 1
             lr_tier = TIER_SPEC_MAP[tier_name]
+            hr_tier = lr_tier if args.hr_tier is None else args.hr_tier
             tmp_dir = Path(f"/tmp/upscale_capture_{scene}_{tier_name}")
             out_bin = weights_dir / f"{scene}_{tier_name}.bin"
 
             print(
                 f"\n[{job_idx}/{total_jobs}] scene={scene} tier={tier_name} "
-                f"(T{lr_tier} {args.lr_size} -> T{args.hr_tier} {args.hr_size}, pairs={args.pairs})",
+                f"(T{lr_tier} {args.lr_size} -> T{hr_tier} {args.hr_size}, pairs={args.pairs})",
                 flush=True,
             )
 
@@ -687,7 +697,7 @@ def run_batch_training(args: argparse.Namespace) -> None:
                     "--lr-tier",
                     str(lr_tier),
                     "--hr-tier",
-                    str(args.hr_tier),
+                    str(hr_tier),
                     "--seed",
                     str(args.seed),
                 ]
@@ -737,7 +747,7 @@ def run_batch_training(args: argparse.Namespace) -> None:
                     "scene": scene,
                     "tier": tier_name,
                     "lr_tier": lr_tier,
-                    "hr_tier": args.hr_tier,
+                    "hr_tier": hr_tier,
                     "lr_size": manifest["lr_size"],
                     "hr_size": manifest["hr_size"],
                     "train_pairs": int(train_lr.shape[0]),
@@ -861,7 +871,12 @@ def main() -> None:
     parser.add_argument("--pairs", type=int, default=200)
     parser.add_argument("--lr-size", type=str, default="512x384")
     parser.add_argument("--hr-size", type=str, default="1024x768")
-    parser.add_argument("--hr-tier", type=int, default=3)
+    parser.add_argument(
+        "--hr-tier",
+        type=int,
+        default=None,
+        help="Optional override for HR target tier (defaults to same-tier spatial SR matching lr-tier).",
+    )
     parser.add_argument(
         "--scenes",
         type=str,

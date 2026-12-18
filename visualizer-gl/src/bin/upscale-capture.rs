@@ -999,6 +999,7 @@ struct CompareEntry {
     scene: &'static str,
     display_name: &'static str,
     tier_label: &'static str,
+    target_label: &'static str,
     pixel_art: bool,
     policy_label: &'static str,
     lr_size: [u32; 2],
@@ -1135,31 +1136,12 @@ fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
         let scene_dir = raw_root.join(slug);
         fs::create_dir_all(&scene_dir)?;
 
-        // Target: T3 1.0x at hr_size (1024x768).
-        renderer.set_internal_halfres_enabled(false);
-        unsafe {
-            renderer.render_snapshot_to_fbo(
-                &gl,
-                Arc::clone(&snap_arc),
-                DeviceTier::T3,
-                hr_target.fbo.0.get(),
-                cfg.hr_size.0,
-                cfg.hr_size.1,
-                false,
-            )?;
-            gl.finish();
-            readback_rgb8(
-                &gl,
-                hr_target.fbo,
-                cfg.hr_size,
-                &mut rgba_scratch,
-                &mut rgb_scratch,
-            );
-        }
-        let target_rel = format!("raw/{slug}/target.rgb");
-        fs::write(cfg.out_dir.join(&target_rel), &rgb_scratch)?;
-
         for &(tier_label, tier) in tiers {
+            let (target_tier, target_label) = match tier {
+                DeviceTier::T0 => (DeviceTier::T0, "T0 1.0x"),
+                DeviceTier::T1 => (DeviceTier::T1, "T1 1.0x"),
+                DeviceTier::T2 | DeviceTier::T3 => (DeviceTier::T3, "T3 1.0x"),
+            };
             let policy = halfres_policy_for_scene(slug, tier);
             let policy_label: &'static str = if pixel_art {
                 "nearest_blit"
@@ -1169,6 +1151,30 @@ fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
 
             let tier_dir = scene_dir.join(tier_label);
             fs::create_dir_all(&tier_dir)?;
+
+            // Target: same-tier 1.0x at hr_size (1024x768) for T0/T1, T3 1.0x for T2-halfres.
+            renderer.set_internal_halfres_enabled(false);
+            unsafe {
+                renderer.render_snapshot_to_fbo(
+                    &gl,
+                    Arc::clone(&snap_arc),
+                    target_tier,
+                    hr_target.fbo.0.get(),
+                    cfg.hr_size.0,
+                    cfg.hr_size.1,
+                    false,
+                )?;
+                gl.finish();
+                readback_rgb8(
+                    &gl,
+                    hr_target.fbo,
+                    cfg.hr_size,
+                    &mut rgba_scratch,
+                    &mut rgb_scratch,
+                );
+            }
+            let target_rel = format!("raw/{slug}/{tier_label}/target.rgb");
+            fs::write(cfg.out_dir.join(&target_rel), &rgb_scratch)?;
 
             // Render 512x384 LR at this tier (direct, no double halfres).
             renderer.set_internal_halfres_enabled(false);
@@ -1278,6 +1284,7 @@ fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
                 scene: slug,
                 display_name: scene.display_name(),
                 tier_label,
+                target_label,
                 pixel_art,
                 policy_label,
                 lr_size: [cfg.lr_size.0, cfg.lr_size.1],
@@ -1285,7 +1292,7 @@ fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
                 lr_path: lr_rel,
                 before_path: before_rel,
                 after_path: after_rel,
-                target_path: target_rel.clone(),
+                target_path: target_rel,
             });
         }
         println!("Rendered compare frames for {slug}");
