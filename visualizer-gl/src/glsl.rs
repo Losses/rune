@@ -370,6 +370,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "growth/plate_lite.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/growth/plate_lite.frag"
         )),
+        "growth/plate_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/plate_t0.frag"
+        )),
         "growth/rod.vert" => Some(include_str!("../../lib/shaders/visualizer/growth/rod.vert")),
         "growth/rod_frag_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/growth/rod_frag_body.glsl"
@@ -378,6 +381,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "growth/rod_lite.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/growth/rod_lite.frag"
         )),
+        "growth/rod_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/rod_t0.frag"
+        )),
         "growth/sky.vert" => Some(include_str!("../../lib/shaders/visualizer/growth/sky.vert")),
         "growth/sky_frag_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/growth/sky_frag_body.glsl"
@@ -385,6 +391,9 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "growth/sky.frag" => Some(include_str!("../../lib/shaders/visualizer/growth/sky.frag")),
         "growth/sky_lite.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/growth/sky_lite.frag"
+        )),
+        "growth/sky_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/growth/sky_t0.frag"
         )),
         "neon_street_ground.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/neon_street_ground.frag"

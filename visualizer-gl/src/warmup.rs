@@ -100,10 +100,13 @@ const MESA_GLES_WEIGHTS: &[(&str, f64)] = &[
     ("growth/shadow.frag", 1.5),
     ("growth/plate.frag", 5.0),
     ("growth/plate_lite.frag", 3.5),
+    ("growth/plate_t0.frag", 3.0),
     ("growth/rod.frag", 2.0),
     ("growth/rod_lite.frag", 1.5),
+    ("growth/rod_t0.frag", 1.2),
     ("growth/sky.frag", 3.0),
     ("growth/sky_lite.frag", 2.2),
+    ("growth/sky_t0.frag", 1.8),
     ("growth_dof.frag", 3.5),
     ("torii_sea/torii.frag", 5.5),
     ("torii_sea/torii_lite.frag", 3.8),
@@ -172,10 +175,13 @@ const ANGLE_D3D11_WEIGHTS: &[(&str, f64)] = &[
     ("growth/shadow.frag", 1.8),
     ("growth/plate.frag", 8.0),
     ("growth/plate_lite.frag", 5.0),
+    ("growth/plate_t0.frag", 4.2),
     ("growth/rod.frag", 2.5),
     ("growth/rod_lite.frag", 1.8),
+    ("growth/rod_t0.frag", 1.5),
     ("growth/sky.frag", 4.5),
     ("growth/sky_lite.frag", 3.0),
+    ("growth/sky_t0.frag", 2.5),
     ("growth_dof.frag", 5.0),
     ("torii_sea/torii.frag", 8.5),
     ("torii_sea/torii_lite.frag", 5.5),
@@ -430,7 +436,14 @@ pub fn build_warmup_plan(tier: DeviceTier) -> Vec<WarmupStep> {
     // 6. Growth (params[21] > 0.0 for shadow, params[27] > 0.01 for rod)
     {
         let snap = build_growth_snapshot(tier);
-        let mut shaders = if lite {
+        let shaders = if is_t0 {
+            vec![
+                "growth/shadow.frag",
+                "growth/plate_t0.frag",
+                "growth/rod_t0.frag",
+                "growth/sky_t0.frag",
+            ]
+        } else if lite {
             vec![
                 "growth/shadow.frag",
                 "growth/plate_lite.frag",
@@ -446,9 +459,6 @@ pub fn build_warmup_plan(tier: DeviceTier) -> Vec<WarmupStep> {
                 "growth_dof.frag",
             ]
         };
-        if is_t0 {
-            shaders.retain(|s| *s != "growth_dof.frag");
-        }
         steps.push(WarmupStep {
             id: "growth".to_string(),
             scene: ActiveScene::Growth,

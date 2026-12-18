@@ -268,7 +268,7 @@ mod tests {
 
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T0),
-            "growth/plate_lite.frag"
+            "growth/plate_t0.frag"
         );
         assert_eq!(
             growth::view_shader_for_tier(DeviceTier::T1),

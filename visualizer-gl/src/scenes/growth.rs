@@ -42,21 +42,24 @@ const GR_Z_FAR: f32 = 512.0;
 
 pub(crate) fn view_shader_for_tier(tier: DeviceTier) -> &'static str {
     match tier {
-        DeviceTier::T0 | DeviceTier::T1 => "growth/plate_lite.frag",
+        DeviceTier::T0 => "growth/plate_t0.frag",
+        DeviceTier::T1 => "growth/plate_lite.frag",
         DeviceTier::T2 | DeviceTier::T3 => "growth/plate.frag",
     }
 }
 
 pub(crate) fn rod_shader_for_tier(tier: DeviceTier) -> &'static str {
     match tier {
-        DeviceTier::T0 | DeviceTier::T1 => "growth/rod_lite.frag",
+        DeviceTier::T0 => "growth/rod_t0.frag",
+        DeviceTier::T1 => "growth/rod_lite.frag",
         DeviceTier::T2 | DeviceTier::T3 => "growth/rod.frag",
     }
 }
 
 pub(crate) fn sky_shader_for_tier(tier: DeviceTier) -> &'static str {
     match tier {
-        DeviceTier::T0 | DeviceTier::T1 => "growth/sky_lite.frag",
+        DeviceTier::T0 => "growth/sky_t0.frag",
+        DeviceTier::T1 => "growth/sky_lite.frag",
         DeviceTier::T2 | DeviceTier::T3 => "growth/sky.frag",
     }
 }
@@ -1605,16 +1608,17 @@ mod tests {
 
     #[test]
     fn growth_all_tiers_use_native_scale() {
-        assert_eq!(
-            view_shader_for_tier(DeviceTier::T0),
-            "growth/plate_lite.frag"
-        );
+        assert_eq!(view_shader_for_tier(DeviceTier::T0), "growth/plate_t0.frag");
         assert_eq!(
             view_shader_for_tier(DeviceTier::T1),
             "growth/plate_lite.frag"
         );
         assert_eq!(view_shader_for_tier(DeviceTier::T2), "growth/plate.frag");
         assert_eq!(view_shader_for_tier(DeviceTier::T3), "growth/plate.frag");
+        assert_eq!(rod_shader_for_tier(DeviceTier::T0), "growth/rod_t0.frag");
+        assert_eq!(rod_shader_for_tier(DeviceTier::T1), "growth/rod_lite.frag");
+        assert_eq!(sky_shader_for_tier(DeviceTier::T0), "growth/sky_t0.frag");
+        assert_eq!(sky_shader_for_tier(DeviceTier::T1), "growth/sky_lite.frag");
 
         assert_eq!(view_scale_for_tier(DeviceTier::T0), 1.0);
         assert_eq!(view_scale_for_tier(DeviceTier::T1), 1.0);

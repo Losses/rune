@@ -3342,10 +3342,13 @@ mod tests {
                 ("armillary/shape.vert", "armillary/shape.frag"),
                 ("armillary/ascii_planet.vert", "armillary/ascii_planet.frag"),
                 ("growth/shadow.vert", "growth/shadow.frag"),
+                ("growth/plate.vert", "growth/plate_t0.frag"),
                 ("growth/plate.vert", "growth/plate_lite.frag"),
                 ("growth/plate.vert", "growth/plate.frag"),
+                ("growth/rod.vert", "growth/rod_t0.frag"),
                 ("growth/rod.vert", "growth/rod_lite.frag"),
                 ("growth/rod.vert", "growth/rod.frag"),
+                ("growth/sky.vert", "growth/sky_t0.frag"),
                 ("growth/sky.vert", "growth/sky_lite.frag"),
                 ("growth/sky.vert", "growth/sky.frag"),
             ];

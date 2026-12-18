@@ -66,36 +66,56 @@ vec3 grHaze(vec3 d, vec3 hazeUp, vec3 hazeDown, vec3 glowCol, vec3 sun) {
   return base + glowCol * (t4 * 0.7 + t40 * 0.9);
 }
 
+#ifdef RV_T0
+#define GR_DUST_STEPS 3
+#define GR_DUST_PROB 0.24
+#elif defined(RV_T1)
+#define GR_DUST_STEPS 4
+#define GR_DUST_PROB 0.18
+#else
+#define GR_DUST_STEPS 6
+#define GR_DUST_PROB 0.12
+#endif
+
 vec3 grApplyRodGlowAndDust(vec3 col, vec3 o, vec3 d, float depth) {
-  vec3 rodCol = grThemeV3(10);
   float rodGlow = rvReadParam(28.0);
-  float rodVal = grRod();
-  float a = dot(d.xz, d.xz);
-  float b = dot(o.xz, d.xz);
-  if (a > 1e-6) {
-    float tc = max(-b / a, 0.0);
-    float gap = length(o.xz + d.xz * tc);
-    float seen = (tc < depth) ? 1.0 : 0.0;
-    col += rodCol * 0.8 * rodGlow * (0.03 + 0.15 * rodVal) * exp(-gap * 2.5) * seen;
+  if (rodGlow > 0.0) {
+    float a = dot(d.xz, d.xz);
+    if (a > 1e-6) {
+      float b = dot(o.xz, d.xz);
+      float tc = max(-b / a, 0.0);
+      if (tc < depth) {
+        vec2 closest = o.xz + d.xz * tc;
+        float gap2 = dot(closest, closest);
+        if (gap2 < 16.0) {
+          vec3 rodCol = grThemeV3(10);
+          float rodVal = grRod();
+          col += rodCol * 0.8 * rodGlow * (0.03 + 0.15 * rodVal) * exp(-sqrt(gap2) * 2.5);
+        }
+      }
+    }
   }
 
-  vec3 dustCol = grThemeV3(11);
   float pDust = rvReadParam(29.0);
-  for (int ki = 1; ki <= 6; ki++) {
-    float k = float(ki);
-    float t = k * k * 0.9 + 1.5;
-    if (t > depth) break;
-    vec3 q = o + d * t;
-    vec3 cell = floor(q / 1.6);
-    if (grHash3(cell + 4.3) >= 0.12 * pDust) {
-      continue;
-    }
-    vec3 at = (cell + vec3(grHash3(cell + 0.3), grHash3(cell + 1.3), grHash3(cell + 2.3))) * 1.6;
-    vec3 cr = cross(at - o, d);
-    float sz = 0.012 + 0.02 * grHash3(cell + 3.3);
-    if (dot(cr, cr) < sz * sz) {
-      col = mix(col, dustCol, 0.75);
-      depth = t;
+  if (pDust > 0.0 && depth >= 2.4) {
+    vec3 dustCol = grThemeV3(11);
+    float dustThresh = GR_DUST_PROB * pDust;
+    for (int ki = 1; ki <= GR_DUST_STEPS; ki++) {
+      float k = float(ki);
+      float t = k * k * 0.9 + 1.5;
+      if (t > depth) break;
+      vec3 q = o + d * t;
+      vec3 cell = floor(q * 0.625);
+      if (grHash3(cell + 4.3) >= dustThresh) {
+        continue;
+      }
+      vec3 at = (cell + vec3(grHash3(cell + 0.3), grHash3(cell + 1.3), grHash3(cell + 2.3))) * 1.6;
+      vec3 cr = cross(at - o, d);
+      float sz = 0.012 + 0.02 * grHash3(cell + 3.3);
+      if (dot(cr, cr) < sz * sz) {
+        col = mix(col, dustCol, 0.75);
+        depth = t;
+      }
     }
   }
   return col;
