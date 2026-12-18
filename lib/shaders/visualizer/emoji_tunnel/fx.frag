@@ -15,6 +15,7 @@ uniform vec4 uAccent;
 
 in vec2 vQ;
 flat in float vIsLight;
+flat in vec4 vStyle;
 flat in vec3 vTintScale;
 
 void main() {
@@ -30,10 +31,13 @@ void main() {
     float glow = exp(-r2 * 9.0);
     col = vTintScale * (core * LIGHT_CORE + glow * LIGHT_GLOW);
   } else {
-    float rays = exp(-abs(vQ.y) * 30.0) * max(1.0 - abs(vQ.x), 0.0)
-               + exp(-abs(vQ.x) * 30.0) * max(1.0 - abs(vQ.y), 0.0);
-    float core = exp(-r2 * 40.0);
-    col = vTintScale * (rays * 1.2 + core * 3.0);
+    // A crisp concave four-point star (sqrt|x| + sqrt|y| < r) with a faint halo, tilted per spark.
+    vec2 p = vQ * (1.0 / 0.72);
+    vec2 sq = vec2(vStyle.z * p.x - vStyle.w * p.y, vStyle.w * p.x + vStyle.z * p.y);
+    float ds = sqrt(abs(sq.x)) + sqrt(abs(sq.y));
+    float star = 1.0 - smoothstep(0.52, 0.72, ds);
+    float halo = exp(-dot(sq, sq) * 8.0) * 0.28;
+    col = mix(vTintScale * 0.9, vec3(vStyle.y), star) * (star * 1.6 + halo);
   }
   fragColor = vec4(col, 1.0);
 }

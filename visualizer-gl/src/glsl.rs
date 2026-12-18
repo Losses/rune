@@ -1983,4 +1983,196 @@ void main() {
             }
         }
     }
+
+    /// The words of `src` that are exactly `word` (so `uint` does not match `uintBitsToFloat`).
+    fn count_word(src: &str, word: &str) -> usize {
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        src.match_indices(word)
+            .filter(|(at, _)| {
+                let before = src[..*at].chars().next_back();
+                let after = src[at + word.len()..].chars().next();
+                !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+            })
+            .count()
+    }
+
+    /// Counts calls of `name`: the whole identifier, then optional ASCII whitespace, then `(`.
+    fn count_call(src: &str, name: &str) -> usize {
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        src.match_indices(name)
+            .filter(|(at, _)| {
+                !src[..*at].ends_with(is_ident)
+                    && src[at + name.len()..]
+                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                        .starts_with('(')
+            })
+            .count()
+    }
+
+    #[test]
+    fn count_call_sees_calls_with_a_space_before_the_bracket() {
+        assert_eq!(count_call("texture (uEmoji, uv)", "texture"), 1);
+        assert_eq!(count_call("textureLod (uEmoji, uv, 0.0)", "texture"), 0);
+        assert_eq!(count_call("round (x)", "round"), 1);
+        assert_eq!(count_call("x.round(y)", "round"), 1);
+        assert_eq!(count_call("myround(x)", "round"), 0);
+    }
+
+    fn et_shader(rel: &str) -> String {
+        fs::read_to_string(workspace_shader_dir().join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"))
+    }
+
+    /// `src` as a compiler with `defines` set would see it: comments dropped, inactive
+    /// `#ifdef` / `#ifndef` blocks removed. Only `#ifdef`, `#ifndef`, `#else`, `#endif` and
+    /// `#define` are understood; `#if` and `#elif` panic, which keeps the shaders testable.
+    fn active_lines(src: &str, defines: &[&str]) -> String {
+        let mut set: Vec<String> = defines.iter().map(|d| d.to_string()).collect();
+        // (this block is active, its parent is active, a branch was already taken)
+        let mut stack: Vec<(bool, bool)> = Vec::new();
+        let mut out = String::new();
+        for raw in src.lines() {
+            let line = raw.split("//").next().unwrap_or("");
+            let t = line.trim();
+            let active = stack.iter().all(|(on, _)| *on);
+            if let Some(name) = t.strip_prefix("#ifdef ") {
+                stack.push((set.iter().any(|d| d == name.trim()), active));
+            } else if let Some(name) = t.strip_prefix("#ifndef ") {
+                stack.push((!set.iter().any(|d| d == name.trim()), active));
+            } else if t == "#else" {
+                let top = stack.last_mut().expect("#else without #ifdef");
+                top.0 = !top.0;
+            } else if t == "#endif" {
+                stack.pop().expect("#endif without #ifdef");
+            } else if t.starts_with("#if ") || t.starts_with("#elif") {
+                panic!("`{t}`: only #ifdef / #ifndef / #else / #endif are allowed");
+            } else if active {
+                if let Some(name) = t
+                    .strip_prefix("#define ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                {
+                    set.push(name.to_string());
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        assert!(stack.is_empty(), "unbalanced #ifdef");
+        out
+    }
+
+    #[test]
+    fn active_lines_follows_ifdef_and_define() {
+        let src = "#ifdef A\none\n#else\ntwo\n#endif\n#ifndef A\nthree\n#endif\n#define B 1\n#ifdef B\nfour\n#endif\n";
+        assert_eq!(active_lines(src, &["A"]), "one\n#define B 1\nfour\n");
+        assert_eq!(active_lines(src, &[]), "two\nthree\n#define B 1\nfour\n");
+    }
+
+    #[test]
+    fn emoji_t0_samples_the_atlas_once() {
+        let src = active_lines(&et_shader("emoji_tunnel/emoji_body.glsl"), &["RV_T0"]);
+        assert_eq!(count_call(&src, "textureLod"), 1);
+        for banned in ["uEmojiSdf", "etEmojiDof", "x16"] {
+            assert_eq!(count_word(&src, banned), 0, "{banned} in the T0 shader");
+        }
+        assert_eq!(count_call(&src, "rv_srgb_to_linear"), 0);
+    }
+
+    #[test]
+    fn emoji_t1_samples_atlas_and_sdf_once_each() {
+        let src = active_lines(&et_shader("emoji_tunnel/emoji_body.glsl"), &["RV_T1"]);
+        assert_eq!(count_call(&src, "textureLod"), 2);
+        assert!(src.contains("uniform sampler2D uEmojiSdf;"));
+        for banned in ["etEmojiDof", "x16"] {
+            assert_eq!(count_word(&src, banned), 0, "{banned} in the T1 shader");
+        }
+        assert_eq!(count_call(&src, "rv_srgb_to_linear"), 0);
+    }
+
+    #[test]
+    fn emoji_full_keeps_focus_at_two_taps_and_guards_the_blur() {
+        let src = active_lines(&et_shader("emoji_tunnel/emoji_body.glsl"), &[]);
+        assert_eq!(count_call(&src, "textureLod"), 2);
+        assert_eq!(src.matches("textureLod(uEmoji,").count(), 1);
+        assert_eq!(src.matches("textureLod(uEmojiSdf,").count(), 1);
+        assert!(src.contains("if (vTexB.z > 0.0) {"));
+        assert!(src.contains("n < 8"));
+        assert!(src.contains("outer = !outer;"));
+    }
+
+    #[test]
+    fn emoji_tunnel_hw_shaders_keep_the_gl_dialect() {
+        for rel in [
+            "emoji_tunnel/emoji.vert",
+            "emoji_tunnel/emoji_body.glsl",
+            "emoji_tunnel/backdrop_body.glsl",
+            "emoji_tunnel/fx.vert",
+            "emoji_tunnel/fx.frag",
+            "emoji_tunnel/rast_common.glsl",
+        ] {
+            let src = active_lines(&et_shader(rel), &[]);
+            let no_logic = src.replace("&&", "").replace("||", "");
+            assert!(!no_logic.contains('&'), "{rel}: single &");
+            assert!(!no_logic.contains('|'), "{rel}: single |");
+            assert_eq!(count_word(&src, "uint"), 0, "{rel}: uint");
+            assert_eq!(count_call(&src, "round"), 0, "{rel}: round()");
+            assert_eq!(count_call(&src, "texture"), 0, "{rel}: texture()");
+            assert_eq!(count_word(&src, "192"), 0, "{rel}: hero index literal");
+            for line in src.lines().filter(|l| l.contains("sampler2D")) {
+                assert!(line.trim_start().starts_with("uniform "), "{rel}: {line}");
+            }
+        }
+        let vert = et_shader("emoji_tunnel/emoji.vert");
+        assert!(vert.contains("aInstRy.w >= 1.5"));
+        assert!(vert.contains("const float ET_HERO_FLAG = 2.0;"));
+        assert!(vert.contains("const float ET_MAX_LOD = 3.0;"));
+        let common = et_shader("emoji_tunnel/rast_common.glsl");
+        for slot in [
+            "#define ET_RING_Z uHead[1].w",
+            "#define ET_FOCUS_ZC uHead[2].w",
+            "#define ET_RING_S uHead[3].w",
+        ] {
+            assert!(common.contains(slot), "missing {slot}");
+        }
+    }
+
+    #[test]
+    fn emoji_atlas_constants_match_the_shader() {
+        let vert = et_shader("emoji_tunnel/emoji.vert");
+        use crate::scenes::emoji_tunnel::EMOJI_ATLAS_MAX_LOD;
+        assert!(vert.contains(&format!(
+            "const float ET_MAX_LOD = {EMOJI_ATLAS_MAX_LOD}.0;"
+        )));
+    }
+
+    #[test]
+    fn backdrop_wall_pulse_is_uniform_gated_and_tiered() {
+        let src = et_shader("emoji_tunnel/backdrop_body.glsl");
+        assert!(src.contains("if (ringE > 0.004) {"));
+        let t0 = active_lines(&src, &["RV_LITE", "RV_T0"]);
+        assert!(t0.contains("0.5 * rvLiteNoise(wispP)"));
+        assert!(!t0.contains("rvLiteFbm(wispP"));
+        for defines in [&["RV_LITE"][..], &[][..]] {
+            assert!(active_lines(&src, defines).contains("rvLiteFbm(wispP, 2)"));
+        }
+        let live = active_lines(&src, &[]);
+        for line in live
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("uniform "))
+        {
+            assert!(
+                !line.contains("uBeat"),
+                "the wall pulse reads no beat: {line}"
+            );
+        }
+        assert!(!live.contains("rvReadInput(0"));
+        assert!(!live.contains("rvReadInput(2"));
+    }
+
+    #[test]
+    fn fx_light_branch_is_unchanged() {
+        let src = et_shader("emoji_tunnel/fx.frag");
+        let light = "float d = sqrt(r2);\n    float core = 1.0 - smoothstep(0.14, 0.22, d);\n    float glow = exp(-r2 * 9.0);\n    col = vTintScale * (core * LIGHT_CORE + glow * LIGHT_GLOW);";
+        assert!(src.contains(light));
+    }
 }

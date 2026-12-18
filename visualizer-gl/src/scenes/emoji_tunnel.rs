@@ -11,15 +11,17 @@
 //!   `DepthWrite::Disabled` so Early-Z skips all pixels covered by Pass 1a.
 //! - Pass 1c: Far-fogged `BADGE` and `FLAKE` solids (`55.0 < dist < 95.0`), sorted
 //!   back-to-front, `BlendMode::Alpha`, zero `discard`.
-//! - Pass 1d: 3D extruded `EMOJI` oriented bounding boxes, sorted back-to-front,
-//!   `BlendMode::Alpha` across both MRT attachments (`outRest = (0,0,0,k)`,
-//!   `outEmoji = (e.rgb, k)`).
+//! - Pass 1d: Flat `EMOJI` cards (one 2-triangle quad per instance, the burst close-up
+//!   included), one draw sorted far to near, `DepthTest::Less`, `DepthWrite::Enabled`,
+//!   `CullFace::Disabled`, `BlendMode::Alpha` across both MRT attachments
+//!   (`outRest = (0,0,0,k)`, `outEmoji = (lit, k)`). Texels with `k < 0.004` are
+//!   discarded, so transparent card area writes neither colour nor depth.
 //! - Pass 1e: Additive `SPARK` and `LIGHT` screen-aligned billboards with
 //!   `DepthTest::Less`, `DepthWrite::Disabled`, `BlendMode::Additive`, zero `discard`.
 //! - Pass 2: Fullscreen `resolve` / `resolve_lite` grading `rest` via `grade()`
 //!   and adding ungraded `emoji` before `rvFinishScene` + tier-aware bloom/post.
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{PI, SQRT_2, TAU};
 
 use anyhow::Result;
 use visualizer::DeviceTier;
@@ -43,14 +45,25 @@ const SCR_OFFSET: usize = 3220;
 
 const BADGE_THICK: f32 = 0.12;
 const FLAKE_THICK: f32 = 0.08;
-const EMOJI_THICK: f32 = 0.07;
 
 /// Maximum local-space radius of a unit hex prism (`circumradius = 2/sqrt(3)`, `z = 0.12`).
 const BADGE_BOUND_R: f32 = 1.161;
 /// Maximum local-space radius of a unit flake box (`[-1, 1]^2 x [-0.08, 0.08]`).
 const FLAKE_BOUND_R: f32 = 1.417;
-/// Maximum local-space radius of a unit emoji OBB (`[-1, 1]^2 x [-0.07, 0.07]`).
-const EMOJI_BOUND_R: f32 = 1.416;
+/// Max local radius of the unit card quad `[-1, 1]^2`.
+const EMOJI_BOUND_R: f32 = SQRT_2;
+
+/// Index of the burst close-up in the state arrays (`visualizer` builtin_states `HERO`).
+const HERO: usize = 192;
+const _: () = assert!(HERO + 1 == ITEMS);
+/// `aInstRy.w = pop + HERO_FLAG * is_hero`; `emoji.vert` decodes `>= 1.5` as the hero.
+const HERO_FLAG: f32 = 2.0;
+/// A non-hero emoji at or inside this camera depth is fully faded out (CPU `EMOJI_NEAR_FADE`).
+const EMOJI_NEAR_FADE: f32 = 1.2;
+/// Mip chain cap of the 2048^2 atlas with 256 px cells (GLSL `ET_MAX_LOD`).
+pub(crate) const EMOJI_ATLAS_MAX_LOD: i32 = 3;
+/// Brightness gain of the four-point sparkle stars.
+const SPARK_GAIN: f32 = 1.0;
 
 const FAR_FOG_START: f32 = 55.0;
 const FAR_FOG_END: f32 = 95.0;
@@ -69,13 +82,6 @@ const VERTEX_POS_NORM: &[VertexAttrib] = &[
         offset_bytes: 12,
     },
 ];
-
-const VERTEX_3F_STRIDE: i32 = 12;
-const VERTEX_3F: &[VertexAttrib] = &[VertexAttrib {
-    location: 0,
-    components: 3,
-    offset_bytes: 0,
-}];
 
 const VERTEX_2F_STRIDE: i32 = 8;
 const VERTEX_2F: &[VertexAttrib] = &[VertexAttrib {
@@ -152,6 +158,8 @@ pub(crate) struct EmojiTunnelShaders {
     pub fx: (&'static str, &'static str),
     pub resolve: &'static str,
     pub scale: f32,
+    /// Whether the emoji fragment shader reads the distance-field atlas (`uEmojiSdf`).
+    pub uses_sdf: bool,
 }
 
 pub(crate) fn shaders_for_tier(tier: DeviceTier) -> EmojiTunnelShaders {
@@ -167,6 +175,7 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> EmojiTunnelShaders {
             fx: ("emoji_tunnel/fx.vert", "emoji_tunnel/fx.frag"),
             resolve: "emoji_tunnel/resolve_lite.frag",
             scale: 1.0,
+            uses_sdf: false,
         },
         DeviceTier::T1 => EmojiTunnelShaders {
             badge: ("emoji_tunnel/badge.vert", "emoji_tunnel/badge.frag"),
@@ -179,6 +188,7 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> EmojiTunnelShaders {
             fx: ("emoji_tunnel/fx.vert", "emoji_tunnel/fx.frag"),
             resolve: "emoji_tunnel/resolve_lite.frag",
             scale: 1.0,
+            uses_sdf: true,
         },
         DeviceTier::T2 | DeviceTier::T3 => EmojiTunnelShaders {
             badge: ("emoji_tunnel/badge.vert", "emoji_tunnel/badge.frag"),
@@ -188,6 +198,7 @@ pub(crate) fn shaders_for_tier(tier: DeviceTier) -> EmojiTunnelShaders {
             fx: ("emoji_tunnel/fx.vert", "emoji_tunnel/fx.frag"),
             resolve: "emoji_tunnel/resolve.frag",
             scale: 1.0,
+            uses_sdf: true,
         },
     }
 }
@@ -207,7 +218,7 @@ struct SolidInstance {
 #[derive(Clone, Copy, Debug)]
 struct FxInstance {
     scr: [f32; 4],   // (cx, cy, rad, zCam)
-    style: [f32; 4], // (isLight, scale, 0, 0)
+    style: [f32; 4], // (isLight, scale, cos(tilt), sin(tilt))
 }
 
 pub(crate) struct EmojiTunnelMeshes {
@@ -220,13 +231,30 @@ pub(crate) struct EmojiTunnelMeshes {
     fx_mesh: StaticMesh,
     fx_instances: InstanceBuffer<FxInstance>,
 
+    lists: InstanceLists,
+}
+
+/// Per-frame draw lists extracted from the scene state (pure CPU, no GL objects).
+struct InstanceLists {
     badge_near: Vec<SolidInstance>,
     badge_far: Vec<SolidInstance>,
     flake_near: Vec<SolidInstance>,
     flake_far: Vec<SolidInstance>,
-    emoji_front: Vec<SolidInstance>,
-    emoji_inside: Vec<SolidInstance>,
+    emojis: Vec<SolidInstance>,
     fx_items: Vec<FxInstance>,
+}
+
+impl InstanceLists {
+    fn new() -> Self {
+        Self {
+            badge_near: Vec::with_capacity(64),
+            badge_far: Vec::with_capacity(32),
+            flake_near: Vec::with_capacity(64),
+            flake_far: Vec::with_capacity(32),
+            emojis: Vec::with_capacity(64),
+            fx_items: Vec::with_capacity(64),
+        }
+    }
 }
 
 impl EmojiTunnelMeshes {
@@ -255,20 +283,18 @@ impl EmojiTunnelMeshes {
             SOLID_INST_ATTRIBS,
         )?;
 
-        let (emoji_verts, emoji_indices) = build_box_mesh_pos_only(1.0, 1.0, EMOJI_THICK);
+        let (quad_verts, quad_indices) = build_quad_mesh();
         let emoji_instances = InstanceBuffer::<SolidInstance>::new(ctx)?;
         let emoji_mesh = StaticMesh::new_with_shared_instances(
             ctx,
-            &emoji_verts,
-            &emoji_indices,
-            VERTEX_3F_STRIDE,
-            VERTEX_3F,
+            &quad_verts,
+            &quad_indices,
+            VERTEX_2F_STRIDE,
+            VERTEX_2F,
             &emoji_instances,
             EMOJI_INST_ATTRIBS,
         )?;
 
-        let quad_verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
-        let quad_indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let fx_instances = InstanceBuffer::<FxInstance>::new(ctx)?;
         let fx_mesh = StaticMesh::new_with_shared_instances(
             ctx,
@@ -289,13 +315,7 @@ impl EmojiTunnelMeshes {
             emoji_instances,
             fx_mesh,
             fx_instances,
-            badge_near: Vec::with_capacity(64),
-            badge_far: Vec::with_capacity(32),
-            flake_near: Vec::with_capacity(64),
-            flake_far: Vec::with_capacity(32),
-            emoji_front: Vec::with_capacity(64),
-            emoji_inside: Vec::with_capacity(4),
-            fx_items: Vec::with_capacity(64),
+            lists: InstanceLists::new(),
         })
     }
 
@@ -309,14 +329,15 @@ impl EmojiTunnelMeshes {
         self.fx_mesh.destroy(ctx);
         self.fx_instances.destroy(ctx);
     }
+}
 
+impl InstanceLists {
     fn extract_instances(&mut self, state: &[f32], aspect: f32) {
         self.badge_near.clear();
         self.badge_far.clear();
         self.flake_near.clear();
         self.flake_far.clear();
-        self.emoji_front.clear();
-        self.emoji_inside.clear();
+        self.emojis.clear();
         self.fx_items.clear();
 
         if state.len() < MIN_STATE_LEN {
@@ -373,14 +394,14 @@ impl EmojiTunnelMeshes {
                     let h1 = et_hash(idx_f, 1.0);
                     let h2 = et_hash(idx_f, 2.0);
                     let twinkle = 0.55 + 0.45 * (phase * (6.0 + 8.0 * h1) + h2 * 6.283_185_5).sin();
-                    (0.0_f32, twinkle * fade * 1.4)
+                    (0.0_f32, twinkle * fade * SPARK_GAIN)
                 };
                 if scale <= 1e-6 {
                     continue;
                 }
                 self.fx_items.push(FxInstance {
                     scr: [sc_x, sc_y, sc_r, sc_w],
-                    style: [is_light, scale, 0.0, 0.0],
+                    style: fx_style(i, is_light, scale),
                 });
                 continue;
             }
@@ -435,28 +456,25 @@ impl EmojiTunnelMeshes {
                     }
                 }
                 3 => {
-                    // EMOJI (extruded OBB)
+                    // EMOJI (flat card; the burst close-up is the same card)
+                    if !emoji_visible(i, sc_w) {
+                        continue;
+                    }
                     let bound = sz * EMOJI_BOUND_R;
                     if dist - bound >= FAR_FOG_END {
                         continue;
                     }
-                    let inst = SolidInstance {
+                    self.emojis.push(SolidInstance {
                         pos_sz: [px, py, pz, sz],
                         rx_w: [rx[0], rx[1], rx[2], sc_w],
-                        ry_w: [ry[0], ry[1], ry[2], 0.0],
+                        ry_w: [
+                            ry[0],
+                            ry[1],
+                            ry[2],
+                            encode_emoji_ry_w(state[ry_off + 3], i == HERO),
+                        ],
                         rz_w: [rz[0], rz[1], rz[2], state[rz_off + 3]],
-                    };
-                    // Detect if the camera is inside the emoji's OBB so we render
-                    // back faces (`CullFace::Front`) instead of clipping front faces.
-                    let inv_sz = 1.0 / sz.max(1e-4);
-                    let lx = -(dx * rx[0] + dy * rx[1] + dz * rx[2]) * inv_sz;
-                    let ly = -(dx * ry[0] + dy * ry[1] + dz * ry[2]) * inv_sz;
-                    let lz = -(dx * rz[0] + dy * rz[1] + dz * rz[2]) * inv_sz;
-                    if lx.abs() <= 1.005 && ly.abs() <= 1.005 && lz.abs() <= EMOJI_THICK + 0.005 {
-                        self.emoji_inside.push(inst);
-                    } else {
-                        self.emoji_front.push(inst);
-                    }
+                    });
                 }
                 _ => {}
             }
@@ -477,11 +495,39 @@ impl EmojiTunnelMeshes {
         // Back-to-front sort for alpha-blended far solids and emojis.
         self.badge_far.sort_by(|a, b| z_cam(b).total_cmp(&z_cam(a)));
         self.flake_far.sort_by(|a, b| z_cam(b).total_cmp(&z_cam(a)));
-        self.emoji_front
-            .sort_by(|a, b| b.rx_w[3].total_cmp(&a.rx_w[3]));
-        self.emoji_inside
-            .sort_by(|a, b| b.rx_w[3].total_cmp(&a.rx_w[3]));
+        // Far to near by camera depth; `sort_by` is stable.
+        self.emojis.sort_by(|a, b| b.rx_w[3].total_cmp(&a.rx_w[3]));
     }
+}
+
+/// Packs the burst flag with the wave pop into `aInstRy.w` (`pop` in [0, 1], hero adds 2).
+#[inline]
+fn encode_emoji_ry_w(pop: f32, is_hero: bool) -> f32 {
+    pop.clamp(0.0, 1.0) + if is_hero { HERO_FLAG } else { 0.0 }
+}
+
+/// Non-hero cards at or inside the near-fade depth are invisible; the hero stays at any depth.
+#[inline]
+fn emoji_visible(i: usize, sc_w: f32) -> bool {
+    i == HERO || sc_w > EMOJI_NEAR_FADE
+}
+
+/// `(isLight, scale, cos(tilt), sin(tilt))`: sparks carry a per-item tilt, lights none.
+fn fx_style(i: usize, is_light: f32, scale: f32) -> [f32; 4] {
+    if is_light > 0.5 {
+        [1.0, scale, 1.0, 0.0]
+    } else {
+        let tilt = (et_hash(i as f32, 5.5) - 0.5) * 0.4;
+        [0.0, scale, tilt.cos(), tilt.sin()]
+    }
+}
+
+/// Unit card `[-1, 1]^2` as 4 corners and 2 counter-clockwise triangles.
+fn build_quad_mesh() -> ([f32; 8], [u16; 6]) {
+    (
+        [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0],
+        [0, 1, 2, 0, 2, 3],
+    )
 }
 
 #[inline]
@@ -635,30 +681,6 @@ fn build_box_mesh_with_normals(hx: f32, hy: f32, hz: f32) -> (Vec<f32>, Vec<u16>
     (verts, indices)
 }
 
-/// Builds an axis-aligned box `[-hx, hx] x [-hy, hy] x [-hz, hz]` with position-only
-/// vertices (8 vertices, 12 outward-CCW triangles) for the Emoji OBB pass.
-fn build_box_mesh_pos_only(hx: f32, hy: f32, hz: f32) -> (Vec<f32>, Vec<u16>) {
-    let verts = vec![
-        -hx, -hy, -hz, // 0
-        hx, -hy, -hz, // 1
-        hx, hy, -hz, // 2
-        -hx, hy, -hz, // 3
-        -hx, -hy, hz, // 4
-        hx, -hy, hz, // 5
-        hx, hy, hz, // 6
-        -hx, hy, hz, // 7
-    ];
-    let indices = vec![
-        4, 5, 6, 4, 6, 7, // +Z
-        3, 2, 1, 3, 1, 0, // -Z
-        5, 1, 2, 5, 2, 6, // +X
-        0, 4, 7, 0, 7, 3, // -X
-        7, 6, 2, 7, 2, 3, // +Y
-        0, 1, 5, 0, 5, 4, // -Y
-    ];
-    (verts, indices)
-}
-
 /// Render the hardware-rasterized Emoji Tunnel scene followed by tier-aware post.
 pub(crate) fn render(
     ctx: &mut ScenePassContext<'_>,
@@ -676,14 +698,9 @@ pub(crate) fn render(
     let prog_fx = ctx.get_or_compile_program_pair(shaders.fx.0, shaders.fx.1)?;
     let prog_resolve = ctx.get_or_compile_program(shaders.resolve)?;
 
-    // 2048x2048 8x8 atlas (256x256 per cell): cap mip chain at level 3 (32x32
-    // per cell) so hardware mipmaps never bleed across emoji cell boundaries.
-    // T2/T3 sample level 0 explicitly via textureLod(..., 0.0), so mipmaps are
-    // 100% lossless on higher tiers while enabling 1-tap filtering on T0/T1.
-    let emoji_tex = ctx.get_or_load_asset_texture(
-        "emoji_tunnel/emoji.png",
-        TextureSampling::linear_mipmap_clamp(3),
-    );
+    // The picture atlas (mips capped at `EMOJI_ATLAS_MAX_LOD`) and its distance-field atlas
+    // load together; see `get_or_load_emoji_atlas_pair`.
+    let (emoji_tex, emoji_sdf_tex) = ctx.get_or_load_emoji_atlas_pair();
     let crests_tex =
         ctx.get_or_load_asset_texture("emoji_tunnel/crests.png", TextureSampling::linear_clamp());
     let noise_tex = ctx.get_or_load_asset_texture("noise.png", TextureSampling::linear_clamp());
@@ -701,7 +718,7 @@ pub(crate) fn render(
 
     let mut meshes = ctx.take_or_init_emoji_tunnel_meshes()?;
     let aspect = (out_w as f32) / (out_h.max(1) as f32);
-    meshes.extract_instances(&prep.snapshot.state, aspect);
+    meshes.lists.extract_instances(&prep.snapshot.state, aspect);
 
     let handles = ctx.gl_handles();
     {
@@ -741,19 +758,19 @@ pub(crate) fn render(
                 blend: BlendMode::Disabled,
             });
 
-            if !meshes.badge_near.is_empty() {
+            if !meshes.lists.badge_near.is_empty() {
                 ops.use_program(prog_badge);
                 bind_common(&ops, prog_badge);
                 ops.bind_sampler_2d(prog_badge, "uCrests", 0, crests_tex);
-                pass.upload_instance_buffer(&mut meshes.badge_instances, &meshes.badge_near);
-                pass.draw_instanced(&meshes.badge_mesh, meshes.badge_near.len());
+                pass.upload_instance_buffer(&mut meshes.badge_instances, &meshes.lists.badge_near);
+                pass.draw_instanced(&meshes.badge_mesh, meshes.lists.badge_near.len());
             }
 
-            if !meshes.flake_near.is_empty() {
+            if !meshes.lists.flake_near.is_empty() {
                 ops.use_program(prog_flake);
                 bind_common(&ops, prog_flake);
-                pass.upload_instance_buffer(&mut meshes.flake_instances, &meshes.flake_near);
-                pass.draw_instanced(&meshes.flake_mesh, meshes.flake_near.len());
+                pass.upload_instance_buffer(&mut meshes.flake_instances, &meshes.lists.flake_near);
+                pass.draw_instanced(&meshes.flake_mesh, meshes.lists.flake_near.len());
             }
 
             // 1b. Infinite tunnel backdrop at z_ndc = 1.0 (Early-Z skips Pass 1a).
@@ -770,7 +787,7 @@ pub(crate) fn render(
 
             // 1c. Far-fogged BADGE & FLAKE solids (55.0 < dist < 95.0), back-to-front,
             // blending into Attachment 0 (`rest`) with alpha = 1 - far.
-            if !meshes.badge_far.is_empty() || !meshes.flake_far.is_empty() {
+            if !meshes.lists.badge_far.is_empty() || !meshes.lists.flake_far.is_empty() {
                 pass.set_state(RenderState {
                     depth_test: DepthTest::Less,
                     depth_write: DepthWrite::Enabled,
@@ -778,55 +795,52 @@ pub(crate) fn render(
                     blend: BlendMode::Alpha,
                 });
 
-                if !meshes.badge_far.is_empty() {
+                if !meshes.lists.badge_far.is_empty() {
                     ops.use_program(prog_badge);
                     bind_common(&ops, prog_badge);
                     ops.bind_sampler_2d(prog_badge, "uCrests", 0, crests_tex);
-                    pass.upload_instance_buffer(&mut meshes.badge_instances, &meshes.badge_far);
-                    pass.draw_instanced(&meshes.badge_mesh, meshes.badge_far.len());
+                    pass.upload_instance_buffer(
+                        &mut meshes.badge_instances,
+                        &meshes.lists.badge_far,
+                    );
+                    pass.draw_instanced(&meshes.badge_mesh, meshes.lists.badge_far.len());
                 }
 
-                if !meshes.flake_far.is_empty() {
+                if !meshes.lists.flake_far.is_empty() {
                     ops.use_program(prog_flake);
                     bind_common(&ops, prog_flake);
-                    pass.upload_instance_buffer(&mut meshes.flake_instances, &meshes.flake_far);
-                    pass.draw_instanced(&meshes.flake_mesh, meshes.flake_far.len());
+                    pass.upload_instance_buffer(
+                        &mut meshes.flake_instances,
+                        &meshes.lists.flake_far,
+                    );
+                    pass.draw_instanced(&meshes.flake_mesh, meshes.lists.flake_far.len());
                 }
             }
 
-            // 1d. 3D extruded EMOJI prisms, back-to-front across both MRT attachments.
-            if !meshes.emoji_front.is_empty() || !meshes.emoji_inside.is_empty() {
+            // 1d. Flat EMOJI cards (burst close-up included), one draw far to near across
+            // both MRT attachments. `discard` keeps transparent card area out of the depth
+            // buffer, so the fx pass below is occluded only by visible card texels.
+            if !meshes.lists.emojis.is_empty() {
                 pass.set_color_attachments(2);
+                pass.set_state(RenderState {
+                    depth_test: DepthTest::Less,
+                    depth_write: DepthWrite::Enabled,
+                    cull_face: CullFace::Disabled,
+                    blend: BlendMode::Alpha,
+                });
                 ops.use_program(prog_emoji);
                 bind_common(&ops, prog_emoji);
                 ops.bind_sampler_2d(prog_emoji, "uEmoji", 0, emoji_tex);
-
-                if !meshes.emoji_front.is_empty() {
-                    pass.set_state(RenderState {
-                        depth_test: DepthTest::Less,
-                        depth_write: DepthWrite::Enabled,
-                        cull_face: CullFace::Back,
-                        blend: BlendMode::Alpha,
-                    });
-                    pass.upload_instance_buffer(&mut meshes.emoji_instances, &meshes.emoji_front);
-                    pass.draw_instanced(&meshes.emoji_mesh, meshes.emoji_front.len());
+                if shaders.uses_sdf {
+                    ops.bind_sampler_2d(prog_emoji, "uEmojiSdf", 1, emoji_sdf_tex);
                 }
-
-                if !meshes.emoji_inside.is_empty() {
-                    pass.set_state(RenderState {
-                        depth_test: DepthTest::Less,
-                        depth_write: DepthWrite::Enabled,
-                        cull_face: CullFace::Front,
-                        blend: BlendMode::Alpha,
-                    });
-                    pass.upload_instance_buffer(&mut meshes.emoji_instances, &meshes.emoji_inside);
-                    pass.draw_instanced(&meshes.emoji_mesh, meshes.emoji_inside.len());
-                }
+                pass.upload_instance_buffer(&mut meshes.emoji_instances, &meshes.lists.emojis);
+                pass.draw_instanced(&meshes.emoji_mesh, meshes.lists.emojis.len());
             }
 
             // 1e. Additive SPARK & LIGHT billboards into Attachment 0 (`rest`),
             // depth-tested against solids & emojis (`DepthTest::Less`, `DepthWrite::Disabled`).
-            if !meshes.fx_items.is_empty() {
+            if !meshes.lists.fx_items.is_empty() {
                 pass.set_color_attachments(1);
                 pass.set_state(RenderState {
                     depth_test: DepthTest::Less,
@@ -836,8 +850,8 @@ pub(crate) fn render(
                 });
                 ops.use_program(prog_fx);
                 bind_common(&ops, prog_fx);
-                pass.upload_instance_buffer(&mut meshes.fx_instances, &meshes.fx_items);
-                pass.draw_instanced(&meshes.fx_mesh, meshes.fx_items.len());
+                pass.upload_instance_buffer(&mut meshes.fx_instances, &meshes.lists.fx_items);
+                pass.draw_instanced(&meshes.fx_mesh, meshes.lists.fx_items.len());
             }
         }
 
@@ -947,8 +961,86 @@ mod tests {
 
         let (fv, fi) = build_box_mesh_with_normals(1.0, 1.0, FLAKE_THICK);
         assert_front_faces_ccw_in_ndc(&fv, 6, &fi);
+    }
 
-        let (ev, ei) = build_box_mesh_pos_only(1.0, 1.0, EMOJI_THICK);
-        assert_front_faces_ccw_in_ndc(&ev, 3, &ei);
+    #[test]
+    fn emoji_quad_mesh_covers_unit_square() {
+        let (v, i) = build_quad_mesh();
+        assert_eq!(v.len(), 8);
+        assert_eq!(i.len(), 6);
+        for k in 0..4 {
+            assert!(v[2 * k].abs() == 1.0 && v[2 * k + 1].abs() == 1.0);
+        }
+        for t in 0..2 {
+            let p = |k: u16| [v[k as usize * 2], v[k as usize * 2 + 1]];
+            let (a, b, c) = (p(i[3 * t]), p(i[3 * t + 1]), p(i[3 * t + 2]));
+            let area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            assert!(area2 > 0.0, "both triangles share one winding");
+        }
+    }
+
+    #[test]
+    fn emoji_ry_w_round_trips_pop_and_hero() {
+        // The same decode as `emoji.vert`.
+        let decode = |w: f32| {
+            let hero = w >= 1.5;
+            (
+                (w - if hero { HERO_FLAG } else { 0.0 }).clamp(0.0, 1.0),
+                hero,
+            )
+        };
+        for pop in [-0.5_f32, 0.0, 0.37, 1.0, 1.7] {
+            for hero in [false, true] {
+                let (p, h) = decode(encode_emoji_ry_w(pop, hero));
+                assert!((p - pop.clamp(0.0, 1.0)).abs() < 1e-6);
+                assert_eq!(h, hero);
+            }
+        }
+    }
+
+    fn put_item(state: &mut [f32], i: usize, kind: i32, sc_w: f32, ry_w: f32) {
+        state[POS_OFFSET + i * 4..POS_OFFSET + i * 4 + 4].copy_from_slice(&[0.0, 0.0, sc_w, 1.0]);
+        state[RX_OFFSET + i * 4..RX_OFFSET + i * 4 + 4].copy_from_slice(&[
+            1.0,
+            0.0,
+            0.0,
+            kind as f32 * 10.0,
+        ]);
+        state[RY_OFFSET + i * 4..RY_OFFSET + i * 4 + 4].copy_from_slice(&[0.0, 1.0, 0.0, ry_w]);
+        state[RZ_OFFSET + i * 4..RZ_OFFSET + i * 4 + 4].copy_from_slice(&[0.0, 0.0, 1.0, 5.0]);
+        state[SCR_OFFSET + i * 4..SCR_OFFSET + i * 4 + 4].copy_from_slice(&[0.0, 0.0, 0.1, sc_w]);
+    }
+
+    fn test_state() -> Vec<f32> {
+        let mut s = vec![0.0_f32; MIN_STATE_LEN];
+        // Camera at the origin looking along +z.
+        s[8..11].copy_from_slice(&[0.0, 0.0, 1.0]);
+        s
+    }
+
+    #[test]
+    fn extract_sorts_emojis_far_to_near_and_culls_near_non_hero() {
+        let mut state = test_state();
+        for (i, w) in [30.0, 5.0, 1.0, 12.0].into_iter().enumerate() {
+            put_item(&mut state, i, 3, w, 0.5);
+        }
+        put_item(&mut state, HERO, 3, 0.9, 0.25);
+        let mut lists = InstanceLists::new();
+        lists.extract_instances(&state, 1.0);
+        let depths: Vec<f32> = lists.emojis.iter().map(|e| e.rx_w[3]).collect();
+        assert_eq!(depths, vec![30.0, 12.0, 5.0, 0.9]);
+        for e in &lists.emojis {
+            assert_eq!(e.ry_w[3] >= 1.5, e.rx_w[3] == 0.9);
+        }
+    }
+
+    #[test]
+    fn spark_style_carries_its_tilt() {
+        for i in [0_usize, 7, 100, 191] {
+            let tilt = (et_hash(i as f32, 5.5) - 0.5) * 0.4;
+            let st = fx_style(i, 0.0, 0.8);
+            assert_eq!(st, [0.0, 0.8, tilt.cos(), tilt.sin()]);
+        }
+        assert_eq!(fx_style(3, 1.0, 0.6), [1.0, 0.6, 1.0, 0.0]);
     }
 }

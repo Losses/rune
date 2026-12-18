@@ -686,6 +686,11 @@ fn build_emoji_tunnel_snapshot(tier: DeviceTier) -> FrameSnapshot {
     st[10] = 1.0;
     st[12] = 1.0;
     st[17] = 1.0;
+    // Spare camera lanes: wall pulse front z (7), burst focus depth (11) and signed pulse
+    // strength (15), so the pulse branch and the depth-of-field focus run during warmup.
+    st[7] = 30.0;
+    st[11] = 10.0;
+    st[15] = 0.6;
 
     // Palette & ramp defaults so shading is finite and non-black.
     for k in 0..28 {

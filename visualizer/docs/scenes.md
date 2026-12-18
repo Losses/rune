@@ -463,7 +463,7 @@ fn shade(px: Pixel) -> vec4f {
 }
 ```
 
-The built-in scenes are the fuller examples. `visualizer/scenes/armillary/` is the one to read first: one pass, with shots, bursts, looks and effects, `common` and a state and an update. `torii-sea/` is the same shape with four looks. `growth/` has two buffers, three passes and an asset. `neon-street/` has four buffers, one of them persistent, and five passes. `crt-wall/` also reads the covers (`covers = true`), and `emoji-tunnel/` has two assets.
+The built-in scenes are the fuller examples. `visualizer/scenes/armillary/` is the one to read first: one pass, with shots, bursts, looks and effects, `common` and a state and an update. `torii-sea/` is the same shape with four looks. `growth/` has two buffers, three passes and an asset. `neon-street/` has four buffers, one of them persistent, and five passes. `crt-wall/` also reads the covers (`covers = true`), and `emoji-tunnel/` has three assets.
 
 To verify built-in scene evaluation and state snapshots in Rust, run `cargo test -p visualizer` (or `cargo run -p visualizer --example engine_check` if available). Shader rendering runs directly inside Flutter via `ShaderGraphRenderer` and `lib/shaders/visualizer/`.
 
