@@ -69,7 +69,7 @@ class _EntityHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
-    final foreground = m.highContrast ? historyOnColor(color) : Colors.white;
+    final foreground = historyOnColor(color);
     final size = short
         ? 22.0
         : compact
@@ -124,7 +124,7 @@ class _EntityHeader extends StatelessWidget {
                         weight: FontWeight.w600,
                         tracking: .08,
                         color: foreground.withValues(
-                          alpha: m.highContrast ? 1 : .8,
+                          alpha: m.highContrast ? 1 : .88,
                         ),
                       ),
                     ),
@@ -485,7 +485,7 @@ class _CircleButtonState extends State<_CircleButton> {
         border: Border.all(
           color: back || _hover || !m.dark || m.highContrast
               ? color
-              : const Color(0xffd4d8df),
+              : m.ink.withValues(alpha: .82),
           width: m.highContrast ? 2 : 1,
         ),
         color: _hover ? color.withValues(alpha: .18) : null,

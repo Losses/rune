@@ -217,7 +217,11 @@ class _Season extends StatelessWidget {
                         child: Padding(
                           padding: const EdgeInsetsDirectional.only(end: 2),
                           child: ColoredBox(
-                            color: historyWorldColor(context, entry.key),
+                            color: historyWorldColor(
+                              context,
+                              entry.key,
+                              role: HistoryWorldRole.dataMark,
+                            ),
                           ),
                         ),
                       ),

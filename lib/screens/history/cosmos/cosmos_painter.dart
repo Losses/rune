@@ -143,8 +143,7 @@ class _SkyPainter extends CustomPainter {
   Offset? _hoverPoint;
   CosmosSky get sky => state.widget;
   _SkyBuffers get buffers => state._buffers;
-  Color get _routeAccent =>
-      sky.journey ? (m.dark ? const Color(0xffd9a441) : m.down) : m.accent;
+  Color get _routeAccent => sky.journey ? m.down : m.accent;
 
   static final _brightness = List<double>.generate(
     66,

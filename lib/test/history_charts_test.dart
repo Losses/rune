@@ -499,25 +499,27 @@ void main() {
       );
       final chart = find.byType(HistoryPlot);
       final painter = tester.widget<HistoryPlot>(chart).painter(null);
-      final accent = HistoryMetro.of(tester.element(chart)).accent;
+      final metro = HistoryMetro.of(tester.element(chart));
+      final ink = metro.ink;
+      final accent = metro.accent;
       expect(
         (Canvas canvas) => painter.paint(canvas, const Size(398, 64)),
         paints
           ..rect(
             rect: const Rect.fromLTWH(0, 0, 8, 44),
-            color: const Color(0xff1a1d23),
+            color: ink.withValues(alpha: .12),
           )
           ..rect(
             rect: const Rect.fromLTWH(10, 0, 8, 44),
-            color: const Color(0xff2c313b),
+            color: ink.withValues(alpha: .22),
           )
           ..rect(
             rect: const Rect.fromLTWH(20, 0, 8, 44),
-            color: const Color(0xff4b5262),
+            color: ink.withValues(alpha: .38),
           )
           ..rect(
             rect: const Rect.fromLTWH(30, 0, 8, 44),
-            color: const Color(0xff8a92a2),
+            color: ink.withValues(alpha: .58),
           )
           ..rect(rect: const Rect.fromLTWH(40, 0, 8, 44), color: accent)
           ..rect(rect: const Rect.fromLTWH(50, 0, 8, 44), color: accent),

@@ -473,9 +473,7 @@ class _Sources extends StatelessWidget {
       final label = historySourceName(context, source.context);
       final share = historyEntityPercent(source.plays, report.plays);
       final background = first ? color : m.tile;
-      final foreground = first
-          ? (m.highContrast ? historyOnColor(background) : Colors.white)
-          : m.ink;
+      final foreground = first ? historyOnColor(background) : m.ink;
       cells.add(
         Semantics(
           container: true,
@@ -512,7 +510,7 @@ class _Sources extends StatelessWidget {
                     style: m.type(
                       11,
                       color: foreground.withValues(
-                        alpha: m.highContrast ? 1 : .75,
+                        alpha: m.highContrast ? 1 : .88,
                       ),
                     ),
                   ),

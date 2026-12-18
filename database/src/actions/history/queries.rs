@@ -1032,18 +1032,14 @@ async fn resolve_period_metadata(
         let monthly_snap = monthly_snap_by_track.get(track_key);
         let fallback_artist = if !agg.snap_artist.is_empty() {
             agg.snap_artist.as_str()
-        } else if let Some((a, _)) = monthly_snap
-            && !a.is_empty()
-        {
+        } else if let Some((a, _)) = monthly_snap {
             a.as_str()
         } else {
             event_snap.map(|(_, a, _)| a.as_str()).unwrap_or("")
         };
         let fallback_album = if !agg.snap_album.is_empty() {
             agg.snap_album.as_str()
-        } else if let Some((_, alb)) = monthly_snap
-            && !alb.is_empty()
-        {
+        } else if let Some((_, alb)) = monthly_snap {
             alb.as_str()
         } else {
             event_snap.map(|(_, _, alb)| alb.as_str()).unwrap_or("")

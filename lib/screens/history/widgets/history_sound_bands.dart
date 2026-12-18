@@ -41,17 +41,46 @@ String historyWorldName(BuildContext context, String sectorId) {
   return best;
 }
 
-/// Stable hues shared by the overview, the entity drawer and the map.
-Color historyWorldColor(BuildContext context, String sectorId) {
-  const palette = [
-    Color(0xffc4920a),
-    Color(0xff4a62d8),
-    Color(0xff0fa3b1),
-    Color(0xffe0662a),
-    Color(0xffb04c9e),
-    Color(0xff6aa22a),
-  ];
+enum HistoryWorldRole { filledSurface, dataMark }
+
+/// Equal-luminance hues shared by the overview, the entity drawer and the map.
+/// Derived in HCT from semantic base hues harmonized toward the theme accent.
+Color historyWorldColor(
+  BuildContext context,
+  String sectorId, {
+  HistoryWorldRole role = HistoryWorldRole.dataMark,
+}) {
+  const baseHues = [75.0, 265.0, 200.0, 35.0, 325.0, 135.0];
+  final theme = FluentTheme.of(context);
+  final dark = theme.brightness == Brightness.dark;
+  final highContrast =
+      MediaQuery.highContrastOf(context) || MediaQuery.boldTextOf(context);
+  final accentArgb = theme.accentColor.normal.hexValue;
+  final targetTone = switch (role) {
+    HistoryWorldRole.filledSurface => highContrast ? 32.0 : 40.0,
+    HistoryWorldRole.dataMark =>
+      dark
+          ? (highContrast ? 80.0 : 72.0)
+          : (highContrast ? 35.0 : 42.0),
+  };
+  final targetChroma = highContrast ? 48.0 : 42.0;
   final index = _sectorIndex(sectorId);
-  return index == null ? FluentTheme.of(context).accentColor : palette[index];
+  if (index == null) {
+    final accentHct = Hct.fromInt(accentArgb);
+    return Color(
+      Hct.from(
+        accentHct.hue,
+        accentHct.chroma.clamp(24.0, 56.0),
+        targetTone,
+      ).toInt(),
+    );
+  }
+  final harmonized = Hct.fromInt(
+    Blend.harmonize(
+      Hct.from(baseHues[index], targetChroma, 50.0).toInt(),
+      accentArgb,
+    ),
+  );
+  return Color(Hct.from(harmonized.hue, targetChroma, targetTone).toInt());
 }
 

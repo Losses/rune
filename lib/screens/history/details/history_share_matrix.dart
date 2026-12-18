@@ -180,7 +180,11 @@ class _HistoryShareMatrixState extends State<HistoryShareMatrix> {
     Widget row(HistorySoundWorldShare world, double side, double plotWidth) {
       final id = world.sectorId;
       final name = historyWorldName(context, id);
-      final color = historyWorldColor(context, id);
+      final color = historyWorldColor(
+        context,
+        id,
+        role: HistoryWorldRole.dataMark,
+      );
       final previous = series.previousShares[id] ?? 0;
       final values = series.fractions[id]!;
       final delta = (world.sharePct - previous).round();

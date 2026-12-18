@@ -177,10 +177,29 @@ pub(super) async fn rank(
             .filter(|(k, t)| beats(t.plays, t.listened_ms, k))
             .count()
     } else {
-        let rows = credits(db, range, entity.kind, None).await?;
+        let raw_rows = credits(db, range, entity.kind, None).await?;
+        let mut merged: HashMap<String, Credit> = HashMap::with_capacity(raw_rows.len());
+        for mut r in raw_rows {
+            if entity.kind == HistoryEntityKind::Artist
+                && r.live_key.is_none()
+                && r.credit_name.is_empty()
+            {
+                r.credit_name = "Unknown Artist".to_owned();
+            }
+            let key = r.key(entity.kind).into_owned();
+            merged
+                .entry(key)
+                .and_modify(|existing| {
+                    existing.plays += r.plays;
+                    existing.listened_ms += r.listened_ms;
+                })
+                .or_insert(r);
+        }
+        let rows: Vec<Credit> = merged.into_values().collect();
         let target = rows
             .iter()
-            .find(|r| r.credit_name == entity.key || r.key(entity.kind) == entity.key);
+            .find(|r| r.key(entity.kind) == entity.key)
+            .or_else(|| rows.iter().find(|r| r.credit_name == entity.key));
         let Some(target) = target else {
             return Ok(None);
         };

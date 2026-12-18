@@ -196,7 +196,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
             ..textDirection = Directionality.of(context)
             ..textScaler = MediaQuery.textScalerOf(context)
             ..layout(),
-          historyWorldColor(context, id),
+          historyWorldColor(context, id, role: HistoryWorldRole.dataMark),
         ),
     };
     return Semantics(

@@ -274,13 +274,29 @@ class _HistoryCalendarPageState
       onSelected: compact ? null : _selectDate,
       focusNode: compact ? null : _dayFocus,
     );
+    int stepYear(bool next) {
+      final index = _years.indexOf(_year);
+      if (index != -1) {
+        return _years[(index + (next ? 1 : -1)) % _years.length];
+      }
+      if (next) {
+        for (final year in _years) {
+          if (year > _year) return year;
+        }
+        return _years.first;
+      }
+      for (final year in _years.reversed) {
+        if (year < _year) return year;
+      }
+      return _years.last;
+    }
     Widget step(bool next) {
       final change = next ? 1 : -1;
+      final monthIndex = months.indexOf(_month);
       final target = full
-          ? months[(months.indexOf(_month) + change) % months.length]
-          : DateTime.utc(
-              _years[(_years.indexOf(_year) + change) % _years.length],
-            );
+          ? months[((monthIndex == -1 ? 0 : monthIndex) + change) %
+                months.length]
+          : DateTime.utc(stepYear(next));
       final label = full
           ? '${next ? s.historyNextMonth : s.historyPreviousMonth} · ${DateFormat.yMMMM(locale).format(target)}'
           : '${next ? s.nextYear : s.previousYear} · ${target.year}';

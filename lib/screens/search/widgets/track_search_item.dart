@@ -79,6 +79,11 @@ class TrackSearchItemState extends SearchCardState<TrackSearchItem> {
 
   @override
   void onMiddleClick(BuildContext context, Offset position) {
-    executeMiddleClickAction(context, CollectionType.track, widget.item.id);
+    executeMiddleClickAction(
+      context,
+      CollectionType.track,
+      widget.item.id,
+      source: HistoryPlaySourceContext.search,
+    );
   }
 }

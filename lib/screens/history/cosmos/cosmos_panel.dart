@@ -266,7 +266,8 @@ class _CosmosPanelState extends State<CosmosPanel> {
     final m = HistoryMetro.of(context);
     final enabled = _c.access.resolve && _c.access.history;
     final day = _c.pathId == 'date';
-    final detail = widget.drillDown && _c.sidebar.selectedItemId != null;
+    final detail =
+        widget.drillDown && _c.twoColumns && _c.sidebar.selectedItemId != null;
     Widget pivot(String label, bool sessions) {
       final active = !day && _c.bySession == sessions;
       return HistoryAction(
@@ -569,7 +570,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
                           preserveStep:
                               path == 'months' &&
                               (_c.stops.isNotEmpty || _c.preservingMonth),
-                          preview: !widget.drillDown,
+                          preview: !widget.drillDown || !_c.twoColumns,
                         ),
                 )
               : _c.hasMore && path != null

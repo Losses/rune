@@ -146,22 +146,15 @@ class HistorySkipPositions extends StatelessWidget {
     }
 
     final peak = skipBand.reduce(math.max);
-    final palette = m.dark && !m.highContrast
-        ? [
-            const Color(0xff1a1d23),
-            const Color(0xff2c313b),
-            const Color(0xff4b5262),
-            const Color(0xff8a92a2),
-            m.accent,
-          ]
-        : [
-            for (final alpha
-                in m.highContrast
-                    ? const [.12, .34, .58, .84]
-                    : const [.08, .17, .32, .54])
-              m.ink.withValues(alpha: alpha),
-            m.accent,
-          ];
+    final alphas = m.highContrast
+        ? const [.12, .34, .58, .84]
+        : m.dark
+        ? const [.12, .22, .38, .58]
+        : const [.08, .17, .32, .54];
+    final palette = [
+      for (final alpha in alphas) m.ink.withValues(alpha: alpha),
+      m.accent,
+    ];
     int level(int count) => switch (count / peak) {
       >= .75 => 4,
       >= .45 => 3,

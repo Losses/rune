@@ -390,7 +390,6 @@ class _HistoryEntityPageState extends State<HistoryEntityPage>
 
   Widget _layout(BuildContext context, BoxConstraints bounds) {
     final s = S.of(context);
-    final m = HistoryMetro.of(context);
     final parameter = _current?.parameter;
     final report = data;
     final kind = parameter?.kind;
@@ -406,10 +405,11 @@ class _HistoryEntityPageState extends State<HistoryEntityPage>
             report.displayName != parameter?.key
         ? report.displayName
         : parameter?.displayName ?? s.historyEntity;
-    final world = report?.soundWorld;
-    final color = world == null || world.isEmpty
-        ? m.accent
-        : historyWorldColor(context, world);
+    final color = historyWorldColor(
+      context,
+      report?.soundWorld ?? '',
+      role: HistoryWorldRole.filledSurface,
+    );
 
     final width = bounds.maxWidth;
     final scale = MediaQuery.textScalerOf(context).scale(16) / 16;

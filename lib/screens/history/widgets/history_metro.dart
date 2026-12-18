@@ -104,7 +104,7 @@ class HistoryMetro {
     final fallback = _family;
     final family = switch (defaultTargetPlatform) {
       TargetPlatform.macOS || TargetPlatform.iOS => 'CupertinoSystemDisplay',
-      TargetPlatform.windows => 'Segoe UI',
+      TargetPlatform.windows => fallback ?? 'Segoe UI',
       _ => fallback,
     };
     // SF Pro's optical masters are not linear in CSS weight. Calibrate the

@@ -591,7 +591,9 @@ class _RollingTileState extends State<_RollingTile>
         _timer!.cancel();
         _timer = null;
         _hold.stop();
-        _remaining -= _hold.elapsed;
+        _remaining = _hold.elapsed >= _remaining
+            ? Duration.zero
+            : _remaining - _hold.elapsed;
       }
       _roll.stop();
     } else if (!_roll.isAnimating && _timer == null) {
@@ -630,7 +632,7 @@ class _RollingTileState extends State<_RollingTile>
           curve: HistoryMetro.ease,
         )
         .whenComplete(() {
-          if (!mounted) return;
+          if (!mounted || _roll.value != target) return;
           _towardBack = !_towardBack;
           _sync();
         });

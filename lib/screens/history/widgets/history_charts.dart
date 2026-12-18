@@ -3,8 +3,10 @@ import 'dart:math' as math;
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart' show DateFormat, NumberFormat;
+import 'package:material_color_utilities/material_color_utilities.dart';
 
 import '../../../bindings/bindings.dart';
+import '../../../utils/color_brightness.dart';
 import '../../../utils/history/history_formatters.dart';
 import '../../../utils/l10n.dart';
 import 'history_interaction.dart';
