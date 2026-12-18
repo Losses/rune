@@ -1,5 +1,6 @@
-//! Emoji Tunnel scene pipeline (`emoji_tunnel_lite.frag` at 0.75x on T0 and
-//! 1.0x on T1, `emoji_tunnel.frag` at 1.0x on T2/T3 -> tier-aware post).
+//! Emoji Tunnel scene pipeline (`emoji_tunnel_t0.frag` at 0.75x on T0,
+//! `emoji_tunnel_t1.frag` at 1.0x on T1, `emoji_tunnel.frag` at 1.0x on T2/T3
+//! -> tier-aware post).
 
 use anyhow::Result;
 use visualizer::DeviceTier;
@@ -10,8 +11,8 @@ use crate::scenes::{bind_scene_uniforms, pass_size};
 
 pub(crate) fn shader_and_scale(tier: DeviceTier) -> (&'static str, f32) {
     match tier {
-        DeviceTier::T0 => ("emoji_tunnel_lite.frag", 0.75),
-        DeviceTier::T1 => ("emoji_tunnel_lite.frag", 1.0),
+        DeviceTier::T0 => ("emoji_tunnel_t0.frag", 0.75),
+        DeviceTier::T1 => ("emoji_tunnel_t1.frag", 1.0),
         DeviceTier::T2 | DeviceTier::T3 => ("emoji_tunnel.frag", 1.0),
     }
 }
@@ -28,8 +29,14 @@ pub(crate) fn render(
 
     let prog_out = ctx.get_or_compile_program(shader)?;
 
-    let emoji_tex =
-        ctx.get_or_load_asset_texture("emoji_tunnel/emoji.png", TextureSampling::linear_clamp());
+    // 2048x2048 8x8 atlas (256x256 per cell): cap mip chain at level 3 (32x32
+    // per cell) so hardware mipmaps never bleed across emoji cell boundaries.
+    // T2/T3 sample level 0 explicitly via textureLod(..., 0.0), so mipmaps are
+    // 100% lossless on higher tiers while enabling 1-tap filtering on T0/T1.
+    let emoji_tex = ctx.get_or_load_asset_texture(
+        "emoji_tunnel/emoji.png",
+        TextureSampling::linear_mipmap_clamp(3),
+    );
     let crests_tex =
         ctx.get_or_load_asset_texture("emoji_tunnel/crests.png", TextureSampling::linear_clamp());
     let noise_tex = ctx.get_or_load_asset_texture("noise.png", TextureSampling::linear_clamp());

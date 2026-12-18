@@ -1,0 +1,20 @@
+[Unit]
+Description=Rune Embedded Shader Cache Prewarm
+After=systemd-udev-settle.service
+Before=rune-kiosk.service
+ConditionPathExists=!/var/cache/rune/.shader_warmed
+
+[Service]
+Type=oneshot
+User=dietpi
+Group=dietpi
+Environment=MESA_SHADER_CACHE_DIR=/var/cache/rune/mesa_shader_cache
+Environment=MESA_SHADER_CACHE_MAX_SIZE=256M
+Environment=XDG_CACHE_HOME=/var/cache/rune
+ExecStartPre=+/bin/mkdir -p /var/cache/rune/mesa_shader_cache /var/cache/rune/rune/gl_program_cache
+ExecStartPre=+/bin/chown -R dietpi:dietpi /var/cache/rune
+ExecStart=/opt/rune-embedded/bin/embedded_shader_warmup.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

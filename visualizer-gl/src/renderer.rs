@@ -23,16 +23,21 @@ use crate::cache::{ProgramBinaryState, ProgramCache};
 use crate::covers::CoverAtlasGpu;
 use crate::fbo::{
     FboPool, TextureFormat, TextureSampling, invalidate_color_attachments,
-    supports_invalidate_framebuffer,
+    invalidate_depth_attachment, supports_invalidate_framebuffer,
 };
 use crate::glsl::{
     DirShaderProvider, FallbackShaderProvider, GlslDialect, MemoryShaderProvider, ShaderWatch,
     fullscreen_vertex_shader, preprocess_fragment_shader_with_deps,
+    preprocess_vertex_shader_with_deps,
 };
 use crate::scenes;
 pub use crate::scenes::ActiveScene;
 use crate::state::{
     PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot_into,
+};
+use crate::warmup::{
+    CompileProgressEstimator, WARMUP_RENDER_SIZE, WarmupBackend, WarmupManifest,
+    WarmupManifestCheck, WarmupProgress, WarmupStep, build_warmup_plan,
 };
 
 const SAVED_TEXTURE_UNITS: usize = 9;
@@ -453,6 +458,8 @@ impl CommonUniforms {
 
 struct LoadedProgram {
     key: String,
+    vert_key: Option<String>,
+    frag_key: String,
     program: Program,
     watch: Option<ShaderWatch>,
     common_uniforms: CommonUniforms,
@@ -464,6 +471,7 @@ struct LoadedProgram {
 struct GlResources {
     dialect: GlslDialect,
     supports_invalidate: bool,
+    parallel_shader_compile_supported: bool,
     cache: ProgramCache,
     empty_vao: VertexArray,
     fallback_tex: Texture,
@@ -478,6 +486,12 @@ struct GlResources {
     vao_bound: Cell<bool>,
     assets: HashMap<String, Texture>,
     meadow: Option<scenes::meadow::MeadowScene>,
+    crt_wall: Option<scenes::crt_wall::CrtWallMeshes>,
+    neon_street: Option<scenes::neon_street::NeonStreetMeshes>,
+    torii_sea: Option<scenes::torii_sea::ToriiSeaMeshes>,
+    armillary: Option<scenes::armillary::ArmillaryMeshes>,
+    growth: Option<scenes::growth::GrowthMeshes>,
+    bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
 impl GlResources {
@@ -570,6 +584,43 @@ impl<'a> GlOps<'a> {
         unsafe { invalidate_color_attachments(self.gl, attachment_count) };
     }
 
+    /// Invalidate `GL_DEPTH_ATTACHMENT` on the currently bound depth-buffered
+    /// FBO so TBDR GPUs skip depth tile write-back to DRAM.
+    pub(crate) fn invalidate_current_depth(&self) {
+        if !self.supports_invalidate {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { invalidate_depth_attachment(self.gl) };
+    }
+
+    /// Mark the fullscreen `empty_vao` binding cache dirty after custom mesh
+    /// VAO draws so subsequent fullscreen passes re-bind `empty_vao`.
+    pub(crate) fn mark_vao_dirty(&self) {
+        self.vao_bound.set(false);
+    }
+
+    /// Trigger post-draw program binary cache refresh for the currently bound
+    /// program after custom geometry draws.
+    pub(crate) fn refresh_active_program_binary(&self) {
+        if let Some(program_id) = self.active_program.get() {
+            self.maybe_refresh_program_binary(program_id);
+        }
+    }
+
+    pub(crate) fn mesh_ctx(&self) -> crate::mesh::GlMeshCtx<'a> {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe { crate::mesh::GlMeshCtx::from_active(self.gl) }
+    }
+
+    /// Starts a depth-buffered 3D rasterization pass with RAII state restoration.
+    pub(crate) fn begin_3d_pass(
+        &self,
+        mrt_color_attachments: usize,
+    ) -> crate::mesh::RenderPass3d<'a> {
+        crate::mesh::RenderPass3d::begin(*self, mrt_color_attachments)
+    }
+
     /// Bind and invalidate `attachment_count` color attachments on a transient
     /// FBO after its final consumer pass finishes reading it (no-op when
     /// unsupported so we avoid redundant FBO binds on macOS GL 4.1 Core).
@@ -581,6 +632,19 @@ impl<'a> GlOps<'a> {
         unsafe {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             invalidate_color_attachments(self.gl, attachment_count);
+        }
+    }
+
+    /// Bind and invalidate `GL_DEPTH_ATTACHMENT` on a transient depth-only FBO
+    /// (e.g. shadow map) after its consumer pass finishes sampling it.
+    pub(crate) fn invalidate_fbo_depth(&self, fbo: Framebuffer) {
+        if !self.supports_invalidate {
+            return;
+        }
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed at construction.
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            invalidate_depth_attachment(self.gl);
         }
     }
 
@@ -824,6 +888,10 @@ impl<'a> ScenePassContext<'a> {
         self.renderer.gl_res.as_ref().expect("gl_res").dialect
     }
 
+    pub(crate) fn program_cache(&self) -> &ProgramCache {
+        &self.renderer.gl_res.as_ref().expect("gl_res").cache
+    }
+
     #[allow(dead_code)]
     pub(crate) fn tier_profile(&self) -> TierRenderProfile {
         if let Some(tier) = self.renderer.tier_override {
@@ -864,9 +932,203 @@ impl<'a> ScenePassContext<'a> {
         self.renderer.gl_handles()
     }
 
+    pub(crate) fn cover_slot_avg_linear(&self) -> &[[f32; 3]; 64] {
+        self.renderer
+            .gl_res
+            .as_ref()
+            .expect("gl_res")
+            .covers
+            .slot_avg_linear()
+    }
+
+    pub(crate) fn covers_playing(&self) -> bool {
+        self.renderer
+            .gl_res
+            .as_ref()
+            .expect("gl_res")
+            .covers
+            .covers_playing()
+    }
+
     pub(crate) fn get_or_compile_program(&mut self, key: &str) -> Result<ProgramId> {
         // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
         unsafe { self.renderer.get_or_compile_program(self.gl, key, None) }
+    }
+
+    pub(crate) fn get_or_compile_program_pair(
+        &mut self,
+        vert_key: &str,
+        frag_key: &str,
+    ) -> Result<ProgramId> {
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            self.renderer
+                .get_or_compile_program_pair(self.gl, vert_key, frag_key)
+        }
+    }
+
+    pub(crate) fn ensure_depth_scene_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_scene_target(self.gl, key, width, height)
+        }
+    }
+
+    pub(crate) fn ensure_depth_scene_target_with_format(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: crate::fbo::TextureFormat,
+    ) -> Result<(Framebuffer, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_scene_target_with_format(self.gl, key, width, height, format)
+        }
+    }
+
+    pub(crate) fn ensure_depth_mrt_scene_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_mrt_scene_target(self.gl, key, width, height)
+        }
+    }
+
+    pub(crate) fn ensure_depth_only_target(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(Framebuffer, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool
+                .ensure_depth_only_target(self.gl, key, width, height)
+        }
+    }
+
+    pub(crate) fn mesh_ctx(&self) -> crate::mesh::GlMeshCtx<'_> {
+        // SAFETY: Active GL context and `GlStateGuard` invariant guaranteed by `ScenePassContext`.
+        unsafe { crate::mesh::GlMeshCtx::from_active(self.gl) }
+    }
+
+    pub(crate) fn take_or_init_neon_street_meshes(
+        &mut self,
+    ) -> Result<scenes::neon_street::NeonStreetMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .neon_street
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::neon_street::NeonStreetMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_neon_street_meshes(&mut self, meshes: scenes::neon_street::NeonStreetMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.neon_street = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_crt_wall_meshes(
+        &mut self,
+    ) -> Result<scenes::crt_wall::CrtWallMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .crt_wall
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::crt_wall::CrtWallMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_crt_wall_meshes(&mut self, meshes: scenes::crt_wall::CrtWallMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.crt_wall = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_torii_sea_meshes(
+        &mut self,
+    ) -> Result<scenes::torii_sea::ToriiSeaMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .torii_sea
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::torii_sea::ToriiSeaMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_torii_sea_meshes(&mut self, meshes: scenes::torii_sea::ToriiSeaMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.torii_sea = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_armillary_meshes(
+        &mut self,
+    ) -> Result<scenes::armillary::ArmillaryMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .armillary
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::armillary::ArmillaryMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_armillary_meshes(&mut self, meshes: scenes::armillary::ArmillaryMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.armillary = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_growth_meshes(&mut self) -> Result<scenes::growth::GrowthMeshes> {
+        let existing = self.renderer.gl_res.as_mut().expect("gl_res").growth.take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::growth::GrowthMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_growth_meshes(&mut self, meshes: scenes::growth::GrowthMeshes) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.growth = Some(meshes);
+        }
     }
 
     pub(crate) fn ensure_target(
@@ -908,6 +1170,7 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ensure_mrt_target(
         &mut self,
         key: &str,
@@ -924,6 +1187,7 @@ impl<'a> ScenePassContext<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) fn ensure_mrt_target_with_formats(
         &mut self,
         key: &str,
@@ -977,6 +1241,22 @@ impl<'a> ScenePassContext<'a> {
 
     pub(crate) fn swap_ping_pong(&mut self, key: &str) {
         self.renderer.swap_ping_pong(key);
+    }
+
+    pub(crate) fn bellamy_backdrop_key(&self) -> Option<(u32, u32, [u32; 4])> {
+        self.renderer
+            .gl_res
+            .as_ref()
+            .expect("gl_res")
+            .bellamy_backdrop_key
+    }
+
+    pub(crate) fn set_bellamy_backdrop_key(&mut self, key: Option<(u32, u32, [u32; 4])>) {
+        self.renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .bellamy_backdrop_key = key;
     }
 
     pub(crate) fn get_or_load_asset_texture(
@@ -1198,6 +1478,13 @@ fn should_enable_hot_reload(shader_dir: &Path) -> bool {
         .unwrap_or(true)
 }
 
+struct WarmupSession {
+    tier: DeviceTier,
+    steps: Vec<WarmupStep>,
+    next_step: usize,
+    estimator: CompileProgressEstimator,
+}
+
 /// Multi-pass native OpenGL visualizer renderer.
 pub struct GlVisualizerRenderer {
     shader_dir: PathBuf,
@@ -1212,6 +1499,8 @@ pub struct GlVisualizerRenderer {
     cached_packed_key: Option<(u64, u32, u32, DeviceTier)>,
     packed_scratch: PackedFrameData,
     current_snapshot: Option<Arc<FrameSnapshot>>,
+    warmup_snapshot_override: Option<Arc<FrameSnapshot>>,
+    warmup_session: Option<WarmupSession>,
     gl_res: Option<GlResources>,
 }
 
@@ -1232,8 +1521,157 @@ impl GlVisualizerRenderer {
             cached_packed_key: None,
             packed_scratch: PackedFrameData::default(),
             current_snapshot: None,
+            warmup_snapshot_override: None,
+            warmup_session: None,
             gl_res: None,
         }
+    }
+
+    /// Returns whether the active GL context advertises
+    /// `GL_KHR_parallel_shader_compile` or `GL_ARB_parallel_shader_compile`.
+    pub fn parallel_shader_compile_supported(&self) -> bool {
+        self.gl_res
+            .as_ref()
+            .is_some_and(|res| res.parallel_shader_compile_supported)
+    }
+
+    /// Begin a stepped foreground shader warmup session covering all 9 GPU
+    /// scenes for `tier`.
+    pub fn begin_warmup(&mut self, tier: DeviceTier) -> WarmupProgress {
+        let backend = self
+            .gl_res
+            .as_ref()
+            .map(|res| {
+                WarmupBackend::detect(
+                    res.cache.gl_vendor(),
+                    res.cache.gl_renderer(),
+                    res.cache.gl_version(),
+                )
+            })
+            .unwrap_or(WarmupBackend::MesaGles);
+        let steps = build_warmup_plan(tier);
+        let estimator = CompileProgressEstimator::from_plan(&steps, backend);
+        let progress = estimator.snapshot();
+        self.warmup_session = Some(WarmupSession {
+            tier,
+            steps,
+            next_step: 0,
+            estimator,
+        });
+        progress
+    }
+
+    /// Execute one foreground warmup step at `32x32` into an offscreen FBO so
+    /// real FBO formats, VAO layouts, transform-feedback varyings, and
+    /// post-draw `ProgramBinaryState` refreshes all run identically to live
+    /// rendering.
+    ///
+    /// Updates [`CompileProgressEstimator`] and persists
+    /// `<cache_dir>/warmup_manifest.json` upon completing the final step.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn step_warmup(&mut self, gl: &glow::Context) -> Result<WarmupProgress> {
+        unsafe { self.ensure_gl_initialized(gl) }?;
+
+        // Reconcile the weight backend if `begin_warmup` was called before GL
+        // initialization completed.
+        if let (Some(res), Some(session)) = (self.gl_res.as_ref(), self.warmup_session.as_mut()) {
+            let detected = WarmupBackend::detect(
+                res.cache.gl_vendor(),
+                res.cache.gl_renderer(),
+                res.cache.gl_version(),
+            );
+            session
+                .estimator
+                .reconfigure_backend(&session.steps, detected);
+        }
+
+        let (tier, scene, snapshot) = {
+            let Some(session) = self.warmup_session.as_ref() else {
+                bail!("Warmup session has not been started; call begin_warmup first");
+            };
+            if session.next_step >= session.steps.len() {
+                return Ok(session.estimator.snapshot());
+            }
+            let step = &session.steps[session.next_step];
+            (session.tier, step.scene, Arc::new(step.snapshot.clone()))
+        };
+
+        let prev_scene = self.active_scene;
+        let prev_tier_override = self.tier_override;
+        let prev_snapshot = self.current_snapshot.take();
+
+        self.active_scene = scene;
+        self.tier_override = Some(tier);
+        self.warmup_snapshot_override = Some(snapshot);
+        self.pending_ping_pong_clear = true;
+        self.cached_packed_key = None;
+
+        let started = Instant::now();
+        let render_result = unsafe {
+            self.render_with_destination(
+                gl,
+                WARMUP_RENDER_SIZE,
+                WARMUP_RENDER_SIZE,
+                RenderDestination::InternalTexture,
+            )
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        self.warmup_snapshot_override = None;
+        self.active_scene = prev_scene;
+        self.tier_override = prev_tier_override;
+        self.current_snapshot = prev_snapshot;
+        self.pending_ping_pong_clear = true;
+        self.cached_packed_key = None;
+
+        render_result?;
+
+        let (progress, finished_tier) = {
+            let session = self
+                .warmup_session
+                .as_mut()
+                .expect("warmup_session active during step");
+            session.next_step += 1;
+            let progress = session.estimator.record_step(elapsed_ms);
+            (progress, progress.is_complete.then_some(session.tier))
+        };
+
+        if let (Some(done_tier), Some(cache_dir), Some(res)) = (
+            finished_tier,
+            self.cache_dir.as_deref(),
+            self.gl_res.as_ref(),
+        ) {
+            let manifest = WarmupManifest::new(
+                res.cache.gl_vendor(),
+                res.cache.gl_renderer(),
+                res.cache.gl_version(),
+                res.dialect,
+                done_tier,
+            );
+            if let Err(err) = manifest.write_atomic(cache_dir) {
+                warn!("Failed to persist warmup manifest: {err:#}");
+            }
+        }
+
+        Ok(progress)
+    }
+
+    /// Return the current foreground warmup progress snapshot, if a warmup
+    /// session has been started.
+    pub fn warmup_progress(&self) -> Option<WarmupProgress> {
+        self.warmup_session
+            .as_ref()
+            .map(|session| session.estimator.snapshot())
+    }
+
+    /// Dump measured normalized warmup weights as JSON for `--dump-weights`,
+    /// if a warmup session has been started.
+    pub fn warmup_weights_json(&self) -> Option<String> {
+        self.warmup_session
+            .as_ref()
+            .map(|session| session.estimator.dump_weights_json())
     }
 
     /// Override the device tier used for shader routing and post-processing
@@ -1272,19 +1710,26 @@ impl GlVisualizerRenderer {
         let Some(res) = self.gl_res.as_mut() else {
             return 0;
         };
-        let changed_indices: Vec<(ProgramId, String)> = res
+        let changed_indices: Vec<(ProgramId, String, Option<String>, String)> = res
             .programs
             .iter()
             .enumerate()
             .filter(|(_, loaded)| loaded.watch.as_ref().is_some_and(ShaderWatch::has_changed))
-            .map(|(idx, loaded)| (ProgramId(idx), loaded.key.clone()))
+            .map(|(idx, loaded)| {
+                (
+                    ProgramId(idx),
+                    loaded.key.clone(),
+                    loaded.vert_key.clone(),
+                    loaded.frag_key.clone(),
+                )
+            })
             .collect();
         if changed_indices.is_empty() {
             return 0;
         }
 
         let dialect = res.dialect;
-        let vert = fullscreen_vertex_shader(dialect);
+        let fullscreen_vert = fullscreen_vertex_shader(dialect);
         // Use DirShaderProvider (not FallbackShaderProvider) so a transiently
         // missing/empty file during an editor's atomic save fails cleanly and
         // keeps the previous working program alive instead of silently
@@ -1292,17 +1737,27 @@ impl GlVisualizerRenderer {
         let provider = DirShaderProvider::new(&self.shader_dir);
         let mut reloaded = 0_usize;
 
-        for (prog_id, key) in changed_indices {
-            let result = preprocess_fragment_shader_with_deps(&provider, &key, dialect).and_then(
-                |preprocessed| {
-                    let (prog, binary_state) = unsafe {
-                        res.cache
-                            .compile_or_load_program_with_state(gl, vert, &preprocessed.source)
+        for (prog_id, key, vert_key, frag_key) in changed_indices {
+            let result = (|| -> Result<_> {
+                let (vert_src, mut deps) = if let Some(vk) = vert_key.as_deref() {
+                    let vp = preprocess_vertex_shader_with_deps(&provider, vk, dialect)?;
+                    (vp.source, vp.dependencies)
+                } else {
+                    (fullscreen_vert.to_string(), Vec::new())
+                };
+                let fp = preprocess_fragment_shader_with_deps(&provider, &frag_key, dialect)?;
+                for d in fp.dependencies {
+                    if !deps.contains(&d) {
+                        deps.push(d);
                     }
-                    .with_context(|| format!("Failed to compile hot-reloaded shader '{key}'"))?;
-                    Ok((prog, binary_state, preprocessed.dependencies))
-                },
-            );
+                }
+                let (prog, binary_state) = unsafe {
+                    res.cache
+                        .compile_or_load_program_with_state(gl, &vert_src, &fp.source)
+                }
+                .with_context(|| format!("Failed to compile hot-reloaded shader '{key}'"))?;
+                Ok((prog, binary_state, deps))
+            })();
 
             match result {
                 Ok((new_prog, new_binary_state, deps)) => {
@@ -1316,6 +1771,9 @@ impl GlVisualizerRenderer {
                     *loaded.binary_state.borrow_mut() = new_binary_state;
                     if res.active_program.get() == Some(prog_id) {
                         res.active_program.set(None);
+                    }
+                    if key == "bellamy_backdrop.frag" {
+                        res.bellamy_backdrop_key = None;
                     }
                     unsafe { gl.delete_program(old_prog) };
                     reloaded += 1;
@@ -1457,7 +1915,10 @@ impl GlVisualizerRenderer {
         }
 
         self.gl_res.as_ref().expect("gl_res").reset_frame_state();
-        self.current_snapshot = latest_snapshot().map(|p| p.snapshot);
+        self.current_snapshot = self
+            .warmup_snapshot_override
+            .clone()
+            .or_else(|| latest_snapshot().map(|p| p.snapshot));
 
         match self.active_scene {
             ActiveScene::Validation => unsafe {
@@ -1526,6 +1987,22 @@ impl GlVisualizerRenderer {
             if let Some(mut meadow) = res.meadow.take() {
                 meadow.destroy(gl);
             }
+            let mesh_ctx = crate::mesh::GlMeshCtx::from_active(gl);
+            if let Some(mut crt_wall) = res.crt_wall.take() {
+                crt_wall.destroy(mesh_ctx);
+            }
+            if let Some(mut neon_street) = res.neon_street.take() {
+                neon_street.destroy(mesh_ctx);
+            }
+            if let Some(mut torii_sea) = res.torii_sea.take() {
+                torii_sea.destroy(mesh_ctx);
+            }
+            if let Some(mut armillary) = res.armillary.take() {
+                armillary.destroy(mesh_ctx);
+            }
+            if let Some(mut growth) = res.growth.take() {
+                growth.destroy(mesh_ctx);
+            }
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -1552,11 +2029,59 @@ impl GlVisualizerRenderer {
             GlslDialect::Core330
         };
         let supports_invalidate = supports_invalidate_framebuffer(gl);
+        let exts = gl.supported_extensions();
+        let parallel_shader_compile_supported = exts.contains("GL_KHR_parallel_shader_compile")
+            || exts.contains("GL_ARB_parallel_shader_compile");
+        if parallel_shader_compile_supported {
+            unsafe { gl.max_shader_compiler_threads(0xFFFF_FFFF) };
+            debug!(
+                "Enabled parallel GL shader compilation (max_shader_compiler_threads = 0xFFFFFFFF)"
+            );
+        }
         debug!(
-            "Initialized visualizer-gl with dialect={dialect:?} invalidate_fbo={supports_invalidate} (GL version: {version})"
+            "Initialized visualizer-gl with dialect={dialect:?} invalidate_fbo={supports_invalidate} parallel_compile={parallel_shader_compile_supported} (GL version: {version})"
         );
 
         let cache = unsafe { ProgramCache::from_gl(gl, self.cache_dir.clone()) };
+        if let Some(ref cache_dir) = self.cache_dir {
+            match WarmupManifest::verify_against(
+                cache_dir,
+                cache.gl_vendor(),
+                cache.gl_renderer(),
+                cache.gl_version(),
+                dialect,
+            ) {
+                WarmupManifestCheck::Matched(manifest) => {
+                    debug!(
+                        "Warmup manifest matched active GL context (tier={}, completed_at={})",
+                        manifest.tier, manifest.completed_at_unix_secs
+                    );
+                }
+                WarmupManifestCheck::Missing => {
+                    debug!(
+                        "No warmup manifest found in {} (cold or un-warmed cache)",
+                        cache_dir.display()
+                    );
+                }
+                WarmupManifestCheck::Mismatch { mismatches, .. } => {
+                    let details = mismatches
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    warn!(
+                        "Warmup manifest in {} drifted from active GL context: {details}",
+                        cache_dir.display()
+                    );
+                }
+                WarmupManifestCheck::Corrupt(err) => {
+                    warn!(
+                        "Warmup manifest in {} is unreadable or corrupt: {err}",
+                        cache_dir.display()
+                    );
+                }
+            }
+        }
         let empty_vao = unsafe { gl.create_vertex_array() }
             .map_err(|e| anyhow::anyhow!("glCreateVertexArray failed: {e}"))?;
         let fallback_tex = unsafe { create_1x1_solid_texture(gl, [0, 0, 0, 255]) }?;
@@ -1566,6 +2091,7 @@ impl GlVisualizerRenderer {
         self.gl_res = Some(GlResources {
             dialect,
             supports_invalidate,
+            parallel_shader_compile_supported,
             cache,
             empty_vao,
             fallback_tex,
@@ -1580,6 +2106,12 @@ impl GlVisualizerRenderer {
             vao_bound: Cell::new(false),
             assets: HashMap::new(),
             meadow: None,
+            crt_wall: None,
+            neon_street: None,
+            torii_sea: None,
+            armillary: None,
+            growth: None,
+            bellamy_backdrop_key: None,
         });
         Ok(())
     }
@@ -1591,17 +2123,21 @@ impl GlVisualizerRenderer {
         height: u32,
         scene_display_name: &str,
     ) -> SceneFramePrep {
-        let published = latest_snapshot();
-        let (generation, snapshot) = match published {
-            Some(p) => (p.generation, p.snapshot),
-            None => (
-                0,
-                Arc::new(default_scene_snapshot(
-                    scene_display_name,
-                    self.start_instant.elapsed().as_secs_f32(),
-                )),
-            ),
-        };
+        let (generation, snapshot) =
+            if let Some(override_snap) = self.warmup_snapshot_override.as_ref() {
+                (0, Arc::clone(override_snap))
+            } else {
+                match latest_snapshot() {
+                    Some(p) => (p.generation, p.snapshot),
+                    None => (
+                        0,
+                        Arc::new(default_scene_snapshot(
+                            scene_display_name,
+                            self.start_instant.elapsed().as_secs_f32(),
+                        )),
+                    ),
+                }
+            };
 
         let effective_tier = self.tier_override.unwrap_or(snapshot.tier);
         let profile = TierRenderProfile::from_tier(effective_tier);
@@ -1700,6 +2236,8 @@ impl GlVisualizerRenderer {
         let prog_id = ProgramId(res.programs.len());
         res.programs.push(LoadedProgram {
             key: key.to_string(),
+            vert_key: None,
+            frag_key: key.to_string(),
             program: prog,
             watch,
             common_uniforms,
@@ -1708,6 +2246,54 @@ impl GlVisualizerRenderer {
             binary_state: RefCell::new(binary_state),
         });
         res.program_indices.insert(key.to_string(), prog_id);
+        Ok(prog_id)
+    }
+
+    pub(crate) unsafe fn get_or_compile_program_pair(
+        &mut self,
+        gl: &glow::Context,
+        vert_key: &str,
+        frag_key: &str,
+    ) -> Result<ProgramId> {
+        let res = self.gl_res.as_mut().expect("gl_res initialized");
+        let combined_key = format!("{vert_key}+{frag_key}");
+        if let Some(&prog_id) = res.program_indices.get(&combined_key) {
+            return Ok(prog_id);
+        }
+        let dialect = res.dialect;
+        let provider = FallbackShaderProvider::new(&self.shader_dir);
+        let vert_pre = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)?;
+        let frag_pre = preprocess_fragment_shader_with_deps(&provider, frag_key, dialect)?;
+        let watch = if self.hot_reload_enabled {
+            let mut deps = vert_pre.dependencies;
+            for d in frag_pre.dependencies {
+                if !deps.contains(&d) {
+                    deps.push(d);
+                }
+            }
+            Some(ShaderWatch::capture(&self.shader_dir, &deps))
+        } else {
+            None
+        };
+        let (prog, binary_state) = unsafe {
+            res.cache
+                .compile_or_load_program_with_state(gl, &vert_pre.source, &frag_pre.source)
+        }
+        .with_context(|| format!("Failed to build program pair '{combined_key}'"))?;
+        let common_uniforms = unsafe { CommonUniforms::query(gl, prog) };
+        let prog_id = ProgramId(res.programs.len());
+        res.programs.push(LoadedProgram {
+            key: combined_key.clone(),
+            vert_key: Some(vert_key.to_string()),
+            frag_key: frag_key.to_string(),
+            program: prog,
+            watch,
+            common_uniforms,
+            uniform_locations: RefCell::new(HashMap::new()),
+            sampler_units: RefCell::new(Vec::new()),
+            binary_state: RefCell::new(binary_state),
+        });
+        res.program_indices.insert(combined_key, prog_id);
         Ok(prog_id)
     }
 
@@ -1753,6 +2339,7 @@ impl GlVisualizerRenderer {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) unsafe fn ensure_mrt_target(
         &mut self,
         gl: &glow::Context,
@@ -1770,6 +2357,7 @@ impl GlVisualizerRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) unsafe fn ensure_mrt_target_with_formats(
         &mut self,
         gl: &glow::Context,
@@ -2443,6 +3031,11 @@ unsafe fn upload_rgba_texture(
             glow::UNSIGNED_BYTE,
             PixelUnpackData::Slice(Some(img.as_raw())),
         );
+        if let Some(max_level) = sampling.max_mipmap_level {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max_level);
+            gl.generate_mipmap(glow::TEXTURE_2D);
+        }
     }
     Ok(texture)
 }
@@ -2511,10 +3104,14 @@ mod tests {
         let prod_shaders = [
             "armillary.frag",
             "armillary_lite.frag",
+            "armillary/resolve.frag",
+            "armillary/resolve_lite.frag",
             "bellamy.frag",
+            "bellamy_backdrop.frag",
             "crt_wall_geom.frag",
             "crt_wall_geom_t0.frag",
             "crt_wall_scope.frag",
+            "crt_wall/scope_decay.frag",
             "crt_wall_view.frag",
             "crt_wall_view_lite.frag",
             "crt_wall_sides_t0.frag",
@@ -2522,8 +3119,12 @@ mod tests {
             "crt_wall_screen_t0.frag",
             "emoji_tunnel.frag",
             "emoji_tunnel_lite.frag",
+            "emoji_tunnel_t0.frag",
+            "emoji_tunnel_t1.frag",
             "growth_view.frag",
             "growth_view_lite.frag",
+            "growth_geom_lite.frag",
+            "growth_shade_lite.frag",
             "growth_depth.frag",
             "growth_dof.frag",
             "neon_street_ground.frag",
@@ -2584,7 +3185,8 @@ mod tests {
             for shader in prod_shaders {
                 let src = preprocess_fragment_shader(&provider, shader, dialect)
                     .unwrap_or_else(|e| panic!("preprocess {shader} ({tag}): {e}"));
-                let frag_path = tmp_dir.join(format!("{tag}_{shader}"));
+                let safe_name = shader.replace('/', "_");
+                let frag_path = tmp_dir.join(format!("{tag}_{safe_name}"));
                 fs::write(&frag_path, src).expect("write prod frag");
                 let out = Command::new("glslangValidator")
                     .arg(&frag_path)
@@ -2593,6 +3195,182 @@ mod tests {
                 assert!(
                     out.status.success(),
                     "glslangValidator failed for {shader} ({tag}):\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+
+            let crt_wall_rast_pairs = [
+                ("crt_wall/screen_lite.vert", "crt_wall/screen_t0.frag"),
+                ("crt_wall/screen_lite.vert", "crt_wall/screen_lite.frag"),
+                ("crt_wall/screen.vert", "crt_wall/screen.frag"),
+                ("crt_wall/front_lite.vert", "crt_wall/front_t0.frag"),
+                ("crt_wall/front_lite.vert", "crt_wall/front_lite.frag"),
+                ("crt_wall/front.vert", "crt_wall/front.frag"),
+                ("crt_wall/sides_lite.vert", "crt_wall/sides_t0.frag"),
+                ("crt_wall/sides_lite.vert", "crt_wall/sides_lite.frag"),
+                ("crt_wall/sides.vert", "crt_wall/sides.frag"),
+                ("crt_wall/back.vert", "crt_wall/back_t0.frag"),
+                ("crt_wall/back.vert", "crt_wall/back_lite.frag"),
+                ("crt_wall/back.vert", "crt_wall/back.frag"),
+                ("crt_wall/scope_line.vert", "crt_wall/scope_line.frag"),
+                (
+                    "neon_street/facade_shop.vert",
+                    "neon_street/facade_shop_t0.frag",
+                ),
+                (
+                    "neon_street/facade_shop.vert",
+                    "neon_street/facade_shop.frag",
+                ),
+                (
+                    "neon_street/facade_upper.vert",
+                    "neon_street/facade_upper_t0.frag",
+                ),
+                (
+                    "neon_street/facade_upper.vert",
+                    "neon_street/facade_upper.frag",
+                ),
+                ("neon_street/city.vert", "neon_street/city_t0.frag"),
+                ("neon_street/city.vert", "neon_street/city.frag"),
+                (
+                    "neon_street/billboard.vert",
+                    "neon_street/billboard_t0.frag",
+                ),
+                ("neon_street/billboard.vert", "neon_street/billboard.frag"),
+                ("neon_street/sign.vert", "neon_street/sign_t0.frag"),
+                ("neon_street/sign.vert", "neon_street/sign.frag"),
+                (
+                    "neon_street/solid_prop.vert",
+                    "neon_street/solid_prop_t0.frag",
+                ),
+                (
+                    "neon_street/solid_prop.vert",
+                    "neon_street/solid_prop_lite.frag",
+                ),
+                ("neon_street/solid_prop.vert", "neon_street/solid_prop.frag"),
+                (
+                    "neon_street/glyph_prop.vert",
+                    "neon_street/glyph_prop_t0.frag",
+                ),
+                (
+                    "neon_street/glyph_prop.vert",
+                    "neon_street/glyph_prop_lite.frag",
+                ),
+                ("neon_street/glyph_prop.vert", "neon_street/glyph_prop.frag"),
+                (
+                    "neon_street/cutout_prop.vert",
+                    "neon_street/cutout_prop_t0.frag",
+                ),
+                (
+                    "neon_street/cutout_prop.vert",
+                    "neon_street/cutout_prop.frag",
+                ),
+                ("neon_street/ground.vert", "neon_street/ground_t0.frag"),
+                ("neon_street/ground.vert", "neon_street/ground_t1.frag"),
+                (
+                    "neon_street/ground.vert",
+                    "neon_street/ground_t1_nomrt.frag",
+                ),
+                ("neon_street/ground.vert", "neon_street/ground.frag"),
+                ("neon_street/ground.vert", "neon_street/ground_nomrt.frag"),
+                ("neon_street/strings.vert", "neon_street/strings.frag"),
+                ("neon_street/wires.vert", "neon_street/wires.frag"),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_marks_lite.frag",
+                ),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_marks_lite_clip.frag",
+                ),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_faceted_lite.frag",
+                ),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_faceted_lite_clip.frag",
+                ),
+                ("torii_sea/torii_box.vert", "torii_sea/torii_marks.frag"),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_marks_clip.frag",
+                ),
+                ("torii_sea/torii_box.vert", "torii_sea/torii_faceted.frag"),
+                (
+                    "torii_sea/torii_box.vert",
+                    "torii_sea/torii_faceted_clip.frag",
+                ),
+                ("torii_sea/pillar.vert", "torii_sea/torii_marks.frag"),
+                ("torii_sea/pillar.vert", "torii_sea/torii_marks_clip.frag"),
+                ("torii_sea/pillar.vert", "torii_sea/torii_faceted.frag"),
+                ("torii_sea/pillar.vert", "torii_sea/torii_faceted_clip.frag"),
+                ("torii_sea/lantern.vert", "torii_sea/lantern_lite.frag"),
+                ("torii_sea/lantern.vert", "torii_sea/lantern.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sky_t0.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sky_lite.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sky.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_t0.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_marks_lite.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_faceted_lite.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_marks.frag"),
+                ("torii_sea/horizon.vert", "torii_sea/sea_faceted.frag"),
+                (
+                    "torii_sea/sea_mesh.vert",
+                    "torii_sea/sea_mesh_faceted_lite.frag",
+                ),
+                ("torii_sea/sea_mesh.vert", "torii_sea/sea_mesh_faceted.frag"),
+                (
+                    "torii_sea/spirit_ribbon.vert",
+                    "torii_sea/spirit_ribbon_lite.frag",
+                ),
+                (
+                    "torii_sea/spirit_ribbon.vert",
+                    "torii_sea/spirit_ribbon.frag",
+                ),
+                (
+                    "torii_sea/spirit_flake.vert",
+                    "torii_sea/spirit_flake_lite.frag",
+                ),
+                ("torii_sea/spirit_flake.vert", "torii_sea/spirit_flake.frag"),
+                ("armillary/planet.vert", "armillary/planet.frag"),
+                ("armillary/sky.vert", "armillary/sky.frag"),
+                ("armillary/mark.vert", "armillary/mark.frag"),
+                ("armillary/ring_line.vert", "armillary/ring_line_lite.frag"),
+                ("armillary/ring_line.vert", "armillary/ring_line.frag"),
+                ("armillary/shape.vert", "armillary/shape_lite.frag"),
+                ("armillary/shape.vert", "armillary/shape.frag"),
+                ("armillary/ascii_planet.vert", "armillary/ascii_planet.frag"),
+                ("growth/shadow.vert", "growth/shadow.frag"),
+                ("growth/plate.vert", "growth/plate_t0.frag"),
+                ("growth/plate.vert", "growth/plate_lite.frag"),
+                ("growth/plate.vert", "growth/plate.frag"),
+                ("growth/rod.vert", "growth/rod_t0.frag"),
+                ("growth/rod.vert", "growth/rod_lite.frag"),
+                ("growth/rod.vert", "growth/rod.frag"),
+                ("growth/sky.vert", "growth/sky_t0.frag"),
+                ("growth/sky.vert", "growth/sky_lite.frag"),
+                ("growth/sky.vert", "growth/sky.frag"),
+            ];
+            for (idx, (vert_key, frag_key)) in crt_wall_rast_pairs.iter().enumerate() {
+                let vert_src = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {vert_key} ({tag}): {e}"))
+                    .source;
+                let frag_src = preprocess_fragment_shader(&provider, frag_key, dialect)
+                    .unwrap_or_else(|e| panic!("preprocess {frag_key} ({tag}): {e}"));
+                let vp = tmp_dir.join(format!("{tag}_cw_{idx}.vert"));
+                let fp = tmp_dir.join(format!("{tag}_cw_{idx}.frag"));
+                fs::write(&vp, vert_src).expect("write cw vert");
+                fs::write(&fp, frag_src).expect("write cw frag");
+                let out = Command::new("glslangValidator")
+                    .arg("-l")
+                    .arg(&vp)
+                    .arg(&fp)
+                    .output()
+                    .expect("run glslangValidator on crt_wall rast pair");
+                assert!(
+                    out.status.success(),
+                    "glslangValidator link failed for ({vert_key}, {frag_key}) ({tag}):\nstdout: {}\nstderr: {}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );

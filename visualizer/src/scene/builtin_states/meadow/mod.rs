@@ -1124,7 +1124,7 @@ impl MeadowRuntime {
         song_seed: u32,
         using_song: bool,
         has_chart: bool,
-        quality_hi: bool,
+        tier: DeviceTier,
     ) -> Self {
         let mut rng = mulberry(seed ^ 0xA991_5EED);
         let terrain = Terrain::new(seed);
@@ -1164,7 +1164,11 @@ impl MeadowRuntime {
             tod_now,
             trans: None,
             pending_world: None,
-            view_d: if quality_hi { 228.0 } else { 74.0 },
+            view_d: match tier {
+                DeviceTier::T0 => 74.0,
+                DeviceTier::T1 => 128.0,
+                DeviceTier::T2 | DeviceTier::T3 => 228.0,
+            },
             grass_den: GrassDen::new(),
             wall: 0.0,
             last_world_param: if world_lock < 0 { 0 } else { world_lock + 1 },
@@ -1270,7 +1274,7 @@ impl MeadowRuntime {
         &mut self,
         wind: [f32; 2],
         dt: f32,
-        quality_hi: bool,
+        tier: DeviceTier,
         sv_b: usize,
         sv_c: usize,
     ) -> Vec<ParticleEmit> {
@@ -1392,7 +1396,11 @@ impl MeadowRuntime {
                 }
             }
 
-            let count = if quality_hi { d.n1 } else { (d.n0 / 3).max(1) };
+            let count = match tier {
+                DeviceTier::T0 => (d.n0 / 3).max(1),
+                DeviceTier::T1 => (d.n1 / 2).max(1),
+                DeviceTier::T2 | DeviceTier::T3 => d.n1,
+            };
             out.push(ParticleEmit {
                 count,
                 pk: [d.k as f32, d.bx, d.by, sz],
@@ -1478,15 +1486,7 @@ impl MeadowState {
             } else {
                 (world_param - 1).clamp(0, (NUM_THEMES - 1) as i32)
             };
-            let mut rt = MeadowRuntime::new(
-                seed,
-                world_lock,
-                wx_param,
-                42,
-                false,
-                false,
-                !matches!(tier, DeviceTier::T0),
-            );
+            let mut rt = MeadowRuntime::new(seed, world_lock, wx_param, 42, false, false, tier);
             rt.tod_p = (tod_frac.rem_euclid(1.0)) * 4.0;
             rt.tod_now = tod_sample(rt.tod_p);
             self.rt = Some(rt);
@@ -1564,7 +1564,7 @@ impl MeadowState {
                 ctx.frame.song_seed,
                 using_song,
                 has_chart,
-                quality_hi,
+                ctx.frame.tier,
             )
         });
 
@@ -1863,7 +1863,11 @@ impl MeadowState {
             + wx.ash * 0.007
             + wx.cloud * 0.0012;
 
-        let target_view_d = if quality_hi { 228.0 } else { 74.0 };
+        let target_view_d = match ctx.frame.tier {
+            DeviceTier::T0 => 74.0,
+            DeviceTier::T1 => 128.0,
+            DeviceTier::T2 | DeviceTier::T3 => 228.0,
+        };
         rt.view_d += (target_view_d - rt.view_d) * (dt * 0.6).min(1.0);
         let max_d = rt.view_d;
         let mist = tod.mist + wx.fog * 0.3 + wx.mist * 0.9;
@@ -1905,7 +1909,11 @@ impl MeadowState {
         let cam_mod = [rt.cam.x, wmod(rt.cam.z)];
         let horiz = cam_f[0].hypot(cam_f[2]).max(1e-4);
         let fw = [cam_f[0] / horiz, cam_f[2] / horiz];
-        let g_r = if quality_hi { 72.0 } else { 26.0 };
+        let g_r = match ctx.frame.tier {
+            DeviceTier::T0 => 26.0,
+            DeviceTier::T1 => 44.0,
+            DeviceTier::T2 | DeviceTier::T3 => 72.0,
+        };
         let ahead = |d: f32| -> [f32; 2] { [cam_mod[0] + fw[0] * d, cam_mod[1] + fw[1] * d] };
         rt.grass_den.s += (rt.grass_den.k - rt.grass_den.s) * (dt * 0.5).min(1.0);
         let gk = rt.grass_den.s;
@@ -1914,8 +1922,8 @@ impl MeadowState {
         let far_d = (gk * gk).clamp(0.35, 1.1);
         let per =
             |b: f32, d: f32, cap: f32| -> f32 { (b * d.min(1.15) - 0.01).ceil().clamp(2.0, cap) };
-        let grass_rings: [[f32; 8]; 3] = if quality_hi {
-            [
+        let grass_rings: [[f32; 8]; 3] = match ctx.frame.tier {
+            DeviceTier::T2 | DeviceTier::T3 => [
                 {
                     let c = ahead(10.0);
                     [
@@ -1955,10 +1963,39 @@ impl MeadowState {
                         ((1.0 - gk) * 1.8).clamp(0.0, 0.7),
                     ]
                 },
-            ]
-        } else {
-            // T0: skip BladeNear ring 0; cover 0..26m with 2 O(1) 20-blade card rings
-            [
+            ],
+            DeviceTier::T1 => [
+                // T1: skip BladeNear ring 0 + TF stalls; cover 0..44m with 2 lush O(1) card rings
+                [cam_mod[0], cam_mod[1], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                {
+                    let c = ahead(9.0);
+                    [
+                        c[0],
+                        c[1],
+                        -1.0,
+                        16.0,
+                        3.5,
+                        per(4.0, near_d, 4.0),
+                        near_d,
+                        ((1.0 - gk) * 1.2).clamp(0.0, 0.5),
+                    ]
+                },
+                {
+                    let c = ahead(28.0);
+                    [
+                        c[0],
+                        c[1],
+                        14.0,
+                        g_r + 1.0,
+                        6.0,
+                        per(3.0, mid_d, 3.0),
+                        mid_d,
+                        ((1.0 - gk) * 1.6).clamp(0.0, 0.65),
+                    ]
+                },
+            ],
+            DeviceTier::T0 => [
+                // T0: skip BladeNear ring 0; cover 0..26m with 2 O(1) 20-blade card rings
                 [cam_mod[0], cam_mod[1], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 {
                     let c = ahead(7.0);
@@ -1986,13 +2023,29 @@ impl MeadowState {
                         ((1.0 - gk) * 1.8).clamp(0.0, 0.7),
                     ]
                 },
-            ]
+            ],
         };
-        let fl_c = ahead(if quality_hi { 24.0 } else { 10.0 });
+        let fl_c = ahead(match ctx.frame.tier {
+            DeviceTier::T0 => 10.0,
+            DeviceTier::T1 => 16.0,
+            DeviceTier::T2 | DeviceTier::T3 => 24.0,
+        });
         let fl_near_c = ahead(5.0);
-        let fl_r = if quality_hi { 30.0 } else { 12.0 };
-        let fl_per = if quality_hi { 7.0 } else { 3.0 };
-        let fl_g = if quality_hi { 60.0 } else { 24.0 };
+        let fl_r = match ctx.frame.tier {
+            DeviceTier::T0 => 12.0,
+            DeviceTier::T1 => 22.0,
+            DeviceTier::T2 | DeviceTier::T3 => 30.0,
+        };
+        let fl_per = match ctx.frame.tier {
+            DeviceTier::T0 => 3.0,
+            DeviceTier::T1 => 5.0,
+            DeviceTier::T2 | DeviceTier::T3 => 7.0,
+        };
+        let fl_g = match ctx.frame.tier {
+            DeviceTier::T0 => 24.0,
+            DeviceTier::T1 => 44.0,
+            DeviceTier::T2 | DeviceTier::T3 => 60.0,
+        };
         let fl_near_g = 22.0f32;
 
         // God rays & shadow strength (verbatim app.js)
@@ -2061,7 +2114,7 @@ impl MeadowState {
         let (z_b1, z_b2, sv_b, sv_c) = rt.pack_zones_ubo();
 
         // Build all active particle emitters (k = 0..=11)
-        let particles = rt.build_particles(wind, dt, quality_hi, sv_b, sv_c);
+        let particles = rt.build_particles(wind, dt, ctx.frame.tier, sv_b, sv_c);
 
         // Sky & atmosphere auxiliary uniforms
         let sun_vis = smooth(-0.08, 0.06, el) * (1.0 - rt.theme_w[8] * 0.9);

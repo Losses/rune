@@ -92,6 +92,7 @@ flat out float vLodT;
 flat out vec4 vPalAmt;
 flat out vec4 vPalLt;
 flat out vec4 vPalMeta;
+flat out vec4 vToCBack;
 void main(){
   float lodT = smoothstep(uLod.y, uLod.z, length(aB.xz + uOff.xz));
   vLodT = lodT;
@@ -108,6 +109,7 @@ void main(){
     vPalAmt = vec4(0.0);
     vPalLt = vec4(0.0);
     vPalMeta = vec4(0.0);
+    vToCBack = vec4(0.0, 0.0, 1.0, 0.0);
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
@@ -134,6 +136,7 @@ void main(){
       vQ = vec2(0.0);
       vL = aL;
       vCtr = rc;
+      vToCBack = vec4(0.0, 0.0, 1.0, 0.0);
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
@@ -150,6 +153,7 @@ void main(){
       vPalAmt = vec4(0.0);
       vPalLt = vec4(0.0);
       vPalMeta = vec4(0.0);
+      vToCBack = vec4(0.0, 0.0, 1.0, 0.0);
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
@@ -169,8 +173,16 @@ void main(){
   }
 
   float r = aL.x * (1.0 + 0.04 * uBeat.x);
+  vec3 toC = normalize(-rc);
+  float backLit = 0.35 * pow(max(dot(-toC, uSunDir), 0.0), 3.0);
+  vToCBack = vec4(toC, backLit);
+#if MEADOW_BLOB_FAR
+  vec3 rel = rc + (uCamR * aQ.x + uCamU * aQ.y) * r * 1.25;
+  vRel = rel; vQ = aQ * 1.25; vL = aL; vCtr = rc;
+#else
   vec3 rel = rc + (uCamR * aQ.x + uCamU * aQ.y) * r * 1.32;
   vRel = rel; vQ = aQ * 1.32; vL = aL; vCtr = rc;
+#endif
   gl_Position = uVP * vec4(rel, 1.0);
 }
 #endif

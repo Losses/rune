@@ -22,6 +22,7 @@ import 'engine/tier_frame_pace.dart';
 import 'visualizer_controller.dart';
 import 'visualizer_loading_indicator.dart';
 import 'visualizer_render_size.dart';
+import 'visualizer_warmup_overlay.dart';
 
 const int _engineTickFps = 60;
 
@@ -270,6 +271,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   bool _sceneRendered = false;
   Timer? _statusTimer;
   final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
+  RuneGlWarmupProgress? _warmupProgress;
 
   VisualizerController get _controller => widget.controller;
   bool get _isUsingNativeGl =>
@@ -349,6 +351,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           _renderer.clearVisualState();
           _hasFrame.value = false;
         } else {
+          _warmupProgress = null;
           if (!_controller.isDisposed) {
             _controller.nativeTextureId.value = null;
           }
@@ -415,6 +418,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _preparedScenePath = null;
     _stableFrameCount = 0;
     _sceneRendered = false;
+    _warmupProgress = null;
     _sleep.cancel();
     if (_ticker.isActive) {
       _ticker.stop();
@@ -722,6 +726,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _problems.setShaderError(error.toString());
   }
 
+  void _handleNativeGlWarmupProgress(RuneGlWarmupProgress progress) {
+    if (_disposed || !mounted) return;
+    setState(() {
+      _warmupProgress = progress;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
@@ -766,26 +777,37 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       return ColoredBox(
         key: const ValueKey('visualizer_native_gl'),
         color: Colors.black,
-        child: RuneGlTextureView(
-          sceneId: nativeScene,
-          active: _visible != false,
-          targetWidth: renderSize?.$1,
-          targetHeight: renderSize?.$2,
-          filterQuality: spec.pixelArt ? FilterQuality.none : FilterQuality.low,
-          shouldRenderFrame: profile.targetFps < 60
-              ? (frameTime) =>
-                    TierFramePace.shared.due(frameTime, profile.targetFps)
-              : null,
-          sleepAfterTick: profile.tier.number <= 1
-              ? () => TierFramePace.shared.sleep(
-                  profile.targetFps,
-                  refreshRate,
-                )
-              : null,
-          onTextureReady: _handleNativeGlReady,
-          onTextureIdChanged: _handleNativeGlTextureIdChanged,
-          onFrameRendered: _handleNativeGlFrameRendered,
-          onError: _handleNativeGlError,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            RuneGlTextureView(
+              sceneId: nativeScene,
+              active: _visible != false,
+              targetWidth: renderSize?.$1,
+              targetHeight: renderSize?.$2,
+              filterQuality: spec.pixelArt
+                  ? FilterQuality.none
+                  : FilterQuality.low,
+              shouldRenderFrame: profile.targetFps < 60
+                  ? (frameTime) =>
+                        TierFramePace.shared.due(frameTime, profile.targetFps)
+                  : null,
+              sleepAfterTick: profile.tier.number <= 1
+                  ? () => TierFramePace.shared.sleep(
+                      profile.targetFps,
+                      refreshRate,
+                    )
+                  : null,
+              onTextureReady: _handleNativeGlReady,
+              onTextureIdChanged: _handleNativeGlTextureIdChanged,
+              onFrameRendered: _handleNativeGlFrameRendered,
+              onError: _handleNativeGlError,
+              warmupOnFirstOpen: true,
+              warmupTier: tier.number,
+              onWarmupProgress: _handleNativeGlWarmupProgress,
+            ),
+            VisualizerWarmupOverlay(progress: _warmupProgress),
+          ],
         ),
       );
     }

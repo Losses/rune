@@ -12,6 +12,12 @@ using RuneGlDestroyFn = void (*)(void*, GetProcAddrFn);
 using RuneGlSetSceneFn = int32_t (*)(void*, const char*);
 using RuneGlRenderFn = int32_t (*)(void*, uint32_t, uint32_t, GetProcAddrFn,
                                    uint32_t*);
+using RuneGlWarmupBeginFn = int32_t (*)(void*, uint32_t, RuneGlWarmupProgress*);
+using RuneGlWarmupStepFn = int32_t (*)(void*,
+                                       GetProcAddrFn,
+                                       RuneGlWarmupProgress*);
+using RuneGlWarmupGetProgressFn = int32_t (*)(const void*,
+                                              RuneGlWarmupProgress*);
 
 struct HubSymbols {
   void* handle = nullptr;
@@ -19,6 +25,9 @@ struct HubSymbols {
   RuneGlDestroyFn destroy = nullptr;
   RuneGlSetSceneFn set_scene = nullptr;
   RuneGlRenderFn render = nullptr;
+  RuneGlWarmupBeginFn warmup_begin = nullptr;
+  RuneGlWarmupStepFn warmup_step = nullptr;
+  RuneGlWarmupGetProgressFn warmup_get_progress = nullptr;
 };
 
 const void* resolve_gl_proc_addr(const char* name) {
@@ -64,7 +73,34 @@ bool load_hub_symbols(HubSymbols* out, GError** error) {
   out->destroy = destroy_fn;
   out->set_scene = set_scene_fn;
   out->render = render_fn;
+  out->warmup_begin = reinterpret_cast<RuneGlWarmupBeginFn>(
+      dlsym(sym_source, "rune_gl_warmup_begin"));
+  out->warmup_step = reinterpret_cast<RuneGlWarmupStepFn>(
+      dlsym(sym_source, "rune_gl_warmup_step"));
+  out->warmup_get_progress = reinterpret_cast<RuneGlWarmupGetProgressFn>(
+      dlsym(sym_source, "rune_gl_warmup_get_progress"));
   return true;
+}
+
+GLuint ensure_black_placeholder_tex(GLuint* tex_slot) {
+  if (*tex_slot != 0) {
+    return *tex_slot;
+  }
+  GLuint tex = 0;
+  glGenTextures(1, &tex);
+  if (tex != 0) {
+    glBindTexture(GL_TEXTURE_2D, tex);
+    const uint8_t black[4] = {0, 0, 0, 255};
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 black);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    *tex_slot = tex;
+  }
+  return *tex_slot;
 }
 
 }  // namespace
@@ -80,6 +116,12 @@ struct _RuneGlTexture {
   uint32_t width;
   uint32_t height;
   gchar* pending_scene_id;
+  gboolean warmup_begin_pending;
+  uint32_t pending_warmup_tier;
+  gboolean warmup_active;
+  gboolean warmup_has_progress;
+  RuneGlWarmupProgress warmup_progress;
+  GLuint warmup_placeholder_tex;
   gboolean pending_destroy;
   gboolean destroy_idle_posted;
   RuneGlTextureDestroyCallback on_destroyed_cb;
@@ -139,10 +181,16 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
   uint32_t req_h = self->height < 2 ? 2 : self->height;
   gchar* scene_id = self->pending_scene_id;
   self->pending_scene_id = nullptr;
+  gboolean warmup_begin_pending = self->warmup_begin_pending;
+  uint32_t warmup_tier = self->pending_warmup_tier;
+  self->warmup_begin_pending = FALSE;
+  gboolean warmup_active = self->warmup_active;
   void* renderer = self->renderer;
   RuneGlSetSceneFn set_scene_fn = self->syms.set_scene;
   RuneGlRenderFn render_fn = self->syms.render;
   RuneGlDestroyFn destroy_fn = self->syms.destroy;
+  RuneGlWarmupBeginFn warmup_begin_fn = self->syms.warmup_begin;
+  RuneGlWarmupStepFn warmup_step_fn = self->syms.warmup_step;
   gboolean should_post_idle = FALSE;
 
   if (pending_destroy) {
@@ -159,6 +207,10 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
 
   if (pending_destroy) {
     g_free(scene_id);
+    if (self->warmup_placeholder_tex != 0) {
+      glDeleteTextures(1, &self->warmup_placeholder_tex);
+      self->warmup_placeholder_tex = 0;
+    }
     if (renderer != nullptr && destroy_fn != nullptr) {
       destroy_fn(renderer, &resolve_gl_proc_addr);
     }
@@ -185,6 +237,50 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
       return FALSE;
     }
     g_free(scene_id);
+  }
+
+  if (warmup_active) {
+    RuneGlWarmupProgress progress{};
+    if (warmup_begin_pending && warmup_begin_fn != nullptr) {
+      warmup_begin_fn(renderer, warmup_tier, &progress);
+    }
+    if (warmup_step_fn != nullptr) {
+      int32_t step_rc =
+          warmup_step_fn(renderer, &resolve_gl_proc_addr, &progress);
+      if (step_rc != 0) {
+        progress.is_complete = 1;
+        progress.progress = 1.0f;
+        progress.eta_seconds = 0.0f;
+        progress.current_scene_id = -1;
+      }
+    } else {
+      progress.is_complete = 1;
+      progress.progress = 1.0f;
+      progress.eta_seconds = 0.0f;
+      progress.current_scene_id = -1;
+    }
+
+    gboolean done = progress.is_complete != 0;
+    g_mutex_lock(&self->mutex);
+    self->warmup_progress = progress;
+    self->warmup_has_progress = TRUE;
+    if (done && !self->warmup_begin_pending) {
+      self->warmup_active = FALSE;
+    }
+    g_mutex_unlock(&self->mutex);
+
+    if (!done) {
+      GLuint placeholder =
+          ensure_black_placeholder_tex(&self->warmup_placeholder_tex);
+      if (placeholder != 0) {
+        *target = GL_TEXTURE_2D;
+        *name = placeholder;
+        *width = 1;
+        *height = 1;
+        return TRUE;
+      }
+      return FALSE;
+    }
   }
 
   uint32_t tex_id = 0;
@@ -264,6 +360,12 @@ static void rune_gl_texture_init(RuneGlTexture* self) {
   self->width = 2;
   self->height = 2;
   self->pending_scene_id = nullptr;
+  self->warmup_begin_pending = FALSE;
+  self->pending_warmup_tier = 2;
+  self->warmup_active = FALSE;
+  self->warmup_has_progress = FALSE;
+  self->warmup_progress = RuneGlWarmupProgress{0, 0, 0.0f, -1.0f, -1, 0};
+  self->warmup_placeholder_tex = 0;
   self->pending_destroy = FALSE;
   self->destroy_idle_posted = FALSE;
   self->on_destroyed_cb = nullptr;
@@ -349,6 +451,79 @@ gboolean rune_gl_texture_set_scene(RuneGlTexture* self,
   self->pending_scene_id = g_strdup(scene_id);
   g_mutex_unlock(&self->mutex);
   return TRUE;
+}
+
+gboolean rune_gl_texture_start_warmup(RuneGlTexture* self,
+                                      uint32_t tier,
+                                      RuneGlWarmupProgress* out_progress,
+                                      gboolean* out_active,
+                                      GError** error) {
+  g_return_val_if_fail(RUNE_IS_GL_TEXTURE(self), FALSE);
+  if (tier > 3) {
+    g_set_error(error, g_quark_from_static_string("rune_gl_texture"), 8,
+                "Invalid warmup tier %u (expected 0..=3)", tier);
+    return FALSE;
+  }
+
+  g_mutex_lock(&self->mutex);
+  if (self->pending_destroy || self->renderer == nullptr) {
+    g_mutex_unlock(&self->mutex);
+    g_set_error(error, g_quark_from_static_string("rune_gl_texture"), 6,
+                "RuneGlTexture is disposed");
+    return FALSE;
+  }
+
+  if (self->syms.warmup_begin == nullptr || self->syms.warmup_step == nullptr) {
+    RuneGlWarmupProgress done{0, 0, 1.0f, 0.0f, -1, 1};
+    self->warmup_active = FALSE;
+    self->warmup_begin_pending = FALSE;
+    self->warmup_has_progress = TRUE;
+    self->warmup_progress = done;
+    g_mutex_unlock(&self->mutex);
+    if (out_progress != nullptr) {
+      *out_progress = done;
+    }
+    if (out_active != nullptr) {
+      *out_active = FALSE;
+    }
+    return TRUE;
+  }
+
+  self->pending_warmup_tier = tier;
+  self->warmup_begin_pending = TRUE;
+  self->warmup_active = TRUE;
+  self->warmup_has_progress = TRUE;
+  self->warmup_progress =
+      RuneGlWarmupProgress{0, tier == 0 ? 9u : 11u, 0.0f, -1.0f, -1, 0};
+  RuneGlWarmupProgress snapshot = self->warmup_progress;
+  g_mutex_unlock(&self->mutex);
+
+  if (out_progress != nullptr) {
+    *out_progress = snapshot;
+  }
+  if (out_active != nullptr) {
+    *out_active = TRUE;
+  }
+  return TRUE;
+}
+
+gboolean rune_gl_texture_get_warmup_progress(
+    RuneGlTexture* self,
+    RuneGlWarmupProgress* out_progress,
+    gboolean* out_active) {
+  g_return_val_if_fail(RUNE_IS_GL_TEXTURE(self), FALSE);
+  g_mutex_lock(&self->mutex);
+  gboolean has_progress = self->warmup_has_progress;
+  if (has_progress) {
+    if (out_progress != nullptr) {
+      *out_progress = self->warmup_progress;
+    }
+    if (out_active != nullptr) {
+      *out_active = self->warmup_active;
+    }
+  }
+  g_mutex_unlock(&self->mutex);
+  return has_progress;
 }
 
 gboolean rune_gl_texture_request_destroy(

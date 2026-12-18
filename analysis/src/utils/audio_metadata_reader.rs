@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::{
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 use symphonia::core::{
     errors::Error,
     formats::{FormatOptions, FormatReader, Track},
@@ -16,9 +19,18 @@ use symphonia::default as symphonia_default;
 
 pub fn get_format(fsio: &FsIo, file_path: &str) -> Result<Box<dyn FormatReader>> {
     // Open the media source.
-    let src = fsio
+    let mut src = fsio
         .open(Path::new(file_path), OpenMode::Read)
         .with_context(|| "failed to open media")?;
+
+    // Trigger the first read before Symphonia probes so I/O failures on lazy
+    // remote streams (such as PermissionDenied) surface as typed errors rather
+    // than being masked as an unsupported format.
+    let mut header_byte = [0; 1];
+    src.read(&mut header_byte)
+        .with_context(|| "failed to read media header")?;
+    src.seek(SeekFrom::Start(0))
+        .with_context(|| "failed to rewind media after header read")?;
 
     // Create the media source stream.
     let source = FsioMediaSource::new(src);

@@ -39,6 +39,15 @@ struct CreateError {
   std::string message;
 };
 
+struct WarmupProgress {
+  uint32_t completed_steps = 0;
+  uint32_t total_steps = 0;
+  float progress = 0.0f;
+  float eta_seconds = -1.0f;
+  int32_t current_scene_id = -1;
+  uint8_t is_complete = 0;
+};
+
 // Dedicated ANGLE D3D11 + DXGI shared handle texture producer for Windows.
 //
 // Owns an independent D3D11 device, independent ANGLE EGLDisplay/EGLContext,
@@ -62,6 +71,11 @@ class RuneGlTextureWindows
   void Resize(uint32_t width, uint32_t height);
   bool SetScene(const std::string& scene_id, std::string* error_out);
   void RequestFrame();
+  bool StartWarmup(uint32_t tier,
+                   WarmupProgress* out_progress,
+                   bool* out_active,
+                   std::string* error_out);
+  bool GetWarmupProgress(WarmupProgress* out_progress, bool* out_active);
   void Dispose();
 
  private:
@@ -89,6 +103,9 @@ class RuneGlTextureWindows
   using RuneGlSetSceneFn = int32_t (*)(void*, const char*);
   using RuneGlRenderToSurfaceFn =
       int32_t (*)(void*, uint32_t, uint32_t, uint32_t, GetProcAddrFn);
+  using RuneGlWarmupBeginFn = int32_t (*)(void*, uint32_t, WarmupProgress*);
+  using RuneGlWarmupStepFn = int32_t (*)(void*, GetProcAddrFn, WarmupProgress*);
+  using RuneGlWarmupGetProgressFn = int32_t (*)(const void*, WarmupProgress*);
 
   struct HubSymbols {
     HMODULE module = nullptr;
@@ -97,6 +114,9 @@ class RuneGlTextureWindows
     RuneGlDestroyFn destroy = nullptr;
     RuneGlSetSceneFn set_scene = nullptr;
     RuneGlRenderToSurfaceFn render_to_surface = nullptr;
+    RuneGlWarmupBeginFn warmup_begin = nullptr;
+    RuneGlWarmupStepFn warmup_step = nullptr;
+    RuneGlWarmupGetProgressFn warmup_get_progress = nullptr;
   };
 
   explicit RuneGlTextureWindows(FlutterDesktopTextureRegistrarRef registrar,
@@ -165,6 +185,11 @@ class RuneGlTextureWindows
   uint32_t active_height_ = 0;
   std::string pending_scene_id_;
   bool has_pending_scene_ = false;
+  bool warmup_begin_pending_ = false;
+  uint32_t pending_warmup_tier_ = 2;
+  bool warmup_active_ = false;
+  bool warmup_has_progress_ = false;
+  WarmupProgress warmup_progress_{};
 
   std::shared_ptr<SurfaceSlot> slots_[2];
   std::vector<std::shared_ptr<SurfaceSlot>> retired_slots_;

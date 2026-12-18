@@ -987,21 +987,40 @@ impl EmojiTunnelState {
         for v in &self.scr {
             out.extend_from_slice(&[v.0, v.1, v.2, v.3]);
         }
-        // 3992..4280: tile_meta[0..144] = (csr_offset, count)
-        let mut cursor = 0usize;
-        for &cnt in &self.tile_n {
-            out.push(cursor as f32);
-            out.push(cnt as f32);
-            cursor += cnt as usize;
-        }
-        // 4280..: compact lossless CSR item list
+        // 3992..4280: tile_meta[0..144] = (csr_offset, solid_count + fx_count * 64)
+        // 4280..: compact lossless CSR item list partitioned per tile as
+        //   [solid/emoji items sorted front-to-back by zc | SPARK/LIGHT items in original order]
+        let mut csr_items: Vec<f32> = Vec::with_capacity(csr_len);
+        let mut solids: [usize; LIST] = [0; LIST];
+        let mut fxs: [usize; LIST] = [0; LIST];
         for k in 0..TILES {
             let cnt = self.tile_n[k] as usize;
             let row_start = k * LIST;
+            let mut solid_cnt = 0usize;
+            let mut fx_cnt = 0usize;
             for j in 0..cnt {
-                out.push(self.tile[row_start + j] as f32);
+                let item = self.tile[row_start + j] as usize;
+                let kind = (self.rx[item].3 / 10.0).floor();
+                if kind == SPARK || kind == LIGHT {
+                    fxs[fx_cnt] = item;
+                    fx_cnt += 1;
+                } else {
+                    solids[solid_cnt] = item;
+                    solid_cnt += 1;
+                }
+            }
+            solids[..solid_cnt].sort_by(|&a, &b| self.scr[a].3.total_cmp(&self.scr[b].3));
+            let cursor = csr_items.len();
+            out.push(cursor as f32);
+            out.push((solid_cnt + fx_cnt * 64) as f32);
+            for &item in &solids[..solid_cnt] {
+                csr_items.push(item as f32);
+            }
+            for &item in &fxs[..fx_cnt] {
+                csr_items.push(item as f32);
             }
         }
+        out.extend_from_slice(&csr_items);
         out
     }
 }
@@ -1055,5 +1074,42 @@ mod tests {
             }
         }
         assert!(last_state.iter().any(|&v| v != 0.0));
+
+        // Verify partitioned CSR tile layout: [solids sorted by ascending zc | SPARK/LIGHT].
+        let mut total_solids = 0usize;
+        let mut total_fxs = 0usize;
+        for tile_k in 0..super::TILES {
+            let csr_off = last_state[3992 + tile_k * 2] as usize;
+            let packed = last_state[3992 + tile_k * 2 + 1].round() as usize;
+            let fx_cnt = packed / 64;
+            let solid_cnt = packed % 64;
+            assert!(solid_cnt + fx_cnt <= super::LIST);
+            total_solids += solid_cnt;
+            total_fxs += fx_cnt;
+            let mut prev_zc = f32::NEG_INFINITY;
+            for j in 0..solid_cnt {
+                let item = last_state[4280 + csr_off + j].round() as usize;
+                let rx_w = last_state[904 + item * 4 + 3];
+                let kind = (rx_w / 10.0).floor();
+                assert!(
+                    kind != super::SPARK && kind != super::LIGHT,
+                    "solid partition contained SPARK/LIGHT"
+                );
+                let zc = last_state[3220 + item * 4 + 3];
+                assert!(zc >= prev_zc, "solids not sorted front-to-back");
+                prev_zc = zc;
+            }
+            for j in 0..fx_cnt {
+                let item = last_state[4280 + csr_off + solid_cnt + j].round() as usize;
+                let rx_w = last_state[904 + item * 4 + 3];
+                let kind = (rx_w / 10.0).floor();
+                assert!(
+                    kind == super::SPARK || kind == super::LIGHT,
+                    "fx partition contained non-SPARK/LIGHT"
+                );
+            }
+        }
+        assert!(total_solids > 0, "expected solid/emoji tile items");
+        assert!(total_fxs > 0, "expected spark/light tile items");
     }
 }

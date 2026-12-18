@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
@@ -20,23 +20,34 @@ const HEADER_LEN: usize = 16;
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Compute a deterministic SHA-256 hex key from the preprocessed fragment shader
-/// source and the active GL driver identity strings.
+fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+    hasher.update(b"\0");
+}
+
+/// Compute a deterministic SHA-256 hex key from the preprocessed vertex and
+/// fragment shader sources, optional transform feedback varyings, and the
+/// active GL driver identity strings.
 pub fn compute_cache_key(
+    preprocessed_vert_source: &str,
     preprocessed_frag_source: &str,
+    tf_varyings: &[&str],
     gl_vendor: &str,
     gl_renderer: &str,
     gl_version: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"rune-gl-prog-v1\0");
-    hasher.update(gl_vendor.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(gl_renderer.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(gl_version.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(preprocessed_frag_source.as_bytes());
+    hasher.update(b"rune-gl-prog-v2\0");
+    hash_len_prefixed(&mut hasher, gl_vendor.as_bytes());
+    hash_len_prefixed(&mut hasher, gl_renderer.as_bytes());
+    hash_len_prefixed(&mut hasher, gl_version.as_bytes());
+    hash_len_prefixed(&mut hasher, preprocessed_vert_source.as_bytes());
+    hash_len_prefixed(&mut hasher, preprocessed_frag_source.as_bytes());
+    hasher.update((tf_varyings.len() as u64).to_le_bytes());
+    for varying in tf_varyings {
+        hash_len_prefixed(&mut hasher, varying.as_bytes());
+    }
     let digest = hasher.finalize();
 
     let mut hex = String::with_capacity(digest.len() * 2);
@@ -175,9 +186,20 @@ impl ProgramCache {
         }
     }
 
-    pub fn cache_key_for(&self, frag_source: &str) -> String {
+    pub fn cache_key_for(&self, vert_source: &str, frag_source: &str) -> String {
+        self.cache_key_for_with_tf(vert_source, frag_source, &[])
+    }
+
+    pub fn cache_key_for_with_tf(
+        &self,
+        vert_source: &str,
+        frag_source: &str,
+        tf_varyings: &[&str],
+    ) -> String {
         compute_cache_key(
+            vert_source,
             frag_source,
+            tf_varyings,
             &self.gl_vendor,
             &self.gl_renderer,
             &self.gl_version,
@@ -188,6 +210,22 @@ impl ProgramCache {
     /// on-disk cache directory is configured.
     pub fn is_enabled(&self) -> bool {
         self.binary_formats_supported && self.cache_dir.is_some()
+    }
+
+    pub fn cache_dir(&self) -> Option<&Path> {
+        self.cache_dir.as_deref()
+    }
+
+    pub fn gl_vendor(&self) -> &str {
+        &self.gl_vendor
+    }
+
+    pub fn gl_renderer(&self) -> &str {
+        &self.gl_renderer
+    }
+
+    pub fn gl_version(&self) -> &str {
+        &self.gl_version
     }
 
     fn binary_path(&self, key: &str) -> Option<PathBuf> {
@@ -295,7 +333,27 @@ impl ProgramCache {
         vert_source: &str,
         frag_source: &str,
     ) -> Result<(glow::Program, ProgramBinaryState)> {
-        let key = self.cache_key_for(frag_source);
+        unsafe {
+            self.compile_or_load_program_with_state_and_tf(gl, vert_source, frag_source, None, &[])
+        }
+    }
+
+    /// Load or compile a linked GL program with optional attribute location 0
+    /// binding and Transform Feedback varyings (`GL_INTERLEAVED_ATTRIBS`),
+    /// returning both the program handle and its post-draw binary persistence
+    /// state.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn compile_or_load_program_with_state_and_tf(
+        &self,
+        gl: &glow::Context,
+        vert_source: &str,
+        frag_source: &str,
+        attrib_zero_name: Option<&str>,
+        tf_varyings: &[&str],
+    ) -> Result<(glow::Program, ProgramBinaryState)> {
+        let key = self.cache_key_for_with_tf(vert_source, frag_source, tf_varyings);
 
         if let Some((format, binary)) = self.read_cached_binary(&key) {
             let saved_len = binary.len();
@@ -322,7 +380,14 @@ impl ProgramCache {
         }
 
         let program = unsafe {
-            compile_and_link(gl, vert_source, frag_source, self.binary_formats_supported)
+            compile_and_link(
+                gl,
+                vert_source,
+                frag_source,
+                attrib_zero_name,
+                tf_varyings,
+                self.binary_formats_supported,
+            )
         }?;
 
         let mut saved_format = None;
@@ -416,6 +481,8 @@ unsafe fn compile_and_link(
     gl: &glow::Context,
     vert_source: &str,
     frag_source: &str,
+    attrib_zero_name: Option<&str>,
+    tf_varyings: &[&str],
     binary_retrievable: bool,
 ) -> Result<glow::Program> {
     let vert = unsafe { compile_shader(gl, glow::VERTEX_SHADER, vert_source) }?;
@@ -441,6 +508,12 @@ unsafe fn compile_and_link(
     unsafe {
         gl.attach_shader(program, vert);
         gl.attach_shader(program, frag);
+        if let Some(attr_name) = attrib_zero_name {
+            gl.bind_attrib_location(program, 0, attr_name);
+        }
+        if !tf_varyings.is_empty() {
+            gl.transform_feedback_varyings(program, tf_varyings, glow::INTERLEAVED_ATTRIBS);
+        }
         if binary_retrievable {
             gl.program_binary_retrievable_hint(program, true);
         }
@@ -465,22 +538,91 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn cache_key_is_deterministic_and_driver_sensitive() {
-        let k1 = compute_cache_key("void main() {}", "Mesa", "Radeon", "3.3 Core");
-        let k2 = compute_cache_key("void main() {}", "Mesa", "Radeon", "3.3 Core");
-        let k3 = compute_cache_key("void main() { }", "Mesa", "Radeon", "3.3 Core");
-        let k4 = compute_cache_key("void main() {}", "NVIDIA", "Radeon", "3.3 Core");
+    fn cache_key_is_deterministic_and_sensitive_to_all_inputs() {
+        let k1 = compute_cache_key(
+            "void main() { gl_Position = vec4(0.0); }",
+            "void main() {}",
+            &[],
+            "Mesa",
+            "Radeon",
+            "3.3 Core",
+        );
+        let k2 = compute_cache_key(
+            "void main() { gl_Position = vec4(0.0); }",
+            "void main() {}",
+            &[],
+            "Mesa",
+            "Radeon",
+            "3.3 Core",
+        );
+        let k_diff_vert = compute_cache_key(
+            "void main() { gl_Position = vec4(1.0); }",
+            "void main() {}",
+            &[],
+            "Mesa",
+            "Radeon",
+            "3.3 Core",
+        );
+        let k_diff_frag = compute_cache_key(
+            "void main() { gl_Position = vec4(0.0); }",
+            "void main() { }",
+            &[],
+            "Mesa",
+            "Radeon",
+            "3.3 Core",
+        );
+        let k_diff_tf = compute_cache_key(
+            "void main() { gl_Position = vec4(0.0); }",
+            "void main() {}",
+            &["tf0", "tf1"],
+            "Mesa",
+            "Radeon",
+            "3.3 Core",
+        );
+        let k_diff_tf_order = compute_cache_key(
+            "void main() { gl_Position = vec4(0.0); }",
+            "void main() {}",
+            &["tf1", "tf0"],
+            "Mesa",
+            "Radeon",
+            "3.3 Core",
+        );
+        let k_diff_tf_split = compute_cache_key(
+            "void main() { gl_Position = vec4(0.0); }",
+            "void main() {}",
+            &["tf0tf1"],
+            "Mesa",
+            "Radeon",
+            "3.3 Core",
+        );
+        let k_diff_driver = compute_cache_key(
+            "void main() { gl_Position = vec4(0.0); }",
+            "void main() {}",
+            &[],
+            "NVIDIA",
+            "Radeon",
+            "3.3 Core",
+        );
+        // Guard against boundary collisions between vert and frag sources.
+        let k_boundary_a = compute_cache_key("ab", "c", &[], "Mesa", "Radeon", "3.3 Core");
+        let k_boundary_b = compute_cache_key("a", "bc", &[], "Mesa", "Radeon", "3.3 Core");
+
         assert_eq!(k1, k2);
         assert_eq!(k1.len(), 64);
-        assert_ne!(k1, k3);
-        assert_ne!(k1, k4);
+        assert_ne!(k1, k_diff_vert);
+        assert_ne!(k1, k_diff_frag);
+        assert_ne!(k1, k_diff_tf);
+        assert_ne!(k_diff_tf, k_diff_tf_order);
+        assert_ne!(k_diff_tf, k_diff_tf_split);
+        assert_ne!(k1, k_diff_driver);
+        assert_ne!(k_boundary_a, k_boundary_b);
     }
 
     #[test]
     fn cache_roundtrip_and_corruption_handling() {
         let dir = TempDir::new().expect("tempdir");
         let cache = ProgramCache::for_test(Some(dir.path().to_path_buf()), true);
-        let key = cache.cache_key_for("frag_src");
+        let key = cache.cache_key_for("vert_src", "frag_src");
 
         assert!(cache.read_cached_binary(&key).is_none());
 
@@ -517,7 +659,7 @@ mod tests {
     fn post_draw_refresh_triggers_at_most_once_and_persists_larger_binary() {
         let dir = TempDir::new().expect("tempdir");
         let cache = ProgramCache::for_test(Some(dir.path().to_path_buf()), true);
-        let key = cache.cache_key_for("neon_street_arch.frag");
+        let key = cache.cache_key_for("fullscreen.vert", "neon_street_arch.frag");
 
         let pre_draw_binary = vec![0xAA; 16];
         cache.write_cached_binary(&key, 0x8741, &pre_draw_binary);
@@ -559,7 +701,7 @@ mod tests {
     fn post_draw_refresh_skips_write_when_size_not_larger_and_same_format() {
         let dir = TempDir::new().expect("tempdir");
         let cache = ProgramCache::for_test(Some(dir.path().to_path_buf()), true);
-        let key = cache.cache_key_for("neon_street_ground.frag");
+        let key = cache.cache_key_for("fullscreen.vert", "neon_street_ground.frag");
 
         let initial = vec![0x11; 32];
         cache.write_cached_binary(&key, 0x8741, &initial);
@@ -590,7 +732,7 @@ mod tests {
     fn post_draw_refresh_persists_when_format_changes_or_not_yet_saved() {
         let dir = TempDir::new().expect("tempdir");
         let cache = ProgramCache::for_test(Some(dir.path().to_path_buf()), true);
-        let key = cache.cache_key_for("format_change.frag");
+        let key = cache.cache_key_for("fullscreen.vert", "format_change.frag");
 
         // Not yet saved (`saved_binary_len == 0`) -> persists on first draw.
         let mut unsaved = ProgramBinaryState::new(key.clone(), None, 0);

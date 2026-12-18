@@ -12,6 +12,10 @@ pub struct TextureSampling {
     pub mag_filter: u32,
     pub wrap_s: u32,
     pub wrap_t: u32,
+    /// Optional mipmap level cap (`GL_TEXTURE_MAX_LEVEL`). When `Some(max)`,
+    /// static asset uploads call `glGenerateMipmap` and clamp mip sampling to
+    /// `0..=max` so texture atlases never bleed across cell boundaries.
+    pub max_mipmap_level: Option<i32>,
 }
 
 impl TextureSampling {
@@ -21,6 +25,17 @@ impl TextureSampling {
             mag_filter: glow::LINEAR,
             wrap_s: glow::CLAMP_TO_EDGE,
             wrap_t: glow::CLAMP_TO_EDGE,
+            max_mipmap_level: None,
+        }
+    }
+
+    pub const fn linear_mipmap_clamp(max_level: i32) -> Self {
+        Self {
+            min_filter: glow::LINEAR_MIPMAP_LINEAR,
+            mag_filter: glow::LINEAR,
+            wrap_s: glow::CLAMP_TO_EDGE,
+            wrap_t: glow::CLAMP_TO_EDGE,
+            max_mipmap_level: Some(max_level),
         }
     }
 
@@ -30,6 +45,7 @@ impl TextureSampling {
             mag_filter: glow::LINEAR,
             wrap_s: glow::REPEAT,
             wrap_t: glow::REPEAT,
+            max_mipmap_level: None,
         }
     }
 
@@ -39,6 +55,7 @@ impl TextureSampling {
             mag_filter: glow::NEAREST,
             wrap_s: glow::CLAMP_TO_EDGE,
             wrap_t: glow::CLAMP_TO_EDGE,
+            max_mipmap_level: None,
         }
     }
 }
@@ -52,6 +69,9 @@ pub enum TextureFormat {
     /// linearly filterable in OpenGL 3.3 Core, macOS OpenGL 4.1 Core,
     /// OpenGL ES 3.0+, and ANGLE D3D11.
     R8,
+    /// 4-channel 16-bit half-float RGBA (`GL_RGBA16F`) for linear HDR
+    /// accumulation passes.
+    Rgba16f,
 }
 
 impl TextureFormat {
@@ -59,6 +79,7 @@ impl TextureFormat {
         match self {
             Self::Rgba8 => (glow::RGBA8 as i32, glow::RGBA, glow::UNSIGNED_BYTE),
             Self::R8 => (glow::R8 as i32, glow::RED, glow::UNSIGNED_BYTE),
+            Self::Rgba16f => (glow::RGBA16F as i32, glow::RGBA, glow::HALF_FLOAT),
         }
     }
 }
@@ -89,6 +110,7 @@ pub fn supports_invalidate_framebuffer(gl: &glow::Context) -> bool {
 
 const COLOR_ATTACHMENTS_1: [u32; 1] = [glow::COLOR_ATTACHMENT0];
 const COLOR_ATTACHMENTS_2: [u32; 2] = [glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1];
+const DEPTH_ATTACHMENT_1: [u32; 1] = [glow::DEPTH_ATTACHMENT];
 
 /// Invalidate `count` color attachments (`1` or `2`) on the currently bound
 /// `GL_FRAMEBUFFER` if supported by the active GL / GLES context.
@@ -111,6 +133,20 @@ pub unsafe fn invalidate_color_attachments(gl: &glow::Context, count: usize) {
         _ => return,
     };
     unsafe { gl.invalidate_framebuffer(glow::FRAMEBUFFER, attachments) };
+}
+
+/// Invalidate `GL_DEPTH_ATTACHMENT` on the currently bound `GL_FRAMEBUFFER` if
+/// supported by the active GL / GLES context so tile-based GPUs skip depth
+/// tile write-back to DRAM.
+///
+/// # Safety
+/// Must be called with a valid, current OpenGL / OpenGL ES context and a
+/// non-default offscreen FBO with a depth attachment bound to `GL_FRAMEBUFFER`.
+pub unsafe fn invalidate_depth_attachment(gl: &glow::Context) {
+    if !supports_invalidate_framebuffer(gl) {
+        return;
+    }
+    unsafe { gl.invalidate_framebuffer(glow::FRAMEBUFFER, &DEPTH_ATTACHMENT_1) };
 }
 
 /// Allocate a 2D color attachment texture with the requested format and
@@ -525,6 +561,7 @@ pub struct DepthSceneTarget {
     pub depth_texture: Texture,
     pub width: u32,
     pub height: u32,
+    pub format: TextureFormat,
 }
 
 impl DepthSceneTarget {
@@ -536,15 +573,24 @@ impl DepthSceneTarget {
     /// # Safety
     /// Must be called with a valid, current OpenGL / OpenGL ES context.
     pub unsafe fn create(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
-        let color_texture = unsafe {
-            create_texture(
-                gl,
-                width,
-                height,
-                TextureFormat::Rgba8,
-                TextureSampling::linear_clamp(),
-            )
-        }?;
+        unsafe { Self::create_with_format(gl, width, height, TextureFormat::Rgba8) }
+    }
+
+    /// Allocate a color texture with `format` (`LINEAR`, `CLAMP_TO_EDGE`) and
+    /// a `DEPTH_COMPONENT24` depth texture (`NEAREST`, `CLAMP_TO_EDGE`), attach
+    /// them to `COLOR_ATTACHMENT0` and `DEPTH_ATTACHMENT` of a new FBO, and
+    /// verify `FRAMEBUFFER_COMPLETE`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn create_with_format(
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Result<Self> {
+        let color_texture =
+            unsafe { create_texture(gl, width, height, format, TextureSampling::linear_clamp()) }?;
 
         let depth_texture = match unsafe { gl.create_texture() } {
             Ok(tex) => tex,
@@ -632,6 +678,7 @@ impl DepthSceneTarget {
             depth_texture,
             width,
             height,
+            format,
         })
     }
 
@@ -648,12 +695,282 @@ impl DepthSceneTarget {
     }
 }
 
-/// Shared pool of named single-frame, MRT, depth-scene, and persistent ping-pong offscreen FBOs.
+/// Offscreen framebuffer with an `RGBA8` HDR color attachment
+/// (`COLOR_ATTACHMENT0`), an `R8` log-depth attachment (`COLOR_ATTACHMENT1`),
+/// and a `DEPTH_COMPONENT24` depth attachment (`DEPTH_ATTACHMENT`) for 3D
+/// hardware-rasterized scenes that also emit log-depth for post-process ink.
+pub struct DepthMrtSceneTarget {
+    pub fbo: Framebuffer,
+    pub color_texture: Texture,
+    pub aux_texture: Texture,
+    pub depth_texture: Texture,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DepthMrtSceneTarget {
+    /// Allocate an `RGBA8` color texture (`LINEAR`, `CLAMP_TO_EDGE`), an `R8`
+    /// log-depth texture (`LINEAR`, `CLAMP_TO_EDGE`), and a `DEPTH_COMPONENT24`
+    /// depth texture (`NEAREST`, `CLAMP_TO_EDGE`), attach them to a new FBO,
+    /// enable both color draw buffers, and verify `FRAMEBUFFER_COMPLETE`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn create(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
+        let color_texture = unsafe {
+            create_texture(
+                gl,
+                width,
+                height,
+                TextureFormat::Rgba8,
+                TextureSampling::linear_clamp(),
+            )
+        }?;
+
+        let aux_texture = match unsafe {
+            create_texture(
+                gl,
+                width,
+                height,
+                TextureFormat::R8,
+                TextureSampling::linear_clamp(),
+            )
+        } {
+            Ok(tex) => tex,
+            Err(err) => {
+                unsafe { gl.delete_texture(color_texture) };
+                return Err(err);
+            }
+        };
+
+        let depth_texture = match unsafe { gl.create_texture() } {
+            Ok(tex) => tex,
+            Err(e) => {
+                unsafe {
+                    gl.delete_texture(color_texture);
+                    gl.delete_texture(aux_texture);
+                }
+                bail!("glCreateTexture (depth MRT) failed: {e}");
+            }
+        };
+
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(depth_texture));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::DEPTH_COMPONENT24 as i32,
+                width as i32,
+                height as i32,
+                0,
+                glow::DEPTH_COMPONENT,
+                glow::UNSIGNED_INT,
+                PixelUnpackData::Slice(None),
+            );
+        }
+
+        let fbo = match unsafe { gl.create_framebuffer() } {
+            Ok(fbo) => fbo,
+            Err(e) => {
+                unsafe {
+                    gl.delete_texture(color_texture);
+                    gl.delete_texture(aux_texture);
+                    gl.delete_texture(depth_texture);
+                }
+                bail!("glCreateFramebuffer (depth MRT scene) failed: {e}");
+            }
+        };
+
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(color_texture),
+                0,
+            );
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT1,
+                glow::TEXTURE_2D,
+                Some(aux_texture),
+                0,
+            );
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::TEXTURE_2D,
+                Some(depth_texture),
+                0,
+            );
+            gl.draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(color_texture);
+                gl.delete_texture(aux_texture);
+                gl.delete_texture(depth_texture);
+                bail!("Incomplete depth MRT scene FBO ({width}x{height}): status=0x{status:x}");
+            }
+        }
+
+        Ok(Self {
+            fbo,
+            color_texture,
+            aux_texture,
+            depth_texture,
+            width,
+            height,
+        })
+    }
+
+    /// Release the underlying framebuffer, color, aux, and depth textures.
+    ///
+    /// # Safety
+    /// Must be called with the owning OpenGL / OpenGL ES context current.
+    pub unsafe fn destroy(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_framebuffer(self.fbo);
+            gl.delete_texture(self.color_texture);
+            gl.delete_texture(self.aux_texture);
+            gl.delete_texture(self.depth_texture);
+        }
+    }
+}
+
+/// Offscreen framebuffer with only a `DEPTH_COMPONENT24` depth texture
+/// (`DEPTH_ATTACHMENT`, `draw_buffers = [NONE]`) for hardware shadow maps.
+pub struct DepthOnlyTarget {
+    pub fbo: Framebuffer,
+    pub depth_texture: Texture,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DepthOnlyTarget {
+    /// Allocate a `DEPTH_COMPONENT24` depth texture (`NEAREST`, `CLAMP_TO_EDGE`),
+    /// attach it to `DEPTH_ATTACHMENT` of a new FBO with no color draw buffers,
+    /// and verify `FRAMEBUFFER_COMPLETE`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn create(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
+        let depth_texture = unsafe { gl.create_texture() }
+            .map_err(|e| anyhow::anyhow!("glCreateTexture (depth only) failed: {e}"))?;
+
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(depth_texture));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::DEPTH_COMPONENT24 as i32,
+                width as i32,
+                height as i32,
+                0,
+                glow::DEPTH_COMPONENT,
+                glow::UNSIGNED_INT,
+                PixelUnpackData::Slice(None),
+            );
+        }
+
+        let fbo = match unsafe { gl.create_framebuffer() } {
+            Ok(fbo) => fbo,
+            Err(e) => {
+                unsafe { gl.delete_texture(depth_texture) };
+                bail!("glCreateFramebuffer (depth only) failed: {e}");
+            }
+        };
+
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::TEXTURE_2D,
+                Some(depth_texture),
+                0,
+            );
+            gl.draw_buffers(&[glow::NONE]);
+            gl.read_buffer(glow::NONE);
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(depth_texture);
+                bail!("Depth-only FBO incomplete ({width}x{height}): status=0x{status:x}");
+            }
+        }
+
+        Ok(Self {
+            fbo,
+            depth_texture,
+            width,
+            height,
+        })
+    }
+
+    /// Release the framebuffer and depth texture.
+    ///
+    /// # Safety
+    /// Must be called with the owning OpenGL / OpenGL ES context current.
+    pub unsafe fn destroy(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_framebuffer(self.fbo);
+            gl.delete_texture(self.depth_texture);
+        }
+    }
+}
+
+/// Shared pool of named single-frame, MRT, depth-scene, depth-MRT, depth-only, and persistent ping-pong offscreen FBOs.
 #[derive(Default)]
 pub struct FboPool {
     targets: HashMap<String, RenderTarget>,
     mrt_targets: HashMap<String, MrtRenderTarget>,
     depth_targets: HashMap<String, DepthSceneTarget>,
+    depth_mrt_targets: HashMap<String, DepthMrtSceneTarget>,
+    depth_only_targets: HashMap<String, DepthOnlyTarget>,
     ping_pong: HashMap<String, PingPongTarget>,
 }
 
@@ -913,22 +1230,118 @@ impl FboPool {
         width: u32,
         height: u32,
     ) -> Result<(glow::Framebuffer, glow::Texture, glow::Texture)> {
+        unsafe {
+            self.ensure_depth_scene_target_with_format(
+                gl,
+                name,
+                width,
+                height,
+                TextureFormat::Rgba8,
+            )
+        }
+    }
+
+    /// Ensure a `format` + `DEPTH_COMPONENT24` depth-buffered scene FBO exists
+    /// at `width x height`, recreating it if dimensions or format changed.
+    /// Returns `(fbo, color_tex, depth_tex)`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn ensure_depth_scene_target_with_format(
+        &mut self,
+        gl: &glow::Context,
+        name: &str,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Result<(glow::Framebuffer, glow::Texture, glow::Texture)> {
         if let Some(existing) = self.depth_targets.get(name)
             && existing.width == width
             && existing.height == height
+            && existing.format == format
         {
             return Ok((existing.fbo, existing.color_texture, existing.depth_texture));
         }
         if let Some(old) = self.depth_targets.remove(name) {
             unsafe { old.destroy(gl) };
         }
-        let target = unsafe { DepthSceneTarget::create(gl, width, height) }?;
+        let target = unsafe { DepthSceneTarget::create_with_format(gl, width, height, format) }?;
         let triple = (target.fbo, target.color_texture, target.depth_texture);
         self.depth_targets.insert(name.to_string(), target);
         Ok(triple)
     }
 
-    /// Destroy every single-frame, MRT, depth-scene, and ping-pong target in the pool.
+    /// Ensure an `RGBA8` + `R8` log-depth + `DEPTH_COMPONENT24` depth-buffered
+    /// MRT scene FBO exists at `width x height`, recreating it if dimensions
+    /// changed. Returns `(fbo, color_tex, aux_tex, depth_tex)`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn ensure_depth_mrt_scene_target(
+        &mut self,
+        gl: &glow::Context,
+        name: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(
+        glow::Framebuffer,
+        glow::Texture,
+        glow::Texture,
+        glow::Texture,
+    )> {
+        if let Some(existing) = self.depth_mrt_targets.get(name)
+            && existing.width == width
+            && existing.height == height
+        {
+            return Ok((
+                existing.fbo,
+                existing.color_texture,
+                existing.aux_texture,
+                existing.depth_texture,
+            ));
+        }
+        if let Some(old) = self.depth_mrt_targets.remove(name) {
+            unsafe { old.destroy(gl) };
+        }
+        let target = unsafe { DepthMrtSceneTarget::create(gl, width, height) }?;
+        let quad = (
+            target.fbo,
+            target.color_texture,
+            target.aux_texture,
+            target.depth_texture,
+        );
+        self.depth_mrt_targets.insert(name.to_string(), target);
+        Ok(quad)
+    }
+
+    /// Ensure a `DEPTH_COMPONENT24` depth-only FBO (e.g. shadow map) exists at
+    /// `width x height`, recreating it if dimensions changed.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn ensure_depth_only_target(
+        &mut self,
+        gl: &glow::Context,
+        name: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(glow::Framebuffer, glow::Texture)> {
+        if let Some(existing) = self.depth_only_targets.get(name)
+            && existing.width == width
+            && existing.height == height
+        {
+            return Ok((existing.fbo, existing.depth_texture));
+        }
+        if let Some(old) = self.depth_only_targets.remove(name) {
+            unsafe { old.destroy(gl) };
+        }
+        let target = unsafe { DepthOnlyTarget::create(gl, width, height) }?;
+        let pair = (target.fbo, target.depth_texture);
+        self.depth_only_targets.insert(name.to_string(), target);
+        Ok(pair)
+    }
+
+    /// Destroy every single-frame, MRT, depth-scene, depth-MRT, depth-only, and ping-pong target in the pool.
     ///
     /// # Safety
     /// Must be called with the owning OpenGL / OpenGL ES context current.
@@ -945,6 +1358,14 @@ impl FboPool {
             unsafe { target.destroy(gl) };
         }
         self.depth_targets.clear();
+        for target in self.depth_mrt_targets.values() {
+            unsafe { target.destroy(gl) };
+        }
+        self.depth_mrt_targets.clear();
+        for target in self.depth_only_targets.values() {
+            unsafe { target.destroy(gl) };
+        }
+        self.depth_only_targets.clear();
         for pp in self.ping_pong.values() {
             unsafe { pp.destroy(gl) };
         }
@@ -978,6 +1399,10 @@ mod tests {
         assert_eq!(
             TextureFormat::R8.gl_params(),
             (glow::R8 as i32, glow::RED, glow::UNSIGNED_BYTE)
+        );
+        assert_eq!(
+            TextureFormat::Rgba16f.gl_params(),
+            (glow::RGBA16F as i32, glow::RGBA, glow::HALF_FLOAT)
         );
     }
 }

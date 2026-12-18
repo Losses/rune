@@ -251,3 +251,119 @@ On Mali-G52 (Bifrost, Radxa ZERO 3), register spills hurt both frame time (scrat
   - **Bifrost loop-carried `vec4` cache anti-pattern**: Keeping a loop-carried `vec4 curPack` (4 scalars) plus `bool overflow` and 3 live side/center booleans (`doLeft`, `doRight`, `doCenter`) across `nsHitStreet`'s intersection loop pushed `props_t0` over Bifrost's register budget (`5:67` spills). Instead, check overflow once before the loop and fold it into `int bucketBase = (rvReadStateV4Aligned(rawBase).x < -0.5) ? -1 : rawBase;`, fetch `rvReadStateV4Aligned(bucketBase + v * 4)` on demand in the loop header and extract `entry` via `rvSelect4` so the `vec4` dies before any intersection test, and pack all three flags into a single `int maskBits` tested inline with SkSL-safe integer arithmetic (zero dynamic `vec4` indexing, zero struct ternaries).
   - **`NS_PASS_PROPS` and `NS_PASS_GROUND` live-range hygiene**: Do not carry values across heavy loops (`nsHitStreet` in `NS_PASS_PROPS`, `nsStreetSheen` in `NS_PASS_GROUND`). In `NS_PASS_PROPS`, unpack `archT` directly from `textureLod(uArchDepth, uv, 0.0)`, defer `tg` (`!(d.y < 0.0 && (-o.y / d.y) <= things.x)`) and `keepUniforms` until after `nsHitStreet`, and re-sample `vec4 ad = textureLod(uArchDepth, uv, 0.0)` only inside the `!propHit` branch. In `NS_PASS_GROUND`, keep `inv`, `keepUniforms`, and `gAlb` out of `nsStreetSheen`'s live range.
 - **Reverted Round 10A experiment (`crt_wall`)**: Packing an `isScreen` flag into `uGeom.a` was benchmarked across all three devices and reverted because evaluating `cwScreenSd` in Pass 1 regressed Windows T2 boosted timing (`3.71-3.96 -> 4.80 ms`) and kept Radxa T0 flat (`15.31 ms`).
+
+## Lossless 3D hardware rasterization and final 9-scene verification (`da864c83c`)
+
+Commits `53dfad2fd` through `da864c83c` completed the lossless GPU optimization pass across all 9 native `visualizer-gl` scenes while preserving visual parity and zero `unsafe` code inside `visualizer-gl/src/scenes/`:
+
+- **Shared safe instanced mesh abstraction (`visualizer-gl/src/mesh.rs`, `c31f779ad`)**: Consolidated instanced 3D mesh VAO/VBO/IBO upload and draw wrappers into `mesh.rs`, keeping `scenes/` under `#![forbid(unsafe_code)]`.
+- **1:1 hardware 3D rasterization migrations**: Replaced heavy full-screen ray-marching and ray-grid loops with hardware depth-tested, back-face-culled 3D triangle rasterization in `crt-wall` (`99458b5f1`, followed by pool/noise precomputation, SIMD cabinet state, and AA polyline scope in `1d8159b0f`), `neon-street` (`80a2ca3cd`, followed by the upper/shop facade pass split in `14d4cb2a4`), `torii-sea` (`3c5b593e3`, followed by sky/sea horizon splitting and sea mark culling in `2c6610cd3`), `armillary` (`494ab2631`), and `growth` (`de7af36cb`).
+- **Zero-`discard` PowerVR HSR, Transform Feedback foliage, and T1 culling (`meadow`, `f631b28f7`, `b8abff226`, `da864c83c`)**: Eliminated fragment `discard` from opaque passes so tile-based GPUs (including PowerVR GE8300 HSR) can perform early depth rejection without stalling, baked instanced foliage via Transform Feedback, added T0 single-bucket chunk batching and `u16` index buffers, and in Round 3 (`da864c83c`) added T1 culling, TF compaction, and grass shading optimizations. On fixed snapshots on Radxa ZERO 3W (GPU 800 MHz, DMC 1056 MHz), Round 3 reduced `meadow` T1 from `41.76 ms` avg / `50.12 ms` p95 (`23.9 fps`) to `33.53 ms` avg (`-19.7%`) / `35.46 ms` p95 (`-29.3%`, `29.8 fps`), while keeping T0 flat at `9.31 ms` avg (`p95 10.24 -> 9.46 ms`, `-7.6%`).
+- **100% Mali-G52 zero-spill shader suite (`53dfad2fd`..`da864c83c`)**: Eliminated Bifrost register spills across every scene, including the final T1 `neon-street` facade spill (`8:514 -> 0:0` via `14d4cb2a4`). Verified with `BIFROST_MESA_DEBUG=shaderdb` at HEAD `da864c83c`: **507 of 507 compiled shader stages across T0 (`250/250`) and T1 (`257/257`) compile with `0:0 spills:fills`**.
+
+### Unified 9-scene benchmark on Radxa ZERO 3W (`HEAD = da864c83c`)
+
+Measured on Radxa ZERO 3W (RK3566, `Mali-G52 r1 (Panfrost)`, OpenGL ES 3.1 Mesa 22.3.6) via headless EGL/GBM driving the real `visualizer::Visualizer` simulation and `visualizer_gl::GlVisualizerRenderer` with GPU pinned to 800 MHz (`performance`), DMC pinned to 1056 MHz, `MESA_SHADER_CACHE_DISABLE=true`, `BIFROST_MESA_DEBUG=shaderdb`, 10 warmup frames + 60 measured warm frames per scene and tier (SoC temperature 66.3 °C start, 72.2 °C end). Strict PASS/FAIL gating requires both `avg` and `p95` within budget (`T0 <= 50.00 ms` at 20 fps; `T1 <= 33.33 ms` at 30 fps).
+
+#### T0 (`224 x 168`, 20 fps budget = 50.00 ms)
+
+| Scene | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Equiv. FPS | Cold compile (ms) | Spills (nz/total) | Gate (50 ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `armillary` | 3.29 | 3.29 | 3.48 | 3.54 | 303.5 | 863.4 | 0 / 27 | PASS |
+| `bellamy` | 3.60 | 3.60 | 3.71 | 4.04 | 277.7 | 2,806.5 | 0 / 9 | PASS |
+| `crt-wall` | 6.30 | 6.28 | 6.59 | 6.99 | 158.7 | 1,543.6 | 0 / 22 | PASS |
+| `emoji-tunnel` | 6.89 | 6.87 | 8.29 | 8.83 | 145.2 | 1,857.8 | 0 / 10 | PASS |
+| `growth` | 6.41 | 6.41 | 6.53 | 6.60 | 156.0 | 823.1 | 0 / 19 | PASS |
+| `meadow` | 4.32 | 4.32 | 4.44 | 4.53 | 231.7 | 9,780.0 | 0 / 87 | PASS |
+| `neon-street` | 6.83 | 6.81 | 7.15 | 7.28 | 146.3 | 10,891.2 | 0 / 40 | PASS |
+| `paperclip` | 3.20 | 3.20 | 3.30 | 3.39 | 312.7 | 976.6 | 0 / 9 | PASS |
+| `torii-sea` | 7.06 | 7.04 | 7.23 | 8.47 | 141.7 | 1,383.0 | 0 / 27 | PASS |
+
+All 9 scenes pass T0 with large headroom: the heaviest T0 scenes (`torii-sea`, 7.06 ms avg / 7.23 ms p95; `emoji-tunnel`, 6.89 ms avg / 8.29 ms p95) clear a 60 fps (`16.67 ms`) GPU frame budget by more than 2x on both avg and p95.
+
+#### T1 (`352 x 264`, 30 fps budget = 33.33 ms)
+
+| Scene | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Equiv. FPS | Cold compile (ms) | Spills (nz/total) | Gate (33.33 ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `armillary` | 5.09 | 5.06 | 5.59 | 5.69 | 196.4 | 851.6 | 0 / 27 | PASS |
+| `bellamy` | 7.57 | 7.51 | 8.17 | 8.39 | 132.1 | 2,814.1 | 0 / 9 | PASS |
+| `crt-wall` | 15.22 | 14.77 | 16.94 | 18.29 | 65.7 | 1,652.1 | 0 / 24 | PASS |
+| `emoji-tunnel` | 20.00 | 20.35 | 24.16 | 24.39 | 50.0 | 1,863.9 | 0 / 9 | PASS |
+| `growth` | 9.21 | 9.18 | 9.51 | 9.65 | 108.6 | 823.9 | 0 / 19 | PASS |
+| `meadow` | 32.49 | 33.35 | 38.80 | 52.35 | 30.8 | 9,838.3 | 0 / 87 | FAIL (p95 +5.47 ms) |
+| `neon-street` | 16.68 | 16.62 | 17.14 | 17.34 | 60.0 | 14,262.0 | 0 / 46 | PASS |
+| `paperclip` | 6.50 | 6.48 | 6.69 | 6.82 | 153.8 | 972.7 | 0 / 9 | PASS |
+| `torii-sea` | 15.45 | 15.25 | 17.22 | 18.75 | 64.7 | 1,460.6 | 0 / 27 | PASS |
+
+8 of 9 scenes pass T1 (`352 x 264` at 30 fps) on the T0-class Mali-G52 SBC, with major Round 3 T1 wins in `crt-wall` (`28.05 -> 15.22 ms`), `growth` (`20.12 -> 9.21 ms`), and `neon-street` (`25.32 -> 16.68 ms`, eliminating the last remaining Bifrost spill). `meadow` clears T1 avg (`32.49 ms` steady-state, and `33.53 ms` avg / `35.46 ms` p95 on the fixed-snapshot R3E A/B vs `41.76 ms` / `50.12 ms` baseline) while p95 remains above the 33.33 ms T1 budget on Mali-G52 (and dense random seeds or mid-run chunk streaming can spike higher).
+
+## Native 1.0x scaling restoration and unified 9-scene verification (`HEAD = d26d82086`)
+
+After removing secondary per-scene resolution scaling in `da2072437` (restoring native `1.0x` tier resolution on `armillary`, `growth`, `torii-sea`, `neon-street`, and `crt-wall`), a follow-up batch of architectural and T0/T1 optimizations landed across the renderer:
+
+- `neon-street`: Lossless wet-ground and MRT depth optimization (`426c4142c`) plus visual-preserving T0/T1 ground LOD (`d3a2985a0`).
+- `torii-sea`: Hardware sea mesh and precomputed pillar table (`d727252a8`).
+- `emoji-tunnel`: Tier-specialized shaders and mipmapped atlas (`482d887cb`).
+- `growth`: T0/T1 volumetric dust LOD and early-outs (`f571d0641`).
+- `crt-wall`: Glare, ghosting, RG8 noise, and idle scope pass optimizations (`7f42ce393`).
+- `meadow`: Dedicated T1 LOD budget and lite render path (`d26d82086`).
+
+### Unified 9-scene benchmark on Radxa ZERO 3W (`HEAD = d26d82086`)
+
+Measured on Radxa ZERO 3W (RK3566, `Mali-G52 r1 (Panfrost)`, OpenGL ES 3.1 Mesa 22.3.6) via headless EGL/GBM driving the real `visualizer::Visualizer` simulation and `visualizer_gl::GlVisualizerRenderer` (`aarch64-unknown-linux-gnu` `visualizer-bench`, `patchelf --set-interpreter /lib/ld-linux-aarch64.so.1`) with GPU pinned to 800 MHz (`performance`), DMC pinned to 1056 MHz (`performance`), `MESA_SHADER_CACHE_DISABLE=true`, `BIFROST_MESA_DEBUG=shaderdb`, 10 warmup frames + 60 measured warm frames per scene and tier, silent (SoC temperature 65.6 °C start, 73.3 °C end). Verified **392 of 392 compiled Bifrost shader stages across T0 (`184/184`) and T1 (`208/208`) compile with `0:0 spills:fills`**. Strict PASS/FAIL gating requires both `avg` and `p95` within budget (`T0 <= 50.00 ms` at 20 fps; `T1 <= 33.33 ms` at 30 fps).
+
+#### T0 (`224 x 168`, native `1.0x`, 20 fps budget = 50.00 ms)
+
+| Scene | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Equiv. FPS | Cold compile (ms) | Spills (nz/total) | Gate (50 ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `armillary` | 3.89 | 3.89 | 4.00 | 4.14 | 257.2 | 1,079.9 | 0 / 24 | PASS |
+| `bellamy` | 3.50 | 3.48 | 3.78 | 3.81 | 285.6 | 3,080.4 | 0 / 9 | PASS |
+| `crt-wall` | 8.13 | 8.13 | 8.35 | 8.50 | 123.0 | 1,505.3 | 0 / 21 | PASS |
+| `emoji-tunnel` | 4.04 | 4.01 | 4.24 | 4.49 | 247.7 | 1,699.6 | 0 / 10 | PASS |
+| `growth` | 7.24 | 7.25 | 7.37 | 7.42 | 138.1 | 888.2 | 0 / 18 | PASS |
+| `meadow` | 5.10 | 3.78 | 12.93 | 16.41 | 195.9 | 2,480.4 | 0 / 30 | PASS |
+| `neon-street` | 9.08 | 9.10 | 9.23 | 9.39 | 110.1 | 10,089.8 | 0 / 39 | PASS |
+| `paperclip` | 3.05 | 3.03 | 3.28 | 3.36 | 327.4 | 1,208.5 | 0 / 9 | PASS |
+| `torii-sea` | 8.37 | 8.34 | 8.63 | 8.68 | 119.5 | 1,201.7 | 0 / 24 | PASS |
+
+All 9 scenes pass T0 at full native `1.0x` tier resolution: the heaviest T0 scene (`neon-street`, 9.08 ms avg / 9.23 ms p95; `meadow` p95 12.93 ms during chunk updates) remains well under a 60 fps (`16.67 ms`) GPU frame budget, while `emoji-tunnel` dropped from `6.89 -> 4.04 ms` avg (`-41.4%`) and `meadow` T0 cold compile dropped from `9,780.0 -> 2,480.4 ms` (`-74.6%`).
+
+#### T1 (`352 x 264`, native `1.0x`, 30 fps budget = 33.33 ms)
+
+| Scene | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Equiv. FPS | Cold compile (ms) | Spills (nz/total) | Gate (33.33 ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `armillary` | 6.23 | 6.20 | 6.41 | 6.57 | 160.4 | 1,081.4 | 0 / 24 | PASS |
+| `bellamy` | 7.49 | 7.48 | 7.66 | 7.68 | 133.5 | 3,101.9 | 0 / 9 | PASS |
+| `crt-wall` | 15.49 | 14.89 | 17.61 | 18.20 | 64.6 | 1,590.7 | 0 / 24 | PASS |
+| `emoji-tunnel` | 14.65 | 14.54 | 15.42 | 15.58 | 68.3 | 1,846.1 | 0 / 10 | PASS |
+| `growth` | 11.70 | 11.70 | 11.82 | 11.83 | 85.5 | 939.8 | 0 / 18 | PASS |
+| `meadow` | 15.34 | 15.01 | 18.20 | 22.13 | 65.2 | 4,301.5 | 0 / 45 | PASS |
+| `neon-street` | 23.93 | 23.28 | 25.73 | 27.05 | 41.8 | 13,555.9 | 0 / 45 | PASS |
+| `paperclip` | 6.42 | 6.40 | 6.64 | 6.74 | 155.8 | 1,280.3 | 0 / 9 | PASS |
+| `torii-sea` | 16.86 | 16.62 | 18.84 | 20.22 | 59.3 | 1,187.7 | 0 / 24 | PASS |
+
+All **9 of 9 scenes now pass T1 (`352 x 264` at 30 fps)** on the Mali-G52 SBC at native `1.0x` tier resolution (up from 8/9 at `da864c83c`). `meadow` dropped from `32.49 ms` avg / `38.80 ms` p95 (FAIL) to `15.34 ms` avg (`-52.8%`) / `18.20 ms` p95 (`-53.1%`, `65.2 fps`, PASS) with cold compile time cut from `9,838.3 -> 4,301.5 ms` (`-56.3%`). `emoji-tunnel` improved from `20.00 -> 14.65 ms` avg (`-26.8%`) and `24.16 -> 15.42 ms` p95 (`-36.2%`). Even with secondary downscaling removed (`da2072437`), `neon-street` (`23.93 ms` avg / `25.73 ms` p95) and all four other restored scenes clear the 33.33 ms T1 budget with margin.
+
+### `flutter-pi` embedded integration status on Radxa ZERO 3W
+
+- Commit `c02509d56` wired up the `rune_gl_texture` C plugin in `linux/embedded/` for `flutter-pi`, registering the external GL texture on `flutter-pi`'s shared EGL context and bridging `rune_gl_create` / `rune_gl_set_scene` / `rune_gl_render` / `rune_gl_destroy` from `libhub.so`.
+- The installed `/opt/rune-embedded/` kiosk bundle on the board is still a pre-`visualizer-gl` build (SkSL/Impeller path).
+- Next step for full-stack embedded verification: rebuild the arm64 embedded bundle with `scripts/build_embedded.sh --arch=arm64`, deploy to a test directory on the Radxa ZERO 3W, and verify full-stack scanout cadence and power via `drm-scanout-record` + `measure.sh`.
+
+### T0 20 fps to 30 fps policy evaluation (RK3566 vs Allwinner A133P)
+
+The T0 frame-rate cap (`20 fps`) is defined in two places:
+
+- Dart: `TierProfile.t0Profile.targetFps = 20` in `lib/providers/visualizer_tier.dart`
+- Rust: `DeviceTier::T0 => 20` in `DeviceTier::target_fps()` (`visualizer/src/scene/rv.rs`), enforced by `visualizer/src/lib.rs` (`paced_fps = fps.min(tier.target_fps())`)
+
+Headroom comparison at T0 (`224 x 168`):
+
+- **RK3566 (Mali-G52, Radxa ZERO 3W, measured at 800 MHz)**: Worst-case T0 scenes (`torii-sea` `7.06 ms` avg / `7.23 ms` p95; `emoji-tunnel` `6.89 ms` avg / `8.29 ms` p95) stay well under 9 ms.
+  - At **20 fps (`50.00 ms`)**: `42.94 ms` avg headroom (85.9% idle) / `41.71 ms` worst-case p95 headroom (83.4% idle).
+  - At **30 fps (`33.33 ms`)**: `26.27 ms` avg headroom (78.8% idle) / `25.04 ms` worst-case p95 headroom (75.1% idle). Even accounting for ~4-5 ms of `flutter-pi` Skia/KMS compositing overhead, RK3566 has ample margin for 30 fps at T0.
+- **Allwinner A133P (PowerVR GE8300, estimated at ~1/3 Mali-G52 ALU throughput)**: Scaling Mali-G52 T0 render times by ~3x gives ~`21.2 ms` avg / ~`21.7 ms` p95 for `torii-sea` and ~`20.7 ms` avg / ~`24.9 ms` p95 for `emoji-tunnel` before adding ~5-8 ms of `flutter-pi` compositing overhead.
+  - At **20 fps (`50.00 ms`)**: Estimated ~`29 ms` avg / ~`33 ms` p95 including compositing (clears `50.00 ms`).
+  - At **30 fps (`33.33 ms`)**: Heaviest scenes (`emoji-tunnel`, `torii-sea`) approach or exceed `33.33 ms` p95 once compositing is included and risk uneven 30/15 fps pacing on a 60 Hz display.
+
+**Recommendation**: Keep the global T0 production cap at **20 fps** until either (1) real Allwinner A133P hardware measurements confirm 30 fps p95 clearance with `flutter-pi` compositing, or (2) RK3566 / Mali-G52-class devices are mapped to a 30 fps tier/override after full-stack `flutter-pi` `rune_gl_texture` scanout verification on-device.

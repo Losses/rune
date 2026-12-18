@@ -105,18 +105,6 @@ vec3 shadePlate(vec3 p, vec3 d, Hit h, float lit) {
   return albedo * (keyCol * key + sky + rod) + keyCol * sheen;
 }
 
-vec3 grViewDir() {
-  vec2 invSize = 1.0 / max(uSize, vec2(1.0));
-  vec2 uv0 = FlutterFragCoord().xy * invSize;
-  vec2 pxP = vec2(uv0.x - 0.5, 0.5 - uv0.y) * vec2(uSize.x * invSize.y, 1.0);
-  vec3 f = normalize(grLook() - grCamPos());
-  float azimuth = grAzimuth();
-  vec3 right = vec3(-sin(azimuth), 0.0, cos(azimuth));
-  vec3 up = normalize(cross(f, right));
-  vec2 p2 = rv_rotate(pxP, grRoll()) * grLens() * 0.9;
-  return normalize(f + right * p2.x + up * p2.y);
-}
-
 void main() {
   // Pass 0 traces the view ray; pass 1 traces the sun ray from the plate it
   // hit, when that face looks at the sun. One grTrace call site serves both,

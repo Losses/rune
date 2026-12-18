@@ -198,6 +198,7 @@ git -C "$WORK_DIR/flutter-pi" checkout --quiet "$FLUTTER_PI_REV"
 # window API it looks up; the patch compiles them in. flutter-pi already links
 # with -rdynamic, which exports that API to the app.
 cp "$ROOT_DIR/linux/embedded/desktop_stubs.c" "$WORK_DIR/flutter-pi/src/plugins/desktop_stubs.c"
+cp "$ROOT_DIR/linux/embedded/rune_gl_texture.c" "$WORK_DIR/flutter-pi/src/plugins/rune_gl_texture.c"
 git -C "$WORK_DIR/flutter-pi" apply "$ROOT_DIR/linux/embedded/flutter-pi.patch"
 # --partial-repaint: Flutter draws only what changed since the buffer it draws
 # into was last shown, instead of the whole screen every frame.

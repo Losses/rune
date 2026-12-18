@@ -4,10 +4,39 @@
 #ifndef MEADOW_T0
 #define MEADOW_T0 0
 #endif
+#ifndef MEADOW_FLOWER_BAKE
+#define MEADOW_FLOWER_BAKE 0
+#endif
+#if MEADOW_FLOWER_BAKE
+out vec4 oCol;
+void main(){
+  oCol = vec4(0.0);
+}
+#else
 in vec2 vUV;
+in vec3 vRel;
+#if MEADOW_T0
+flat in vec3 vCol;
+flat in float vE;
+flat in int vSp;
+out vec4 oCol;
+void main(){
+  vec3 col;
+  float e = 0.0;
+  if (vE < 0.0){
+    col = vCol;
+  } else {
+    float r2 = dot(vUV, vUV);
+    vec4 A = flA(vSp), B = flB(vSp);
+    vec3 alb = r2 < 0.14 ? B.rgb : A.rgb * (0.86 + 0.18 * (1.0 - r2));
+    col = alb * vCol + A.rgb * vE * 0.7;
+    e = vE;
+  }
+  oCol = outc(fogit(col, vRel), e);
+}
+#else
 in float vPart;
 in vec3 vLight;
-in vec3 vRel;
 in vec3 vStem;
 in float vE;
 in vec3 vLd;
@@ -15,23 +44,6 @@ flat in int vSp;
 flat in vec4 vBall;
 flat in vec3 vToC;
 out vec4 oCol;
-#if MEADOW_T0
-void main(){
-  vec3 col;
-  float e = 0.0;
-  if (vPart < 0.5){
-    col = vStem;
-  } else {
-    float r2 = dot(vUV, vUV);
-    if (r2 > 0.85) discard;
-    vec4 A = flA(vSp), B = flB(vSp);
-    vec3 alb = r2 < 0.14 ? B.rgb : A.rgb * (0.86 + 0.18 * (1.0 - r2));
-    col = alb * vLight + A.rgb * vE * 0.7;
-    e = vE;
-  }
-  oCol = outc(fogit(col, vRel), e);
-}
-#else
 float q3(float x){ return floor(clamp(x, 0.0, 1.2) * 3.0 + 0.5) / 3.0; }
 float shade(vec3 nn){ return 0.68 + 0.42 * q3(dot(normalize(nn), normalize(vLd + vec3(0.0, 0.0, 0.25)))); }
 void main(){
@@ -40,6 +52,7 @@ void main(){
   gl_FragDepth = gl_FragCoord.z;
   if (vPart < 0.5){
     col = vStem;
+#if MEADOW_FLOWER_NEAR
   } else if (vPart > 2.5){
     vec4 A = flA(vSp), B = flB(vSp);
     int pat = int(A.w + 0.5);
@@ -52,6 +65,7 @@ void main(){
     if (pat == 0) alb = mix(B.rgb, alb, smoothstep(0.08, 0.3, v));
     col = alb * vLight + A.rgb * vE * 0.7;
     e = vE;
+#endif
   } else if (vPart > 1.5){
     vec2 q = vUV;
     float y = clamp(q.y, 0.0, 1.0);
@@ -180,4 +194,5 @@ void main(){
   }
   oCol = outc(fogit(col, vRel), e);
 }
+#endif
 #endif

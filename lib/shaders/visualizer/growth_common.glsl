@@ -414,6 +414,143 @@ vec2 grBoxHit(vec3 ro, vec3 rd, vec3 c, vec3 s) {
   return grBoxHitInv(ro, 1.0 / rd, c, s);
 }
 
+bool grBoxHitAny(vec3 ro, vec3 invD, vec3 c, vec3 s) {
+  vec3 n = invD * (ro - c);
+  vec3 k = abs(invD) * s;
+  vec3 t1 = -n - k;
+  vec3 t2 = -n + k;
+  float near = max(max(t1.x, t1.y), t1.z);
+  float far = min(min(t2.x, t2.y), t2.z);
+  return near <= far && far >= 0.0;
+}
+
+vec3 grViewDir() {
+  vec2 invSize = 1.0 / max(uSize, vec2(1.0));
+  vec2 uv0 = FlutterFragCoord().xy * invSize;
+  vec2 pxP = vec2(uv0.x - 0.5, 0.5 - uv0.y) * vec2(uSize.x * invSize.y, 1.0);
+  vec3 f = normalize(grLook() - grCamPos());
+  float azimuth = grAzimuth();
+  vec3 right = vec3(-sin(azimuth), 0.0, cos(azimuth));
+  vec3 up = normalize(cross(f, right));
+  vec2 p2 = rv_rotate(pxP, grRoll()) * grLens() * 0.9;
+  return normalize(f + right * p2.x + up * p2.y);
+}
+
+bool grTraceShadow(vec3 o, vec3 d0, int steps) {
+  vec3 d = vec3(
+    abs(d0.x) < 1e-6 ? 1e-6 : d0.x,
+    abs(d0.y) < 1e-6 ? 1e-6 : d0.y,
+    abs(d0.z) < 1e-6 ? 1e-6 : d0.z
+  );
+  vec3 invD = 1.0 / d;
+  float pGirth = rvReadParam(10.0);
+  float pTaper = rvReadParam(12.0);
+  float reach = pGirth * 1.4 * 1.6 * FILL_GIRTH.y * 1.4 + 3.0 + CELL.x;
+  vec3 lo = vec3(-reach, grKeptFrom(), -reach);
+  vec3 hi = vec3(reach, grTop() + 1.0, reach);
+  vec3 mid = 0.5 * (lo + hi);
+  vec3 sz = 0.5 * (hi - lo);
+  float t0 = 0.0;
+  vec3 distMid = abs(o - mid);
+  if (distMid.x > sz.x || distMid.y > sz.y || distMid.z > sz.z) {
+    vec2 b = grBoxHitInv(o, invD, mid, sz);
+    if (b.x > 1e8) {
+      return false;
+    }
+    t0 = b.x + 1e-3;
+  }
+
+  float slope = pTaper / max(pGirth, 0.1);
+  float roof = grTopTo() + 0.5;
+  float tIn = t0;
+  float tOut = 1e9;
+  for (int side = 0; side < 5; side++) {
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    float c = roof;
+    if (side < 4) {
+      float s = (side == 0 || side == 2) ? 1.0 : -1.0;
+      n = (side < 2) ? vec3(s * slope, 1.0, 0.0) : vec3(0.0, 1.0, s * slope);
+      c = roof + slope * 2.5;
+    }
+    float along = dot(n, d);
+    float room = c - dot(n, o);
+    if (along > 0.0) {
+      tOut = min(tOut, room / along);
+    } else if (along < 0.0) {
+      tIn = max(tIn, room / along);
+    } else if (room < 0.0) {
+      return false;
+    }
+  }
+  if (tIn > tOut) {
+    return false;
+  }
+
+  vec3 first = floor((o + d * t0) / CELL);
+  vec3 p = o + d * tIn;
+  vec3 cell = floor(p / CELL);
+  vec3 next = ((cell + step(vec3(0.0), invD)) * CELL - o) * invD;
+  vec3 passed = abs(cell - first);
+  int maxK = steps - int(floor(passed.x + passed.y + passed.z));
+  vec3 lim = sz + CELL;
+  vec3 tA = (mid - lim - o) * invD;
+  vec3 tB = (mid + lim - o) * invD;
+  vec3 tFar = max(tA, tB);
+  float tStop = min(tOut, min(min(tFar.x, tFar.y), tFar.z));
+
+  for (int k = 0; k < 40; k++) {
+    if (k >= maxK) break;
+    vec3 here = (cell + 0.5) * CELL;
+    if (grTopTo() >= grAppearsAt(here)) {
+      int slot = grTableSlot(cell.y);
+      vec4 layerHdr = grTableHeader(slot, cell.y);
+      if (max(abs(here.x), abs(here.z)) - CELL.x - 0.01 <= layerHdr.z) {
+        int others = grArriving(cell) ? 1 : 0;
+        float stepBack = 0.0;
+        for (int j = 0; j < 2; j++) {
+          if (j > others) break;
+          if (j == 1) {
+            vec2 back = grWayOut(cell);
+            if (abs(back.x) > 0.5) {
+              stepBack = back.x;
+              cell.x -= back.x;
+            } else {
+              stepBack = back.y * 2.0;
+              cell.z -= back.y;
+            }
+          }
+          PlateBox pl = grPlateBox(cell, slot, layerHdr);
+          if (pl.on > 0.5 && grBoxHitAny(o, invD, pl.centre, pl.halfSz)) {
+            return true;
+          }
+        }
+        if (stepBack != 0.0) {
+          if (abs(stepBack) < 1.5) {
+            cell.x += stepBack;
+          } else {
+            cell.z += stepBack * 0.5;
+          }
+        }
+      }
+    }
+    float tNext = min(next.x, min(next.y, next.z));
+    if (next.x < next.y && next.x < next.z) {
+      cell.x += (invD.x > 0.0) ? 1.0 : -1.0;
+      next.x += abs(CELL.x * invD.x);
+    } else if (next.y < next.z) {
+      cell.y += (invD.y > 0.0) ? 1.0 : -1.0;
+      next.y += abs(CELL.y * invD.y);
+    } else {
+      cell.z += (invD.z > 0.0) ? 1.0 : -1.0;
+      next.z += abs(CELL.z * invD.z);
+    }
+    if (tNext > tStop) {
+      break;
+    }
+  }
+  return false;
+}
+
 Hit grTrace(vec3 o, vec3 d0, int steps) {
   Hit hit;
   hit.t = 1e9;

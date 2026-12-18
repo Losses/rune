@@ -52,8 +52,10 @@ use tracing_subscriber::{EnvFilter, fmt};
 pub use tokio;
 pub use utils::{RemoteEventDeclaration, RemoteEventScope, RinfRustSignal};
 pub use visualizer_gl::ffi::{
-    GetProcAddrFn, RUNE_GL_SURFACE_FLAG_FLIP_Y, RuneGlRenderer, rune_gl_create, rune_gl_destroy,
-    rune_gl_render, rune_gl_render_to_fbo, rune_gl_render_to_surface, rune_gl_set_scene,
+    GetProcAddrFn, RUNE_GL_SURFACE_FLAG_FLIP_Y, RuneGlRenderer, RuneGlWarmupProgress,
+    rune_gl_create, rune_gl_destroy, rune_gl_render, rune_gl_render_to_fbo,
+    rune_gl_render_to_surface, rune_gl_set_scene, rune_gl_warmup_begin,
+    rune_gl_warmup_get_progress, rune_gl_warmup_step,
 };
 
 #[repr(transparent)]
@@ -65,13 +67,16 @@ unsafe impl Sync for KeepAlivePtr {}
 // Keep the C ABI entry points reachable so `cdylib` + thin LTO exports them
 // from `libhub.so` / `hub.dll` / `libhub.dylib` and macOS staticlib builds.
 #[used]
-static RUNE_GL_FFI_KEEPALIVE: [KeepAlivePtr; 6] = [
+static RUNE_GL_FFI_KEEPALIVE: [KeepAlivePtr; 9] = [
     KeepAlivePtr(rune_gl_create as *const c_void),
     KeepAlivePtr(rune_gl_destroy as *const c_void),
     KeepAlivePtr(rune_gl_set_scene as *const c_void),
     KeepAlivePtr(rune_gl_render as *const c_void),
     KeepAlivePtr(rune_gl_render_to_surface as *const c_void),
     KeepAlivePtr(rune_gl_render_to_fbo as *const c_void),
+    KeepAlivePtr(rune_gl_warmup_begin as *const c_void),
+    KeepAlivePtr(rune_gl_warmup_step as *const c_void),
+    KeepAlivePtr(rune_gl_warmup_get_progress as *const c_void),
 ];
 
 use ::scrobbling::manager::ScrobblingManager;
