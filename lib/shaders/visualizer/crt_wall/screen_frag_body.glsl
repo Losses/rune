@@ -230,7 +230,7 @@ Pic screenPicture(Screen sc, vec2 s, float asp, float foot, bool coversPlaying) 
         } else {
           g = GHOST * smoothstep(0.0, 0.3, sc.roll);
           a = PicTap(sc.old_chan, sc.old_seed, s, foot);
-          taps = 2;
+          taps = (g > 0.0) ? 2 : 1;
         }
       } else {
         float t = smoothstep(0.5, 1.0, sc.roll);
@@ -239,7 +239,7 @@ Pic screenPicture(Screen sc, vec2 s, float asp, float foot, bool coversPlaying) 
         } else {
           g = GHOST * (1.0 - t);
           a = PicTap(sc.chan, sc.seed, s, foot);
-          taps = 2;
+          taps = (g > 0.0) ? 2 : 1;
         }
       }
     } else {
@@ -324,14 +324,17 @@ void main() {
   vec3 stKey = uHead[7].xyz;
   float tw2 = toward * toward;
   float tw4 = tw2 * tw2;
-  float tw8 = tw4 * tw4;
-  float tw16 = tw8 * tw8;
-  float tw32 = tw16 * tw16;
-  float tw64 = tw32 * tw32;
-  float tw128 = tw64 * tw64;
-  float tw256 = tw128 * tw128;
-  float tw512 = tw256 * tw256;
-  vec3 glare = stKey * (tw512 * tw256 * tw128 * tw4) * 6.0 * key;
+  vec3 glare = vec3(0.0);
+  if (toward >= 0.985) {
+    float tw8 = tw4 * tw4;
+    float tw16 = tw8 * tw8;
+    float tw32 = tw16 * tw16;
+    float tw64 = tw32 * tw32;
+    float tw128 = tw64 * tw64;
+    float tw256 = tw128 * tw128;
+    float tw512 = tw256 * tw256;
+    glare = stKey * (tw512 * tw256 * tw128 * tw4) * 6.0 * key;
+  }
   float fillP = rvReadParam(25.0);
   float glassP = rvReadParam(20.0);
   c += vec3(0.018, 0.021, 0.02) * (stKey * max(dot(gn, KEY_DIR), 0.0) * key + vec3(fillP));

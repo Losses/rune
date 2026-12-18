@@ -19,7 +19,7 @@ use visualizer::DeviceTier;
 use crate::fbo::{TextureFormat, TextureSampling};
 use crate::mesh::{
     BlendMode, CullFace, DepthTest, DepthWrite, GlMeshCtx, InstanceBuffer, StaticMesh, TextureR8,
-    VERTEX_2F, VERTEX_2F_STRIDE, VERTEX_3F, VERTEX_3F_STRIDE, VERTEX_POS_NORMAL_6F,
+    TextureRg8, VERTEX_2F, VERTEX_2F_STRIDE, VERTEX_3F, VERTEX_3F_STRIDE, VERTEX_POS_NORMAL_6F,
     VERTEX_POS_NORMAL_6F_STRIDE, instance_vec4_attribs,
 };
 use crate::renderer::{RenderDestination, ScenePassContext};
@@ -51,7 +51,7 @@ const POOL_SPAN_Y: f32 = 16.0;
 
 const NOISE_TEX_SIZE: usize = 256;
 const NOISE_CELLS: usize = 16;
-const NOISE_TEXELS_PER_CELL: usize = 16;
+const NOISE_CELLS_GRIME: usize = 28;
 
 const SIZES: [[f32; 3]; MODEL_COUNT] = [
     [0.46, 0.40, 0.40],
@@ -144,7 +144,10 @@ pub(crate) struct CrtWallMeshes {
     pool_tex: TextureR8,
     pool_buf: Vec<u8>,
     last_pool_origin: Option<[f32; 2]>,
-    noise_tex: TextureR8,
+    noise_tex: TextureRg8,
+    scope_trail_level: f32,
+    scope_zero_passes: u8,
+    last_scope_size: (u32, u32),
     soa_scratch: VisibleCabinetSoa,
     buckets: [Vec<CabinetInstance>; MODEL_COUNT],
     upload_scratch: Vec<CabinetInstance>,
@@ -211,8 +214,8 @@ impl CrtWallMeshes {
             &pool_buf,
         )?;
 
-        let noise_bytes = bake_tileable_noise_256_r8();
-        let noise_tex = TextureR8::new(
+        let noise_bytes = bake_tileable_noise_256_rg8();
+        let noise_tex = TextureRg8::new(
             ctx,
             NOISE_TEX_SIZE as u32,
             NOISE_TEX_SIZE as u32,
@@ -239,6 +242,9 @@ impl CrtWallMeshes {
             pool_buf,
             last_pool_origin: None,
             noise_tex,
+            scope_trail_level: 0.0,
+            scope_zero_passes: 2,
+            last_scope_size: (0, 0),
             soa_scratch: VisibleCabinetSoa::default(),
             buckets: std::array::from_fn(|_| Vec::with_capacity(48)),
             upload_scratch: Vec::with_capacity(256),
@@ -456,13 +462,13 @@ fn cw_hash4(px: [f32; 4], py: [f32; 4]) -> [f32; 4] {
     out
 }
 
-/// Bakes a deterministic 256x256 tileable 16x16-cell gradient noise table into
-/// `R8` (`round((v / 1.5 + 0.5) * 255.0)`) using 4-wide SIMD-friendly loops.
-fn bake_tileable_noise_256_r8() -> Vec<u8> {
-    let mut gx = [0.0_f32; NOISE_CELLS * NOISE_CELLS];
-    let mut gy = [0.0_f32; NOISE_CELLS * NOISE_CELLS];
-    let mut state: u32 = 0x9E37_79B9;
-    for k in 0..(NOISE_CELLS * NOISE_CELLS) {
+/// Bakes a deterministic 256x256 tileable gradient noise plane with `cells x cells`
+/// period into `R8` (`round((v / 1.5 + 0.5) * 255.0)`).
+fn bake_tileable_noise_plane(cells: usize, seed: u32) -> Vec<u8> {
+    let mut gx = vec![0.0_f32; cells * cells];
+    let mut gy = vec![0.0_f32; cells * cells];
+    let mut state: u32 = seed;
+    for k in 0..(cells * cells) {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
@@ -472,24 +478,24 @@ fn bake_tileable_noise_256_r8() -> Vec<u8> {
     }
 
     let mut out = vec![0_u8; NOISE_TEX_SIZE * NOISE_TEX_SIZE];
-    let inv_tpc = 1.0 / NOISE_TEXELS_PER_CELL as f32;
+    let cells_per_texel = cells as f32 / NOISE_TEX_SIZE as f32;
 
     for ty in 0..NOISE_TEX_SIZE {
-        let y = (ty as f32 + 0.5) * inv_tpc;
-        let iy = (y.floor() as usize) & (NOISE_CELLS - 1);
-        let iy1 = (iy + 1) & (NOISE_CELLS - 1);
+        let y = (ty as f32 + 0.5) * cells_per_texel;
+        let iy = (y.floor() as usize) % cells;
+        let iy1 = (iy + 1) % cells;
         let fy = y - y.floor();
         let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
-        let row0 = iy * NOISE_CELLS;
-        let row1 = iy1 * NOISE_CELLS;
+        let row0 = iy * cells;
+        let row1 = iy1 * cells;
         let dst_row = ty * NOISE_TEX_SIZE;
 
         for tx_base in (0..NOISE_TEX_SIZE).step_by(4) {
             let mut vals = [0.0_f32; 4];
             for (lane, val) in vals.iter_mut().enumerate() {
-                let x = ((tx_base + lane) as f32 + 0.5) * inv_tpc;
-                let ix = (x.floor() as usize) & (NOISE_CELLS - 1);
-                let ix1 = (ix + 1) & (NOISE_CELLS - 1);
+                let x = ((tx_base + lane) as f32 + 0.5) * cells_per_texel;
+                let ix = (x.floor() as usize) % cells;
+                let ix1 = (ix + 1) % cells;
                 let fx = x - x.floor();
                 let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
 
@@ -511,6 +517,20 @@ fn bake_tileable_noise_256_r8() -> Vec<u8> {
                 out[dst_row + tx_base + lane] = enc as u8;
             }
         }
+    }
+    out
+}
+
+/// Packs two seamlessly tileable gradient-noise channels into 256x256 `RG8`:
+/// - `R`: 28x28 cells (grime at `uv = at * 0.25` -> `at * 7.0`)
+/// - `G`: 16x16 cells (dust at `uv = at * 0.25` -> `at * 4.0`, and wood at `p / 16.0`)
+fn bake_tileable_noise_256_rg8() -> Vec<u8> {
+    let grime = bake_tileable_noise_plane(NOISE_CELLS_GRIME, 0x85EB_CA6B);
+    let dust = bake_tileable_noise_plane(NOISE_CELLS, 0x9E37_79B9);
+    let mut out = vec![0_u8; NOISE_TEX_SIZE * NOISE_TEX_SIZE * 2];
+    for i in 0..(NOISE_TEX_SIZE * NOISE_TEX_SIZE) {
+        out[i * 2] = grime[i];
+        out[i * 2 + 1] = dust[i];
     }
     out
 }
@@ -1008,14 +1028,14 @@ fn extract_visible_instances(
     frustum: &CameraFrustum,
     soa: &mut VisibleCabinetSoa,
     buckets: &mut [Vec<CabinetInstance>; MODEL_COUNT],
-) -> usize {
+) -> (usize, bool) {
     for b in buckets.iter_mut() {
         b.clear();
     }
     soa.clear();
     let min_len = PLAN_BASE + PLAN_ROWS * PLAN_STRIDE;
     if state.len() < min_len {
-        return 0;
+        return (0, false);
     }
 
     // Phase 1: frustum-cull visible cabinets into contiguous SoA arrays.
@@ -1106,6 +1126,7 @@ fn extract_visible_instances(
         (0, 0.0)
     };
 
+    let mut has_visible_scope = false;
     let mut base = 0usize;
     while base < total {
         let count = (total - base).min(4);
@@ -1236,6 +1257,9 @@ fn extract_visible_instances(
                     }
                 };
 
+            if chan == 1 || (roll < 1.0 && old_chan == 1) {
+                has_visible_scope = true;
+            }
             let glow = params.screen_glow(chan, seed, old_chan, old_seed, roll);
             let tag = tag4[lane];
             let screen_glow_mask = if tag < wear_tag_thresh {
@@ -1258,7 +1282,7 @@ fn extract_visible_instances(
         base += 4;
     }
 
-    total
+    (total, has_visible_scope)
 }
 
 pub(crate) struct CrtWallShaderSet {
@@ -1358,64 +1382,21 @@ pub(crate) fn render(
     let cover_slot_avg = *ctx.cover_slot_avg_linear();
     let covers_playing = ctx.covers_playing();
 
-    // Pass 1: Hardware-rasterized AA polyline scope -> scope_buf (0.30x, R8)
+    // Pass 1: Hardware-rasterized AA polyline scope -> scope_buf (0.30x, R8), skipped when idle
     // Pass 2: Hardware-rasterized cabinets + back wall into out_depth
+    let ran_scope_pass;
     {
         let ops = ctx.ops();
         let packed = ctx.packed_frame();
 
-        // Update baked 64x64 R8 light-pool grid only when camera shifts across a pool cell.
-        let pool_origin = [
-            (packed.u_head[0] / POOL_CELL_X).floor() * POOL_CELL_X - 0.5 * POOL_SPAN_X,
-            (packed.u_head[1] / POOL_CELL_Y).floor() * POOL_CELL_Y - 0.5 * POOL_SPAN_Y,
-        ];
-        if use_pool_tex && meshes.last_pool_origin != Some(pool_origin) {
-            bake_pool_grid_r8(pool_origin, &mut meshes.pool_buf);
-            meshes.pool_tex.update(mesh_ctx, &meshes.pool_buf);
-            meshes.last_pool_origin = Some(pool_origin);
-        }
-        let pool_inv_span = [1.0 / POOL_SPAN_X, 1.0 / POOL_SPAN_Y];
-
-        // Pass 1: scope_buf
-        ops.bind_framebuffer(Some(scope_fbo));
-        ops.invalidate_current_fbo(1);
-        ops.viewport(scope_w, scope_h);
-
-        if let Some(prog_decay) = prog_scope_decay {
-            ops.use_program(prog_decay);
-            bind_scene_uniforms(
-                ops,
-                prog_decay,
-                &prep.snapshot,
-                packed,
-                scope_w,
-                scope_h,
-                prep.profile,
-                prep.state_height,
-            );
-            ops.bind_sampler_2d(prog_decay, "uPrevScopeBuf", 1, scope_prev_tex);
-            ops.draw_fullscreen_triangle(handles.vao);
+        if meshes.last_scope_size != (scope_w, scope_h) {
+            meshes.last_scope_size = (scope_w, scope_h);
+            meshes.scope_trail_level = 0.0;
+            meshes.scope_zero_passes = 2;
         }
 
-        build_scope_segments(&prep.snapshot.state, scope_h, &mut meshes.scope_scratch);
-        {
-            let mut scope_pass = ops.begin_3d_pass(1);
-            if prog_scope_decay.is_none() {
-                scope_pass.clear_color_zero();
-            }
-            scope_pass.set_depth_test(DepthTest::Disabled);
-            scope_pass.set_depth_write(DepthWrite::Disabled);
-            scope_pass.set_cull_face(CullFace::Disabled);
-            scope_pass.set_blend(BlendMode::Max);
-
-            if !meshes.scope_scratch.is_empty() {
-                ops.use_program(prog_scope_line);
-                ops.set_uniform_2f(prog_scope_line, "uSize", scope_w as f32, scope_h as f32);
-                scope_pass.upload_and_draw_instanced(&mut meshes.scope_quad, &meshes.scope_scratch);
-            }
-        }
-
-        // Extract visible cabinet instances with 4-wide SIMD batch finish/screen/glow.
+        // Extract visible cabinet instances first so we know whether any visible
+        // screen displays the oscilloscope (`chan == 1` or rolling `old_chan == 1`).
         let frustum = CameraFrustum::from_head(&packed.u_head, out_w, out_h);
         let cab_params = CabinetFrameParams::from_packed(
             &packed.u_frame,
@@ -1423,7 +1404,7 @@ pub(crate) fn render(
             &cover_slot_avg,
             covers_playing,
         );
-        let total_visible = extract_visible_instances(
+        let (total_visible, has_visible_scope) = extract_visible_instances(
             &prep.snapshot.state,
             &cab_params,
             &frustum,
@@ -1437,6 +1418,76 @@ pub(crate) fn render(
             let start = meshes.upload_scratch.len();
             meshes.upload_scratch.extend_from_slice(bucket);
             *range = (start, bucket.len());
+        }
+
+        // Update baked 64x64 R8 light-pool grid only when camera shifts across a pool cell.
+        let pool_origin = [
+            (packed.u_head[0] / POOL_CELL_X).floor() * POOL_CELL_X - 0.5 * POOL_SPAN_X,
+            (packed.u_head[1] / POOL_CELL_Y).floor() * POOL_CELL_Y - 0.5 * POOL_SPAN_Y,
+        ];
+        if use_pool_tex && meshes.last_pool_origin != Some(pool_origin) {
+            bake_pool_grid_r8(pool_origin, &mut meshes.pool_buf);
+            meshes.pool_tex.update(mesh_ctx, &meshes.pool_buf);
+            meshes.last_pool_origin = Some(pool_origin);
+        }
+        let pool_inv_span = [1.0 / POOL_SPAN_X, 1.0 / POOL_SPAN_Y];
+
+        // Pass 1: scope_buf (skip completely when no visible cabinet uses scope
+        // and any prior persistence buffer has already decayed to zero).
+        let need_decay_tail = use_trails
+            && (meshes.scope_trail_level > (0.5 / 255.0) || meshes.scope_zero_passes < 2);
+        ran_scope_pass = has_visible_scope || need_decay_tail;
+        if ran_scope_pass {
+            ops.bind_framebuffer(Some(scope_fbo));
+            ops.invalidate_current_fbo(1);
+            ops.viewport(scope_w, scope_h);
+
+            if let Some(prog_decay) = prog_scope_decay {
+                ops.use_program(prog_decay);
+                bind_scene_uniforms(
+                    ops,
+                    prog_decay,
+                    &prep.snapshot,
+                    packed,
+                    scope_w,
+                    scope_h,
+                    prep.profile,
+                    prep.state_height,
+                );
+                ops.bind_sampler_2d(prog_decay, "uPrevScopeBuf", 1, scope_prev_tex);
+                ops.draw_fullscreen_triangle(handles.vao);
+            }
+
+            if has_visible_scope {
+                build_scope_segments(&prep.snapshot.state, scope_h, &mut meshes.scope_scratch);
+                let mut scope_pass = ops.begin_3d_pass(1);
+                if prog_scope_decay.is_none() {
+                    scope_pass.clear_color_zero();
+                }
+                scope_pass.set_depth_test(DepthTest::Disabled);
+                scope_pass.set_depth_write(DepthWrite::Disabled);
+                scope_pass.set_cull_face(CullFace::Disabled);
+                scope_pass.set_blend(BlendMode::Max);
+
+                if !meshes.scope_scratch.is_empty() {
+                    ops.use_program(prog_scope_line);
+                    ops.set_uniform_2f(prog_scope_line, "uSize", scope_w as f32, scope_h as f32);
+                    scope_pass
+                        .upload_and_draw_instanced(&mut meshes.scope_quad, &meshes.scope_scratch);
+                }
+                if use_trails {
+                    meshes.scope_trail_level = 1.0;
+                    meshes.scope_zero_passes = 0;
+                }
+            } else if use_trails {
+                let dt = prep.snapshot.dt.max(0.0);
+                let decay_tau = packed.u_frame[14].max(0.01);
+                meshes.scope_trail_level *= (-dt / decay_tau).exp();
+                if meshes.scope_trail_level <= (0.5 / 255.0) {
+                    meshes.scope_trail_level = 0.0;
+                    meshes.scope_zero_passes = meshes.scope_zero_passes.saturating_add(1);
+                }
+            }
         }
 
         // Bind and invalidate out_depth color before hardware rasterization.
@@ -1599,14 +1650,14 @@ pub(crate) fn render(
             pass.draw_arrays(handles.vao, 0, 3);
         }
 
-        if !use_trails {
+        if !use_trails && ran_scope_pass {
             ops.invalidate_fbo(scope_fbo, 1);
         }
     }
 
     ctx.put_crt_wall_meshes(meshes);
 
-    if use_trails {
+    if use_trails && ran_scope_pass {
         ctx.swap_ping_pong(SCOPE_BUF_KEY);
     }
 

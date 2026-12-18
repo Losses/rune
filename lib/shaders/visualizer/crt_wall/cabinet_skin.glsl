@@ -4,8 +4,11 @@
 #if defined(RV_LITE) && !defined(RV_T0)
 uniform sampler2D uNoiseTex;
 
+// G channel stores 16-cell tileable gradient noise; R channel stores 28-cell
+// tileable gradient noise so grime (at * 7.0) and dust (at * 4.0) share one
+// texture fetch at `at * 0.25`.
 float cwNoise(vec2 p) {
-  return (textureLod(uNoiseTex, p * (1.0 / 16.0), 0.0).r - 0.5) * 1.5;
+  return (textureLod(uNoiseTex, p * (1.0 / 16.0), 0.0).g - 0.5) * 1.5;
 }
 #else
 float cwNoise(vec2 p) {
@@ -94,6 +97,11 @@ Skin getSkinRast(
   k.albedo *= 1.0 - 0.6 * fin.age * 0.2;
   if (n0.y > 0.5) {
     float dust = fin.age * 0.74;
+#elif defined(RV_LITE)
+  vec2 gd = (textureLod(uNoiseTex, at * 0.25, 0.0).rg - 0.5) * 1.5;
+  k.albedo *= 1.0 - 0.6 * fin.age * smoothstep(-0.15, 0.5, gd.x * 0.6);
+  if (n0.y > 0.5) {
+    float dust = fin.age * (0.55 + 0.45 * smoothstep(-0.4, 0.5, gd.y));
 #else
   float g = cwNoise(at * 7.0) * 0.6;
   if (!rvLowOnly && quality > 0.875) {

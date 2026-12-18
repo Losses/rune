@@ -250,6 +250,79 @@ impl TextureR8 {
     }
 }
 
+/// Safe two-channel `GL_RG8` 2D texture owned by a scene (for packed dual-frequency
+/// tileable noise lookup tables).
+pub(crate) struct TextureRg8 {
+    texture: Texture,
+}
+
+impl TextureRg8 {
+    pub(crate) fn new(
+        ctx: GlMeshCtx<'_>,
+        width: u32,
+        height: u32,
+        sampling: TextureSampling,
+        initial_bytes: &[u8],
+    ) -> Result<Self> {
+        debug_assert_eq!(initial_bytes.len(), (width * height * 2) as usize);
+        debug_assert_eq!(
+            (width * 2) % 4,
+            0,
+            "TextureRg8 row bytes must be a multiple of 4"
+        );
+        // SAFETY: Active GL context guaranteed by `GlMeshCtx`.
+        unsafe {
+            let texture = ctx
+                .gl
+                .create_texture()
+                .map_err(|e| anyhow::anyhow!("create RG8 texture: {e}"))?;
+            ctx.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            ctx.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                sampling.min_filter as i32,
+            );
+            ctx.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                sampling.mag_filter as i32,
+            );
+            ctx.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                sampling.wrap_s as i32,
+            );
+            ctx.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                sampling.wrap_t as i32,
+            );
+            ctx.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RG8 as i32,
+                width as i32,
+                height as i32,
+                0,
+                glow::RG,
+                glow::UNSIGNED_BYTE,
+                PixelUnpackData::Slice(Some(initial_bytes)),
+            );
+            ctx.gl.bind_texture(glow::TEXTURE_2D, None);
+            Ok(Self { texture })
+        }
+    }
+
+    pub(crate) fn texture(&self) -> Texture {
+        self.texture
+    }
+
+    pub(crate) fn destroy(&mut self, ctx: GlMeshCtx<'_>) {
+        // SAFETY: Active GL context guaranteed by `GlMeshCtx`.
+        unsafe { ctx.gl.delete_texture(self.texture) };
+    }
+}
+
 /// Safe `GL_RGBA32F` 2D nearest-clamped data texture owned by a scene (for
 /// compact per-row lookup tables such as Torii Sea's precomputed pillar circles).
 pub(crate) struct TextureRgba32f {
