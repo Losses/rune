@@ -298,6 +298,19 @@ impl Engine {
         })
     }
 
+    /// Load and immediately activate a built-in scene with no transition delay.
+    pub fn load_builtin(&mut self, name: &str) -> Result<()> {
+        let next = self.scene_build_builtin(name)?.run()?;
+        self.switch_to(
+            next,
+            Transition::Cut,
+            Durations {
+                out: 0.0,
+                into: 0.0,
+            },
+        )
+    }
+
     /// Switch to `next` using `transition` and `durations`.
     pub fn switch_to(
         &mut self,
@@ -340,6 +353,12 @@ impl Engine {
 
     /// Advance simulation and transitions for the frame at `time`.
     pub fn step(&mut self, time: f64) -> Result<FrameSnapshot> {
+        self.step_at(time, Instant::now())
+    }
+
+    /// Advance simulation and transitions for the frame at `time` using an
+    /// explicit monotonic `wall` timestamp for deterministic offline stepping.
+    pub fn step_at(&mut self, time: f64, wall: Instant) -> Result<FrameSnapshot> {
         let plan = self.advance_transition(time);
         let quality = self.quality;
         let step_data = self.scene.step(
@@ -354,7 +373,7 @@ impl Engine {
                 resolution: self.resolution,
                 tier: self.tier,
                 covers_count: self.covers_count,
-                wall: Instant::now(),
+                wall,
                 local_time: self.local_time,
                 cover_bytes: self.cover_bytes.as_ref(),
             },

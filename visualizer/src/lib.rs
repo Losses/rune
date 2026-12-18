@@ -46,8 +46,8 @@ pub use builtin::{Credit, credits as builtin_credits};
 pub use chart::{Chart, ChartItem, ChartSource, ChartState, Whole, WholeAudio};
 use chart::{ChartFollower, Playback};
 pub use chart_analyzer::MediaSource;
-pub use engine::{DEFAULT_PRESET_NAME, FrameSnapshot, Transport, probe_gpu};
-use engine::{Engine, SceneBuild};
+use engine::SceneBuild;
+pub use engine::{DEFAULT_PRESET_NAME, Engine, FrameSnapshot, Transport, probe_gpu};
 pub use inspect::{
     Inspect, InspectBinding, InspectDirector, InspectEffects, InspectInput, InspectLens,
     InspectLooks, InspectMusic, InspectSection, InspectShot, InspectSignal, InspectSwitching,
@@ -63,7 +63,7 @@ use presets::{Preset, PresetList};
 pub use rhythm::{BeatTracker, Rhythm};
 pub use scene::SceneInputs;
 pub use scene::builtin_states::meadow;
-pub use scene::{DeviceTier, ShotSize, Tier};
+pub use scene::{DeviceTier, MusicValues, ShotSize, Tier};
 pub use transition::{CutInStyle, TransitionUniforms};
 use transition::{Durations, Transition};
 

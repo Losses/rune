@@ -16,6 +16,10 @@ path = "src/bin/rune-shader-warmup.rs"
 name = "upscale-bench"
 path = "src/bin/upscale-bench.rs"
 
+[[bin]]
+name = "upscale-capture"
+path = "src/bin/upscale-capture.rs"
+
 [dependencies]
 anyhow = "1.0.98"
 glow = "0.16"

@@ -1940,6 +1940,33 @@ impl GlVisualizerRenderer {
         Ok(())
     }
 
+    /// Render an explicit [`FrameSnapshot`] directly into a caller-owned
+    /// framebuffer object (`fbo_id`) at `width x height` using `tier`, without
+    /// touching global snapshot state.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a complete framebuffer object `fbo_id` (or `0` for the default FBO).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_snapshot_to_fbo(
+        &mut self,
+        gl: &glow::Context,
+        snapshot: Arc<FrameSnapshot>,
+        tier: DeviceTier,
+        fbo_id: u32,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<()> {
+        let prev_snapshot = self.warmup_snapshot_override.replace(snapshot);
+        let prev_tier = self.tier_override;
+        self.set_tier_override(Some(tier));
+        let res = unsafe { self.render_to_fbo(gl, fbo_id, width, height, flip_y) };
+        self.warmup_snapshot_override = prev_snapshot;
+        self.set_tier_override(prev_tier);
+        res
+    }
+
     unsafe fn is_core_gl(&self, gl: &glow::Context) -> bool {
         if let Some(res) = self.gl_res.as_ref() {
             return res.dialect == GlslDialect::Core330;
