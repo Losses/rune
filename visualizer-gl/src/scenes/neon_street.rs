@@ -1884,6 +1884,78 @@ fn emit_hero_bike(batch: &mut NeonStreetBatch, cam: &Camera, n: f32, s: f32) {
     ]));
 }
 
+const SIGN_CLEARANCE_Z: f32 = 0.12;
+const MIN_FRONT_PART_SPAN_Z: f32 = 0.35;
+
+/// Splits a horizontal `[za, zb]` span around up to two sign `(y0, y1, z0, z1)`
+/// boxes whose vertical range overlaps `[y_lo, y_hi]`. Each overlapping sign
+/// carves out `[z0 - SIGN_CLEARANCE_Z, z1 + SIGN_CLEARANCE_Z]`, and any
+/// surviving sub-segment narrower than `MIN_FRONT_PART_SPAN_Z` is dropped.
+/// When no sign overlaps, `[za, zb]` is returned unchanged.
+fn split_span_around_signs(
+    za: f32,
+    zb: f32,
+    y_lo: f32,
+    y_hi: f32,
+    signs: &[Option<[f32; 4]>],
+) -> ([(f32, f32); 3], usize) {
+    let mut segs = [(0.0_f32, 0.0_f32); 3];
+    if zb <= za {
+        return (segs, 0);
+    }
+    segs[0] = (za, zb);
+    let mut count = 1usize;
+    let mut had_overlap = false;
+
+    for sign in signs.iter().flatten() {
+        let [sy0, sy1, sz0, sz1] = *sign;
+        if y_hi <= sy0 || y_lo >= sy1 {
+            continue;
+        }
+        let cut0 = sz0 - SIGN_CLEARANCE_Z;
+        let cut1 = sz1 + SIGN_CLEARANCE_Z;
+        if zb <= cut0 || za >= cut1 {
+            continue;
+        }
+        had_overlap = true;
+        let mut next = [(0.0_f32, 0.0_f32); 3];
+        let mut next_count = 0usize;
+        for &(a, b) in &segs[..count] {
+            if b <= cut0 || a >= cut1 {
+                if next_count < next.len() {
+                    next[next_count] = (a, b);
+                    next_count += 1;
+                }
+            } else {
+                if a < cut0 && next_count < next.len() {
+                    next[next_count] = (a, cut0);
+                    next_count += 1;
+                }
+                if b > cut1 && next_count < next.len() {
+                    next[next_count] = (cut1, b);
+                    next_count += 1;
+                }
+            }
+        }
+        segs = next;
+        count = next_count;
+    }
+
+    if had_overlap {
+        let mut filtered = [(0.0_f32, 0.0_f32); 3];
+        let mut f_count = 0usize;
+        for &(a, b) in &segs[..count] {
+            if b - a >= MIN_FRONT_PART_SPAN_Z {
+                filtered[f_count] = (a, b);
+                f_count += 1;
+            }
+        }
+        return (filtered, f_count);
+    }
+
+    (segs, count)
+}
+
 fn emit_front_parts(
     batch: &mut NeonStreetBatch,
     cam: &Camera,
@@ -1904,7 +1976,7 @@ fn emit_front_parts(
 
     // 1. Stack sign casing + lit face
     let st = ns_stack_of(n, s);
-    if st[1] > 0.0 {
+    let st_box = if st[1] > 0.0 {
         let (z_lo, z_hi) = ns_front_z(b, width, s, st[0], st[0] + st[1]);
         let zr0 = z_lo.max(n * UNIT);
         let zr1 = z_hi.min(n * UNIT + UNIT);
@@ -1916,7 +1988,7 @@ fn emit_front_parts(
             if cam.aabb_visible(lo, hi) {
                 push_aabb_prop(&mut batch.solid_boxes, lo, hi, 9.0, n, s, 4.0);
                 batch.glyph_quads.push(PropInstance([
-                    s * (w - 0.301),
+                    s * (w - 0.308),
                     0.5 * (st[2] + st[3]),
                     0.5 * (zr0 + zr1),
                     4.0,
@@ -1935,45 +2007,54 @@ fn emit_front_parts(
                 ]));
             }
         }
-    }
+        Some([st[2], st[3], z_lo, z_hi])
+    } else {
+        None
+    };
 
     // 2. Big sign casing + lit face
     let bx = ns_big_box_of(n, s, st);
     let shape = ns_big_shape(b, s);
-    if bx[2] > 0.0 && (shape < 0.5 || shape > 2.5) {
+    let bx_box = if bx[2] > 0.0 {
         let (z_lo, z_hi) = ns_front_z(b, width, s, bx[0], bx[0] + bx[2]);
-        let zr0 = z_lo.max(n * UNIT);
-        let zr1 = z_hi.min(n * UNIT + UNIT);
-        if zr1 > zr0 {
-            let xa = s * w;
-            let xb = s * (w - 0.22);
-            let y0 = bx[1] - bx[3];
-            let y1 = bx[1];
-            let lo = [xa.min(xb), y0, zr0];
-            let hi = [xa.max(xb), y1, zr1];
-            if cam.aabb_visible(lo, hi) {
-                push_aabb_prop(&mut batch.solid_boxes, lo, hi, 9.0, n, s, 4.0);
-                batch.glyph_quads.push(PropInstance([
-                    s * (w - 0.221),
-                    0.5 * (y0 + y1),
-                    0.5 * (zr0 + zr1),
-                    5.0,
-                    0.0,
-                    0.0,
-                    zr1 - zr0,
-                    n,
-                    0.0,
-                    bx[3],
-                    0.0,
-                    s,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]));
+        let y0 = bx[1] - bx[3];
+        let y1 = bx[1];
+        if shape < 0.5 || shape > 2.5 {
+            let zr0 = z_lo.max(n * UNIT);
+            let zr1 = z_hi.min(n * UNIT + UNIT);
+            if zr1 > zr0 {
+                let xa = s * w;
+                let xb = s * (w - 0.22);
+                let lo = [xa.min(xb), y0, zr0];
+                let hi = [xa.max(xb), y1, zr1];
+                if cam.aabb_visible(lo, hi) {
+                    push_aabb_prop(&mut batch.solid_boxes, lo, hi, 9.0, n, s, 4.0);
+                    batch.glyph_quads.push(PropInstance([
+                        s * (w - 0.228),
+                        0.5 * (y0 + y1),
+                        0.5 * (zr0 + zr1),
+                        5.0,
+                        0.0,
+                        0.0,
+                        zr1 - zr0,
+                        n,
+                        0.0,
+                        bx[3],
+                        0.0,
+                        s,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ]));
+                }
             }
         }
-    }
+        Some([y0, y1, z_lo, z_hi])
+    } else {
+        None
+    };
+    let sign_boxes = [st_box, bx_box];
 
     // 3. Architectural facade attachments by front kind
     if kind < 0.16 {
@@ -2042,22 +2123,25 @@ fn emit_front_parts(
         if yb + STOREY > hb - 0.6 {
             break;
         }
-        let (sy0, sy1) = if flats {
-            (yb, yb + 0.15)
+        let (sy0, sy1, part_y_lo, part_y_hi) = if flats {
+            (yb, yb + 0.15, yb, yb + 1.1)
         } else {
-            (yb + 2.6, yb + 2.7)
+            (yb + 2.6, yb + 2.7, yb + 2.6, yb + 2.7)
         };
-        let lo = [xa.min(xb), sy0, za];
-        let hi = [xa.max(xb), sy1, zb];
-        if cam.aabb_visible(lo, hi) {
-            push_aabb_prop(&mut batch.solid_boxes, lo, hi, 9.0, n, s, 0.0);
-        }
-        if flats {
-            let xc = s * (w - deep + 0.05);
-            let plo = [xb.min(xc), yb + 0.15, za];
-            let phi = [xb.max(xc), yb + 1.1, zb];
-            if cam.aabb_visible(plo, phi) {
-                push_aabb_prop(&mut batch.solid_boxes, plo, phi, 9.0, n, s, 1.0);
+        let (segs, seg_count) = split_span_around_signs(za, zb, part_y_lo, part_y_hi, &sign_boxes);
+        for &(seg_za, seg_zb) in &segs[..seg_count] {
+            let lo = [xa.min(xb), sy0, seg_za];
+            let hi = [xa.max(xb), sy1, seg_zb];
+            if cam.aabb_visible(lo, hi) {
+                push_aabb_prop(&mut batch.solid_boxes, lo, hi, 9.0, n, s, 0.0);
+            }
+            if flats {
+                let xc = s * (w - deep + 0.05);
+                let plo = [xb.min(xc), yb + 0.15, seg_za];
+                let phi = [xb.max(xc), yb + 1.1, seg_zb];
+                if cam.aabb_visible(plo, phi) {
+                    push_aabb_prop(&mut batch.solid_boxes, plo, phi, 9.0, n, s, 1.0);
+                }
             }
         }
     }
@@ -3325,5 +3409,27 @@ mod tests {
         assert!(!batch.facades_shop_fascia.is_empty());
         assert!(!batch.wall_signs_opaque.is_empty());
         assert!(!batch.wires.is_empty());
+    }
+
+    #[test]
+    fn split_span_around_signs_splits_overlapping_and_drops_slivers() {
+        // No overlap: preserves original span verbatim.
+        let (segs, n) = split_span_around_signs(0.2, 4.3, 3.3, 4.4, &[Some([5.0, 10.0, 1.0, 2.5])]);
+        assert_eq!(n, 1);
+        assert_eq!(segs[0], (0.2, 4.3));
+
+        // Centered sign splits into two segments with SIGN_CLEARANCE_Z margin.
+        let (segs, n) = split_span_around_signs(0.2, 4.3, 3.3, 4.4, &[Some([3.0, 9.0, 1.5, 2.5])]);
+        assert_eq!(n, 2);
+        assert!((segs[0].0 - 0.2).abs() < 1e-5);
+        assert!((segs[0].1 - (1.5 - SIGN_CLEARANCE_Z)).abs() < 1e-5);
+        assert!((segs[1].0 - (2.5 + SIGN_CLEARANCE_Z)).abs() < 1e-5);
+        assert!((segs[1].1 - 4.3).abs() < 1e-5);
+
+        // Edge sign leaving a < MIN_FRONT_PART_SPAN_Z sliver drops that sliver.
+        let (segs, n) = split_span_around_signs(0.2, 4.3, 3.3, 4.4, &[Some([3.0, 9.0, 0.4, 2.0])]);
+        assert_eq!(n, 1);
+        assert!((segs[0].0 - (2.0 + SIGN_CLEARANCE_Z)).abs() < 1e-5);
+        assert!((segs[0].1 - 4.3).abs() < 1e-5);
     }
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io' show Directory, File, Platform;
 
+import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -517,6 +518,12 @@ class _RuneGlTextureViewState extends State<RuneGlTextureView>
   String _resolveShaderDir() {
     if (widget.shaderDir != null && widget.shaderDir!.isNotEmpty) {
       return widget.shaderDir!;
+    }
+    if (kReleaseMode && Platform.environment['RUNE_GL_HOT_RELOAD'] != '1') {
+      // Release builds must use the GLSL sources embedded in visualizer-gl to
+      // avoid shader-to-Rust ABI mismatches against loose files on disk unless
+      // hot reload is explicitly opted in via RUNE_GL_HOT_RELOAD=1.
+      return '';
     }
     if (Platform.isAndroid || Platform.isMacOS || Platform.isIOS) {
       // Android packages assets inside the APK and Apple platforms bundle them

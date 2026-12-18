@@ -1517,13 +1517,22 @@ pub enum RenderDestination {
     },
 }
 
+fn should_enable_hot_reload_for_env(is_debug: bool, env_val: Option<&str>) -> bool {
+    if is_debug {
+        env_val != Some("0")
+    } else {
+        env_val == Some("1")
+    }
+}
+
 fn should_enable_hot_reload(shader_dir: &Path) -> bool {
     if shader_dir.as_os_str().is_empty() || !shader_dir.is_dir() {
         return false;
     }
-    std::env::var("RUNE_GL_HOT_RELOAD")
-        .map(|v| v != "0")
-        .unwrap_or(true)
+    should_enable_hot_reload_for_env(
+        cfg!(debug_assertions),
+        std::env::var("RUNE_GL_HOT_RELOAD").ok().as_deref(),
+    )
 }
 
 struct WarmupSession {
@@ -3639,5 +3648,26 @@ mod tests {
         assert_eq!(renderer.tier_override(), Some(DeviceTier::T0));
         renderer.set_tier_override(None);
         assert_eq!(renderer.tier_override(), None);
+    }
+
+    #[test]
+    fn hot_reload_defaults_off_in_release_and_respects_env_override() {
+        // Empty or non-existent directories never enable hot reload.
+        assert!(!should_enable_hot_reload(Path::new("")));
+        assert!(!should_enable_hot_reload(Path::new(
+            "/nonexistent/rune_shader_dir_test"
+        )));
+
+        // Debug builds enable hot reload unless RUNE_GL_HOT_RELOAD=0.
+        assert!(should_enable_hot_reload_for_env(true, None));
+        assert!(should_enable_hot_reload_for_env(true, Some("1")));
+        assert!(should_enable_hot_reload_for_env(true, Some("true")));
+        assert!(!should_enable_hot_reload_for_env(true, Some("0")));
+
+        // Release builds disable hot reload unless RUNE_GL_HOT_RELOAD=1.
+        assert!(!should_enable_hot_reload_for_env(false, None));
+        assert!(!should_enable_hot_reload_for_env(false, Some("0")));
+        assert!(!should_enable_hot_reload_for_env(false, Some("true")));
+        assert!(should_enable_hot_reload_for_env(false, Some("1")));
     }
 }
