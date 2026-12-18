@@ -35,6 +35,7 @@ pub use crate::scenes::ActiveScene;
 use crate::state::{
     PackedFrameData, STATE_TEXTURE_WIDTH, latest_snapshot, pack_frame_snapshot_into,
 };
+use crate::upscale::{UpscaleAlgorithm, UpscalerPipeline, default_policy_for_scene};
 use crate::warmup::{
     CompileProgressEstimator, WARMUP_RENDER_SIZE, WarmupBackend, WarmupManifest,
     WarmupManifestCheck, WarmupProgress, WarmupStep, build_warmup_plan,
@@ -1558,6 +1559,7 @@ pub struct GlVisualizerRenderer {
     current_snapshot: Option<Arc<FrameSnapshot>>,
     warmup_snapshot_override: Option<Arc<FrameSnapshot>>,
     warmup_session: Option<WarmupSession>,
+    upscaler: UpscalerPipeline,
     gl_res: Option<GlResources>,
 }
 
@@ -1580,6 +1582,7 @@ impl GlVisualizerRenderer {
             current_snapshot: None,
             warmup_snapshot_override: None,
             warmup_session: None,
+            upscaler: UpscalerPipeline::new(),
             gl_res: None,
         }
     }
@@ -2063,6 +2066,7 @@ impl GlVisualizerRenderer {
             if let Some(mut emoji_tunnel) = res.emoji_tunnel.take() {
                 emoji_tunnel.destroy(mesh_ctx);
             }
+            self.upscaler.destroy(gl);
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -2565,6 +2569,12 @@ impl GlVisualizerRenderer {
                 glow::LINEAR
             };
             let supports_invalidate = self.gl_res.as_ref().expect("gl_res").supports_invalidate;
+            let upscale_policy = if !nearest_blit && (out_w < width || out_h < height) {
+                let policy = default_policy_for_scene(self.active_scene.slug(), profile.tier);
+                (policy.algorithm != UpscaleAlgorithm::Bilinear).then_some(policy)
+            } else {
+                None
+            };
             return match destination {
                 RenderDestination::InternalTexture => {
                     if out_w == width && out_h == height {
@@ -2573,25 +2583,58 @@ impl GlVisualizerRenderer {
                     } else {
                         let (final_fbo, final_tex) =
                             unsafe { self.ensure_target(gl, "final", width, height) }?;
-                        unsafe {
-                            if supports_invalidate {
+                        if supports_invalidate {
+                            unsafe {
                                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(final_fbo));
                                 invalidate_color_attachments(gl, 1);
                             }
-                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
-                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(final_fbo));
-                            gl.blit_framebuffer(
-                                0,
-                                0,
-                                out_w as i32,
-                                out_h as i32,
-                                0,
-                                0,
-                                width as i32,
-                                height as i32,
-                                glow::COLOR_BUFFER_BIT,
-                                filter,
-                            );
+                        }
+                        let upscaled = if let Some(policy) = upscale_policy {
+                            let res = unsafe {
+                                self.upscaler.draw(
+                                    gl,
+                                    policy.algorithm,
+                                    out_tex,
+                                    (out_w, out_h),
+                                    (width, height),
+                                    Some(final_fbo),
+                                    false,
+                                    policy.sharpness,
+                                )
+                            };
+                            if let Some(gl_res) = self.gl_res.as_ref() {
+                                gl_res.reset_frame_state();
+                            }
+                            if let Err(err) = res {
+                                warn!(
+                                    "Upscaler {:?} failed for scene '{}'; falling back to blit: {err}",
+                                    policy.algorithm,
+                                    self.active_scene.slug()
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        unsafe {
+                            if !upscaled {
+                                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(final_fbo));
+                                gl.blit_framebuffer(
+                                    0,
+                                    0,
+                                    out_w as i32,
+                                    out_h as i32,
+                                    0,
+                                    0,
+                                    width as i32,
+                                    height as i32,
+                                    glow::COLOR_BUFFER_BIT,
+                                    filter,
+                                );
+                            }
                             if supports_invalidate {
                                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
                                 invalidate_color_attachments(gl, 1);
@@ -2601,26 +2644,57 @@ impl GlVisualizerRenderer {
                     }
                 }
                 RenderDestination::BoundSurface { flip_y } => {
+                    let upscaled = if let Some(policy) = upscale_policy {
+                        let res = unsafe {
+                            self.upscaler.draw(
+                                gl,
+                                policy.algorithm,
+                                out_tex,
+                                (out_w, out_h),
+                                (width, height),
+                                None,
+                                flip_y,
+                                policy.sharpness,
+                            )
+                        };
+                        if let Some(gl_res) = self.gl_res.as_ref() {
+                            gl_res.reset_frame_state();
+                        }
+                        if let Err(err) = res {
+                            warn!(
+                                "Upscaler {:?} failed for scene '{}'; falling back to blit: {err}",
+                                policy.algorithm,
+                                self.active_scene.slug()
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
                     let (dst_y0, dst_y1) = if flip_y {
                         (height as i32, 0)
                     } else {
                         (0, height as i32)
                     };
                     unsafe {
-                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
-                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
-                        gl.blit_framebuffer(
-                            0,
-                            0,
-                            out_w as i32,
-                            out_h as i32,
-                            0,
-                            dst_y0,
-                            width as i32,
-                            dst_y1,
-                            glow::COLOR_BUFFER_BIT,
-                            filter,
-                        );
+                        if !upscaled {
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                            gl.blit_framebuffer(
+                                0,
+                                0,
+                                out_w as i32,
+                                out_h as i32,
+                                0,
+                                dst_y0,
+                                width as i32,
+                                dst_y1,
+                                glow::COLOR_BUFFER_BIT,
+                                filter,
+                            );
+                        }
                         if supports_invalidate {
                             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
                             invalidate_color_attachments(gl, 1);
@@ -2629,26 +2703,57 @@ impl GlVisualizerRenderer {
                     Ok(0)
                 }
                 RenderDestination::ExternalFbo { fbo, flip_y } => {
+                    let upscaled = if let Some(policy) = upscale_policy {
+                        let res = unsafe {
+                            self.upscaler.draw(
+                                gl,
+                                policy.algorithm,
+                                out_tex,
+                                (out_w, out_h),
+                                (width, height),
+                                fbo,
+                                flip_y,
+                                policy.sharpness,
+                            )
+                        };
+                        if let Some(gl_res) = self.gl_res.as_ref() {
+                            gl_res.reset_frame_state();
+                        }
+                        if let Err(err) = res {
+                            warn!(
+                                "Upscaler {:?} failed for scene '{}'; falling back to blit: {err}",
+                                policy.algorithm,
+                                self.active_scene.slug()
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
                     let (dst_y0, dst_y1) = if flip_y {
                         (height as i32, 0)
                     } else {
                         (0, height as i32)
                     };
                     unsafe {
-                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
-                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, fbo);
-                        gl.blit_framebuffer(
-                            0,
-                            0,
-                            out_w as i32,
-                            out_h as i32,
-                            0,
-                            dst_y0,
-                            width as i32,
-                            dst_y1,
-                            glow::COLOR_BUFFER_BIT,
-                            filter,
-                        );
+                        if !upscaled {
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(out_fbo));
+                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, fbo);
+                            gl.blit_framebuffer(
+                                0,
+                                0,
+                                out_w as i32,
+                                out_h as i32,
+                                0,
+                                dst_y0,
+                                width as i32,
+                                dst_y1,
+                                glow::COLOR_BUFFER_BIT,
+                                filter,
+                            );
+                        }
                         if supports_invalidate {
                             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
                             invalidate_color_attachments(gl, 1);

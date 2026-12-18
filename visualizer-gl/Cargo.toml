@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "rune-shader-warmup"
 path = "src/bin/rune-shader-warmup.rs"
 
+[[bin]]
+name = "upscale-bench"
+path = "src/bin/upscale-bench.rs"
+
 [dependencies]
 anyhow = "1.0.98"
 glow = "0.16"

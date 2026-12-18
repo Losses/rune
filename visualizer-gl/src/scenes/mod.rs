@@ -71,6 +71,21 @@ impl ActiveScene {
             Self::ToriiSea => "Torii Sea",
         }
     }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::Growth => "growth",
+            Self::Armillary => "armillary",
+            Self::Bellamy => "bellamy",
+            Self::CrtWall => "crt-wall",
+            Self::EmojiTunnel => "emoji-tunnel",
+            Self::Meadow => "meadow",
+            Self::NeonStreet => "neon-street",
+            Self::Paperclip => "paperclip",
+            Self::ToriiSea => "torii-sea",
+        }
+    }
 }
 
 /// Compute scaled pass dimensions matching `PassSpec.sizeFor` in `scene_spec.dart`.

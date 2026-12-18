@@ -524,7 +524,7 @@ pub fn rv_label_hash(label: f32, k: u32) -> f32 {
 /// `VisualizerTier` (`T0..T3`). Distinct from the music section [`super::Tier`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DeviceTier {
-    /// Embedded GPUs (weak mobile, SBCs): 20 fps.
+    /// Embedded GPUs (weak mobile, SBCs): 30 fps.
     T0,
     /// Low-end mobile or integrated laptop GPU: 30 fps.
     T1,
@@ -540,7 +540,7 @@ impl DeviceTier {
     /// so a 60 Hz screen changes the picture evenly.
     pub fn target_fps(self) -> u32 {
         match self {
-            Self::T0 => 20,
+            Self::T0 => 30,
             Self::T1 => 30,
             Self::T2 | Self::T3 => 60,
         }
@@ -692,7 +692,7 @@ mod tests {
     fn device_tiers_pace_at_rates_that_divide_60() {
         use super::DeviceTier;
         for (tier, fps) in [
-            (DeviceTier::T0, 20),
+            (DeviceTier::T0, 30),
             (DeviceTier::T1, 30),
             (DeviceTier::T2, 60),
             (DeviceTier::T3, 60),

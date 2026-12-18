@@ -113,7 +113,7 @@ class TierProfile {
     renderScale: 0.35,
     maxWidth: 640,
     maxHeight: 480,
-    targetFps: 20,
+    targetFps: 30,
     bloomLevels: 0,
     maxRaymarchSteps: 16,
     enableTrailPasses: false,

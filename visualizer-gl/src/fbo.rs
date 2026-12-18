@@ -72,6 +72,9 @@ pub enum TextureFormat {
     /// 4-channel 16-bit half-float RGBA (`GL_RGBA16F`) for linear HDR
     /// accumulation passes.
     Rgba16f,
+    /// Packed 3-channel unsigned float RGB (`GL_R11F_G11F_B10F`) at 4 bytes/px.
+    /// Useful for non-negative color intermediate targets when renderable.
+    R11g11b10f,
 }
 
 impl TextureFormat {
@@ -80,6 +83,11 @@ impl TextureFormat {
             Self::Rgba8 => (glow::RGBA8 as i32, glow::RGBA, glow::UNSIGNED_BYTE),
             Self::R8 => (glow::R8 as i32, glow::RED, glow::UNSIGNED_BYTE),
             Self::Rgba16f => (glow::RGBA16F as i32, glow::RGBA, glow::HALF_FLOAT),
+            Self::R11g11b10f => (
+                glow::R11F_G11F_B10F as i32,
+                glow::RGB,
+                glow::UNSIGNED_INT_10F_11F_11F_REV,
+            ),
         }
     }
 }
@@ -1460,6 +1468,14 @@ mod tests {
         assert_eq!(
             TextureFormat::Rgba16f.gl_params(),
             (glow::RGBA16F as i32, glow::RGBA, glow::HALF_FLOAT)
+        );
+        assert_eq!(
+            TextureFormat::R11g11b10f.gl_params(),
+            (
+                glow::R11F_G11F_B10F as i32,
+                glow::RGB,
+                glow::UNSIGNED_INT_10F_11F_11F_REV,
+            )
         );
     }
 }

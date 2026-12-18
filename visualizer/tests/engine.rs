@@ -311,13 +311,13 @@ fn the_device_tier_paces_frames_and_changes_without_a_restart() {
         snapshots.lock().unwrap().len()
     };
 
-    // T0 draws at 20 fps even though the engine was started at 60.
+    // T0 draws at 30 fps even though the engine was started at 60.
     visualizer.set_viewport(640, 480, 0.15, DeviceTier::T0);
     thread::sleep(Duration::from_millis(150));
-    assert_eq!(visualizer.status().target_fps, 20);
+    assert_eq!(visualizer.status().target_fps, 30);
     let slow = count_over(&mut feeder, Duration::from_millis(600));
-    // 20 fps for 600 ms is 12 frames; allow scheduling slack but stay far below 60 fps.
-    assert!(slow <= 20, "T0 drew {slow} frames in 600 ms");
+    // 30 fps for 600 ms is 18 frames; allow scheduling slack but stay far below 60 fps.
+    assert!(slow <= 25, "T0 drew {slow} frames in 600 ms");
 
     // A tier upgrade re-paces the running worker: no restart, back to the start fps.
     visualizer.set_viewport(1280, 720, 1.0, DeviceTier::T3);
