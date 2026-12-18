@@ -122,6 +122,9 @@ struct _RuneGlTexture {
   gboolean warmup_has_progress;
   RuneGlWarmupProgress warmup_progress;
   GLuint warmup_placeholder_tex;
+  uint32_t last_tex_id;
+  uint32_t last_width;
+  uint32_t last_height;
   gboolean pending_destroy;
   gboolean destroy_idle_posted;
   RuneGlTextureDestroyCallback on_destroyed_cb;
@@ -236,6 +239,9 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
       g_free(scene_id);
       return FALSE;
     }
+    self->last_tex_id = 0;
+    self->last_width = 0;
+    self->last_height = 0;
     g_free(scene_id);
   }
 
@@ -285,12 +291,37 @@ static gboolean rune_gl_texture_populate(FlTextureGL* texture,
 
   uint32_t tex_id = 0;
   int32_t rc = render_fn(renderer, req_w, req_h, &resolve_gl_proc_addr, &tex_id);
-  if (rc != 0 || tex_id == 0) {
+  if (rc == 0) {
+    // T0 AB-frame Phase A completed offscreen render and flushed; hold the
+    // previous presented texture until Phase B presents on the next VSync.
+    if (self->last_tex_id != 0 && self->last_width == req_w &&
+        self->last_height == req_h) {
+      *target = GL_TEXTURE_2D;
+      *name = self->last_tex_id;
+      *width = self->last_width;
+      *height = self->last_height;
+      return TRUE;
+    }
+    GLuint placeholder =
+        ensure_black_placeholder_tex(&self->warmup_placeholder_tex);
+    if (placeholder != 0) {
+      *target = GL_TEXTURE_2D;
+      *name = placeholder;
+      *width = 1;
+      *height = 1;
+      return TRUE;
+    }
+    return FALSE;
+  }
+  if (rc != 1 || tex_id == 0) {
     g_set_error(error, g_quark_from_static_string("rune_gl_texture"), 3,
                 "rune_gl_render failed (rc=%d, tex_id=%u)", rc, tex_id);
     return FALSE;
   }
 
+  self->last_tex_id = tex_id;
+  self->last_width = req_w;
+  self->last_height = req_h;
   *target = GL_TEXTURE_2D;
   *name = tex_id;
   *width = req_w;
@@ -366,6 +397,9 @@ static void rune_gl_texture_init(RuneGlTexture* self) {
   self->warmup_has_progress = FALSE;
   self->warmup_progress = RuneGlWarmupProgress{0, 0, 0.0f, -1.0f, -1, 0};
   self->warmup_placeholder_tex = 0;
+  self->last_tex_id = 0;
+  self->last_width = 0;
+  self->last_height = 0;
   self->pending_destroy = FALSE;
   self->destroy_idle_posted = FALSE;
   self->on_destroyed_cb = nullptr;

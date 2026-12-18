@@ -726,7 +726,12 @@ class RuneGlTextureAndroid {
       const int32_t rc = hub_.render_to_surface(
           rust_renderer_, target_w, target_h, kSurfaceFlagFlipY,
           &ResolveGlProcAddr);
-      if (rc != 0) {
+      if (rc == 0) {
+        // T0 AB-frame Phase A completed offscreen render and flushed; skip
+        // eglSwapBuffers until Phase B presents on the next VSync.
+        continue;
+      }
+      if (rc != 1) {
         __android_log_print(ANDROID_LOG_WARN, kLogTag,
                             "rune_gl_render_to_surface failed with %d", rc);
         continue;

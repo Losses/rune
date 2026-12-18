@@ -845,7 +845,9 @@ void RuneGlTextureMacos::RenderThreadMain() {
     const int32_t rc = hub_.render_to_fbo(rust_renderer_, back_fbo, back_w,
                                           back_h, kSurfaceFlagNone,
                                           &ResolveGlProcAddr);
-    if (rc != 0) {
+    // rc == 1: frame presented; rc == 0: T0 AB-frame Phase A deferred (skip
+    // flush/present); rc < 0: render error.
+    if (rc != 1) {
       continue;
     }
 

@@ -1079,7 +1079,12 @@ void RuneGlTextureIos::RenderThreadMain() {
       const int32_t rc =
           hub_.render_to_fbo(rust_renderer_, back_fbo, back_w, back_h,
                              kSurfaceFlagNone, &ResolveGlProcAddr);
-      if (rc != 0) {
+      if (rc == 0) {
+        // T0 AB-frame Phase A completed offscreen render and flushed; skip
+        // fence/promotion until Phase B presents on the next VSync.
+        continue;
+      }
+      if (rc != 1) {
         ++render_failure_count;
         const GLenum gl_err = glGetError();
         if (render_failure_count <= 5 || (render_failure_count % 120) == 0) {

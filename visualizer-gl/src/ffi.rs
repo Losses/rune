@@ -9,7 +9,7 @@ use std::ptr;
 use log::error;
 use visualizer::DeviceTier;
 
-use crate::renderer::{ActiveScene, GlVisualizerRenderer};
+use crate::renderer::{ActiveScene, GlVisualizerRenderer, RenderFrameOutcome};
 use crate::warmup::WarmupProgress;
 
 /// Function pointer type matching `eglGetProcAddress` / `glXGetProcAddress`.
@@ -165,9 +165,20 @@ pub unsafe extern "C" fn rune_gl_set_scene(
 /// shared texture (ANGLE D3D11 `EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE`).
 pub const RUNE_GL_SURFACE_FLAG_FLIP_Y: u32 = 1 << 0;
 
+/// Return code for `rune_gl_render*`: T0 AB-frame Phase A completed offscreen
+/// scene rendering and flushed; host must NOT present or swap on this VSync.
+pub const RUNE_GL_RENDER_DEFERRED: i32 = 0;
+
+/// Return code for `rune_gl_render*`: frame completed and written to the target
+/// texture/surface/FBO; host should present / swap (`markTextureFrameAvailable`).
+pub const RUNE_GL_RENDER_PRESENTED: i32 = 1;
+
 /// Render one frame at `width x height` on the current GL context and write the
 /// resulting `GL_TEXTURE_2D` name into `*out_texture_id`.
-/// Returns `0` on success, non-zero on error.
+///
+/// Returns `1` ([`RUNE_GL_RENDER_PRESENTED`]) when a new frame is ready to
+/// present, `0` ([`RUNE_GL_RENDER_DEFERRED`]) when T0 AB-frame Phase A deferred
+/// presentation to the next VSync (`*out_texture_id = 0`), or `< 0` on error.
 ///
 /// # Safety
 /// Must be called with a valid, current GL context. `ctx`, `get_proc_addr`, and
@@ -188,10 +199,14 @@ pub unsafe extern "C" fn rune_gl_render(
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
-        match unsafe { renderer.render(gl, width, height) } {
-            Ok(tex_id) => {
-                unsafe { *out_texture_id = tex_id };
-                0
+        match unsafe { renderer.render_outcome(gl, width, height) } {
+            Ok(RenderFrameOutcome::Presented { texture_id }) => {
+                unsafe { *out_texture_id = texture_id };
+                RUNE_GL_RENDER_PRESENTED
+            }
+            Ok(RenderFrameOutcome::DeferredPhaseA) => {
+                unsafe { *out_texture_id = 0 };
+                RUNE_GL_RENDER_DEFERRED
             }
             Err(err) => {
                 error!("rune_gl_render failed: {err:#}");
@@ -208,7 +223,9 @@ pub unsafe extern "C" fn rune_gl_render(
 ///
 /// Pass `flags = RUNE_GL_SURFACE_FLAG_FLIP_Y` when the bound surface expects
 /// top-left row 0 (e.g., Windows ANGLE D3D11 + Flutter DXGI shared handle).
-/// Returns `0` on success, non-zero on error.
+/// Returns `1` ([`RUNE_GL_RENDER_PRESENTED`]) when a new frame is ready to
+/// present, `0` ([`RUNE_GL_RENDER_DEFERRED`]) when T0 AB-frame Phase A deferred
+/// presentation to the next VSync, or `< 0` on error.
 ///
 /// # Safety
 /// Must be called with a valid, current GL context and a bound target surface.
@@ -230,8 +247,9 @@ pub unsafe extern "C" fn rune_gl_render_to_surface(
     let flip_y = (flags & RUNE_GL_SURFACE_FLAG_FLIP_Y) != 0;
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
-        match unsafe { renderer.render_to_surface(gl, width, height, flip_y) } {
-            Ok(()) => 0,
+        match unsafe { renderer.render_to_surface_outcome(gl, width, height, flip_y) } {
+            Ok(RenderFrameOutcome::Presented { .. }) => RUNE_GL_RENDER_PRESENTED,
+            Ok(RenderFrameOutcome::DeferredPhaseA) => RUNE_GL_RENDER_DEFERRED,
             Err(err) => {
                 error!("rune_gl_render_to_surface failed: {err:#}");
                 -3
@@ -249,7 +267,9 @@ pub unsafe extern "C" fn rune_gl_render_to_surface(
 /// presentation. Pass `flags = 0` when OpenGL row 0 (`gl_FragCoord.y = 0.5`)
 /// maps directly to top-of-screen in the consumer (true for `CGLTexImageIOSurface2D`
 /// sampled by CoreVideo/Metal), or `RUNE_GL_SURFACE_FLAG_FLIP_Y` to flip Y.
-/// Returns `0` on success, non-zero on error.
+/// Returns `1` ([`RUNE_GL_RENDER_PRESENTED`]) when a new frame is ready to
+/// present, `0` ([`RUNE_GL_RENDER_DEFERRED`]) when T0 AB-frame Phase A deferred
+/// presentation to the next VSync, or `< 0` on error.
 ///
 /// # Safety
 /// Must be called with a valid, current GL context and a complete framebuffer
@@ -273,8 +293,9 @@ pub unsafe extern "C" fn rune_gl_render_to_fbo(
     let flip_y = (flags & RUNE_GL_SURFACE_FLAG_FLIP_Y) != 0;
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
-        match unsafe { renderer.render_to_fbo(gl, fbo_id, width, height, flip_y) } {
-            Ok(()) => 0,
+        match unsafe { renderer.render_to_fbo_outcome(gl, fbo_id, width, height, flip_y) } {
+            Ok(RenderFrameOutcome::Presented { .. }) => RUNE_GL_RENDER_PRESENTED,
+            Ok(RenderFrameOutcome::DeferredPhaseA) => RUNE_GL_RENDER_DEFERRED,
             Err(err) => {
                 error!("rune_gl_render_to_fbo failed: {err:#}");
                 -3
@@ -490,6 +511,8 @@ mod tests {
     #[test]
     fn surface_flip_flag_bit_is_nonzero_and_stable() {
         assert_eq!(RUNE_GL_SURFACE_FLAG_FLIP_Y, 1);
+        assert_eq!(RUNE_GL_RENDER_DEFERRED, 0);
+        assert_eq!(RUNE_GL_RENDER_PRESENTED, 1);
     }
 
     #[test]

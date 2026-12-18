@@ -1,7 +1,7 @@
 //! CRT Wall scene pipeline:
 //! - Pass 1 (`scope_buf`, 0.30x, persistent ping-pong on T1-T3, no trail on T0):
 //!   `crt_wall_scope.frag`
-//! - Pass 2 (`out_depth`, 0.75x on T0, 1.0x on T1-T3, with 24-bit depth attachment):
+//! - Pass 2 (`out_depth`, 1.0x on T0-T3, with 24-bit depth attachment):
 //!   Hardware-rasterized 3D cabinets using instanced draw calls, hardware depth
 //!   testing (`GL_DEPTH_TEST`), back-face culling (`GL_CULL_FACE`), and zero
 //!   `discard` in every opaque pass (enabling PowerVR GE8300 HSR and Mali-G52 Early-Z):

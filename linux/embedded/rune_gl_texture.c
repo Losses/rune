@@ -62,6 +62,9 @@ struct rune_gl_entry {
     void *renderer;
     uint32_t width;
     uint32_t height;
+    uint32_t last_tex_id;
+    uint32_t last_width;
+    uint32_t last_height;
     char *pending_scene_id;
     bool pending_destroy;
     bool destroy_task_posted;
@@ -252,16 +255,37 @@ static int on_resolve_texture_frame(size_t fl_width, size_t fl_height, void *use
             free(scene_id);
             return -1;
         }
+        entry->last_tex_id = 0;
+        entry->last_width = 0;
+        entry->last_height = 0;
         free(scene_id);
     }
 
     uint32_t tex_id = 0;
     int32_t rc = render_fn(renderer, req_w, req_h, &resolve_gl_proc_addr, &tex_id);
-    if (rc != 0 || tex_id == 0) {
+    if (rc == 0) {
+        // T0 AB-frame Phase A completed offscreen render and flushed; hold the
+        // previous presented texture until Phase B presents on the next VSync.
+        if (entry->last_tex_id != 0 && entry->last_width == req_w && entry->last_height == req_h) {
+            frame_out->gl.target = GL_TEXTURE_2D;
+            frame_out->gl.name = entry->last_tex_id;
+            frame_out->gl.format = GL_RGBA8_OES;
+            frame_out->gl.width = entry->last_width;
+            frame_out->gl.height = entry->last_height;
+            frame_out->destroy = on_resolved_frame_destroy;
+            frame_out->userdata = rune_gl_entry_ref(entry);
+            return 0;
+        }
+        return -1;
+    }
+    if (rc != 1 || tex_id == 0) {
         LOG_ERROR("[rune_gl_texture] rune_gl_render failed (rc=%d, tex_id=%u)\n", rc, tex_id);
         return -1;
     }
 
+    entry->last_tex_id = tex_id;
+    entry->last_width = req_w;
+    entry->last_height = req_h;
     frame_out->gl.target = GL_TEXTURE_2D;
     frame_out->gl.name = tex_id;
     frame_out->gl.format = GL_RGBA8_OES;

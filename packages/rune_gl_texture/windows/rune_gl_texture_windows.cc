@@ -1293,7 +1293,9 @@ void RuneGlTextureWindows::RenderThreadMain() {
     const int32_t rc = hub_.render_to_surface(
         rust_renderer_, back_slot->width, back_slot->height, kSurfaceFlagFlipY,
         &ResolveCurrentThreadGlProc);
-    if (rc != 0) {
+    // rc == 1: frame presented; rc == 0: T0 AB-frame Phase A deferred (skip
+    // swap/present); rc < 0: render error.
+    if (rc != 1) {
       continue;
     }
 

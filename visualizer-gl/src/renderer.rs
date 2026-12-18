@@ -1518,6 +1518,99 @@ pub enum RenderDestination {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderDestinationKind {
+    InternalTexture,
+    BoundSurface,
+    ExternalFbo,
+}
+
+impl RenderDestination {
+    fn kind(self) -> RenderDestinationKind {
+        match self {
+            Self::InternalTexture => RenderDestinationKind::InternalTexture,
+            Self::BoundSurface { .. } => RenderDestinationKind::BoundSurface,
+            Self::ExternalFbo { .. } => RenderDestinationKind::ExternalFbo,
+        }
+    }
+
+    fn flip_y(self) -> bool {
+        match self {
+            Self::InternalTexture => false,
+            Self::BoundSurface { flip_y } | Self::ExternalFbo { flip_y, .. } => flip_y,
+        }
+    }
+}
+
+/// Outcome of a single [`GlVisualizerRenderer`] render tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderFrameOutcome {
+    /// Full frame completed and written to the target texture/surface/FBO;
+    /// host should present / swap (`markTextureFrameAvailable`).
+    Presented { texture_id: u32 },
+    /// T0 AB-frame Phase A completed: low-res scene rendered into the
+    /// offscreen scene FBO and flushed, deferring upscale/post/present to
+    /// Phase B on the next VSync. Host must NOT present or swap.
+    DeferredPhaseA,
+}
+
+/// Cached offscreen scene state prepared during T0 AB-frame Phase A and
+/// consumed by `finish_post_now` during Phase B on the following VSync.
+#[derive(Clone, Debug)]
+struct PendingAbFrame {
+    scene: ActiveScene,
+    tier: DeviceTier,
+    width: u32,
+    height: u32,
+    destination_kind: RenderDestinationKind,
+    flip_y: bool,
+    out_fbo: Framebuffer,
+    out_tex: Texture,
+    out_w: u32,
+    out_h: u32,
+    snapshot: Arc<FrameSnapshot>,
+    profile: TierRenderProfile,
+    normalized_post: [f32; 16],
+    bloom_scale: f32,
+    bypass_tone_map: bool,
+    nearest_blit: bool,
+}
+
+impl PendingAbFrame {
+    fn matches(
+        &self,
+        scene: ActiveScene,
+        tier: DeviceTier,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> bool {
+        self.scene == scene
+            && self.tier == tier
+            && self.width == width
+            && self.height == height
+            && self.destination_kind == destination.kind()
+            && self.flip_y == destination.flip_y()
+    }
+}
+
+/// Returns whether a render tick should defer upscale/post/present to Phase B
+/// of T0 AB-frame offscreen time-slicing.
+///
+/// Only activates on `DeviceTier::T0` when AB-slicing is enabled and the scene
+/// rendered into a downscaled offscreen FBO (`out_w < width || out_h < height`).
+/// T1/T2/T3 and full-resolution passes always run the single-tick path.
+pub(crate) fn should_defer_ab_phase_a(
+    tier: DeviceTier,
+    out_w: u32,
+    out_h: u32,
+    width: u32,
+    height: u32,
+    ab_slicing_enabled: bool,
+) -> bool {
+    ab_slicing_enabled && tier == DeviceTier::T0 && (out_w < width || out_h < height)
+}
+
 fn should_enable_hot_reload_for_env(is_debug: bool, env_val: Option<&str>) -> bool {
     if is_debug {
         env_val != Some("0")
@@ -1552,6 +1645,8 @@ pub struct GlVisualizerRenderer {
     last_hot_reload_check: Instant,
     active_scene: ActiveScene,
     tier_override: Option<DeviceTier>,
+    ab_slicing_enabled: bool,
+    pending_ab_frame: Option<PendingAbFrame>,
     pending_ping_pong_clear: bool,
     start_instant: Instant,
     cached_packed_key: Option<(u64, u32, u32, DeviceTier)>,
@@ -1575,6 +1670,8 @@ impl GlVisualizerRenderer {
             last_hot_reload_check: now,
             active_scene: ActiveScene::Growth,
             tier_override: None,
+            ab_slicing_enabled: true,
+            pending_ab_frame: None,
             pending_ping_pong_clear: false,
             start_instant: now,
             cached_packed_key: None,
@@ -1585,6 +1682,26 @@ impl GlVisualizerRenderer {
             upscaler: UpscalerPipeline::new(),
             gl_res: None,
         }
+    }
+
+    /// Enable or disable T0 AB-frame offscreen time-slicing. Disabling clears
+    /// any pending Phase A frame so the next tick renders a full frame.
+    pub fn set_ab_slicing_enabled(&mut self, enabled: bool) {
+        self.ab_slicing_enabled = enabled;
+        if !enabled {
+            self.pending_ab_frame = None;
+        }
+    }
+
+    /// Returns whether T0 AB-frame offscreen time-slicing is enabled.
+    pub fn ab_slicing_enabled(&self) -> bool {
+        self.ab_slicing_enabled
+    }
+
+    /// Returns `true` when Phase A has rendered a low-res scene into the
+    /// offscreen FBO and Phase B is pending on the next VSync.
+    pub fn has_pending_ab_frame(&self) -> bool {
+        self.pending_ab_frame.is_some()
     }
 
     /// Returns whether the active GL context advertises
@@ -1665,12 +1782,13 @@ impl GlVisualizerRenderer {
         self.active_scene = scene;
         self.tier_override = Some(tier);
         self.warmup_snapshot_override = Some(snapshot);
+        self.pending_ab_frame = None;
         self.pending_ping_pong_clear = true;
         self.cached_packed_key = None;
 
         let started = Instant::now();
         let render_result = unsafe {
-            self.render_with_destination(
+            self.render_with_destination_outcome(
                 gl,
                 WARMUP_RENDER_SIZE,
                 WARMUP_RENDER_SIZE,
@@ -1683,6 +1801,7 @@ impl GlVisualizerRenderer {
         self.active_scene = prev_scene;
         self.tier_override = prev_tier_override;
         self.current_snapshot = prev_snapshot;
+        self.pending_ab_frame = None;
         self.pending_ping_pong_clear = true;
         self.cached_packed_key = None;
 
@@ -1739,6 +1858,7 @@ impl GlVisualizerRenderer {
     pub fn set_tier_override(&mut self, tier: Option<DeviceTier>) {
         if self.tier_override != tier {
             self.tier_override = tier;
+            self.pending_ab_frame = None;
             self.cached_packed_key = None;
         }
     }
@@ -1870,19 +1990,43 @@ impl GlVisualizerRenderer {
         };
         if self.active_scene != scene {
             self.active_scene = scene;
+            self.pending_ab_frame = None;
             self.pending_ping_pong_clear = true;
             self.cached_packed_key = None;
         }
         Ok(())
     }
 
-    /// Render the active scene at `width x height` and return the final GL `TEXTURE_2D` ID.
+    /// Render the active scene at `width x height` and return the final GL `TEXTURE_2D` ID
+    /// (`0` if T0 AB-frame Phase A deferred presentation to the next VSync).
     ///
     /// # Safety
     /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context.
     pub unsafe fn render(&mut self, gl: &glow::Context, width: u32, height: u32) -> Result<u32> {
+        match unsafe { self.render_outcome(gl, width, height) }? {
+            RenderFrameOutcome::Presented { texture_id } => Ok(texture_id),
+            RenderFrameOutcome::DeferredPhaseA => Ok(0),
+        }
+    }
+
+    /// Render the active scene at `width x height` into an internal texture,
+    /// returning whether the frame was presented or deferred as T0 Phase A.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn render_outcome(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderFrameOutcome> {
         unsafe {
-            self.render_with_destination(gl, width, height, RenderDestination::InternalTexture)
+            self.render_with_destination_outcome(
+                gl,
+                width,
+                height,
+                RenderDestination::InternalTexture,
+            )
         }
     }
 
@@ -1903,15 +2047,32 @@ impl GlVisualizerRenderer {
         height: u32,
         flip_y: bool,
     ) -> Result<()> {
+        let _ = unsafe { self.render_to_surface_outcome(gl, width, height, flip_y) }?;
+        Ok(())
+    }
+
+    /// Render the active scene at `width x height` directly into the currently
+    /// bound default framebuffer (`FBO 0`), returning whether the frame was
+    /// presented or deferred as T0 Phase A.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a bound target surface on `FBO 0`.
+    pub unsafe fn render_to_surface_outcome(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<RenderFrameOutcome> {
         unsafe {
-            self.render_with_destination(
+            self.render_with_destination_outcome(
                 gl,
                 width,
                 height,
                 RenderDestination::BoundSurface { flip_y },
-            )?;
+            )
         }
-        Ok(())
     }
 
     /// Render the active scene at `width x height` directly into a caller-owned
@@ -1928,16 +2089,34 @@ impl GlVisualizerRenderer {
         height: u32,
         flip_y: bool,
     ) -> Result<()> {
+        let _ = unsafe { self.render_to_fbo_outcome(gl, fbo_id, width, height, flip_y) }?;
+        Ok(())
+    }
+
+    /// Render the active scene at `width x height` directly into a caller-owned
+    /// framebuffer object (`fbo_id`, where `0` targets the default framebuffer),
+    /// returning whether the frame was presented or deferred as T0 Phase A.
+    ///
+    /// # Safety
+    /// Must be called on a thread with a valid, current OpenGL / OpenGL ES context
+    /// and a complete framebuffer object `fbo_id` (or `0` for the default FBO).
+    pub unsafe fn render_to_fbo_outcome(
+        &mut self,
+        gl: &glow::Context,
+        fbo_id: u32,
+        width: u32,
+        height: u32,
+        flip_y: bool,
+    ) -> Result<RenderFrameOutcome> {
         let fbo = NonZeroU32::new(fbo_id).map(NativeFramebuffer);
         unsafe {
-            self.render_with_destination(
+            self.render_with_destination_outcome(
                 gl,
                 width,
                 height,
                 RenderDestination::ExternalFbo { fbo, flip_y },
-            )?;
+            )
         }
-        Ok(())
     }
 
     /// Render an explicit [`FrameSnapshot`] directly into a caller-owned
@@ -1960,9 +2139,11 @@ impl GlVisualizerRenderer {
     ) -> Result<()> {
         let prev_snapshot = self.warmup_snapshot_override.replace(snapshot);
         let prev_tier = self.tier_override;
+        self.pending_ab_frame = None;
         self.set_tier_override(Some(tier));
         let res = unsafe { self.render_to_fbo(gl, fbo_id, width, height, flip_y) };
         self.warmup_snapshot_override = prev_snapshot;
+        self.pending_ab_frame = None;
         self.set_tier_override(prev_tier);
         res
     }
@@ -1975,13 +2156,13 @@ impl GlVisualizerRenderer {
         !version.starts_with("OpenGL ES")
     }
 
-    unsafe fn render_with_destination(
+    unsafe fn render_with_destination_outcome(
         &mut self,
         gl: &glow::Context,
         width: u32,
         height: u32,
         destination: RenderDestination,
-    ) -> Result<u32> {
+    ) -> Result<RenderFrameOutcome> {
         let width = width.max(2);
         let height = height.max(2);
 
@@ -1991,7 +2172,9 @@ impl GlVisualizerRenderer {
 
         if self.hot_reload_enabled && self.last_hot_reload_check.elapsed() >= HOT_RELOAD_INTERVAL {
             self.last_hot_reload_check = Instant::now();
-            let _ = unsafe { self.reload_shaders_locked(gl) };
+            if unsafe { self.reload_shaders_locked(gl) } > 0 {
+                self.pending_ab_frame = None;
+            }
         }
 
         if self.pending_ping_pong_clear {
@@ -1999,6 +2182,7 @@ impl GlVisualizerRenderer {
                 unsafe { res.fbo_pool.clear_all_ping_pong(gl) };
             }
             self.pending_ping_pong_clear = false;
+            self.pending_ab_frame = None;
         }
 
         self.gl_res.as_ref().expect("gl_res").reset_frame_state();
@@ -2007,7 +2191,60 @@ impl GlVisualizerRenderer {
             .clone()
             .or_else(|| latest_snapshot().map(|p| p.snapshot));
 
-        match self.active_scene {
+        let effective_tier = self.tier_override.unwrap_or_else(|| {
+            self.current_snapshot
+                .as_ref()
+                .map(|s| s.tier)
+                .unwrap_or(DeviceTier::T2)
+        });
+
+        // T0 AB-frame Phase B: if Phase A prepared a matching offscreen scene
+        // FBO on the previous VSync, skip scene rendering and finish upscale /
+        // post / present directly from the cached offscreen FBO.
+        if let Some(pending) = self.pending_ab_frame.take() {
+            if self.ab_slicing_enabled
+                && self.warmup_snapshot_override.is_none()
+                && pending.matches(
+                    self.active_scene,
+                    effective_tier,
+                    width,
+                    height,
+                    destination,
+                )
+            {
+                self.packed_scratch.normalized_post = pending.normalized_post;
+                let texture_id = unsafe {
+                    self.finish_post_now(
+                        gl,
+                        &pending.snapshot,
+                        pending.profile,
+                        pending.out_fbo,
+                        pending.out_tex,
+                        pending.out_w,
+                        pending.out_h,
+                        pending.width,
+                        pending.height,
+                        pending.bloom_scale,
+                        pending.bypass_tone_map,
+                        pending.nearest_blit,
+                        destination,
+                    )
+                }?;
+                return Ok(RenderFrameOutcome::Presented { texture_id });
+            }
+
+            // State changed (resize, scene switch, tier change, flip_y change,
+            // or AB-slicing disabled) before Phase B ran: discard the stale
+            // offscreen scene FBO cleanly and fall through to a fresh render.
+            if self.gl_res.as_ref().is_some_and(|r| r.supports_invalidate) {
+                unsafe {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pending.out_fbo));
+                    invalidate_color_attachments(gl, 1);
+                }
+            }
+        }
+
+        let texture_id = match self.active_scene {
             ActiveScene::Validation => unsafe {
                 self.render_validation(gl, width, height, destination)
             },
@@ -2058,6 +2295,12 @@ impl GlVisualizerRenderer {
                     }
                 }
             }
+        }?;
+
+        if self.pending_ab_frame.is_some() {
+            Ok(RenderFrameOutcome::DeferredPhaseA)
+        } else {
+            Ok(RenderFrameOutcome::Presented { texture_id })
         }
     }
 
@@ -2066,6 +2309,7 @@ impl GlVisualizerRenderer {
     /// # Safety
     /// Must be called on a thread with the owning GL context current.
     pub unsafe fn destroy(&mut self, gl: &glow::Context) {
+        self.pending_ab_frame = None;
         let Some(mut res) = self.gl_res.take() else {
             return;
         };
@@ -2570,8 +2814,80 @@ impl GlVisualizerRenderer {
     /// T0/T1, 2 levels on T2, 3 levels on T3) + `composite.frag` final pass,
     /// with a zero-shader SDR bypass when the scene already output display sRGB
     /// and no transition is active.
+    ///
+    /// On T0 with an offscreen downscale (`out_w < width || out_h < height`),
+    /// Phase A caches the rendered offscreen scene FBO, calls `gl.flush()`,
+    /// and defers [`Self::finish_post_now`] to Phase B on the following VSync.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn finish_post(
+        &mut self,
+        gl: &glow::Context,
+        snapshot: &FrameSnapshot,
+        profile: TierRenderProfile,
+        out_fbo: Framebuffer,
+        out_tex: Texture,
+        out_w: u32,
+        out_h: u32,
+        width: u32,
+        height: u32,
+        bloom_scale: f32,
+        bypass_tone_map: bool,
+        nearest_blit: bool,
+        destination: RenderDestination,
+    ) -> Result<u32> {
+        let allow_ab_defer = self.ab_slicing_enabled && self.warmup_snapshot_override.is_none();
+        if should_defer_ab_phase_a(profile.tier, out_w, out_h, width, height, allow_ab_defer) {
+            let snapshot_arc = self
+                .current_snapshot
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(snapshot.clone()));
+            self.pending_ab_frame = Some(PendingAbFrame {
+                scene: self.active_scene,
+                tier: profile.tier,
+                width,
+                height,
+                destination_kind: destination.kind(),
+                flip_y: destination.flip_y(),
+                out_fbo,
+                out_tex,
+                out_w,
+                out_h,
+                snapshot: snapshot_arc,
+                profile,
+                normalized_post: self.packed_scratch.normalized_post,
+                bloom_scale,
+                bypass_tone_map,
+                nearest_blit,
+            });
+            // Flush the low-res scene pass to the GPU command queue so tile
+            // work completes during VSync A while upscale/post/present runs on
+            // VSync B. Skip `invalidate_fbo(out_fbo)` so Phase B can sample it.
+            unsafe { gl.flush() };
+            return Ok(0);
+        }
+
+        unsafe {
+            self.finish_post_now(
+                gl,
+                snapshot,
+                profile,
+                out_fbo,
+                out_tex,
+                out_w,
+                out_h,
+                width,
+                height,
+                bloom_scale,
+                bypass_tone_map,
+                nearest_blit,
+                destination,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn finish_post_now(
         &mut self,
         gl: &glow::Context,
         snapshot: &FrameSnapshot,
@@ -3801,5 +4117,221 @@ mod tests {
         assert!(!should_enable_hot_reload_for_env(false, Some("0")));
         assert!(!should_enable_hot_reload_for_env(false, Some("true")));
         assert!(should_enable_hot_reload_for_env(false, Some("1")));
+    }
+
+    fn make_test_pending_ab_frame(
+        scene: ActiveScene,
+        tier: DeviceTier,
+        width: u32,
+        height: u32,
+        destination: RenderDestination,
+    ) -> PendingAbFrame {
+        PendingAbFrame {
+            scene,
+            tier,
+            width,
+            height,
+            destination_kind: destination.kind(),
+            flip_y: destination.flip_y(),
+            out_fbo: NativeFramebuffer(NonZeroU32::new(7).unwrap()),
+            out_tex: NativeTexture(NonZeroU32::new(9).unwrap()),
+            out_w: width / 4,
+            out_h: height / 4,
+            snapshot: Arc::new(default_scene_snapshot("Paperclip", 1.0)),
+            profile: TierRenderProfile::from_tier(tier),
+            normalized_post: [0.0; 16],
+            bloom_scale: 0.0,
+            bypass_tone_map: true,
+            nearest_blit: true,
+        }
+    }
+
+    #[test]
+    fn ab_slicing_activates_only_on_t0_with_offscreen_downscale() {
+        // T0 with downscaled offscreen FBO activates Phase A deferral.
+        assert!(should_defer_ab_phase_a(
+            DeviceTier::T0,
+            320,
+            180,
+            1280,
+            720,
+            true
+        ));
+        // Width-only or height-only downscale also activates on T0.
+        assert!(should_defer_ab_phase_a(
+            DeviceTier::T0,
+            640,
+            720,
+            1280,
+            720,
+            true
+        ));
+        assert!(should_defer_ab_phase_a(
+            DeviceTier::T0,
+            1280,
+            360,
+            1280,
+            720,
+            true
+        ));
+
+        // No offscreen downscale (1:1 render) bypasses AB-slicing even on T0.
+        assert!(!should_defer_ab_phase_a(
+            DeviceTier::T0,
+            640,
+            360,
+            640,
+            360,
+            true
+        ));
+        // Explicitly disabled bypasses AB-slicing on T0.
+        assert!(!should_defer_ab_phase_a(
+            DeviceTier::T0,
+            320,
+            180,
+            1280,
+            720,
+            false
+        ));
+
+        // T1, T2, and T3 always bypass AB-slicing even when downscaled.
+        for tier in [DeviceTier::T1, DeviceTier::T2, DeviceTier::T3] {
+            assert!(!should_defer_ab_phase_a(tier, 320, 180, 1280, 720, true));
+        }
+    }
+
+    #[test]
+    fn pending_ab_frame_invalidates_on_resize_scene_tier_flip_or_destination_change() {
+        let dest_internal = RenderDestination::InternalTexture;
+        let pending = make_test_pending_ab_frame(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            dest_internal,
+        );
+
+        // Exact match succeeds.
+        assert!(pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            dest_internal
+        ));
+
+        // Resize invalidates.
+        assert!(!pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1024,
+            720,
+            dest_internal
+        ));
+        assert!(!pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            600,
+            dest_internal
+        ));
+
+        // Scene change invalidates.
+        assert!(!pending.matches(
+            ActiveScene::Growth,
+            DeviceTier::T0,
+            1280,
+            720,
+            dest_internal
+        ));
+
+        // Tier change invalidates.
+        assert!(!pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T1,
+            1280,
+            720,
+            dest_internal
+        ));
+
+        // Destination kind change invalidates.
+        assert!(!pending.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            RenderDestination::BoundSurface { flip_y: false }
+        ));
+
+        // ExternalFbo matches across double-buffered host FBO handles if flip_y matches,
+        // and invalidates when flip_y changes.
+        let ext_a = RenderDestination::ExternalFbo {
+            fbo: NonZeroU32::new(1).map(NativeFramebuffer),
+            flip_y: false,
+        };
+        let ext_b = RenderDestination::ExternalFbo {
+            fbo: NonZeroU32::new(2).map(NativeFramebuffer),
+            flip_y: false,
+        };
+        let ext_flipped = RenderDestination::ExternalFbo {
+            fbo: NonZeroU32::new(2).map(NativeFramebuffer),
+            flip_y: true,
+        };
+        let pending_ext =
+            make_test_pending_ab_frame(ActiveScene::Paperclip, DeviceTier::T0, 1280, 720, ext_a);
+        assert!(pending_ext.matches(ActiveScene::Paperclip, DeviceTier::T0, 1280, 720, ext_b));
+        assert!(!pending_ext.matches(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            ext_flipped
+        ));
+    }
+
+    #[test]
+    fn renderer_clears_pending_ab_frame_on_scene_tier_and_toggle_changes() {
+        let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+        assert!(renderer.ab_slicing_enabled());
+        assert!(!renderer.has_pending_ab_frame());
+
+        renderer.set_scene("paperclip").unwrap();
+        renderer.pending_ab_frame = Some(make_test_pending_ab_frame(
+            ActiveScene::Paperclip,
+            DeviceTier::T0,
+            1280,
+            720,
+            RenderDestination::InternalTexture,
+        ));
+        assert!(renderer.has_pending_ab_frame());
+
+        // Switching to the same scene keeps pending state; switching to another scene clears it.
+        renderer.set_scene("paperclip").unwrap();
+        assert!(renderer.has_pending_ab_frame());
+        renderer.set_scene("growth").unwrap();
+        assert!(!renderer.has_pending_ab_frame());
+
+        // Changing tier override clears pending state.
+        renderer.pending_ab_frame = Some(make_test_pending_ab_frame(
+            ActiveScene::Growth,
+            DeviceTier::T0,
+            1280,
+            720,
+            RenderDestination::InternalTexture,
+        ));
+        renderer.set_tier_override(Some(DeviceTier::T1));
+        assert!(!renderer.has_pending_ab_frame());
+
+        // Disabling AB-slicing clears pending state.
+        renderer.pending_ab_frame = Some(make_test_pending_ab_frame(
+            ActiveScene::Growth,
+            DeviceTier::T0,
+            1280,
+            720,
+            RenderDestination::InternalTexture,
+        ));
+        renderer.set_ab_slicing_enabled(false);
+        assert!(!renderer.ab_slicing_enabled());
+        assert!(!renderer.has_pending_ab_frame());
     }
 }

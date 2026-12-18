@@ -1,5 +1,5 @@
 //! Hardware-rasterized Neon Street scene pipeline:
-//! - Pass 1 (`street_depth` on T0, `street_depth_mrt` on T1-T3, 0.75x):
+//! - Pass 1 (`street_depth` on T0, `street_depth_mrt` on T1-T3, 1.0x):
 //!   Single depth-buffered rasterization pass replacing the legacy 3-pass
 //!   ray-marching (`arch` -> `props` -> `ground`) stack:
 //!   - Opaque instanced geometry (projecting signs -> solid props -> glyph props
@@ -7,9 +7,9 @@
 //!   - Fullscreen wet ground + sky at `z_ndc = 1.0` (`GL_LEQUAL`, depth write off)
 //!   - Blended overhead lantern strings (sorted far-to-near)
 //!   - Blended overhead wires (T1-T3 only)
-//! - Pass 2 (optional, T1-T3 only, 0.75x): `neon_street_compose.frag` ping-pong
+//! - Pass 2 (optional, T1-T3 only, 1.0x): `neon_street_compose.frag` ping-pong
 //!   (bypassed when `inkP <= 0 && blurP <= 0`)
-//! - Pass 3 (0.75x): `neon_street_grade.frag`
+//! - Pass 3 (1.0x): `neon_street_grade.frag`
 //! - Followed by tier-aware bloom + composite (or SDR bypass on T0/T1).
 
 use std::f32::consts::{PI, TAU};

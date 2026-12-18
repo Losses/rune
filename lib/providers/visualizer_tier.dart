@@ -108,6 +108,13 @@ class TierProfile {
   final double rcasStrength;
   final int maxPassCount;
 
+  /// Whether this tier uses AB-frame offscreen time-slicing when the native GL
+  /// renderer downscales into an offscreen scene FBO: VSync A renders the
+  /// low-res scene and flushes without presenting; VSync B runs upscale/post
+  /// and presents, yielding 30 presented fps from 60 Hz VSync ticks.
+  bool get supportsAbTimeSlicing =>
+      tier == VisualizerTier.t0 && targetFps == 30;
+
   static const TierProfile t0Profile = TierProfile(
     tier: VisualizerTier.t0,
     renderScale: 0.35,
