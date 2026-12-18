@@ -253,24 +253,28 @@ mod tests {
         assert_eq!(et_t0.backdrop.1, "emoji_tunnel/backdrop_t0.frag");
         assert_eq!(et_t0.emoji.1, "emoji_tunnel/emoji_t0.frag");
         assert_eq!(et_t0.resolve, "emoji_tunnel/resolve_lite.frag");
+        assert!(!et_t0.uses_sdf);
         assert_eq!(et_t0.scale, 1.0);
 
         let et_t1 = emoji_tunnel::shaders_for_tier(DeviceTier::T1);
         assert_eq!(et_t1.backdrop.1, "emoji_tunnel/backdrop_lite.frag");
         assert_eq!(et_t1.emoji.1, "emoji_tunnel/emoji_t1.frag");
         assert_eq!(et_t1.resolve, "emoji_tunnel/resolve_lite.frag");
+        assert!(et_t1.uses_sdf);
         assert_eq!(et_t1.scale, 1.0);
 
         let et_t2 = emoji_tunnel::shaders_for_tier(DeviceTier::T2);
         assert_eq!(et_t2.backdrop.1, "emoji_tunnel/backdrop.frag");
         assert_eq!(et_t2.emoji.1, "emoji_tunnel/emoji.frag");
         assert_eq!(et_t2.resolve, "emoji_tunnel/resolve.frag");
+        assert!(et_t2.uses_sdf);
         assert_eq!(et_t2.scale, 1.0);
 
         let et_t3 = emoji_tunnel::shaders_for_tier(DeviceTier::T3);
         assert_eq!(et_t3.backdrop.1, "emoji_tunnel/backdrop.frag");
         assert_eq!(et_t3.emoji.1, "emoji_tunnel/emoji.frag");
         assert_eq!(et_t3.resolve, "emoji_tunnel/resolve.frag");
+        assert!(et_t3.uses_sdf);
         assert_eq!(et_t3.scale, 1.0);
 
         assert_eq!(

@@ -65,3 +65,19 @@ Copyright and Trademark Carve-out:
     any reproduction, modification, or sharing of these composite works
     complies with the official trademark policies and brand guidelines of
     the respective platform owners.
+
+
+5. Third-Party Visualizer Assets
+------------------------------------------------------------
+The following files are NOT covered by the Rune Asset License, Version 1.0.
+They are derived from Fluent Emoji (3D), Copyright (c) Microsoft
+Corporation, and are licensed under the MIT License:
+
+  - `assets/visualizer/emoji_tunnel/emoji.webp`
+    (64 Fluent Emoji (3D) images, cropped, resized and packed into an atlas)
+  - `assets/visualizer/emoji_tunnel/emoji_sdf.webp`
+    (distance field, rim normals and dome height derived from `emoji.webp`)
+
+Source: https://github.com/microsoft/fluentui-emoji (commit 1ffb34c).
+The full licence text is in `assets/visualizer/emoji_tunnel/LICENSE-FluentEmoji.txt`.
+The files are made by `scripts/visualizer_emoji_atlas.py`.
