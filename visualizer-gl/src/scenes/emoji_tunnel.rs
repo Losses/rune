@@ -891,7 +891,7 @@ mod tests {
         let mut front_count = 0usize;
         let mut back_count = 0usize;
 
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let p = |idx: u16| -> [f32; 3] {
                 let off = (idx as usize) * stride;
                 [verts[off], verts[off + 1], verts[off + 2]]

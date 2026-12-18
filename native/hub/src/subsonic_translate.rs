@@ -1665,6 +1665,7 @@ async fn jukebox_session_snapshot_request(
         playback_mode: PlaybackMode::Sequential,
         playing: jukebox.status.playing,
         revision,
+        item_origins: Vec::new(),
         call_id: request.call_id,
     }))
 }
@@ -5141,6 +5142,7 @@ mod tests {
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: None,
+            origin: None,
         }
         .translate(&binding)
         .await
@@ -6308,6 +6310,7 @@ mod tests {
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: Some(17),
+            origin: None,
         }
     }
 
@@ -6331,6 +6334,7 @@ mod tests {
             position_seconds: None,
             play: LoadPlay::Auto,
             call_id: None,
+            origin: None,
         }
     }
 

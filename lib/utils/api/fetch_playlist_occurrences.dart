@@ -13,8 +13,9 @@ class PlaylistOccurrencePage {
 Future<PlaylistOccurrencePage> fetchPlaylistOccurrences(
   int playlistId,
   PlaylistOccurrenceCursor? after,
-  int pageSize,
-) async {
+  int pageSize, {
+  bool bakeCoverArts = true,
+}) async {
   final requestId = const Uuid().v4();
   final response = awaitResponse(
     'FetchPlaylistOccurrencesRequest',
@@ -27,7 +28,7 @@ Future<PlaylistOccurrencePage> fetchPlaylistOccurrences(
       playlistId: playlistId,
       after: after,
       pageSize: pageSize,
-      bakeCoverArts: true,
+      bakeCoverArts: bakeCoverArts,
       callId: callId,
     ).sendSignalToRust(),
   );

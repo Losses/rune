@@ -2,14 +2,13 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, Utc};
 use sea_orm::sea_query::{Expr, Func, OnConflict};
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect,
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType,
+    QueryFilter, QueryOrder, QuerySelect, RelationTrait,
 };
 
 use crate::actions::history::codec::{
@@ -18,18 +17,30 @@ use crate::actions::history::codec::{
     encode_sae_concepts_blob, encode_sae_top_atoms_blob,
 };
 use crate::actions::history::queries::{
-    HybridRangeParts, aggregate_track_plays_hybrid, split_hybrid_range,
+    HybridRangeParts, TrackPlayAgg, aggregate_track_plays_hybrid, split_hybrid_range,
 };
-use crate::actions::history::rollup::drain_dirty_dates_for_range;
+
+use crate::actions::history::rollup::begin_rollup_read;
 use crate::actions::history::types::{
     ComparableRange, CosmosInitPayload, CosmosJourney, CosmosJourneyMode, CosmosJourneyPoint,
-    CosmosNodeDetail, CosmosRoute, CosmosSteerResult, PeriodScope,
+    CosmosNodeDetail, CosmosRoute, CosmosSteerResult, DateRange, PeriodScope,
 };
+use crate::actions::semantic_tone::current_semantic_tone_condition;
 use crate::entities::{
-    audio_artists, history_monthly_track_rollups, media_files, media_semantic_map_coords,
-    music_metadata, playback_history_events, portable_albums, portable_artists,
-    track_album_sources,
+    audio_artists, history_monthly_track_rollups, history_rollup_meta,
+    media_analysis_semantic_tone as tone, media_files, media_semantic_map_coords, music_metadata,
+    playback_history_events, portable_albums, portable_artists, track_album_sources,
 };
+
+mod nearby;
+mod preview;
+mod projection;
+pub use nearby::{CosmosNearbyIndex, CosmosNeighbor};
+pub use preview::{CosmosPreviewCache, query_cosmos_preview, query_cosmos_preview_cached};
+pub use projection::LOCAL_COSMOS_PIPELINE;
+use projection::ensure_local_projections;
+pub(super) use projection::ensure_played_projections;
+pub(crate) use projection::project_tone;
 
 /// Active semantic map pipeline coordinates filter matching `idx_msmc_pipeline`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,16 +83,68 @@ pub fn sector_id_to_u8(sector_id: &str) -> u8 {
     }
 }
 
-/// Process-local monotonic counter incremented on every `upsert_cosmos_coords` call
-/// so in-place coordinate/concept/sector updates always invalidate cached indexes even
-/// when they occur within the same timestamp tick.
-static COSMOS_COORDS_EPOCH: AtomicU64 = AtomicU64::new(0);
+// Migration 49 tracks both coordinate writes and changes to the validity
+// joins. A single primary-key lookup is enough on the hot path for a tap.
+async fn cosmos_revision(db: &impl ConnectionTrait) -> Result<u64> {
+    let row = history_rollup_meta::Entity::find_by_id("cosmos_revision")
+        .one(db)
+        .await?
+        .context("Missing Cosmos revision")?;
+    Ok(row.value.parse()?)
+}
 
 /// Upsert a track's Cosmos coordinates and SAE blobs into `media_semantic_map_coords`.
 pub async fn upsert_cosmos_coords(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     input: UpsertCosmosCoordsInput,
 ) -> Result<()> {
+    write_coordinates(db, vec![input], None).await?;
+    Ok(())
+}
+
+// A new prediction may update a previously generated local point. It must
+// leave points from explicitly installed external projections intact.
+async fn write_coordinates(
+    db: &impl ConnectionTrait,
+    inputs: Vec<UpsertCosmosCoordsInput>,
+    only_replace: Option<&str>,
+) -> Result<u64> {
+    use media_semantic_map_coords::Column as C;
+
+    if inputs.is_empty() {
+        return Ok(0);
+    }
+    let mut conflict = OnConflict::column(C::FileId);
+    conflict.update_columns([
+        C::TrackUuid,
+        C::PipelineSha256,
+        C::ProjectionVersion,
+        C::TaxonomyVersion,
+        C::SectorId,
+        C::SectorConfidence,
+        C::CoordsBlob,
+        C::SaeTopAtomsBlob,
+        C::SaeConceptsBlob,
+        C::NeighborsBlob,
+        C::UpdatedAt,
+    ]);
+    if let Some(pipeline) = only_replace {
+        conflict.action_and_where(C::PipelineSha256.eq(pipeline));
+    }
+    let models = inputs
+        .into_iter()
+        .map(coordinate_model)
+        .collect::<Result<Vec<_>>>()?;
+    let affected = media_semantic_map_coords::Entity::insert_many(models)
+        .on_conflict(conflict)
+        .exec_without_returning(db)
+        .await?;
+    Ok(affected)
+}
+
+fn coordinate_model(
+    input: UpsertCosmosCoordsInput,
+) -> Result<media_semantic_map_coords::ActiveModel> {
     if !input.sector_confidence.is_finite() {
         bail!("sector_confidence must be finite");
     }
@@ -91,7 +154,7 @@ pub async fn upsert_cosmos_coords(
     let neighbors_blob = encode_neighbors_blob(&input.neighbors)?;
     let now = Utc::now().to_rfc3339();
 
-    media_semantic_map_coords::Entity::insert(media_semantic_map_coords::ActiveModel {
+    Ok(media_semantic_map_coords::ActiveModel {
         file_id: Set(input.file_id),
         track_uuid: Set(input.track_uuid),
         pipeline_sha256: Set(input.pipeline.pipeline_sha256),
@@ -105,41 +168,61 @@ pub async fn upsert_cosmos_coords(
         neighbors_blob: Set(neighbors_blob),
         updated_at: Set(now),
     })
-    .on_conflict(
-        OnConflict::column(media_semantic_map_coords::Column::FileId)
-            .update_columns([
-                media_semantic_map_coords::Column::TrackUuid,
-                media_semantic_map_coords::Column::PipelineSha256,
-                media_semantic_map_coords::Column::ProjectionVersion,
-                media_semantic_map_coords::Column::TaxonomyVersion,
-                media_semantic_map_coords::Column::SectorId,
-                media_semantic_map_coords::Column::SectorConfidence,
-                media_semantic_map_coords::Column::CoordsBlob,
-                media_semantic_map_coords::Column::SaeTopAtomsBlob,
-                media_semantic_map_coords::Column::SaeConceptsBlob,
-                media_semantic_map_coords::Column::NeighborsBlob,
-                media_semantic_map_coords::Column::UpdatedAt,
-            ])
-            .to_owned(),
-    )
-    .exec_without_returning(db)
-    .await?;
+}
 
-    COSMOS_COORDS_EPOCH.fetch_add(1, AtomicOrdering::Release);
-    Ok(())
+// Imported projects have their own provenance. For Rune's projection, apply
+// the same source/size/hash check to the calendar bands, map and steering.
+pub(super) fn current_world_condition() -> sea_orm::Condition {
+    use media_semantic_map_coords::{Column as C, Entity as Map};
+    use sea_orm::{Condition, ExprTrait, QueryTrait};
+
+    let valid = tone::Entity::find()
+        .select_only()
+        .column(tone::Column::FileId)
+        .join(JoinType::InnerJoin, tone::Relation::MediaFiles.def())
+        .filter(Expr::col((tone::Entity, tone::Column::FileId)).equals((Map, C::FileId)))
+        .filter(
+            Expr::col((media_files::Entity, media_files::Column::SourceUuid))
+                .equals((Map, C::TrackUuid)),
+        )
+        .filter(current_semantic_tone_condition())
+        .into_query();
+    Condition::any()
+        .add(C::PipelineSha256.ne(&LOCAL_COSMOS_PIPELINE.pipeline_sha256))
+        .add(Expr::exists(valid))
 }
 
 fn active_cosmos_query(
     pipeline: &ActiveCosmosPipeline,
 ) -> sea_orm::Select<media_semantic_map_coords::Entity> {
+    use sea_orm::ExprTrait;
+
     // Hits index `idx_msmc_pipeline` (pipeline_sha256, projection_version, taxonomy_version).
-    media_semantic_map_coords::Entity::find()
+    let query = media_semantic_map_coords::Entity::find()
         .filter(media_semantic_map_coords::Column::PipelineSha256.eq(&pipeline.pipeline_sha256))
         .filter(
             media_semantic_map_coords::Column::ProjectionVersion.eq(pipeline.projection_version),
         )
         .filter(media_semantic_map_coords::Column::TaxonomyVersion.eq(pipeline.taxonomy_version))
-        .order_by_asc(media_semantic_map_coords::Column::FileId)
+        .order_by_asc(media_semantic_map_coords::Column::FileId);
+    if pipeline != &*LOCAL_COSMOS_PIPELINE {
+        return query;
+    }
+    // The audio may have been replaced since analysis. Match source identity,
+    // hash and size before treating an existing point as a sound prediction.
+    query
+        .join(
+            JoinType::InnerJoin,
+            media_semantic_map_coords::Relation::MediaFiles.def(),
+        )
+        .join(JoinType::InnerJoin, tone::Relation::MediaFiles.def().rev())
+        .filter(
+            Expr::col((media_files::Entity, media_files::Column::SourceUuid)).equals((
+                media_semantic_map_coords::Entity,
+                media_semantic_map_coords::Column::TrackUuid,
+            )),
+        )
+        .filter(current_semantic_tone_condition())
 }
 
 fn select_lens_coords(blob: &[u8], lens_id: u8) -> [f32; 3] {
@@ -154,6 +237,124 @@ fn select_lens_coords(blob: &[u8], lens_id: u8) -> [f32; 3] {
         .unwrap_or([0.0, 0.0, 0.0])
 }
 
+struct MapTrack {
+    file_id: i32,
+    track_uuid: String,
+    sector: Option<u8>,
+    coords: [f32; 3],
+    plays: u32,
+}
+
+// An unanalysed recording still has real listening metrics. Keep these nodes
+// explicitly separate from classified sound worlds. Radius encodes frequency,
+// height encodes average listening time, and a stable angle separates ties.
+fn listening_position(file_id: i32, stats: TrackPlayAgg) -> [f32; 3] {
+    let plays = stats.plays.max(1) as f64;
+    let radius = 1.15 / (1. + 0.32 * plays.ln());
+    let angle = file_id as f64 * 2.399_963_229_728_653; // golden angle
+    let average = stats.listened_ms.max(0) as f64 / plays;
+    [
+        (radius * angle.cos()) as f32,
+        ((average - 120_000.) / (average + 120_000.)) as f32,
+        (radius * angle.sin()) as f32,
+    ]
+}
+
+// Projection backfill can take a while and must never run inside a read
+// transaction. Check the rollup snapshot after it, for both maps and journeys.
+async fn begin_map_read(
+    db: &DatabaseConnection,
+    pipeline: &ActiveCosmosPipeline,
+    range: Option<&DateRange>,
+) -> Result<sea_orm::DatabaseTransaction> {
+    if pipeline == &*LOCAL_COSMOS_PIPELINE {
+        ensure_local_projections(db).await?;
+    }
+    begin_rollup_read(
+        db,
+        range.map(|r| r.start_date.as_str()),
+        range.map(|r| r.end_date.as_str()),
+    )
+    .await
+}
+
+async fn map_tracks_on<C: ConnectionTrait>(
+    db: &C,
+    pipeline: &ActiveCosmosPipeline,
+    lens_id: u8,
+    mut track_plays: HashMap<String, TrackPlayAgg>,
+    mut nearby: Option<&mut CosmosNearbyIndex>,
+) -> Result<Vec<MapTrack>> {
+    if let Some(index) = nearby.as_deref_mut() {
+        index.capture_revision(db, pipeline).await?;
+    }
+    use media_semantic_map_coords::Column as C;
+    // Collect the compact neighbor index in exactly the same scan as the
+    // stars. Journey-only requests and non-local maps skip the trait BLOBs.
+    type MapRow = (i32, String, String, Vec<u8>, Option<Vec<u8>>);
+    let query = active_cosmos_query(pipeline)
+        .select_only()
+        .column(C::FileId)
+        .column(C::TrackUuid)
+        .column(C::SectorId)
+        .column(C::CoordsBlob);
+    let rows: Vec<MapRow> = if nearby.is_some() {
+        query.column(C::SaeConceptsBlob)
+    } else {
+        query.expr(Expr::val(None::<Vec<u8>>))
+    }
+    .into_tuple()
+    .all(db)
+    .await?;
+    if let Some(index) = nearby.as_deref_mut() {
+        index.reserve(rows.len());
+    }
+    let mut tracks = Vec::with_capacity(rows.len().max(track_plays.len()));
+    for (file_id, track_uuid, sector, blob, traits) in rows {
+        if let (Some(index), Some(traits)) = (nearby.as_deref_mut(), traits) {
+            index.push(file_id, &traits);
+        }
+        let plays = track_plays
+            .remove(&track_uuid)
+            .map_or(0, |a| a.plays.clamp(0, i64::from(u32::MAX)) as u32);
+        tracks.push(MapTrack {
+            file_id,
+            track_uuid,
+            sector: Some(sector_id_to_u8(&sector)),
+            coords: select_lens_coords(&blob, lens_id),
+            plays,
+        });
+    }
+    if pipeline == &*LOCAL_COSMOS_PIPELINE && !track_plays.is_empty() {
+        track_plays.retain(|_, stats| stats.plays > 0);
+        let keys: Vec<&str> = track_plays.keys().map(String::as_str).collect();
+        for chunk in keys.chunks(400) {
+            let matches: Vec<(i32, String)> = media_files::Entity::find()
+                .select_only()
+                .column(media_files::Column::Id)
+                .column(media_files::Column::SourceUuid)
+                .filter(media_files::Column::SourceUuid.is_in(chunk.iter().copied()))
+                .into_tuple()
+                .all(db)
+                .await?;
+            for (file_id, track_uuid) in matches {
+                let Some(&stats) = track_plays.get(&track_uuid) else {
+                    continue;
+                };
+                tracks.push(MapTrack {
+                    file_id,
+                    track_uuid,
+                    sector: None,
+                    coords: listening_position(file_id, stats),
+                    plays: stats.plays.clamp(0, i64::from(u32::MAX)) as u32,
+                });
+            }
+        }
+        tracks.sort_unstable_by_key(|track| track.file_id);
+    }
+    Ok(tracks)
+}
+
 /// Build the packed 20 B/track Cosmos initialization payload for the active pipeline and scope.
 pub async fn query_cosmos_init(
     db: &DatabaseConnection,
@@ -162,64 +363,79 @@ pub async fn query_cosmos_init(
     pipeline: &ActiveCosmosPipeline,
     lens_id: u8,
 ) -> Result<CosmosInitPayload> {
+    load_map(db, scope, today_local_date, pipeline, lens_id, None).await
+}
+
+/// Build a full interactive map and its matching sound-trait snapshot. Only
+/// the packed map crosses the UI bridge. Navigation can rank the same rows
+/// without rescanning the audio-analysis and library tables on each tap.
+pub async fn query_local_cosmos_map(
+    db: &DatabaseConnection,
+    scope: &PeriodScope,
+    today_local_date: NaiveDate,
+    lens_id: u8,
+) -> Result<(CosmosInitPayload, CosmosNearbyIndex)> {
+    let mut nearby = CosmosNearbyIndex::default();
+    let map = load_map(
+        db,
+        scope,
+        today_local_date,
+        &LOCAL_COSMOS_PIPELINE,
+        lens_id,
+        Some(&mut nearby),
+    )
+    .await?;
+    Ok((map, nearby))
+}
+
+async fn load_map(
+    db: &DatabaseConnection,
+    scope: &PeriodScope,
+    today_local_date: NaiveDate,
+    pipeline: &ActiveCosmosPipeline,
+    lens_id: u8,
+    nearby: Option<&mut CosmosNearbyIndex>,
+) -> Result<CosmosInitPayload> {
     let resolved = ComparableRange::resolve(scope, today_local_date)?;
-    if let Some(cur) = resolved.current.as_ref() {
-        drain_dirty_dates_for_range(db, Some(&cur.start_date), Some(&cur.end_date)).await?;
-    } else {
-        drain_dirty_dates_for_range(db, None, None).await?;
-    }
+    let tx = begin_map_read(db, pipeline, resolved.current.as_ref()).await?;
+    let plays = aggregate_track_plays_hybrid(&tx, resolved.current.as_ref()).await?;
+    let tracks = map_tracks_on(&tx, pipeline, lens_id, plays, nearby).await?;
+    tx.commit().await?;
+    Ok(pack_tracks(tracks))
+}
 
-    let rows: Vec<(i32, String, String, Vec<u8>)> = active_cosmos_query(pipeline)
-        .select_only()
-        .column(media_semantic_map_coords::Column::FileId)
-        .column(media_semantic_map_coords::Column::TrackUuid)
-        .column(media_semantic_map_coords::Column::SectorId)
-        .column(media_semantic_map_coords::Column::CoordsBlob)
-        .into_tuple()
-        .all(db)
-        .await?;
-    let track_plays = aggregate_track_plays_hybrid(db, resolved.current.as_ref()).await?;
-
-    let mut nodes = Vec::with_capacity(rows.len());
-    let mut lit_tracks = 0_usize;
-    let mut max_plays = 0_u32;
-    let mut brightest_track_key: Option<String> = None;
-    let mut brightest_file_id: Option<i32> = None;
-
-    for (file_id, track_uuid, sector_id, coords_blob) in &rows {
-        let plays = track_plays
-            .get(track_uuid)
-            .map(|a| a.plays.max(0) as u32)
-            .unwrap_or(0);
-        if plays > 0 {
+fn pack_tracks(tracks: Vec<MapTrack>) -> CosmosInitPayload {
+    let mut nodes = Vec::with_capacity(tracks.len());
+    let mut lit_tracks = 0;
+    let mut max_plays = 0;
+    let mut brightest_track_key = None;
+    let mut brightest_file_id = None;
+    for track in tracks {
+        if track.plays > 0 {
             lit_tracks += 1;
-            if plays > max_plays {
-                max_plays = plays;
-                brightest_track_key = Some(track_uuid.clone());
-                brightest_file_id = Some(*file_id);
+            if track.plays > max_plays {
+                max_plays = track.plays;
+                brightest_track_key = Some(track.track_uuid);
+                brightest_file_id = Some(track.file_id);
             }
         }
-        let coords = select_lens_coords(coords_blob, lens_id);
-        let flags = u8::from(plays > 0);
-        let play_weight = u16::try_from(plays).unwrap_or(u16::MAX);
         nodes.push(CosmosSoaNode {
-            file_id: (*file_id).max(0) as u32,
-            sector_id: sector_id_to_u8(sector_id),
-            coords,
-            flags,
-            play_weight,
+            file_id: track.file_id.max(0) as u32,
+            sector_id: track.sector.unwrap_or(u8::MAX),
+            coords: track.coords,
+            // Bit 0 = played in scope; bit 1 = listening-only projection.
+            flags: u8::from(track.plays > 0) | (u8::from(track.sector.is_none()) << 1),
+            play_weight: u16::try_from(track.plays).unwrap_or(u16::MAX),
         });
     }
-
-    let packed_soa_20b = encode_cosmos_soa_20b(&nodes);
-    Ok(CosmosInitPayload {
-        packed_soa_20b,
-        total_tracks: rows.len(),
+    CosmosInitPayload {
+        packed_soa_20b: encode_cosmos_soa_20b(&nodes),
+        total_tracks: nodes.len(),
         lit_tracks,
         brightest_track_key,
         brightest_file_id,
         max_plays,
-    })
+    }
 }
 
 /// Fetch full Cosmos node metadata and decoded blobs for a single track.
@@ -228,12 +444,8 @@ pub async fn query_cosmos_node_detail(
     file_id: i32,
     pipeline: &ActiveCosmosPipeline,
 ) -> Result<Option<CosmosNodeDetail>> {
-    let Some(row) = media_semantic_map_coords::Entity::find_by_id(file_id)
-        .filter(media_semantic_map_coords::Column::PipelineSha256.eq(&pipeline.pipeline_sha256))
-        .filter(
-            media_semantic_map_coords::Column::ProjectionVersion.eq(pipeline.projection_version),
-        )
-        .filter(media_semantic_map_coords::Column::TaxonomyVersion.eq(pipeline.taxonomy_version))
+    let Some(row) = active_cosmos_query(pipeline)
+        .filter(media_semantic_map_coords::Column::FileId.eq(file_id))
         .one(db)
         .await?
     else {
@@ -422,161 +634,138 @@ pub async fn query_cosmos_journeys(
     lens_id: u8,
 ) -> Result<CosmosJourney> {
     let resolved = ComparableRange::resolve(scope, today_local_date)?;
-    if let Some(cur) = resolved.current.as_ref() {
-        drain_dirty_dates_for_range(db, Some(&cur.start_date), Some(&cur.end_date)).await?;
-    } else {
-        drain_dirty_dates_for_range(db, None, None).await?;
-    }
+    let tx = begin_map_read(db, pipeline, resolved.current.as_ref()).await?;
+    let mut plays: HashMap<String, TrackPlayAgg> = HashMap::new();
+    let mut grouped_rows: Vec<(String, String, i64)> = Vec::new();
+    let mut record_row = |label: String, key: String, count: i64, listened_ms: i64| {
+        if count <= 0 {
+            return;
+        }
+        let entry = plays.entry(key.clone()).or_insert(TrackPlayAgg {
+            plays: 0,
+            listened_ms: 0,
+        });
+        entry.plays += count;
+        entry.listened_ms += listened_ms;
+        grouped_rows.push((label, key, count));
+    };
 
-    let rows: Vec<(String, Vec<u8>)> = active_cosmos_query(pipeline)
-        .select_only()
-        .column(media_semantic_map_coords::Column::TrackUuid)
-        .column(media_semantic_map_coords::Column::CoordsBlob)
-        .into_tuple()
-        .all(db)
-        .await?;
-    let coord_by_uuid: HashMap<String, [f32; 3]> = rows
-        .into_iter()
-        .map(|(track_uuid, coords_blob)| {
-            let xyz = select_lens_coords(&coords_blob, lens_id);
-            (track_uuid, xyz)
-        })
-        .collect();
-
-    let mut buckets: BTreeMap<String, ([f64; 3], i64)> = BTreeMap::new();
     if mode == CosmosJourneyMode::ByMonth {
-        match resolved.current.as_ref() {
-            None => {
-                let m_rows: Vec<(String, String, i32)> =
-                    history_monthly_track_rollups::Entity::find()
-                        .select_only()
-                        .column(history_monthly_track_rollups::Column::YearMonth)
-                        .column(history_monthly_track_rollups::Column::TrackKey)
-                        .column(history_monthly_track_rollups::Column::Plays)
-                        .into_tuple()
-                        .all(db)
-                        .await?;
-                for (year_month, track_key, plays) in m_rows {
-                    let Some(&xyz) = coord_by_uuid.get(&track_key) else {
-                        continue;
-                    };
-                    let p = i64::from(plays);
-                    let pf = p as f64;
-                    let entry = buckets.entry(year_month).or_insert(([0.0, 0.0, 0.0], 0));
-                    entry.0[0] += f64::from(xyz[0]) * pf;
-                    entry.0[1] += f64::from(xyz[1]) * pf;
-                    entry.0[2] += f64::from(xyz[2]) * pf;
-                    entry.1 += p;
-                }
+        // Each boundary is a partial month. Group before collecting so a
+        // repeated track counts as one candidate for the representative.
+        let mut monthly = history_monthly_track_rollups::Entity::find()
+            .select_only()
+            .column(history_monthly_track_rollups::Column::YearMonth)
+            .column(history_monthly_track_rollups::Column::TrackKey)
+            .column(history_monthly_track_rollups::Column::Plays)
+            .column(history_monthly_track_rollups::Column::ListenedMs);
+        let mut include_monthly = true;
+        if let Some(range) = resolved.current.as_ref() {
+            let HybridRangeParts {
+                interior,
+                boundaries,
+            } = split_hybrid_range(range)?;
+            if let Some((start, end)) = interior {
+                monthly = monthly
+                    .filter(history_monthly_track_rollups::Column::YearMonth.gte(start))
+                    .filter(history_monthly_track_rollups::Column::YearMonth.lte(end));
+            } else {
+                include_monthly = false;
             }
-            Some(cur) => {
-                let HybridRangeParts {
-                    interior,
-                    boundaries,
-                } = split_hybrid_range(cur)?;
-                if let Some((ym_start, ym_end)) = interior {
-                    let m_rows: Vec<(String, String, i32)> =
-                        history_monthly_track_rollups::Entity::find()
-                            .select_only()
-                            .column(history_monthly_track_rollups::Column::YearMonth)
-                            .column(history_monthly_track_rollups::Column::TrackKey)
-                            .column(history_monthly_track_rollups::Column::Plays)
-                            .filter(history_monthly_track_rollups::Column::YearMonth.gte(&ym_start))
-                            .filter(history_monthly_track_rollups::Column::YearMonth.lte(&ym_end))
-                            .into_tuple()
-                            .all(db)
-                            .await?;
-                    for (year_month, track_key, plays) in m_rows {
-                        let Some(&xyz) = coord_by_uuid.get(&track_key) else {
-                            continue;
-                        };
-                        let p = i64::from(plays);
-                        let pf = p as f64;
-                        let entry = buckets.entry(year_month).or_insert(([0.0, 0.0, 0.0], 0));
-                        entry.0[0] += f64::from(xyz[0]) * pf;
-                        entry.0[1] += f64::from(xyz[1]) * pf;
-                        entry.0[2] += f64::from(xyz[2]) * pf;
-                        entry.1 += p;
-                    }
-                }
-                for b in boundaries {
-                    let events: Vec<(String, String)> = playback_history_events::Entity::find()
-                        .select_only()
-                        .column(playback_history_events::Column::TrackKey)
-                        .column(playback_history_events::Column::LocalDate)
-                        .filter(playback_history_events::Column::LocalDate.gte(&b.start_date))
-                        .filter(playback_history_events::Column::LocalDate.lte(&b.end_date))
-                        .into_tuple()
-                        .all(db)
-                        .await?;
-                    for (track_key, local_date) in events {
-                        let Some(&xyz) = coord_by_uuid.get(&track_key) else {
-                            continue;
-                        };
-                        let Some(ym) = local_date.get(..7) else {
-                            continue;
-                        };
-                        let entry = buckets.entry(ym.to_owned()).or_insert(([0.0, 0.0, 0.0], 0));
-                        entry.0[0] += f64::from(xyz[0]);
-                        entry.0[1] += f64::from(xyz[1]);
-                        entry.0[2] += f64::from(xyz[2]);
-                        entry.1 += 1;
-                    }
+            for boundary in boundaries {
+                let rows = aggregate_track_plays_hybrid(&tx, Some(&boundary)).await?;
+                for (key, stats) in rows {
+                    record_row(
+                        boundary.start_date[..7].to_owned(),
+                        key,
+                        stats.plays,
+                        stats.listened_ms,
+                    );
                 }
             }
         }
+        if include_monthly {
+            let rows: Vec<(String, String, i32, i64)> = monthly.into_tuple().all(&tx).await?;
+            for (month, key, count, listened_ms) in rows {
+                record_row(month, key, i64::from(count), listened_ms);
+            }
+        }
     } else {
+        let label = if mode == CosmosJourneyMode::BySession {
+            playback_history_events::Column::SessionId
+        } else {
+            playback_history_events::Column::LocalDate
+        };
         let mut q = playback_history_events::Entity::find()
             .select_only()
+            .column(label)
             .column(playback_history_events::Column::TrackKey)
-            .column(playback_history_events::Column::LocalDate)
-            .column(playback_history_events::Column::SessionId);
+            .expr_as(
+                Func::count(Expr::col(playback_history_events::Column::Id)),
+                "plays",
+            )
+            .expr_as(
+                Func::sum(Expr::col(playback_history_events::Column::ListenedMs)),
+                "listened_ms",
+            )
+            .group_by(label)
+            .group_by(playback_history_events::Column::TrackKey);
         if let Some(cur) = resolved.current.as_ref() {
             q = q
                 .filter(playback_history_events::Column::LocalDate.gte(&cur.start_date))
                 .filter(playback_history_events::Column::LocalDate.lte(&cur.end_date));
         }
-        // No ORDER BY needed: aggregation into `BTreeMap` is commutative and avoids a huge temp B-tree.
-        let events: Vec<(String, String, String)> = q.into_tuple().all(db).await?;
+        let rows: Vec<(String, String, i64, i64)> = q.into_tuple().all(&tx).await?;
+        for (label, key, count, listened_ms) in rows {
+            record_row(label, key, count, listened_ms);
+        }
+    }
 
-        for (track_key, local_date, session_id) in events {
-            let Some(&xyz) = coord_by_uuid.get(&track_key) else {
-                continue;
-            };
-            let label = match mode {
-                CosmosJourneyMode::ByMonth => {
-                    let Some(ym) = local_date.get(..7) else {
-                        continue;
-                    };
-                    ym.to_owned()
-                }
-                CosmosJourneyMode::BySession => session_id,
-                CosmosJourneyMode::ByDate => local_date,
-            };
-            let entry = buckets.entry(label).or_insert(([0.0, 0.0, 0.0], 0));
-            entry.0[0] += f64::from(xyz[0]);
-            entry.0[1] += f64::from(xyz[1]);
-            entry.0[2] += f64::from(xyz[2]);
-            entry.1 += 1;
+    let tracks: HashMap<_, _> = map_tracks_on(&tx, pipeline, lens_id, plays, None)
+        .await?
+        .into_iter()
+        .filter(|track| track.plays > 0)
+        .map(|track| (track.track_uuid, (track.file_id, track.coords)))
+        .collect();
+    tx.commit().await?;
+
+    #[derive(Default)]
+    struct Bucket {
+        sum: [f64; 3],
+        plays: i64,
+        top_plays: i64,
+        file_id: i32,
+    }
+    let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+    for (label, key, count) in grouped_rows {
+        let Some(&(id, xyz)) = tracks.get(&key) else {
+            continue;
+        };
+        if id <= 0 {
+            continue;
+        }
+        let bucket = buckets.entry(label).or_default();
+        for (axis, value) in bucket.sum.iter_mut().zip(xyz) {
+            *axis += f64::from(value) * count as f64;
+        }
+        bucket.plays += count;
+        if count > bucket.top_plays || (count == bucket.top_plays && id < bucket.file_id) {
+            bucket.top_plays = count;
+            bucket.file_id = id;
         }
     }
 
     let points = buckets
         .into_iter()
-        .map(|(label, (sum, plays))| {
-            let denom = plays.max(1) as f64;
-            CosmosJourneyPoint {
-                label,
-                centroid: [
-                    (sum[0] / denom) as f32,
-                    (sum[1] / denom) as f32,
-                    (sum[2] / denom) as f32,
-                ],
-                plays,
-            }
+        .map(|(label, bucket)| CosmosJourneyPoint {
+            label,
+            centroid: bucket
+                .sum
+                .map(|value| (value / bucket.plays.max(1) as f64) as f32),
+            plays: bucket.plays,
+            representative_file_id: bucket.file_id,
         })
         .collect();
-
     Ok(CosmosJourney { mode, points })
 }
 
@@ -597,43 +786,27 @@ pub struct CosmosMemoryIndex {
 }
 
 impl CosmosMemoryIndex {
-    /// Lightweight fingerprint `(row_count, max_file_id, max_updated_at, coords_epoch)` for
+    /// Lightweight fingerprint `(row_count, max_file_id, max_updated_at, revision)` for
     /// cache validation. Uses `idx_msmc_pipeline` without decoding BLOBs and invalidates on
     /// inserts, deletes, in-place coordinate/concept/sector upserts, and DB reopens.
     pub async fn pipeline_fingerprint(
         db: &DatabaseConnection,
         pipeline: &ActiveCosmosPipeline,
     ) -> Result<(u64, Option<i32>, Option<String>, u64)> {
-        let epoch = COSMOS_COORDS_EPOCH.load(AtomicOrdering::Acquire);
-        let row: Option<(i64, Option<i32>, Option<String>)> =
-            media_semantic_map_coords::Entity::find()
-                .select_only()
-                .expr_as(
-                    Func::count(Expr::col(media_semantic_map_coords::Column::FileId)),
-                    "cnt",
-                )
-                .expr_as(
-                    Func::max(Expr::col(media_semantic_map_coords::Column::FileId)),
-                    "max_fid",
-                )
-                .expr_as(
-                    Func::max(Expr::col(media_semantic_map_coords::Column::UpdatedAt)),
-                    "max_updated_at",
-                )
-                .filter(
-                    media_semantic_map_coords::Column::PipelineSha256.eq(&pipeline.pipeline_sha256),
-                )
-                .filter(
-                    media_semantic_map_coords::Column::ProjectionVersion
-                        .eq(pipeline.projection_version),
-                )
-                .filter(
-                    media_semantic_map_coords::Column::TaxonomyVersion
-                        .eq(pipeline.taxonomy_version),
-                )
-                .into_tuple()
-                .one(db)
-                .await?;
+        use media_semantic_map_coords::{Column as C, Entity as Map};
+
+        if pipeline == &*LOCAL_COSMOS_PIPELINE {
+            ensure_local_projections(db).await?;
+        }
+        let epoch = cosmos_revision(db).await?;
+        let row: Option<(i64, Option<i32>, Option<String>)> = active_cosmos_query(pipeline)
+            .select_only()
+            .expr_as(Func::count(Expr::col((Map, C::FileId))), "cnt")
+            .expr_as(Func::max(Expr::col((Map, C::FileId))), "max_fid")
+            .expr_as(Func::max(Expr::col((Map, C::UpdatedAt))), "max_updated_at")
+            .into_tuple()
+            .one(db)
+            .await?;
         let (cnt, max_fid, max_updated_at) = row.unwrap_or((0, None, None));
         Ok((cnt.max(0) as u64, max_fid, max_updated_at, epoch))
     }
@@ -674,6 +847,7 @@ impl CosmosMemoryIndex {
         Ok(Self { entries, dim })
     }
 
+    /// Construct a steering index when only normalized vectors are available.
     pub fn from_entries(mut entries: Vec<CosmosConceptEntry>) -> Self {
         for entry in &mut entries {
             for val in &mut entry.normalized_concepts {

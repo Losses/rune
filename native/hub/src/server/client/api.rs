@@ -166,6 +166,7 @@ pub async fn operate_playback_with_mix_query_request(
             mode: operate_mode.into(),
             expected_revision: None,
             playback_mode: instant_play.then(|| playback_mode.requested()).flatten(),
+            origin: None,
         })
         .await?;
     Ok(resolved)

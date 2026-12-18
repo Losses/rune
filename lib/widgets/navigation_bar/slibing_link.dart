@@ -10,6 +10,7 @@ class SlibingLink extends StatefulWidget {
   final bool isSelected;
   final int? delay;
   final VoidCallback onPressed;
+  final double bottomPadding;
 
   const SlibingLink({
     super.key,
@@ -17,6 +18,7 @@ class SlibingLink extends StatefulWidget {
     required this.isSelected,
     required this.delay,
     required this.onPressed,
+    this.bottomPadding = 12,
   });
 
   @override
@@ -50,11 +52,7 @@ class _SlibingLinkState extends State<SlibingLink>
       _entryOpacity = _entryController!.drive(
         CurveTween(
           curve: delayMs > 0
-              ? Interval(
-                  delayMs / totalMs,
-                  1.0,
-                  curve: Curves.easeOut,
-                )
+              ? Interval(delayMs / totalMs, 1.0, curve: Curves.easeOut)
               : Curves.easeOut,
         ),
       );
@@ -112,8 +110,15 @@ class _SlibingLinkState extends State<SlibingLink>
         ? theme.accentColor.lighter
         : theme.accentColor.darker;
 
+    // This is actionable, 17px text. Retain the quieter inactive state
+    // without fading it below 4.5:1 on Rune's light and dark backgrounds.
+    final inactiveAlpha = MediaQuery.highContrastOf(context)
+        ? 185.0
+        : theme.brightness == Brightness.dark
+        ? 128.0
+        : 153.0;
     final Widget content = Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: EdgeInsets.only(bottom: widget.bottomPadding, right: 14),
       child: FlipText(
         key: Key(childFlipKey),
         flipKey: childFlipKey,
@@ -125,8 +130,8 @@ class _SlibingLinkState extends State<SlibingLink>
         alpha: widget.isSelected || _isFocus
             ? 255
             : _isHovered
-                ? 200
-                : 100,
+            ? 200
+            : inactiveAlpha,
       ),
     );
 
@@ -138,8 +143,9 @@ class _SlibingLinkState extends State<SlibingLink>
           )
         : content;
 
-    return Padding(
-      padding: const EdgeInsets.only(right: 14),
+    return Semantics(
+      button: true,
+      selected: widget.isSelected,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: _onPressed,
@@ -147,10 +153,16 @@ class _SlibingLinkState extends State<SlibingLink>
           focusNode: _focusNode,
           onShowFocusHighlight: _handleFocusHighlight,
           onShowHoverHighlight: _handleHoveHighlight,
-          actions: {
-            ActivateIntent: ActivateLinkAction(context, _onPressed),
-          },
-          child: animatedContent,
+          actions: {ActivateIntent: ActivateLinkAction(context, _onPressed)},
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            child: Align(
+              alignment: Alignment.topLeft,
+              widthFactor: 1,
+              heightFactor: 1,
+              child: animatedContent,
+            ),
+          ),
         ),
       ),
     );

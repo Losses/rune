@@ -569,12 +569,19 @@ void mainLoop(
         LibraryOpenStateProvider,
         HistoryScopeProvider
       >(
+        lazy: false,
         create: (context) => HistoryScopeProvider(
-          initialLibraryRecordId:
-              context.read<LibraryOpenStateProvider>().openRecord?.recordId,
+          initialLibraryRecordId: context
+              .read<LibraryOpenStateProvider>()
+              .openRecord
+              ?.recordId,
+          historyChanges: HistoryChanged.rustSignalStream.map(
+            (signal) => signal.message.recordId,
+          ),
         ),
-        update: (_, libraryOpenState, previous) => previous!
-          ..syncLibraryRecordId(libraryOpenState.openRecord?.recordId),
+        update: (_, libraryOpenState, previous) =>
+            previous!
+              ..syncLibraryRecordId(libraryOpenState.openRecord?.recordId),
       ),
       // Eager, so the peer metadata sync statuses are tracked from startup
       // and not only once a page reads the provider.

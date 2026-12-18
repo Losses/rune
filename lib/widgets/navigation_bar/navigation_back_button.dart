@@ -9,9 +9,7 @@ import '../../widgets/ax_pressure.dart';
 import '../../widgets/hover_opacity.dart';
 
 class NavigationBackButton extends StatefulWidget {
-  const NavigationBackButton({
-    super.key,
-  });
+  const NavigationBackButton({super.key});
 
   @override
   State<NavigationBackButton> createState() => _NavigationBackButtonState();
@@ -34,27 +32,31 @@ class _NavigationBackButtonState extends State<NavigationBackButton> {
       return Container();
     }
 
-    return AxPressure(
-      child: HoverOpacity(
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: navigateBackwardWithPop,
-          child: FocusableActionDetector(
-            focusNode: _focusNode,
-            actions: <Type, Action<Intent>>{
-              ActivateIntent: CallbackAction<ActivateIntent>(
-                onInvoke: (_) {
-                  navigateBackwardWithPop();
-                  return null;
-                },
-              ),
-            },
-            child: SvgPicture.asset(
-              'assets/arrow-circle-left-solid.svg',
-              width: 56,
-              colorFilter: ColorFilter.mode(
-                FluentTheme.of(context).inactiveColor,
-                BlendMode.srcIn,
+    return Semantics(
+      label: FluentLocalizations.of(context).backButtonTooltip,
+      button: true,
+      child: AxPressure(
+        child: HoverOpacity(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: navigateBackwardWithPop,
+            child: FocusableActionDetector(
+              focusNode: _focusNode,
+              actions: <Type, Action<Intent>>{
+                ActivateIntent: CallbackAction<ActivateIntent>(
+                  onInvoke: (_) {
+                    navigateBackwardWithPop();
+                    return null;
+                  },
+                ),
+              },
+              child: SvgPicture.asset(
+                'assets/arrow-circle-left-solid.svg',
+                width: 56,
+                colorFilter: ColorFilter.mode(
+                  FluentTheme.of(context).inactiveColor,
+                  BlendMode.srcIn,
+                ),
               ),
             ),
           ),

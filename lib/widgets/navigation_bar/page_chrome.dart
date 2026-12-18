@@ -9,22 +9,44 @@ import '../playback_controller/constants/playback_controller_height.dart';
 
 import 'constants/navigation_bar_height.dart';
 
+/// The 5× title uses a single em of line height, plus clearance for the links.
+/// Keep the standard 92px slot when the user reduces the text size.
+double navigationTitleHeight(TextScaler textScaler) =>
+    math.max(92.0, textScaler.scale(17) * 5 + 7);
+
 /// Top clearance needed for the full navigation bar so neither the 5x
 /// [ParentLink] nor the sibling link row is clipped behind page content.
 double effectiveFullNavigationBarHeight({
   TextScaler textScaler = TextScaler.noScaling,
   bool isAndroid = false,
+}) => _navigationHeight(
+  textScaler: textScaler,
+  isAndroid: isAndroid,
+  minimum: fullNavigationBarHeight,
+  backButton: false,
+);
+
+double _navigationHeight({
+  required TextScaler textScaler,
+  required bool isAndroid,
+  required double minimum,
+  required bool backButton,
 }) {
   final double topOffset = isAndroid ? 0.0 : -44.0;
   final double scaledFontSize = textScaler.scale(17.0);
   // ParentLink scales 17px text by 5x; CJK line height reaches ~1.4x.
-  final double parentVisualBottom = topOffset + scaledFontSize * 1.4 * 5.0;
-  // Sibling links sit below the 92px parent slot with 24px bottom padding.
+  final double parentVisualBottom =
+      topOffset +
+      (backButton ? navigationBackParentHeight : scaledFontSize * 1.4 * 5.0);
   final double siblingVisualBottom =
-      topOffset + 92.0 + scaledFontSize * 1.4 + 24.0;
+      topOffset +
+      (backButton
+          ? navigationBackParentHeight
+          : navigationTitleHeight(textScaler)) +
+      math.max(48, scaledFontSize * 1.4 + (backButton ? 12 : 24));
 
   return math.max(
-    fullNavigationBarHeight,
+    minimum,
     math.max(parentVisualBottom, siblingVisualBottom).ceilToDouble(),
   );
 }
@@ -74,7 +96,12 @@ PageChrome pageChromeFor(
   } else if (responsive.smallerOrEqualTo(DeviceType.band, false)) {
     header = 0;
   } else if (responsive.smallerOrEqualTo(DeviceType.car, false)) {
-    header = carNavigationBarHeight;
+    header = _navigationHeight(
+      textScaler: textScaler,
+      isAndroid: isAndroid,
+      minimum: carNavigationBarHeight,
+      backButton: responsive.smallerOrEqualTo(DeviceType.fish),
+    );
   } else {
     header = effectiveFullNavigationBarHeight(
       textScaler: textScaler,

@@ -405,7 +405,7 @@ impl WorkerHub {
     fn start_worker(&mut self) {
         let worker_cancel = self.cancel.clone();
         let worker_node = Arc::downgrade(&self.node);
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let notify: Arc<dyn Fn(Uuid) + Send + Sync> = Arc::new(|_| {});
         self.task = Some(tokio::spawn(run_share_worker(
             worker_node,
             notify,
@@ -439,7 +439,7 @@ impl WorkerHub {
         self.cancel = CancellationToken::new();
         let worker_cancel = self.cancel.clone();
         let worker_node = Arc::downgrade(&self.node);
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let notify: Arc<dyn Fn(Uuid) + Send + Sync> = Arc::new(|_| {});
         self.task = Some(tokio::spawn(run_share_worker(
             worker_node,
             notify,
@@ -675,7 +675,7 @@ impl IdlePatrolNode {
     fn start_worker(&mut self) {
         let cancel = self.cancel.clone();
         let node = Arc::downgrade(&self.node);
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let notify: Arc<dyn Fn(Uuid) + Send + Sync> = Arc::new(|_| {});
         self.task = Some(tokio::spawn(run_share_worker(
             node,
             notify,
@@ -1295,7 +1295,7 @@ async fn share_worker_skips_redirected_catalog_before_opening_a_store() -> Resul
     let cancel = CancellationToken::new();
     let task = tokio::spawn(run_share_worker(
         Arc::downgrade(&node),
-        Arc::new(|| {}),
+        Arc::new(|_| {}),
         cancel.clone(),
         factory,
         ShareWorkerTimers {
@@ -3022,7 +3022,7 @@ impl ShareSwitchFixture {
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run_share_worker(
             Arc::downgrade(&node),
-            Arc::new(|| {}),
+            Arc::new(|_| {}),
             cancel.clone(),
             factory,
             ShareWorkerTimers {
@@ -3141,7 +3141,7 @@ async fn the_last_publication_leaves_out_a_library_that_only_syncs_on_request() 
         )
         .await?;
     let sessions = HashMap::from([(background, memory_session(&fixture.background_store).await)]);
-    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let notify: Arc<dyn Fn(Uuid) + Send + Sync> = Arc::new(|_| {});
 
     flush_share_worker(&Arc::downgrade(&fixture.node), &sessions, &notify).await;
 
@@ -3550,4 +3550,117 @@ async fn maintenance_and_audio_verification_never_open_a_library_or_keep_one_ope
 
     drop(ui);
     node.shutdown().await
+}
+
+#[tokio::test]
+async fn share_sync_pass_notifies_when_earlier_stream_commits_before_later_stream_error()
+-> Result<()> {
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let session = memory_session(&store).await;
+
+    let peer_first = support::SqlLibrary::new(namespace, Uuid::from_u128(1)).await?;
+    let peer_second = support::SqlLibrary::new(namespace, Uuid::from_u128(2)).await?;
+    let reader = support::SqlLibrary::new(namespace, Uuid::from_u128(3)).await?;
+
+    // Give peer_first more writes so pull sorts peer_first ahead of peer_second by head.seq.
+    peer_first
+        .sync_store
+        .write_local(
+            ObjectKey {
+                collection: Collection::Playlists,
+                id: Uuid::new_v4(),
+            },
+            support::playlist("first-1"),
+        )
+        .await?;
+    peer_first
+        .sync_store
+        .write_local(
+            ObjectKey {
+                collection: Collection::Playlists,
+                id: Uuid::new_v4(),
+            },
+            support::playlist("first-2"),
+        )
+        .await?;
+    peer_first
+        .sync_store
+        .write_local(
+            ObjectKey {
+                collection: Collection::Playlists,
+                id: Uuid::new_v4(),
+            },
+            support::playlist("first-3"),
+        )
+        .await?;
+    sync_pass(&peer_first.sync_store, namespace, &session)
+        .await
+        .map_err(|e| anyhow::anyhow!("peer_first push: {e:?}"))?;
+
+    // Publish peer_second in an isolated store with a single write (lower head.seq), then copy
+    // only its head object into the shared store so its segment is missing when pulled second.
+    let isolated_store = Arc::new(MemoryObjectStore::default());
+    let isolated_session = memory_session(&isolated_store).await;
+    peer_second
+        .sync_store
+        .write_local(
+            ObjectKey {
+                collection: Collection::Playlists,
+                id: Uuid::new_v4(),
+            },
+            support::playlist("second-1"),
+        )
+        .await?;
+    sync_pass(&peer_second.sync_store, namespace, &isolated_session)
+        .await
+        .map_err(|e| anyhow::anyhow!("peer_second push: {e:?}"))?;
+
+    let mut copied_heads = 0usize;
+    for key in isolated_store
+        .list_prefix("devices/")
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    {
+        if key.contains("head") {
+            let value = isolated_store
+                .get(&key)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            store
+                .put(&key, &value.bytes)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            copied_heads += 1;
+        }
+    }
+    assert!(
+        copied_heads > 0,
+        "expected at least one head object to copy for peer_second"
+    );
+
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let cache = env::temp_dir().join(format!("hub-share-{}", Uuid::new_v4()));
+    let result = share_sync_pass(
+        &reader.sync_store,
+        namespace,
+        cache,
+        &session,
+        SharePass::PullOnly,
+        {
+            let notifications = notifications.clone();
+            move || {
+                notifications.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    )
+    .await;
+
+    assert!(result.is_err(), "expected second stream pull to fail");
+    assert_eq!(
+        notifications.load(Ordering::SeqCst),
+        1,
+        "committed changes from the earlier stream must still trigger notification"
+    );
+    Ok(())
 }

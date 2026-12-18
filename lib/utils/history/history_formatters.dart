@@ -1,3 +1,4 @@
+import 'package:clock/clock.dart';
 import 'package:flutter/widgets.dart';
 import 'package:intl/intl.dart';
 
@@ -15,7 +16,11 @@ String formatLocalDate(DateTime date) {
 /// Formats the Monday of the ISO week containing [date] as `YYYY-MM-DD`.
 String formatIsoWeekStart(DateTime date) {
   final offsetFromMonday = date.weekday - DateTime.monday;
-  final monday = DateTime(date.year, date.month, date.day - offsetFromMonday);
+  final monday = DateTime.utc(
+    date.year,
+    date.month,
+    date.day - offsetFromMonday,
+  );
   return formatLocalDate(monday);
 }
 
@@ -69,8 +74,10 @@ bool shouldSwitchCalendarScopeForDate(
     HistoryPeriodScopeYear(:final year) => year != dateUtc.year,
     HistoryPeriodScopeMonth(:final year, :final month) =>
       year != dateUtc.year || month != dateUtc.month,
-    HistoryPeriodScopeWeek(:final isoWeekStart) =>
-      !isDateInIsoWeekUtc(localDate, isoWeekStart),
+    HistoryPeriodScopeWeek(:final isoWeekStart) => !isDateInIsoWeekUtc(
+      localDate,
+      isoWeekStart,
+    ),
     HistoryPeriodScopeRollingDays(:final days) => () {
       final todayUtc = parseCalendarDateUtc(todayLocalDate);
       if (todayUtc == null || days <= 0) return true;
@@ -122,9 +129,13 @@ String formatHistoryPeriodScope(
 
   return switch (scope) {
     HistoryPeriodScopeYear(:final year) => '$year',
-    HistoryPeriodScopeMonth(:final year, :final month) =>
-      DateFormat.yMMM(localeTag).format(DateTime(year, month)),
-    HistoryPeriodScopeWeek() => s.historyThisWeek,
+    HistoryPeriodScopeMonth(:final year, :final month) => DateFormat.yMMM(
+      localeTag,
+    ).format(DateTime(year, month)),
+    HistoryPeriodScopeWeek(:final isoWeekStart) =>
+      isoWeekStart == formatIsoWeekStart(clock.now())
+          ? s.historyThisWeek
+          : _weekRange(isoWeekStart, localeTag),
     HistoryPeriodScopeAll() => s.historyAllTime,
     HistoryPeriodScopeRollingDays(:final days) => s.historyLastDays(days),
     HistoryPeriodScopeCustom(:final startDate, :final endDate) =>
@@ -133,25 +144,105 @@ String formatHistoryPeriodScope(
   };
 }
 
-/// Formats a millisecond duration into a compact human-readable string.
-String formatDurationMs(int ms) {
-  if (ms <= 0) return '0s';
-  if (ms < 1000) return '<1s';
+String _weekRange(String isoWeekStart, String locale) {
+  final first = parseCalendarDateUtc(isoWeekStart);
+  if (first == null) return isoWeekStart;
+  final format = DateFormat.yMMMd(locale);
+  return '${format.format(first)} – ${format.format(first.add(const Duration(days: 6)))}';
+}
+
+/// Compact localized duration for history figures, tooltips and speech.
+String historyDuration(BuildContext context, int ms) {
+  final s = S.of(context);
+  return _compactDuration(
+    ms,
+    s.historyHoursShort,
+    s.historyMinutesShort,
+    s.historySecondsShort,
+  );
+}
+
+int _roundedMinutes(int ms) =>
+    ms <= 0 ? 0 : ms ~/ 60000 + (ms % 60000 >= 30000 ? 1 : 0);
+
+/// Spoken equivalent of [historyHours], with the same rounding and full units.
+String historySpokenHours(BuildContext context, int ms) =>
+    _spokenMinutes(context, _roundedMinutes(ms));
+
+String _spokenMinutes(BuildContext context, int total) {
+  final strings = S.of(context);
+  final hours = total ~/ 60;
+  final minutes = total % 60;
+  return [
+    if (hours > 0) strings.historyWholeHours(hours),
+    if (minutes > 0 || hours == 0) strings.historyWholeMinutes(minutes),
+  ].join(' ');
+}
+
+/// Read out exactly the hours and minutes or minutes and seconds shown by
+/// [historyDuration], including subsecond partial listens.
+String historySpokenDuration(BuildContext context, int ms) {
+  final s = S.of(context);
+  if (ms <= 0) return s.historyWholeSeconds(0);
+  if (ms < 1000) return s.historySubsecond;
+  final minutes = ms ~/ 60000;
+  if (minutes >= 60) return _spokenMinutes(context, minutes);
+  final seconds = ms ~/ 1000 % 60;
+  return [
+    if (minutes > 0) s.historyWholeMinutes(minutes),
+    if (seconds > 0) s.historyWholeSeconds(seconds),
+  ].join(' ');
+}
+
+/// The panorama's numeric clock. Round once so a value that crosses an
+/// hour boundary never ends in “60”. Use [historySpokenHours] for speech.
+String historyHours(BuildContext context, int ms, {bool compact = false}) {
+  final strings = S.of(context);
+  final minutes = _roundedMinutes(ms);
+  final hours = minutes ~/ 60;
+  if (compact) {
+    final remainder = minutes % 60;
+    return [
+      if (hours > 0) '$hours${strings.historyHoursShort}',
+      if (remainder > 0 || hours == 0)
+        '$remainder${strings.historyMinutesShort}',
+    ].join(' ');
+  }
+  if (hours == 0) {
+    final unit = strings.historyMinutesShort;
+    return "$minutes ${unit == 'm' ? 'min' : unit}";
+  }
+  final locale = Intl.verifiedLocale(
+    verifiedHistoryDateLocale(context),
+    NumberFormat.localeExists,
+    onFailure: (_) => 'en',
+  );
+  final amount = NumberFormat.decimalPattern(locale).format(hours);
+  final part = (minutes % 60).toString().padLeft(2, '0');
+  return '$amount ${strings.historyHoursShort} $part';
+}
+
+/// Formats a duration without requiring a Flutter localization context.
+String formatDurationMs(int ms) => _compactDuration(ms, 'h', 'm', 's');
+
+String _compactDuration(int ms, String h, String m, String s) {
+  if (ms <= 0) return '0$s';
+  if (ms < 1000) return '<1$s';
 
   final totalSeconds = ms ~/ 1000;
   if (totalSeconds < 60) {
-    return '${totalSeconds}s';
+    return '$totalSeconds$s';
   }
 
   final totalMinutes = totalSeconds ~/ 60;
   final seconds = totalSeconds % 60;
   if (totalMinutes < 60) {
-    return seconds > 0 ? '${totalMinutes}m ${seconds}s' : '${totalMinutes}m';
+    return seconds > 0 ? '$totalMinutes$m $seconds$s' : '$totalMinutes$m';
   }
 
   final hours = totalMinutes ~/ 60;
   final minutes = totalMinutes % 60;
-  return minutes > 0 ? '${hours}h ${minutes}m' : '${hours}h';
+  return minutes > 0 ? '$hours$h $minutes$m' : '$hours$h';
 }
 
 /// Formats an RFC3339 timestamp string into local `HH:mm`, falling back to
@@ -162,6 +253,19 @@ String formatLocalTime(String rfc3339) {
   final hour = parsed.hour.toString().padLeft(2, '0');
   final minute = parsed.minute.toString().padLeft(2, '0');
   return '$hour:$minute';
+}
+
+/// Recorded local time for a calendar event or session. The Rust history
+/// query attaches the offset in effect when the track played. Converting to
+/// the current device timezone here would move plays across calendar days.
+String historyRecordedTime(String rfc3339) {
+  if (rfc3339.length >= 16 &&
+      rfc3339[10] == 'T' &&
+      rfc3339[13] == ':' &&
+      DateTime.tryParse(rfc3339) != null) {
+    return rfc3339.substring(11, 16);
+  }
+  return formatLocalTime(rfc3339);
 }
 
 /// Formats a percentage on the 0..100 scale to one decimal place.
@@ -179,50 +283,8 @@ String formatDeltaPct(double? pct) {
   return '${pct.toStringAsFixed(1)}%';
 }
 
-/// Formats a chart rank change or marks brand-new entries.
-String formatRankDelta(
-  int? delta,
-  bool isNewEver, {
-  String newLabel = 'New',
-}) {
-  if (isNewEver) return newLabel;
-  if (delta == null) return '\u2014';
-  if (delta > 0) return '+$delta';
-  if (delta < 0) return '$delta';
-  return '=';
-}
-
 /// Formats an hour in 0..23 as `HH:00`.
 String formatHourLabel(int hour) {
   final clamped = hour.clamp(0, 23);
   return '${clamped.toString().padLeft(2, '0')}:00';
-}
-
-/// Formats a 0-based Monday-first weekday index (`0` = Mon .. `6` = Sun).
-String formatWeekdayLabel(int dow) {
-  const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  if (dow < 0 || dow >= names.length) return 'Day $dow';
-  return names[dow];
-}
-
-/// Formats [HistoryPlaySourceContext] into a concise English label.
-String formatPlaySourceContext(HistoryPlaySourceContext sourceContext) {
-  return switch (sourceContext) {
-    HistoryPlaySourceContext.album => 'Album',
-    HistoryPlaySourceContext.playlist => 'Playlist',
-    HistoryPlaySourceContext.mix => 'Mix',
-    HistoryPlaySourceContext.cosmos => 'Cosmos',
-    HistoryPlaySourceContext.search => 'Search',
-    HistoryPlaySourceContext.queue => 'Queue',
-    HistoryPlaySourceContext.unknown => 'Unknown',
-  };
-}
-
-/// Formats [HistoryPlayOutcome] into a concise English label.
-String formatPlayOutcome(HistoryPlayOutcome outcome) {
-  return switch (outcome) {
-    HistoryPlayOutcome.playedThrough => 'Completed',
-    HistoryPlayOutcome.partial => 'Partial',
-    HistoryPlayOutcome.skipped => 'Skipped',
-  };
 }

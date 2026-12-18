@@ -941,6 +941,7 @@ mod access_policy_tests {
             position_seconds: None,
             play: LoadPlay::Pause,
             call_id: None,
+            origin: None,
         }
     }
 
@@ -2759,9 +2760,13 @@ mod access_policy_tests {
             "HistoryDeepPageRequest" => RequestAccess::NodeLocal,
             "HistoryTimelineRequest" => RequestAccess::NodeLocal,
             "HistoryEntityFlyoutRequest" => RequestAccess::NodeLocal,
+            "HistoryArtworkRequest" => RequestAccess::NodeLocal,
+            "LoadWithOriginRequest" => RequestAccess::NodeLocal,
             "CosmosInitRequest" => RequestAccess::NodeLocal,
             "CosmosNodeDetailRequest" => RequestAccess::NodeLocal,
             "CosmosSteerRequest" => RequestAccess::NodeLocal,
+            "CosmosNearbyRequest" => RequestAccess::NodeLocal,
+            "CosmosMonthlyJourneyRequest" => RequestAccess::NodeLocal,
             "HistoryDeleteEventRequest" => RequestAccess::NodeLocal,
             "HistoryDiagnosticsRequest" => RequestAccess::NodeLocal,
             "SetRecordingPolicyRequest" => RequestAccess::NodeLocal,

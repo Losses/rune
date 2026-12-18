@@ -21,6 +21,34 @@ Future<double> _width(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('a narrow scaled title cannot wrap into the links below', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      FluentApp(
+        home: MediaQuery(
+          data: const MediaQueryData(textScaler: TextScaler.linear(2)),
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 128,
+              child: ParentLink(
+                titleFlipKey: 'title',
+                text: '听歌历史',
+                onPressed: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final heading = find.text('听歌历史');
+    expect(tester.widget<Text>(heading).maxLines, 1);
+    expect(find.semantics.byLabel('听歌历史').evaluate(), hasLength(1));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('the title width follows the text scale', (tester) async {
     await tester.pumpWidget(_app(1));
     final plain = await _width(tester);

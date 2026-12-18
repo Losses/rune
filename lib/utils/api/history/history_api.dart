@@ -28,13 +28,17 @@ Future<TRes> _callHistory<TRes>(
 /// Fetches the available years, date bounds, and total play count for the
 /// playback history jump list.
 Future<HistoryJumpListResponse> fetchHistoryJumpList({
+  String? todayLocalDate,
   Duration timeout = _defaultHistoryTimeout,
 }) => _callHistory(
   'HistoryJumpListRequest',
   HistoryJumpListResponse.rustSignalStream,
   timeout: timeout,
   callIdOf: (message) => message.callId,
-  send: (callId) => HistoryJumpListRequest(callId: callId).sendSignalToRust(),
+  send: (callId) => HistoryJumpListRequest(
+    callId: callId,
+    todayLocalDate: todayLocalDate,
+  ).sendSignalToRust(),
 );
 
 /// Fetches the fast core overview metrics and top charts for [scope].
@@ -124,13 +128,15 @@ Future<HistoryEntityFlyoutResponse> fetchHistoryEntityFlyout(
 );
 
 /// Fetches the packed Cosmos starfield coordinates and play-count overlays for
-/// [scope] and the requested projection/lens parameters.
+/// [scope] and the requested projection/lens parameters. With [previewOnly]
+/// the local semantic lens returns sampled positions with full map counts.
 Future<CosmosInitResponse> fetchCosmosInit({
   required HistoryPeriodScope scope,
   required String pipelineSha256,
   required int projectionVersion,
   required int taxonomyVersion,
   required int lensId,
+  bool previewOnly = false,
   String? todayLocalDate,
   Duration timeout = _defaultHistoryTimeout,
 }) {
@@ -146,6 +152,7 @@ Future<CosmosInitResponse> fetchCosmosInit({
       projectionVersion: projectionVersion,
       taxonomyVersion: taxonomyVersion,
       lensId: lensId,
+      previewOnly: previewOnly,
       todayLocalDate: todayLocalDate,
       callId: callId,
     ).sendSignalToRust(),
