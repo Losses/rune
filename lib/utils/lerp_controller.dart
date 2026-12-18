@@ -22,7 +22,15 @@ class LerpController {
   }
 
   void dispose() {
+    stop();
     _ticker?.dispose();
+  }
+
+  /// Let a new interaction take over without applying the remaining distance.
+  void stop() {
+    _ticker?.stop();
+    _completer?.complete();
+    _completer = null;
   }
 
   Future<void> lerp(double value) {
@@ -33,7 +41,7 @@ class LerpController {
     _value = value;
     _completer = Completer<void>();
 
-    if (_ticker?.isTicking == false) {
+    if (!isAnimating) {
       _ticker?.start();
     }
 
@@ -44,8 +52,8 @@ class LerpController {
     final currentValue = getter();
     final delta = (currentValue - _value).abs();
     if (delta < 0.01) {
-      _completer?.complete();
-      _ticker?.stop();
+      stop();
+      if (delta > 0) setter(_value);
     } else {
       double actualValue = lerpDouble(
         currentValue,
@@ -64,7 +72,7 @@ class LerpController {
     _value = value;
   }
 
-  bool get isAnimating => _ticker?.isTicking ?? false;
+  bool get isAnimating => _ticker?.isActive ?? false;
 
   double get value => _value;
 }

@@ -8,6 +8,7 @@ use crate::actions::{
     },
 };
 use crate::entities::*;
+use chrono::Timelike;
 use migration::catalog_identity::{self, ParentKind};
 use rust_decimal::Decimal;
 use sea_orm::sea_query;
@@ -398,9 +399,30 @@ fn validate_playback_history_event(
             "playback history local_tz_offset_min must be in -720..=840".into(),
         ));
     }
+    let started_offset_sec = started.offset().local_minus_utc();
+    if started_offset_sec != 0 && started_offset_sec != value.local_tz_offset_min * 60 {
+        return Err(DbErr::Custom(
+            "playback history started_at offset must be UTC or match local_tz_offset_min".into(),
+        ));
+    }
     if !(0..=23).contains(&value.local_hour) {
         return Err(DbErr::Custom(
             "playback history local_hour must be in 0..=23".into(),
+        ));
+    }
+    let tz = chrono::FixedOffset::east_opt(value.local_tz_offset_min * 60).ok_or_else(|| {
+        DbErr::Custom("playback history local_tz_offset_min is out of range".into())
+    })?;
+    let local_started = started.with_timezone(&tz);
+    let expected_date = local_started.format("%Y-%m-%d").to_string();
+    if value.local_date != expected_date {
+        return Err(DbErr::Custom(
+            "playback history local_date must match started_at in local_tz_offset_min".into(),
+        ));
+    }
+    if value.local_hour != local_started.hour() as i32 {
+        return Err(DbErr::Custom(
+            "playback history local_hour must match started_at in local_tz_offset_min".into(),
         ));
     }
     if value.listened_ms < 0 || value.track_duration_ms < 0 {
@@ -1704,9 +1726,15 @@ mod tests {
         inverted_times.ended_at = "2026-12-15T10:04:59Z".into();
         assert!(validate_playback_history_event(id, Some(&inverted_times)).is_err());
 
-        for valid_tz in [-720, 0, 840] {
+        for (valid_tz, expected_date, expected_hour) in [
+            (-720, "2026-12-14", 22),
+            (0, "2026-12-15", 10),
+            (840, "2026-12-16", 0),
+        ] {
             let mut candidate = valid.clone();
             candidate.local_tz_offset_min = valid_tz;
+            candidate.local_date = expected_date.into();
+            candidate.local_hour = expected_hour;
             assert!(validate_playback_history_event(id, Some(&candidate)).is_ok());
         }
         for bad_tz in [-840, -721, 841] {
@@ -1717,6 +1745,25 @@ mod tests {
                 "expected out-of-range tz offset to fail: {bad_tz}"
             );
         }
+
+        let mut matching_offset = valid.clone();
+        matching_offset.started_at = "2026-12-15T12:00:00+02:00".into();
+        matching_offset.ended_at = "2026-12-15T12:03:00+02:00".into();
+        matching_offset.local_tz_offset_min = 120;
+        matching_offset.local_hour = 12;
+        assert!(validate_playback_history_event(id, Some(&matching_offset)).is_ok());
+
+        let mut mismatched_offset = matching_offset.clone();
+        mismatched_offset.local_tz_offset_min = 0;
+        assert!(validate_playback_history_event(id, Some(&mismatched_offset)).is_err());
+
+        let mut mismatched_hour = matching_offset.clone();
+        mismatched_hour.local_hour = 5;
+        assert!(validate_playback_history_event(id, Some(&mismatched_hour)).is_err());
+
+        let mut mismatched_date = matching_offset.clone();
+        mismatched_date.local_date = "2026-12-14".into();
+        assert!(validate_playback_history_event(id, Some(&mismatched_date)).is_err());
     }
 
     #[tokio::test]

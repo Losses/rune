@@ -47,6 +47,7 @@ use ::discovery::{
 };
 
 use crate::{
+    handlers::history::notify_history_changed,
     library_pool::LibraryHandle,
     messages::{
         LibraryContentChanged, MediaServerFailure, MediaServerStatus, MediaServerStatusUpdated,
@@ -161,39 +162,67 @@ async fn run_access_probe<Check, Fut>(
 }
 
 fn coalesce_worker_notify(
-    notify: Arc<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn(Uuid) + Send + Sync>,
     cancel: tokio_util_sync::CancellationToken,
-) -> Arc<dyn Fn() + Send + Sync> {
-    let (sender, mut receiver) = unbounded_channel();
+) -> Arc<dyn Fn(Uuid) + Send + Sync> {
+    let (sender, mut receiver) = unbounded_channel::<(Uuid, Instant)>();
     let worker_cancel = cancel.clone();
     tokio::spawn(async move {
-        let mut pending = None;
+        let window = Duration::from_millis(500);
+        let mut deadlines = std::collections::HashMap::<Uuid, Instant>::new();
         loop {
-            let first = match pending.take() {
-                Some(first) => first,
-                None => tokio::select! {
+            if deadlines.is_empty() {
+                let Some((library_id, at)) = (tokio::select! {
                     _ = worker_cancel.cancelled() => return,
-                    event = receiver.recv() => match event { Some(event) => event, None => return },
-                },
+                    event = receiver.recv() => event,
+                }) else {
+                    return;
+                };
+                deadlines.entry(library_id).or_insert(at + window);
+            }
+            let Some(&next_deadline) = deadlines.values().min() else {
+                continue;
             };
-            let deadline = first + Duration::from_millis(500);
             tokio::select! {
                 biased;
                 _ = worker_cancel.cancelled() => return,
-                _ = tokio_time::sleep_until(deadline) => {},
-            }
-            while let Ok(event) = receiver.try_recv() {
-                if event >= deadline {
-                    pending = Some(event);
-                    break;
+                event = receiver.recv() => {
+                    match event {
+                        Some((library_id, at)) => {
+                            deadlines.entry(library_id).or_insert(at + window);
+                        }
+                        None => return,
+                    }
+                }
+                _ = tokio_time::sleep_until(next_deadline) => {
+                    let mut deferred = Vec::new();
+                    while let Ok((library_id, at)) = receiver.try_recv() {
+                        if at >= next_deadline {
+                            deferred.push((library_id, at));
+                        } else {
+                            deadlines.entry(library_id).or_insert(at + window);
+                        }
+                    }
+                    let due: Vec<Uuid> = deadlines
+                        .iter()
+                        .filter_map(|(&library_id, &deadline)| {
+                            (deadline <= next_deadline).then_some(library_id)
+                        })
+                        .collect();
+                    for library_id in due {
+                        deadlines.remove(&library_id);
+                        notify(library_id);
+                    }
+                    for (library_id, at) in deferred {
+                        deadlines.entry(library_id).or_insert(at + window);
+                    }
                 }
             }
-            notify();
         }
     });
-    Arc::new(move || {
+    Arc::new(move |library_id| {
         if !cancel.is_cancelled() {
-            let _ = sender.send(Instant::now());
+            let _ = sender.send((library_id, Instant::now()));
         }
     })
 }
@@ -649,15 +678,17 @@ impl ServerManager {
         anyhow::ensure!(!node.token.is_cancelled(), "node is shutting down");
         let (_, fingerprint) = parse_certificate(&self.certificate)?;
         let weak = Arc::downgrade(&node);
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let notify: Arc<dyn Fn(Uuid) + Send + Sync> = Arc::new(move |changed_library_id| {
             if let Some(node) = weak.upgrade() {
                 tokio::spawn(async move {
                     if let Ok(params) = node.current_ui().await
                         && let Some(library) = &params.library
+                        && library.library_id == changed_library_id
                     {
                         node.broadcaster.broadcast(&LibraryContentChanged {
                             path: library.display_name.clone(),
                         });
+                        notify_history_changed(&node, library);
                     }
                 });
             }
@@ -1299,33 +1330,36 @@ mod lifecycle_tests {
 
     #[tokio::test(start_paused = true)]
     async fn worker_notifications_are_coalesced() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use std::sync::{Arc, Mutex as StdMutex};
         use std::time::Duration;
-        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(StdMutex::new(Vec::<Uuid>::new()));
         let cancel = CancellationToken::new();
         let notify = super::coalesce_worker_notify(
             Arc::new({
-                let count = count.clone();
-                move || {
-                    count.fetch_add(1, Ordering::SeqCst);
+                let seen = seen.clone();
+                move |library_id| {
+                    seen.lock().unwrap().push(library_id);
                 }
             }),
             cancel.clone(),
         );
+        let lib_a = Uuid::new_v4();
+        let lib_b = Uuid::new_v4();
         for _ in 0..100 {
-            notify();
+            notify(lib_a);
             tokio_time::advance(Duration::from_millis(1)).await;
         }
+        notify(lib_b);
+        tokio_time::advance(Duration::from_millis(450)).await;
+        task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), vec![lib_a]);
+        tokio_time::advance(Duration::from_millis(100)).await;
+        task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), vec![lib_a, lib_b]);
+        notify(lib_a);
         tokio_time::advance(Duration::from_millis(500)).await;
         task::yield_now().await;
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        notify();
-        tokio_time::advance(Duration::from_millis(500)).await;
-        task::yield_now().await;
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(*seen.lock().unwrap(), vec![lib_a, lib_b, lib_a]);
         cancel.cancel();
     }
 
@@ -3652,6 +3686,7 @@ mod lifecycle_tests {
                 playback_mode: Some(PlaybackMode::Sequential),
                 position_seconds: Some(0.0),
                 play: LoadPlay::Play,
+                origin: None,
             },
         )
         .await?;
@@ -4105,6 +4140,7 @@ mod lifecycle_tests {
             playback_mode: Some(PlaybackMode::RepeatAll),
             position_seconds: None,
             play: LoadPlay::Play,
+            origin: None,
         };
         let (name, payload) = socket_request(
             &mut socket,
@@ -4239,6 +4275,7 @@ mod lifecycle_tests {
             playback_mode: Some(PlaybackMode::RepeatAll),
             position_seconds: None,
             play: LoadPlay::Play,
+            origin: None,
         };
         load.handle(load.extract_params(&player.global_params), None, &load)
             .await?;
@@ -4644,6 +4681,7 @@ mod lifecycle_tests {
                                 block: None,
                                 started_playback: None,
                                 origin: None,
+                                item_origins: Vec::new(),
                             },
                             None,
                         ),
@@ -4732,6 +4770,7 @@ mod lifecycle_tests {
                             block: None,
                             started_playback: None,
                             origin: None,
+                            item_origins: Vec::new(),
                         },
                         None,
                     ),
@@ -4835,6 +4874,7 @@ mod lifecycle_tests {
                             block: None,
                             started_playback: None,
                             origin: None,
+                            item_origins: Vec::new(),
                         },
                         None,
                     ),

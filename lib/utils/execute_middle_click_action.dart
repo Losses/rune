@@ -25,11 +25,12 @@ String middleClickActionFor(String action, {required bool canRoam}) =>
 Future<void> executeMiddleClickAction(
   BuildContext context,
   CollectionType collectionType,
-  int id,
-) => _runMiddleClickAction(
+  int id, {
+  HistoryPlaySourceContext? source,
+}) => _runMiddleClickAction(
   context,
-  play: () => startPlaying(collectionType, id),
-  queue: () => addToQueue(collectionType, id),
+  play: () => startPlaying(collectionType, id, const [], source),
+  queue: () => addToQueue(collectionType, id, const [], source),
   roam: () => startRoaming(context, collectionType, id),
 );
 
@@ -91,10 +92,12 @@ Future<void> startPlaying(
   CollectionType collectionType,
   int id, [
   List<int> fallbackFileIds = const [],
+  HistoryPlaySourceContext? source,
 ]) async {
   await startPlayingQueries(
     await _buildCollectionQueries(collectionType, id),
     fallbackFileIds,
+    source,
   );
 }
 
@@ -102,6 +105,7 @@ Future<void> startPlaying(
 Future<void> startPlayingQueries(
   QueryList queries, [
   List<int> fallbackFileIds = const [],
+  HistoryPlaySourceContext? source,
 ]) async {
   await operatePlaybackWithMixQuery(
     queries: queries,
@@ -111,17 +115,21 @@ Future<void> startPlayingQueries(
     instantlyPlay: true,
     operateMode: PlaylistOperateMode.replace,
     fallbackPlayingItems: fallbackFileIds.map(PlayingItem.inLibrary).toList(),
+    source: source,
   );
 }
 
 Future<QueryList> _buildCollectionQueries(
   CollectionType collectionType,
   int id,
-) async => QueryList(
-  collectionType == CollectionType.album
+) async {
+  final rules = collectionType == CollectionType.album
       ? buildAlbumTrackQuery(id)
-      : await buildQuery(collectionType, id),
-);
+      : await buildQuery(collectionType, id);
+  return collectionType == CollectionType.mix
+      ? QueryList.savedMix(rules)
+      : QueryList(rules);
+}
 
 Future<int> castCollection(
   CollectionType collectionType,
@@ -214,10 +222,12 @@ Future<void> addToQueue(
   CollectionType collectionType,
   int id, [
   List<int> fallbackFileIds = const [],
+  HistoryPlaySourceContext? source,
 ]) async {
   await addQueriesToQueue(
     await _buildCollectionQueries(collectionType, id),
     fallbackFileIds,
+    source,
   );
 }
 
@@ -225,6 +235,7 @@ Future<void> addToQueue(
 Future<void> addQueriesToQueue(
   QueryList queries, [
   List<int> fallbackFileIds = const [],
+  HistoryPlaySourceContext? source,
 ]) async {
   await operatePlaybackWithMixQuery(
     queries: queries,
@@ -234,6 +245,7 @@ Future<void> addQueriesToQueue(
     instantlyPlay: false,
     operateMode: await getNonReplaceOperateMode(),
     fallbackPlayingItems: fallbackFileIds.map(PlayingItem.inLibrary).toList(),
+    source: source,
   );
 }
 

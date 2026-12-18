@@ -80,6 +80,36 @@ playbackStartItems({
   return (initial: refs.first, fallback: refs.sublist(1));
 }
 
+/// Classify an action without persisting search text, paths or catalog row IDs.
+/// Explicit casts omit local hints. Otherwise a supplied [source] takes
+/// precedence, followed by saved mixes and roaming, then seed collections.
+HistoryPlaySourceContext? playbackSourceFor(
+  QueryList queries,
+  PlaylistOperateMode mode, {
+  CastTarget? castTo,
+  HistoryPlaySourceContext? source,
+}) {
+  if (castTo != null) return null;
+  if (source != null) return source;
+  if (queries.isSavedMix || queries.any((q) => q.$1 == 'pipe::recommend')) {
+    return HistoryPlaySourceContext.mix;
+  }
+  final collections = queries.where((q) => q.$1.startsWith('lib::'));
+  if (collections.length == 1) {
+    switch (collections.first.$1) {
+      case 'lib::album':
+        return HistoryPlaySourceContext.album;
+      case 'lib::playlist':
+        return HistoryPlaySourceContext.playlist;
+      case 'lib::track':
+        return HistoryPlaySourceContext.queue;
+    }
+  }
+  return mode == PlaylistOperateMode.replace
+      ? null
+      : HistoryPlaySourceContext.queue;
+}
+
 /// Starts or queues what [queries] resolve to. [initialPlaybackId] is the
 /// catalog row of the track to start with, or `null` to start where
 /// [hintPosition] says.
@@ -92,6 +122,7 @@ Future<List<PlayingItem>> operatePlaybackWithMixQuery({
   required PlaylistOperateMode operateMode,
   required List<PlayingItem> fallbackPlayingItems,
   CastTarget? castTo,
+  HistoryPlaySourceContext? source,
   void Function(ResolvedItemsLoadResult result)? onCastResult,
 }) async {
   final start = await playbackStartItems(
@@ -179,12 +210,30 @@ Future<List<PlayingItem>> operatePlaybackWithMixQuery({
       );
       onCastResult?.call(response.message.result);
     } else {
+      // LoadWithOrigin is handled on this node even if the last capability
+      // snapshot came from a peer. The hub selects the current player and
+      // omits the hint when forwarding the inner load to another device.
+      final origin = playbackSourceFor(
+        queries,
+        operateMode,
+        castTo: castTo,
+        source: source,
+      );
       final response = await awaitResponse(
-        'LoadResolvedItemsRequest',
+        origin == null ? 'LoadResolvedItemsRequest' : 'LoadWithOriginRequest',
         LoadResolvedItemsResponse.rustSignalStream,
         responseCallId: (response) => response.message.callId?.toInt(),
-        send: (callId) =>
-            load.copyWith(callId: () => callId).sendSignalToRust(),
+        send: (callId) {
+          if (origin == null) {
+            load.copyWith(callId: () => callId).sendSignalToRust();
+          } else {
+            LoadWithOriginRequest(
+              load: load,
+              origin: PlaybackOriginSignal(context: origin.name),
+              callId: callId,
+            ).sendSignalToRust();
+          }
+        },
       );
       onCastResult?.call(response.message.result);
     }
@@ -246,6 +295,7 @@ Future<List<PlayingItem>> safeOperatePlaybackWithMixQuery({
   required PlaylistOperateMode operateMode,
   required List<PlayingItem> fallbackPlayingItems,
   CastTarget? castTo,
+  HistoryPlaySourceContext? source,
 }) async {
   final hasRecommendation = queriesHasRecommendation(queries);
 
@@ -260,6 +310,7 @@ Future<List<PlayingItem>> safeOperatePlaybackWithMixQuery({
       operateMode: operateMode,
       fallbackPlayingItems: fallbackPlayingItems,
       castTo: castTo,
+      source: source,
     );
   } on RequestFailure catch (error) {
     if (context.mounted) {

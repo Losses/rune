@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp;
 use std::fmt;
 use std::result;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
@@ -468,6 +469,7 @@ pub struct SharePullRequest<'a, M: SyncModel> {
     pub limits: sync::SessionLimits,
     pub cache_path: PathBuf,
     pub capabilities: ShareCapabilities,
+    pub committed: Option<&'a AtomicBool>,
 }
 
 pub struct BaseCutRequest<'a, M: SyncModel> {
@@ -1554,6 +1556,7 @@ pub async fn pull<M: SyncModel>(
         limits,
         cache_path,
         capabilities,
+        committed,
     } = request;
     validate_share_library_inner::<M>(db, &*store, library_id, capabilities, false).await?;
     let local_identity = local
@@ -1678,6 +1681,10 @@ pub async fn pull<M: SyncModel>(
         // skipped for this stream in this pull only: an object can be missing just while the
         // share recovers, so the next pull tries the base again. Each attempt rereads the
         // checkpoint, which a failed attempt may have advanced.
+        let before = local
+            .checkpoint(&checkpoint)
+            .await
+            .map_err(|error| SharePullError::Store(error.to_string()))?;
         let mut unavailable_bases = BTreeSet::new();
         let (done, selected_base) = 'selection: loop {
             let applied = local
@@ -1730,6 +1737,11 @@ pub async fn pull<M: SyncModel>(
                     Ok(SessionAdvance::BudgetExhausted) => coordinator.start_pass(),
                     Ok(SessionAdvance::Incomplete) => (),
                     Ok(SessionAdvance::Cancelled) => {
+                        if let Some(flag) = committed
+                            && local.checkpoint(&checkpoint).await.ok().flatten() != before
+                        {
+                            flag.store(true, AtomicOrdering::Release);
+                        }
                         return Err(SharePullError::Cancelled);
                     }
                     Err(error) => {
@@ -1744,6 +1756,11 @@ pub async fn pull<M: SyncModel>(
                                 .insert((base.owner_prefix.clone(), base.base_id.clone()));
                             continue 'selection;
                         }
+                        if let Some(flag) = committed
+                            && local.checkpoint(&checkpoint).await.ok().flatten() != before
+                        {
+                            flag.store(true, AtomicOrdering::Release);
+                        }
                         return Err(sync_error(error));
                     }
                 }
@@ -1752,7 +1769,16 @@ pub async fn pull<M: SyncModel>(
                 "share coordinator exceeded its work bound".into(),
             ));
         };
-        progress.push(done);
+        let after = local
+            .checkpoint(&checkpoint)
+            .await
+            .map_err(|error| SharePullError::Store(error.to_string()))?;
+        if after != before {
+            if let Some(flag) = committed {
+                flag.store(true, AtomicOrdering::Release);
+            }
+            progress.push(done);
+        }
         if let Some(base) = selected_base {
             adopt_manifest_covers(db, &local_identity, &base.manifest, &scope).await?;
         }

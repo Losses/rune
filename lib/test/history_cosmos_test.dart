@@ -1,0 +1,2684 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' show SemanticsAction;
+
+import 'package:clock/clock.dart';
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+
+import '../bindings/bindings.dart';
+import '../l10n/app_localizations.dart';
+import '../main.dart' as app_main;
+import '../providers/app_scale.dart';
+import '../providers/history_scope.dart';
+import '../providers/request_capabilities.dart';
+import '../providers/responsive_providers.dart';
+import '../screens/history/cosmos/cosmos_camera.dart';
+import '../screens/history/cosmos/cosmos_controller.dart';
+import '../screens/history/cosmos/cosmos_label_bounds.dart';
+import '../screens/history/cosmos/cosmos_map.dart';
+import '../screens/history/cosmos/cosmos_panel.dart';
+import '../screens/history/cosmos/cosmos_route.dart';
+import '../screens/history/cosmos/cosmos_sky.dart';
+import '../screens/history/history_cosmos.dart';
+import '../screens/history/history_route_parameters.dart';
+import '../screens/history/widgets/cosmos_preview.dart';
+import '../screens/history/widgets/cosmos_sidebar.dart';
+import '../screens/history/widgets/history_interaction.dart';
+import '../utils/api/fetch_playlist_occurrences.dart';
+import '../utils/api/history/cosmos_library.dart';
+import '../utils/router/history.dart';
+import '../utils/router/router_aware_flyout_controller.dart';
+import '../widgets/app_viewport.dart';
+import '../widgets/track_list/utils/internal_media_file.dart';
+
+const _scope = HistoryPeriodScopeYear(year: 2026);
+const _access = (
+  metadata: true,
+  resolve: true,
+  steering: true,
+  playlists: true,
+  months: true,
+  history: true,
+  playback: true,
+);
+
+class _Grants extends Fake implements RequestCapabilities {
+  _Grants({this.playback = true, this.playlists = true});
+  final bool playback, playlists;
+  static const _allowed = RequestCapabilityAvailable();
+
+  @override
+  String? get recordId => null;
+  @override
+  RequestCapability get cosmosInitRequest => _allowed;
+  @override
+  RequestCapability get fetchMediaFileByIdsRequest => _allowed;
+  @override
+  RequestCapability get historyArtworkRequest => _allowed;
+  @override
+  RequestCapability get cosmosNearbyRequest => _allowed;
+  @override
+  RequestCapability get fetchAllPlaylistsRequest =>
+      playlists ? _allowed : const RequestCapabilityHidden();
+  @override
+  RequestCapability get fetchPlaylistOccurrencesRequest => _allowed;
+  @override
+  RequestCapability get cosmosMonthlyJourneyRequest => _allowed;
+  @override
+  RequestCapability get historyDeepPageRequest => _allowed;
+  @override
+  RequestCapability get resolveMixQueryRequest => _allowed;
+  @override
+  RequestCapability get playlistRevisionRequest => _allowed;
+  @override
+  RequestCapability get loadResolvedItemsRequest =>
+      playback ? _allowed : const RequestCapabilityHidden();
+}
+
+CosmosInitResponse _signal({
+  int count = 220,
+  int lens = 0,
+  bool analyzed = true,
+}) {
+  final data = ByteData(count * 20);
+  for (var i = 0; i < count; i++) {
+    final offset = i * 20;
+    final a = i * 2.39996 + lens * .8;
+    final r = .21 + .7 * math.sqrt(i / count);
+    data
+      ..setUint32(offset, i + 1, Endian.little)
+      ..setFloat32(offset + 4, math.cos(a) * r, Endian.little)
+      ..setFloat32(offset + 8, math.sin(i + lens) * .42, Endian.little)
+      ..setFloat32(offset + 12, math.sin(a) * r, Endian.little)
+      ..setUint8(offset + 16, analyzed ? i % 6 : 255)
+      ..setUint8(offset + 17, analyzed ? 0 : 2)
+      ..setUint16(offset + 18, i == 0 ? 23 : i % 11, Endian.little);
+  }
+  return CosmosInitResponse(
+    packedSoa20b: data.buffer.asUint8List(),
+    totalTracks: count,
+    litTracks: count - count ~/ 11,
+    brightestTrackKey: 'uuid-1',
+    brightestFileId: 1,
+    maxPlays: 23,
+  );
+}
+
+CosmosMap _acrossMap() {
+  final signal = _signal(count: 2);
+  final bytes = ByteData.sublistView(signal.packedSoa20b as Uint8List);
+  for (var i = 0; i < 2; i++) {
+    bytes
+      ..setFloat32(20 * i + 4, i == 0 ? -.89 : .89, Endian.little)
+      ..setFloat32(20 * i + 8, 0, Endian.little)
+      ..setFloat32(20 * i + 12, i == 0 ? -.46 : .46, Endian.little);
+  }
+  return CosmosMap.decode(signal);
+}
+
+InternalMediaFile _track(int id) => InternalMediaFile(
+  id: id,
+  track: 'uuid-$id',
+  path: '',
+  artist: 'Artist $id',
+  album: 'Long album title with multiple words and 一张专辑',
+  title: 'Track $id',
+  duration: 120,
+  coverArtPath: '',
+  trackNumber: id,
+);
+
+class _Library extends CosmosLibrary {
+  _Library({this.analyzed = true, this.count = 220});
+  final bool analyzed;
+  final int count;
+  final calls = <int>[];
+  final mapDates = <String>[];
+  final monthDates = <String>[];
+  Completer<List<CosmosMonthlyStop>>? pendingMonths;
+  int previewCalls = 0;
+  final pending = <int, Completer<CosmosInitResponse>>{};
+  final metadata = <List<int>>[];
+  final steering = <List<CosmosSteerWeight>>[];
+  final seeds = <int>[];
+  bool fail = false;
+  bool failResolve = false;
+  bool failMonths = false;
+  Completer<Map<String, int>>? pendingResolve;
+  final resolvedKeys = <String>[];
+  int sessionCalls = 0;
+  bool failSessions = false;
+  bool emptySessions = false;
+  Completer<PlaylistOccurrencePage>? pendingRoute;
+  final pendingNeighbors = <int, Completer<List<int>>>{};
+
+  @override
+  Future<CosmosInitResponse> map(
+    HistoryPeriodScope scope,
+    String today,
+    int lens, {
+    bool previewOnly = false,
+  }) async {
+    calls.add(lens);
+    mapDates.add(today);
+    if (previewOnly) {
+      previewCalls++;
+      return _signal(count: 20).copyWith(totalTracks: 70000, litTracks: 8200);
+    }
+    if (fail) throw StateError('map unavailable');
+    if (pending[lens] case final completer?) return completer.future;
+    return _signal(count: count, lens: lens, analyzed: analyzed);
+  }
+
+  @override
+  Future<List<InternalMediaFile>> tracks(List<int> ids) async {
+    metadata.add(ids);
+    return [for (final id in ids) _track(id)];
+  }
+
+  @override
+  Future<Map<String, int>> resolve(Iterable<String> keys) async {
+    resolvedKeys.addAll(keys);
+    if (failResolve) throw StateError('lookup unavailable');
+    if (pendingResolve case final pending?) return pending.future;
+    return {for (final key in keys) key: int.parse(key.split('-').last)};
+  }
+
+  @override
+  Future<List<Playlist>> playlists() async => const [
+    Playlist(id: 25, name: 'Night Drive', group: 'Saved'),
+    Playlist(id: 35, name: 'Train', group: 'Saved'),
+  ];
+
+  @override
+  Future<PlaylistOccurrencePage> occurrences(
+    int id,
+    PlaylistOccurrenceCursor? cursor,
+  ) async {
+    if (pendingRoute case final blocked?) return blocked.future;
+    if (cursor != null) return PlaylistOccurrencePage([_track(12)], null);
+    return PlaylistOccurrencePage([
+      _track(4),
+      _track(3),
+      _track(4),
+      _track(9999),
+    ], const PlaylistOccurrenceCursor(position: 4, occurrenceId: 'fourth'));
+  }
+
+  @override
+  Future<List<int>> nearby(
+    int seedFileId,
+    List<CosmosSteerWeight> weights,
+  ) async {
+    seeds.add(seedFileId);
+    if (pendingNeighbors[seedFileId] case final pending?) return pending.future;
+    if (weights.isEmpty) return [];
+    steering.add(weights);
+    return [11, 12, 13, 14, 15];
+  }
+
+  @override
+  Future<List<CosmosMonthlyStop>> months(
+    HistoryPeriodScope scope,
+    String today,
+    int lens,
+  ) async {
+    monthDates.add(today);
+    if (failMonths) throw StateError('months unavailable');
+    if (pendingMonths case final pending?) return pending.future;
+    return [
+      for (var i = 1; i <= 3; i++)
+        CosmosMonthlyStop(
+          yearMonth: '2026-0$i',
+          plays: 60 * i,
+          fileId: i + 1,
+          x: i * .2,
+          y: lens * .1,
+          z: 0,
+        ),
+    ];
+  }
+
+  @override
+  Future<List<HistorySessionSummary>> sessions(
+    HistoryPeriodScope scope,
+    String today,
+  ) async {
+    sessionCalls++;
+    if (failSessions) throw StateError('sessions unavailable');
+    if (emptySessions) return [];
+    return [
+      HistorySessionSummary(
+        sessionId: 'late',
+        deviceId: 'device',
+        localDate: '2026-01-31',
+        startedAt: '2026-01-31T23:52:00-07:00',
+        endedAt: '2026-01-31T23:58:00-07:00',
+        plays: 3,
+        listenedMs: 360000,
+        skippedPlays: 0,
+        segments: [
+          for (final (minute, id) in [(52, 2), (54, 3), (56, 2)])
+            HistorySessionSegment(
+              trackKey: 'uuid-$id',
+              title: 'Track $id',
+              artist: 'Artist $id',
+              startedAt: '2026-01-31T23:$minute:00-07:00',
+              listenedMs: 120000,
+              outcome: HistoryPlayOutcome.playedThrough,
+            ),
+        ],
+      ),
+    ];
+  }
+
+  @override
+  Future<List<String>> day(
+    HistoryPeriodScope scope,
+    String today,
+    String date,
+  ) async => ['uuid-6', 'uuid-4', 'uuid-6'];
+}
+
+class _ManyPathsLibrary extends _Library {
+  @override
+  Future<List<Playlist>> playlists() async => [
+    for (var i = 1; i <= 12; i++)
+      Playlist(
+        id: i,
+        name: 'Choice $i · a long name that wraps onto a second line',
+        group: 'Saved',
+      ),
+  ];
+}
+
+CosmosController _controller(_Library library, {CosmosMap? map}) {
+  final sidebar = CosmosSidebarController();
+  final controller = CosmosController(
+    library: library,
+    scope: _scope,
+    today: '2026-12-15',
+    map: map ?? CosmosMap.decode(_signal()),
+    access: _access,
+    sidebar: sidebar,
+  );
+  addTearDown(() {
+    controller.dispose();
+    sidebar.dispose();
+  });
+  return controller;
+}
+
+Finder _button(String text) => find.byWidgetPredicate(
+  (widget) => widget is HistoryAction && widget.label.startsWith(text),
+);
+
+Future<void> _page(
+  WidgetTester tester, {
+  required _Library library,
+  HistoryScopeProvider? history,
+  Size size = const Size(1280, 800),
+  HistoryCosmosParameter? parameter,
+  bool reduce = false,
+  bool rtl = false,
+  double scale = 1,
+  AppScaleProvider? zoom,
+  ValueNotifier<FluentThemeData>? themes,
+  Locale locale = const Locale('en'),
+  Widget? child,
+}) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = size;
+  final screen = ScreenSizeProvider.withWriter(
+    null,
+    (_) async {},
+    persistenceEnabled: false,
+  );
+  final responsive = ResponsiveProvider(screen, () async => null);
+  final scope = history ?? HistoryScopeProvider(initialScope: _scope);
+  addTearDown(() {
+    scope.dispose();
+    responsive.dispose();
+    screen.dispose();
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+  await tester.pumpWidget(
+    MultiProvider(
+      providers: [
+        ChangeNotifierProvider.value(value: screen),
+        ChangeNotifierProvider.value(value: responsive),
+        ChangeNotifierProvider.value(value: scope),
+        if (zoom != null) ChangeNotifierProvider.value(value: zoom),
+      ],
+      child: FluentApp(
+        locale: locale,
+        navigatorObservers: [FlyoutRouteObserver()],
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        builder: (context, content) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: TextScaler.linear(scale),
+            disableAnimations: reduce,
+            highContrast: reduce,
+          ),
+          child: Directionality(
+            textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+            child: themes == null
+                ? zoom == null
+                      ? content!
+                      : AppViewport(child: content!)
+                : ValueListenableBuilder(
+                    valueListenable: themes,
+                    child: content,
+                    builder: (context, theme, child) =>
+                        FluentTheme(data: theme, child: child!),
+                  ),
+          ),
+        ),
+        home:
+            child ?? HistoryCosmosPage(library: library, parameter: parameter),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+CosmosSky _sky(WidgetTester tester) =>
+    tester.widget<CosmosSky>(find.byType(CosmosSky));
+
+void main() {
+  setUpAll(() {
+    app_main.cafeMode = false;
+  });
+  setUp(() => $history.reset(historyCosmosRoute));
+  tearDown(() => $history.reset('/library'));
+
+  test('label grid matches exact overlap checks and resets between frames', () {
+    final grid = CosmosLabelBounds();
+    final random = math.Random(254);
+    Rect next() => Rect.fromLTWH(
+      random.nextInt(1300) - 40.0,
+      random.nextInt(900) - 40.0,
+      random.nextDouble() * 52 + 8,
+      random.nextDouble() * 20 + 8,
+    );
+    for (final count in [257, 4, 512]) {
+      grid.clear();
+      final occupied = <Rect>[const Rect.fromLTWH(1080, 0, 460, 800)];
+      grid.add(occupied.first);
+      for (var i = 0; i < count; i++) {
+        final marker = next();
+        occupied.add(marker);
+        grid.add(marker);
+        for (var j = 0; j < 8; j++) {
+          final label = next();
+          expect(grid.overlaps(label), occupied.any(label.overlaps));
+        }
+      }
+    }
+  });
+
+  test(
+    'perspective fit and near-plane clipping match the reference camera',
+    () {
+      final view = CosmosViewport(const Size(1280, 800), shift: 580);
+      final camera = CosmosCamera();
+      const points = <CosmosPosition>[
+        (x: .22, y: .12, z: .3),
+        (x: .88, y: -.4, z: -.5),
+        (x: -.05, y: .6, z: .4),
+        (x: -.9, y: -.54, z: -.47),
+      ];
+      expect(view.centerX, 350);
+      expect(view.centerY, 467);
+      expect(view.safeWidth, 660);
+      expect(view.safeHeight, 550);
+      expect(camera.project(view)((x: 0, y: 0, z: 3.5)), isNull);
+      camera.fit(view, points, route: true);
+      camera.advance(0, immediate: true);
+      expect(camera.distance, closeTo(1.7862084566090246, 1e-9));
+      final project = camera.project(view);
+      const expected = [
+        Offset(633.799976100338, 483.1593730790372),
+        Offset(567.3627665314293, 455.3196890666388),
+        Offset(619.7241299005336, 278.0373129436344),
+        Offset(66.2, 655.9618650752351),
+      ];
+      for (final (i, p) in points.indexed) {
+        expect((project(p)!.point - expected[i]).distance, lessThan(1e-7));
+      }
+    },
+  );
+
+  test('only a new pair turns to reveal its accent line', () {
+    final view = CosmosViewport(const Size(1280, 800), shift: 84);
+    const pair = <CosmosPosition>[
+      (x: 0, y: 0, z: 0),
+      (x: .25, y: .14, z: -.62),
+    ];
+    final camera = CosmosCamera();
+    camera.fit(view, pair, route: true);
+    camera.advance(0, immediate: true);
+    expect(camera.yaw, .48);
+    expect(camera.distance, greaterThanOrEqualTo(.85));
+    camera.fit(view, pair, preserveOffsets: true);
+    camera.advance(0, immediate: true);
+    expect(camera.yaw, .48);
+    camera.fit(view, pair);
+    camera.advance(0, immediate: true);
+    expect(camera.yaw, closeTo(.93, 1e-9));
+    expect(camera.distance, closeTo(.6618925338018998, 1e-9));
+    final first = camera.project(view)(pair.first)!.point;
+    final last = camera.project(view)(pair.last)!.point;
+    expect(first.dx, closeTo(782.8278349531611, 1e-7));
+    expect(first.dy, closeTo(687, 1e-7));
+    expect(last.dx, closeTo(413.17220762138584, 1e-7));
+    expect(last.dy, closeTo(247.00005067635146, 1e-7));
+  });
+
+  test(
+    'perspective fit keeps both beacons inside the narrowest Rune slots',
+    () {
+      final horizontal = (x: math.cos(.48), y: 0.0, z: math.sin(.48));
+      final vertical = (
+        x: -math.sin(.54) * math.sin(.48),
+        y: math.cos(.54),
+        z: math.sin(.54) * math.cos(.48),
+      );
+      for (final (size, axis) in [
+        (const Size(120, 600), horizontal),
+        (const Size(580, 130), vertical),
+      ]) {
+        for (final route in [true, false]) {
+          final camera = CosmosCamera();
+          final view = CosmosViewport(size);
+          final points = [axis, axis * -1];
+          camera.fit(view, points, route: route);
+          camera.advance(0, immediate: true);
+          final visible = (Offset.zero & size).deflate(route ? 19.99 : 25.99);
+          for (final point in points) {
+            expect(
+              visible.contains(camera.project(view)(point)!.point),
+              isTrue,
+            );
+          }
+        }
+      }
+    },
+  );
+
+  test(
+    'camera easing, pan, drag limits and wheel preserve the same physical scale',
+    () {
+      final camera = CosmosCamera();
+      camera.drag(const Offset(80, 70));
+      expect(camera.advance(.016), isTrue);
+      final alpha = 1 - math.exp(-9.5 * .016);
+      expect(camera.yaw, closeTo(.48 + 80 * .007 * alpha, 1e-12));
+      expect(camera.pitch, closeTo(.54 + 70 * .007 * alpha, 1e-12));
+      camera.drag(const Offset(100, 70), pan: true);
+      camera.wheel(-120);
+      final yaw = camera.yaw;
+      camera.advance(0, immediate: true);
+      expect(camera.focus.x, closeTo(-.30 * math.cos(yaw), 1e-12));
+      expect(camera.focus.y, closeTo(.21, 1e-12));
+      expect(camera.focus.z, closeTo(-.30 * math.sin(yaw), 1e-12));
+      expect(camera.distance, closeTo(2.35 * math.exp(-120 * .0014), 1e-12));
+      camera.drag(const Offset(0, 1000));
+      camera.wheel(-10000);
+      camera.advance(0, immediate: true);
+      expect(camera.pitch, 1.22);
+      expect(camera.distance, closeTo(2.35 * .45, 1e-12));
+      camera.drag(const Offset(0, -2000));
+      camera.wheel(10000);
+      camera.advance(0, immediate: true);
+      expect(camera.pitch, -1.22);
+      expect(camera.distance, 4.8);
+      const p = (x: -.32, y: .22, z: .78);
+      final view = CosmosViewport(const Size(720, 400));
+      camera.fit(view, [p]);
+      for (var i = 0; i < 240; i++) {
+        camera.advance(1 / 120);
+      }
+      expect(camera.advance(1 / 120), isFalse);
+      expect((camera.focus - p).length, lessThan(1e-12));
+      expect(camera.distance, .3);
+      camera.zoom(2);
+      camera.fit(view, [p], preserveOffsets: true);
+      camera.advance(0, immediate: true);
+      expect(camera.distance, .3);
+      camera.fit(view, [p], resetOrientation: true);
+      camera.advance(0, immediate: true);
+      expect(camera.yaw, .42);
+      expect(camera.pitch, .54);
+      expect(camera.distance, .3);
+    },
+  );
+
+  test(
+    'natural route spline and amplified monthly centroids retain their stops',
+    () {
+      const stops = <CosmosPosition>[
+        (x: -.05, y: 0, z: 0),
+        (x: 0, y: 0, z: 0),
+        (x: 0, y: 0, z: 0),
+        (x: .05, y: 0, z: 0),
+      ];
+      final route = CosmosRoute(0, stops);
+      expect(route.samples, hasLength(97));
+      for (final (i, p) in stops.indexed) {
+        expect(route.samples[i * 32], p);
+      }
+      expect(route.samples.every((p) => p.length.isFinite), isTrue);
+      expect(CosmosRoute.monthly(stops).first.x, closeTo(-.26, 1e-12));
+      final large = CosmosRoute.monthly([
+        (x: 1, y: 1, z: 0),
+        (x: 1, y: -1, z: 0),
+      ]);
+      expect(large.first.x, 1);
+      expect(large.first.y, .96);
+      expect(large.last.y, -.96);
+    },
+  );
+
+  testWidgets('each click picks a star in the current projection', (
+    tester,
+  ) async {
+    final library = _Library(count: 2, analyzed: false);
+    await _page(tester, library: library, reduce: true);
+    final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+    final bounds = tester.getRect(find.byType(CosmosSky));
+    final at = bounds.topLeft + state.debugPose.project(1)!.point;
+    await tester.tapAt(at);
+    await tester.pumpAndSettle();
+    expect(_sky(tester).selected, 1);
+    final other = bounds.topLeft + state.debugPose.project(0)!.point;
+    await tester.tapAt(other);
+    await tester.pump();
+    expect(_sky(tester).selected, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'a secondary click picks under five pixels of travel and otherwise pans',
+    (tester) async {
+      await _page(
+        tester,
+        library: _Library(count: 2, analyzed: false),
+        reduce: true,
+      );
+      final sky = find.byType(CosmosSky);
+      final state = tester.state<CosmosSkyState>(sky);
+      final at = tester.getTopLeft(sky) + state.debugPose.project(1)!.point;
+      final right = await tester.createGesture(
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      // Travel is cumulative. A drag returning to its start still pans.
+      await right.down(at);
+      await right.moveBy(const Offset(2.5, 0));
+      await right.moveBy(const Offset(-2.5, 0));
+      await right.up();
+      await tester.pump();
+      expect(_sky(tester).selected, 0);
+      await right.down(at);
+      await right.moveBy(const Offset(2, 0));
+      await right.moveBy(const Offset(-2, 0));
+      await right.up();
+      await tester.pump();
+      expect(_sky(tester).selected, 1);
+      final picked = state.debugPose;
+      await right.down(at);
+      await right.up();
+      await tester.pump();
+      expect(state.debugPose.focus, picked.focus);
+      expect(state.debugPose.distance, picked.distance);
+      expect($history.isCurrentContextMenu, isFalse);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'high refresh input samples the first frame and trackpad scroll matches wheel direction',
+    (tester) async {
+      tester.view.display.refreshRate = 120;
+      addTearDown(tester.view.display.resetRefreshRate);
+      await _page(tester, library: _Library());
+      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final at = tester.getCenter(find.byType(CosmosSky));
+      final initialYaw = state.debugPose.yaw;
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.down(at);
+      await mouse.moveBy(const Offset(80, 0));
+      await mouse.up();
+      await tester.pump(const Duration(microseconds: 8333));
+      expect(
+        state.debugPose.yaw,
+        closeTo(initialYaw + 80 * .007 * (1 - math.exp(-9.5 * .008333)), 1e-9),
+      );
+      await tester.pumpAndSettle();
+      final initial = state.debugPose;
+      final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+      await pad.panZoomStart(at);
+      await pad.panZoomUpdate(at, pan: const Offset(0, -80));
+      await pad.panZoomEnd();
+      await tester.pumpAndSettle();
+      expect(
+        state.debugPose.distance,
+        closeTo(initial.distance * math.exp(.0014 * 80), 1e-9),
+      );
+      expect(state.debugPose.focus, initial.focus);
+      final magnified = state.debugPose.distance;
+      await pad.panZoomStart(at);
+      await pad.panZoomUpdate(at, scale: 1.15);
+      await pad.panZoomUpdate(at, scale: 1.25);
+      await pad.panZoomEnd();
+      await tester.pumpAndSettle();
+      expect(
+        state.debugPose.distance,
+        closeTo((magnified / 1.25).clamp(.3, 4.8), 1e-9),
+      );
+      await tester.sendEventToBinding(
+        PointerScaleEvent(position: at, scale: .8),
+      );
+      await tester.pumpAndSettle();
+      expect(state.debugPose.distance, closeTo(magnified, 1e-9));
+    },
+  );
+
+  testWidgets('a delayed ranking never frames the new star on its own', (
+    tester,
+  ) async {
+    final library = _Library();
+    await _page(tester, library: library);
+    final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+    final before = state.debugPose;
+    final ranking = library.pendingNeighbors[73] = Completer();
+    _sky(tester).onSelect(72);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(_sky(tester).selected, 72);
+    expect(_sky(tester).nearby, isEmpty);
+    expect(state.debugPose.distance, before.distance);
+    expect(state.debugPose.focus, before.focus);
+    ranking.complete([2, 3, 4]);
+    await tester.pumpAndSettle();
+    expect(_sky(tester).nearby, [1, 2, 3]);
+    expect(state.debugPose.focus, isNot(before.focus));
+  });
+
+  testWidgets(
+    'a ranking received while the phone drawer folds clears the final rail',
+    (tester) async {
+      final focus = FocusNode();
+      addTearDown(focus.dispose);
+      final map = _acrossMap();
+      late StateSetter update;
+      var open = true, pending = false;
+      await _page(
+        tester,
+        library: _Library(),
+        size: const Size(390, 760),
+        child: StatefulBuilder(
+          builder: (context, set) {
+            update = set;
+            return CosmosSky(
+              map: map,
+              lens: CosmosLens.semantic,
+              selected: open ? 0 : 1,
+              nearby: open || pending ? const [] : const [0],
+              awaitingNeighbors: pending,
+              stops: const [],
+              stop: 0,
+              drawerOpen: open,
+              hudInset: open ? 0 : 80,
+              railWidth: open ? 0 : 80,
+              label: 'Map',
+              title: 'Track',
+              hoverTitle: (_) async => null,
+              onSelect: (_) {},
+              onSelectStop: (_) {},
+              onMove: (_) {},
+              onActivate: null,
+              focusNode: focus,
+            );
+          },
+        ),
+      );
+      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final before = state.debugPose;
+      update(() {
+        open = false;
+        pending = true;
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(state.debugPose.focus, before.focus);
+      expect(state.debugPose.distance, before.distance);
+      update(() => pending = false);
+      await tester.pumpAndSettle();
+      final pose = state.debugPose;
+      expect(pose.shift, 80);
+      for (final id in [0, 1]) {
+        expect(pose.project(id)!.point.dx, inInclusiveRange(26, 390 - 80 - 26));
+      }
+    },
+  );
+
+  testWidgets(
+    'a new selection moves the camera in the same frame as the highlight',
+    (tester) async {
+      tester.view.display.refreshRate = 60;
+      addTearDown(tester.view.display.resetRefreshRate);
+      await _page(tester, library: _Library());
+      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final before = state.debugPose;
+      _sky(tester).onSelect(72);
+      await tester.pump(const Duration(microseconds: 16667));
+      expect(_sky(tester).selected, 72);
+      final first = state.debugPose;
+      await tester.pumpAndSettle();
+      final end = state.debugPose;
+      expect((end.focus - before.focus).length, greaterThan(.01));
+      final alpha = 1 - math.exp(-9.5 * .016667);
+      final expected = before.focus.toward(end.focus, alpha);
+      expect((first.focus - expected).length, lessThan(1e-9));
+      expect(
+        first.distance,
+        closeTo(
+          before.distance + (end.distance - before.distance) * alpha,
+          1e-9,
+        ),
+      );
+    },
+  );
+
+  testWidgets(
+    'mobile and desktop reserve the physical right side even in RTL',
+    (tester) async {
+      final focus = FocusNode();
+      addTearDown(focus.dispose);
+      final map = CosmosMap.decode(_signal(count: 1));
+      var inset = 84.0;
+      late StateSetter update;
+      await _page(
+        tester,
+        library: _Library(),
+        rtl: true,
+        child: StatefulBuilder(
+          builder: (context, set) {
+            update = set;
+            return CosmosSky(
+              map: map,
+              lens: CosmosLens.semantic,
+              selected: 0,
+              nearby: const [],
+              stops: const [],
+              stop: 0,
+              hudInset: inset,
+              railWidth: inset < 100 ? inset : 0,
+              label: 'Map',
+              title: 'Track',
+              hoverTitle: (_) async => null,
+              onSelect: (_) {},
+              onSelectStop: (_) {},
+              onMove: (_) {},
+              onActivate: null,
+              focusNode: focus,
+            );
+          },
+        ),
+      );
+      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      double x() => state.debugPose.project(0)!.point.dx;
+      expect(x(), closeTo(598, 1e-7));
+      expect(state.debugPose.distance, .3);
+      update(() => inset = 580);
+      await tester.pumpAndSettle();
+      expect(x(), closeTo(350, 1e-7));
+      tester.view.physicalSize = const Size(390, 760);
+      update(() => inset = 80);
+      await tester.pumpAndSettle();
+      expect(x(), closeTo(155, 1e-7));
+      update(() => inset = 0);
+      await tester.pumpAndSettle();
+      expect(x(), closeTo(195, 1e-7));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final reduced in [false, true]) {
+    testWidgets(
+      'a stop picked in the phone overlay clears both edges, reduced motion $reduced',
+      (tester) async {
+        final focus = FocusNode();
+        addTearDown(focus.dispose);
+        final map = _acrossMap();
+        late StateSetter update;
+        var open = true;
+        await _page(
+          tester,
+          library: _Library(),
+          reduce: reduced,
+          size: const Size(390, 760),
+          child: StatefulBuilder(
+            builder: (context, set) {
+              update = set;
+              return CosmosSky(
+                map: map,
+                lens: CosmosLens.semantic,
+                selected: open ? 0 : 1,
+                nearby: const [],
+                stops: const [CosmosStop(1), CosmosStop(2)],
+                stop: open ? 0 : 1,
+                pathId: 'across',
+                drawerOpen: open,
+                hudInset: open ? 0 : 80,
+                railWidth: open ? 0 : 80,
+                label: 'Route',
+                title: 'Across',
+                hoverTitle: (_) async => null,
+                onSelect: (_) {},
+                onSelectStop: (_) {},
+                onMove: (_) {},
+                onActivate: null,
+                focusNode: focus,
+              );
+            },
+          ),
+        );
+        final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+        for (final width in [390.0, 320.0, 272.0]) {
+          tester.view.physicalSize = Size(width, 760);
+          update(() => open = true);
+          await tester.pumpAndSettle();
+          update(() => open = false);
+          await tester.pumpAndSettle();
+          final pose = state.debugPose;
+          expect(pose.shift, 80);
+          for (final id in [0, 1]) {
+            expect(
+              pose.project(id)!.point.dx,
+              inInclusiveRange(19.99, width - 99.99),
+              reason: 'width $width',
+            );
+          }
+          expect(pose.beacon!.point, pose.project(1)!.point);
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'long route cursor and interrupted 520ms highlight, reduced motion $reduced',
+      (tester) async {
+        final focus = FocusNode();
+        addTearDown(focus.dispose);
+        final map = CosmosMap.decode(_signal(count: 512));
+        final stops = List.generate(512, (i) => CosmosStop(i + 1));
+        var stop = 0;
+        var pathId = 'outbound';
+        late StateSetter update;
+        await _page(
+          tester,
+          library: _Library(),
+          reduce: reduced,
+          child: StatefulBuilder(
+            builder: (context, set) {
+              update = set;
+              return CosmosSky(
+                map: map,
+                lens: CosmosLens.semantic,
+                selected: stop,
+                nearby: const [],
+                stops: stops,
+                stop: stop,
+                pathId: pathId,
+                label: 'Route',
+                title: 'Track ${stop + 1}',
+                hoverTitle: (_) async => null,
+                onSelect: (_) {},
+                onSelectStop: (i) => set(() => stop = i),
+                onMove: (delta) => set(() => stop += delta),
+                onActivate: null,
+                focusNode: focus,
+              );
+            },
+          ),
+        );
+        final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+        expect(state.debugPose.highlight, hasLength(49));
+        update(() => stop = 511);
+        await tester.pump();
+        expect(state.debugPose.cursor, reduced ? 511 : 0);
+        expect(state.debugPose.moving, !reduced);
+        if (!reduced) {
+          await tester.pump(const Duration(milliseconds: 260));
+          final half = state.debugPose;
+          expect(half.cursor, 255.5);
+          expect(half.highlight!.first, half.beacon!.point);
+          // Reverse while moving. The new trajectory departs from the point
+          // the previous one reaches on this frame, including elapsed time.
+          update(() => stop = 12);
+          await tester.pump(const Duration(milliseconds: 130));
+          expect(state.debugPose.cursor, closeTo(511 * .9375, 1e-8));
+          await tester.pump(const Duration(milliseconds: 260));
+          expect(state.debugPose.cursor, closeTo((511 * .9375 + 12) / 2, 1e-8));
+          await tester.pump(const Duration(milliseconds: 260));
+          expect(state.debugPose.cursor, 12);
+          expect(state.debugPose.moving, isFalse);
+          expect(state.debugPose.beacon, state.debugPose.project(12));
+          update(() => stop = 321);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 180));
+          expect(state.debugPose.moving, isTrue);
+        }
+        update(() {
+          pathId = 'return';
+          stop = 511;
+        });
+        await tester.pump();
+        expect(state.debugPose.cursor, 511);
+        expect(state.debugPose.moving, isFalse);
+        expect(state.debugPose.highlight, isNull);
+        await tester.pumpAndSettle();
+        expect(state.debugPose.beacon, state.debugPose.project(511));
+        expect(tester.binding.hasScheduledFrame, isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets('double-clicking the same star does not zoom', (tester) async {
+    final picks = <int>[];
+    final focus = FocusNode();
+    addTearDown(focus.dispose);
+    await _page(
+      tester,
+      library: _Library(),
+      child: CosmosSky(
+        map: CosmosMap.decode(_signal(count: 1)),
+        lens: CosmosLens.semantic,
+        selected: 0,
+        nearby: const [],
+        stops: const [],
+        stop: 0,
+        drawerOpen: false,
+        hudInset: 0,
+        railWidth: 0,
+        label: 'Map',
+        title: 'Track',
+        hoverTitle: (_) async => null,
+        onSelect: picks.add,
+        onSelectStop: (_) {},
+        onMove: (_) {},
+        onActivate: null,
+        focusNode: focus,
+      ),
+    );
+    final sky = find.byType(CosmosSky);
+    final state = tester.state<CosmosSkyState>(sky);
+    final before = state.debugPose;
+    final index = _sky(tester).selected;
+    Offset position() =>
+        tester.getTopLeft(sky) + state.debugPose.project(index)!.point;
+    final at = position();
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.down(at);
+    await mouse.up();
+    await tester.pump(kDoubleTapTimeout ~/ 2);
+    expect(picks, [index]);
+    await mouse.down(at);
+    await mouse.up();
+    await tester.pumpAndSettle();
+    expect(picks, [index, index]);
+    expect(state.debugPose.distance, closeTo(before.distance, 1e-9));
+    expect(state.debugPose.focus, before.focus);
+  });
+
+  testWidgets(
+    'pointer orbit, two-finger pan, wheel and reset settle without a library query',
+    (tester) async {
+      // Exercise a full draw batch in the widget test's virtual clock.
+      // The real isolate handoff above 8192 is covered by the map tests.
+      final library = _Library(count: 8192);
+      await _page(tester, library: library);
+      final rect = tester.getRect(find.byType(CosmosSky));
+      final yaw = _sky(tester).yaw!;
+      final startYaw = yaw.value;
+      final draggedYaw = startYaw + 80 * .007;
+      final calls = library.metadata.length;
+      final mapRequests = library.calls.length;
+      final rankings = library.seeds.length;
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.down(rect.center);
+      await mouse.moveBy(const Offset(80, 10));
+      await mouse.up();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(yaw.value, greaterThan(startYaw));
+      expect(yaw.value, lessThan(draggedYaw));
+      await tester.pumpAndSettle();
+      expect(yaw.value, closeTo(draggedYaw, 1e-9));
+      final right = await tester.createGesture(
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await right.down(rect.center);
+      await right.moveBy(const Offset(30, 10));
+      await right.up();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await mouse.down(rect.center);
+      await mouse.moveBy(const Offset(-30, -10));
+      await mouse.up();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(yaw.value, closeTo(draggedYaw, 1e-9));
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: rect.center,
+          scrollDelta: const Offset(0, -80),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final beforePinch = state.debugPose;
+      final a = await tester.startGesture(rect.center - const Offset(40, 0));
+      final b = await tester.startGesture(rect.center + const Offset(40, 0));
+      await a.moveBy(const Offset(-20, 15));
+      await b.moveBy(const Offset(20, 15));
+      await a.up();
+      await b.up();
+      await tester.pumpAndSettle();
+      expect(yaw.value, closeTo(draggedYaw, 1e-9));
+      final afterPinch = state.debugPose;
+      expect(
+        afterPinch.distance,
+        closeTo((beforePinch.distance / 1.5).clamp(.3, 4.8), 1e-9),
+      );
+      expect(afterPinch.focus.x, closeTo(beforePinch.focus.x, 1e-9));
+      expect(
+        afterPinch.focus.y,
+        closeTo(beforePinch.focus.y + 15 * .003, 1e-9),
+      );
+      expect(afterPinch.focus.z, closeTo(beforePinch.focus.z, 1e-9));
+      await tester.tap(_button('Center on selected track'));
+      await tester.pumpAndSettle();
+      final sky = _sky(tester);
+      final reference = CosmosCamera();
+      reference.fit(CosmosViewport(rect.size, shift: sky.hudInset), [
+        sky.map.position(sky.selected),
+        sky.map.position(sky.nearby.first),
+      ], resetOrientation: true);
+      reference.advance(0, immediate: true);
+      expect(yaw.value, reference.yaw);
+      expect(library.metadata, hasLength(calls));
+      expect(library.calls, hasLength(mapRequests));
+      expect(library.seeds, hasLength(rankings));
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'the open drawer shifts the optical center without resizing the canvas',
+    (tester) async {
+      tester.view.display.refreshRate = 60;
+      addTearDown(tester.view.display.resetRefreshRate);
+      await _page(tester, library: _Library());
+      final rect = tester.getRect(find.byType(CosmosSky));
+      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final before = state.debugPose;
+      expect(before.shift, 84);
+      expect(tester.getCenter(_button('Nearby')).dx, 1280 - 32);
+      expect(tester.getCenter(_button('Map lens')).dx, lessThan(190));
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
+      await tester.pump(const Duration(microseconds: 16667));
+      expect(
+        state.debugPose.shift,
+        closeTo(84 + (400 - 84) * (1 - math.pow(1 - .016667 / .42, 3)), 1e-9),
+      );
+      await tester.pumpAndSettle();
+      expect(state.debugPose.shift, 400);
+      expect(find.text('explore'), findsOneWidget);
+      expect(state.debugPose.focus, before.focus);
+      expect(state.debugPose.distance, before.distance);
+      expect(tester.getRect(find.byType(CosmosSky)), rect);
+      expect(_sky(tester).hudInset, 400);
+      expect(_sky(tester).drawerOpen, isTrue);
+      expect(_sky(tester).drill, isFalse);
+      await tester.tap(_button('Routes'));
+      await tester.pumpAndSettle();
+      expect(tester.getRect(find.byType(CosmosSky)), rect);
+      expect(_sky(tester).hudInset, 580);
+      expect(_sky(tester).drill, isTrue);
+      expect(find.byType(TextBox), findsNothing);
+      expect(find.text('night drive'), findsOneWidget);
+      expect(_sky(tester).stops, hasLength(3));
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  test(
+    'packed map validates records, caps the draw batch and retains all IDs',
+    () {
+      final map = CosmosMap.decode(_signal(count: 20000));
+      expect(map.length, 20000);
+      expect(map.sample, hasLength(8192));
+      expect(map.sample.toSet(), hasLength(map.sample.length));
+      expect(map.indexOf(20000), 19999);
+      expect(map.indexOf(20001), isNull);
+      expect(map.nearby(19999), hasLength(7));
+      expect(map.nearby(19999), isNot(contains(19999)));
+      expect(map.worlds, hasLength(6));
+      final listening = CosmosMap.decode(_signal(analyzed: false));
+      expect(listening.analyzed, 0);
+      expect(listening.world(0), isNull);
+      expect(listening.nearby(0), isNotEmpty);
+      final invalid = _signal(count: 3);
+      invalid.packedSoa20b[20] = 1;
+      expect(() => CosmosMap.decode(invalid), throwsFormatException);
+      final badPoint = _signal(count: 1);
+      ByteData.sublistView(
+        badPoint.packedSoa20b as Uint8List,
+      ).setFloat32(4, double.nan, Endian.little);
+      expect(() => CosmosMap.decode(badPoint), throwsFormatException);
+    },
+  );
+
+  test(
+    'large map spatial index agrees with exact nearest-neighbor search',
+    () async {
+      for (final analyzed in [true, false]) {
+        final response = _signal(count: 13100, analyzed: analyzed);
+        final map = await CosmosMap.fromSignal(response);
+        final reference = CosmosMap.decode(response, interactive: false);
+        for (final index in [0, 30, 1452, 7000, 10345, 11778, 13099]) {
+          expect(map.nearby(index), reference.nearby(index));
+        }
+      }
+    },
+  );
+
+  test('late neighbors cannot re-rank a different selection', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start();
+    library.pendingNeighbors[2] = Completer();
+    c.select(1);
+    c.select(15);
+    await Future<void>.delayed(Duration.zero);
+    final result = c.nearby;
+    expect(result, hasLength(7));
+    library.pendingNeighbors[2]!.complete(const [9]);
+    await Future<void>.delayed(Duration.zero);
+    expect(c.nearby, same(result));
+    expect(c.track?.id, 16);
+    c.select(0);
+    expect(library.seeds, [1, 2, 16]);
+  });
+
+  test(
+    'tuning replaces the camera pair only when the ranking arrives',
+    () async {
+      final library = _Library();
+      final c = _controller(library);
+      await c.start();
+      final previous = c.nearby;
+      final pending = library.pendingNeighbors[1] = Completer<List<int>>();
+      c.tune(CosmosTrait.piano);
+      expect(c.nearby, same(previous));
+      expect(c.loadingTracks, isTrue);
+      pending.complete([7, 12]);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.nearby.map(c.map.id), [7, 12]);
+      expect(c.loadingTracks, isFalse);
+      library.pendingNeighbors[2] = Completer();
+      c.select(1);
+      expect(c.nearby, isEmpty);
+      library.pendingNeighbors[2]!.complete([5]);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.nearby.map(c.map.id), [5]);
+    },
+  );
+
+  test('leaving a pending playlist cannot replace a later selection', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start();
+    c.sidebar.openPanel(CosmosSidebarMode.routes);
+    library.pendingRoute = Completer();
+    final load = c.openPath('25');
+    c.sidebar.collapseAll();
+    c.select(20);
+    library.pendingRoute!.complete(PlaylistOccurrencePage([_track(4)], null));
+    await load;
+    expect(c.stops, isEmpty);
+    expect(c.selected, 20);
+    expect(c.loadingPanel, isFalse);
+    expect(c.pathId, isNull);
+  });
+
+  test(
+    'hover metadata does not evict the selection or re-run steering',
+    () async {
+      final library = _Library();
+      final c = _controller(library);
+      await c.start();
+      c.tune(CosmosTrait.piano);
+      await Future<void>.delayed(Duration.zero);
+      c.select(8);
+      await Future<void>.delayed(Duration.zero);
+      for (var id = 20; id <= 165; id++) {
+        expect(await c.hoverTitle(id), 'Track $id');
+      }
+      expect(c.track?.id, 9);
+      expect(library.steering, hasLength(2));
+      expect(library.seeds, [1, 1, 9]);
+      expect(c.nearby.map(c.map.id), [11, 12, 13, 14, 15]);
+    },
+  );
+
+  test(
+    'a lens change retains seven neighbors even when row indices shift',
+    () async {
+      final library = _Library();
+      final c = _controller(library);
+      await c.start();
+      library.pending[1] = Completer();
+      final change = c.changeLens(CosmosLens.instruments);
+      c.select(20);
+      await Future<void>.delayed(Duration.zero);
+      final current = c.nearby.map(c.map.id).toList();
+      final requests = library.metadata.length;
+      expect(current, hasLength(7));
+      final signal = _signal(lens: 1);
+      final removed = List.generate(
+        20,
+        (i) => i,
+      ).firstWhere((i) => !current.contains(i + 1));
+      library.pending[1]!.complete(
+        signal.copyWith(
+          packedSoa20b: signal.packedSoa20b.toList()
+            ..removeRange(removed * 20, (removed + 1) * 20),
+          totalTracks: 219,
+        ),
+      );
+      await change;
+      expect(c.selected, 19);
+      expect(c.track?.id, 21);
+      expect(c.nearby.map(c.map.id), current);
+      expect(library.metadata, hasLength(requests));
+      c.select(12);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.nearby, c.map.nearby(12));
+    },
+  );
+
+  test(
+    'late lens responses cannot overwrite a subsequent lens or selection',
+    () async {
+      final library = _Library();
+      final c = _controller(library);
+      await c.start(key: 'uuid-12', explicit: true);
+      expect(c.track?.id, 12);
+      library.pending[1] = Completer();
+      final stale = c.changeLens(CosmosLens.instruments);
+      await c.changeLens(CosmosLens.mood);
+      c.select(20);
+      library.pending[1]!.complete(_signal(lens: 1));
+      await stale;
+      // Labels now arrive after the asynchronous seed ranking.
+      await Future<void>.delayed(Duration.zero);
+      expect(c.lens, CosmosLens.mood);
+      expect(c.selected, 20);
+      expect(c.track?.id, 21);
+      expect(library.metadata.every((ids) => ids.length <= 9), isTrue);
+    },
+  );
+
+  testWidgets('a midweek resume refreshes the visible sky in place', (
+    tester,
+  ) async {
+    var now = DateTime(2026, 12, 15, 21);
+    final changes = StreamController<String>.broadcast(sync: true);
+    addTearDown(changes.close);
+    final history = withClock(
+      Clock(() => now),
+      () => HistoryScopeProvider(
+        initialScope: const HistoryPeriodScopeWeek(isoWeekStart: '2026-12-14'),
+        initialLibraryRecordId: 'library',
+        historyChanges: changes.stream,
+      ),
+    );
+    final library = _Library();
+    await _page(tester, library: library, history: history, reduce: true);
+    _sky(tester).onSelect(72);
+    await tester.pumpAndSettle();
+    final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+    final original = _sky(tester).map;
+    final yaw = state.debugPose.yaw;
+    changes.add('library');
+    await tester.pumpAndSettle();
+    expect(library.mapDates, ['2026-12-15']);
+    final pending = library.pending[0] = Completer();
+    now = DateTime(2026, 12, 16, 7);
+    history.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(library.mapDates, ['2026-12-15', '2026-12-16']);
+    expect(_sky(tester).map, same(original));
+    pending.complete(_signal(count: 224));
+    await tester.pumpAndSettle();
+    expect(tester.state<CosmosSkyState>(find.byType(CosmosSky)), same(state));
+    expect(_sky(tester).map.length, 224);
+    expect(_sky(tester).selected, 72);
+    expect(state.debugPose.yaw, closeTo(yaw, .000001));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an empty sky can recover across two midnights during a load', (
+    tester,
+  ) async {
+    var now = DateTime(2026, 12, 15);
+    final history = withClock(
+      Clock(() => now),
+      () => HistoryScopeProvider(
+        initialScope: const HistoryPeriodScopeWeek(isoWeekStart: '2026-12-14'),
+      ),
+    );
+    final library = _Library(count: 0);
+    await _page(tester, library: library, history: history, reduce: true);
+    expect(find.byType(CosmosSky), findsNothing);
+    final previous = library.pending[0] = Completer();
+    now = DateTime(2026, 12, 16);
+    history.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    final latest = library.pending[0] = Completer();
+    now = DateTime(2026, 12, 17);
+    history.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(library.mapDates, ['2026-12-15', '2026-12-16', '2026-12-17']);
+    latest.complete(_signal(count: 3));
+    await tester.pumpAndSettle();
+    expect(_sky(tester).map.length, 3);
+    previous.complete(_signal(count: 0));
+    await tester.pumpAndSettle();
+    expect(_sky(tester).map.length, 3);
+  });
+
+  test('a late map cannot replace a newer calendar day', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start();
+    final first = library.pending[0] = Completer();
+    c.updateToday('2026-12-16');
+    library.pending.clear();
+    c.updateToday('2026-12-17');
+    await Future<void>.delayed(Duration.zero);
+    final latest = c.map;
+    first.complete(_signal(count: 1));
+    await Future<void>.delayed(Duration.zero);
+    expect(c.map, same(latest));
+    expect(c.today, '2026-12-17');
+    expect(library.mapDates, ['2026-12-16', '2026-12-17']);
+  });
+
+  test('midnight keeps the old date until the new map is ready', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start(fileId: 12);
+    await c.changeLens(CosmosLens.mood);
+    final pending = library.pending[2] = Completer();
+    c.updateToday('2026-12-16');
+    expect(library.mapDates, ['2026-12-15', '2026-12-16']);
+    expect(c.today, '2026-12-15');
+    expect(c.track?.id, 12);
+    c.sidebar.openPanel(CosmosSidebarMode.journeys);
+    await Future<void>.delayed(Duration.zero);
+    expect(library.monthDates, isNot(contains('2026-12-16')));
+    pending.complete(_signal(lens: 2));
+    await Future<void>.delayed(Duration.zero);
+    expect(c.today, '2026-12-16');
+    expect(c.lens, CosmosLens.mood);
+    expect(c.sidebar.isPanelOpen, isTrue);
+    expect(library.monthDates.last, '2026-12-16');
+    expect(c.stops, hasLength(3));
+  });
+
+  test(
+    'a failed midnight map reload is retryable in listening-only mode',
+    () async {
+      final library = _Library(analyzed: false)..fail = true;
+      final c = _controller(
+        library,
+        map: CosmosMap.decode(_signal(analyzed: false)),
+      );
+      await c.start(fileId: 12);
+      final original = c.map;
+      c.updateToday('2026-12-16');
+      await Future<void>.delayed(Duration.zero);
+      expect(c.canRetryMap, isTrue);
+      expect(c.today, '2026-12-15');
+      expect(c.map, same(original));
+      library.fail = false;
+      await c.retryMap();
+      expect(c.today, '2026-12-16');
+      expect(c.track?.id, 12);
+      expect(c.canRetryMap, isFalse);
+    },
+  );
+
+  test('a new monthly representative refreshes a stale map once', () async {
+    final library = _Library();
+    final c = _controller(library, map: CosmosMap.decode(_signal(count: 1)));
+    await c.start();
+    c.sidebar.openPanel(CosmosSidebarMode.journeys);
+    await Future<void>.delayed(Duration.zero);
+    expect(c.stops.map((stop) => stop.fileId), [2, 3, 4]);
+    expect(library.calls, [0]);
+    expect(library.monthDates, ['2026-12-15']);
+  });
+
+  test('midnight reloads sessions and clears a vanished journey', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start();
+    c.sidebar.openPanel(CosmosSidebarMode.journeys);
+    c.showJourneys(sessions: true);
+    await Future<void>.delayed(Duration.zero);
+    expect(c.pathId, 'late');
+    c.selectStop(1);
+    c.updateToday('2026-12-16');
+    await Future<void>.delayed(Duration.zero);
+    expect(c.pathId, 'late');
+    expect(c.stop, 1);
+    library.failSessions = true;
+    c.updateToday('2026-12-17');
+    await Future<void>.delayed(Duration.zero);
+    expect(c.sessions, isNull);
+    expect(c.panelError, isNotNull);
+    library.failSessions = false;
+    library.emptySessions = true;
+    await c.loadPanel();
+    expect(c.stops, isEmpty);
+    expect(c.pathId, isNull);
+    expect(c.sessions, isEmpty);
+    expect(c.panelError, isNull);
+    expect(library.sessionCalls, 4);
+  });
+
+  test('the last user-selected month wins during a lens reload', () async {
+    final library = _Library();
+    final c = _controller(library);
+    await c.start();
+    c.sidebar.openPanel(CosmosSidebarMode.journeys);
+    await Future<void>.delayed(Duration.zero);
+    final reordered = [c.stops[1].month!, c.stops[0].month!, c.stops[2].month!];
+    final pending = library.pendingMonths = Completer();
+    final reload = c.changeLens(CosmosLens.instruments);
+    await Future<void>.delayed(Duration.zero);
+    expect(c.loadingPanel, isTrue);
+    c.selectStop(1);
+    pending.complete(reordered);
+    await reload;
+    expect(c.stops[c.stop].month!.yearMonth, '2026-02');
+    expect(c.track?.id, 3);
+  });
+
+  test(
+    'route steps retain duplicate tracks, skip unavailable IDs, and append in order',
+    () async {
+      final c = _controller(_Library());
+      await c.start();
+      c.sidebar.openPanel(CosmosSidebarMode.routes);
+      await c.openPath('25');
+      expect(c.stops.map((s) => s.fileId), [4, 3, 4]);
+      c.select(20);
+      expect(c.selected, 20);
+      expect(c.pathId, '25');
+      expect(c.stops.map((s) => s.fileId), [4, 3, 4]);
+      c.move(1);
+      c.move(1);
+      expect(c.stop, 2);
+      expect(c.selected, 3);
+      expect(c.hasMore, isTrue);
+      await c.openPath('25', append: true);
+      expect(c.stops.map((s) => s.fileId), [4, 3, 4, 12]);
+      expect(c.hasMore, isFalse);
+      c.sidebar.collapseAll();
+      expect(c.stops, hasLength(4));
+      c.sidebar.openPanel(CosmosSidebarMode.journeys);
+      await c.openPath('months');
+      c.selectStop(2);
+      await c.changeLens(CosmosLens.time);
+      expect(c.stop, 2);
+      expect(c.stops[2].month?.y, closeTo(.3, .0001));
+    },
+  );
+
+  testWidgets('an empty local library displays the analysis hint', (
+    tester,
+  ) async {
+    await _page(tester, library: _Library(count: 0));
+    expect(find.byType(CosmosSky), findsNothing);
+    expect(
+      find.text('Play or analyze tracks to see them here.'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'track map supports arrows, screen-reader adjustment, focus and lens keys',
+    (tester) async {
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        parameter: const HistoryCosmosParameter(focusTrackKey: 'uuid-5'),
+      );
+      expect(_sky(tester).selected, 4);
+      final node = tester.getSemantics(find.bySemanticsLabel('Track map'));
+      expect(
+        node.getSemanticsData().hasAction(SemanticsAction.increase),
+        isTrue,
+      );
+      expect(
+        node.getSemanticsData().hasAction(SemanticsAction.decrease),
+        isTrue,
+      );
+      node.owner!.performAction(node.id, SemanticsAction.increase);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).selected, 5);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).selected, 6);
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit3);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).lens, CosmosLens.mood);
+      expect(_sky(tester).selected, 6);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
+      await tester.pumpAndSettle();
+      expect(find.text('explore'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(_button('Tune nearby tracks'), findsOneWidget);
+      expect(find.text('all traits'), findsOneWidget);
+      expect(find.text('change'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
+      await tester.pumpAndSettle();
+      expect(_button('Tune nearby tracks'), findsNothing);
+      expect(_sky(tester).focusNode.hasPrimaryFocus, isTrue);
+      final calls = library.metadata.length;
+      await tester.drag(find.byType(CosmosSky), const Offset(75, -20));
+      await tester.pumpAndSettle();
+      expect(library.metadata, hasLength(calls));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'the sky is transparent and open Fluent surfaces follow theme changes',
+    (tester) async {
+      final library = _Library();
+      final key = GlobalKey();
+      final themes = ValueNotifier(
+        FluentThemeData(brightness: Brightness.dark),
+      );
+      addTearDown(themes.dispose);
+      await _page(
+        tester,
+        library: library,
+        themes: themes,
+        child: RepaintBoundary(
+          key: key,
+          child: HistoryCosmosPage(library: library),
+        ),
+      );
+      final sky = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).focusNode.hasPrimaryFocus, isTrue);
+      Future<void> checkAlpha() async {
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(key),
+        );
+        final transparent = await tester.runAsync(() async {
+          final image = await boundary.toImage(pixelRatio: .5);
+          final bytes = (await image.toByteData())!;
+          final stride = image.width * 4;
+          image.dispose();
+          // A focused map must not paint a frame over the native material.
+          // Some orbit lines and stars can still touch the edge.
+          var clearEdge = 0;
+          for (int i = 3; i < bytes.lengthInBytes; i += stride) {
+            if (bytes.getUint8(i) == 0) clearEdge++;
+          }
+          var clear = 0;
+          for (int i = 3; i < bytes.lengthInBytes; i += 4) {
+            if (bytes.getUint8(i) == 0) clear++;
+          }
+          return (
+            surface: clear * 4 / bytes.lengthInBytes,
+            edge: clearEdge * stride / bytes.lengthInBytes,
+          );
+        });
+        // The shell's native Mica, acrylic or solid brush must show through.
+        // Also catch accidental loss of the stars, controls and strip.
+        expect(transparent!.edge, greaterThan(.8));
+        expect(transparent.surface, inInclusiveRange(.60, .98));
+      }
+
+      await checkAlpha();
+      await tester.tap(_button('Map lens'));
+      await tester.pumpAndSettle();
+      final menu = find.byType(MenuFlyout);
+      expect(FluentTheme.of(tester.element(menu)).brightness, Brightness.dark);
+      themes.value = FluentThemeData(
+        brightness: Brightness.light,
+        accentColor: Colors.teal,
+      );
+      await tester.pumpAndSettle();
+      expect(FluentTheme.of(tester.element(menu)).brightness, Brightness.light);
+      expect(
+        FluentTheme.of(
+          tester.element(find.byType(FlyoutListTile).first),
+        ).accentColor,
+        Colors.teal,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      await checkAlpha();
+      await tester.tap(_button('Nearby'));
+      await tester.pumpAndSettle();
+      expect(
+        FluentTheme.of(tester.element(find.text('all traits'))).brightness,
+        Brightness.light,
+      );
+      themes.value = FluentThemeData(brightness: Brightness.dark);
+      await tester.pumpAndSettle();
+      expect(
+        FluentTheme.of(tester.element(find.text('all traits'))).brightness,
+        Brightness.dark,
+      );
+      expect(tester.state<CosmosSkyState>(find.byType(CosmosSky)), same(sky));
+      expect(library.calls, [0]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('short accessible map keeps its selection clear of the heading', (
+    tester,
+  ) async {
+    await _page(
+      tester,
+      library: _Library(),
+      // Zune also reserves room for the title, pivots and playback disc.
+      size: const Size(210, 392),
+      scale: 1.3,
+      reduce: true,
+    );
+    final title = tester.getRect(find.text('Track 1'));
+    final map = tester.getRect(find.byType(CosmosSky));
+    expect(title.bottom, lessThanOrEqualTo(map.top));
+    expect(map.height, greaterThan(100));
+    final controls = _button('Map controls');
+    final target = tester.getSize(controls);
+    expect(target.shortestSide, greaterThanOrEqualTo(historyActionExtent));
+    final circle = tester
+        .widgetList<DecoratedBox>(
+          find.descendant(of: controls, matching: find.byType(DecoratedBox)),
+        )
+        .map((box) => box.decoration)
+        .whereType<BoxDecoration>()
+        .singleWhere((decoration) => decoration.shape == BoxShape.circle);
+    expect(circle.color?.a, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('mobile route choices end on a whole row above the stops', (
+    tester,
+  ) async {
+    await _page(
+      tester,
+      library: _ManyPathsLibrary(),
+      size: const Size(390, 765),
+      reduce: true,
+    );
+    await tester.tap(_button('Routes'));
+    await tester.pumpAndSettle();
+    final first = _button('choice 1 ·');
+    final row = tester.getSize(first).height;
+    final choices = Scrollable.of(tester.element(first)).position;
+    expect(choices.maxScrollExtent, greaterThan(0));
+    expect(choices.viewportDimension % row, closeTo(0, .001));
+    final stops = Scrollable.of(tester.element(_button('1, Track 4'))).position;
+    expect(stops, isNot(same(choices)));
+    choices.jumpTo(choices.maxScrollExtent);
+    await tester.pumpAndSettle();
+    await tester.tap(_button('choice 12 ·'));
+    await tester.pumpAndSettle();
+    expect(_sky(tester).pathId, '12');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'lens menu exposes dismiss and outside taps only close the flyout',
+    (tester) async {
+      await _page(tester, library: _Library());
+      await tester.tap(_button('Map lens'));
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuFlyout), findsOneWidget);
+      await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
+      await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+      await tester.tapAt(const Offset(40, 50));
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuFlyout), findsNothing);
+      expect(find.byType(CosmosSky), findsOneWidget);
+      expect(_sky(tester).lens, CosmosLens.semantic);
+    },
+  );
+
+  testWidgets(
+    'Rune lens flyout opens by keyboard and closes before switching',
+    (tester) async {
+      final library = _Library();
+      await _page(tester, library: library);
+      HistoryAction? focused() => tester
+          .binding
+          .focusManager
+          .primaryFocus
+          ?.context
+          ?.findAncestorWidgetOfExactType<HistoryAction>();
+      final trigger = tester.widget<HistoryAction>(_button('Map lens'));
+      for (var i = 0; i < 20 && focused()?.label != trigger.label; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+      }
+      expect(focused()?.label, trigger.label);
+      expect(find.byType(MenuFlyout), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuFlyout), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).lens, CosmosLens.instruments);
+      expect(find.byType(MenuFlyout), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Nearby edits individual directions and Routes steps through occurrences',
+    (tester) async {
+      final library = _Library();
+      await _page(tester, library: library);
+      await tester.tap(_button('Nearby'));
+      await tester.pumpAndSettle();
+      await tester.tap(_button('Tune nearby tracks'));
+      await tester.pumpAndSettle();
+      expect(find.text('done'), findsOneWidget);
+      for (final value in [1, -1, 0]) {
+        final key = _button(value == 1 ? 'Piano, More' : 'Piano, Less');
+        await tester.tap(key);
+        await tester.pumpAndSettle();
+        expect(tester.widget<HistoryAction>(key).selected, value != 0);
+        if (value == 0) {
+          expect(library.steering, hasLength(2));
+          expect(find.text('clear all'), findsNothing);
+        } else {
+          expect(library.steering.last.single.weight, value);
+          expect(find.text('clear all'), findsOneWidget);
+        }
+      }
+      await tester.tap(_button('Piano, More'));
+      await tester.pumpAndSettle();
+      await tester.tap(_button('Ambient, Less'));
+      await tester.pumpAndSettle();
+      expect(find.text('more piano, less ambient'), findsOneWidget);
+      await tester.tap(_button('Clear all'));
+      await tester.pumpAndSettle();
+      expect(find.text('all traits'), findsOneWidget);
+      await tester.tap(find.text('done'));
+      await tester.pumpAndSettle();
+      await tester.tap(_button('Back to Explore'));
+      await tester.pumpAndSettle();
+      await tester.tap(_button('Routes'));
+      await tester.pumpAndSettle();
+      expect(library.calls, [0]);
+      expect(find.text('train'), findsOneWidget);
+      await tester.tap(find.text('night drive'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops, hasLength(3));
+      await tester.tap(_button('Next stop'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      await tester.tap(_button('Load more stops'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops, hasLength(4));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final width in [320.0, 390.0]) {
+    testWidgets('the grip resumes a stop, a category restarts at $width', (
+      tester,
+    ) async {
+      await _page(tester, library: _Library(), size: Size(width, 600));
+      Future<void> tap(String label) async {
+        await tester.tap(_button(label));
+        await tester.pumpAndSettle();
+      }
+
+      await tap('Routes');
+      expect(_sky(tester).pathId, '25');
+      await tap('Close panel');
+      await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+      await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
+      await tap('Next stop');
+      expect(_sky(tester).stop, 1);
+      await tap('Cosmos views');
+      expect(_sky(tester).stop, 1);
+      await tap('Close panel');
+      await tap('Routes');
+      expect(_sky(tester).stop, 0);
+      expect(_sky(tester).pathId, '25');
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('back from the last trait returns focus to the editor control', (
+    tester,
+  ) async {
+    await _page(tester, library: _Library(), size: const Size(320, 370));
+    await tester.tap(_button('Nearby'));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    final control = tester
+        .widget<HistoryAction>(_button('Tune nearby tracks'))
+        .focusNode!;
+    expect(control.hasPrimaryFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 16; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+    }
+    expect(_button('Epic, Less').hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<HistoryAction>(_button('Epic, Less')).selected,
+      isTrue,
+    );
+    final sidebar = tester
+        .widget<CosmosSidebar>(find.byType(CosmosSidebar))
+        .controller;
+    sidebar.stepBack();
+    await tester.pumpAndSettle();
+    expect(control.hasPrimaryFocus, isTrue);
+    expect(_button('Epic, Less'), findsNothing);
+    expect(sidebar.level, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final monthly in [false, true]) {
+    testWidgets(
+      'a background star keeps the route and gets a beacon, monthly $monthly',
+      (tester) async {
+        await _page(
+          tester,
+          library: _Library(count: 40),
+          reduce: true,
+          parameter: HistoryCosmosParameter(
+            initialMode: monthly ? 'journeys' : 'routes',
+          ),
+        );
+        final sky = find.byType(CosmosSky);
+        final state = tester.state<CosmosSkyState>(sky);
+        state.zoom(monthly ? .55 : .85);
+        await tester.pumpAndSettle();
+        final before = state.debugPose;
+        final size = tester.getSize(sky);
+        final visible = Rect.fromLTRB(
+          40,
+          170,
+          size.width - _sky(tester).hudInset - 40,
+          size.height - 120,
+        );
+        // For a month the selected file itself is a background star, separate
+        // from the marker at the month's weighted centroid.
+        final index = monthly
+            ? _sky(tester).selected
+            : List.generate(40, (i) => i).firstWhere((i) {
+                final p = before.project(i)?.point;
+                return p != null &&
+                    visible.contains(p) &&
+                    [2, 3].every(
+                      (j) => (p - before.project(j)!.point).distance > 50,
+                    );
+              });
+        final point = before.project(index)!.point;
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.descendant(of: sky, matching: find.byType(RepaintBoundary)),
+        );
+        Future<int?> ringPixels() => tester.runAsync(() async {
+          final image = await boundary.toImage();
+          final bytes = (await image.toByteData())!;
+          final stride = image.width * 4;
+          image.dispose();
+          var count = 0;
+          for (var y = -10; y <= 10; y++) {
+            for (var x = -10; x <= 10; x++) {
+              final offset =
+                  (point.dy.round() + y) * stride +
+                  (point.dx.round() + x) * 4 +
+                  3;
+              if (x * x + y * y >= 36 && bytes.getUint8(offset) > 96) count++;
+            }
+          }
+          return count;
+        });
+        final initial = await ringPixels();
+        await tester.tapAt(tester.getTopLeft(sky) + point);
+        await tester.pumpAndSettle();
+        expect(_sky(tester).selected, index);
+        expect(_sky(tester).pathId, monthly ? 'months' : '25');
+        expect(_sky(tester).stop, 0);
+        expect(_sky(tester).inspecting, isTrue);
+        expect(state.debugPose.distance, before.distance);
+        expect(await ringPixels(), greaterThan(initial! + 15));
+        _sky(tester).onSelectStop(0);
+        await tester.pumpAndSettle();
+        expect(_sky(tester).inspecting, isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'playback grants preserve the camera and playlist revocation drops late pages',
+    (tester) async {
+      final changes = StreamController<RequestCapabilities>();
+      addTearDown(changes.close);
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        child: ChangeNotifierProvider(
+          create: (_) => RequestCapabilitiesProvider(
+            changes: changes.stream,
+            initial: _Grants(),
+          ),
+          child: HistoryCosmosPage(
+            library: library,
+            parameter: const HistoryCosmosParameter(initialMode: 'routes'),
+          ),
+        ),
+      );
+      final sky = find.byType(CosmosSky);
+      final state = tester.state<CosmosSkyState>(sky);
+      final controller = tester
+          .widget<CosmosPanel>(find.byType(CosmosPanel))
+          .controller;
+      await controller.changeLens(CosmosLens.time);
+      controller.selectStop(2);
+      await tester.pumpAndSettle();
+      state.zoom(1.25);
+      await tester.pumpAndSettle();
+      final distance = state.debugPose.distance;
+      final requests = library.seeds.length;
+      changes.add(_Grants(playback: false));
+      await tester.pumpAndSettle();
+      expect(tester.state<CosmosSkyState>(sky), same(state));
+      expect(controller.access.playback, isFalse);
+      expect(_sky(tester).lens, CosmosLens.time);
+      expect(_sky(tester).stop, 2);
+      expect(state.debugPose.distance, distance);
+      expect(library.seeds, hasLength(requests));
+      final page = library.pendingRoute = Completer();
+      final pending = controller.openPath('25', append: true);
+      changes.add(_Grants(playlists: false));
+      await tester.pumpAndSettle();
+      expect(controller.stops, isEmpty);
+      expect(controller.playlists, isNull);
+      expect(controller.sidebar.level, 1);
+      page.complete(PlaylistOccurrencePage([_track(15)], null));
+      await pending;
+      expect(controller.stops, isEmpty);
+      library.pendingRoute = null;
+      changes.add(_Grants());
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops.map((s) => s.fileId), [4, 3, 4]);
+      expect(_sky(tester).lens, CosmosLens.time);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a failed monthly lens refresh retries in place without duplicate stops',
+    (tester) async {
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        parameter: const HistoryCosmosParameter(initialMode: 'journeys'),
+      );
+      _sky(tester).onMove(1);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      library.failMonths = true;
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit3);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops, hasLength(3));
+      library.failMonths = false;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      final sky = _sky(tester);
+      expect(sky.stop, 1);
+      expect(sky.stops.map((s) => s.fileId), [2, 3, 4]);
+      expect(sky.stops.every((s) => s.month!.y == .2), isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a failed playlist continuation still retries only the missing page',
+    (tester) async {
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        parameter: const HistoryCosmosParameter(initialMode: 'routes'),
+      );
+      final pending = library.pendingRoute = Completer();
+      await tester.tap(_button('Load more stops'));
+      await tester.pump();
+      pending.completeError(StateError('temporarily unavailable'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops.map((s) => s.fileId), [4, 3, 4]);
+      library.pendingRoute = null;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops.map((s) => s.fileId), [4, 3, 4, 12]);
+      expect(_button('Load more stops'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a mobile Nearby drawer retries the original key over a covered map',
+    (tester) async {
+      final library = _Library()..failResolve = true;
+      await _page(
+        tester,
+        size: const Size(320, 600),
+        library: library,
+        parameter: const HistoryCosmosParameter(
+          initialMode: 'nearby',
+          focusTrackKey: 'uuid-12',
+        ),
+      );
+      expect(library.metadata, isEmpty);
+      library.failResolve = false;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(library.resolvedKeys, ['uuid-12', 'uuid-12']);
+      expect(_sky(tester).selected, 11);
+      expect(find.text('Retry'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('a deep-linked route does not wait for the player track lookup', (
+    tester,
+  ) async {
+    final library = _Library()..pendingResolve = Completer();
+    await _page(
+      tester,
+      library: library,
+      parameter: const HistoryCosmosParameter(
+        initialMode: 'routes',
+        focusTrackKey: 'uuid-12',
+      ),
+    );
+    expect(find.text('night drive'), findsOneWidget);
+    expect(_sky(tester).pathId, '25');
+    library.pendingResolve!.complete({'uuid-12': 12});
+    await tester.pumpAndSettle();
+    expect(_sky(tester).selected, 3);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'RTL map and drawer arrows follow reading order and leave rows alone',
+    (tester) async {
+      await _page(
+        tester,
+        library: _Library(),
+        rtl: true,
+        parameter: const HistoryCosmosParameter(initialMode: 'routes'),
+      );
+      final sky = _sky(tester);
+      expect(sky.stop, 0);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      final row = Focus.of(tester.element(find.text('night drive')));
+      row.requestFocus();
+      await tester.pumpAndSettle();
+      expect(row.hasPrimaryFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      sky.focusNode.requestFocus();
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 0);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'date focus reconstructs a chronological journey; listening-only mode hides lenses',
+    (tester) async {
+      final library = _Library(analyzed: false);
+      await _page(
+        tester,
+        library: library,
+        reduce: true,
+        parameter: const HistoryCosmosParameter(focusDate: '2026-12-01'),
+      );
+      expect(_sky(tester).stops.map((s) => s.fileId), [6, 4, 6]);
+      expect(library.sessionCalls, 0);
+      final sidebar = tester
+          .widget<CosmosSidebar>(find.byType(CosmosSidebar))
+          .controller;
+      sidebar.collapseAll();
+      sidebar.openPanel(CosmosSidebarMode.journeys);
+      await tester.pumpAndSettle();
+      expect(library.sessionCalls, 0);
+      await tester.tap(_button('By month'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).pathId, 'months');
+      expect(_sky(tester).hudInset, 400);
+      expect(library.sessionCalls, 0);
+      await tester.tap(_button('By session'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).hudInset, 580);
+      expect(library.sessionCalls, 1);
+      await tester.tap(find.textContaining('23:52'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stops.map((s) => s.fileId), [2, 3, 2]);
+      expect(_button('Map lens'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit3);
+      await tester.pumpAndSettle();
+      expect(library.calls, [0]);
+      expect(library.previewCalls, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('map load errors can retry without leaving the page', (
+    tester,
+  ) async {
+    final library = _Library()..fail = true;
+    await _page(tester, library: library);
+    expect(find.byType(CosmosSky), findsNothing);
+    library.fail = false;
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(find.byType(CosmosSky), findsOneWidget);
+  });
+
+  testWidgets('retry resolves the original Cosmos deep link on the same map', (
+    tester,
+  ) async {
+    final library = _Library()..failResolve = true;
+    await _page(
+      tester,
+      library: library,
+      parameter: const HistoryCosmosParameter(focusTrackKey: 'uuid-12'),
+    );
+    final retry = _button("Couldn't load listening history.");
+    expect(retry, findsOneWidget);
+    expect(
+      tester.getSemantics(retry).getSemanticsData().label,
+      contains('Retry'),
+    );
+    expect(library.metadata, isEmpty);
+    library.failResolve = false;
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    expect(library.resolvedKeys, ['uuid-12', 'uuid-12']);
+    expect(library.calls, [0]);
+    expect(_sky(tester).selected, 11);
+    expect(retry, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('a late deep link retry cannot undo a manual star selection', () async {
+    final library = _Library()..failResolve = true;
+    final c = _controller(library);
+    await c.start(key: 'uuid-12', explicit: true);
+    expect(c.canRetryMap, isTrue);
+    expect(c.missing, isFalse);
+    library.failResolve = false;
+    library.pendingResolve = Completer();
+    final retry = c.retryMap();
+    c.select(20);
+    library.pendingResolve!.complete({'uuid-12': 12});
+    await retry;
+    expect(c.selected, 20);
+    expect(c.canRetryMap, isFalse);
+  });
+
+  test(
+    'an unmapped deep link is distinct from a failed Cosmos lookup',
+    () async {
+      final c = _controller(_Library());
+      await c.start(key: 'uuid-9999', explicit: true);
+      expect(c.missing, isTrue);
+      expect(c.canRetryMap, isFalse);
+    },
+  );
+
+  for (final size in const [Size(120, 600), Size(580, 130)]) {
+    testWidgets('compact flyout scrolls a focused lens into view at $size', (
+      tester,
+    ) async {
+      await _page(
+        tester,
+        library: _Library(),
+        size: size,
+        reduce: true,
+        scale: 2,
+      );
+      await tester.tap(_button('Map controls'));
+      await tester.pumpAndSettle();
+      final tiles = find.byType(FlyoutListTile);
+      final rows = tester.widgetList<FlyoutListTile>(tiles).toList();
+      final index = rows.indexWhere(
+        (row) => row.semanticLabel == 'Instruments',
+      );
+      expect(index, greaterThan(0));
+      for (var i = 0; i < rows.length; i++) {
+        final size = tester.getSize(tiles.at(i));
+        expect(size.shortestSide, greaterThanOrEqualTo(historyActionExtent));
+      }
+      for (var i = 0; i < index; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('Instruments').hitTestable(), findsOneWidget);
+      final focused = tester.getSemantics(find.bySemanticsLabel('Instruments'));
+      expect(
+        focused,
+        isSemantics(
+          label: 'Instruments',
+          isButton: true,
+          isFocused: true,
+          isSelected: false,
+          hasTapAction: true,
+        ),
+      );
+      // A neighbouring row can scroll partly out of a 130-pixel viewport.
+      // The focused action must retain a full target after clipping.
+      expect(
+        focused.rect.shortestSide,
+        greaterThanOrEqualTo(historyActionExtent),
+      );
+      await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuFlyout), findsNothing);
+      expect(_sky(tester).lens, CosmosLens.instruments);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('compact flyout reaches Routes at $size', (tester) async {
+      await _page(tester, library: _Library(), size: size, reduce: true);
+      await tester.tap(_button('Map controls'));
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuFlyout), findsOneWidget);
+      await tester.tap(find.text('Routes'));
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuFlyout), findsNothing);
+      final sidebar = tester
+          .widget<CosmosSidebar>(find.byType(CosmosSidebar))
+          .controller;
+      expect(sidebar.mode, CosmosSidebarMode.routes);
+      expect(sidebar.isPanelOpen, isTrue);
+      expect(_sky(tester).focusNode.canRequestFocus, isFalse);
+      await tester.tap(_button('Close panel'));
+      await tester.pumpAndSettle();
+      expect(sidebar.isPanelOpen, isFalse);
+      expect(_sky(tester).focusNode.hasPrimaryFocus, isTrue);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final size in const [
+    Size(120, 600),
+    Size(160, 600),
+    Size(320, 600),
+    Size(390, 850),
+    Size(540, 280),
+    Size(580, 130),
+    Size(740, 400),
+    Size(1024, 520),
+    Size(1920, 1080),
+  ]) {
+    testWidgets(
+      'responsive Cosmos at $size with large type and reduced motion',
+      (tester) async {
+        final library = _Library();
+        await _page(
+          tester,
+          library: library,
+          size: size,
+          scale: 2,
+          reduce: true,
+          locale: const Locale.fromSubtags(
+            languageCode: 'zh',
+            scriptCode: 'Hans',
+          ),
+          rtl: size.width == 740,
+        );
+        expect(find.byType(CosmosSky), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        final sidebar = tester
+            .widget<CosmosSidebar>(find.byType(CosmosSidebar))
+            .controller;
+        for (final mode in CosmosSidebarMode.values) {
+          sidebar.openPanel(mode);
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          if (mode == CosmosSidebarMode.routes) {
+            await tester.ensureVisible(find.text('night drive'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('night drive'));
+            await tester.pumpAndSettle();
+            expect(_sky(tester).pathId, '25');
+            expect(tester.takeException(), isNull);
+          }
+        }
+        sidebar.collapseAll();
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'preview enters at the scaled viewport edge without a scroll gesture',
+    (tester) async {
+      final library = _Library();
+      final zoom = AppScaleProvider(write: (_) async {});
+      addTearDown(zoom.dispose);
+      await zoom.setPercentage(200);
+      await _page(
+        tester,
+        library: library,
+        zoom: zoom,
+        size: const Size(1280, 460),
+        child: SingleChildScrollView(
+          child: Column(
+            children: [
+              const SizedBox(height: 330),
+              SizedBox(
+                width: 380,
+                height: 270,
+                child: HistoryCosmosPreview(
+                  scope: _scope,
+                  tracks: const [],
+                  library: library,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(tester.getTopLeft(find.byType(HistoryCosmosPreview)).dy, 660);
+      expect(library.previewCalls, 0);
+      tester.view.physicalSize = const Size(1280, 800);
+      await tester.pumpAndSettle();
+      expect(library.previewCalls, 1);
+      for (final percentage in AppScaleProvider.supportedPercentages) {
+        await zoom.setPercentage(percentage);
+        await tester.pumpAndSettle();
+        expect(library.previewCalls, 1);
+      }
+    },
+  );
+
+  testWidgets(
+    'an open Cosmos menu stays reachable or closes on a viewport change',
+    (tester) async {
+      final zoom = AppScaleProvider(write: (_) async {});
+      addTearDown(zoom.dispose);
+      await _page(tester, library: _Library(), zoom: zoom);
+      for (final percentage in AppScaleProvider.supportedPercentages) {
+        await tester.tap(_button('Map lens'));
+        await tester.pumpAndSettle();
+        expect(find.byType(MenuFlyout), findsOneWidget);
+        await zoom.setPercentage(percentage);
+        await tester.pumpAndSettle();
+        if (find.byType(MenuFlyout).evaluate().isNotEmpty) {
+          expect(find.text('Mood').hitTestable(), findsOneWidget);
+          await tester.tapAt(const Offset(12, 12));
+          await tester.pumpAndSettle();
+        }
+        expect(tester.takeException(), isNull);
+        expect(find.byType(MenuFlyout), findsNothing);
+        expect(find.byType(CosmosSky), findsOneWidget);
+      }
+    },
+  );
+
+  testWidgets(
+    'overview preview requests only once on approach to the viewport',
+    (tester) async {
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        child: SingleChildScrollView(
+          child: Column(
+            children: [
+              const SizedBox(height: 1200),
+              SizedBox(
+                width: 380,
+                height: 270,
+                child: HistoryCosmosPreview(
+                  scope: _scope,
+                  tracks: const [],
+                  library: library,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(library.calls, isEmpty);
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, -870),
+      );
+      await tester.pumpAndSettle();
+      expect(library.calls, [0]);
+      expect(library.previewCalls, 1);
+      expect(
+        find.textContaining('8,200/70,000', findRichText: true),
+        findsOneWidget,
+      );
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, -400),
+      );
+      await tester.pumpAndSettle();
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, 1200),
+      );
+      await tester.pumpAndSettle();
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, -900),
+      );
+      await tester.pumpAndSettle();
+      expect(library.calls, [0]);
+      expect(library.previewCalls, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'monthly lens refresh error preserves target month across shifted retry indices',
+    (tester) async {
+      final library = _ShiftedMonthsLibrary();
+      await _page(
+        tester,
+        library: library,
+        parameter: const HistoryCosmosParameter(initialMode: 'journeys'),
+      );
+      // Select 2026-02 (index 1).
+      _sky(tester).onMove(1);
+      await tester.pumpAndSettle();
+      expect(_sky(tester).stop, 1);
+      expect(_sky(tester).stops[1].month?.yearMonth, '2026-02');
+      // Fail lens switch to lens 2, then retry with shifted month order where 2026-02 is index 0.
+      library.failMonths = true;
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit3);
+      await tester.pumpAndSettle();
+      library.failMonths = false;
+      library.shifted = true;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      final sky = _sky(tester);
+      expect(sky.stop, 0);
+      expect(sky.stops[sky.stop].month?.yearMonth, '2026-02');
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'loaded overview preview omits brightest track label when brightest key is absent',
+    (tester) async {
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        child: SizedBox(
+          width: 380,
+          height: 270,
+          child: HistoryCosmosPreview(
+            scope: _scope,
+            todayLocalDate: '2026-12-14',
+            tracks: const [
+              HistoryTrackChartEntry(
+                trackKey: 'deleted-track',
+                title: 'Deleted Top Track',
+                artist: 'Ghost Artist',
+                album: 'Ghost Album',
+                plays: 99,
+                listenedMs: 600000,
+                rank: 1,
+                rankDelta: 0,
+                isNewEver: false,
+              ),
+            ],
+            library: library,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(library.previewCalls, 1);
+      expect(find.textContaining('Deleted Top Track'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'overview preview forwards todayLocalDate and reloads when it changes',
+    (tester) async {
+      final library = _Library();
+      var today = '2026-12-14';
+      late StateSetter rebuild;
+      await _page(
+        tester,
+        library: library,
+        child: StatefulBuilder(
+          builder: (context, setState) {
+            rebuild = setState;
+            return SizedBox(
+              width: 380,
+              height: 270,
+              child: HistoryCosmosPreview(
+                scope: _scope,
+                todayLocalDate: today,
+                tracks: const [],
+                library: library,
+              ),
+            );
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(library.mapDates, ['2026-12-14']);
+      rebuild(() => today = '2026-12-15');
+      await tester.pumpAndSettle();
+      expect(library.mapDates, ['2026-12-14', '2026-12-15']);
+    },
+  );
+}
+
+class _ShiftedMonthsLibrary extends _Library {
+  bool shifted = false;
+
+  @override
+  Future<List<CosmosMonthlyStop>> months(
+    HistoryPeriodScope scope,
+    String today,
+    int lens,
+  ) async {
+    if (failMonths) throw StateError('months unavailable');
+    if (!shifted) return super.months(scope, today, lens);
+    return [
+      CosmosMonthlyStop(
+        yearMonth: '2026-02',
+        plays: 120,
+        fileId: 3,
+        x: .4,
+        y: lens * .1,
+        z: 0,
+      ),
+      CosmosMonthlyStop(
+        yearMonth: '2026-03',
+        plays: 180,
+        fileId: 4,
+        x: .6,
+        y: lens * .1,
+        z: 0,
+      ),
+    ];
+  }
+}

@@ -1,6 +1,8 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/widgets.dart';
 
 import '../bindings/bindings.dart';
 import '../utils/api/history/history_api.dart';
@@ -11,17 +13,34 @@ export '../utils/history/history_formatters.dart'
 
 /// Manages the active playback history period scope, transient deep-page
 /// selections, and cached jump-list metadata.
-class HistoryScopeProvider extends ChangeNotifier {
+class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
   HistoryScopeProvider({
     HistoryPeriodScope? initialScope,
     String? initialLibraryRecordId,
-  }) : _scope =
-           initialScope ?? HistoryPeriodScopeYear(year: DateTime.now().year),
-       _activeYear = _yearFromScope(initialScope) ?? DateTime.now().year,
-       _lastLibraryRecordId = initialLibraryRecordId;
+    Stream<String>? historyChanges,
+    Future<HistoryJumpListResponse> Function()? loadJumpList,
+  }) : _lastLibraryRecordId = initialLibraryRecordId {
+    final now = _clock.now();
+    _day = formatLocalDate(now);
+    _activeYear = _yearFromScope(initialScope) ?? now.year;
+    _scope = initialScope ?? HistoryPeriodScopeYear(year: _activeYear);
+    _followsWeek = _isCurrentWeek(_scope);
+    _fetchJumpList =
+        loadJumpList ??
+        () => fetchHistoryJumpList(todayLocalDate: todayLocalDate);
+    _historyChanges = historyChanges?.listen(_historyChanged);
+  }
 
-  HistoryPeriodScope _scope;
-  int _activeYear;
+  final _clock = clock;
+  late String _day;
+  late bool _followsWeek;
+  Timer? _midnight;
+  late final StreamSubscription<String>? _historyChanges;
+  late final Future<HistoryJumpListResponse> Function() _fetchJumpList;
+  int _historyRevision = 0;
+  int? _jumpListRevision;
+  late HistoryPeriodScope _scope;
+  late int _activeYear;
   String? _selectedCalendarDate;
   int? _selectedClockHour;
   HistoryJumpListResponse? _jumpList;
@@ -33,9 +52,30 @@ class HistoryScopeProvider extends ChangeNotifier {
   String? _lastLibraryRecordId;
   bool _disposed = false;
 
+  // The pivot and page are siblings in RuneStack. Keep this short-lived
+  // layout signal independent of period changes and expensive data loaders.
+  final _cosmosPane = ValueNotifier<({double right, bool overlay})?>(null);
+  Object? _paneOwner;
+
+  /// Right clearance for the Cosmos pivot, or null off the map.
+  ValueListenable<({double right, bool overlay})?> get cosmosPane =>
+      _cosmosPane;
+
+  /// A departing page cannot erase a newer page's inset during navigation.
+  void reportCosmosPane(Object owner, {double? right, bool overlay = false}) {
+    if (_disposed || (right == null && _paneOwner != owner)) return;
+    _paneOwner = right == null ? null : owner;
+    _cosmosPane.value = right == null ? null : (right: right, overlay: overlay);
+  }
+
   HistoryPeriodScope get scope => _scope;
   int get activeYear => _activeYear;
   int get libraryGeneration => _generation;
+
+  /// Advances on committed writes and local date changes so visible reports
+  /// refresh their current and comparison ranges even without a new play.
+  int get historyRevision => _historyRevision;
+
   String? get selectedCalendarDate => _selectedCalendarDate;
   int? get selectedClockHour => _selectedClockHour;
   HistoryJumpListResponse? get jumpList => _jumpList;
@@ -43,7 +83,63 @@ class HistoryScopeProvider extends ChangeNotifier {
   Object? get jumpListError => _jumpListError;
 
   /// Current local date formatted as `YYYY-MM-DD`.
-  String get todayLocalDate => formatLocalDate(DateTime.now());
+  String get todayLocalDate => _day;
+
+  bool _isCurrentWeek(HistoryPeriodScope scope) =>
+      scope is HistoryPeriodScopeWeek &&
+      scope.isoWeekStart == formatIsoWeekStart(_clock.now());
+
+  @override
+  void addListener(VoidCallback listener) {
+    if (!hasListeners) {
+      WidgetsBinding.instance.addObserver(this);
+      _syncDay();
+    }
+    super.addListener(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    super.removeListener(listener);
+    if (!hasListeners) _stopCalendar();
+  }
+
+  void _stopCalendar() {
+    if (_midnight == null) return;
+    _midnight!.cancel();
+    _midnight = null;
+    WidgetsBinding.instance.removeObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && hasListeners) _syncDay();
+  }
+
+  void _syncDay() {
+    final now = _clock.now();
+    // Recompute the local boundary on resume and after every midnight.
+    // Calendar days can be 23 or 25 hours across DST changes.
+    _midnight?.cancel();
+    final next = DateTime(now.year, now.month, now.day + 1);
+    _midnight = Timer(next.difference(now), _syncDay);
+    final day = formatLocalDate(now);
+    if (_day == day) return;
+    final monday = formatIsoWeekStart(now);
+    if (!isDateInIsoWeekUtc(_day, monday)) {
+      if (_followsWeek) {
+        _scope = HistoryPeriodScopeWeek(isoWeekStart: monday);
+        _selectedCalendarDate = null;
+        _selectedClockHour = null;
+      }
+      // Keep month tiles mounted but never show last week's play count.
+      _jumpList = _jumpList?.copyWith(thisWeekPlays: () => null);
+    }
+    _day = day;
+    _historyRevision++;
+    _invalidateJumpListRequest();
+    notifyListeners();
+  }
 
   void setScope(HistoryPeriodScope scope) {
     if (_disposed) return;
@@ -56,6 +152,7 @@ class HistoryScopeProvider extends ChangeNotifier {
     if (!changed) return;
 
     _scope = scope;
+    _followsWeek = _isCurrentWeek(scope);
     _activeYear = nextActiveYear;
     _selectedCalendarDate = null;
     _selectedClockHour = null;
@@ -85,7 +182,7 @@ class HistoryScopeProvider extends ChangeNotifier {
 
   Future<HistoryJumpListResponse?> ensureJumpListLoaded({bool force = false}) {
     if (_disposed) return Future<HistoryJumpListResponse?>.value(null);
-    if (!force && _jumpList != null) {
+    if (!force && _jumpListRevision == _historyRevision && _jumpList != null) {
       return Future.value(_jumpList);
     }
     if (!force && _jumpListFuture != null) {
@@ -108,13 +205,14 @@ class HistoryScopeProvider extends ChangeNotifier {
     int jumpListGen,
   ) async {
     try {
-      final response = await fetchHistoryJumpList();
+      final response = await Future.sync(_fetchJumpList);
       if (_disposed ||
           generation != _generation ||
           jumpListGen != _jumpListGeneration) {
         return null;
       }
       _jumpList = response;
+      _jumpListRevision = _historyRevision;
       _jumpListError = null;
       _isJumpListLoading = false;
       _jumpListFuture = null;
@@ -143,18 +241,33 @@ class HistoryScopeProvider extends ChangeNotifier {
     });
   }
 
+  void _historyChanged(String recordId) {
+    if (_disposed || recordId != _lastLibraryRecordId) return;
+    _historyRevision++;
+    // Leave the visible menu mounted, including the focused month. Its next
+    // read must use a fresh request even if a previous one is still in flight.
+    _invalidateJumpListRequest();
+    notifyListeners();
+  }
+
+  void _invalidateJumpListRequest() {
+    _jumpListGeneration++;
+    _isJumpListLoading = false;
+    _jumpListError = null;
+    _jumpListFuture = null;
+  }
+
   void _resetStateForLibraryChange() {
     _generation++;
-    _jumpListGeneration++;
-    final currentYear = DateTime.now().year;
+    _invalidateJumpListRequest();
+    final currentYear = _clock.now().year;
     _scope = HistoryPeriodScopeYear(year: currentYear);
+    _followsWeek = false;
     _activeYear = currentYear;
     _selectedCalendarDate = null;
     _selectedClockHour = null;
     _jumpList = null;
-    _isJumpListLoading = false;
-    _jumpListError = null;
-    _jumpListFuture = null;
+    _jumpListRevision = null;
   }
 
   void resetForLibraryChange() {
@@ -174,6 +287,9 @@ class HistoryScopeProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _stopCalendar();
+    _cosmosPane.dispose();
+    unawaited(_historyChanges?.cancel());
     super.dispose();
   }
 }

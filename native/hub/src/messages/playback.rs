@@ -382,6 +382,10 @@ pub struct SessionSnapshotResponse {
     pub playback_mode: PlaybackMode,
     pub playing: bool,
     pub revision: u64,
+    // Local-only per-entry origins preserved for handoff rollback recovery.
+    // Skipped on the wire so remote SessionSnapshotResponse encoding stays unchanged.
+    #[serde(skip)]
+    pub item_origins: Vec<Option<PlaybackOriginSignal>>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -520,6 +524,32 @@ impl From<player::ServiceItem> for PlayingItemRef {
     }
 }
 
+/// Origin context and optional entity UUID for tracks loaded into the queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SignalPiece, NamedLibraries)]
+pub struct PlaybackOriginSignal {
+    pub context: String,
+    #[serde(default)]
+    pub entity_uuid: Option<String>,
+}
+
+impl From<PlaybackOriginSignal> for player::PlaybackOrigin {
+    fn from(origin: PlaybackOriginSignal) -> Self {
+        Self {
+            context: origin.context,
+            entity_uuid: origin.entity_uuid,
+        }
+    }
+}
+
+impl From<player::PlaybackOrigin> for PlaybackOriginSignal {
+    fn from(origin: player::PlaybackOrigin) -> Self {
+        Self {
+            context: origin.context,
+            entity_uuid: origin.entity_uuid,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, SignalPiece, DartSignal, NamedLibraries)]
 pub struct LoadResolvedItemsRequest {
     pub items: Vec<PlayingItemRef>,
@@ -533,6 +563,21 @@ pub struct LoadResolvedItemsRequest {
     pub position_seconds: Option<f64>,
     #[serde(default)]
     pub play: LoadPlay,
+    // An in-process hint only. A paired device's positional load ends in
+    // play, call_id. Inserting even a None before call_id breaks legacy loads
+    // and consumes the outer request's ID in casts, relays and handoffs.
+    #[serde(skip)]
+    pub origin: Option<PlaybackOriginSignal>,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Local UI envelope. The inner load follows the ordinary player routing
+/// and access checks; its origin never changes a remote player's wire format.
+#[derive(Debug, Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
+pub struct LoadWithOriginRequest {
+    pub load: LoadResolvedItemsRequest,
+    pub origin: PlaybackOriginSignal,
     #[serde(default)]
     pub call_id: Option<u64>,
 }

@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::actions::analysis::{AggregatedAnalysisResult, current_analysis_condition};
 use crate::actions::file::run_with_verified_content;
+use crate::actions::history::cosmos::project_tone;
 use crate::actions::utils::ParallelMediaFilesResult as BatchResult;
 use crate::connection::MainDbConnection;
 use crate::entities::{media_analysis, media_analysis_semantic_tone, media_files};
@@ -841,7 +842,29 @@ async fn upsert_semantic_tone_row_inner(
         );
 
     let exec_res = db.execute(&insert).await?;
-    Ok(exec_res.rows_affected() > 0)
+    let written = exec_res.rows_affected() > 0;
+    if written {
+        // A rescan can reassign the file's UUID without changing its bytes.
+        // Keep the analysis provenance (including the preview prefix) above,
+        // but bind the map to the catalog identity in this write transaction.
+        let track_uuid: String = media_files::Entity::find_by_id(file_id)
+            .select_only()
+            .column(media_files::Column::SourceUuid)
+            .into_tuple()
+            .one(db)
+            .await?
+            .context("Missing media file after accepting a tone prediction")?;
+        project_tone(
+            db,
+            file_id,
+            &track_uuid,
+            &prediction.tones,
+            &prediction.channels,
+            &prediction.tags,
+        )
+        .await?;
+    }
+    Ok(written)
 }
 
 async fn upsert_semantic_tone_prediction_on(

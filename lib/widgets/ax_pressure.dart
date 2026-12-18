@@ -1,5 +1,7 @@
 import 'dart:math';
 
+import 'package:flutter/gestures.dart'
+    show PointerPanZoomUpdateEvent, computeHitSlop;
 import 'package:flutter/widgets.dart';
 import 'package:vector_math/vector_math_64.dart';
 
@@ -33,7 +35,7 @@ class AxPressureState extends State<AxPressure> {
   Matrix4? _transform;
   Size? _viewportSize;
   double? _pixelRatio;
-  bool _pointerActive = false;
+  Offset? _pressOrigin;
   bool _ignorePointer = false;
 
   @override
@@ -43,7 +45,7 @@ class AxPressureState extends State<AxPressure> {
     final ratio = MediaQuery.devicePixelRatioOf(context);
     if (_viewportSize != null &&
         (size != _viewportSize || ratio != _pixelRatio)) {
-      _ignorePointer = _pointerActive;
+      _ignorePointer = _pressOrigin != null;
       _resetTransform();
     }
     _viewportSize = size;
@@ -99,44 +101,57 @@ class AxPressureState extends State<AxPressure> {
     });
   }
 
+  void _press(PointerEvent event) {
+    _pressOrigin = event.position;
+    _ignorePointer = false;
+    _updateTransform(event.localPosition, context.size!);
+  }
+
+  void _release(PointerEvent event) {
+    _pressOrigin = null;
+    if (_ignorePointer) {
+      _ignorePointer = false;
+      return;
+    }
+    setState(_resetTransform);
+  }
+
+  void _pan(PointerPanZoomUpdateEvent event) {
+    if (_ignorePointer) return;
+    _updateTransform(event.localPosition + event.localPan, context.size!);
+  }
+
   @override
   Widget build(BuildContext context) {
-    // Use listener to pop event to parents widget
+    // A two-finger scroll should move the row as a unit. Tilting the tile
+    // under the cursor as well makes it snap back when the fingers lift.
+    final inScrollView = Scrollable.maybeOf(context) != null;
     return Listener(
-      onPointerDown: (event) {
-        _pointerActive = true;
-        _ignorePointer = false;
-        _updateTransform(event.localPosition, context.size!);
-      },
+      onPointerDown: _press,
       onPointerMove: (event) {
-        if (_ignorePointer) return;
+        final origin = _pressOrigin;
+        if (_ignorePointer || origin == null) return;
+        // End the press as soon as a touch can become a scroll, including
+        // horizontal drags starting inside a vertically scrollable pane.
+        if (inScrollView &&
+            ScrollConfiguration.of(context).dragDevices.contains(event.kind)) {
+          final slop = computeHitSlop(
+            event.kind,
+            MediaQuery.maybeGestureSettingsOf(context),
+          );
+          if ((event.position - origin).distanceSquared > slop * slop) {
+            _ignorePointer = true;
+            setState(_resetTransform);
+            return;
+          }
+        }
         _updateTransform(event.localPosition, context.size!);
       },
-      onPointerUp: (event) {
-        _pointerActive = false;
-        _ignorePointer = false;
-        setState(() => _resetTransform());
-      },
-      onPointerCancel: (event) {
-        _pointerActive = false;
-        _ignorePointer = false;
-        setState(() => _resetTransform());
-      },
-      onPointerPanZoomStart: (event) {
-        _pointerActive = true;
-        _ignorePointer = false;
-        _updateTransform(event.localPosition, context.size!);
-      },
-      onPointerPanZoomUpdate: (event) {
-        if (_ignorePointer) return;
-        final localPosition = event.localPosition + event.localPan;
-        _updateTransform(localPosition, context.size!);
-      },
-      onPointerPanZoomEnd: (event) {
-        _pointerActive = false;
-        _ignorePointer = false;
-        setState(() => _resetTransform());
-      },
+      onPointerUp: _release,
+      onPointerCancel: _release,
+      onPointerPanZoomStart: inScrollView ? null : _press,
+      onPointerPanZoomUpdate: inScrollView ? null : _pan,
+      onPointerPanZoomEnd: inScrollView ? null : _release,
       child: Container(
         transform: _transform,
         transformAlignment: Alignment.center,

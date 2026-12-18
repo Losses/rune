@@ -682,6 +682,7 @@ async fn full_285d_zero_bpm_is_not_requeued_and_preview_never_blocks_or_overwrit
 #[tokio::test]
 async fn gui_single_pass_285d_writes_real_bpm_and_matches_mix_studio_bpm_filter() -> Result<()> {
     use database::actions::analysis::analysis_audio_library;
+    use database::actions::history::{LOCAL_COSMOS_PIPELINE, query_cosmos_node_detail};
     use database::actions::mixes::query_mix_media_files;
     use database::actions::semantic_tone::analyze_pending_library_semantic_tone;
     use database::connection::RecommendationDbConnection;
@@ -730,6 +731,22 @@ async fn gui_single_pass_285d_writes_real_bpm_and_matches_mix_studio_bpm_filter(
         "expected real detected BPM near 120, got {}",
         records[0].bpm
     );
+
+    // A new analysis should already be in Cosmos before any initialization
+    // or lazy migration. Check the mood axes against the actual model heads.
+    let node = query_cosmos_node_detail(&db, t1.id, &LOCAL_COSMOS_PIPELINE)
+        .await?
+        .expect("the analyzer must project a new recording");
+    assert_eq!(node.track_uuid, t1.source_uuid);
+    assert_eq!(node.coords.len(), 4);
+    for (index, (lens, xyz)) in node.coords.iter().enumerate() {
+        assert_eq!(usize::from(*lens), index);
+        assert!(xyz.iter().all(|v| v.is_finite()));
+    }
+    for (i, head) in ["valence", "arousal", "energy"].iter().enumerate() {
+        let expected = 2. * records[0].tones[*head] as f32 - 1.;
+        assert!((node.coords[2].1[i] - expected).abs() < 0.001);
+    }
 
     // 2. Mix Studio BPM filter query (min=100, max=140) must match this track!
     let matched: Vec<i32> = query_mix_media_files(

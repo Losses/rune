@@ -815,6 +815,7 @@ async fn remote_track_plays_and_seeks_again_after_a_restart_on_both_backends() -
                         block: None,
                         started_playback: None,
                         origin: None,
+                        item_origins: Vec::new(),
                     },
                     None,
                 ))

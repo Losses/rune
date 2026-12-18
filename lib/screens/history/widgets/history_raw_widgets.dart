@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/rendering.dart' show OverflowBoxFit;
+import 'package:flutter/services.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
@@ -10,13 +12,19 @@ import '../../../utils/api/request_failure.dart';
 import '../../../utils/dialogs/show_history_period_dialog.dart'
     show showHistoryPeriodDialog;
 import '../../../utils/history/history_formatters.dart';
+import '../../../utils/history/history_layout.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/router/router_transition_parameter.dart';
 import '../../../widgets/navigation_bar/page_content_frame.dart';
 import '../../../widgets/section/section_container.dart';
 import '../../../widgets/smooth_horizontal_scroll.dart';
 
+import 'history_interaction.dart';
+import 'history_metro.dart';
+
+export 'history_interaction.dart';
 export '../../../utils/history/history_formatters.dart';
+export '../../../utils/history/history_layout.dart' show historyUsesPanorama;
 
 /// Layout metrics provided by [HistoryStageScrollView] to descendant History
 /// panes and sections.
@@ -26,12 +34,17 @@ class HistoryStageLayoutScope extends InheritedWidget {
     required this.isHorizontal,
     required this.paneWidth,
     required this.availableHeight,
+    this.viewportHeight = double.infinity,
     required super.child,
   });
 
   final bool isHorizontal;
   final double paneWidth;
   final double availableHeight;
+  final double viewportHeight;
+
+  /// Compact panoramas tighten the vertical rhythm across every pane.
+  bool get compact => isHorizontal && viewportHeight < 660;
 
   static HistoryStageLayoutScope? maybeOf(BuildContext context) {
     return context
@@ -44,21 +57,57 @@ class HistoryStageLayoutScope extends InheritedWidget {
     return scope!;
   }
 
+  /// Measure the pane outside its entrance transform. This keeps the
+  /// parallax origin stable until the first scroll, even at non-unit zoom.
+  static Rect? paneBounds(BuildContext context) {
+    final anchor = context
+        .getElementForInheritedWidgetOfExactType<_PaneAnchor>();
+    final box = (anchor ?? context).findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return null;
+    final overlay = Overlay.maybeOf(
+      context,
+      rootOverlay: true,
+    )?.context.findRenderObject();
+    return MatrixUtils.transformRect(
+      box.getTransformTo(overlay),
+      Offset.zero & box.size,
+    );
+  }
+
+  /// Bounds of the enclosing scroll viewport in the same coordinate space as
+  /// [paneBounds], so panes clipped behind a fixed header are treated as hidden.
+  static Rect? viewportBounds(BuildContext context) {
+    final box = Scrollable.maybeOf(context)?.context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return null;
+    final overlay = Overlay.maybeOf(
+      context,
+      rootOverlay: true,
+    )?.context.findRenderObject();
+    return MatrixUtils.transformRect(
+      box.getTransformTo(overlay),
+      Offset.zero & box.size,
+    );
+  }
+
   @override
   bool updateShouldNotify(HistoryStageLayoutScope oldWidget) {
     return isHorizontal != oldWidget.isHorizontal ||
         paneWidth != oldWidget.paneWidth ||
-        availableHeight != oldWidget.availableHeight;
+        availableHeight != oldWidget.availableHeight ||
+        viewportHeight != oldWidget.viewportHeight;
   }
 }
 
-/// Adaptive stage scroll container for History screens.
-///
-/// Renders a horizontal [SmoothHorizontalScroll] stage on [DeviceType.tv]
-/// (desktop/tablet) and a vertical [SingleChildScrollView] on narrow
-/// breakpoints (`zune`, `dock`, `belt`, `band`). On narrow breakpoints, when
-/// [showCompactPeriodButton] is enabled, a compact period-scope button is
-/// displayed at the top so the period selector stays reachable.
+class _PaneAnchor extends InheritedWidget {
+  const _PaneAnchor({super.key, required super.child});
+
+  @override
+  bool updateShouldNotify(_PaneAnchor oldWidget) => false;
+}
+
+/// History follows the library panorama on wide displays. On phones, short
+/// strips, or when text has outgrown the available height there is one vertical
+/// reading order. All measurements use the space left by [PageContentFrame].
 class HistoryStageScrollView extends StatelessWidget {
   const HistoryStageScrollView({
     super.key,
@@ -67,10 +116,7 @@ class HistoryStageScrollView extends StatelessWidget {
     this.showCompactPeriodButton = true,
     this.padding,
     this.controller,
-  }) : assert(
-         (children == null) != (builder == null),
-         'Provide either children or builder.',
-       );
+  }) : assert((children == null) != (builder == null));
 
   final List<Widget>? children;
   final List<Widget> Function(BuildContext context, bool isHorizontal)? builder;
@@ -81,132 +127,478 @@ class HistoryStageScrollView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return PageContentFrame(
-      builder: (context) {
-        return DeviceTypeBuilder(
-          deviceType: const [
-            DeviceType.band,
-            DeviceType.belt,
-            DeviceType.dock,
-            DeviceType.zune,
-            DeviceType.tv,
-          ],
-          builder: (context, activeBreakpoint) {
-            final isHorizontal = activeBreakpoint == DeviceType.tv;
-            final basePadding = getScrollContainerPadding(context);
-            final effectivePadding =
-                padding ??
-                (isHorizontal
-                    ? EdgeInsets.only(
-                        left: basePadding.left,
-                        top: basePadding.top + 16.0,
-                        right: basePadding.right + 32.0,
-                        bottom: basePadding.bottom + 32.0,
-                      )
-                    : EdgeInsets.only(
-                        left: basePadding.left + 12.0,
-                        top: basePadding.top + 12.0,
-                        right: basePadding.right + 12.0,
-                        bottom: basePadding.bottom + 32.0,
-                      ));
-
-            return LayoutBuilder(
-              builder: (context, constraints) {
-                final double paneWidth = isHorizontal
-                    ? 340.0
-                    : double.infinity;
-                final double availableHeight =
-                    isHorizontal && constraints.maxHeight.isFinite
-                    ? math.max(
-                        0.0,
-                        constraints.maxHeight - effectivePadding.vertical,
-                      )
-                    : double.infinity;
-
-                return HistoryStageLayoutScope(
-                  isHorizontal: isHorizontal,
-                  paneWidth: paneWidth,
-                  availableHeight: availableHeight,
-                  child: Builder(
-                    builder: (innerContext) {
-                      final items =
-                          children ?? builder!(innerContext, isHorizontal);
-
-                      if (isHorizontal) {
-                        return SmoothHorizontalScroll(
-                          controller: controller,
-                          builder: (context, scrollController) =>
-                              SingleChildScrollView(
-                                scrollDirection: Axis.horizontal,
-                                controller: scrollController,
-                                padding: effectivePadding,
-                                child: Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: items,
+      builder: (context) => DeviceTypeBuilder(
+        deviceType: DeviceType.values,
+        builder: (context, breakpoint) {
+          final base = getScrollContainerPadding(context);
+          final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+          return LayoutBuilder(
+            builder: (context, constraints) {
+              final usable = constraints.maxWidth - base.horizontal;
+              final height = constraints.maxHeight - base.vertical;
+              final horizontal = historyUsesPanorama(
+                breakpoint,
+                usable,
+                height,
+                scale,
+              );
+              final gutter = usable < 200 ? 4.0 : (height < 200 ? 8.0 : 16.0);
+              final pad =
+                  padding ??
+                  EdgeInsets.fromLTRB(
+                    base.left + (horizontal ? 40 : gutter),
+                    horizontal ? (height < 660 ? 10 : 20) : gutter / 2,
+                    // On narrow desktop panes the scrollbar's hit area
+                    // otherwise consumes the last few marks of a chart.
+                    base.right +
+                        (horizontal
+                            ? 120
+                            : math.max(gutter, desktopScrollbarGutterFor())),
+                    base.bottom + (horizontal ? (height < 660 ? 20 : 30) : 18),
+                  );
+              final bodyWidth = (constraints.maxWidth - pad.horizontal).clamp(
+                0.0,
+                620.0,
+              );
+              return HistoryStageLayoutScope(
+                isHorizontal: horizontal,
+                viewportHeight: height,
+                paneWidth: horizontal ? 360 : bodyWidth,
+                availableHeight: horizontal
+                    ? math.max(0, constraints.maxHeight - pad.vertical)
+                    : double.infinity,
+                child: Builder(
+                  builder: (context) {
+                    final items = children ?? builder!(context, horizontal);
+                    final panes = <Widget>[
+                      for (var i = 0; i < items.length; i++)
+                        _PaneAnchor(
+                          key: items[i].key == null
+                              ? null
+                              : ValueKey(items[i].key),
+                          child: HistoryEntrance(
+                            index: i,
+                            horizontal: horizontal,
+                            child: RepaintBoundary(child: items[i]),
+                          ),
+                        ),
+                    ];
+                    return FocusTraversalGroup(
+                      policy: WidgetOrderTraversalPolicy(),
+                      child: horizontal
+                          ? SmoothHorizontalScroll(
+                              controller: controller,
+                              builder: (context, scrollController) =>
+                                  _HistoryScroll(
+                                    horizontal: true,
+                                    padding: pad,
+                                    controller: scrollController,
+                                    child: Row(
+                                      spacing: 80,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: panes,
+                                    ),
+                                  ),
+                            )
+                          : _HistoryScroll(
+                              horizontal: false,
+                              padding: pad,
+                              child: Align(
+                                alignment: AlignmentDirectional.topCenter,
+                                child: SizedBox(
+                                  width: bodyWidth,
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      if (showCompactPeriodButton &&
+                                          historyPeriodInPage(
+                                            context.watch<ResponsiveProvider>(),
+                                          ))
+                                        const _CompactHistoryPeriodBar(),
+                                      ...panes,
+                                    ],
+                                  ),
                                 ),
                               ),
-                        );
-                      }
-
-                      return SingleChildScrollView(
-                        padding: effectivePadding,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            if (showCompactPeriodButton)
-                              const _CompactHistoryPeriodBar(),
-                            ...items,
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                );
-              },
-            );
-          },
-        );
-      },
+                            ),
+                    );
+                  },
+                ),
+              );
+            },
+          );
+        },
+      ),
     );
   }
 }
 
-/// Adaptive [SectionContainer] for History stage screens.
-///
-/// Reads [HistoryStageLayoutScope.maybeOf] once and applies the standard
-/// horizontal/vertical orientation, title height constraint, and section
-/// padding conventions used across History pages.
+class _HistoryScroll extends StatefulWidget {
+  const _HistoryScroll({
+    required this.horizontal,
+    required this.padding,
+    required this.child,
+    this.controller,
+  });
+
+  final bool horizontal;
+  final EdgeInsets padding;
+  final ScrollController? controller;
+  final Widget child;
+
+  @override
+  State<_HistoryScroll> createState() => _HistoryScrollState();
+}
+
+bool _isPlainKeyPress(KeyEvent event) {
+  final keys = HardwareKeyboard.instance;
+  return event is! KeyUpEvent &&
+      !keys.isMetaPressed &&
+      !keys.isControlPressed &&
+      !keys.isShiftPressed &&
+      !keys.isAltPressed;
+}
+
+KeyEventResult _scrollHistoryTo(
+  BuildContext context,
+  ScrollController controller,
+  double target,
+) {
+  final position = controller.position;
+  final offset = target.clamp(
+    position.minScrollExtent,
+    position.maxScrollExtent,
+  );
+  if (MediaQuery.disableAnimationsOf(context) ||
+      MediaQuery.accessibleNavigationOf(context)) {
+    controller.jumpTo(offset);
+  } else {
+    controller.animateTo(
+      offset,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutQuint,
+    );
+  }
+  return KeyEventResult.handled;
+}
+
+class _HistoryScrollState extends State<_HistoryScroll> {
+  final _vertical = ScrollController();
+  ScrollController get _controller => widget.controller ?? _vertical;
+
+  @override
+  void dispose() {
+    _vertical.dispose();
+    super.dispose();
+  }
+
+  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
+    if (!_isPlainKeyPress(event) || !_controller.hasClients) {
+      return KeyEventResult.ignored;
+    }
+    final position = _controller.position;
+    final step = position.viewportDimension * 0.85;
+    final target = switch (event.logicalKey) {
+      LogicalKeyboardKey.home => position.minScrollExtent,
+      LogicalKeyboardKey.end => position.maxScrollExtent,
+      LogicalKeyboardKey.pageUp => position.pixels - step,
+      LogicalKeyboardKey.pageDown => position.pixels + step,
+      _ => null,
+    };
+    if (target == null) return KeyEventResult.ignored;
+    return _scrollHistoryTo(context, _controller, target);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      skipTraversal: true,
+      onKeyEvent: _handleKey,
+      child: SingleChildScrollView(
+        scrollDirection: widget.horizontal ? Axis.horizontal : Axis.vertical,
+        controller: _controller,
+        padding: widget.padding,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+// Keep a pane's heading stationary while the user reads an overflowing body.
+// Listen on the heading alone so plots retain their own arrow-key controls.
+class _PaneScroll {
+  final controller = ScrollController();
+
+  static KeyEventResult fromHeading(FocusNode node, KeyEvent event) {
+    if (!_isPlainKeyPress(event)) return KeyEventResult.ignored;
+    final direction = switch (event.logicalKey) {
+      LogicalKeyboardKey.arrowUp => -1,
+      LogicalKeyboardKey.arrowDown => 1,
+      _ => 0,
+    };
+    if (direction == 0) return KeyEventResult.ignored;
+    final context = node.context!;
+    final controller = context.read<_PaneScroll>().controller;
+    if (controller.positions.length != 1) return KeyEventResult.ignored;
+    final position = controller.position;
+    if (!position.hasContentDimensions ||
+        position.maxScrollExtent <= position.minScrollExtent) {
+      return KeyEventResult.ignored;
+    }
+    return _scrollHistoryTo(
+      context,
+      controller,
+      position.pixels + direction * position.viewportDimension * 0.75,
+    );
+  }
+}
+
+/// Shared pane heading. Tappable headings use the same tab order, focus ring
+/// and accessible activation as chart marks. The heading is part of the pane, so
+/// scrolling the panorama moves the type and its content as one.
 class HistoryStageSection extends StatelessWidget {
   const HistoryStageSection({
     super.key,
     required this.title,
     required this.child,
     this.onTitleTap,
+    this.titleInset = 0,
+    this.width = 360,
     this.desktopOrientation = SectionTitleOrientation.vertical,
   });
 
   final String title;
   final Widget child;
   final VoidCallback? onTitleTap;
+  final double titleInset;
+  final double width;
   final SectionTitleOrientation desktopOrientation;
+
+  /// Header and content must agree on the occupied height. Large type and
+  /// high contrast turn the overlaid title into a separate line.
+  static ({double size, double slot, bool overlap}) headingMetrics(
+    BuildContext context, {
+    SectionTitleOrientation orientation = SectionTitleOrientation.horizontal,
+    bool actionable = true,
+  }) {
+    final layout = HistoryStageLayoutScope.maybeOf(context);
+    final horizontal = layout?.isHorizontal ?? false;
+    final paneWidth = layout?.paneWidth ?? 360;
+    final vertical =
+        horizontal && orientation == SectionTitleOrientation.vertical;
+    final metro = HistoryMetro.of(context);
+    final compact = layout?.compact ?? false;
+    final scaler = MediaQuery.textScalerOf(context);
+    final size = vertical
+        ? (compact ? 52.0 : 64.0)
+        : horizontal
+        ? (compact ? 60.0 : 72.0)
+        : (paneWidth * .157).clamp(24.0, 60.0);
+    final em = scaler.scale(size);
+    final overlap =
+        !vertical &&
+        !metro.highContrast &&
+        scaler.scale(16) <= 20 &&
+        (horizontal ||
+            (paneWidth >= 280 &&
+                orientation == SectionTitleOrientation.horizontal));
+    final rawSlot = vertical
+        ? 0.0
+        : overlap
+        ? em * (compact ? 28 / 60 : 34 / 72)
+        : math.max(48.0, em * 1.08 + 3);
+    final slot = horizontal && !vertical && overlap && actionable
+        ? math.max(historyActionExtent, rawSlot)
+        : rawSlot;
+    return (size: size, slot: slot, overlap: overlap);
+  }
 
   @override
   Widget build(BuildContext context) {
     final layout = HistoryStageLayoutScope.maybeOf(context);
-    final isHorizontal = layout?.isHorizontal ?? false;
-    final orientation = isHorizontal
-        ? desktopOrientation
-        : SectionTitleOrientation.horizontal;
-
-    return SectionContainer(
+    final horizontal = layout?.isHorizontal ?? false;
+    final paneWidth = horizontal ? width : layout?.paneWidth ?? 360;
+    final vertical =
+        horizontal && desktopOrientation == SectionTitleOrientation.vertical;
+    final metro = HistoryMetro.of(context);
+    final (:size, :slot, :overlap) = headingMetrics(
+      context,
+      orientation: desktopOrientation,
+      actionable: onTitleTap != null,
+    );
+    final em = MediaQuery.textScalerOf(context).scale(size);
+    final gap = vertical ? (metro.highContrast ? em + 8 : 40.0) : 0.0;
+    // Borrow space from the gap between phone sections. The letters may
+    // overlap the artwork, but a tap or an accessibility activation on the
+    // heading should never resolve to the first tile underneath it.
+    final spacing = paneWidth < 180 ? 18.0 : 38.0;
+    final leading = !horizontal && overlap && onTitleTap != null
+        ? (historyActionExtent - slot).clamp(0.0, spacing)
+        : 0.0;
+    final compact = layout?.compact ?? false;
+    final visualSlot = em * (compact ? 28 / 60 : 34 / 72);
+    final headingLeading = horizontal && !vertical && overlap && onTitleTap != null
+        ? (slot - visualSlot).clamp(0.0, historyActionExtent)
+        : leading;
+    final heading = _StageHeading(
       title: title,
-      onTitleTap: onTitleTap,
-      orientation: orientation,
-      maxTitleHeight: orientation == SectionTitleOrientation.vertical
-          ? layout?.availableHeight
-          : null,
-      padding: isHorizontal ? null : const EdgeInsets.only(bottom: 24.0),
-      childPadding: isHorizontal ? null : const EdgeInsets.only(top: 32.0),
-      child: child,
+      onPressed: onTitleTap,
+      leading: headingLeading,
+      vertical: vertical,
+      overlap: overlap,
+      fontSize: size,
+      maxLength: vertical ? (layout?.availableHeight ?? 600) : paneWidth,
+    );
+    // Paint the first row over the lower part of the heading.
+    final pane = Stack(
+      alignment: AlignmentDirectional.topStart,
+      clipBehavior: Clip.none,
+      children: [
+        PositionedDirectional(
+          start: vertical
+              ? (metro.highContrast ? 0 : gap - em / 2)
+              : titleInset - .06 * em,
+          top: 0,
+          child: horizontal
+              ? Focus(
+                  canRequestFocus: false,
+                  includeSemantics: false,
+                  onKeyEvent: _PaneScroll.fromHeading,
+                  child: heading,
+                )
+              : heading,
+        ),
+        Padding(
+          padding: EdgeInsetsDirectional.only(start: gap, top: slot + leading),
+          child: SizedBox(width: double.infinity, child: child),
+        ),
+      ],
+    );
+    return Padding(
+      padding: horizontal
+          ? EdgeInsets.zero
+          : EdgeInsets.only(bottom: spacing - leading),
+      child: SizedBox(
+        width: paneWidth,
+        child: horizontal
+            ? Provider<_PaneScroll>(
+                create: (_) => _PaneScroll(),
+                dispose: (_, pane) => pane.controller.dispose(),
+                child: pane,
+              )
+            : pane,
+      ),
+    );
+  }
+}
+
+class _StageHeading extends StatefulWidget {
+  const _StageHeading({
+    required this.title,
+    required this.onPressed,
+    required this.leading,
+    required this.vertical,
+    required this.overlap,
+    required this.fontSize,
+    required this.maxLength,
+  });
+
+  final String title;
+  final VoidCallback? onPressed;
+  final double leading;
+  final bool vertical;
+  final bool overlap;
+  final double fontSize;
+  final double maxLength;
+
+  @override
+  State<_StageHeading> createState() => _StageHeadingState();
+}
+
+class _StageHeadingState extends State<_StageHeading> {
+  bool _hovered = false;
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final vertical = widget.vertical;
+    final isCjk = const {
+      'zh',
+      'ja',
+      'ko',
+    }.contains(Localizations.localeOf(context).languageCode);
+    final color = _focused || m.highContrast
+        ? m.ink
+        : _hovered
+        ? m.secondary
+        : vertical
+        ? m.verticalTitle
+        : widget.overlap
+        ? m.title
+        : m.secondary;
+    final text = vertical ? widget.title.toUpperCase() : widget.title;
+    final upright = isCjk && vertical;
+    Widget heading = Text(
+      upright ? text.characters.join('\n') : text,
+      maxLines: upright ? null : 1,
+      softWrap: false,
+      style: m.type(
+        widget.fontSize,
+        height: vertical || !widget.overlap ? 1 : .8,
+        weight: vertical ? FontWeight.w800 : FontWeight.w600,
+        tracking: vertical ? .01 : -.035,
+        color: color,
+      ),
+    );
+    if (vertical && !upright) {
+      heading = RotatedBox(quarterTurns: 1, child: heading);
+    }
+    heading = ConstrainedBox(
+      constraints: vertical
+          ? BoxConstraints(maxHeight: widget.maxLength)
+          : BoxConstraints(maxWidth: widget.maxLength),
+      child: FittedBox(
+        alignment: AlignmentDirectional.topStart,
+        fit: BoxFit.scaleDown,
+        child: heading,
+      ),
+    );
+    final action = widget.onPressed;
+    if (action == null) {
+      return Semantics(
+        header: true,
+        label: widget.title,
+        excludeSemantics: true,
+        child: heading,
+      );
+    }
+    if (widget.leading > 0) {
+      heading = SizedBox(
+        height: historyActionExtent,
+        child: OverflowBox(
+          fit: OverflowBoxFit.deferToChild,
+          alignment: AlignmentDirectional.topStart,
+          minHeight: 0,
+          maxHeight: double.infinity,
+          child: Padding(
+            padding: EdgeInsets.only(top: widget.leading),
+            child: heading,
+          ),
+        ),
+      );
+    }
+    return HistoryAction(
+      label: widget.title,
+      header: true,
+      showHoverDecoration: false,
+      onFocusChange: (value) => setState(() => _focused = value),
+      onHover: (value) => setState(() => _hovered = value),
+      onPressed: action,
+      child: heading,
     );
   }
 }
@@ -219,36 +611,28 @@ class _CompactHistoryPeriodBar extends StatelessWidget {
     final scopeProvider = context.watch<HistoryScopeProvider?>();
     if (scopeProvider == null) return const SizedBox.shrink();
     final s = S.of(context);
-    final periodLabel = formatHistoryPeriodScope(context, scopeProvider.scope);
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12.0),
-      child: Align(
-        alignment: AlignmentDirectional.centerStart,
-        child: Tooltip(
-          message: s.historyPeriodScope,
-          child: Semantics(
-            button: true,
-            label: '${s.historyPeriodScope}: $periodLabel',
-            onTap: () => showHistoryPeriodDialog(context),
-            excludeSemantics: true,
-            child: Button(
-              onPressed: () => showHistoryPeriodDialog(context),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(Symbols.calendar_month, size: 16),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      periodLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
+    final label = formatHistoryPeriodScope(context, scopeProvider.scope);
+    return Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: HistoryAction(
+        label: '${s.historyPeriodScope}, $label',
+        tooltip: s.historyOpenPeriod,
+        onPressed: () => showHistoryPeriodDialog(context),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: FluentTheme.of(context).typography.bodyStrong,
+                ),
               ),
-            ),
+              const Icon(Symbols.keyboard_arrow_down, size: 18),
+            ],
           ),
         ),
       ),
@@ -280,7 +664,6 @@ class HistoryRawPane extends StatelessWidget {
   Widget build(BuildContext context) {
     final layout = HistoryStageLayoutScope.maybeOf(context);
     final isHorizontal = layout?.isHorizontal ?? false;
-    final resolvedWidth = width ?? (isHorizontal ? 340.0 : double.infinity);
 
     final spacedChildren = <Widget>[];
     for (int i = 0; i < children.length; i++) {
@@ -300,34 +683,37 @@ class HistoryRawPane extends StatelessWidget {
       content = Padding(padding: padding!, child: content);
     }
 
-    if (isHorizontal) {
-      return SizedBox(
-        width: resolvedWidth,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final fallbackHeight = layout?.availableHeight ?? double.infinity;
-            final maxPaneHeight = constraints.maxHeight.isFinite
-                ? constraints.maxHeight
-                : fallbackHeight;
-            if (maxPaneHeight.isFinite) {
-              return ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: math.max(0.0, maxPaneHeight),
-                ),
-                child: SingleChildScrollView(
-                  primary: false,
-                  padding: EdgeInsets.only(right: desktopScrollbarGutterFor()),
-                  child: content,
-                ),
-              );
-            }
-            return content;
-          },
-        ),
-      );
+    if (!isHorizontal) {
+      return SizedBox(width: double.infinity, child: content);
     }
 
-    return SizedBox(width: resolvedWidth, child: content);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxHeight = constraints.hasBoundedHeight
+            ? constraints.maxHeight
+            : layout!.availableHeight;
+        return SizedBox(
+          width:
+              width ??
+              (constraints.hasBoundedWidth ? constraints.maxWidth : 340),
+          child: maxHeight.isFinite
+              ? ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: math.max(0, maxHeight),
+                  ),
+                  child: SingleChildScrollView(
+                    primary: false,
+                    controller: context.watch<_PaneScroll?>()?.controller,
+                    padding: EdgeInsetsDirectional.only(
+                      end: desktopScrollbarGutterFor(),
+                    ),
+                    child: content,
+                  ),
+                )
+              : content,
+        );
+      },
+    );
   }
 }
 
@@ -347,7 +733,9 @@ class HistoryRawMetricRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final typography = FluentTheme.of(context).typography;
-    final captionColor = FluentTheme.of(context).resources.textFillColorSecondary;
+    final captionColor = FluentTheme.of(
+      context,
+    ).resources.textFillColorSecondary;
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2.0),

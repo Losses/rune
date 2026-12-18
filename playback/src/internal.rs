@@ -1620,11 +1620,12 @@ impl PlayerInternal {
                             playlist_mutated =
                                 (edit.placement == PlaylistPlacement::Replace && had_items) || added;
                             if added {
-                                self.add_to_playlist_tagged_with_origin(
+                                self.add_to_playlist_tagged_with_origins(
                                     edit.tracks,
                                     add_mode,
                                     edit.block,
                                     edit.origin,
+                                    edit.item_origins,
                                 );
                             }
                             if let Some(mode) = edit.playback_mode {
@@ -3182,6 +3183,17 @@ impl PlayerInternal {
         requested_block: Option<HandoffBlockId>,
         origin: Option<PlaybackOrigin>,
     ) {
+        self.add_to_playlist_tagged_with_origins(tracks, mode, requested_block, origin, Vec::new());
+    }
+
+    fn add_to_playlist_tagged_with_origins(
+        &mut self,
+        tracks: Vec<(PlayingItem, PlaybackSource)>,
+        mode: AddMode,
+        requested_block: Option<HandoffBlockId>,
+        origin: Option<PlaybackOrigin>,
+        item_origins: Vec<Option<PlaybackOrigin>>,
+    ) {
         debug!("Adding tracks to playlist with mode: {:?}", { mode });
         let count = tracks.len();
         let current_position = self.resolved_current_position();
@@ -3203,25 +3215,26 @@ impl PlayerInternal {
         let inherited_block =
             inherited_block_for_insert(&self.playlist, inherited_index, current_item);
         let block = requested_block.or(inherited_block);
+        let use_per_item = !item_origins.is_empty();
+        let mut per_item_origins = item_origins.into_iter();
+        let items = tracks.into_iter().map(|track| {
+            let entry_origin = if use_per_item {
+                per_item_origins.next().flatten()
+            } else {
+                origin.clone()
+            };
+            PlaylistItem {
+                item: track.0,
+                source: track.1,
+                block,
+                origin: entry_origin,
+            }
+        });
 
         if let Some(index) = insert_index {
-            self.playlist.splice(
-                index..index,
-                tracks.into_iter().map(|track| PlaylistItem {
-                    item: track.0,
-                    source: track.1,
-                    block,
-                    origin: origin.clone(),
-                }),
-            );
+            self.playlist.splice(index..index, items);
         } else {
-            self.playlist
-                .extend(tracks.into_iter().map(|track| PlaylistItem {
-                    item: track.0,
-                    source: track.1,
-                    block,
-                    origin: origin.clone(),
-                }));
+            self.playlist.extend(items);
         }
 
         self.playback_strategy.on_playlist_updated(
@@ -6038,6 +6051,7 @@ mod playback_state_tests {
                             playback_mode: None,
                             block: None,
                             origin: None,
+                            item_origins: Vec::new(),
                             load: Some(PlaylistLoad {
                                 start_index: 1,
                                 position: Duration::from_secs(1),
@@ -6093,6 +6107,7 @@ mod playback_state_tests {
                             playback_mode: None,
                             block: None,
                             origin: None,
+                            item_origins: Vec::new(),
                             load: None,
                             started_playback: None,
                         },
@@ -6137,6 +6152,7 @@ mod playback_state_tests {
                         playback_mode: None,
                         block: None,
                         origin: None,
+                        item_origins: Vec::new(),
                         load: None,
                         started_playback: None,
                     }, None))?;
@@ -8078,6 +8094,7 @@ mod playback_state_tests {
                             tracks: vec![(track.clone(), PlaybackSource::LibraryStream)],
                             block: None,
                             origin: None,
+                            item_origins: Vec::new(),
                             started_playback: None,
                             playback_mode: None,
                             load: Some(PlaylistLoad {
@@ -8760,6 +8777,7 @@ mod playback_state_tests {
                     load: None,
                     block: None,
                     origin: None,
+                    item_origins: Vec::new(),
                     started_playback: None,
                 };
                 let completion =
@@ -10672,6 +10690,7 @@ mod playback_state_tests {
                             }),
                             block: None,
                             origin: Some(origin.clone()),
+                            item_origins: Vec::new(),
                             started_playback: None,
                         },
                         None,
@@ -10741,6 +10760,7 @@ mod playback_state_tests {
                             }),
                             block: None,
                             origin: Some(origin.clone()),
+                            item_origins: Vec::new(),
                             started_playback: None,
                         },
                         None,

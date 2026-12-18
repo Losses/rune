@@ -24,7 +24,12 @@ use futures::StreamExt;
 use tokio::sync::{Mutex, RwLock};
 use tower::ServiceExt;
 
-use crate::{library_pool::LibraryPool, messages::LibraryContentChanged, node::NodeContext};
+use crate::{
+    handlers::history::notify_history_changed,
+    library_pool::{LibraryHandle, LibraryPool},
+    messages::LibraryContentChanged,
+    node::NodeContext,
+};
 use http::{BlobContext, SharedLibrary, blob_router};
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
@@ -61,12 +66,26 @@ pub(super) fn pool_router(global: Arc<NodeContext>, node_id: Uuid) -> axum::Rout
 }
 
 pub(super) fn library_notification(
-    global: &NodeContext,
-    root: &str,
+    global: &Arc<NodeContext>,
+    library: &LibraryHandle,
 ) -> Arc<dyn Fn() + Send + Sync> {
+    let weak = Arc::downgrade(global);
     let broadcaster = global.broadcaster.clone();
-    let path = root.to_owned();
-    Arc::new(move || broadcaster.broadcast(&LibraryContentChanged { path: path.clone() }))
+    let path = library.display_name.clone();
+    let library_id = library.library_id;
+    Arc::new(move || {
+        broadcaster.broadcast(&LibraryContentChanged { path: path.clone() });
+        if let Some(node) = weak.upgrade() {
+            tokio::spawn(async move {
+                if let Ok(params) = node.current_ui().await
+                    && let Some(open) = &params.library
+                    && open.library_id == library_id
+                {
+                    notify_history_changed(&node, open);
+                }
+            });
+        }
+    })
 }
 
 fn library_not_served() -> Response {
@@ -153,7 +172,7 @@ async fn serve_library(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         };
-        let notify = library_notification(&global, &library.display_name.clone());
+        let notify = library_notification(&global, &library);
         let store = Arc::new(RwLock::new(library.library_sync.clone()));
         let router = library_router(SharedLibrary(store.clone()), notify.clone()).merge(
             blob_router(BlobContext {

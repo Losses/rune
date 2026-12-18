@@ -207,6 +207,9 @@ jobs:
         run: |
           flutter gen-l10n
           flutter test lib/test
+          TZ=America/New_York flutter test --dart-define=RUNE_TEST_DST=true \
+            lib/test/history_collection_test.dart \
+            --plain-name 'calendar rollover uses local midnights across DST changes'
 
       
 

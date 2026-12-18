@@ -15,6 +15,9 @@ class FlipText extends StatefulWidget {
   final Color glowColor;
   final double glowRadius;
 
+  /// Limits the lines before the flight transform is applied.
+  final int? maxLines;
+
   const FlipText({
     super.key,
     required this.flipKey,
@@ -26,6 +29,7 @@ class FlipText extends StatefulWidget {
     this.color,
     this.glowColor = Colors.transparent,
     this.glowRadius = 0,
+    this.maxLines,
   });
 
   @override
@@ -158,7 +162,7 @@ class FlipTextState extends State<FlipText> {
           key: _globalKey,
           scale: widget.scale,
           alignment: Alignment.topLeft,
-          child: Text(widget.text),
+          child: Text(widget.text, maxLines: widget.maxLines),
         ),
       ),
     );

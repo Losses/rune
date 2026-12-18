@@ -23,3 +23,10 @@ const Set<String> _historyPeriodScopedRoutes = {
 /// Returns whether [path] participates in the shared History period scope.
 bool isHistoryPeriodScopedRoute(String? path) =>
     path != null && _historyPeriodScopedRoutes.contains(path);
+
+/// Whether the shared History navigation applies to [path].
+/// Timeline and Cosmos have their own time controls.
+bool isHistoryRoute(String? path) =>
+    isHistoryPeriodScopedRoute(path) ||
+    path == historyTimelineRoute ||
+    path == historyCosmosRoute;

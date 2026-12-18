@@ -33,7 +33,7 @@ use crate::macros::RequestSlots;
 use crate::node::{HandoffPause, HandoffPlaybackEvent, HandoffPlaybackReport, HandoffRun};
 use crate::request_error::{ExpectedRequestError, player_command_error};
 use crate::request_owner::{Implementation, refuse_libraries_kept_here};
-use crate::rpc::{NamedLibraries, TargetRequest};
+use crate::rpc::{NamedLibraries, TargetRequest, dispatch_gui_request};
 use crate::server::libraries::{cast_library_state, cast_library_states, parse_library_ids};
 use crate::service::{ServiceBinding, item_slots};
 use crate::{
@@ -267,6 +267,7 @@ struct PlaylistEditOptions {
     position: Option<Duration>,
     play: LoadPlay,
     origin: Option<PlaybackOrigin>,
+    item_origins: Vec<Option<PlaybackOrigin>>,
 }
 
 /// The prepared queue position of the occurrence `requested_start_index` names in
@@ -317,6 +318,7 @@ fn edit_playlist(
         position,
         play,
         origin,
+        item_origins,
     } = options;
     let placement = match mode {
         PlaylistOperateMode::PlayNext => PlaylistPlacement::PlayNext,
@@ -350,6 +352,7 @@ fn edit_playlist(
             load,
             block: None,
             origin,
+            item_origins,
             started_playback: None,
         },
     )
@@ -1119,7 +1122,34 @@ impl Signal for TakeBackHandoffBlockRequest {
             playback_mode: result.playback_mode.into(),
             playing: result.playing,
             revision,
+            item_origins: Vec::new(),
         }))
+    }
+}
+
+impl ParamsExtractor for LoadWithOriginRequest {
+    type Params = GlobalParams;
+
+    fn extract_params(&self, params: &GlobalParams) -> Self::Params {
+        params.clone()
+    }
+}
+
+impl Signal for LoadWithOriginRequest {
+    type Params = GlobalParams;
+    type Response = LoadResolvedItemsResponse;
+
+    async fn handle(
+        &self,
+        params: Self::Params,
+        _session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        // Go through session dispatch so a player switch still cancels a
+        // pending local load, and the active renderer keeps its own grants.
+        let mut load = request.load.clone();
+        load.origin = Some(request.origin.clone());
+        dispatch_gui_request(&params, &load).await
     }
 }
 
@@ -1169,7 +1199,8 @@ impl Signal for LoadResolvedItemsRequest {
                                         Duration::try_from_secs_f64(seconds).ok()
                                     }),
                                     play: request.play,
-                                    origin: None,
+                                    origin: request.origin.clone().map(Into::into),
+                                    item_origins: Vec::new(),
                                 },
                             );
                             edit.started_playback = Some(started_report);
@@ -1312,7 +1343,8 @@ impl Signal for LoadResolvedItemsRequest {
                                 playback_mode: request.playback_mode,
                                 position,
                                 play: request.play,
-                                origin: None,
+                                origin: request.origin.clone().map(Into::into),
+                                item_origins: Vec::new(),
                             },
                         );
                         edit.started_playback = Some(started_report);
@@ -1480,7 +1512,16 @@ async fn apply_cast_load(
     request: &LoadResolvedItemsRequest,
     session: Option<&Session>,
 ) -> Result<ResolvedItemsLoadResult> {
-    let (result, _) = apply_resolved_items_load(node, request, None, session).await?;
+    apply_cast_load_with_origins(node, request, &[], session).await
+}
+
+async fn apply_cast_load_with_origins(
+    node: &NodeContext,
+    request: &LoadResolvedItemsRequest,
+    item_origins: &[Option<PlaybackOriginSignal>],
+    session: Option<&Session>,
+) -> Result<ResolvedItemsLoadResult> {
+    let (result, _) = apply_resolved_items_load(node, request, None, item_origins, session).await?;
     Ok(result)
 }
 
@@ -1493,7 +1534,8 @@ async fn apply_handoff_load(
     if request.mode != PlaylistOperateMode::PlayNext {
         return Err(ExpectedRequestError::invalid_input("Handoff load must use PlayNext").into());
     }
-    let (_, handoff_item) = apply_resolved_items_load(node, request, Some(block), session).await?;
+    let (_, handoff_item) =
+        apply_resolved_items_load(node, request, Some(block), &[], session).await?;
     handoff_item.ok_or_else(|| {
         ExpectedRequestError::Unavailable {
             what: "handoff block item",
@@ -1509,6 +1551,7 @@ async fn apply_resolved_items_load(
     node: &NodeContext,
     request: &LoadResolvedItemsRequest,
     block: Option<PlayerHandoffBlockId>,
+    item_origins: &[Option<PlaybackOriginSignal>],
     session: Option<&Session>,
 ) -> Result<(ResolvedItemsLoadResult, Option<PlayingItemRef>)> {
     let position = request
@@ -1626,10 +1669,16 @@ async fn apply_resolved_items_load(
             }
         }
     }
-    let prepared = items
-        .iter()
-        .filter_map(|item| prepared_by_item.get(item).cloned())
-        .collect::<Vec<_>>();
+    let mut prepared = Vec::with_capacity(items.len());
+    let mut prepared_origins = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(entry) = prepared_by_item.get(item) {
+            prepared.push(entry.clone());
+            if !item_origins.is_empty() {
+                prepared_origins.push(item_origins.get(idx).cloned().flatten().map(Into::into));
+            }
+        }
+    }
     let requested_start_index = request
         .start_index
         .map(usize::try_from)
@@ -1688,7 +1737,7 @@ async fn apply_resolved_items_load(
                 position,
                 play,
                 playback_mode: request.playback_mode.map(Into::into),
-                origin: None,
+                origin: request.origin.clone().map(Into::into),
                 initiator: load_initiator(session),
             })
             .await?;
@@ -1707,7 +1756,8 @@ async fn apply_resolved_items_load(
                             playback_mode: request.playback_mode,
                             position,
                             play: request.play,
-                            origin: None,
+                            origin: request.origin.clone().map(Into::into),
+                            item_origins: prepared_origins.clone(),
                         },
                     );
                     edit.started_playback = Some(started_report);
@@ -2069,6 +2119,11 @@ pub(crate) fn session_snapshot_from_status(
             })),
         })
         .collect::<Result<Vec<_>>>()?;
+    let item_origins = status
+        .playlist
+        .iter()
+        .map(|entry| entry.origin.clone().map(Into::into))
+        .collect();
     Ok(SessionSnapshotResponse {
         call_id: None,
         items,
@@ -2083,6 +2138,7 @@ pub(crate) fn session_snapshot_from_status(
         playback_mode: status.playback_mode.into(),
         playing: status.state == PlayerPlaybackState::Playing,
         revision,
+        item_origins,
     })
 }
 
@@ -2493,6 +2549,7 @@ fn copy_session_snapshot(snapshot: &SessionSnapshotResponse) -> SessionSnapshotR
         playback_mode: snapshot.playback_mode,
         playing: snapshot.playing,
         revision: snapshot.revision,
+        item_origins: snapshot.item_origins.clone(),
     }
 }
 
@@ -2514,6 +2571,7 @@ fn handoff_load(
         } else {
             LoadPlay::Pause
         },
+        origin: None,
     }
 }
 
@@ -2666,8 +2724,11 @@ async fn hand_off_to_this_device(
                 warn!("Could not clear local queue after failed handoff: {restore_error:#}");
             }
         } else {
+            let original_origins = original.item_origins.clone();
             let restore = handoff_load(original, PlaylistOperateMode::Replace);
-            if let Err(restore_error) = apply_cast_load(node, &restore, None).await {
+            if let Err(restore_error) =
+                apply_cast_load_with_origins(node, &restore, &original_origins, None).await
+            {
                 warn!("Could not restore local queue after failed handoff: {restore_error:#}");
             }
         }
@@ -2885,6 +2946,96 @@ mod handoff_confirmation_tests {
                 what: "handed-off track"
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn session_snapshot_preserves_per_entry_origins_without_changing_wire_format() -> Result<()> {
+        let library_id = Uuid::new_v4();
+        let track_a = Uuid::new_v4().to_string();
+        let track_b = Uuid::new_v4().to_string();
+        let track_c = Uuid::new_v4().to_string();
+        let origin_a = PlaybackOrigin {
+            context: "album".to_owned(),
+            entity_uuid: Some("album-1".to_owned()),
+        };
+        let origin_c = PlaybackOrigin {
+            context: "playlist".to_owned(),
+            entity_uuid: Some("playlist-9".to_owned()),
+        };
+        let status = PlayerStatus {
+            item: Some(PlayingItem::LibraryTrack {
+                library_id,
+                track: track_a.clone(),
+            }),
+            index: Some(0),
+            path: None,
+            position: Duration::from_secs(12),
+            state: PlayerPlaybackState::Paused,
+            playlist: Arc::from(vec![
+                playback::player::QueueEntry {
+                    item: PlayingItem::LibraryTrack {
+                        library_id,
+                        track: track_a.clone(),
+                    },
+                    block: None,
+                    origin: Some(origin_a.clone()),
+                },
+                playback::player::QueueEntry {
+                    item: PlayingItem::LibraryTrack {
+                        library_id,
+                        track: track_b.clone(),
+                    },
+                    block: None,
+                    origin: None,
+                },
+                playback::player::QueueEntry {
+                    item: PlayingItem::LibraryTrack {
+                        library_id,
+                        track: track_c.clone(),
+                    },
+                    block: None,
+                    origin: Some(origin_c.clone()),
+                },
+            ]),
+            unavailable: Arc::from([]),
+            unavailable_reasons: Arc::new(HashMap::new()),
+            playback_mode: playback::PlaybackMode::Sequential,
+            ready: true,
+            volume: 1.0,
+            hosted_by: None,
+            host_shows_in_media_controls: false,
+            host_buffering: false,
+        };
+
+        let snapshot = session_snapshot_from_status(status, 7, &HashSet::new())?;
+        assert_eq!(snapshot.item_origins.len(), 3);
+        assert_eq!(
+            snapshot.item_origins[0]
+                .as_ref()
+                .map(|o| o.context.as_str()),
+            Some("album")
+        );
+        assert!(snapshot.item_origins[1].is_none());
+        assert_eq!(
+            snapshot.item_origins[2]
+                .as_ref()
+                .map(|o| o.context.as_str()),
+            Some("playlist")
+        );
+
+        let copied = copy_session_snapshot(&snapshot);
+        assert_eq!(copied.item_origins.len(), 3);
+
+        let mut without_origins = copy_session_snapshot(&snapshot);
+        without_origins.item_origins.clear();
+        let bytes_with = rinf::serialize(&snapshot)?;
+        let bytes_without = rinf::serialize(&without_origins)?;
+        assert_eq!(bytes_with, bytes_without);
+
+        let decoded: SessionSnapshotResponse = rinf::deserialize(&bytes_with)?;
+        assert!(decoded.item_origins.is_empty());
+        assert_eq!(decoded.items.len(), 3);
         Ok(())
     }
 

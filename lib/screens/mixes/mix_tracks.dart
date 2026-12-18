@@ -56,7 +56,7 @@ class _MixTrackesPageState extends State<MixTrackesPage> {
         } else {
           final rawTitle = widget.title ?? snapshot.data!.$2.name;
           return QueryTracksPage(
-            queries: QueryList(snapshot.data!.$1),
+            queries: QueryList.savedMix(snapshot.data!.$1),
             title: formatCollectionDisplayName(
               context,
               rawTitle,

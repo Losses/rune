@@ -51,6 +51,7 @@ class TrackSearchItemState extends SearchCardState<TrackSearchItem> {
     safeOperatePlaybackWithMixQuery(
       context: context,
       queries: const QueryList([]),
+      source: HistoryPlaySourceContext.search,
       playbackMode: null,
       hintPosition: 0,
       initialPlaybackId: widget.item.id,
@@ -78,6 +79,11 @@ class TrackSearchItemState extends SearchCardState<TrackSearchItem> {
 
   @override
   void onMiddleClick(BuildContext context, Offset position) {
-    executeMiddleClickAction(context, CollectionType.track, widget.item.id);
+    executeMiddleClickAction(
+      context,
+      CollectionType.track,
+      widget.item.id,
+      source: HistoryPlaySourceContext.search,
+    );
   }
 }

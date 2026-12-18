@@ -118,30 +118,27 @@ void main() {
     );
   }, variant: _iOS);
 
-  testWidgets('the strip starts below the header in the car layout', (
-    tester,
-  ) async {
-    // The car layout's header is lower than the full one.
-    const car = Size(800, 320);
-    expect(
-      await drag(
-        tester,
-        from: const Offset(5, 90),
-        by: const Offset(145, 0),
-        size: car,
-      ),
-      1,
-    );
-    expect(
-      await drag(
-        tester,
-        from: const Offset(5, 70),
-        by: const Offset(145, 0),
-        size: car,
-      ),
-      0,
-    );
-  }, variant: _iOS);
+  for (final (name, size, bottom) in const [
+    ('fish', Size(800, 280), 84.0),
+    ('car', Size(800, 320), 96.0),
+  ]) {
+    testWidgets('the strip starts below the last link in $name', (
+      tester,
+    ) async {
+      // Even the last pixel of a 48px link belongs to the header.
+      for (final (y, pops) in [(bottom - 1, 0), (bottom, 1)]) {
+        expect(
+          await drag(
+            tester,
+            from: Offset(5, y),
+            by: const Offset(145, 0),
+            size: size,
+          ),
+          pops,
+        );
+      }
+    }, variant: _iOS);
+  }
 
   testWidgets('disabled never goes back', (tester) async {
     expect(

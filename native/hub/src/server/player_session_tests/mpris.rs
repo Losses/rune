@@ -94,6 +94,7 @@ async fn check_mpris_selection(local_paused: bool) -> Result<()> {
                 playback_mode: None,
                 position_seconds: None,
                 play: LoadPlay::Play,
+                origin: None,
             },
         )
         .await?;
