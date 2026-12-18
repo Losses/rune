@@ -491,6 +491,7 @@ struct GlResources {
     torii_sea: Option<scenes::torii_sea::ToriiSeaMeshes>,
     armillary: Option<scenes::armillary::ArmillaryMeshes>,
     growth: Option<scenes::growth::GrowthMeshes>,
+    emoji_tunnel: Option<scenes::emoji_tunnel::EmojiTunnelMeshes>,
     bellamy_backdrop_key: Option<(u32, u32, [u32; 4])>,
 }
 
@@ -1010,6 +1011,28 @@ impl<'a> ScenePassContext<'a> {
         }
     }
 
+    pub(crate) fn ensure_depth_mrt_scene_target_with_formats(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        color_format: crate::fbo::TextureFormat,
+        aux_format: crate::fbo::TextureFormat,
+    ) -> Result<(Framebuffer, Texture, Texture, Texture)> {
+        let res = self.renderer.gl_res.as_mut().expect("gl_res initialized");
+        // SAFETY: Active GL context, `GlStateGuard`, and initialized `gl_res` guaranteed.
+        unsafe {
+            res.fbo_pool.ensure_depth_mrt_scene_target_with_formats(
+                self.gl,
+                key,
+                width,
+                height,
+                color_format,
+                aux_format,
+            )
+        }
+    }
+
     pub(crate) fn ensure_depth_only_target(
         &mut self,
         key: &str,
@@ -1114,6 +1137,31 @@ impl<'a> ScenePassContext<'a> {
     pub(crate) fn put_armillary_meshes(&mut self, meshes: scenes::armillary::ArmillaryMeshes) {
         if let Some(gl_res) = self.renderer.gl_res.as_mut() {
             gl_res.armillary = Some(meshes);
+        }
+    }
+
+    pub(crate) fn take_or_init_emoji_tunnel_meshes(
+        &mut self,
+    ) -> Result<scenes::emoji_tunnel::EmojiTunnelMeshes> {
+        let existing = self
+            .renderer
+            .gl_res
+            .as_mut()
+            .expect("gl_res")
+            .emoji_tunnel
+            .take();
+        match existing {
+            Some(m) => Ok(m),
+            None => scenes::emoji_tunnel::EmojiTunnelMeshes::new(self.mesh_ctx()),
+        }
+    }
+
+    pub(crate) fn put_emoji_tunnel_meshes(
+        &mut self,
+        meshes: scenes::emoji_tunnel::EmojiTunnelMeshes,
+    ) {
+        if let Some(gl_res) = self.renderer.gl_res.as_mut() {
+            gl_res.emoji_tunnel = Some(meshes);
         }
     }
 
@@ -2003,6 +2051,9 @@ impl GlVisualizerRenderer {
             if let Some(mut growth) = res.growth.take() {
                 growth.destroy(mesh_ctx);
             }
+            if let Some(mut emoji_tunnel) = res.emoji_tunnel.take() {
+                emoji_tunnel.destroy(mesh_ctx);
+            }
             res.fbo_pool.destroy_all(gl);
             for loaded in &res.programs {
                 gl.delete_program(loaded.program);
@@ -2111,6 +2162,7 @@ impl GlVisualizerRenderer {
             torii_sea: None,
             armillary: None,
             growth: None,
+            emoji_tunnel: None,
             bellamy_backdrop_key: None,
         });
         Ok(())
@@ -3121,6 +3173,8 @@ mod tests {
             "emoji_tunnel_lite.frag",
             "emoji_tunnel_t0.frag",
             "emoji_tunnel_t1.frag",
+            "emoji_tunnel/resolve.frag",
+            "emoji_tunnel/resolve_lite.frag",
             "growth_view.frag",
             "growth_view_lite.frag",
             "growth_geom_lite.frag",
@@ -3365,6 +3419,21 @@ mod tests {
                 ("growth/sky.vert", "growth/sky_t0.frag"),
                 ("growth/sky.vert", "growth/sky_lite.frag"),
                 ("growth/sky.vert", "growth/sky.frag"),
+                ("emoji_tunnel/badge.vert", "emoji_tunnel/badge.frag"),
+                ("emoji_tunnel/flake.vert", "emoji_tunnel/flake.frag"),
+                ("emoji_tunnel/backdrop.vert", "emoji_tunnel/backdrop.frag"),
+                (
+                    "emoji_tunnel/backdrop.vert",
+                    "emoji_tunnel/backdrop_lite.frag",
+                ),
+                (
+                    "emoji_tunnel/backdrop.vert",
+                    "emoji_tunnel/backdrop_t0.frag",
+                ),
+                ("emoji_tunnel/emoji.vert", "emoji_tunnel/emoji.frag"),
+                ("emoji_tunnel/emoji.vert", "emoji_tunnel/emoji_t1.frag"),
+                ("emoji_tunnel/emoji.vert", "emoji_tunnel/emoji_t0.frag"),
+                ("emoji_tunnel/fx.vert", "emoji_tunnel/fx.frag"),
             ];
             for (idx, (vert_key, frag_key)) in crt_wall_rast_pairs.iter().enumerate() {
                 let vert_src = preprocess_vertex_shader_with_deps(&provider, vert_key, dialect)

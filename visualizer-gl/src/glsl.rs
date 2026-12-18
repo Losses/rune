@@ -327,6 +327,69 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "emoji_tunnel_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel_body.glsl"
         )),
+        "emoji_tunnel/rast_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/rast_common.glsl"
+        )),
+        "emoji_tunnel/material_common.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/material_common.glsl"
+        )),
+        "emoji_tunnel/badge.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/badge.vert"
+        )),
+        "emoji_tunnel/badge.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/badge.frag"
+        )),
+        "emoji_tunnel/flake.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/flake.vert"
+        )),
+        "emoji_tunnel/flake.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/flake.frag"
+        )),
+        "emoji_tunnel/backdrop.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop.vert"
+        )),
+        "emoji_tunnel/backdrop_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop_body.glsl"
+        )),
+        "emoji_tunnel/backdrop.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop.frag"
+        )),
+        "emoji_tunnel/backdrop_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop_lite.frag"
+        )),
+        "emoji_tunnel/backdrop_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/backdrop_t0.frag"
+        )),
+        "emoji_tunnel/fx.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/fx.vert"
+        )),
+        "emoji_tunnel/fx.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/fx.frag"
+        )),
+        "emoji_tunnel/emoji.vert" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji.vert"
+        )),
+        "emoji_tunnel/emoji_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji_body.glsl"
+        )),
+        "emoji_tunnel/emoji.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji.frag"
+        )),
+        "emoji_tunnel/emoji_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji_t1.frag"
+        )),
+        "emoji_tunnel/emoji_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/emoji_t0.frag"
+        )),
+        "emoji_tunnel/resolve_body.glsl" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/resolve_body.glsl"
+        )),
+        "emoji_tunnel/resolve.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/resolve.frag"
+        )),
+        "emoji_tunnel/resolve_lite.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel/resolve_lite.frag"
+        )),
         "growth_common.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/growth_common.glsl"
         )),

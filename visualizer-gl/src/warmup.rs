@@ -71,7 +71,17 @@ const MESA_GLES_WEIGHTS: &[(&str, f64)] = &[
     ("composite.frag", 3.5),
     ("bloom_pass.frag", 1.5),
     ("bloom_up.frag", 1.5),
-    ("emoji_tunnel.frag", 3.0),
+    ("emoji_tunnel/badge.frag", 2.0),
+    ("emoji_tunnel/flake.frag", 1.5),
+    ("emoji_tunnel/backdrop.frag", 2.5),
+    ("emoji_tunnel/backdrop_lite.frag", 2.2),
+    ("emoji_tunnel/backdrop_t0.frag", 2.0),
+    ("emoji_tunnel/emoji.frag", 2.8),
+    ("emoji_tunnel/emoji_t1.frag", 2.2),
+    ("emoji_tunnel/emoji_t0.frag", 1.8),
+    ("emoji_tunnel/fx.frag", 1.2),
+    ("emoji_tunnel/resolve.frag", 1.5),
+    ("emoji_tunnel/resolve_lite.frag", 1.2),
     ("bellamy_backdrop.frag", 2.5),
     ("bellamy.frag", 4.0),
     ("armillary/planet.frag", 2.0),
@@ -146,7 +156,17 @@ const ANGLE_D3D11_WEIGHTS: &[(&str, f64)] = &[
     ("composite.frag", 5.0),
     ("bloom_pass.frag", 1.8),
     ("bloom_up.frag", 1.8),
-    ("emoji_tunnel.frag", 4.0),
+    ("emoji_tunnel/badge.frag", 2.6),
+    ("emoji_tunnel/flake.frag", 1.8),
+    ("emoji_tunnel/backdrop.frag", 3.2),
+    ("emoji_tunnel/backdrop_lite.frag", 2.8),
+    ("emoji_tunnel/backdrop_t0.frag", 2.4),
+    ("emoji_tunnel/emoji.frag", 3.6),
+    ("emoji_tunnel/emoji_t1.frag", 2.8),
+    ("emoji_tunnel/emoji_t0.frag", 2.2),
+    ("emoji_tunnel/fx.frag", 1.5),
+    ("emoji_tunnel/resolve.frag", 2.0),
+    ("emoji_tunnel/resolve_lite.frag", 1.5),
     ("bellamy_backdrop.frag", 3.0),
     ("bellamy.frag", 5.5),
     ("armillary/planet.frag", 2.5),
@@ -342,14 +362,38 @@ pub fn build_warmup_plan(tier: DeviceTier) -> Vec<WarmupStep> {
         });
     }
 
-    // 2. Emoji Tunnel
+    // 2. Emoji Tunnel (valid state len >= 3992 with visible badge, flake, emoji, spark, light)
     {
-        let snap = base_snapshot("Emoji Tunnel", tier, 2.0);
+        let snap = build_emoji_tunnel_snapshot(tier);
+        let (backdrop_frag, emoji_frag, resolve_frag) = match tier {
+            DeviceTier::T0 => (
+                "emoji_tunnel/backdrop_t0.frag",
+                "emoji_tunnel/emoji_t0.frag",
+                "emoji_tunnel/resolve_lite.frag",
+            ),
+            DeviceTier::T1 => (
+                "emoji_tunnel/backdrop_lite.frag",
+                "emoji_tunnel/emoji_t1.frag",
+                "emoji_tunnel/resolve_lite.frag",
+            ),
+            DeviceTier::T2 | DeviceTier::T3 => (
+                "emoji_tunnel/backdrop.frag",
+                "emoji_tunnel/emoji.frag",
+                "emoji_tunnel/resolve.frag",
+            ),
+        };
         steps.push(WarmupStep {
             id: "emoji_tunnel".to_string(),
             scene: ActiveScene::EmojiTunnel,
             snapshot: snap,
-            expected_shaders: vec!["emoji_tunnel.frag"],
+            expected_shaders: vec![
+                "emoji_tunnel/badge.frag",
+                "emoji_tunnel/flake.frag",
+                backdrop_frag,
+                emoji_frag,
+                "emoji_tunnel/fx.frag",
+                resolve_frag,
+            ],
         });
     }
 
@@ -617,6 +661,67 @@ fn base_snapshot(scene_name: &str, tier: DeviceTier, time: f32) -> FrameSnapshot
     snap.post[8] = 1.0; // saturation
     snap.spectrum = vec![0.45; 64];
     snap.waveform = vec![0.1; 64];
+    snap
+}
+
+fn build_emoji_tunnel_snapshot(tier: DeviceTier) -> FrameSnapshot {
+    let mut snap = base_snapshot("Emoji Tunnel", tier, 2.0);
+    let mut st = vec![0.0_f32; 3992];
+
+    // Header: (phase, turn, colour, focal)
+    st[0] = 2.0;
+    st[1] = 0.25;
+    st[2] = 0.5;
+    st[3] = 1.4;
+    // cam_pos = (0, 0, 0), cam_fwd = (0, 0, 1), cam_right = (1, 0, 0), cam_up = (0, 1, 0)
+    st[10] = 1.0;
+    st[12] = 1.0;
+    st[17] = 1.0;
+
+    // Palette & ramp defaults so shading is finite and non-black.
+    for k in 0..28 {
+        let base = 20 + k * 4;
+        st[base] = 0.6;
+        st[base + 1] = 0.5;
+        st[base + 2] = 0.4;
+    }
+
+    // Place 5 visible items in front of camera (badge, flake, emoji, spark, light)
+    // so every hardware rasterization pass compiles and draws during warmup.
+    let items: [(usize, f32, f32, f32, f32, f32); 5] = [
+        (0, -1.0, 0.0, 8.0, 0.5, 6.0),   // BADGE (kind 0, shape 6)
+        (1, 1.0, 0.0, 9.0, 0.5, 10.0),   // CUBE/FLAKE (kind 1)
+        (2, 0.0, 0.5, 10.0, 0.8, 30.0),  // EMOJI (kind 3)
+        (3, -0.5, -0.5, 7.0, 0.4, 20.0), // SPARK (kind 2)
+        (4, 0.5, -0.5, 7.5, 0.5, 40.0),  // LIGHT (kind 4)
+    ];
+    for (idx, x, y, z, sz, kind_shape) in items {
+        let p = 132 + idx * 4;
+        st[p] = x;
+        st[p + 1] = y;
+        st[p + 2] = z;
+        st[p + 3] = sz;
+
+        let rx = 904 + idx * 4;
+        st[rx] = 1.0;
+        st[rx + 3] = kind_shape;
+
+        let ry = 1676 + idx * 4;
+        st[ry + 1] = 1.0;
+        st[ry + 3] = 1.0;
+
+        let rz = 2448 + idx * 4;
+        st[rz + 2] = 1.0;
+        st[rz + 3] = 1.0;
+
+        let sc = 3220 + idx * 4;
+        st[sc] = x / z * 1.4;
+        st[sc + 1] = y / z * 1.4;
+        st[sc + 2] = 0.25;
+        st[sc + 3] = z;
+    }
+
+    snap.state = st;
     snap
 }
 

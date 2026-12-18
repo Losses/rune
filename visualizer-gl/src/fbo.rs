@@ -706,6 +706,8 @@ pub struct DepthMrtSceneTarget {
     pub depth_texture: Texture,
     pub width: u32,
     pub height: u32,
+    pub color_format: TextureFormat,
+    pub aux_format: TextureFormat,
 }
 
 impl DepthMrtSceneTarget {
@@ -717,12 +719,30 @@ impl DepthMrtSceneTarget {
     /// # Safety
     /// Must be called with a valid, current OpenGL / OpenGL ES context.
     pub unsafe fn create(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            Self::create_with_formats(gl, width, height, TextureFormat::Rgba8, TextureFormat::R8)
+        }
+    }
+
+    /// Allocate a 2-attachment MRT scene target with explicit per-attachment
+    /// formats (`LINEAR`, `CLAMP_TO_EDGE`) and a `DEPTH_COMPONENT24` depth
+    /// texture (`NEAREST`, `CLAMP_TO_EDGE`).
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn create_with_formats(
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        color_format: TextureFormat,
+        aux_format: TextureFormat,
+    ) -> Result<Self> {
         let color_texture = unsafe {
             create_texture(
                 gl,
                 width,
                 height,
-                TextureFormat::Rgba8,
+                color_format,
                 TextureSampling::linear_clamp(),
             )
         }?;
@@ -732,7 +752,7 @@ impl DepthMrtSceneTarget {
                 gl,
                 width,
                 height,
-                TextureFormat::R8,
+                aux_format,
                 TextureSampling::linear_clamp(),
             )
         } {
@@ -842,6 +862,8 @@ impl DepthMrtSceneTarget {
             depth_texture,
             width,
             height,
+            color_format,
+            aux_format,
         })
     }
 
@@ -1289,9 +1311,42 @@ impl FboPool {
         glow::Texture,
         glow::Texture,
     )> {
+        unsafe {
+            self.ensure_depth_mrt_scene_target_with_formats(
+                gl,
+                name,
+                width,
+                height,
+                TextureFormat::Rgba8,
+                TextureFormat::R8,
+            )
+        }
+    }
+
+    /// Ensure a 2-attachment MRT + `DEPTH_COMPONENT24` scene FBO exists at
+    /// `width x height` with explicit per-attachment formats.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES context.
+    pub unsafe fn ensure_depth_mrt_scene_target_with_formats(
+        &mut self,
+        gl: &glow::Context,
+        name: &str,
+        width: u32,
+        height: u32,
+        color_format: TextureFormat,
+        aux_format: TextureFormat,
+    ) -> Result<(
+        glow::Framebuffer,
+        glow::Texture,
+        glow::Texture,
+        glow::Texture,
+    )> {
         if let Some(existing) = self.depth_mrt_targets.get(name)
             && existing.width == width
             && existing.height == height
+            && existing.color_format == color_format
+            && existing.aux_format == aux_format
         {
             return Ok((
                 existing.fbo,
@@ -1303,7 +1358,9 @@ impl FboPool {
         if let Some(old) = self.depth_mrt_targets.remove(name) {
             unsafe { old.destroy(gl) };
         }
-        let target = unsafe { DepthMrtSceneTarget::create(gl, width, height) }?;
+        let target = unsafe {
+            DepthMrtSceneTarget::create_with_formats(gl, width, height, color_format, aux_format)
+        }?;
         let quad = (
             target.fbo,
             target.color_texture,
