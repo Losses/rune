@@ -46,5 +46,5 @@ void main() {
   if (any(isnan(outCol)) || any(isinf(outCol))) {
     outCol = baseCol;
   }
-  fragColor = outCol;
+  fragColor = vec4(clamp(outCol.rgb, 0.0, 1.0), 1.0);
 }

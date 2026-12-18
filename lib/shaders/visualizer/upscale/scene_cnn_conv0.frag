@@ -15,22 +15,19 @@ uniform mediump sampler2D uInput;
 uniform mediump vec4 uW0[27];
 uniform mediump vec4 uB0;
 
-mediump vec4 evalTap(highp vec2 uv, float dx, float dy, int baseIdx) {
-  mediump vec3 p = textureLod(uInput, uv + vec2(dx, dy) * uInvSize, 0.0).rgb;
-  return uW0[baseIdx] * p.r + uW0[baseIdx + 1] * p.g + uW0[baseIdx + 2] * p.b;
-}
+#define EVAL_TAP(UV, DX, DY, BASE) { mediump vec3 p = textureLod(uInput, (UV) + vec2((DX), (DY)) * uInvSize, 0.0).rgb; acc += uW0[(BASE)] * p.r + uW0[(BASE) + 1] * p.g + uW0[(BASE) + 2] * p.b; }
 
 void main() {
   highp vec2 uv = gl_FragCoord.xy * uInvSize;
   mediump vec4 acc = uB0;
-  acc += evalTap(uv, -1.0, -1.0, 0);
-  acc += evalTap(uv,  0.0, -1.0, 3);
-  acc += evalTap(uv,  1.0, -1.0, 6);
-  acc += evalTap(uv, -1.0,  0.0, 9);
-  acc += evalTap(uv,  0.0,  0.0, 12);
-  acc += evalTap(uv,  1.0,  0.0, 15);
-  acc += evalTap(uv, -1.0,  1.0, 18);
-  acc += evalTap(uv,  0.0,  1.0, 21);
-  acc += evalTap(uv,  1.0,  1.0, 24);
+  EVAL_TAP(uv, -1.0, -1.0, 0);
+  EVAL_TAP(uv,  0.0, -1.0, 3);
+  EVAL_TAP(uv,  1.0, -1.0, 6);
+  EVAL_TAP(uv, -1.0,  0.0, 9);
+  EVAL_TAP(uv,  0.0,  0.0, 12);
+  EVAL_TAP(uv,  1.0,  0.0, 15);
+  EVAL_TAP(uv, -1.0,  1.0, 18);
+  EVAL_TAP(uv,  0.0,  1.0, 21);
+  EVAL_TAP(uv,  1.0,  1.0, 24);
   fragColor = acc;
 }

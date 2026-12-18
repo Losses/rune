@@ -42,16 +42,13 @@ float markAtProj(
   vec2 q0 = vec2(rx, ry) * (focal / max(z, 1e-3));
   vec2 q = vec2(cn * q0.x - sn * q0.y, sn * q0.x + cn * q0.y);
   float trueRad = focal * markSize / z;
-#ifdef RV_LITE
-  // Half-res T0/T1: tighten minimum radius, arm floor, and AA feather so 0.5x
-  // sea marks do not double in screen thickness before 2x upscaling while
-  // preserving >= 0.5 coverage at half-pixel offsets to prevent flicker.
-  float pxAa = px1 * 0.65;
-  float rad = max(trueRad, px1 * 0.45);
-#else
-  float pxAa = px1;
-  float rad = max(trueRad, px1 * 0.7);
-#endif
+  // Half-res rendering (uTierInfo.z < 0.75): tighten minimum radius, arm floor,
+  // and AA feather so 0.5x sea marks do not double in screen thickness before 2x
+  // upscaling while preserving >= 0.5 coverage at half-pixel offsets. Native 1.0x
+  // rendering on any tier keeps standard filtering.
+  bool halfRes = uTierInfo.z < 0.75;
+  float pxAa = halfRes ? (px1 * 0.65) : px1;
+  float rad = max(trueRad, px1 * (halfRes ? 0.45 : 0.7));
   float tr = trueRad / rad;
   float dim = min(tr * tr, 1.0);
   vec2 off = at - q;
@@ -67,11 +64,7 @@ float markAtProj(
     return ink * (on ? 1.0 : 0.0) * mix(dim, 0.6, far);
   }
   float arm = rad * 1.6;
-#ifdef RV_LITE
-  float thin = max(rad * 0.4, px1 * 0.36);
-#else
-  float thin = max(rad * 0.4, px1 * 0.6);
-#endif
+  float thin = max(rad * 0.4, px1 * (halfRes ? 0.36 : 0.6));
   float hh = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + pxAa, abs(off.y)))
            * (1.0 - smoothstep(arm, arm + pxAa, abs(off.x)));
   float vv = (1.0 - smoothstep(thin * 0.5, thin * 0.5 + pxAa, abs(off.x)))

@@ -10,10 +10,17 @@
 //! - Per-scene 2-layer luma-residual CNN (`SceneCnn`)
 
 use glow::{HasContext, NativeProgram, NativeUniformLocation, NativeVertexArray, PixelUnpackData};
+use log::warn;
 use visualizer::DeviceTier;
 
-use crate::fbo::{FboPool, TextureFormat, TextureSampling, invalidate_color_attachments};
-use crate::glsl::{GlslDialect, compile_program_pair, fullscreen_vertex_shader};
+use crate::cache::ProgramCache;
+use crate::fbo::{
+    FboPool, TextureFormat, TextureSampling, invalidate_color_attachments,
+    supports_invalidate_framebuffer,
+};
+use crate::glsl::{
+    GlslDialect, compile_program_pair, fullscreen_vertex_shader, preprocess_raw_glsl_es300,
+};
 use crate::upscale_cnn_weights::{SceneCnnWeights, load_scene_cnn_weights};
 
 const BILINEAR_FRAG_SRC: &str = r#"#version 300 es
@@ -159,22 +166,38 @@ pub struct UpscalePolicy {
     pub sharpness: f32,
 }
 
-/// Fallback analytical policy when `SceneCnn` cannot run (non-2x scale or no
-/// trained weight blob for `(scene_name, tier)`).
+/// Fallback analytical policy when `SceneCnn` or `Anime4kX2` cannot run
+/// (non-2x scale, non-renderable `RGBA16F`, or no trained weight blob for
+/// `(scene_name, tier)`).
+///
+/// All `sharpness` values are normalized to `[0.0, 1.0]`.
 pub fn fallback_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePolicy {
     match scene_name {
-        "paperclip" | "meadow" => UpscalePolicy {
+        "paperclip" | "meadow" | "crt-wall" => UpscalePolicy {
             algorithm: UpscaleAlgorithm::Bilinear,
             sharpness: 0.0,
         },
-        "armillary" | "emoji-tunnel" | "growth" | "torii-sea" => UpscalePolicy {
+        "armillary" => UpscalePolicy {
             algorithm: UpscaleAlgorithm::Sgsr1,
-            sharpness: 2.0,
+            sharpness: 0.75,
         },
-        "bellamy" | "crt-wall" | "neon-street" => UpscalePolicy {
-            algorithm: UpscaleAlgorithm::Cas,
-            sharpness: if tier == DeviceTier::T0 { 0.35 } else { 0.25 },
+        "bellamy" | "emoji-tunnel" | "growth" | "torii-sea" => UpscalePolicy {
+            algorithm: UpscaleAlgorithm::Sgsr1,
+            sharpness: 0.5,
         },
+        "neon-street" => {
+            if tier == DeviceTier::T0 {
+                UpscalePolicy {
+                    algorithm: UpscaleAlgorithm::Bilinear,
+                    sharpness: 0.0,
+                }
+            } else {
+                UpscalePolicy {
+                    algorithm: UpscaleAlgorithm::Cas,
+                    sharpness: 0.20,
+                }
+            }
+        }
         _ => UpscalePolicy {
             algorithm: UpscaleAlgorithm::Bilinear,
             sharpness: 0.0,
@@ -185,44 +208,30 @@ pub fn fallback_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscaleP
 /// Resolve the spatial upscale policy when a scene renders at half-resolution
 /// (`0.5x`) and upscales 2x to the output target.
 ///
-/// - On `T0` / `T1`: the 4 winning continuous 3D scenes (`armillary`,
-///   `bellamy`, `emoji-tunnel`, `torii-sea`) use `SceneCnn` with their
-///   same-tier (`t0` / `t1`) FP16 weights; `growth` uses `Sgsr1` (`2.0`);
-///   `crt-wall` and `neon-street` use `Cas` (`0.35` on `T0`, `0.25` on `T1`);
+/// - On `T0` / `T1`: `emoji-tunnel` and `torii-sea` use `SceneCnn` with their
+///   same-tier (`t0` / `t1`) FP16 weights; `armillary` uses `Sgsr1` (`0.75`);
+///   `bellamy` and `growth` use `Sgsr1` (`0.5`); `crt-wall` uses `Bilinear`;
+///   `neon-street` uses `Bilinear` on `T0` and `Cas` (`0.20`) on `T1`;
 ///   `paperclip` and `meadow` use `Bilinear` (`nearest_blit` preserved).
-/// - On `T2` / `T3` half-res: the 5 winning continuous scenes (`armillary`,
-///   `bellamy`, `emoji-tunnel`, `growth`, `torii-sea`) use `SceneCnn` (`high`
-///   weights); `crt-wall` and `neon-street` use `Cas` (`0.25`).
+/// - On `T2` / `T3` half-res: `emoji-tunnel`, `growth`, and `torii-sea` use
+///   `SceneCnn` (`high` weights); `armillary` uses `Sgsr1` (`0.75`); `bellamy`
+///   uses `Sgsr1` (`0.5`); `crt-wall` uses `Bilinear`; `neon-street` uses
+///   `Cas` (`0.20`).
 pub fn halfres_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePolicy {
     match tier {
         DeviceTier::T0 | DeviceTier::T1 => match scene_name {
-            "paperclip" | "meadow" => UpscalePolicy {
-                algorithm: UpscaleAlgorithm::Bilinear,
-                sharpness: 0.0,
-            },
-            "armillary" | "bellamy" | "emoji-tunnel" | "torii-sea" => UpscalePolicy {
+            "emoji-tunnel" | "torii-sea" => UpscalePolicy {
                 algorithm: UpscaleAlgorithm::SceneCnn,
                 sharpness: 0.0,
             },
-            "growth" | "crt-wall" | "neon-street" => fallback_policy_for_scene(scene_name, tier),
-            _ => UpscalePolicy {
-                algorithm: UpscaleAlgorithm::Bilinear,
-                sharpness: 0.0,
-            },
+            _ => fallback_policy_for_scene(scene_name, tier),
         },
         DeviceTier::T2 | DeviceTier::T3 => match scene_name {
-            "armillary" | "bellamy" | "emoji-tunnel" | "growth" | "torii-sea" => UpscalePolicy {
+            "emoji-tunnel" | "growth" | "torii-sea" => UpscalePolicy {
                 algorithm: UpscaleAlgorithm::SceneCnn,
                 sharpness: 0.0,
             },
-            "crt-wall" | "neon-street" => UpscalePolicy {
-                algorithm: UpscaleAlgorithm::Cas,
-                sharpness: 0.25,
-            },
-            _ => UpscalePolicy {
-                algorithm: UpscaleAlgorithm::Bilinear,
-                sharpness: 0.0,
-            },
+            _ => fallback_policy_for_scene(scene_name, tier),
         },
     }
 }
@@ -231,12 +240,7 @@ pub fn halfres_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePo
 ///
 /// - T2 / T3 return `Bilinear` by default (full native resolution); use
 ///   [`halfres_policy_for_scene`] when half-res scaling is active on T2 / T3.
-/// - On T0 / T1:
-///   - `"paperclip"` and `"meadow"` return `Bilinear` so `nearest_blit`
-///     preserves their pixel-art grid undistorted.
-///   - Winning same-tier scenes (`"armillary"`, `"bellamy"`, `"emoji-tunnel"`,
-///     `"torii-sea"`) use `SceneCnn`; `"growth"` uses `Sgsr1`; `"crt-wall"` and
-///     `"neon-street"` use `Cas`.
+/// - On T0 / T1: delegates to [`halfres_policy_for_scene`].
 pub fn default_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePolicy {
     match tier {
         DeviceTier::T2 | DeviceTier::T3 => UpscalePolicy {
@@ -244,6 +248,74 @@ pub fn default_policy_for_scene(scene_name: &str, tier: DeviceTier) -> UpscalePo
             sharpness: 0.0,
         },
         DeviceTier::T0 | DeviceTier::T1 => halfres_policy_for_scene(scene_name, tier),
+    }
+}
+
+/// Resolve the effective [`UpscalePolicy`] for [`UpscalerPipeline::draw_for_scene`]
+/// given runtime GL `RGBA16F` renderability, exact-2x dimensions, and embedded
+/// weight availability.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_scene_policy_for_capabilities(
+    algo: UpscaleAlgorithm,
+    scene_name: &str,
+    tier: DeviceTier,
+    in_size: (u32, u32),
+    out_size: (u32, u32),
+    sharpness: f32,
+    rgba16f_renderable: bool,
+    has_cnn_weights: bool,
+) -> UpscalePolicy {
+    match algo {
+        UpscaleAlgorithm::SceneCnn => {
+            if rgba16f_renderable && is_exact_2x(in_size, out_size) && has_cnn_weights {
+                UpscalePolicy {
+                    algorithm: UpscaleAlgorithm::SceneCnn,
+                    sharpness: 0.0,
+                }
+            } else {
+                fallback_policy_for_scene(scene_name, tier)
+            }
+        }
+        UpscaleAlgorithm::Anime4kX2 => {
+            if rgba16f_renderable && is_exact_2x(in_size, out_size) {
+                UpscalePolicy {
+                    algorithm: UpscaleAlgorithm::Anime4kX2,
+                    sharpness: 0.0,
+                }
+            } else {
+                fallback_policy_for_scene(scene_name, tier)
+            }
+        }
+        other => UpscalePolicy {
+            algorithm: other,
+            sharpness: sharpness.clamp(0.0, 1.0),
+        },
+    }
+}
+
+/// Resolve the effective [`UpscalePolicy`] for direct [`UpscalerPipeline::draw`]
+/// calls when `RGBA16F` renderability is unavailable (routing `Anime4kX2` to
+/// `Sgsr1` instead of compiling shaders or thrashing FBO allocations).
+pub fn resolve_draw_policy_for_capabilities(
+    algo: UpscaleAlgorithm,
+    sharpness: f32,
+    rgba16f_renderable: bool,
+) -> UpscalePolicy {
+    if algo == UpscaleAlgorithm::Anime4kX2 && !rgba16f_renderable {
+        let fallback_sharp = if sharpness > 0.0 {
+            sharpness.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        UpscalePolicy {
+            algorithm: UpscaleAlgorithm::Sgsr1,
+            sharpness: fallback_sharp,
+        }
+    } else {
+        UpscalePolicy {
+            algorithm: algo,
+            sharpness: sharpness.clamp(0.0, 1.0),
+        }
     }
 }
 
@@ -288,9 +360,7 @@ pub fn fsr_rcas_con(sharpness_stops: f32, size: (u32, u32)) -> [f32; 4] {
 
 struct CachedProgram {
     program: NativeProgram,
-    u_src_tex: Option<NativeUniformLocation>,
     u_params: Option<NativeUniformLocation>,
-    u_out_size: Option<NativeUniformLocation>,
     u_inv_out_size: Option<NativeUniformLocation>,
     u_inv_size: Option<NativeUniformLocation>,
     u_flip_y_height: Option<NativeUniformLocation>,
@@ -301,7 +371,6 @@ struct CachedProgram {
     u_con2: Option<NativeUniformLocation>,
     u_con3: Option<NativeUniformLocation>,
     u_rcas_con: Option<NativeUniformLocation>,
-    u_conv_tex: Option<NativeUniformLocation>,
     u_w0: Option<NativeUniformLocation>,
     u_b0: Option<NativeUniformLocation>,
     u_w1: Option<NativeUniformLocation>,
@@ -309,8 +378,10 @@ struct CachedProgram {
 }
 
 impl CachedProgram {
+    #[allow(clippy::too_many_arguments)]
     unsafe fn compile(
         gl: &glow::Context,
+        program_cache: Option<&ProgramCache>,
         dialect: GlslDialect,
         use_es310: bool,
         name: &str,
@@ -327,13 +398,31 @@ impl CachedProgram {
         } else {
             (vs_raw, fs_source)
         };
-        let program = compile_program_pair(gl, dialect, name, vs_src, fs_src, None)
-            .map_err(|e| e.to_string())?;
+        let program = if let Some(cache) = program_cache {
+            let vs_pre = preprocess_raw_glsl_es300(vs_src, dialect);
+            let fs_pre = preprocess_raw_glsl_es300(fs_src, dialect);
+            unsafe { cache.compile_or_load_program(gl, &vs_pre, &fs_pre) }
+                .map_err(|e| format!("{name}: {e}"))?
+        } else {
+            compile_program_pair(gl, dialect, name, vs_src, fs_src, None)
+                .map_err(|e| e.to_string())?
+        };
         let cached = unsafe {
+            // Bind static sampler units once right after program compilation
+            // instead of re-uploading glUniform1i on every draw call.
+            gl.use_program(Some(program));
+            if let Some(loc) = gl.get_uniform_location(program, src_sampler_name) {
+                gl.uniform_1_i32(Some(&loc), 0);
+            }
+            if let Some(conv_name) = conv_sampler_name
+                && let Some(loc) = gl.get_uniform_location(program, conv_name)
+            {
+                gl.uniform_1_i32(Some(&loc), 1);
+            }
+            gl.use_program(None);
+
             Self {
-                u_src_tex: gl.get_uniform_location(program, src_sampler_name),
                 u_params: gl.get_uniform_location(program, "uParams"),
-                u_out_size: gl.get_uniform_location(program, "uOutSize"),
                 u_inv_out_size: gl.get_uniform_location(program, "uInvOutSize"),
                 u_inv_size: gl.get_uniform_location(program, "uInvSize"),
                 u_flip_y_height: gl.get_uniform_location(program, "uFlipYHeight"),
@@ -344,7 +433,6 @@ impl CachedProgram {
                 u_con2: gl.get_uniform_location(program, "uCon2"),
                 u_con3: gl.get_uniform_location(program, "uCon3"),
                 u_rcas_con: gl.get_uniform_location(program, "uRcasCon"),
-                u_conv_tex: conv_sampler_name.and_then(|s| gl.get_uniform_location(program, s)),
                 u_w0: gl.get_uniform_location(program, "uW0"),
                 u_b0: gl.get_uniform_location(program, "uB0"),
                 u_w1: gl.get_uniform_location(program, "uW1"),
@@ -397,8 +485,10 @@ pub struct UpscalerPipeline {
     scene_cnn_conv0: Option<CachedProgram>,
     scene_cnn_conv1: Option<CachedProgram>,
     scene_cnn_d2s: Option<CachedProgram>,
+    rgba16f_renderable: Option<bool>,
     cached_cnn_key: Option<(String, DeviceTier)>,
     cached_cnn_weights: Option<SceneCnnWeights>,
+    uploaded_cnn_key: Option<(String, DeviceTier)>,
 }
 
 /// Preprocessor directive injected after `#version` to compile exact-2x
@@ -464,14 +554,9 @@ impl UpscalerPipeline {
         v.is_embedded && (v.major > 3 || (v.major == 3 && v.minor >= 1))
     }
 
-    /// Probes once whether `GL_R11F_G11F_B10F` is color-renderable on the
-    /// active GL / GLES context by checking `GL_FRAMEBUFFER_COMPLETE`.
-    ///
-    /// # Safety
-    /// Must be called with a valid, current OpenGL / OpenGL ES 3.0+ context.
-    pub unsafe fn probe_r11g11b10f_renderable(gl: &glow::Context) -> bool {
+    unsafe fn probe_format_renderable(gl: &glow::Context, format: TextureFormat) -> bool {
         while unsafe { gl.get_error() } != glow::NO_ERROR {}
-        let (internal_format, pixel_format, pixel_type) = TextureFormat::R11g11b10f.gl_params();
+        let (internal_format, pixel_format, pixel_type) = format.gl_params();
         let tex = match unsafe { gl.create_texture() } {
             Ok(t) => t,
             Err(_) => return false,
@@ -537,6 +622,40 @@ impl UpscalerPipeline {
         renderable
     }
 
+    /// Probes once whether `GL_R11F_G11F_B10F` is color-renderable on the
+    /// active GL / GLES context by checking `GL_FRAMEBUFFER_COMPLETE`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES 3.0+ context.
+    pub unsafe fn probe_r11g11b10f_renderable(gl: &glow::Context) -> bool {
+        unsafe { Self::probe_format_renderable(gl, TextureFormat::R11g11b10f) }
+    }
+
+    /// Probes once whether `GL_RGBA16F` is color-renderable on the active
+    /// GL / GLES context by checking `GL_FRAMEBUFFER_COMPLETE`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES 3.0+ context.
+    pub unsafe fn probe_rgba16f_renderable(gl: &glow::Context) -> bool {
+        unsafe { Self::probe_format_renderable(gl, TextureFormat::Rgba16f) }
+    }
+
+    /// Return cached `GL_RGBA16F` FBO renderability, probing once per pipeline
+    /// lifetime and logging a single warning if unavailable.
+    unsafe fn ensure_rgba16f_renderable(&mut self, gl: &glow::Context) -> bool {
+        if let Some(ok) = self.rgba16f_renderable {
+            return ok;
+        }
+        let ok = unsafe { Self::probe_rgba16f_renderable(gl) };
+        if !ok {
+            warn!(
+                "GL_RGBA16F is not color-renderable on this GL context; falling back from neural upscalers"
+            );
+        }
+        self.rgba16f_renderable = Some(ok);
+        ok
+    }
+
     unsafe fn ensure_vao(&mut self, gl: &glow::Context) -> Result<NativeVertexArray, String> {
         if let Some(vao) = self.vao {
             return Ok(vao);
@@ -564,11 +683,48 @@ impl UpscalerPipeline {
         flip_y: bool,
         sharpness: f32,
     ) -> Result<(), String> {
+        unsafe {
+            self.draw_with_cache(
+                gl, None, algo, src_tex, in_size, out_size, target_fbo, flip_y, sharpness,
+            )
+        }
+    }
+
+    /// Upscale `src_tex` from `in_size` to `out_size` into `target_fbo`,
+    /// optionally persisting compiled upscaler programs in `program_cache`.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES 3.0+ context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_with_cache(
+        &mut self,
+        gl: &glow::Context,
+        program_cache: Option<&ProgramCache>,
+        algo: UpscaleAlgorithm,
+        src_tex: glow::Texture,
+        in_size: (u32, u32),
+        out_size: (u32, u32),
+        target_fbo: Option<glow::Framebuffer>,
+        flip_y: bool,
+        sharpness: f32,
+    ) -> Result<(), String> {
         if in_size.0 == 0 || in_size.1 == 0 || out_size.0 == 0 || out_size.1 == 0 {
             return Err(format!(
                 "Invalid upscale dimensions: in={in_size:?}, out={out_size:?}"
             ));
         }
+
+        // Probe RGBA16F renderability BEFORE compiling Anime4kX2 shaders or
+        // allocating intermediate FBOs; fall back gracefully when unavailable.
+        let (algo, sharpness) = if algo == UpscaleAlgorithm::Anime4kX2
+            && !unsafe { self.ensure_rgba16f_renderable(gl) }
+        {
+            let resolved = resolve_draw_policy_for_capabilities(algo, sharpness, false);
+            (resolved.algorithm, resolved.sharpness)
+        } else {
+            (algo, sharpness)
+        };
+
         if algo.requires_fixed_2x()
             && (out_size.0 != in_size.0.saturating_mul(2)
                 || out_size.1 != in_size.1.saturating_mul(2))
@@ -582,6 +738,7 @@ impl UpscalerPipeline {
         let dialect = Self::dialect_for_context(gl);
         let use_es310 = Self::is_gles31_plus(gl);
         let use_fixed_2x = !self.disable_fixed_2x && is_exact_2x(in_size, out_size);
+        let can_invalidate = supports_invalidate_framebuffer(gl);
         let vao = unsafe { self.ensure_vao(gl) }?;
         let flip_h = if flip_y { out_size.1 as f32 } else { 0.0 };
         let in_w = in_size.0 as f32;
@@ -604,6 +761,7 @@ impl UpscalerPipeline {
                     self.bilinear = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             false,
                             "upscale_bilinear",
@@ -618,8 +776,7 @@ impl UpscalerPipeline {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                     gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
                     gl.use_program(Some(prog.program));
-                    bind_tex_unit(gl, 0, src_tex, prog.u_src_tex.as_ref());
-                    gl.uniform_2_f32(prog.u_out_size.as_ref(), out_w, out_h);
+                    bind_tex_unit(gl, 0, src_tex);
                     gl.uniform_2_f32(prog.u_inv_out_size.as_ref(), inv_out[0], inv_out[1]);
                     gl.uniform_1_f32(prog.u_flip_y_height.as_ref(), flip_h);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -630,6 +787,7 @@ impl UpscalerPipeline {
                     self.sharp_bilinear = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             false,
                             "upscale_sharp_bilinear",
@@ -646,7 +804,7 @@ impl UpscalerPipeline {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                     gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
                     gl.use_program(Some(prog.program));
-                    bind_tex_unit(gl, 0, src_tex, prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, src_tex);
                     gl.uniform_4_f32(
                         prog.u_params.as_ref(),
                         inv_in[0],
@@ -671,6 +829,7 @@ impl UpscalerPipeline {
                     self.cas = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             false,
                             "upscale_cas",
@@ -685,7 +844,7 @@ impl UpscalerPipeline {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                     gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
                     gl.use_program(Some(prog.program));
-                    bind_tex_unit(gl, 0, src_tex, prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, src_tex);
                     gl.uniform_4_f32(
                         prog.u_params.as_ref(),
                         inv_in[0],
@@ -693,7 +852,6 @@ impl UpscalerPipeline {
                         sharpness.clamp(0.0, 1.0),
                         0.0,
                     );
-                    gl.uniform_2_f32(prog.u_out_size.as_ref(), out_w, out_h);
                     gl.uniform_2_f32(prog.u_inv_out_size.as_ref(), inv_out[0], inv_out[1]);
                     gl.uniform_1_f32(prog.u_flip_y_height.as_ref(), flip_h);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -706,6 +864,7 @@ impl UpscalerPipeline {
                         self.sgsr1_2x = Some(unsafe {
                             CachedProgram::compile(
                                 gl,
+                                program_cache,
                                 dialect,
                                 use_es310,
                                 "upscale_sgsr1_2x",
@@ -721,6 +880,7 @@ impl UpscalerPipeline {
                         self.sgsr1 = Some(unsafe {
                             CachedProgram::compile(
                                 gl,
+                                program_cache,
                                 dialect,
                                 use_es310,
                                 "upscale_sgsr1",
@@ -737,7 +897,7 @@ impl UpscalerPipeline {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                     gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
                     gl.use_program(Some(prog.program));
-                    bind_tex_unit(gl, 0, src_tex, prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, src_tex);
                     gl.uniform_4_f32(
                         prog.u_viewport_info.as_ref(),
                         inv_in[0],
@@ -745,7 +905,6 @@ impl UpscalerPipeline {
                         in_w,
                         in_h,
                     );
-                    gl.uniform_2_f32(prog.u_out_size.as_ref(), out_w, out_h);
                     gl.uniform_2_f32(prog.u_inv_out_size.as_ref(), inv_out[0], inv_out[1]);
                     gl.uniform_1_f32(prog.u_flip_y_height.as_ref(), flip_h);
                     gl.uniform_1_f32(prog.u_sharpness.as_ref(), sgsr_sharp);
@@ -757,6 +916,7 @@ impl UpscalerPipeline {
                     self.sgsr1_edge = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             use_es310,
                             "upscale_sgsr1_edge",
@@ -772,7 +932,7 @@ impl UpscalerPipeline {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                     gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
                     gl.use_program(Some(prog.program));
-                    bind_tex_unit(gl, 0, src_tex, prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, src_tex);
                     gl.uniform_4_f32(
                         prog.u_viewport_info.as_ref(),
                         inv_in[0],
@@ -780,7 +940,6 @@ impl UpscalerPipeline {
                         in_w,
                         in_h,
                     );
-                    gl.uniform_2_f32(prog.u_out_size.as_ref(), out_w, out_h);
                     gl.uniform_2_f32(prog.u_inv_out_size.as_ref(), inv_out[0], inv_out[1]);
                     gl.uniform_1_f32(prog.u_flip_y_height.as_ref(), flip_h);
                     gl.uniform_1_f32(prog.u_sharpness.as_ref(), sgsr_sharp);
@@ -792,6 +951,7 @@ impl UpscalerPipeline {
                     self.fsr1_easu = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             use_es310,
                             "upscale_fsr1_easu",
@@ -807,7 +967,7 @@ impl UpscalerPipeline {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                     gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
                     gl.use_program(Some(prog.program));
-                    bind_tex_unit(gl, 0, src_tex, prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, src_tex);
                     gl.uniform_4_f32(prog.u_con0.as_ref(), c0[0], c0[1], c0[2], c0[3]);
                     gl.uniform_4_f32(prog.u_con1.as_ref(), c1[0], c1[1], c1[2], c1[3]);
                     gl.uniform_4_f32(prog.u_con2.as_ref(), c2[0], c2[1], c2[2], c2[3]);
@@ -821,6 +981,7 @@ impl UpscalerPipeline {
                     self.fsr1_easu = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             use_es310,
                             "upscale_fsr1_easu",
@@ -834,6 +995,7 @@ impl UpscalerPipeline {
                     self.fsr1_rcas = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             false,
                             "upscale_fsr1_rcas",
@@ -864,10 +1026,12 @@ impl UpscalerPipeline {
                 let easu_prog = self.fsr1_easu.as_ref().unwrap();
                 unsafe {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(easu_fbo));
-                    invalidate_color_attachments(gl, 1);
+                    if can_invalidate {
+                        invalidate_color_attachments(gl, 1);
+                    }
                     gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
                     gl.use_program(Some(easu_prog.program));
-                    bind_tex_unit(gl, 0, src_tex, easu_prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, src_tex);
                     gl.uniform_4_f32(easu_prog.u_con0.as_ref(), c0[0], c0[1], c0[2], c0[3]);
                     gl.uniform_4_f32(easu_prog.u_con1.as_ref(), c1[0], c1[1], c1[2], c1[3]);
                     gl.uniform_4_f32(easu_prog.u_con2.as_ref(), c2[0], c2[1], c2[2], c2[3]);
@@ -884,7 +1048,7 @@ impl UpscalerPipeline {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                     gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
                     gl.use_program(Some(rcas_prog.program));
-                    bind_tex_unit(gl, 0, easu_tex, rcas_prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, easu_tex);
                     gl.uniform_4_f32(
                         rcas_prog.u_rcas_con.as_ref(),
                         rcon[0],
@@ -895,10 +1059,12 @@ impl UpscalerPipeline {
                     gl.uniform_1_f32(rcas_prog.u_flip_y_height.as_ref(), flip_h);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-                    // Discard transient EASU FBO contents on mobile TBDR GPUs.
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(easu_fbo));
-                    invalidate_color_attachments(gl, 1);
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                    if can_invalidate {
+                        // Discard transient EASU FBO contents on mobile TBDR GPUs.
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(easu_fbo));
+                        invalidate_color_attachments(gl, 1);
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                    }
                 }
             }
             UpscaleAlgorithm::Anime4kX2 => {
@@ -907,6 +1073,7 @@ impl UpscalerPipeline {
                     self.anime4k_conv0 = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             false,
                             "upscale_anime4k_conv0",
@@ -921,6 +1088,7 @@ impl UpscalerPipeline {
                     self.anime4k_conv1 = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             false,
                             "upscale_anime4k_conv1",
@@ -935,6 +1103,7 @@ impl UpscalerPipeline {
                     self.anime4k_conv2 = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             false,
                             "upscale_anime4k_conv2",
@@ -948,6 +1117,7 @@ impl UpscalerPipeline {
                     self.anime4k_d2s = Some(unsafe {
                         CachedProgram::compile(
                             gl,
+                            program_cache,
                             dialect,
                             false,
                             "upscale_anime4k_d2s",
@@ -1003,51 +1173,63 @@ impl UpscalerPipeline {
                 unsafe {
                     // Pass 0: Input -> conv0 (RGBA16F at in_size)
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c0_fbo));
-                    invalidate_color_attachments(gl, 1);
+                    if can_invalidate {
+                        invalidate_color_attachments(gl, 1);
+                    }
                     gl.viewport(0, 0, in_size.0 as i32, in_size.1 as i32);
                     gl.use_program(Some(conv0_prog.program));
-                    bind_tex_unit(gl, 0, src_tex, conv0_prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, src_tex);
                     gl.uniform_2_f32(conv0_prog.u_inv_size.as_ref(), inv_in[0], inv_in[1]);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
                     // Pass 1: conv0 -> conv1 (RGBA16F at in_size)
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c1_fbo));
-                    invalidate_color_attachments(gl, 1);
+                    if can_invalidate {
+                        invalidate_color_attachments(gl, 1);
+                    }
                     gl.use_program(Some(conv1_prog.program));
-                    bind_tex_unit(gl, 0, c0_tex, conv1_prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, c0_tex);
                     gl.uniform_2_f32(conv1_prog.u_inv_size.as_ref(), inv_in[0], inv_in[1]);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-                    // Discard conv0 now that conv1 has consumed it.
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c0_fbo));
-                    invalidate_color_attachments(gl, 1);
+                    if can_invalidate {
+                        // Discard conv0 now that conv1 has consumed it.
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c0_fbo));
+                        invalidate_color_attachments(gl, 1);
+                    }
 
                     // Pass 2: conv1 -> conv2 (RGBA16F at in_size)
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c2_fbo));
-                    invalidate_color_attachments(gl, 1);
+                    if can_invalidate {
+                        invalidate_color_attachments(gl, 1);
+                    }
                     gl.use_program(Some(conv2_prog.program));
-                    bind_tex_unit(gl, 0, c1_tex, conv2_prog.u_src_tex.as_ref());
+                    bind_tex_unit(gl, 0, c1_tex);
                     gl.uniform_2_f32(conv2_prog.u_inv_size.as_ref(), inv_in[0], inv_in[1]);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-                    // Discard conv1 now that conv2 has consumed it.
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c1_fbo));
-                    invalidate_color_attachments(gl, 1);
+                    if can_invalidate {
+                        // Discard conv1 now that conv2 has consumed it.
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c1_fbo));
+                        invalidate_color_attachments(gl, 1);
+                    }
 
                     // Pass 3: Depth-to-Space 2x + base blend -> target_fbo (out_size)
                     gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                     gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
                     gl.use_program(Some(d2s_prog.program));
-                    bind_tex_unit(gl, 0, src_tex, d2s_prog.u_src_tex.as_ref());
-                    bind_tex_unit(gl, 1, c2_tex, d2s_prog.u_conv_tex.as_ref());
+                    bind_tex_unit(gl, 0, src_tex);
+                    bind_tex_unit(gl, 1, c2_tex);
                     gl.uniform_2_f32(d2s_prog.u_inv_out_size.as_ref(), inv_out[0], inv_out[1]);
                     gl.uniform_1_f32(d2s_prog.u_flip_y_height.as_ref(), flip_h);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-                    // Discard conv2 now that d2s has consumed it.
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c2_fbo));
-                    invalidate_color_attachments(gl, 1);
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                    if can_invalidate {
+                        // Discard conv2 now that d2s has consumed it.
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c2_fbo));
+                        invalidate_color_attachments(gl, 1);
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                    }
                 }
             }
             UpscaleAlgorithm::SceneCnn => {
@@ -1070,9 +1252,10 @@ impl UpscalerPipeline {
     /// Upscale `src_tex` for a specific `(scene_slug, tier)`.
     ///
     /// When `algo == UpscaleAlgorithm::SceneCnn`, uses the embedded FP16
-    /// weights for `(scene_slug, tier)` if `out_size == (2 * in_w, 2 * in_h)`
-    /// and a weight blob exists; otherwise automatically falls back to
-    /// [`fallback_policy_for_scene`] (`Sgsr1`, `Cas`, or `Bilinear`).
+    /// weights for `(scene_slug, tier)` if `out_size == (2 * in_w, 2 * in_h)`,
+    /// `RGBA16F` render targets are supported, and a weight blob exists;
+    /// otherwise automatically falls back to [`fallback_policy_for_scene`]
+    /// (`Sgsr1`, `Cas`, or `Bilinear`).
     ///
     /// # Safety
     /// Must be called with a valid, current OpenGL / OpenGL ES 3.0+ context.
@@ -1090,45 +1273,106 @@ impl UpscalerPipeline {
         flip_y: bool,
         sharpness: f32,
     ) -> Result<(), String> {
-        if algo != UpscaleAlgorithm::SceneCnn {
+        unsafe {
+            self.draw_for_scene_with_cache(
+                gl, None, algo, scene_slug, tier, src_tex, in_size, out_size, target_fbo, flip_y,
+                sharpness,
+            )
+        }
+    }
+
+    /// Like [`Self::draw_for_scene`], persisting compiled upscaler programs
+    /// through `program_cache` when available.
+    ///
+    /// # Safety
+    /// Must be called with a valid, current OpenGL / OpenGL ES 3.0+ context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_for_scene_with_cache(
+        &mut self,
+        gl: &glow::Context,
+        program_cache: Option<&ProgramCache>,
+        algo: UpscaleAlgorithm,
+        scene_slug: &str,
+        tier: DeviceTier,
+        src_tex: glow::Texture,
+        in_size: (u32, u32),
+        out_size: (u32, u32),
+        target_fbo: Option<glow::Framebuffer>,
+        flip_y: bool,
+        sharpness: f32,
+    ) -> Result<(), String> {
+        if algo != UpscaleAlgorithm::SceneCnn && algo != UpscaleAlgorithm::Anime4kX2 {
             return unsafe {
-                self.draw(
-                    gl, algo, src_tex, in_size, out_size, target_fbo, flip_y, sharpness,
+                self.draw_with_cache(
+                    gl,
+                    program_cache,
+                    algo,
+                    src_tex,
+                    in_size,
+                    out_size,
+                    target_fbo,
+                    flip_y,
+                    sharpness,
                 )
             };
         }
 
-        if is_exact_2x(in_size, out_size) {
-            let needs_reload = match &self.cached_cnn_key {
-                Some((cached_slug, cached_tier)) => {
-                    cached_slug != scene_slug || *cached_tier != tier
-                }
-                None => true,
-            };
+        let exact_2x = is_exact_2x(in_size, out_size);
+        let rgba16f_ok = exact_2x && unsafe { self.ensure_rgba16f_renderable(gl) };
+        let has_weights = if algo == UpscaleAlgorithm::SceneCnn && rgba16f_ok {
+            let needs_reload = !matches!(
+                &self.cached_cnn_key,
+                Some((cached_slug, cached_tier))
+                    if cached_slug == scene_slug && *cached_tier == tier
+            );
             if needs_reload {
                 self.cached_cnn_weights = load_scene_cnn_weights(scene_slug, tier);
                 self.cached_cnn_key = Some((scene_slug.to_string(), tier));
+                self.uploaded_cnn_key = None;
             }
-            if let Some(weights) = self.cached_cnn_weights.clone() {
-                return unsafe {
-                    self.draw_scene_cnn_with_weights(
-                        gl, &weights, src_tex, in_size, out_size, target_fbo, flip_y,
-                    )
-                };
-            }
+            self.cached_cnn_weights.is_some()
+        } else {
+            false
+        };
+
+        let resolved = resolve_scene_policy_for_capabilities(
+            algo,
+            scene_slug,
+            tier,
+            in_size,
+            out_size,
+            sharpness,
+            rgba16f_ok,
+            has_weights,
+        );
+
+        if resolved.algorithm == UpscaleAlgorithm::SceneCnn {
+            return unsafe {
+                self.draw_scene_cnn_internal(
+                    gl,
+                    program_cache,
+                    None,
+                    Some((scene_slug, tier)),
+                    src_tex,
+                    in_size,
+                    out_size,
+                    target_fbo,
+                    flip_y,
+                )
+            };
         }
 
-        let fallback = fallback_policy_for_scene(scene_slug, tier);
         unsafe {
-            self.draw(
+            self.draw_with_cache(
                 gl,
-                fallback.algorithm,
+                program_cache,
+                resolved.algorithm,
                 src_tex,
                 in_size,
                 out_size,
                 target_fbo,
                 flip_y,
-                fallback.sharpness,
+                resolved.sharpness,
             )
         }
     }
@@ -1149,6 +1393,40 @@ impl UpscalerPipeline {
         target_fbo: Option<glow::Framebuffer>,
         flip_y: bool,
     ) -> Result<(), String> {
+        if !unsafe { self.ensure_rgba16f_renderable(gl) } {
+            return Err(
+                "Algorithm 'scene_cnn' requires RGBA16F render targets, which are unsupported on this GL context"
+                    .to_string(),
+            );
+        }
+        unsafe {
+            self.draw_scene_cnn_internal(
+                gl,
+                None,
+                Some(weights),
+                None,
+                src_tex,
+                in_size,
+                out_size,
+                target_fbo,
+                flip_y,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_scene_cnn_internal(
+        &mut self,
+        gl: &glow::Context,
+        program_cache: Option<&ProgramCache>,
+        explicit_weights: Option<&SceneCnnWeights>,
+        cache_key: Option<(&str, DeviceTier)>,
+        src_tex: glow::Texture,
+        in_size: (u32, u32),
+        out_size: (u32, u32),
+        target_fbo: Option<glow::Framebuffer>,
+        flip_y: bool,
+    ) -> Result<(), String> {
         if !is_exact_2x(in_size, out_size) {
             return Err(format!(
                 "Algorithm 'scene_cnn' requires exact 2x scale (got {in_size:?} -> {out_size:?})"
@@ -1160,11 +1438,13 @@ impl UpscalerPipeline {
         let flip_h = if flip_y { out_size.1 as f32 } else { 0.0 };
         let inv_in = [1.0 / (in_size.0 as f32), 1.0 / (in_size.1 as f32)];
         let inv_out = [1.0 / (out_size.0 as f32), 1.0 / (out_size.1 as f32)];
+        let can_invalidate = supports_invalidate_framebuffer(gl);
 
         if self.scene_cnn_conv0.is_none() {
             self.scene_cnn_conv0 = Some(unsafe {
                 CachedProgram::compile(
                     gl,
+                    program_cache,
                     dialect,
                     false,
                     "upscale_scene_cnn_conv0",
@@ -1173,11 +1453,13 @@ impl UpscalerPipeline {
                     None,
                 )?
             });
+            self.uploaded_cnn_key = None;
         }
         if self.scene_cnn_conv1.is_none() {
             self.scene_cnn_conv1 = Some(unsafe {
                 CachedProgram::compile(
                     gl,
+                    program_cache,
                     dialect,
                     false,
                     "upscale_scene_cnn_conv1",
@@ -1186,11 +1468,13 @@ impl UpscalerPipeline {
                     None,
                 )?
             });
+            self.uploaded_cnn_key = None;
         }
         if self.scene_cnn_d2s.is_none() {
             self.scene_cnn_d2s = Some(unsafe {
                 CachedProgram::compile(
                     gl,
+                    program_cache,
                     dialect,
                     false,
                     "upscale_scene_cnn_d2s",
@@ -1227,6 +1511,18 @@ impl UpscalerPipeline {
                 .map_err(|e| e.to_string())?
         };
 
+        let weights_already_uploaded = match (explicit_weights, cache_key) {
+            (None, Some((slug, tier))) => matches!(
+                &self.uploaded_cnn_key,
+                Some((uploaded_slug, uploaded_tier))
+                    if uploaded_slug == slug && *uploaded_tier == tier
+            ),
+            _ => false,
+        };
+        let weights = explicit_weights
+            .or(self.cached_cnn_weights.as_ref())
+            .ok_or_else(|| "SceneCnn weights not loaded".to_string())?;
+
         let conv0_prog = self.scene_cnn_conv0.as_ref().unwrap();
         let conv1_prog = self.scene_cnn_conv1.as_ref().unwrap();
         let d2s_prog = self.scene_cnn_d2s.as_ref().unwrap();
@@ -1239,57 +1535,76 @@ impl UpscalerPipeline {
 
             // Pass 0: RGB input -> conv0 (4 signed channels, RGBA16F at in_size)
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c0_fbo));
-            invalidate_color_attachments(gl, 1);
+            if can_invalidate {
+                invalidate_color_attachments(gl, 1);
+            }
             gl.viewport(0, 0, in_size.0 as i32, in_size.1 as i32);
             gl.use_program(Some(conv0_prog.program));
-            bind_tex_unit(gl, 0, src_tex, conv0_prog.u_src_tex.as_ref());
+            bind_tex_unit(gl, 0, src_tex);
             gl.uniform_2_f32(conv0_prog.u_inv_size.as_ref(), inv_in[0], inv_in[1]);
-            gl.uniform_4_f32_slice(conv0_prog.u_w0.as_ref(), &weights.conv0_weights);
-            gl.uniform_4_f32(
-                conv0_prog.u_b0.as_ref(),
-                weights.conv0_bias[0],
-                weights.conv0_bias[1],
-                weights.conv0_bias[2],
-                weights.conv0_bias[3],
-            );
+            if !weights_already_uploaded {
+                gl.uniform_4_f32_slice(conv0_prog.u_w0.as_ref(), &weights.conv0_weights);
+                gl.uniform_4_f32(
+                    conv0_prog.u_b0.as_ref(),
+                    weights.conv0_bias[0],
+                    weights.conv0_bias[1],
+                    weights.conv0_bias[2],
+                    weights.conv0_bias[3],
+                );
+            }
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
             // Pass 1: CReLU(conv0) -> conv1 (4 luma residuals, RGBA16F at in_size)
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c1_fbo));
-            invalidate_color_attachments(gl, 1);
+            if can_invalidate {
+                invalidate_color_attachments(gl, 1);
+            }
             gl.use_program(Some(conv1_prog.program));
-            bind_tex_unit(gl, 0, c0_tex, conv1_prog.u_src_tex.as_ref());
+            bind_tex_unit(gl, 0, c0_tex);
             gl.uniform_2_f32(conv1_prog.u_inv_size.as_ref(), inv_in[0], inv_in[1]);
-            gl.uniform_4_f32_slice(conv1_prog.u_w1.as_ref(), &weights.conv1_weights);
-            gl.uniform_4_f32(
-                conv1_prog.u_b1.as_ref(),
-                weights.conv1_bias[0],
-                weights.conv1_bias[1],
-                weights.conv1_bias[2],
-                weights.conv1_bias[3],
-            );
+            if !weights_already_uploaded {
+                gl.uniform_4_f32_slice(conv1_prog.u_w1.as_ref(), &weights.conv1_weights);
+                gl.uniform_4_f32(
+                    conv1_prog.u_b1.as_ref(),
+                    weights.conv1_bias[0],
+                    weights.conv1_bias[1],
+                    weights.conv1_bias[2],
+                    weights.conv1_bias[3],
+                );
+            }
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
             // Discard conv0 now that conv1 has consumed it.
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c0_fbo));
-            invalidate_color_attachments(gl, 1);
+            if can_invalidate {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c0_fbo));
+                invalidate_color_attachments(gl, 1);
+            }
 
             // Pass 2: Depth-to-Space 2x + GL_LINEAR base blend -> target_fbo (out_size)
             gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
             gl.viewport(0, 0, out_size.0 as i32, out_size.1 as i32);
             gl.use_program(Some(d2s_prog.program));
-            bind_tex_unit(gl, 0, src_tex, d2s_prog.u_src_tex.as_ref());
-            bind_tex_unit(gl, 1, c1_tex, d2s_prog.u_conv_tex.as_ref());
+            bind_tex_unit(gl, 0, src_tex);
+            bind_tex_unit(gl, 1, c1_tex);
             gl.uniform_2_f32(d2s_prog.u_inv_out_size.as_ref(), inv_out[0], inv_out[1]);
             gl.uniform_1_f32(d2s_prog.u_flip_y_height.as_ref(), flip_h);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
             // Discard conv1 now that d2s has consumed it.
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c1_fbo));
-            invalidate_color_attachments(gl, 1);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+            if can_invalidate {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c1_fbo));
+                invalidate_color_attachments(gl, 1);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+            }
             gl.bind_vertex_array(None);
         }
+
+        if explicit_weights.is_some() {
+            self.uploaded_cnn_key = None;
+        } else if !weights_already_uploaded && let Some((slug, tier)) = cache_key {
+            self.uploaded_cnn_key = Some((slug.to_string(), tier));
+        }
+
         Ok(())
     }
 
@@ -1321,6 +1636,8 @@ impl UpscalerPipeline {
         }
         self.cached_cnn_key = None;
         self.cached_cnn_weights = None;
+        self.uploaded_cnn_key = None;
+        self.rgba16f_renderable = None;
         if let Some(vao) = self.vao.take() {
             unsafe { gl.delete_vertex_array(vao) };
         }
@@ -1328,18 +1645,10 @@ impl UpscalerPipeline {
     }
 }
 
-unsafe fn bind_tex_unit(
-    gl: &glow::Context,
-    unit: u32,
-    texture: glow::Texture,
-    loc: Option<&NativeUniformLocation>,
-) {
+unsafe fn bind_tex_unit(gl: &glow::Context, unit: u32, texture: glow::Texture) {
     unsafe {
         gl.active_texture(glow::TEXTURE0 + unit);
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-        if let Some(l) = loc {
-            gl.uniform_1_i32(Some(l), unit as i32);
-        }
     }
 }
 
@@ -1438,14 +1747,8 @@ mod tests {
     #[test]
     fn default_policy_covers_all_scenes_and_tiers() {
         let pixel_art = ["paperclip", "meadow"];
-        let cnn_high_winners = [
-            "armillary",
-            "bellamy",
-            "emoji-tunnel",
-            "growth",
-            "torii-sea",
-        ];
-        let cnn_high_pruned = ["crt-wall", "neon-street"];
+        let cnn_t0_t1_winners = ["emoji-tunnel", "torii-sea"];
+        let cnn_high_winners = ["emoji-tunnel", "growth", "torii-sea"];
         let continuous = [
             "armillary",
             "bellamy",
@@ -1455,6 +1758,28 @@ mod tests {
             "neon-street",
             "torii-sea",
         ];
+
+        // Every policy sharpness value across all scenes and tiers must be normalized to [0.0, 1.0].
+        for scene in pixel_art.iter().chain(continuous.iter()) {
+            for tier in [
+                DeviceTier::T0,
+                DeviceTier::T1,
+                DeviceTier::T2,
+                DeviceTier::T3,
+            ] {
+                for policy in [
+                    default_policy_for_scene(scene, tier),
+                    halfres_policy_for_scene(scene, tier),
+                    fallback_policy_for_scene(scene, tier),
+                ] {
+                    assert!(
+                        (0.0..=1.0).contains(&policy.sharpness),
+                        "sharpness out of [0, 1] for {scene} on {tier:?}: {}",
+                        policy.sharpness
+                    );
+                }
+            }
+        }
 
         for scene in pixel_art.iter().chain(continuous.iter()) {
             for tier in [DeviceTier::T2, DeviceTier::T3] {
@@ -1481,7 +1806,6 @@ mod tests {
             }
         }
 
-        let cnn_t0_t1_winners = ["armillary", "bellamy", "emoji-tunnel", "torii-sea"];
         for scene in cnn_t0_t1_winners {
             for tier in [DeviceTier::T0, DeviceTier::T1] {
                 let p = default_policy_for_scene(scene, tier);
@@ -1496,16 +1820,36 @@ mod tests {
         for tier in [DeviceTier::T0, DeviceTier::T1] {
             let p = default_policy_for_scene("growth", tier);
             assert_eq!(p.algorithm, UpscaleAlgorithm::Sgsr1);
-            assert!((p.sharpness - 2.0).abs() < 1e-6);
+            assert!((p.sharpness - 0.5).abs() < 1e-6);
         }
 
-        for scene in ["crt-wall", "neon-street"] {
-            let p0 = default_policy_for_scene(scene, DeviceTier::T0);
-            assert_eq!(p0.algorithm, UpscaleAlgorithm::Cas);
-            assert!((p0.sharpness - 0.35).abs() < 1e-6);
-            let p1 = default_policy_for_scene(scene, DeviceTier::T1);
-            assert_eq!(p1.algorithm, UpscaleAlgorithm::Cas);
-            assert!((p1.sharpness - 0.25).abs() < 1e-6);
+        for tier in [
+            DeviceTier::T0,
+            DeviceTier::T1,
+            DeviceTier::T2,
+            DeviceTier::T3,
+        ] {
+            let arm = halfres_policy_for_scene("armillary", tier);
+            assert_eq!(arm.algorithm, UpscaleAlgorithm::Sgsr1);
+            assert!((arm.sharpness - 0.75).abs() < 1e-6);
+
+            let bel = halfres_policy_for_scene("bellamy", tier);
+            assert_eq!(bel.algorithm, UpscaleAlgorithm::Sgsr1);
+            assert!((bel.sharpness - 0.5).abs() < 1e-6);
+
+            let crt = halfres_policy_for_scene("crt-wall", tier);
+            assert_eq!(crt.algorithm, UpscaleAlgorithm::Bilinear);
+        }
+
+        let neon_t0 = default_policy_for_scene("neon-street", DeviceTier::T0);
+        assert_eq!(neon_t0.algorithm, UpscaleAlgorithm::Bilinear);
+        let neon_t1 = default_policy_for_scene("neon-street", DeviceTier::T1);
+        assert_eq!(neon_t1.algorithm, UpscaleAlgorithm::Cas);
+        assert!((neon_t1.sharpness - 0.20).abs() < 1e-6);
+        for tier in [DeviceTier::T2, DeviceTier::T3] {
+            let neon_hp = halfres_policy_for_scene("neon-street", tier);
+            assert_eq!(neon_hp.algorithm, UpscaleAlgorithm::Cas);
+            assert!((neon_hp.sharpness - 0.20).abs() < 1e-6);
         }
 
         for scene in cnn_high_winners {
@@ -1514,14 +1858,64 @@ mod tests {
                 assert_eq!(hp.algorithm, UpscaleAlgorithm::SceneCnn);
             }
         }
+    }
 
-        for scene in cnn_high_pruned {
-            for tier in [DeviceTier::T2, DeviceTier::T3] {
-                let hp = halfres_policy_for_scene(scene, tier);
-                assert_eq!(hp.algorithm, UpscaleAlgorithm::Cas);
-                assert!((hp.sharpness - 0.25).abs() < 1e-6);
-            }
-        }
+    #[test]
+    fn rgba16f_non_renderable_routes_to_fallback_policy() {
+        // SceneCnn at exact 2x with RGBA16F supported and weights present stays SceneCnn.
+        let ok = resolve_scene_policy_for_capabilities(
+            UpscaleAlgorithm::SceneCnn,
+            "torii-sea",
+            DeviceTier::T0,
+            (512, 384),
+            (1024, 768),
+            0.0,
+            true,
+            true,
+        );
+        assert_eq!(ok.algorithm, UpscaleAlgorithm::SceneCnn);
+
+        // When RGBA16F is not renderable, SceneCnn routes directly to fallback_policy_for_scene.
+        let fallback = resolve_scene_policy_for_capabilities(
+            UpscaleAlgorithm::SceneCnn,
+            "torii-sea",
+            DeviceTier::T0,
+            (512, 384),
+            (1024, 768),
+            0.0,
+            false,
+            true,
+        );
+        assert_eq!(
+            fallback,
+            fallback_policy_for_scene("torii-sea", DeviceTier::T0)
+        );
+        assert_eq!(fallback.algorithm, UpscaleAlgorithm::Sgsr1);
+
+        // Non-2x dimensions also route to fallback_policy_for_scene even if RGBA16F is supported.
+        let odd_fallback = resolve_scene_policy_for_capabilities(
+            UpscaleAlgorithm::SceneCnn,
+            "emoji-tunnel",
+            DeviceTier::T1,
+            (320, 240),
+            (641, 481),
+            0.0,
+            true,
+            true,
+        );
+        assert_eq!(
+            odd_fallback,
+            fallback_policy_for_scene("emoji-tunnel", DeviceTier::T1)
+        );
+
+        // Anime4kX2 without RGBA16F routes to Sgsr1 fallback instead of failing FBO creation.
+        let a4k_fallback =
+            resolve_draw_policy_for_capabilities(UpscaleAlgorithm::Anime4kX2, 0.0, false);
+        assert_eq!(a4k_fallback.algorithm, UpscaleAlgorithm::Sgsr1);
+        assert!((0.0..=1.0).contains(&a4k_fallback.sharpness));
+
+        let a4k_ok = resolve_draw_policy_for_capabilities(UpscaleAlgorithm::Anime4kX2, 0.0, true);
+        assert_eq!(a4k_ok.algorithm, UpscaleAlgorithm::Anime4kX2);
     }
 
     #[test]
@@ -1570,9 +1964,14 @@ mod tests {
         let a4k_conv2 = assemble_anime4k_shader(ANIME4K_CONV2_FRAG_SRC);
 
         let variants = [
+            ("bilinear", BILINEAR_FRAG_SRC),
+            ("sharp_bilinear", SHARP_BILINEAR_FRAG_SRC),
             ("cas_generic", CAS_FRAG_SRC),
             ("sgsr1_generic", SGSR1_FRAG_SRC),
             ("sgsr1_fixed_2x", sgsr1_2x.as_str()),
+            ("sgsr1_edge", SGSR1_EDGE_FRAG_SRC),
+            ("fsr1_easu", FSR1_EASU_FRAG_SRC),
+            ("fsr1_rcas", FSR1_RCAS_FRAG_SRC),
             ("anime4k_conv0", a4k_conv0.as_str()),
             ("anime4k_conv1", a4k_conv1.as_str()),
             ("anime4k_conv2", a4k_conv2.as_str()),

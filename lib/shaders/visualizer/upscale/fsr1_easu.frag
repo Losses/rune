@@ -63,14 +63,14 @@ void fsrEasuSet(
   mediump float lenX = max(abs(lD - lC), abs(lC - lB));
   mediump float dirX = lD - lB;
   dir.x += dirX * w;
-  lenX = clamp(abs(dirX) / max(lenX, 1e-5), 0.0, 1.0);
+  lenX = clamp(abs(dirX) / max(lenX, 1e-4), 0.0, 1.0);
   lenX *= lenX;
   len += lenX * w;
 
   mediump float lenY = max(abs(lE - lC), abs(lC - lA));
   mediump float dirY = lE - lA;
   dir.y += dirY * w;
-  lenY = clamp(abs(dirY) / max(lenY, 1e-5), 0.0, 1.0);
+  lenY = clamp(abs(dirY) / max(lenY, 1e-4), 0.0, 1.0);
   lenY *= lenY;
   len += lenY * w;
 }
@@ -208,7 +208,7 @@ void main() {
   len *= len;
 
   // Stretch kernel: 1.0 on cardinal axes, sqrt(2.0) on diagonals.
-  mediump float maxDir = max(max(abs(dir.x), abs(dir.y)), 1e-5);
+  mediump float maxDir = max(max(abs(dir.x), abs(dir.y)), 1e-4);
   mediump float stretch = dot(dir, dir) / maxDir;
 
   // Anisotropic kernel scale factors.
@@ -220,7 +220,7 @@ void main() {
 
   // Negative lobe strength and distance^2 window clip (reciprocal computed once).
   mediump float lob = 0.5 - 0.29 * len;
-  mediump float clp = 1.0 / max(lob, 1e-5);
+  mediump float clp = 1.0 / max(lob, 1e-4);
 
   // Deringing bounds from the 4 nearest taps (f, g, j, k).
   mediump vec3 min4 = min(min(fC, gC), min(jC, kC));
@@ -246,6 +246,6 @@ void main() {
   fsrEasuTap(aC, aW, vec2(px.y, py.w), dirX, dirY, lob, clp, nC);
 
   // NaN-safe normalize and dering clamp.
-  mediump vec3 pix = clamp(aC / max(aW, 1e-5), min4, max4);
+  mediump vec3 pix = clamp(aC / max(aW, 1e-4), min4, max4);
   fragColor = vec4(pix, 1.0);
 }

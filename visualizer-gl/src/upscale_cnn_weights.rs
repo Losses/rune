@@ -1,6 +1,7 @@
 //! Embedded per-scene FP16 weights for the 2-layer luma-residual `SceneCnn`
 //! 2x upscaler (`RCNN` v1 binary format, 824 bytes per `(scene, tier)` blob).
 
+use log::warn;
 use visualizer::DeviceTier;
 
 /// Magic bytes identifying a Rune CNN weight blob.
@@ -19,14 +20,6 @@ pub const RCNN_TOTAL_PARAMS: usize = (RCNN_CONV0_COUNT as usize) + (RCNN_CONV1_C
 pub const RCNN_HEADER_BYTES: usize = 16;
 /// Exact byte size of a valid `RCNN` v1 FP16 weight file (`16 + 404 * 2 = 824`).
 pub const RCNN_FILE_BYTES: usize = RCNN_HEADER_BYTES + RCNN_TOTAL_PARAMS * 2;
-
-const ARMILLARY_T0: &[u8] = include_bytes!("../assets/upscale_cnn/armillary_t0.bin");
-const ARMILLARY_T1: &[u8] = include_bytes!("../assets/upscale_cnn/armillary_t1.bin");
-const ARMILLARY_HIGH: &[u8] = include_bytes!("../assets/upscale_cnn/armillary_high.bin");
-
-const BELLAMY_T0: &[u8] = include_bytes!("../assets/upscale_cnn/bellamy_t0.bin");
-const BELLAMY_T1: &[u8] = include_bytes!("../assets/upscale_cnn/bellamy_t1.bin");
-const BELLAMY_HIGH: &[u8] = include_bytes!("../assets/upscale_cnn/bellamy_high.bin");
 
 const EMOJI_TUNNEL_T0: &[u8] = include_bytes!("../assets/upscale_cnn/emoji-tunnel_t0.bin");
 const EMOJI_TUNNEL_T1: &[u8] = include_bytes!("../assets/upscale_cnn/emoji-tunnel_t1.bin");
@@ -112,8 +105,10 @@ pub fn decode_rcnn_weights(bytes: &[u8]) -> Result<SceneCnnWeights, String> {
     if version != RCNN_VERSION {
         return Err(format!("Unsupported RCNN version: {version}"));
     }
-    if (flags & RCNN_FLAG_FP16) == 0 {
-        return Err(format!("Expected FP16 flag in RCNN header, got {flags:#x}"));
+    if flags != RCNN_FLAG_FP16 {
+        return Err(format!(
+            "Unsupported RCNN flags: expected {RCNN_FLAG_FP16:#x}, got {flags:#x}"
+        ));
     }
     if conv0_count != RCNN_CONV0_COUNT || conv1_count != RCNN_CONV1_COUNT || reserved != 0 {
         return Err(format!(
@@ -181,14 +176,6 @@ pub fn decode_rcnn_weights(bytes: &[u8]) -> Result<SceneCnnWeights, String> {
 /// exists.
 pub fn embedded_scene_cnn_bytes(scene_slug: &str, tier: DeviceTier) -> Option<&'static [u8]> {
     match (scene_slug, tier) {
-        ("armillary", DeviceTier::T0) => Some(ARMILLARY_T0),
-        ("armillary", DeviceTier::T1) => Some(ARMILLARY_T1),
-        ("armillary", DeviceTier::T2 | DeviceTier::T3) => Some(ARMILLARY_HIGH),
-
-        ("bellamy", DeviceTier::T0) => Some(BELLAMY_T0),
-        ("bellamy", DeviceTier::T1) => Some(BELLAMY_T1),
-        ("bellamy", DeviceTier::T2 | DeviceTier::T3) => Some(BELLAMY_HIGH),
-
         ("emoji-tunnel", DeviceTier::T0) => Some(EMOJI_TUNNEL_T0),
         ("emoji-tunnel", DeviceTier::T1) => Some(EMOJI_TUNNEL_T1),
         ("emoji-tunnel", DeviceTier::T2 | DeviceTier::T3) => Some(EMOJI_TUNNEL_HIGH),
@@ -206,11 +193,17 @@ pub fn embedded_scene_cnn_bytes(scene_slug: &str, tier: DeviceTier) -> Option<&'
 /// Load and decode the embedded `SceneCnn` weights for `(scene_slug, tier)`.
 ///
 /// Returns `None` for pixel-art scenes (`paperclip`, `meadow`), unknown scenes,
-/// and pruned non-winning `(crt-wall, *)`, `(neon-street, *)`, and
-/// `(growth, T0/T1)`.
+/// and scenes routed to analytical upscalers (`armillary`, `bellamy`,
+/// `crt-wall`, `neon-street`, and `growth` on `T0`/`T1`).
 pub fn load_scene_cnn_weights(scene_slug: &str, tier: DeviceTier) -> Option<SceneCnnWeights> {
     let bytes = embedded_scene_cnn_bytes(scene_slug, tier)?;
-    decode_rcnn_weights(bytes).ok()
+    match decode_rcnn_weights(bytes) {
+        Ok(weights) => Some(weights),
+        Err(err) => {
+            warn!("Failed to decode SceneCnn weights for ({scene_slug}, {tier:?}): {err}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -236,16 +229,16 @@ mod tests {
     }
 
     #[test]
-    fn all_13_embedded_blobs_decode_cleanly_with_finite_weights() {
+    fn all_7_embedded_blobs_decode_cleanly_with_finite_weights() {
         let cases: &[(&str, DeviceTier, bool)] = &[
-            ("armillary", DeviceTier::T0, true),
-            ("armillary", DeviceTier::T1, true),
-            ("armillary", DeviceTier::T2, true),
-            ("armillary", DeviceTier::T3, true),
-            ("bellamy", DeviceTier::T0, true),
-            ("bellamy", DeviceTier::T1, true),
-            ("bellamy", DeviceTier::T2, true),
-            ("bellamy", DeviceTier::T3, true),
+            ("armillary", DeviceTier::T0, false),
+            ("armillary", DeviceTier::T1, false),
+            ("armillary", DeviceTier::T2, false),
+            ("armillary", DeviceTier::T3, false),
+            ("bellamy", DeviceTier::T0, false),
+            ("bellamy", DeviceTier::T1, false),
+            ("bellamy", DeviceTier::T2, false),
+            ("bellamy", DeviceTier::T3, false),
             ("crt-wall", DeviceTier::T0, false),
             ("crt-wall", DeviceTier::T1, false),
             ("crt-wall", DeviceTier::T2, false),
@@ -308,17 +301,29 @@ mod tests {
                 assert!(load_scene_cnn_weights(scene, tier).is_none());
             }
         }
-        assert_eq!(unique_blobs, 13);
+        assert_eq!(unique_blobs, 7);
+        assert_eq!(unique_blobs * RCNN_FILE_BYTES, 5_768);
     }
 
     #[test]
-    fn decode_rejects_corrupt_header_and_size() {
+    fn decode_rejects_corrupt_header_unknown_flags_and_size() {
         assert!(decode_rcnn_weights(&[0u8; 10]).is_err());
-        let mut bad = ARMILLARY_T0.to_vec();
+        let mut bad = EMOJI_TUNNEL_T0.to_vec();
         bad[0] = b'X';
         assert!(decode_rcnn_weights(&bad).is_err());
-        let mut bad_ver = ARMILLARY_T0.to_vec();
+        let mut bad_ver = EMOJI_TUNNEL_T0.to_vec();
         bad_ver[4] = 2;
         assert!(decode_rcnn_weights(&bad_ver).is_err());
+        // Missing FP16 flag must fail.
+        let mut no_fp16 = EMOJI_TUNNEL_T0.to_vec();
+        no_fp16[6] = 0;
+        no_fp16[7] = 0;
+        assert!(decode_rcnn_weights(&no_fp16).is_err());
+        // Unknown extra flag bits alongside FP16 must also fail.
+        let mut unknown_flags = EMOJI_TUNNEL_T0.to_vec();
+        let bad_flag_bits = (RCNN_FLAG_FP16 | 0x0002).to_le_bytes();
+        unknown_flags[6] = bad_flag_bits[0];
+        unknown_flags[7] = bad_flag_bits[1];
+        assert!(decode_rcnn_weights(&unknown_flags).is_err());
     }
 }

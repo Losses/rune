@@ -173,6 +173,31 @@ pub const RUNE_GL_RENDER_DEFERRED: i32 = 0;
 /// texture/surface/FBO; host should present / swap (`markTextureFrameAvailable`).
 pub const RUNE_GL_RENDER_PRESENTED: i32 = 1;
 
+fn encode_render_outcome(
+    outcome: anyhow::Result<RenderFrameOutcome>,
+    out_texture_id: Option<&mut u32>,
+    caller: &str,
+) -> i32 {
+    match outcome {
+        Ok(RenderFrameOutcome::Presented { texture_id }) => {
+            if let Some(slot) = out_texture_id {
+                *slot = texture_id;
+            }
+            RUNE_GL_RENDER_PRESENTED
+        }
+        Ok(RenderFrameOutcome::DeferredPhaseA) => {
+            if let Some(slot) = out_texture_id {
+                *slot = 0;
+            }
+            RUNE_GL_RENDER_DEFERRED
+        }
+        Err(err) => {
+            error!("{caller} failed: {err:#}");
+            -3
+        }
+    }
+}
+
 /// Render one frame at `width x height` on the current GL context and write the
 /// resulting `GL_TEXTURE_2D` name into `*out_texture_id`.
 ///
@@ -199,20 +224,9 @@ pub unsafe extern "C" fn rune_gl_render(
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
-        match unsafe { renderer.render_outcome(gl, width, height) } {
-            Ok(RenderFrameOutcome::Presented { texture_id }) => {
-                unsafe { *out_texture_id = texture_id };
-                RUNE_GL_RENDER_PRESENTED
-            }
-            Ok(RenderFrameOutcome::DeferredPhaseA) => {
-                unsafe { *out_texture_id = 0 };
-                RUNE_GL_RENDER_DEFERRED
-            }
-            Err(err) => {
-                error!("rune_gl_render failed: {err:#}");
-                -3
-            }
-        }
+        let outcome = unsafe { renderer.render_outcome(gl, width, height) };
+        let out_slot = unsafe { &mut *out_texture_id };
+        encode_render_outcome(outcome, Some(out_slot), "rune_gl_render")
     }));
     result.unwrap_or(-99)
 }
@@ -247,14 +261,8 @@ pub unsafe extern "C" fn rune_gl_render_to_surface(
     let flip_y = (flags & RUNE_GL_SURFACE_FLAG_FLIP_Y) != 0;
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
-        match unsafe { renderer.render_to_surface_outcome(gl, width, height, flip_y) } {
-            Ok(RenderFrameOutcome::Presented { .. }) => RUNE_GL_RENDER_PRESENTED,
-            Ok(RenderFrameOutcome::DeferredPhaseA) => RUNE_GL_RENDER_DEFERRED,
-            Err(err) => {
-                error!("rune_gl_render_to_surface failed: {err:#}");
-                -3
-            }
-        }
+        let outcome = unsafe { renderer.render_to_surface_outcome(gl, width, height, flip_y) };
+        encode_render_outcome(outcome, None, "rune_gl_render_to_surface")
     }));
     result.unwrap_or(-99)
 }
@@ -293,14 +301,8 @@ pub unsafe extern "C" fn rune_gl_render_to_fbo(
     let flip_y = (flags & RUNE_GL_SURFACE_FLAG_FLIP_Y) != 0;
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (renderer, gl) = unsafe { (*ctx).get_or_init_gl(loader) };
-        match unsafe { renderer.render_to_fbo_outcome(gl, fbo_id, width, height, flip_y) } {
-            Ok(RenderFrameOutcome::Presented { .. }) => RUNE_GL_RENDER_PRESENTED,
-            Ok(RenderFrameOutcome::DeferredPhaseA) => RUNE_GL_RENDER_DEFERRED,
-            Err(err) => {
-                error!("rune_gl_render_to_fbo failed: {err:#}");
-                -3
-            }
-        }
+        let outcome = unsafe { renderer.render_to_fbo_outcome(gl, fbo_id, width, height, flip_y) };
+        encode_render_outcome(outcome, None, "rune_gl_render_to_fbo")
     }));
     result.unwrap_or(-99)
 }
@@ -513,6 +515,54 @@ mod tests {
         assert_eq!(RUNE_GL_SURFACE_FLAG_FLIP_Y, 1);
         assert_eq!(RUNE_GL_RENDER_DEFERRED, 0);
         assert_eq!(RUNE_GL_RENDER_PRESENTED, 1);
+    }
+
+    #[test]
+    fn ffi_render_outcome_maps_deferred_phase_a_then_presented_sequence() {
+        let mut tex_id = 999u32;
+        let rc_phase_a = encode_render_outcome(
+            Ok(RenderFrameOutcome::DeferredPhaseA),
+            Some(&mut tex_id),
+            "test_phase_a",
+        );
+        assert_eq!(rc_phase_a, RUNE_GL_RENDER_DEFERRED);
+        assert_eq!(rc_phase_a, 0);
+        assert_eq!(tex_id, 0);
+
+        let rc_phase_b = encode_render_outcome(
+            Ok(RenderFrameOutcome::Presented { texture_id: 42 }),
+            Some(&mut tex_id),
+            "test_phase_b",
+        );
+        assert_eq!(rc_phase_b, RUNE_GL_RENDER_PRESENTED);
+        assert_eq!(rc_phase_b, 1);
+        assert_eq!(tex_id, 42);
+
+        // Surface / FBO callers (no out_texture_id) follow the same 0 -> 1 contract.
+        assert_eq!(
+            encode_render_outcome(Ok(RenderFrameOutcome::DeferredPhaseA), None, "test_surface"),
+            0
+        );
+        assert_eq!(
+            encode_render_outcome(
+                Ok(RenderFrameOutcome::Presented { texture_id: 0 }),
+                None,
+                "test_surface"
+            ),
+            1
+        );
+
+        // Errors map to -3 without clobbering out_texture_id.
+        let mut prev_tex = 7u32;
+        assert_eq!(
+            encode_render_outcome(
+                Err(anyhow::anyhow!("boom")),
+                Some(&mut prev_tex),
+                "test_err"
+            ),
+            -3
+        );
+        assert_eq!(prev_tex, 7);
     }
 
     #[test]

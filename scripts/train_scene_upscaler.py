@@ -345,7 +345,9 @@ class Tiny2LayerCnn(nn.Module):
         feat = self.conv0(x)
         crelu = torch.cat([F.relu(feat), F.relu(-feat)], dim=1)
         crelu = F.pad(crelu, (1, 1, 1, 1), mode="replicate")
-        res = self.ps(self.conv1(crelu))
+        # Match scene_cnn_conv1.frag clamp before depth-to-space residual blend.
+        conv1_out = self.conv1(crelu).clamp(-2.0, 2.0)
+        res = self.ps(conv1_out)
         return (base + res).clamp(0.0, 1.0)
 
     def param_count(self) -> int:
@@ -433,7 +435,8 @@ class SimpleAdamW:
             if p.grad is None:
                 continue
             g = p.grad
-            if self.weight_decay != 0.0:
+            # Exclude 1D bias tensors from weight decay.
+            if self.weight_decay != 0.0 and p.ndim >= 2:
                 p.mul_(1.0 - self.lr * self.weight_decay)
             m.mul_(self.beta1).add_(g, alpha=1.0 - self.beta1)
             v.mul_(self.beta2).addcmul_(g, g, value=1.0 - self.beta2)
@@ -453,18 +456,37 @@ def train_model_on_pairs(
     lr_rate: float,
     temporal_weight: float = 0.1,
     steps_per_epoch: int = 80,
+    val_lr: Optional[torch.Tensor] = None,
+    val_hr: Optional[torch.Tensor] = None,
+    val_eval_interval: int = 5,
 ) -> float:
-    """Train model on random aligned (t-1, t) pair patches and return wall seconds."""
+    """Train model on random aligned (t-1, t) pair patches and return wall seconds.
+
+    Crops `(lr_patch + 4)` LR patches, applies identical random H/V flips to
+    both LR and HR pairs, slices the valid interior `[..., 4:-4, 4:-4]` before
+    computing loss (eliminating replicate-padding border bias), and tracks the
+    validation-best checkpoint when `val_lr`/`val_hr` are provided.
+    """
     model.to(device)
     optimizer = SimpleAdamW(model.parameters(), lr=lr_rate, weight_decay=1e-4)
     lr_min = lr_rate * 0.02
 
     num_train, _, _, lr_h, lr_w = train_lr.shape
-    hr_patch = lr_patch * 2
+    lr_halo = 2
+    hr_halo = lr_halo * 2
+    crop_lr = lr_patch + 2 * lr_halo
+    crop_hr = crop_lr * 2
+    if crop_lr > lr_h or crop_lr > lr_w:
+        raise ValueError(
+            f"lr_patch + 4 ({crop_lr}) exceeds LR frame dimensions ({lr_h}x{lr_w})"
+        )
 
     # Keep entire training set on GPU if VRAM permits (400 frames is ~1.1 GB fp32).
     train_lr_gpu = train_lr.to(device)
     train_hr_gpu = train_hr.to(device)
+
+    best_val_loss = float("inf")
+    best_state: Optional[Dict[str, torch.Tensor]] = None
 
     torch.cuda.synchronize() if device.type == "cuda" else None
     t0 = time.perf_counter()
@@ -475,26 +497,63 @@ def train_model_on_pairs(
         optimizer.lr = lr_min + (lr_rate - lr_min) * cos_scale
         for _step in range(steps_per_epoch):
             p_idx = torch.randint(0, num_train, (batch_pairs,), device=device)
-            ys = torch.randint(0, lr_h - lr_patch + 1, (batch_pairs,), device=device)
-            xs = torch.randint(0, lr_w - lr_patch + 1, (batch_pairs,), device=device)
+            ys = torch.randint(0, lr_h - crop_lr + 1, (batch_pairs,), device=device)
+            xs = torch.randint(0, lr_w - crop_lr + 1, (batch_pairs,), device=device)
+            hflips = torch.randint(0, 2, (batch_pairs,), device=device)
+            vflips = torch.randint(0, 2, (batch_pairs,), device=device)
 
-            lr_batch = torch.empty((batch_pairs, 2, 3, lr_patch, lr_patch), device=device)
-            hr_batch = torch.empty((batch_pairs, 2, 3, hr_patch, hr_patch), device=device)
+            lr_batch = torch.empty((batch_pairs, 2, 3, crop_lr, crop_lr), device=device)
+            hr_batch = torch.empty((batch_pairs, 2, 3, crop_hr, crop_hr), device=device)
             for i in range(batch_pairs):
                 pi = int(p_idx[i].item())
                 y = int(ys[i].item())
                 x = int(xs[i].item())
-                lr_batch[i] = train_lr_gpu[pi, :, :, y : y + lr_patch, x : x + lr_patch]
-                hr_batch[i] = train_hr_gpu[pi, :, :, y * 2 : y * 2 + hr_patch, x * 2 : x * 2 + hr_patch]
+                lp = train_lr_gpu[pi, :, :, y : y + crop_lr, x : x + crop_lr]
+                hp = train_hr_gpu[pi, :, :, y * 2 : y * 2 + crop_hr, x * 2 : x * 2 + crop_hr]
+                if int(hflips[i].item()) == 1:
+                    lp = torch.flip(lp, dims=(-1,))
+                    hp = torch.flip(hp, dims=(-1,))
+                if int(vflips[i].item()) == 1:
+                    lp = torch.flip(lp, dims=(-2,))
+                    hp = torch.flip(hp, dims=(-2,))
+                lr_batch[i] = lp
+                hr_batch[i] = hp
 
-            lr_flat = lr_batch.reshape(-1, 3, lr_patch, lr_patch)
+            lr_flat = lr_batch.reshape(-1, 3, crop_lr, crop_lr)
             pred_flat = model(lr_flat)
-            pred_pairs = pred_flat.reshape(batch_pairs, 2, 3, hr_patch, hr_patch)
+            pred_pairs = pred_flat.reshape(batch_pairs, 2, 3, crop_hr, crop_hr)
 
-            loss = pair_l1_temporal_loss(pred_pairs, hr_batch, temporal_weight=temporal_weight)
+            pred_valid = pred_pairs[..., hr_halo:-hr_halo, hr_halo:-hr_halo]
+            hr_valid = hr_batch[..., hr_halo:-hr_halo, hr_halo:-hr_halo]
+
+            loss = pair_l1_temporal_loss(pred_valid, hr_valid, temporal_weight=temporal_weight)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+
+        if (
+            val_lr is not None
+            and val_hr is not None
+            and ((epoch + 1) % val_eval_interval == 0 or epoch == epochs - 1)
+        ):
+            val_pred = predict_model_pairs(model, val_lr, device)
+            with torch.no_grad():
+                v_loss = float(
+                    pair_l1_temporal_loss(
+                        val_pred.to(device),
+                        val_hr.to(device),
+                        temporal_weight=temporal_weight,
+                    ).item()
+                )
+            if v_loss < best_val_loss:
+                best_val_loss = v_loss
+                best_state = {
+                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                }
+            model.train()
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
 
     torch.cuda.synchronize() if device.type == "cuda" else None
     elapsed = time.perf_counter() - t0
@@ -508,16 +567,28 @@ def predict_model_pairs(
     val_lr: torch.Tensor,
     device: torch.device,
     batch_pairs: int = 8,
+    use_fp16: bool = False,
 ) -> torch.Tensor:
     model.eval()
+    eval_model = model
+    if use_fp16:
+        eval_model = Tiny2LayerCnn(rgb_residual=getattr(model, "rgb_residual", False)).to(
+            device=device, dtype=torch.float16
+        )
+        eval_model.load_state_dict(
+            {k: v.to(device=device, dtype=torch.float16) for k, v in model.state_dict().items()}
+        )
+        eval_model.eval()
     outs = []
     num_pairs = val_lr.shape[0]
     for start in range(0, num_pairs, batch_pairs):
         end = min(start + batch_pairs, num_pairs)
-        x = val_lr[start:end].to(device)
+        x = val_lr[start:end].to(
+            device=device, dtype=torch.float16 if use_fp16 else torch.float32
+        )
         b, _, c, h, w = x.shape
-        pred = model(x.reshape(b * 2, c, h, w)).reshape(b, 2, c, h * 2, w * 2)
-        outs.append(pred.cpu())
+        pred = eval_model(x.reshape(b * 2, c, h, w)).reshape(b, 2, c, h * 2, w * 2)
+        outs.append(pred.float().cpu())
     return torch.cat(outs, dim=0)
 
 
@@ -582,7 +653,10 @@ def export_rcnn_fp16_bin(model: Tiny2LayerCnn, out_path: Path) -> int:
         RCNN_CONV1_COUNT,
         0,
     )
-    payload = np.concatenate([c0_w, c0_b, c1_w, c1_b]).astype("<f2", copy=False).tobytes()
+    packed = np.concatenate([c0_w, c0_b, c1_w, c1_b]).astype("<f2", copy=False)
+    if not np.all(np.isfinite(packed)):
+        raise ValueError("Non-finite FP16 parameter encountered during RCNN export")
+    payload = packed.tobytes()
     blob = header + payload
     if len(blob) != RCNN_FILE_SIZE:
         raise ValueError(f"Expected {RCNN_FILE_SIZE} bytes, got {len(blob)}")
@@ -602,8 +676,8 @@ def load_rcnn_fp16_bin(bin_path: Path) -> Tiny2LayerCnn:
         raise ValueError(f"Bad RCNN magic: {magic!r}")
     if version != RCNN_VERSION:
         raise ValueError(f"Unsupported RCNN version: {version}")
-    if (flags & RCNN_FLAG_FP16) == 0:
-        raise ValueError(f"Expected FP16 flag set, got flags={flags}")
+    if flags != RCNN_FLAG_FP16:
+        raise ValueError(f"Unsupported RCNN flags: expected {RCNN_FLAG_FP16:#06x}, got {flags:#06x}")
     if conv0_count != RCNN_CONV0_COUNT or conv1_count != RCNN_CONV1_COUNT or reserved != 0:
         raise ValueError(
             f"Unexpected header counts: conv0={conv0_count}, conv1={conv1_count}, reserved={reserved}"
@@ -612,6 +686,8 @@ def load_rcnn_fp16_bin(bin_path: Path) -> Tiny2LayerCnn:
     vals = np.frombuffer(blob, dtype="<f2", offset=RCNN_HEADER_STRUCT.size).astype(np.float32)
     if vals.size != RCNN_TOTAL_PARAMS:
         raise ValueError(f"Expected {RCNN_TOTAL_PARAMS} floats, got {vals.size}")
+    if not np.all(np.isfinite(vals)):
+        raise ValueError(f"Non-finite FP16 parameter encountered in {bin_path}")
 
     model = Tiny2LayerCnn(rgb_residual=False)
     idx = 0
@@ -724,6 +800,8 @@ def run_batch_training(args: argparse.Namespace) -> None:
                     batch_pairs=args.batch_pairs,
                     lr_patch=args.lr_patch,
                     lr_rate=4e-3,
+                    val_lr=val_lr,
+                    val_hr=val_hr,
                 )
 
                 val_pred_fp32 = predict_model_pairs(model, val_lr, device)
@@ -731,7 +809,9 @@ def run_batch_training(args: argparse.Namespace) -> None:
 
                 file_bytes = export_rcnn_fp16_bin(model, out_bin)
                 model_fp16 = load_rcnn_fp16_bin(out_bin).to(device)
-                val_pred_fp16 = predict_model_pairs(model_fp16, val_lr, device)
+                val_pred_fp16 = predict_model_pairs(
+                    model_fp16, val_lr, device, use_fp16=True
+                )
                 fp16_metrics = evaluate_predictions(val_pred_fp16, val_hr, device)
 
                 job_sec = time.perf_counter() - job_t0

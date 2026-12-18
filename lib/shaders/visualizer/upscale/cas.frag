@@ -10,7 +10,7 @@ precision mediump sampler2D;
 //   uParams      : vec4(invInW, invInH, sharpness, reserved).
 //                  invInW/H = 1.0 / input width and height.
 //                  sharpness in [0.0, 1.0] (0.0 skips neighbor taps completely).
-//   uOutSize     : vec2(outW, outH) output target dimensions in pixels.
+//   uInvOutSize  : vec2(1.0 / outW, 1.0 / outH) reciprocal output dimensions.
 //   uFlipYHeight : float(outH) when rendering top-down into FBO 0 (ANGLE D3D11),
 //                  else 0.0.
 //

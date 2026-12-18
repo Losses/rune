@@ -38,8 +38,5 @@ void main() {
   highp vec2 uv = outCoord * uInvOutSize;
   mediump vec3 baseRgb = textureLod(uInput, uv, 0.0).rgb;
   mediump vec3 outRgb = baseRgb + vec3(residual);
-  if (any(isnan(outRgb)) || any(isinf(outRgb))) {
-    outRgb = baseRgb;
-  }
   fragColor = vec4(clamp(outRgb, 0.0, 1.0), 1.0);
 }

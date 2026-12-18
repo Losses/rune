@@ -96,7 +96,7 @@ mediump vec2 sgsrEdgeDirection(mediump vec4 left, mediump vec4 right) {
     mediump float rxLz = right.x - left.z;
     mediump float rwLy = right.w - left.y;
     mediump vec2 delta = vec2(rxLz + rwLy, rxLz - rwLy);
-    mediump float lengthInv = inversesqrt(dot(delta, delta) + 3.075740e-05);
+    mediump float lengthInv = inversesqrt(dot(delta, delta) + 1e-4);
     return delta * lengthInv;
 }
 #else
@@ -206,7 +206,7 @@ void main() {
 
         // Vectorized L1 norm with NaN-safe denominator guard.
         mediump vec4 absSum = abs(left) + abs(right) + abs(upDown);
-        mediump float sum = max(dot(absSum, vec4(1.0)), 1e-5);
+        mediump float sum = max(dot(absSum, vec4(1.0)), 1e-4);
 
 #if defined(UPSCALE_FIXED_2X) && !defined(SGSR_EDGE_DIR)
         mediump float std = 2.181818 / sum;
@@ -250,7 +250,7 @@ void main() {
 #endif
 
         // Guard against near-zero total weight (negative Lanczos2 sidelobes).
-        mediump float finalY = (abs(aWY.x) > 1e-5) ? (aWY.y / aWY.x) : centerDelta;
+        mediump float finalY = (abs(aWY.x) > 1e-4) ? (aWY.y / aWY.x) : centerDelta;
 
         mediump float maxY = max(max(left.y, left.z), max(right.x, right.w));
         mediump float minY = min(min(left.y, left.z), min(right.x, right.w));

@@ -60,8 +60,8 @@ void main() {
   // NaN-safe ringing limiters.
   // hitMin = mn4 / (4 * mx4), guarded against mx4 == 0.
   // hitMax = (1 - mx4) / (4 * mn4 - 4), guarded against mn4 == 1 while preserving negative sign.
-  mediump vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1e-5));
-  mediump vec3 hitMax = (vec3(1.0) - mx4) / min(4.0 * mn4 - vec3(4.0), vec3(-1e-5));
+  mediump vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1e-4));
+  mediump vec3 hitMax = (vec3(1.0) - mx4) / min(4.0 * mn4 - vec3(4.0), vec3(-1e-4));
   mediump vec3 lobeRGB = max(-hitMin, hitMax);
 
   mediump float lobe = max(
@@ -80,13 +80,13 @@ void main() {
   mediump float nz = 0.25 * (bL + dL + fL + hL) - eL;
   mediump float maxL = max(max(bL, dL), max(eL, max(fL, hL)));
   mediump float minL = min(min(bL, dL), min(eL, min(fL, hL)));
-  nz = clamp(abs(nz) / max(maxL - minL, 1e-5), 0.0, 1.0);
+  nz = clamp(abs(nz) / max(maxL - minL, 1e-4), 0.0, 1.0);
   nz = 1.0 - 0.5 * nz;
   lobe *= nz;
 #endif
 
   // Resolve using single scalar reciprocal to avoid 3 component-wise divisions.
-  mediump float rcpL = 1.0 / max(4.0 * lobe + 1.0, 1e-5);
+  mediump float rcpL = 1.0 / max(4.0 * lobe + 1.0, 1e-4);
   mediump vec3 col = (lobe * (b + d + f + h) + e) * rcpL;
   fragColor = vec4(col, 1.0);
 }

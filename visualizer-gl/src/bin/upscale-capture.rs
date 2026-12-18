@@ -8,8 +8,8 @@
 //!
 //! Outputs a framework-agnostic binary dataset in `--out`:
 //! - `manifest.json`: metadata, audio feature schema, and per-frame records
-//! - `lr.bin`: tightly-packed `RGB8` low-resolution frames (top-to-bottom rows)
-//! - `hr.bin`: tightly-packed `RGB8` high-resolution frames (top-to-bottom rows)
+//! - `lr.bin`: tightly-packed `RGB8` low-resolution frames (bottom-to-top rows, OpenGL `glReadPixels` order)
+//! - `hr.bin`: tightly-packed `RGB8` high-resolution frames (bottom-to-top rows, OpenGL `glReadPixels` order)
 //! - `audio.f32`: little-endian `f32` audio feature matrix `[frame_count, F]`
 
 use std::f32::consts::TAU;
@@ -676,9 +676,15 @@ fn run(cfg: CaptureConfig) -> Result<()> {
     );
     println!("GL Renderer: {gl_renderer} | {gl_version}");
 
-    let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
-    renderer.set_internal_halfres_enabled(false);
-    renderer.set_scene(cfg.scene.slug())?;
+    // Keep separate LR and HR renderer instances so ping-pong trail and scope
+    // buffers stay at their respective resolutions and are never wiped on resize.
+    let mut lr_renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+    lr_renderer.set_internal_halfres_enabled(false);
+    lr_renderer.set_scene(cfg.scene.slug())?;
+
+    let mut hr_renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+    hr_renderer.set_internal_halfres_enabled(false);
+    hr_renderer.set_scene(cfg.scene.slug())?;
 
     let lr_target = unsafe {
         RenderTarget::create(
@@ -705,9 +711,12 @@ fn run(cfg: CaptureConfig) -> Result<()> {
         )?
     };
     let mut upscaler = UpscalerPipeline::new();
-    let sgsr_sharpness = default_policy_for_scene(cfg.scene.slug(), cfg.lr_tier)
-        .sharpness
-        .max(2.0);
+    let scene_policy = default_policy_for_scene(cfg.scene.slug(), cfg.lr_tier);
+    let sgsr_sharpness = if scene_policy.algorithm == UpscaleAlgorithm::Sgsr1 {
+        scene_policy.sharpness
+    } else {
+        0.5
+    };
 
     let mut engine = Engine::new(SAMPLE_RATE)?;
     engine.load_builtin(cfg.scene.display_name())?;
@@ -799,13 +808,16 @@ fn run(cfg: CaptureConfig) -> Result<()> {
 
         // Advance simulation across a deterministic jump between pairs so
         // camera poses, ring angles, and audio envelopes span diverse states.
+        // Render the last 4 warmup frames into both renderers so ping-pong
+        // trails and scope history settle cleanly before capturing each pair.
         let warmup_steps = if pair_idx == 0 {
             30
         } else {
             jump_rng.range_usize(18, 48)
         };
-        for _ in 0..warmup_steps {
-            let _ = step_sim(
+        let render_warmup_start = warmup_steps.saturating_sub(4);
+        for step_idx in 0..warmup_steps {
+            let mut warm_snap = step_sim(
                 &mut engine,
                 &mut tracker,
                 &mut audio_gen,
@@ -813,6 +825,30 @@ fn run(cfg: CaptureConfig) -> Result<()> {
                 regime,
                 &mut sim_time,
             )?;
+            if step_idx >= render_warmup_start {
+                sanitize_snapshot_for_capture(&mut warm_snap);
+                let warm_arc = Arc::new(warm_snap);
+                unsafe {
+                    lr_renderer.render_snapshot_to_fbo(
+                        &gl,
+                        Arc::clone(&warm_arc),
+                        cfg.lr_tier,
+                        lr_target.fbo.0.get(),
+                        cfg.lr_size.0,
+                        cfg.lr_size.1,
+                        false,
+                    )?;
+                    hr_renderer.render_snapshot_to_fbo(
+                        &gl,
+                        warm_arc,
+                        cfg.hr_tier,
+                        hr_target.fbo.0.get(),
+                        cfg.hr_size.0,
+                        cfg.hr_size.1,
+                        false,
+                    )?;
+                }
+            }
         }
 
         for sub in 0..2usize {
@@ -833,7 +869,7 @@ fn run(cfg: CaptureConfig) -> Result<()> {
 
             let snap_arc = Arc::new(snap);
             unsafe {
-                renderer.render_snapshot_to_fbo(
+                lr_renderer.render_snapshot_to_fbo(
                     &gl,
                     Arc::clone(&snap_arc),
                     cfg.lr_tier,
@@ -842,7 +878,7 @@ fn run(cfg: CaptureConfig) -> Result<()> {
                     cfg.lr_size.1,
                     false,
                 )?;
-                renderer.render_snapshot_to_fbo(
+                hr_renderer.render_snapshot_to_fbo(
                     &gl,
                     Arc::clone(&snap_arc),
                     cfg.hr_tier,
@@ -961,7 +997,8 @@ fn run(cfg: CaptureConfig) -> Result<()> {
         sgsr_target.destroy(&gl);
         lr_target.destroy(&gl);
         hr_target.destroy(&gl);
-        renderer.destroy(&gl);
+        lr_renderer.destroy(&gl);
+        hr_renderer.destroy(&gl);
     }
 
     let (lr_mean, lr_std, lr_min, lr_max, lr_nb) = lr_luma.summary();
@@ -1002,6 +1039,8 @@ struct CompareEntry {
     target_label: &'static str,
     pixel_art: bool,
     policy_label: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compare_note: Option<&'static str>,
     lr_size: [u32; 2],
     hr_size: [u32; 2],
     lr_path: String,
@@ -1143,10 +1182,13 @@ fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
                 DeviceTier::T2 | DeviceTier::T3 => (DeviceTier::T3, "T3 1.0x"),
             };
             let policy = halfres_policy_for_scene(slug, tier);
-            let policy_label: &'static str = if pixel_art {
-                "nearest_blit"
+            let (policy_label, compare_note): (&'static str, Option<&'static str>) = if pixel_art {
+                (
+                    "bypass / native nearest_blit",
+                    Some("N/A (pixel-art bypass)"),
+                )
             } else {
-                policy.algorithm.as_str()
+                (policy.algorithm.as_str(), None)
             };
 
             let tier_dir = scene_dir.join(tier_label);
@@ -1200,28 +1242,55 @@ fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
             let lr_rel = format!("raw/{slug}/{tier_label}/lr.rgb");
             fs::write(cfg.out_dir.join(&lr_rel), &rgb_scratch)?;
 
-            // Before: Bilinear 2x from 512x384 -> 1024x768.
-            unsafe {
-                upscaler
-                    .draw(
+            // Before: for continuous scenes, Bilinear 2x from 512x384 -> 1024x768;
+            // for pixel-art scenes (which bypass the upscaler), render the same native
+            // nearest_blit path at hr_size rather than fabricating a Bilinear comparison.
+            if pixel_art {
+                renderer.set_internal_halfres_enabled(true);
+                unsafe {
+                    renderer.render_snapshot_to_fbo(
                         &gl,
-                        UpscaleAlgorithm::Bilinear,
-                        lr_target.texture,
-                        cfg.lr_size,
-                        cfg.hr_size,
-                        Some(before_target.fbo),
+                        Arc::clone(&snap_arc),
+                        tier,
+                        before_target.fbo.0.get(),
+                        cfg.hr_size.0,
+                        cfg.hr_size.1,
                         false,
-                        0.0,
-                    )
-                    .map_err(|e| anyhow::anyhow!("Bilinear failed for {slug}/{tier_label}: {e}"))?;
-                gl.finish();
-                readback_rgb8(
-                    &gl,
-                    before_target.fbo,
-                    cfg.hr_size,
-                    &mut rgba_scratch,
-                    &mut rgb_scratch,
-                );
+                    )?;
+                    gl.finish();
+                    readback_rgb8(
+                        &gl,
+                        before_target.fbo,
+                        cfg.hr_size,
+                        &mut rgba_scratch,
+                        &mut rgb_scratch,
+                    );
+                }
+            } else {
+                unsafe {
+                    upscaler
+                        .draw(
+                            &gl,
+                            UpscaleAlgorithm::Bilinear,
+                            lr_target.texture,
+                            cfg.lr_size,
+                            cfg.hr_size,
+                            Some(before_target.fbo),
+                            false,
+                            0.0,
+                        )
+                        .map_err(|e| {
+                            anyhow::anyhow!("Bilinear failed for {slug}/{tier_label}: {e}")
+                        })?;
+                    gl.finish();
+                    readback_rgb8(
+                        &gl,
+                        before_target.fbo,
+                        cfg.hr_size,
+                        &mut rgba_scratch,
+                        &mut rgb_scratch,
+                    );
+                }
             }
             let before_rel = format!("raw/{slug}/{tier_label}/before.rgb");
             fs::write(cfg.out_dir.join(&before_rel), &rgb_scratch)?;
@@ -1287,6 +1356,7 @@ fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
                 target_label,
                 pixel_art,
                 policy_label,
+                compare_note,
                 lr_size: [cfg.lr_size.0, cfg.lr_size.1],
                 hr_size: [cfg.hr_size.0, cfg.hr_size.1],
                 lr_path: lr_rel,

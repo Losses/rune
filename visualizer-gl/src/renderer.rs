@@ -3071,9 +3071,11 @@ impl GlVisualizerRenderer {
                             }
                         }
                         let upscaled = if let Some(policy) = upscale_policy {
+                            let program_cache = self.gl_res.as_ref().map(|r| &r.cache);
                             let res = unsafe {
-                                self.upscaler.draw_for_scene(
+                                self.upscaler.draw_for_scene_with_cache(
                                     gl,
+                                    program_cache,
                                     policy.algorithm,
                                     self.active_scene.slug(),
                                     profile.tier,
@@ -3128,9 +3130,11 @@ impl GlVisualizerRenderer {
                 }
                 RenderDestination::BoundSurface { flip_y } => {
                     let upscaled = if let Some(policy) = upscale_policy {
+                        let program_cache = self.gl_res.as_ref().map(|r| &r.cache);
                         let res = unsafe {
-                            self.upscaler.draw_for_scene(
+                            self.upscaler.draw_for_scene_with_cache(
                                 gl,
+                                program_cache,
                                 policy.algorithm,
                                 self.active_scene.slug(),
                                 profile.tier,
@@ -3189,9 +3193,11 @@ impl GlVisualizerRenderer {
                 }
                 RenderDestination::ExternalFbo { fbo, flip_y } => {
                     let upscaled = if let Some(policy) = upscale_policy {
+                        let program_cache = self.gl_res.as_ref().map(|r| &r.cache);
                         let res = unsafe {
-                            self.upscaler.draw_for_scene(
+                            self.upscaler.draw_for_scene_with_cache(
                                 gl,
+                                program_cache,
                                 policy.algorithm,
                                 self.active_scene.slug(),
                                 profile.tier,
@@ -4821,5 +4827,56 @@ mod tests {
         renderer.set_ab_slicing_enabled(false);
         assert!(!renderer.ab_slicing_enabled());
         assert!(!renderer.has_pending_ab_frame());
+    }
+
+    #[test]
+    fn odd_dimension_ab_frame_defers_and_routes_scene_cnn_to_fallback() {
+        let (out_w, out_h) = (641u32, 481u32);
+        let (in_w, in_h) =
+            internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T0, out_w, out_h, true);
+        assert_eq!((in_w, in_h), (320, 240));
+        assert!(should_defer_ab_phase_a(
+            DeviceTier::T0,
+            in_w,
+            in_h,
+            out_w,
+            out_h,
+            true
+        ));
+
+        let pending = make_test_pending_ab_frame(
+            ActiveScene::ToriiSea,
+            DeviceTier::T0,
+            out_w,
+            out_h,
+            RenderDestination::InternalTexture,
+        );
+        assert!(pending.matches(
+            ActiveScene::ToriiSea,
+            DeviceTier::T0,
+            out_w,
+            out_h,
+            RenderDestination::InternalTexture
+        ));
+
+        // 320x240 -> 641x481 is not exact 2x, so SceneCnn must route to fallback_policy_for_scene.
+        assert!(!crate::upscale::is_exact_2x((in_w, in_h), (out_w, out_h)));
+        let policy = halfres_policy_for_scene(ActiveScene::ToriiSea.slug(), DeviceTier::T0);
+        assert_eq!(policy.algorithm, UpscaleAlgorithm::SceneCnn);
+        let resolved = crate::upscale::resolve_scene_policy_for_capabilities(
+            policy.algorithm,
+            ActiveScene::ToriiSea.slug(),
+            DeviceTier::T0,
+            (in_w, in_h),
+            (out_w, out_h),
+            policy.sharpness,
+            true,
+            true,
+        );
+        assert_eq!(
+            resolved,
+            crate::upscale::fallback_policy_for_scene(ActiveScene::ToriiSea.slug(), DeviceTier::T0)
+        );
+        assert_eq!(resolved.algorithm, UpscaleAlgorithm::Sgsr1);
     }
 }
