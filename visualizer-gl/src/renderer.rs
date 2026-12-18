@@ -1654,7 +1654,7 @@ pub(crate) fn effective_render_scale(
     internal_halfres_enabled: bool,
     render_scale_override: Option<f32>,
 ) -> f32 {
-    if let Some(scale) = render_scale_override {
+    if let Some(scale) = render_scale_override.filter(|s| s.is_finite()) {
         scale.clamp(0.0, 1.0)
     } else if !internal_halfres_enabled {
         1.0
@@ -1805,6 +1805,7 @@ impl GlVisualizerRenderer {
         if self.render_scale_override.map(f32::to_bits) != scale.map(f32::to_bits) {
             self.render_scale_override = scale;
             self.cached_packed_key = None;
+            self.pending_ab_frame = None;
         }
     }
 
@@ -1993,7 +1994,11 @@ impl GlVisualizerRenderer {
         }
         let is_core_gl = unsafe { self.is_core_gl(gl) };
         let _guard = unsafe { GlStateGuard::capture(gl, is_core_gl) };
-        unsafe { self.reload_shaders_locked(gl) }
+        let reloaded = unsafe { self.reload_shaders_locked(gl) };
+        if reloaded > 0 {
+            self.pending_ab_frame = None;
+        }
+        reloaded
     }
 
     unsafe fn reload_shaders_locked(&mut self, gl: &glow::Context) -> usize {
@@ -4621,19 +4626,34 @@ mod tests {
         assert!((effective_render_scale(1024, 1024, true, Some(0.5)) - 0.5).abs() < 1e-6);
         assert!((effective_render_scale(512, 512, false, Some(1.5)) - 1.0).abs() < 1e-6);
         assert!((effective_render_scale(512, 512, false, Some(-0.25)) - 0.0).abs() < 1e-6);
+        // Non-finite overrides are ignored and fall back to computed render scale.
+        assert!((effective_render_scale(512, 1024, true, Some(f32::NAN)) - 0.5).abs() < 1e-6);
+        assert!((effective_render_scale(512, 1024, true, Some(f32::INFINITY)) - 0.5).abs() < 1e-6);
+        assert!(
+            (effective_render_scale(512, 1024, false, Some(f32::NEG_INFINITY)) - 1.0).abs() < 1e-6
+        );
 
         let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
         assert_eq!(renderer.render_scale_override, None);
 
         renderer.cached_packed_key = Some((1, 512, 384, DeviceTier::T0, 1.0f32.to_bits()));
-        // Setting the same value (None) preserves cached_packed_key.
+        renderer.pending_ab_frame = Some(make_test_pending_ab_frame(
+            ActiveScene::ToriiSea,
+            DeviceTier::T0,
+            1024,
+            768,
+            RenderDestination::InternalTexture,
+        ));
+        // Setting the same value (None) preserves cached_packed_key and pending_ab_frame.
         renderer.set_render_scale_override(None);
         assert!(renderer.cached_packed_key.is_some());
+        assert!(renderer.has_pending_ab_frame());
 
-        // Changing to Some(0.5) updates the override and clears cached_packed_key.
+        // Changing to Some(0.5) updates the override and clears cached_packed_key + pending_ab_frame.
         renderer.set_render_scale_override(Some(0.5));
         assert_eq!(renderer.render_scale_override, Some(0.5));
         assert_eq!(renderer.cached_packed_key, None);
+        assert!(!renderer.has_pending_ab_frame());
 
         renderer.cached_packed_key = Some((1, 512, 384, DeviceTier::T0, 0.5f32.to_bits()));
         // Setting the same Some(0.5) preserves cached_packed_key.

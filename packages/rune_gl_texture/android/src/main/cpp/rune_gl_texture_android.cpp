@@ -732,8 +732,14 @@ class RuneGlTextureAndroid {
         continue;
       }
       if (rc != 1) {
-        __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                            "rune_gl_render_to_surface failed with %d", rc);
+        ++render_error_log_count_;
+        if (render_error_log_count_ <= 5 ||
+            render_error_log_count_ % 60 == 0) {
+          __android_log_print(
+              ANDROID_LOG_WARN, kLogTag,
+              "rune_gl_render_to_surface failed with %d (count=%u)", rc,
+              render_error_log_count_);
+        }
         continue;
       }
 
@@ -788,6 +794,7 @@ class RuneGlTextureAndroid {
   bool warmup_begin_pending_ = false;
   uint32_t pending_warmup_tier_ = 2;
   bool warmup_active_ = false;
+  uint32_t render_error_log_count_ = 0;
   bool warmup_has_progress_ = false;
   WarmupProgress warmup_progress_{};
 };

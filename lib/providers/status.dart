@@ -165,8 +165,8 @@ class PlaybackStatusProvider with ChangeNotifier {
   //
   // A new position alone, ten times a second while playing, waits while the
   // visualizer or the spectrum sleeps between the frames it draws on T0 and
-  // T1 (TierFramePace), and is drawn with their next frame, at most 50 ms
-  // after it arrived at 20 fps. Asked for at once it took a frame between
+  // T1 (TierFramePace), and is drawn with their next frame, at most ~33 ms
+  // after it arrived at 30 fps. Asked for at once it took a frame between
   // theirs, one more frame to raster and composite when the GPU had none to
   // spare. Anything else (a pause, a new track) still draws at once.
   void _scheduleNotification({required bool positionOnly}) {

@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use glow::{HasContext, PixelPackData, PixelUnpackData};
+use visualizer::DeviceTier;
 use visualizer_gl::fbo::{RenderTarget, TextureSampling};
 use visualizer_gl::upscale::{UpscaleAlgorithm, UpscalerPipeline};
 
@@ -20,6 +21,7 @@ const GPU_CLOCK_WARMUP_FRAMES: usize = 200;
 const WARMUP_FRAMES: usize = 30;
 const MEASURED_FRAMES: usize = 120;
 const DEFAULT_SHARPNESS: f32 = 0.75;
+const SCENE_CNN_BENCH_SCENE: &str = "torii-sea";
 
 struct BenchConfig {
     algo_filter: Option<Vec<String>>,
@@ -32,7 +34,24 @@ struct BenchConfig {
     flip_y: bool,
 }
 
-fn parse_args() -> Result<BenchConfig> {
+fn print_usage() {
+    println!(
+        "Usage: upscale-bench [OPTIONS]\n\
+         \n\
+         Options:\n\
+           --algo <LIST>       Comma-separated algorithms to run (e.g. sgsr1,scene_cnn)\n\
+           --pair <WxH>        Filter by input resolution (e.g. 512x384)\n\
+           --verify            Read back and verify output luma/alpha\n\
+           --verify-only       Run verification without benchmark timing\n\
+           --save-ref <DIR>    Save reference RGBA readbacks into DIR (implies --verify)\n\
+           --check-ref <DIR>   Compare output against reference DIR (implies --verify)\n\
+           --no-fixed-2x       Disable fixed-2x shader specialization\n\
+           --flip-y            Vertically flip upscaled output\n\
+           -h, --help          Show this help message and exit"
+    );
+}
+
+fn parse_args() -> Result<Option<BenchConfig>> {
     let mut cfg = BenchConfig {
         algo_filter: None,
         pair_filter: None,
@@ -46,6 +65,10 @@ fn parse_args() -> Result<BenchConfig> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(None);
+            }
             "--algo" => {
                 let val = args.next().context("--algo requires a value")?;
                 let list: Vec<String> = val
@@ -95,7 +118,50 @@ fn parse_args() -> Result<BenchConfig> {
             }
         }
     }
-    Ok(cfg)
+    Ok(Some(cfg))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_bench_algo(
+    pipeline: &mut UpscalerPipeline,
+    gl: &glow::Context,
+    algo: UpscaleAlgorithm,
+    src_tex: glow::Texture,
+    in_size: (u32, u32),
+    out_size: (u32, u32),
+    target_fbo: Option<glow::Framebuffer>,
+    flip_y: bool,
+) -> Result<()> {
+    let res = if algo == UpscaleAlgorithm::SceneCnn {
+        unsafe {
+            pipeline.draw_for_scene(
+                gl,
+                algo,
+                SCENE_CNN_BENCH_SCENE,
+                DeviceTier::T0,
+                src_tex,
+                in_size,
+                out_size,
+                target_fbo,
+                flip_y,
+                DEFAULT_SHARPNESS,
+            )
+        }
+    } else {
+        unsafe {
+            pipeline.draw(
+                gl,
+                algo,
+                src_tex,
+                in_size,
+                out_size,
+                target_fbo,
+                flip_y,
+                DEFAULT_SHARPNESS,
+            )
+        }
+    };
+    res.map_err(|e| anyhow::anyhow!("{} failed: {e}", algo.as_str()))
 }
 
 struct VerifySummary {
@@ -423,7 +489,9 @@ unsafe fn probe_gpu_timer_query(gl: &glow::Context) -> bool {
 }
 
 fn run_bench() -> Result<()> {
-    let cfg = parse_args()?;
+    let Some(cfg) = parse_args()? else {
+        return Ok(());
+    };
     let headless = platform::HeadlessGl::create()?;
     let gl = headless.create_glow_context();
 
@@ -532,18 +600,16 @@ fn run_bench() -> Result<()> {
             let warm_count = if cfg.skip_bench { 2 } else { WARMUP_FRAMES };
             for _ in 0..warm_count {
                 unsafe {
-                    pipeline
-                        .draw(
-                            &gl,
-                            algo,
-                            src_tex,
-                            in_size,
-                            out_size,
-                            Some(dst_target.fbo),
-                            cfg.flip_y,
-                            DEFAULT_SHARPNESS,
-                        )
-                        .map_err(|e| anyhow::anyhow!("{} failed: {e}", algo.as_str()))?;
+                    draw_bench_algo(
+                        &mut pipeline,
+                        &gl,
+                        algo,
+                        src_tex,
+                        in_size,
+                        out_size,
+                        Some(dst_target.fbo),
+                        cfg.flip_y,
+                    )?;
                 }
             }
             unsafe { gl.finish() };
@@ -608,18 +674,16 @@ fn run_bench() -> Result<()> {
                 if let Some(q) = timer_query {
                     unsafe {
                         gl.begin_query(glow::TIME_ELAPSED, q);
-                        pipeline
-                            .draw(
-                                &gl,
-                                algo,
-                                src_tex,
-                                in_size,
-                                out_size,
-                                Some(dst_target.fbo),
-                                cfg.flip_y,
-                                DEFAULT_SHARPNESS,
-                            )
-                            .map_err(|e| anyhow::anyhow!("{} failed: {e}", algo.as_str()))?;
+                        draw_bench_algo(
+                            &mut pipeline,
+                            &gl,
+                            algo,
+                            src_tex,
+                            in_size,
+                            out_size,
+                            Some(dst_target.fbo),
+                            cfg.flip_y,
+                        )?;
                         gl.end_query(glow::TIME_ELAPSED);
                         gl.finish();
                         let elapsed_ns = gl.get_query_parameter_u32(q, glow::QUERY_RESULT) as u64;
@@ -628,18 +692,16 @@ fn run_bench() -> Result<()> {
                 } else {
                     let start = Instant::now();
                     unsafe {
-                        pipeline
-                            .draw(
-                                &gl,
-                                algo,
-                                src_tex,
-                                in_size,
-                                out_size,
-                                Some(dst_target.fbo),
-                                cfg.flip_y,
-                                DEFAULT_SHARPNESS,
-                            )
-                            .map_err(|e| anyhow::anyhow!("{} failed: {e}", algo.as_str()))?;
+                        draw_bench_algo(
+                            &mut pipeline,
+                            &gl,
+                            algo,
+                            src_tex,
+                            in_size,
+                            out_size,
+                            Some(dst_target.fbo),
+                            cfg.flip_y,
+                        )?;
                         gl.finish();
                     }
                     samples_ns.push(start.elapsed().as_nanos() as u64);

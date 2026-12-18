@@ -19,8 +19,18 @@ List<(int, int)> _repaints(int? targetFps, int count) {
 }
 
 void main() {
-  test('on a 60 Hz screen the spectrum repaints every third frame on T0', () {
+  test('on a 60 Hz screen the spectrum repaints every second frame on T0', () {
     expect(_repaints(TierProfile.t0Profile.targetFps, 10), [
+      (0, 1),
+      (2, 2),
+      (4, 2),
+      (6, 2),
+      (8, 2),
+    ]);
+  });
+
+  test('on a 60 Hz screen a 20 fps target repaints every third frame', () {
+    expect(_repaints(20, 10), [
       (0, 1),
       (3, 3),
       (6, 3),

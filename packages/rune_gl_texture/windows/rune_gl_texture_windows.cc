@@ -794,7 +794,9 @@ bool RuneGlTextureWindows::TryInitializeVulkanBackend(int* out_gles_minor,
   std::string err;
   if (!ChooseEs3ConfigAndContext(display, &config, &context, &gles_minor,
                                  &err)) {
-    angle_.eglTerminate(display);
+    // Do not call eglTerminate(display): kEglDefaultDisplay returns a
+    // process-shared singleton EGLDisplay that may be in use by a sibling
+    // RuneGlTextureWindows instance.
     if (reason_out != nullptr) {
       *reason_out = "Vulkan " + err;
     }
@@ -804,7 +806,7 @@ bool RuneGlTextureWindows::TryInitializeVulkanBackend(int* out_gles_minor,
   if (!ProbeD3d11SharedHandleInterop(display, config, context, &err)) {
     angle_.eglMakeCurrent(display, kEglNoSurface, kEglNoSurface, kEglNoContext);
     angle_.eglDestroyContext(display, context);
-    angle_.eglTerminate(display);
+    // Do not call eglTerminate(display) on the process-shared default display.
     if (reason_out != nullptr) {
       *reason_out = err;
     }
@@ -812,7 +814,10 @@ bool RuneGlTextureWindows::TryInitializeVulkanBackend(int* out_gles_minor,
   }
 
   egl_display_ = display;
-  owns_egl_display_ = true;
+  // kEglDefaultDisplay returns a process-shared singleton EGLDisplay; never
+  // terminate it on instance shutdown (matching InitializeD3d11Backend's
+  // default-display fallback).
+  owns_egl_display_ = false;
   egl_config_ = config;
   egl_context_ = context;
   angle_backend_name_ = "Vulkan";
