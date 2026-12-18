@@ -6,9 +6,16 @@ List<Widget> _compactPanes(BuildContext context, HistoryOverview view) {
   final s = S.of(context);
   final core = view.core;
   final data = view.breakdown;
-  final top = core.topArtists.firstOrNull;
+  final artists = core.topArtists;
+  final top = artists.firstOrNull;
   final track = core.topTracks.firstOrNull;
   final world = data?.soundWorldShares.firstOrNull;
+  final spreadAvailable = artists.isNotEmpty && core.spread.artistCredits > 0;
+  final spreadFive = artists.take(5).fold<int>(0, (n, t) => n + t.plays);
+  final spreadTwenty = artists.take(20).fold<int>(0, (n, t) => n + t.plays);
+  final spreadTotal = math.max(core.spread.artistCredits, spreadTwenty);
+  final spreadTopShare = spreadAvailable ? 100 * spreadFive / spreadTotal : null;
+  final spreadNewShare = core.spread.newArtistPlaysPct;
   final theme = FluentTheme.of(context);
   final width = HistoryStageLayoutScope.of(context).paneWidth;
   final turn = width < 140 && MediaQuery.sizeOf(context).height > 300;
@@ -152,6 +159,20 @@ List<Widget> _compactPanes(BuildContext context, HistoryOverview view) {
         Symbols.music_note,
         () => view._charts(HistoryEntityKindSignal.track),
         detail: track.artist,
+      ),
+    if (spreadTopShare != null)
+      tile(
+        s.historySpread,
+        detailPercent(spreadTopShare),
+        Symbols.donut_small,
+        () => view._charts(HistoryEntityKindSignal.artist),
+        metric: true,
+        detail: spreadNewShare == null
+            ? s.historySpreadLabel
+            : '${s.historyNewBadge.toLowerCase()} ${detailPercent(spreadNewShare)} · ${s.historyArtistsReturning.toLowerCase()} ${detailPercent(100 - spreadNewShare)}',
+        spokenValue: spreadNewShare == null
+            ? '${s.historySpreadLabel}, ${detailPercent(spreadTopShare)}'
+            : '${s.historySpreadLabel}, ${detailPercent(spreadTopShare)}, ${s.historyNewArtists} ${detailPercent(spreadNewShare)}, ${s.historyArtistsReturning} ${detailPercent(100 - spreadNewShare)}',
       ),
     tile(
       s.historyCosmos,

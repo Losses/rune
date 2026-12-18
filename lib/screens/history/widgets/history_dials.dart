@@ -23,8 +23,9 @@ class HistoryHourDial extends StatelessWidget {
       24,
       (i) => math.max(0, hourlyPlays.elementAtOrNull(i) ?? 0),
     );
+    final clampedSelected = selected?.clamp(0, 23);
     final current =
-        selected?.clamp(0, 23) ?? counts.indexOf(counts.reduce(math.max));
+        clampedSelected ?? counts.indexOf(counts.reduce(math.max));
     final ink = _Ink(context);
     final total = math.max(1, counts.fold<int>(0, (n, v) => n + v));
     // Match the intervals from the player's build_dayparts query. A tie
@@ -61,6 +62,7 @@ class HistoryHourDial extends StatelessWidget {
       height: height,
       count: 24,
       initial: current,
+      selected: clampedSelected,
       onSelected: onSelected,
       describe: (i) {
         final period = periodAt(i);

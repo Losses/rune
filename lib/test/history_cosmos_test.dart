@@ -138,6 +138,7 @@ class _Library extends CosmosLibrary {
   final bool analyzed;
   final int count;
   final calls = <int>[];
+  final mapDates = <String>[];
   int previewCalls = 0;
   final pending = <int, Completer<CosmosInitResponse>>{};
   final metadata = <List<int>>[];
@@ -160,6 +161,7 @@ class _Library extends CosmosLibrary {
     bool previewOnly = false,
   }) async {
     calls.add(lens);
+    mapDates.add(today);
     if (previewOnly) {
       previewCalls++;
       return _signal(count: 20).copyWith(totalTracks: 70000, litTracks: 8200);
@@ -2321,6 +2323,75 @@ void main() {
       expect(sky.stop, 0);
       expect(sky.stops[sky.stop].month?.yearMonth, '2026-02');
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'loaded overview preview omits brightest track label when brightest key is absent',
+    (tester) async {
+      final library = _Library();
+      await _page(
+        tester,
+        library: library,
+        child: SizedBox(
+          width: 380,
+          height: 270,
+          child: HistoryCosmosPreview(
+            scope: _scope,
+            todayLocalDate: '2026-12-14',
+            tracks: const [
+              HistoryTrackChartEntry(
+                trackKey: 'deleted-track',
+                title: 'Deleted Top Track',
+                artist: 'Ghost Artist',
+                album: 'Ghost Album',
+                plays: 99,
+                listenedMs: 600000,
+                rank: 1,
+                rankDelta: 0,
+                isNewEver: false,
+              ),
+            ],
+            library: library,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(library.previewCalls, 1);
+      expect(find.textContaining('Deleted Top Track'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'overview preview forwards todayLocalDate and reloads when it changes',
+    (tester) async {
+      final library = _Library();
+      var today = '2026-12-14';
+      late StateSetter rebuild;
+      await _page(
+        tester,
+        library: library,
+        child: StatefulBuilder(
+          builder: (context, setState) {
+            rebuild = setState;
+            return SizedBox(
+              width: 380,
+              height: 270,
+              child: HistoryCosmosPreview(
+                scope: _scope,
+                todayLocalDate: today,
+                tracks: const [],
+                library: library,
+              ),
+            );
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(library.mapDates, ['2026-12-14']);
+      rebuild(() => today = '2026-12-15');
+      await tester.pumpAndSettle();
+      expect(library.mapDates, ['2026-12-14', '2026-12-15']);
     },
   );
 }

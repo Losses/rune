@@ -23,6 +23,7 @@ class HistoryCosmosPreview extends StatefulWidget {
   const HistoryCosmosPreview({
     super.key,
     required this.scope,
+    this.todayLocalDate,
     required this.tracks,
     this.litTracks,
     this.library = const CosmosLibrary(),
@@ -30,6 +31,7 @@ class HistoryCosmosPreview extends StatefulWidget {
 
   final int? litTracks;
   final HistoryPeriodScope scope;
+  final String? todayLocalDate;
   final List<HistoryTrackChartEntry> tracks;
   final CosmosLibrary library;
 
@@ -83,6 +85,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
   void didUpdateWidget(HistoryCosmosPreview oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.scope != oldWidget.scope ||
+        widget.todayLocalDate != oldWidget.todayLocalDate ||
         widget.library != oldWidget.library) {
       _reset();
       _scheduleFrame();
@@ -124,6 +127,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
   Future<void> _load(int request) async {
     try {
       final today =
+          widget.todayLocalDate ??
           context.read<HistoryScopeProvider?>()?.todayLocalDate ??
           formatLocalDate(DateTime.now());
       final response = await widget.library.map(
@@ -164,9 +168,11 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
     final s = S.of(context);
     final map = _map;
     final lit = map != null && map.length > 0;
-    final top =
-        widget.tracks.where((t) => t.trackKey == _brightest).firstOrNull ??
-        widget.tracks.firstOrNull;
+    final top = map != null
+        ? (_brightest == null
+              ? null
+              : widget.tracks.where((t) => t.trackKey == _brightest).firstOrNull)
+        : widget.tracks.firstOrNull;
     final count = lit ? _lit : widget.litTracks;
     final format = NumberFormat.decimalPattern(
       verifiedHistoryDateLocale(context),

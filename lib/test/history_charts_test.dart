@@ -1,4 +1,4 @@
-import 'dart:ui' show SemanticsAction;
+import 'dart:ui' show PointerDeviceKind, SemanticsAction;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/services.dart';
@@ -677,4 +677,83 @@ void main() {
       expect(find.textContaining('Mar 10'), findsOneWidget);
     },
   );
+
+  testWidgets('clock dial syncs highlight when selected hour changes externally', (
+    tester,
+  ) async {
+    int selected = 6;
+    late StateSetter rebuild;
+    await tester.pumpWidget(
+      _app(
+        StatefulBuilder(
+          builder: (context, setState) {
+            rebuild = setState;
+            return HistoryHourDial(
+              hourlyPlays: List.filled(24, 1),
+              selected: selected,
+              onSelected: (value) => setState(() => selected = value),
+            );
+          },
+        ),
+      ),
+    );
+    final center = tester.getCenter(find.byType(HistoryHourDial));
+    await tester.tapAt(center + const Offset(87, 10));
+    await tester.pump();
+    expect(selected, 6);
+    expect(tester.widget<HistoryPlot>(find.byType(HistoryPlot)).selected, 6);
+    rebuild(() => selected = 7);
+    await tester.pump();
+    expect(tester.widget<HistoryPlot>(find.byType(HistoryPlot)).selected, 7);
+    expect(find.semantics.byValue(RegExp(r'^0?7:00')).evaluate(), hasLength(1));
+  });
+
+  testWidgets('read-only unfocused plot aligns tap hint with pin and hide toggle', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _app(
+        SizedBox(
+          width: 200,
+          child: HistoryColumns(
+            label: 'Sample plot',
+            height: 80,
+            items: const [
+              (label: 'A', description: 'Item 0', value: 10),
+              (label: 'B', description: 'Item 1', value: 20),
+            ],
+          ),
+        ),
+      ),
+    );
+    final plot = find.byType(HistoryPlot);
+    String? hint() => tester
+        .widget<Semantics>(
+          find
+              .descendant(
+                of: plot,
+                matching: find.byWidgetPredicate(
+                  (w) =>
+                      w is Semantics &&
+                      w.properties.hintOverrides?.onTapHint != null,
+                ),
+              )
+              .first,
+        )
+        .properties
+        .hintOverrides
+        ?.onTapHint;
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getTopLeft(plot) + const Offset(150, 40));
+    await tester.pump();
+    expect(hint(), 'show the current value');
+    await tester.tapAt(tester.getTopLeft(plot) + const Offset(150, 40));
+    await tester.pump();
+    expect(hint(), 'hide the current value');
+    await tester.tapAt(tester.getTopLeft(plot) + const Offset(150, 40));
+    await tester.pump();
+    expect(hint(), 'show the current value');
+  });
 }

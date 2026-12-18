@@ -32,6 +32,9 @@ part 'history_compact.dart';
 String _percent(num count, num total) =>
     total <= 0 ? '—' : '${(100 * count / total).round()}%';
 
+String? _sharePercent(num count, num total) =>
+    total <= 0 || count > total ? null : _percent(count, total);
+
 /// A period snapshot. Core panes retain their identity and keyboard focus
 /// when the secondary aggregates become available.
 class HistoryOverview extends StatelessWidget {
@@ -150,6 +153,7 @@ class HistoryOverview extends StatelessWidget {
                   child: HistoryCosmosPreview(
                     key: ValueKey(revision),
                     scope: scope,
+                    todayLocalDate: todayLocalDate,
                     tracks: core.topTracks,
                     litTracks: core.uniqueTracks,
                   ),
@@ -551,12 +555,15 @@ class HistoryOverview extends StatelessWidget {
               ),
           ],
         ),
-        _Legend(
-          [
-            s.historyTracksLegend(_percent(top, core.plays), leaders.length),
-            if (prior != null) s.historyTracksMove(prior),
-          ].join(', '),
-        ),
+        if (_sharePercent(top, core.plays) case final share?)
+          _Legend(
+            [
+              s.historyTracksLegend(share, leaders.length),
+              if (prior != null) s.historyTracksMove(prior),
+            ].join(', '),
+          )
+        else if (prior != null)
+          _Legend(s.historyTracksMove(prior)),
       ],
     );
   }

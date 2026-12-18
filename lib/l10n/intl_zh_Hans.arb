@@ -2355,6 +2355,7 @@
   "historyChooseYear": "选择年份",
   "historyPlayUnavailable": "资料库中已找不到这首曲目。",
   "historyTimelineActions": "查看当日收听记录",
+  "historyTimelineKeyboardHint": "用方向键在网格中移动，或按 Shift+方向键、[ 和 ] 逐个浏览有收听记录的日期。",
   "historyCosmosLit": "点亮的星星",
   "historyCosmosLoadMore": "加载更多站点",
   "historyNoArtistData": "这段时间没有艺人信息",

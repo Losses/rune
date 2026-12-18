@@ -4048,6 +4048,10 @@
   "historyChooseYear": "Choose a year",
   "historyPlayUnavailable": "This track is no longer available in the library.",
   "historyTimelineActions": "Open listening day",
+  "historyTimelineKeyboardHint": "Use arrow keys to move across the grid, or Shift+Arrow or [ and ] to step through active days.",
+  "@historyTimelineKeyboardHint": {
+    "description": "Screen reader hint on a listening timeline month grid explaining directional and sequential day keyboard navigation"
+  },
   "historyCosmosLit": "Stars lit",
   "historyCosmosLoadMore": "Load more stops",
   "historyNoArtistData": "No artist information for this period",

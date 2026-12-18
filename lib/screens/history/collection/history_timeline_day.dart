@@ -263,12 +263,18 @@ class _HistoryTimelineGridState extends State<HistoryTimelineGrid> {
         ),
       );
     }
-    return Focus(
-      canRequestFocus: false,
-      onKeyEvent: _handle,
-      child: SizedBox(
-        height: (widget.horizontal ? 7 : weeks) * step - 4,
-        child: Stack(clipBehavior: Clip.none, children: days),
+    return Semantics(
+      container: true,
+      hint: widget.entries.isEmpty
+          ? null
+          : S.of(context).historyTimelineKeyboardHint,
+      child: Focus(
+        canRequestFocus: false,
+        onKeyEvent: _handle,
+        child: SizedBox(
+          height: (widget.horizontal ? 7 : weeks) * step - 4,
+          child: Stack(clipBehavior: Clip.none, children: days),
+        ),
       ),
     );
   }

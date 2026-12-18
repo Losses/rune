@@ -839,4 +839,31 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'Back dismisses a root dialog before closing the entity flyout',
+    (tester) async {
+      final page = _Popup(tester);
+      await page.prepare();
+      await page.open();
+      unawaited(
+        showDialog<void>(
+          context: tester.element(page.panel),
+          builder: (context) => const ContentDialog(
+            content: Text('Play On Modal'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Play On Modal'), findsOneWidget);
+      expect(find.text('ARTIST'), findsOneWidget);
+      $pop();
+      await tester.pumpAndSettle();
+      expect(find.text('Play On Modal'), findsNothing);
+      expect(find.text('ARTIST'), findsOneWidget);
+      $pop();
+      await tester.pumpAndSettle();
+      page.checkReturned();
+    },
+  );
 }

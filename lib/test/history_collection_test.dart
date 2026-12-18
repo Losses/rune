@@ -663,6 +663,15 @@ void main() {
             w.label.contains('Album 2, Most plays this month'),
       );
       expect(active, findsOneWidget);
+      expect(
+        tester
+            .getSemantics(
+              find.ancestor(of: active, matching: grid).first,
+            )
+            .getSemanticsData()
+            .hint,
+        contains('Shift+Arrow'),
+      );
       final action = tester.widget<HistoryAction>(active);
       expect(action.selected, isTrue);
       expect(action.focusNode!.skipTraversal, isFalse);

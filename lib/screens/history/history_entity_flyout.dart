@@ -34,6 +34,12 @@ Future<void> showHistoryEntity(HistoryEntityParameter parameter) async {
     name: historyEntityRoute,
     arguments: parameter,
     pop: () {
+      if (!navigation.mounted) return;
+      final root = Navigator.maybeOf(navigation.context, rootNavigator: true);
+      if (root != null && root != navigation && root.canPop()) {
+        unawaited(root.maybePop());
+        return;
+      }
       if (route.isCurrent) unawaited(navigation.maybePop());
     },
   );

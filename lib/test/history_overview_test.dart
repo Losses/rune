@@ -1677,4 +1677,120 @@ void main() {
       });
     },
   );
+
+  testWidgets('compact overview exposes the spread report tile', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(150, 900);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(overviewHarness(overview(), reduced: true));
+    await tester.pumpAndSettle();
+    final spread = find.byWidgetPredicate(
+      (w) => w is HistoryAction && w.label.startsWith('Spread,'),
+    );
+    expect(spread, findsOneWidget);
+    expect(find.textContaining('new'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('mismatched snapshot totals omit impossible shares above 100%', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1440, 900);
+    addTearDown(tester.view.reset);
+    final skewed = HistoryOverviewCoreResponse(
+      resolvedRange: overviewCore.resolvedRange,
+      plays: 10,
+      listenedMs: overviewCore.listenedMs,
+      completedPlays: 8,
+      skippedPlays: 1,
+      partialPlays: 1,
+      activeDays: 5,
+      uniqueTracks: 10,
+      uniqueArtists: 5,
+      uniqueAlbums: 5,
+      prevPlays: 10,
+      prevListenedMs: overviewCore.prevListenedMs,
+      prevCompletedPlays: 8,
+      playsDeltaPct: 0,
+      listenedMsDeltaPct: 0,
+      topArtists: const [
+        HistoryArtistChartEntry(
+          artistKey: 'artist:0',
+          name: 'Kaytranada',
+          plays: 50,
+          listenedMs: 720000,
+          rank: 1,
+          isNewEver: false,
+        ),
+      ],
+      topAlbums: overviewCore.topAlbums,
+      topTracks: const [
+        HistoryTrackChartEntry(
+          trackKey: 'track:0',
+          title: 'Apricots',
+          artist: 'Bicep',
+          album: 'Album 0',
+          plays: 50,
+          listenedMs: 5400000,
+          rank: 1,
+          rankDelta: 0,
+          isNewEver: false,
+        ),
+      ],
+      spread: overviewCore.spread,
+    );
+    await tester.pumpWidget(
+      overviewHarness(
+        HistoryOverview(
+          scope: historyYear,
+          todayLocalDate: '2026-12-08',
+          core: skewed,
+          breakdown: overviewBreakdown,
+        ),
+        reduced: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('500%'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('rolling tiles pause when clipped by the enclosing scroll viewport', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1865, 1031);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      TickerMode(
+        enabled: true,
+        child: overviewHarness(
+          Row(
+            children: [
+              const SizedBox(width: 400),
+              Expanded(child: overview()),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final artist = find.byWidgetPredicate(
+      (w) => w is HistoryAction && w.label.startsWith('Top artist,'),
+    );
+    bool tickersEnabled() => TickerMode.valuesOf(tester.element(artist)).enabled;
+    expect(tickersEnabled(), isTrue);
+    final scrollable = tester.state<ScrollableState>(
+      find.ancestor(of: artist, matching: find.byType(Scrollable)).first,
+    );
+    // Scroll tiles past the left edge of the horizontal Scrollable while still
+    // inside the 400px left-side window margin.
+    scrollable.position.jumpTo(scrollable.position.maxScrollExtent);
+    await tester.pump();
+    await tester.pump();
+    expect(tickersEnabled(), isFalse);
+  });
 }

@@ -36,7 +36,12 @@ class _VisibleTilesState extends State<_VisibleTiles> {
       _scheduled = false;
       if (!mounted) return;
       final rect = HistoryStageLayoutScope.paneBounds(context);
-      final visible = rect == null || rect.overlaps(Offset.zero & _viewport);
+      final window = Offset.zero & _viewport;
+      final viewport =
+          HistoryStageLayoutScope.viewportBounds(context)?.intersect(window) ??
+          window;
+      final visible =
+          rect == null || (!viewport.isEmpty && rect.overlaps(viewport));
       if (_active != visible) setState(() => _active = visible);
     });
   }
@@ -183,12 +188,12 @@ class _TopTiles extends StatelessWidget {
           };
     final leaders = core.topTracks.take(5);
     final leaderCount = leaders.length;
-    final leaderShare = _percent(
+    final leaderShare = _sharePercent(
       leaders.fold<int>(0, (sum, entry) => sum + entry.plays),
       core.plays,
     );
     final change = artist?.rankDelta;
-    final share = _percent(top.plays, core.plays);
+    final share = _sharePercent(top.plays, core.plays);
     final newLine = newShare == null
         ? '${core.spread.newArtists} / ${core.uniqueArtists}'
         : previous != null && prior != null
@@ -240,8 +245,11 @@ class _TopTiles extends StatelessWidget {
                 0,
                 two,
                 two,
-                label:
-                    '${s.historyTopArtist}, ${top.label(context, roundedTime: true)}, ${s.historyTileArtistShare(share)}',
+                label: [
+                  s.historyTopArtist,
+                  top.label(context, roundedTime: true),
+                  if (share != null) s.historyTileArtistShare(share),
+                ].join(', '),
                 activate: () => top.open(context),
                 front: _ArtistFace(top, s.historyTopArtist),
                 back: _TileText(
@@ -250,7 +258,7 @@ class _TopTiles extends StatelessWidget {
                   value: count.format(top.plays),
                   lines: [
                     '${s.historyPlayUnit(top.plays)}, ${historyHours(context, top.listenedMs)}',
-                    s.historyTileArtistShare(share),
+                    if (share != null) s.historyTileArtistShare(share),
                     if (previous != null)
                       if (change == null)
                         s.historyNewBadge
@@ -306,8 +314,12 @@ class _TopTiles extends StatelessWidget {
                 two,
                 unit,
                 delay: 5000,
-                label:
-                    '${s.historyTopTrack}, ${song.label(context)}, ${s.historyTracksLegend(leaderShare, leaderCount)}',
+                label: [
+                  s.historyTopTrack,
+                  song.label(context),
+                  if (leaderShare != null)
+                    s.historyTracksLegend(leaderShare, leaderCount),
+                ].join(', '),
                 activate: () => song.open(context),
                 front: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -327,16 +339,18 @@ class _TopTiles extends StatelessWidget {
                     ),
                   ],
                 ),
-                back: _TileText(
-                  fill: m.reverseFill,
-                  label: s.historyTileTopTracks(leaderCount),
-                  value: leaderShare,
-                  lines: [
-                    leaderCount == 5
-                        ? s.historyTileFiveNote
-                        : s.historyTileTopTracksNote(leaderCount),
-                  ],
-                ),
+                back: leaderShare == null
+                    ? null
+                    : _TileText(
+                        fill: m.reverseFill,
+                        label: s.historyTileTopTracks(leaderCount),
+                        value: leaderShare,
+                        lines: [
+                          leaderCount == 5
+                              ? s.historyTileFiveNote
+                              : s.historyTileTopTracksNote(leaderCount),
+                        ],
+                      ),
               ),
               tile(
                 4,

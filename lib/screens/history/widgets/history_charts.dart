@@ -90,6 +90,10 @@ class _PlotState extends State<HistoryPlot> {
       widget.readoutHeight != null ||
       _hover != null ||
       (!_dismissed && (_focused || _cursor != null));
+  bool _wouldHide(int index) =>
+      _canToggle &&
+      !_dismissed &&
+      (_cursor ?? (_focused ? widget.initial : null)) == index;
 
   @override
   void didUpdateWidget(HistoryPlot oldWidget) {
@@ -125,9 +129,7 @@ class _PlotState extends State<HistoryPlot> {
         _cursor = index.clamp(0, widget.count - 1);
       });
       select(index);
-    } else if (_canToggle &&
-        !_dismissed &&
-        (_cursor ?? (_focused ? widget.initial : null)) == index) {
+    } else if (_wouldHide(index)) {
       setState(() {
         _hover = null;
         _dismissed = true;
@@ -223,7 +225,7 @@ class _PlotState extends State<HistoryPlot> {
       onTap: interactive || _canToggle ? () => _activate(index) : null,
       onTapHint: !_canToggle
           ? null
-          : inspect
+          : _wouldHide(index)
           ? s.historyHideChartValue
           : s.historyShowChartValue,
       excludeSemantics: true,

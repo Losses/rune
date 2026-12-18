@@ -74,6 +74,21 @@ class HistoryStageLayoutScope extends InheritedWidget {
     );
   }
 
+  /// Bounds of the enclosing scroll viewport in the same coordinate space as
+  /// [paneBounds], so panes clipped behind a fixed header are treated as hidden.
+  static Rect? viewportBounds(BuildContext context) {
+    final box = Scrollable.maybeOf(context)?.context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return null;
+    final overlay = Overlay.maybeOf(
+      context,
+      rootOverlay: true,
+    )?.context.findRenderObject();
+    return MatrixUtils.transformRect(
+      box.getTransformTo(overlay),
+      Offset.zero & box.size,
+    );
+  }
+
   @override
   bool updateShouldNotify(HistoryStageLayoutScope oldWidget) {
     return isHorizontal != oldWidget.isHorizontal ||
