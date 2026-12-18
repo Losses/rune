@@ -98,10 +98,58 @@ class _HistoryTimelineGridState extends State<HistoryTimelineGrid> {
     super.dispose();
   }
 
+  void _focusDay(int current, int target) {
+    final next = _nodes[target]!;
+    _nodes[current]!.skipTraversal = true;
+    next.skipTraversal = false;
+    next.requestFocus();
+    if (next.context case final targetContext?) {
+      Scrollable.ensureVisible(targetContext, alignment: .5);
+    }
+  }
+
   KeyEventResult _handle(FocusNode _, KeyEvent event) {
     if (event is KeyUpEvent) return KeyEventResult.ignored;
+    final current = _nodes.entries
+        .where((pair) => pair.value.hasFocus)
+        .firstOrNull
+        ?.key;
+    if (current == null) return KeyEventResult.ignored;
+
     final rtl = Directionality.of(context) == TextDirection.rtl;
-    final (dx, dy) = switch (event.logicalKey) {
+    final key = event.logicalKey;
+    final shift = HardwareKeyboard.instance.isShiftPressed;
+
+    // Sequential next/previous active day keeps interior days reachable even
+    // when surrounding days all have aligned directional neighbors.
+    final int? sequentialStep;
+    if (key == LogicalKeyboardKey.bracketLeft) {
+      sequentialStep = rtl ? 1 : -1;
+    } else if (key == LogicalKeyboardKey.bracketRight) {
+      sequentialStep = rtl ? -1 : 1;
+    } else if (shift) {
+      sequentialStep = switch (key) {
+        LogicalKeyboardKey.arrowLeft => rtl ? 1 : -1,
+        LogicalKeyboardKey.arrowRight => rtl ? -1 : 1,
+        LogicalKeyboardKey.arrowUp => -1,
+        LogicalKeyboardKey.arrowDown => 1,
+        _ => null,
+      };
+    } else {
+      sequentialStep = null;
+    }
+    if (sequentialStep != null) {
+      final days = _nodes.keys.toList()..sort();
+      final index = days.indexOf(current);
+      final targetIndex = index + sequentialStep;
+      if (index < 0 || targetIndex < 0 || targetIndex >= days.length) {
+        return KeyEventResult.ignored;
+      }
+      _focusDay(current, days[targetIndex]);
+      return KeyEventResult.handled;
+    }
+
+    final (dx, dy) = switch (key) {
       LogicalKeyboardKey.arrowLeft => (rtl ? 1 : -1, 0),
       LogicalKeyboardKey.arrowRight => (rtl ? -1 : 1, 0),
       LogicalKeyboardKey.arrowUp => (0, -1),
@@ -109,11 +157,6 @@ class _HistoryTimelineGridState extends State<HistoryTimelineGrid> {
       _ => (0, 0),
     };
     if (dx == 0 && dy == 0) return KeyEventResult.ignored;
-    final current = _nodes.entries
-        .where((pair) => pair.value.hasFocus)
-        .firstOrNull
-        ?.key;
-    if (current == null) return KeyEventResult.ignored;
     final first = widget.month;
     (int x, int y) coords(int day) {
       final position = first.weekday - 2 + day;
@@ -147,13 +190,7 @@ class _HistoryTimelineGridState extends State<HistoryTimelineGrid> {
             return c != 0 ? c : a.compareTo(b);
           });
     if (candidates.isEmpty) return KeyEventResult.ignored;
-    final next = _nodes[candidates.first]!;
-    _nodes[current]!.skipTraversal = true;
-    next.skipTraversal = false;
-    next.requestFocus();
-    if (next.context case final target?) {
-      Scrollable.ensureVisible(target, alignment: .5);
-    }
+    _focusDay(current, candidates.first);
     return KeyEventResult.handled;
   }
 

@@ -1627,6 +1627,8 @@ void main() {
       tester.view.physicalSize = const Size(1865, 1031);
       addTearDown(tester.view.reset);
       var now = DateTime.utc(2026, 6, 1, 12, 0, 0);
+      debugHistoryTileStopwatchFactory = () => clock.stopwatch();
+      addTearDown(() => debugHistoryTileStopwatchFactory = Stopwatch.new);
       await withClock(Clock(() => now), () async {
         await tester.pumpWidget(
           TickerMode(enabled: true, child: overviewHarness(overview())),
@@ -1657,6 +1659,22 @@ void main() {
         expect(front(), -1);
       });
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  test(
+    'rolling tile hold stopwatch defaults to monotonic Stopwatch unaffected by wall clock',
+    () {
+      var now = DateTime.utc(2026, 6, 1, 12, 0, 0);
+      withClock(Clock(() => now), () {
+        final sw = debugHistoryTileStopwatchFactory()..start();
+        expect(sw.runtimeType, Stopwatch);
+        // Simulate a 1-hour backward wall-clock correction; elapsed stays monotonic.
+        now = now.subtract(const Duration(hours: 1));
+        expect(sw.elapsed, greaterThanOrEqualTo(Duration.zero));
+        expect(sw.elapsed, lessThan(const Duration(seconds: 5)));
+        sw.stop();
+      });
     },
   );
 }

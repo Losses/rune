@@ -510,6 +510,11 @@ class _TileText extends StatelessWidget {
   }
 }
 
+/// Monotonic stopwatch factory for rolling tile holds; tests may override this
+/// to advance elapsed hold time deterministically without wall-clock drift.
+@visibleForTesting
+Stopwatch Function() debugHistoryTileStopwatchFactory = Stopwatch.new;
+
 /// The two transitions last 600 ms each. The two stationary faces use
 /// one-shot timers so the panorama does not run a ticker while nothing moves.
 class _RollingTile extends StatefulWidget {
@@ -537,7 +542,7 @@ class _RollingTileState extends State<_RollingTile>
     with SingleTickerProviderStateMixin {
   late final AnimationController _roll = AnimationController(vsync: this);
   Timer? _timer;
-  late final _hold = clock.stopwatch();
+  late final Stopwatch _hold = debugHistoryTileStopwatchFactory();
   Duration? _remaining;
   bool _hover = false;
   bool _focus = false;

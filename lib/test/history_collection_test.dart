@@ -1432,4 +1432,81 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'Timeline sequential shortcuts reach interior days surrounded by aligned corners',
+    (tester) async {
+      HistoryTimelineDayEntry entry(int day, String title) =>
+          HistoryTimelineDayEntry(
+            localDate: '2026-06-${day.toString().padLeft(2, '0')}',
+            plays: 2,
+            listenedMs: 240000,
+            topAlbumUuid: 'album:$day',
+            topAlbumTitle: title,
+            topTrackKey: 'track:$day',
+            topTrackTitle: 'Track $day',
+            topTrackArtist: 'Artist',
+          );
+      final harness = _Harness(
+        tester,
+        timeline: ({int? year}) async => HistoryTimelineResponse(
+          year: year ?? 2026,
+          availableYears: const [2026],
+          days: [
+            entry(1, 'Day One'),
+            entry(3, 'Day Three'),
+            entry(9, 'Day Nine'),
+            entry(15, 'Day Fifteen'),
+            entry(17, 'Day Seventeen'),
+          ],
+        ),
+      );
+      await harness.show(
+        const HistoryTimelinePage(),
+        arguments: const HistoryTimelineParameter(focusDate: '2026-06-01'),
+      );
+      HistoryAction actionFor(String title) => tester.widget<HistoryAction>(
+        find.byWidgetPredicate(
+          (w) => w is HistoryAction && w.label.contains(title),
+        ),
+      );
+
+      final dayOne = actionFor('Day One');
+      final dayThree = actionFor('Day Three');
+      final dayNine = actionFor('Day Nine');
+      final dayFifteen = actionFor('Day Fifteen');
+
+      dayOne.focusNode!.requestFocus();
+      await tester.pumpAndSettle();
+
+      // Aligned arrow movement still goes from corner day 1 to corner day 3.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(dayThree.focusNode!.hasFocus, isTrue);
+
+      // Shift+ArrowRight steps sequentially to interior day 9.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(dayNine.focusNode!.hasFocus, isTrue);
+      expect(dayNine.focusNode!.skipTraversal, isFalse);
+
+      // Bracket shortcuts also step sequentially forward and backward.
+      await tester.sendKeyEvent(LogicalKeyboardKey.bracketRight);
+      await tester.pumpAndSettle();
+      expect(dayFifteen.focusNode!.hasFocus, isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.bracketLeft);
+      await tester.pumpAndSettle();
+      expect(dayNine.focusNode!.hasFocus, isTrue);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(dayThree.focusNode!.hasFocus, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
