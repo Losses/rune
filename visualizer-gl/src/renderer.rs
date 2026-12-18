@@ -3031,6 +3031,11 @@ unsafe fn upload_rgba_texture(
             glow::UNSIGNED_BYTE,
             PixelUnpackData::Slice(Some(img.as_raw())),
         );
+        if let Some(max_level) = sampling.max_mipmap_level {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max_level);
+            gl.generate_mipmap(glow::TEXTURE_2D);
+        }
     }
     Ok(texture)
 }
@@ -3114,6 +3119,8 @@ mod tests {
             "crt_wall_screen_t0.frag",
             "emoji_tunnel.frag",
             "emoji_tunnel_lite.frag",
+            "emoji_tunnel_t0.frag",
+            "emoji_tunnel_t1.frag",
             "growth_view.frag",
             "growth_view_lite.frag",
             "growth_geom_lite.frag",

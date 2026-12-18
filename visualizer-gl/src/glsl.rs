@@ -318,6 +318,12 @@ pub fn embedded_shader_source(relative_path: &str) -> Option<&'static str> {
         "emoji_tunnel_lite.frag" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel_lite.frag"
         )),
+        "emoji_tunnel_t0.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel_t0.frag"
+        )),
+        "emoji_tunnel_t1.frag" => Some(include_str!(
+            "../../lib/shaders/visualizer/emoji_tunnel_t1.frag"
+        )),
         "emoji_tunnel_body.glsl" => Some(include_str!(
             "../../lib/shaders/visualizer/emoji_tunnel_body.glsl"
         )),
@@ -1404,6 +1410,8 @@ mod tests {
         "crt_wall_screen_t0.frag",
         "emoji_tunnel.frag",
         "emoji_tunnel_lite.frag",
+        "emoji_tunnel_t0.frag",
+        "emoji_tunnel_t1.frag",
         "growth_view.frag",
         "growth_view_lite.frag",
         "growth_geom_lite.frag",

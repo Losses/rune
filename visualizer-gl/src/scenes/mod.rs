@@ -251,11 +251,11 @@ mod tests {
 
         assert_eq!(
             emoji_tunnel::shader_and_scale(DeviceTier::T0),
-            ("emoji_tunnel_lite.frag", 0.75)
+            ("emoji_tunnel_t0.frag", 0.75)
         );
         assert_eq!(
             emoji_tunnel::shader_and_scale(DeviceTier::T1),
-            ("emoji_tunnel_lite.frag", 1.0)
+            ("emoji_tunnel_t1.frag", 1.0)
         );
         assert_eq!(
             emoji_tunnel::shader_and_scale(DeviceTier::T2),

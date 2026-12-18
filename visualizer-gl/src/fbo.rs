@@ -12,6 +12,10 @@ pub struct TextureSampling {
     pub mag_filter: u32,
     pub wrap_s: u32,
     pub wrap_t: u32,
+    /// Optional mipmap level cap (`GL_TEXTURE_MAX_LEVEL`). When `Some(max)`,
+    /// static asset uploads call `glGenerateMipmap` and clamp mip sampling to
+    /// `0..=max` so texture atlases never bleed across cell boundaries.
+    pub max_mipmap_level: Option<i32>,
 }
 
 impl TextureSampling {
@@ -21,6 +25,17 @@ impl TextureSampling {
             mag_filter: glow::LINEAR,
             wrap_s: glow::CLAMP_TO_EDGE,
             wrap_t: glow::CLAMP_TO_EDGE,
+            max_mipmap_level: None,
+        }
+    }
+
+    pub const fn linear_mipmap_clamp(max_level: i32) -> Self {
+        Self {
+            min_filter: glow::LINEAR_MIPMAP_LINEAR,
+            mag_filter: glow::LINEAR,
+            wrap_s: glow::CLAMP_TO_EDGE,
+            wrap_t: glow::CLAMP_TO_EDGE,
+            max_mipmap_level: Some(max_level),
         }
     }
 
@@ -30,6 +45,7 @@ impl TextureSampling {
             mag_filter: glow::LINEAR,
             wrap_s: glow::REPEAT,
             wrap_t: glow::REPEAT,
+            max_mipmap_level: None,
         }
     }
 
@@ -39,6 +55,7 @@ impl TextureSampling {
             mag_filter: glow::NEAREST,
             wrap_s: glow::CLAMP_TO_EDGE,
             wrap_t: glow::CLAMP_TO_EDGE,
+            max_mipmap_level: None,
         }
     }
 }
