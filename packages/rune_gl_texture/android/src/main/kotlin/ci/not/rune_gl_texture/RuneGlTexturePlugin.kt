@@ -83,8 +83,8 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
 
-        val width = clampDimension(call.argument<Number>("width")?.toInt() ?: 2)
-        val height = clampDimension(call.argument<Number>("height")?.toInt() ?: 2)
+        val width = clampDimension(call.argument<Number>("width")?.toLong() ?: 2L)
+        val height = clampDimension(call.argument<Number>("height")?.toLong() ?: 2L)
         val shaderDir = call.argument<String>("shaderDir") ?: ""
         val assetDir = call.argument<String>("assetDir") ?: ""
         val rawCacheDir = call.argument<String>("cacheDir")
@@ -160,8 +160,8 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private fun handleResize(call: MethodCall, result: MethodChannel.Result) {
         val textureId = call.argument<Number>("textureId")?.toLong()
-        val rawWidth = call.argument<Number>("width")?.toInt()
-        val rawHeight = call.argument<Number>("height")?.toInt()
+        val rawWidth = call.argument<Number>("width")?.toLong()
+        val rawHeight = call.argument<Number>("height")?.toLong()
         if (textureId == null || rawWidth == null || rawHeight == null) {
             result.error("INVALID_ARGS", "resize requires textureId, width, height", null)
             return
@@ -358,6 +358,6 @@ class RuneGlTexturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
         }
 
-        private fun clampDimension(value: Int): Int = value.coerceIn(2, 8192) and 1.inv()
+        private fun clampDimension(value: Long): Int = value.coerceIn(2L, 8192L).toInt() and 1.inv()
     }
 }

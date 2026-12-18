@@ -560,30 +560,42 @@ impl UpscalerPipeline {
     }
 
     unsafe fn probe_format_renderable(gl: &glow::Context, format: TextureFormat) -> bool {
-        for _ in 0..8 {
-            if unsafe { gl.get_error() } == glow::NO_ERROR {
-                break;
+        let drain_errors = || {
+            for _ in 0..8 {
+                if unsafe { gl.get_error() } == glow::NO_ERROR {
+                    break;
+                }
             }
-        }
+        };
+        drain_errors();
         let prev_draw_fbo =
-            NonZeroU32::new(unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) } as u32)
+            u32::try_from(unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) })
+                .ok()
+                .and_then(NonZeroU32::new)
                 .map(NativeFramebuffer);
         let prev_read_fbo =
-            NonZeroU32::new(unsafe { gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) } as u32)
+            u32::try_from(unsafe { gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) })
+                .ok()
+                .and_then(NonZeroU32::new)
                 .map(NativeFramebuffer);
-        let prev_tex =
-            NonZeroU32::new(unsafe { gl.get_parameter_i32(glow::TEXTURE_BINDING_2D) } as u32)
-                .map(NativeTexture);
+        let prev_tex = u32::try_from(unsafe { gl.get_parameter_i32(glow::TEXTURE_BINDING_2D) })
+            .ok()
+            .and_then(NonZeroU32::new)
+            .map(NativeTexture);
 
         let (internal_format, pixel_format, pixel_type) = format.gl_params();
         let tex = match unsafe { gl.create_texture() } {
             Ok(t) => t,
-            Err(_) => return false,
+            Err(_) => {
+                drain_errors();
+                return false;
+            }
         };
         let fbo = match unsafe { gl.create_framebuffer() } {
             Ok(f) => f,
             Err(_) => {
                 unsafe { gl.delete_texture(tex) };
+                drain_errors();
                 return false;
             }
         };
@@ -638,11 +650,7 @@ impl UpscalerPipeline {
             gl.delete_texture(tex);
             err == glow::NO_ERROR && status == glow::FRAMEBUFFER_COMPLETE
         };
-        for _ in 0..8 {
-            if unsafe { gl.get_error() } == glow::NO_ERROR {
-                break;
-            }
-        }
+        drain_errors();
         renderable
     }
 

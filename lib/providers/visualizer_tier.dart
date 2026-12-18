@@ -118,12 +118,12 @@ class TierProfile {
   static const Set<String> _abTimeSlicedGlScenes = {
     'armillary',
     'bellamy',
-    'crt_wall',
-    'emoji_tunnel',
+    'crtwall',
+    'emojitunnel',
     'growth',
-    'neon_street',
+    'neonstreet',
     'paperclip',
-    'torii_sea',
+    'toriisea',
   };
 
   /// Whether T0 AB-frame offscreen time-slicing activates for [sceneId].
@@ -140,7 +140,7 @@ class TierProfile {
     if (normalized.startsWith('builtin:')) {
       normalized = normalized.substring('builtin:'.length);
     }
-    normalized = normalized.replaceAll('-', '_');
+    normalized = normalized.replaceAll(RegExp(r'[\s\-_]'), '');
     return _abTimeSlicedGlScenes.contains(normalized);
   }
 

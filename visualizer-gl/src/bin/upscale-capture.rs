@@ -680,6 +680,7 @@ fn run(cfg: CaptureConfig) -> Result<()> {
     // buffers stay at their respective resolutions and are never wiped on resize.
     let mut lr_renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
     lr_renderer.set_internal_halfres_enabled(false);
+    lr_renderer.set_render_scale_override(Some(cfg.lr_size.0 as f32 / cfg.hr_size.0.max(1) as f32));
     lr_renderer.set_scene(cfg.scene.slug())?;
 
     let mut hr_renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
@@ -1218,9 +1219,14 @@ fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
             let target_rel = format!("raw/{slug}/{tier_label}/target.rgb");
             fs::write(cfg.out_dir.join(&target_rel), &rgb_scratch)?;
 
-            // Render 512x384 LR at this tier (direct, no double halfres).
+            // Render 512x384 LR at this tier (direct, no double halfres), reporting
+            // the LR/HR scale in uTierInfo.z so scenes like torii-sea match runtime
+            // half-res rendering.
             renderer.set_internal_halfres_enabled(false);
-            unsafe {
+            renderer.set_render_scale_override(Some(
+                cfg.lr_size.0 as f32 / cfg.hr_size.0.max(1) as f32,
+            ));
+            let lr_render_res = unsafe {
                 renderer.render_snapshot_to_fbo(
                     &gl,
                     Arc::clone(&snap_arc),
@@ -1229,7 +1235,11 @@ fn run_render_compare(cfg: CaptureConfig) -> Result<()> {
                     cfg.lr_size.0,
                     cfg.lr_size.1,
                     false,
-                )?;
+                )
+            };
+            renderer.set_render_scale_override(None);
+            lr_render_res?;
+            unsafe {
                 gl.finish();
                 readback_rgb8(
                     &gl,

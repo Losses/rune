@@ -1652,12 +1652,27 @@ pub(crate) fn effective_render_scale(
     scene_w: u32,
     target_width: u32,
     internal_halfres_enabled: bool,
+    render_scale_override: Option<f32>,
 ) -> f32 {
-    if !internal_halfres_enabled {
+    if let Some(scale) = render_scale_override {
+        scale.clamp(0.0, 1.0)
+    } else if !internal_halfres_enabled {
         1.0
     } else {
         (scene_w as f32 / target_width.max(1) as f32).clamp(0.0, 1.0)
     }
+}
+
+/// Returns whether `RenderDestination::InternalTexture` may return `<scene>:out`
+/// directly when `out_w == width && out_h == height` and `composite.frag` is
+/// bypassed.
+///
+/// Any scene that can resize `<scene>:out` on a same-resolution tier switch
+/// (every scene other than `ActiveScene::Meadow`, such as `ActiveScene::Bellamy`
+/// switching T2/T3 -> T0) must present via `"final"` instead so `"final"` is
+/// never destroyed or recycled by Phase A at unchanged output dimensions.
+pub(crate) fn can_present_scene_out_directly_in_internal_texture(scene: ActiveScene) -> bool {
+    matches!(scene, ActiveScene::Meadow)
 }
 
 /// Returns whether a render tick should defer upscale/post/present to Phase B
@@ -1713,6 +1728,7 @@ pub struct GlVisualizerRenderer {
     tier_override: Option<DeviceTier>,
     ab_slicing_enabled: bool,
     internal_halfres_enabled: bool,
+    render_scale_override: Option<f32>,
     pending_ab_frame: Option<PendingAbFrame>,
     pending_ping_pong_clear: bool,
     start_instant: Instant,
@@ -1739,6 +1755,7 @@ impl GlVisualizerRenderer {
             tier_override: None,
             ab_slicing_enabled: true,
             internal_halfres_enabled: true,
+            render_scale_override: None,
             pending_ab_frame: None,
             pending_ping_pong_clear: false,
             start_instant: now,
@@ -1778,6 +1795,17 @@ impl GlVisualizerRenderer {
     /// Returns whether GL-side `0.5x` internal rendering is enabled on T0/T1.
     pub fn internal_halfres_enabled(&self) -> bool {
         self.internal_halfres_enabled
+    }
+
+    /// Override the effective render scale uploaded in `uTierInfo.z` and
+    /// packed into `uFrame`. When `Some(s)`, `effective_render_scale` uses
+    /// `s.clamp(0.0, 1.0)` instead of `1.0` (used by offline LR capture so
+    /// scenes like `torii-sea` match runtime `0.5x` half-res rendering).
+    pub fn set_render_scale_override(&mut self, scale: Option<f32>) {
+        if self.render_scale_override.map(f32::to_bits) != scale.map(f32::to_bits) {
+            self.render_scale_override = scale;
+            self.cached_packed_key = None;
+        }
     }
 
     /// Returns `true` when Phase A has rendered a low-res scene into the
@@ -2568,8 +2596,12 @@ impl GlVisualizerRenderer {
 
         let effective_tier = self.tier_override.unwrap_or(snapshot.tier);
         let mut profile = TierRenderProfile::from_tier(effective_tier);
-        profile.render_scale =
-            effective_render_scale(width, target_width, self.internal_halfres_enabled);
+        profile.render_scale = effective_render_scale(
+            width,
+            target_width,
+            self.internal_halfres_enabled,
+            self.render_scale_override,
+        );
         let snapshot = effective_frame_snapshot(snapshot, self.tier_override, profile);
         self.current_snapshot = Some(Arc::clone(&snapshot));
         let aspect = width as f32 / height.max(1) as f32;
@@ -3084,7 +3116,10 @@ impl GlVisualizerRenderer {
             };
             return match destination {
                 RenderDestination::InternalTexture => {
-                    if out_w == width && out_h == height {
+                    if out_w == width
+                        && out_h == height
+                        && can_present_scene_out_directly_in_internal_texture(self.active_scene)
+                    {
                         // `out_tex` is returned directly as the final output texture; never invalidate.
                         Ok(out_tex.0.get())
                     } else {
@@ -4556,28 +4591,82 @@ mod tests {
     fn effective_render_scale_distinguishes_halfres_from_native() {
         let (t0_w, _) =
             internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T0, 1024, 768, true);
-        assert!((effective_render_scale(t0_w, 1024, true) - 0.5).abs() < 1e-6);
+        assert!((effective_render_scale(t0_w, 1024, true, None) - 0.5).abs() < 1e-6);
 
         let (t1_w, _) =
             internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T1, 1920, 1080, true);
-        assert!((effective_render_scale(t1_w, 1920, true) - 0.5).abs() < 1e-6);
+        assert!((effective_render_scale(t1_w, 1920, true, None) - 0.5).abs() < 1e-6);
 
         let (t2_w, _) =
             internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T2, 1600, 900, true);
-        assert!((effective_render_scale(t2_w, 1600, true) - 1.0).abs() < 1e-6);
+        assert!((effective_render_scale(t2_w, 1600, true, None) - 1.0).abs() < 1e-6);
 
         let (t3_w, _) =
             internal_scene_dimensions(ActiveScene::ToriiSea, DeviceTier::T3, 1920, 1080, true);
-        assert!((effective_render_scale(t3_w, 1920, true) - 1.0).abs() < 1e-6);
+        assert!((effective_render_scale(t3_w, 1920, true, None) - 1.0).abs() < 1e-6);
 
         // Native 1.0x capture on T0/T1 (internal_halfres_enabled == false) reports 1.0.
-        assert!((effective_render_scale(512, 1024, false) - 1.0).abs() < 1e-6);
-        assert!((effective_render_scale(1024, 1024, false) - 1.0).abs() < 1e-6);
+        assert!((effective_render_scale(512, 1024, false, None) - 1.0).abs() < 1e-6);
+        assert!((effective_render_scale(1024, 1024, false, None) - 1.0).abs() < 1e-6);
 
         // Pixel-art scenes render 1:1 even when internal_halfres_enabled == true.
         let (meadow_w, _) =
             internal_scene_dimensions(ActiveScene::Meadow, DeviceTier::T0, 1024, 768, true);
-        assert!((effective_render_scale(meadow_w, 1024, true) - 1.0).abs() < 1e-6);
+        assert!((effective_render_scale(meadow_w, 1024, true, None) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn render_scale_override_takes_precedence_and_clears_packed_cache() {
+        assert!((effective_render_scale(512, 512, false, Some(0.5)) - 0.5).abs() < 1e-6);
+        assert!((effective_render_scale(1024, 1024, true, Some(0.5)) - 0.5).abs() < 1e-6);
+        assert!((effective_render_scale(512, 512, false, Some(1.5)) - 1.0).abs() < 1e-6);
+        assert!((effective_render_scale(512, 512, false, Some(-0.25)) - 0.0).abs() < 1e-6);
+
+        let mut renderer = GlVisualizerRenderer::new(PathBuf::new(), PathBuf::new(), None);
+        assert_eq!(renderer.render_scale_override, None);
+
+        renderer.cached_packed_key = Some((1, 512, 384, DeviceTier::T0, 1.0f32.to_bits()));
+        // Setting the same value (None) preserves cached_packed_key.
+        renderer.set_render_scale_override(None);
+        assert!(renderer.cached_packed_key.is_some());
+
+        // Changing to Some(0.5) updates the override and clears cached_packed_key.
+        renderer.set_render_scale_override(Some(0.5));
+        assert_eq!(renderer.render_scale_override, Some(0.5));
+        assert_eq!(renderer.cached_packed_key, None);
+
+        renderer.cached_packed_key = Some((1, 512, 384, DeviceTier::T0, 0.5f32.to_bits()));
+        // Setting the same Some(0.5) preserves cached_packed_key.
+        renderer.set_render_scale_override(Some(0.5));
+        assert!(renderer.cached_packed_key.is_some());
+
+        // Clearing back to None invalidates cached_packed_key.
+        renderer.set_render_scale_override(None);
+        assert_eq!(renderer.render_scale_override, None);
+        assert_eq!(renderer.cached_packed_key, None);
+    }
+
+    #[test]
+    fn can_present_scene_out_directly_only_for_meadow() {
+        assert!(can_present_scene_out_directly_in_internal_texture(
+            ActiveScene::Meadow
+        ));
+        for scene in [
+            ActiveScene::Armillary,
+            ActiveScene::Bellamy,
+            ActiveScene::CrtWall,
+            ActiveScene::EmojiTunnel,
+            ActiveScene::Growth,
+            ActiveScene::NeonStreet,
+            ActiveScene::Paperclip,
+            ActiveScene::ToriiSea,
+            ActiveScene::Validation,
+        ] {
+            assert!(
+                !can_present_scene_out_directly_in_internal_texture(scene),
+                "{scene:?} must present via final in InternalTexture mode"
+            );
+        }
     }
 
     #[test]

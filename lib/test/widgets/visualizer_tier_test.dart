@@ -199,7 +199,7 @@ void main() {
         expect(t2.usesAbTimeSlicingForScene(scene), isFalse, reason: 'T2 $scene');
       }
 
-      // Hyphenated, builtin-prefixed, mixed-case, and whitespace-padded forms.
+      // Hyphenated, builtin-prefixed, mixed-case, spaced, and whitespace-padded forms.
       for (final variant in [
         'crt-wall',
         'emoji-tunnel',
@@ -207,6 +207,9 @@ void main() {
         'torii-sea',
         'builtin:torii_sea',
         'builtin:crt-wall',
+        'builtin:CRT Wall',
+        'builtin: torii_sea',
+        'Torii Sea',
         '  Builtin:Torii-Sea  ',
         'ARMILLARY',
       ]) {
@@ -220,6 +223,9 @@ void main() {
         'builtin:meadow',
         'validation',
         'VALIDATION',
+        'aquarium',
+        'city_craft',
+        'endless_subway',
         'milkdrop',
         'spectrum',
         'cpu_bars',

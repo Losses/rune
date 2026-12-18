@@ -40,6 +40,12 @@
 #ifndef GL_UNPACK_ROW_LENGTH
 #define GL_UNPACK_ROW_LENGTH 0x0CF2
 #endif
+#ifndef GL_UNPACK_SKIP_ROWS
+#define GL_UNPACK_SKIP_ROWS 0x0CF3
+#endif
+#ifndef GL_UNPACK_SKIP_PIXELS
+#define GL_UNPACK_SKIP_PIXELS 0x0CF4
+#endif
 
 #define RUNE_GL_CHANNEL "rune_gl_texture"
 #define RUNE_GL_MIN_DIM 2u
@@ -113,7 +119,24 @@ static bool has_es3_unpack_state(void) {
     if (es != NULL) {
         return es[10] >= '3' && es[10] <= '9';
     }
-    return version[0] >= '2' && version[0] <= '9';
+    const char *p = version;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    int major = 0;
+    while (*p >= '0' && *p <= '9') {
+        major = major * 10 + (*p - '0');
+        ++p;
+    }
+    int minor = 0;
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') {
+            minor = minor * 10 + (*p - '0');
+            ++p;
+        }
+    }
+    return major > 2 || (major == 2 && minor >= 1);
 }
 
 static GLuint ensure_black_placeholder_tex(GLuint *tex_slot) {
@@ -131,14 +154,24 @@ static GLuint ensure_black_placeholder_tex(GLuint *tex_slot) {
         bool es3_unpack = has_es3_unpack_state();
         GLint prev_pbo = 0;
         GLint prev_row_length = 0;
+        GLint prev_skip_rows = 0;
+        GLint prev_skip_pixels = 0;
         if (es3_unpack) {
             glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_pbo);
             glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_length);
+            glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prev_skip_rows);
+            glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prev_skip_pixels);
             if (prev_pbo != 0) {
                 glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
             }
             if (prev_row_length != 0) {
                 glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            }
+            if (prev_skip_rows != 0) {
+                glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+            }
+            if (prev_skip_pixels != 0) {
+                glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
             }
         }
         if (prev_unpack_alignment != 1) {
@@ -158,6 +191,12 @@ static GLuint ensure_black_placeholder_tex(GLuint *tex_slot) {
             glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack_alignment);
         }
         if (es3_unpack) {
+            if (prev_skip_pixels != 0) {
+                glPixelStorei(GL_UNPACK_SKIP_PIXELS, prev_skip_pixels);
+            }
+            if (prev_skip_rows != 0) {
+                glPixelStorei(GL_UNPACK_SKIP_ROWS, prev_skip_rows);
+            }
             if (prev_row_length != 0) {
                 glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_length);
             }
