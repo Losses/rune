@@ -1,13 +1,14 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rune/config/navigation.dart';
-import 'package:rune/config/routes.dart';
-import 'package:rune/screens/settings_laboratory/tvos_probes/tvos_probe_channel.dart';
-import 'package:rune/screens/settings_laboratory/tvos_probes/tvos_probe_page.dart';
-import 'package:rune/screens/settings_laboratory/tvos_probes/tvos_probes_gate.dart';
-import 'package:rune/utils/navigation/navigation_item.dart';
-import 'package:rune/utils/platform.dart';
+
+import '../../config/navigation.dart';
+import '../../config/routes.dart';
+import '../../screens/settings_laboratory/tvos_probes/tvos_probe_channel.dart';
+import '../../screens/settings_laboratory/tvos_probes/tvos_probe_page.dart';
+import '../../screens/settings_laboratory/tvos_probes/tvos_probes_gate.dart';
+import '../../utils/navigation/navigation_item.dart';
+import '../../utils/platform.dart';
 
 bool _hasProbeItem(List<NavigationItem> items) => items.any(
   (item) => item.path == tvosProbesRoute || _hasProbeItem(item.children ?? []),

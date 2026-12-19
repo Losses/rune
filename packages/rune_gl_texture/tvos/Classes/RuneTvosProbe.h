@@ -10,10 +10,11 @@ NS_ASSUME_NONNULL_BEGIN
 // Debug-only support for the tvOS visualizer feasibility probes: a generated
 // test texture, the hub symbol lookup report and the renderer input feed, on a
 // method channel of its own.
-@interface RuneTvosProbe : NSObject
-
-+ (void)registerWithRegistrar:(id<FlutterPluginRegistrar>)registrar;
-
+//
+// Registering it only makes the channel answer. It logs, looks symbols up and
+// observes the application between the probe page's beginSession and
+// endSession calls and at no other time.
+@interface RuneTvosProbe : NSObject <FlutterPlugin>
 @end
 
 NS_ASSUME_NONNULL_END

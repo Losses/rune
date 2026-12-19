@@ -29,6 +29,7 @@ std::atomic<int64_t> g_live_buffers{0};
 
 // Mirrors `RuneTvosProbeInputs` in native/hub/src/tvos_visualizer_probe.rs.
 struct ProbeInputs {
+  uint64_t session;
   uint64_t snapshot_generation;
   uint64_t covers_generation;
   uint64_t library_generation;
@@ -37,9 +38,17 @@ struct ProbeInputs {
   uint8_t playing_cover_decoded;
 };
 
-using PublishInputsFn =
-    int32_t (*)(const char*, uint32_t, uint32_t, uint32_t, ProbeInputs*);
-using ClearInputsFn = void (*)();
+using PublishInputsFn = int32_t (*)(uint64_t,
+                                    const char*,
+                                    uint32_t,
+                                    uint32_t,
+                                    uint32_t,
+                                    ProbeInputs*);
+using ClearInputsFn = int32_t (*)(uint64_t);
+
+// What rune_tvos_probe_clear_inputs returns.
+constexpr int32_t kClearedEverything = 0;
+constexpr int32_t kClearLeftOtherProducer = 1;
 
 // The order RuneGlTextureIos::LoadHubSymbols tries after the process-wide
 // lookup.
@@ -93,9 +102,10 @@ const char* ImageOf(void* symbol) {
 
 // Reports where each of the nine renderer entry points resolves, first by the
 // process-wide lookup and then through each framework handle. Nothing is
-// opened before the process-wide pass, so that pass shows what is visible at
-// plugin load on its own.
-void LogHubSymbolLookup() {
+// opened before the process-wide pass, so that pass shows what is visible on
+// its own when a probe session begins, which is later than plugin load: the
+// lines say so. Returns how many the process-wide lookup found.
+int LogHubSymbolLookup() {
   int default_found = 0;
   for (const char* name : kHubSymbols) {
     dlerror();
@@ -108,8 +118,9 @@ void LogHubSymbolLookup() {
           @"image=%s dlerror=%s",
           name, symbol, ImageOf(symbol), error != nullptr ? error : "(none)");
   }
-  NSLog(@"RUNE_PROBE P4b lookup=RTLD_DEFAULT found=%d of %zu", default_found,
-        sizeof(kHubSymbols) / sizeof(kHubSymbols[0]));
+  NSLog(@"RUNE_PROBE P4b lookup=RTLD_DEFAULT when=session_begin found=%d of "
+        @"%zu",
+        default_found, sizeof(kHubSymbols) / sizeof(kHubSymbols[0]));
 
   for (const char* path : kHubCandidatePaths) {
     dlerror();
@@ -143,6 +154,7 @@ void LogHubSymbolLookup() {
           sizeof(kHubSymbols) / sizeof(kHubSymbols[0]));
     dlclose(handle);
   }
+  return default_found;
 }
 
 bool LookupInt64(NSDictionary* args, NSString* key, int64_t* out) {
@@ -550,42 +562,147 @@ void DrawPattern(uint8_t* base,
 @property(nonatomic, strong) id<FlutterTextureRegistry> textureRegistry;
 @property(nonatomic, strong)
     NSMutableDictionary<NSNumber*, RuneTvosProbeTexture*>* textures;
+@property(nonatomic, strong) FlutterMethodChannel* channel;
+// The session begun and not ended, or 0. The probe page ends one before it
+// begins the next.
+@property(nonatomic, assign) int64_t openSession;
+@property(nonatomic, assign) int64_t lastSession;
+// The tokens of the lifecycle observers, held while a session is open.
+@property(nonatomic, strong) NSMutableArray<id<NSObject>>* observers;
 
 @end
 
 @implementation RuneTvosProbe
 
-+ (void)registerWithRegistrar:(id<FlutterPluginRegistrar>)registrar {
-  LogHubSymbolLookup();
-
++ (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar {
   FlutterMethodChannel* channel =
       [FlutterMethodChannel methodChannelWithName:kProbeChannelName
                                   binaryMessenger:[registrar messenger]];
   RuneTvosProbe* instance = [[RuneTvosProbe alloc] init];
   instance.textureRegistry = [registrar textures];
   instance.textures = [NSMutableDictionary dictionary];
+  instance.channel = channel;
+  instance.observers = [NSMutableArray array];
   // The messenger keeps the handler, and the handler keeps the probe object,
-  // for as long as the engine runs.
+  // until the engine lets go of the plugin.
   [channel setMethodCallHandler:^(FlutterMethodCall* call,
                                   FlutterResult result) {
     [instance handleMethodCall:call result:result];
   }];
+  // The engine tells a published object when it detaches.
+  [registrar publish:instance];
+}
+
+- (void)detachFromEngineForRegistrar:
+    (NSObject<FlutterPluginRegistrar>*)registrar {
+  (void)registrar;
+  [self.channel setMethodCallHandler:nil];
+  [self closeSessionBecause:"engine_detached"];
+}
+
+// Gives back what an open session holds here. `reason` is why it was not the
+// page that ended it.
+- (void)closeSessionBecause:(const char*)reason {
+  if (self.openSession == 0) {
+    return;
+  }
+  for (NSNumber* key in self.textures.allKeys) {
+    [self removeTextureForKey:key];
+  }
+  [self removeObservers];
+  NSLog(@"RUNE_PROBE session end id=%lld reason=%s observers=%lu",
+        self.openSession, reason,
+        static_cast<unsigned long>(self.observers.count));
+  self.openSession = 0;
+}
+
+- (void)addObservers {
+  if (self.observers.count > 0) {
+    return;
+  }
   NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
-  [center addObserverForName:UIApplicationWillResignActiveNotification
-                      object:nil
-                       queue:nil
-                  usingBlock:^(NSNotification* notification) {
-                    (void)notification;
-                    NSLog(@"RUNE_PROBE app willResignActive");
-                  }];
-  [center addObserverForName:UIApplicationDidBecomeActiveNotification
-                      object:nil
-                       queue:nil
-                  usingBlock:^(NSNotification* notification) {
-                    (void)notification;
-                    NSLog(@"RUNE_PROBE app didBecomeActive");
-                  }];
-  NSLog(@"RUNE_PROBE registered channel=%@", kProbeChannelName);
+  [self.observers
+      addObject:[center
+                    addObserverForName:UIApplicationWillResignActiveNotification
+                                object:nil
+                                 queue:nil
+                            usingBlock:^(NSNotification* notification) {
+                              (void)notification;
+                              NSLog(@"RUNE_PROBE app willResignActive");
+                            }]];
+  [self.observers
+      addObject:[center
+                    addObserverForName:UIApplicationDidBecomeActiveNotification
+                                object:nil
+                                 queue:nil
+                            usingBlock:^(NSNotification* notification) {
+                              (void)notification;
+                              NSLog(@"RUNE_PROBE app didBecomeActive");
+                            }]];
+}
+
+- (void)removeObservers {
+  NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+  for (id<NSObject> observer in self.observers) {
+    [center removeObserver:observer];
+  }
+  [self.observers removeAllObjects];
+}
+
+- (void)beginSessionWithResult:(FlutterResult)result {
+  // A hot restart drops the page without its endSession.
+  [self closeSessionBecause:"abandoned"];
+  self.lastSession += 1;
+  const int64_t session = self.lastSession;
+  self.openSession = session;
+  [self addObservers];
+  NSLog(@"RUNE_PROBE session begin id=%lld observers=%lu", session,
+        static_cast<unsigned long>(self.observers.count));
+  const int found = LogHubSymbolLookup();
+  result(@{
+    @"session" : @(session),
+    @"symbolsFound" : @(found),
+    @"symbolsTotal" : @(sizeof(kHubSymbols) / sizeof(kHubSymbols[0])),
+  });
+}
+
+- (void)endSessionWithArgs:(NSDictionary* _Nullable)args
+                    result:(FlutterResult)result {
+  int64_t session = 0;
+  if (args == nil || !LookupInt64(args, @"session", &session)) {
+    result([FlutterError errorWithCode:@"INVALID_ARGS"
+                               message:@"endSession requires session"
+                               details:nil]);
+    return;
+  }
+  if (session == 0 || session != self.openSession) {
+    NSLog(@"RUNE_PROBE session end id=%lld ignored: open session is %lld",
+          session, self.openSession);
+    result(@NO);
+    return;
+  }
+  [self removeObservers];
+  self.openSession = 0;
+  NSLog(@"RUNE_PROBE session end id=%lld observers=%lu textures=%lu "
+        @"live_instances=%lld live_timers=%lld live_buffers=%lld",
+        session, static_cast<unsigned long>(self.observers.count),
+        static_cast<unsigned long>(self.textures.count),
+        g_live_instances.load(), g_live_timers.load(), g_live_buffers.load());
+  result(@YES);
+}
+
+// Answers `result` with an error and returns NO when no session is open, so
+// nothing is made or logged for a caller that did not begin one.
+- (BOOL)hasSessionForMethod:(NSString*)method result:(FlutterResult)result {
+  if (self.openSession != 0) {
+    return YES;
+  }
+  result([FlutterError
+      errorWithCode:@"NO_SESSION"
+            message:[NSString
+                        stringWithFormat:@"%@ needs beginSession first", method]
+            details:nil]);
+  return NO;
 }
 
 - (void)handleMethodCall:(FlutterMethodCall*)call result:(FlutterResult)result {
@@ -593,7 +710,14 @@ void DrawPattern(uint8_t* base,
   NSDictionary* args =
       [call.arguments isKindOfClass:[NSDictionary class]] ? call.arguments : nil;
 
-  if ([method isEqualToString:@"createDebugTexture"]) {
+  if ([method isEqualToString:@"beginSession"]) {
+    [self beginSessionWithResult:result];
+  } else if ([method isEqualToString:@"endSession"]) {
+    [self endSessionWithArgs:args result:result];
+  } else if ([method isEqualToString:@"createDebugTexture"]) {
+    if (![self hasSessionForMethod:method result:result]) {
+      return;
+    }
     [self createDebugTextureWithArgs:args result:result];
   } else if ([method isEqualToString:@"resizeDebugTexture"]) {
     [self resizeDebugTextureWithArgs:args result:result];
@@ -606,10 +730,16 @@ void DrawPattern(uint8_t* base,
       @"buffers" : @(g_live_buffers.load()),
     });
   } else if ([method isEqualToString:@"publishInputs"]) {
+    if (![self hasSessionForMethod:method result:result]) {
+      return;
+    }
     [self publishInputsWithArgs:args result:result];
   } else if ([method isEqualToString:@"clearInputs"]) {
-    [self clearInputsWithResult:result];
+    [self clearInputsWithArgs:args result:result];
   } else if ([method isEqualToString:@"mark"]) {
+    if (![self hasSessionForMethod:method result:result]) {
+      return;
+    }
     id text = args[@"text"];
     NSLog(@"RUNE_PROBE mark %@ live_instances=%lld live_timers=%lld "
           @"live_buffers=%lld",
@@ -688,35 +818,41 @@ void DrawPattern(uint8_t* base,
               details:nil]);
     return;
   }
-  NSNumber* key = @(textureId);
-  RuneTvosProbeTexture* texture = self.textures[key];
-  if (texture != nil) {
-    [self.textures removeObjectForKey:key];
-    // Production stops and queued notifications turn into no-ops before the
-    // registry lets go of the texture.
-    [texture stop];
-    [self.textureRegistry unregisterTexture:textureId];
-    NSLog(@"RUNE_PROBE P1 unregisterTexture inst=%lld textureId=%lld",
-          texture.instanceId, textureId);
-  }
+  [self removeTextureForKey:@(textureId)];
   result(nil);
+}
+
+- (void)removeTextureForKey:(NSNumber*)key {
+  RuneTvosProbeTexture* texture = self.textures[key];
+  if (texture == nil) {
+    return;
+  }
+  [self.textures removeObjectForKey:key];
+  // Production stops and queued notifications turn into no-ops before the
+  // registry lets go of the texture.
+  [texture stop];
+  [self.textureRegistry unregisterTexture:key.longLongValue];
+  NSLog(@"RUNE_PROBE P1 unregisterTexture inst=%lld textureId=%lld",
+        texture.instanceId, key.longLongValue);
 }
 
 - (void)publishInputsWithArgs:(NSDictionary* _Nullable)args
                        result:(FlutterResult)result {
+  int64_t session = 0;
   int64_t tier = 0;
   int64_t variant = 0;
   int64_t frameIndex = 0;
   id scene = args[@"sceneId"];
   if (args == nil || ![scene isKindOfClass:[NSString class]] ||
+      !LookupInt64(args, @"session", &session) || session < 0 ||
       !LookupInt64(args, @"tier", &tier) ||
       !LookupInt64(args, @"variant", &variant) ||
       !LookupInt64(args, @"frameIndex", &frameIndex) || tier < 0 ||
       variant < 0 || frameIndex < 0) {
     result([FlutterError
         errorWithCode:@"INVALID_ARGS"
-              message:@"publishInputs requires sceneId, tier, variant, "
-                      @"frameIndex"
+              message:@"publishInputs requires session, sceneId, tier, "
+                      @"variant, frameIndex"
               details:nil]);
     return;
   }
@@ -731,15 +867,17 @@ void DrawPattern(uint8_t* base,
   }
   ProbeInputs inputs{};
   const int32_t status =
-      publish([(NSString*)scene UTF8String], static_cast<uint32_t>(tier),
-              static_cast<uint32_t>(variant),
+      publish(static_cast<uint64_t>(session), [(NSString*)scene UTF8String],
+              static_cast<uint32_t>(tier), static_cast<uint32_t>(variant),
               static_cast<uint32_t>(frameIndex), &inputs);
   if (status != 0 || (frameIndex % 60) == 0) {
-    NSLog(@"RUNE_PROBE P3 inputs scene=%@ tier=%lld variant=%lld "
-          @"frame_index=%lld status=%d snapshot_generation=%llu "
+    NSLog(@"RUNE_PROBE P3 inputs session=%lld scene=%@ tier=%lld variant=%lld "
+          @"frame_index=%lld status=%d inputs_session=%llu "
+          @"snapshot_generation=%llu "
           @"covers_generation=%llu library_generation=%llu "
           @"playing_generation=%llu atlas_decoded=%d playing_decoded=%d",
-          scene, tier, variant, frameIndex, status,
+          session, scene, tier, variant, frameIndex, status,
+          static_cast<unsigned long long>(inputs.session),
           static_cast<unsigned long long>(inputs.snapshot_generation),
           static_cast<unsigned long long>(inputs.covers_generation),
           static_cast<unsigned long long>(inputs.library_generation),
@@ -757,6 +895,7 @@ void DrawPattern(uint8_t* base,
     return;
   }
   result(@{
+    @"session" : @(inputs.session),
     @"snapshotGeneration" : @(inputs.snapshot_generation),
     @"coversGeneration" : @(inputs.covers_generation),
     @"libraryGeneration" : @(inputs.library_generation),
@@ -766,7 +905,15 @@ void DrawPattern(uint8_t* base,
   });
 }
 
-- (void)clearInputsWithResult:(FlutterResult)result {
+- (void)clearInputsWithArgs:(NSDictionary* _Nullable)args
+                     result:(FlutterResult)result {
+  int64_t session = 0;
+  if (args == nil || !LookupInt64(args, @"session", &session) || session < 0) {
+    result([FlutterError errorWithCode:@"INVALID_ARGS"
+                               message:@"clearInputs requires session"
+                               details:nil]);
+    return;
+  }
   static ClearInputsFn clear = reinterpret_cast<ClearInputsFn>(
       ResolveHubSymbol("rune_tvos_probe_clear_inputs"));
   if (clear == nullptr) {
@@ -776,9 +923,16 @@ void DrawPattern(uint8_t* base,
               details:nil]);
     return;
   }
-  clear();
-  NSLog(@"RUNE_PROBE P3 inputs cleared");
-  result(nil);
+  const int32_t status = clear(static_cast<uint64_t>(session));
+  const char* outcome = "not the owner, nothing touched";
+  if (status == kClearedEverything) {
+    outcome = "cleared";
+  } else if (status == kClearLeftOtherProducer) {
+    outcome = "cleared its own, left another producer's";
+  }
+  NSLog(@"RUNE_PROBE P3 inputs clear session=%lld status=%d (%s)", session,
+        status, outcome);
+  result(@(status >= 0));
 }
 
 @end

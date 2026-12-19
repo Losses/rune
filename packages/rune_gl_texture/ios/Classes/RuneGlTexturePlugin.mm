@@ -9,11 +9,15 @@
 
 #include "RuneGlTextureIos.h"
 
+// tvOS compiles this source by including it, and Clang checks the nullability
+// annotations of an included file for completeness.
+NS_ASSUME_NONNULL_BEGIN
+
 namespace {
 
 NSString* const kChannelName = @"rune_gl_texture";
 
-bool LookupInt64(NSDictionary* args, NSString* key, int64_t* out) {
+bool LookupInt64(NSDictionary* _Nullable args, NSString* key, int64_t* out) {
   id value = args[key];
   if (![value isKindOfClass:[NSNumber class]]) {
     return false;
@@ -22,7 +26,7 @@ bool LookupInt64(NSDictionary* args, NSString* key, int64_t* out) {
   return true;
 }
 
-std::string LookupStdString(NSDictionary* args, NSString* key) {
+std::string LookupStdString(NSDictionary* _Nullable args, NSString* key) {
   id value = args[key];
   if (![value isKindOfClass:[NSString class]]) {
     return std::string();
@@ -544,3 +548,5 @@ constexpr const char* kProbeClearNoReadbackScene =
 }
 
 @end
+
+NS_ASSUME_NONNULL_END

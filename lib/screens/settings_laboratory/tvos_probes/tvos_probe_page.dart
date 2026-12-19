@@ -79,6 +79,32 @@ const _modes = [
 
 const _statusEveryFrames = 30;
 
+/// One started mode and what it holds on the native side.
+class _ProbeRun {
+  _ProbeRun(this.mode);
+
+  final _ProbeMode mode;
+  int? textureId;
+  RuneGlTextureController? controller;
+
+  /// The token the hub handed out with the first inputs of the run, or 0
+  /// while it has published none. Only this token removes them.
+  int inputsSession = 0;
+
+  int sizeIndex = 0;
+  int variant = 0;
+  bool frozen = false;
+  int frameIndex = 0;
+  int generation = 0;
+  bool frameInFlight = false;
+
+  /// Set as soon as the run is given up, before anything of it is released.
+  /// Work still in flight for it then makes no further native call and shows
+  /// nothing.
+  bool ended = false;
+  bool released = false;
+}
+
 /// Shows the textures of the tvOS visualizer feasibility probes, one at a
 /// time, without going through the visualizer the product ships.
 ///
@@ -95,28 +121,39 @@ class TvosProbePage extends StatefulWidget {
 
 class _TvosProbePageState extends State<TvosProbePage>
     with SingleTickerProviderStateMixin {
-  late final Ticker _ticker = createTicker(_onTick);
+  /// Completes when the page that came last has left, and is null when none
+  /// is there. A page is built before the one it replaces is disposed, and a
+  /// route keeps the page under it; each page waits here for the one before
+  /// it, so that one has released and ended its session before the next
+  /// begins.
+  static Future<void>? _lastPageGone;
 
-  /// Mode changes run one after another, so a texture is always released
-  /// before the next one is created.
+  /// Steps run one after another, so a texture is always released before the
+  /// next one is created.
   Future<void> _queue = Future<void>.value();
 
-  _ProbeMode? _mode;
-  int? _textureId;
-  RuneGlTextureController? _controller;
-  int _sizeIndex = 0;
-  int _variant = 0;
-  bool _frozen = false;
-  int _frameIndex = 0;
-  int _generation = 0;
-  bool _frameInFlight = false;
+  Future<void>? _previousPageGone;
+  final Completer<void> _gone = Completer<void>();
+
+  late final Ticker _ticker = createTicker(_onTick);
+
+  /// The helper this page began with, which its leave step still needs after
+  /// the widget is gone.
+  late final TvosProbeChannel _probe;
+
+  /// The native probe session, between the enter and the leave step.
+  int? _session;
+  _ProbeRun? _run;
   String _status = 'idle';
 
   @override
   void initState() {
     super.initState();
+    _probe = widget.probe;
     if (!tvosProbesEnabled) return;
-    unawaited(widget.probe.mark('page enter'));
+    _previousPageGone = _lastPageGone;
+    _lastPageGone = _gone.future;
+    _enqueue(_enter);
     _enqueue(() => _start(_modes.first));
   }
 
@@ -124,17 +161,10 @@ class _TvosProbePageState extends State<TvosProbePage>
   void dispose() {
     _ticker.dispose();
     if (tvosProbesEnabled) {
-      final mode = _mode;
-      final textureId = _textureId;
-      final controller = _controller;
-      _mode = null;
-      _textureId = null;
-      _controller = null;
-      final probe = widget.probe;
-      _enqueue(() async {
-        await _release(mode, textureId, controller);
-        await probe.mark('page leave');
-      });
+      final run = _run;
+      _run = null;
+      run?.ended = true;
+      _enqueue(() => _leave(run));
     }
     super.dispose();
   }
@@ -150,43 +180,86 @@ class _TvosProbePageState extends State<TvosProbePage>
     });
   }
 
+  Future<void> _enter() async {
+    final previousPageGone = _previousPageGone;
+    if (previousPageGone != null) {
+      if (mounted) {
+        setState(() => _status = 'waiting for the previous page to leave');
+      }
+      await previousPageGone;
+    }
+    // The page can be gone before its turn comes, and then begins nothing.
+    if (!mounted) return;
+    _session = await _probe.beginSession();
+    await _probe.mark('page enter');
+  }
 
-  Future<void> _publish(_ProbeMode mode) async {
-    final inputs = await widget.probe.publishInputs(
-      sceneId: mode.sceneId,
-      tier: mode.tier,
-      variant: _variant,
-      frameIndex: _frameIndex,
+  /// Runs after every other step of the page, a start in flight included, so
+  /// it is the one place that releases [run] once the page is gone.
+  Future<void> _leave(_ProbeRun? run) async {
+    try {
+      await _release(run);
+    } finally {
+      try {
+        await _endSession();
+      } finally {
+        _gone.complete();
+        if (identical(_lastPageGone, _gone.future)) _lastPageGone = null;
+      }
+    }
+  }
+
+  Future<void> _endSession() async {
+    final session = _session;
+    _session = null;
+    if (session == null) return;
+    try {
+      await _probe.mark('page leave');
+    } finally {
+      await _probe.endSession(session);
+    }
+  }
+
+  Future<void> _publish(_ProbeRun run) async {
+    final inputs = await _probe.publishInputs(
+      session: run.inputsSession,
+      sceneId: run.mode.sceneId,
+      tier: run.mode.tier,
+      variant: run.variant,
+      frameIndex: run.frameIndex,
     );
-    _generation = inputs.snapshotGeneration;
+    run.inputsSession = inputs.session;
+    run.generation = inputs.snapshotGeneration;
   }
 
   Future<void> _start(_ProbeMode mode) async {
+    // Without a session the status says why, and there is nothing to stop.
+    if (_session == null) return;
     await _stop();
     if (!mounted) return;
-    _sizeIndex = 0;
-    _variant = 0;
-    _frozen = false;
-    _frameIndex = 0;
-    _generation = 0;
-    final (width, height) = mode.sizes[_sizeIndex];
-    await widget.probe.mark('start ${mode.label} ${width}x$height');
+    final run = _ProbeRun(mode);
+    // The page owns the run from here, so leaving during the calls below
+    // ends it and releases whatever they made.
+    _run = run;
+    final (width, height) = mode.sizes[run.sizeIndex];
 
-    int? textureId;
-    RuneGlTextureController? controller;
     try {
+      await _probe.mark('start ${mode.label} ${width}x$height');
+      if (run.ended) return;
       if (mode.kind == _ProbeKind.debugTexture) {
-        textureId = await widget.probe.createDebugTexture(width, height);
+        run.textureId = await _probe.createDebugTexture(width, height);
       } else {
         if (mode.kind == _ProbeKind.scene) {
           // Published before the renderer exists, so its first frame already
           // reads these inputs and not its defaults.
-          await _publish(mode);
+          await _publish(run);
+          if (run.ended) return;
         }
-        controller = RuneGlTextureController();
+        final controller = RuneGlTextureController();
+        run.controller = controller;
         // Without directories the renderer uses its embedded shaders and
         // keeps no program cache, so every start compiles from source.
-        textureId = await controller.create(
+        run.textureId = await controller.create(
           width: width,
           height: height,
           shaderDir: '',
@@ -195,137 +268,145 @@ class _TvosProbePageState extends State<TvosProbePage>
         );
       }
     } catch (error) {
-      await _release(mode, textureId, controller);
-      await widget.probe.mark('failed ${mode.label}: $error');
+      if (run.ended) return;
+      _run = null;
+      await _release(run);
+      await _probe.mark('failed ${mode.label}: $error');
       if (mounted) setState(() => _status = '${mode.label} failed: $error');
       return;
     }
 
-    if (!mounted) {
-      await _release(mode, textureId, controller);
-      return;
-    }
-    setState(() {
-      _mode = mode;
-      _textureId = textureId;
-      _controller = controller;
-      _status = _describe();
-    });
-    if (controller != null) unawaited(_ticker.start());
+    if (run.ended) return;
+    setState(() => _status = _describe());
+    if (run.controller != null) unawaited(_ticker.start());
   }
 
   Future<void> _stop() async {
-    final mode = _mode;
-    final textureId = _textureId;
-    final controller = _controller;
-    if (_ticker.isActive) _ticker.stop();
+    final run = _run;
+    _run = null;
+    run?.ended = true;
     if (mounted) {
-      setState(() {
-        _mode = null;
-        _textureId = null;
-        _controller = null;
-        _status = 'idle';
-      });
+      if (_ticker.isActive) _ticker.stop();
+      setState(() => _status = 'idle');
     }
-    await _release(mode, textureId, controller);
+    await _release(run);
   }
 
-  /// Gives back everything a mode holds on the native side. The published
-  /// inputs go last and in any case, so a failed scene does not leave them to
-  /// the next renderer.
-  Future<void> _release(
-    _ProbeMode? mode,
-    int? textureId,
-    RuneGlTextureController? controller,
-  ) async {
-    if (mode == null) return;
+  /// Gives back everything [run] holds on the native side, once. The inputs
+  /// go last and in any case, so a failed scene does not leave them to the
+  /// next renderer; a run that published none has none to remove.
+  Future<void> _release(_ProbeRun? run) async {
+    if (run == null || run.released) return;
+    run.released = true;
+    run.ended = true;
+    final controller = run.controller;
+    final textureId = run.textureId;
     try {
       if (controller != null) {
         await controller.dispose();
       } else if (textureId != null) {
-        await widget.probe.disposeDebugTexture(textureId);
+        await _probe.disposeDebugTexture(textureId);
       }
     } finally {
-      if (mode.kind == _ProbeKind.scene) {
-        await widget.probe.clearInputs();
+      try {
+        if (run.inputsSession != 0) {
+          await _probe.clearInputs(run.inputsSession);
+        }
+      } finally {
+        await _probe.mark('stopped ${run.mode.label}');
       }
-      await widget.probe.mark('stopped ${mode.label}');
     }
   }
 
   void _onTick(Duration elapsed) {
-    if (_frameInFlight) return;
-    _frameInFlight = true;
-    unawaited(_renderFrame().whenComplete(() => _frameInFlight = false));
+    final run = _run;
+    final controller = run?.controller;
+    if (run == null || controller == null || run.frameInFlight) return;
+    run.frameInFlight = true;
+    unawaited(
+      _renderFrame(run, controller).whenComplete(() {
+        run.frameInFlight = false;
+      }),
+    );
   }
 
-  Future<void> _renderFrame() async {
-    final mode = _mode;
-    final controller = _controller;
-    if (mode == null || controller == null) return;
+  /// Draws one frame of [run], which can end while a call is in flight: the
+  /// frame then stops where it is.
+  Future<void> _renderFrame(
+    _ProbeRun run,
+    RuneGlTextureController controller,
+  ) async {
     try {
-      if (mode.kind == _ProbeKind.scene) {
-        await _publish(mode);
-        if (!_frozen) _frameIndex += 1;
+      if (run.mode.kind == _ProbeKind.scene) {
+        await _publish(run);
+        if (run.ended) return;
+        if (!run.frozen) run.frameIndex += 1;
       }
       await controller.markFrameAvailable();
     } catch (error) {
+      if (run.ended) return;
       if (_ticker.isActive) _ticker.stop();
-      unawaited(widget.probe.mark('frame failed ${mode.label}: $error'));
-      if (mounted) setState(() => _status = '${mode.label} stopped: $error');
+      unawaited(_probe.mark('frame failed ${run.mode.label}: $error'));
+      setState(() => _status = '${run.mode.label} stopped: $error');
       return;
     }
-    if (mounted && _frameIndex % _statusEveryFrames == 0) {
+    if (!run.ended && run.frameIndex % _statusEveryFrames == 0) {
       setState(() => _status = _describe());
     }
   }
 
   Future<void> _resize() async {
-    final mode = _mode;
-    final textureId = _textureId;
-    if (mode == null || textureId == null) return;
-    _sizeIndex = 1 - _sizeIndex;
-    final (width, height) = mode.sizes[_sizeIndex];
-    await widget.probe.mark('resize ${mode.label} ${width}x$height');
-    final controller = _controller;
+    final run = _run;
+    final textureId = run?.textureId;
+    if (run == null || textureId == null) return;
+    run.sizeIndex = 1 - run.sizeIndex;
+    final (width, height) = run.mode.sizes[run.sizeIndex];
+    await _probe.mark('resize ${run.mode.label} ${width}x$height');
+    if (run.ended) return;
+    final controller = run.controller;
     if (controller != null) {
       await controller.resize(width, height);
     } else {
-      await widget.probe.resizeDebugTexture(textureId, width, height);
+      await _probe.resizeDebugTexture(textureId, width, height);
     }
-    if (mounted) setState(() => _status = _describe());
+    if (!run.ended) setState(() => _status = _describe());
   }
 
   Future<void> _toggleVariant() async {
-    _variant = 1 - _variant;
-    await widget.probe.mark('inputs ${_variant == 0 ? 'A' : 'B'}');
-    if (mounted) setState(() => _status = _describe());
+    final run = _run;
+    if (run == null) return;
+    run.variant = 1 - run.variant;
+    await _probe.mark('inputs ${run.variant == 0 ? 'A' : 'B'}');
+    if (!run.ended) setState(() => _status = _describe());
   }
 
   Future<void> _toggleFrozen() async {
-    _frozen = !_frozen;
-    await widget.probe.mark(
-      'clock ${_frozen ? 'frozen' : 'running'} at frame $_frameIndex',
+    final run = _run;
+    if (run == null) return;
+    run.frozen = !run.frozen;
+    await _probe.mark(
+      'clock ${run.frozen ? 'frozen' : 'running'} at frame ${run.frameIndex}',
     );
-    if (mounted) setState(() => _status = _describe());
+    if (!run.ended) setState(() => _status = _describe());
   }
 
   String _describe() {
-    final mode = _mode;
-    if (mode == null) return 'idle';
-    final (width, height) = mode.sizes[_sizeIndex];
-    final base = '${mode.label}  texture $_textureId  ${width}x$height';
+    final run = _run;
+    if (run == null) return 'idle';
+    final mode = run.mode;
+    final (width, height) = mode.sizes[run.sizeIndex];
+    final base = '${mode.label}  texture ${run.textureId}  ${width}x$height';
     if (mode.kind != _ProbeKind.scene) return base;
-    return '$base  tier ${mode.tier}  inputs ${_variant == 0 ? 'A' : 'B'}  '
-        'clock ${_frozen ? 'frozen' : 'running'}  frame $_frameIndex  '
-        'generation $_generation';
+    return '$base  tier ${mode.tier}  inputs ${run.variant == 0 ? 'A' : 'B'}  '
+        'clock ${run.frozen ? 'frozen' : 'running'}  frame ${run.frameIndex}  '
+        'generation ${run.generation}';
   }
 
   @override
   Widget build(BuildContext context) {
     if (!tvosProbesEnabled) return const SizedBox.shrink();
 
-    final textureId = _textureId;
+    final textureId = _run?.textureId;
     return PageContentFrame(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 48, vertical: 16),

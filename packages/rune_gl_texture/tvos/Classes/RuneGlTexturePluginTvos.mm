@@ -4,10 +4,4 @@
 #import "RuneTvosProbe.h"
 #endif
 
-// Clang checks nullability completeness in headers only, and takes the iOS
-// source for one once it is included: it is an implementation, annotated the
-// way one is.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wnullability-completeness"
 #include "RuneGlTexturePlugin.mm"
-#pragma clang diagnostic pop
