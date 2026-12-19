@@ -182,7 +182,7 @@ class HistorySkipPositions extends StatelessWidget {
         count,
         detailPercent(100 * count / known),
       );
-      return '$range · $share';
+      return '$range, $share';
     }
 
     // In the narrowest layout the page keeps a four-pixel margin. The

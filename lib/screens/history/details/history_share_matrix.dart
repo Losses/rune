@@ -195,7 +195,7 @@ class _HistoryShareMatrixState extends State<HistoryShareMatrix> {
         historySpokenDuration(context, world.listenedMs),
         if (series.previousShares.isNotEmpty)
           '${s.historyPreviousPeriod} ${formatPercent(previous)}',
-      ].join(' · ');
+      ].join(', ');
       return MouseRegion(
         onEnter: (_) => _hovered.value = id,
         onExit: (_) {
@@ -266,7 +266,7 @@ class _HistoryShareMatrixState extends State<HistoryShareMatrix> {
                         s.historyPlaysCount(
                           (values[i] * series.totals[i]).round(),
                         ),
-                      ].join(' · '),
+                      ].join(', '),
                       hitTest: (p, size) => size.width <= 0
                           ? null
                           : (p.dx * values.length / size.width).floor().clamp(

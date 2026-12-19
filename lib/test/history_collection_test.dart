@@ -694,7 +694,7 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(find.byType(HistoryPicker), findsOneWidget);
-      final summary = find.text('8 plays · 1h 15m');
+      final summary = find.text('8 plays, 1h 15m');
       expect(summary, findsOneWidget);
       expect(
         tester.getSemantics(summary).getSemanticsData().label,

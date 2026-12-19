@@ -230,7 +230,7 @@ class HistoryVolumes {
           scope is! HistoryPeriodScopeYear &&
           scope is! HistoryPeriodScopeAll;
       final endDate = span ? ' – ${long.format(b.end)}' : '';
-      return '${long.format(b.start)}$endDate · ${s.historyPlaysCount(b.plays)} · ${historySpokenDuration(context, b.listenedMs)}';
+      return '${long.format(b.start)}$endDate, ${s.historyPlaysCount(b.plays)}, ${historySpokenDuration(context, b.listenedMs)}';
     }
 
     return [

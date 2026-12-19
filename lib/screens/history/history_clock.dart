@@ -106,7 +106,7 @@ class _HistoryClockPageState
       ),
       children: [
         DetailClaim(
-          '${s.historyPlaysCount(report.hourlyPlays[_peak])} · ${s.historyPickHour}',
+          '${s.historyPlaysCount(report.hourlyPlays[_peak])}, ${s.historyPickHour}',
         ),
         LayoutBuilder(
           builder: (context, constraints) {
@@ -191,7 +191,7 @@ class _HistoryClockPageState
         DetailLabel(s.historyHourSound),
         if (analyzed > 0)
           Text(
-            '${s.historyAnalyzed} · $analyzed',
+            '${s.historyAnalyzed}, $analyzed',
             style: m.type(12, color: m.muted),
           ),
         const SizedBox(height: 10),
@@ -245,7 +245,7 @@ class _HistoryClockPageState
     Widget step(bool next) {
       final target = (hour + (next ? 1 : -1)) % 24;
       final label =
-          '${next ? s.historyNextHour : s.historyPreviousHour} · ${formatHourLabel(target)}';
+          '${next ? s.historyNextHour : s.historyPreviousHour}, ${formatHourLabel(target)}';
       return HistoryAction(
         label: label,
         tooltip: label,
@@ -308,9 +308,9 @@ class _HistoryClockPageState
           share,
           count,
           if (lead != null) ...[s.historyTopArtist, lead.name],
-        ].join(' · '),
+        ].join(', '),
         hint: lead == null && part.plays > 0
-            ? '${s.historyPeakHour} · ${formatHourLabel(best)}'
+            ? '${s.historyPeakHour}, ${formatHourLabel(best)}'
             : null,
         selected: selected,
         onPressed: () {

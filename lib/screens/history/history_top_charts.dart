@@ -99,7 +99,7 @@ class _HistoryTopChartsPageState
         children: [
           DetailClaim(
             lead.artist.isEmpty
-                ? '${s.historyTopAlbum} · ${lead.title}'
+                ? '${s.historyTopAlbum}, ${lead.title}'
                 : s.historyAlbumLeader(lead.title, lead.artist),
           ),
           HistoryAlbumWall(
@@ -132,7 +132,7 @@ class _HistoryTopChartsPageState
         children: [
           DetailClaim(
             lead.artist.isEmpty
-                ? '${s.historyTopTrack} · ${lead.title}'
+                ? '${s.historyTopTrack}, ${lead.title}'
                 : s.historyTrackLeader(lead.title, lead.artist),
           ),
           HistoryTrackRanking(

@@ -221,7 +221,7 @@ class _HistoryActivityPageState
                     value: detailPercent(count * 100 / total),
                     label: label,
                     detail:
-                        '${s.historyPlaysCount(count)} · ${historyHours(context, duration)}',
+                        '${s.historyPlaysCount(count)}, ${historyHours(context, duration)}',
                     size: 32,
                   ),
             ],
@@ -311,7 +311,7 @@ class _SessionRowState extends State<_SessionRow> {
         '${historyRecordedTime(session.startedAt)}–${historyRecordedTime(session.endedAt)}';
     final value = historyHours(context, session.listenedMs);
     final counts =
-        '${s.historyPlaysCount(session.plays)} · ${s.historySkippedCount(session.skippedPlays)}';
+        '${s.historyPlaysCount(session.plays)}, ${s.historySkippedCount(session.skippedPlays)}';
     final interactive = segments.isNotEmpty;
     final strip = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -356,7 +356,7 @@ class _SessionRowState extends State<_SessionRow> {
         ),
         const SizedBox(height: 4),
         Text(
-          '$time · $value',
+          '$time, $value',
           style: m.type(12, color: m.muted, tabular: true),
         ),
       ],
@@ -369,7 +369,7 @@ class _SessionRowState extends State<_SessionRow> {
         HistoryAction(
           expanded: _expanded,
           label:
-              '$date · $time · ${historySpokenHours(context, session.listenedMs)} · $counts',
+              '$date, $time, ${historySpokenHours(context, session.listenedMs)}, $counts',
           onPressed: () => setState(() => _expanded = !_expanded),
           child: strip,
         ),
@@ -385,7 +385,7 @@ class _SessionRowState extends State<_SessionRow> {
                       title: segment.title,
                       artist: segment.artist,
                       detail:
-                          '${historyRecordedTime(segment.startedAt)} · ${historyOutcomeName(context, segment.outcome)}',
+                          '${historyRecordedTime(segment.startedAt)}, ${historyOutcomeName(context, segment.outcome)}',
                       value: historyDuration(context, segment.listenedMs),
                     );
                   },

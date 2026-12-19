@@ -231,7 +231,7 @@ extension on HistoryHabitsPayload {
   String? previous(BuildContext context, int count) {
     final previous = previousPlayedThrough + previousPartial + previousSkipped;
     if (previous <= 0) return null;
-    return '${S.of(context).historyPreviousPeriod} · ${detailPercent(count * 100 / previous)}';
+    return '${S.of(context).historyPreviousPeriod}, ${detailPercent(count * 100 / previous)}';
   }
 }
 
@@ -264,8 +264,8 @@ class _SourceWord extends StatelessWidget {
     final label = [
       title,
       s.historyPlaysCount(source.plays),
-      '${s.historyOfPlays} · ${formatPercent(share * 100)}',
-      '${s.historyCompletionRate} · ${formatPercent(source.completionRate)}',
+      '${s.historyOfPlays}, ${formatPercent(share * 100)}',
+      '${s.historyCompletionRate}, ${formatPercent(source.completionRate)}',
       s.historyCompletedRatio(source.completedPlays, source.plays),
     ].join(', ');
     final text = title.toLowerCase();
@@ -559,7 +559,7 @@ class _FinishAlbum extends StatelessWidget {
       album.artist,
       s.historyCompletedRatio(album.completedPlays, album.plays),
       rate,
-    ].join(' · ');
+    ].join(', ');
     return HistoryAction(
       label: description,
       tooltip: description,

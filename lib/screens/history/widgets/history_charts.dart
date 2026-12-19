@@ -79,7 +79,6 @@ class _PlotState extends State<HistoryPlot> {
   int? _cursor;
   bool _focused = false;
   bool _dismissed = false;
-  bool _inspectBelow = false;
   int get _index =>
       (_hover ?? _cursor ?? widget.initial).clamp(0, widget.count - 1);
   bool get _canToggle =>
@@ -88,7 +87,6 @@ class _PlotState extends State<HistoryPlot> {
       widget.height >= historyActionExtent;
   bool get _showValue =>
       widget.readoutHeight != null ||
-      _hover != null ||
       (!_dismissed && (_focused || _cursor != null));
   bool _wouldHide(int index) =>
       _canToggle &&
@@ -249,11 +247,9 @@ class _PlotState extends State<HistoryPlot> {
               int? hit(Offset point) => widget.hitTest(point, size);
               void inspectAt(Offset point) {
                 final next = hit(point);
-                final below = point.dy < size.height * .4;
-                if (_hover == next && below == _inspectBelow) return;
+                if (_hover == next) return;
                 setState(() {
                   _hover = next;
-                  _inspectBelow = below;
                 });
               }
 
@@ -261,10 +257,16 @@ class _PlotState extends State<HistoryPlot> {
                 if (_hover != null) setState(() => _hover = null);
               }
 
+              final showFocus =
+                  _focused &&
+                  (FocusManager.instance.highlightMode ==
+                          FocusHighlightMode.traditional ||
+                      MediaQuery.accessibleNavigationOf(context));
+
               return MouseRegion(
                 cursor: interactive
                     ? SystemMouseCursors.click
-                    : SystemMouseCursors.precise,
+                    : MouseCursor.defer,
                 onHover: (event) => inspectAt(event.localPosition),
                 onExit: (_) => clearPreview(),
                 child: GestureDetector(
@@ -280,49 +282,13 @@ class _PlotState extends State<HistoryPlot> {
                     final next = hit(details.localPosition);
                     if (next != null) _activate(next);
                   },
-                  child: DecoratedBox(
-                    position: DecorationPosition.foreground,
-                    decoration: BoxDecoration(
-                      border: _focused
-                          ? Border.all(color: historyAccent(context), width: 2)
-                          : null,
-                    ),
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        RepaintBoundary(
-                          child: CustomPaint(
-                            painter: widget.painter(inspect ? index : null),
-                          ),
-                        ),
-                        if (readout == null &&
-                            !inline &&
-                            inspect &&
-                            size.height > 42)
-                          IgnorePointer(
-                            child: Align(
-                              alignment: _hover != null && _inspectBelow
-                                  ? Alignment.bottomCenter
-                                  : Alignment.topCenter,
-                              child: Container(
-                                color: theme
-                                    .resources
-                                    .solidBackgroundFillColorBase,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 3,
-                                ),
-                                child: Text(
-                                  text,
-                                  textAlign: TextAlign.center,
-                                  style: theme.typography.caption,
-                                  maxLines: size.height > 100 ? 3 : 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
+                  child: FocusBorder(
+                    focused: showFocus,
+                    renderOutside: true,
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        painter: widget.painter(inspect ? index : null),
+                      ),
                     ),
                   ),
                 ),

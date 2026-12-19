@@ -84,10 +84,15 @@ void main() {
       rect.centerLeft + const Offset(50, 0),
     );
     await tester.pump(const Duration(milliseconds: 600));
-    expect(find.text('January, 6 plays'), findsOneWidget);
+    expect(find.text('January, 6 plays'), findsNothing);
+    expect(find.semantics.byValue('January, 6 plays').evaluate(), hasLength(1));
     await touch.moveTo(rect.centerRight - const Offset(50, 0));
     await tester.pump();
-    expect(find.text('February, 9 plays'), findsOneWidget);
+    expect(find.text('February, 9 plays'), findsNothing);
+    expect(
+      find.semantics.byValue('February, 9 plays').evaluate(),
+      hasLength(1),
+    );
     await touch.up();
     await tester.pump();
     expect(find.text('February, 9 plays'), findsNothing);
@@ -327,9 +332,9 @@ void main() {
         find.text('3 of 4 skips have a known track duration.'),
         findsOneWidget,
       );
-      const first = '0% to 2.5% of the song · 2 skips, 67% of measured skips';
-      const second = '2.5% to 5% of the song · 0 skips, 0% of measured skips';
-      const last = '97.5% to 100% of the song · 1 skip, 33% of measured skips';
+      const first = '0% to 2.5% of the song, 2 skips, 67% of measured skips';
+      const second = '2.5% to 5% of the song, 0 skips, 0% of measured skips';
+      const last = '97.5% to 100% of the song, 1 skip, 33% of measured skips';
       expect(plot.describe(0), first);
       expect(plot.describe(39), last);
       await _key(tester, LogicalKeyboardKey.tab);

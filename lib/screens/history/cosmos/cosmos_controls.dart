@@ -47,7 +47,7 @@ String cosmosSelection(BuildContext context, CosmosController c) {
     else
       s.historyCosmosListening,
     s.historyPlaysCount(c.map.plays(c.selected)),
-  ].join(' · ');
+  ].join(', ');
 }
 
 /// The current track stays separate from the rail and its drill-down pages.
@@ -285,7 +285,7 @@ class CosmosControls extends StatelessWidget {
           );
         }
         final lensLabel =
-            '${s.historyCosmosLens} · ${_lensName(context, c.lens)}';
+            '${s.historyCosmosLens}, ${_lensName(context, c.lens)}';
         final scale = MediaQuery.textScalerOf(context).scale(11) / 11;
         // Spend spare width on spacing only after all actions fit. A 320 px
         // viewport with a folded route has exactly four 48 px targets.

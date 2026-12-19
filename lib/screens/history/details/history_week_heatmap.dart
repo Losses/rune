@@ -111,7 +111,7 @@ class _HistoryWeekHeatmapState extends State<HistoryWeekHeatmap> {
     DateTime weekday(int index) => DateTime.utc(2024, 1, index + 1);
     String describe(int slot) {
       final count = widget.plays.elementAtOrNull(slot) ?? 0;
-      return '${day.format(weekday(slot ~/ 24))} ${formatHourLabel(slot % 24)} · ${s.historyPlaysCount(count)}';
+      return '${day.format(weekday(slot ~/ 24))} ${formatHourLabel(slot % 24)}, ${s.historyPlaysCount(count)}';
     }
 
     return LayoutBuilder(
@@ -209,7 +209,7 @@ class _HistoryWeekHeatmapState extends State<HistoryWeekHeatmap> {
                         height: chartHeight,
                         child: MouseRegion(
                           onHover: (e) => point(e.localPosition),
-                          cursor: SystemMouseCursors.precise,
+                          cursor: MouseCursor.defer,
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
                             onTapUp: (details) {
@@ -240,7 +240,7 @@ class _HistoryWeekHeatmapState extends State<HistoryWeekHeatmap> {
               ),
             ),
             HistoryAction(
-              label: '${describe(_slot)} · ${s.historyOpenClock}',
+              label: '${describe(_slot)}, ${s.historyOpenClock}',
               onPressed: _open,
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 12),

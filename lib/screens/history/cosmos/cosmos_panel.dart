@@ -383,7 +383,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
       final id = session?.sessionId ?? '${playlist!.id}';
       final label =
           playlist?.name ??
-          '${_date(session!.localDate)} · ${historyRecordedTime(session.startedAt)}';
+          '${_date(session!.localDate)}, ${historyRecordedTime(session.startedAt)}';
       return _PanelRow(
         title: label,
         amber: sessions,

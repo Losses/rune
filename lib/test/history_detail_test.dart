@@ -675,8 +675,8 @@ void main() {
           matching: find.byType(HistoryPlot),
         ),
       );
-      expect(dial.describe(21), '21:00 · 12 plays · Night 100%');
-      final night = _action((a) => a.label.startsWith('Night · 21:00–23:00'));
+      expect(dial.describe(21), '21:00, 12 plays, Night 100%');
+      final night = _action((a) => a.label.startsWith('Night, 21:00–23:00'));
       expect(tester.widget<HistoryAction>(night).label, contains('17 plays'));
       expect(tester.widget<HistoryAction>(night).selected, isTrue);
       await tester.ensureVisible(night);
@@ -697,7 +697,7 @@ void main() {
       expect(highlights, 1);
       expect(tester.binding.focusManager.primaryFocus, same(focus));
       expect(
-        _action((a) => a.label.contains('Top artist · Weekday Artist')),
+        _action((a) => a.label.contains('Top artist, Weekday Artist')),
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
@@ -773,28 +773,28 @@ void main() {
       }
 
       await show(const HistoryClockPage());
-      expect(_action((a) => a.label == '下一小时 · 22:00'), findsNothing);
-      expect(_action((a) => a.label == '上一小时 · 20:00'), findsNothing);
+      expect(_action((a) => a.label == '下一小时, 22:00'), findsNothing);
+      expect(_action((a) => a.label == '上一小时, 20:00'), findsNothing);
       await show(const HistoryTastePage());
       await _activate(
         tester,
-        _action((a) => a.label == '下一年 · 2024'),
+        _action((a) => a.label == '下一年, 2024'),
         LogicalKeyboardKey.enter,
       );
       refreshing = true;
       changes.add('a');
       await tester.pumpAndSettle();
       expect(find.text('Record 2024'), findsOneWidget);
-      expect(_action((a) => a.label == '上一年 · 2007'), findsOneWidget);
+      expect(_action((a) => a.label == '上一年, 2007'), findsOneWidget);
       await show(const HistoryCalendarPage());
       await _activate(
         tester,
-        _action((a) => a.label.startsWith('2026年4月 ·')),
+        _action((a) => a.label.startsWith('2026年4月,')),
         LogicalKeyboardKey.enter,
       );
-      expect(_action((a) => a.label == '下个月 · 2026年5月'), findsOneWidget);
-      expect(_action((a) => a.label == '上个月 · 2026年3月'), findsOneWidget);
-      expect(_action((a) => a.label.startsWith('下一页 · 2 /')), findsOneWidget);
+      expect(_action((a) => a.label == '下个月, 2026年5月'), findsOneWidget);
+      expect(_action((a) => a.label == '上个月, 2026年3月'), findsOneWidget);
+      expect(_action((a) => a.label.startsWith('下一页, 2 /')), findsOneWidget);
     },
   );
 
@@ -823,7 +823,7 @@ void main() {
     expect(find.text('Session track 6'), findsNothing);
     await _activate(
       tester,
-      _action((a) => a.label.startsWith('Next page · 2 /')),
+      _action((a) => a.label.startsWith('Next page, 2 /')),
       LogicalKeyboardKey.enter,
     );
     expect(find.text('Session track 6'), findsOneWidget);
@@ -1165,8 +1165,8 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(
-          find.text(plot.describe(index)),
-          findsOneWidget,
+          find.semantics.byValue(plot.describe(index)).evaluate(),
+          hasLength(1),
           reason: '$size',
         );
         expect(tester.takeException(), isNull, reason: '$size');
@@ -1375,12 +1375,12 @@ void main() {
       expect(calls, greaterThan(beforeCalls));
       expect(find.textContaining('Jun 2025'), findsWidgets);
       // Expand the silent year, then actually navigate to the year with plays.
-      final yearView = _action((a) => a.label == 'Calendar · 2025');
+      final yearView = _action((a) => a.label == 'Calendar, 2025');
       await tester.ensureVisible(yearView);
       await tester.pumpAndSettle();
       await tester.tap(yearView);
       await tester.pumpAndSettle();
-      final nextYear = _action((a) => a.label == 'Next year · 2026');
+      final nextYear = _action((a) => a.label == 'Next year, 2026');
       await tester.ensureVisible(nextYear);
       await tester.pumpAndSettle();
       await tester.tap(nextYear);
@@ -1391,8 +1391,8 @@ void main() {
       expect(visibleMonths, [
         for (var i = 1; i <= 12; i++) DateTime.utc(2026, i),
       ]);
-      expect(_action((a) => a.label.startsWith('Apr 2026 ·')), findsOneWidget);
-      expect(_action((a) => a.label.startsWith('Jun 2025 ·')), findsNothing);
+      expect(_action((a) => a.label.startsWith('Apr 2026,')), findsOneWidget);
+      expect(_action((a) => a.label.startsWith('Jun 2025,')), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );

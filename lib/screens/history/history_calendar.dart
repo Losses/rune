@@ -296,8 +296,8 @@ class _HistoryCalendarPageState
                 months.length]
           : DateTime.utc(stepYear(next));
       final label = full
-          ? '${next ? s.historyNextMonth : s.historyPreviousMonth} · ${DateFormat.yMMMM(locale).format(target)}'
-          : '${next ? s.nextYear : s.previousYear} · ${target.year}';
+          ? '${next ? s.historyNextMonth : s.historyPreviousMonth}, ${DateFormat.yMMMM(locale).format(target)}'
+          : '${next ? s.nextYear : s.previousYear}, ${target.year}';
       return HistoryAction(
         label: label,
         tooltip: label,
@@ -334,7 +334,7 @@ class _HistoryCalendarPageState
               step(false),
               if (full)
                 HistoryAction(
-                  label: '${s.historyCalendar} · ${_month.year}',
+                  label: '${s.historyCalendar}, ${_month.year}',
                   onPressed: () => _toggleMonth(null),
                   child: Padding(
                     padding: const EdgeInsets.all(8),
@@ -367,7 +367,7 @@ class _HistoryCalendarPageState
                 HistoryAction(
                   key: ValueKey(month),
                   label:
-                      '${title.format(month)} · ${s.historyPlaysCount(_byMonth[month]?.fold<int>(0, (sum, item) => sum + item.plays) ?? 0)}',
+                      '${title.format(month)}, ${s.historyPlaysCount(_byMonth[month]?.fold<int>(0, (sum, item) => sum + item.plays) ?? 0)}',
                   hint: s.historyOpenCalendar,
                   focusNode: month == _month ? _monthFocus : null,
                   selected: month == _month,
@@ -396,7 +396,7 @@ class _HistoryCalendarPageState
       label: s.historyActiveDays,
       detail: report.previousActiveDays == null
           ? null
-          : '${detailChange(report.activeDays - report.previousActiveDays!)} ${s.historyDays} · ${previousLabel(context)}',
+          : '${detailChange(report.activeDays - report.previousActiveDays!)} ${s.historyDays}, ${previousLabel(context)}',
       size: 42,
     );
     return DetailPane(
@@ -428,7 +428,7 @@ class _HistoryCalendarPageState
               s.historyDaysCount(report.bestGapDays),
               if (report.gapEndDate != null)
                 historyDetailDate(context, report.gapEndDate!, short: true),
-            ].join(' · '),
+            ].join(', '),
           ),
         _picker(context, months),
       ],
@@ -476,7 +476,7 @@ class _HistoryCalendarPageState
                 label: hour.toString().padLeft(2, '0'),
                 value: day.hourlyPlays[hour].toDouble(),
                 description:
-                    '${formatHourLabel(hour)} · ${s.historyPlaysCount(day.hourlyPlays[hour])}',
+                    '${formatHourLabel(hour)}, ${s.historyPlaysCount(day.hourlyPlays[hour])}',
               ),
           ],
         ),
@@ -490,7 +490,7 @@ class _HistoryCalendarPageState
         ),
         HistoryAction(
           label:
-              '${s.historyOpenInTimeline} · ${historyDetailDate(context, day.localDate)}',
+              '${s.historyOpenInTimeline}, ${historyDetailDate(context, day.localDate)}',
           onPressed: () => $push(
             historyTimelineRoute,
             arguments: HistoryTimelineParameter(
@@ -604,7 +604,7 @@ class _LogEntry extends StatelessWidget {
       outcome,
       historySpokenDuration(context, event.listenedMs),
       source,
-    ].where((s) => s.isNotEmpty).join(' · ');
+    ].where((s) => s.isNotEmpty).join(', ');
     final skipped = event.outcome == HistoryPlayOutcome.skipped;
     final caption = m.type(12, color: m.muted, tabular: true);
     return HistoryAction(
@@ -698,7 +698,7 @@ class _DateLeaf extends StatelessWidget {
     );
     return HistoryAction(
       label:
-          '${historyDetailDate(context, day.localDate)} · $count · ${historySpokenHours(context, day.listenedMs)}',
+          '${historyDetailDate(context, day.localDate)}, $count, ${historySpokenHours(context, day.listenedMs)}',
       selected: selected,
       reveal: true,
       onPressed: onPressed,

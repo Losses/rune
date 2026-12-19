@@ -66,7 +66,7 @@ class HistoryHourDial extends StatelessWidget {
       onSelected: onSelected,
       describe: (i) {
         final period = periodAt(i);
-        return '${formatHourLabel(i)} · ${s.historyPlaysCount(counts[i])} · ${period.name} ${period.share}';
+        return '${formatHourLabel(i)}, ${s.historyPlaysCount(counts[i])}, ${period.name} ${period.share}';
       },
       hitTest: (point, size) {
         final geometry = _ClockGeometry(size, ink.scale);
@@ -366,7 +366,7 @@ class HistorySkipDial extends StatelessWidget {
       initial: peak,
       describe: (i) {
         final end = i == 35 ? '+' : '–${_stopwatch(i * 5 + 5)}';
-        return '${_stopwatch(i * 5)}$end · ${s.historySkippedCount(counts[i])} · ${s.historyMedianSkip} ${historySpokenDuration(context, medianSkipMs)}';
+        return '${_stopwatch(i * 5)}$end, ${s.historySkippedCount(counts[i])}, ${s.historyMedianSkip} ${historySpokenDuration(context, medianSkipMs)}';
       },
       hitTest: (point, size) {
         final delta = point - size.center(Offset.zero);

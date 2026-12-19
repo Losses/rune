@@ -70,7 +70,7 @@ class _HistoryTastePageState
           DetailName(historyWorldName(context, best.sectorId)),
           DetailClaim(
             prior == null || _series.previousShares.isEmpty
-                ? '${s.historyMappedPlays} · ${_series.mappedPlays}'
+                ? '${s.historyMappedPlays}, ${_series.mappedPlays}'
                 : gain != null && gain.points > .5
                 ? s.historyWorldIncreased(
                     historyWorldName(context, gain.id),
@@ -169,7 +169,7 @@ class _Season extends StatelessWidget {
       name,
       s.historyPlaysCount(season.plays),
       historySpokenDuration(context, season.listenedMs),
-      if (count > 0) '${s.historyMappedPlays} · $count',
+      if (count > 0) '${s.historyMappedPlays}, $count',
       for (final e in ranked)
         '${historyWorldName(context, e.key)} ${share(e.value)}',
     ].join(', ');
@@ -200,7 +200,7 @@ class _Season extends StatelessWidget {
                   if (best != null) share(best.value),
                   s.historyPlaysCount(season.plays),
                   if (lead != null) lead!.name,
-                ].join(' · '),
+                ].join(', '),
                 style: m.type(12, color: m.muted),
               ),
             ),

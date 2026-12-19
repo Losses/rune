@@ -61,7 +61,7 @@ class HistoryMonthGrid extends StatelessWidget {
     String key(int i) => formatLocalDate(date(i));
     final cells = List.generate(count, (i) => values[key(i)]);
     String describe(int i) =>
-        '${full.format(date(i))} · ${s.historyPlaysCount(cells[i]?.plays ?? 0)} · ${historySpokenDuration(context, cells[i]?.listenedMs ?? 0)}';
+        '${full.format(date(i))}, ${s.historyPlaysCount(cells[i]?.plays ?? 0)}, ${historySpokenDuration(context, cells[i]?.listenedMs ?? 0)}';
     final descriptions = showReadout ? List.generate(count, describe) : null;
     final selectedDate = parseCalendarDateUtc(selected);
     final current =

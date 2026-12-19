@@ -406,7 +406,7 @@ class _StageState extends State<_Stage> {
                   child: Padding(
                     padding: const EdgeInsets.all(8),
                     child: Text(
-                      '$text · ${s.retry}',
+                      '$text, ${s.retry}',
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),

@@ -107,13 +107,13 @@ class _HistoryReleaseShelfState extends State<HistoryReleaseShelf> {
         s.historyPlaysCount(year.plays),
         s.historyUniqueTracksCount(year.uniqueTracks),
         for (final album in year.albums) album.name,
-      ].join(' · ');
+      ].join(', ');
     }
 
     Widget step(bool next) {
       final i = (_selected + (next ? 1 : -1)) % years.length;
       final label =
-          '${next ? s.nextYear : s.previousYear} · ${years[i].releaseYear}';
+          '${next ? s.nextYear : s.previousYear}, ${years[i].releaseYear}';
       return HistoryAction(
         label: label,
         tooltip: label,
@@ -191,7 +191,7 @@ class _HistoryReleaseShelfState extends State<HistoryReleaseShelf> {
               label: describe(_selected),
               excludeSemantics: true,
               child: Text(
-                '${selected.releaseYear} · ${s.historyPlaysCount(selected.plays)}',
+                '${selected.releaseYear}, ${s.historyPlaysCount(selected.plays)}',
                 style: m.type(14, weight: FontWeight.w600),
               ),
             ),

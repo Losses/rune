@@ -757,8 +757,8 @@ class HistoryOverview extends StatelessWidget {
                       dayLabel.format(mondayBased(i)),
                       s.historyPlaysCount(counts[i]),
                       if (prior != null)
-                        '${s.historyPreviousPeriod} · ${s.historyPlaysCount(previous[i].toInt())}',
-                    ].join(' · '),
+                        '${s.historyPreviousPeriod}, ${s.historyPlaysCount(previous[i].toInt())}',
+                    ].join(', '),
                     value: counts[i].toDouble(),
                   ),
               ],

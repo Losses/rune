@@ -462,7 +462,7 @@ class HistoryArtistHighlight extends StatelessWidget {
       artist.name,
       s.historyPlaysCount(artist.plays),
       historySpokenDuration(context, artist.listenedMs),
-    ].join(' · ');
+    ].join(', ');
     final cover = HistoryArtwork(
       title: artist.name,
       entityKey: artist.key,
@@ -553,7 +553,7 @@ class DetailEntry extends StatelessWidget {
       artist,
       detail,
       value,
-    ].where((e) => e.isNotEmpty).join(' · ');
+    ].where((e) => e.isNotEmpty).join(', ');
     final caption = m.type(13, color: m.muted, height: 1.35);
     return HistoryAction(
       label: label,
@@ -730,7 +730,7 @@ class _DetailPagerState extends State<DetailPager> {
     Widget step(bool next) {
       final target = (page + (next ? 1 : -1)) % count;
       final label =
-          '${next ? s.historyNextPage : s.historyPreviousPage} · ${target + 1} / $count';
+          '${next ? s.historyNextPage : s.historyPreviousPage}, ${target + 1} / $count';
       return HistoryAction(
         label: label,
         tooltip: label,

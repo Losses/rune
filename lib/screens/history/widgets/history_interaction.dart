@@ -118,22 +118,23 @@ class _HistoryActionState extends State<HistoryAction> {
     final focus =
         _showFocus || (_focused && MediaQuery.accessibleNavigationOf(context));
     final hover = _hovered && widget.showHoverDecoration;
-    Widget child = DecoratedBox(
-      position: DecorationPosition.foreground,
-      decoration: BoxDecoration(
-        color: hover ? theme.resources.subtleFillColorSecondary : null,
-        border: focus
-            ? Border.all(color: theme.resources.textFillColorPrimary, width: 2)
-            : hover
-            ? Border.all(color: theme.accentColor, width: 1)
-            : null,
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(
-          minWidth: historyActionExtent,
-          minHeight: historyActionExtent,
+    Widget child = FocusBorder(
+      focused: focus,
+      renderOutside: true,
+      child: DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(
+          color: hover && !widget.reveal
+              ? theme.resources.subtleFillColorSecondary
+              : null,
         ),
-        child: widget.child,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            minWidth: historyActionExtent,
+            minHeight: historyActionExtent,
+          ),
+          child: widget.child,
+        ),
       ),
     );
     if (widget.reveal && RevealEffectContext.maybeOf(context) != null) {

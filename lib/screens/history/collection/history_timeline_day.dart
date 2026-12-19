@@ -520,7 +520,7 @@ class _DayAction extends StatelessWidget {
           historyDetailDate(context, day.localDate),
           s.historyPlaysCount(day.plays),
           if (peak) s.historyMonthPeak,
-        ].join(' · '),
+        ].join(', '),
       ),
     );
   }
@@ -531,7 +531,7 @@ class _DayAction extends StatelessWidget {
       s.historyPlaysCount(day.plays),
       _duration(context, spoken: spoken),
       if (peak) s.historyMonthPeak,
-    ].join(' · ');
+    ].join(', ');
     final chosen = await $showModal<_Destination>(
       context,
       (context, close) => HistoryPicker(
@@ -555,7 +555,7 @@ class _DayAction extends StatelessWidget {
             if (_hasTrack || day.topTrackTitle?.isNotEmpty == true)
               HistoryRawInteractiveRow(
                 title: day.topTrackTitle ?? s.unknownTrack,
-                subtitle: [s.historyTopTrack, ?day.topTrackArtist].join(' · '),
+                subtitle: [s.historyTopTrack, ?day.topTrackArtist].join(', '),
                 onTap: _hasTrack ? () => close(_Destination.track) : null,
               ),
             HistoryRawInteractiveRow(

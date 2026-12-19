@@ -123,7 +123,7 @@ List<Widget> _compactPanes(BuildContext context, HistoryOverview view) {
           spokenValue ?? [value, ?detail].join(', '),
         ].join(', '),
         onPressed: open,
-        tooltip: [value, ?detail].join(' · '),
+        tooltip: [value, ?detail].join(', '),
         header: true,
         reveal: true,
         child: ColoredBox(
@@ -170,7 +170,7 @@ List<Widget> _compactPanes(BuildContext context, HistoryOverview view) {
         metric: true,
         detail: spreadNewShare == null
             ? s.historySpreadLabel
-            : '${s.historyNewBadge} ${detailPercent(spreadNewShare)} · ${s.historyArtistsReturning} ${detailPercent(100 - spreadNewShare)}',
+            : '${s.historyNewBadge} ${detailPercent(spreadNewShare)}, ${s.historyArtistsReturning} ${detailPercent(100 - spreadNewShare)}',
         spokenValue: spreadNewShare == null
             ? '${s.historySpreadLabel}, ${detailPercent(spreadTopShare)}'
             : '${s.historySpreadLabel}, ${detailPercent(spreadTopShare)}, ${s.historyNewArtists} ${detailPercent(spreadNewShare)}, ${s.historyArtistsReturning} ${detailPercent(100 - spreadNewShare)}',
