@@ -35,6 +35,8 @@ mod subsonic_translate;
 mod test_node;
 #[cfg(test)]
 mod test_wait;
+#[cfg(any(test, all(target_os = "tvos", debug_assertions)))]
+mod tvos_visualizer_probe;
 #[macro_use]
 pub mod server;
 pub mod utils;

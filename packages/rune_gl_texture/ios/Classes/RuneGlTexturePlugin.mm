@@ -41,6 +41,14 @@ uint32_t ClampDim(int64_t value) {
   return static_cast<uint32_t>(value);
 }
 
+#ifdef RUNE_GL_TVOS_PROBES
+// Scene identifiers the probe page passes to ask for the clear-only renderer.
+// No scene of the Rust renderer has these names.
+constexpr const char* kProbeClearScene = "__tvos_probe_clear__";
+constexpr const char* kProbeClearNoReadbackScene =
+    "__tvos_probe_clear_no_readback__";
+#endif
+
 }  // namespace
 
 @interface RuneGlTextureHolder : NSObject <FlutterTexture> {
@@ -111,7 +119,16 @@ uint32_t ClampDim(int64_t value) {
 - (void)onTextureUnregistered:(NSObject<FlutterTexture>*)texture {
   (void)texture;
   _disposed.store(true, std::memory_order_release);
+#ifdef RUNE_GL_TVOS_PROBES
+  NSLog(@"RUNE_PROBE GL onTextureUnregistered textureId=%lld", _textureId);
+#endif
 }
+
+#ifdef RUNE_GL_TVOS_PROBES
+- (void)dealloc {
+  NSLog(@"RUNE_PROBE GL holder_dealloc textureId=%lld", _textureId);
+}
+#endif
 
 @end
 
@@ -133,6 +150,11 @@ uint32_t ClampDim(int64_t value) {
   RuneGlTexturePlugin* instance =
       [[RuneGlTexturePlugin alloc] initWithTextureRegistry:[registrar textures]];
   [registrar addMethodCallDelegate:instance channel:channel];
+#ifdef RUNE_GL_TVOS_PROBES
+  // Declared by the tvOS forwarding source, the only one that defines the
+  // macro.
+  [RuneTvosProbe registerWithRegistrar:registrar];
+#endif
 }
 
 - (instancetype)initWithTextureRegistry:
@@ -259,6 +281,13 @@ uint32_t ClampDim(int64_t value) {
   opts.asset_dir = LookupStdString(args, @"assetDir");
   opts.cache_dir = LookupStdString(args, @"cacheDir");
   opts.scene_id = LookupStdString(args, @"sceneId");
+#ifdef RUNE_GL_TVOS_PROBES
+  if (opts.scene_id == kProbeClearScene ||
+      opts.scene_id == kProbeClearNoReadbackScene) {
+    opts.probe_clear_only = true;
+    opts.probe_forbid_readback = opts.scene_id == kProbeClearNoReadbackScene;
+  }
+#endif
 
   rune_gl::CreateError err;
   auto renderer = rune_gl::RuneGlTextureIos::Create(opts, &err);
@@ -289,6 +318,10 @@ uint32_t ClampDim(int64_t value) {
   }
 
   holder.textureId = textureId;
+#ifdef RUNE_GL_TVOS_PROBES
+  NSLog(@"RUNE_PROBE GL registered textureId=%lld scene='%s'", textureId,
+        opts.scene_id.c_str());
+#endif
   __weak RuneGlTextureHolder* weakHolder = holder;
   renderer->SetFrameAvailableCallback([weakHolder]() {
     RuneGlTextureHolder* strongHolder = weakHolder;
@@ -502,6 +535,9 @@ uint32_t ClampDim(int64_t value) {
     }
     if (self.textureRegistry != nil) {
       [self.textureRegistry unregisterTexture:textureId];
+#ifdef RUNE_GL_TVOS_PROBES
+      NSLog(@"RUNE_PROBE GL unregisterTexture textureId=%lld", textureId);
+#endif
     }
   }
   result(nil);

@@ -6,6 +6,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 
+#ifdef RUNE_GL_TVOS_PROBES
+#include <algorithm>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -79,16 +82,234 @@ void* GetOpenGlesFrameworkHandle() {
   return handle;
 }
 
+#ifdef RUNE_GL_TVOS_PROBES
+std::atomic<int64_t> g_probe_next_instance{0};
+std::atomic<int64_t> g_probe_live_renderers{0};
+
+// How many of the first render calls are logged one by one, enough to show a
+// deferred and presented frame alternating.
+constexpr uint64_t kProbeLoggedRenders = 40;
+constexpr uint64_t kProbeCounterLogInterval = 120;
+constexpr double kProbePixelLogIntervalSeconds = 2.0;
+constexpr size_t kProbePixelGridStep = 8;
+#endif
+
 }  // namespace
 
 RuneGlTextureIos::RuneGlTextureIos(CreateOptions options)
     : options_(std::move(options)),
       desired_width_(ClampDimension(options_.width)),
-      desired_height_(ClampDimension(options_.height)) {}
+      desired_height_(ClampDimension(options_.height)) {
+#ifdef RUNE_GL_TVOS_PROBES
+  probe_instance_ = g_probe_next_instance.fetch_add(1) + 1;
+  probe_create_started_ = CFAbsoluteTimeGetCurrent();
+  const int64_t live = g_probe_live_renderers.fetch_add(1) + 1;
+  NSLog(@"RUNE_PROBE GL create inst=%lld scene='%s' %ux%u clear_only=%d "
+        @"forbid_readback=%d live_renderers=%lld",
+        probe_instance_, options_.scene_id.c_str(), desired_width_,
+        desired_height_, options_.probe_clear_only ? 1 : 0,
+        options_.probe_forbid_readback ? 1 : 0, live);
+#endif
+}
 
 RuneGlTextureIos::~RuneGlTextureIos() {
   Dispose();
+#ifdef RUNE_GL_TVOS_PROBES
+  const int64_t live = g_probe_live_renderers.fetch_sub(1) - 1;
+  NSLog(@"RUNE_PROBE GL dealloc inst=%lld live_renderers=%lld",
+        probe_instance_, live);
+#endif
 }
+
+#ifdef RUNE_GL_TVOS_PROBES
+double RuneGlTextureIos::ProbeMsSinceCreate() const {
+  return (CFAbsoluteTimeGetCurrent() - probe_create_started_) * 1000.0;
+}
+
+void RuneGlTextureIos::ProbeLogContext() {
+  const auto text = [](GLenum name) -> const char* {
+    const GLubyte* value = glGetString(name);
+    return value != nullptr ? reinterpret_cast<const char*>(value) : "(null)";
+  };
+  NSLog(@"RUNE_PROBE GL context inst=%lld api=ES3 GL_VERSION='%s' "
+        @"GL_RENDERER='%s' GL_VENDOR='%s' GLSL='%s'",
+        probe_instance_, text(GL_VERSION), text(GL_RENDERER), text(GL_VENDOR),
+        text(GL_SHADING_LANGUAGE_VERSION));
+  GLint count = 0;
+  glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+  // One line per few names: the system log truncates long lines.
+  NSMutableArray<NSString*>* line = [NSMutableArray array];
+  for (GLint i = 0; i < count; ++i) {
+    const GLubyte* name = glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i));
+    if (name != nullptr) {
+      [line addObject:@(reinterpret_cast<const char*>(name))];
+    }
+    if (line.count == 6 || (i == count - 1 && line.count > 0)) {
+      NSLog(@"RUNE_PROBE GL extensions inst=%lld count=%d: %@",
+            probe_instance_, count, [line componentsJoinedByString:@" "]);
+      [line removeAllObjects];
+    }
+  }
+  ProbeSampleGlErrors("after context queries");
+}
+
+void RuneGlTextureIos::ProbeSampleGlErrors(const char* where) {
+  for (GLenum pending = glGetError(); pending != GL_NO_ERROR;
+       pending = glGetError()) {
+    ++probe_gl_errors_;
+    if (probe_gl_errors_ <= 20) {
+      NSLog(@"RUNE_PROBE GL error inst=%lld 0x%04X %s (count=%llu)",
+            probe_instance_, static_cast<unsigned int>(pending), where,
+            static_cast<unsigned long long>(probe_gl_errors_));
+    }
+  }
+}
+
+int32_t RuneGlTextureIos::ProbeClearFrame(GLuint fbo,
+                                          uint32_t width,
+                                          uint32_t height) {
+  const GLsizei w = static_cast<GLsizei>(width);
+  const GLsizei h = static_cast<GLsizei>(height);
+  const GLsizei half_w = w / 2;
+  const GLsizei half_h = h / 2;
+  const auto clear = [](GLint x, GLint y, GLsizei cw, GLsizei ch, float r,
+                        float g, float b) {
+    glScissor(x, y, cw, ch);
+    glClearColor(r, g, b, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+  };
+
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glViewport(0, 0, w, h);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glEnable(GL_SCISSOR_TEST);
+  // GL row 0 is expected at the top of the picture, as the render loop's
+  // comment on the Rust path says: red there in a screenshot confirms it.
+  clear(0, 0, half_w, half_h, 1.0f, 0.0f, 0.0f);
+  clear(half_w, 0, w - half_w, half_h, 0.0f, 1.0f, 0.0f);
+  clear(0, half_h, half_w, h - half_h, 0.0f, 0.0f, 1.0f);
+  clear(half_w, half_h, w - half_w, h - half_h, 1.0f, 1.0f, 1.0f);
+  // A fixed yellow block inside the red quadrant only: a picture mirrored or
+  // rotated by a half turn shows it elsewhere.
+  clear(w / 8, h / 8, w / 16, h / 8, 1.0f, 1.0f, 0.0f);
+  // A block that steps through eight columns and changes colour every frame.
+  const GLsizei column = static_cast<GLsizei>((probe_frame_ / 15u) % 8u);
+  const bool odd = (probe_frame_ % 2u) == 1u;
+  clear(column * (w / 8), (h * 7) / 16, w / 8, h / 8, odd ? 1.0f : 0.0f, 0.0f,
+        odd ? 1.0f : 0.0f);
+  glDisable(GL_SCISSOR_TEST);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  return 1;
+}
+
+void RuneGlTextureIos::ProbeRecordRender(int32_t rc, bool uses_readback) {
+  ++probe_frame_;
+  if (rc == 1) {
+    ++probe_presented_;
+  } else if (rc == 0) {
+    ++probe_deferred_;
+  } else {
+    ++probe_failed_;
+  }
+  if (probe_frame_ <= kProbeLoggedRenders) {
+    NSLog(@"RUNE_PROBE GL render inst=%lld call=%llu rc=%d readback=%d "
+          @"ms_since_create=%.1f",
+          probe_instance_, static_cast<unsigned long long>(probe_frame_), rc,
+          uses_readback ? 1 : 0, ProbeMsSinceCreate());
+  }
+  if (rc == 1 && probe_presented_ == 1) {
+    NSLog(@"RUNE_PROBE GL first_presented inst=%lld scene='%s' call=%llu "
+          @"ms_since_create=%.1f",
+          probe_instance_, options_.scene_id.c_str(),
+          static_cast<unsigned long long>(probe_frame_), ProbeMsSinceCreate());
+  }
+  if ((probe_frame_ % kProbeCounterLogInterval) == 0) {
+    ProbeLogCounters("running");
+  }
+}
+
+// Reports what the promoted buffer holds, so a picture that is black,
+// transparent or unchanged is told apart in the log without a screenshot.
+void RuneGlTextureIos::ProbeLogPixels(int slot_index) {
+  const double now = CFAbsoluteTimeGetCurrent();
+  if (probe_presented_ > 2 &&
+      now - probe_pixels_logged_at_ < kProbePixelLogIntervalSeconds) {
+    return;
+  }
+  CVPixelBufferRef buffer = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(front_mutex_);
+    const auto& slot = slots_[slot_index];
+    if (slot != nullptr && slot->pixel_buffer != nullptr) {
+      buffer = CVPixelBufferRetain(slot->pixel_buffer);
+    }
+  }
+  if (buffer == nullptr) {
+    return;
+  }
+  if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) ==
+      kCVReturnSuccess) {
+    const uint8_t* base =
+        static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
+    const size_t bytes_per_row = CVPixelBufferGetBytesPerRow(buffer);
+    const size_t width = CVPixelBufferGetWidth(buffer);
+    const size_t height = CVPixelBufferGetHeight(buffer);
+    uint64_t sum[4] = {0, 0, 0, 0};
+    uint8_t max_rgb = 0;
+    uint8_t min_alpha = 255;
+    uint64_t hash = 1469598103934665603ull;
+    uint64_t count = 0;
+    if (base != nullptr) {
+      for (size_t y = kProbePixelGridStep / 2; y < height;
+           y += kProbePixelGridStep) {
+        const uint8_t* row = base + y * bytes_per_row;
+        for (size_t x = kProbePixelGridStep / 2; x < width;
+             x += kProbePixelGridStep) {
+          const uint8_t* px = row + x * 4;
+          for (int channel = 0; channel < 4; ++channel) {
+            sum[channel] += px[channel];
+            hash = (hash ^ px[channel]) * 1099511628211ull;
+          }
+          max_rgb = std::max(max_rgb, std::max(px[0], std::max(px[1], px[2])));
+          min_alpha = std::min(min_alpha, px[3]);
+          ++count;
+        }
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    if (count > 0) {
+      NSLog(@"RUNE_PROBE GL pixels inst=%lld scene='%s' presented=%llu "
+            @"%zux%zu mean_rgba=%.1f,%.1f,%.1f,%.1f max_rgb=%u min_alpha=%u "
+            @"hash=%016llx ms_since_create=%.1f",
+            probe_instance_, options_.scene_id.c_str(),
+            static_cast<unsigned long long>(probe_presented_), width, height,
+            static_cast<double>(sum[2]) / count,
+            static_cast<double>(sum[1]) / count,
+            static_cast<double>(sum[0]) / count,
+            static_cast<double>(sum[3]) / count, max_rgb, min_alpha,
+            static_cast<unsigned long long>(hash), ProbeMsSinceCreate());
+    }
+  }
+  CVPixelBufferRelease(buffer);
+  probe_pixels_logged_at_ = now;
+}
+
+void RuneGlTextureIos::ProbeLogCounters(const char* when) {
+  NSLog(@"RUNE_PROBE GL counters inst=%lld scene='%s' when=%s calls=%llu "
+        @"presented=%llu deferred=%llu failed=%llu notified=%llu "
+        @"copies=%llu empty_copies=%llu glReadPixels=%llu gl_errors=%llu",
+        probe_instance_, options_.scene_id.c_str(), when,
+        static_cast<unsigned long long>(probe_frame_),
+        static_cast<unsigned long long>(probe_presented_),
+        static_cast<unsigned long long>(probe_deferred_),
+        static_cast<unsigned long long>(probe_failed_),
+        static_cast<unsigned long long>(probe_notified_),
+        static_cast<unsigned long long>(probe_copies_.load()),
+        static_cast<unsigned long long>(probe_empty_copies_.load()),
+        static_cast<unsigned long long>(probe_read_pixels_calls_),
+        static_cast<unsigned long long>(probe_gl_errors_));
+}
+#endif
 
 std::shared_ptr<RuneGlTextureIos> RuneGlTextureIos::Create(
     const CreateOptions& options,
@@ -327,12 +548,26 @@ void RuneGlTextureIos::Dispose() {
 CVPixelBufferRef RuneGlTextureIos::CopyPixelBuffer() {
   std::lock_guard<std::mutex> lock(front_mutex_);
   if (front_disposed_ || !has_rendered_frame_) {
+#ifdef RUNE_GL_TVOS_PROBES
+    probe_empty_copies_.fetch_add(1);
+#endif
     return nullptr;
   }
   const auto& front = slots_[front_index_];
   if (front == nullptr || front->pixel_buffer == nullptr) {
+#ifdef RUNE_GL_TVOS_PROBES
+    probe_empty_copies_.fetch_add(1);
+#endif
     return nullptr;
   }
+#ifdef RUNE_GL_TVOS_PROBES
+  if (probe_copies_.fetch_add(1) == 0) {
+    NSLog(@"RUNE_PROBE GL first_copy inst=%lld scene='%s' slot=%d "
+          @"ms_since_create=%.1f",
+          probe_instance_, options_.scene_id.c_str(), front_index_,
+          ProbeMsSinceCreate());
+  }
+#endif
   return CVPixelBufferRetain(front->pixel_buffer);
 }
 
@@ -418,6 +653,11 @@ void RuneGlTextureIos::UnloadHubSymbols() {
 bool RuneGlTextureIos::CreateEaglContext(CreateError* error_out) {
   eagl_ctx_ = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES3];
   if (eagl_ctx_ == nil) {
+#ifdef RUNE_GL_TVOS_PROBES
+    NSLog(@"RUNE_PROBE GL first_failure inst=%lld step=EAGLContext(ES3) "
+          @"returned nil",
+          probe_instance_);
+#endif
     if (error_out != nullptr) {
       error_out->code = "EAGL_CONTEXT_FAILED";
       error_out->message = "Failed to create an OpenGL ES 3.0 EAGLContext";
@@ -427,6 +667,10 @@ bool RuneGlTextureIos::CreateEaglContext(CreateError* error_out) {
 
   if (![EAGLContext setCurrentContext:eagl_ctx_]) {
     eagl_ctx_ = nil;
+#ifdef RUNE_GL_TVOS_PROBES
+    NSLog(@"RUNE_PROBE GL first_failure inst=%lld step=setCurrentContext",
+          probe_instance_);
+#endif
     if (error_out != nullptr) {
       error_out->code = "EAGL_MAKE_CURRENT_FAILED";
       error_out->message = "EAGLContext setCurrentContext failed";
@@ -434,8 +678,17 @@ bool RuneGlTextureIos::CreateEaglContext(CreateError* error_out) {
     return false;
   }
 
+#ifdef RUNE_GL_TVOS_PROBES
+  ProbeLogContext();
+#endif
+
   const CVReturn status = CVOpenGLESTextureCacheCreate(
       kCFAllocatorDefault, nullptr, eagl_ctx_, nullptr, &texture_cache_);
+#ifdef RUNE_GL_TVOS_PROBES
+  NSLog(@"RUNE_PROBE GL CVOpenGLESTextureCacheCreate inst=%lld CVReturn=%d "
+        @"cache=%p",
+        probe_instance_, static_cast<int>(status), texture_cache_);
+#endif
   if (status != kCVReturnSuccess || texture_cache_ == nullptr) {
     texture_cache_ = nullptr;
 #if TARGET_OS_SIMULATOR
@@ -497,6 +750,18 @@ bool RuneGlTextureIos::CreateSurfaceSlot(
       CVPixelBufferCreate(kCFAllocatorDefault, width, height,
                           kCVPixelFormatType_32BGRA, attrs, &pixel_buffer);
   CFRelease(attrs);
+#ifdef RUNE_GL_TVOS_PROBES
+  ProbeSampleGlErrors("before slot creation");
+  NSLog(@"RUNE_PROBE GL slot inst=%lld CVPixelBufferCreate %ux%u CVReturn=%d "
+        @"bytesPerRow=%zu iosurface=%d",
+        probe_instance_, width, height, static_cast<int>(cv_status),
+        pixel_buffer != nullptr ? CVPixelBufferGetBytesPerRow(pixel_buffer)
+                                : 0,
+        (pixel_buffer != nullptr &&
+         CVPixelBufferGetIOSurface(pixel_buffer) != nullptr)
+            ? 1
+            : 0);
+#endif
   if (cv_status != kCVReturnSuccess || pixel_buffer == nullptr) {
     if (error_out != nullptr) {
       *error_out = FormatCvError("CVPixelBufferCreate failed", cv_status);
@@ -514,6 +779,13 @@ bool RuneGlTextureIos::CreateSurfaceSlot(
         GL_TEXTURE_2D, GL_RGBA, static_cast<GLsizei>(width),
         static_cast<GLsizei>(height), GL_BGRA_EXT, GL_UNSIGNED_BYTE, 0,
         &cv_texture);
+#ifdef RUNE_GL_TVOS_PROBES
+    NSLog(@"RUNE_PROBE GL slot inst=%lld "
+          @"CVOpenGLESTextureCacheCreateTextureFromImage CVReturn=%d "
+          @"texture=%p",
+          probe_instance_, static_cast<int>(cv_status), cv_texture);
+    ProbeSampleGlErrors("after CV texture creation");
+#endif
     if (cv_status != kCVReturnSuccess || cv_texture == nullptr) {
       zero_copy_err = FormatCvError(
           "CVOpenGLESTextureCacheCreateTextureFromImage failed", cv_status);
@@ -539,6 +811,13 @@ bool RuneGlTextureIos::CreateSurfaceSlot(
                                tex, 0);
         const GLenum fb_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+#ifdef RUNE_GL_TVOS_PROBES
+        NSLog(@"RUNE_PROBE GL slot inst=%lld cv_texture target=0x%04X "
+              @"name=%u fbo=%u status=0x%04X",
+              probe_instance_, static_cast<unsigned int>(target), tex, fbo,
+              static_cast<unsigned int>(fb_status));
+        ProbeSampleGlErrors("after CV framebuffer setup");
+#endif
 
         if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
           glDeleteFramebuffers(1, &fbo);
@@ -565,8 +844,28 @@ bool RuneGlTextureIos::CreateSurfaceSlot(
     slot->width = width;
     slot->height = height;
     *out_slot = std::move(slot);
+#ifdef RUNE_GL_TVOS_PROBES
+    NSLog(@"RUNE_PROBE GL slot_ready inst=%lld %ux%u path=shared fbo=%u "
+          @"uses_readback=0",
+          probe_instance_, width, height, fbo);
+#endif
     return true;
   }
+
+#ifdef RUNE_GL_TVOS_PROBES
+  NSLog(@"RUNE_PROBE GL first_failure inst=%lld step=shared_slot reason='%s'",
+        probe_instance_, zero_copy_err.c_str());
+  if (options_.probe_forbid_readback) {
+    NSLog(@"RUNE_PROBE GL slot_refused inst=%lld readback fallback is "
+          @"forbidden for this texture",
+          probe_instance_);
+    CVPixelBufferRelease(pixel_buffer);
+    if (error_out != nullptr) {
+      *error_out = "readback forbidden by probe: " + zero_copy_err;
+    }
+    return false;
+  }
+#endif
 
 #if TARGET_OS_SIMULATOR
   NSLog(@"[RuneGlTextureIos] Simulator zero-copy IOSurface FBO failed "
@@ -608,6 +907,13 @@ bool RuneGlTextureIos::CreateSurfaceSlot(
                          fallback_tex, 0);
   const GLenum fallback_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+#ifdef RUNE_GL_TVOS_PROBES
+  NSLog(@"RUNE_PROBE GL slot_ready inst=%lld %ux%u path=readback texture=%u "
+        @"fbo=%u status=0x%04X uses_readback=1",
+        probe_instance_, width, height, fallback_tex, fbo,
+        static_cast<unsigned int>(fallback_status));
+  ProbeSampleGlErrors("after fallback framebuffer setup");
+#endif
 
   if (fallback_status != GL_FRAMEBUFFER_COMPLETE) {
     glDeleteFramebuffers(1, &fbo);
@@ -705,11 +1011,18 @@ bool RuneGlTextureIos::ReadbackSlotToPixelBuffer(SurfaceSlot* slot) {
   glBindFramebuffer(GL_FRAMEBUFFER, slot->fbo);
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
   glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+#ifdef RUNE_GL_TVOS_PROBES
+  ProbeSampleGlErrors("pending before glReadPixels");
+#else
   while (glGetError() != GL_NO_ERROR) {
   }
+#endif
 
   bool read_bgra = false;
   if (readback_bgra_supported_) {
+#ifdef RUNE_GL_TVOS_PROBES
+    ++probe_read_pixels_calls_;
+#endif
     glReadPixels(0, 0, static_cast<GLsizei>(slot->width),
                  static_cast<GLsizei>(slot->height), GL_BGRA_EXT,
                  GL_UNSIGNED_BYTE, readback_buffer_.data());
@@ -730,6 +1043,9 @@ bool RuneGlTextureIos::ReadbackSlotToPixelBuffer(SurfaceSlot* slot) {
       std::memcpy(dst_row, src_row, tight_row_bytes);
     }
   } else {
+#ifdef RUNE_GL_TVOS_PROBES
+    ++probe_read_pixels_calls_;
+#endif
     glReadPixels(0, 0, static_cast<GLsizei>(slot->width),
                  static_cast<GLsizei>(slot->height), GL_RGBA, GL_UNSIGNED_BYTE,
                  readback_buffer_.data());
@@ -769,7 +1085,7 @@ bool RuneGlTextureIos::ReadbackSlotToPixelBuffer(SurfaceSlot* slot) {
 #endif
 
 bool RuneGlTextureIos::InitializeOnRenderThread(CreateError* error_out) {
-  if (!LoadHubSymbols(error_out)) {
+  if (!SkipsRustRenderer() && !LoadHubSymbols(error_out)) {
     return false;
   }
 
@@ -795,6 +1111,15 @@ bool RuneGlTextureIos::InitializeOnRenderThread(CreateError* error_out) {
   const char* cache_dir =
       options_.cache_dir.empty() ? nullptr : options_.cache_dir.c_str();
 
+  if (SkipsRustRenderer()) {
+    std::lock_guard<std::mutex> lock(front_mutex_);
+    slots_[0] = std::move(initial_slot);
+    slots_[1].reset();
+    front_index_ = 0;
+    has_rendered_frame_ = false;
+    return true;
+  }
+
   rust_renderer_ = hub_.create(shader_dir, asset_dir, cache_dir);
   if (rust_renderer_ == nullptr) {
     DestroySurfaceSlotOnRenderThread(initial_slot, true);
@@ -808,6 +1133,10 @@ bool RuneGlTextureIos::InitializeOnRenderThread(CreateError* error_out) {
   if (!options_.scene_id.empty()) {
     const int32_t rc =
         hub_.set_scene(rust_renderer_, options_.scene_id.c_str());
+#ifdef RUNE_GL_TVOS_PROBES
+    NSLog(@"RUNE_PROBE GL set_scene inst=%lld scene='%s' rc=%d renderer=%p",
+          probe_instance_, options_.scene_id.c_str(), rc, rust_renderer_);
+#endif
     if (rc != 0) {
       hub_.destroy(rust_renderer_, &ResolveGlProcAddr);
       rust_renderer_ = nullptr;
@@ -840,6 +1169,12 @@ void RuneGlTextureIos::ShutdownOnRenderThread(bool gl_allowed) {
   if (use_gl) {
     [EAGLContext setCurrentContext:eagl_ctx_];
   }
+#ifdef RUNE_GL_TVOS_PROBES
+  ProbeLogCounters("shutdown");
+  NSLog(@"RUNE_PROBE GL destroy inst=%lld scene='%s' renderer=%p use_gl=%d",
+        probe_instance_, options_.scene_id.c_str(), rust_renderer_,
+        use_gl ? 1 : 0);
+#endif
 
   // Destroy Rust GL resources while the EAGL context is still current.
   if (rust_renderer_ != nullptr && hub_.destroy != nullptr) {
@@ -1070,15 +1405,32 @@ void RuneGlTextureIos::RenderThreadMain() {
         }
       }
 
-      if (back_fbo == 0 || rust_renderer_ == nullptr) {
+      if (back_fbo == 0 ||
+          (rust_renderer_ == nullptr && !SkipsRustRenderer())) {
         continue;
       }
 
       // As on macOS, GL row 0 lands in row 0 of the IOSurface backing store,
       // which Flutter displays at the top of the widget, so no Y flip.
+#ifdef RUNE_GL_TVOS_PROBES
+      const int32_t rc =
+          SkipsRustRenderer()
+              ? ProbeClearFrame(back_fbo, back_w, back_h)
+              : hub_.render_to_fbo(rust_renderer_, back_fbo, back_w, back_h,
+                                   kSurfaceFlagNone, &ResolveGlProcAddr);
+#if TARGET_OS_SIMULATOR
+      ProbeRecordRender(rc, back_uses_readback);
+#else
+      ProbeRecordRender(rc, false);
+#endif
+      if (rc >= 0) {
+        ProbeSampleGlErrors("after render");
+      }
+#else
       const int32_t rc =
           hub_.render_to_fbo(rust_renderer_, back_fbo, back_w, back_h,
                              kSurfaceFlagNone, &ResolveGlProcAddr);
+#endif
       if (rc == 0) {
         // T0 AB-frame Phase A completed offscreen render and flushed; skip
         // fence/promotion until Phase B presents on the next VSync.
@@ -1135,7 +1487,14 @@ void RuneGlTextureIos::RenderThreadMain() {
         }
       }
 
+#ifdef RUNE_GL_TVOS_PROBES
+      ProbeLogPixels(back_index);
+#endif
+
       if (notify_cb) {
+#ifdef RUNE_GL_TVOS_PROBES
+        ++probe_notified_;
+#endif
         notify_cb();
       }
     }

@@ -28,5 +28,7 @@ flutter:
         pluginClass: RuneGlTexturePlugin
       macos:
         pluginClass: RuneGlTexturePlugin
+      tvos:
+        pluginClass: RuneGlTexturePlugin
       windows:
         pluginClass: RuneGlTexturePluginCApi

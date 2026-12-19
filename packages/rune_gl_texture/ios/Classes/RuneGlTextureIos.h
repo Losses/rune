@@ -10,6 +10,9 @@
 #import <OpenGLES/ES3/gl.h>
 #include <TargetConditionals.h>
 
+#ifdef RUNE_GL_TVOS_PROBES
+#include <atomic>
+#endif
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -30,6 +33,13 @@ struct CreateOptions {
   std::string asset_dir;
   std::string cache_dir;
   std::string scene_id;
+#ifdef RUNE_GL_TVOS_PROBES
+  // Draws fixed quadrant clears through the real context, slots and
+  // presentation, without loading or calling the Rust renderer.
+  bool probe_clear_only = false;
+  // Fails slot creation where the Simulator would fall back to glReadPixels.
+  bool probe_forbid_readback = false;
+#endif
 };
 
 struct CreateError {
@@ -151,6 +161,19 @@ class RuneGlTextureIos : public std::enable_shared_from_this<RuneGlTextureIos> {
 
   static const void* ResolveGlProcAddr(const char* name);
 
+#ifdef RUNE_GL_TVOS_PROBES
+  bool SkipsRustRenderer() const { return options_.probe_clear_only; }
+  void ProbeLogContext();
+  void ProbeSampleGlErrors(const char* where);
+  int32_t ProbeClearFrame(GLuint fbo, uint32_t width, uint32_t height);
+  void ProbeRecordRender(int32_t rc, bool uses_readback);
+  void ProbeLogCounters(const char* when);
+  void ProbeLogPixels(int slot_index);
+  double ProbeMsSinceCreate() const;
+#else
+  constexpr bool SkipsRustRenderer() const { return false; }
+#endif
+
   CreateOptions options_;
 
   HubSymbols hub_{};
@@ -196,6 +219,23 @@ class RuneGlTextureIos : public std::enable_shared_from_this<RuneGlTextureIos> {
   bool has_rendered_frame_ = false;
   bool front_disposed_ = false;
   FrameAvailableCallback frame_available_cb_;
+
+#ifdef RUNE_GL_TVOS_PROBES
+  // Written on the render thread, except the copy counters, which Flutter's
+  // raster thread writes.
+  int64_t probe_instance_ = 0;
+  double probe_create_started_ = 0.0;
+  uint64_t probe_frame_ = 0;
+  uint64_t probe_presented_ = 0;
+  uint64_t probe_deferred_ = 0;
+  uint64_t probe_failed_ = 0;
+  uint64_t probe_notified_ = 0;
+  uint64_t probe_read_pixels_calls_ = 0;
+  uint64_t probe_gl_errors_ = 0;
+  double probe_pixels_logged_at_ = 0.0;
+  std::atomic<uint64_t> probe_copies_{0};
+  std::atomic<uint64_t> probe_empty_copies_{0};
+#endif
 };
 
 }  // namespace rune_gl
