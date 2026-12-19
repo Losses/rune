@@ -454,7 +454,18 @@ void main() {
     await tester.pump();
     expect(_focused(tester, 'Play'), isTrue);
 
+    // A direction with nothing that way does not lose the way back.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    expect(_focused(tester, 'Play'), isTrue);
+
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(_focused(tester, 'Far'), isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump();
     expect(_focused(tester, 'Far'), isTrue);
 

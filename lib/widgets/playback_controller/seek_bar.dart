@@ -20,8 +20,10 @@ typedef SeekBarBuilder =
 /// slider is a [DirectionalSlider]: the position is chosen in steps of ten
 /// seconds, shown in place of the playing one meanwhile, and sent as one seek
 /// when it is confirmed. Nothing is sent before that, and the choice is given
-/// up when the track changes. While the length of the track is not known
-/// there is no position to choose, and the slider takes no focus.
+/// up when the track changes: a position chosen on one track is never sent to
+/// another, also when the track changed since the bar was last built. While
+/// the length of the track is not known there is no position to choose, and
+/// the slider takes no focus.
 class SeekBar extends StatefulWidget {
   const SeekBar({
     super.key,
@@ -50,7 +52,9 @@ class SeekBar extends StatefulWidget {
   /// What tells the playing track from the one before it.
   final Object? track;
 
-  /// Reads the status a seek is checked against when it is sent.
+  /// Reads the status as it is now, and not as it was when the bar was built.
+  /// It tells which track a position is chosen on, and a seek is checked
+  /// against it when it is sent.
   final PlaybackStatusState? Function() status;
 
   /// Lays the bar out around the slider.
@@ -64,12 +68,47 @@ class SeekBar extends StatefulWidget {
   State<SeekBar> createState() => _SeekBarState();
 }
 
+/// What tells the playing item from every other: the library it is played
+/// from, and the item and its place in the queue, which [SeekBar.track] is
+/// made of.
+typedef _PlayingIdentity = (String? libPath, String? item, int? index);
+
+_PlayingIdentity? _identityOf(PlaybackStatusState? status) =>
+    status == null ? null : (status.libPath, status.item, status.index);
+
 class _SeekBarState extends State<SeekBar> {
-  /// The position being chosen with a remote, as the slider's value.
+  /// The position being chosen with a remote, in seconds.
   double? _preview;
 
+  /// What was playing when the choice of a position started. The position is
+  /// meant for that and nothing else.
+  _PlayingIdentity? _chosenOn;
+
+  /// The position that was chosen last, in seconds. It is kept as seconds so
+  /// that a length that is corrected meanwhile does not move it.
+  double _chosenSeconds = 0;
+
   void _previewChanged(double? value) {
-    if (mounted) setState(() => _preview = value);
+    if (!mounted) return;
+    if (value == null) {
+      setState(() => _preview = null);
+      return;
+    }
+    if (_preview == null) _chosenOn = _identityOf(widget.status());
+    final seconds = value / 100 * widget.duration;
+    _chosenSeconds = seconds;
+    setState(() => _preview = seconds);
+  }
+
+  /// Sends the position that was chosen, unless something else is playing by
+  /// now than when the choice started. The bar is only built again in the
+  /// frame after the track changes, and Select can come before that.
+  void _commit() {
+    final status = widget.status();
+    if (_identityOf(status) != _chosenOn) return;
+    final duration = status?.duration ?? widget.duration;
+    if (duration <= 0) return;
+    widget.seekTo(_chosenSeconds.clamp(0.0, duration), status);
   }
 
   @override
@@ -82,9 +121,7 @@ class _SeekBarState extends State<SeekBar> {
       value: (widget.progressPercentage * 100).clamp(0.0, 100.0),
       step: duration > 0 ? _stepSeconds / duration * 100 : 0,
       resetKey: widget.track,
-      onCommit: widget.canSeek && duration > 0
-          ? (value) => widget.seekTo(value / 100 * duration, widget.status())
-          : null,
+      onCommit: widget.canSeek && duration > 0 ? (_) => _commit() : null,
       onPreview: _previewChanged,
       builder: (context, value) => Slider(
         value: value,
@@ -93,10 +130,6 @@ class _SeekBarState extends State<SeekBar> {
       ),
     );
     final preview = _preview;
-    return widget.builder(
-      context,
-      slider,
-      preview == null ? widget.progressSeconds : preview / 100 * duration,
-    );
+    return widget.builder(context, slider, preview ?? widget.progressSeconds);
   }
 }

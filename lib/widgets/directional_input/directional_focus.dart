@@ -59,7 +59,8 @@ typedef _Crossing = ({
 /// whatever is nearest that way.
 ///
 /// It is kept only while the focus stays where the move led:
-/// [forgetCrossingUnlessAt] drops it on every other change of the focus.
+/// [forgetCrossingUnlessAt] drops it on every other change of the focus. A
+/// direction that leads nowhere from there changes nothing, and keeps it.
 _Crossing? _lastCrossing;
 
 /// Forgets where the last move between two parts of the shell came from,
@@ -92,14 +93,17 @@ TraversalDirection _opposite(TraversalDirection direction) =>
 bool moveFocusWithoutKeyboard(TraversalDirection direction) {
   final focus = FocusManager.instance.primaryFocus;
   if (focus == null) return false;
-  final crossing = _lastCrossing;
-  _lastCrossing = null;
+  var crossing = _lastCrossing;
+  // The control that was left can be gone, disabled or covered by now.
   if (crossing != null &&
-      identical(crossing.to, focus) &&
-      direction == _opposite(crossing.direction) &&
-      crossing.from.canRequestFocus &&
-      shellRegionOf(crossing.from) != null &&
-      scopeShownOver(crossing.from) == null) {
+      !(identical(crossing.to, focus) &&
+          crossing.from.canRequestFocus &&
+          shellRegionOf(crossing.from) != null &&
+          scopeShownOver(crossing.from) == null)) {
+    crossing = null;
+    _lastCrossing = null;
+  }
+  if (crossing != null && direction == _opposite(crossing.direction)) {
     focusWithoutKeyboard(crossing.from);
     _lastCrossing = (from: focus, to: crossing.from, direction: direction);
     return true;
@@ -111,10 +115,15 @@ bool moveFocusWithoutKeyboard(TraversalDirection direction) {
     moved = outside != null;
   }
   final to = focusedLeaf();
-  if (moved && to is! FocusScopeNode) {
-    final from = shellRegionOf(focus);
-    if (from != null && from != (shellRegionOf(to) ?? from)) {
-      _lastCrossing = (from: focus, to: to, direction: direction);
+  // A direction with nothing that way leaves the focus, and the way back
+  // from it, as they were.
+  if (!identical(to, focus)) {
+    _lastCrossing = null;
+    if (moved && to is! FocusScopeNode) {
+      final from = shellRegionOf(focus);
+      if (from != null && from != (shellRegionOf(to) ?? from)) {
+        _lastCrossing = (from: focus, to: to, direction: direction);
+      }
     }
   }
   _keepKeyboardClosed(to);

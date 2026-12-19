@@ -71,6 +71,43 @@ void main() {
       expect(node.canRequestFocus, isTrue);
     });
 
+    testWidgets('still takes the keys that press it without a remote, so '
+        'that they do not press what is around it', (tester) async {
+      final node = FocusNode(debugLabel: 'decoration');
+      addTearDown(node.dispose);
+      var around = 0;
+      await tester.pumpWidget(
+        FluentApp(
+          home: Shortcuts(
+            shortcuts: const {
+              SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+            },
+            child: Actions(
+              actions: {
+                ActivateIntent: CallbackAction<ActivateIntent>(
+                  onInvoke: (_) => around += 1,
+                ),
+              },
+              child: Center(
+                child: RuneClickable(
+                  focusNode: node,
+                  onPressed: null,
+                  child: const SizedBox(width: 32, height: 32),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      node.requestFocus();
+      await tester.pump();
+      expect(node.hasPrimaryFocus, isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(around, 0);
+    });
+
     testWidgets('cannot be focused when it is not focusable', (tester) async {
       final node = await pump(tester, focusable: false);
       expect(node.canRequestFocus, isFalse);

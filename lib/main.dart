@@ -793,10 +793,7 @@ class _RuneState extends State<Rune> {
                           child: ModalWindowDragLayer(
                             hasOpenPopup: _modalRoutes.hasOpenPopup,
                             child: DirectionalInputScope(
-                              onPlayPause: (context) => controllerItems
-                                  .firstWhere((item) => item.id == 'toggle')
-                                  .onShortcut
-                                  ?.call(context),
+                              onPlayPause: togglePlayPause,
                               child: child!,
                             ),
                           ),

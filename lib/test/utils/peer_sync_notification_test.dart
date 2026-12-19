@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rune/utils/peer_sync_notification.dart';
+
+import '../../utils/peer_sync_notification.dart';
 
 void main() {
   test('a runner without the notification channel is not tried again', () {

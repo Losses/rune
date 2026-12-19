@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rune/utils/platform.dart';
-import 'package:rune/utils/visualizer_supported.dart';
+
+import '../../utils/platform.dart';
+import '../../utils/visualizer_supported.dart';
 
 void main() {
   test('tells iPhones, iPads and iOS apps on a Mac apart', () {

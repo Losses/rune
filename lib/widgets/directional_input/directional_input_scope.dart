@@ -4,6 +4,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../../utils/platform.dart';
 
 import 'directional_focus.dart';
+import 'directional_slider.dart';
 
 /// Makes focus behave as a device driven by a remote expects, for everything
 /// below it. It does nothing on other devices.
@@ -18,6 +19,8 @@ import 'directional_focus.dart';
 ///   when the caret has nowhere to go that way.
 /// * The focused control is always drawn as focused, and Play/Pause plays or
 ///   pauses whatever is on screen while the app is in the foreground.
+/// * A slider that is being adjusted gives its value up when Play/Pause is
+///   taken and when the app leaves the foreground.
 ///
 /// Whether the device is driven by a remote is read once, when this is first
 /// built.
@@ -32,12 +35,14 @@ class DirectionalInputScope extends StatefulWidget {
   final Widget child;
 
   /// Called when Play/Pause is pressed, wherever the focus is, while the app
-  /// is in the foreground.
+  /// is in the foreground. Returns whether it played or paused anything: the
+  /// key is reported as not handled when it did not, as with nothing to
+  /// play.
   ///
   /// The platform sends the same key for its own command to play or pause,
   /// which also comes from outside the app and while it is in the background.
   /// The player answers that command itself, so the key is left alone then.
-  final void Function(BuildContext context)? onPlayPause;
+  final bool Function(BuildContext context)? onPlayPause;
 
   /// How many times the controls were searched for one to focus.
   @visibleForTesting
@@ -99,6 +104,10 @@ class _DirectionalInputScopeState extends State<DirectionalInputScope>
   /// this can outlive the editing.
   EditableTextState? _editing;
 
+  /// Whether the press of Play/Pause that is held was taken. Its repeats and
+  /// its release are reported as the press was.
+  bool _playPauseTaken = false;
+
   bool _restoreScheduled = false;
 
   /// The controls that could take the focus when none of them was one to give
@@ -150,6 +159,10 @@ class _DirectionalInputScopeState extends State<DirectionalInputScope>
     // when the app comes back.
     _pendingEdit = null;
     _editing = null;
+    _playPauseTaken = false;
+    // What plays can change while the app is away, and the focus stays where
+    // it was.
+    DirectionalSlider.cancelAdjusting();
   }
 
   /// Play/Pause belongs to the music wherever the focus is, also in a dialog
@@ -166,8 +179,12 @@ class _DirectionalInputScopeState extends State<DirectionalInputScope>
     if (state != null && state != AppLifecycleState.resumed) {
       return KeyEventResult.ignored;
     }
-    if (event is KeyDownEvent) onPlayPause(context);
-    return KeyEventResult.handled;
+    if (event is KeyDownEvent) {
+      _playPauseTaken = onPlayPause(context);
+      // The value a slider shows was chosen before the music changed.
+      if (_playPauseTaken) DirectionalSlider.cancelAdjusting();
+    }
+    return _playPauseTaken ? KeyEventResult.handled : KeyEventResult.ignored;
   }
 
   static bool _isControl(FocusNode? node) =>

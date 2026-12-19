@@ -86,18 +86,20 @@ class _RuneClickableState extends State<RuneClickable> {
     }
 
     final onPressed = widget.onPressed;
-    final hasAction = !usesDirectionalInput || onPressed != null;
+    final remote = usesDirectionalInput;
 
     return FocusableActionDetector(
-      enabled: widget.focusable && hasAction,
+      enabled: widget.focusable && (!remote || onPressed != null),
       focusNode: widget.focusNode,
       autofocus: widget.autofocus,
       onShowFocusHighlight: _handleFocusHighlight,
       onShowHoverHighlight: _handleHoverHighlight,
       actions: {
-        if (onPressed != null)
+        // With a keyboard, one without an action still takes the key, so that
+        // it does not go on to what is around it.
+        if (!remote || onPressed != null)
           ActivateIntent: CallbackAction<ActivateIntent>(
-            onInvoke: (_) => onPressed(),
+            onInvoke: (_) => onPressed?.call(),
           ),
       },
       child: GestureDetector(

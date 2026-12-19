@@ -49,6 +49,8 @@ class PeerLibraryRow extends StatelessWidget {
   /// Whether the actions are shown. Those of the selected row by default.
   final bool? showActions;
 
+  /// The node of the row, for an owner that moves the focus to it. The row
+  /// makes its own when null.
   final FocusNode? focusNode;
 
   /// Takes a press of the row in place of [onSelectionChange], which a row

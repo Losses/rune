@@ -22,6 +22,7 @@ typedef DirectionalSliderBuilder =
 ///   never changed. Back gives it up and keeps the focus here, and so does
 ///   losing the focus: one of the other two directions gives it up when it
 ///   has a control to move the focus to, and changes nothing otherwise.
+///   [cancelAdjusting] gives it up as well, for what happens elsewhere.
 class DirectionalSlider extends StatefulWidget {
   const DirectionalSlider({
     super.key,
@@ -79,6 +80,16 @@ class DirectionalSlider extends StatefulWidget {
   /// made when null.
   final FocusNode? focusNode;
 
+  /// Gives up the value of the slider that is being adjusted, if there is
+  /// one, and leaves the focus where it is. The next Select on that slider
+  /// starts adjusting anew.
+  ///
+  /// It is for whatever makes the value that is shown out of date without
+  /// the slider being told: a key that is taken before it reaches the
+  /// slider, or the app leaving the foreground.
+  static void cancelAdjusting() =>
+      _DirectionalSliderState._adjusting?._show(null);
+
   @override
   State<DirectionalSlider> createState() => _DirectionalSliderState();
 }
@@ -90,6 +101,9 @@ class _DirectionalSliderState extends State<DirectionalSlider> {
     LogicalKeyboardKey.arrowLeft: TraversalDirection.left,
     LogicalKeyboardKey.arrowRight: TraversalDirection.right,
   };
+
+  /// The slider that is being adjusted. Only the focused one can be.
+  static _DirectionalSliderState? _adjusting;
 
   FocusNode? _ownNode;
 
@@ -111,15 +125,27 @@ class _DirectionalSliderState extends State<DirectionalSlider> {
     if (widget.resetKey == oldWidget.resetKey && widget.onCommit != null) {
       return;
     }
-    _preview = null;
+    _setPreview(null);
     _reportEndAfterFrame();
   }
 
   @override
   void dispose() {
-    if (_preview != null) _reportEndAfterFrame();
+    if (_preview != null) {
+      _setPreview(null);
+      _reportEndAfterFrame();
+    }
     _ownNode?.dispose();
     super.dispose();
+  }
+
+  void _setPreview(double? preview) {
+    _preview = preview;
+    if (preview != null) {
+      _adjusting = this;
+    } else if (identical(_adjusting, this)) {
+      _adjusting = null;
+    }
   }
 
   /// Tells the owner that adjusting is over once this frame is built: the
@@ -132,14 +158,14 @@ class _DirectionalSliderState extends State<DirectionalSlider> {
 
   void _show(double? preview) {
     if (preview == _preview) return;
-    setState(() => _preview = preview);
+    setState(() => _setPreview(preview));
     widget.onPreview?.call(preview);
   }
 
   void _focusChanged(bool focused) {
     if (!mounted) return;
     if (!focused) _show(null);
-    // The border follows the focus.
+    // The border is drawn from the node, which a build does not listen to.
     setState(() {});
   }
 

@@ -122,6 +122,30 @@ String _coverWallTitle(BuildContext context, {bool listen = true}) =>
     ? S.of(context).visualizer
     : S.of(context).coverWall;
 
+/// Pauses what is playing, and plays what is not. Returns whether it asked
+/// for either: nothing is asked for while there is nothing ready to play, or
+/// while what the app controls does not take the request.
+bool togglePlayPause(BuildContext context) {
+  final statusProvider = Provider.of<PlaybackStatusProvider>(
+    context,
+    listen: false,
+  );
+  if (statusProvider.notReady) return false;
+
+  final capability = playPauseCapabilityFor(context, listen: false);
+  if (capability is RequestCapabilityHidden ||
+      capability is RequestCapabilityDisabled) {
+    return false;
+  }
+
+  if (statusProvider.playbackStatus.state == PlaybackState.playing) {
+    playPause();
+  } else {
+    playPlay();
+  }
+  return true;
+}
+
 List<ControllerEntry> controllerItems = [
   ControllerEntry(
     id: 'previous',
@@ -207,27 +231,7 @@ List<ControllerEntry> controllerItems = [
       const SingleActivator(LogicalKeyboardKey.space),
       const SingleActivator(LogicalKeyboardKey.keyP, control: true),
     ],
-    onShortcut: (context) {
-      final statusProvider = Provider.of<PlaybackStatusProvider>(
-        context,
-        listen: false,
-      );
-      final notReady = statusProvider.notReady;
-
-      if (notReady) return;
-
-      final capability = playPauseCapabilityFor(context, listen: false);
-      if (capability is RequestCapabilityHidden ||
-          capability is RequestCapabilityDisabled) {
-        return;
-      }
-
-      if (statusProvider.playbackStatus.state == PlaybackState.playing) {
-        playPause();
-      } else {
-        playPlay();
-      }
-    },
+    onShortcut: togglePlayPause,
     tooltipBuilder: (context) {
       final statusProvider = Provider.of<PlaybackStatusProvider>(
         context,

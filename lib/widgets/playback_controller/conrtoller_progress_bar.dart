@@ -49,15 +49,15 @@ class ControllerProgressBar extends StatelessWidget {
       required double progressPercentage,
       required bool canSeek,
       required Object? track,
-      required PlaybackStatusState? seekStatus,
+      required PlaybackStatusState? Function() seekStatus,
     }) {
       return SeekBar(
         progressSeconds: progressSeconds,
         progressPercentage: progressPercentage,
         duration: duration,
-        canSeek: canSeek && seekStatus != null,
+        canSeek: canSeek,
         track: track,
-        status: () => seekStatus,
+        status: seekStatus,
         builder: (context, slider, shownSeconds) => Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -125,7 +125,7 @@ class ControllerProgressBar extends StatelessWidget {
                   progressPercentage: status!.progressPercentage,
                   canSeek: status!.canSeek,
                   track: (status!.item, status!.index),
-                  seekStatus: status,
+                  seekStatus: () => status,
                 )
               else
                 Selector<
@@ -150,16 +150,19 @@ class ControllerProgressBar extends StatelessWidget {
                       index: s.index,
                     );
                   },
-                  builder: (selectorContext, progress, _) => buildProgressControls(
-                    progressSeconds: progress.progressSeconds,
-                    duration: progress.duration,
-                    progressPercentage: progress.progressPercentage,
-                    canSeek: progress.canSeek,
-                    track: (progress.item, progress.index),
-                    seekStatus: selectorContext
-                        .read<PlaybackStatusProvider>()
-                        .playbackStatus,
-                  ),
+                  builder: (selectorContext, progress, _) =>
+                      buildProgressControls(
+                        progressSeconds: progress.progressSeconds,
+                        duration: progress.duration,
+                        progressPercentage: progress.progressPercentage,
+                        canSeek: progress.canSeek,
+                        track: (progress.item, progress.index),
+                        // Read when a seek is sent: the status moves on to the
+                        // next track before this is built again.
+                        seekStatus: () => selectorContext
+                            .read<PlaybackStatusProvider>()
+                            .playbackStatus,
+                      ),
                 ),
             ],
           ),

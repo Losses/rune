@@ -2,19 +2,23 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../../bindings/bindings.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../providers/status.dart';
 import '../../../utils/format_time.dart';
 import '../../../utils/platform.dart';
 import '../../../widgets/directional_input/directional_input_scope.dart';
 import '../../../widgets/directional_input/directional_slider.dart';
 import '../../../widgets/playback_controller/seek_bar.dart';
 
-Widget _app(Widget home) => FluentApp(
-  localizationsDelegates: AppLocalizations.localizationsDelegates,
-  supportedLocales: AppLocalizations.supportedLocales,
-  builder: (context, child) => DirectionalInputScope(child: child!),
-  home: ScaffoldPage(content: home),
-);
+Widget _app(Widget home, {bool Function(BuildContext)? onPlayPause}) =>
+    FluentApp(
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      builder: (context, child) =>
+          DirectionalInputScope(onPlayPause: onPlayPause, child: child!),
+      home: ScaffoldPage(content: home),
+    );
 
 /// Presses Back as a remote does. Of the keyboards the test harness has,
 /// only the web's can send the key.
@@ -52,6 +56,9 @@ void main() {
     late List<double> commits;
     late double value;
 
+    /// What Play/Pause does, and null when the app takes no such key.
+    bool Function(BuildContext)? playPause;
+
     setUp(() {
       slider = FocusNode(debugLabel: 'slider');
       above = FocusNode(debugLabel: 'above');
@@ -63,6 +70,7 @@ void main() {
       }
       commits = [];
       value = 50;
+      playPause = null;
     });
 
     Widget button(FocusNode node, String label) =>
@@ -104,6 +112,7 @@ void main() {
           ],
         ),
       ),
+      onPlayPause: playPause,
     );
 
     Future<void> focusSlider(WidgetTester tester) async {
@@ -331,6 +340,81 @@ void main() {
       expect(commits, isEmpty);
     });
 
+    testWidgets('gives the value up when Play/Pause is taken, and starts '
+        'anew on the next Select', (tester) async {
+      debugIsTvOS = true;
+      var toggles = 0;
+      playPause = (_) {
+        toggles += 1;
+        return true;
+      };
+      await tester.pumpWidget(form());
+      await focusSlider(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(_shown(tester), 60);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlayPause);
+      await tester.pump();
+      expect(toggles, 1);
+      expect(_filled(tester), isFalse);
+      expect(_shown(tester), 50);
+      expect(slider.hasPrimaryFocus, isTrue);
+
+      // Select starts over from the value of the slider, and sends nothing.
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(_filled(tester), isTrue);
+      expect(_shown(tester), 50);
+      expect(commits, isEmpty);
+    });
+
+    testWidgets('keeps the value when Play/Pause has nothing to play', (
+      tester,
+    ) async {
+      debugIsTvOS = true;
+      playPause = (_) => false;
+      await tester.pumpWidget(form());
+      await focusSlider(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlayPause);
+      await tester.pump();
+      expect(_filled(tester), isTrue);
+      expect(_shown(tester), 60);
+    });
+
+    testWidgets('gives the value up when the app leaves the foreground while '
+        'it keeps the focus', (tester) async {
+      debugIsTvOS = true;
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      await tester.pumpWidget(form());
+      await focusSlider(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(_shown(tester), 60);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(slider.hasPrimaryFocus, isTrue);
+      expect(_filled(tester), isFalse);
+      expect(_shown(tester), 50);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(_filled(tester), isTrue);
+      expect(commits, isEmpty);
+    });
+
     testWidgets('that is vertical is adjusted with up and down', (
       tester,
     ) async {
@@ -391,6 +475,7 @@ void main() {
       double progressSeconds = 60,
       double duration = 200,
       Object? track = 'first',
+      PlaybackStatusState? Function()? status,
     }) => _app(
       Center(
         child: SizedBox(
@@ -401,7 +486,7 @@ void main() {
             duration: duration,
             canSeek: true,
             track: track,
-            status: () => null,
+            status: status ?? () => null,
             seekTo: (seconds, status) {
               seeks.add(seconds);
               return true;
@@ -534,6 +619,90 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pump();
       expect(seeks, isEmpty);
+    });
+
+    group('checks what is playing when the position is confirmed, which '
+        'can be before the bar is built again:', () {
+      late PlaybackStatusState playing;
+
+      setUp(() {
+        playing = PlaybackStatusState(
+          state: PlaybackState.playing,
+          ready: true,
+          progressSeconds: 60,
+          progressPercentage: 0.3,
+          duration: 200,
+          index: 0,
+          item: 'first',
+          libPath: '/music',
+        );
+      });
+
+      /// Chooses a position 20 seconds on from the 60 the track is at.
+      Future<void> choose(WidgetTester tester) async {
+        await start(tester, bar(status: () => playing));
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump();
+        expect(find.text(formatTime(80)), findsOneWidget);
+      }
+
+      testWidgets('the same track gets the position', (tester) async {
+        await choose(tester);
+        playing.progressSeconds = 64;
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        expect(seeks, hasLength(1));
+        expect(seeks.single, closeTo(80, 0.001));
+      });
+
+      testWidgets('the next track does not', (tester) async {
+        await choose(tester);
+        playing
+          ..item = 'second'
+          ..index = 1
+          ..progressSeconds = 0
+          ..progressPercentage = 0;
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        expect(seeks, isEmpty);
+
+        // Select on the bar of the next track starts over.
+        await tester.pumpWidget(
+          bar(progressSeconds: 0, track: 'second', status: () => playing),
+        );
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(_filled(tester), isTrue);
+        expect(seeks, isEmpty);
+      });
+
+      testWidgets('the same place in the queue of another library does not', (
+        tester,
+      ) async {
+        await choose(tester);
+        playing.libPath = '/other';
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        expect(seeks, isEmpty);
+      });
+
+      testWidgets('a track that turns out shorter gets its end at most', (
+        tester,
+      ) async {
+        await choose(tester);
+        playing.duration = 70;
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        expect(seeks, [70]);
+      });
+
+      testWidgets('a track whose length is no longer known gets none', (
+        tester,
+      ) async {
+        await choose(tester);
+        playing.duration = 0;
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        expect(seeks, isEmpty);
+      });
     });
 
     testWidgets('gives the position up on Back', (tester) async {

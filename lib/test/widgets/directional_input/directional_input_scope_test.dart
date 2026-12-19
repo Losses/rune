@@ -56,7 +56,10 @@ void main() {
     await tester.pumpWidget(
       FluentApp(
         builder: (context, child) => DirectionalInputScope(
-          onPlayPause: (_) => presses += 1,
+          onPlayPause: (_) {
+            presses += 1;
+            return true;
+          },
           child: child!,
         ),
         home: Shortcuts(
@@ -77,6 +80,54 @@ void main() {
     expect(presses, 1);
   });
 
+  testWidgets('does not take a Play/Pause that had nothing to play', (
+    tester,
+  ) async {
+    debugIsTvOS = true;
+    var ready = false;
+    var presses = 0;
+    await tester.pumpWidget(
+      FluentApp(
+        builder: (context, child) => DirectionalInputScope(
+          onPlayPause: (_) {
+            presses += 1;
+            return ready;
+          },
+          child: child!,
+        ),
+        home: Button(onPressed: () {}, child: const Text('A')),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.mediaPlayPause),
+      isFalse,
+    );
+    // The rest of a press is reported as its start was, whatever has become
+    // ready meanwhile.
+    ready = true;
+    expect(
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.mediaPlayPause),
+      isFalse,
+    );
+    expect(
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.mediaPlayPause),
+      isFalse,
+    );
+    expect(presses, 1);
+
+    expect(
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.mediaPlayPause),
+      isTrue,
+    );
+    expect(
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.mediaPlayPause),
+      isTrue,
+    );
+    expect(presses, 2);
+  });
+
   testWidgets('leaves Play/Pause to the player while the app is not in the '
       'foreground', (tester) async {
     debugIsTvOS = true;
@@ -89,7 +140,10 @@ void main() {
     await tester.pumpWidget(
       FluentApp(
         builder: (context, child) => DirectionalInputScope(
-          onPlayPause: (_) => presses += 1,
+          onPlayPause: (_) {
+            presses += 1;
+            return true;
+          },
           child: child!,
         ),
         home: Button(onPressed: () {}, child: const Text('A')),
@@ -125,7 +179,10 @@ void main() {
     await tester.pumpWidget(
       FluentApp(
         builder: (context, child) => DirectionalInputScope(
-          onPlayPause: (_) => presses += 1,
+          onPlayPause: (_) {
+            presses += 1;
+            return true;
+          },
           child: child!,
         ),
         home: Button(onPressed: () {}, child: const Text('A')),
