@@ -187,6 +187,7 @@ class HistoryJumpTile extends StatelessWidget {
             tooltip: label,
             focusNode: focusNode,
             selected: selected,
+            reveal: true,
             child: tile,
           )
         : Semantics(

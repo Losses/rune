@@ -103,6 +103,7 @@ class HistoryAlbumWall extends StatelessWidget {
           HistoryAction(
             label: entry.label(context),
             tooltip: entry.label(context),
+            reveal: true,
             onPressed: () => entry.open(context),
             child: Column(
               mainAxisSize: MainAxisSize.min,

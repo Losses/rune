@@ -76,6 +76,7 @@ class HistoryAction extends StatefulWidget {
     this.header = false,
     this.includeChildSemantics = false,
     this.showHoverDecoration = true,
+    this.reveal = false,
     this.pressure = true,
     this.focusNode,
     this.onFocusChange,
@@ -92,6 +93,7 @@ class HistoryAction extends StatefulWidget {
   final bool header;
   final bool includeChildSemantics;
   final bool showHoverDecoration;
+  final bool reveal;
   final bool pressure;
   final FocusNode? focusNode;
   final ValueChanged<bool>? onFocusChange;
@@ -134,8 +136,7 @@ class _HistoryActionState extends State<HistoryAction> {
         child: widget.child,
       ),
     );
-    if (widget.showHoverDecoration &&
-        RevealEffectContext.maybeOf(context) != null) {
+    if (widget.reveal && RevealEffectContext.maybeOf(context) != null) {
       child = AxReveal0(child: child);
     }
     // Fluent inserts a MouseRegion into Tooltip when a mouse connects.

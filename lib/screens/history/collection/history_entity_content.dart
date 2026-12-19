@@ -200,9 +200,11 @@ class _Links {
     required HistoryEntityKindSignal kind,
     required String label,
     required Widget child,
+    bool reveal = false,
   }) => HistoryAction(
     label: label,
     tooltip: item.name,
+    reveal: reveal,
     focusNode: source?.kind == kind && source?.key == item.key
         ? sourceFocus
         : null,
@@ -603,6 +605,7 @@ class _Albums extends StatelessWidget {
                 links.link(
                   item: album,
                   kind: HistoryEntityKindSignal.album,
+                  reveal: true,
                   label:
                       '${s.historyAlbum}, ${album.name}, ${s.historyPlaysCount(album.plays)}',
                   child: SizedBox.square(

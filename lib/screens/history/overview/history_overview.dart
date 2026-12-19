@@ -147,6 +147,7 @@ class HistoryOverview extends StatelessWidget {
                 child: HistoryAction(
                   label: s.historyOpenCosmos,
                   showHoverDecoration: false,
+                  reveal: true,
                   pressure: false,
                   includeChildSemantics: true,
                   onPressed: () => $push(historyCosmosRoute),

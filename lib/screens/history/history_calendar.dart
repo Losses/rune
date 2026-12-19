@@ -700,6 +700,7 @@ class _DateLeaf extends StatelessWidget {
       label:
           '${historyDetailDate(context, day.localDate)} · $count · ${historySpokenHours(context, day.listenedMs)}',
       selected: selected,
+      reveal: true,
       onPressed: onPressed,
       child: Container(
         constraints: const BoxConstraints(minHeight: 120),

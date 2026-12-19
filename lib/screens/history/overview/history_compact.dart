@@ -125,6 +125,7 @@ List<Widget> _compactPanes(BuildContext context, HistoryOverview view) {
         onPressed: open,
         tooltip: [value, ?detail].join(' · '),
         header: true,
+        reveal: true,
         child: ColoredBox(
           color: surface,
           child: turn ? RotatedBox(quarterTurns: 3, child: row) : row,

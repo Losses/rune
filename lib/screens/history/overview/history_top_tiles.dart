@@ -128,6 +128,7 @@ class _TopTiles extends StatelessWidget {
             aspectRatio: 1,
             child: HistoryAction(
               label: '${title(lead.first)}, ${lead.first.label(context)}',
+              reveal: true,
               onPressed: () => lead.first.open(context),
               child: _ArtistFace(lead.first, title(lead.first)),
             ),
@@ -684,6 +685,7 @@ class _RollingTileState extends State<_RollingTile>
           tooltip: widget.label,
           onPressed: widget.activate,
           showHoverDecoration: false,
+          reveal: true,
           pressure: false,
           onHover: (v) {
             _hover = v;
