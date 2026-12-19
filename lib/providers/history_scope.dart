@@ -57,6 +57,37 @@ class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
   final _cosmosPane = ValueNotifier<({double right, bool overlay})?>(null);
   Object? _paneOwner;
 
+  // Lightweight preview cache so HistoryCosmosPage renders real stars on
+  // frame 0 during a Hero transition without flashing an empty backdrop.
+  CosmosInitResponse? _cosmosPreviewCache;
+  HistoryPeriodScope? _cosmosPreviewScope;
+  String? _cosmosPreviewDay;
+
+  /// Returns the cached Cosmos preview response when it matches the active
+  /// library generation, [scope], and [todayLocalDate].
+  CosmosInitResponse? cachedCosmosPreview(
+    HistoryPeriodScope scope,
+    String todayLocalDate,
+  ) {
+    if (_disposed) return null;
+    if (_cosmosPreviewScope == scope && _cosmosPreviewDay == todayLocalDate) {
+      return _cosmosPreviewCache;
+    }
+    return null;
+  }
+
+  /// Stores the latest Cosmos response for instant frame-0 Hero rendering.
+  void cacheCosmosPreview(
+    HistoryPeriodScope scope,
+    String todayLocalDate,
+    CosmosInitResponse response,
+  ) {
+    if (_disposed) return;
+    _cosmosPreviewScope = scope;
+    _cosmosPreviewDay = todayLocalDate;
+    _cosmosPreviewCache = response;
+  }
+
   /// Right clearance for the Cosmos pivot, or null off the map.
   ValueListenable<({double right, bool overlay})?> get cosmosPane =>
       _cosmosPane;
@@ -268,6 +299,9 @@ class HistoryScopeProvider extends ChangeNotifier with WidgetsBindingObserver {
     _selectedClockHour = null;
     _jumpList = null;
     _jumpListRevision = null;
+    _cosmosPreviewCache = null;
+    _cosmosPreviewScope = null;
+    _cosmosPreviewDay = null;
   }
 
   void resetForLibraryChange() {

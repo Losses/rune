@@ -29,8 +29,17 @@ import 'cosmos/cosmos_sky.dart';
 import 'history_entity_flyout.dart';
 import 'history_route_parameters.dart';
 import 'widgets/cosmos_preview.dart'
-    show kCosmosBackdropColor, kCosmosHeroTag, cosmosHeroFlightShuttle;
+    show
+        CosmosHeroSurface,
+        CosmosPreviewData,
+        cosmosHeroFlightShuttle,
+        kCosmosBackdropColor,
+        kCosmosHeroTag,
+        kCosmosStageDistance,
+        kCosmosStagePitch,
+        kCosmosStageYaw;
 import 'widgets/cosmos_sidebar.dart';
+import 'widgets/history_metro.dart';
 import 'widgets/history_raw_widgets.dart';
 import 'widgets/history_scoped_loader.dart';
 
@@ -55,6 +64,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   HistoryCosmosParameter? _parameter;
   int? _source;
   String? _requestedDay;
+  CosmosInitResponse? _cachedResponse;
+  CosmosPreviewData? _previewData;
 
   // Keep this exploration session stable while listening. A new projection
   // would reset the camera, selected track and any active journey.
@@ -67,7 +78,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
 
   @override
   void didChangeDependencies() {
-    final generation = context.read<HistoryScopeProvider>().libraryGeneration;
+    final scopeProvider = context.read<HistoryScopeProvider>();
+    final generation = scopeProvider.libraryGeneration;
     if (_source == null) {
       _parameter =
           widget.parameter ??
@@ -77,13 +89,23 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     } else if (_source != generation) {
       // Numeric file IDs are scoped to one catalog.
       _parameter = null;
+      _cachedResponse = null;
+      _previewData = null;
     }
     _source = generation;
     super.didChangeDependencies();
+    final cached = scopeProvider.cachedCosmosPreview(
+      scopeProvider.scope,
+      scopeProvider.todayLocalDate,
+    );
+    if (!identical(cached, _cachedResponse)) {
+      _cachedResponse = cached;
+      _previewData = cached == null ? null : CosmosPreviewData.decode(cached);
+    }
     // Only a populated stage owns a controller that can refresh in place.
     // A midnight during the first request must invalidate its older result.
     if ((data == null || data!.length == 0) &&
-        _requestedDay != context.read<HistoryScopeProvider>().todayLocalDate &&
+        _requestedDay != scopeProvider.todayLocalDate &&
         ModalRoute.isCurrentOf(context) != false) {
       reloadHistoryData(notify: false);
     }
@@ -91,9 +113,13 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
 
   @override
   Future<CosmosMap> loadHistoryData(HistoryPeriodScope scope) async {
-    final today = context.read<HistoryScopeProvider>().todayLocalDate;
+    final scopeProvider = context.read<HistoryScopeProvider>();
+    final today = scopeProvider.todayLocalDate;
     _requestedDay = today;
     final response = await widget.library.map(scope, today, 0);
+    if (mounted) {
+      scopeProvider.cacheCosmosPreview(scope, today, response);
+    }
     return CosmosMap.fromSignal(response);
   }
 
@@ -128,79 +154,94 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     final reduced =
         MediaQuery.disableAnimationsOf(context) ||
         MediaQuery.accessibleNavigationOf(context);
-    const backdrop = ColoredBox(
-      color: kCosmosBackdropColor,
-      child: SizedBox.expand(),
-    );
+    final hasMap = map != null && map.length > 0;
+    final hasPreview = _previewData != null && _previewData!.stars.isNotEmpty;
     // On full layouts the pane reaches above the pivot. Rune's smaller
     // layouts keep their shared back button and cover disk clear as usual.
     final overPivot =
-        map != null &&
-        map.length > 0 &&
+        hasMap &&
         !context.watch<ResponsiveProvider>().smallerOrEqualTo(
           DeviceType.car,
           false,
         );
     return FluentTheme(
       data: darkTheme,
-      child: ColoredBox(
-        color: kCosmosBackdropColor,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Positioned.fill(
-              child: IgnorePointer(
-                child: reduced
-                    ? backdrop
-                    : const Hero(
-                        tag: kCosmosHeroTag,
-                        flightShuttleBuilder: cosmosHeroFlightShuttle,
-                        child: RepaintBoundary(child: backdrop),
-                      ),
-              ),
-            ),
-            PageContentFrame(
-              top: !overPivot,
-              builder: (context) => Padding(
-                padding: getScrollContainerPadding(
-                  context,
-                ).copyWith(top: MediaQuery.paddingOf(context).top),
-                child: MediaQuery.removePadding(
-                  context: context,
-                  removeLeft: true,
-                  removeTop: true,
-                  removeRight: true,
-                  removeBottom: true,
-                  child: map == null || map.length == 0
-                      ? SingleChildScrollView(
-                          primary: false,
-                          padding: const EdgeInsets.all(12),
-                          child: HistoryEntrance(
-                            child: HistoryRawStateBanner(
-                              isUnavailable: !isRequestAvailable,
-                              isLoading: isLoading,
-                              error: loadError,
-                              isEmpty: map != null,
-                              emptyMessage: s.historyCosmosNoTracks,
-                              onRetry: retryHistoryLoad,
-                            ),
+      child: Builder(
+        builder: (context) {
+          final m = HistoryMetro.of(context);
+          final backdrop = CosmosHeroSurface(
+            data: _previewData ?? const CosmosPreviewData(0, []),
+            ink: m.ink,
+            accent: m.accent,
+            yaw: kCosmosStageYaw,
+            pitch: kCosmosStagePitch,
+            distance: kCosmosStageDistance,
+            showStars: !hasMap && hasPreview,
+          );
+          return ColoredBox(
+            color: kCosmosBackdropColor,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: reduced
+                        ? backdrop
+                        : Hero(
+                            tag: kCosmosHeroTag,
+                            flightShuttleBuilder: cosmosHeroFlightShuttle,
+                            child: RepaintBoundary(child: backdrop),
                           ),
-                        )
-                      : _Stage(
-                          key: ValueKey(map),
-                          header: overPivot ? pageChromeOf(context).header : 0,
-                          map: map,
-                          parameter: _parameter,
-                          library: widget.library,
-                          scope: activeScope!,
-                          today: today,
-                          access: access,
-                        ),
+                  ),
                 ),
-              ),
+                PageContentFrame(
+                  top: !overPivot,
+                  builder: (context) => Padding(
+                    padding: getScrollContainerPadding(
+                      context,
+                    ).copyWith(top: MediaQuery.paddingOf(context).top),
+                    child: MediaQuery.removePadding(
+                      context: context,
+                      removeLeft: true,
+                      removeTop: true,
+                      removeRight: true,
+                      removeBottom: true,
+                      child: !hasMap
+                          ? (isLoading && hasPreview
+                                ? const SizedBox.expand()
+                                : SingleChildScrollView(
+                                    primary: false,
+                                    padding: const EdgeInsets.all(12),
+                                    child: HistoryEntrance(
+                                      child: HistoryRawStateBanner(
+                                        isUnavailable: !isRequestAvailable,
+                                        isLoading: isLoading,
+                                        error: loadError,
+                                        isEmpty: map != null,
+                                        emptyMessage: s.historyCosmosNoTracks,
+                                        onRetry: retryHistoryLoad,
+                                      ),
+                                    ),
+                                  ))
+                          : _Stage(
+                              key: ValueKey(map),
+                              header: overPivot
+                                  ? pageChromeOf(context).header
+                                  : 0,
+                              map: map,
+                              parameter: _parameter,
+                              library: widget.library,
+                              scope: activeScope!,
+                              today: today,
+                              access: access,
+                            ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -488,48 +529,46 @@ class _StageState extends State<_Stage> {
       children: [
         Positioned.fill(
           top: titleSpace,
-          child: HistoryEntrance(
-            child: CosmosSky(
-              key: _sky,
-              map: _c.map,
-              lens: _c.lens,
-              selected: _c.selected,
-              inspecting: _c.inspecting,
-              nearby: _c.nearby,
-              awaitingNeighbors: _c.awaitingNeighbors,
-              stops: _c.stops,
-              stop: _c.stop,
-              pathId: _c.pathId,
-              categoryRevision: _sidebar.categoryRevision,
-              drawerOpen: _sidebar.isPanelOpen,
-              drill: _sidebar.mode != CosmosSidebarMode.nearby,
-              journey: _sidebar.mode == CosmosSidebarMode.journeys,
-              hudInset: inset,
-              railWidth: layout.rail,
-              yaw: _yaw,
-              label: cosmosSelection(context, _c),
-              title: _c.title(
-                _c.stops.isEmpty
-                    ? _c.map.id(_c.selected)
-                    : _c.stops[_c.stop].fileId,
-              ),
-              hoverTitle: _c.hoverLabel,
-              onSelect: _c.select,
-              onSelectStop: (stop) {
-                _c.selectStop(stop);
-                if (_c.pathId case final id?) {
-                  if (drillDown && _c.twoColumns) {
-                    _sidebar.openDetail(id);
-                  } else if (!_sidebar.isPanelOpen || _sidebar.showingHome) {
-                    _sidebar.openPanel(_sidebar.mode);
-                  }
-                }
-              },
-              onMove: _c.move,
-              onActivate: open,
-              autofocus: !_sidebar.isPanelOpen,
-              focusNode: _mapFocus,
+          child: CosmosSky(
+            key: _sky,
+            map: _c.map,
+            lens: _c.lens,
+            selected: _c.selected,
+            inspecting: _c.inspecting,
+            nearby: _c.nearby,
+            awaitingNeighbors: _c.awaitingNeighbors,
+            stops: _c.stops,
+            stop: _c.stop,
+            pathId: _c.pathId,
+            categoryRevision: _sidebar.categoryRevision,
+            drawerOpen: _sidebar.isPanelOpen,
+            drill: _sidebar.mode != CosmosSidebarMode.nearby,
+            journey: _sidebar.mode == CosmosSidebarMode.journeys,
+            hudInset: inset,
+            railWidth: layout.rail,
+            yaw: _yaw,
+            label: cosmosSelection(context, _c),
+            title: _c.title(
+              _c.stops.isEmpty
+                  ? _c.map.id(_c.selected)
+                  : _c.stops[_c.stop].fileId,
             ),
+            hoverTitle: _c.hoverLabel,
+            onSelect: _c.select,
+            onSelectStop: (stop) {
+              _c.selectStop(stop);
+              if (_c.pathId case final id?) {
+                if (drillDown && _c.twoColumns) {
+                  _sidebar.openDetail(id);
+                } else if (!_sidebar.isPanelOpen || _sidebar.showingHome) {
+                  _sidebar.openPanel(_sidebar.mode);
+                }
+              }
+            },
+            onMove: _c.move,
+            onActivate: open,
+            autofocus: !_sidebar.isPanelOpen,
+            focusNode: _mapFocus,
           ),
         ),
         if (showIdentity && !layout.overlay)

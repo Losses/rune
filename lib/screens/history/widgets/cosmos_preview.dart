@@ -11,12 +11,12 @@ import '../../../providers/request_capabilities.dart';
 import '../../../utils/api/history/cosmos_library.dart';
 import '../../../utils/history/history_formatters.dart';
 import '../../../utils/l10n.dart';
+import '../../../widgets/tile/tile.dart';
 import '../../../widgets/visualizer/visualizer_dark_theme.dart';
+import '../cosmos/cosmos_camera.dart';
 import '../cosmos/cosmos_map.dart';
-import 'history_charts.dart';
 import 'history_metro.dart';
-import 'history_raw_widgets.dart'
-    show HistoryStageLayoutScope, HistoryEntrance;
+import 'history_raw_widgets.dart' show HistoryStageLayoutScope;
 
 /// Deep-space charcoal backdrop shared by the Cosmos preview tile and page.
 const Color kCosmosBackdropColor = Color(0xFF0E1015);
@@ -24,8 +24,122 @@ const Color kCosmosBackdropColor = Color(0xFF0E1015);
 /// Shared [Hero] tag connecting the overview preview tile and the full page.
 const Object kCosmosHeroTag = 'history_cosmos_hero';
 
-/// GPU-accelerated Hero shuttle that smoothly expands the dark Cosmos backdrop
-/// and rotates the starfield into place at 60fps.
+/// Default orbital pose for the outer overview preview tile.
+const double kCosmosPreviewYaw = .22;
+const double kCosmosPreviewPitch = .40;
+const double kCosmosPreviewDistance = 2.35;
+
+/// Default orbital pose matching [CosmosCamera]'s initial stage view.
+const double kCosmosStageYaw = .48;
+const double kCosmosStagePitch = .54;
+const double kCosmosStageDistance = 2.35;
+
+/// Star record projected through [CosmosCamera] in both preview and Hero shuttle.
+typedef CosmosPreviewStar = ({double x, double y, double z, double ratio});
+
+/// Lightweight projected starfield shared between [HistoryCosmosPreview],
+/// [cosmosHeroFlightShuttle], and [HistoryCosmosPage]'s frame-0 Hero surface.
+class CosmosPreviewData {
+  const CosmosPreviewData(this.length, this.stars);
+
+  final int length;
+  final List<CosmosPreviewStar> stars;
+
+  static CosmosPreviewData decode(CosmosInitResponse response) {
+    final map = CosmosMap.decode(response, interactive: false);
+    final max = math.max(1, response.maxPlays);
+    final stars = <CosmosPreviewStar>[];
+    for (final index in map.sample) {
+      final p = map.position(index);
+      final ratio = (map.plays(index) / max).clamp(0.0, 1.0);
+      stars.add((x: p.x, y: p.y, z: p.z, ratio: ratio));
+    }
+    return CosmosPreviewData(response.totalTracks, stars);
+  }
+
+  /// Only known ranked tracks are lit until the projection arrives.
+  factory CosmosPreviewData.fromChart(List<HistoryTrackChartEntry> tracks) {
+    final peak = math.max(1, tracks.firstOrNull?.plays ?? 0);
+    return CosmosPreviewData(0, [
+      for (final (i, track) in tracks.indexed)
+        (
+          x: math.cos(i * 2.4) * .46,
+          y: math.sin(i * 1.7) * .18,
+          z: math.sin(i * 2.4) * .6,
+          ratio: track.plays / peak,
+        ),
+    ]);
+  }
+}
+
+/// Shared Hero child that carries starfield data for seamless 3D rotation
+/// inside [cosmosHeroFlightShuttle] without a hard cut or loading flash.
+class CosmosHeroSurface extends StatelessWidget {
+  const CosmosHeroSurface({
+    super.key,
+    required this.data,
+    required this.ink,
+    required this.accent,
+    this.yaw = kCosmosStageYaw,
+    this.pitch = kCosmosStagePitch,
+    this.distance = kCosmosStageDistance,
+    this.hover = false,
+    this.showStars = true,
+  });
+
+  final CosmosPreviewData data;
+  final Color ink;
+  final Color accent;
+  final double yaw;
+  final double pitch;
+  final double distance;
+  final bool hover;
+  final bool showStars;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!showStars) {
+      return const ColoredBox(
+        color: kCosmosBackdropColor,
+        child: SizedBox.expand(),
+      );
+    }
+    return ColoredBox(
+      color: kCosmosBackdropColor,
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _PreviewPainter(
+            data,
+            null,
+            ink,
+            accent,
+            hover,
+            yaw: yaw,
+            pitch: pitch,
+            distance: distance,
+          ),
+          size: Size.infinite,
+        ),
+      ),
+    );
+  }
+}
+
+CosmosHeroSurface? _extractHeroSurface(BuildContext context) {
+  final widget = context.widget;
+  if (widget is Hero) {
+    final child = widget.child;
+    if (child is CosmosHeroSurface) return child;
+    if (child is RepaintBoundary && child.child is CosmosHeroSurface) {
+      return child.child! as CosmosHeroSurface;
+    }
+  }
+  return null;
+}
+
+/// GPU-accelerated Hero shuttle that smoothly interpolates the rounded tile
+/// into the full-bleed dark backdrop while rotating the shared 3D starfield
+/// between the preview and stage [CosmosCamera] poses at 60fps.
 Widget cosmosHeroFlightShuttle(
   BuildContext flightContext,
   Animation<double> animation,
@@ -38,40 +152,71 @@ Widget cosmosHeroFlightShuttle(
     curve: Curves.easeOutCubic,
     reverseCurve: Curves.easeInCubic,
   );
-  final angleTween = Tween<double>(
-    begin: flightDirection == HeroFlightDirection.push ? -0.14 : 0.14,
-    end: 0.0,
-  );
-  final scaleTween = Tween<double>(
-    begin: flightDirection == HeroFlightDirection.push ? 0.92 : 1.06,
-    end: 1.0,
-  );
-  final source = flightDirection == HeroFlightDirection.push
-      ? fromHeroContext.widget
-      : toHeroContext.widget;
-  final inner = source is Hero ? source.child : source;
-  return ClipRect(
-    child: ColoredBox(
-      color: kCosmosBackdropColor,
-      child: RepaintBoundary(
-        child: AnimatedBuilder(
-          animation: curved,
-          child: inner,
-          builder: (context, child) {
-            final t = curved.value;
-            final angle = angleTween.transform(t);
-            final scale = scaleTween.transform(t);
-            return Transform(
-              alignment: Alignment.center,
-              transform: Matrix4.identity()
-                ..rotateZ(angle)
-                ..scaleByDouble(scale, scale, 1.0, 1.0),
-              child: child,
-            );
-          },
+  final fromSurface = _extractHeroSurface(fromHeroContext);
+  final toSurface = _extractHeroSurface(toHeroContext);
+  final surface = (fromSurface != null && fromSurface.data.stars.isNotEmpty)
+      ? fromSurface
+      : toSurface;
+  final fromHero = fromHeroContext.widget;
+  final toHero = toHeroContext.widget;
+  final fromChild = fromHero is Hero ? fromHero.child : fromHero;
+  final toChild = toHero is Hero ? toHero.child : toHero;
+
+  return AnimatedBuilder(
+    animation: curved,
+    builder: (context, _) {
+      final t = curved.value;
+      final radius = BorderRadius.lerp(
+        BorderRadius.circular(Tile.defaultRadius),
+        BorderRadius.zero,
+        t,
+      )!;
+      if (surface != null) {
+        final yaw =
+            kCosmosPreviewYaw + (kCosmosStageYaw - kCosmosPreviewYaw) * t;
+        final pitch =
+            kCosmosPreviewPitch + (kCosmosStagePitch - kCosmosPreviewPitch) * t;
+        final distance =
+            kCosmosPreviewDistance +
+            (kCosmosStageDistance - kCosmosPreviewDistance) * t;
+        return ClipRRect(
+          borderRadius: radius,
+          child: ColoredBox(
+            color: kCosmosBackdropColor,
+            child: RepaintBoundary(
+              child: CustomPaint(
+                painter: _PreviewPainter(
+                  surface.data,
+                  null,
+                  surface.ink,
+                  surface.accent,
+                  false,
+                  yaw: yaw,
+                  pitch: pitch,
+                  distance: distance,
+                ),
+                size: Size.infinite,
+              ),
+            ),
+          ),
+        );
+      }
+      return ClipRRect(
+        borderRadius: radius,
+        child: ColoredBox(
+          color: kCosmosBackdropColor,
+          child: RepaintBoundary(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Opacity(opacity: (1 - t).clamp(0.0, 1.0), child: fromChild),
+                Opacity(opacity: t.clamp(0.0, 1.0), child: toChild),
+              ],
+            ),
+          ),
         ),
-      ),
-    ),
+      );
+    },
   );
 }
 
@@ -101,8 +246,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
   final _shift = ValueNotifier<double>(0);
   late Size _viewport;
   ScrollPosition? _scroll;
-  _PreviewData? _map;
-  final _labels = <String, TextPainter>{};
+  CosmosPreviewData? _map;
   int _requested = 0;
   int? _generation;
   bool _loaded = false;
@@ -195,7 +339,12 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
         previewOnly: true,
       );
       if (!mounted || request != _requested) return;
-      final map = _PreviewData.decode(response);
+      context.read<HistoryScopeProvider?>()?.cacheCosmosPreview(
+        widget.scope,
+        today,
+        response,
+      );
+      final map = CosmosPreviewData.decode(response);
       setState(() {
         _map = map;
         _lit = response.litTracks;
@@ -213,9 +362,6 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
   @override
   void dispose() {
     _scroll?.removeListener(_scheduleFrame);
-    for (final painter in _labels.values) {
-      painter.dispose();
-    }
     _shift.dispose();
     super.dispose();
   }
@@ -254,24 +400,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
       if (top != null) '${s.historyTopTrack} ${top.title}, ${top.artist}',
       s.historyTrackMap,
     ].join('. ');
-    final sky = map ?? _PreviewData.fromChart(widget.tracks);
-    final labels = {
-      for (final id in sky.worlds.keys)
-        id: (
-          _labels.putIfAbsent(id, () => TextPainter(maxLines: 1))
-            ..text = TextSpan(
-              text: historyWorldName(context, id),
-              style: m.type(
-                15,
-                color: m.ink.withValues(alpha: m.highContrast ? 1 : .82),
-              ),
-            )
-            ..textDirection = Directionality.of(context)
-            ..textScaler = MediaQuery.textScalerOf(context)
-            ..layout(),
-          historyWorldColor(context, id, role: HistoryWorldRole.dataMark),
-        ),
-    };
+    final sky = map ?? CosmosPreviewData.fromChart(widget.tracks);
     return Semantics(
       label: summary,
       excludeSemantics: true,
@@ -281,38 +410,32 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
         child: LayoutBuilder(
           builder: (context, bounds) {
             final small = bounds.maxWidth < 245 || bounds.maxHeight < 175;
-            const bleed = 0.0;
             final pad = small ? 8.0 : 20.0;
             final maxWidth = (bounds.maxWidth - pad * 2).clamp(1.0, 360.0);
             final compact = small || bounds.maxHeight < 660;
             final skyBackdrop = ColoredBox(
               color: kCosmosBackdropColor,
               child: RepaintBoundary(
-                child: HistoryEntrance(
-                  key: ObjectKey(map),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    clipBehavior: Clip.hardEdge,
-                    children: [
-                      for (final layer in _Layer.values)
-                        _drifting(
-                          layer.speed,
-                          RepaintBoundary(
-                            child: CustomPaint(
-                              painter: _PreviewPainter(
-                                sky,
-                                layer,
-                                labels,
-                                bleed,
-                                m.ink,
-                                m.accent,
-                                _hovered,
-                              ),
+                child: Stack(
+                  fit: StackFit.expand,
+                  clipBehavior: Clip.hardEdge,
+                  children: [
+                    for (final layer in _Layer.values)
+                      _drifting(
+                        layer.speed,
+                        RepaintBoundary(
+                          child: CustomPaint(
+                            painter: _PreviewPainter(
+                              sky,
+                              layer,
+                              m.ink,
+                              m.accent,
+                              _hovered,
                             ),
                           ),
                         ),
-                    ],
-                  ),
+                      ),
+                  ],
                 ),
               ),
             );
@@ -327,7 +450,15 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
                           : Hero(
                               tag: kCosmosHeroTag,
                               flightShuttleBuilder: cosmosHeroFlightShuttle,
-                              child: skyBackdrop,
+                              child: CosmosHeroSurface(
+                                data: sky,
+                                ink: m.ink,
+                                accent: m.accent,
+                                yaw: kCosmosPreviewYaw,
+                                pitch: kCosmosPreviewPitch,
+                                distance: kCosmosPreviewDistance,
+                                hover: _hovered,
+                              ),
                             ),
                     ),
                   ),
@@ -453,109 +584,44 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
 
 enum _Layer {
   dust(.10),
-  stars(.28),
-  names(.55);
+  stars(.28);
 
   const _Layer(this.speed);
   final double speed;
-}
-
-typedef _Star = ({double x, double z, double ratio});
-
-class _PreviewData {
-  const _PreviewData(this.length, this.worlds, this.stars);
-
-  final int length;
-  final Map<String, Offset> worlds;
-  final List<_Star> stars;
-
-  static _PreviewData decode(CosmosInitResponse response) {
-    final map = CosmosMap.decode(response, interactive: false);
-    final max = math.max(1, response.maxPlays);
-    final sums = <String, Offset>{};
-    final counts = <String, int>{};
-    final stars = <_Star>[];
-    for (final index in map.sample) {
-      final p = map.position(index);
-      final ratio = (map.plays(index) / max).clamp(0.0, 1.0);
-      stars.add((x: p.x, z: p.z, ratio: ratio));
-      final sector = map.world(index);
-      if (ratio > 0 && sector != null) {
-        sums[sector] = (sums[sector] ?? Offset.zero) + Offset(p.x, p.z);
-        counts[sector] = (counts[sector] ?? 0) + 1;
-      }
-    }
-    return _PreviewData(response.totalTracks, {
-      for (final entry in sums.entries)
-        entry.key: entry.value / counts[entry.key]!.toDouble(),
-    }, stars);
-  }
-
-  // Only known ranked tracks are lit until the projection arrives.
-  factory _PreviewData.fromChart(List<HistoryTrackChartEntry> tracks) {
-    final peak = math.max(1, tracks.firstOrNull?.plays ?? 0);
-    return _PreviewData(0, const {}, [
-      for (final (i, track) in tracks.indexed)
-        (
-          x: math.cos(i * 2.4) * .46,
-          z: math.sin(i * 2.4) * .6,
-          ratio: track.plays / peak,
-        ),
-    ]);
-  }
 }
 
 class _PreviewPainter extends CustomPainter {
   const _PreviewPainter(
     this.data,
     this.layer,
-    this.labels,
-    this.bleed,
     this.ink,
     this.accent,
-    this.hover,
-  );
-  final _PreviewData data;
-  final _Layer layer;
-  final Map<String, (TextPainter, Color)> labels;
-  final double bleed;
+    this.hover, {
+    this.yaw = kCosmosPreviewYaw,
+    this.pitch = kCosmosPreviewPitch,
+    this.distance = kCosmosPreviewDistance,
+  });
+
+  final CosmosPreviewData data;
+  final _Layer? layer;
   final Color ink, accent;
   final bool hover;
+  final double yaw, pitch, distance;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
-    final width = size.width - bleed * 2;
-    final center = Offset(size.width / 2, size.height * .48);
     final paint = Paint();
     final dust = ink.withValues(alpha: .16);
     final base = ink.withValues(alpha: .6);
-    Offset project(double x, double z) =>
-        center +
-        Offset(x * width * (bleed > 0 ? 1.7 : 1) * .44, z * size.height * .40);
-    if (layer == _Layer.names) {
-      if (width < 300 || size.height < 210) return;
-      final placed = <Rect>[];
-      for (final entry in data.worlds.entries) {
-        final (text, color) = labels[entry.key]!;
-        final at = project(entry.value.dx, entry.value.dy);
-        final rect = Rect.fromLTWH(
-          at.dx - 3,
-          at.dy - text.height / 2,
-          text.width + 16,
-          text.height,
-        );
-        if (placed.any((r) => r.overlaps(rect))) continue;
-        placed.add(rect.inflate(4));
-        canvas.drawRect(
-          Rect.fromCenter(center: at, width: 6, height: 6),
-          paint..color = color,
-        );
-        text.paint(canvas, at + Offset(12, -text.height / 2));
-      }
-      return;
-    }
-    if (layer == _Layer.dust) {
+
+    final camera = CosmosCamera()
+      ..yaw = yaw
+      ..pitch = pitch
+      ..distance = distance;
+    final projection = camera.project(CosmosViewport(size));
+
+    if (layer == null || layer == _Layer.dust) {
       int seed = 7;
       double next() => (seed = seed * 16807 % 2147483647) / 2147483647;
       paint.color = dust;
@@ -567,9 +633,12 @@ class _PreviewPainter extends CustomPainter {
         );
       }
     }
+
     for (final star in data.stars) {
       final lit = star.ratio > 0;
-      if (lit != (layer == _Layer.stars)) continue;
+      if (layer != null && lit != (layer == _Layer.stars)) continue;
+      final projected = projection((x: star.x, y: star.y, z: star.z));
+      if (projected == null) continue;
       final color = !lit
           ? dust
           : star.ratio > .55
@@ -577,9 +646,10 @@ class _PreviewPainter extends CustomPainter {
                 ? ink
                 : accent
           : base;
+      final depthScale = math.min(1.35, 2.2 / projected.depth);
       canvas.drawCircle(
-        project(star.x, star.z),
-        lit ? 1 + star.ratio * 4.2 : .9,
+        projected.point,
+        (lit ? 1 + star.ratio * 4.2 : .9) * depthScale,
         paint..color = color,
       );
     }
@@ -591,7 +661,8 @@ class _PreviewPainter extends CustomPainter {
       old.layer != layer ||
       old.ink != ink ||
       old.accent != accent ||
-      old.bleed != bleed ||
-      layer == _Layer.names && old.labels != labels ||
-      layer == _Layer.stars && old.hover != hover;
+      old.yaw != yaw ||
+      old.pitch != pitch ||
+      old.distance != distance ||
+      (layer != _Layer.dust && old.hover != hover);
 }
