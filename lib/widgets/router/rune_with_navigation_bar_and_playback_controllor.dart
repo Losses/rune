@@ -1,16 +1,13 @@
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:flutter/foundation.dart';
 
 import '../../config/routes.dart';
-import '../../providers/router_path.dart';
-import '../../utils/navigation/utils/navigation_backward.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../widgets/router/router_animation.dart';
-import '../../widgets/shortcuts/router_actions_manager.dart';
 
 import '../../providers/visualizer_lab.dart';
 
 import 'edge_swipe_back.dart';
+import 'library_back_scope.dart';
 import 'no_effect_page_route.dart';
 import 'rune_router_frame_implementation.dart';
 
@@ -50,21 +47,7 @@ class RuneWithNavigationBarAndPlaybackControllorState
 
   @override
   Widget build(BuildContext context) {
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) async {
-        if (didPop) return;
-        final previousPath = $router.path;
-        final handled = navigationBackward();
-        if (!handled &&
-            $router.path == previousPath &&
-            !kIsWeb &&
-            defaultTargetPlatform == TargetPlatform.android) {
-          await NavigationShortcutManager.popChannel.invokeMethod<void>(
-            'moveTaskToBack',
-          );
-        }
-      },
+    return LibraryBackScope(
       child: RuneRouterFrameImplementation(
         child: EdgeSwipeBack(
           // The lab's page handle drags at the left edge.

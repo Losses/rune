@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../directional_input/directional_menu_flyout_sub_item.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/format_shortcut.dart';
 import '../../../utils/platform.dart';
@@ -488,7 +489,7 @@ List<ControllerEntry> controllerItems = [
         availableModes.add(PlaybackMode.sequential);
       }
 
-      return MenuFlyoutSubItem(
+      return DirectionalMenuFlyoutSubItem(
         leading: Icon(modeToIcon(currentMode)),
         text: context.mounted ? Text(S.of(context).mode) : Text(""),
         items: (_) => availableModes.map((x) {
@@ -643,6 +644,8 @@ List<ControllerEntry> controllerItems = [
   ),
   ControllerEntry(
     id: 'fullscreen',
+    // An app on a television always fills the screen.
+    isAvailable: (context) => !isTvOS,
     icon: (context) {
       final fullScreen = Provider.of<FullScreenProvider>(context);
 

@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../../widgets/directional_input/directional_menu_flyout_sub_item.dart';
 import '../api/request_failure.dart';
 import '../dialogs/information/error.dart';
 import 'package:provider/provider.dart';
@@ -362,7 +363,7 @@ Widget buildTrackItemContextMenu(
           },
         ),
       if (item.artists.length > 1)
-        MenuFlyoutSubItem(
+        DirectionalMenuFlyoutSubItem(
           leading: const Icon(Symbols.face),
           text: Text(S.of(context).goToArtist),
           items: (context) => item.artists
@@ -404,7 +405,7 @@ Widget buildTrackItemContextMenu(
           },
         ),
       if (!context.read<LibraryOpenStateProvider>().isReadOnlyReplica)
-        MenuFlyoutSubItem(
+        DirectionalMenuFlyoutSubItem(
           leading: const Icon(Symbols.list_alt),
           text: Text(S.of(context).addToPlaylist),
           items: (context) => [
@@ -434,7 +435,7 @@ Widget buildTrackItemContextMenu(
         ),
       if (mixItems != null &&
           !context.read<LibraryOpenStateProvider>().isReadOnlyReplica)
-        MenuFlyoutSubItem(
+        DirectionalMenuFlyoutSubItem(
           leading: const Icon(Symbols.magic_button),
           text: Text(S.of(context).addToMix),
           items: (context) => [

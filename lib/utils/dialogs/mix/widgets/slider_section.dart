@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../../utils/dialogs/mix/utils/slider_controller.dart';
+import '../../../../widgets/directional_input/directional_slider.dart';
 
 class SliderSection extends StatefulWidget {
   final String title;
@@ -20,6 +21,9 @@ class SliderSection extends StatefulWidget {
 
 class _SliderSectionState extends State<SliderSection> {
   late final SliderController _controller;
+
+  /// The value being chosen with a remote, shown until it is confirmed.
+  double? _preview;
 
   @override
   void initState() {
@@ -49,15 +53,23 @@ class _SliderSectionState extends State<SliderSection> {
               child: AnimatedBuilder(
                 animation: _controller,
                 builder: (context, child) {
-                  return Slider(
+                  return DirectionalSlider(
                     value: _controller.value,
-                    min: 0,
-                    max: 100,
-                    onChanged: (v) {
-                      setState(() {
-                        _controller.value = v;
-                      });
+                    step: 5,
+                    onCommit: (v) => setState(() => _controller.value = v),
+                    onPreview: (v) {
+                      if (mounted) setState(() => _preview = v);
                     },
+                    builder: (context, value) => Slider(
+                      value: value,
+                      min: 0,
+                      max: 100,
+                      onChanged: (v) {
+                        setState(() {
+                          _controller.value = v;
+                        });
+                      },
+                    ),
                   );
                 },
               ),
@@ -65,7 +77,7 @@ class _SliderSectionState extends State<SliderSection> {
             SizedBox(
               width: 28,
               child: Text(
-                _controller.value.toStringAsFixed(0),
+                (_preview ?? _controller.value).toStringAsFixed(0),
                 textAlign: TextAlign.end,
               ),
             ),

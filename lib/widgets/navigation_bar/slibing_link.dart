@@ -1,6 +1,8 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../utils/navigation/navigation_item.dart';
+import '../../utils/platform.dart';
+import '../directional_input/directional_focus.dart';
 
 import 'flip_text.dart';
 import 'utils/activate_link_action.dart';
@@ -143,27 +145,33 @@ class _SlibingLinkState extends State<SlibingLink>
           )
         : content;
 
+    final Widget link = FocusableActionDetector(
+      focusNode: _focusNode,
+      onShowFocusHighlight: _handleFocusHighlight,
+      onShowHoverHighlight: _handleHoveHighlight,
+      actions: {ActivateIntent: ActivateLinkAction(context, _onPressed)},
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+        child: Align(
+          alignment: Alignment.topLeft,
+          widthFactor: 1,
+          heightFactor: 1,
+          child: animatedContent,
+        ),
+      ),
+    );
+
     return Semantics(
       button: true,
       selected: widget.isSelected,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: _onPressed,
-        child: FocusableActionDetector(
-          focusNode: _focusNode,
-          onShowFocusHighlight: _handleFocusHighlight,
-          onShowHoverHighlight: _handleHoveHighlight,
-          actions: {ActivateIntent: ActivateLinkAction(context, _onPressed)},
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            child: Align(
-              alignment: Alignment.topLeft,
-              widthFactor: 1,
-              heightFactor: 1,
-              child: animatedContent,
-            ),
-          ),
-        ),
+        // With a remote, Back on a page at the top of the library moves the
+        // focus to the link of the page that is shown.
+        child: usesDirectionalInput
+            ? DirectionalInitialFocus(enabled: widget.isSelected, child: link)
+            : link,
       ),
     );
   }

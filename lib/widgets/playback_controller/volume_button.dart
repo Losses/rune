@@ -11,6 +11,7 @@ import '../../providers/volume.dart';
 import '../../utils/system_volume.dart';
 import '../../providers/request_capabilities.dart';
 import '../capability_gate.dart';
+import '../directional_input/directional_slider.dart';
 
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../rune_clickable.dart';
@@ -130,15 +131,23 @@ class VolumeController extends StatelessWidget {
           height: height,
           child: volumeProvider.showsSystemVolumeView
               ? _SystemVolumeView(accentColor: accentColor, isDark: isDark)
-              : Slider(
-                  vertical: vertical,
+              : DirectionalSlider(
                   value: volumeProvider.volume * 100,
-                  onChanged: volumeProvider.adjustable
-                      ? (value) {
-                          volumeProvider.updateVolume(value / 100);
-                        }
+                  step: 5,
+                  vertical: vertical,
+                  onCommit: volumeProvider.adjustable
+                      ? (value) => volumeProvider.updateVolume(value / 100)
                       : null,
-                  label: '${(volumeProvider.volume * 100).toInt()}%',
+                  builder: (context, value) => Slider(
+                    vertical: vertical,
+                    value: value,
+                    onChanged: volumeProvider.adjustable
+                        ? (value) {
+                            volumeProvider.updateVolume(value / 100);
+                          }
+                        : null,
+                    label: '${value.toInt()}%',
+                  ),
                 ),
         ),
       ),

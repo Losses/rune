@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import '../../../widgets/directional_input/directional_focus.dart';
 import '../../api/request_failure.dart';
 import '../../../bindings/bindings.dart';
 import 'package:fluent_ui/fluent_ui.dart';
@@ -94,9 +95,11 @@ class _RemoveMixDialogState extends State<RemoveMixDialog> {
               onPressed: isLoading ? null : _onConfirm,
               child: Text(S.of(context).delete),
             ),
-            FilledButton(
-              onPressed: isLoading ? null : () => widget.$close(false),
-              child: Text(S.of(context).cancel),
+            DirectionalInitialFocus(
+              child: FilledButton(
+                onPressed: isLoading ? null : () => widget.$close(false),
+                child: Text(S.of(context).cancel),
+              ),
             ),
           ),
         ],

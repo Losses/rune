@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
+import 'directional_input/directional_focus.dart';
 import '../utils/l10n.dart';
 import '../utils/platform.dart';
 import '../utils/router/navigation.dart';
@@ -29,9 +30,11 @@ Future<bool?> showCancelDialog(BuildContext context) {
             $close(true);
           },
         ),
-        Button(
-          child: Text(S.of(context).continueTask),
-          onPressed: () => $close(false),
+        DirectionalInitialFocus(
+          child: Button(
+            child: Text(S.of(context).continueTask),
+            onPressed: () => $close(false),
+          ),
         ),
       ],
     ),

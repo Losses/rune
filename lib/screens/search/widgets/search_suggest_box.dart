@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../../utils/platform.dart';
 import '../../../utils/settings_manager.dart';
+import '../../../widgets/directional_input/directional_focus.dart';
 import '../../../widgets/no_shortcuts.dart';
 import '../../../widgets/rune_clickable.dart';
 import '../../../widgets/navigation_bar/page_content_frame.dart';
@@ -41,7 +43,16 @@ class SearchSuggestBoxState extends State<SearchSuggestBox> {
   @override
   void initState() {
     super.initState();
-    searchFocusNode.requestFocus();
+    if (usesDirectionalInput) {
+      // With a remote the box is focused like any other control, and edited
+      // once it is selected. The field has to be built to be kept from
+      // bringing the keyboard up.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) focusWithoutKeyboard(searchFocusNode);
+      });
+    } else {
+      searchFocusNode.requestFocus();
+    }
 
     widget.controller.addListener(_onControllerChange);
   }
@@ -115,7 +126,8 @@ class SearchSuggestBoxState extends State<SearchSuggestBox> {
 
     final icon = IgnorePointer(
       child: RuneClickable(
-        onPressed: () {},
+        // It only decorates the box, and does nothing.
+        onPressed: null,
         child: const Icon(
           Symbols.search,
           size: 16,

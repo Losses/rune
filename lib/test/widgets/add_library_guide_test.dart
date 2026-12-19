@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:rune/bindings/bindings.dart';
@@ -17,7 +18,10 @@ import 'package:rune/utils/dialogs/add_library/add_library_guide.dart';
 import 'package:rune/utils/router/history.dart';
 import 'package:rune/utils/hosted_player/apple_music_host.dart';
 import 'package:rune/utils/hosted_player/hosted_player.dart';
+import 'package:rune/utils/platform.dart';
+import 'package:rune/utils/router/navigation.dart';
 import 'package:rune/providers/responsive_providers.dart';
+import 'package:rune/widgets/directional_input/directional_input_scope.dart';
 import 'package:rune/widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
 
 LibraryRecordSummary _record() => const LibraryRecordSummary(
@@ -52,6 +56,7 @@ Widget _app({
   required LibraryManagerProvider manager,
   required Widget home,
   _Broadcast? broadcast,
+  bool directional = false,
 }) {
   final sizes = ScreenSizeProvider.withWriter(null, (_) async {});
   final responsive = ResponsiveProvider(sizes, () async => null);
@@ -70,6 +75,9 @@ Widget _app({
     child: FluentApp(
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
+      builder: directional
+          ? (context, child) => DirectionalInputScope(child: child!)
+          : null,
       home: home,
     ),
   );
@@ -171,6 +179,191 @@ class _RecordingNavigatorObserver extends NavigatorObserver {
 }
 
 void main() {
+  group('with a remote', () {
+    setUp(() => debugIsTvOS = true);
+    tearDown(() => debugIsTvOS = null);
+
+    /// Whether the row that shows [label] has the focus.
+    bool rowFocused(String label) {
+      final focus = FocusManager.instance.primaryFocus?.context;
+      if (focus == null) return false;
+      return find
+          .descendant(
+            of: find.byWidget(focus.widget),
+            matching: find.text(label),
+          )
+          .evaluate()
+          .isNotEmpty;
+    }
+
+    Future<void> openGuide(
+      WidgetTester tester, {
+      AddLibraryGuideDependencies dependencies =
+          const AddLibraryGuideDependencies(),
+    }) async {
+      final registry = _emptyRegistry();
+      final manager = _testManager();
+      addTearDown(registry.dispose);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _app(
+          registry: registry,
+          manager: manager,
+          directional: true,
+          home: Builder(
+            builder: (context) => Button(
+              onPressed: () =>
+                  showAddLibraryGuide(context, dependencies: dependencies),
+              child: const Text('Open guide'),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      // Apple TV has no folder to pick.
+      expect(find.text('Local folder'), findsNothing);
+      expect(rowFocused('Rune device'), isTrue);
+    }
+
+    testWidgets('one Select on a source goes on to its step', (tester) async {
+      await openGuide(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(rowFocused('WebDAV'), isTrue);
+      expect(find.widgetWithText(Button, 'Confirm'), findsNothing);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.byType(TextBox), findsNWidgets(4));
+      // The step starts on its first field, which is not edited yet.
+      expect(
+        tester
+            .widget<EditableText>(find.byType(EditableText).first)
+            .focusNode
+            .hasPrimaryFocus,
+        isTrue,
+      );
+      expect(tester.testTextInput.hasAnyClients, isFalse);
+    });
+
+    testWidgets('Back goes back one step, to the row that was chosen and '
+        'with what was typed, and closes the guide from its first step', (
+      tester,
+    ) async {
+      await openGuide(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextBox).first, 'https://dav.test');
+      await tester.pump();
+
+      // Back as a key that the app's shortcut takes.
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(find.byType(TextBox), findsNothing);
+      expect(rowFocused('WebDAV'), isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('https://dav.test'), findsOneWidget);
+
+      // Back as the pop of the route the system sends when no key handler
+      // took it, as on a text field.
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        SystemChannels.navigation.name,
+        SystemChannels.navigation.codec.encodeMethodCall(
+          const MethodCall('popRoute'),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(TextBox), findsNothing);
+      expect(rowFocused('WebDAV'), isTrue);
+
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(find.text('WebDAV'), findsNothing);
+      expect(find.text('Open guide'), findsOneWidget);
+    });
+
+    testWidgets('a device and a library go on with one Select, and Back '
+        'returns to each of them', (tester) async {
+      const libraries = [
+        PeerLibrary(
+          libraryId: 'first',
+          alias: 'First library',
+          added: false,
+          connection: DeviceConnectionLevel.viewEdit,
+          sync: DeviceSyncLevel.pullPush,
+          kind: PeerLibraryKind.native,
+        ),
+        PeerLibrary(
+          libraryId: 'second',
+          alias: 'Second library',
+          added: false,
+          connection: DeviceConnectionLevel.viewEdit,
+          sync: DeviceSyncLevel.pullPush,
+          kind: PeerLibraryKind.native,
+        ),
+      ];
+      await openGuide(
+        tester,
+        dependencies: AddLibraryGuideDependencies(
+          pairedDevices: [
+            _server('Bedroom', ClientStatus.approved),
+            _server('Kitchen', ClientStatus.approved),
+          ],
+          loadLibraries: (_) async => const ListPeerLibrariesResponse(
+            libraries: libraries,
+            canControl: true,
+          ),
+        ),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Bedroom'), isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(rowFocused('Kitchen'), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('First library'), findsOneWidget);
+      expect(find.widgetWithText(Button, 'Confirm'), findsNothing);
+
+      // The focus waited on the dialog's buttons while the libraries loaded.
+      for (final key in [
+        LogicalKeyboardKey.arrowUp,
+        LogicalKeyboardKey.arrowUp,
+        LogicalKeyboardKey.arrowDown,
+      ]) {
+        if (rowFocused('Second library')) break;
+        await tester.sendKeyEvent(key);
+        await tester.pump();
+      }
+      expect(rowFocused('Second library'), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('How do you want to use it?'), findsOneWidget);
+      expect(rowFocused('Sync to this device'), isTrue);
+
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Second library'), isTrue);
+
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Kitchen'), isTrue);
+
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Rune device'), isTrue);
+    });
+  });
+
   testWidgets(
     'the device step offers the paired servers that approved this device',
     (tester) async {
@@ -1149,7 +1342,10 @@ void main() {
       );
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Where do you want Rune to store your index?'), findsOneWidget);
+      expect(
+        find.text('Where do you want Rune to store your index?'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('On this device'));
       await tester.pumpAndSettle();
       expect(
@@ -1301,7 +1497,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Where do you want Rune to store your index?'), findsNothing);
+      expect(
+        find.text('Where do you want Rune to store your index?'),
+        findsNothing,
+      );
       expect(find.text('In the shared folder'), findsNothing);
       expect(find.text('On this device'), findsNothing);
       expect(choices, [ShareDataChoice.thisDeviceOnly]);
@@ -1360,7 +1559,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Where do you want Rune to store your index?'), findsOneWidget);
+      expect(
+        find.text('Where do you want Rune to store your index?'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('In the shared folder'));
       await tester.pumpAndSettle();
       expect(choices, [ShareDataChoice.keepInShare]);

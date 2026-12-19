@@ -97,10 +97,16 @@ class FingerprintQuiz extends StatefulWidget {
     super.key,
     required this.fingerprint,
     required this.onAnswer,
+    this.focusFirstOption = false,
   });
 
   final String fingerprint;
   final void Function(bool) onAnswer;
+
+  /// Whether the focus moves to the first option, once, as the quiz appears.
+  /// The options are in a random order, so the first one says nothing about
+  /// the answer.
+  final bool focusFirstOption;
 
   @override
   State<FingerprintQuiz> createState() => _FingerprintQuizState();
@@ -111,10 +117,22 @@ class _FingerprintQuizState extends State<FingerprintQuiz> {
   late String correctAnswer;
   late List<String> options;
 
+  final _firstOption = FocusNode(debugLabel: 'First fingerprint option');
+
   @override
   void initState() {
     super.initState();
     _initializeQuiz();
+    if (!widget.focusFirstOption) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _firstOption.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _firstOption.dispose();
+    super.dispose();
   }
 
   void _initializeQuiz() {
@@ -166,6 +184,7 @@ class _FingerprintQuizState extends State<FingerprintQuiz> {
           children: List.generate(options.length, (index) {
             return Expanded(
               child: FilledButton(
+                focusNode: index == 0 ? _firstOption : null,
                 onPressed: () => _handleAnswer(index),
                 child: Text(
                   options[index],

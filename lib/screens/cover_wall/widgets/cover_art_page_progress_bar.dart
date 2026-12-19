@@ -2,10 +2,10 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../utils/format_time.dart';
-import '../../../utils/api/seek.dart';
 import '../../../providers/status.dart';
 import '../../../providers/request_capabilities.dart';
 import '../../../widgets/capability_gate.dart';
+import '../../../widgets/playback_controller/seek_bar.dart';
 import '../../../widgets/visualizer/lab/lab_progress_markers.dart';
 
 class CoverArtPageProgressBar extends StatefulWidget {
@@ -33,6 +33,8 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
         double duration,
         double progressPercentage,
         bool canSeek,
+        String? item,
+        int? index,
       })
     >(
       selector: (_, provider) {
@@ -42,57 +44,58 @@ class CoverArtPageProgressBarState extends State<CoverArtPageProgressBar> {
           duration: s.duration,
           progressPercentage: s.progressPercentage,
           canSeek: s.canSeek,
+          item: s.item,
+          index: s.index,
         );
       },
       builder: (context, progress, _) {
-        return Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Expanded(
-              child: CapabilityGate(
-                capability: seekCapability,
-                child: withLabMarkers(
-                  context,
-                  duration: progress.duration,
-                  slider: Slider(
-                    value: progress.progressPercentage * 100,
-                    onChanged: progress.canSeek
-                        ? (v) => seek(
-                            v,
-                            context.read<PlaybackStatusProvider>().playbackStatus,
-                          )
-                        : null,
-                    style: const SliderThemeData(useThumbBall: false),
+        return SeekBar(
+          progressSeconds: progress.progressSeconds,
+          progressPercentage: progress.progressPercentage,
+          duration: progress.duration,
+          canSeek: progress.canSeek,
+          track: (progress.item, progress.index),
+          status: () => context.read<PlaybackStatusProvider>().playbackStatus,
+          builder: (context, slider, shownSeconds) => Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Expanded(
+                child: CapabilityGate(
+                  capability: seekCapability,
+                  child: withLabMarkers(
+                    context,
+                    duration: progress.duration,
+                    slider: slider,
                   ),
                 ),
               ),
-            ),
-            Transform.translate(
-              offset: const Offset(0, -24),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      formatTime(progress.progressSeconds),
-                      style: typography.caption?.apply(
-                        shadows: widget.shadows,
-                        fontSizeFactor: 0.9,
+              Transform.translate(
+                offset: const Offset(0, -24),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        formatTime(shownSeconds),
+                        style: typography.caption?.apply(
+                          shadows: widget.shadows,
+                          fontSizeFactor: 0.9,
+                        ),
                       ),
-                    ),
-                    Text(
-                      '-${formatTime(progress.duration - progress.progressSeconds)}',
-                      style: typography.caption?.apply(
-                        shadows: widget.shadows,
-                        fontSizeFactor: 0.9,
+                      Text(
+                        '-${formatTime(progress.duration - shownSeconds)}',
+                        style: typography.caption?.apply(
+                          shadows: widget.shadows,
+                          fontSizeFactor: 0.9,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         );
       },
     );

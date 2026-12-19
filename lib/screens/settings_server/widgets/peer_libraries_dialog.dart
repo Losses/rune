@@ -38,21 +38,35 @@ class PeerLibraryRow extends StatelessWidget {
     required this.subtitle,
     required this.actionsBuilder,
     required this.onSelectionChange,
+    this.showActions,
+    this.focusNode,
+    this.onPressed,
   });
 
   final PeerLibrary library;
   final bool selected;
+
+  /// Whether the actions are shown. Those of the selected row by default.
+  final bool? showActions;
+
+  final FocusNode? focusNode;
+
+  /// Takes a press of the row in place of [onSelectionChange], which a row
+  /// that is selected already does not call.
+  final VoidCallback? onPressed;
   final String subtitle;
   final Widget Function(BuildContext) actionsBuilder;
   final ValueChanged<bool> onSelectionChange;
 
   @override
   Widget build(BuildContext context) => ListTile.selectable(
+    focusNode: focusNode,
+    onPressed: onPressed,
     title: SettingsTileTitle(
       icon: Symbols.library_music,
       title: library.alias,
       subtitle: subtitle,
-      showActions: selected,
+      showActions: showActions ?? selected,
       actionsBuilder: actionsBuilder,
     ),
     selected: selected,

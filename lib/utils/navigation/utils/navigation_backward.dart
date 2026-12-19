@@ -2,6 +2,12 @@ import '../../../providers/router_path.dart';
 import '../../../utils/router/navigation.dart';
 import '../../../config/navigation_query.dart';
 
+/// Whether [path] is a page at the top of the library, such as the library
+/// itself and the settings: one of the pages the navigation bar leads to
+/// first.
+bool isTopLevelPath(String? path) =>
+    navigationQuery.getParent(path, false)?.path == '/';
+
 bool navigationBackward() {
   final canPop = $pop();
 
@@ -25,11 +31,11 @@ bool navigationBackward() {
   return canPop;
 }
 
-navigateBackwardWithPop() {
-  if (!navigationBackward()) {
-    final path = $router.path;
-    if (path != '/library') {
-      $replace('/library');
-    }
-  }
+/// Goes back, to the library when there is nowhere else to go back to.
+/// Returns false when the library was already shown, so nothing changed.
+bool navigateBackwardWithPop() {
+  if (navigationBackward()) return true;
+  if ($router.path == '/library') return false;
+  $replace('/library');
+  return true;
 }

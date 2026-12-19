@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
+import '../../widgets/directional_input/directional_menu_flyout_sub_item.dart';
 import '../../bindings/bindings.dart';
 import '../../constants/configurations.dart';
 import '../../constants/settings_manager.dart';
@@ -33,7 +34,7 @@ MenuFlyoutSubItem offlineSelectionMenu(
   int id,
 ) {
   final s = S.of(context);
-  return MenuFlyoutSubItem(
+  return DirectionalMenuFlyoutSubItem(
     leading: const Icon(Symbols.download),
     text: Text(s.offlineAvailability),
     items: (_) => [

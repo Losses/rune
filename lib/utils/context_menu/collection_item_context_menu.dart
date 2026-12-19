@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:file_selector/file_selector.dart' show XTypeGroup;
 
+import '../../widgets/directional_input/directional_menu_flyout_sub_item.dart';
 import '../../utils/api/get_all_mixes.dart';
 import '../../utils/api/add_item_to_mix.dart';
 import '../../utils/api/get_all_playlists.dart';
@@ -439,7 +440,7 @@ MenuFlyout buildLargeScreenCollectionItemContextMenu(
       !context.read<LibraryOpenStateProvider>().isReadOnlyReplica) {
     items.add(const MenuFlyoutSeparator());
     items.add(
-      MenuFlyoutSubItem(
+      DirectionalMenuFlyoutSubItem(
         leading: const Icon(Symbols.list_alt),
         text: Text(S.of(context).addToPlaylist),
         items: (context) => [
@@ -474,7 +475,7 @@ MenuFlyout buildLargeScreenCollectionItemContextMenu(
       hasQueries &&
       !context.read<LibraryOpenStateProvider>().isReadOnlyReplica) {
     items.add(
-      MenuFlyoutSubItem(
+      DirectionalMenuFlyoutSubItem(
         leading: const Icon(Symbols.magic_button),
         text: Text(S.of(context).addToMix),
         items: (context) => [
@@ -511,7 +512,7 @@ MenuFlyout buildLargeScreenCollectionItemContextMenu(
   if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
     items.add(const MenuFlyoutSeparator());
     items.add(
-      MenuFlyoutSubItem(
+      DirectionalMenuFlyoutSubItem(
         leading: const Icon(Symbols.upload),
         text: Text(S.of(context).exportTracks),
         items: (context) => [

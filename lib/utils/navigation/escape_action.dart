@@ -7,10 +7,7 @@ import '../../providers/full_screen.dart';
 import '../router/history.dart';
 import '../router/navigation.dart';
 
-import 'utils/escape_from_search.dart';
-import 'utils/escape_from_lyrics.dart';
-import 'utils/escape_from_cover_art_wall.dart';
-import 'utils/escape_from_visualizer_lab.dart';
+import 'utils/escape_from_current_view.dart';
 
 import 'escape_intent.dart';
 
@@ -55,9 +52,6 @@ class EscapeAction extends Action<EscapeIntent> {
       return;
     }
 
-    if (escapeFromVisualizerLab()) return;
-    if (escapeFromSearch()) return;
-    if (escapeFromLyrics()) return;
-    if (escapeFromCoverArtWall()) return;
+    escapeFromCurrentView();
   }
 }

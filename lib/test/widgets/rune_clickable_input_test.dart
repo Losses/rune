@@ -3,6 +3,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../utils/platform.dart';
 import '../../widgets/rune_clickable.dart';
 
 Future<void> _pumpClickable(
@@ -34,6 +35,48 @@ Future<void> _mouseClick(WidgetTester tester, int buttons) async {
 }
 
 void main() {
+  tearDown(() => debugIsTvOS = null);
+
+  group('a control that does nothing', () {
+    Future<FocusNode> pump(WidgetTester tester, {bool focusable = true}) async {
+      final node = FocusNode(debugLabel: 'decoration');
+      addTearDown(node.dispose);
+      await tester.pumpWidget(
+        FluentApp(
+          home: Center(
+            child: RuneClickable(
+              focusNode: node,
+              focusable: focusable,
+              onPressed: null,
+              child: const SizedBox(width: 32, height: 32),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      return node;
+    }
+
+    testWidgets('cannot be focused with a remote', (tester) async {
+      debugIsTvOS = true;
+      final node = await pump(tester);
+      expect(node.canRequestFocus, isFalse);
+      node.requestFocus();
+      await tester.pump();
+      expect(node.hasFocus, isFalse);
+    });
+
+    testWidgets('can still be focused without a remote', (tester) async {
+      final node = await pump(tester);
+      expect(node.canRequestFocus, isTrue);
+    });
+
+    testWidgets('cannot be focused when it is not focusable', (tester) async {
+      final node = await pump(tester, focusable: false);
+      expect(node.canRequestFocus, isFalse);
+    });
+  });
+
   for (final entry in {
     'primary': kPrimaryMouseButton,
     'secondary': kSecondaryMouseButton,

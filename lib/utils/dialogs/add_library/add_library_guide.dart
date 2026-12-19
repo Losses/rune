@@ -21,7 +21,9 @@ import '../../../utils/hosted_player/apple_music_host.dart';
 import '../../../utils/hosted_player/hosted_player.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/library_ui/library_ui_state.dart';
+import '../../../utils/platform.dart';
 import '../../../utils/router/navigation.dart';
+import '../../../widgets/directional_input/directional_focus.dart';
 import '../../../widgets/no_shortcuts.dart';
 import '../../../widgets/subtitle_button.dart';
 import '../../../widgets/settings/settings_tile_title.dart';
@@ -104,24 +106,40 @@ Future<void> showAddLibraryGuide(
   AddLibraryGuideDependencies dependencies =
       const AddLibraryGuideDependencies(),
 }) async {
+  final back = _GuideBack();
   await $showModal<AddLibrarySource>(
     context,
     (context, $close) => _AddLibraryGuideDialog(
       $close: $close,
+      back: back,
       dependencies: dependencies,
       navigateIfFailed: navigateIfFailed,
     ),
+    // With a remote, Back leaves a step for the one before it, and the guide
+    // only from its first step.
+    onBack: () => usesDirectionalInput && back.stepBack(),
   );
+}
+
+/// Lets the Back of a remote reach the guide, which is built after the dialog
+/// is asked for.
+class _GuideBack {
+  bool Function()? _stepBack;
+
+  /// Goes back one step. Returns false when there is none to go back to.
+  bool stepBack() => _stepBack?.call() ?? false;
 }
 
 class _AddLibraryGuideDialog extends StatefulWidget {
   const _AddLibraryGuideDialog({
     required this.$close,
+    required this.back,
     required this.dependencies,
     required this.navigateIfFailed,
   });
 
   final void Function(AddLibrarySource?) $close;
+  final _GuideBack back;
   final AddLibraryGuideDependencies dependencies;
   final bool navigateIfFailed;
 
@@ -145,67 +163,153 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   bool _addingAppleMusic = false;
   final _openDalForm = _OpenDalFormController();
   final _busy = <String>{};
+  final _contentKey = GlobalKey(debugLabel: 'Add library step');
+
+  /// The focus of each row a remote has chosen from, by what the row stands
+  /// for, so that going back a step returns to the row that was chosen.
+  final _rowFocus = <String, FocusNode>{};
+
+  @override
+  void initState() {
+    super.initState();
+    widget.back._stepBack = _stepBack;
+  }
 
   @override
   void dispose() {
+    widget.back._stepBack = null;
+    for (final node in _rowFocus.values) {
+      node.dispose();
+    }
     _openDalForm.dispose();
     super.dispose();
+  }
+
+  /// The focus node of the row [key] stands for. Rows only need one with a
+  /// remote.
+  FocusNode? _focusOf(String key) => usesDirectionalInput
+      ? _rowFocus.putIfAbsent(key, () => FocusNode(debugLabel: key))
+      : null;
+
+  static String _sourceKey(AddLibrarySource source) => 'source:${source.name}';
+
+  static String _choiceKey(String choice) => 'choice:$choice';
+
+  static String _libraryKey(String libraryId) => 'library:$libraryId';
+
+  /// Goes back one step, keeping what was typed and chosen. Returns false on
+  /// the first step, which has none before it.
+  bool _stepBack() {
+    if (_step <= 1) return false;
+    setState(() {
+      _step = switch (_step) {
+        4 when _selected == AddLibrarySource.subsonic => 2,
+        5 => 1,
+        6 => 2,
+        _ => _step - 1,
+      };
+      if (_step == 2) _selectedLibraryId = null;
+    });
+    _focusChosenRow();
+    return true;
+  }
+
+  /// With a remote, returns the focus to the row that led on from the step
+  /// shown now.
+  void _focusChosenRow() {
+    if (!usesDirectionalInput) return;
+    final source = _selected;
+    final device = _device;
+    final libraryId = _selectedLibraryId;
+    final key = switch (_step) {
+      1 when source != null => _sourceKey(source),
+      2 when source == AddLibrarySource.runeDevice && device != null =>
+        _choiceKey('device:${device.fingerprint}'),
+      3 when libraryId != null => _libraryKey(libraryId),
+      _ => null,
+    };
+    if (key == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final node = _rowFocus[key];
+      if (node == null || !(node.context?.mounted ?? false)) return;
+      focusWithoutKeyboard(node);
+    });
+  }
+
+  /// With a remote, starts the step shown now on its first control. The row
+  /// that led here is gone, and the focus would otherwise go to whatever is
+  /// nearest to where it was.
+  void _focusStepStart() {
+    if (!usesDirectionalInput) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final content = _contentKey.currentContext;
+      if (!mounted || content is! Element) return;
+      final first = firstFocusUnder(context, content);
+      if (first != null) focusWithoutKeyboard(first);
+    });
+  }
+
+  /// Shows [step], which follows from the one shown now.
+  void _advanceTo(int step, [VoidCallback? change]) {
+    setState(() {
+      _step = step;
+      change?.call();
+    });
+    _focusStepStart();
   }
 
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
-    return NoShortcuts(
-      ContentDialog(
-        title: Column(children: [SizedBox(height: 8), Text(s.addLibrary)]),
-        content: SingleChildScrollView(
-          child: switch (_step) {
-            1 => _sourceContent(s),
-            2 =>
-              _selected == AddLibrarySource.subsonic
-                  ? _subsonicContent(s)
-                  : _selected == AddLibrarySource.webDav
-                  ? _webDavContent(s)
-                  : _selected == AddLibrarySource.s3
-                  ? _s3Content(s)
-                  : _deviceContent(s),
-            3 => _libraryContent(s),
-            4 =>
-              _selected == AddLibrarySource.subsonic
-                  ? _subsonicModesContent(s)
-                  : _deviceUsageContent(s),
-            5 => _localModeContent(s),
-            6 => _shareModeContent(s),
-            _ => const SizedBox.shrink(),
-          },
-        ),
-        actions: [
-          if (_step > 1)
-            Button(
-              onPressed: () => setState(() {
-                _step = switch (_step) {
-                  4 when _selected == AddLibrarySource.subsonic => 2,
-                  5 => 1,
-                  6 => 2,
-                  _ => _step - 1,
-                };
-                if (_step == 2) _selectedLibraryId = null;
-              }),
-              child: Text(s.back),
-            ),
-          Button(onPressed: () => widget.$close(null), child: Text(s.cancel)),
-          if (_step == 2 &&
-              (_selected == AddLibrarySource.subsonic ||
-                  _selected == AddLibrarySource.webDav ||
-                  _selected == AddLibrarySource.s3))
-            Button(
-              onPressed: _canSubmitOpenDal && !_registeringOpenDal
-                  ? _registerOpenDal
-                  : null,
-              child: Text(s.confirm),
-            ),
-        ],
+    return PopScope(
+      // A Back that no key handler took arrives as a pop of the route.
+      canPop: !usesDirectionalInput || _step == 1,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _stepBack();
+      },
+      child: NoShortcuts(_dialog(s)),
+    );
+  }
+
+  Widget _dialog(AppLocalizations s) {
+    return ContentDialog(
+      title: Column(children: [SizedBox(height: 8), Text(s.addLibrary)]),
+      content: SingleChildScrollView(
+        key: _contentKey,
+        child: switch (_step) {
+          1 => _sourceContent(s),
+          2 =>
+            _selected == AddLibrarySource.subsonic
+                ? _subsonicContent(s)
+                : _selected == AddLibrarySource.webDav
+                ? _webDavContent(s)
+                : _selected == AddLibrarySource.s3
+                ? _s3Content(s)
+                : _deviceContent(s),
+          3 => _libraryContent(s),
+          4 =>
+            _selected == AddLibrarySource.subsonic
+                ? _subsonicModesContent(s)
+                : _deviceUsageContent(s),
+          5 => _localModeContent(s),
+          6 => _shareModeContent(s),
+          _ => const SizedBox.shrink(),
+        },
       ),
+      actions: [
+        if (_step > 1) Button(onPressed: _stepBack, child: Text(s.back)),
+        Button(onPressed: () => widget.$close(null), child: Text(s.cancel)),
+        if (_step == 2 &&
+            (_selected == AddLibrarySource.subsonic ||
+                _selected == AddLibrarySource.webDav ||
+                _selected == AddLibrarySource.s3))
+          Button(
+            onPressed: _canSubmitOpenDal && !_registeringOpenDal
+                ? _registerOpenDal
+                : null,
+            child: Text(s.confirm),
+          ),
+      ],
     );
   }
 
@@ -213,12 +317,14 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      _sourceRow(
-        AddLibrarySource.localFolder,
-        Symbols.folder,
-        s.localFolder,
-        s.localFolderSubtitle,
-      ),
+      // Apple TV has no folder for the user to pick.
+      if (!isTvOS)
+        _sourceRow(
+          AddLibrarySource.localFolder,
+          Symbols.folder,
+          s.localFolder,
+          s.localFolderSubtitle,
+        ),
       _sourceRow(
         AddLibrarySource.runeDevice,
         Symbols.devices,
@@ -419,14 +525,14 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
 
   Future<void> _chooseLocalFolder() async {
     if (!await requestAndroidPermission() || !mounted) return;
-    final path =
-        await (widget.dependencies.pickLocalFolder ??
-            Provider.of<LocalFolderPickerProvider>(
-              context,
-              listen: false,
-            ).pickDirectory)(context);
-    if (!mounted || path == null) return;
     try {
+      final path =
+          await (widget.dependencies.pickLocalFolder ??
+              Provider.of<LocalFolderPickerProvider>(
+                context,
+                listen: false,
+              ).pickDirectory)(context);
+      if (!mounted || path == null) return;
       final initialized =
           await (widget.dependencies.testLocalLibrary ??
               testLibraryInitialized)(path);
@@ -435,10 +541,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       if (initialized) {
         await _registerLocalFolder(null, scanAfterOpen: false);
       } else {
-        setState(() {
-          _step = 5;
-          _selectedChoice = null;
-        });
+        _advanceTo(5, () => _selectedChoice = null);
       }
     } on RequestFailure catch (failure) {
       if (mounted) {
@@ -534,10 +637,9 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       if (response.outcome case RegisterLibraryOutcomeNeedsSubsonicMode(
         :final allowed,
       )) {
-        setState(() {
+        _advanceTo(4, () {
           _subsonicAllowed = allowed.toSet();
           _selectedChoice = null;
-          _step = 4;
         });
         return;
       }
@@ -683,7 +785,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
             );
         switch (detection.result) {
           case OpenDalShareDataDetectionWritableEmpty():
-            if (mounted) setState(() => _step = 6);
+            if (mounted) _advanceTo(6);
             return;
           case OpenDalShareDataDetectionExistingLibrary():
             // The choice is not used here; registration always joins the library in the share.
@@ -803,11 +905,15 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   }) {
     final selected = _selectedChoice == key;
     return ListTile.selectable(
+      // Rows come and go above this one as devices are found. The key keeps
+      // the focus on this row when they do.
+      key: ValueKey(key),
+      focusNode: _focusOf(_choiceKey(key)),
       title: SettingsTileTitle(
         icon: icon,
         title: title,
         subtitle: subtitle,
-        showActions: selected,
+        showActions: selected && !usesDirectionalInput,
         actionsBuilder: (context) => Row(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
@@ -820,8 +926,17 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         ),
       ),
       selected: selected,
-      onSelectionChange: (value) =>
-          setState(() => _selectedChoice = value ? key : null),
+      // With a remote, Select on the row is the choice and its confirmation,
+      // on a row that was chosen before as well.
+      onPressed: usesDirectionalInput
+          ? () {
+              setState(() => _selectedChoice = key);
+              if (enabled) onConfirm();
+            }
+          : null,
+      onSelectionChange: (value) {
+        setState(() => _selectedChoice = value ? key : null);
+      },
     );
   }
 
@@ -848,27 +963,33 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         itemBuilder: (context, index) {
           final library = response.libraries[index];
           final selected = _selectedLibraryId == library.libraryId;
+          final onConfirm = _busy.contains(library.libraryId)
+              ? null
+              : library.kind == PeerLibraryKind.remoteService
+              ? () => _sync(library)
+              : () => _advanceTo(4, () => _selectedChoice = null);
           return PeerLibraryRow(
             library: library,
             selected: selected,
+            showActions: selected && !usesDirectionalInput,
+            focusNode: _focusOf(_libraryKey(library.libraryId)),
             subtitle: '',
-            onSelectionChange: (_) =>
-                setState(() => _selectedLibraryId = library.libraryId),
+            // With a remote, Select on the row is the choice and its
+            // confirmation, on a row that was chosen before as well.
+            onPressed: usesDirectionalInput
+                ? () {
+                    setState(() => _selectedLibraryId = library.libraryId);
+                    onConfirm?.call();
+                  }
+                : null,
+            onSelectionChange: (_) {
+              setState(() => _selectedLibraryId = library.libraryId);
+            },
             actionsBuilder: (_) => Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
                 if (selected)
-                  Button(
-                    onPressed: _busy.contains(library.libraryId)
-                        ? null
-                        : library.kind == PeerLibraryKind.remoteService
-                        ? () => _sync(library)
-                        : () => setState(() {
-                            _step = 4;
-                            _selectedChoice = null;
-                          }),
-                    child: Text(s.confirm),
-                  ),
+                  Button(onPressed: onConfirm, child: Text(s.confirm)),
               ],
             ),
           );
@@ -878,9 +999,8 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   }
 
   Future<void> _loadDevice(ClientSummary device) async {
-    setState(() {
+    _advanceTo(3, () {
       _device = device;
-      _step = 3;
       _loading = true;
       _libraries = null;
       _librariesFailure = null;
@@ -1019,6 +1139,28 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     }
   }
 
+  /// Goes on from the first step with [source].
+  void _confirmSource(AddLibrarySource source) {
+    if (source == AddLibrarySource.runeDevice) {
+      Provider.of<BroadcastProvider>(
+        context,
+        listen: false,
+      ).fetchPairedServers();
+    }
+    if (source == AddLibrarySource.runeDevice ||
+        source == AddLibrarySource.subsonic ||
+        source == AddLibrarySource.webDav ||
+        source == AddLibrarySource.s3) {
+      _advanceTo(2);
+    } else if (source == AddLibrarySource.localFolder) {
+      _chooseLocalFolder();
+    } else if (source == AddLibrarySource.appleMusic) {
+      _addAppleMusic();
+    } else {
+      widget.$close(source);
+    }
+  }
+
   Widget _sourceRow(
     AddLibrarySource source,
     IconData icon,
@@ -1026,48 +1168,36 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     String subtitle,
   ) {
     final selected = _selected == source;
+    final onConfirm = source == AddLibrarySource.appleMusic && _addingAppleMusic
+        ? null
+        : () => _confirmSource(source);
     return ListTile.selectable(
+      focusNode: _focusOf(_sourceKey(source)),
       title: SettingsTileTitle(
         icon: icon,
         title: title,
         subtitle: subtitle,
-        showActions: selected,
+        showActions: selected && !usesDirectionalInput,
         actionsBuilder: (context) => Row(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
             if (selected)
-              Button(
-                onPressed:
-                    source == AddLibrarySource.appleMusic && _addingAppleMusic
-                    ? null
-                    : () {
-                        if (source == AddLibrarySource.runeDevice) {
-                          Provider.of<BroadcastProvider>(
-                            context,
-                            listen: false,
-                          ).fetchPairedServers();
-                        }
-                        if (source == AddLibrarySource.runeDevice ||
-                            source == AddLibrarySource.subsonic ||
-                            source == AddLibrarySource.webDav ||
-                            source == AddLibrarySource.s3) {
-                          setState(() => _step = 2);
-                        } else if (source == AddLibrarySource.localFolder) {
-                          _chooseLocalFolder();
-                        } else if (source == AddLibrarySource.appleMusic) {
-                          _addAppleMusic();
-                        } else {
-                          widget.$close(source);
-                        }
-                      },
-                child: Text(S.of(context).confirm),
-              ),
+              Button(onPressed: onConfirm, child: Text(S.of(context).confirm)),
           ],
         ),
       ),
       selected: selected,
-      onSelectionChange: (value) =>
-          setState(() => _selected = value ? source : null),
+      // With a remote, Select on the row is the choice and its confirmation,
+      // on a row that was chosen before as well.
+      onPressed: usesDirectionalInput
+          ? () {
+              setState(() => _selected = source);
+              onConfirm?.call();
+            }
+          : null,
+      onSelectionChange: (value) {
+        setState(() => _selected = value ? source : null);
+      },
     );
   }
 }

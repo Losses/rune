@@ -18,6 +18,7 @@ import '../../widgets/navigation_bar/flip_animation.dart';
 import '../../widgets/navigation_bar/navigation_bar.dart';
 import '../../widgets/navigation_bar/navigation_back_button.dart';
 import '../../widgets/banding_animation/branding_animation.dart';
+import '../../widgets/directional_input/directional_focus.dart';
 import '../../widgets/playback_controller/cover_art_disk.dart';
 import '../../widgets/playback_controller/playback_controller.dart';
 import '../../widgets/status_bar_style.dart';
@@ -135,7 +136,10 @@ class _RuneRouterFrameImplementationState
 
     final mainContent = FocusTraversalOrder(
       order: const NumericFocusOrder(2),
-      child: widget.child,
+      child: DirectionalRegion(
+        region: ShellRegion.content,
+        child: widget.child,
+      ),
     );
 
     final path = Provider.of<RouterPathProvider>(context).path;
@@ -153,7 +157,10 @@ class _RuneRouterFrameImplementationState
         enabled: path == '/cover_wall',
         child: const FocusTraversalOrder(
           order: NumericFocusOrder(3),
-          child: PlaybackController(),
+          child: DirectionalRegion(
+            region: ShellRegion.playback,
+            child: PlaybackController(),
+          ),
         ),
       ),
     );
@@ -257,7 +264,10 @@ class _RuneRouterFrameImplementationState
                                       child: child,
                                     ),
                                   ),
-                              child: NavigationBar(path: path),
+                              child: DirectionalRegion(
+                                region: ShellRegion.navigation,
+                                child: NavigationBar(path: path),
+                              ),
                             );
                           }
 

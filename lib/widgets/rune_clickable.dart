@@ -1,5 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../utils/platform.dart';
+
 class RuneClickable extends StatefulWidget {
   const RuneClickable({
     super.key,
@@ -17,6 +19,10 @@ class RuneClickable extends StatefulWidget {
   final VoidCallback? onPressed;
   final FocusNode? focusNode;
   final bool autofocus;
+
+  /// Whether the focus can reach it. With a remote, it cannot reach one that
+  /// has no [onPressed] either: every control the focus stops on does
+  /// something.
   final bool focusable;
   final double padding;
   final double iconSize;
@@ -79,17 +85,23 @@ class _RuneClickableState extends State<RuneClickable> {
       borderColor = Colors.transparent;
     }
 
+    final onPressed = widget.onPressed;
+    final hasAction = !usesDirectionalInput || onPressed != null;
+
     return FocusableActionDetector(
+      enabled: widget.focusable && hasAction,
       focusNode: widget.focusNode,
       autofocus: widget.autofocus,
       onShowFocusHighlight: _handleFocusHighlight,
       onShowHoverHighlight: _handleHoverHighlight,
       actions: {
-        ActivateIntent:
-            CallbackAction(onInvoke: (e) => widget.onPressed?.call()),
+        if (onPressed != null)
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) => onPressed(),
+          ),
       },
       child: GestureDetector(
-        onTap: widget.onPressed,
+        onTap: onPressed,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 200),
           padding: EdgeInsets.all(widget.padding),

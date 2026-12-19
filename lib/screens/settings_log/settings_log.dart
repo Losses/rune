@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/material_symbols_icons.dart';
 import 'package:very_good_infinite_list/very_good_infinite_list.dart';
 
+import '../../widgets/directional_input/directional_focus.dart';
 import '../../utils/l10n.dart';
 import '../../utils/rune_log.dart';
 import '../../utils/settings_page_padding.dart';
@@ -128,9 +129,11 @@ class SettingsLogPageState extends State<SettingsLogPage> {
                 onPressed: _isRemoving ? null : () => $close(true),
                 child: Text(S.of(context).delete),
               ),
-              Button(
-                onPressed: _isRemoving ? null : () => $close(false),
-                child: Text(S.of(context).cancel),
+              DirectionalInitialFocus(
+                child: Button(
+                  onPressed: _isRemoving ? null : () => $close(false),
+                  child: Text(S.of(context).cancel),
+                ),
               ),
             ),
           ],
@@ -169,9 +172,11 @@ class SettingsLogPageState extends State<SettingsLogPage> {
                 onPressed: _isRemoving ? null : () => $close(true),
                 child: Text(S.of(context).delete),
               ),
-              Button(
-                onPressed: _isRemoving ? null : () => $close(false),
-                child: Text(S.of(context).cancel),
+              DirectionalInitialFocus(
+                child: Button(
+                  onPressed: _isRemoving ? null : () => $close(false),
+                  child: Text(S.of(context).cancel),
+                ),
               ),
             ),
           ],

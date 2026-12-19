@@ -4,7 +4,6 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../../providers/status.dart';
 import '../../utils/format_time.dart';
 import '../../utils/playing_item.dart';
-import '../../utils/api/seek.dart';
 import '../../widgets/playback_controller/like_button.dart';
 
 import '../../providers/playback_controller.dart';
@@ -15,6 +14,7 @@ import '../capability_gate.dart';
 import '../visualizer/lab/lab_progress_markers.dart';
 
 import 'cover_wall_button.dart';
+import 'seek_bar.dart';
 import 'track_title.dart';
 
 class ControllerProgressBar extends StatelessWidget {
@@ -43,48 +43,47 @@ class ControllerProgressBar extends StatelessWidget {
       (capabilities) => capabilities.seekRequest,
     );
 
-    Widget buildProgressControls(
-      BuildContext controlContext, {
+    Widget buildProgressControls({
       required double progressSeconds,
       required double duration,
       required double progressPercentage,
       required bool canSeek,
+      required Object? track,
       required PlaybackStatusState? seekStatus,
     }) {
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          CapabilityGate(
-            capability: seekCapability,
-            child: withLabMarkers(
-              controlContext,
-              duration: duration,
-              slider: Slider(
-                value: progressPercentage * 100,
-                onChanged: canSeek && seekStatus != null
-                    ? (value) => seek(value, seekStatus)
-                    : null,
-                style: const SliderThemeData(useThumbBall: false),
+      return SeekBar(
+        progressSeconds: progressSeconds,
+        progressPercentage: progressPercentage,
+        duration: duration,
+        canSeek: canSeek && seekStatus != null,
+        track: track,
+        status: () => seekStatus,
+        builder: (context, slider, shownSeconds) => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CapabilityGate(
+              capability: seekCapability,
+              child: withLabMarkers(
+                context,
+                duration: duration,
+                slider: slider,
               ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  formatTime(progressSeconds),
-                  style: typography.caption,
-                ),
-                Text(
-                  '-${formatTime(duration - progressSeconds)}',
-                  style: typography.caption,
-                ),
-              ],
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(formatTime(shownSeconds), style: typography.caption),
+                  Text(
+                    '-${formatTime(duration - shownSeconds)}',
+                    style: typography.caption,
+                  ),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       );
     }
 
@@ -121,11 +120,11 @@ class ControllerProgressBar extends StatelessWidget {
               ),
               if (status != null)
                 buildProgressControls(
-                  context,
                   progressSeconds: status!.progressSeconds,
                   duration: status!.duration,
                   progressPercentage: status!.progressPercentage,
                   canSeek: status!.canSeek,
+                  track: (status!.item, status!.index),
                   seekStatus: status,
                 )
               else
@@ -136,6 +135,8 @@ class ControllerProgressBar extends StatelessWidget {
                     double duration,
                     double progressPercentage,
                     bool canSeek,
+                    String? item,
+                    int? index,
                   })
                 >(
                   selector: (_, provider) {
@@ -145,14 +146,16 @@ class ControllerProgressBar extends StatelessWidget {
                       duration: s.duration,
                       progressPercentage: s.progressPercentage,
                       canSeek: s.canSeek,
+                      item: s.item,
+                      index: s.index,
                     );
                   },
                   builder: (selectorContext, progress, _) => buildProgressControls(
-                    selectorContext,
                     progressSeconds: progress.progressSeconds,
                     duration: progress.duration,
                     progressPercentage: progress.progressPercentage,
                     canSeek: progress.canSeek,
+                    track: (progress.item, progress.index),
                     seekStatus: selectorContext
                         .read<PlaybackStatusProvider>()
                         .playbackStatus,
