@@ -4,7 +4,7 @@
 //! playing device for its spectrum by itself, and that the frames follow that device's feed.
 
 use super::visualizer_remote_feed_probe::{
-    COPIES, FEED_DEADLINE, FLOWING, Peers, Probe, Track, changing, demo_cover, open_remote,
+    COPIES, FEED_DEADLINE, FLOWING, Marks, Peers, Probe, Track, changing, demo_cover, open_remote,
     play_remote, start_local_visualizer,
 };
 use super::visualizer_start_probe::{
@@ -16,6 +16,7 @@ use crate::messages::{
     StartVisualizerRequest, StopVisualizerRequest,
 };
 use crate::utils::LocalLibrary;
+use crate::visualizer::{RemoteSpectrumGate, resend_remote_spectrum};
 use anyhow::ensure;
 use database::connection::MainDbConnection;
 use playback::player::PlaybackState as PlayerPlaybackState;
@@ -377,6 +378,8 @@ async fn starts_across_local_and_remote_control(peers: &Peers) -> Result<()> {
     ensure!(start_visualizer(&remote).await == Outcome::Done);
     let cold = left(peers).await;
     ensure!(cold == fed_remotely(), "{cold:?}");
+    // The library the local start bound finds no covers for this one.
+    ensure!(!node.node_visualizer().has_cover_source());
     let probe = Probe::new(peers, &tracks, true).await;
     let marks = probe.marks();
     play_remote(peers, &remote).await?;
@@ -479,6 +482,258 @@ async fn cold_start_reports_a_busy_consumer(peers: &Peers) -> Result<()> {
     let started = left(peers).await;
     ensure!(started == fed_remotely(), "{started:?}");
     ensure!(stop_visualizer(&ui).await == Outcome::Done);
+    ensure!(left(peers).await == stopped());
+    Ok(())
+}
+
+/// How the next of the requests held at `gate` ended: whether it asked the playing device.
+async fn request_ended(gate: &RemoteSpectrumGate) -> Result<bool> {
+    tokio::time::timeout(OBSERVE_DEADLINE, gate.ended())
+        .await
+        .context("a held request did not end")?
+}
+
+/// Whether the playing device, which plays, produced no spectrum since `marks` and for
+/// [`SPECTRUM_DEADLINE`] from now on: nothing asked it to.
+async fn never_asked(peers: &Peers, probe: &Probe<'_>, marks: &Marks) -> Result<()> {
+    let seen = probe.window(marks, SPECTRUM_DEADLINE).await?;
+    ensure!(
+        seen.produced.is_empty() && seen.spectra.is_empty(),
+        "the playing device was asked for its spectrum: produced {}, arrived {}",
+        seen.produced.len(),
+        seen.spectra.len(),
+    );
+    let state = peers.b.global_params.player.lock().await.get_status().state;
+    ensure!(
+        state == PlayerPlaybackState::Playing,
+        "the playing device stopped playing, and would have produced nothing anyway"
+    );
+    Ok(())
+}
+
+/// Whether the playing device produces its spectrum and the controller receives it. The probes
+/// of these stages are made before the starts whose requests they watch, so they listen to no
+/// frames, whose listener every start sets anew.
+async fn spectrum_flows(probe: &Probe<'_>) -> Result<()> {
+    let marks = probe.marks();
+    let (seen, flows) = probe
+        .watch(&marks, FEED_DEADLINE, |seen| {
+            seen.produced.len() >= FLOWING && seen.spectrum_arrives()
+        })
+        .await?;
+    ensure!(
+        flows,
+        "no spectrum: produced {}, arrived {}",
+        seen.produced.len(),
+        seen.spectra.len(),
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visualizer_start_under_remote_control_does_not_wait_for_the_playing_device() -> Result<()>
+{
+    let _turn = PROBE_TURN.lock().await;
+    let peers = step("create the paired devices", Box::pin(Peers::new(false))).await?;
+    let body = Box::pin(start_does_not_wait(&peers)).await;
+    peers.finish(body).await
+}
+
+async fn start_does_not_wait(peers: &Peers) -> Result<()> {
+    let node = peers.a.global_params.node.clone();
+    let tracks = queued_track(peers, "start-held.ogg").await?;
+    let ui = open_remote(peers).await?;
+    play_remote(peers, &ui).await?;
+    let probe = Probe::new(peers, &tracks, false).await;
+    let marks = probe.marks();
+
+    // The request to the playing device is held as by a device that does not answer: the start
+    // answers all the same.
+    let gate = node.node_visualizer().gate_remote_spectrum();
+    let outcome = tokio::time::timeout(OBSERVE_DEADLINE, start_visualizer(&ui))
+        .await
+        .context("the start waited for the playing device")?;
+    ensure!(outcome == Outcome::Done, "{outcome:?}");
+    let started = left(peers).await;
+    ensure!(started == fed_remotely(), "{started:?}");
+    ensure!(node.node_visualizer().remote_spectrum_wanted());
+
+    // A stop before the request leaves withdraws it.
+    ensure!(stop_visualizer(&ui).await == Outcome::Done);
+    ensure!(left(peers).await == stopped());
+    ensure!(!node.node_visualizer().remote_spectrum_wanted());
+    gate.release(1);
+    ensure!(!request_ended(&gate).await?);
+    ensure!(!node.node_visualizer().remote_spectrum_wanted());
+    never_asked(peers, &probe, &marks).await?;
+
+    // The same request of a start that nothing withdrew does reach the playing device.
+    ensure!(start_visualizer(&ui).await == Outcome::Done);
+    gate.release(1);
+    ensure!(request_ended(&gate).await?);
+    spectrum_flows(&probe).await?;
+    ensure!(stop_visualizer(&ui).await == Outcome::Done);
+    ensure!(left(peers).await == stopped());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visualizer_started_twice_under_remote_control_asks_for_the_last_start_only() -> Result<()>
+{
+    let _turn = PROBE_TURN.lock().await;
+    let peers = step("create the paired devices", Box::pin(Peers::new(false))).await?;
+    let body = Box::pin(two_starts_ask_once(&peers)).await;
+    peers.finish(body).await
+}
+
+async fn two_starts_ask_once(peers: &Peers) -> Result<()> {
+    let node = peers.a.global_params.node.clone();
+    let tracks = queued_track(peers, "start-twice.ogg").await?;
+    let ui = open_remote(peers).await?;
+    play_remote(peers, &ui).await?;
+    let probe = Probe::new(peers, &tracks, false).await;
+
+    let gate = node.node_visualizer().gate_remote_spectrum();
+    ensure!(start_visualizer(&ui).await == Outcome::Done);
+    ensure!(start_visualizer(&ui).await == Outcome::Done);
+    gate.release(2);
+    let mut asked = [request_ended(&gate).await?, request_ended(&gate).await?];
+    asked.sort_unstable();
+    // The request of the first start found the second in its place and left nothing to send.
+    ensure!(asked == [false, true], "{asked:?}");
+    let twice = left(peers).await;
+    ensure!(twice == fed_remotely(), "{twice:?}");
+    ensure!(node.node_visualizer().remote_spectrum_wanted());
+    spectrum_flows(&probe).await?;
+
+    ensure!(stop_visualizer(&ui).await == Outcome::Done);
+    ensure!(left(peers).await == stopped());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visualizer_carried_to_a_local_library_no_longer_asks_for_the_spectrum() -> Result<()> {
+    let _turn = PROBE_TURN.lock().await;
+    let peers = step("create the paired devices", Box::pin(Peers::new(true))).await?;
+    let body = Box::pin(carried_to_local_asks_no_more(&peers)).await;
+    peers.finish(body).await
+}
+
+async fn carried_to_local_asks_no_more(peers: &Peers) -> Result<()> {
+    let node = peers.a.global_params.node.clone();
+    let local_library_id = peers.a.global_params.library_id.context("library id")?;
+    let tracks = queued_track(peers, "start-carried.ogg").await?;
+    let remote = open_remote(peers).await?;
+    play_remote(peers, &remote).await?;
+    let probe = Probe::new(peers, &tracks, false).await;
+    let marks = probe.marks();
+
+    let gate = node.node_visualizer().gate_remote_spectrum();
+    ensure!(start_visualizer(&remote).await == Outcome::Done);
+    ensure!(node.node_visualizer().remote_spectrum_wanted());
+
+    // A library of this device opens before the request leaves: the feed ends, and with it
+    // what the start wanted of the playing device.
+    let back = fixture_open_replica(&peers.a, local_library_id).await?;
+    ensure!(matches!(node.current_player()?, CurrentPlayer::Local));
+    ensure!(!node.node_visualizer().remote_spectrum_wanted());
+    gate.release(1);
+    ensure!(!request_ended(&gate).await?);
+    drop(back);
+
+    // Under remote control again with that visualizer still running, a link that comes back is
+    // not one of a start made for it.
+    let again = open_remote(peers).await?;
+    ensure!(node.node_visualizer().visualizer().status().running);
+    ensure!(!node.node_visualizer().remote_spectrum_wanted());
+    peers.disconnect().await.context("the disconnect")?;
+    peers.reconnect().await.context("the reconnect")?;
+    never_asked(peers, &probe, &marks).await?;
+
+    // A start there does ask.
+    ensure!(start_visualizer(&again).await == Outcome::Done);
+    gate.release(1);
+    ensure!(request_ended(&gate).await?);
+    spectrum_flows(&probe).await?;
+    ensure!(stop_visualizer(&again).await == Outcome::Done);
+    ensure!(left(peers).await == stopped());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visualizer_asks_again_only_the_device_it_was_started_for() -> Result<()> {
+    let _turn = PROBE_TURN.lock().await;
+    let peers = step("create the paired devices", Box::pin(Peers::new(false))).await?;
+    let body = Box::pin(asks_again_only_its_device(&peers)).await;
+    peers.finish(body).await
+}
+
+async fn asks_again_only_its_device(peers: &Peers) -> Result<()> {
+    let node = peers.a.global_params.node.clone();
+    let tracks = queued_track(peers, "start-resend.ogg").await?;
+    let ui = open_remote(peers).await?;
+    play_remote(peers, &ui).await?;
+    let probe = Probe::new(peers, &tracks, false).await;
+    let marks = probe.marks();
+
+    // The request of the start stays held: only what a restored link sends can ask.
+    let gate = node.node_visualizer().gate_remote_spectrum();
+    ensure!(start_visualizer(&ui).await == Outcome::Done);
+    let link = node.renderer_link()?.context("the link")?;
+
+    // Wanted of another device, the link of this one asks for nothing when it is restored.
+    node.node_visualizer()
+        .want_remote_spectrum("another device".to_owned());
+    resend_remote_spectrum(&node, &link).await;
+    never_asked(peers, &probe, &marks).await?;
+
+    // After a stop a link that comes back asks for nothing either.
+    ensure!(stop_visualizer(&ui).await == Outcome::Done);
+    ensure!(!node.node_visualizer().remote_spectrum_wanted());
+    peers.disconnect().await.context("the disconnect")?;
+    peers.reconnect().await.context("the reconnect")?;
+    never_asked(peers, &probe, &marks).await?;
+    ensure!(!node.node_visualizer().remote_spectrum_wanted());
+
+    // Wanted of this device, its restored link does ask.
+    ensure!(start_visualizer(&ui).await == Outcome::Done);
+    let link = node.renderer_link()?.context("the restored link")?;
+    resend_remote_spectrum(&node, &link).await;
+    spectrum_flows(&probe).await?;
+    ensure!(stop_visualizer(&ui).await == Outcome::Done);
+    ensure!(left(peers).await == stopped());
+    gate.release(2);
+    ensure!(!request_ended(&gate).await?);
+    ensure!(!request_ended(&gate).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visualizer_start_under_remote_control_drops_what_a_local_start_left() -> Result<()> {
+    let _turn = PROBE_TURN.lock().await;
+    let peers = step("create the paired devices", Box::pin(Peers::new(true))).await?;
+    let body = Box::pin(start_drops_what_a_local_start_left(&peers)).await;
+    peers.finish(body).await
+}
+
+async fn start_drops_what_a_local_start_left(peers: &Peers) -> Result<()> {
+    let node = peers.a.global_params.node.clone();
+    let tracks = queued_track(peers, "start-over.ogg").await?;
+
+    drop(start_local_visualizer(peers, &tracks, "start-over-local.ogg").await?);
+    ensure!(node.node_visualizer().has_cover_source());
+    let remote = open_remote(peers).await?;
+    let carried = left(peers).await;
+    ensure!(carried.running && carried.tap_enabled, "{carried:?}");
+
+    // A start over the visualizer the local library left running: this device's tap copies no
+    // more samples, and its library finds no more covers.
+    ensure!(start_visualizer(&remote).await == Outcome::Done);
+    let over = left(peers).await;
+    ensure!(over == fed_remotely(), "{over:?}");
+    ensure!(!node.node_visualizer().has_cover_source());
+
+    ensure!(stop_visualizer(&remote).await == Outcome::Done);
     ensure!(left(peers).await == stopped());
     Ok(())
 }

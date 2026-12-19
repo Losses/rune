@@ -124,7 +124,12 @@ impl Signal for StartVisualizerRequest {
             }
             // The covers come with the controlled device's feed: binding them here would look
             // up the track this device's own paused player holds in a library it does not have.
-            VisualizerLibrary::RemoteControl => crate::visualizer_log::detach(),
+            // Nor does a library bound by an earlier start stay, which would find its covers
+            // again once the feed ends.
+            VisualizerLibrary::RemoteControl => {
+                crate::visualizer_log::detach();
+                node.node_visualizer().forget_cover_source();
+            }
         }
         let tap = player.lock().await.pcm_tap();
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
@@ -142,11 +147,9 @@ impl Signal for StartVisualizerRequest {
             );
         };
         // Under remote control the visualizer still needs an input to start with, but this
-        // device's player is not what plays: its tap is left as it is instead of being made to
-        // copy samples nothing draws.
-        if !remote_control {
-            tap.set_enabled(true);
-        }
+        // device's player is not what plays: its tap copies no samples, which nothing draws,
+        // even when an earlier start for a library of this device left it copying.
+        tap.set_enabled(!remote_control);
         let on_consumer_abandoned = {
             let tap = Arc::clone(&tap);
             move || tap.take_consumer()
@@ -177,11 +180,12 @@ impl Signal for StartVisualizerRequest {
             tap.set_enabled(false);
             return report("start", result, &visualizer);
         }
-        // The request below may wait for the other device, and a stop must not wait for it.
-        drop(turn);
+        // Still within the turn: a stop or another start that follows finds the mark this
+        // leaves, and withdraws it.
         if remote_control {
-            request_remote_spectrum(&params).await;
+            request_remote_spectrum(&params);
         }
+        drop(turn);
         Ok(Some(()))
     }
 }

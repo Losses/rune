@@ -102,7 +102,7 @@ impl ReconnectTask {
                     log::warn!("Could not refresh reconnected session: {error:#}");
                 }
                 if let Some(node) = node.upgrade() {
-                    crate::visualizer::resend_remote_spectrum(&node).await;
+                    crate::visualizer::resend_remote_spectrum(&node, &link).await;
                 }
             }
         });

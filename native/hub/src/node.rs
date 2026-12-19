@@ -1716,6 +1716,11 @@ impl NodeContext {
         if feed_over {
             self.visualizer().release_feed();
         }
+        // Nor is the spectrum of a device that no longer feeds asked for again: a link restored
+        // later is not one of the visualizer that was started for it.
+        if feed_over || !matches!(*current, CurrentPlayer::RunePeer { .. }) {
+            self.visualizer.forget_remote_spectrum();
+        }
         self.publish_visualizer_inputs(&current)?;
         self.publish_player_host(&current);
         Ok(())
@@ -2066,6 +2071,19 @@ impl NodeContext {
             Ok(OpenLibrary::RunePeer { link, reconnecting })
                 if link.is_some() || reconnecting.is_some()
         )
+    }
+
+    /// The fingerprint of the Rune device whose library is open in the UI, which this device
+    /// controls, whatever the state of its link.
+    pub(crate) fn controlled_peer(&self) -> Option<String> {
+        let ui = self.ui_library.lock().ok()?;
+        match &*ui {
+            UiLibrary::Open(OpenLibraryState {
+                catalog: LibraryBinding::RemotePeer { fingerprint, .. },
+                ..
+            }) => Some(fingerprint.clone()),
+            _ => None,
+        }
     }
 
     /// The open service library, when this device plays its tracks itself.

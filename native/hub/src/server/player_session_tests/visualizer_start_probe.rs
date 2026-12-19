@@ -1046,7 +1046,7 @@ async fn visualizer_starts_from_local_to_remote_control_and_back() -> Result<()>
     assert_eq!(carried_consumer, ConsumerState::HeldByVisualizer);
 
     // Remote: the start replaces the visualizer of the local stage. It takes the consumer again
-    // and leaves the tap as that stage left it.
+    // and turns off the tap that stage left copying.
     let precondition_remote = precondition(&remote).await?;
     let replaced = attempt(&remote, Order::LogThenStart, false).await?;
     assert_eq!(replaced.error_before, None);
@@ -1054,7 +1054,7 @@ async fn visualizer_starts_from_local_to_remote_control_and_back() -> Result<()>
     assert!(!replaced.library_check_refuses);
     assert_eq!(replaced.log, Some(Outcome::Done));
     assert_running(&replaced);
-    assert!(replaced.tap_enabled);
+    assert!(!replaced.tap_enabled);
     assert!(visualizer.is_feed_playback());
     let cleanup = status_then_stop(&remote, true).await?;
     Row {
