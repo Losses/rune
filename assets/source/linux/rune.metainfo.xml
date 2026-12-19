@@ -57,6 +57,29 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.28" date="2026-12-18">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Upgrade the Emoji Tunnel visualizer to Fluent 3D emoji and dynamic lighting by @XMLHexagram in https://github.com/Losses/rune/pull/1087.</li>
+          <li>Smooth Paperclip visualizer dance transitions and paused scrubbing by @XMLHexagram in https://github.com/Losses/rune/pull/1086.</li>
+          <li>Improve visualizer frame rates and upscaling quality across desktop, mobile, and embedded devices.</li>
+          <li>Speed up visualizer startup and show warmup progress.</li>
+          <li>Enable the native visualizer on embedded Linux and add riscv64 builds.</li>
+          <li>Reduce idle CPU usage and scrolling stutter across the player.</li>
+          <li>Accelerate library scanning, search, and multi-device sync.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Keep listening reports and Cosmos in sync with library updates and fix history timeline boundaries by @mofeisi2333 in https://github.com/Losses/rune/pull/1085.</li>
+          <li>Keep the window draggable by its title bar while a modal dialog is open by @XMLHexagram in https://github.com/Losses/rune/pull/1084.</li>
+          <li>Fix Neon Street geometry clipping and visualizer resize glitches across Linux, Windows, macOS, iOS, and embedded Linux.</li>
+          <li>Fix audio playback crashes, seek recovery, and playback status timing.</li>
+          <li>Fix cover artwork lookup, thumbnail decoding on Android, and certificate reload issues during sync.</li>
+          <li>Fix Linux compatibility with older GLib versions, window leaks, and shortcut conflicts.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.27" date="2026-12-16">
       <description>
         <p>Features</p>
