@@ -103,9 +103,8 @@ class HistoryOverview extends StatelessWidget {
             ? math.min(tile * 3.0 + 20, contentHeight)
             : layout.paneWidth;
         final data = breakdown;
-        final cosmosInset = horizontal ? 20.0 : 0.0;
         final coverHeight = horizontal
-            ? math.max(1.0, contentHeight - cosmosInset)
+            ? math.max(1.0, contentHeight)
             : (layout.paneWidth * .84).clamp(200.0, 420.0);
 
         Widget section(
@@ -115,7 +114,6 @@ class HistoryOverview extends StatelessWidget {
           Widget child,
         ) => HistoryStageSection(
           title: title,
-          titleInset: title == s.historyCosmos ? cosmosInset : 0,
           onTitleTap: open,
           width: width,
           desktopOrientation: SectionTitleOrientation.horizontal,

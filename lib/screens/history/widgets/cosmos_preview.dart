@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show lerpDouble;
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:intl/intl.dart' show NumberFormat;
 import 'package:provider/provider.dart';
 
@@ -96,6 +98,7 @@ class CosmosHeroSurface extends StatelessWidget {
     this.distance = kCosmosStageDistance,
     this.hover = false,
     this.showStars = true,
+    this.parallaxShift,
   });
 
   final CosmosPreviewData data;
@@ -107,6 +110,7 @@ class CosmosHeroSurface extends StatelessWidget {
   final double distance;
   final bool hover;
   final bool showStars;
+  final ValueListenable<double>? parallaxShift;
 
   @override
   Widget build(BuildContext context) {
@@ -130,6 +134,7 @@ class CosmosHeroSurface extends StatelessWidget {
             yaw: yaw,
             pitch: pitch,
             distance: distance,
+            parallaxShift: parallaxShift,
           ),
           size: Size.infinite,
         ),
@@ -170,6 +175,10 @@ Widget cosmosHeroFlightShuttle(
   final surface = (fromSurface != null && fromSurface.data.stars.isNotEmpty)
       ? fromSurface
       : toSurface;
+  final tileShift =
+      fromSurface?.parallaxShift?.value ??
+      toSurface?.parallaxShift?.value ??
+      0.0;
   final fromHero = fromHeroContext.widget;
   final toHero = toHeroContext.widget;
   final fromChild = fromHero is Hero ? fromHero.child : fromHero;
@@ -192,6 +201,7 @@ Widget cosmosHeroFlightShuttle(
         final distance =
             kCosmosPreviewDistance +
             (kCosmosStageDistance - kCosmosPreviewDistance) * t;
+        final currentShift = lerpDouble(tileShift, 0.0, t)!;
         return ClipRRect(
           borderRadius: radius,
           child: ColoredBox(
@@ -208,6 +218,7 @@ Widget cosmosHeroFlightShuttle(
                   yaw: yaw,
                   pitch: pitch,
                   distance: distance,
+                  staticShift: currentShift,
                 ),
                 size: Size.infinite,
               ),
@@ -485,6 +496,8 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
                           : Hero(
                               tag: kCosmosHeroTag,
                               flightShuttleBuilder: cosmosHeroFlightShuttle,
+                              placeholderBuilder: (_, size, _) =>
+                                  SizedBox.fromSize(size: size),
                               child: CosmosHeroSurface(
                                 data: sky,
                                 ink: m.ink,
@@ -494,6 +507,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
                                 pitch: kCosmosPreviewPitch,
                                 distance: kCosmosPreviewDistance,
                                 hover: _hovered,
+                                parallaxShift: _shift,
                               ),
                             ),
                     ),
@@ -637,7 +651,9 @@ class _PreviewPainter extends CustomPainter {
     this.yaw = kCosmosPreviewYaw,
     this.pitch = kCosmosPreviewPitch,
     this.distance = kCosmosPreviewDistance,
-  });
+    this.parallaxShift,
+    this.staticShift = 0,
+  }) : super(repaint: parallaxShift);
 
   final CosmosPreviewData data;
   final _Layer? layer;
@@ -645,12 +661,15 @@ class _PreviewPainter extends CustomPainter {
   final bool hover;
   final bool highContrast;
   final double yaw, pitch, distance;
+  final ValueListenable<double>? parallaxShift;
+  final double staticShift;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final paint = Paint();
     final baseAlpha = highContrast ? .52 : .28;
+    final shift = layer == null ? (parallaxShift?.value ?? staticShift) : 0.0;
 
     final camera = CosmosCamera()
       ..yaw = yaw
@@ -659,17 +678,53 @@ class _PreviewPainter extends CustomPainter {
     final projection = camera.project(CosmosViewport(size));
 
     if (layer == null || layer == _Layer.dust) {
+      if (shift != 0) {
+        canvas.save();
+        canvas.translate(-shift * _Layer.dust.speed, 0);
+      }
       drawCosmosGuideRings(
         canvas,
         projection,
         ink,
         highContrast: highContrast,
       );
+      if (layer == null) {
+        for (final star in data.stars) {
+          if (star.ratio > 0) continue;
+          final projected = projection((x: star.x, y: star.y, z: star.z));
+          if (projected == null) continue;
+          final fog = cosmosStarFog(projected.depth);
+          final color = ink.withValues(alpha: baseAlpha * fog);
+          final r = cosmosStarRadius(star.plays, projected.depth);
+          canvas.drawCircle(projected.point, r, paint..color = color);
+        }
+      }
+      if (shift != 0) canvas.restore();
+    }
+
+    if (layer == null) {
+      if (shift != 0) {
+        canvas.save();
+        canvas.translate(-shift * _Layer.stars.speed, 0);
+      }
+      for (final star in data.stars) {
+        if (star.ratio <= 0) continue;
+        final projected = projection((x: star.x, y: star.y, z: star.z));
+        if (projected == null) continue;
+        final fog = cosmosStarFog(projected.depth);
+        final color = hover && star.ratio > .55
+            ? accent
+            : ink.withValues(alpha: baseAlpha * fog);
+        final r = cosmosStarRadius(star.plays, projected.depth);
+        canvas.drawCircle(projected.point, r, paint..color = color);
+      }
+      if (shift != 0) canvas.restore();
+      return;
     }
 
     for (final star in data.stars) {
       final lit = star.ratio > 0;
-      if (layer != null && lit != (layer == _Layer.stars)) continue;
+      if (lit != (layer == _Layer.stars)) continue;
       final projected = projection((x: star.x, y: star.y, z: star.z));
       if (projected == null) continue;
       final fog = cosmosStarFog(projected.depth);
@@ -691,5 +746,7 @@ class _PreviewPainter extends CustomPainter {
       old.yaw != yaw ||
       old.pitch != pitch ||
       old.distance != distance ||
+      old.parallaxShift != parallaxShift ||
+      old.staticShift != staticShift ||
       (layer != _Layer.dust && old.hover != hover);
 }

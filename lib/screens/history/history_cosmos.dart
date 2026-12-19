@@ -33,7 +33,6 @@ import 'widgets/cosmos_preview.dart'
         CosmosHeroSurface,
         CosmosPreviewData,
         cosmosHeroFlightShuttle,
-        kCosmosBackdropColor,
         kCosmosHeroTag,
         kCosmosStageDistance,
         kCosmosStagePitch,
@@ -169,7 +168,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
       child: Builder(
         builder: (context) {
           final m = HistoryMetro.of(context);
-          final backdrop = CosmosHeroSurface(
+          final routeAnimation = ModalRoute.of(context)?.animation;
+          Widget buildBackdrop(bool showStars) => CosmosHeroSurface(
             data: _previewData ?? const CosmosPreviewData(0, []),
             ink: m.ink,
             accent: m.accent,
@@ -177,11 +177,55 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
             yaw: kCosmosStageYaw,
             pitch: kCosmosStagePitch,
             distance: kCosmosStageDistance,
-            showStars: !hasMap && hasPreview,
+            showStars: showStars,
           );
-          return ColoredBox(
-            color: kCosmosBackdropColor,
-            child: Stack(
+          final pageContent = PageContentFrame(
+            top: !overPivot,
+            builder: (context) => Padding(
+              padding: getScrollContainerPadding(
+                context,
+              ).copyWith(top: MediaQuery.paddingOf(context).top),
+              child: MediaQuery.removePadding(
+                context: context,
+                removeLeft: true,
+                removeTop: true,
+                removeRight: true,
+                removeBottom: true,
+                child: !hasMap
+                    ? (isLoading && hasPreview
+                          ? const SizedBox.expand()
+                          : SingleChildScrollView(
+                              primary: false,
+                              padding: const EdgeInsets.all(12),
+                              child: HistoryEntrance(
+                                child: HistoryRawStateBanner(
+                                  isUnavailable: !isRequestAvailable,
+                                  isLoading: isLoading,
+                                  error: loadError,
+                                  isEmpty: map != null,
+                                  emptyMessage: s.historyCosmosNoTracks,
+                                  onRetry: retryHistoryLoad,
+                                ),
+                              ),
+                            ))
+                    : _Stage(
+                        key: ValueKey(map),
+                        header: overPivot
+                            ? pageChromeOf(context).header
+                            : 0,
+                        map: map,
+                        parameter: _parameter,
+                        library: widget.library,
+                        scope: activeScope!,
+                        today: today,
+                        access: access,
+                      ),
+              ),
+            ),
+          );
+          if (reduced || routeAnimation == null) {
+            final backdrop = buildBackdrop(!hasMap && hasPreview);
+            return Stack(
               fit: StackFit.expand,
               children: [
                 Positioned.fill(
@@ -191,56 +235,59 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                         : Hero(
                             tag: kCosmosHeroTag,
                             flightShuttleBuilder: cosmosHeroFlightShuttle,
+                            placeholderBuilder: (_, size, _) =>
+                                SizedBox.fromSize(size: size),
                             child: RepaintBoundary(child: backdrop),
                           ),
                   ),
                 ),
-                PageContentFrame(
-                  top: !overPivot,
-                  builder: (context) => Padding(
-                    padding: getScrollContainerPadding(
-                      context,
-                    ).copyWith(top: MediaQuery.paddingOf(context).top),
-                    child: MediaQuery.removePadding(
-                      context: context,
-                      removeLeft: true,
-                      removeTop: true,
-                      removeRight: true,
-                      removeBottom: true,
-                      child: !hasMap
-                          ? (isLoading && hasPreview
-                                ? const SizedBox.expand()
-                                : SingleChildScrollView(
-                                    primary: false,
-                                    padding: const EdgeInsets.all(12),
-                                    child: HistoryEntrance(
-                                      child: HistoryRawStateBanner(
-                                        isUnavailable: !isRequestAvailable,
-                                        isLoading: isLoading,
-                                        error: loadError,
-                                        isEmpty: map != null,
-                                        emptyMessage: s.historyCosmosNoTracks,
-                                        onRetry: retryHistoryLoad,
-                                      ),
-                                    ),
-                                  ))
-                          : _Stage(
-                              key: ValueKey(map),
-                              header: overPivot
-                                  ? pageChromeOf(context).header
-                                  : 0,
-                              map: map,
-                              parameter: _parameter,
-                              library: widget.library,
-                              scope: activeScope!,
-                              today: today,
-                              access: access,
-                            ),
+                pageContent,
+              ],
+            );
+          }
+          return AnimatedBuilder(
+            animation: routeAnimation,
+            child: pageContent,
+            builder: (context, child) {
+              final t = routeAnimation.value;
+              final transitioning = t < 1.0;
+              final stageOpacity =
+                  routeAnimation.status == AnimationStatus.reverse
+                  ? 1.0 -
+                        const Interval(
+                          0.0,
+                          0.25,
+                          curve: Curves.easeIn,
+                        ).transform(1.0 - t)
+                  : const Interval(
+                      0.55,
+                      1.0,
+                      curve: Curves.easeOut,
+                    ).transform(t);
+              final backdrop = buildBackdrop(
+                hasPreview && (!hasMap || transitioning),
+              );
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: Hero(
+                        tag: kCosmosHeroTag,
+                        flightShuttleBuilder: cosmosHeroFlightShuttle,
+                        placeholderBuilder: (_, size, _) =>
+                            SizedBox.fromSize(size: size),
+                        child: RepaintBoundary(child: backdrop),
+                      ),
                     ),
                   ),
-                ),
-              ],
-            ),
+                  Opacity(
+                    opacity: hasMap ? stageOpacity.clamp(0.0, 1.0) : 1.0,
+                    child: child,
+                  ),
+                ],
+              );
+            },
           );
         },
       ),
