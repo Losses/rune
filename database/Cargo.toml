@@ -63,8 +63,8 @@ discovery = { version = "0.1.0", path = "../discovery" }
 tempfile = "3.20.0"
 reqwest = { version = "0.12.18", features = ["json", "rustls-tls"], optional = true }
 
-# sysinfo does not build for iOS with the current libc
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+# sysinfo does not build for iOS with the current libc; tvOS follows iOS
+[target.'cfg(not(any(target_os = "ios", target_os = "tvos")))'.dependencies]
 sysinfo = { version = "0.31.4", default-features = false, features = [
     "disk",
     "windows",

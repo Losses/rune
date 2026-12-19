@@ -10,6 +10,7 @@ fn main() {
         "SDKROOT",
         "MACOSX_DEPLOYMENT_TARGET",
         "IPHONEOS_DEPLOYMENT_TARGET",
+        "TVOS_DEPLOYMENT_TARGET",
     ] {
         println!("cargo:rerun-if-env-changed={variable}");
     }
@@ -57,20 +58,23 @@ fn main() {
                 env::var("ANDROID_PLATFORM").unwrap_or_else(|_| "android-21".into()),
             )
             .define("ANDROID_STL", "c++_shared");
-    } else if matches!(os.as_str(), "ios" | "macos") {
+    } else if matches!(os.as_str(), "ios" | "tvos" | "macos") {
         // Specify the Apple SDK independently of the host's active Xcode target.
-        let (sdk, deployment, minimum) = match os.as_str() {
-            "ios" if arch == "x86_64" || target.ends_with("-sim") => {
-                ("iphonesimulator", "IPHONEOS_DEPLOYMENT_TARGET", "15.0")
-            }
-            "ios" => ("iphoneos", "IPHONEOS_DEPLOYMENT_TARGET", "15.0"),
-            _ => ("macosx", "MACOSX_DEPLOYMENT_TARGET", "12.0"),
+        let simulator = arch == "x86_64" || target.ends_with("-sim");
+        let (sdk, deployment, minimum, system) = match os.as_str() {
+            "ios" if simulator => (
+                "iphonesimulator",
+                "IPHONEOS_DEPLOYMENT_TARGET",
+                "15.0",
+                "iOS",
+            ),
+            "ios" => ("iphoneos", "IPHONEOS_DEPLOYMENT_TARGET", "15.0", "iOS"),
+            "tvos" if simulator => ("appletvsimulator", "TVOS_DEPLOYMENT_TARGET", "15.0", "tvOS"),
+            "tvos" => ("appletvos", "TVOS_DEPLOYMENT_TARGET", "15.0", "tvOS"),
+            _ => ("macosx", "MACOSX_DEPLOYMENT_TARGET", "12.0", "Darwin"),
         };
         native
-            .define(
-                "CMAKE_SYSTEM_NAME",
-                if os == "ios" { "iOS" } else { "Darwin" },
-            )
+            .define("CMAKE_SYSTEM_NAME", system)
             .define("CMAKE_OSX_SYSROOT", sdk)
             .define(
                 "CMAKE_OSX_ARCHITECTURES",
@@ -92,7 +96,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=tag");
     match os.as_str() {
         "android" => println!("cargo:rustc-link-lib=dylib=c++_shared"),
-        "macos" | "ios" => println!("cargo:rustc-link-lib=c++"),
+        "macos" | "ios" | "tvos" => println!("cargo:rustc-link-lib=c++"),
         _ if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") => (),
         _ => println!("cargo:rustc-link-lib=stdc++"),
     }

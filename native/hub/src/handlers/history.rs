@@ -40,9 +40,9 @@ pub(crate) fn notify_history_changed(node: &NodeContext, library: &LibraryHandle
 }
 
 static HISTORY_READ_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
     const PERMITS: usize = 1;
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     const PERMITS: usize = 2;
     Semaphore::new(PERMITS)
 });

@@ -484,12 +484,15 @@ async fn connect_main_db_from_storage_info(
     // other acquire, so desktop keeps 4 connections and a longer busy_timeout so
     // SMB/NAS file-lock round-trips do not fail with SQLITE_BUSY during
     // concurrent maintenance and scans.
-    let (max_connections, cache_size_kib): (u32, &str) =
-        if cfg!(any(target_os = "ios", target_os = "android")) {
-            (2, "-8192")
-        } else {
-            (4, "-16384")
-        };
+    let (max_connections, cache_size_kib): (u32, &str) = if cfg!(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "android"
+    )) {
+        (2, "-8192")
+    } else {
+        (4, "-16384")
+    };
     let busy_timeout = if wal_enabled {
         Duration::from_secs(5)
     } else {
@@ -504,8 +507,11 @@ async fn connect_main_db_from_storage_info(
         // (16000 pages) instead of SQLite's 1000-page (~4MB) default.
         // Memory-map hot catalog reads and cap retained WAL size after
         // checkpoints (64 MiB desktop, 16 MiB mobile).
-        let (mmap_size, journal_size_limit) = if cfg!(any(target_os = "ios", target_os = "android"))
-        {
+        let (mmap_size, journal_size_limit) = if cfg!(any(
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "android"
+        )) {
             ("16777216", "16777216")
         } else {
             ("67108864", "67108864")
@@ -816,13 +822,21 @@ mod journal_mode_tests {
         // temp_store: MEMORY == 2
         assert_eq!(pragma_i64(&db, "temp_store").await?, 2);
         // negative cache_size is kibibytes: -16384 on desktop, -8192 on mobile
-        let expected_cache = if cfg!(any(target_os = "ios", target_os = "android")) {
+        let expected_cache = if cfg!(any(
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "android"
+        )) {
             -8192
         } else {
             -16384
         };
         assert_eq!(pragma_i64(&db, "cache_size").await?, expected_cache);
-        let expected_journal_size_limit = if cfg!(any(target_os = "ios", target_os = "android")) {
+        let expected_journal_size_limit = if cfg!(any(
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "android"
+        )) {
             16_777_216
         } else {
             67_108_864
@@ -831,7 +845,11 @@ mod journal_mode_tests {
             pragma_i64(&db, "journal_size_limit").await?,
             expected_journal_size_limit
         );
-        let expected_connections = if cfg!(any(target_os = "ios", target_os = "android")) {
+        let expected_connections = if cfg!(any(
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "android"
+        )) {
             2
         } else {
             4
@@ -866,7 +884,11 @@ mod journal_mode_tests {
         assert_eq!(pragma_i64(&db, "synchronous").await?, 3);
         // Readers run concurrently in DELETE mode; the desktop pool must not
         // starve behind one writer plus one busy reader.
-        let expected_connections = if cfg!(any(target_os = "ios", target_os = "android")) {
+        let expected_connections = if cfg!(any(
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "android"
+        )) {
             2
         } else {
             4

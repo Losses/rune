@@ -46,9 +46,9 @@
 
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
 use crate::dummy_souvlaki::MediaControlEvent;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 use souvlaki::MediaControlEvent;
 
 use crate::shown_playback::ShownPlayback;

@@ -8,7 +8,11 @@ use sea_orm::{DatabaseConnection, DatabaseTransaction, EntityTrait};
 /// Maximum concurrency for background CPU/decode workers so background indexing
 /// and analysis never saturate UI/audio threads.
 pub(crate) fn background_compute_concurrency() -> usize {
-    if cfg!(any(target_os = "ios", target_os = "android")) {
+    if cfg!(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "android"
+    )) {
         2
     } else {
         let cores = std::thread::available_parallelism()

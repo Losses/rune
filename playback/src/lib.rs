@@ -1,9 +1,9 @@
 #[cfg(any(test, target_os = "android"))]
 mod android_media_session;
 mod internal;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod ios_now_playing;
-#[cfg(any(test, target_os = "ios"))]
+#[cfg(any(test, target_os = "ios", target_os = "tvos"))]
 mod ios_session;
 mod listen;
 mod realtime_fft;
@@ -22,13 +22,13 @@ pub mod strategies;
 pub mod stream_audio;
 pub mod stream_utils;
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
 mod dummy_souvlaki;
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
 pub use dummy_souvlaki::{MediaMetadata, MediaPlayback, MediaPosition};
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 pub use souvlaki::{MediaMetadata, MediaPlayback, MediaPosition};
 
 pub use internal::{InternalLog, OutputEvent, PlaybackMode, PlayerCommand, PlayerEvent};

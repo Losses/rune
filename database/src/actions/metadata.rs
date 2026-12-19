@@ -61,9 +61,9 @@ pub const WRITE_BATCH_SIZE: usize = 256;
 /// Cumulative raw tag byte budget per write transaction, paired with
 /// `WRITE_BATCH_SIZE` so huge-tag libraries split early and keep peak RAM bounded
 /// while normal libraries still commit full `WRITE_BATCH_SIZE` batches.
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "tvos", target_os = "android"))]
 const WRITE_BATCH_MAX_TAG_BYTES: usize = 2 * 1024 * 1024;
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "android")))]
 const WRITE_BATCH_MAX_TAG_BYTES: usize = 4 * 1024 * 1024;
 
 fn estimated_tag_bytes(metadata: &Option<(FileMetadata, LocalMetadata)>) -> usize {
@@ -77,8 +77,11 @@ fn estimated_tag_bytes(metadata: &Option<(FileMetadata, LocalMetadata)>) -> usiz
 }
 
 fn scan_worker_concurrency(fsio: &FsIo) -> usize {
-    if cfg!(any(target_os = "ios", target_os = "android"))
-        || fsio.storage() != StorageLocation::Local
+    if cfg!(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "android"
+    )) || fsio.storage() != StorageLocation::Local
     {
         return 2;
     }

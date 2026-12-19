@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::location::Location;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod apple;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 use apple as platform;
 #[cfg(target_os = "android")]
 mod android;
@@ -149,7 +149,7 @@ fn folder_name(path: &Path) -> String {
 
 /// The account's well-known folders that exist, as the platform's user
 /// directory settings name them.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 pub(crate) fn user_known_folders() -> Vec<(KnownFolder, PathBuf)> {
     let Some(dirs) = directories::UserDirs::new() else {
         return Vec::new();

@@ -2,7 +2,7 @@
 use std::ffi::c_void;
 use std::io::Write;
 use std::time::Duration;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 use std::time::Instant;
 use std::{env, fs::File};
 use std::{
@@ -20,18 +20,18 @@ use crate::android_media_session::MediaControls;
 #[cfg(target_os = "android")]
 use crate::dummy_souvlaki::{MediaControlEvent, PlatformConfig, SeekDirection};
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 use crate::dummy_souvlaki::{MediaControlEvent, PlatformConfig, SeekDirection};
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 use crate::ios_now_playing::MediaControls;
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
 
 use simple_channel::{SimpleChannel, SimpleReceiver, SimpleSender};
 
 use crate::player::{Playable, PlaybackState};
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 use crate::shown_playback::ShownPlayback;
 use crate::{MediaMetadata, MediaPlayback};
 
@@ -67,7 +67,7 @@ pub fn get_default_cover_art_path() -> &'static Path {
 pub struct MediaControlManager {
     pub controls: MediaControls,
     event_sender: SimpleSender<MediaControlEvent>,
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     shown_playback: ShownPlayback,
     // Dropped after `controls` so the hidden HWND stays valid until SMTC is released.
     #[cfg(target_os = "windows")]
@@ -107,7 +107,7 @@ impl MediaControlManager {
         Ok(Self {
             controls,
             event_sender,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
             shown_playback: ShownPlayback::new(Instant::now()),
             #[cfg(target_os = "windows")]
             _dummy_window: dummy_window,
@@ -138,7 +138,7 @@ impl MediaControlManager {
     /// where such a host does that in the app's own place, Rune's Now Playing gives way until
     /// [`Self::reclaim_commands`]; elsewhere nothing changes.
     pub fn yield_commands(&mut self) -> Result<()> {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         if let Err(e) = self.controls.yield_commands() {
             bail!(Error::msg(format!("{e:?}")));
         }
@@ -147,7 +147,7 @@ impl MediaControlManager {
 
     /// The host let go of Now Playing, and Rune's own comes back.
     pub fn reclaim_commands(&mut self) -> Result<()> {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         if let Err(e) = self.controls.reclaim_commands() {
             bail!(Error::msg(format!("{e:?}")));
         }
@@ -174,7 +174,7 @@ impl MediaControlManager {
         if let Err(e) = self.controls.set_metadata(metadata) {
             bail!(Error::msg(format!("{e:?}")));
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
         self.shown_playback.new_item(Instant::now());
         Ok(())
     }
@@ -187,12 +187,12 @@ impl MediaControlManager {
     pub fn set_playback(&mut self, playback: MediaPlayback, buffering: bool) -> Result<()> {
         #[cfg(target_os = "android")]
         let result = self.controls.set_playback(playback, buffering);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         let result = {
             let _ = buffering;
             self.controls.set_playback(playback)
         };
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
         let result = {
             let _ = buffering;
             if !self.shown_playback.report(&playback, Instant::now()) {
@@ -234,7 +234,7 @@ pub async fn handle_media_control_event(
                 guard.seek(target);
             }
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
         _ => debug!("Unhandled media control event: {event:?}"),
     }
 

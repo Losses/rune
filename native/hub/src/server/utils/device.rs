@@ -28,9 +28,29 @@ impl RunMode {
     pub fn device_type(self) -> DeviceType {
         match self {
             Self::Server => DeviceType::Server,
-            Self::App if cfg!(any(target_os = "android", target_os = "ios")) => DeviceType::Mobile,
+            Self::App
+                if cfg!(any(
+                    target_os = "android",
+                    target_os = "ios",
+                    target_os = "tvos"
+                )) =>
+            {
+                DeviceType::Mobile
+            }
             Self::App => DeviceType::Desktop,
         }
+    }
+}
+
+/// The model this build announces to other devices and registers with servers.
+///
+/// An Apple TV shares the `Mobile` device type with phones and tablets, so the model is what tells
+/// a peer that it is a TV.
+pub fn local_device_model() -> &'static str {
+    if cfg!(target_os = "tvos") {
+        "Apple TV"
+    } else {
+        "RuneAudio"
     }
 }
 
@@ -39,7 +59,7 @@ impl RunMode {
 pub fn local_device_info(alias: String, fingerprint: String, mode: RunMode) -> DeviceInfo {
     DeviceInfo {
         alias,
-        device_model: Some("RuneAudio".to_string()),
+        device_model: Some(local_device_model().to_owned()),
         version: APP_VERSION.to_owned(),
         device_type: Some(mode.device_type()),
         fingerprint,
@@ -65,4 +85,17 @@ pub struct SanitizedDeviceInfo {
     pub device_type: DeviceType,
     pub protocol_version: Option<ProtocolVersion>,
     pub capabilities: Option<Capabilities>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RunMode, local_device_info, local_device_model};
+
+    #[test]
+    fn announced_model_is_the_local_device_model() {
+        for mode in [RunMode::App, RunMode::Server] {
+            let info = local_device_info("alias".to_owned(), "fingerprint".to_owned(), mode);
+            assert_eq!(info.device_model.as_deref(), Some(local_device_model()));
+        }
+    }
 }
