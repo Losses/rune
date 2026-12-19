@@ -250,9 +250,9 @@ class HistoryTrackRanking extends StatelessWidget {
     final position = Text(
       '${entry.rank}',
       style: m.type(
-        compact ? 26 : 42,
+        26,
         weight: FontWeight.w200,
-        height: .8,
+        height: 1.0,
         tracking: -.02,
         tabular: true,
         color: entry.rank == 1 ? m.accent : m.muted,
@@ -297,17 +297,15 @@ class HistoryTrackRanking extends StatelessWidget {
         ],
       );
     }
-    // The rank occupies both text lines. Baseline-align the play count and
-    // movement with the title, leaving the lower line for artist and album.
+    // Center-align the rank numeral with the two-line track content.
     return Row(
-      crossAxisAlignment: CrossAxisAlignment.end,
+      crossAxisAlignment: CrossAxisAlignment.center,
       spacing: 10,
       children: [
         SizedBox(
           width: 40 * scale,
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: AlignmentDirectional.bottomStart,
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
             child: position,
           ),
         ),

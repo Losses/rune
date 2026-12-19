@@ -3,6 +3,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../../../widgets/ax_pressure.dart';
 import '../../../widgets/ax_reveal/ax_reveal.dart';
 import '../../../widgets/ax_reveal/widgets/reveal_effect_context.dart';
+import '../../../widgets/tile/tile.dart';
 import 'history_metro.dart';
 
 /// Minimum tap area of an action where the enclosing Rune slot permits it.
@@ -119,7 +120,7 @@ class HistoryAction extends StatefulWidget {
     this.tooltip,
     this.header = false,
     this.includeChildSemantics = false,
-    this.showHoverDecoration = true,
+    this.showHoverDecoration = false,
     this.reveal = false,
     this.pressure = true,
     this.focusNode,
@@ -162,25 +163,49 @@ class _HistoryActionState extends State<HistoryAction> {
     final focus =
         _showFocus || (_focused && MediaQuery.accessibleNavigationOf(context));
     final hover = _hovered && widget.showHoverDecoration;
-    Widget child = FocusBorder(
-      focused: focus,
-      renderOutside: true,
-      child: DecoratedBox(
-        position: DecorationPosition.foreground,
-        decoration: BoxDecoration(
-          color: hover && !widget.reveal
-              ? theme.resources.subtleFillColorSecondary
-              : null,
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(
-            minWidth: historyActionExtent,
-            minHeight: historyActionExtent,
-          ),
-          child: widget.child,
-        ),
+    final subtleHover =
+        _hovered && !widget.reveal && !widget.showHoverDecoration;
+    Widget content = ConstrainedBox(
+      constraints: const BoxConstraints(
+        minWidth: historyActionExtent,
+        minHeight: historyActionExtent,
       ),
+      child: widget.child,
     );
+    Widget child;
+    if (widget.reveal) {
+      child = TileFrame(
+        focused: focus,
+        hovered: _hovered,
+        expand: false,
+        child: content,
+      );
+    } else {
+      if (hover) {
+        content = DecoratedBox(
+          position: DecorationPosition.background,
+          decoration: BoxDecoration(
+            color: theme.resources.subtleFillColorSecondary,
+            borderRadius: BorderRadius.circular(Tile.defaultRadius),
+          ),
+          child: content,
+        );
+      } else if (subtleHover && !reduced) {
+        content = AnimatedOpacity(
+          duration: theme.fastAnimationDuration,
+          opacity: 0.78,
+          child: content,
+        );
+      }
+      child = FocusBorder(
+        focused: focus,
+        renderOutside: true,
+        style: FocusThemeData(
+          borderRadius: BorderRadius.circular(Tile.defaultRadius),
+        ),
+        child: content,
+      );
+    }
     if (widget.reveal && RevealEffectContext.maybeOf(context) != null) {
       child = AxReveal0(child: child);
     }

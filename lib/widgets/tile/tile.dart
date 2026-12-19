@@ -4,12 +4,75 @@ import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../widgets/navigation_bar/utils/activate_link_action.dart';
 
+class TileFrame extends StatelessWidget {
+  const TileFrame({
+    super.key,
+    required this.child,
+    this.radius = Tile.defaultRadius,
+    this.borderWidth,
+    this.focused = false,
+    this.hovered = false,
+    this.expand = true,
+  });
+
+  final Widget child;
+  final double radius;
+  final double? borderWidth;
+  final bool focused;
+  final bool hovered;
+  final bool expand;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = FluentTheme.of(context);
+    Color borderColor;
+    List<BoxShadow>? boxShadow;
+    double resolvedBorderWidth = borderWidth ?? 1;
+
+    if (focused) {
+      borderColor = theme.accentColor;
+      boxShadow = [
+        BoxShadow(
+          color: theme.accentColor.withValues(alpha: 0.5),
+          blurRadius: 10,
+          spreadRadius: 2,
+        ),
+      ];
+      resolvedBorderWidth *= 2;
+    } else if (hovered) {
+      borderColor = theme.resources.controlStrokeColorDefault;
+    } else {
+      borderColor = theme.resources.controlStrokeColorSecondary;
+    }
+
+    return AnimatedContainer(
+      duration: theme.fastAnimationDuration,
+      width: expand ? double.infinity : null,
+      height: expand ? double.infinity : null,
+      decoration: BoxDecoration(
+        border: Border.all(
+          color: borderColor,
+          width: resolvedBorderWidth,
+        ),
+        borderRadius: BorderRadius.circular(radius),
+        boxShadow: focused ? boxShadow : null,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius - 1),
+        child: child,
+      ),
+    );
+  }
+}
+
 class Tile extends StatefulWidget {
+  static const double defaultRadius = 4;
+
   const Tile({
     super.key,
     required this.onPressed,
     required this.child,
-    this.radius = 4,
+    this.radius = defaultRadius,
     this.borderWidth,
     this.tolerateMode = false,
   });
@@ -65,27 +128,6 @@ class TileState extends State<Tile> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = FluentTheme.of(context);
-    Color borderColor;
-    List<BoxShadow>? boxShadow;
-    double borderWidth = widget.borderWidth ?? 1;
-
-    if (_isFocused) {
-      borderColor = theme.accentColor;
-      boxShadow = [
-        BoxShadow(
-          color: theme.accentColor.withValues(alpha: 0.5),
-          blurRadius: 10,
-          spreadRadius: 2,
-        ),
-      ];
-      borderWidth *= 2;
-    } else if (_isHovered) {
-      borderColor = theme.resources.controlStrokeColorDefault;
-    } else {
-      borderColor = theme.resources.controlStrokeColorSecondary;
-    }
-
     final child = FocusableActionDetector(
       focusNode: _focusNode,
       onShowFocusHighlight: _handleFocusHighlight,
@@ -93,22 +135,12 @@ class TileState extends State<Tile> {
       actions: {
         ActivateIntent: ActivateLinkAction(context, widget.onPressed),
       },
-      child: AnimatedContainer(
-        duration: theme.fastAnimationDuration,
-        width: double.infinity,
-        height: double.infinity,
-        decoration: BoxDecoration(
-          border: Border.all(
-            color: borderColor,
-            width: borderWidth,
-          ),
-          borderRadius: BorderRadius.circular(widget.radius),
-          boxShadow: _isFocused ? boxShadow : null,
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(widget.radius - 1),
-          child: widget.child,
-        ),
+      child: TileFrame(
+        radius: widget.radius,
+        borderWidth: widget.borderWidth,
+        focused: _isFocused,
+        hovered: _isHovered,
+        child: widget.child,
       ),
     );
 

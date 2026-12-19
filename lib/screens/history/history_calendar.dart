@@ -707,6 +707,7 @@ class _DateLeaf extends StatelessWidget {
         padding: const EdgeInsets.all(8),
         decoration: BoxDecoration(
           color: background,
+          borderRadius: BorderRadius.circular(3),
           border: Border.all(
             color: selected ? ink : Colors.transparent,
             width: 2,
