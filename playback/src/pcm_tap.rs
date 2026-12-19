@@ -12,6 +12,7 @@
 //! the ring in batches. Batches hold whole frames and go into the ring whole or not at all, and
 //! staging only starts at a frame boundary, so the consumer always sees aligned interleaved frames.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -26,7 +27,85 @@ pub const PCM_TAP_CAPACITY: usize = 1 << 17;
 /// Samples staged on the audio thread before they are moved to the ring.
 const BATCH: usize = 1024;
 
+/// Most track starts the log holds at once. It is allocated up front, because the audio thread
+/// writes to it; a consumer that does not read for this many track changes loses batches.
+const MARKS_CAPACITY: usize = 64;
+
+/// Where each source (track) starts in the ring, counted in samples that went into the ring.
+///
+/// The ring carries no tag of its own, so a consumer that wants to know which track a sample
+/// belongs to reads this log: the producer notes a mark before the first batch of every new
+/// source, and the consumer asks for the marks of the samples it has just popped
+/// ([`PcmMarks::consume`]). With it a consumer can tell the tail of one track from the head of
+/// the next even when both are in the ring at once.
+pub struct PcmMarks {
+    log: Mutex<MarkLog>,
+}
+
+struct MarkLog {
+    /// Samples that went into the ring, in total.
+    written: u64,
+    /// Samples the consumer has taken out, in total.
+    read: u64,
+    /// The source the last batch came from (0 when none yet or after a new ring).
+    last_source: u64,
+    /// `(first sample, source)` for each source start not yet taken.
+    marks: VecDeque<(u64, u64)>,
+}
+
+impl PcmMarks {
+    fn new() -> Self {
+        Self {
+            log: Mutex::new(MarkLog {
+                written: 0,
+                read: 0,
+                last_source: 0,
+                marks: VecDeque::with_capacity(MARKS_CAPACITY),
+            }),
+        }
+    }
+
+    /// Audio thread: note a batch of `len` samples of `source` that is about to go into the ring.
+    /// Returns false (the batch must be dropped) when the log is busy or full.
+    fn note(&self, source: u64, len: usize) -> bool {
+        let Ok(mut log) = self.log.try_lock() else {
+            return false;
+        };
+        if source != log.last_source {
+            if log.marks.len() >= MARKS_CAPACITY {
+                return false;
+            }
+            let at = log.written;
+            log.marks.push_back((at, source));
+            log.last_source = source;
+        }
+        log.written += len as u64;
+        true
+    }
+
+    /// Consumer: the consumer has just taken `count` samples out of the ring. Fills `out` with
+    /// `(index of the first sample, source)` for each source that starts among them, in order.
+    pub fn consume(&self, count: usize, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = log.read;
+        let end = start + count as u64;
+        while let Some(&(at, source)) = log.marks.front() {
+            if at >= end {
+                break;
+            }
+            log.marks.pop_front();
+            out.push((at.saturating_sub(start) as usize, source));
+        }
+        log.read = end;
+    }
+}
+
 pub struct PcmTap {
+    /// The marks of the current ring: every ring has marks of its own, so a consumer of an old
+    /// ring can never move the reading place of the new one.
+    marks: Mutex<Arc<PcmMarks>>,
+    next_source: AtomicU64,
     enabled: AtomicBool,
     capacity: usize,
     channels: Arc<AtomicU32>,
@@ -44,6 +123,8 @@ impl PcmTap {
 
     pub fn with_capacity(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
+            marks: Mutex::new(Arc::new(PcmMarks::new())),
+            next_source: AtomicU64::new(1),
             enabled: AtomicBool::new(false),
             capacity,
             channels: Arc::new(AtomicU32::new(0)),
@@ -65,6 +146,33 @@ impl PcmTap {
     /// Current generation of the ring buffer. Increments on each recreation.
     pub fn generation(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.generation)
+    }
+
+    /// Where each track starts in the ring (see [`PcmMarks`]).
+    pub fn marks(&self) -> Arc<PcmMarks> {
+        Arc::clone(&self.marks.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// [`Self::take_consumer`], with the marks of the same ring.
+    ///
+    /// Allocates the ring (and starts its marks) lazily on the first checkout, as
+    /// [`Self::take_consumer`] does. Lock order: consumer, producer, marks.
+    pub fn take_consumer_with_marks(&self) -> Option<(Consumer<f32>, Arc<PcmMarks>)> {
+        // The ring is replaced under this lock, so the marks are those of this consumer's ring.
+        let mut consumer_guard = self.consumer.lock().ok()?;
+        if let Some(consumer) = consumer_guard.take() {
+            let marks = self.marks();
+            return Some((consumer, marks));
+        }
+        let mut producer_guard = self.producer.lock().ok()?;
+        if producer_guard.is_some() {
+            return None;
+        }
+        let (new_producer, new_consumer) = RingBuffer::new(self.capacity);
+        *producer_guard = Some(new_producer);
+        let fresh = Arc::new(PcmMarks::new());
+        *self.marks.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&fresh);
+        Some((new_consumer, fresh))
     }
 
     /// Channel count of the current source (0 before the first track).
@@ -101,6 +209,9 @@ impl PcmTap {
                     self.producer.lock().unwrap_or_else(PoisonError::into_inner);
                 *producer_guard = None;
                 *consumer_guard = None;
+                // The ring is gone: its marks mean nothing to the next one.
+                *self.marks.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Arc::new(PcmMarks::new());
                 drop(consumer);
                 return;
             }
@@ -125,8 +236,10 @@ impl PcmTap {
         // Lock consumer first as it's less likely to be held during audio playback.
         let mut consumer_guard = self.consumer.lock().unwrap_or_else(PoisonError::into_inner);
         let mut producer_guard = self.producer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut marks_guard = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
 
         if producer_guard.is_none() && consumer_guard.is_none() {
+            *marks_guard = Arc::new(PcmMarks::new());
             self.generation.fetch_add(1, Ordering::AcqRel);
             return;
         }
@@ -136,6 +249,8 @@ impl PcmTap {
         // Both locks acquired - replace atomically
         let old_producer = producer_guard.replace(new_producer);
         let old_consumer = consumer_guard.replace(new_consumer);
+        // The new ring starts at 0: the old marks mean nothing to it.
+        *marks_guard = Arc::new(PcmMarks::new());
         drop(old_producer);
         drop(old_consumer);
 
@@ -184,12 +299,13 @@ impl PcmTap {
             remaining_in_span,
             active: false,
             source_generation: self.generation.load(Ordering::Acquire),
+            source_id: self.next_source.fetch_add(1, Ordering::Relaxed),
         }
     }
 
     /// Move staged samples to the ring, dropping all of them if the producer is busy or the ring
     /// cannot take them all (a partial batch would split a frame and shift the channels).
-    fn push(&self, samples: &[f32], source_generation: u64) {
+    fn push(&self, samples: &[f32], source_generation: u64, source_id: u64) {
         if let Ok(mut producer_guard) = self.producer.try_lock()
             && let Some(producer) = producer_guard.as_mut()
             && let Ok(mut chunk) = producer.write_chunk_uninit(samples.len())
@@ -199,6 +315,14 @@ impl PcmTap {
             // generation won't match and we discard the batch, preventing old-format samples
             // from reaching the new-format consumer.
             if source_generation != self.generation.load(Ordering::Acquire) {
+                return;
+            }
+            // The mark goes in before the samples, so a consumer never pops samples whose
+            // source it cannot find.
+            let Ok(marks) = self.marks.try_lock() else {
+                return;
+            };
+            if !marks.note(source_id, samples.len()) {
                 return;
             }
             let (first, second) = chunk.as_mut_slices();
@@ -233,6 +357,8 @@ pub struct PcmTapSource<S: Source> {
     /// The generation when this source was created - if this doesn't match current generation,
     /// this source should not write to the ring
     source_generation: u64,
+    /// Which source this is, for [`PcmMarks`] (never 0).
+    source_id: u64,
 }
 
 impl<S: Source> PcmTapSource<S> {
@@ -285,8 +411,11 @@ impl<S: Source> PcmTapSource<S> {
         }
         // Only flush if we're still on the current generation
         if self.source_generation == self.tap.generation.load(Ordering::Acquire) {
-            self.tap
-                .push(&self.staged[..self.len], self.source_generation);
+            self.tap.push(
+                &self.staged[..self.len],
+                self.source_generation,
+                self.source_id,
+            );
         }
         self.len = 0;
     }
@@ -422,6 +551,60 @@ mod tests {
         }
         assert_eq!(tap.channels().load(Ordering::Relaxed), 2);
         assert_eq!(tap.sample_rate().load(Ordering::Relaxed), 48_000);
+    }
+
+    #[test]
+    fn each_source_starts_a_mark_at_its_first_sample() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let marks = tap.marks();
+        let mut consumer = tap.take_consumer().unwrap();
+        let _: Vec<f32> = tap.wrap(source(vec![1; 3000])).collect();
+        let _: Vec<f32> = tap.wrap(source(vec![2; 1000])).collect();
+        let mut taken = 0;
+        while consumer.pop().is_ok() {
+            taken += 1;
+        }
+        assert_eq!(taken, 4000);
+        let mut starts = Vec::new();
+        // Only the first part is taken at first: the second source's mark stays for later.
+        marks.consume(2000, &mut starts);
+        assert_eq!(starts, [(0, 1)]);
+        marks.consume(2000, &mut starts);
+        assert_eq!(starts, [(1000, 2)]);
+        marks.consume(0, &mut starts);
+        assert!(starts.is_empty());
+    }
+
+    #[test]
+    fn marks_follow_a_lazily_allocated_ring() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        // The ring is not there until a consumer is taken; the taker gets the marks of it.
+        let (mut consumer, marks) = tap
+            .take_consumer_with_marks()
+            .expect("the first checkout allocates the ring");
+        let _: Vec<f32> = tap.wrap(source(vec![1; 3000])).collect();
+        let _: Vec<f32> = tap.wrap(source(vec![2; 1000])).collect();
+        let mut taken = 0;
+        while consumer.pop().is_ok() {
+            taken += 1;
+        }
+        assert_eq!(taken, 4000);
+        let mut starts = Vec::new();
+        marks.consume(4000, &mut starts);
+        assert_eq!(starts, [(0, 1), (3000, 2)]);
+        // Only one end is out: a second checkout finds none.
+        assert!(tap.take_consumer_with_marks().is_none());
+        // Disabled, the ring is reclaimed with its marks.
+        tap.set_enabled(false);
+        tap.restore_consumer(consumer);
+        let (_consumer, fresh) = tap
+            .take_consumer_with_marks()
+            .expect("a reclaimed ring is allocated again");
+        fresh.consume(1_000_000, &mut starts);
+        assert!(starts.is_empty());
+        assert!(!Arc::ptr_eq(&marks, &fresh));
     }
 
     #[test]
