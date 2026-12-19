@@ -2,7 +2,8 @@
 //! remote-controls, and of what a visualizer that runs on the controlling device does with them.
 //! Each asserts what the hub does today, so that a change of it shows up here; none of them says
 //! that the behaviour is wanted. Every probed stage prints one `FEEDROW` line (see
-//! [`Probe::row`]) with everything it observed.
+//! [`Probe::row`]) with everything it observed. No probe here starts a visualizer under remote
+//! control: `visualizer_remote_start` does, and with it the hub asks for the spectrum itself.
 
 use super::visualizer_start_probe::{
     ConsumerState, OBSERVE_DEADLINE, Outcome, PROBE_TURN, SPECTRUM_DEADLINE, consumer_state,
@@ -14,7 +15,6 @@ use crate::messages::{
     SetVisualizerLogRequest, StartVisualizerRequest, StopVisualizerRequest, VisualizerFeedChart,
     VisualizerFeedCovers,
 };
-use crate::utils::LocalLibrary;
 use anyhow::ensure;
 use playback::player::PlaybackState as PlayerPlaybackState;
 use std::sync::PoisonError;
@@ -22,37 +22,37 @@ use visualizer::FrameSnapshot;
 
 /// How long a probe waits for the chart and the covers of a track, which the playing device
 /// analyses and reads before it sends them.
-const FEED_DEADLINE: Duration = Duration::from_secs(30);
+pub(super) const FEED_DEADLINE: Duration = Duration::from_secs(30);
 /// How long the feed must have stood still before a window that expects nothing begins, so that
 /// a message already on its way is not counted in it.
 const QUIET: Duration = Duration::from_millis(500);
 /// How long the controller keeps trying to reconnect: longer than every stage that watches it
 /// meanwhile.
-const RECONNECT_DEADLINE: Duration = Duration::from_secs(60);
+pub(super) const RECONNECT_DEADLINE: Duration = Duration::from_secs(60);
 /// How many spectrum frames or frame snapshots a stage waits for before it says that they keep
 /// coming: about a second of a feed that plays.
-const FLOWING: usize = 20;
+pub(super) const FLOWING: usize = 20;
 /// How often a track is queued, so that it outlasts the stages that watch it play.
-const COPIES: usize = 12;
+pub(super) const COPIES: usize = 12;
 
 fn locked<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The controlling device `a`, whose UI signals are recorded, and the device `b` it controls.
-struct Peers {
-    a: Fixture,
-    b: Fixture,
-    signals: Arc<RecordedSignals>,
-    address: SocketAddr,
-    fingerprint: String,
-    _directories: [TempDir; 2],
+pub(super) struct Peers {
+    pub(super) a: Fixture,
+    pub(super) b: Fixture,
+    pub(super) signals: Arc<RecordedSignals>,
+    pub(super) address: SocketAddr,
+    pub(super) fingerprint: String,
+    pub(super) _directories: [TempDir; 2],
 }
 
 impl Peers {
     /// Two paired nodes, `b` with its library open. `a` opens its own when `a_local` says so,
     /// as a device that plays before it turns to remote control has.
-    async fn new(a_local: bool) -> Result<Self> {
+    pub(super) async fn new(a_local: bool) -> Result<Self> {
         let directories = [tempfile::tempdir()?, tempfile::tempdir()?];
         let signals = Arc::new(RecordedSignals::default());
         let a = fixture_with_reconnect_config(
@@ -109,7 +109,7 @@ impl Peers {
     }
 
     /// How many signals the controller's UI was sent so far.
-    fn mark(&self) -> usize {
+    pub(super) fn mark(&self) -> usize {
         locked(&self.signals.0).len()
     }
 
@@ -122,7 +122,7 @@ impl Peers {
 
     /// Stops the controlled device's server, which goes on playing, and waits for the
     /// controller to notice.
-    async fn disconnect(&self) -> Result<()> {
+    pub(super) async fn disconnect(&self) -> Result<()> {
         let mark = self.mark();
         self.b.manager.stop().await?;
         wait_until("the controller to start reconnecting", || async {
@@ -133,7 +133,7 @@ impl Peers {
         .await
     }
 
-    async fn reconnect(&self) -> Result<()> {
+    pub(super) async fn reconnect(&self) -> Result<()> {
         let mark = self.mark();
         self.b
             .manager
@@ -160,32 +160,51 @@ impl Peers {
         a.and(b)
     }
 
-    /// Ends a probe: the visualizer of the controller is stopped through its current UI and both
-    /// nodes shut down, whatever the probe's body returned.
-    async fn finish(&self, body: Result<()>) -> Result<()> {
+    /// Ends a probe: the visualizer of the controller is stopped and both nodes shut down,
+    /// whatever the probe's body returned.
+    pub(super) async fn finish(&self, body: Result<()>) -> Result<()> {
         let node = &self.a.global_params.node;
         let stopped = match node.current_ui().await {
             Ok(ui) => dispatch_gui_request(&ui, &StopVisualizerRequest { call_id: None })
                 .await
                 .map(|_| ()),
-            Err(error) => Err(error),
+            // The node holds its UI weakly. The request listeners that keep a UI alive in the
+            // app end here as soon as any other test of the process starts listeners of its
+            // own, so the UI may be gone with the body that held it: stop without one then.
+            Err(_) => {
+                let tap = self.a.global_params.player.lock().await.pcm_tap();
+                let visualizer = node.node_visualizer().visualizer();
+                tap.set_enabled(false);
+                visualizer.set_frame_listener(None);
+                visualizer.set_covers_listener(None);
+                if let Some(input) = visualizer.stop() {
+                    tap.restore_consumer(input.consumer);
+                }
+                Ok(())
+            }
         };
         let down = self.shutdown().await;
-        body.and(stopped).and(down)
+        body.and(stopped.context("stop the visualizer when the probe ends"))
+            .and(down.context("shut the devices down"))
     }
 }
 
 /// A track of the controlled device's library, with cover art of its own.
-struct Track {
-    name: &'static str,
-    id: i32,
-    item: PlayingItemRef,
-    playing: PlayingItem,
-    cover: Vec<u8>,
+pub(super) struct Track {
+    pub(super) name: &'static str,
+    pub(super) id: i32,
+    pub(super) item: PlayingItemRef,
+    pub(super) playing: PlayingItem,
+    pub(super) cover: Vec<u8>,
 }
 
 impl Track {
-    async fn new(b: &Fixture, name: &'static str, file: &str, cover: Vec<u8>) -> Result<Self> {
+    pub(super) async fn new(
+        b: &Fixture,
+        name: &'static str,
+        file: &str,
+        cover: Vec<u8>,
+    ) -> Result<Self> {
         let id = session_audio(b, file).await?;
         attach_test_cover(b, id, &cover).await?;
         let item = library_track_for_id(b, id).await?;
@@ -199,7 +218,7 @@ impl Track {
     }
 }
 
-fn demo_cover() -> Result<Vec<u8>> {
+pub(super) fn demo_cover() -> Result<Vec<u8>> {
     Ok(fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/demo_cover.webp"),
     )?)
@@ -207,13 +226,13 @@ fn demo_cover() -> Result<Vec<u8>> {
 
 /// The spectrum frames the controlled device's player produces, read from a subscription of the
 /// test's own beside the one its session holds.
-struct Produced {
-    frames: Arc<StdMutex<Vec<Vec<f32>>>>,
-    task: JoinHandle<()>,
+pub(super) struct Produced {
+    pub(super) frames: Arc<StdMutex<Vec<Vec<f32>>>>,
+    pub(super) task: JoinHandle<()>,
 }
 
 impl Produced {
-    async fn of(b: &Fixture) -> Self {
+    pub(super) async fn of(b: &Fixture) -> Self {
         let receiver = b.global_params.player.lock().await.subscribe_realtime_fft();
         let frames = Arc::new(StdMutex::new(Vec::new()));
         let task = tokio::spawn({
@@ -236,23 +255,23 @@ impl Drop for Produced {
 
 /// What a cover payload of the controller's visualizer held.
 #[derive(Clone)]
-struct CoverNote {
-    playing: Option<Vec<u8>>,
-    random: usize,
+pub(super) struct CoverNote {
+    pub(super) playing: Option<Vec<u8>>,
+    pub(super) random: usize,
 }
 
 /// What a frame snapshot of the controller's visualizer held.
 #[derive(Clone)]
-struct FrameNote {
-    scene: String,
-    song_time: f32,
+pub(super) struct FrameNote {
+    pub(super) scene: String,
+    pub(super) song_time: f32,
     /// Whether the frame was drawn with a chart of the song.
-    has_chart: bool,
-    covers: u32,
-    spectrum: Vec<f32>,
+    pub(super) has_chart: bool,
+    pub(super) covers: u32,
+    pub(super) spectrum: Vec<f32>,
     /// The newest samples the worker read from this device's own tap: nothing in the feed
     /// stands in for them.
-    waveform: Vec<f32>,
+    pub(super) waveform: Vec<f32>,
 }
 
 impl FrameNote {
@@ -272,13 +291,13 @@ impl FrameNote {
     }
 }
 
-fn non_zero(spectra: &[&[f32]]) -> bool {
+pub(super) fn non_zero(spectra: &[&[f32]]) -> bool {
     spectra
         .iter()
         .any(|spectrum| spectrum.iter().any(|value| *value > f32::EPSILON))
 }
 
-fn changing(spectra: &[&[f32]]) -> bool {
+pub(super) fn changing(spectra: &[&[f32]]) -> bool {
     spectra.windows(2).any(|pair| pair[0] != pair[1])
 }
 
@@ -287,52 +306,52 @@ fn slices(spectra: &[Vec<f32>]) -> Vec<&[f32]> {
 }
 
 /// Where a stage begins in everything a probe records.
-struct Marks {
-    wire: usize,
-    produced: usize,
-    payloads: usize,
-    frames: usize,
+pub(super) struct Marks {
+    pub(super) wire: usize,
+    pub(super) produced: usize,
+    pub(super) payloads: usize,
+    pub(super) frames: usize,
 }
 
 /// Everything recorded since the marks of a stage.
-struct Seen {
+pub(super) struct Seen {
     /// The controlled device's reports that reached the controller's UI.
-    statuses: Vec<PlaybackStatus>,
+    pub(super) statuses: Vec<PlaybackStatus>,
     /// The `RealtimeFFT` values that reached the controller's UI.
-    spectra: Vec<Vec<f32>>,
+    pub(super) spectra: Vec<Vec<f32>>,
     /// The items of the `VisualizerFeedChart`s that reached the controller's UI and decode.
-    charts: Vec<PlayingItemRef>,
-    covers: Vec<VisualizerFeedCovers>,
+    pub(super) charts: Vec<PlayingItemRef>,
+    pub(super) covers: Vec<VisualizerFeedCovers>,
     /// The spectrum frames the controlled device's player produced.
-    produced: Vec<Vec<f32>>,
+    pub(super) produced: Vec<Vec<f32>>,
     /// The cover payloads the controller's visualizer handed to its listener.
-    payloads: Vec<CoverNote>,
+    pub(super) payloads: Vec<CoverNote>,
     /// The frame snapshots the controller's visualizer handed to its listener.
-    frames: Vec<FrameNote>,
+    pub(super) frames: Vec<FrameNote>,
 }
 
 impl Seen {
-    fn spectrum_arrives(&self) -> bool {
+    pub(super) fn spectrum_arrives(&self) -> bool {
         let spectra = slices(&self.spectra);
         spectra.len() >= FLOWING && non_zero(&spectra) && changing(&spectra)
     }
 
-    fn chart_of(&self, track: &Track) -> bool {
+    pub(super) fn chart_of(&self, track: &Track) -> bool {
         self.charts.contains(&track.item)
     }
 
-    fn covers_of(&self, track: &Track) -> bool {
+    pub(super) fn covers_of(&self, track: &Track) -> bool {
         self.covers.iter().any(|covers| covers.item == track.item)
     }
 
-    fn frame_spectra(&self) -> Vec<&[f32]> {
+    pub(super) fn frame_spectra(&self) -> Vec<&[f32]> {
         self.frames
             .iter()
             .map(|frame| frame.spectrum.as_slice())
             .collect()
     }
 
-    fn frame_waveforms(&self) -> Vec<&[f32]> {
+    pub(super) fn frame_waveforms(&self) -> Vec<&[f32]> {
         self.frames
             .iter()
             .map(|frame| frame.waveform.as_slice())
@@ -340,7 +359,7 @@ impl Seen {
     }
 
     /// Whether snapshots keep coming with a spectrum that moves, as one fed by audio does.
-    fn frames_move(&self) -> bool {
+    pub(super) fn frames_move(&self) -> bool {
         let spectra = self.frame_spectra();
         spectra.len() >= FLOWING && non_zero(&spectra) && changing(&spectra)
     }
@@ -355,20 +374,20 @@ impl Seen {
 
 /// The recorders of one probe: the controller's UI signals, the controlled device's spectrum
 /// frames, and the listeners on the controller's own visualizer.
-struct Probe<'a> {
-    peers: &'a Peers,
-    tracks: &'a [Track],
-    produced: Produced,
-    payloads: Arc<StdMutex<Vec<CoverNote>>>,
+pub(super) struct Probe<'a> {
+    pub(super) peers: &'a Peers,
+    pub(super) tracks: &'a [Track],
+    pub(super) produced: Produced,
+    pub(super) payloads: Arc<StdMutex<Vec<CoverNote>>>,
     /// The frame snapshots, if the probe has a visualizer running on the controller.
-    frames: Option<Arc<StdMutex<Vec<FrameNote>>>>,
+    pub(super) frames: Option<Arc<StdMutex<Vec<FrameNote>>>>,
 }
 
 impl<'a> Probe<'a> {
     /// Sets the listeners on the controller's visualizer in place of the ones a start set, which
     /// write to the snapshot and cover slots every test of this process shares. The frame
     /// listener is set only `with_frames`, for a visualizer that runs.
-    async fn new(peers: &'a Peers, tracks: &'a [Track], with_frames: bool) -> Self {
+    pub(super) async fn new(peers: &'a Peers, tracks: &'a [Track], with_frames: bool) -> Self {
         let visualizer = Arc::clone(peers.a.global_params.node.node_visualizer().visualizer());
         let payloads = Arc::new(StdMutex::new(Vec::new()));
         visualizer.set_covers_listener(Some(Arc::new({
@@ -397,7 +416,7 @@ impl<'a> Probe<'a> {
         }
     }
 
-    fn marks(&self) -> Marks {
+    pub(super) fn marks(&self) -> Marks {
         Marks {
             wire: self.peers.mark(),
             produced: locked(&self.produced.frames).len(),
@@ -409,7 +428,7 @@ impl<'a> Probe<'a> {
         }
     }
 
-    fn seen(&self, marks: &Marks) -> Result<Seen> {
+    pub(super) fn seen(&self, marks: &Marks) -> Result<Seen> {
         let mut seen = Seen {
             statuses: Vec::new(),
             spectra: Vec::new(),
@@ -450,7 +469,7 @@ impl<'a> Probe<'a> {
     /// Reads what came since `marks` until `done` says so or `window` has passed, whichever is
     /// first, and tells which it was. With a `done` that never holds this is a bounded window
     /// for something that may not come at all.
-    async fn watch(
+    pub(super) async fn watch(
         &self,
         marks: &Marks,
         window: Duration,
@@ -470,13 +489,13 @@ impl<'a> Probe<'a> {
     }
 
     /// The whole of `window`, for a stage in which something is expected not to come.
-    async fn window(&self, marks: &Marks, window: Duration) -> Result<Seen> {
+    pub(super) async fn window(&self, marks: &Marks, window: Duration) -> Result<Seen> {
         Ok(self.watch(marks, window, |_| false).await?.0)
     }
 
     /// Waits until no spectrum has reached the controller's UI for [`QUIET`], and, if
     /// `production_too`, until the controlled device has produced none for as long either.
-    async fn quiet(&self, production_too: bool) -> Result<()> {
+    pub(super) async fn quiet(&self, production_too: bool) -> Result<()> {
         let count = || {
             let arrived = locked(&self.peers.signals.0)
                 .iter()
@@ -634,44 +653,9 @@ impl<'a> Probe<'a> {
     }
 }
 
-/// Dispatches the start a UI in remote control sends and checks that it is refused as before,
-/// without touching a visualizer that runs: no viewport request and no listener of its own.
-async fn refused_start(ui: &Arc<GlobalParams>) -> Result<String> {
-    let node = &ui.node;
-    let visualizer = Arc::clone(node.node_visualizer().visualizer());
-    ensure!(
-        Arc::ptr_eq(&node.current_ui().await?, ui),
-        "the node no longer gives these parameters as its current UI"
-    );
-    ensure!(LocalLibrary::from_global(ui).or_service().is_err());
-    let before = visualizer.status();
-    let start = Outcome::of(
-        &dispatch_gui_request(
-            ui,
-            &StartVisualizerRequest {
-                fps: 30,
-                call_id: None,
-            },
-        )
-        .await,
-    );
-    ensure!(
-        start.is_no_library(),
-        "the start was not refused: {start:?}"
-    );
-    let after = visualizer.status();
-    ensure!(after.running == before.running);
-    ensure!(after.last_error == before.last_error);
-    Ok(format!(
-        "{}, refused at or_service (Unavailable); running stays {}",
-        start.returned(),
-        after.running
-    ))
-}
-
 /// Opens the controlled device's library on the controller and checks that it is remote control
 /// with no library of this device behind it.
-async fn open_remote(peers: &Peers) -> Result<Arc<GlobalParams>> {
+pub(super) async fn open_remote(peers: &Peers) -> Result<Arc<GlobalParams>> {
     let node = peers.a.global_params.node.clone();
     let ui = open_remote_control_record(node.clone(), &peers.fingerprint).await?;
     ensure!(ui.library.is_none());
@@ -692,7 +676,7 @@ async fn open_remote(peers: &Peers) -> Result<Arc<GlobalParams>> {
 /// Plays on the controlled device through the controller's UI and waits until its player plays,
 /// its tap carries samples, and its playing report has reached the controller's visualizer
 /// through the receive path of the remote backend alone.
-async fn play_remote(peers: &Peers, ui: &GlobalParams) -> Result<()> {
+pub(super) async fn play_remote(peers: &Peers, ui: &GlobalParams) -> Result<()> {
     let mark = peers.mark();
     dispatch_gui_request(ui, &PlayRequest { call_id: None }).await?;
     wait_player(&peers.b, |status| {
@@ -767,14 +751,13 @@ async fn feed_without_a_local_library(peers: &Peers) -> Result<()> {
     ensure!(queued.produced.is_empty() && queued.spectra.is_empty());
     ensure!(queued.charts.is_empty() && queued.covers.is_empty());
     ensure!(visualizer.is_feed_playback());
-    let start = refused_start(&ui).await?;
     probe
         .row(
             case,
             "connected, tracks queued, not playing",
             &queued,
             SPECTRUM_DEADLINE,
-            &start,
+            "not dispatched",
         )
         .await?;
 
@@ -806,14 +789,13 @@ async fn feed_without_a_local_library(peers: &Peers) -> Result<()> {
             .last()
             .is_some_and(|payload| payload.playing.as_deref() == cover)
     );
-    let start = refused_start(&ui).await?;
     probe
         .row(
             case,
             "playing, spectrum switch left at its default",
             &default,
             SPECTRUM_DEADLINE,
-            &start,
+            "not dispatched",
         )
         .await?;
     eprintln!(
@@ -826,14 +808,13 @@ async fn feed_without_a_local_library(peers: &Peers) -> Result<()> {
     })
     .await?;
     ensure!(arrives, "no moving spectrum came after the switch");
-    let start = refused_start(&ui).await?;
     probe
         .row(
             case,
             "playing, spectrum switched on through the controller's UI listener",
             &enabled,
             OBSERVE_DEADLINE,
-            &start,
+            "not dispatched",
         )
         .await?;
 
@@ -852,14 +833,13 @@ async fn feed_without_a_local_library(peers: &Peers) -> Result<()> {
     let marks = probe.marks();
     let off = probe.window(&marks, SPECTRUM_DEADLINE).await?;
     ensure!(off.produced.is_empty() && off.spectra.is_empty());
-    let start = refused_start(&ui).await?;
     probe
         .row(
             case,
             "playing, spectrum switched off again through the controller",
             &off,
             SPECTRUM_DEADLINE,
-            &start,
+            "not dispatched",
         )
         .await?;
 
@@ -874,7 +854,7 @@ async fn feed_without_a_local_library(peers: &Peers) -> Result<()> {
 
 /// Starts the visualizer for the controller's own library while a local track plays, as its UI
 /// does, and returns the probe that listens to it from then on.
-async fn start_local_visualizer<'a>(
+pub(super) async fn start_local_visualizer<'a>(
     peers: &'a Peers,
     tracks: &'a [Track],
     file: &str,
@@ -1028,7 +1008,6 @@ async fn frames_from_local_to_a_playing_remote_and_back(peers: &Peers) -> Result
     // The spectrum is the feed's; the samples are still those this device's player left in
     // its tap when it paused.
     ensure!(!changing(&enabled.frame_waveforms()));
-    let start = refused_start(&remote).await?;
     carried(peers).await?;
     probe
         .row(
@@ -1036,7 +1015,7 @@ async fn frames_from_local_to_a_playing_remote_and_back(peers: &Peers) -> Result
             "remote, playing, spectrum switched on",
             &enabled,
             OBSERVE_DEADLINE,
-            &start,
+            "not dispatched",
         )
         .await?;
 
@@ -1295,14 +1274,13 @@ async fn feed_across_a_track_change_and_a_reconnect(peers: &Peers) -> Result<()>
         })
         .await?;
     ensure!(fed, "the feed did not come back whole after the reconnect");
-    let start = refused_start(&remote).await?;
     probe
         .row(
             case,
             "reconnected, switch not sent again",
             &back,
             FEED_DEADLINE,
-            &start,
+            "not dispatched",
         )
         .await?;
 

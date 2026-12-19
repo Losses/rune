@@ -1,7 +1,8 @@
-//! Characterization probes of where starting the visualizer is refused or fails for each kind of
-//! playback input. Each asserts what the hub does today, so that a change of it shows up here;
-//! none of them says that the behaviour is wanted. Every probed stage prints one `P5ROW` line
-//! (see [`Row::print`]) with everything it observed.
+//! Probes of where starting the visualizer is refused or fails for each kind of playback input.
+//! The ones named `characterizes_` assert what the hub does today, so that a change of it shows
+//! up here, without saying that the behaviour is wanted; the others assert that a device which
+//! remote-controls another Rune device starts its visualizer. Every probed stage prints one
+//! `P5ROW` line (see [`Row::print`]) with everything it observed.
 
 use super::*;
 use crate::messages::{
@@ -83,8 +84,8 @@ impl Outcome {
 enum Refusal {
     /// Started: nothing refused.
     Nowhere,
-    /// `LocalLibrary::or_service`, the first statement of both handlers.
-    OrService,
+    /// `LocalLibrary::for_visualizer`, the first statement of both handlers.
+    LibraryCheck,
     /// `PcmTap::take_consumer` gave nothing.
     Consumer,
     /// `Visualizer::start`, or its thread afterwards.
@@ -96,7 +97,7 @@ impl Refusal {
     fn not_reached(self) -> &'static str {
         match self {
             Self::Nowhere => "none",
-            Self::OrService => {
+            Self::LibraryCheck => {
                 "log target, covers, PCM tap, restart stop, consumer, listeners, start, frames"
             }
             Self::Consumer => "tap enable, listeners, start, frames",
@@ -131,9 +132,12 @@ pub(super) enum ConsumerState {
 struct Attempt {
     log: Option<Outcome>,
     start: Option<Outcome>,
-    /// What `or_service` gives for the same parameters, asked on its own: it has no effect, so
-    /// it tells a refusal there from one by the dispatch.
+    /// What `or_service`, which every other request about this device's data uses, gives for the
+    /// same parameters, asked on its own.
     or_service_refuses: bool,
+    /// What the library check of the two visualizer handlers gives for the same parameters,
+    /// asked on its own: it has no effect, so it tells a refusal there from one by the dispatch.
+    library_check_refuses: bool,
     /// Whether the node still gave these parameters as its current UI at the dispatch.
     ui_current: bool,
     error_before: Option<String>,
@@ -141,6 +145,8 @@ struct Attempt {
     running: bool,
     inputs: VisualizerInputs,
     consumer: ConsumerState,
+    /// Whether this device's PCM tap copies samples after the dispatches.
+    tap_enabled: bool,
     frame: Frame,
     refusal: Refusal,
 }
@@ -193,11 +199,12 @@ impl Row<'_> {
             errors.join("; ")
         };
         eprintln!(
-            "P5ROW | {} / {} | {}; or_service alone refuses: {}; params are current UI: {} | {} | {} | {} | {} (before: {:?}) | {} | {:?} | {:?} | {:?} | {:?} | {} | {} | `{}` |",
+            "P5ROW | {} / {} | {}; or_service alone refuses: {}; the visualizer's library check alone refuses: {}; params are current UI: {} | {} | {} | {} | {} (before: {:?}) | {} | {:?} | {:?}, tap enabled {} | {:?} | {:?} | {} | {} | `{}` |",
             self.case,
             self.stage,
             self.precondition,
             attempt.or_service_refuses,
+            attempt.library_check_refuses,
             attempt.ui_current,
             log,
             attempt
@@ -212,6 +219,7 @@ impl Row<'_> {
             attempt.running,
             attempt.inputs,
             attempt.consumer,
+            attempt.tap_enabled,
             attempt.frame,
             attempt.refusal,
             attempt.refusal.not_reached(),
@@ -339,6 +347,7 @@ async fn attempt(ui: &Arc<GlobalParams>, order: Order, hold_consumer: bool) -> R
     let visualizer = Arc::clone(node.node_visualizer().visualizer());
     let tap = ui.player.lock().await.pcm_tap();
     let or_service_refuses = LocalLibrary::from_global(ui).or_service().is_err();
+    let library_check_refuses = LocalLibrary::from_global(ui).for_visualizer().is_err();
     let ui_current = node
         .current_ui()
         .await
@@ -384,6 +393,7 @@ async fn attempt(ui: &Arc<GlobalParams>, order: Order, hold_consumer: bool) -> R
     };
     let status = visualizer.status();
     let consumer = consumer_state(&tap, held.is_some(), status.running);
+    let tap_enabled = tap.is_enabled();
     if let Some(held) = held {
         tap.restore_consumer(held);
     }
@@ -397,10 +407,12 @@ async fn attempt(ui: &Arc<GlobalParams>, order: Order, hold_consumer: bool) -> R
     let new_error = (after.last_error != error_before)
         .then_some(after.last_error.as_deref())
         .flatten();
-    // Without a start the log request is the one judged: it is refused at `or_service` or
+    // Without a start the log request is the one judged: it is refused at the library check or
     // nowhere.
     let refusal = match (start.as_ref().or(log.as_ref()), new_error) {
-        (Some(outcome), _) if outcome.is_no_library() && or_service_refuses => Refusal::OrService,
+        (Some(outcome), _) if outcome.is_no_library() && library_check_refuses => {
+            Refusal::LibraryCheck
+        }
         (Some(Outcome::Done), Some(TAP_IN_USE)) => Refusal::Consumer,
         (Some(Outcome::Done), None) if after.running || start.is_none() => Refusal::Nowhere,
         (Some(Outcome::Done), _) => Refusal::Start,
@@ -410,12 +422,14 @@ async fn attempt(ui: &Arc<GlobalParams>, order: Order, hold_consumer: bool) -> R
         log,
         start,
         or_service_refuses,
+        library_check_refuses,
         ui_current,
         error_before,
         error_after: after.last_error,
         running: after.running,
         inputs: after.inputs,
         consumer,
+        tap_enabled,
         frame,
         refusal,
     })
@@ -480,13 +494,29 @@ async fn stage(
     Ok(attempt)
 }
 
-fn assert_started(attempt: &Attempt) {
+fn assert_running(attempt: &Attempt) {
     assert_eq!(attempt.start, Some(Outcome::Done));
     assert_eq!(attempt.error_after, None);
     assert!(attempt.running);
     assert_eq!(attempt.consumer, ConsumerState::HeldByVisualizer);
     assert_eq!(attempt.frame, Frame::Observed);
     assert_eq!(attempt.refusal, Refusal::Nowhere);
+}
+
+/// Started beside a library of this device or a service library: this device's tap feeds it.
+fn assert_started(attempt: &Attempt) {
+    assert!(!attempt.library_check_refuses);
+    assert_running(attempt);
+    assert!(attempt.tap_enabled);
+}
+
+/// Started under remote control: every other request about this device's data is still refused
+/// there, and the tap of this device, which does not play, is not made to copy samples.
+fn assert_started_under_remote_control(attempt: &Attempt) {
+    assert!(attempt.or_service_refuses);
+    assert!(!attempt.library_check_refuses);
+    assert_running(attempt);
+    assert!(!attempt.tap_enabled);
 }
 
 /// The start answers as if it had started, and only the status tells that it did not.
@@ -499,14 +529,15 @@ fn assert_tap_in_use(attempt: &Attempt) {
     assert_eq!(attempt.refusal, Refusal::Consumer);
 }
 
-fn assert_refused_by_or_service(attempt: &Attempt) {
+fn assert_refused_by_library_check(attempt: &Attempt) {
     assert!(attempt.or_service_refuses);
+    assert!(attempt.library_check_refuses);
     for outcome in [&attempt.start, &attempt.log].into_iter().flatten() {
         assert!(outcome.is_no_library(), "{outcome:?}");
     }
     assert_eq!(attempt.new_error(), None);
     assert_eq!(attempt.frame, Frame::NotReached);
-    assert_eq!(attempt.refusal, Refusal::OrService);
+    assert_eq!(attempt.refusal, Refusal::LibraryCheck);
 }
 
 /// The four stages of a library whose start reaches the PCM tap: started alone, refused for a
@@ -566,7 +597,29 @@ async fn consumer_stages(case: &str, ui: &Arc<GlobalParams>) -> Result<()> {
     Ok(())
 }
 
-/// The stages of a library whose handlers stop at `or_service`.
+/// The stages of remote control of another Rune device, whose handlers let the start through
+/// without a library of this device: started alone, started after the log request, and the log
+/// request on its own.
+async fn remote_control_stages(case: &str, ui: &Arc<GlobalParams>) -> Result<()> {
+    let alone = stage(case, "Start alone", ui, Order::StartAlone, false).await?;
+    assert_started_under_remote_control(&alone);
+
+    let after_log = stage(case, "Log then Start", ui, Order::LogThenStart, false).await?;
+    assert_eq!(after_log.log, Some(Outcome::Done));
+    assert_started_under_remote_control(&after_log);
+
+    let log = stage(case, "Log alone", ui, Order::LogAlone, false).await?;
+    assert_eq!(log.log, Some(Outcome::Done));
+    assert_eq!(log.start, None);
+    assert_eq!(log.new_error(), None);
+    assert_eq!(log.refusal, Refusal::Nowhere);
+    assert!(!log.running);
+    assert!(!log.tap_enabled);
+    assert_eq!(log.consumer, ConsumerState::Free);
+    Ok(())
+}
+
+/// The stages of a UI with no library at all, whose handlers stop at the library check.
 async fn refused_stages(case: &str, ui: &Arc<GlobalParams>) -> Result<()> {
     for (name, order) in [
         ("Start alone", Order::StartAlone),
@@ -576,7 +629,7 @@ async fn refused_stages(case: &str, ui: &Arc<GlobalParams>) -> Result<()> {
         let refused = stage(case, name, ui, order, false).await?;
         assert_eq!(refused.start.is_some(), order != Order::LogAlone);
         assert_eq!(refused.log.is_some(), order != Order::StartAlone);
-        assert_refused_by_or_service(&refused);
+        assert_refused_by_library_check(&refused);
         assert!(!refused.running);
         assert_eq!(refused.consumer, ConsumerState::Free);
     }
@@ -676,8 +729,7 @@ async fn characterizes_visualizer_start_with_a_service_library() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn characterizes_visualizer_start_under_remote_control_without_a_local_library() -> Result<()>
-{
+async fn visualizer_starts_under_remote_control_without_a_local_library() -> Result<()> {
     use crate::messages::RealtimeFFT;
 
     let _turn = PROBE_TURN.lock().await;
@@ -742,29 +794,30 @@ async fn characterizes_visualizer_start_under_remote_control_without_a_local_lib
         VisualizerInputs::Full
     );
 
-    refused_stages(
+    remote_control_stages(
         "2 RunePeer remote control, no local library, renderer playing",
         &ui,
     )
     .await?;
     assert!(visualizer.is_feed_playback());
 
-    // What the UI is told: the request listener answers the start with a failure.
-    let mut gui = start::<StartVisualizerRequest>(&ui);
+    // What the UI is told: sent through its request listener, the start runs the visualizer.
+    let gui = start::<StartVisualizerRequest>(&ui);
     gui.send(StartVisualizerRequest {
         fps: 30,
         call_id: None,
     });
-    let failure: RequestFailedResponse =
-        timeout(TEST_DEADLINE, gui.receive("RequestFailedResponse")).await?;
+    // The status request tells a running visualizer only once its thread has named how its
+    // frames reach the screen.
+    wait_until("the visualizer to run", || async {
+        let status = visualizer.status();
+        Ok((status.running && status.transport.is_some()).then_some(()))
+    })
+    .await?;
     gui.stop().await;
-    eprintln!(
-        "P5NOTE remote control: the GUI listener answers StartVisualizerRequest with RequestFailedResponse {{ request: {:?}, kind: {:?}, detail: {:?} }}",
-        failure.request, failure.kind, failure.detail
-    );
-    assert_eq!(failure.request, "StartVisualizerRequest");
-    assert_eq!(failure.kind, RequestErrorKind::Unavailable);
-    assert!(!visualizer.status().running);
+    assert_eq!(visualizer.status().last_error, None);
+    let cleanup = status_then_stop(&ui, true).await?;
+    eprintln!("P5NOTE remote control: StartVisualizerRequest through the GUI listener: {cleanup}");
 
     f.shutdown().await
 }
@@ -833,7 +886,7 @@ async fn characterizes_visualizer_start_while_a_hosted_track_plays() -> Result<(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn characterizes_visualizer_start_across_a_remote_disconnect_and_reconnect() -> Result<()> {
+async fn visualizer_starts_across_a_remote_disconnect_and_reconnect() -> Result<()> {
     let _turn = PROBE_TURN.lock().await;
     let f = step(
         "create the reconnect fixture",
@@ -846,7 +899,7 @@ async fn characterizes_visualizer_start_across_a_remote_disconnect_and_reconnect
     assert!(ui.library.is_none());
     assert!(!node.service_library_open());
 
-    refused_stages("5 RunePeer, connected (baseline)", &ui).await?;
+    remote_control_stages("5 RunePeer, connected (baseline)", &ui).await?;
 
     f.disconnect().await?;
     assert!(matches!(
@@ -858,8 +911,9 @@ async fn characterizes_visualizer_start_across_a_remote_disconnect_and_reconnect
     ));
     let reconnecting = node.current_ui().await?;
     assert!(Arc::ptr_eq(&reconnecting, &ui));
-    // The handlers answer for this node alone, so the reconnect does not answer in their place.
-    refused_stages("5 RunePeer, reconnecting", &reconnecting).await?;
+    // The handlers answer for this node alone, so the reconnect does not answer in their place,
+    // and a link that is being restored still counts as remote control.
+    remote_control_stages("5 RunePeer, reconnecting", &reconnecting).await?;
     assert!(matches!(
         node.current_library()?,
         OpenLibrary::RunePeer {
@@ -894,13 +948,46 @@ async fn characterizes_visualizer_start_across_a_remote_disconnect_and_reconnect
     let reconnected = node.current_ui().await?;
     assert!(Arc::ptr_eq(&reconnected, &ui));
     assert!(reconnected.library.is_none());
-    refused_stages("5 RunePeer, after reconnect", &reconnected).await?;
+    remote_control_stages("5 RunePeer, after reconnect", &reconnected).await?;
+
+    f.shutdown().await
+}
+
+/// Without anything open the two handlers still refuse as before: here the remote library whose
+/// link was lost for good, which leaves the UI with no library and no device to follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn characterizes_visualizer_start_refused_after_the_remote_link_is_lost_for_good()
+-> Result<()> {
+    let _turn = PROBE_TURN.lock().await;
+    let f = step(
+        "create the reconnect fixture",
+        Box::pin(ReconnectFixture::new(Duration::from_millis(300))),
+    )
+    .await?;
+    let node = f.a.global_params.node.clone();
+    let ui = node.current_ui().await?;
+    assert!(Arc::ptr_eq(&ui, &f.remote));
+
+    f.b.manager.stop().await?;
+    let _: RemoteConnectionLost = f.wait_signal("RemoteConnectionLost").await?;
+    assert!(matches!(
+        node.current_library()?,
+        OpenLibrary::RunePeer {
+            reconnecting: None,
+            link: None
+        }
+    ));
+    let lost = node.current_ui().await?;
+    assert!(Arc::ptr_eq(&lost, &ui));
+    assert!(lost.library.is_none());
+    assert!(!node.service_library_open());
+    refused_stages("7 RunePeer, link lost for good", &lost).await?;
 
     f.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn characterizes_visualizer_start_from_local_to_remote_control_and_back() -> Result<()> {
+async fn visualizer_starts_from_local_to_remote_control_and_back() -> Result<()> {
     let _turn = PROBE_TURN.lock().await;
     let a_dir = tempfile::tempdir()?;
     let b_dir = tempfile::tempdir()?;
@@ -958,53 +1045,62 @@ async fn characterizes_visualizer_start_from_local_to_remote_control_and_back() 
     assert!(carried.running);
     assert_eq!(carried_consumer, ConsumerState::HeldByVisualizer);
 
-    // Remote: the start is refused, and the visualizer of the local stage runs on untouched.
+    // Remote: the start replaces the visualizer of the local stage. It takes the consumer again
+    // and leaves the tap as that stage left it.
     let precondition_remote = precondition(&remote).await?;
-    let refused = attempt(&remote, Order::LogThenStart, false).await?;
-    assert_eq!(refused.error_before, None);
-    assert!(refused.or_service_refuses);
-    for outcome in [&refused.start, &refused.log] {
-        assert!(outcome.as_ref().is_some_and(Outcome::is_no_library));
-    }
-    assert_eq!(refused.new_error(), None);
-    assert_eq!(refused.refusal, Refusal::OrService);
-    // The frames are those of the visualizer the local stage started, which follows the
-    // renderer's feed by now; the refused start has no part in them.
-    assert!(refused.running);
+    let replaced = attempt(&remote, Order::LogThenStart, false).await?;
+    assert_eq!(replaced.error_before, None);
+    assert!(replaced.or_service_refuses);
+    assert!(!replaced.library_check_refuses);
+    assert_eq!(replaced.log, Some(Outcome::Done));
+    assert_running(&replaced);
+    assert!(replaced.tap_enabled);
     assert!(visualizer.is_feed_playback());
-    assert_eq!(refused.frame, Frame::Observed);
-    assert_eq!(refused.consumer, ConsumerState::HeldByVisualizer);
     let cleanup = status_then_stop(&remote, true).await?;
     Row {
         case,
         stage: "remote, Log then Start with the local stage's visualizer still running",
         precondition: &precondition_remote,
-        attempt: &refused,
+        attempt: &replaced,
         cleanup: &cleanup,
     }
     .print();
-    let stopped = stage(
-        case,
-        "remote, Start alone after the stop",
-        &remote,
-        Order::StartAlone,
-        false,
-    )
-    .await?;
-    assert_refused_by_or_service(&stopped);
-    assert!(!stopped.running);
-    assert_eq!(stopped.consumer, ConsumerState::Free);
 
-    // Local again: the same record opens, and the start takes the consumer once more.
+    // Remote, after the stop: a cold start, which runs without enabling the tap. It is left
+    // running for the switch back.
+    let precondition_cold = precondition(&remote).await?;
+    let cold = attempt(&remote, Order::StartAlone, false).await?;
+    assert_started_under_remote_control(&cold);
+    Row {
+        case,
+        stage: "remote, Start alone after the stop",
+        precondition: &precondition_cold,
+        attempt: &cold,
+        cleanup: "none yet: left running for the switch back",
+    }
+    .print();
+
+    // Local again: the same record opens, the visualizer started under remote control runs on
+    // with the tap still off, and a start takes the consumer again and enables the tap.
     let back = fixture_open_replica(&a, local_library_id).await?;
     let local_again = node.current_ui().await?;
     assert!(Arc::ptr_eq(&local_again, &back.global_params));
     assert!(local_again.library.is_some());
     assert!(matches!(node.current_library()?, OpenLibrary::Local));
     assert!(matches!(node.current_player()?, CurrentPlayer::Local));
+    let carried_back = visualizer.status();
+    eprintln!(
+        "P5NOTE switch back: the visualizer started under remote control: running {}, consumer {:?}, tap enabled {}, follows the feed {}",
+        carried_back.running,
+        consumer_state(&tap, false, carried_back.running),
+        tap.is_enabled(),
+        visualizer.is_feed_playback(),
+    );
+    assert!(carried_back.running);
+    assert!(!tap.is_enabled());
     let restarted = stage(
         case,
-        "local again, Start alone",
+        "local again, Start alone with the remote stage's visualizer still running",
         &local_again,
         Order::StartAlone,
         false,

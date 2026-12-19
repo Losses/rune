@@ -4,8 +4,10 @@
 //! by the unified `FragmentProgram` shader graph.
 
 use crate::{
+    messages::SetRealtimeFFTEnabledRequest,
     node::NodeContext,
-    utils::{Broadcaster, playback_implementation_for_item},
+    request_owner::Implementation,
+    utils::{Broadcaster, GlobalParams, playback_implementation_for_item},
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +56,9 @@ pub(crate) struct NodeVisualizer {
     cover_source: Mutex<Option<Arc<CoverSource>>>,
     /// The cover file of the track playing, once its cover is baked.
     playing_cover: Mutex<Option<PathBuf>>,
+    /// Whether the visualizer was started under remote control and not stopped since: it then
+    /// draws the controlled device's spectrum, which that device has to be asked for.
+    remote_spectrum_wanted: AtomicBool,
 }
 
 impl NodeVisualizer {
@@ -63,11 +68,90 @@ impl NodeVisualizer {
             visualizer,
             cover_source: Mutex::new(None),
             playing_cover: Mutex::new(None),
+            remote_spectrum_wanted: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn visualizer(&self) -> &Arc<Visualizer> {
         &self.visualizer
+    }
+
+    /// The visualizer stopped or starts anew: the controlled device's spectrum is no longer
+    /// asked for when a link comes back.
+    pub(crate) fn forget_remote_spectrum(&self) {
+        self.remote_spectrum_wanted.store(false, Ordering::Release);
+    }
+
+    /// Whether scenes are bound to find their covers in a library of this device.
+    #[cfg(test)]
+    pub(crate) fn has_cover_source(&self) -> bool {
+        self.cover_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Whether the controlled device's spectrum is asked for again when a link comes back.
+    #[cfg(test)]
+    pub(crate) fn remote_spectrum_wanted(&self) -> bool {
+        self.remote_spectrum_wanted.load(Ordering::Acquire)
+    }
+}
+
+/// Asks the Rune device that `params`' node controls to produce its spectrum, which it sends to
+/// its controllers only while its realtime FFT is on, for the visualizer just started here. The
+/// request takes the way the UI's own takes to the current player. It never fails the caller,
+/// whose visualizer draws the rest of the feed meanwhile: while the link is down it cannot
+/// leave, and [`resend_remote_spectrum`] sends it once the link is back.
+///
+/// The switch is never turned off from here: it is one flag on the playing device, shared with
+/// its own UI and its other controllers.
+pub(crate) async fn request_remote_spectrum(params: &GlobalParams) {
+    let node = &params.node;
+    // Marked before the attempt, so that a link restored while it fails still finds the mark.
+    node.node_visualizer()
+        .remote_spectrum_wanted
+        .store(true, Ordering::Release);
+    send_remote_spectrum_request(params).await;
+}
+
+async fn send_remote_spectrum_request(params: &GlobalParams) {
+    let player = match params.node.current_player() {
+        Ok(player) => player.implementation(),
+        Err(error) => {
+            warn!("Could not resolve the player to ask for its spectrum: {error:#}");
+            return;
+        }
+    };
+    // The player changed meanwhile: this device's own needs no such request.
+    if !matches!(player, Implementation::RunePeer { .. }) {
+        return;
+    }
+    let request = SetRealtimeFFTEnabledRequest {
+        enabled: true,
+        call_id: None,
+    };
+    if let Err(error) = Box::pin(player.run(params, &request)).await {
+        log::info!("The controlled device's spectrum is asked for once it is back: {error:#}");
+    }
+}
+
+/// `node`'s link to the device it controls is back: asks for that device's spectrum again if a
+/// visualizer started under remote control still runs. The device may never have been asked,
+/// when the start came while the link was down, or may have lost the switch meanwhile, as one
+/// that was restarted has.
+pub(crate) async fn resend_remote_spectrum(node: &Arc<NodeContext>) {
+    let covers = node.node_visualizer();
+    if !covers.remote_spectrum_wanted.load(Ordering::Acquire) {
+        return;
+    }
+    if !covers.visualizer.status().running {
+        covers.forget_remote_spectrum();
+        return;
+    }
+    match node.current_ui().await {
+        Ok(params) => send_remote_spectrum_request(&params).await,
+        Err(error) => warn!("No UI to ask the controlled device's spectrum for: {error:#}"),
     }
 }
 

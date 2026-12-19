@@ -16,8 +16,8 @@ use rinf::RustSignalBinary;
 use crate::{
     Session, Signal,
     messages::*,
-    utils::{GlobalParams, LocalLibrary, ParamsExtractor},
-    visualizer::provide_covers,
+    utils::{GlobalParams, LocalLibrary, ParamsExtractor, VisualizerLibrary},
+    visualizer::{provide_covers, request_remote_spectrum},
 };
 use std::result;
 use tokio::sync as tokio_sync;
@@ -73,7 +73,7 @@ impl ParamsExtractor for StartVisualizerRequest {
         Arc<Mutex<dyn Playable>>,
         LocalLibrary,
         Option<Uuid>,
-        Arc<NodeContext>,
+        GlobalParams,
     );
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
@@ -81,7 +81,7 @@ impl ParamsExtractor for StartVisualizerRequest {
             Arc::clone(&all_params.player),
             LocalLibrary::from_global(all_params),
             all_params.library_id,
-            all_params.node.clone(),
+            all_params.clone(),
         )
     }
 }
@@ -91,31 +91,41 @@ impl Signal for StartVisualizerRequest {
         Arc<Mutex<dyn Playable>>,
         LocalLibrary,
         Option<Uuid>,
-        Arc<NodeContext>,
+        GlobalParams,
     );
     type Response = ();
 
     async fn handle(
         &self,
-        (player, library, library_id, node): Self::Params,
+        (player, library, library_id, params): Self::Params,
         _session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
-        let library = library.or_service()?;
-        let _turn = STARTING_OR_STOPPING.lock().await;
-        let library_id = match &library {
-            Some(library) => {
+        let library = library.for_visualizer()?;
+        let node = &params.node;
+        let turn = STARTING_OR_STOPPING.lock().await;
+        node.node_visualizer().forget_remote_spectrum();
+        let remote_control = matches!(library, VisualizerLibrary::RemoteControl);
+        match library {
+            VisualizerLibrary::Local(library) => {
                 crate::visualizer_log::write_to(Arc::clone(&library.main_db));
-                library.library_id
+                provide_covers(
+                    node,
+                    library.library_id,
+                    player.lock().await.get_status().item,
+                );
             }
             // A service library keeps no log on this device, and the binding of the playing
             // track's library finds the covers.
-            None => {
+            VisualizerLibrary::Service => {
                 crate::visualizer_log::detach();
-                library_id.context("The open service library has no id")?
+                let library_id = library_id.context("The open service library has no id")?;
+                provide_covers(node, library_id, player.lock().await.get_status().item);
             }
-        };
-        provide_covers(&node, library_id, player.lock().await.get_status().item);
+            // The covers come with the controlled device's feed: binding them here would look
+            // up the track this device's own paused player holds in a library it does not have.
+            VisualizerLibrary::RemoteControl => crate::visualizer_log::detach(),
+        }
         let tap = player.lock().await.pcm_tap();
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
         // A restart: take the audio back from the running visualizer first.
@@ -131,7 +141,12 @@ impl Signal for StartVisualizerRequest {
                 &visualizer,
             );
         };
-        tap.set_enabled(true);
+        // Under remote control the visualizer still needs an input to start with, but this
+        // device's player is not what plays: its tap is left as it is instead of being made to
+        // copy samples nothing draws.
+        if !remote_control {
+            tap.set_enabled(true);
+        }
         let on_consumer_abandoned = {
             let tap = Arc::clone(&tap);
             move || tap.take_consumer()
@@ -162,6 +177,11 @@ impl Signal for StartVisualizerRequest {
             tap.set_enabled(false);
             return report("start", result, &visualizer);
         }
+        // The request below may wait for the other device, and a stop must not wait for it.
+        drop(turn);
+        if remote_control {
+            request_remote_spectrum(&params).await;
+        }
         Ok(Some(()))
     }
 }
@@ -185,6 +205,7 @@ impl Signal for StopVisualizerRequest {
         _dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
         let _turn = STARTING_OR_STOPPING.lock().await;
+        node.node_visualizer().forget_remote_spectrum();
         let tap = player.lock().await.pcm_tap();
         tap.set_enabled(false);
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
@@ -500,11 +521,16 @@ impl Signal for SetVisualizerLogRequest {
         _session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
-        let library = library.or_service()?;
+        let library = library.for_visualizer()?;
         crate::visualizer_log::set_diagnostics(dart_signal.enabled);
         match library {
-            Some(library) => crate::visualizer_log::write_to(Arc::clone(&library.main_db)),
-            None => crate::visualizer_log::detach(),
+            VisualizerLibrary::Local(library) => {
+                crate::visualizer_log::write_to(Arc::clone(&library.main_db));
+            }
+            // Neither keeps a log on this device.
+            VisualizerLibrary::Service | VisualizerLibrary::RemoteControl => {
+                crate::visualizer_log::detach();
+            }
         }
         Ok(Some(()))
     }

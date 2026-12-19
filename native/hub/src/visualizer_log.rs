@@ -93,6 +93,15 @@ pub fn detach() {
     *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// The database entries are written to now, or none while the log is detached.
+#[cfg(test)]
+pub(crate) fn target() -> Option<Arc<MainDbConnection>> {
+    if PENDING.detached.load(Ordering::Relaxed) {
+        return None;
+    }
+    TARGET.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Write the entries to `main_db` from now on, the ones that waited first. Every call replaces
 /// the database, so that entries go to the library open now; only the first call starts the
 /// writer, which needs the runtime.

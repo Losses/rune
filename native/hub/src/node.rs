@@ -2058,6 +2058,16 @@ impl NodeContext {
         })
     }
 
+    /// Whether the UI's open library is another Rune device's that this device controls, with
+    /// its link up or being restored. A link lost for good no longer counts.
+    pub(crate) fn remote_control_open(&self) -> bool {
+        matches!(
+            self.current_library(),
+            Ok(OpenLibrary::RunePeer { link, reconnecting })
+                if link.is_some() || reconnecting.is_some()
+        )
+    }
+
     /// The open service library, when this device plays its tracks itself.
     pub(crate) fn open_service_played_here(&self) -> Result<Option<Arc<dyn ServiceBinding>>> {
         let ui = self

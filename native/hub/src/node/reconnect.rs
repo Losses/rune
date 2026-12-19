@@ -97,10 +97,13 @@ impl ReconnectTask {
             } else {
                 None
             };
-            if let Some(link) = restored
-                && let Err(error) = link.call(&RefreshSessionRequest { call_id: None }).await
-            {
-                log::warn!("Could not refresh reconnected session: {error:#}");
+            if let Some(link) = restored {
+                if let Err(error) = link.call(&RefreshSessionRequest { call_id: None }).await {
+                    log::warn!("Could not refresh reconnected session: {error:#}");
+                }
+                if let Some(node) = node.upgrade() {
+                    crate::visualizer::resend_remote_spectrum(&node).await;
+                }
             }
         });
         Self {
