@@ -95,7 +95,7 @@ class _HistoryTopChartsPageState
       sections[HistoryEntityKindSignal.album] = DetailPane(
         key: const ValueKey('history-albums'),
         title: s.historyAlbums,
-        width: albumSize * 3.0 + 60,
+        width: (albumSize * 3.0 + 120).clamp(400.0, 520.0),
         children: [
           DetailClaim(
             lead.artist.isEmpty
@@ -128,7 +128,7 @@ class _HistoryTopChartsPageState
       sections[HistoryEntityKindSignal.track] = DetailPane(
         key: const ValueKey('history-tracks'),
         title: s.historyTracks,
-        width: 440,
+        width: 500,
         children: [
           DetailClaim(
             lead.artist.isEmpty

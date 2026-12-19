@@ -338,7 +338,7 @@ void main() {
     'short chart panorama stretches and returns once with the artist in place',
     (tester) async {
       // The trailing gutter leaves just 35 pixels of travel in this window.
-      final harness = _Harness(tester, size: const Size(1721, 1081));
+      final harness = _Harness(tester, size: const Size(1973, 1081));
       await harness.show(
         const HistoryTopChartsPage(),
         arguments: HistoryEntityKindSignal.track,
@@ -600,50 +600,31 @@ void main() {
   );
 
   testWidgets(
-    'A timeline cover opens its album and the date opens the exact calendar day',
+    'A timeline cover and date corner open the same unified day actions',
     (tester) async {
-      final requests = <String>[];
-      final harness = _Harness(
-        tester,
-        entity: (ref, scope, {todayLocalDate}) {
-          requests.add(ref.key);
-          return _entity(ref, scope, todayLocalDate: todayLocalDate);
-        },
-      );
-      HistoryCalendarParameter? selected;
+      final harness = _Harness(tester);
       await harness.show(
-        Navigator(
-          key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
-          onGenerateRoute: (settings) {
-            if (settings.name == historyCalendarRoute) {
-              selected = extractHistoryRouteParameter<HistoryCalendarParameter>(
-                settings.arguments,
-              );
-            }
-            return FluentPageRoute<void>(
-              settings: settings,
-              builder: (_) => settings.name == historyCalendarRoute
-                  ? const SizedBox.shrink()
-                  : const HistoryTimelinePage(),
-            );
-          },
-        ),
+        const HistoryTimelinePage(),
         arguments: const HistoryTimelineParameter(focusDate: '2026-02-02'),
       );
       final day = find.byKey(const ValueKey('2026-02-02'));
       final rect = tester.getRect(day);
       await tester.tapAt(rect.topRight + const Offset(-8, 8));
       await tester.pumpAndSettle();
-      expect(requests, ['album:2']);
-      expect(find.byType(HistoryEntityPage), findsOneWidget);
-      expect(find.byType(HistoryTimelinePage), findsOneWidget);
+      expect(find.byType(HistoryPicker), findsOneWidget);
+      expect(find.text('Album 2'), findsOneWidget);
+      expect(find.text('Track 2'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
-      expect(find.byType(HistoryEntityPage), findsNothing);
+      expect(find.byType(HistoryPicker), findsNothing);
       await tester.tapAt(rect.bottomLeft + const Offset(8, -8));
       await tester.pumpAndSettle();
-      expect(selected?.selectedDate, '2026-02-02');
-      expect(requests, ['album:2']);
+      expect(find.byType(HistoryPicker), findsOneWidget);
+      expect(find.text('Album 2'), findsOneWidget);
+      expect(find.text('Track 2'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(HistoryPicker), findsNothing);
     },
   );
 

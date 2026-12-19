@@ -261,10 +261,6 @@ class _HistoryTimelineGridState extends State<HistoryTimelineGrid> {
                   selected: widget.focusDate == entry.localDate,
                   focusNode: _nodes[day],
                   size: widget.cell,
-                  split:
-                      widget.horizontal &&
-                      widget.cell >= 48 &&
-                      !MediaQuery.accessibleNavigationOf(context),
                 ),
         ),
       );
@@ -456,7 +452,6 @@ class _DayAction extends StatelessWidget {
     this.focusNode,
     this.stacked,
     this.fraction,
-    this.split = false,
   });
 
   final HistoryTimelineDayEntry day;
@@ -466,7 +461,6 @@ class _DayAction extends StatelessWidget {
   final FocusNode? focusNode;
   final bool? stacked;
   final double? fraction;
-  final bool split;
 
   bool get _hasAlbum => day.topAlbumUuid?.isNotEmpty == true;
   bool get _hasTrack => day.topTrackKey?.isNotEmpty == true;
@@ -659,31 +653,6 @@ class _DayAction extends StatelessWidget {
               bottom: -5,
               child: IgnorePointer(child: _DayOutline(accent)),
             ),
-          if (split) ...[
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              excludeFromSemantics: true,
-              onTap: () => _open(
-                context,
-                _hasAlbum
-                    ? _Destination.album
-                    : _hasTrack
-                    ? _Destination.track
-                    : _Destination.calendar,
-              ),
-            ),
-            PositionedDirectional(
-              start: 0,
-              bottom: 0,
-              width: math.min(44, size * .74),
-              height: math.min(40, size * .66),
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                excludeFromSemantics: true,
-                onTap: () => _open(context, _Destination.calendar),
-              ),
-            ),
-          ],
         ],
       ),
     );
@@ -753,7 +722,6 @@ class _DayAction extends StatelessWidget {
     return GestureDetector(
       excludeFromSemantics: true,
       onSecondaryTap: () => _options(context),
-      onLongPress: split ? () => _options(context) : null,
       child: HistoryAction(
         focusNode: focusNode,
         selected: selected,

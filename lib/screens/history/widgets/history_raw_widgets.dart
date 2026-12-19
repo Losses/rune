@@ -169,60 +169,13 @@ class HistoryStageScrollView extends StatelessWidget {
                 child: Builder(
                   builder: (context) {
                     final items = children ?? builder!(context, horizontal);
-                    final panes = <Widget>[
-                      for (var i = 0; i < items.length; i++)
-                        _PaneAnchor(
-                          key: items[i].key == null
-                              ? null
-                              : ValueKey(items[i].key),
-                          child: HistoryEntrance(
-                            index: i,
-                            horizontal: horizontal,
-                            child: RepaintBoundary(child: items[i]),
-                          ),
-                        ),
-                    ];
-                    return FocusTraversalGroup(
-                      policy: OrderedTraversalPolicy(),
-                      child: horizontal
-                          ? SmoothHorizontalScroll(
-                              controller: controller,
-                              builder: (context, scrollController) =>
-                                  _HistoryScroll(
-                                    horizontal: true,
-                                    padding: pad,
-                                    controller: scrollController,
-                                    child: Row(
-                                      spacing: 80,
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: panes,
-                                    ),
-                                  ),
-                            )
-                          : _HistoryScroll(
-                              horizontal: false,
-                              padding: pad,
-                              child: Align(
-                                alignment: AlignmentDirectional.topCenter,
-                                child: SizedBox(
-                                  width: bodyWidth,
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: [
-                                      if (showCompactPeriodButton &&
-                                          historyPeriodInPage(
-                                            context.watch<ResponsiveProvider>(),
-                                          ))
-                                        const _CompactHistoryPeriodBar(),
-                                      ...panes,
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
+                    return _HistoryStageFocusHost(
+                      horizontal: horizontal,
+                      showCompactPeriodButton: showCompactPeriodButton,
+                      padding: pad,
+                      bodyWidth: bodyWidth,
+                      controller: controller,
+                      items: items,
                     );
                   },
                 ),
@@ -231,6 +184,197 @@ class HistoryStageScrollView extends StatelessWidget {
           );
         },
       ),
+    );
+  }
+}
+
+class _HistoryColumnTraversalPolicy extends OrderedTraversalPolicy {
+  _HistoryColumnTraversalPolicy(this._getColumnNode);
+
+  final FocusNode? Function(int index) _getColumnNode;
+
+  @override
+  bool inDirection(FocusNode currentNode, TraversalDirection direction) {
+    if (direction == TraversalDirection.left ||
+        direction == TraversalDirection.right) {
+      final ctx = currentNode.context;
+      final marker = ctx?.findAncestorWidgetOfExactType<_HistoryColumnMarker>();
+      if (marker != null && ctx != null) {
+        final rtl = Directionality.of(ctx) == TextDirection.rtl;
+        final step = (direction == TraversalDirection.right) ^ rtl ? 1 : -1;
+        final targetIndex = marker.columnIndex + step;
+        final targetColumn = _getColumnNode(targetIndex);
+        if (targetColumn != null) {
+          final candidates = targetColumn.traversalDescendants.toList();
+          if (candidates.isNotEmpty) {
+            final currentY = currentNode.rect.center.dy;
+            FocusNode best = candidates.first;
+            double bestDist = (best.rect.center.dy - currentY).abs();
+            for (final candidate in candidates.skip(1)) {
+              final dist = (candidate.rect.center.dy - currentY).abs();
+              if (dist < bestDist) {
+                bestDist = dist;
+                best = candidate;
+              }
+            }
+            best.requestFocus();
+            if (best.context case final bestContext?) {
+              Scrollable.ensureVisible(
+                bestContext,
+                alignment: 0.5,
+                duration: MediaQuery.maybeDisableAnimationsOf(bestContext) == true
+                    ? Duration.zero
+                    : const Duration(milliseconds: 180),
+              );
+            }
+            return true;
+          }
+        }
+      }
+    }
+    return super.inDirection(currentNode, direction);
+  }
+}
+
+class _HistoryColumnMarker extends InheritedWidget {
+  const _HistoryColumnMarker({
+    required this.columnIndex,
+    required super.child,
+  });
+
+  final int columnIndex;
+
+  @override
+  bool updateShouldNotify(_HistoryColumnMarker oldWidget) =>
+      columnIndex != oldWidget.columnIndex;
+}
+
+class _HistoryStageFocusHost extends StatefulWidget {
+  const _HistoryStageFocusHost({
+    required this.horizontal,
+    required this.showCompactPeriodButton,
+    required this.padding,
+    required this.bodyWidth,
+    required this.controller,
+    required this.items,
+  });
+
+  final bool horizontal;
+  final bool showCompactPeriodButton;
+  final EdgeInsets padding;
+  final double bodyWidth;
+  final SmoothScrollController? controller;
+  final List<Widget> items;
+
+  @override
+  State<_HistoryStageFocusHost> createState() => _HistoryStageFocusHostState();
+}
+
+class _HistoryStageFocusHostState extends State<_HistoryStageFocusHost> {
+  final Map<int, FocusNode> _columnNodes = {};
+  late final _HistoryColumnTraversalPolicy _policy =
+      _HistoryColumnTraversalPolicy(
+        (i) => widget.horizontal ? _columnNodes[i] : null,
+      );
+
+  FocusNode _columnNode(int index) {
+    return _columnNodes.putIfAbsent(
+      index,
+      () => FocusNode(
+        debugLabel: 'history_stage_col_$index',
+        canRequestFocus: false,
+        skipTraversal: true,
+      ),
+    );
+  }
+
+  void _pruneColumnNodes(int count) {
+    for (final key in _columnNodes.keys.where((k) => k >= count).toList()) {
+      _columnNodes.remove(key)?.dispose();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _HistoryStageFocusHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _pruneColumnNodes(widget.items.length);
+  }
+
+  @override
+  void dispose() {
+    for (final node in _columnNodes.values) {
+      node.dispose();
+    }
+    _columnNodes.clear();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = widget.items;
+    final panes = <Widget>[
+      for (var i = 0; i < items.length; i++)
+        FocusTraversalOrder(
+          order: NumericFocusOrder(i.toDouble()),
+          child: FocusTraversalGroup(
+            policy: _policy,
+            child: _HistoryColumnMarker(
+              columnIndex: i,
+              child: Focus(
+                focusNode: _columnNode(i),
+                canRequestFocus: false,
+                skipTraversal: true,
+                child: _PaneAnchor(
+                  key: items[i].key == null ? null : ValueKey(items[i].key),
+                  child: HistoryEntrance(
+                    index: i,
+                    horizontal: widget.horizontal,
+                    child: RepaintBoundary(child: items[i]),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+    ];
+    return FocusTraversalGroup(
+      policy: _policy,
+      child: widget.horizontal
+          ? SmoothHorizontalScroll(
+              controller: widget.controller,
+              builder: (context, scrollController) => _HistoryScroll(
+                horizontal: true,
+                padding: widget.padding,
+                controller: scrollController,
+                child: Row(
+                  spacing: 80,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: panes,
+                ),
+              ),
+            )
+          : _HistoryScroll(
+              horizontal: false,
+              padding: widget.padding,
+              child: Align(
+                alignment: AlignmentDirectional.topCenter,
+                child: SizedBox(
+                  width: widget.bodyWidth,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (widget.showCompactPeriodButton &&
+                          historyPeriodInPage(
+                            context.watch<ResponsiveProvider>(),
+                          ))
+                        const _CompactHistoryPeriodBar(),
+                      ...panes,
+                    ],
+                  ),
+                ),
+              ),
+            ),
     );
   }
 }
@@ -398,10 +542,13 @@ class HistoryStageSection extends StatelessWidget {
     final orientation = isHorizontal
         ? desktopOrientation
         : SectionTitleOrientation.horizontal;
-    final paneWidth = isHorizontal
-        ? width + (orientation == SectionTitleOrientation.horizontal ? 16 : 0)
-        : layout?.paneWidth ?? 360;
     final highContrast = HistoryMetro.of(context).highContrast;
+    final watermarkAllowance = orientation == SectionTitleOrientation.vertical
+        ? (highContrast ? 56.0 : 44.0)
+        : 16.0;
+    final paneWidth = isHorizontal
+        ? width + watermarkAllowance
+        : layout?.paneWidth ?? 360;
     final metrics = headingMetrics(
       context,
       orientation: desktopOrientation,

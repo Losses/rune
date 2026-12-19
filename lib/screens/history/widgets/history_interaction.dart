@@ -190,13 +190,12 @@ class _HistoryActionState extends State<HistoryAction> {
           ),
           child: content,
         );
-      } else if (subtleHover && !reduced) {
-        content = AnimatedOpacity(
-          duration: theme.fastAnimationDuration,
-          opacity: 0.78,
-          child: content,
-        );
       }
+      content = AnimatedOpacity(
+        duration: reduced ? Duration.zero : theme.fastAnimationDuration,
+        opacity: subtleHover && !reduced ? 0.78 : 1.0,
+        child: content,
+      );
       child = FocusBorder(
         focused: focus,
         renderOutside: true,

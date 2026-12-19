@@ -53,6 +53,7 @@ class RuneRouterFrameImplementation extends StatefulWidget {
 class _RuneRouterFrameImplementationState
     extends State<RuneRouterFrameImplementation> {
   final _playbackControllerKey = GlobalKey();
+  final _navigationBarKey = GlobalKey();
   final _mainContentKey = GlobalKey();
   String? _lastPath;
   bool _cosmosHeroPopPending = false;
@@ -280,54 +281,57 @@ class _RuneRouterFrameImplementationState
                         ),
                       ),
                     if (!hideOverlayNavigationBar)
-                      FocusTraversalOrder(
-                        order: const NumericFocusOrder(1),
-                        child: DeviceTypeBuilder(
-                        deviceType: const [
-                          DeviceType.band,
-                          DeviceType.dock,
-                          DeviceType.tv,
-                        ],
-                        builder: (context, activeBreakpoint) {
-                          final isSmallView =
-                              activeBreakpoint == DeviceType.band ||
-                              activeBreakpoint == DeviceType.dock;
+                      KeyedSubtree(
+                        key: _navigationBarKey,
+                        child: FocusTraversalOrder(
+                          order: const NumericFocusOrder(1),
+                          child: DeviceTypeBuilder(
+                          deviceType: const [
+                            DeviceType.band,
+                            DeviceType.dock,
+                            DeviceType.tv,
+                          ],
+                          builder: (context, activeBreakpoint) {
+                            final isSmallView =
+                                activeBreakpoint == DeviceType.band ||
+                                activeBreakpoint == DeviceType.dock;
 
-                          if (!isSmallView) {
-                            // The bar slides out through the top of the
-                            // window in the lab mode.
-                            return LabModeBuilder(
-                              builder: (context, value, on, child) =>
-                                  IgnorePointer(
-                                    ignoring: on,
-                                    child: Transform.translate(
-                                      offset: Offset(
-                                        0,
-                                        -value * (240 + keptClear.top),
+                            if (!isSmallView) {
+                              // The bar slides out through the top of the
+                              // window in the lab mode.
+                              return LabModeBuilder(
+                                builder: (context, value, on, child) =>
+                                    IgnorePointer(
+                                      ignoring: on,
+                                      child: Transform.translate(
+                                        offset: Offset(
+                                          0,
+                                          -value * (240 + keptClear.top),
+                                        ),
+                                        child: child,
                                       ),
-                                      child: child,
                                     ),
-                                  ),
+                                child: FluentTheme(
+                                  data: cosmosDarkChrome
+                                      ? darkVariantOf(appTheme)
+                                      : appTheme,
+                                  child: NavigationBar(path: path),
+                                ),
+                              );
+                            }
+
+                            return Positioned(
+                              top: -12 + keptClear.top,
+                              left: -12 + keptClear.left,
                               child: FluentTheme(
                                 data: cosmosDarkChrome
                                     ? darkVariantOf(appTheme)
                                     : appTheme,
-                                child: NavigationBar(path: path),
+                                child: const NavigationBackButton(),
                               ),
                             );
-                          }
-
-                          return Positioned(
-                            top: -12 + keptClear.top,
-                            left: -12 + keptClear.left,
-                            child: FluentTheme(
-                              data: cosmosDarkChrome
-                                  ? darkVariantOf(appTheme)
-                                  : appTheme,
-                              child: const NavigationBackButton(),
-                            ),
-                          );
-                        },
+                          },
+                        ),
                       ),
                     ),
                     if (!(mainContentBehindChrome && !showDisk)) mainContent,

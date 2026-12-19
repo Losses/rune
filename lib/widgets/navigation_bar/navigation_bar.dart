@@ -337,28 +337,19 @@ class NavigationBarState extends State<NavigationBar> {
     final cosmosPane = path == historyCosmosRoute
         ? context.watch<HistoryScopeProvider?>()?.cosmosPane
         : null;
-    if (cosmosPane != null) {
-      return ValueListenableBuilder(
-        valueListenable: cosmosPane,
-        builder: (context, value, _) {
-          if (value?.overlay == true) return const SizedBox.shrink();
-          return _buildBar(
-            context,
-            searchButton: searchButton,
-            showTopRightSearchButton: showTopRightSearchButton,
-            controlsWidth: controlsWidth,
-            rightInset: value?.right ?? 0,
-          );
-        },
-      );
-    }
-
-    return _buildBar(
-      context,
-      searchButton: searchButton,
-      showTopRightSearchButton: showTopRightSearchButton,
-      controlsWidth: controlsWidth,
-      rightInset: 0,
+    return AnimatedBuilder(
+      animation: cosmosPane ?? const AlwaysStoppedAnimation<int>(0),
+      builder: (context, _) {
+        final value = cosmosPane?.value;
+        if (value?.overlay == true) return const SizedBox.shrink();
+        return _buildBar(
+          context,
+          searchButton: searchButton,
+          showTopRightSearchButton: showTopRightSearchButton,
+          controlsWidth: controlsWidth,
+          rightInset: value?.right ?? 0,
+        );
+      },
     );
   }
 
