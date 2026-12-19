@@ -184,7 +184,7 @@ class HistoryStageScrollView extends StatelessWidget {
                         ),
                     ];
                     return FocusTraversalGroup(
-                      policy: WidgetOrderTraversalPolicy(),
+                      policy: OrderedTraversalPolicy(),
                       child: horizontal
                           ? SmoothHorizontalScroll(
                               controller: controller,

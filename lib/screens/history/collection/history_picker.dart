@@ -39,7 +39,7 @@ class HistoryPicker extends StatelessWidget {
           content: MetaData(
             metaData: ModalDragHitRegion.content,
             child: FocusTraversalGroup(
-              policy: WidgetOrderTraversalPolicy(),
+              policy: OrderedTraversalPolicy(),
               child: SingleChildScrollView(
                 padding: EdgeInsets.all(compact ? 6 : 24),
                 child: Column(

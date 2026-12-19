@@ -12,7 +12,6 @@ import '../../utils/router/history.dart';
 import '../../utils/router/modal_route_entry.dart';
 import '../../utils/router/navigation.dart';
 import '../../widgets/navigation_bar/page_chrome.dart';
-import '../../widgets/no_shortcuts.dart';
 import 'history_entity.dart';
 import 'history_route_parameters.dart';
 import 'widgets/history_metro.dart';
@@ -190,14 +189,12 @@ class _EntityRoute extends PopupRoute<_Destination> {
                     namesRoute: true,
                     explicitChildNodes: true,
                     label: parameter.displayName,
-                    child: NoShortcuts(
-                      HistoryEntityPage(
-                        parameter: parameter,
-                        compact: compact,
-                        onClose: _close,
-                        onLocate: (key) => _close((calendar: false, key: key)),
-                        onCalendar: (key) => _close((calendar: true, key: key)),
-                      ),
+                    child: HistoryEntityPage(
+                      parameter: parameter,
+                      compact: compact,
+                      onClose: _close,
+                      onLocate: (key) => _close((calendar: false, key: key)),
+                      onCalendar: (key) => _close((calendar: true, key: key)),
                     ),
                   ),
                 ),

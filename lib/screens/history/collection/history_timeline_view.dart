@@ -832,7 +832,7 @@ class _MonthListState extends State<_MonthList>
   Widget build(BuildContext context) {
     final direction = Directionality.of(context);
     return FocusTraversalGroup(
-      policy: WidgetOrderTraversalPolicy(),
+      policy: OrderedTraversalPolicy(),
       child: CallbackShortcuts(
         bindings: {
           const SingleActivator(LogicalKeyboardKey.home): () => _jump(0),

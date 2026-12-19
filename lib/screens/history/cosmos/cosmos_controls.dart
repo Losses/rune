@@ -554,7 +554,7 @@ class _MapFlyoutState extends State<_MapFlyout> {
             label: title,
             onDismiss: dismiss,
             child: FocusTraversalGroup(
-              policy: WidgetOrderTraversalPolicy(),
+              policy: OrderedTraversalPolicy(),
               child: Shortcuts(
                 shortcuts: const {
                   SingleActivator(LogicalKeyboardKey.arrowDown):

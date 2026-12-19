@@ -378,7 +378,7 @@ class CosmosSidebar extends StatelessWidget {
           child: layout.width == 0
               ? null
               : FocusTraversalGroup(
-                  policy: WidgetOrderTraversalPolicy(),
+                  policy: OrderedTraversalPolicy(),
                   child: layout.open
                       ? _panel(context, layout, height)
                       : _categories(context, layout, height),

@@ -109,7 +109,13 @@ class _HistoryTimelineGridState extends State<HistoryTimelineGrid> {
   }
 
   KeyEventResult _handle(FocusNode _, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    final keys = HardwareKeyboard.instance;
+    if (event is KeyUpEvent ||
+        keys.isControlPressed ||
+        keys.isAltPressed ||
+        keys.isMetaPressed) {
+      return KeyEventResult.ignored;
+    }
     final current = _nodes.entries
         .where((pair) => pair.value.hasFocus)
         .firstOrNull
