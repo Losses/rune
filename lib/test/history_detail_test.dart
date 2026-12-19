@@ -1205,7 +1205,7 @@ void main() {
       await _activate(tester, button, LogicalKeyboardKey.space);
       expect(tester.widget<HistoryAction>(button).expanded, isTrue);
       expect(stats, findsOneWidget);
-      for (final caption in ['plays', 'of all plays', 'played through']) {
+      for (final caption in ['plays', 'of all plays', 'Played through']) {
         expect(entry(caption), findsOneWidget);
       }
       for (final number in ['12', '71%', '83%']) {

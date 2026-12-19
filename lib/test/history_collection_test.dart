@@ -590,7 +590,7 @@ void main() {
           )
           .position;
       final old = scroll.pixels;
-      final month = find.text('jun').hitTestable();
+      final month = find.text('Jun').hitTestable();
       expect(month, findsOneWidget);
       await tester.drag(month, const Offset(-40, 0), touchSlopX: 4);
       await tester.pumpAndSettle();

@@ -618,7 +618,7 @@ class _MonthListState extends State<_MonthList>
             child: FittedBox(
               fit: BoxFit.scaleDown,
               child: Text(
-                symbols[(i + 1) % 7].toLowerCase(),
+                symbols[(i + 1) % 7],
                 style: m.type(12, color: m.muted),
               ),
             ),
@@ -766,7 +766,7 @@ class _MonthListState extends State<_MonthList>
                                     ? m.ink
                                     : _dim(m),
                               ),
-                              child: Text(visibleName.toLowerCase()),
+                              child: Text(visibleName),
                             ),
                             const SizedBox(height: 6),
                             AnimatedOpacity(

@@ -42,7 +42,7 @@ class HistoryEntitySection extends StatelessWidget {
           Semantics(
             header: true,
             child: Text(
-              title.toLowerCase(),
+              title,
               style: m.type(26, weight: FontWeight.w300, height: 1.1),
             ),
           ),
@@ -66,7 +66,7 @@ String _period(BuildContext context, HistoryPeriodScope scope) =>
       HistoryPeriodScopeMonth(:final year, :final month) => DateFormat.yMMMM(
         verifiedHistoryDateLocale(context),
       ).format(DateTime.utc(year, month)),
-      _ => formatHistoryPeriodScope(context, scope).toLowerCase(),
+      _ => formatHistoryPeriodScope(context, scope),
     };
 
 String _comparison(BuildContext context, HistoryPeriodScope scope) {
@@ -87,7 +87,7 @@ String _comparison(BuildContext context, HistoryPeriodScope scope) {
       ).format(DateTime.utc(year, month - 1)),
       today?.year == year && today?.month == month,
     ),
-    _ => (s.historyPreviousPeriod.toLowerCase(), false),
+    _ => (s.historyPreviousPeriod, false),
   };
   return partial
       ? s.historyEntitySameDays(period)
@@ -128,7 +128,7 @@ class HistoryEntityFigures extends StatelessWidget {
     final minis = [
       _Mini(
         value: rank == null ? s.historyEntityUnranked : '#$rank',
-        caption: s.historyEntityAmong(kind.toLowerCase()),
+        caption: s.historyEntityAmong(kind),
       ),
       _Mini(
         value: historyHours(context, report.listenedMs),
@@ -326,7 +326,7 @@ class HistoryEntityOutcomes extends StatelessWidget {
         color: m.bar,
       ),
       (
-        label: s.historySkipped.toLowerCase(),
+        label: s.historySkipped,
         count: report.skippedPlays,
         color: m.down,
       ),

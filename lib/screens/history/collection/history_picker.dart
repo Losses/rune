@@ -152,7 +152,7 @@ class HistoryJumpTile extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            title.toLowerCase(),
+            title,
             style: m.type(
               20,
               weight: FontWeight.w300,

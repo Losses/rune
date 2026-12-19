@@ -184,7 +184,7 @@ class _TopTiles extends StatelessWidget {
             HistoryPeriodScopeMonth() => DateFormat.yMMMM(
               locale,
             ).format(earlier),
-            _ => s.historyPreviousPeriod.toLowerCase(),
+            _ => s.historyPreviousPeriod,
           };
     final leaders = core.topTracks.take(5);
     final leaderCount = leaders.length;
@@ -201,7 +201,7 @@ class _TopTiles extends StatelessWidget {
         : s.historyOfTotalPlays;
     final newValue = '${(newShare ?? core.spread.newArtistsPct).round()}%';
     final albums =
-        '${count.format(core.uniqueAlbums)} ${albumUnit.toLowerCase()}';
+        '${count.format(core.uniqueAlbums)} $albumUnit';
     final artists = count.format(core.uniqueArtists);
 
     Widget tile(

@@ -506,8 +506,8 @@ void main() {
       expect(title.letterSpacing, -.8);
       expect(find.text('ARTIST'), findsOneWidget);
       expect(find.text('1 album, 13 tracks'), findsOneWidget);
-      expect(find.text('kinetic pulse'), findsOneWidget);
-      expect(find.text('albums'), findsNothing);
+      expect(find.text('Kinetic pulse'), findsOneWidget);
+      expect(find.text('Albums'), findsNothing);
       final hero = tester.widget<Text>(find.text('200')).style!;
       expect(hero.fontSize, 64);
       expect(hero.fontWeight, FontWeight.w200);
@@ -588,7 +588,7 @@ void main() {
       await harness.press('Track, Glowed Up');
       expect(find.byType(HistoryEntityPage), findsOneWidget);
       expect(find.text('TRACK'), findsOneWidget);
-      expect(find.text('how plays end'), findsOneWidget);
+      expect(find.text('How plays end'), findsOneWidget);
       expect(find.text('played from'), findsOneWidget);
       expect(
         tester
@@ -741,7 +741,7 @@ void main() {
           );
         },
       );
-      expect(find.text('albums'), findsOneWidget);
+      expect(find.text('Albums'), findsOneWidget);
       expect(harness.action('Album, Bubba'), findsOneWidget);
       await harness.press('Album, 99.9%');
       expect(find.text('ALBUM'), findsOneWidget);

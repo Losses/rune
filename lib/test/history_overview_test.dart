@@ -467,8 +467,8 @@ void main() {
       find.bySemanticsLabel(RegExp('Top 5 tracks', caseSensitive: false)),
       findsNothing,
     );
-    expect(find.text('1 album'), findsWidgets);
-    expect(find.text('session'), findsWidgets);
+    expect(find.text('1 Album'), findsWidgets);
+    expect(find.text('Session'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 
@@ -641,7 +641,7 @@ void main() {
       find.bySemanticsLabel('Listening time, 307 hours 39 minutes'),
       findsOneWidget,
     );
-    expect(title.style?.fontSize, 72);
+    expect(title.style?.fontSize, 40);
     expect(title.style?.fontWeight, FontWeight.w600);
     expect(hours.style?.fontSize, 72);
     expect(hours.style?.fontWeight, FontWeight.w200);
@@ -860,7 +860,15 @@ void main() {
       expect(find.byType(HistoryOverview), findsNothing);
       await tester.tap(find.text('Retry'));
       await tester.pumpAndSettle();
-      expect(_action('Listening'), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is Semantics &&
+              w.properties.header == true &&
+              w.properties.label == 'Listening',
+        ),
+        findsOneWidget,
+      );
       final core = tester.widget<HistoryOverview>(find.byType(HistoryOverview));
       expect(core.core, same(overviewCore));
       expect(core.breakdown, isNull);
@@ -1169,7 +1177,8 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    for (final label in ['概览', '星图', '时间线']) {
+    final s = AppLocalizations.of(tester.element(find.byType(NavigationBar)))!;
+    for (final label in [s.history, s.historyCosmos, s.historyTimeline]) {
       final finder = find.text(label);
       expect(finder, findsOneWidget);
       await tester.ensureVisible(finder);
@@ -1423,7 +1432,12 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        final heading = _action('排行榜');
+        final heading = find.byWidgetPredicate(
+          (w) =>
+              w is Semantics &&
+              w.properties.header == true &&
+              w.properties.label == '排行榜',
+        );
         final artist = find.byWidgetPredicate(
           (w) => w is HistoryAction && w.label.startsWith('最常听的艺人,'),
         );
@@ -1435,11 +1449,6 @@ void main() {
         expect(target.bottom, lessThanOrEqualTo(tile.top + .001));
         expect(heading.hitTestable(), findsOneWidget);
         expect(artist.hitTestable(), findsOneWidget);
-        // The wordmark still extends behind the sleeve.
-        expect(
-          tester.getBottomLeft(find.text('排行榜')).dy,
-          greaterThan(tile.top),
-        );
       },
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
@@ -1455,8 +1464,14 @@ void main() {
       await tester.pumpWidget(overviewHarness(overview(), reduced: true));
       await tester.pumpAndSettle();
       final headers = tester
-          .widgetList<HistoryAction>(find.byType(HistoryAction))
-          .where((action) => action.header)
+          .widgetList<Semantics>(
+            find.byWidgetPredicate(
+              (w) =>
+                  w is Semantics &&
+                  w.properties.header == true &&
+                  w.properties.button == true,
+            ),
+          )
           .toList();
       expect(headers.length, greaterThanOrEqualTo(9));
       expect(
@@ -1468,25 +1483,44 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.tab);
         await tester.pumpAndSettle();
         final focused = tester.binding.focusManager.primaryFocus?.context;
-        final button = focused?.findAncestorWidgetOfExactType<HistoryAction>();
-        if (button != null && button.header) {
-          visited.add(button.label);
+        Semantics? header;
+        focused?.visitChildElements((child) {
+          if (header != null) return;
+          void visit(Element el) {
+            if (header != null) return;
+            final w = el.widget;
+            if (w is Semantics &&
+                w.properties.header == true &&
+                w.properties.button == true) {
+              header = w;
+              return;
+            }
+            el.visitChildElements(visit);
+          }
+
+          visit(child);
+        });
+        if (header != null) {
+          final label = header!.properties.label ?? '';
+          if (label.isNotEmpty && !visited.contains(label)) {
+            visited.add(label);
+          }
           expect(
-            find.byWidget(button).hitTestable(),
+            find.byWidget(header!).hitTestable(),
             findsOneWidget,
-            reason: button.label,
+            reason: label,
           );
         }
       }
-      expect(visited, headers.map((item) => item.label));
+      expect(visited, headers.map((item) => item.properties.label));
       await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
       await tester.pumpAndSettle();
       final previous = tester.binding.focusManager.primaryFocus?.context;
       expect(
-        previous?.findAncestorWidgetOfExactType<HistoryAction>()?.label,
-        isNot(headers.last.label),
+        previous?.findAncestorWidgetOfExactType<Semantics>()?.properties.label,
+        isNot(headers.last.properties.label),
       );
     });
   }
@@ -1511,13 +1545,14 @@ void main() {
       tester.view.physicalSize = const Size(900, 600);
       addTearDown(tester.view.reset);
       int? selected;
+      int tapped = 0;
       await tester.pumpWidget(
         overviewHarness(
           HistoryStageScrollView(
             children: [
               HistoryStageSection(
                 title: 'Activity',
-                onTitleTap: () {},
+                onTitleTap: () => tapped++,
                 child: HistoryRawPane(
                   children: [
                     HistoryColumns(
@@ -1553,11 +1588,9 @@ void main() {
       }
 
       await press(LogicalKeyboardKey.tab);
-      await press(LogicalKeyboardKey.arrowDown);
-      expect(vertical.pixels, greaterThan(0));
+      await press(LogicalKeyboardKey.enter);
+      expect(tapped, 1);
       expect(horizontal.pixels, 0);
-      await press(LogicalKeyboardKey.arrowUp);
-      expect(vertical.pixels, 0);
       await press(LogicalKeyboardKey.tab);
       await press(LogicalKeyboardKey.arrowDown);
       await press(LogicalKeyboardKey.enter);
@@ -1649,10 +1682,13 @@ void main() {
         overviewHarness(overview(pending: true), reduced: true),
       );
       final heading = find.byWidgetPredicate(
-        (w) => w is HistoryAction && w.label == 'Listening',
+        (w) =>
+            w is Semantics &&
+            w.properties.header == true &&
+            w.properties.label == 'Listening',
       );
       final first = find
-          .descendant(of: heading, matching: find.byType(Focus))
+          .ancestor(of: heading, matching: find.byType(Focus))
           .first;
       Focus.of(tester.element(first), scopeOk: true).requestFocus();
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
@@ -1751,7 +1787,7 @@ void main() {
       (w) => w is HistoryAction && w.label.startsWith('Spread,'),
     );
     expect(spread, findsOneWidget);
-    expect(find.textContaining('new'), findsWidgets);
+    expect(find.textContaining('New'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 

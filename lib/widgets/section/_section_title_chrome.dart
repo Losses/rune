@@ -24,12 +24,14 @@ class SectionTitleChrome extends StatefulWidget {
 
 class _SectionTitleChromeState extends State<SectionTitleChrome> {
   bool _isHovered = false;
+  bool _isFocused = false;
 
   @override
   void didUpdateWidget(covariant SectionTitleChrome oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.onTap == null && _isHovered) {
+    if (widget.onTap == null && (_isHovered || _isFocused)) {
       _isHovered = false;
+      _isFocused = false;
     }
   }
 
@@ -40,29 +42,52 @@ class _SectionTitleChromeState extends State<SectionTitleChrome> {
     });
   }
 
+  void _setFocused(bool focused) {
+    if (_isFocused == focused) return;
+    setState(() {
+      _isFocused = focused;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    // The title is not focusable, since its main purpose is for decoration.
-    // Navigation entries should provide keyboard-accessible equivalents for
-    // onTap on the same screen.
     if (widget.onTap != null) {
-      return Semantics(
-        header: true,
-        button: true,
-        label: widget.semanticLabel,
-        onTap: widget.onTap,
-        excludeSemantics: true,
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          onEnter: (_) => _setHovered(true),
-          onExit: (_) => _setHovered(false),
+      final isHighlighted = _isHovered || _isFocused;
+      return FocusableActionDetector(
+        mouseCursor: SystemMouseCursors.click,
+        onShowHoverHighlight: _setHovered,
+        onShowFocusHighlight: _setFocused,
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onTap?.call();
+              return null;
+            },
+          ),
+        },
+        child: Semantics(
+          header: true,
+          button: true,
+          label: widget.semanticLabel,
+          onTap: widget.onTap,
+          excludeSemantics: true,
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
             onTap: widget.onTap,
-            child: AnimatedOpacity(
-              opacity: _isHovered ? widget.hoverOpacity : widget.titleOpacity,
-              duration: const Duration(milliseconds: 100),
-              child: widget.child,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Align(
+                alignment: AlignmentDirectional.topStart,
+                widthFactor: 1.0,
+                heightFactor: 1.0,
+                child: AnimatedOpacity(
+                  opacity: isHighlighted
+                      ? widget.hoverOpacity
+                      : widget.titleOpacity,
+                  duration: const Duration(milliseconds: 100),
+                  child: widget.child,
+                ),
+              ),
             ),
           ),
         ),

@@ -452,7 +452,7 @@ class HistoryOverview extends StatelessWidget {
                   child: Align(
                     alignment: AlignmentDirectional.centerStart,
                     child: Text(
-                      s.historyTimeline.toLowerCase(),
+                      s.historyTimeline,
                       style: m.type(16, color: m.secondary),
                     ),
                   ),
@@ -500,7 +500,7 @@ class HistoryOverview extends StatelessWidget {
     return switch (scope) {
       HistoryPeriodScopeYear() => DateFormat.y(locale).format(start),
       HistoryPeriodScopeMonth() => DateFormat.yMMMM(locale).format(start),
-      _ => S.of(context).historyPreviousPeriod.toLowerCase(),
+      _ => S.of(context).historyPreviousPeriod,
     };
   }
 

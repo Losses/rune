@@ -1146,7 +1146,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(state.debugPose.shift, 400);
-      expect(find.text('explore'), findsOneWidget);
+      expect(find.text('Explore'), findsOneWidget);
       expect(state.debugPose.focus, before.focus);
       expect(state.debugPose.distance, before.distance);
       expect(tester.getRect(find.byType(CosmosSky)), rect);
@@ -1159,7 +1159,7 @@ void main() {
       expect(_sky(tester).hudInset, 580);
       expect(_sky(tester).drill, isTrue);
       expect(find.byType(TextBox), findsNothing);
-      expect(find.text('night drive'), findsOneWidget);
+      expect(find.text('Night Drive'), findsOneWidget);
       expect(_sky(tester).stops, hasLength(3));
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pumpAndSettle();
@@ -1611,12 +1611,12 @@ void main() {
       expect(_sky(tester).selected, 6);
       await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
       await tester.pumpAndSettle();
-      expect(find.text('explore'), findsOneWidget);
+      expect(find.text('Explore'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(_button('Tune nearby tracks'), findsOneWidget);
-      expect(find.text('all traits'), findsOneWidget);
-      expect(find.text('change'), findsOneWidget);
+      expect(find.text('All traits'), findsOneWidget);
+      expect(find.text('Change'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
       await tester.pumpAndSettle();
       expect(_button('Tune nearby tracks'), findsNothing);
@@ -1704,13 +1704,13 @@ void main() {
       await tester.tap(_button('Nearby'));
       await tester.pumpAndSettle();
       expect(
-        FluentTheme.of(tester.element(find.text('all traits'))).brightness,
+        FluentTheme.of(tester.element(find.text('All traits'))).brightness,
         Brightness.light,
       );
       themes.value = FluentThemeData(brightness: Brightness.dark);
       await tester.pumpAndSettle();
       expect(
-        FluentTheme.of(tester.element(find.text('all traits'))).brightness,
+        FluentTheme.of(tester.element(find.text('All traits'))).brightness,
         Brightness.dark,
       );
       expect(tester.state<CosmosSkyState>(find.byType(CosmosSky)), same(sky));
@@ -1759,7 +1759,7 @@ void main() {
     );
     await tester.tap(_button('Routes'));
     await tester.pumpAndSettle();
-    final first = _button('choice 1 ·');
+    final first = _button('Choice 1 ·');
     final row = tester.getSize(first).height;
     final choices = Scrollable.of(tester.element(first)).position;
     expect(choices.maxScrollExtent, greaterThan(0));
@@ -1768,7 +1768,7 @@ void main() {
     expect(stops, isNot(same(choices)));
     choices.jumpTo(choices.maxScrollExtent);
     await tester.pumpAndSettle();
-    await tester.tap(_button('choice 12 ·'));
+    await tester.tap(_button('Choice 12 ·'));
     await tester.pumpAndSettle();
     expect(_sky(tester).pathId, '12');
     expect(tester.takeException(), isNull);
@@ -1831,7 +1831,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(_button('Tune nearby tracks'));
       await tester.pumpAndSettle();
-      expect(find.text('done'), findsOneWidget);
+      expect(find.text('Done'), findsOneWidget);
       for (final value in [1, -1, 0]) {
         final key = _button(value == 1 ? 'Piano, More' : 'Piano, Less');
         await tester.tap(key);
@@ -1839,29 +1839,29 @@ void main() {
         expect(tester.widget<HistoryAction>(key).selected, value != 0);
         if (value == 0) {
           expect(library.steering, hasLength(2));
-          expect(find.text('clear all'), findsNothing);
+          expect(find.text('Clear all'), findsNothing);
         } else {
           expect(library.steering.last.single.weight, value);
-          expect(find.text('clear all'), findsOneWidget);
+          expect(find.text('Clear all'), findsOneWidget);
         }
       }
       await tester.tap(_button('Piano, More'));
       await tester.pumpAndSettle();
       await tester.tap(_button('Ambient, Less'));
       await tester.pumpAndSettle();
-      expect(find.text('more piano, less ambient'), findsOneWidget);
+      expect(find.text('More Piano, Less Ambient'), findsOneWidget);
       await tester.tap(_button('Clear all'));
       await tester.pumpAndSettle();
-      expect(find.text('all traits'), findsOneWidget);
-      await tester.tap(find.text('done'));
+      expect(find.text('All traits'), findsOneWidget);
+      await tester.tap(find.text('Done'));
       await tester.pumpAndSettle();
       await tester.tap(_button('Back to Explore'));
       await tester.pumpAndSettle();
       await tester.tap(_button('Routes'));
       await tester.pumpAndSettle();
       expect(library.calls, [0]);
-      expect(find.text('train'), findsOneWidget);
-      await tester.tap(find.text('night drive'));
+      expect(find.text('Train'), findsOneWidget);
+      await tester.tap(find.text('Night Drive'));
       await tester.pumpAndSettle();
       expect(_sky(tester).stops, hasLength(3));
       await tester.tap(_button('Next stop'));
@@ -2157,7 +2157,7 @@ void main() {
         focusTrackKey: 'uuid-12',
       ),
     );
-    expect(find.text('night drive'), findsOneWidget);
+    expect(find.text('Night Drive'), findsOneWidget);
     expect(_sky(tester).pathId, '25');
     library.pendingResolve!.complete({'uuid-12': 12});
     await tester.pumpAndSettle();
@@ -2179,7 +2179,7 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
       await tester.pumpAndSettle();
       expect(_sky(tester).stop, 1);
-      final row = Focus.of(tester.element(find.text('night drive')));
+      final row = Focus.of(tester.element(find.text('Night Drive')));
       row.requestFocus();
       await tester.pumpAndSettle();
       expect(row.hasPrimaryFocus, isTrue);
@@ -2414,9 +2414,9 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
           if (mode == CosmosSidebarMode.routes) {
-            await tester.ensureVisible(find.text('night drive'));
+            await tester.ensureVisible(find.text('Night Drive'));
             await tester.pumpAndSettle();
-            await tester.tap(find.text('night drive'));
+            await tester.tap(find.text('Night Drive'));
             await tester.pumpAndSettle();
             expect(_sky(tester).pathId, '25');
             expect(tester.takeException(), isNull);

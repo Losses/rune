@@ -261,7 +261,7 @@ class HistoryFigure extends StatelessWidget {
           if (label.isNotEmpty) ...[
             const SizedBox(height: 5),
             Text(
-              label.toLowerCase(),
+              label,
               style: m.type(12, color: m.muted, height: 1.2),
             ),
           ],

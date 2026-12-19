@@ -409,6 +409,7 @@ class HistoryStageSection extends StatelessWidget {
       title: title,
       onTitleTap: onTitleTap,
       orientation: orientation,
+      overlap: HistoryMetro.of(context).highContrast ? 0.0 : 12.0,
       maxTitleHeight: orientation == SectionTitleOrientation.vertical
           ? layout?.availableHeight
           : null,
@@ -419,7 +420,7 @@ class HistoryStageSection extends StatelessWidget {
           ? EdgeInsets.only(
               top: orientation == SectionTitleOrientation.horizontal ? slot : 0,
             )
-          : const EdgeInsets.only(top: 32.0),
+          : EdgeInsets.only(top: onTitleTap != null ? 48.0 : 32.0),
       clipBehavior: isHorizontal ? Clip.none : Clip.hardEdge,
       child: child,
     );

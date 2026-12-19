@@ -123,13 +123,13 @@ class _CosmosPanelState extends State<CosmosPanel> {
               style: m.type(11, tracking: .08, color: m.muted),
             );
             final text = Text(
-              summary.toLowerCase(),
+              summary,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: m.type(15),
             );
             final button = Text(
-              action.toLowerCase(),
+              action,
               style: m.type(12, color: m.accent),
             );
             if (limits.maxWidth < MediaQuery.textScalerOf(context).scale(210)) {
@@ -185,7 +185,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
                 widthFactor: 1,
                 heightFactor: 1,
                 child: Text(
-                  s.historyCosmosReset.toLowerCase(),
+                  s.historyCosmosReset,
                   style: m.type(12, color: m.muted),
                 ),
               ),
@@ -279,7 +279,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
           widthFactor: 1,
           heightFactor: 1,
           child: Text(
-            label.toLowerCase(),
+            label,
             style: m
                 .type(
                   20,
@@ -385,7 +385,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
           playlist?.name ??
           '${_date(session!.localDate)} · ${historyRecordedTime(session.startedAt)}';
       return _PanelRow(
-        title: label.toLowerCase(),
+        title: label,
         amber: sessions,
         inline: inline,
         selected: _c.pathId == id,
@@ -633,7 +633,7 @@ class _TraitRow extends StatelessWidget {
             alignment: Alignment.center,
             color: color,
             child: Text(
-              label.toLowerCase(),
+              label,
               style: m.type(
                 12,
                 color: active ? historyOnColor(color) : m.secondary,
@@ -649,7 +649,7 @@ class _TraitRow extends StatelessWidget {
     // Each option already speaks its trait and direction together.
     final title = ExcludeSemantics(
       child: Text(
-        name.toLowerCase(),
+        name,
         maxLines: 2,
         overflow: TextOverflow.ellipsis,
         style: m.type(15),

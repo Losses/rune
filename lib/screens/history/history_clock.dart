@@ -336,7 +336,7 @@ class _HistoryClockPageState
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(name.toLowerCase(), style: style),
+                Text(name, style: style),
                 Text(
                   lead?.name ?? count,
                   style: caption,

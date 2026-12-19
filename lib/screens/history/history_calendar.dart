@@ -396,7 +396,7 @@ class _HistoryCalendarPageState
       label: s.historyActiveDays,
       detail: report.previousActiveDays == null
           ? null
-          : '${detailChange(report.activeDays - report.previousActiveDays!)} ${s.historyDays.toLowerCase()} · ${previousLabel(context)}',
+          : '${detailChange(report.activeDays - report.previousActiveDays!)} ${s.historyDays} · ${previousLabel(context)}',
       size: 42,
     );
     return DetailPane(
@@ -501,7 +501,7 @@ class _HistoryCalendarPageState
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 12),
             child: Text(
-              s.historyOpenInTimeline.toLowerCase(),
+              s.historyOpenInTimeline,
               style: m.type(16),
             ),
           ),
@@ -637,7 +637,7 @@ class _LogEntry extends StatelessWidget {
           );
           final stamp = Text(start, style: caption);
           final skip = Text(
-            '${outcome.toLowerCase()} $duration',
+            '$outcome $duration',
             style: m.type(12, color: m.down),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -715,7 +715,7 @@ class _DateLeaf extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(label.toLowerCase(), style: caption),
+            Text(label, style: caption),
             const SizedBox(height: 4),
             FittedBox(
               fit: BoxFit.scaleDown,

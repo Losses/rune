@@ -14,12 +14,12 @@ int? _sectorIndex(String id) => switch (id) {
 String historyWorldName(BuildContext context, String sectorId) {
   final s = S.of(context);
   return switch (_sectorIndex(sectorId)) {
-    0 => s.historyWorldAcoustic.toLowerCase(),
-    1 => s.historyWorldElectronic.toLowerCase(),
-    2 => s.historyWorldAmbient.toLowerCase(),
-    3 => s.historyWorldKinetic.toLowerCase(),
-    4 => s.historyWorldIndie.toLowerCase(),
-    5 => s.historyWorldOrchestral.toLowerCase(),
+    0 => s.historyWorldAcoustic,
+    1 => s.historyWorldElectronic,
+    2 => s.historyWorldAmbient,
+    3 => s.historyWorldKinetic,
+    4 => s.historyWorldIndie,
+    5 => s.historyWorldOrchestral,
     _ => sectorId.isEmpty ? s.historyOther : sectorId,
   };
 }

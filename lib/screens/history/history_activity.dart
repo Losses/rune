@@ -117,7 +117,7 @@ class _HistoryActivityPageState
                   ),
                   padding: const EdgeInsets.only(top: 10, bottom: 4),
                   child: Text(
-                    (time ? s.historyHours : s.historyPlays).toLowerCase(),
+                    time ? s.historyHours : s.historyPlays,
                     style: m.type(
                       15,
                       weight: m.highContrast || !m.dark

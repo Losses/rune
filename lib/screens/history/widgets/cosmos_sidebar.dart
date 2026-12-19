@@ -498,7 +498,7 @@ class CosmosSidebar extends StatelessWidget {
                   child: FittedBox(
                     fit: BoxFit.scaleDown,
                     child: Text(
-                      title.toLowerCase(),
+                      title,
                       maxLines: 1,
                       style: m.type(
                         compact
@@ -649,7 +649,7 @@ class _CategoryState extends State<_Category> {
                 const SizedBox(width: 16),
                 Expanded(
                   child: Text(
-                    label.toLowerCase(),
+                    label,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: m.type(20, weight: FontWeight.w300, height: 1.3),

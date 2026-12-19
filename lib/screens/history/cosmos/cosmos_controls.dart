@@ -414,7 +414,7 @@ class _MapButtonState extends State<_MapButton> {
           : CosmosIcon(widget.glyph!, color: color, yaw: widget.yaw),
     );
     final caption = Text(
-      widget.caption?.toLowerCase() ?? '',
+      widget.caption ?? '',
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: m.type(

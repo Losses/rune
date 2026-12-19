@@ -343,7 +343,7 @@ class _Identity extends StatelessWidget {
                     const SizedBox(width: 7),
                     Expanded(
                       child: Text(
-                        historyWorldName(context, world).toLowerCase(),
+                        historyWorldName(context, world),
                         style: relationStyle,
                       ),
                     ),
@@ -427,14 +427,14 @@ class _Actions extends StatelessWidget {
           _CircleButton(
             icon: _Symbol.play,
             busy: busy,
-            text: s.play.toLowerCase(),
+            text: s.play,
             label: '${busy ? s.historyLoading : s.play}, $track',
             onPressed: onPlay!,
           ),
         if (canLocate)
           _CircleButton(
             icon: _Symbol.locate,
-            text: s.historyCosmos.toLowerCase(),
+            text: s.historyCosmos,
             label: '${s.historyLocateInCosmos}, $track',
             onPressed: onLocate,
           ),

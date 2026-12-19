@@ -429,7 +429,7 @@ class _SourceStats extends StatelessWidget {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    label.toLowerCase(),
+                    label,
                     style: m.type(12, color: m.muted, height: 16 / 12),
                   ),
                 ],
@@ -502,7 +502,7 @@ class _Outcome extends StatelessWidget {
             spacing: 4,
             children: [
               Text(
-                name.toLowerCase(),
+                name,
                 style: m.type(12, color: ink, height: 16 / 12),
               ),
               FittedBox(

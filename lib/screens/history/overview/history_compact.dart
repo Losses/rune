@@ -169,7 +169,7 @@ List<Widget> _compactPanes(BuildContext context, HistoryOverview view) {
         metric: true,
         detail: spreadNewShare == null
             ? s.historySpreadLabel
-            : '${s.historyNewBadge.toLowerCase()} ${detailPercent(spreadNewShare)} · ${s.historyArtistsReturning.toLowerCase()} ${detailPercent(100 - spreadNewShare)}',
+            : '${s.historyNewBadge} ${detailPercent(spreadNewShare)} · ${s.historyArtistsReturning} ${detailPercent(100 - spreadNewShare)}',
         spokenValue: spreadNewShare == null
             ? '${s.historySpreadLabel}, ${detailPercent(spreadTopShare)}'
             : '${s.historySpreadLabel}, ${detailPercent(spreadTopShare)}, ${s.historyNewArtists} ${detailPercent(spreadNewShare)}, ${s.historyArtistsReturning} ${detailPercent(100 - spreadNewShare)}',

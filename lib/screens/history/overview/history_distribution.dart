@@ -223,9 +223,9 @@ class _ShareRule extends StatelessWidget {
     final s = S.of(context);
     final m = HistoryMetro.of(context);
     final fraction = (value / 100).clamp(0.0, 1.0);
-    final left = '${s.historyNewBadge.toLowerCase()} ${detailPercent(value)}';
+    final left = '${s.historyNewBadge} ${detailPercent(value)}';
     final right =
-        '${s.historyArtistsReturning.toLowerCase()} ${detailPercent(100 - value)}';
+        '${s.historyArtistsReturning} ${detailPercent(100 - value)}';
     final color = muted ? m.accent.withValues(alpha: .65) : m.accent;
     return Semantics(
       label: '$label, ${s.historyNewArtists} ${detailPercent(value)}, $right',
