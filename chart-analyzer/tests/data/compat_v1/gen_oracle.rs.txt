@@ -1,0 +1,150 @@
+//! Records the `compat_v1` golden oracle from `origin/master` `2527a29d3`.
+//!
+//! Run it only on a clean `2527a29d3` tree (it calls the legacy `front` and `back` directly):
+//! `cargo run --release --example gen_oracle -- <out dir>`. It writes `golden.json` and `golden.bin`.
+
+#[path = "../tests/support/compat_v1_fixtures.rs"]
+mod fixtures;
+
+use chart_analyzer::back;
+use chart_analyzer::front::{CHOP, CN, Front, FrontBuilder, Stft};
+use serde_json::{Value, json};
+
+struct Legacy {
+    front: Front,
+    odf: Vec<f64>,
+    coarse: Vec<Vec<f32>>,
+    bpm: f64,
+    conf: f64,
+    feel: f64,
+}
+
+/// Exactly what `database/src/actions/semantic_tone.rs` did at `2527a29d3`, on samples.
+fn legacy(pcm: &[f32], chunks: Option<&[usize]>) -> Legacy {
+    let mut fb = FrontBuilder::new();
+    let mut st = Stft::new(CN, CHOP);
+    let mut coarse: Vec<Vec<f32>> = Vec::new();
+    let mut feed = |s: &[f32]| {
+        fb.push(s);
+        st.push(s, &mut |row| coarse.push(row.to_vec()));
+    };
+    match chunks {
+        None => feed(pcm),
+        Some(sizes) => {
+            let (mut at, mut k) = (0, 0);
+            while at < pcm.len() {
+                let end = (at + sizes[k % sizes.len()]).min(pcm.len());
+                feed(&pcm[at..end]);
+                at = end;
+                k += 1;
+            }
+        }
+    }
+    st.finish(&mut |row| coarse.push(row.to_vec()));
+    let f = fb.finish();
+    let nf = f.flux.len();
+    let odf = back::onset_strength(&f, nf);
+    let chart = back::back(&f, None);
+    Legacy {
+        front: f,
+        odf,
+        coarse,
+        bpm: chart.tempo.bpm,
+        conf: chart.tempo.confidence,
+        feel: chart.tempo.feel,
+    }
+}
+
+fn fields(l: &Legacy) -> Vec<(&'static str, Vec<f64>)> {
+    let f = &l.front;
+    vec![
+        ("raw_low", f.raw_low.clone()),
+        ("raw_mid", f.raw_mid.clone()),
+        ("raw_high", f.raw_high.clone()),
+        ("raw_harmonic", f.raw_harmonic.clone()),
+        ("band_low", f.band_low.clone()),
+        ("band_mid", f.band_mid.clone()),
+        ("band_high", f.band_high.clone()),
+        ("flux", f.flux.clone()),
+        ("chroma", f.chroma.iter().flatten().copied().collect()),
+        ("timbre", f.timbre.iter().flatten().copied().collect()),
+        ("loud", f.loud.clone()),
+        ("cent", f.cent.clone()),
+        ("energy_p", f.energy_p.clone()),
+        ("energy_h", f.energy_h.clone()),
+        ("share_low", f.share_low.clone()),
+        ("share_mid", f.share_mid.clone()),
+        ("share_high", f.share_high.clone()),
+        ("onset_strength", l.odf.clone()),
+        ("coarse_row_sumsq", fixtures::row_sumsq(&l.coarse)),
+    ]
+}
+
+fn same(a: &Legacy, b: &Legacy, what: &str) {
+    let (fa, fb) = (fields(a), fields(b));
+    for ((n, x), (_, y)) in fa.iter().zip(&fb) {
+        assert!(
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()),
+            "{what}: {n} differs between the pushes"
+        );
+    }
+    assert_eq!(fixtures::fnv_rows(&a.coarse), fixtures::fnv_rows(&b.coarse));
+    assert_eq!((a.bpm, a.conf, a.feel), (b.bpm, b.conf, b.feel));
+}
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut bin: Vec<u8> = Vec::new();
+    let mut clips_json: Vec<Value> = Vec::new();
+    for clip in fixtures::clips() {
+        let l = legacy(&clip.pcm, None);
+        let chunked = legacy(&clip.pcm, Some(&fixtures::CHUNKS));
+        same(&l, &chunked, clip.name);
+        let mut fs = serde_json::Map::new();
+        for (name, v) in fields(&l) {
+            fs.insert(name.into(), json!([bin.len() / 8, v.len()]));
+            for x in &v {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        let tw = chart_analyzer::tempo::tempo_window();
+        eprintln!(
+            "{}: samples {} nf {} (tempo_window {}) nc {} coarse rows {} bpm {} conf {} feel {}",
+            clip.name,
+            clip.pcm.len(),
+            l.front.flux.len(),
+            tw,
+            l.front.loud.len(),
+            l.coarse.len(),
+            l.bpm,
+            l.conf,
+            l.feel
+        );
+        clips_json.push(json!({
+            "name": clip.name,
+            "samples": clip.pcm.len(),
+            "nf": l.front.flux.len(),
+            "nc": l.front.loud.len(),
+            "front_samples": l.front.samples,
+            "bpm": l.bpm,
+            "bpm_confidence": l.conf,
+            "feel_hz": l.feel,
+            "coarse_rows": l.coarse.len(),
+            "coarse_cols": l.coarse.first().map_or(0, Vec::len),
+            "coarse_fnv": format!("{:016x}", fixtures::fnv_rows(&l.coarse)),
+            "fields": fs,
+        }));
+    }
+    let golden = json!({
+        "source": "origin/master 2527a29d3",
+        "tempo_window": chart_analyzer::tempo::tempo_window(),
+        "clips": clips_json,
+    });
+    std::fs::write(
+        format!("{out}/golden.json"),
+        serde_json::to_string_pretty(&golden).unwrap() + "\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{out}/golden.bin"), &bin).unwrap();
+}

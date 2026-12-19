@@ -1,0 +1,85 @@
+//! Records the 285-D golden oracle from `origin/master` `5390f6e64`: the V4 single-pass steps
+//! of `extract_semantic_tone_v4_features_single_pass` on synthetic samples and a fixed `rune_61`.
+//! Run it only on a clean `5390f6e64` tree:
+//! `cargo run --release -p database --example gen_oracle_285_v4 -- <out>`.
+
+#[path = "../../chart-analyzer/tests/support/compat_v1_fixtures.rs"]
+mod fixtures;
+
+use chart_analyzer::{back, front};
+use semantic_tone::{
+    ChartFeatureInputs, ChartFeatureInputsV2Streaming, StreamingV2Accumulator,
+    assemble_semantic_tone_285_streaming,
+};
+use serde_json::json;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output file");
+    let rune_61 = fixtures::rune_61();
+    let mut vectors = serde_json::Map::new();
+    for clip in fixtures::clips() {
+        let mut fb = front::FrontBuilder::new();
+        let mut acc = StreamingV2Accumulator::new();
+        acc.push_pcm_22k(&clip.pcm);
+        fb.push_with_coarse(&clip.pcm, &mut |row| acc.push_coarse_frame(row));
+        let f = fb.finish_with_coarse(&mut |row| acc.push_coarse_frame(row));
+        let (tempo, odf) = back::tempo_and_onset(&f);
+        let v1 = ChartFeatureInputs {
+            bpm: tempo.bpm,
+            bpm_confidence: tempo.confidence,
+            feel_hz: tempo.feel,
+            energy_p: &f.energy_p,
+            energy_h: &f.energy_h,
+            share_low: &f.share_low,
+            share_mid: &f.share_mid,
+            share_high: &f.share_high,
+            loudness_db: &f.loud,
+            centroid_hz: &f.cent,
+            flux: &f.flux,
+            onset_strength: &odf,
+            raw_low: &f.raw_low,
+            raw_mid: &f.raw_mid,
+            raw_high: &f.raw_high,
+            raw_harmonic: &f.raw_harmonic,
+            chroma: &f.chroma,
+            timbre: &f.timbre,
+        };
+        let perc_band_sums = [
+            f.share_low.iter().sum::<f64>(),
+            f.share_mid.iter().sum::<f64>(),
+            f.share_high.iter().sum::<f64>(),
+        ];
+        let harm_band_sums = [
+            f.harm_low.iter().sum::<f64>(),
+            f.harm_mid.iter().sum::<f64>(),
+            f.harm_high.iter().sum::<f64>(),
+        ];
+        let o = assemble_semantic_tone_285_streaming(
+            &rune_61,
+            &ChartFeatureInputsV2Streaming {
+                v1,
+                streaming: &acc,
+                perc_band_sums,
+                harm_band_sums,
+            },
+        );
+        eprintln!(
+            "{}: key {} {}",
+            clip.name, o.estimated_key_index, o.estimated_mode
+        );
+        vectors.insert(
+            clip.name.to_string(),
+            json!({
+                "vector": o.vector.to_vec(),
+                "estimated_key_index": o.estimated_key_index,
+                "estimated_mode": o.estimated_mode,
+            }),
+        );
+    }
+    let golden = json!({
+        "source": "origin/master 5390f6e64",
+        "rune_61": "fixtures::rune_61()",
+        "clips": vectors,
+    });
+    std::fs::write(out, serde_json::to_string_pretty(&golden).unwrap() + "\n").unwrap();
+}

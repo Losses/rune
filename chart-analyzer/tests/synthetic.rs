@@ -2,11 +2,11 @@
 //! noisy one without a clear pulse, analysed by the Python analyzer,
 //! `analyze.back(analyze.front(x))`; the numbers below are what it gave.
 
-use chart_analyzer::analyze;
 use chart_analyzer::back::back;
 use chart_analyzer::chart::Chart;
-use chart_analyzer::front::{CN, N, SR, front};
+use chart_analyzer::front::{CN, N, SR, front, front_with};
 use chart_analyzer::np::round_to;
+use chart_analyzer::{Params, analyze, analyze_with};
 use std::f64::consts::TAU;
 
 /// 24 s at 120 bpm: a 70 Hz plus 2.5 kHz burst on the beat (from 0.25 s), a 6 kHz tick on the offbeat.
@@ -39,7 +39,8 @@ fn close(got: f64, want: f64, rel: f64) {
 
 #[test]
 fn front_curves_match_the_python() {
-    let f = front(&song());
+    // The Python's numbers are the `v1_frozen` front end, not the defaults (the defaults may move).
+    let f = front_with(&song(), &Params::v1_frozen());
     assert_eq!((f.flux.len(), f.loud.len()), (2406, 481));
     close(f.raw_low.iter().sum(), 378.54718017578125, 2e-3);
     close(f.band_mid.iter().sum(), 100.13359069824219, 2e-3);
@@ -52,7 +53,7 @@ fn front_curves_match_the_python() {
 
 #[test]
 fn rhythm_matches_the_python() {
-    let chart = analyze(&song());
+    let chart = analyze_with(&song(), &Params::v1_frozen()).unwrap();
     assert_eq!(
         (chart.tempo.bpm, chart.tempo.confidence, chart.tempo.feel),
         (119.97, 1.0, 5.79)
@@ -155,7 +156,7 @@ fn assert_structure(
 fn structure_matches_the_python() {
     // With beats: the units are the beats, the sections' starts move to a downbeat.
     assert_structure(
-        &analyze(&song()),
+        &analyze_with(&song(), &Params::v1_frozen()).unwrap(),
         &[
             (0.0, 10.746, "A", 0.54, 0, 1.0),
             (10.746, 24.0, "B", 0.56, 0, 0.21),
@@ -176,7 +177,7 @@ fn structure_matches_the_python() {
 #[test]
 fn structure_without_a_beat_matches_the_python() {
     // The units are half seconds.
-    let chart = analyze(&noisy(40));
+    let chart = analyze_with(&noisy(40), &Params::v1_frozen()).unwrap();
     assert_structure(
         &chart,
         &[
