@@ -3,6 +3,7 @@
 
 use std::f32::consts::{PI, TAU};
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{UpdateContext, V2, V3, V4, fract, rv_linear_to_oklab, rv_unit, v2, v3, v4};
 
 const SLOTS: usize = 64;
@@ -355,6 +356,7 @@ const IN_FLIGHT: usize = 5;
 const IN_CROWD_BY_ENERGY: usize = 6;
 const IN_TEMPO: usize = 7;
 const IN_METER: usize = 8;
+const IN_BUILD: usize = 9;
 
 // Params order from emoji-tunnel/scene.toml (tint Color = 23, 24, 25):
 const PM_ENERGY_SPEED: usize = 1;
@@ -1154,22 +1156,18 @@ impl EmojiTunnelState {
         // The wave starts once this frame's camera is known (below), so it runs the way the
         // camera looks now, not the way it looked a frame ago.
         let mut pending_wave_amp: Option<f32> = None;
-        if inp(ctx, IN_HIT) > 0.5
-            && heard
-            && (ctx.music.beats > 0 || self.step_age >= 0.5 * beat_len)
-        {
-            self.count += ctx.music.beats.max(1) as f32;
+        if inp(ctx, IN_HIT) > 0.5 && heard && self.step_age >= 0.5 * beat_len {
+            self.count += 1.0;
             self.step_age = 0.0;
             let bar = if self.bar_age < 0.12 { 1.5 } else { 1.0 };
             self.push_moment(
                 t,
-                mix(0.6, 1.1, inp(ctx, IN_ENERGY)) * ctx.music.beat_weight(),
+                mix(0.6, 1.1, inp(ctx, IN_ENERGY)),
                 prm(ctx, PM_DANCE) * mix(0.35, 1.0, inp(ctx, IN_ENERGY)) * bar,
             );
             if t - self.waves[0].t >= WAVE_MIN_GAP {
                 pending_wave_amp = Some(
                     (mix(0.45, 1.0, inp(ctx, IN_ENERGY))
-                        * ctx.music.beat_weight().min(1.0)
                         * if self.bar_age < 0.12 { 1.2 } else { 1.0 })
                     .min(1.0),
                 );
@@ -1252,7 +1250,8 @@ impl EmojiTunnelState {
         self.cam_fwd = fwd;
         self.cam_right = right0 * roll.cos() + up0 * roll.sin();
         self.cam_up = up0 * roll.cos() - right0 * roll.sin();
-        self.focal = prm(ctx, PM_FOCAL) * pose.turn.3;
+        self.focal =
+            prm(ctx, PM_FOCAL) * pose.turn.3 / (1.0 - BUILD_LEAN * build_at(ctx.inputs, IN_BUILD));
 
         if let Some(amp) = pending_wave_amp {
             self.waves.rotate_right(1);
@@ -2901,5 +2900,29 @@ mod tests {
         let dragged = scene_frame(&mut scene, &song, wall, song_time + 0.1, false);
         assert_eq!(dragged.state[15], 0.0);
         assert_eq!(dragged.state[7], 0.0);
+    }
+}
+
+#[cfg(test)]
+mod build_lean {
+    use super::*;
+    use crate::scene::builtin_states::testkit::{Parts, run};
+
+    /// While the next section is announced, the camera leans in: `focal` grows.
+    #[test]
+    fn a_full_build_leans_the_camera_in() {
+        let parts = Parts::of("Emoji Tunnel");
+        let at = |b: f32| {
+            let (state, _) = run(
+                &parts,
+                EmojiTunnelState::default(),
+                |_| (b, 0),
+                4,
+                |s, c| s.update(c),
+            );
+            state.focal
+        };
+        let (rest, full) = (at(0.0), at(1.0));
+        assert!(full > rest, "{full} against {rest}");
     }
 }

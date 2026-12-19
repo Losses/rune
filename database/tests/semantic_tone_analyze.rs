@@ -33,6 +33,10 @@ async fn verified_local_file(
     Ok(active.update(db).await?)
 }
 
+/// The vocabulary version the rows of these tests carry.
+const TEST_VOCAB: &str = "test-vocab";
+
+#[allow(clippy::eq_op)] // `seq!` writes `N == 0` with N a literal
 async fn insert_media_analysis_row(
     db: &DatabaseConnection,
     file: &media_files::Model,
@@ -362,6 +366,8 @@ async fn insert_semantic_tone_row(
         embedding_dim: ActiveValue::Set(0),
         embedding_blob: ActiveValue::Set(Vec::new()),
         updated_at: ActiveValue::Set("2026-12-10T00:00:00Z".to_owned()),
+        extraction_mode: ActiveValue::Set("full_285d".to_owned()),
+        vocab_version: ActiveValue::Set(TEST_VOCAB.to_owned()),
         ..Default::default()
     }
     .insert(db)
@@ -435,7 +441,7 @@ async fn analyze_selects_only_files_missing_a_current_semantic_tone_row() -> Res
     offline.local_available = ActiveValue::Set(false);
     offline.update(&db).await?;
 
-    let pending: Vec<i32> = list_files_pending_semantic_tone(&db, MODEL_SHA)
+    let pending: Vec<i32> = list_files_pending_semantic_tone(&db, MODEL_SHA, TEST_VOCAB)
         .await?
         .into_iter()
         .map(|file| file.id)
@@ -571,7 +577,8 @@ async fn v4_upsert_cleans_up_stale_v3_rows_atomically() -> Result<()> {
 async fn full_285d_zero_bpm_is_not_requeued_and_preview_never_blocks_or_overwrites_full()
 -> Result<()> {
     use database::actions::semantic_tone::{
-        SemanticToneFilePrediction, is_preview_source_uuid, upsert_semantic_tone_prediction,
+        SemanticToneFilePrediction, default_vocab_fingerprint, is_preview_source_uuid,
+        upsert_semantic_tone_prediction,
     };
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     use std::collections::HashMap;
@@ -667,13 +674,27 @@ async fn full_285d_zero_bpm_is_not_requeued_and_preview_never_blocks_or_overwrit
         .expect("row2 must exist");
     assert!(is_preview_source_uuid(&row2.source_uuid));
 
+    // A preview row is a `fallback_61d` row and only a preview row is; a full row records the
+    // default vocabulary its tags are named by.
+    for row in [&row1, &row2] {
+        assert_eq!(
+            is_preview_source_uuid(&row.source_uuid),
+            row.extraction_mode == "fallback_61d",
+            "{}",
+            row.source_uuid
+        );
+        assert_eq!(row.vocab_version, default_vocab_fingerprint());
+    }
+    assert_eq!(row1.extraction_mode, "full_285d");
+
     // list_files_pending_semantic_tone must NOT re-queue full_zero_bpm (bpm == 0.0),
     // and MUST include preview_only so preview never blocks full 285-D analysis.
-    let pending: Vec<i32> = list_files_pending_semantic_tone(&db, &model.sha256)
-        .await?
-        .into_iter()
-        .map(|f| f.id)
-        .collect();
+    let pending: Vec<i32> =
+        list_files_pending_semantic_tone(&db, &model.sha256, default_vocab_fingerprint())
+            .await?
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
     assert_eq!(pending, vec![preview_only.id]);
 
     Ok(())

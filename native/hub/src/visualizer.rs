@@ -8,12 +8,13 @@ use crate::{
     utils::{Broadcaster, playback_implementation_for_item},
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use ::database::actions::semantic_tone::SongTone;
 use ::database::{
     actions::{cover_art::bake_cover_art_by_media_files, mixes::query_mix_media_files},
     connection::{MainDbConnection, RecommendationDbConnection},
@@ -54,6 +55,47 @@ pub(crate) struct NodeVisualizer {
     cover_source: Mutex<Option<Arc<CoverSource>>>,
     /// The cover file of the track playing, once its cover is baked.
     playing_cover: Mutex<Option<PathBuf>>,
+    /// The lab's view of the song the local player plays: its Semantic Tone and prior, by song
+    /// name.
+    song_info: Mutex<Option<LabSongInfo>>,
+    /// Bumped whenever `song_info` changes; added to the plan's version, so a reader that watches
+    /// one number fetches again when either changes.
+    song_info_version: AtomicU64,
+}
+
+/// What the lab shows of a song's semantic prior.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LabPriorState {
+    /// The analysis went by the signal alone.
+    DspOnly,
+    /// The prior has an `acoustic_solo` head; `used` is whether the analysis reads it.
+    Given {
+        acoustic_solo: f32,
+        confidence: f32,
+        used: bool,
+    },
+}
+
+impl LabPriorState {
+    pub(crate) fn of(prior: Option<&visualizer::SemanticPrior>) -> Self {
+        match prior.and_then(visualizer::prior_acoustic_solo) {
+            Some((acoustic_solo, confidence, used)) => Self::Given {
+                acoustic_solo,
+                confidence,
+                used,
+            },
+            None => Self::DspOnly,
+        }
+    }
+}
+
+/// The lab's view of one song of the local player.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LabSongInfo {
+    /// The song's name as the visualizer has it (its file's path).
+    pub song: String,
+    pub tone: Option<Arc<SongTone>>,
+    pub prior: LabPriorState,
 }
 
 impl NodeVisualizer {
@@ -63,11 +105,47 @@ impl NodeVisualizer {
             visualizer,
             cover_source: Mutex::new(None),
             playing_cover: Mutex::new(None),
+            song_info: Mutex::new(None),
+            song_info_version: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn visualizer(&self) -> &Arc<Visualizer> {
         &self.visualizer
+    }
+
+    /// Keep `info` as the lab's view of the song playing (none: no song, or one with no view).
+    /// The version moves only when the view differs.
+    pub(crate) fn set_song_info(&self, info: Option<LabSongInfo>) {
+        let mut kept = self.song_info.lock().unwrap_or_else(|e| e.into_inner());
+        if *kept != info {
+            *kept = info;
+            self.song_info_version.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The view of the song called `song` (the name the visualizer gives the song it plays),
+    /// when it is the one kept; none for any other song or for none.
+    pub(crate) fn song_info_for(&self, song: Option<&str>) -> Option<LabSongInfo> {
+        let song = song?;
+        self.song_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|info| info.song == song)
+    }
+
+    /// How often the view changed.
+    pub(crate) fn song_info_version(&self) -> u64 {
+        self.song_info_version.load(Ordering::Acquire)
+    }
+
+    /// What the lab sees change: the plan's version and the song view's together. Both only grow,
+    /// so the sum changes when either does.
+    pub(crate) fn lab_version(&self) -> u64 {
+        self.visualizer
+            .plan_version()
+            .wrapping_add(self.song_info_version())
     }
 }
 
@@ -548,5 +626,57 @@ impl<W: FeedWaiter> StreamFeedChart<W> {
             Some((_, FeedChart::Pending { waiting, .. })) if chart.is_some() => waiting,
             _ => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod song_info_tests {
+    use super::*;
+
+    fn info(song: &str, acoustic_solo: f32) -> LabSongInfo {
+        LabSongInfo {
+            song: song.to_owned(),
+            tone: None,
+            prior: LabPriorState::Given {
+                acoustic_solo,
+                confidence: 0.9,
+                used: true,
+            },
+        }
+    }
+
+    #[test]
+    fn song_info_answers_only_for_the_playing_song() {
+        let node = NodeVisualizer::new(Arc::new(Visualizer::new()));
+        assert_eq!(node.song_info_for(Some("a.flac")), None);
+        node.set_song_info(Some(info("a.flac", 0.8)));
+        assert_eq!(
+            node.song_info_for(Some("a.flac")),
+            Some(info("a.flac", 0.8))
+        );
+        assert_eq!(node.song_info_for(Some("b.flac")), None);
+        assert_eq!(node.song_info_for(None), None);
+        node.set_song_info(None);
+        assert_eq!(node.song_info_for(Some("a.flac")), None);
+    }
+
+    #[test]
+    fn setting_the_same_song_info_does_not_bump_the_version() {
+        let node = NodeVisualizer::new(Arc::new(Visualizer::new()));
+        let before = node.song_info_version();
+        node.set_song_info(None);
+        assert_eq!(node.song_info_version(), before);
+        node.set_song_info(Some(info("a.flac", 0.8)));
+        assert_eq!(node.song_info_version(), before + 1);
+        node.set_song_info(Some(info("a.flac", 0.8)));
+        assert_eq!(node.song_info_version(), before + 1);
+        node.set_song_info(Some(info("a.flac", 0.7)));
+        assert_eq!(node.song_info_version(), before + 2);
+        assert_eq!(
+            node.lab_version(),
+            node.visualizer().plan_version() + before + 2
+        );
+        node.set_song_info(None);
+        assert_eq!(node.song_info_version(), before + 3);
     }
 }

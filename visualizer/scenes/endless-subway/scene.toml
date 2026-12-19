@@ -46,11 +46,15 @@ label = "Hi-hat / high-end shimmer"
 id = "impact"
 label = "Strong accent that blacks out the station and swaps posters"
 
+[[input]]
+id = "build"
+label = "How strongly the next section is announced"
+
 [[bind]]
 target = "energy"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85], smooth = 0.5 }
+when = { from = [0.2, 0.85], smooth = 0.5, contrast = "dynamics" }
 
 [[bind]]
 target = "low"
@@ -72,6 +76,13 @@ target = "impact"
 source = "impacts"
 how = "trigger"
 when = { scale = false, release = 0.0 }
+
+[[bind]]
+target = "build"
+source = "build"
+how = "follow"
+when = { smooth = 0.5 }
+fallback = "rest"
 
 # ---- Station ----
 

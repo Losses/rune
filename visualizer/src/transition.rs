@@ -730,6 +730,16 @@ impl Transitions {
         self.running.take().and_then(|running| running.pending)
     }
 
+    /// A switch of scenes begins: nothing of the one before is left to be mixed into it. The
+    /// picture held is asked for again (so that the switch always starts with [`Plan::Capture`],
+    /// not on a stale picture), and no dressed cut, punch or overlay goes on under it.
+    pub fn begin_switch(&mut self) {
+        self.captured.set(false);
+        self.dressed = None;
+        self.punch = None;
+        self.overlay = None;
+    }
+
     /// Update held-frame tracking for `plan`.
     pub fn prepare(&mut self, plan: Plan) {
         if plan == Plan::None {
@@ -1305,6 +1315,7 @@ mod tests {
     fn music(intensity: f32, clock: f32) -> MusicValues {
         MusicValues {
             tempo: 120.0,
+            beat_tempo: 120.0,
             locked: 1.0,
             meter: 4.0,
             intensity,

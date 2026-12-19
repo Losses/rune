@@ -2,6 +2,7 @@
 
 use std::f32::consts::{PI, TAU};
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{
     UpdateContext, V2, V3, V4, fract, rv_approach, rv_linear_to_oklab, rv_oklab_to_linear,
     rv_rotate, v2, v3, v4,
@@ -127,8 +128,6 @@ struct GroupDyn {
     prev_mv_spin: f32,
     prev_mv_flip: f32,
     brow_lag: f32,
-    weight_dip: f32,
-    weight_sway: f32,
     init: bool,
 }
 
@@ -237,6 +236,9 @@ pub struct PaperclipState {
     view: f32,
     pol_from: V3,
     lens_from: f32,
+    /// The `build` input of this frame: the lean-in is written out with it and never kept in `lens`,
+    /// which the next cut starts from.
+    build_now: f32,
     aim_from: V3,
     roll_from: f32,
     side: f32,
@@ -245,15 +247,16 @@ pub struct PaperclipState {
     ring: f32,
     lift: f32,
     cuts: u32,
+    bar_idx: f32,
     level: f32,
     brow: f32,
     section: f32,
     face_from: f32,
     face_to: f32,
-    face_beat: f32,
+    face_bar: f32,
     mood: f32,
     mood_prev: f32,
-    mood_beat: f32,
+    mood_bar: f32,
     surprise: f32,
     amp: f32,
     burst_side: f32,
@@ -294,6 +297,7 @@ impl Default for PaperclipState {
             view: 0.0,
             pol_from: V3::ZERO,
             lens_from: 0.42,
+            build_now: 0.0,
             aim_from: V3::ZERO,
             roll_from: 0.0,
             side: 1.0,
@@ -302,15 +306,16 @@ impl Default for PaperclipState {
             ring: 0.0,
             lift: 0.0,
             cuts: 0,
+            bar_idx: 0.0,
             level: 0.0,
             brow: 0.0,
             section: 0.0,
             face_from: 0.0,
             face_to: 0.0,
-            face_beat: 0.0,
+            face_bar: 0.0,
             mood: 0.0,
             mood_prev: 0.0,
-            mood_beat: 0.0,
+            mood_bar: 0.0,
             surprise: 0.0,
             amp: 0.0,
             burst_side: 1.0,
@@ -441,6 +446,8 @@ const IN_CUE_WEAK: usize = 11;
 const IN_SECTION: usize = 12;
 const IN_IMPACT_ENV: usize = 13;
 const IN_LIFT_ENV: usize = 14;
+const IN_BAR_CLOCK: usize = 15;
+const IN_BUILD: usize = 16;
 
 // Params order from paperclip/scene.toml (Color expands to 3 floats):
 const PM_DANCE: usize = 0;
@@ -549,7 +556,7 @@ impl PaperclipState {
         let mut mv = 0u32;
         let mut dz = 0.0;
         let side = if hash2(v2(n, 3.3)) < 0.5 { -1.0 } else { 1.0 };
-        let since_turn = inp(ctx, IN_CLOCK) - self.face_beat;
+        let since_turn = (inp(ctx, IN_BAR_CLOCK) - self.face_bar) * inp(ctx, IN_METER).max(1.0);
         let turn_len = (prm(ctx, PM_TURN_BEATS).max(0.25) * 0.55).max(0.25);
         let turning = since_turn >= -0.05 && since_turn < turn_len + 0.20;
         if inp(ctx, IN_MOVES) > 0.5 {
@@ -617,18 +624,12 @@ impl PaperclipState {
         }
     }
 
-    fn weight_target(ctx: &UpdateContext, late: f32) -> f32 {
-        let clock = inp(ctx, IN_CLOCK);
-        ctx.music.action_weights()[usize::from(late > fract(clock))]
-    }
-
-    fn groove_at(&self, ctx: &UpdateContext, late: f32, w_dip: f32, w_sway: f32) -> V3 {
-        let clock = inp(ctx, IN_CLOCK);
-        let b = clock - late;
+    fn groove_at(&self, ctx: &UpdateContext, late: f32) -> V3 {
+        let b = inp(ctx, IN_CLOCK) - late;
         let on_beat = v3(
-            Self::dip_on_beat(b) * w_dip,
-            (PI * fract(b)).sin().max(0.0).powf(1.35) * w_dip,
-            (PI * b).cos() * w_sway,
+            Self::dip_on_beat(b),
+            (PI * fract(b)).sin().max(0.0).powf(1.35),
+            (PI * b).cos(),
         );
         let locked = inp(ctx, IN_LOCKED);
         if locked >= 1.0 {
@@ -676,22 +677,20 @@ impl PaperclipState {
         on_hits * (1.0 - locked) + on_beat * locked
     }
 
-    fn pose_at(&self, ctx: &UpdateContext, g: usize, late: f32, scale: f32) -> Pose {
+    fn pose_at(&self, ctx: &UpdateContext, late: f32, scale: f32) -> Pose {
         let mut p = Pose::default();
         let amp = self.amp * scale;
-        let b = inp(ctx, IN_CLOCK) - late;
         let meter = inp(ctx, IN_METER).max(1.0);
-        let bar = ctx.music.bar_clock() - late / meter;
+        let bar = inp(ctx, IN_BAR_CLOCK) - late / meter;
         let n = bar.floor();
         let u = fract(bar);
         let mv = self.move_of(n);
         let audible = inp(ctx, IN_AUDIBLE);
         let mamp = self.move_amp_of(n) * scale * audible;
-        let dynm = &self.dynm[g];
         p.bar_n = n;
         p.mv = mv;
 
-        let groove = self.groove_at(ctx, late, dynm.weight_dip, dynm.weight_sway);
+        let groove = self.groove_at(ctx, late);
         let end_u = match mv {
             1 => 0.64,
             2 => (0.09 + (1.10 / meter).clamp(0.22, 0.34) + 0.20).min(0.90),
@@ -707,7 +706,8 @@ impl PaperclipState {
         p.bow = 0.1 * amp * groove.0 * (1.0 - 0.7 * own);
         // Quarter-cycle twist coupled to the sway turns the 2D metronome into a 3D rock.
         let lk = inp(ctx, IN_LOCKED).clamp(0.0, 1.0);
-        let couple = lk * (PI * b).sin() * dynm.weight_sway + (1.0 - lk) * groove.1 * groove.2;
+        let couple =
+            lk * (PI * (inp(ctx, IN_CLOCK) - late)).sin() + (1.0 - lk) * groove.1 * groove.2;
         p.twist = 0.10 * amp * couple * (1.0 - own);
         p.groove_dip = groove.0;
 
@@ -736,7 +736,7 @@ impl PaperclipState {
         let side = self.side_of(n);
         // E-class visual feel tuning: turns take 55% of the configured beats (min 0.25 beat).
         let turn_len = (prm(ctx, PM_TURN_BEATS).max(0.25) * 0.55).max(0.25);
-        let turn = ((b - self.face_beat) / turn_len).clamp(0.0, 1.0);
+        let turn = ((bar - self.face_bar) * meter / turn_len).clamp(0.0, 1.0);
         p.spin = mix(self.face_from, self.face_to, Self::turn_curve(turn));
         // Small hop with anticipation and cushion on landing.
         let hop_x = ((turn - 0.05) / 0.72).clamp(0.0, 1.0);
@@ -846,17 +846,16 @@ impl PaperclipState {
         if face_lock > 0.5 {
             return v2(face_lock - 1.0, 1.0);
         }
-        let b = inp(ctx, IN_CLOCK) - late;
         let meter = inp(ctx, IN_METER).max(1.0);
-        let bar = ctx.music.bar_clock() - late / meter;
+        let bar = inp(ctx, IN_BAR_CLOCK) - late / meter;
         let n = bar.floor();
-        let mood = if b < self.mood_beat {
+        let mood = if bar < self.mood_bar {
             self.mood_prev
         } else {
             self.mood
         };
         let turn_len = (prm(ctx, PM_TURN_BEATS).max(0.25) * 0.55).max(0.25);
-        let turn = (b - self.face_beat) / turn_len;
+        let turn = (bar - self.face_bar) * meter / turn_len;
         if (turn > -0.15 && turn < 1.1) || (self.move_of(n) == 3 && fract(bar) < 0.8) {
             let locked_mood = if mood == 1.0 || mood == 2.0 || mood == 5.0 {
                 mood
@@ -920,7 +919,7 @@ impl PaperclipState {
         if mood != self.mood {
             self.mood_prev = self.mood;
             self.mood = mood;
-            self.mood_beat = inp(ctx, IN_CLOCK);
+            self.mood_bar = inp(ctx, IN_BAR_CLOCK);
         }
     }
 
@@ -1046,19 +1045,7 @@ impl PaperclipState {
         let scale = if g == 0 { 1.0 } else { prm(ctx, PM_CHORUS) };
         let room = 0.5 * CELL - 0.02;
 
-        // Beat-strength weights follow the chart smoothly instead of switching on the beat.
-        let wt = Self::weight_target(ctx, late);
-        let bl = Self::beat_len(ctx);
-        let d = &mut self.dynm[g];
-        if snap || !d.init {
-            d.weight_dip = wt;
-            d.weight_sway = wt;
-        } else {
-            d.weight_dip = rv_approach(d.weight_dip, wt, dt, 0.03 * bl);
-            d.weight_sway = rv_approach(d.weight_sway, wt, dt, 0.06 * bl);
-        }
-
-        let mut target = self.pose_at(ctx, g, late, scale);
+        let mut target = self.pose_at(ctx, late, scale);
         if g != 0 {
             // C1 soft knee on the horizontal swing, applied before the springs.
             Self::knee_target(&mut target, room);
@@ -1164,8 +1151,8 @@ impl PaperclipState {
         let dt = ctx.dt();
         let t = ctx.frame.time;
         let meter = inp(ctx, IN_METER).max(1.0);
-        let clock = inp(ctx, IN_CLOCK);
-        let now_bar = ctx.music.bar_clock();
+        let now_bar = inp(ctx, IN_BAR_CLOCK);
+        self.build_now = build_at(ctx.inputs, IN_BUILD);
 
         let frame_dt = if ctx.frame.dt.is_finite() {
             ctx.frame.dt.clamp(0.0, 5.0)
@@ -1198,8 +1185,6 @@ impl PaperclipState {
             self.cuts = ctx.shot.cuts;
             self.glide = 1.0;
         }
-        // Read before the jump rewrites `gate_last`: did the real bar line change?
-        let crossed_bar = now_bar.floor() != self.gate_last;
         if jump {
             self.rec_bar = [-1.0; 4];
             self.move_bar = -1000.0;
@@ -1208,8 +1193,8 @@ impl PaperclipState {
             self.hit_n = 0;
             self.hit_last = -1000.0;
             self.face_from = self.face_to;
-            self.face_beat = clock - 1000.0;
-            self.mood_beat = clock;
+            self.face_bar = now_bar - 1000.0;
+            self.mood_bar = now_bar;
             self.mood_prev = self.mood;
             for f in &mut self.faces {
                 f.1 = t - HOLD - 1.0;
@@ -1217,20 +1202,16 @@ impl PaperclipState {
         }
 
         let bar_len = meter * Self::beat_len(ctx);
+        if ctx.frame.first {
+            self.bar_idx = now_bar.floor();
+        }
 
         self.level = inp(ctx, IN_LEVEL) * prm(ctx, PM_DANCE);
         self.amp = Self::strength(ctx) * inp(ctx, IN_AUDIBLE);
 
-        // A chart can change meter or lose the pulse without crossing a bar line.
-        let changed = now_bar.floor() != self.gate_last;
-        let downbeat = if ctx.chart.is_some() {
-            ctx.music.bars > 0
-        } else {
-            ctx.frame.first || crossed_bar
-        };
-        if changed || downbeat {
+        if now_bar.floor() != self.gate_last {
             let n = now_bar.floor();
-            if downbeat && fract(now_bar) < 0.25 {
+            if fract(now_bar) < 0.25 {
                 self.decide_bar(ctx, n);
             } else {
                 let slot = (n.max(0.0) as usize) % 4;
@@ -1241,9 +1222,7 @@ impl PaperclipState {
             self.gate_last = n;
         }
 
-        if inp(ctx, IN_HIT) > 0.5
-            && (ctx.music.beats > 0 || t - self.hit_last >= 0.5 * Self::beat_len(ctx))
-        {
+        if inp(ctx, IN_HIT) > 0.5 && t - self.hit_last >= 0.5 * Self::beat_len(ctx) {
             let slot = (self.hit_n % 8) as usize;
             self.hit_t[slot] = t;
             self.hit_n = self.hit_n.wrapping_add(1);
@@ -1331,13 +1310,10 @@ impl PaperclipState {
         let off = (self.pol.0 - self.face_to)
             .sin()
             .atan2((self.pol.0 - self.face_to).cos());
-        let settled = clock - self.face_beat > prm(ctx, PM_TURN_BEATS) + 1.5;
-        if off.abs() > TURN
-            && settled
-            && downbeat
-            && !busy
-            && !ctx.frame.first
-            && ctx.music.playing != 0
+        let settled = (now_bar - self.face_bar) * meter > prm(ctx, PM_TURN_BEATS) + 1.5;
+        let due = now_bar.floor() != self.bar_idx;
+        self.bar_idx = now_bar.floor();
+        if off.abs() > TURN && settled && due && !busy && !ctx.frame.first && ctx.music.playing != 0
         {
             self.face_from = self.face_to;
             self.face_to += off
@@ -1346,7 +1322,7 @@ impl PaperclipState {
                 } else {
                     0.0
                 };
-            self.face_beat = clock;
+            self.face_bar = now_bar;
         }
 
         let mut paper = v3(
@@ -1400,7 +1376,7 @@ impl PaperclipState {
             self.cam.0,
             self.cam.1,
             self.cam.2,
-            self.lens,
+            self.lens * (1.0 - BUILD_LEAN * self.build_now),
             self.aim.0,
             self.aim.1,
             self.aim.2,
@@ -1477,9 +1453,9 @@ mod tests {
     // set by hand so each case isolates one behaviour).
     // ---------------------------------------------------------------------------------------
     use super::{
-        GROUPS, GroupDyn, HOLD, IN_AUDIBLE, IN_CLOCK, IN_HIT, IN_LEVEL, IN_LOCKED, IN_METER,
-        IN_MOVES, IN_TEMPO, PATH, PM_CHORUS, PM_DANCE, PM_TURN_BEATS, POINTS, PaperclipState, Pose,
-        Spring1D, TAU, WIRE, WIRE_R, bell, soft_knee,
+        GROUPS, GroupDyn, HOLD, IN_AUDIBLE, IN_BAR_CLOCK, IN_CLOCK, IN_HIT, IN_LEVEL, IN_LOCKED,
+        IN_METER, IN_MOVES, IN_TEMPO, PATH, PM_CHORUS, PM_DANCE, PM_TURN_BEATS, POINTS,
+        PaperclipState, Pose, Spring1D, TAU, WIRE, WIRE_R, bell, soft_knee,
     };
     use crate::scene::inputs::MusicValues;
     use crate::scene::rv::{FrameInfo, LookInfo, ShotInfo, UpdateContext, v2, v4};
@@ -1493,7 +1469,7 @@ mod tests {
 
     struct H {
         st: PaperclipState,
-        inputs: [f32; 15],
+        inputs: [f32; 17],
         params: [f32; 30],
         music: MusicValues,
         post: Vec<f32>,
@@ -1548,7 +1524,7 @@ mod tests {
         fn new() -> Self {
             let mut params = [0.0; 30];
             params[..16].copy_from_slice(&DEFAULT_PARAMS);
-            let mut inputs = [0.0; 15];
+            let mut inputs = [0.0; 17];
             // Normal playback, like `Scene::step` passing `song: (t, true)`.
             let music = MusicValues {
                 playing: 1,
@@ -1575,6 +1551,7 @@ mod tests {
         fn set_clock(&mut self, song: f32) {
             let clock = song * self.inputs[IN_TEMPO] / 60.0;
             self.inputs[IN_CLOCK] = clock;
+            self.inputs[IN_BAR_CLOCK] = clock / self.inputs[IN_METER].max(1.0);
             self.music.clock = clock;
             self.music.meter = self.inputs[IN_METER];
             self.music.tempo = self.inputs[IN_TEMPO];
@@ -1632,7 +1609,7 @@ mod tests {
             );
             let late = if g == 0 { 0.0 } else { g as f32 * 0.125 };
             let scale = if g == 0 { 1.0 } else { self.params[PM_CHORUS] };
-            self.st.pose_at(&ctx, g, late, scale)
+            self.st.pose_at(&ctx, late, scale)
         }
 
         fn set_move(&mut self, n: f32, mv: u32, side: f32, dizzy: bool) {
@@ -1658,35 +1635,10 @@ mod tests {
             self.st.rec_dizzy[slot] = if dizzy { 1.0 } else { 0.0 };
             self.st.rec_amp[slot] = strength;
         }
-
-        fn full_weights(&mut self) {
-            for d in self.st.dynm.iter_mut() {
-                d.weight_dip = 1.0;
-                d.weight_sway = 1.0;
-            }
-        }
     }
 
     fn wrap(d: f32) -> f32 {
         d - TAU * (d / TAU).round()
-    }
-
-    fn pts_of(st: &PaperclipState) -> Vec<(f32, f32, f32)> {
-        let mut v = Vec::new();
-        for g in 0..GROUPS {
-            for i in 0..WIRE + 4 {
-                let p = st.pts[g * POINTS + i];
-                v.push((p.0, p.1, p.2));
-            }
-        }
-        v
-    }
-
-    fn max_disp(a: &[(f32, f32, f32)], b: &[(f32, f32, f32)]) -> f32 {
-        a.iter()
-            .zip(b)
-            .map(|(p, q)| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) + (p.2 - q.2).powi(2)).sqrt())
-            .fold(0.0, f32::max)
     }
 
     fn reach_from_pts(st: &PaperclipState, g: usize) -> f32 {
@@ -1755,74 +1707,10 @@ mod tests {
     }
 
     #[test]
-    fn paperclip_weight_flip_on_beat_is_continuous() {
-        // Strong/weak beats alternate on every whole beat: [1.0, 0.35] then [0.35, 1.0].
-        let run = |hard: bool| {
-            let mut h = H::new();
-            h.params[PM_CHORUS] = 1.0;
-            let mut prev = Vec::new();
-            let (mut worst, mut worst_w, mut worst_t) = (0.0f32, 0.0f32, 0.0f32);
-            let mut prev_t = Pose::default();
-            for i in 0..720 {
-                let t = i as f32 * DT60;
-                let beat = (t * 2.0).floor() as i32;
-                let w = if beat % 2 == 0 {
-                    [1.0, 0.35]
-                } else {
-                    [0.35, 1.0]
-                };
-                h.music.weights = Some(w);
-                if hard && i > 0 {
-                    // Emulate the old behaviour: weights follow the chart without smoothing.
-                    for (g, d) in h.st.dynm.iter_mut().enumerate() {
-                        let late = if g == 0 { 0.0 } else { g as f32 * 0.125 };
-                        let b = t * 2.0;
-                        let target = w[usize::from(late > b - b.floor())];
-                        d.weight_dip = target;
-                        d.weight_sway = target;
-                    }
-                }
-                let wd = h.st.dynm[0].weight_dip;
-                h.step(t, t, DT60);
-                let now = pts_of(&h.st);
-                if i >= 30 {
-                    worst = worst.max(max_disp(&prev, &now));
-                    worst_w = worst_w.max((h.st.dynm[0].weight_dip - wd).abs());
-                    // Choreographed target, before the bridge springs soften it.
-                    let tp = h.target(0, t);
-                    worst_t = worst_t
-                        .max((tp.sway - prev_t.sway).abs())
-                        .max((tp.squash - prev_t.squash).abs());
-                    prev_t = tp;
-                } else {
-                    prev_t = h.target(0, t);
-                }
-                prev = now;
-            }
-            (worst, worst_w, worst_t)
-        };
-        let (smooth, smooth_w, smooth_t) = run(false);
-        let (hard, _, hard_t) = run(true);
-        eprintln!(
-            "weight flip: max per-frame target step (sway|squash) smooth={smooth_t:.4} hard-step={hard_t:.4}; \
-             drawn point displacement smooth={smooth:.5} hard={hard:.5}; max weight change/frame {smooth_w:.3}"
-        );
-        // Weight follows 2x faster (0.03 beat), so one 60 Hz frame moves up to ~0.44; a hard step is 1.0.
-        assert!(smooth_w < 0.5, "weight moved {smooth_w} in one frame");
-        assert!(smooth_t < 0.075, "smoothed target stepped {smooth_t}");
-        assert!(smooth_t < 0.5 * hard_t, "no gain: {smooth_t} vs {hard_t}");
-        assert!(
-            smooth <= hard + 1e-4 && smooth < 0.07 && smooth < 0.75 * hard,
-            "drawn {smooth} vs {hard}"
-        );
-    }
-
-    #[test]
     fn paperclip_free_hits_blend_without_teleport() {
         let sway_run = |hit_frames: &[u32], rapid_beats: bool, frames: u32| {
             let mut h = H::new();
             h.inputs[IN_LOCKED] = 0.0;
-            h.full_weights();
             let mut sways = Vec::new();
             for i in 0..frames {
                 let t = i as f32 * DT60;
@@ -1830,7 +1718,6 @@ mod tests {
                 h.music.beats = u32::from(rapid_beats && hit_frames.contains(&i));
                 h.step(t, t, DT60);
                 h.st.amp = 0.875;
-                h.full_weights();
                 sways.push(h.target(0, t).sway);
             }
             sways
@@ -1868,7 +1755,6 @@ mod tests {
     fn paperclip_dizzy_enter_and_exit_are_continuous() {
         let sweep = |dizzy: bool| {
             let mut h = H::new();
-            h.full_weights();
             h.st.amp = 0.875;
             h.set_move(3.0, 0, 1.0, false);
             h.set_move(4.0, 0, 1.0, dizzy);
@@ -2340,7 +2226,7 @@ mod tests {
         h.params[PM_TURN_BEATS] = 0.5;
         let mut log = Vec::new();
         let mut starts: Vec<(usize, f32)> = Vec::new();
-        let mut prev_face = h.st.face_beat;
+        let mut prev_face = h.st.face_bar;
         for i in 0..600u32 {
             let t = 0.013 + i as f32 * 0.1;
             if i % 20 == 0 {
@@ -2351,10 +2237,10 @@ mod tests {
             }
             h.step(t, t, 0.1);
             log.push(h.st.dynm[0].spin.x);
-            if h.st.face_beat != prev_face && i > 0 {
+            if h.st.face_bar != prev_face && i > 0 {
                 starts.push((log.len() - 1, (h.st.face_to - h.st.face_from).signum()));
             }
-            prev_face = h.st.face_beat;
+            prev_face = h.st.face_bar;
         }
         eprintln!(
             "fast turns: {} starts at 10 fps, 240 bpm, 0.5 beat",
@@ -2401,7 +2287,7 @@ mod tests {
         h.step(t, 4.0, dt);
         let kept = h.st.rec_bar.iter().filter(|b| **b >= 0.0).count();
         assert_eq!(kept, 1, "seek kept stale bars {:?}", h.st.rec_bar);
-        assert_eq!(h.st.mood_beat, h.inputs[IN_CLOCK]);
+        assert_eq!(h.st.mood_bar, h.inputs[IN_BAR_CLOCK]);
         assert_eq!(h.st.mood_prev, h.st.mood);
         for f in h.st.faces.iter() {
             assert!(
@@ -2417,7 +2303,7 @@ mod tests {
                     .all(|s| s.v == 0.0)
             );
         }
-        eprintln!("seek: bars kept {kept}, mood_beat {}", h.st.mood_beat);
+        eprintln!("seek: bars kept {kept}, mood_bar {}", h.st.mood_bar);
     }
 
     #[test]
@@ -2431,7 +2317,7 @@ mod tests {
         let mut start_clock: Vec<f32> = Vec::new();
         let mut start_delta: Vec<f32> = Vec::new();
         let (mut big_bars, mut checked_bars, mut last_bar) = (0, 0, -1.0f32);
-        let mut prev_face = h.st.face_beat;
+        let mut prev_face = h.st.face_bar;
         for i in 0..4200u32 {
             // Offset so bar lines never land exactly on a frame.
             let t = 0.0137 + i as f32 * DT60;
@@ -2441,12 +2327,12 @@ mod tests {
                 h.shot.seed = 0.1 + h.shot.cuts as f32 * 0.37;
                 h.shot.hard = 1;
             }
-            let face_before = h.st.face_beat;
+            let face_before = h.st.face_bar;
             h.step(t, t, DT60);
             spin_log.push(h.st.dynm[0].spin.x);
             let clock = t * 2.0;
             let bar = (clock / 4.0).floor();
-            if h.st.face_beat != prev_face && i > 0 {
+            if h.st.face_bar != prev_face && i > 0 {
                 let mv = h.st.move_of(bar);
                 assert!(
                     !matches!(mv, 2 | 3 | 6) && !h.st.dizzy(bar),
@@ -2454,10 +2340,10 @@ mod tests {
                     h.st.dizzy(bar)
                 );
                 starts.push(spin_log.len() - 1);
-                start_clock.push(h.st.face_beat);
+                start_clock.push(h.st.face_bar);
                 start_delta.push(wrap(h.st.face_to - h.st.face_from));
             }
-            prev_face = h.st.face_beat;
+            prev_face = h.st.face_bar;
             if bar != last_bar {
                 last_bar = bar;
                 let mv = h.st.move_of(bar);
@@ -2472,7 +2358,7 @@ mod tests {
             }
         }
         eprintln!(
-            "face turns: {} starts, fractional-beat starts {}, bars with big moves {big_bars}/{checked_bars}",
+            "face turns: {} starts, fractional-bar starts {}, bars with big moves {big_bars}/{checked_bars}",
             starts.len(),
             start_clock
                 .iter()
@@ -2483,7 +2369,7 @@ mod tests {
         assert!(big_bars >= 4);
         assert!(
             start_clock.iter().any(|c| c.fract().abs() > 1e-3),
-            "all turns began on whole beats"
+            "all turns began on whole bars"
         );
         for (&s, &delta) in starts.iter().zip(&start_delta) {
             let first = wrap(spin_log[s] - spin_log[s - 1]).abs();
@@ -2913,7 +2799,7 @@ mod tests {
         // Face far from the camera, ready to turn.
         h.st.face_to = h.st.pol.0 + 2.0;
         h.st.face_from = h.st.face_to;
-        h.st.face_beat = h.inputs[IN_CLOCK] - 1000.0;
+        h.st.face_bar = h.inputs[IN_BAR_CLOCK] - 1000.0;
         let face_to = h.st.face_to;
         // Pause and settle.
         h.music.playing = 0;
@@ -2925,7 +2811,7 @@ mod tests {
         h.step(t, to, 0.0);
         assert_eq!(h.st.face_to, face_to, "paused drag turned the dancer");
         // A seek rewinds the turn stamp far into the past; a turn would stamp the clock.
-        let idle = |h: &H| h.st.face_beat < h.inputs[IN_CLOCK] - 500.0;
+        let idle = |h: &H| h.st.face_bar < h.inputs[IN_BAR_CLOCK] - 500.0;
         assert!(idle(&h), "paused drag started a turn");
         h.step(t, to, 0.0);
         assert!(idle(&h));
@@ -3000,7 +2886,6 @@ mod tests {
         for i in 0..frames {
             let t = i as f32 * DT60;
             h.st.amp = amp;
-            h.full_weights();
             h.group(0, t, DT60, i == 0);
             let pose = h.st.dynm[0].pose();
             let p = PaperclipState::posed(super::v3(PATH[20].0, PATH[20].1, 0.0), pose);
@@ -3039,7 +2924,7 @@ mod tests {
                 DT60,
                 false,
             );
-            let sw: f32 = h.st.groove_at(&ctx, 0.0, 1.0, 1.0).2;
+            let sw: f32 = h.st.groove_at(&ctx, 0.0).2;
             if i > 150 {
                 swing_peak = swing_peak.max(sw.abs());
                 if let Some(l) = last {
@@ -3118,5 +3003,49 @@ mod tests {
         assert_eq!(bell(0.0, 0.0, 1.0), 0.0);
         assert_eq!(bell(1.0, 0.0, 1.0), 0.0);
         assert!((bell(0.5, 0.0, 1.0) - 1.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod build_lean {
+    use super::*;
+    use crate::scene::builtin_states::testkit::{Parts, run};
+
+    /// Where the state vector holds the lens.
+    const LENS_AT: usize = 3;
+
+    #[test]
+    fn a_full_build_leans_in_what_is_written_out_and_keeps_the_lens_clean() {
+        let parts = Parts::of("Paperclip");
+        let at = |b: f32| {
+            let (state, outs) = run(
+                &parts,
+                PaperclipState::default(),
+                |_| (b, 0),
+                40,
+                |s, c| s.update(c),
+            );
+            (state.lens, outs.last().unwrap().state[LENS_AT])
+        };
+        let ((rest_lens, rest_out), (full_lens, full_out)) = (at(0.0), at(1.0));
+        assert_eq!(full_lens.to_bits(), rest_lens.to_bits(), "the kept lens");
+        assert!(full_out < rest_out, "{full_out} against {rest_out}");
+    }
+
+    #[test]
+    fn the_lean_leaves_nothing_behind_after_a_cut() {
+        let parts = Parts::of("Paperclip");
+        let plan = |b: f32| move |i: u32| (if i < 30 { b } else { 0.0 }, u32::from(i >= 30));
+        let end = |b: f32| {
+            let (state, outs) = run(&parts, PaperclipState::default(), plan(b), 60, |s, c| {
+                s.update(c)
+            });
+            let last = outs.last().unwrap();
+            (
+                (state.lens.to_bits(), state.lens_from.to_bits()),
+                last.state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(end(1.0), end(0.0));
     }
 }

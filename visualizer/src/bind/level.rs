@@ -73,10 +73,6 @@ pub fn forced_chart(level: Option<Level>, chart: Option<ChartState>) -> Option<C
         Some(Level::B) => chart.map(|chart| ChartState {
             bpm: 0.0,
             beat_confidence: 0.0,
-            meter_strength: None,
-            action_pos: None,
-            action_weights: None,
-            burst_in: [None; 4],
             ..chart
         }),
         Some(Level::C) => None,

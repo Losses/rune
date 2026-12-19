@@ -2870,8 +2870,24 @@ impl Aquarium {
             } else {
                 0u8
             };
+            let gather = self.build_gather;
+            let (gcx, gcy) = if gather > 0.0 && sc.members.len() >= 2 {
+                let n = sc.members.len() as f64;
+                (
+                    sc.members.iter().map(|m| m.x).sum::<f64>() / n,
+                    sc.members.iter().map(|m| m.y).sum::<f64>() / n,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let gather = if sc.members.len() >= 2 { gather } else { 0.0 };
             for m in &sc.members {
                 let right = m.vx >= 0.0;
+                let (mx, my) = if gather > 0.0 {
+                    (m.x + (gcx - m.x) * gather, m.y + (gcy - m.y) * gather)
+                } else {
+                    (m.x, m.y)
+                };
                 if sc.sp.puff && t - m.puff_t < 2.4 {
                     let key = (hash_str(&sc.sp.id), (sc.z * 100.0).round() as i32);
                     let pf = Arc::clone(self.caches.puffed.entry(key).or_insert_with(|| {
@@ -2879,8 +2895,8 @@ impl Aquarium {
                         Arc::new(make_puffed(&sc.sp, sz))
                     }));
                     let spr = if right { &pf.right } else { &pf.left };
-                    let x0 = (m.x - cam - spr.w as f64 * 0.5).round() as i32;
-                    let y0 = (m.y - spr.h as f64 * 0.5).round() as i32;
+                    let x0 = (mx - cam - spr.w as f64 * 0.5).round() as i32;
+                    let y0 = (my - spr.h as f64 * 0.5).round() as i32;
                     self.blit(spr, x0, y0, fv, 1.0, 0.0, 0.0, false);
                     continue;
                 }
@@ -2890,15 +2906,15 @@ impl Aquarium {
                 }
                 let fi = (m.ph as usize) % frs.len();
                 let fr = &frs[fi];
-                let x0 = (m.x - cam - fr.w as f64 * 0.5).round() as i32;
+                let x0 = (mx - cam - fr.w as f64 * 0.5).round() as i32;
                 let cy_off = fr.cy.map_or(fr.h as f64 * 0.5, f64::from);
-                let y0 = (m.y - cy_off).round() as i32;
+                let y0 = (my - cy_off).round() as i32;
                 if x0 < -(fr.w as i32) || x0 > self.w as i32 {
                     continue;
                 }
                 self.blit(fr, x0, y0, fv, 1.0, 0.0, 0.0, false);
 
-                let ga = t - sc.glint - (m.x - cam) / wf * 0.3;
+                let ga = t - sc.glint - (mx - cam) / wf * 0.3;
                 if nkg > 0.0 && ga > 0.0 && ga < 0.55 && sc.set.len >= 8 {
                     let e = (PI * ga / 0.55).sin();
                     let k = e * e * (0.55 + 0.25 * (m.ph * 1.7).sin()) * nkg;
@@ -2906,8 +2922,8 @@ impl Aquarium {
                     if glints_n < 70 && k > 0.12 {
                         glints_n += 1;
                         self.light(
-                            m.x - cam,
-                            m.y - sc.set.ht as f64 * 0.1,
+                            mx - cam,
+                            my - sc.set.ht as f64 * 0.1,
                             clamp(sc.set.len as f64 * 0.75, 6.0, 15.0),
                             GradId::Lure,
                             k * 0.12,
@@ -2920,13 +2936,13 @@ impl Aquarium {
                 {
                     lights_n += 1;
                     let is_angler = sc.sp.kind == FishKind::Angler;
-                    let lx = m.x - cam
+                    let lx = mx - cam
                         + if is_angler {
                             (if right { 1.0 } else { -1.0 }) * fr.w as f64 * 0.45
                         } else {
                             0.0
                         };
-                    let ly = m.y - if is_angler { fr.h as f64 * 0.35 } else { 0.0 };
+                    let ly = my - if is_angler { fr.h as f64 * 0.35 } else { 0.0 };
                     self.light(lx, ly, gl.r, grad_for(rgb_arr(gl.color)), gl.i * glow_a);
                 }
             }

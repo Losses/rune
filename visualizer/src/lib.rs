@@ -13,9 +13,23 @@ mod lab;
 mod moments;
 mod plan;
 mod presets;
+#[cfg(test)]
+mod probe;
 mod rhythm;
 mod scene;
+
+/// What the signal tests (`tests/clock_and_level.rs`, `tests/flash_limit.rs`) drive: the signals
+/// of a frame. Not part of the API.
+#[doc(hidden)]
+pub mod frame_probe {
+    pub use crate::chart::{Playback, SongClock};
+    pub use crate::rhythm::Rhythm;
+    pub use crate::scene::inputs::MusicValues;
+    pub use crate::scene::signals::{FLASH_COUNT, FLASH_WINDOW, MAX_WALL_DT, SignalInput, Signals};
+}
 mod switching;
+#[cfg(test)]
+mod test_songs;
 mod transition;
 
 use std::collections::VecDeque;
@@ -43,9 +57,13 @@ pub use character::{
 /// edits and sends with [`LabCommand::RuntimeBindings`].
 pub const RUNTIME_TOML: &str = bind::RUNTIME_TOML;
 pub use builtin::{Credit, credits as builtin_credits};
-pub use chart::{Chart, ChartItem, ChartSource, ChartState, Whole, WholeAudio};
+pub use chart::{
+    Chart, ChartEvent, ChartEventKind, ChartItem, ChartSource, ChartState, KickRollFact,
+    MeterLabel, SectionFacts, SongProfile, TempoState, Whole, WholeAudio,
+};
 use chart::{ChartFollower, Playback};
 pub use chart_analyzer::MediaSource;
+pub use chart_analyzer::SemanticPrior;
 use engine::SceneBuild;
 pub use engine::{DEFAULT_PRESET_NAME, Engine, FrameSnapshot, Transport, probe_gpu};
 pub use inspect::{
@@ -57,13 +75,14 @@ pub use inspect::{
 pub use lab::RATE as LAB_RATE;
 pub use lab::{ColumnGroup, ColumnKind, ColumnPlan, LabColumn, LabColumns, LabSample, PlanSeries};
 pub use moments::{Chances, EffectLevel, Strength};
-pub use plan::{PlanCut, PlanLook, PlanMoment, PlanSection, SongPlan};
+pub use plan::{PlanCut, PlanLook, PlanMoment, PlanSection, SongPlan, plan_builtin};
 pub use presets::{Location, PresetInfo, PresetLoadError, VisualizerInputs};
 use presets::{Preset, PresetList};
 pub use rhythm::{BeatTracker, Rhythm};
 pub use scene::SceneInputs;
 pub use scene::builtin_states::meadow;
-pub use scene::{DeviceTier, MusicValues, ShotSize, Tier};
+pub use scene::{CUE_GAP, DYNAMICS_UNKNOWN, DeviceTier, LRA_HALF, MusicValues, ShotSize, Tier};
+pub use scene::{LiveFrame, LiveReplay};
 pub use transition::{CutInStyle, TransitionUniforms};
 use transition::{Durations, Transition};
 
@@ -71,14 +90,43 @@ pub const DEFAULT_FPS: u32 = 60;
 /// Maximum number of random album covers requested alongside the playing cover.
 pub const RANDOM_COVERS: usize = 63;
 
+/// What a lab shows of a semantic prior's `acoustic_solo`: its value, its confidence, and whether
+/// the analysis reads it (the analyzer's own check of range and confidence). None when the prior
+/// has no such field.
+pub fn prior_acoustic_solo(prior: &SemanticPrior) -> Option<(f32, f32, bool)> {
+    let given = prior.acoustic_solo?;
+    let used = prior
+        .sanitize(&chart_analyzer::Params::default())
+        .acoustic_solo
+        .is_some();
+    Some((given.value as f32, given.confidence as f32, used))
+}
+
 /// Analyse a track once and encode the chart for a renderer feed.
 pub fn analyze_chart_file(fsio: &FsIo, path: &Path) -> anyhow::Result<Vec<u8>> {
+    analyze_chart_file_with_prior(fsio, path, None)
+}
+
+/// [`analyze_chart_file`] with a semantic prior (see [`chart_analyzer::SemanticPrior`]); `None`
+/// is the signal alone.
+pub fn analyze_chart_file_with_prior(
+    fsio: &FsIo,
+    path: &Path,
+    prior: Option<&SemanticPrior>,
+) -> anyhow::Result<Vec<u8>> {
     let cancelled = AtomicBool::new(false);
-    Chart::from_analysis(chart_analyzer::analyze_file(fsio, path, &cancelled)?).encode()
+    Chart::from_bundle(&chart_analyzer::analyze_file_bundle_with_prior(
+        fsio,
+        path,
+        &cancelled,
+        prior,
+        &chart_analyzer::Params::default(),
+    )?)
+    .encode()
 }
 
 /// [`analyze_chart_file`] of audio that is no file here, such as the whole of a streamed track
-/// (see [`chart_analyzer::analyze_source`]); `name` names it. It stops, with an error, once
+/// (see [`chart_analyzer::analyze_source_bundle`]); `name` names it. It stops, with an error, once
 /// `cancel` is set.
 pub fn analyze_chart_source(
     reader: Box<dyn MediaSource>,
@@ -86,7 +134,7 @@ pub fn analyze_chart_source(
     name: &str,
     cancel: &AtomicBool,
 ) -> anyhow::Result<Vec<u8>> {
-    Chart::from_analysis(chart_analyzer::analyze_source(
+    Chart::from_bundle(&chart_analyzer::analyze_source_bundle(
         reader, extension, name, cancel,
     )?)
     .encode()
@@ -130,6 +178,9 @@ const PAUSED_POLL: Duration = Duration::from_millis(50);
 /// How far the paused song's place must move to count as sought.
 const SOUGHT: Duration = Duration::from_millis(10);
 
+/// See [`PcmInput::track_starts`].
+pub type TrackStarts = Box<dyn Fn(usize, &mut Vec<(usize, u64)>) + Send + Sync>;
+
 /// The audio the visualizer listens to.
 pub struct PcmInput {
     /// Interleaved samples, `-1..1`.
@@ -138,8 +189,15 @@ pub struct PcmInput {
     pub channels: Arc<AtomicU32>,
     /// Sample rate of the samples (0 while unknown).
     pub sample_rate: Arc<AtomicU32>,
+    /// Where each track starts in the ring, which only the producer knows: called with the number
+    /// of samples the consumer has just taken, it fills the list with `(index of the first
+    /// sample, track)` for each track that starts among them. So the tail of one track is never
+    /// taken for the head of the next. `Box::new(|_, starts| starts.clear())` for a ring with no
+    /// tracks in it.
+    pub track_starts: TrackStarts,
     /// Callback to get a new consumer when the old one is abandoned.
-    pub on_consumer_abandoned: Box<dyn Fn() -> Option<Consumer<f32>> + Send + Sync>,
+    /// The new consumer comes with the track starts of its own ring.
+    pub on_consumer_abandoned: Box<dyn Fn() -> Option<(Consumer<f32>, TrackStarts)> + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -551,6 +609,12 @@ impl Visualizer {
         lock(&self.shared.plan).version
     }
 
+    /// The name of the song the player plays (its file's path, or a streamed track's id), for a
+    /// reader that keys what it keeps of the song by it; none for a song that is neither.
+    pub fn playing_song_name(&self) -> Option<String> {
+        lock(&self.shared.playback).source.song_name()
+    }
+
     /// The columns of the scene on screen that a lab draws as series (see [`crate::lab`]), while
     /// inspecting and once a frame was drawn; else none. Its version changes with the scene, the
     /// runtime's bindings, the scene's bindings and its parameters, and with each new song.
@@ -730,6 +794,22 @@ impl Visualizer {
         playing: bool,
         fsio: Option<Arc<FsIo>>,
     ) {
+        self.set_playback_with_prior(path, position, playing, fsio, None, String::new());
+    }
+
+    /// [`Self::set_playback`] with the semantic prior the file's chart is made with, and the key
+    /// that names it (see [`ChartSource::LocalFile`]): a chart kept under another key is not the
+    /// one of this playback, so a track whose semantic record changed is analysed again. An empty
+    /// key and no prior are the signal alone.
+    pub fn set_playback_with_prior(
+        &self,
+        path: Option<&Path>,
+        position: Duration,
+        playing: bool,
+        fsio: Option<Arc<FsIo>>,
+        prior: Option<SemanticPrior>,
+        prior_key: String,
+    ) {
         // The ownership check and the write share one lock acquisition, so a feed report
         // cannot install a remote source between them.
         let playback = lock(&self.shared.playback);
@@ -740,6 +820,8 @@ impl Visualizer {
             Some(path) => ChartSource::LocalFile {
                 path: path.to_path_buf(),
                 fsio,
+                prior,
+                prior_key,
             },
             None => ChartSource::None,
         };
@@ -1270,6 +1352,9 @@ fn run(
     // so a paused worker redraws when the window or tier changes under it.
     let mut drawn_viewport: Option<(u32, u32, u32, u8)> = None;
     let mut tracker = BeatTracker::new(sample_rate);
+    // The track the tracker has heard (`PcmMarks`): the first sample of a new one starts it over.
+    let mut tracker_source = 0u64;
+    let mut source_starts: Vec<(usize, u64)> = Vec::new();
     // When the render thread last read the time of day, and what it read (see LOCAL_TIME_EVERY).
     let mut local_time: Option<(Instant, Option<f32>)> = None;
     let mut feed_spectrum_active = false;
@@ -1332,8 +1417,9 @@ fn run(
         };
 
         if input.consumer.is_abandoned() {
-            if let Some(new_consumer) = (input.on_consumer_abandoned)() {
+            if let Some((new_consumer, new_starts)) = (input.on_consumer_abandoned)() {
                 input.consumer = new_consumer;
+                input.track_starts = new_starts;
                 channels = match input.channels.load(Ordering::Relaxed) {
                     0 => 2,
                     n => n as usize,
@@ -1345,6 +1431,7 @@ fn run(
         } else {
             drain(&mut input.consumer, &mut pcm);
         }
+        (input.track_starts)(pcm.len(), &mut source_starts);
 
         let sample_rate = input.sample_rate.load(Ordering::Relaxed);
         match sample_rate {
@@ -1355,7 +1442,13 @@ fn run(
             }
             _ => {}
         }
-        tracker.push(&pcm, channels);
+        push_by_track(
+            &mut tracker,
+            &mut tracker_source,
+            &pcm,
+            channels,
+            &source_starts,
+        );
         keep_recent(&mut pcm, channels, sample_rate);
         match lock(&shared.feed_spectrum).clone() {
             Some(spectrum) => {
@@ -1537,7 +1630,15 @@ fn run(
         planner.update(shared, &engine, &charts);
         if inspecting {
             let seen = inspection(shared, &engine, &charts, time);
-            lock(&shared.lab).record(engine.song_time(), &seen, bind::Level::of(engine.music()));
+            let in_roll = charts
+                .chart()
+                .is_some_and(|(_, chart, _)| chart.in_roll(engine.song_time()));
+            lock(&shared.lab).record(
+                engine.song_time(),
+                &seen,
+                bind::Level::of(engine.music()),
+                in_roll,
+            );
             *lock(&shared.inspect) = Some(seen);
         }
 
@@ -1903,6 +2004,32 @@ fn drain(consumer: &mut Consumer<f32>, pcm: &mut Vec<f32>) {
     }
 }
 
+/// Feed `pcm` to the tracker, track by track. `starts` says where each track begins in `pcm`
+/// (`PcmMarks::consume`): the samples before the first start go to the track the tracker has
+/// heard (`heard`), and the tracker starts over just before the first sample of a track it has
+/// not heard, so the tail of the old track never reaches the new one and the head of the new
+/// one is heard whole.
+fn push_by_track(
+    tracker: &mut BeatTracker,
+    heard: &mut u64,
+    pcm: &[f32],
+    channels: usize,
+    starts: &[(usize, u64)],
+) {
+    let mut at = 0;
+    for &(start, source) in starts {
+        // A start in the middle of a frame is not one; marks come at frame edges.
+        let start = start.min(pcm.len()).max(at);
+        tracker.push(&pcm[at..start], channels);
+        at = start;
+        if source != *heard {
+            *heard = source;
+            tracker.restart();
+        }
+    }
+    tracker.push(&pcm[at..], channels);
+}
+
 /// Keep at most the last quarter second of `pcm`.
 fn keep_recent(pcm: &mut Vec<f32>, channels: usize, sample_rate: u32) {
     let keep = (sample_rate as usize / 4) * channels;
@@ -2018,6 +2145,8 @@ mod tests {
         let source = ChartSource::LocalFile {
             path: path.to_path_buf(),
             fsio: Some(Arc::clone(&fsio)),
+            prior: None,
+            prior_key: String::new(),
         };
         let chart = Arc::new(Chart::decode(&feed_chart_bytes()).unwrap());
         *lock(&visualizer.shared.kept_chart) = Some((source.clone(), chart));
@@ -2027,6 +2156,8 @@ mod tests {
         let other_filesystem = ChartSource::LocalFile {
             path: path.to_path_buf(),
             fsio: Some(Arc::new(FsIo::new())),
+            prior: None,
+            prior_key: String::new(),
         };
         assert!(
             visualizer
@@ -2038,8 +2169,32 @@ mod tests {
         let other_path = ChartSource::LocalFile {
             path: Path::new("/music/other.flac").to_path_buf(),
             fsio: Some(Arc::clone(&fsio)),
+            prior: None,
+            prior_key: String::new(),
         };
         assert!(visualizer.cached_chart(&other_path).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_retained_chart_is_returned_only_for_the_same_prior_key() {
+        let visualizer = Visualizer::new();
+        let fsio = Arc::new(FsIo::new());
+        let local = |key: &str| ChartSource::LocalFile {
+            path: Path::new("/music/song.flac").to_path_buf(),
+            fsio: Some(Arc::clone(&fsio)),
+            prior: (!key.is_empty()).then(SemanticPrior::default),
+            prior_key: key.to_string(),
+        };
+        let chart = Arc::new(Chart::decode(&feed_chart_bytes()).unwrap());
+        *lock(&visualizer.shared.kept_chart) = Some((local(""), chart));
+        assert!(visualizer.cached_chart(&local("")).unwrap().is_some());
+        assert!(
+            visualizer
+                .cached_chart(&local("full_285d:abc"))
+                .unwrap()
+                .is_none(),
+            "a cold, signal-only chart is stale once the track has a prior"
+        );
     }
 
     #[test]
@@ -2309,13 +2464,13 @@ mod tests {
         lock(&shared.lab).follow(key(a), scene::fixtures::lab_scene);
         let old = lock(&shared.lab).columns().unwrap().version;
         // The old song's bucket at 4:00 is still open when the next song's first frame comes.
-        lock(&shared.lab).record(240.0, &Inspect::default(), Level::A);
+        lock(&shared.lab).record(240.0, &Inspect::default(), Level::A, false);
         play("/music/b.flac");
         assert_ne!(song(), a);
         let mut lab = lock(&shared.lab);
         lab.follow(key(song()), scene::fixtures::lab_scene);
-        lab.record(0.0, &Inspect::default(), Level::A);
-        lab.record(0.5, &Inspect::default(), Level::A);
+        lab.record(0.0, &Inspect::default(), Level::A, false);
+        lab.record(0.5, &Inspect::default(), Level::A, false);
         let new = lab.columns().unwrap().version;
         assert_ne!(new, old);
         let samples = lab.drain();
@@ -2413,13 +2568,13 @@ mod tests {
         lock(&shared.lab).follow(key(a), scene::fixtures::lab_scene);
         let old = lock(&shared.lab).columns().unwrap().version;
         // The first item's bucket at 4:00 is still open when the next item's first frame comes.
-        lock(&shared.lab).record(240.0, &Inspect::default(), Level::A);
+        lock(&shared.lab).record(240.0, &Inspect::default(), Level::A, false);
         visualizer.set_feed_playback(Some(next), Duration::ZERO, true);
         assert_ne!(song(), a);
         let mut lab = lock(&shared.lab);
         lab.follow(key(song()), scene::fixtures::lab_scene);
-        lab.record(0.0, &Inspect::default(), Level::A);
-        lab.record(0.5, &Inspect::default(), Level::A);
+        lab.record(0.0, &Inspect::default(), Level::A, false);
+        lab.record(0.5, &Inspect::default(), Level::A, false);
         let new = lab.columns().unwrap().version;
         assert_ne!(new, old);
         let samples = lab.drain();
@@ -2612,5 +2767,234 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+}
+
+/// A change of track in the PCM ring: the tail of the old one and the head of the new one can
+/// be in it at once, and the tracker must hear the new track from its first sample as a tracker
+/// made for it would, bit for bit.
+#[cfg(test)]
+mod track_change {
+    use super::*;
+    use playback::pcm_tap::PcmTap;
+    use rodio::buffer::SamplesBuffer;
+    use std::num::NonZero;
+
+    const RATE: u32 = 44_100;
+    const CHANNELS: usize = 2;
+
+    /// Interleaved stereo with a click every half second over low noise, `frames` long.
+    fn music(frames: usize, seed: u32, level: f32) -> Vec<f32> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(frames * CHANNELS);
+        for frame in 0..frames {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (state >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0;
+            let into_beat = frame % (RATE as usize / 2);
+            let click = if into_beat < 2_000 {
+                (1.0 - into_beat as f32 / 2_000.0) * (into_beat as f32 * 0.05).sin()
+            } else {
+                0.0
+            };
+            let sample = (noise * 0.05 + click) * level;
+            out.extend([sample, sample * 0.9]);
+        }
+        out
+    }
+
+    fn source(samples: &[f32]) -> SamplesBuffer {
+        SamplesBuffer::new(
+            NonZero::new(CHANNELS as u16).unwrap(),
+            NonZero::new(RATE).unwrap(),
+            samples.to_vec(),
+        )
+    }
+
+    fn snapshot(tracker: &BeatTracker) -> [u64; 4] {
+        let r = tracker.rhythm();
+        [r.kick, r.snare, r.hat, r.energy].map(f64::to_bits)
+    }
+
+    /// What the render loop does with the ring each frame (`run`), in the same order.
+    struct Listener {
+        tap: Arc<PcmTap>,
+        channels: usize,
+        consumer: Consumer<f32>,
+        starts: TrackStarts,
+        tracker: BeatTracker,
+        heard: u64,
+        pcm: Vec<f32>,
+        marks: Vec<(usize, u64)>,
+        /// Whether the marks are used (the old behaviour is a test of the test).
+        by_track: bool,
+    }
+
+    impl Listener {
+        fn new(tap: &Arc<PcmTap>, by_track: bool) -> Self {
+            let (consumer, marks) = tap.take_consumer_with_marks().unwrap();
+            Self {
+                tap: Arc::clone(tap),
+                channels: CHANNELS,
+                consumer,
+                starts: Box::new(move |count, starts| marks.consume(count, starts)),
+                tracker: BeatTracker::new(RATE),
+                heard: 0,
+                pcm: Vec::new(),
+                marks: Vec::new(),
+                by_track,
+            }
+        }
+
+        /// The first half of a frame of the loop: take what the ring holds (a new ring first,
+        /// when the old one was dropped).
+        fn take(&mut self) {
+            self.channels = match self.tap.channels().load(Ordering::Relaxed) {
+                0 => 2,
+                n => n as usize,
+            };
+            if self.consumer.is_abandoned() {
+                if let Some((consumer, marks)) = self.tap.take_consumer_with_marks() {
+                    self.consumer = consumer;
+                    self.starts = Box::new(move |count, starts| marks.consume(count, starts));
+                } else {
+                    self.pcm.clear();
+                    return;
+                }
+            }
+            drain(&mut self.consumer, &mut self.pcm);
+        }
+
+        /// The second half: where the tracks start, and the tracker.
+        fn finish(&mut self) {
+            (self.starts)(self.pcm.len(), &mut self.marks);
+            if !self.by_track {
+                self.marks.clear();
+            }
+            push_by_track(
+                &mut self.tracker,
+                &mut self.heard,
+                &self.pcm,
+                self.channels,
+                &self.marks,
+            );
+        }
+
+        fn frame(&mut self) {
+            self.take();
+            self.finish();
+        }
+    }
+
+    fn fresh(b: &[f32]) -> [u64; 4] {
+        let mut tracker = BeatTracker::new(RATE);
+        tracker.push(b, CHANNELS);
+        snapshot(&tracker)
+    }
+
+    /// The tail of A and the head of B are in the ring when the loop drains it once.
+    #[test]
+    fn the_tail_of_one_track_and_the_head_of_the_next_in_one_drain_are_told_apart() {
+        // A ends in the middle of a hop and of a batch of the tap; B is quieter.
+        let a = music(RATE as usize / 2 + 123, 1, 1.0);
+        let b = music(RATE as usize * 6 / 10 + 77, 2, 0.1);
+        let expect = fresh(&b);
+        let run = |by_track: bool| {
+            let tap = PcmTap::new();
+            tap.set_enabled(true);
+            let mut listener = Listener::new(&tap, by_track);
+            tap.wrap(source(&a)).for_each(drop);
+            tap.wrap(source(&b)).for_each(drop);
+            listener.frame();
+            assert_eq!(
+                listener.pcm.len(),
+                a.len() + b.len(),
+                "both are in the ring"
+            );
+            snapshot(&listener.tracker)
+        };
+        assert_eq!(run(true), expect, "B is heard from its first sample, alone");
+        assert_ne!(
+            run(false),
+            expect,
+            "without the marks A's tail is in B's tracker"
+        );
+    }
+
+    /// The change of track falls inside, or exactly at the edge of, a drain, wherever the loop
+    /// happens to look: the output after B is always that of a tracker made for B.
+    #[test]
+    fn a_change_of_track_during_the_drain_never_loses_the_head_or_keeps_the_tail() {
+        let a = music(RATE as usize / 2 + 123, 3, 1.0);
+        let b = music(RATE as usize * 7 / 10 + 31, 4, 0.1);
+        let expect = fresh(&b);
+        // Samples the audio thread plays between two looks of the loop (an even number, whole
+        // frames); the tap hands its batches over as they fill (1024 samples) or at the end.
+        for step in [2, 500, 1_024, 1_026, 4_000, 20_001 & !1, 100_000] {
+            let tap = PcmTap::new();
+            tap.set_enabled(true);
+            let mut listener = Listener::new(&tap, true);
+            for samples in [&a, &b] {
+                let mut played = tap.wrap(source(samples));
+                loop {
+                    let mut taken = 0;
+                    while taken < step && played.next().is_some() {
+                        taken += 1;
+                    }
+                    listener.frame();
+                    if taken < step {
+                        break;
+                    }
+                }
+            }
+            listener.frame();
+            assert_eq!(
+                snapshot(&listener.tracker),
+                expect,
+                "looks every {step} samples"
+            );
+            assert_eq!(listener.heard, 2, "the second track the tap saw");
+        }
+    }
+
+    fn mono(frames: usize, seed: u32, level: f32) -> Vec<f32> {
+        music(frames, seed, level)
+            .iter()
+            .step_by(CHANNELS)
+            .copied()
+            .collect()
+    }
+
+    /// The format changes (a new ring) between the loop taking samples from the old ring and
+    /// asking where the tracks start: the old ring's marks answer, so the place the new ring has
+    /// been read to is not moved, and the cut between B and C in it is where it was.
+    #[test]
+    fn a_new_ring_between_the_take_and_the_marks_leaves_the_new_cuts_where_they_are() {
+        let a = music(RATE as usize / 2 + 123, 5, 1.0);
+        let b = mono(RATE as usize / 3 + 11, 6, 0.5);
+        let c = mono(RATE as usize / 2 + 59, 7, 0.1);
+        let mut fresh = BeatTracker::new(RATE);
+        fresh.push(&c, 1);
+        let expect = snapshot(&fresh);
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let mut listener = Listener::new(&tap, true);
+        tap.wrap(source(&a)).for_each(drop);
+        listener.take();
+        assert_eq!(listener.pcm.len(), a.len());
+        // Mono follows stereo: the tap drops the old ring, and B and C go into the new one.
+        let mono_source = |samples: &[f32]| {
+            SamplesBuffer::new(
+                NonZero::new(1).unwrap(),
+                NonZero::new(RATE).unwrap(),
+                samples.to_vec(),
+            )
+        };
+        tap.wrap(mono_source(&b)).for_each(drop);
+        tap.wrap(mono_source(&c)).for_each(drop);
+        assert!(listener.consumer.is_abandoned());
+        listener.finish();
+        listener.frame();
+        assert_eq!(listener.pcm.len(), b.len() + c.len());
+        assert_eq!(snapshot(&listener.tracker), expect);
     }
 }

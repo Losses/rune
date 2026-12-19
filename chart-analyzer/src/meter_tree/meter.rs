@@ -10,6 +10,7 @@ use crate::{
     front::{CFPS, EPS, FPS, Front, MeterInput, SR},
     ndimage::uniform_filter1d,
     np::{argmax, interp, median, percentile, round_to, searchsorted, std},
+    params::Params,
     tempo::feel,
 };
 use serde::Serialize;
@@ -568,7 +569,7 @@ pub fn analyze(
             chroma,
             loud,
         } = front;
-        let speed = feel(&flux).song_feel();
+        let speed = feel(&flux, &Params::default()).song_feel();
         drop(flux);
         features(samples, speed, &odf, [&kick, &snare, &hat], &chroma, &loud)
     };
@@ -763,7 +764,7 @@ fn audible_start_and_silent_tail_do_not_shift_the_bar_count() {
     // One extra sample can open a new spectral frame at the silent end.
     for tail in [0, 99, 100, SR / 5] {
         audio.resize(len + tail, 0.0);
-        let timeline = crate::analyze(&audio).meter_tree.unwrap();
+        let timeline = crate::analyze_with_meter_tree(&audio).meter_tree.unwrap();
         let first = timeline.actions.first().unwrap();
         let last = timeline.actions.last().unwrap();
         assert_eq!((first.t, first.bar, first.pos), (0.0, 0, 0));
@@ -785,7 +786,7 @@ fn changing_bars_on_both_sides_of_a_steady_groove() {
         DEFAULT_SHIFTING_BASELINE,
         false,
     );
-    let timeline = crate::analyze(&audio).meter_tree.unwrap();
+    let timeline = crate::analyze_with_meter_tree(&audio).meter_tree.unwrap();
     assert_eq!(timeline.spans.len(), segments.len());
     for (span, report) in timeline.spans.iter().zip(&segments) {
         assert_eq!(span.state, report.state);

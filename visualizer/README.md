@@ -1,6 +1,6 @@
 # Visualizer engine
 
-The `visualizer` crate drives Rune's eight built-in music visualizers (`Armillary`, `Bellamy`, `CRT Wall`, `Emoji Tunnel`, `Growth`, `Neon Street`, `Paperclip`, `Torii Sea`) using a pure-CPU analysis, choreography, and camera director pipeline. All GPU shading runs directly inside Flutter via cross-platform `FragmentProgram` shaders (`lib/shaders/visualizer/`).
+The `visualizer` crate drives Rune's eleven built-in music visualizers (`Aquarium`, `Armillary`, `Bellamy`, `City Craft`, `CRT Wall`, `Emoji Tunnel`, `Endless Subway`, `Growth`, `Neon Street`, `Paperclip`, `Torii Sea`) using a pure-CPU analysis, choreography, and camera director pipeline. All GPU shading runs directly inside Flutter via cross-platform `FragmentProgram` shaders (`lib/shaders/visualizer/`).
 
 ## Architecture
 

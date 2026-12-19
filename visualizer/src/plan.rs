@@ -7,7 +7,9 @@
 //! settings plan the same thing each time; the live audio, which the chart replaces wherever it
 //! has a value, is left out.
 
-use crate::chart::Chart;
+use std::sync::Arc;
+
+use crate::chart::{Chart, SongProfile};
 use crate::inspect::LabEventKind;
 pub(crate) use crate::lab::PlanLab;
 use crate::lab::{PlanSeries, SeriesRecorder};
@@ -90,8 +92,43 @@ pub struct SongPlan {
     pub cuts: Vec<PlanCut>,
     pub looks: Vec<PlanLook>,
     pub moments: Vec<PlanMoment>,
+    /// The song time of each hit the scene's bindings hear (the `hits` source), at the step it
+    /// was heard in: one entry per hit, so two in a step are two entries.
+    pub hits: Vec<f64>,
+    /// The song time of each note the signals tell (`notes` of the music values), at the step it
+    /// was told in: one entry per note.
+    pub notes: Vec<f64>,
     /// The columns of the lab's catalogue over the song, when the planner was given one.
     pub series: Option<PlanSeries>,
+    /// What the chart says of the song and of each of its sections, for the lab (one entry of
+    /// `profile.sections` per entry of `sections`). Not part of what the scenes decide.
+    pub profile: SongProfile,
+}
+
+/// Play `chart` through the built-in scene called `scene` with this `seed` and effect `chances`,
+/// with the series of the lab's columns (the scene's own inputs and bindings among them), for a
+/// tool that measures plans. Settings other than the chances are the scene's defaults. Fails when
+/// no built-in scene has that name.
+pub fn plan_builtin(
+    chart: &Chart,
+    scene: &str,
+    seed: u32,
+    chances: crate::moments::Chances,
+) -> anyhow::Result<(SongPlan, crate::lab::LabColumns)> {
+    let source = crate::builtin::find(scene)
+        .ok_or_else(|| anyhow::anyhow!("no built-in scene is called {scene:?}"))?
+        .source;
+    let (mut decider, lab_scene) = source.plan_parts()?;
+    decider.set_chances(chances);
+    let columns = Arc::new(crate::lab::LabColumns::of(&lab_scene, 0));
+    let lab = PlanLab {
+        columns: Arc::clone(&columns),
+        scene: Arc::new(lab_scene),
+    };
+    let mut plan = plan_song(chart, decider, seed, Some(&lab), || true)
+        .ok_or_else(|| anyhow::anyhow!("the plan was not wanted"))?;
+    plan.scene = scene.to_string();
+    Ok((plan, crate::lab::LabColumns::clone(&columns)))
 }
 
 /// How many steps are taken between two looks at whether the plan is still wanted: a few
@@ -140,6 +177,7 @@ fn play(
         .map_or_else(Vec::new, |song| song.iter().map(|s| s.level).collect());
     let mut plan = SongPlan {
         length,
+        profile: chart.profile(),
         sections: chart
             .sections()
             .into_iter()
@@ -160,11 +198,16 @@ fn play(
         }
         let time = f64::from(frame) * STEP;
         let (decision, music) = decider.step_heard(chart, frame, seed, live(time), None, QUALITY);
+        plan.hits
+            .extend(std::iter::repeat_n(time, music.hits as usize));
+        plan.notes
+            .extend(std::iter::repeat_n(time, music.notes as usize));
         if let Some(recorder) = &mut recorder {
             // As the scene on screen counts it: a cut, or the first frame of a scene with a
             // director.
             let cut = decision.cut.is_some() || (frame == 0 && decider.director().is_some());
-            recorder.step(frame, &music, &decider.lab_row(&music), cut, chart);
+            recorder.roll(chart.in_roll(time));
+            recorder.step(frame, &music, &decider.lab_row(&music), cut);
         }
         for event in decider.events(time, &decision, frame == 0) {
             match event.kind {
@@ -207,7 +250,7 @@ mod tests {
     use super::*;
     use crate::bind::{Bindings, Frame, Level, SOURCES};
     use crate::chart::trusted_rhythm;
-    use crate::lab::{ColumnKind, ColumnPlan, LabColumns};
+    use crate::lab::{ColumnGroup, ColumnKind, ColumnPlan, LabColumns};
     use crate::scene::{MusicValues, Pace, fixtures, mix_seed, song_seed};
     use std::{cell::Cell, sync::Arc, time::Instant};
 
@@ -227,6 +270,7 @@ mod tests {
                 snare: h(2.0),
                 hat: h(3.0),
                 energy: 2.0 * h(4.0),
+                audible: h(4.0),
             },
             Levels {
                 bass: (3.0 * h(5.0)) as f32,
@@ -240,6 +284,14 @@ mod tests {
 
     fn planned(chart: &Chart, decider: Decider, seed: u32) -> SongPlan {
         plan_song(chart, decider, seed, None, || true).expect("a plan")
+    }
+
+    #[test]
+    fn the_plan_carries_the_charts_profile() {
+        let chart = fixtures::chart(&SECTIONS);
+        let plan = planned(&chart, fixtures::decider(), 1);
+        assert_eq!(plan.profile, chart.profile());
+        assert_eq!(plan.profile.sections.len(), plan.sections.len());
     }
 
     #[test]
@@ -421,6 +473,60 @@ mod tests {
         plan.series.as_ref().unwrap().column(at)
     }
 
+    #[test]
+    fn the_roll_column_is_1_inside_a_kick_roll_and_moves_no_other_column() {
+        use chart_analyzer::chart::KickRoll;
+        let lab = lab_of(fixtures::lab_scene());
+        let roll = |start, end| KickRoll {
+            start,
+            end,
+            k: 4,
+            bpm: 667.0,
+            measured_bpm: 660.0,
+            strength: 0.8,
+        };
+        let plain = fixtures::chart(&SECTIONS);
+        let rolled =
+            fixtures::chart(&SECTIONS).with_kick_rolls(vec![roll(10.0, 20.0), roll(40.0, 41.0)]);
+        let (plain_plan, rolled_plan) = (
+            planned_with(&plain, &lab, 1),
+            planned_with(&rolled, &lab, 1),
+        );
+        let (plain_series, series) = (
+            plain_plan.series.as_ref().unwrap(),
+            rolled_plan.series.as_ref().unwrap(),
+        );
+        let (plain_roll, roll_column) = (
+            plain_series.column(crate::lab::ROLL),
+            series.column(crate::lab::ROLL),
+        );
+        assert_eq!(roll_column.len(), series.buckets as usize);
+        assert!(plain_roll.iter().all(|&r| r == 0.0));
+        // A bucket is 3 steps of `STEP`, and is as its last step is.
+        let bucket = 3.0 * STEP;
+        for (b, &r) in roll_column.iter().enumerate() {
+            let inside = rolled.in_roll((b as f64 * 3.0 + 2.0) * STEP);
+            assert_eq!(r, f32::from(u8::from(inside)), "bucket {b}");
+        }
+        assert_eq!(roll_column[(15.0 / bucket) as usize], 1.0);
+        assert_eq!(roll_column[(30.0 / bucket) as usize], 0.0);
+        assert_eq!(roll_column[(40.5 / bucket) as usize], 1.0);
+        // The catalogue is that of the chart with no rolls, and no other column of it moves.
+        assert_eq!(plain_series.columns_version, series.columns_version);
+        assert_eq!(plain_series.values.len(), series.values.len());
+        let width = series.values.len() / series.buckets as usize;
+        for column in (0..width).filter(|&c| c != crate::lab::ROLL) {
+            let same = plain_series
+                .column(column)
+                .iter()
+                .zip(series.column(column))
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same, "column {column}");
+        }
+        assert_eq!(plain_plan.hits, rolled_plan.hits);
+        assert_eq!(plain_plan.cuts.len(), rolled_plan.cuts.len());
+    }
+
     /// What a column holds in each bucket if its values by step are folded the way a column of
     /// this kind is.
     fn buckets_of(steps: &[f32], fold: impl Fn(&[f32]) -> f32) -> Vec<f32> {
@@ -429,6 +535,171 @@ mod tests {
 
     fn max(values: &[f32]) -> f32 {
         values.iter().copied().fold(f32::NAN, f32::max)
+    }
+
+    /// A chart whose motion is twice its grid: bursts, fades and the effects' beats are in beats
+    /// of the grid, so the plan is the one of the same chart with no octave, to the step; only the
+    /// speed `tempo` is doubled.
+    #[test]
+    fn a_motion_octave_leaves_the_plan_on_the_grid_and_doubles_only_the_speed() {
+        let flat = fixtures::chart_octave(&SECTIONS, 0);
+        let fast = fixtures::chart_octave(&SECTIONS, 1);
+        let lab = lab_of(fixtures::lab_scene());
+        let (flat_plan, fast_plan) = (planned_with(&flat, &lab, 1), planned_with(&fast, &lab, 1));
+        // The burst, the cuts, the looks, the moments with their effects and the hits.
+        assert!(
+            flat_plan.cuts.iter().any(|cut| cut.fill == 4),
+            "{flat_plan:?}"
+        );
+        assert!(flat_plan.moments.iter().any(|m| m.effect.is_some()));
+        assert_eq!(fast_plan.cuts, flat_plan.cuts);
+        assert_eq!(fast_plan.looks, flat_plan.looks);
+        assert_eq!(fast_plan.moments, flat_plan.moments);
+        assert_eq!(fast_plan.hits, flat_plan.hits);
+        // They land on the beats of the grid (a beat every 0.5 s), to the plan's step.
+        let on_grid = |t: f64| {
+            let off = (t / 0.5 - (t / 0.5).round()).abs() * 0.5;
+            off < 2.0 * STEP
+        };
+        let burst: Vec<f64> = fast_plan
+            .cuts
+            .iter()
+            .filter(|cut| cut.fill > 0)
+            .map(|cut| cut.time)
+            .collect();
+        assert_eq!(burst.len(), 4);
+        assert!(burst.iter().all(|&t| on_grid(t)), "{burst:?}");
+        assert!(fast_plan.hits.iter().all(|&t| on_grid(t)));
+        assert!(
+            fast_plan.moments.iter().all(|m| on_grid(m.time)),
+            "{fast_plan:?}"
+        );
+        // Every column of the director and the looks (the fades among them) is the same.
+        let columns = &lab.columns.columns;
+        let at = |id: &str| columns.iter().position(|c| c.id == id).unwrap();
+        for (i, c) in columns.iter().enumerate() {
+            let same = |a: &SongPlan, b: &SongPlan| {
+                let (a, b) = (
+                    a.series.as_ref().unwrap().column(i),
+                    b.series.as_ref().unwrap().column(i),
+                );
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+            };
+            if matches!(c.group, ColumnGroup::Director | ColumnGroup::Looks)
+                || [
+                    "clock",
+                    "beat_tempo",
+                    "locked",
+                    "hits",
+                    "beats",
+                    "bars",
+                    "meter",
+                ]
+                .contains(&c.id.as_str())
+            {
+                assert!(same(&flat_plan, &fast_plan), "column {}", c.id);
+            }
+        }
+        // The speed is twice the beat's, once the glide that opens the song is over.
+        let (tempo, beat_tempo) = (
+            series_of(&fast_plan, &lab, "tempo"),
+            series_of(&fast_plan, &lab, "beat_tempo"),
+        );
+        assert_eq!(at("tempo") + 1, at("beat_tempo"));
+        assert!(tempo.len() > 100);
+        for i in 100..tempo.len() {
+            assert_eq!((tempo[i], beat_tempo[i]), (240.0, 120.0), "bucket {i}");
+        }
+        let flat_tempo = series_of(&flat_plan, &lab, "tempo");
+        assert!(flat_tempo[100..].iter().all(|&t| t == 120.0));
+    }
+
+    /// A song that is shown at half beats in its loud middle and in whole beats around it: its
+    /// burst, its cuts and its hits land on the beats the scenes count, not on the ones between.
+    #[test]
+    fn the_plan_of_a_song_with_a_slow_intro_keeps_its_cuts_on_the_visual_grid() {
+        let chart = fixtures::chart_felt(&SECTIONS, 170.0, 4.8, &[5.5, 2.6, 5.5]);
+        let lab = lab_of(fixtures::lab_scene());
+        let plan = planned_with(&chart, &lab, 1);
+        // Seconds from `t` to the nearest beat of the visual count.
+        let off = |t: f64| {
+            let state = chart.at(t);
+            let seconds = f64::from(state.visual_pace_divisor) * 60.0 / 170.0;
+            let frac = state.visual_grid_beat.rem_euclid(1.0);
+            frac.min(1.0 - frac) * seconds
+        };
+        let burst: Vec<f64> = plan
+            .cuts
+            .iter()
+            .filter(|cut| cut.fill > 0)
+            .map(|cut| cut.time)
+            .collect();
+        assert_eq!(burst.len(), 4, "{plan:?}");
+        for &t in &burst {
+            assert!(off(t) < 2.0 * STEP, "the burst at {t} is {} off", off(t));
+        }
+        assert!(plan.hits.len() > 20);
+        for &t in &plan.hits {
+            assert!(off(t) < 2.0 * STEP, "the hit at {t} is {} off", off(t));
+        }
+        assert!(
+            plan.hits
+                .iter()
+                .any(|&t| chart.at(t).visual_pace_divisor == 2)
+        );
+        assert!(
+            plan.hits
+                .iter()
+                .any(|&t| chart.at(t).visual_pace_divisor == 1)
+        );
+    }
+
+    /// The same song with a feel that swings around each section's own: the clock, the beats and
+    /// the director's decisions are the same to the bit, only the motion speed (`tempo`)
+    /// follows the swing.
+    #[test]
+    fn a_feel_that_swings_in_its_sections_moves_only_the_speed_of_the_plan() {
+        let base = [5.5, 2.6, 5.5];
+        let flat = fixtures::chart_felt(&SECTIONS, 170.0, 4.8, &base);
+        // Each section's median is its own feel: a third of the frames are over it, a third at it
+        // and a third under it, so the gears of the sections do not change.
+        let swung = fixtures::chart_felt_with(&SECTIONS, 170.0, 4.8, |i, k| {
+            base[i] * [1.4, 1.0, 0.6][k % 3]
+        });
+        let lab = lab_of(fixtures::lab_scene());
+        let (flat_plan, swung_plan) = (planned_with(&flat, &lab, 1), planned_with(&swung, &lab, 1));
+        assert_eq!(swung_plan.cuts, flat_plan.cuts);
+        assert_eq!(swung_plan.looks, flat_plan.looks);
+        assert_eq!(swung_plan.moments, flat_plan.moments);
+        assert_eq!(swung_plan.hits, flat_plan.hits);
+        let columns = &lab.columns.columns;
+        let same = |i: usize| {
+            let (a, b) = (
+                flat_plan.series.as_ref().unwrap().column(i),
+                swung_plan.series.as_ref().unwrap().column(i),
+            );
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        for (i, c) in columns.iter().enumerate() {
+            let held = matches!(c.group, ColumnGroup::Director | ColumnGroup::Looks)
+                || [
+                    "clock",
+                    "beat_tempo",
+                    "locked",
+                    "hits",
+                    "beats",
+                    "bars",
+                    "meter",
+                ]
+                .contains(&c.id.as_str());
+            if held {
+                assert!(same(i), "column {}", c.id);
+            }
+            // `flow` also follows the tempo, but a plan has no live bands to move it.
+            if c.id == "tempo" {
+                assert!(!same(i), "the tempo did not sway");
+            }
+        }
     }
 
     #[test]

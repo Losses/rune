@@ -522,7 +522,8 @@ pub fn rv_label_hash(label: f32, k: u32) -> f32 {
 
 /// The device performance tier the app runs the visualizer in, as the app's
 /// `VisualizerTier` (`T0..T3`). Distinct from the music section [`super::Tier`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DeviceTier {
     /// Embedded GPUs (weak mobile, SBCs): 30 fps.
     T0,

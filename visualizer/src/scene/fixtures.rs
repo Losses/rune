@@ -51,6 +51,13 @@ pub(crate) fn chart(sections: &[(f64, f64, f64)]) -> Chart {
     Chart::from_analysis(serde_json::from_str(&chart_json(sections)).unwrap())
 }
 
+/// [`chart`] with the motion octave `octave` (the motion at the grid's bpm times `2^octave`).
+pub(crate) fn chart_octave(sections: &[(f64, f64, f64)], octave: i32) -> Chart {
+    let mut json: serde_json::Value = serde_json::from_str(&chart_json(sections)).unwrap();
+    json["tempo"]["motion_octave"] = octave.into();
+    Chart::from_analysis(serde_json::from_value(json).unwrap())
+}
+
 /// The manifest of the built-in scene Armillary: shots, a burst, looks and every lens effect.
 pub(crate) fn manifest() -> Manifest {
     Manifest::parse(include_str!("../../scenes/armillary/scene.toml")).unwrap()
@@ -95,4 +102,63 @@ fn lab_scene_of(manifest: &Manifest) -> crate::lab::LabScene {
             })
             .collect(),
     }
+}
+
+/// [`chart`] with its beats `bpm` a minute apart and the song's `feel` (Hz), for what depends on
+/// both (see `Chart::visual_pace_divisor`).
+pub(crate) fn chart_paced(sections: &[(f64, f64, f64)], bpm: f64, feel: f64) -> Chart {
+    Chart::from_analysis(serde_json::from_value(chart_paced_json(sections, bpm, feel)).unwrap())
+}
+
+/// The analysis [`chart_paced`] is made from, as JSON.
+fn chart_paced_json(sections: &[(f64, f64, f64)], bpm: f64, feel: f64) -> serde_json::Value {
+    let end = sections.last().map_or(0.0, |s| s.1);
+    let mut json: serde_json::Value = serde_json::from_str(&chart_json(sections)).unwrap();
+    let beats: Vec<serde_json::Value> = (0..(end * bpm / 60.0) as u32)
+        .map(|i| {
+            serde_json::json!({
+                "t": f64::from(i) * 60.0 / bpm,
+                "bar": i / 4,
+                "pos": i % 4,
+                "strength": 1,
+                "confidence": 0.9,
+            })
+        })
+        .collect();
+    json["beats"] = beats.into();
+    json["tempo"]["bpm"] = bpm.into();
+    json["tempo"]["feel"] = feel.into();
+    json["curves"]["feel"] = serde_json::json!([feel]);
+    json
+}
+
+/// [`chart_paced`] with the feel curve of each section: `feels[i]` Hz for every frame of
+/// `sections[i]` (the song's `feel` is `song_feel`), for what depends on the feel in the song.
+pub(crate) fn chart_felt(
+    sections: &[(f64, f64, f64)],
+    bpm: f64,
+    song_feel: f64,
+    feels: &[f64],
+) -> Chart {
+    chart_felt_with(sections, bpm, song_feel, |i, _| feels[i])
+}
+
+/// [`chart_felt`] with the feel of frame `k` of section `i` given by `feel(i, k)`.
+pub(crate) fn chart_felt_with(
+    sections: &[(f64, f64, f64)],
+    bpm: f64,
+    song_feel: f64,
+    feel: impl Fn(usize, usize) -> f64,
+) -> Chart {
+    let end = sections.last().map_or(0.0, |s| s.1);
+    let mut json = chart_paced_json(sections, bpm, song_feel);
+    let frames = (end / 0.5) as usize + 1;
+    let curve: Vec<f64> = (0..frames)
+        .map(|k| {
+            let t = k as f64 * 0.5;
+            feel(sections.iter().rposition(|s| s.0 <= t).unwrap_or(0), k)
+        })
+        .collect();
+    json["curves"]["feel"] = curve.into();
+    Chart::from_analysis(serde_json::from_value(json).unwrap())
 }

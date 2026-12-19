@@ -4,6 +4,10 @@ use super::{Point, timeline::MeterGroup};
 use crate::front::EPS;
 use crate::np::{argmax, mean, round_to, std};
 
+/// Longest bar, in grid slots, that is split into beat groups; longer bars are
+/// split into phrases.
+pub(super) const BEAT_GROUP_MAX: usize = 14;
+
 /// Meter labels and measurements at the selected bar length, in grid slots.
 #[derive(Default)]
 pub(super) struct Description {
@@ -16,6 +20,8 @@ pub(super) struct Description {
     pub(super) phase: usize,
     pub(super) groups: Vec<MeterGroup>,
     pub(super) shifting: Vec<Vec<usize>>,
+    /// The bar is longer than one beat-group can span, so its groups are phrases.
+    pub(super) phrased: bool,
 }
 
 impl Description {
@@ -268,13 +274,13 @@ fn bar_tree(
         return meter.to_owned();
     }
     let in_quarters = !compound && length.is_multiple_of(2);
-    let use_beats = in_quarters && length <= 14 && offbeat < 0.47;
+    let use_beats = in_quarters && length <= BEAT_GROUP_MAX && offbeat < 0.47;
     let groups = if use_beats {
         let beats: Vec<_> = accent.iter().step_by(2).copied().collect();
         grouped(&small_groups(&beats), offset, 2, hierarchy)
     } else if let Some(children) = phrase(downbeat, offset, 1, hierarchy) {
         children
-    } else if length <= 14 {
+    } else if length <= BEAT_GROUP_MAX {
         grouped(&small_groups(accent), offset, 1, hierarchy)
     } else {
         String::new()
@@ -407,5 +413,6 @@ pub(super) fn describe(
         phase: first,
         groups,
         shifting: Vec::new(),
+        phrased: !compound && length > BEAT_GROUP_MAX,
     }
 }

@@ -2678,8 +2678,8 @@ mod tests {
         let mut out = Vec::new();
         emit_water_tri(tri, 160, 90, 160.0, 90.0, &mut out);
         assert_eq!(out.len(), 1);
-        for (actual, exp) in out[0].face_nrm.iter().zip(expected.iter()) {
-            assert!((actual - exp).abs() < 1e-5);
+        for (got, want) in out[0].face_nrm.iter().zip(&expected) {
+            assert!((got - want).abs() < 1e-5);
         }
         assert!(
             out[0].front.iter().any(|&f| f < 0.0) && out[0].front.iter().any(|&f| f > 0.0),

@@ -44,6 +44,23 @@ impl Default for SubwayTimeline {
     }
 }
 
+/// How near a low onset must be to a beat for that onset to be the beat's kick, in seconds.
+pub(in crate::scene::builtin_states) const NEAR_LOW: f32 = 0.14;
+
+/// Whether a chart event is a beat that is no kick: the grid under a song with no drums, a beat
+/// whose strength is gone (`ChartEvent::beat_is_silent`), or a beat with a low onset near it (that
+/// onset is the kick). A real low onset is never one.
+pub(in crate::scene::builtin_states) fn beat_is_no_kick(
+    ev: &ChartEvent,
+    drumless: bool,
+    low_times: &[f32],
+) -> bool {
+    ev.kind == ChartEventKind::Beat
+        && (drumless
+            || ev.beat_is_silent()
+            || low_times.iter().any(|&lt| (lt - ev.time).abs() < NEAR_LOW))
+}
+
 impl SubwayTimeline {
     pub fn new() -> Self {
         Self {
@@ -103,7 +120,20 @@ impl SubwayTimeline {
             let from = self.last_chart_t.max(now - 0.25);
             let to = now + 4.0;
             if to > from + 0.04 {
-                ch.motion_events_in(f64::from(from).next_up(), f64::from(to), &mut self.scratch);
+                // The low onsets either side of the slice decide a beat's kick as well, so a beat and its
+                // onset that fall in neighbouring slices are one kick, not two.
+                ch.events_in(
+                    f64::from(from) - f64::from(NEAR_LOW),
+                    f64::from(to) + f64::from(NEAR_LOW),
+                    &mut self.scratch,
+                );
+                let low_times: Vec<f32> = self
+                    .scratch
+                    .iter()
+                    .filter(|ev| ev.kind == ChartEventKind::Low)
+                    .map(|ev| ev.time)
+                    .collect();
+                ch.events_in(f64::from(from), f64::from(to), &mut self.scratch);
                 let eff_bpm = if (45.0..=220.0).contains(&bpm) {
                     bpm
                 } else {
@@ -112,9 +142,16 @@ impl SubwayTimeline {
                 // Gate mid-band onsets to a 2/4 backbeat cadence so dense vocal/guitar
                 // streams never cause nonstop ceiling-light strobing.
                 let snare_min_gap = (60.0 / eff_bpm).clamp(0.45, 0.75);
-                // Chart windows are ordered and disjoint. A quiet onset just before
-                // a downbeat must not displace it through the live debounce.
+                let mut added = Vec::with_capacity(self.scratch.len());
                 for ev in &self.scratch {
+                    if ev.time <= self.last_chart_t {
+                        continue;
+                    }
+                    // The grid under a song with no drums is no kick; a beat with a low onset near
+                    // it is that onset's kick.
+                    if beat_is_no_kick(ev, ch.drumless(), &low_times) {
+                        continue;
+                    }
                     if ev.kind == ChartEventKind::Mid {
                         if ev.strength < 0.25 || (ev.time - self.last_chart_snare_t) < snare_min_gap
                         {
@@ -128,7 +165,16 @@ impl SubwayTimeline {
                         ChartEventKind::High => EV_HAT,
                         ChartEventKind::Accent => EV_ACCENT,
                     };
-                    self.events.push((ev.time, kind, ev.strength));
+                    // A beat keeps the strength the chart gives it; an onset is at least 0.1.
+                    let strength = if ev.kind == ChartEventKind::Beat {
+                        ev.strength
+                    } else {
+                        ev.strength.max(0.1)
+                    };
+                    added.push((ev.time, kind, strength));
+                }
+                for (t, kind, s) in added {
+                    self.push_ordered(t, kind, s);
                 }
                 self.last_chart_t = to;
             }
@@ -236,7 +282,8 @@ impl BeatState {
     }
 
     pub fn fire(&mut self, t: f32, ev_type: u8, strength: f32) {
-        let s = strength.clamp(0.1, 1.5);
+        // The floor of an onset (0.1) is the caller's (`SubwayTimeline::pump`): a weak beat stays weak.
+        let s = strength.clamp(0.0, 1.5);
         match ev_type {
             EV_KICK => {
                 if self.kick_t > -9.0 {
@@ -296,9 +343,15 @@ impl BeatState {
         }
     }
 
-    /// Current effective BPM derived from the 12-sample median of recent kick intervals
-    /// with `[80, 170]` BPM octave folding, falling back to `fallback_bpm` or `110.0`.
-    pub fn bpm_now(&self, fallback_bpm: f32) -> f32 {
+    /// Current effective BPM. With an authoritative chart tempo (`chart_tempo`, and `fallback_bpm`
+    /// in `[45, 220]`) it is that tempo: the kicks of a song are not read for it, since eighth-note
+    /// lows or a kick every second beat would move it by an octave. Without a chart (the live
+    /// fallback) it is derived from the 12-sample median of recent kick intervals folded into
+    /// `[80, 170]` BPM, falling back to `fallback_bpm` or `110.0`.
+    pub fn bpm_now(&self, fallback_bpm: f32, chart_tempo: bool) -> f32 {
+        if chart_tempo && (45.0..=220.0).contains(&fallback_bpm) {
+            return fallback_bpm;
+        }
         if self.kick_iv.len() >= 4 {
             let mut a = self.kick_iv.clone();
             a.sort_by(f32::total_cmp);
@@ -615,6 +668,11 @@ impl Default for CamState {
 }
 
 impl CamState {
+    /// The rise of the eye at this step of the gait, in metres.
+    pub fn bob(&self) -> f32 {
+        0.022 * self.ph.sin().abs() * self.v.min(1.0)
+    }
+
     pub fn new() -> Self {
         Self {
             s: 0.0,
@@ -636,6 +694,7 @@ impl CamState {
         wall: f32,
         speed: f32,
         bpm: f32,
+        chart_tempo: bool,
         beats: &BeatState,
         world: &mut World,
         atlas: &dyn AtlasRects,
@@ -644,7 +703,7 @@ impl CamState {
     ) -> ([f32; 3], [f32; 3]) {
         const STEP: f32 = 0.7;
         let dt = dt.clamp(0.0, 0.1);
-        let eff_bpm = beats.bpm_now(bpm);
+        let eff_bpm = beats.bpm_now(bpm, chart_tempo);
         let target = STEP * eff_bpm / 60.0 * speed;
         let acc_u = mt - beats.acc_t;
         let hold = if (0.0..0.9).contains(&acc_u) {
@@ -705,7 +764,7 @@ impl CamState {
         } else {
             0.0
         };
-        let ey = 1.55 + 0.022 * self.ph.sin().abs() * self.v.min(1.0) - kick_dip;
+        let ey = 1.55 + self.bob() - kick_dip;
         let ex = pose.x - self.yaw.sin() * side;
         let ez = pose.z + self.yaw.cos() * side;
         let eye = [ex, ey, ez];
@@ -1454,43 +1513,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_low_onset_at_the_end_of_a_rest_does_not_displace_the_downbeat() {
-        use chart_analyzer::meter_tree::{MeterAction, MeterSpan, MeterState, MeterTimeline};
-
-        let mut raw = chart_analyzer::Chart::empty(2.0);
-        raw.streams.low.events.push([0.98, 0.5]);
-        raw.meter_tree = Some(MeterTimeline {
-            spans: vec![
-                MeterSpan {
-                    t1: 1.0,
-                    ..Default::default()
-                },
-                MeterSpan {
-                    t0: 1.0,
-                    t1: 2.0,
-                    state: MeterState::Meter,
-                    ..Default::default()
-                },
-            ],
-            actions: vec![MeterAction {
-                t: 1.0,
-                end: 1.5,
-                bar: 0,
-                pos: 0,
-                beats_per_bar: 2,
-                strength: 1.0,
-                confidence: 1.0,
-                bpm: 120.0,
-            }],
-        });
-        let chart = Chart::from_analysis(raw);
-        let mut timeline = SubwayTimeline::new();
-        let mut pump = |t| timeline.pump(t, Some(&chart), 120.0, 0.0, 0.0, 0.0, 0.0, false);
-        pump(0.0);
-        assert_eq!(pump(1.0), [(0.98, EV_KICK, 0.5), (1.0, EV_KICK, 1.0)]);
-    }
-
-    #[test]
     fn dense_mid_chart_events_are_rate_limited_to_backbeat_cadence() {
         let mut raw = chart_analyzer::Chart::empty(6.0);
         // Dense mid-band onsets every 0.10 s (10 Hz) plus weak noise events.
@@ -1534,5 +1556,219 @@ mod tests {
                 "snare interval {gap:.3}s violates >= 0.45s cooldown ({w:?})"
             );
         }
+    }
+
+    fn kicks(times: &[f64]) -> Vec<f64> {
+        times.to_vec()
+    }
+
+    /// The `KICK`s that `pump` fires over `secs` seconds of `chart`, as `(time, strength)`.
+    fn kicks_fired(chart: &Chart, bpm: f32, secs: f32) -> Vec<(f32, f32)> {
+        let mut timeline = SubwayTimeline::new();
+        let mut out = vec![];
+        let mut now = 0.0;
+        while now <= secs {
+            for (t, kind, s) in timeline.pump(now, Some(chart), bpm, 0.5, 0.2, 0.2, 0.2, false) {
+                if kind == EV_KICK {
+                    out.push((t, s));
+                }
+            }
+            now += 0.05;
+        }
+        out
+    }
+
+    fn grid_chart(bpm: f64, secs: f64, drum_weight: f64, low: &[f64]) -> Chart {
+        grid_chart_of(bpm, secs, drum_weight, low, 0.8)
+    }
+
+    fn grid_chart_of(bpm: f64, secs: f64, drum_weight: f64, low: &[f64], beat: f64) -> Chart {
+        let mut raw = chart_analyzer::Chart::empty(secs);
+        let period = 60.0 / bpm;
+        raw.tempo.bpm = bpm;
+        raw.tempo.confidence = 1.0;
+        raw.drum_weight = drum_weight;
+        raw.beats = (0..(secs / period) as usize)
+            .map(|i| chart_analyzer::chart::Beat {
+                t: i as f64 * period,
+                bar: (i / 4) as i64,
+                pos: (i % 4) as i64,
+                strength: beat,
+                confidence: 1.0,
+            })
+            .collect();
+        raw.streams.low.events = low.iter().map(|&t| [t, 0.9]).collect();
+        Chart::from_analysis(raw)
+    }
+
+    #[test]
+    fn an_empty_percussion_chart_with_a_grid_fires_no_phantom_kick() {
+        // A piano or a pad: the analysis kept a grid (drum weight 0) and no low onset.
+        let chart = grid_chart(120.0, 10.0, 0.0, &[]);
+        assert!(chart.drumless());
+        assert!(kicks_fired(&chart, 120.0, 8.0).is_empty());
+        // The same grid of a chart that says it has drums (an old chart reads as weight 1) is
+        // what it always was: a kick on every beat.
+        let drums = grid_chart(120.0, 10.0, 1.0, &[]);
+        assert!(!drums.drumless());
+        assert!(kicks_fired(&drums, 120.0, 8.0).len() >= 14);
+    }
+
+    #[test]
+    fn aquarium_and_subway_play_no_grid_kick_on_a_drumless_v4_chart() {
+        // The gate is the same through the named `DRUMLESS_BELOW` and the version 4 wire.
+        let chart = grid_chart(120.0, 10.0, 0.0, &[]);
+        let back = Chart::decode(&chart.encode().unwrap()).unwrap();
+        assert!(back.drumless());
+        assert!(kicks_fired(&back, 120.0, 8.0).is_empty());
+        let drums = Chart::decode(&grid_chart(120.0, 10.0, 1.0, &[]).encode().unwrap()).unwrap();
+        assert!(kicks_fired(&drums, 120.0, 8.0).len() >= 14);
+    }
+
+    #[test]
+    fn real_low_onsets_are_kicks_in_a_drumless_chart_too() {
+        // Drum weight under one half but real low events (a piano that gets a kit): its kicks play.
+        let low: Vec<f64> = (0..10).map(|i| 1.0 + i as f64 * 0.5).collect();
+        let chart = grid_chart(120.0, 10.0, 0.0, &low);
+        let fired = kicks_fired(&chart, 120.0, 8.0);
+        let times: Vec<f64> = fired.iter().map(|k| f64::from(k.0)).collect();
+        assert_eq!(times.len(), low.len(), "{times:?}");
+        for (got, want) in kicks(&times).iter().zip(&low) {
+            assert!((got - want).abs() < 0.01, "{got} {want}");
+        }
+        // With a kit all the way (weight 1) the beats that no low onset covers are kicks as well.
+        let drums = grid_chart(120.0, 10.0, 1.0, &low);
+        assert!(kicks_fired(&drums, 120.0, 8.0).len() >= low.len());
+    }
+
+    #[test]
+    fn a_weak_beat_of_a_real_chart_is_not_lifted_and_a_silent_one_fires_nothing() {
+        // 0.05: weak, under the 0.1 `events_in` used to lift every beat to.
+        let weak = grid_chart_of(120.0, 10.0, 1.0, &[], 0.05);
+        let fired = kicks_fired(&weak, 120.0, 8.0);
+        assert!(fired.len() >= 14);
+        assert!(fired.iter().all(|k| k.1 < 0.1), "{fired:?}");
+        // 0.01: the beat is silent, no synthetic kick.
+        let silent = grid_chart_of(120.0, 10.0, 1.0, &[], 0.01);
+        assert!(kicks_fired(&silent, 120.0, 8.0).is_empty());
+        // A real low onset is a kick all the same (at the floor of an onset, 0.1, at least).
+        let low = grid_chart_of(120.0, 10.0, 1.0, &[1.0, 2.0], 0.01);
+        let fired = kicks_fired(&low, 120.0, 8.0);
+        assert_eq!(fired.len(), 2, "{fired:?}");
+        assert!(fired.iter().all(|k| k.1 >= 0.1));
+    }
+
+    fn state_with_kicks(times: impl Iterator<Item = f32>) -> BeatState {
+        let mut beats = BeatState::default();
+        for t in times {
+            beats.fire(t, EV_KICK, 1.0);
+        }
+        beats
+    }
+
+    #[test]
+    fn a_chart_tempo_is_not_moved_by_eighth_note_lows() {
+        // A 100 BPM song whose bass plays eighths (0.3 s apart = 200 BPM): the chart says 100.
+        let beats = state_with_kicks((0..16).map(|i| i as f32 * 0.3));
+        assert!((beats.bpm_now(100.0, true) - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_chart_tempo_is_not_halved_by_a_kick_every_second_beat() {
+        // 180 BPM, a kick every other beat (0.667 s apart = 90 BPM).
+        let beats = state_with_kicks((0..16).map(|i| i as f32 * 2.0 * 60.0 / 180.0));
+        assert!((beats.bpm_now(180.0, true) - 180.0).abs() < 1e-3);
+        // Every beat is a kick: the same.
+        let full = state_with_kicks((0..16).map(|i| i as f32 * 60.0 / 180.0));
+        assert!((full.bpm_now(180.0, true) - 180.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_chart_tempo_out_of_range_is_not_taken() {
+        let beats = state_with_kicks((0..16).map(|i| i as f32 * 0.5));
+        // No usable chart tempo: the kicks decide (120 BPM here), as without a chart.
+        assert!((beats.bpm_now(0.0, true) - 120.0).abs() < 0.5);
+        assert!((beats.bpm_now(300.0, true) - 120.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn the_live_fallback_folds_kick_intervals_into_80_to_170() {
+        // As it always was: 100 and 140 stay, 60 is doubled, 180 is halved.
+        for (kick_bpm, want) in [
+            (100.0f32, 100.0f32),
+            (140.0, 140.0),
+            (60.0, 120.0),
+            (180.0, 90.0),
+        ] {
+            let b = state_with_kicks((0..8).map(|i| i as f32 * 60.0 / kick_bpm));
+            assert!((b.bpm_now(110.0, false) - want).abs() < 0.5, "{kick_bpm}");
+        }
+        // Too few kicks: the fallback tempo, or 110 when it is no tempo.
+        let few = state_with_kicks((0..2).map(|i| i as f32 * 0.5));
+        assert_eq!(few.bpm_now(133.0, false), 133.0);
+        assert_eq!(few.bpm_now(0.0, false), 110.0);
+    }
+
+    #[test]
+    fn a_beat_with_its_strength_gone_is_no_kick_and_a_low_onset_stays() {
+        let ev = |kind, strength| ChartEvent {
+            time: 1.0,
+            strength,
+            kind,
+        };
+        assert!(beat_is_no_kick(&ev(ChartEventKind::Beat, 0.0), false, &[]));
+        assert!(beat_is_no_kick(
+            &ev(ChartEventKind::Beat, 0.019),
+            false,
+            &[]
+        ));
+        assert!(!beat_is_no_kick(&ev(ChartEventKind::Beat, 0.1), false, &[]));
+        // A real low onset is a kick at any strength, in a drumless chart too.
+        assert!(!beat_is_no_kick(&ev(ChartEventKind::Low, 0.0), true, &[]));
+        // A beat with a low onset near it is that onset's kick.
+        assert!(beat_is_no_kick(
+            &ev(ChartEventKind::Beat, 0.8),
+            false,
+            &[1.1]
+        ));
+    }
+    /// A chart with drums whose only beats are `beats`, and low onsets `lows`.
+    fn pairs_chart(beats: &[f64], lows: &[f64]) -> Chart {
+        let mut raw = chart_analyzer::Chart::empty(30.0);
+        raw.tempo.bpm = 120.0;
+        raw.tempo.confidence = 1.0;
+        raw.drum_weight = 1.0;
+        raw.beats = beats
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| chart_analyzer::chart::Beat {
+                t,
+                bar: (i / 4) as i64,
+                pos: (i % 4) as i64,
+                strength: 0.8,
+                confidence: 1.0,
+            })
+            .collect();
+        raw.streams.low.events = lows.iter().map(|&t| [t, 0.9]).collect();
+        Chart::from_analysis(raw)
+    }
+
+    #[test]
+    fn a_beat_and_its_low_onset_in_neighbouring_steady_slices_are_one_kick() {
+        let chart = pairs_chart(&[5.025, 8.025], &[4.955, 8.095]);
+        let mut timeline = SubwayTimeline::new();
+        let mut kicks = vec![];
+        let mut now = 0.0f32;
+        while now <= 10.0 {
+            for (t, kind, _) in timeline.pump(now, Some(&chart), 120.0, 0.5, 0.2, 0.2, 0.2, false) {
+                if kind == EV_KICK {
+                    kicks.push(t);
+                }
+            }
+            now += 0.05;
+        }
+        let near = |a: f32, b: f32| kicks.iter().filter(|&&t| t > a && t < b).count();
+        assert_eq!(near(4.9, 5.1), 1, "{kicks:?}");
+        assert_eq!(near(7.9, 8.2), 1, "{kicks:?}");
     }
 }

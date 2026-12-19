@@ -85,9 +85,9 @@ pub fn accent_shape(x: f32) -> f32 {
     (1.0 - (-x / ACCENT_RISE).exp()) * (-ACCENT_SETTLE * x).exp() * (1.0 - x) / ACCENT_PEAK
 }
 
-/// Whether the beat is followed, so that the tempo can be used for durations.
+/// Whether the beat is followed, so that `beat_tempo` can be used for durations.
 pub fn followed(music: &MusicValues) -> bool {
-    music.locked > FOLLOWED && music.tempo > 0.0
+    music.locked > FOLLOWED && music.beat_tempo > 0.0
 }
 
 /// Where the music is in its phrase: whole bars since the section started (counted as the camera
@@ -106,9 +106,7 @@ impl Phrase {
             return;
         }
         self.bars += music.bars;
-        if music.has_meter() {
-            self.beats = music.beat_in_bar();
-        } else if music.bars > 0 {
+        if music.bars > 0 {
             self.beats = 0;
         } else {
             self.beats += music.beats;
@@ -126,7 +124,14 @@ impl Phrase {
         let seconds = match binds.length(music) {
             Said::Source(_) => {
                 let meter = music.meter.max(1.0);
-                let into = (self.beats as f32 + music.clock.fract()).min(meter - 0.5);
+                // Where in the bar it is, in the quarter notes of `meter`. The beats counted
+                // are those of the grid: where each is a quarter note that count and the
+                // clock's phase tell, else the bar's own phase does.
+                let into = if (music.beat_quarters() - 1.0).abs() < 1e-6 {
+                    (self.beats as f32 + music.clock.fract()).min(meter - 0.5)
+                } else {
+                    (music.bar.max(0.0).fract() * meter).min(meter - 0.5)
+                };
                 let phrase = binds.phrase;
                 let mut bars = phrase - self.bars % phrase;
                 while (bars as f32) * meter - into < (binds.least_bars as f32) * meter {
@@ -179,7 +184,7 @@ impl Course {
     }
 
     /// Advance by a frame of `dt` seconds with the music of the frame. While the beat is
-    /// followed a chart supplies the measured beat phase and count, including unequal groups;
+    /// followed its beat time runs at the beat tempo, and a push comes as it passes a whole beat;
     /// without, a hit pushes it on to the next whole beat, which it runs to at a beat of
     /// [`UNFOLLOWED_BEAT_SECONDS`] (faster if hits come faster), so that it eases as a beat does.
     /// A push is as strong as the music's `hit` then, at least [`PUSH_LEAST`].
@@ -187,7 +192,7 @@ impl Course {
         let motion = self.binds.motion(music);
         let followed = matches!(motion, Said::Source(_));
         let beat = if followed {
-            60.0 / music.tempo
+            60.0 / music.beat_tempo
         } else {
             self.binds.beat_seconds
         };
@@ -198,20 +203,10 @@ impl Course {
         let push_least = self.binds.push_least;
         let strength = push_least + (1.0 - push_least) * music.hit.clamp(0.0, 1.0);
         if followed {
-            let pushed = if music.has_chart != 0 && self.binds.motion.source().name == "beats" {
-                // Only counted actions start a new step. A seek changes the
-                // phase but must not replay the beats it crossed.
-                let phase = self.binds.phase(music);
-                let next = self.beat.floor() + motion.count() as f32 + phase;
-                self.beat = self.beat.max(next);
-                motion.count() > 0
-            } else {
-                let before = self.beat;
-                self.beat += dt / beat;
-                self.beat.floor() > before.floor()
-            };
+            let before = self.beat;
+            self.beat += dt / beat;
             self.target = self.beat;
-            if pushed {
+            if self.beat.floor() > before.floor() {
                 self.push = strength;
                 self.since_push = self.beat.fract();
             }
@@ -335,6 +330,7 @@ pub(crate) mod tests {
     fn music(intensity: f32) -> MusicValues {
         MusicValues {
             tempo: 120.0,
+            beat_tempo: 120.0,
             locked: 1.0,
             meter: 4.0,
             intensity,
@@ -407,6 +403,38 @@ pub(crate) mod tests {
         assert!(course.is_over());
     }
 
+    /// In a meter whose beat is not a quarter note a bar is `meter` quarter notes (the unit of the
+    /// clock and of `beat_tempo`), and where in the bar it is comes from the bar's own phase.
+    #[test]
+    fn a_course_counts_bars_of_eighth_and_dotted_quarter_beats_in_quarter_notes() {
+        let m = music(1.0);
+        // 7/8: a bar is 3.5 quarter notes, a phrase of 4 bars 14; half a bar gone is 1.75.
+        let seven = MusicValues {
+            meter: 3.5,
+            beats_per_bar: 7.0,
+            ..m
+        };
+        assert_eq!(Phrase::default().beats_left(&seven), 14.0);
+        let half = MusicValues { bar: 0.5, ..seven };
+        assert_eq!(Phrase::default().beats_left(&half), 12.25);
+        // 9/8: 4.5 a bar, 18 a phrase.
+        let nine = MusicValues {
+            meter: 4.5,
+            beats_per_bar: 3.0,
+            ..m
+        };
+        assert_eq!(Phrase::default().beats_left(&nine), 18.0);
+        // The beats counted since the bar do not matter there: they are beats of the grid.
+        assert_eq!(Phrase { bars: 0, beats: 5 }.beats_left(&seven), 14.0);
+        // In 4/4 it is as it was: the count and the clock's phase.
+        let four = MusicValues {
+            beats_per_bar: 4.0,
+            clock: 0.5,
+            ..m
+        };
+        assert_eq!(Phrase { bars: 0, beats: 1 }.beats_left(&four), 14.5);
+    }
+
     /// The amount is the shape times the music's intensity smoothed over about a beat, floored:
     /// full music, the shape itself; still music, a share of it that never vanishes.
     #[test]
@@ -469,7 +497,11 @@ pub(crate) mod tests {
             let whole = motion[start + 30] - motion[start];
             assert!(early > 0.8 * whole, "{early} {whole}");
         }
-        let fast = MusicValues { tempo: 240.0, ..m };
+        let fast = MusicValues {
+            tempo: 240.0,
+            beat_tempo: 240.0,
+            ..m
+        };
         let mut quick = Course::new(&Phrase::default(), &fast);
         for _ in 0..60 {
             quick.tick(1.0 / 60.0, &fast);
@@ -477,42 +509,6 @@ pub(crate) mod tests {
         assert!((quick.motion() - 4.0).abs() < 0.01);
         let again = course.restarted(Course::new(&Phrase::default(), &m), 0.2);
         assert_eq!(again.motion(), course.motion());
-    }
-
-    #[test]
-    fn chart_motion_follows_unequal_groups_without_replaying_a_seek() {
-        let m = MusicValues {
-            has_chart: 1,
-            bpm: 180.0 / 1.4,
-            tempo: 180.0 / 1.4,
-            beats_per_bar: 3.0,
-            meter: 3.0,
-            ..music(1.0)
-        };
-        let mut course = Course::new(&Phrase::default(), &m);
-        let mut step = |dt, clock, beats, hit| {
-            course.tick(
-                dt,
-                &MusicValues {
-                    clock,
-                    beats,
-                    hit,
-                    ..m
-                },
-            );
-            (course.motion(), course.accent())
-        };
-        // 7/8 at 200 ms per eighth: two short groups then a long one.
-        assert_eq!(step(0.4, 1.0, 1, 0.6).0, 1.0);
-        let weak = step(0.04, 1.1, 0, 0.0).1;
-        assert_eq!(step(0.36, 2.0, 1, 0.6).0, 2.0);
-        let held = step(0.5, 2.0 + 5.0 / 6.0, 0, 0.0);
-        assert!(held.0 < 3.0 && held.1 < 0.01);
-        assert_eq!(step(0.1, 3.0, 1, 1.0).0, 3.0);
-        let strong = step(0.04, 3.1, 0, 0.0).1;
-        assert!(strong > weak && weak > 0.0);
-        let before = step(0.3, 3.85, 0, 0.0);
-        assert_eq!(step(0.01, 40.2, 0, 0.0).0, before.0);
     }
 
     /// Every beat gives an accent as strong as its hit, at least [`PUSH_LEAST`]: up within two
