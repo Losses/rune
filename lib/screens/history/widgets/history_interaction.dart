@@ -1,7 +1,8 @@
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:flutter/services.dart';
 
 import '../../../widgets/ax_pressure.dart';
+import '../../../widgets/ax_reveal/ax_reveal.dart';
+import '../../../widgets/ax_reveal/widgets/reveal_effect_context.dart';
 import 'history_metro.dart';
 
 /// Minimum tap area of an action where the enclosing Rune slot permits it.
@@ -133,6 +134,10 @@ class _HistoryActionState extends State<HistoryAction> {
         child: widget.child,
       ),
     );
+    if (widget.showHoverDecoration &&
+        RevealEffectContext.maybeOf(context) != null) {
+      child = AxReveal0(child: child);
+    }
     // Fluent inserts a MouseRegion into Tooltip when a mouse connects.
     // Keep the focus node and pending tap outside that changing subtree.
     if (widget.tooltip case final text?) {
@@ -150,16 +155,6 @@ class _HistoryActionState extends State<HistoryAction> {
       onFocusChange: (v) {
         setState(() => _focused = v);
         widget.onFocusChange?.call(v);
-      },
-      shortcuts: const {
-        SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
-            ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.numpadEnter, includeRepeats: false):
-            ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.space, includeRepeats: false):
-            ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
-            ActivateIntent(),
       },
       actions: <Type, Action<Intent>>{
         ActivateIntent: CallbackAction<ActivateIntent>(

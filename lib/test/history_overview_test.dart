@@ -556,8 +556,11 @@ void main() {
           HistoryMetro.of(tester.element(find.byWidget(child)));
       await tester.pumpWidget(overviewHarness(child));
       await tester.pumpAndSettle();
+      final element = tester.element(find.byWidget(child));
       final body = metro().type(14);
-      expect(body.fontFamily, 'CupertinoSystemDisplay');
+      final themeBody = FluentTheme.of(element).typography.body;
+      expect(body.fontFamily, themeBody?.fontFamily);
+      expect(body.fontFamilyFallback, themeBody?.fontFamilyFallback);
       expect(body.fontVariations, contains(const FontVariation('opsz', 17)));
       if (defaultTargetPlatform == TargetPlatform.iOS) {
         expect(body.fontWeight, FontWeight.w400);

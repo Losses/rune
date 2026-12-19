@@ -60,25 +60,31 @@ class HistoryMetro {
   Color get title =>
       highContrast ? ink : ink.withValues(alpha: dark ? .50 : .54);
   Color get verticalTitle => highContrast ? ink : ink.withValues(alpha: .09);
-  Color get down => dark ? const Color(0xffffb900) : const Color(0xff8b4800);
 
   /// Use Rune's accent brush, moving along the same swatch if needed for
   /// small text. The native material itself cannot be sampled by Flutter.
-  late final Color accent = _readableAccent();
+  late final Color accent = _readableColor([
+    _theme.accentColor.defaultBrushFor(_theme.brightness),
+    _theme.accentColor.normal,
+    dark ? _theme.accentColor.light : _theme.accentColor.darker,
+    dark ? _theme.accentColor.lightest : _theme.accentColor.darkest,
+  ]);
 
-  Color _readableAccent() {
+  /// Use FluentTheme's semantic caution/warning color, verifying contrast
+  /// against the blended scaffold background.
+  late final Color down = _readableColor([
+    _theme.resources.systemFillColorCaution,
+    Colors.warningPrimaryColor,
+    Colors.warningSecondaryColor,
+  ]);
+
+  Color _readableColor(Iterable<Color> candidates) {
     final background = Color.alphaBlend(
       _theme.scaffoldBackgroundColor,
       plate,
     ).computeLuminance();
-    final swatch = _theme.accentColor;
     final minimum = highContrast ? 7.0 : 4.5;
-    for (final color in [
-      swatch.defaultBrushFor(_theme.brightness),
-      swatch.normal,
-      dark ? swatch.light : swatch.darker,
-      dark ? swatch.lightest : swatch.darkest,
-    ]) {
+    for (final color in candidates) {
       final luminance = color.computeLuminance();
       if ((math.max(luminance, background) + .05) /
               (math.min(luminance, background) + .05) >=
@@ -89,10 +95,8 @@ class HistoryMetro {
     return ink;
   }
 
-  /// Sets line height and tracking in em, like the reference stylesheet.
-  /// Use the variable system face for both body and display sizes on Apple
-  /// platforms. The macOS text alias can resolve to fixed Helvetica Neue,
-  /// which ignores the optical size and weight axes.
+  /// Sets line height and tracking in em, like the reference stylesheet,
+  /// inheriting Rune's theme font family and fallbacks.
   TextStyle type(
     double size, {
     FontWeight weight = FontWeight.w400,
@@ -101,12 +105,15 @@ class HistoryMetro {
     double tracking = 0,
     bool tabular = false,
   }) {
-    final fallback = _family;
-    final family = switch (defaultTargetPlatform) {
-      TargetPlatform.macOS || TargetPlatform.iOS => 'CupertinoSystemDisplay',
-      TargetPlatform.windows => fallback ?? 'Segoe UI',
-      _ => fallback,
-    };
+    final baseStyle = size >= 40
+        ? _theme.typography.display
+        : size >= 20
+        ? _theme.typography.title
+        : _theme.typography.body;
+    final family = baseStyle?.fontFamily ?? _family;
+    final fallback =
+        baseStyle?.fontFamilyFallback ??
+        _theme.typography.body?.fontFamilyFallback;
     // SF Pro's optical masters are not linear in CSS weight. Calibrate the
     // thin numeric displays separately from body copy and leave increased
     // contrast or bold text to the platform.
@@ -136,13 +143,7 @@ class HistoryMetro {
     };
     return TextStyle(
       fontFamily: family,
-      fontFamilyFallback: [
-        if (fallback != null && fallback != family) fallback,
-        'System',
-        'Helvetica Neue',
-        'Arial',
-        'PingFang SC',
-      ],
+      fontFamilyFallback: fallback,
       fontSize: size,
       height: height,
       leadingDistribution: TextLeadingDistribution.even,
