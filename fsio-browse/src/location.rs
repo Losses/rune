@@ -70,13 +70,13 @@ fn document_tree(_uri: &str) -> Result<FsIo, BrowseError> {
 }
 
 /// The account's home folder, which `~` stands for in typed paths.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 pub fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
 /// An app container has no home a person would type `~` for.
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
 pub fn home_dir() -> Option<PathBuf> {
     None
 }

@@ -1,9 +1,9 @@
 use anyhow::Result;
 use discovery::access_policy::PeerIdentity;
 use std::sync::Arc;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use sysinfo::System;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use sysinfo::Users;
 
 use crate::{
@@ -67,8 +67,8 @@ impl Signal for SystemInfoRequest {
         _session: Option<Session>,
         _: &Self,
     ) -> Result<Option<Self::Response>> {
-        // sysinfo does not build for iOS, so the system fields stay empty there
-        #[cfg(not(target_os = "ios"))]
+        // sysinfo does not build for iOS, so the system fields stay empty there; tvOS follows iOS
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         let (system_name, system_kernel_version, system_os_version, system_host_name, users) = (
             System::name().unwrap_or_default(),
             System::kernel_version().unwrap_or_default(),
@@ -79,9 +79,14 @@ impl Signal for SystemInfoRequest {
                 .map(|x| x.name().to_owned())
                 .collect(),
         );
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         let (system_name, system_kernel_version, system_os_version, system_host_name, users) = (
-            "iOS".to_owned(),
+            if cfg!(target_os = "tvos") {
+                "tvOS"
+            } else {
+                "iOS"
+            }
+            .to_owned(),
             String::new(),
             String::new(),
             String::new(),

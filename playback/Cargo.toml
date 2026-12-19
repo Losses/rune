@@ -72,16 +72,16 @@ tokio = { version = "1.40.0", features = ["test-util"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 alsa = "0.11"
 
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))'.dependencies]
 souvlaki = { git = "https://github.com/Losses/souvlaki", rev = "480d00081330dcc1b22ade7dcf181c50a9d1aa18", default-features = false, features = [
     "use_zbus",
 ] }
 
-# The audio session on iOS, whose notifications tell the player about calls and headphones and
+# The audio session on iOS and tvOS, whose notifications tell the player about calls and headphones and
 # which is made active before an output opens, and the lock screen's Now Playing info and remote
 # commands: MediaPlayer, called on the main thread through the main dispatch queue, and UIKit for
 # the artwork's image.
-[target.'cfg(target_os = "ios")'.dependencies]
+[target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies]
 block2 = "0.6"
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 objc2 = "0.6"

@@ -148,13 +148,13 @@ fn is_hidden(name: &str, metadata: &std_fs::Metadata) -> bool {
         let _ = name;
         metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     {
         use std::os::darwin::fs::MetadataExt;
         const UF_HIDDEN: u32 = 0x8000;
         name.starts_with('.') || metadata.st_flags() & UF_HIDDEN != 0
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "tvos")))]
     {
         let _ = metadata;
         name.starts_with('.')

@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../directional_input/directional_menu_flyout_sub_item.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/format_shortcut.dart';
 import '../../../utils/platform.dart';
@@ -121,6 +122,30 @@ String _coverWallTitle(BuildContext context, {bool listen = true}) =>
     ? S.of(context).visualizer
     : S.of(context).coverWall;
 
+/// Pauses what is playing, and plays what is not. Returns whether it asked
+/// for either: nothing is asked for while there is nothing ready to play, or
+/// while what the app controls does not take the request.
+bool togglePlayPause(BuildContext context) {
+  final statusProvider = Provider.of<PlaybackStatusProvider>(
+    context,
+    listen: false,
+  );
+  if (statusProvider.notReady) return false;
+
+  final capability = playPauseCapabilityFor(context, listen: false);
+  if (capability is RequestCapabilityHidden ||
+      capability is RequestCapabilityDisabled) {
+    return false;
+  }
+
+  if (statusProvider.playbackStatus.state == PlaybackState.playing) {
+    playPause();
+  } else {
+    playPlay();
+  }
+  return true;
+}
+
 List<ControllerEntry> controllerItems = [
   ControllerEntry(
     id: 'previous',
@@ -206,27 +231,7 @@ List<ControllerEntry> controllerItems = [
       const SingleActivator(LogicalKeyboardKey.space),
       const SingleActivator(LogicalKeyboardKey.keyP, control: true),
     ],
-    onShortcut: (context) {
-      final statusProvider = Provider.of<PlaybackStatusProvider>(
-        context,
-        listen: false,
-      );
-      final notReady = statusProvider.notReady;
-
-      if (notReady) return;
-
-      final capability = playPauseCapabilityFor(context, listen: false);
-      if (capability is RequestCapabilityHidden ||
-          capability is RequestCapabilityDisabled) {
-        return;
-      }
-
-      if (statusProvider.playbackStatus.state == PlaybackState.playing) {
-        playPause();
-      } else {
-        playPlay();
-      }
-    },
+    onShortcut: togglePlayPause,
     tooltipBuilder: (context) {
       final statusProvider = Provider.of<PlaybackStatusProvider>(
         context,
@@ -488,7 +493,7 @@ List<ControllerEntry> controllerItems = [
         availableModes.add(PlaybackMode.sequential);
       }
 
-      return MenuFlyoutSubItem(
+      return DirectionalMenuFlyoutSubItem(
         leading: Icon(modeToIcon(currentMode)),
         text: context.mounted ? Text(S.of(context).mode) : Text(""),
         items: (_) => availableModes.map((x) {
@@ -643,6 +648,8 @@ List<ControllerEntry> controllerItems = [
   ),
   ControllerEntry(
     id: 'fullscreen',
+    // An app on a television always fills the screen.
+    isAvailable: (context) => !isTvOS,
     icon: (context) {
       final fullScreen = Provider.of<FullScreenProvider>(context);
 
@@ -691,9 +698,11 @@ List<ControllerEntry> controllerItems = [
       toggleVisualizerLab(context);
     },
     // Only where the controller is a bar: the zune, car, band and dock layouts
-    // have none to move.
+    // have none to move. The lab is worked with a pointer, which a remote does
+    // not have.
     isAvailable: (context) =>
         isVisualizerSupported &&
+        !usesDirectionalInput &&
         context.select<VisualizerLabProvider, bool>((p) => p.enabled) &&
         context.select<VisualizerScenesProvider, bool>(
           (p) => p.showVisualizer,

@@ -72,8 +72,6 @@ tower-http = { version = "0.6.2", features = ["fs"] }
 axum-server = { version = "0.7.1", features = ["tls-rustls-no-provider"] }
 uuid = "1.11.1"
 url = "2.5.4"
-rustyline = { version = "15.0.0", features = ["with-sqlite-history"] }
-rustyline-derive = "0.11.0"
 radix_trie = "0.2.1"
 shlex = "1.3.0"
 regex = "1.11.1"
@@ -115,9 +113,14 @@ vergen = { version = "9.0.4", features = ["build", "cargo", "rustc", "si"] }
 # tokio_with_wasm = { version = "0.6.0", features = ["sync", "rt"] }
 # wasm-bindgen = "0.2.92"
 
-# sysinfo does not build for iOS with the current libc
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+# sysinfo does not build for iOS with the current libc; tvOS follows iOS
+[target.'cfg(not(any(target_os = "ios", target_os = "tvos")))'.dependencies]
 sysinfo = { version = "0.31.4", features = ["windows", "apple-app-store"] }
+
+# The rune-client REPL; rustyline's nix dependency needs fork and execv, which tvOS lacks
+[target.'cfg(not(target_os = "tvos"))'.dependencies]
+rustyline = { version = "15.0.0", features = ["with-sqlite-history"] }
+rustyline-derive = "0.11.0"
 
 # Android dependencies
 [target.'cfg(target_os = "android")'.dependencies]

@@ -808,7 +808,7 @@ async fn checkpoint_wal(db: &DatabaseConnection) {
 
 /// VACUUM writes a full second copy of the database before replacing the
 /// original, so require at least the current size in free space.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn has_room_to_vacuum(path: &Path, size: u64) -> bool {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let disks = sysinfo::Disks::new_with_refreshed_list();
@@ -823,7 +823,7 @@ fn has_room_to_vacuum(path: &Path, size: u64) -> bool {
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn has_room_to_vacuum(_path: &Path, _size: u64) -> bool {
     true
 }

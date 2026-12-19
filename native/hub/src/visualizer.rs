@@ -4,8 +4,11 @@
 //! by the unified `FragmentProgram` shader graph.
 
 use crate::{
+    backends::remote::RendererLink,
+    messages::SetRealtimeFFTEnabledRequest,
     node::NodeContext,
-    utils::{Broadcaster, playback_implementation_for_item},
+    request_owner::CurrentPlayer,
+    utils::{Broadcaster, GlobalParams, playback_implementation_for_item},
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +57,49 @@ pub(crate) struct NodeVisualizer {
     cover_source: Mutex<Option<Arc<CoverSource>>>,
     /// The cover file of the track playing, once its cover is baked.
     playing_cover: Mutex<Option<PathBuf>>,
+    remote_spectrum: Mutex<RemoteSpectrum>,
+    #[cfg(test)]
+    remote_spectrum_gate: Mutex<Option<Arc<RemoteSpectrumGate>>>,
+}
+
+/// Whose spectrum the visualizer draws when it was started under remote control: that device
+/// sends it only once asked.
+#[derive(Default)]
+struct RemoteSpectrum {
+    /// Advanced by every start, every stop and the end of the feed, so that a request prepared
+    /// before one of them finds out that it is no longer due.
+    generation: u64,
+    /// The fingerprint of the controlled device, from a start under remote control until a stop,
+    /// another start or the end of that device's feed. The fingerprint and not the link, which
+    /// is another one after every reconnect.
+    peer: Option<String>,
+}
+
+/// Holds back the requests that starts send to the controlled device, so that a test decides
+/// when each of them is due, and tells how each ended.
+#[cfg(test)]
+pub(crate) struct RemoteSpectrumGate {
+    due: tokio::sync::Semaphore,
+    ended: tokio::sync::Semaphore,
+    asked: Mutex<std::collections::VecDeque<bool>>,
+}
+
+#[cfg(test)]
+impl RemoteSpectrumGate {
+    /// Lets `requests` more of the held requests go on.
+    pub(crate) fn release(&self, requests: usize) {
+        self.due.add_permits(requests);
+    }
+
+    /// Waits for the next request to end, and tells whether it asked the controlled device.
+    pub(crate) async fn ended(&self) -> Result<bool> {
+        self.ended.acquire().await?.forget();
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("A request ended without telling how"))
+    }
 }
 
 impl NodeVisualizer {
@@ -63,11 +109,207 @@ impl NodeVisualizer {
             visualizer,
             cover_source: Mutex::new(None),
             playing_cover: Mutex::new(None),
+            remote_spectrum: Mutex::default(),
+            #[cfg(test)]
+            remote_spectrum_gate: Mutex::new(None),
         }
     }
 
     pub(crate) fn visualizer(&self) -> &Arc<Visualizer> {
         &self.visualizer
+    }
+
+    fn remote_spectrum(&self) -> MutexGuard<'_, RemoteSpectrum> {
+        self.remote_spectrum
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The visualizer stopped or starts anew, or the controlled device's feed ended: that
+    /// device's spectrum is no longer asked for, neither by a request already on its way nor
+    /// when a link comes back.
+    pub(crate) fn forget_remote_spectrum(&self) {
+        let mut wanted = self.remote_spectrum();
+        wanted.generation += 1;
+        wanted.peer = None;
+    }
+
+    /// The visualizer was started to draw the spectrum of the device `peer`. Gives the
+    /// generation a request for it must still find.
+    pub(crate) fn want_remote_spectrum(&self, peer: String) -> u64 {
+        let mut wanted = self.remote_spectrum();
+        wanted.generation += 1;
+        wanted.peer = Some(peer);
+        wanted.generation
+    }
+
+    /// The device whose spectrum is wanted, and the generation it is wanted in.
+    fn wanted_remote_spectrum(&self) -> Option<(u64, String)> {
+        let wanted = self.remote_spectrum();
+        wanted.peer.clone().map(|peer| (wanted.generation, peer))
+    }
+
+    /// No scene finds its covers in a library of this device any more.
+    pub(crate) fn forget_cover_source(&self) {
+        *self
+            .cover_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Whether scenes are bound to find their covers in a library of this device.
+    #[cfg(test)]
+    pub(crate) fn has_cover_source(&self) -> bool {
+        self.cover_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Whether the controlled device's spectrum is asked for again when a link comes back.
+    #[cfg(test)]
+    pub(crate) fn remote_spectrum_wanted(&self) -> bool {
+        self.wanted_remote_spectrum().is_some()
+    }
+
+    /// Holds back the requests of the starts from now on (see [`RemoteSpectrumGate`]).
+    #[cfg(test)]
+    pub(crate) fn gate_remote_spectrum(&self) -> Arc<RemoteSpectrumGate> {
+        let gate = Arc::new(RemoteSpectrumGate {
+            due: tokio::sync::Semaphore::new(0),
+            ended: tokio::sync::Semaphore::new(0),
+            asked: Mutex::default(),
+        });
+        *self
+            .remote_spectrum_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&gate));
+        gate
+    }
+
+    #[cfg(test)]
+    fn remote_spectrum_gate(&self) -> Option<Arc<RemoteSpectrumGate>> {
+        self.remote_spectrum_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Asks the Rune device that `params`' node controls to produce its spectrum, which it sends to
+/// its controllers only while its realtime FFT is on, for the visualizer just started here. Call
+/// it within the turn of that start, so that no stop or other start comes between the start and
+/// the mark it leaves. The request itself leaves on a task of its own, since the other device
+/// may take as long as the link's timeouts to answer and neither this start nor the next request
+/// of the UI waits for it. It never fails the caller, whose visualizer draws the rest of the feed
+/// meanwhile: while the link is down it cannot leave, and [`resend_remote_spectrum`] sends it
+/// once the link is back.
+///
+/// The switch is never turned off from here: it is one flag on the playing device, shared with
+/// its own UI and its other controllers.
+pub(crate) fn request_remote_spectrum(params: &GlobalParams) {
+    let node = &params.node;
+    let covers = node.node_visualizer();
+    // The library changed since the start chose remote control: no device to ask.
+    let Some(peer) = node.controlled_peer() else {
+        return;
+    };
+    let generation = covers.want_remote_spectrum(peer.clone());
+    // A library that changes clears the mark only once it has changed. Read again after the mark
+    // is left, the library tells of every change whose clearing came before the mark.
+    if node.controlled_peer().as_deref() != Some(peer.as_str()) {
+        covers.forget_remote_spectrum();
+        return;
+    }
+    let params = params.clone();
+    // One call, which the link's timeouts bound: the tasks of repeated starts end by themselves.
+    tokio::spawn(async move {
+        #[cfg(test)]
+        let gate = params.node.node_visualizer().remote_spectrum_gate();
+        #[cfg(test)]
+        if let Some(gate) = &gate
+            && let Ok(due) = gate.due.acquire().await
+        {
+            due.forget();
+        }
+        let ask = ask_for_remote_spectrum(&params, generation, None);
+        #[cfg(not(test))]
+        ask.await;
+        #[cfg(test)]
+        {
+            let asked = ask.await;
+            if let Some(gate) = &gate {
+                gate.asked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(asked);
+                gate.ended.add_permits(1);
+            }
+        }
+    });
+}
+
+/// Sends the request for the spectrum if it is still due: the mark is the one of `generation`,
+/// the visualizer runs, and the current player is the device the mark names, over `restored` if
+/// a link was just restored. Tells whether that device took the request. A request that fails is
+/// left to the next link that comes back.
+async fn ask_for_remote_spectrum(
+    params: &GlobalParams,
+    generation: u64,
+    restored: Option<&RendererLink>,
+) -> bool {
+    let node = &params.node;
+    let covers = node.node_visualizer();
+    let Some((wanted, peer)) = covers.wanted_remote_spectrum() else {
+        return false;
+    };
+    if wanted != generation || !covers.visualizer.status().running {
+        return false;
+    }
+    let player = match node.current_player() {
+        Ok(player) => player,
+        Err(error) => {
+            warn!("Could not resolve the player to ask for its spectrum: {error:#}");
+            return false;
+        }
+    };
+    // Another player by now, or the same device with its link down: the first needs no such
+    // request from this visualizer, the second gets it when its link is back.
+    let CurrentPlayer::RunePeer {
+        link: Some(link), ..
+    } = &player
+    else {
+        return false;
+    };
+    if link.fingerprint() != peer || restored.is_some_and(|restored| restored.id() != link.id()) {
+        return false;
+    }
+    let request = SetRealtimeFFTEnabledRequest {
+        enabled: true,
+        call_id: None,
+    };
+    match Box::pin(player.implementation().run(params, &request)).await {
+        Ok(_) => true,
+        Err(error) => {
+            log::info!("The controlled device's spectrum is asked for once it is back: {error:#}");
+            false
+        }
+    }
+}
+
+/// `node`'s link `restored` to the device it controls is back: asks for that device's spectrum
+/// again if the visualizer started for that device under remote control still runs. The device
+/// may never have been asked, when the start came while the link was down, or may have lost the
+/// switch meanwhile, as one that was restarted has.
+pub(crate) async fn resend_remote_spectrum(node: &Arc<NodeContext>, restored: &RendererLink) {
+    let Some((generation, _)) = node.node_visualizer().wanted_remote_spectrum() else {
+        return;
+    };
+    match node.current_ui().await {
+        Ok(params) => {
+            ask_for_remote_spectrum(&params, generation, Some(restored)).await;
+        }
+        Err(error) => warn!("No UI to ask the controlled device's spectrum for: {error:#}"),
     }
 }
 

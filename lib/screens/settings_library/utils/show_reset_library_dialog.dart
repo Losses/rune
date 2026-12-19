@@ -1,5 +1,6 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../../widgets/directional_input/directional_focus.dart';
 import '../../../utils/router/navigation.dart';
 import '../../../utils/l10n.dart';
 
@@ -18,9 +19,11 @@ Future<bool?> showResetLibraryDialog(BuildContext context) {
             $close(true);
           },
         ),
-        Button(
-          child: Text(S.of(context).cancel),
-          onPressed: () => $close(false),
+        DirectionalInitialFocus(
+          child: Button(
+            child: Text(S.of(context).cancel),
+            onPressed: () => $close(false),
+          ),
         ),
       ],
     ),

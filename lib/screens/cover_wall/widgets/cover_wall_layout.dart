@@ -1,14 +1,14 @@
-import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../utils/gradient.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/color_brightness.dart';
+import '../../../utils/platform.dart';
 import '../../../utils/visualizer_supported.dart';
 import '../../../utils/router/router_aware_flyout_controller.dart';
 import '../../../widgets/context_menu_wrapper.dart';
+import '../../../widgets/directional_input/directional_auto_hide.dart';
 import '../../../widgets/visualizer/visualizer_controller.dart';
 import '../../../widgets/visualizer/visualizer_surface.dart';
 import '../../../widgets/visualizer/visualizer_problem.dart';
@@ -23,7 +23,9 @@ import '../../../providers/visualizer_lab.dart';
 import '../../../providers/visualizer_scenes.dart';
 
 import 'back_button.dart';
+import 'cover_wall_keys.dart';
 import 'playing_track.dart';
+import 'scene_menu_button.dart';
 
 class CoverWallLayout extends StatefulWidget {
   const CoverWallLayout({super.key});
@@ -42,7 +44,6 @@ const effectParams = EffectParams(
 );
 
 class CoverWallLayoutState extends State<CoverWallLayout> {
-  final _focusNode = FocusNode();
   final _visualizer = VisualizerController();
   final _contextController = RouterAwareFlyoutController();
   final _contextAttachKey = GlobalKey();
@@ -50,7 +51,6 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
   @override
   void dispose() {
     _contextController.dispose();
-    _focusNode.dispose();
     super.dispose();
   }
 
@@ -85,17 +85,12 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
         return FluentTheme(
           data: theme,
           child: MenuFlyout(
-            items: [
-              for (final scene in provider.scenes)
-                if (scene.enabled)
-                  MenuFlyoutItem(
-                    leading: scene.path == current
-                        ? const Icon(Symbols.check)
-                        : null,
-                    text: Text(scene.isCoverWall ? s.coverWall : scene.name),
-                    onPressed: () => _visualizer.loadPreset(scene.path),
-                  ),
-            ],
+            items: sceneMenuItems(
+              scenes: provider.scenes,
+              current: current,
+              coverWall: s.coverWall,
+              onSelected: _visualizer.loadPreset,
+            ),
           ),
         );
       },
@@ -226,7 +221,9 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                   child: child,
                 ),
               ),
-              child: const SafeArea(bottom: false, child: PlayingTrack()),
+              child: const DirectionalAutoHide(
+                child: SafeArea(bottom: false, child: PlayingTrack()),
+              ),
             ),
             if (!isMini)
               LabModeBuilder(
@@ -234,15 +231,17 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                   opacity: AlwaysStoppedAnimation(1 - value),
                   child: child,
                 ),
-                child: Container(
-                  decoration: BoxDecoration(
-                    gradient: fadeGradient(
-                      isDark
-                          ? shadowColor.withAlpha(200)
-                          : shadowColor.lighten(0.2).withAlpha(220),
+                child: DirectionalAutoHide(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      gradient: fadeGradient(
+                        isDark
+                            ? shadowColor.withAlpha(200)
+                            : shadowColor.lighten(0.2).withAlpha(220),
+                      ),
                     ),
+                    height: playbackControllerHeight,
                   ),
-                  height: playbackControllerHeight,
                 ),
               ),
             // The controller takes its place in the lab mode.
@@ -257,9 +256,22 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                     child: child,
                   ),
                 ),
-                child: const BackButton(),
+                child: const DirectionalAutoHide(child: BackButton()),
               ),
             ),
+            // A remote cannot open the page's context menu, and its left and
+            // right move the focus: the scenes are chosen from here.
+            if (usesDirectionalInput && showVisualizer)
+              Positioned(
+                right: 48,
+                bottom: playbackControllerHeight + 48,
+                child: DirectionalAutoHide(
+                  child: SceneMenuButton(
+                    current: _visualizer.scenePath,
+                    onSelected: _visualizer.loadPreset,
+                  ),
+                ),
+              ),
             // A problem of the visualizer, in the corner.
             if (showVisualizer) VisualizerProblem(controller: _visualizer),
             VisualizerLabOverlay(controller: _visualizer),
@@ -278,26 +290,12 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
           child: stack,
         );
 
-        // The page needs the focus for the keys; a click takes it back.
-        return CallbackShortcuts(
-          bindings: {
-            if (showVisualizer) ...{
-              const SingleActivator(LogicalKeyboardKey.arrowRight):
-                  _visualizer.next,
-              const SingleActivator(LogicalKeyboardKey.arrowLeft):
-                  _visualizer.previous,
-              const SingleActivator(LogicalKeyboardKey.keyR):
-                  _visualizer.random,
-            },
-          },
-          child: Focus(
-            autofocus: showVisualizer,
-            focusNode: _focusNode,
-            child: Listener(
-              onPointerDown: (_) => _focusNode.requestFocus(),
-              child: menuArea,
-            ),
-          ),
+        return CoverWallKeys(
+          showVisualizer: showVisualizer,
+          onNext: _visualizer.next,
+          onPrevious: _visualizer.previous,
+          onRandom: _visualizer.random,
+          child: menuArea,
         );
       },
     );

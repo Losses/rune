@@ -11,6 +11,7 @@ import 'package:rune_gl_texture/rune_gl_texture.dart';
 import '../../bindings/bindings.dart';
 import '../../providers/visualizer_scenes.dart';
 import '../../providers/visualizer_tier.dart';
+import '../../widgets/playback_controller/fft_visualize.dart';
 import '../../widgets/visualizer/engine/pixel_surface_renderer.dart';
 import '../../widgets/visualizer/engine/scene_spec.dart';
 import '../../widgets/visualizer/engine/scenes/scene_registry.dart';
@@ -224,6 +225,9 @@ void main() {
                   debugFrameStream: frameStream.stream,
                   debugVisibilityCoordinator: visibility,
                   debugSendSignal: (_) {},
+                  debugFftRegistry: FFTVisualizerRegistry.forTesting(
+                    onEnabledChanged: (_) {},
+                  ),
                 ),
               ),
             ),
@@ -318,6 +322,9 @@ void main() {
                   debugFrameStream: frameStream.stream,
                   debugVisibilityCoordinator: visibility,
                   debugSendSignal: (_) {},
+                  debugFftRegistry: FFTVisualizerRegistry.forTesting(
+                    onEnabledChanged: (_) {},
+                  ),
                   debugLoadProgram: (assetPath) async {
                     if (assetPath == kPixelSurfaceShaderAsset) {
                       throw StateError('pixel_surface_post load failed');
@@ -702,6 +709,9 @@ void main() {
                   debugFrameStream: frameStream.stream,
                   debugVisibilityCoordinator: visibility,
                   debugSendSignal: (_) {},
+                  debugFftRegistry: FFTVisualizerRegistry.forTesting(
+                    onEnabledChanged: (_) {},
+                  ),
                 ),
               ),
             ),
@@ -844,6 +854,9 @@ void main() {
                       debugFrameStream: frameStream.stream,
                       debugVisibilityCoordinator: visibility,
                       debugSendSignal: (_) {},
+                      debugFftRegistry: FFTVisualizerRegistry.forTesting(
+                        onEnabledChanged: (_) {},
+                      ),
                     ),
                   ),
                   SizedBox(
@@ -970,6 +983,9 @@ void main() {
                   debugFrameStream: frameStream.stream,
                   debugVisibilityCoordinator: visibility,
                   debugSendSignal: (_) {},
+                  debugFftRegistry: FFTVisualizerRegistry.forTesting(
+                    onEnabledChanged: (_) {},
+                  ),
                 ),
               ),
             ),

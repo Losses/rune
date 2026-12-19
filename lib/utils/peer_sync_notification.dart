@@ -12,7 +12,17 @@ import 'platform.dart';
 import 'rune_log.dart';
 import 'settings_manager.dart';
 
+/// Whether a failed update of the sync notification is worth trying again.
+///
+/// A [MissingPluginException] means the runner has no notification channel,
+/// which no retry changes.
+@visibleForTesting
+bool syncNotificationUpdateRetries(Object error) =>
+    error is! MissingPluginException;
+
 /// Shows one system notification while any remote Rune library syncs in the background.
+///
+/// Apple TV has no local notifications, so nothing is asked for or shown there.
 class PeerSyncNotification with WidgetsBindingObserver {
   /// Begins tracking sync activity, even when the UI is still starting up.
   PeerSyncNotification() {
@@ -88,8 +98,11 @@ class PeerSyncNotification with WidgetsBindingObserver {
     _update();
   }
 
+  static bool get _hasMobileNotifications =>
+      Platform.isAndroid || (Platform.isIOS && !isTvOS);
+
   void _requestPermissionIfNeeded() {
-    if (!(Platform.isAndroid || Platform.isIOS) ||
+    if (!_hasMobileNotifications ||
         _permissionRequested ||
         _permissionRequest != null ||
         !_hasSeenSync ||
@@ -185,7 +198,9 @@ class PeerSyncNotification with WidgetsBindingObserver {
       _published = await _updatePlatformNotification(visible);
     } on Object catch (error) {
       warn$('Could not update the sync notification: $error');
-      if (_shouldShow == visible && !_disposed) {
+      if (_shouldShow == visible &&
+          !_disposed &&
+          syncNotificationUpdateRetries(error)) {
         _retry = Timer(_retryDelay, () {
           _retry = null;
           unawaited(_publish());
@@ -202,7 +217,7 @@ class PeerSyncNotification with WidgetsBindingObserver {
       await _updateDesktopNotification(visible);
       return visible;
     }
-    if (!(Platform.isAndroid || Platform.isIOS)) return false;
+    if (!_hasMobileNotifications) return false;
     if (visible) {
       return await _channel.invokeMethod<bool>('show', _title()) ?? false;
     }

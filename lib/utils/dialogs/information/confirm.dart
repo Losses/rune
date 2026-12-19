@@ -1,5 +1,6 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../../widgets/directional_input/directional_focus.dart';
 import '../../router/navigation.dart';
 
 Future<bool?> showConfirmDialog({
@@ -30,9 +31,13 @@ Future<bool?> showConfirmDialog({
           child: Text(yesLabel),
           onPressed: () => $close(true),
         ),
-        Button(
-          child: Text(noLabel),
-          onPressed: () => $close(false),
+        // What is confirmed here may destroy something, so with a remote the
+        // focus starts on the answer that changes nothing.
+        DirectionalInitialFocus(
+          child: Button(
+            child: Text(noLabel),
+            onPressed: () => $close(false),
+          ),
         ),
       ],
     ),

@@ -53,7 +53,7 @@ impl ShownPlayback {
     }
 
     /// Forces the next report to be written even if its state and position match what is shown.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(crate) fn mark_stale(&mut self) {
         self.stale = true;
     }
@@ -102,7 +102,7 @@ impl ShownPlayback {
 
     /// The rate and elapsed time for a write at `now`. The system measures the elapsed time from
     /// the write on, so it is moved on to `now` first.
-    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    #[cfg(any(test, target_os = "ios", target_os = "tvos", target_os = "android"))]
     pub(crate) fn write_at(&mut self, now: Instant) -> (f64, Duration) {
         self.elapsed = self.elapsed_at(now);
         self.at = now;

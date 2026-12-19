@@ -8,6 +8,10 @@ class ModalRouteWrapper extends StatefulWidget {
   final String name;
   final Object? arguments;
   final (bool, dynamic) Function()? canPop;
+
+  /// Takes Back in place of closing the dialog, for a dialog with steps to go
+  /// back through. Returns whether it did; the dialog closes when it did not.
+  final bool Function()? onBack;
   final Widget Function(
       BuildContext context, void Function(dynamic result) close) builder;
 
@@ -16,6 +20,7 @@ class ModalRouteWrapper extends StatefulWidget {
     required this.name,
     this.arguments,
     this.canPop,
+    this.onBack,
     required this.builder,
   });
 
@@ -52,6 +57,7 @@ class _ModalRouteWrapperState extends State<ModalRouteWrapper> {
     if (fromBack && !identical($history.current, _entry)) return;
     final route = ModalRoute.of(context);
     if (route == null || !route.isCurrent) return;
+    if (fromBack && (widget.onBack?.call() ?? false)) return;
     if (fromBack && route.popDisposition == RoutePopDisposition.doNotPop) return;
 
     final canPop = _entry.canPop;

@@ -6,9 +6,9 @@ use playback::{
     controller::{MediaControlManager, get_default_cover_art_path},
 };
 use scrobbling::ScrobblingTrack;
-#[cfg(any(target_os = "macos", target_os = "ios", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
 use std::path;
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
 use std::path::Path;
 use std::{
     sync::Arc,
@@ -48,7 +48,7 @@ pub(crate) async fn update_media_controls_metadata(
 ) -> Result<()> {
     let mut manager = manager.lock().await;
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     let cover_url = if cover_art_path.is_none() {
         get_default_cover_art_path().to_str()
     } else {
@@ -66,12 +66,12 @@ pub(crate) async fn update_media_controls_metadata(
     #[cfg(target_os = "macos")]
     let cover_url = cover_url_owned.as_deref();
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     let cover_url_owned = ios_cover_path(
         cover_art_path.map(|x| x.as_str()),
         get_default_cover_art_path(),
     );
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     let cover_url = cover_url_owned.as_deref();
 
     let metadata = MediaMetadata {
@@ -103,7 +103,7 @@ fn macos_cover_file_url(path: &path::Path) -> Option<String> {
 // On iOS this value is read as a plain filesystem path, so a cover that is
 // relative or gone is replaced by the default cover. Linux and Windows pass
 // the path through unchecked, and macOS shows no cover in that case.
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
 fn ios_cover_path(path: Option<&str>, default: &path::Path) -> Option<String> {
     let usable = |path: &path::Path| path.is_absolute() && path.is_file();
     path.map(Path::new)

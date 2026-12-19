@@ -7,14 +7,17 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:rinf/rinf.dart';
+import 'package:rune_gl_texture/rune_gl_texture.dart';
 
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/visualizer_scenes.dart';
 import 'package:rune/providers/visualizer_tier.dart';
+import 'package:rune/widgets/playback_controller/fft_visualize.dart';
 import 'package:rune/widgets/visualizer/visualizer_controller.dart';
 import 'package:rune/widgets/visualizer/visualizer_loading_indicator.dart';
 import 'package:rune/widgets/visualizer/visualizer_surface.dart';
+import 'package:rune/widgets/visualizer/visualizer_warmup_overlay.dart';
 
 class _MemorySceneStore implements VisualizerSceneStore {
   @override
@@ -71,6 +74,126 @@ VisualizerFrameSignal _sampleCpuFrame(String sceneName, int frameIndex) {
     surfaceWidth: 8,
     surfaceHeight: 8,
   );
+}
+
+RuneGlWarmupProgress _warmup({required bool done}) => RuneGlWarmupProgress(
+  active: !done,
+  completedSteps: done ? 10 : 1,
+  totalSteps: 10,
+  progress: done ? 1.0 : 0.1,
+  etaSeconds: null,
+  currentSceneId: done ? -1 : 0,
+  isComplete: done,
+);
+
+/// A [VisualizerSurface] that shows a native GL scene over a texture plugin
+/// that stands in for the platform's.
+class _NativeSurface {
+  static const _channel = MethodChannel('rune_gl_texture');
+
+  final controller = VisualizerController();
+  final frames =
+      StreamController<RustSignalPack<VisualizerFrameSignal>>.broadcast();
+
+  /// Completed when the platform has presented the frames it was asked for.
+  /// Until then no frame is presented.
+  final presented = Completer<void>();
+
+  /// How many frames the platform was asked to present.
+  int asked = 0;
+
+  /// Mounts the surface and gives it the first frame of a native GL scene.
+  /// The texture is made with [createError] when that is given.
+  Future<void> pump(
+    WidgetTester tester, {
+    PlatformException? createError,
+  }) async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(_channel, (call) async {
+          switch (call.method) {
+            case 'create':
+              if (createError != null) throw createError;
+              return 42;
+            case 'markFrameAvailable':
+              asked += 1;
+              await presented.future;
+          }
+          return null;
+        });
+    final scenesChanged = StreamController<VisualizerScenesChanged>.broadcast();
+    final inputsChanged = StreamController<VisualizerInputsChanged>.broadcast();
+    final scenes = VisualizerScenesProvider.listening(
+      scenesChanged: scenesChanged.stream,
+      store: _MemorySceneStore(),
+      sendScenes: (_) {},
+      inputsChanged: inputsChanged.stream,
+    );
+    final tier = VisualizerTierProvider(autoLoad: false);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      if (!presented.isCompleted) presented.complete();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(_channel, null);
+      await frames.close();
+      await scenesChanged.close();
+      await inputsChanged.close();
+      controller.dispose();
+      scenes.dispose();
+      tier.dispose();
+    });
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<VisualizerScenesProvider>.value(value: scenes),
+          ChangeNotifierProvider<VisualizerTierProvider>.value(value: tier),
+        ],
+        child: FluentApp(
+          locale: const Locale('en'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: SizedBox(
+            width: 320,
+            height: 180,
+            child: VisualizerSurface(
+              controller: controller,
+              debugFrameStream: frames.stream,
+              debugVisibilityCoordinator:
+                  VisualizerVisibilityCoordinator.forTesting(
+                    onVisibleChanged: (_) {},
+                  ),
+              debugSendSignal: (_) {},
+              debugFftRegistry: FFTVisualizerRegistry.forTesting(
+                onEnabledChanged: (_) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    frames.add(RustSignalPack(_sampleCpuFrame('Armillary', 1), Uint8List(0)));
+    // The texture is made after the frame that builds its view.
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('visualizer_native_gl')), findsOneWidget);
+  }
+
+  /// Tells the surface how far the warm-up of the shaders is, as the texture
+  /// view does.
+  void warmUp(WidgetTester tester, {required bool done}) => tester
+      .widget<RuneGlTextureView>(find.byType(RuneGlTextureView))
+      .onWarmupProgress!(_warmup(done: done));
+
+  /// Lets [time] pass in steps of a frame, as the texture view asks for its
+  /// frames on some of them only.
+  Future<void> wait(WidgetTester tester, Duration time) async {
+    const step = Duration(milliseconds: 10);
+    for (var passed = Duration.zero; passed < time; passed += step) {
+      await tester.pump(step);
+    }
+  }
 }
 
 void main() {
@@ -183,6 +306,9 @@ void main() {
                 debugFrameStream: frameStream.stream,
                 debugVisibilityCoordinator: visibility,
                 debugSendSignal: (_) {},
+                debugFftRegistry: FFTVisualizerRegistry.forTesting(
+                  onEnabledChanged: (_) {},
+                ),
               ),
             ),
           ),
@@ -218,6 +344,110 @@ void main() {
       await tester.pump();
       expect(find.byType(VisualizerLoadingIndicator), findsNothing);
       expect(find.byKey(const ValueKey('visualizer_frame')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'VisualizerSurface shows the loading indicator before the first frame of '
+    'a native GL scene is presented and dismisses it once one is',
+    (tester) async {
+      final surface = _NativeSurface();
+      await surface.pump(tester);
+
+      // Before the 250ms showDelay elapses, the loading overlay does not flash.
+      await surface.wait(tester, const Duration(milliseconds: 200));
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+
+      // The texture is ready and was asked for a frame, which is not
+      // presented yet.
+      await surface.wait(tester, const Duration(milliseconds: 100));
+      expect(surface.controller.nativeTextureId.value, 42);
+      expect(surface.asked, greaterThan(0));
+      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
+      expect(find.text('Preparing visualizer...'), findsOneWidget);
+      await surface.wait(tester, const Duration(seconds: 3));
+      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
+
+      surface.presented.complete();
+      await surface.wait(tester, const Duration(milliseconds: 400));
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+      expect(find.byType(Texture), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'VisualizerSurface shows the warm-up progress of a native GL scene in '
+    'place of the loading indicator, never both',
+    (tester) async {
+      final surface = _NativeSurface();
+      await surface.pump(tester);
+
+      // The warm-up starts before the loading indicator is due.
+      surface.warmUp(tester, done: false);
+      await surface.wait(tester, const Duration(milliseconds: 600));
+      expect(find.byType(ProgressBar), findsOneWidget);
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+
+      // Once it is over, the first frame is still to come.
+      surface.warmUp(tester, done: true);
+      await surface.wait(tester, const Duration(milliseconds: 240));
+      expect(find.byType(ProgressBar), findsNothing);
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+      await surface.wait(tester, const Duration(milliseconds: 60));
+      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
+
+      surface.presented.complete();
+      await surface.wait(tester, const Duration(milliseconds: 400));
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+      expect(find.byType(VisualizerWarmupOverlay), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'VisualizerSurface replaces the loading indicator of a native GL scene '
+    'with the warm-up progress that starts while it is shown',
+    (tester) async {
+      final surface = _NativeSurface();
+      await surface.pump(tester);
+      await surface.wait(tester, const Duration(milliseconds: 300));
+      expect(find.byType(VisualizerLoadingIndicator), findsOneWidget);
+
+      surface.warmUp(tester, done: false);
+      await tester.pump();
+      expect(find.byType(ProgressBar), findsOneWidget);
+      expect(
+        tester
+            .widget<VisualizerLoadingOverlay>(
+              find.byType(VisualizerLoadingOverlay),
+            )
+            .visible,
+        isFalse,
+      );
+      await surface.wait(tester, const Duration(milliseconds: 300));
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+      expect(find.byType(ProgressBar), findsOneWidget);
+
+      surface.warmUp(tester, done: true);
+      surface.presented.complete();
+      await surface.wait(tester, const Duration(milliseconds: 400));
+      expect(find.byType(ProgressBar), findsNothing);
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'VisualizerSurface shows no loading indicator over a native GL scene '
+    'that failed to start',
+    (tester) async {
+      final surface = _NativeSurface();
+      await surface.pump(
+        tester,
+        createError: PlatformException(code: 'NO_GL', message: 'No OpenGL'),
+      );
+
+      expect(surface.controller.problem.value, contains('No OpenGL'));
+      await surface.wait(tester, const Duration(milliseconds: 600));
+      expect(find.byType(VisualizerLoadingIndicator), findsNothing);
     },
   );
 

@@ -1,5 +1,6 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../../widgets/directional_input/directional_focus.dart';
 import '../../l10n.dart';
 import '../../router/navigation.dart';
 
@@ -57,15 +58,19 @@ Future<void> showErrorDialog({
         ),
       ),
       actions: [
-        useFilledButton
-            ? FilledButton(
-                child: Text(S.of(context).close),
-                onPressed: () => $close(false),
-              )
-            : Button(
-                child: Text(S.of(context).close),
-                onPressed: () => $close(false),
-              ),
+        // The technical details come first in reading order, and Close is
+        // what the dialog is answered with.
+        DirectionalInitialFocus(
+          child: useFilledButton
+              ? FilledButton(
+                  child: Text(S.of(context).close),
+                  onPressed: () => $close(false),
+                )
+              : Button(
+                  child: Text(S.of(context).close),
+                  onPressed: () => $close(false),
+                ),
+        ),
       ],
     ),
     barrierDismissible: barrierDismissible,

@@ -12,7 +12,7 @@ use crate::server::{
         PeerHttpProfile, SyncTokenStore, obtain_or_reuse_token, obtain_or_reuse_token_with_key,
         peer_base, tls_config, trusted_fingerprint,
     },
-    utils::device::RunMode,
+    utils::device::{RunMode, local_device_model},
 };
 use std::net::IpAddr;
 use std::{
@@ -729,7 +729,7 @@ impl Signal for RegisterDeviceOnServerRequest {
             cert,
             fingerprint,
             req.alias.clone(),
-            "RuneAudio".to_string(),
+            local_device_model().to_owned(),
             run_mode.device_type(),
         )
         .await?;

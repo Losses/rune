@@ -1184,7 +1184,7 @@ mod lifecycle_tests {
     use super::super::sync_worker;
     use super::super::sync_worker::share_worker_tests::{TestPeerSession, test_peer_pass};
     use super::super::sync_worker::{PeerEndpoint, PeerPass, authenticated_client};
-    use super::super::utils::device::RunMode;
+    use super::super::utils::device::{RunMode, local_device_model};
     use crate::Signal;
     use crate::macros::{RequestScope, dispatch_remote, request_scope};
     use crate::messages::*;
@@ -2081,6 +2081,11 @@ mod lifecycle_tests {
             .context("the server holds the client")?;
         assert_eq!(registered.alias, client_info.alias);
         assert_eq!(registered.status, UserStatus::Pending);
+        assert_eq!(registered.device_model, local_device_model());
+        assert_eq!(
+            client_info.device_model.as_deref(),
+            Some(local_device_model())
+        );
 
         let device_model = server_info
             .device_model

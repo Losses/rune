@@ -69,6 +69,8 @@ import 'widgets/app_scale_shortcuts.dart';
 import 'widgets/assistant/assistant_process.dart';
 import 'widgets/assistant/assistant_window.dart';
 import 'widgets/status_bar_style.dart';
+import 'widgets/directional_input/directional_input_scope.dart';
+import 'widgets/playback_controller/constants/controller_items.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
 import 'widgets/router/discovery_frame.dart';
 import 'widgets/router/no_effect_page_route.dart';
@@ -378,10 +380,7 @@ void main(List<String> arguments) async {
       (c) => c.getPrimaryColorByTrackIdRequest,
     ),
   );
-  final screenSizeProvider = ScreenSizeProvider(
-    appScale,
-    !isDesktop,
-  );
+  final screenSizeProvider = ScreenSizeProvider(appScale, !isDesktop);
 
   mainLoop(
     licenseProvider,
@@ -409,7 +408,8 @@ void main(List<String> arguments) async {
 
       appWindow.size = windowSize;
       // Wayland forbids client-side window positioning; skip alignment there.
-      if (!Platform.isLinux || Platform.environment['WAYLAND_DISPLAY'] == null) {
+      if (!Platform.isLinux ||
+          Platform.environment['WAYLAND_DISPLAY'] == null) {
         appWindow.alignment = Alignment.center;
       }
       appWindow.show();
@@ -751,7 +751,7 @@ class _RuneState extends State<Rune> {
               routeName: routeName,
             );
 
-            return NoEffectPageRoute<dynamic>(
+            return RuneLibraryPageRoute<dynamic>(
               settings: settings,
               builder: (context) => WindowFrame(DiscoveryFrame(page)),
             );
@@ -792,7 +792,10 @@ class _RuneState extends State<Rune> {
                         RevealEffectContext(
                           child: ModalWindowDragLayer(
                             hasOpenPopup: _modalRoutes.hasOpenPopup,
-                            child: child!,
+                            child: DirectionalInputScope(
+                              onPlayPause: togglePlayPause,
+                              child: child!,
+                            ),
                           ),
                         ),
                       ),
@@ -1109,7 +1112,10 @@ class RuneLifecycleState extends State<RuneLifecycle>
       _updateSyncForeground();
     }
 
-    final nextStatus = Provider.of<PlaybackStatusProvider>(context, listen: false);
+    final nextStatus = Provider.of<PlaybackStatusProvider>(
+      context,
+      listen: false,
+    );
     if (!identical(_status, nextStatus)) {
       _status?.removeListener(_throttleUpdateTray);
       _status = nextStatus;

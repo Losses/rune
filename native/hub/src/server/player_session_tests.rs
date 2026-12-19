@@ -8,6 +8,14 @@ mod mitm;
 #[path = "player_session_tests/mpris.rs"]
 mod mpris;
 
+#[path = "player_session_tests/visualizer_remote_feed_probe.rs"]
+mod visualizer_remote_feed_probe;
+#[path = "player_session_tests/visualizer_remote_start.rs"]
+mod visualizer_remote_start;
+
+#[path = "player_session_tests/visualizer_start_probe.rs"]
+mod visualizer_start_probe;
+
 use super::gui_listener_tests::start;
 use crate::Session;
 use crate::macros::{

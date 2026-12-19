@@ -1,7 +1,10 @@
 import '../../../utils/api/request_failure.dart';
+import 'package:flutter/services.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../../l10n/app_localizations.dart';
 import '../../../utils/l10n.dart';
+import '../../../utils/platform.dart';
 import '../../../utils/api/fetch_server_certificate.dart';
 import '../../../utils/api/register_device_on_server.dart';
 import '../../../widgets/fingerprint/fingerprint_quiz.dart';
@@ -56,6 +59,10 @@ class FingerprintQuizDialog extends StatefulWidget {
 class FingerprintQuizDialogState extends State<FingerprintQuizDialog> {
   late Future<String> _fingerprintFuture;
 
+  /// Whether a key was pressed in the dialog. The focus is the user's from
+  /// then on, and the options that arrive later leave it alone.
+  bool _keyPressed = false;
+
   @override
   void initState() {
     super.initState();
@@ -72,8 +79,23 @@ class FingerprintQuizDialogState extends State<FingerprintQuizDialog> {
   Widget build(BuildContext context) {
     final s = S.of(context);
 
-    return NoShortcuts(
-      ContentDialog(
+    final dialog = NoShortcuts(_dialog(s));
+    // Only a remote needs to know whether the focus is already the user's.
+    if (!usesDirectionalInput) return dialog;
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      includeSemantics: false,
+      onKeyEvent: (node, event) {
+        if (event is KeyDownEvent) _keyPressed = true;
+        return KeyEventResult.ignored;
+      },
+      child: dialog,
+    );
+  }
+
+  Widget _dialog(AppLocalizations s) {
+    return ContentDialog(
         title: Column(
           children: [SizedBox(height: 8), Text(S.of(context).pairingTitle)],
         ),
@@ -104,6 +126,9 @@ class FingerprintQuizDialogState extends State<FingerprintQuizDialog> {
                 const SizedBox(height: 24),
                 FingerprintQuiz(
                   fingerprint: snapshot.data!,
+                  // With a remote, the focus was on Cancel while there was
+                  // nothing else to focus.
+                  focusFirstOption: usesDirectionalInput && !_keyPressed,
                   onAnswer: (correct) => _handleAnswer(snapshot.data!, correct),
                 ),
               ],
@@ -113,7 +138,6 @@ class FingerprintQuizDialogState extends State<FingerprintQuizDialog> {
         actions: [
           Button(onPressed: () => widget.$close(null), child: Text(s.cancel)),
         ],
-      ),
     );
   }
 }

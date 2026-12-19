@@ -172,6 +172,18 @@ pub fn require_library(library: Option<LibraryHandle>) -> Result<LibraryHandle> 
 pub struct LocalLibrary {
     library: Option<LibraryHandle>,
     service_open: bool,
+    remote_control_open: bool,
+}
+
+/// The library the visualizer of this device runs beside, as the UI has it open.
+pub enum VisualizerLibrary {
+    /// A library of this device, which also keeps the visualizer's log.
+    Local(LibraryHandle),
+    /// A streaming service library: no data of it is kept on this device.
+    Service,
+    /// The library of another Rune device this one controls, linked or reconnecting: what plays
+    /// is on that device, and the visualizer draws from what it sends.
+    RemoteControl,
 }
 
 impl LocalLibrary {
@@ -179,6 +191,7 @@ impl LocalLibrary {
         Self {
             library: params.library.clone(),
             service_open: params.node.service_library_open(),
+            remote_control_open: params.node.remote_control_open(),
         }
     }
 
@@ -189,6 +202,18 @@ impl LocalLibrary {
             (Some(library), _) => Ok(Some(library)),
             (None, true) => Ok(None),
             (None, false) => require_library(None).map(Some),
+        }
+    }
+
+    /// What the visualizer runs beside: unlike [`Self::or_service`], which every other request
+    /// uses, this also accepts remote control of another Rune device, where this device has no
+    /// library of its own open. Without any of the three it is the same `Unavailable` error.
+    pub fn for_visualizer(self) -> Result<VisualizerLibrary> {
+        match (self.library, self.service_open, self.remote_control_open) {
+            (Some(library), _, _) => Ok(VisualizerLibrary::Local(library)),
+            (None, true, _) => Ok(VisualizerLibrary::Service),
+            (None, false, true) => Ok(VisualizerLibrary::RemoteControl),
+            (None, false, false) => require_library(None).map(VisualizerLibrary::Local),
         }
     }
 }

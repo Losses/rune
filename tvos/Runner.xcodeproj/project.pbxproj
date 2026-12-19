@@ -1,0 +1,861 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		07C8C6229AF45E84B27C4F96 /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A69CB4F08EC0457D58194FC3 /* Pods_Runner.framework */; };
+		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
+		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
+		97C146FB1CF9000082B4168C /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000082B4168C /* AppDelegate.swift */; };
+		97C1470A1CF9000082B4168D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000082B4168D /* Main.storyboard */; };
+		97C1470B1CF9000082B4168D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000082B4168E /* LaunchScreen.storyboard */; };
+		97C1470F1CF9000082B4168C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000082B4168C /* Assets.xcassets */; };
+		AAF20000000000000000F00D /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = AAF30000000000000000F00D /* FlutterGeneratedPluginSwiftPackage */; };
+		BB0100000000000000000001 /* rinf_hub_stamp.c in Sources */ = {isa = PBXBuildFile; fileRef = BB0200000000000000000001 /* rinf_hub_stamp.c */; };
+		BB0100000000000000000002 /* rinf.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0200000000000000000002 /* rinf.framework */; };
+		BB0100000000000000000003 /* rinf.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = BB0200000000000000000002 /* rinf.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		BB0300000000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 97C146E61CF9000082B4168C /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BB0400000000000000000001;
+			remoteInfo = rinf;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		BB0500000000000000000001 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				BB0100000000000000000003 /* rinf.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		0CCFB54A767BFA337F545D60 /* Pods-Runner.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.debug.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.debug.xcconfig"; sourceTree = "<group>"; };
+		1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GeneratedPluginRegistrant.h; sourceTree = "<group>"; };
+		1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = GeneratedPluginRegistrant.m; sourceTree = "<group>"; };
+		3B3967151E833CAB004F5970 /* Flutter.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Flutter.framework; path = Flutter/Flutter.framework; sourceTree = "<group>"; };
+		74858FAE1ED2DC5600515810 /* AppFrameworkInfo.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = AppFrameworkInfo.plist; path = Flutter/AppFrameworkInfo.plist; sourceTree = "<group>"; };
+		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
+		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
+		8E4B05651046CCB417E5DF3F /* Pods-Runner.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.profile.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.profile.xcconfig"; sourceTree = "<group>"; };
+		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
+		97C146EE1CF9000082B41680 /* Runner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Runner.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		97C146FA1CF9000082B4168C /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		97C146FD1CF9000082B4168C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		97C146FE1CF9000082B4168C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		97C146FF1CF9000082B4168D /* Main.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Main.storyboard; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
+		97C146FF1CF9000082B4168E /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = LaunchScreen.storyboard; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
+		A69CB4F08EC0457D58194FC3 /* Pods_Runner.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_Runner.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		AAA000000000000000000003 /* Runner-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Runner-Bridging-Header.h"; sourceTree = "<group>"; };
+		BB0200000000000000000001 /* rinf_hub_stamp.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = rinf_hub_stamp.c; sourceTree = DERIVED_FILE_DIR; };
+		BB0200000000000000000002 /* rinf.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = rinf.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		ECD9DDB1E8B0CFE73D03FC26 /* Pods-Runner.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.release.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.release.xcconfig"; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		97C146EB1CF9000082B4168C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AAF20000000000000000F00D /* FlutterGeneratedPluginSwiftPackage in Frameworks */,
+				BB0100000000000000000002 /* rinf.framework in Frameworks */,
+				07C8C6229AF45E84B27C4F96 /* Pods_Runner.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BB0600000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		8EA4E05725C5A0B7DD657B08 /* Pods */ = {
+			isa = PBXGroup;
+			children = (
+				0CCFB54A767BFA337F545D60 /* Pods-Runner.debug.xcconfig */,
+				ECD9DDB1E8B0CFE73D03FC26 /* Pods-Runner.release.xcconfig */,
+				8E4B05651046CCB417E5DF3F /* Pods-Runner.profile.xcconfig */,
+			);
+			name = Pods;
+			path = Pods;
+			sourceTree = "<group>";
+		};
+		97C146E51CF9000082B4168C = {
+			isa = PBXGroup;
+			children = (
+				97C146F01CF9000082B4168C /* Runner */,
+				97C146F01CF9000082B4168E /* Flutter */,
+				97C146F01CF9000082B4168F /* Frameworks */,
+				97C146EF1CF9000082B41690 /* Products */,
+				8EA4E05725C5A0B7DD657B08 /* Pods */,
+			);
+			sourceTree = "<group>";
+		};
+		97C146EF1CF9000082B41690 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				97C146EE1CF9000082B41680 /* Runner.app */,
+				BB0200000000000000000002 /* rinf.framework */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		97C146F01CF9000082B4168C /* Runner */ = {
+			isa = PBXGroup;
+			children = (
+				97C146FA1CF9000082B4168C /* AppDelegate.swift */,
+				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
+				AAA000000000000000000003 /* Runner-Bridging-Header.h */,
+				1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */,
+				1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */,
+				97C146FD1CF9000082B4168C /* Assets.xcassets */,
+				97C146FE1CF9000082B4168C /* Info.plist */,
+				97C146FF1CF9000082B4168D /* Main.storyboard */,
+				97C146FF1CF9000082B4168E /* LaunchScreen.storyboard */,
+			);
+			path = Runner;
+			sourceTree = "<group>";
+		};
+		97C146F01CF9000082B4168E /* Flutter */ = {
+			isa = PBXGroup;
+			children = (
+				74858FAE1ED2DC5600515810 /* AppFrameworkInfo.plist */,
+				9740EEB21CF90195004384FC /* Debug.xcconfig */,
+				7AFA3C8E1D35360C0083082E /* Release.xcconfig */,
+			);
+			name = Flutter;
+			sourceTree = "<group>";
+		};
+		97C146F01CF9000082B4168F /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				3B3967151E833CAB004F5970 /* Flutter.framework */,
+				BB0200000000000000000001 /* rinf_hub_stamp.c */,
+				A69CB4F08EC0457D58194FC3 /* Pods_Runner.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		97C146ED1CF9000082B41690 /* Runner */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 97C147051CF9000082B4168C /* Build configuration list for PBXNativeTarget "Runner" */;
+			buildPhases = (
+				50C40C169874EDCD563E6762 /* [CP] Check Pods Manifest.lock */,
+				AAF60000000000000000F00D /* Check Flutter build mode */,
+				97C146EA1CF9000082B4168C /* Sources */,
+				97C146EB1CF9000082B4168C /* Frameworks */,
+				97C146EC1CF9000082B4168C /* Resources */,
+				AAF10000000000000000F00D /* Embed App.framework */,
+				9740EEB31CF901A200538489 /* Copy flutter_assets */,
+				AAF50000000000000000F00D /* Embed Flutter.framework */,
+				BB0500000000000000000001 /* Embed Frameworks */,
+				9D9FED191B08E0C6BA3F9B9A /* [CP] Embed Pods Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				BB0700000000000000000001 /* PBXTargetDependency */,
+			);
+			name = Runner;
+			packageProductDependencies = (
+				AAF30000000000000000F00D /* FlutterGeneratedPluginSwiftPackage */,
+			);
+			productName = Runner;
+			productReference = 97C146EE1CF9000082B41680 /* Runner.app */;
+			productType = "com.apple.product-type.application";
+		};
+		BB0400000000000000000001 /* rinf */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB0800000000000000000001 /* Build configuration list for PBXNativeTarget "rinf" */;
+			buildPhases = (
+				BB0900000000000000000001 /* Build Rust hub */,
+				BB0A00000000000000000001 /* Sources */,
+				BB0600000000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = rinf;
+			productName = rinf;
+			productReference = BB0200000000000000000002 /* rinf.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		97C146E61CF9000082B4168C /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastSwiftUpdateCheck = 1510;
+				LastUpgradeCheck = 1510;
+				TargetAttributes = {
+					97C146ED1CF9000082B41690 = {
+						CreatedOnToolsVersion = 15.1;
+					};
+				};
+			};
+			buildConfigurationList = 97C146E91CF9000082B4168C /* Build configuration list for PBXProject "Runner" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 97C146E51CF9000082B4168C;
+			packageReferences = (
+				AAF40000000000000000F00D /* XCLocalSwiftPackageReference "FlutterGeneratedPluginSwiftPackage" */,
+			);
+			productRefGroup = 97C146EF1CF9000082B41690 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				97C146ED1CF9000082B41690 /* Runner */,
+				BB0400000000000000000001 /* rinf */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		97C146EC1CF9000082B4168C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				97C1470F1CF9000082B4168C /* Assets.xcassets in Resources */,
+				97C1470A1CF9000082B4168D /* Main.storyboard in Resources */,
+				97C1470B1CF9000082B4168D /* LaunchScreen.storyboard in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		50C40C169874EDCD563E6762 /* [CP] Check Pods Manifest.lock */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"${PODS_PODFILE_DIR_PATH}/Podfile.lock",
+				"${PODS_ROOT}/Manifest.lock",
+			);
+			name = "[CP] Check Pods Manifest.lock";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/Pods-Runner-checkManifestLockResult.txt",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "diff \"${PODS_PODFILE_DIR_PATH}/Podfile.lock\" \"${PODS_ROOT}/Manifest.lock\" > /dev/null\nif [ $? != 0 ] ; then\n    # print error to STDERR\n    echo \"error: The sandbox is not in sync with the Podfile.lock. Run 'pod install' or update your CocoaPods installation.\" >&2\n    exit 1\nfi\n# This output is used by Xcode 'outputs' to avoid re-running this script phase.\necho \"SUCCESS\" > \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+			showEnvVarsInLog = 0;
+		};
+		9740EEB31CF901A200538489 /* Copy flutter_assets */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/Flutter/flutter_assets",
+			);
+			name = "Copy flutter_assets";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/$(WRAPPER_NAME)/flutter_assets",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "#!/bin/sh\n# Copy flutter_assets into the app bundle\nFLUTTER_ASSETS_SRC=\"${PROJECT_DIR}/Flutter/flutter_assets\"\nDEST=\"${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}/flutter_assets\"\nif [ -d \"${FLUTTER_ASSETS_SRC}\" ]; then\n  echo \"Copying flutter_assets to app bundle...\"\n  rsync -av --delete \"${FLUTTER_ASSETS_SRC}/\" \"${DEST}/\"\nelse\n  echo \"warning: flutter_assets not found at ${FLUTTER_ASSETS_SRC}\"\nfi\n";
+		};
+		9D9FED191B08E0C6BA3F9B9A /* [CP] Embed Pods Frameworks */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+				"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-frameworks-${CONFIGURATION}-input-files.xcfilelist",
+			);
+			name = "[CP] Embed Pods Frameworks";
+			outputFileListPaths = (
+				"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-frameworks-${CONFIGURATION}-output-files.xcfilelist",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-frameworks.sh\"\n";
+			showEnvVarsInLog = 0;
+		};
+		AAF10000000000000000F00D /* Embed App.framework */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/Flutter/App.framework",
+			);
+			name = "Embed App.framework";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/$(WRAPPER_NAME)/Frameworks/App.framework",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "#!/bin/sh\n# Embed App.framework (AOT Dart snapshots) into the app bundle.\n# Present only for release/profile (AOT) builds; debug/JIT has no App.framework.\n# Runs for build, run, AND archive, so TestFlight/App Store builds get it too.\nAPP_FRAMEWORK_SRC=\"${PROJECT_DIR}/Flutter/App.framework\"\nDEST_FRAMEWORKS=\"${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}/Frameworks\"\nif [ -d \"${APP_FRAMEWORK_SRC}\" ]; then\n  echo \"Embedding App.framework...\"\n  mkdir -p \"${DEST_FRAMEWORKS}\"\n  rsync -av --delete \"${APP_FRAMEWORK_SRC}\" \"${DEST_FRAMEWORKS}/\"\n  if [ \"${CODE_SIGNING_REQUIRED}\" != \"NO\" ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY}\" ]; then\n    echo \"Codesigning App.framework with ${EXPANDED_CODE_SIGN_IDENTITY}...\"\n    codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" --timestamp=none --generate-entitlement-der \"${DEST_FRAMEWORKS}/App.framework\"\n  fi\nelse\n  echo \"No App.framework to embed (debug/JIT build).\"\nfi\n";
+		};
+		AAF50000000000000000F00D /* Embed Flutter.framework */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/Flutter/Flutter.framework",
+				"$(PROJECT_DIR)/Flutter/native_assets",
+			);
+			name = "Embed Flutter.framework";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "#!/bin/sh\n# Embed + code-sign the Flutter engine into the app bundle.\n#\n# flutter-tvos stages the engine at tvos/Flutter/Flutter.framework on every\n# build/run, and the Runner scheme's \"Prepare Flutter framework\" pre-action\n# copies it into BUILT_PRODUCTS_DIR so the Swift package targets can compile\n# against it. Neither of those puts it in the bundle -- this phase does,\n# mirroring what upstream Flutter's xcode_backend does for iOS. Runs for build,\n# run, AND archive, so TestFlight/App Store builds get it too.\n#\n# Headers and Modules are compile-time only. Xcode's own framework embed strips\n# them, so strip them here too rather than shipping them inside every app.\n#\n# Sign the embedded engine with the app's own identity, the same thing upstream\n# Flutter does to the engine it copies -- a framework that reaches the bundle\n# unsigned fails to load. This is NOT what satisfies Apple's ITMS-91065 check:\n# that needs a Developer ID signature on the engine BEFORE this phase embeds\n# it, which flutter-tvos applies to its artifact cache on every device build.\n#\n# Use CODESIGNING_FOLDER_PATH (the bundle being signed), not ${PRODUCT_NAME}.app,\n# which is wrong whenever the product name is overridden.\nFRAMEWORK_SRC=\"${PROJECT_DIR}/Flutter/Flutter.framework\"\nDEST_FRAMEWORKS=\"${CODESIGNING_FOLDER_PATH}/Frameworks\"\nif [ ! -d \"${FRAMEWORK_SRC}\" ]; then\n  echo \"error: ${FRAMEWORK_SRC} does not exist, so this build would ship without a Flutter engine. Run 'flutter-tvos build tvos' (or 'flutter-tvos run') for this configuration first, then build again.\"\n  exit 1\nfi\necho \"Embedding Flutter.framework...\"\nmkdir -p \"${DEST_FRAMEWORKS}\"\nrsync -a --delete --filter \"- Headers\" --filter \"- Modules\" \"${FRAMEWORK_SRC}\" \"${DEST_FRAMEWORKS}/\"\nif [ \"${CODE_SIGNING_REQUIRED}\" = \"NO\" ] || [ -z \"${EXPANDED_CODE_SIGN_IDENTITY}\" ]; then\n  echo \"Skipping Flutter.framework signing (code signing not required for this build).\"\nelse\n  echo \"Codesigning Flutter.framework with ${EXPANDED_CODE_SIGN_IDENTITY}...\"\n  codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" --timestamp=none --generate-entitlement-der \"${DEST_FRAMEWORKS}/Flutter.framework\"\nfi\n# Code assets: the native libraries packages ship for dart:ffi through Dart\n# build hooks. flutter-tvos installs each as a framework under\n# tvos/Flutter/native_assets -- the layout upstream Flutter embeds for iOS --\n# signed ad hoc. Embed them next to the engine, put their dSYMs with the app's,\n# and sign them the same way as the engine.\nNATIVE_ASSETS_SRC=\"${PROJECT_DIR}/Flutter/native_assets\"\n# Every path below is under DEST_FRAMEWORKS, which the engine's lines set; an\n# empty one would point the removal at the file system root.\n: \"${DEST_FRAMEWORKS:?}\"\n# First drop the code-asset frameworks an earlier build embedded that this one\n# no longer stages (a package that stopped shipping a library, or code assets\n# turned off). They are recognized by their bundle identifier.\nfor EMBEDDED in \"${DEST_FRAMEWORKS}\"/*.framework; do\n  [ -d \"${EMBEDDED}\" ] || continue\n  EMBEDDED_ID=\"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"${EMBEDDED}/Info.plist\" 2>/dev/null)\"\n  case \"${EMBEDDED_ID}\" in\n    io.flutter.flutter.native-assets.*)\n      if [ ! -d \"${NATIVE_ASSETS_SRC}/${EMBEDDED##*/}\" ]; then\n        echo \"Removing ${EMBEDDED##*/}, which this build no longer has...\"\n        rm -rf \"${EMBEDDED}\" || exit 1\n      fi\n      ;;\n  esac\ndone\nfor NATIVE_ASSET in \"${NATIVE_ASSETS_SRC}\"/*.framework; do\n  [ -d \"${NATIVE_ASSET}\" ] || continue\n  NATIVE_ASSET_NAME=\"$(basename \"${NATIVE_ASSET}\")\"\n  echo \"Embedding ${NATIVE_ASSET_NAME}...\"\n  rsync -a --delete \"${NATIVE_ASSET}\" \"${DEST_FRAMEWORKS}/\" || exit 1\n  if [ -d \"${NATIVE_ASSET}.dSYM\" ]; then\n    rsync -a --delete \"${NATIVE_ASSET}.dSYM\" \"${BUILT_PRODUCTS_DIR}/\" || exit 1\n  fi\n  if [ \"${CODE_SIGNING_REQUIRED}\" != \"NO\" ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY}\" ]; then\n    codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" --timestamp=none \"${DEST_FRAMEWORKS}/${NATIVE_ASSET_NAME}\" || exit 1\n  fi\ndone\n";
+		};
+		AAF60000000000000000F00D /* Check Flutter build mode */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/Flutter/Generated.xcconfig",
+			);
+			name = "Check Flutter build mode";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "#!/bin/sh\n# Fail the build when the Flutter payload staged in tvos/Flutter does not match\n# what Xcode is building.\n#\n# This project runs no Dart build. \"Embed App.framework\" and \"Copy\n# flutter_assets\" copy whatever the last `flutter-tvos build/run` staged, and\n# the engine is the Flutter.framework that same run staged -- so\n# Xcode's CONFIGURATION has no influence on the Flutter payload at all.\n# Archiving Release right after a debug run therefore ships the JIT engine and\n# a kernel_blob inside a release app. That still installs and launches under\n# development signing, then hangs on a blank screen once installed from\n# TestFlight or the App Store, where the distribution signature carries no\n# get-task-allow and the VM cannot get executable pages.\n#\n# Two independent checks run below. The payload check reads what is on disk and\n# cannot go stale. The marker check reads FLUTTER_STAGED_BUILD_MODE, which is\n# more precise but only as fresh as the last build that finished staging. The\n# payload check therefore runs first, and is the one that catches a stale marker.\ncase \"${CONFIGURATION}\" in\n  Debug*)   EXPECTED=\"debug\" ;;\n  Profile*) EXPECTED=\"profile\" ;;\n  Release*) EXPECTED=\"release\" ;;\n  *)\n    # warning, not note. note is Xcode's lowest severity: absent from the issue\n    # navigator, dropped by xcbeautify and most CI log filters -- so announcing\n    # the check's own disablement at that level hides it from exactly the\n    # projects that customise configurations and most need to see it.\n    echo \"warning: unrecognized configuration \\\"${CONFIGURATION}\\\" - the Flutter build-mode check cannot tell which payload this configuration expects, so it is skipping. Set FLUTTER_STAGED_BUILD_MODE_CHECK=off in your project to silence this deliberately.\"\n    exit 0\n    ;;\nesac\n\nif [ \"${FLUTTER_STAGED_BUILD_MODE_CHECK}\" = \"off\" ]; then\n  exit 0\nfi\n\n# 1. Payload check -- what is actually on disk.\n#\n# kernel_blob.bin is staged only for debug/JIT builds. Its presence under a\n# non-debug configuration proves the payload is JIT no matter what any marker\n# says, which is what makes this check the backstop for a stale one.\nif [ \"${EXPECTED}\" != \"debug\" ] && [ -f \"${PROJECT_DIR}/Flutter/flutter_assets/kernel_blob.bin\" ]; then\n  echo \"error: ${PROJECT_DIR}/Flutter/flutter_assets/kernel_blob.bin is present, so the staged Flutter payload is a debug/JIT build, but Xcode is building the ${CONFIGURATION} configuration (${EXPECTED} mode).\"\n  echo \"error: this project copies the staged payload as-is, so the build would ship the debug engine and Dart code inside a ${EXPECTED} app. It would install and run from Xcode, then hang on a blank screen when installed from TestFlight or the App Store.\"\n  echo \"error: run \\\"flutter-tvos build tvos --${EXPECTED}\\\" first, then build or archive again.\"\n  exit 1\nfi\n\n# App.framework is deleted only by `flutter-tvos clean`, never by a build, so a\n# release one survives any number of debug builds. Its presence proves nothing;\n# its absence still proves an AOT build cannot work.\nif [ \"${EXPECTED}\" != \"debug\" ] && [ ! -d \"${PROJECT_DIR}/Flutter/App.framework\" ]; then\n  echo \"error: a ${EXPECTED} build needs the AOT App.framework, but ${PROJECT_DIR}/Flutter/App.framework does not exist. Run \\\"flutter-tvos build tvos --${EXPECTED}\\\" first.\"\n  exit 1\nfi\n\n# 2. Marker check -- what the last completed build recorded.\nSTAGED=\"${FLUTTER_STAGED_BUILD_MODE}\"\nif [ -z \"${STAGED}\" ] || [ \"${STAGED}\" = \"unknown\" ]; then\n  # Empty after `flutter-tvos clean` (which deletes Generated.xcconfig), on a\n  # fresh clone or CI checkout since that file is gitignored, or with a CLI\n  # older than this phase. \"unknown\" means a build began staging and did not\n  # finish. Either way nothing here describes the payload on disk. Under Debug\n  # the cost of being wrong is a launch failure on a device in your hand; under\n  # anything else it is a submission that dies after review, so this fails.\n  if [ \"${EXPECTED}\" = \"debug\" ]; then\n    echo \"warning: ${PROJECT_DIR}/Flutter/Generated.xcconfig records no completed staged build mode, so the payload could not be checked. Run \\\"flutter-tvos build tvos --debug\\\" to regenerate it.\"\n  else\n    echo \"error: ${PROJECT_DIR}/Flutter/Generated.xcconfig records no completed staged build mode, so nothing establishes that the staged payload matches the ${CONFIGURATION} configuration.\"\n    echo \"error: this is the state after \\\"flutter-tvos clean\\\", on a fresh checkout (Generated.xcconfig is gitignored), or when a build was interrupted while staging.\"\n    echo \"error: run \\\"flutter-tvos build tvos --${EXPECTED}\\\" first, then build or archive again.\"\n    exit 1\n  fi\nelif [ \"${STAGED}\" != \"${EXPECTED}\" ]; then\n  # flutter-tvos drives profile builds through the Release configuration, so a\n  # profile payload under Release is expected. It is AOT-compiled and does run,\n  # so warn rather than fail.\n  if [ \"${EXPECTED}\" = \"release\" ] && [ \"${STAGED}\" = \"profile\" ]; then\n    echo \"warning: the Flutter payload in ${PROJECT_DIR}/Flutter was built in profile mode while Xcode builds ${CONFIGURATION}. Profile builds carry the VM Service and are not meant for the App Store - run \\\"flutter-tvos build tvos --release\\\" before archiving.\"\n  else\n    echo \"error: the Flutter payload in ${PROJECT_DIR}/Flutter was built in ${STAGED} mode, but Xcode is building the ${CONFIGURATION} configuration (${EXPECTED} mode).\"\n    echo \"error: this project copies the staged payload as-is, so the build would ship the ${STAGED} engine and Dart code inside a ${EXPECTED} app.\"\n    echo \"error: run \\\"flutter-tvos build tvos --${EXPECTED}\\\" first, then build or archive again.\"\n    exit 1\n  fi\nfi\n\n# 3. SDK check -- a payload staged for the simulator archives just as quietly.\nif [ -n \"${FLUTTER_STAGED_SDK}\" ] && [ \"${FLUTTER_STAGED_SDK}\" != \"unknown\" ] && [ -n \"${PLATFORM_NAME}\" ] && [ \"${FLUTTER_STAGED_SDK}\" != \"${PLATFORM_NAME}\" ]; then\n  echo \"error: the staged Flutter payload was built against the ${FLUTTER_STAGED_SDK} SDK, but Xcode is building for ${PLATFORM_NAME}. The embedded App.framework and engine slice would be for the wrong platform.\"\n  echo \"error: run \\\"flutter-tvos build tvos --${EXPECTED}\\\" for this destination first, then build or archive again.\"\n  exit 1\nfi\n";
+		};
+		BB0900000000000000000001 /* Build Rust hub */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Build Rust hub";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/libhub.a",
+				"$(DERIVED_FILE_DIR)/rinf_hub_stamp.c",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "exec \"${PROJECT_DIR}/../scripts/apple/tvos/build_hub.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		97C146EA1CF9000082B4168C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				97C146FB1CF9000082B4168C /* AppDelegate.swift in Sources */,
+				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
+				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BB0A00000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0100000000000000000001 /* rinf_hub_stamp.c in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		BB0700000000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = BB0400000000000000000001 /* rinf */;
+			targetProxy = BB0300000000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		249021D3217E4FDB00AE95B9 /* Profile */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				"CODE_SIGN_IDENTITY[sdk=appletvos*]" = "Apple Development";
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				"EXCLUDED_ARCHS[sdk=appletvsimulator*]" = x86_64;
+				GCC_C_LANGUAGE_STANDARD = gnu99;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = appletvos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Profile;
+		};
+		249021D4217E4FDB00AE95B9 /* Profile */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				DEVELOPMENT_TEAM = "";
+				"DEVELOPMENT_TEAM[sdk=appletvos*]" = LG57TUQ726;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Flutter",
+				);
+				INFOPLIST_FILE = Runner/Info.plist;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ci.not.rune;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvsimulator appletvos";
+				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Profile;
+		};
+		97C147031CF9000082B41691 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				"CODE_SIGN_IDENTITY[sdk=appletvos*]" = "Apple Development";
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				"EXCLUDED_ARCHS[sdk=appletvsimulator*]" = x86_64;
+				GCC_C_LANGUAGE_STANDARD = gnu99;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = appletvos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+			};
+			name = Debug;
+		};
+		97C147031CF9000082B41692 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 9740EEB21CF90195004384FC /* Debug.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				DEVELOPMENT_TEAM = "";
+				"DEVELOPMENT_TEAM[sdk=appletvos*]" = LG57TUQ726;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Flutter",
+				);
+				INFOPLIST_FILE = Runner/Info.plist;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ci.not.rune;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvsimulator appletvos";
+				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Debug;
+		};
+		97C147041CF9000082B41691 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				"CODE_SIGN_IDENTITY[sdk=appletvos*]" = "Apple Development";
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				"EXCLUDED_ARCHS[sdk=appletvsimulator*]" = x86_64;
+				GCC_C_LANGUAGE_STANDARD = gnu99;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = appletvos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		97C147041CF9000082B41692 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				DEVELOPMENT_TEAM = "";
+				"DEVELOPMENT_TEAM[sdk=appletvos*]" = LG57TUQ726;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Flutter",
+				);
+				INFOPLIST_FILE = Runner/Info.plist;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ci.not.rune;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvsimulator appletvos";
+				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Release;
+		};
+		BB0B00000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = NO;
+				DEVELOPMENT_TEAM = "";
+				"DEVELOPMENT_TEAM[sdk=appletvos*]" = LG57TUQ726;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				GENERATE_INFOPLIST_FILE = YES;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"-force_load",
+					"$(BUILT_PRODUCTS_DIR)/libhub.a",
+					"-framework",
+					UIKit,
+					"-framework",
+					MediaPlayer,
+					"-framework",
+					AVFAudio,
+					"-framework",
+					AudioToolbox,
+					"-framework",
+					CoreAudio,
+					"-framework",
+					Foundation,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					Security,
+					"-framework",
+					Network,
+					"-lc++",
+					"-lresolv",
+					"-liconv",
+					"-lobjc",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ci.not.rune.rinf;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRIP_STYLE = "non-global";
+				SUPPORTED_PLATFORMS = "appletvsimulator appletvos";
+				TARGETED_DEVICE_FAMILY = 3;
+			};
+			name = Debug;
+		};
+		BB0B00000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = NO;
+				DEVELOPMENT_TEAM = "";
+				"DEVELOPMENT_TEAM[sdk=appletvos*]" = LG57TUQ726;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				GENERATE_INFOPLIST_FILE = YES;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"-force_load",
+					"$(BUILT_PRODUCTS_DIR)/libhub.a",
+					"-framework",
+					UIKit,
+					"-framework",
+					MediaPlayer,
+					"-framework",
+					AVFAudio,
+					"-framework",
+					AudioToolbox,
+					"-framework",
+					CoreAudio,
+					"-framework",
+					Foundation,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					Security,
+					"-framework",
+					Network,
+					"-lc++",
+					"-lresolv",
+					"-liconv",
+					"-lobjc",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ci.not.rune.rinf;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRIP_STYLE = "non-global";
+				SUPPORTED_PLATFORMS = "appletvsimulator appletvos";
+				TARGETED_DEVICE_FAMILY = 3;
+			};
+			name = Release;
+		};
+		BB0B00000000000000000003 /* Profile */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = NO;
+				DEVELOPMENT_TEAM = "";
+				"DEVELOPMENT_TEAM[sdk=appletvos*]" = LG57TUQ726;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				GENERATE_INFOPLIST_FILE = YES;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"-force_load",
+					"$(BUILT_PRODUCTS_DIR)/libhub.a",
+					"-framework",
+					UIKit,
+					"-framework",
+					MediaPlayer,
+					"-framework",
+					AVFAudio,
+					"-framework",
+					AudioToolbox,
+					"-framework",
+					CoreAudio,
+					"-framework",
+					Foundation,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					Security,
+					"-framework",
+					Network,
+					"-lc++",
+					"-lresolv",
+					"-liconv",
+					"-lobjc",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ci.not.rune.rinf;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRIP_STYLE = "non-global";
+				SUPPORTED_PLATFORMS = "appletvsimulator appletvos";
+				TARGETED_DEVICE_FAMILY = 3;
+			};
+			name = Profile;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		97C146E91CF9000082B4168C /* Build configuration list for PBXProject "Runner" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				97C147031CF9000082B41691 /* Debug */,
+				97C147041CF9000082B41691 /* Release */,
+				249021D3217E4FDB00AE95B9 /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		97C147051CF9000082B4168C /* Build configuration list for PBXNativeTarget "Runner" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				97C147031CF9000082B41692 /* Debug */,
+				97C147041CF9000082B41692 /* Release */,
+				249021D4217E4FDB00AE95B9 /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		BB0800000000000000000001 /* Build configuration list for PBXNativeTarget "rinf" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB0B00000000000000000001 /* Debug */,
+				BB0B00000000000000000002 /* Release */,
+				BB0B00000000000000000003 /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AAF40000000000000000F00D /* XCLocalSwiftPackageReference "FlutterGeneratedPluginSwiftPackage" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AAF30000000000000000F00D /* FlutterGeneratedPluginSwiftPackage */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = FlutterGeneratedPluginSwiftPackage;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 97C146E61CF9000082B4168C /* Project object */;
+}

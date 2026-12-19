@@ -134,6 +134,7 @@ Future<T?> $showModal<T extends Object?>(
   String? name,
   Object? arguments,
   (bool, dynamic) Function()? canPop,
+  bool Function()? onBack,
   bool barrierDismissible = false,
   bool dismissWithEsc = false,
   RouteTransitionsBuilder? transitionBuilder,
@@ -147,6 +148,7 @@ Future<T?> $showModal<T extends Object?>(
     name: name ?? 'modal',
     arguments: arguments,
     canPop: canPop,
+    onBack: onBack,
     builder: staysUsableWhenShrunk
         ? (context, close) =>
               ScrollableDialogFrame(child: builder(context, close))

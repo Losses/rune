@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:rune/bindings/bindings.dart';
@@ -17,7 +18,10 @@ import 'package:rune/utils/dialogs/add_library/add_library_guide.dart';
 import 'package:rune/utils/router/history.dart';
 import 'package:rune/utils/hosted_player/apple_music_host.dart';
 import 'package:rune/utils/hosted_player/hosted_player.dart';
+import 'package:rune/utils/platform.dart';
+import 'package:rune/utils/router/navigation.dart';
 import 'package:rune/providers/responsive_providers.dart';
+import 'package:rune/widgets/directional_input/directional_input_scope.dart';
 import 'package:rune/widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
 
 LibraryRecordSummary _record() => const LibraryRecordSummary(
@@ -52,6 +56,7 @@ Widget _app({
   required LibraryManagerProvider manager,
   required Widget home,
   _Broadcast? broadcast,
+  bool directional = false,
 }) {
   final sizes = ScreenSizeProvider.withWriter(null, (_) async {});
   final responsive = ResponsiveProvider(sizes, () async => null);
@@ -70,6 +75,9 @@ Widget _app({
     child: FluentApp(
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
+      builder: directional
+          ? (context, child) => DirectionalInputScope(child: child!)
+          : null,
       home: home,
     ),
   );
@@ -155,6 +163,14 @@ Future<void> _openDeviceStep(
   await tester.pumpAndSettle();
 }
 
+/// Builds the frames that follow a tap or a reply. A step that is loading
+/// shows a progress ring, which never settles.
+Future<void> _pumpFrames(WidgetTester tester) async {
+  for (var frame = 0; frame < 5; frame++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
+
 class _RecordingNavigatorObserver extends NavigatorObserver {
   final pushed = <String?>[];
   final replaced = <(String?, String?)>[];
@@ -171,6 +187,612 @@ class _RecordingNavigatorObserver extends NavigatorObserver {
 }
 
 void main() {
+  group('with a remote', () {
+    setUp(() => debugIsTvOS = true);
+    tearDown(() => debugIsTvOS = null);
+
+    /// Whether the row that shows [label] has the focus.
+    bool rowFocused(String label) {
+      final focus = FocusManager.instance.primaryFocus?.context;
+      if (focus == null) return false;
+      return find
+          .descendant(
+            of: find.byWidget(focus.widget),
+            matching: find.text(label),
+          )
+          .evaluate()
+          .isNotEmpty;
+    }
+
+    Future<void> openGuide(
+      WidgetTester tester, {
+      AddLibraryGuideDependencies dependencies =
+          const AddLibraryGuideDependencies(),
+    }) async {
+      final registry = _emptyRegistry();
+      final manager = _testManager();
+      addTearDown(registry.dispose);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _app(
+          registry: registry,
+          manager: manager,
+          directional: true,
+          home: Builder(
+            builder: (context) => Button(
+              onPressed: () =>
+                  showAddLibraryGuide(context, dependencies: dependencies),
+              child: const Text('Open guide'),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      // Apple TV has no folder to pick.
+      expect(find.text('Local folder'), findsNothing);
+      expect(rowFocused('Rune device'), isTrue);
+    }
+
+    testWidgets('one Select on a source goes on to its step', (tester) async {
+      await openGuide(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(rowFocused('WebDAV'), isTrue);
+      expect(find.widgetWithText(Button, 'Confirm'), findsNothing);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.byType(TextBox), findsNWidgets(4));
+      // The step starts on its first field, which is not edited yet.
+      expect(
+        tester
+            .widget<EditableText>(find.byType(EditableText).first)
+            .focusNode
+            .hasPrimaryFocus,
+        isTrue,
+      );
+      expect(tester.testTextInput.hasAnyClients, isFalse);
+    });
+
+    testWidgets('Back goes back one step, to the row that was chosen and '
+        'with what was typed, and closes the guide from its first step', (
+      tester,
+    ) async {
+      await openGuide(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextBox).first, 'https://dav.test');
+      await tester.pump();
+
+      // Back as a key that the app's shortcut takes.
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(find.byType(TextBox), findsNothing);
+      expect(rowFocused('WebDAV'), isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('https://dav.test'), findsOneWidget);
+
+      // Back as the pop of the route the system sends when no key handler
+      // took it, as on a text field.
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        SystemChannels.navigation.name,
+        SystemChannels.navigation.codec.encodeMethodCall(
+          const MethodCall('popRoute'),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(TextBox), findsNothing);
+      expect(rowFocused('WebDAV'), isTrue);
+
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(find.text('WebDAV'), findsNothing);
+      expect(find.text('Open guide'), findsOneWidget);
+    });
+
+    testWidgets('a device and a library go on with one Select, and Back '
+        'returns to each of them', (tester) async {
+      const libraries = [
+        PeerLibrary(
+          libraryId: 'first',
+          alias: 'First library',
+          added: false,
+          connection: DeviceConnectionLevel.viewEdit,
+          sync: DeviceSyncLevel.pullPush,
+          kind: PeerLibraryKind.native,
+        ),
+        PeerLibrary(
+          libraryId: 'second',
+          alias: 'Second library',
+          added: false,
+          connection: DeviceConnectionLevel.viewEdit,
+          sync: DeviceSyncLevel.pullPush,
+          kind: PeerLibraryKind.native,
+        ),
+      ];
+      await openGuide(
+        tester,
+        dependencies: AddLibraryGuideDependencies(
+          pairedDevices: [
+            _server('Bedroom', ClientStatus.approved),
+            _server('Kitchen', ClientStatus.approved),
+          ],
+          loadLibraries: (_) async => const ListPeerLibrariesResponse(
+            libraries: libraries,
+            canControl: true,
+          ),
+        ),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Bedroom'), isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(rowFocused('Kitchen'), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('First library'), findsOneWidget);
+      expect(find.widgetWithText(Button, 'Confirm'), findsNothing);
+
+      // The focus waited on the dialog's buttons while the libraries loaded.
+      for (final key in [
+        LogicalKeyboardKey.arrowUp,
+        LogicalKeyboardKey.arrowUp,
+        LogicalKeyboardKey.arrowDown,
+      ]) {
+        if (rowFocused('Second library')) break;
+        await tester.sendKeyEvent(key);
+        await tester.pump();
+      }
+      expect(rowFocused('Second library'), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('How do you want to use it?'), findsOneWidget);
+      expect(rowFocused('Sync to this device'), isTrue);
+
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Second library'), isTrue);
+
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Kitchen'), isTrue);
+
+      expect($pop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Rune device'), isTrue);
+    });
+
+    const sharedLibraries = [
+      PeerLibrary(
+        libraryId: 'first',
+        alias: 'First library',
+        added: false,
+        connection: DeviceConnectionLevel.viewEdit,
+        sync: DeviceSyncLevel.pullPush,
+        kind: PeerLibraryKind.native,
+      ),
+      PeerLibrary(
+        libraryId: 'second',
+        alias: 'Second library',
+        added: false,
+        connection: DeviceConnectionLevel.viewEdit,
+        sync: DeviceSyncLevel.pullPush,
+        kind: PeerLibraryKind.native,
+      ),
+    ];
+
+    /// Opens the guide on a device whose libraries arrive with the returned
+    /// completer, and waits on the step that loads them.
+    Future<Completer<ListPeerLibrariesResponse>> openSlowDevice(
+      WidgetTester tester,
+    ) async {
+      final load = Completer<ListPeerLibrariesResponse>();
+      await openGuide(
+        tester,
+        dependencies: AddLibraryGuideDependencies(
+          pairedDevices: [_server('Bedroom', ClientStatus.approved)],
+          loadLibraries: (_) => load.future,
+        ),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Bedroom'), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await _pumpFrames(tester);
+      expect(find.byType(ProgressRing), findsOneWidget);
+      // Only the buttons of the dialog can be focused meanwhile.
+      expect(rowFocused('Cancel'), isTrue);
+      return load;
+    }
+
+    testWidgets('libraries that arrive late are focused, so that Select does '
+        'not leave the step', (tester) async {
+      final load = await openSlowDevice(tester);
+      load.complete(
+        const ListPeerLibrariesResponse(
+          libraries: sharedLibraries,
+          canControl: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(rowFocused('First library'), isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('How do you want to use it?'), findsOneWidget);
+    });
+
+    testWidgets('libraries that arrive late leave the focus where the user '
+        'moved it meanwhile', (tester) async {
+      final load = await openSlowDevice(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await _pumpFrames(tester);
+      expect(rowFocused('Back'), isTrue);
+
+      load.complete(
+        const ListPeerLibrariesResponse(
+          libraries: sharedLibraries,
+          canControl: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('First library'), findsOneWidget);
+      expect(rowFocused('Back'), isTrue);
+    });
+
+    testWidgets('a use the device does not allow says why, and is neither '
+        'focused nor chosen', (tester) async {
+      await openGuide(
+        tester,
+        dependencies: AddLibraryGuideDependencies(
+          pairedDevices: [_server('Bedroom', ClientStatus.approved)],
+          loadLibraries: (_) async => const ListPeerLibrariesResponse(
+            libraries: sharedLibraries,
+            canControl: false,
+          ),
+        ),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(rowFocused('First library'), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Sync to this device'), isTrue);
+      expect(find.text('No playback control'), findsOneWidget);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(rowFocused('Control playback'), isFalse);
+
+      // A press that reaches the row some other way changes nothing either.
+      final row = tester.widget<ListTile>(
+        find.ancestor(
+          of: find.text('Control playback'),
+          matching: find.byType(ListTile),
+        ),
+      );
+      row.onPressed?.call();
+      row.onSelectionChange?.call(true);
+      await tester.pumpAndSettle();
+      expect(row.focusNode?.canRequestFocus, isFalse);
+      expect(
+        tester
+            .widget<ListTile>(
+              find.ancestor(
+                of: find.text('Control playback'),
+                matching: find.byType(ListTile),
+              ),
+            )
+            .selected,
+        isFalse,
+      );
+      expect(find.text('How do you want to use it?'), findsOneWidget);
+    });
+  });
+
+  group('a reply that arrives after another choice was made', () {
+    final strings = lookupAppLocalizations(const Locale('en'));
+
+    ListPeerLibrariesResponse librariesOf(String device) =>
+        ListPeerLibrariesResponse(
+          libraries: [
+            PeerLibrary(
+              libraryId: device.toLowerCase(),
+              alias: '$device library',
+              added: false,
+              connection: DeviceConnectionLevel.viewEdit,
+              sync: DeviceSyncLevel.pullPush,
+              kind: PeerLibraryKind.native,
+            ),
+          ],
+          canControl: true,
+        );
+
+    Future<void> openGuide(
+      WidgetTester tester,
+      AddLibraryGuideDependencies dependencies,
+    ) async {
+      final registry = _emptyRegistry();
+      final manager = _testManager();
+      addTearDown(registry.dispose);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _app(
+          registry: registry,
+          manager: manager,
+          home: Builder(
+            builder: (context) => Button(
+              onPressed: () =>
+                  showAddLibraryGuide(context, dependencies: dependencies),
+              child: const Text('Open guide'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open guide'));
+      await tester.pumpAndSettle();
+    }
+
+    /// Chooses the row that shows [label] and confirms it. The step that
+    /// follows may be loading, which never settles.
+    Future<void> confirmRow(WidgetTester tester, String label) async {
+      await tester.tap(find.text(label));
+      await _pumpFrames(tester);
+      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await _pumpFrames(tester);
+    }
+
+    /// Asks for the libraries of Bedroom, goes back, and asks for those of
+    /// Kitchen. Returns what each of them is waiting for.
+    Future<Map<String, Completer<ListPeerLibrariesResponse>>> chooseKitchen(
+      WidgetTester tester, {
+      List<(String, String)>? controlled,
+    }) async {
+      final loads = {
+        'bedroom': Completer<ListPeerLibrariesResponse>(),
+        'kitchen': Completer<ListPeerLibrariesResponse>(),
+      };
+      await openGuide(
+        tester,
+        AddLibraryGuideDependencies(
+          pairedDevices: [
+            _server('Bedroom', ClientStatus.approved),
+            _server('Kitchen', ClientStatus.approved),
+          ],
+          loadLibraries: (fingerprint) => loads[fingerprint]!.future,
+          registerControl: (fingerprint, alias) async {
+            controlled?.add((fingerprint, alias));
+            return RegisterLibraryResponse(
+              record: _record(),
+              outcome: const RegisterLibraryOutcomeRegistered(),
+            );
+          },
+          openRecord: (_) async {},
+        ),
+      );
+      await confirmRow(tester, 'Rune device');
+      await confirmRow(tester, 'Bedroom');
+      expect(find.byType(ProgressRing), findsOneWidget);
+      await tester.tap(find.text('Back'));
+      await _pumpFrames(tester);
+      await confirmRow(tester, 'Kitchen');
+      expect(find.byType(ProgressRing), findsOneWidget);
+      return loads;
+    }
+
+    testWidgets('the libraries of the device that was left do not replace '
+        'those of the one chosen after it', (tester) async {
+      final controlled = <(String, String)>[];
+      final loads = await chooseKitchen(tester, controlled: controlled);
+
+      // The two replies arrive in the other order than they were asked for.
+      loads['kitchen']!.complete(librariesOf('Kitchen'));
+      await _pumpFrames(tester);
+      expect(find.text('Kitchen library'), findsOneWidget);
+      loads['bedroom']!.complete(librariesOf('Bedroom'));
+      await _pumpFrames(tester);
+      expect(find.text('Kitchen library'), findsOneWidget);
+      expect(find.text('Bedroom library'), findsNothing);
+
+      await confirmRow(tester, 'Kitchen library');
+      await confirmRow(tester, 'Control playback');
+      expect(controlled, [('kitchen', 'Kitchen')]);
+    });
+
+    testWidgets('the libraries of the device that was left are not shown '
+        'while those of the one chosen after it load', (tester) async {
+      final loads = await chooseKitchen(tester);
+      loads['bedroom']!.complete(librariesOf('Bedroom'));
+      await _pumpFrames(tester);
+      expect(find.text('Bedroom library'), findsNothing);
+      expect(find.byType(ProgressRing), findsOneWidget);
+
+      loads['kitchen']!.complete(librariesOf('Kitchen'));
+      await _pumpFrames(tester);
+      expect(find.text('Kitchen library'), findsOneWidget);
+    });
+
+    testWidgets('a failure of the device that was left does not replace the '
+        'libraries of the one chosen after it', (tester) async {
+      final loads = await chooseKitchen(tester);
+      loads['kitchen']!.complete(librariesOf('Kitchen'));
+      await _pumpFrames(tester);
+      loads['bedroom']!.completeError(
+        const RequestFailure(
+          'ListPeerLibrariesRequest',
+          RequestErrorKind.unavailable,
+          'Bedroom did not answer',
+        ),
+      );
+      await _pumpFrames(tester);
+      expect(find.text('Kitchen library'), findsOneWidget);
+      expect(find.textContaining('Bedroom did not answer'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a failure of the device that was left does not end the '
+        'loading of the one chosen after it', (tester) async {
+      final loads = await chooseKitchen(tester);
+      loads['bedroom']!.completeError(StateError('Bedroom is gone'));
+      await _pumpFrames(tester);
+      expect(find.byType(ProgressRing), findsOneWidget);
+      expect(find.text(strings.unknownError), findsNothing);
+
+      loads['kitchen']!.complete(librariesOf('Kitchen'));
+      await _pumpFrames(tester);
+      expect(find.text('Kitchen library'), findsOneWidget);
+    });
+
+    testWidgets('a share that is told apart after its form was left does '
+        'not go on to the next step', (tester) async {
+      final detection = Completer<DetectOpenDalShareDataResponse>();
+      var registrations = 0;
+      await openGuide(
+        tester,
+        AddLibraryGuideDependencies(
+          detectOpenDal: (_) => detection.future,
+          registerOpenDal: (_, _, _) async {
+            registrations += 1;
+            return RegisterLibraryResponse(
+              record: _record(),
+              outcome: const RegisterLibraryOutcomeRegistered(),
+            );
+          },
+          openRecord: (_) async {},
+          scanLibrary: (_) async {},
+        ),
+      );
+      await confirmRow(tester, 'WebDAV');
+      for (final (index, text) in [
+        'https://dav.test',
+        'music',
+        'alice',
+        'secret',
+      ].indexed) {
+        await tester.enterText(find.byType(TextBox).at(index), text);
+      }
+      await _pumpFrames(tester);
+      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await _pumpFrames(tester);
+      await tester.tap(find.text('Back'));
+      await _pumpFrames(tester);
+      expect(find.text('Subsonic'), findsOneWidget);
+
+      detection.complete(
+        const DetectOpenDalShareDataResponse(
+          result: OpenDalShareDataDetectionWritableEmpty(),
+        ),
+      );
+      await _pumpFrames(tester);
+      expect(find.text('Subsonic'), findsOneWidget);
+      expect(find.text(strings.keepIndexInShare), findsNothing);
+      expect(registrations, 0);
+
+      // The form can be sent again: what it waited for was given up.
+      await confirmRow(tester, 'WebDAV');
+      expect(
+        tester.widget<Button>(find.widgetWithText(Button, 'Confirm')).onPressed,
+        isNotNull,
+      );
+    });
+
+    testWidgets('a Subsonic server that answers after its form was left does '
+        'not go on to the next step', (tester) async {
+      final registration = Completer<RegisterLibraryResponse>();
+      await openGuide(
+        tester,
+        AddLibraryGuideDependencies(
+          registerSubsonic: (_) => registration.future,
+          openRecord: (_) async {},
+        ),
+      );
+      await confirmRow(tester, 'Subsonic');
+      for (final (index, text) in [
+        'https://music.example.test',
+        'alice',
+        'secret',
+      ].indexed) {
+        await tester.enterText(find.byType(TextBox).at(index), text);
+      }
+      await _pumpFrames(tester);
+      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await _pumpFrames(tester);
+      await tester.tap(find.text('Back'));
+      await _pumpFrames(tester);
+
+      registration.complete(
+        const RegisterLibraryResponse(
+          outcome: RegisterLibraryOutcomeNeedsSubsonicMode(
+            allowed: [SubsonicOpenModeMessage.playOnThisDevice],
+          ),
+        ),
+      );
+      await _pumpFrames(tester);
+      expect(find.text('How do you want to use it?'), findsNothing);
+      expect(find.text('WebDAV'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a use that is confirmed twice is asked for once', (
+      tester,
+    ) async {
+      final registration = Completer<RegisterLibraryResponse>();
+      final modes = <SubsonicOpenModeMessage?>[];
+      await openGuide(
+        tester,
+        AddLibraryGuideDependencies(
+          registerSubsonic: (request) {
+            modes.add(request.mode);
+            if (request.mode != null) return registration.future;
+            return Future.value(
+              const RegisterLibraryResponse(
+                outcome: RegisterLibraryOutcomeNeedsSubsonicMode(
+                  allowed: [SubsonicOpenModeMessage.playOnThisDevice],
+                ),
+              ),
+            );
+          },
+          openRecord: (_) async {},
+        ),
+      );
+      await confirmRow(tester, 'Subsonic');
+      for (final (index, text) in [
+        'https://music.example.test',
+        'alice',
+        'secret',
+      ].indexed) {
+        await tester.enterText(find.byType(TextBox).at(index), text);
+      }
+      await _pumpFrames(tester);
+      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await _pumpFrames(tester);
+      await confirmRow(tester, 'Play on this device');
+      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await _pumpFrames(tester);
+      expect(modes, [null, SubsonicOpenModeMessage.playOnThisDevice]);
+
+      registration.complete(
+        RegisterLibraryResponse(
+          record: _record(),
+          outcome: const RegisterLibraryOutcomeRegistered(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Open guide'), findsOneWidget);
+    });
+  });
+
   testWidgets(
     'the device step offers the paired servers that approved this device',
     (tester) async {
@@ -1149,7 +1771,10 @@ void main() {
       );
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Where do you want Rune to store your index?'), findsOneWidget);
+      expect(
+        find.text('Where do you want Rune to store your index?'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('On this device'));
       await tester.pumpAndSettle();
       expect(
@@ -1301,7 +1926,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Where do you want Rune to store your index?'), findsNothing);
+      expect(
+        find.text('Where do you want Rune to store your index?'),
+        findsNothing,
+      );
       expect(find.text('In the shared folder'), findsNothing);
       expect(find.text('On this device'), findsNothing);
       expect(choices, [ShareDataChoice.thisDeviceOnly]);
@@ -1360,7 +1988,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(Button, 'Confirm'));
       await tester.pumpAndSettle();
-      expect(find.text('Where do you want Rune to store your index?'), findsOneWidget);
+      expect(
+        find.text('Where do you want Rune to store your index?'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('In the shared folder'));
       await tester.pumpAndSettle();
       expect(choices, [ShareDataChoice.keepInShare]);

@@ -1,6 +1,7 @@
 //! macOS keeps the Finder sidebar's favorites in a keyed archive of bookmark
 //! data; volumes come from the mount table. An iOS app sees its own
 //! container, whose Documents folder the Files app shows under the app's name.
+//! tvOS has no Files app, so an app's container offers no folder to a person.
 
 #[cfg(target_os = "ios")]
 use std::env;
@@ -24,12 +25,17 @@ pub(super) fn known_folders() -> Vec<(KnownFolder, PathBuf)> {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "tvos")]
+pub(super) fn known_folders() -> Vec<(KnownFolder, PathBuf)> {
+    Vec::new()
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn pinned_folders() -> Vec<PinnedFolder> {
     finder::favorites().unwrap_or_default()
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub(super) fn pinned_folders() -> Vec<PinnedFolder> {
     Vec::new()
 }
@@ -39,7 +45,7 @@ pub(super) fn volumes() -> Vec<Volume> {
     mounts::volumes()
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub(super) fn volumes() -> Vec<Volume> {
     Vec::new()
 }

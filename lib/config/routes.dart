@@ -6,6 +6,8 @@ import '../utils/router/query_tracks_parameter.dart';
 import '../utils/router/artist_section_parameter.dart';
 import '../screens/artist/artist_detail.dart';
 import '../screens/artist/artist_section_albums_provider.dart';
+import '../screens/settings_laboratory/tvos_probes/tvos_probe_page.dart';
+import '../screens/settings_laboratory/tvos_probes/tvos_probes_gate.dart';
 
 import '../routes/home.dart' as home;
 import '../routes/mixes.dart' as mixes;
@@ -168,6 +170,7 @@ final Map<String, WidgetBuilder> routes = {
   '/settings/media_controller': (context) => const settings.SettingsTheme(),
   '/settings/assistant': (context) => const settings.SettingsAssistantPage(),
   '/settings/laboratory': (context) => const settings.SettingsLaboratory(),
+  if (tvosProbesEnabled) tvosProbesRoute: (context) => const TvosProbePage(),
   '/search': (context) => const search.SearchPage(),
   '/cover_wall': (context) => const cover_wall.CoverWallPage(),
   '/lyrics': (context) => const lyrics.LyricsPage(),

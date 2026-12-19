@@ -832,7 +832,7 @@ pub struct Player {
     /// no edit is tagging commands.
     edit_revision: Arc<AtomicU64>,
     /// Tells the player about calls and headphones while it lives.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     _audio_session: crate::ios_session::Observers,
 }
 
@@ -902,7 +902,7 @@ impl Player {
         let commands = Arc::new(Mutex::new(cmd_tx.clone()));
         // The player owns the audio session on iOS. Its category is set now, so that any audio
         // the app plays has it from the start.
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         crate::ios_session::configure(false);
         // Create the Player instance and wrap the command sender in Arc<Mutex>
         let source_resolver = Arc::new(RwLock::new(None));
@@ -923,7 +923,7 @@ impl Player {
             log_sender: log_sender.clone(),
             cancellation_token: cancellation_token.clone(),
             edit_revision: Arc::new(AtomicU64::new(0)),
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
             _audio_session: crate::ios_session::observe(cmd_tx.clone()),
         };
 

@@ -4,6 +4,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../utils/router/navigation.dart';
 import '../utils/navigation/navigation_item.dart';
 import '../providers/router_path.dart';
+import '../screens/settings_laboratory/tvos_probes/tvos_probes_gate.dart';
 import '../utils/l10n.dart';
 import 'route_paths.dart';
 
@@ -233,6 +234,8 @@ final List<NavigationItem> navigationItems = [
             '/settings/laboratory',
             mysteriousOnly: true,
           ),
+          if (tvosProbesEnabled)
+            NavigationItem((context) => 'tvOS probes', tvosProbesRoute),
           // NavigationItem((_) => 'Test', '/settings/test'),
         ],
       ),

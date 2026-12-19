@@ -16,6 +16,7 @@ import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../screens/settings_home/constants/first_column.dart';
 import '../../providers/license.dart';
+import '../settings_laboratory/tvos_probes/tvos_probes_gate.dart';
 
 class LargeScreenSettingsHomeListView extends StatefulWidget {
   const LargeScreenSettingsHomeListView({
@@ -130,6 +131,41 @@ class LargeScreenSettingsHomeListViewState
                           (context) => S.of(context).laboratory,
                           '/settings/laboratory',
                           Symbols.interests,
+                          false
+                        ),
+                      ],
+                      constraints: constraints,
+                      groupLayoutVariation:
+                          StartGroupGroupLayoutVariation.stacked,
+                      gridLayoutVariation:
+                          StartGroupGridLayoutVariation.initial,
+                      dimensionCalculator:
+                          StartGroupImplementation.startLinkDimensionCalculator,
+                      gapSize: defaultGapSize,
+                      itemBuilder: (context, item) {
+                        return LinkTile(
+                          title: item.$1(context),
+                          path: item.$2,
+                          icon: item.$3,
+                        );
+                      },
+                      direction: Axis.horizontal,
+                    ),
+                  if (tvosProbesEnabled)
+                    StartGroup<
+                        (
+                          String Function(BuildContext),
+                          String,
+                          IconData,
+                          bool
+                        )>(
+                      groupIndex: 3,
+                      groupTitle: "",
+                      items: [
+                        (
+                          (context) => 'tvOS probes',
+                          tvosProbesRoute,
+                          Symbols.science,
                           false
                         ),
                       ],

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
+import '../../../widgets/directional_input/directional_menu_flyout_sub_item.dart';
 import '../../../bindings/bindings.dart';
 import '../../../providers/responsive_providers.dart';
 import '../../../config/shortcuts.dart' as config;
@@ -319,12 +320,12 @@ class FileDialogWindowState extends State<FileDialogWindow> {
   List<MenuFlyoutItemBase> _folderMenu(BuildContext context) {
     final s = S.of(context);
     return [
-      MenuFlyoutSubItem(
+      DirectionalMenuFlyoutSubItem(
         leading: const Icon(Symbols.grid_view, size: 16),
         text: Text(s.fileDialogView),
         items: (context) => _viewItems(context),
       ),
-      MenuFlyoutSubItem(
+      DirectionalMenuFlyoutSubItem(
         leading: const Icon(Symbols.sort, size: 16),
         text: Text(s.sortBy),
         items: (context) => _sortItems(context),

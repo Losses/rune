@@ -1,4 +1,5 @@
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
@@ -21,7 +22,9 @@ import '../../../utils/hosted_player/apple_music_host.dart';
 import '../../../utils/hosted_player/hosted_player.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/library_ui/library_ui_state.dart';
+import '../../../utils/platform.dart';
 import '../../../utils/router/navigation.dart';
+import '../../../widgets/directional_input/directional_focus.dart';
 import '../../../widgets/no_shortcuts.dart';
 import '../../../widgets/subtitle_button.dart';
 import '../../../widgets/settings/settings_tile_title.dart';
@@ -104,24 +107,40 @@ Future<void> showAddLibraryGuide(
   AddLibraryGuideDependencies dependencies =
       const AddLibraryGuideDependencies(),
 }) async {
+  final back = _GuideBack();
   await $showModal<AddLibrarySource>(
     context,
     (context, $close) => _AddLibraryGuideDialog(
       $close: $close,
+      back: back,
       dependencies: dependencies,
       navigateIfFailed: navigateIfFailed,
     ),
+    // With a remote, Back leaves a step for the one before it, and the guide
+    // only from its first step.
+    onBack: () => usesDirectionalInput && back.stepBack(),
   );
+}
+
+/// Lets the Back of a remote reach the guide, which is built after the dialog
+/// is asked for.
+class _GuideBack {
+  bool Function()? _stepBack;
+
+  /// Goes back one step. Returns false when there is none to go back to.
+  bool stepBack() => _stepBack?.call() ?? false;
 }
 
 class _AddLibraryGuideDialog extends StatefulWidget {
   const _AddLibraryGuideDialog({
     required this.$close,
+    required this.back,
     required this.dependencies,
     required this.navigateIfFailed,
   });
 
   final void Function(AddLibrarySource?) $close;
+  final _GuideBack back;
   final AddLibraryGuideDependencies dependencies;
   final bool navigateIfFailed;
 
@@ -141,71 +160,237 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   String? _localPath;
   Set<SubsonicOpenModeMessage> _subsonicAllowed = {};
   bool _loading = false;
-  bool _registeringOpenDal = false;
+
+  /// Whether a registration that was confirmed is still under way. Nothing
+  /// else is submitted meanwhile.
+  bool _submitting = false;
   bool _addingAppleMusic = false;
+
+  /// Counts the choices that make what was asked for before them stale: a
+  /// source or a device that is chosen, a step that is gone back from, and
+  /// the end of the guide. A reply is acted on only when this is still what
+  /// it was when the request was sent, see [_isStale].
+  int _generation = 0;
+
+  /// Whether the user pressed a direction since the step shown now was
+  /// entered, or since the row that was pressed last became busy. The focus
+  /// is moved to what turns up later only while this is false.
+  bool _userMovedFocus = false;
   final _openDalForm = _OpenDalFormController();
   final _busy = <String>{};
+  final _contentKey = GlobalKey(debugLabel: 'Add library step');
+
+  /// The focus of each row a remote has chosen from, by what the row stands
+  /// for, so that going back a step returns to the row that was chosen.
+  final _rowFocus = <String, FocusNode>{};
+
+  @override
+  void initState() {
+    super.initState();
+    widget.back._stepBack = _stepBack;
+  }
 
   @override
   void dispose() {
+    widget.back._stepBack = null;
+    _generation += 1;
+    for (final node in _rowFocus.values) {
+      node.dispose();
+    }
     _openDalForm.dispose();
     super.dispose();
+  }
+
+  /// The focus node of the row [key] stands for. Rows only need one with a
+  /// remote.
+  FocusNode? _focusOf(String key) => usesDirectionalInput
+      ? _rowFocus.putIfAbsent(key, () => FocusNode(debugLabel: key))
+      : null;
+
+  static String _sourceKey(AddLibrarySource source) => 'source:${source.name}';
+
+  static String _choiceKey(String choice) => 'choice:$choice';
+
+  static String _libraryKey(String libraryId) => 'library:$libraryId';
+
+  /// Whether a reply to what was asked for at [generation] is no longer
+  /// wanted, because of something that was chosen since. It is checked along
+  /// with `mounted` after every wait.
+  bool _isStale(int generation) => generation != _generation;
+
+  /// Gives up on every request that is under way. Their replies are dropped,
+  /// so what they kept busy is free again now.
+  void _abandonRequests() {
+    _generation += 1;
+    _loading = false;
+    _submitting = false;
+    _addingAppleMusic = false;
+    _busy.clear();
+  }
+
+  /// Makes [source] the chosen one. What was asked of another source is no
+  /// longer wanted.
+  void _selectSource(AddLibrarySource? source) {
+    if (source == _selected) return;
+    setState(() {
+      _abandonRequests();
+      _selected = source;
+    });
+  }
+
+  /// Goes back one step, keeping what was typed and chosen. Returns false on
+  /// the first step, which has none before it.
+  bool _stepBack() {
+    if (_step <= 1) return false;
+    setState(() {
+      _abandonRequests();
+      _userMovedFocus = false;
+      _step = switch (_step) {
+        4 when _selected == AddLibrarySource.subsonic => 2,
+        5 => 1,
+        6 => 2,
+        _ => _step - 1,
+      };
+      if (_step == 2) _selectedLibraryId = null;
+    });
+    _focusChosenRow();
+    return true;
+  }
+
+  /// With a remote, returns the focus to the row that led on from the step
+  /// shown now.
+  void _focusChosenRow() {
+    if (!usesDirectionalInput) return;
+    final source = _selected;
+    final device = _device;
+    final libraryId = _selectedLibraryId;
+    final key = switch (_step) {
+      1 when source != null => _sourceKey(source),
+      2 when source == AddLibrarySource.runeDevice && device != null =>
+        _choiceKey('device:${device.fingerprint}'),
+      3 when libraryId != null => _libraryKey(libraryId),
+      _ => null,
+    };
+    if (key == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final node = _rowFocus[key];
+      if (node == null || !(node.context?.mounted ?? false)) return;
+      focusWithoutKeyboard(node);
+    });
+  }
+
+  /// With a remote, starts the step shown now on its first control. The row
+  /// that led here is gone, and the focus would otherwise go to whatever is
+  /// nearest to where it was.
+  void _focusStepStart() {
+    if (!usesDirectionalInput) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final content = _contentKey.currentContext;
+      if (!mounted || content is! Element) return;
+      final first = firstFocusUnder(context, content);
+      if (first != null) focusWithoutKeyboard(first);
+    });
+  }
+
+  /// With a remote, moves the focus to the row [key] stands for once it can
+  /// take it again, unless the user has moved the focus meanwhile.
+  void _focusRowUnlessMoved(String key) {
+    if (!usesDirectionalInput || _userMovedFocus) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final node = _rowFocus[key];
+      if (!mounted || node == null || !(node.context?.mounted ?? false)) return;
+      focusWithoutKeyboard(node);
+    });
+  }
+
+  /// Notes a direction that reaches the guide, which is one the user moved
+  /// the focus with. The key is left for whoever moves the focus.
+  KeyEventResult _noteDirection(FocusNode node, KeyEvent event) {
+    if (event is! KeyUpEvent && _directionKeys.contains(event.logicalKey)) {
+      _userMovedFocus = true;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  static final _directionKeys = <LogicalKeyboardKey>{
+    LogicalKeyboardKey.arrowUp,
+    LogicalKeyboardKey.arrowDown,
+    LogicalKeyboardKey.arrowLeft,
+    LogicalKeyboardKey.arrowRight,
+  };
+
+  /// Shows [step], which follows from the one shown now.
+  void _advanceTo(int step, [VoidCallback? change]) {
+    setState(() {
+      _step = step;
+      _userMovedFocus = false;
+      change?.call();
+    });
+    _focusStepStart();
   }
 
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
-    return NoShortcuts(
-      ContentDialog(
-        title: Column(children: [SizedBox(height: 8), Text(s.addLibrary)]),
-        content: SingleChildScrollView(
-          child: switch (_step) {
-            1 => _sourceContent(s),
-            2 =>
-              _selected == AddLibrarySource.subsonic
-                  ? _subsonicContent(s)
-                  : _selected == AddLibrarySource.webDav
-                  ? _webDavContent(s)
-                  : _selected == AddLibrarySource.s3
-                  ? _s3Content(s)
-                  : _deviceContent(s),
-            3 => _libraryContent(s),
-            4 =>
-              _selected == AddLibrarySource.subsonic
-                  ? _subsonicModesContent(s)
-                  : _deviceUsageContent(s),
-            5 => _localModeContent(s),
-            6 => _shareModeContent(s),
-            _ => const SizedBox.shrink(),
-          },
-        ),
-        actions: [
-          if (_step > 1)
-            Button(
-              onPressed: () => setState(() {
-                _step = switch (_step) {
-                  4 when _selected == AddLibrarySource.subsonic => 2,
-                  5 => 1,
-                  6 => 2,
-                  _ => _step - 1,
-                };
-                if (_step == 2) _selectedLibraryId = null;
-              }),
-              child: Text(s.back),
-            ),
-          Button(onPressed: () => widget.$close(null), child: Text(s.cancel)),
-          if (_step == 2 &&
-              (_selected == AddLibrarySource.subsonic ||
-                  _selected == AddLibrarySource.webDav ||
-                  _selected == AddLibrarySource.s3))
-            Button(
-              onPressed: _canSubmitOpenDal && !_registeringOpenDal
-                  ? _registerOpenDal
-                  : null,
-              child: Text(s.confirm),
-            ),
-        ],
+    return PopScope(
+      // A Back that no key handler took arrives as a pop of the route.
+      canPop: !usesDirectionalInput || _step == 1,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _stepBack();
+      },
+      child: NoShortcuts(
+        usesDirectionalInput
+            ? Focus(
+                canRequestFocus: false,
+                skipTraversal: true,
+                includeSemantics: false,
+                onKeyEvent: _noteDirection,
+                child: _dialog(s),
+              )
+            : _dialog(s),
       ),
+    );
+  }
+
+  Widget _dialog(AppLocalizations s) {
+    return ContentDialog(
+      title: Column(children: [SizedBox(height: 8), Text(s.addLibrary)]),
+      content: SingleChildScrollView(
+        key: _contentKey,
+        child: switch (_step) {
+          1 => _sourceContent(s),
+          2 =>
+            _selected == AddLibrarySource.subsonic
+                ? _subsonicContent(s)
+                : _selected == AddLibrarySource.webDav
+                ? _webDavContent(s)
+                : _selected == AddLibrarySource.s3
+                ? _s3Content(s)
+                : _deviceContent(s),
+          3 => _libraryContent(s),
+          4 =>
+            _selected == AddLibrarySource.subsonic
+                ? _subsonicModesContent(s)
+                : _deviceUsageContent(s),
+          5 => _localModeContent(s),
+          6 => _shareModeContent(s),
+          _ => const SizedBox.shrink(),
+        },
+      ),
+      actions: [
+        if (_step > 1) Button(onPressed: _stepBack, child: Text(s.back)),
+        Button(onPressed: () => widget.$close(null), child: Text(s.cancel)),
+        if (_step == 2 &&
+            (_selected == AddLibrarySource.subsonic ||
+                _selected == AddLibrarySource.webDav ||
+                _selected == AddLibrarySource.s3))
+          Button(
+            onPressed: _canSubmitOpenDal && !_submitting
+                ? _registerOpenDal
+                : null,
+            child: Text(s.confirm),
+          ),
+      ],
     );
   }
 
@@ -213,12 +398,14 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      _sourceRow(
-        AddLibrarySource.localFolder,
-        Symbols.folder,
-        s.localFolder,
-        s.localFolderSubtitle,
-      ),
+      // Apple TV has no folder for the user to pick.
+      if (!isTvOS)
+        _sourceRow(
+          AddLibrarySource.localFolder,
+          Symbols.folder,
+          s.localFolder,
+          s.localFolderSubtitle,
+        ),
       _sourceRow(
         AddLibrarySource.runeDevice,
         Symbols.devices,
@@ -367,16 +554,14 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           Symbols.download,
           s.syncToThisDevice,
           canSync ? '' : s.libraryNotShared,
-          canSync && !isBusy ? () => _sync(selectedLibrary) : () {},
-          enabled: canSync && !isBusy,
+          canSync && !isBusy ? () => _sync(selectedLibrary) : null,
         ),
         _choiceRow(
           'device:control',
           Symbols.play_arrow,
           s.controlPlayback,
           canControl ? '' : s.controlPermissionRequired,
-          canControl && !isBusy ? _control : () {},
-          enabled: canControl && !isBusy,
+          canControl && !isBusy ? _control : null,
         ),
       ],
     );
@@ -395,10 +580,9 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         _subsonicAllowed.contains(SubsonicOpenModeMessage.playOnThisDevice)
             ? ''
             : s.capabilityAccountRoleMissing,
-        () => _registerSubsonic(SubsonicOpenModeMessage.playOnThisDevice),
-        enabled: _subsonicAllowed.contains(
-          SubsonicOpenModeMessage.playOnThisDevice,
-        ),
+        _subsonicAllowed.contains(SubsonicOpenModeMessage.playOnThisDevice)
+            ? () => _registerSubsonic(SubsonicOpenModeMessage.playOnThisDevice)
+            : null,
       ),
       _choiceRow(
         'subsonic:control',
@@ -409,39 +593,35 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
             : s.capabilityAccountRoleMissing,
         _subsonicAllowed.contains(SubsonicOpenModeMessage.remoteControl)
             ? () => _registerSubsonic(SubsonicOpenModeMessage.remoteControl)
-            : () {},
-        enabled: _subsonicAllowed.contains(
-          SubsonicOpenModeMessage.remoteControl,
-        ),
+            : null,
       ),
     ],
   );
 
   Future<void> _chooseLocalFolder() async {
-    if (!await requestAndroidPermission() || !mounted) return;
-    final path =
-        await (widget.dependencies.pickLocalFolder ??
-            Provider.of<LocalFolderPickerProvider>(
-              context,
-              listen: false,
-            ).pickDirectory)(context);
-    if (!mounted || path == null) return;
+    final generation = _generation;
+    final permitted = await requestAndroidPermission();
+    if (!permitted || !mounted || _isStale(generation)) return;
     try {
+      final path =
+          await (widget.dependencies.pickLocalFolder ??
+              Provider.of<LocalFolderPickerProvider>(
+                context,
+                listen: false,
+              ).pickDirectory)(context);
+      if (!mounted || _isStale(generation) || path == null) return;
       final initialized =
           await (widget.dependencies.testLocalLibrary ??
               testLibraryInitialized)(path);
-      if (!mounted) return;
+      if (!mounted || _isStale(generation)) return;
       _localPath = path;
       if (initialized) {
         await _registerLocalFolder(null, scanAfterOpen: false);
       } else {
-        setState(() {
-          _step = 5;
-          _selectedChoice = null;
-        });
+        _advanceTo(5, () => _selectedChoice = null);
       }
     } on RequestFailure catch (failure) {
-      if (mounted) {
+      if (mounted && !_isStale(generation)) {
         final s = S.of(context);
         final summary = requestFailureSummary(s, failure);
         final detail = requestFailureDetail(failure);
@@ -452,7 +632,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         );
       }
     } catch (error) {
-      if (mounted) {
+      if (mounted && !_isStale(generation)) {
         await showFailedToInitializeLibrary(
           context,
           requestErrorText(S.of(context), error),
@@ -466,7 +646,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     bool scanAfterOpen = true,
   }) async {
     final path = _localPath;
-    if (path == null) return;
+    if (path == null || _submitting) return;
     final registry = Provider.of<LibraryRegistryProvider>(
       context,
       listen: false,
@@ -475,14 +655,18 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         ? Provider.of<LibraryManagerProvider>(context, listen: false)
         : null;
     final alias = path.split('/').where((part) => part.isNotEmpty).last;
+    final generation = _generation;
+    setState(() => _submitting = true);
     try {
       final response =
           await (widget.dependencies.registerLocal ??
               registry.registerLocalFolder)(path, alias, mode);
       final record = response.record;
       if (record == null) throw StateError('Registration returned no record');
+      // The record is kept whatever was chosen meanwhile, and cannot be
+      // opened again later without its bookmark.
       await registry.saveFolderBookmark(path);
-      if (!mounted) return;
+      if (!mounted || _isStale(generation)) return;
       if (widget.dependencies.openRecord case final openRecord?) {
         await openRecord(record.recordId);
       } else {
@@ -499,7 +683,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       _navigateToLibrary(deferRootToScan: scanAfterOpen);
       if (scanAfterOpen) await scan(record.recordId);
     } catch (error) {
-      if (mounted) {
+      if (mounted && !_isStale(generation)) {
         final s = S.of(context);
         await showFailedToInitializeLibrary(
           context,
@@ -508,10 +692,13 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         );
         if (widget.navigateIfFailed) $$replace('/');
       }
+    } finally {
+      if (mounted && !_isStale(generation)) setState(() => _submitting = false);
     }
   }
 
   Future<void> _registerSubsonic(SubsonicOpenModeMessage? mode) async {
+    if (_submitting) return;
     final request = RegisterSubsonicLibraryRequest(
       endpoint: _openDalForm.server.trim(),
       username: _openDalForm.username.trim(),
@@ -521,6 +708,8 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           _openDalForm.server.trim(),
       mode: mode,
     );
+    final generation = _generation;
+    setState(() => _submitting = true);
     try {
       final response =
           await (widget.dependencies.registerSubsonic ??
@@ -531,21 +720,21 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
                 request.alias,
                 request.mode,
               ))(request);
+      if (!mounted || _isStale(generation)) return;
       if (response.outcome case RegisterLibraryOutcomeNeedsSubsonicMode(
         :final allowed,
       )) {
-        setState(() {
+        _advanceTo(4, () {
           _subsonicAllowed = allowed.toSet();
           _selectedChoice = null;
-          _step = 4;
         });
         return;
       }
       final record = response.record;
       if (record == null) throw StateError('Registration returned no record');
-      await _openRecord(record.recordId);
+      await _openRecord(record.recordId, generation);
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || _isStale(generation)) return;
       final s = S.of(context);
       await showErrorDialog(
         context: context,
@@ -553,6 +742,8 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         errorMessage: libraryFailureMessage(s, error),
         technicalDetails: libraryFailureDetails(s, error),
       );
+    } finally {
+      if (mounted && !_isStale(generation)) setState(() => _submitting = false);
     }
   }
 
@@ -574,10 +765,11 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       listen: false,
     );
     final alias = S.of(context).appleMusic;
+    final generation = _generation;
     setState(() => _addingAppleMusic = true);
     try {
       final result = await host.authorize(interactive: true);
-      if (!mounted) return;
+      if (!mounted || _isStale(generation)) return;
       final HostAuthorization authorization;
       switch (result) {
         case HostAuthorization():
@@ -596,21 +788,23 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           platformSignIn(authorization),
         );
       } catch (error) {
-        if (!mounted) return;
+        if (!mounted || _isStale(generation)) return;
         await _appleMusicFailed(
           appleMusicSignInFailureMessage(S.of(context), error),
         );
         return;
       }
       final record = response.record;
-      if (!mounted) return;
+      if (!mounted || _isStale(generation)) return;
       if (record == null) {
         await _appleMusicFailed(S.of(context).unknownError);
         return;
       }
-      await _openRecord(record.recordId);
+      await _openRecord(record.recordId, generation);
     } finally {
-      if (mounted) setState(() => _addingAppleMusic = false);
+      if (mounted && !_isStale(generation)) {
+        setState(() => _addingAppleMusic = false);
+      }
     }
   }
 
@@ -646,6 +840,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       await _registerSubsonic(null);
       return;
     }
+    if (_submitting) return;
     // Resolved before any await: opening the record closes the guide.
     final libraryManager = widget.dependencies.scanLibrary == null
         ? Provider.of<LibraryManagerProvider>(context, listen: false)
@@ -672,18 +867,18 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
             accessKeyId: _openDalForm.accessKeyId.trim(),
             secretAccessKey: _openDalForm.secretAccessKey,
           );
-    setState(() {
-      _registeringOpenDal = true;
-    });
+    final generation = _generation;
+    setState(() => _submitting = true);
     try {
       if (shareDataChoice == null) {
         final detection =
             await (widget.dependencies.detectOpenDal ?? detectOpenDalShareData)(
               service,
             );
+        if (!mounted || _isStale(generation)) return;
         switch (detection.result) {
           case OpenDalShareDataDetectionWritableEmpty():
-            if (mounted) setState(() => _step = 6);
+            _advanceTo(6);
             return;
           case OpenDalShareDataDetectionExistingLibrary():
             // The choice is not used here; registration always joins the library in the share.
@@ -700,6 +895,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
             alias,
             selectedShareDataChoice,
           );
+      if (!mounted || _isStale(generation)) return;
       final record = response.record;
       if (record == null) throw StateError('Registration returned no record');
       // Like a new local folder, a new WebDAV or S3 library starts empty and
@@ -708,11 +904,15 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           widget.dependencies.scanLibrary ??
           (recordId) =>
               libraryManager!.scanLibrary(recordId, isInitializeTask: true);
-      if (await _openRecord(record.recordId, deferRootToScan: true)) {
+      if (await _openRecord(
+        record.recordId,
+        generation,
+        deferRootToScan: true,
+      )) {
         await scan(record.recordId);
       }
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || _isStale(generation)) return;
       final s = S.of(context);
       await showErrorDialog(
         context: context,
@@ -721,7 +921,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         technicalDetails: libraryFailureDetails(s, error),
       );
     } finally {
-      if (mounted) setState(() => _registeringOpenDal = false);
+      if (mounted && !_isStale(generation)) setState(() => _submitting = false);
     }
   }
 
@@ -792,36 +992,67 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     );
   }
 
-  /// A device-step row in the same selectable shape as the source rows.
+  /// With a remote, keeps the focus off [row] when it has nothing to do, as
+  /// while it is busy or without the permission it needs. The row still says
+  /// why.
+  Widget _unlessIdle(Widget row, {required Key key, required bool idle}) =>
+      ExcludeFocus(
+        key: key,
+        excluding: usesDirectionalInput && idle,
+        child: row,
+      );
+
+  /// A device-step row in the same selectable shape as the source rows. It
+  /// has nothing to do when [onConfirm] is null, and [subtitle] says why.
   Widget _choiceRow(
     String key,
     IconData icon,
     String title,
     String subtitle,
-    VoidCallback onConfirm, {
-    bool enabled = true,
-  }) {
+    VoidCallback? onConfirm,
+  ) {
     final selected = _selectedChoice == key;
-    return ListTile.selectable(
-      title: SettingsTileTitle(
-        icon: icon,
-        title: title,
-        subtitle: subtitle,
-        showActions: selected,
-        actionsBuilder: (context) => Row(
-          mainAxisAlignment: MainAxisAlignment.end,
-          children: [
-            if (selected)
-              Button(
-                onPressed: enabled ? onConfirm : null,
-                child: Text(S.of(context).confirm),
-              ),
-          ],
+    // With a remote, choosing a row is confirming it, so a row with nothing
+    // to confirm is not chosen either.
+    final choosable = !usesDirectionalInput || onConfirm != null;
+    return _unlessIdle(
+      // Rows come and go above this one as devices are found. The key keeps
+      // the focus on this row when they do.
+      key: ValueKey(key),
+      idle: onConfirm == null,
+      ListTile.selectable(
+        focusNode: _focusOf(_choiceKey(key)),
+        title: SettingsTileTitle(
+          icon: icon,
+          title: title,
+          subtitle: subtitle,
+          showActions: selected && !usesDirectionalInput,
+          actionsBuilder: (context) => Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              if (selected)
+                Button(
+                  onPressed: onConfirm,
+                  child: Text(S.of(context).confirm),
+                ),
+            ],
+          ),
         ),
+        selected: selected,
+        // With a remote, Select on the row is the choice and its
+        // confirmation, on a row that was chosen before as well.
+        onPressed: usesDirectionalInput
+            ? () {
+                if (onConfirm == null) return;
+                setState(() => _selectedChoice = key);
+                onConfirm();
+              }
+            : null,
+        onSelectionChange: (value) {
+          if (!choosable) return;
+          setState(() => _selectedChoice = value ? key : null);
+        },
       ),
-      selected: selected,
-      onSelectionChange: (value) =>
-          setState(() => _selectedChoice = value ? key : null),
     );
   }
 
@@ -848,28 +1079,41 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         itemBuilder: (context, index) {
           final library = response.libraries[index];
           final selected = _selectedLibraryId == library.libraryId;
-          return PeerLibraryRow(
-            library: library,
-            selected: selected,
-            subtitle: '',
-            onSelectionChange: (_) =>
-                setState(() => _selectedLibraryId = library.libraryId),
-            actionsBuilder: (_) => Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                if (selected)
-                  Button(
-                    onPressed: _busy.contains(library.libraryId)
-                        ? null
-                        : library.kind == PeerLibraryKind.remoteService
-                        ? () => _sync(library)
-                        : () => setState(() {
-                            _step = 4;
-                            _selectedChoice = null;
-                          }),
-                    child: Text(s.confirm),
-                  ),
-              ],
+          final onConfirm = _busy.contains(library.libraryId)
+              ? null
+              : library.kind == PeerLibraryKind.remoteService
+              ? () => _sync(library)
+              : () => _advanceTo(4, () => _selectedChoice = null);
+          final choosable = !usesDirectionalInput || onConfirm != null;
+          return _unlessIdle(
+            key: ValueKey(library.libraryId),
+            idle: onConfirm == null,
+            PeerLibraryRow(
+              library: library,
+              selected: selected,
+              showActions: selected && !usesDirectionalInput,
+              focusNode: _focusOf(_libraryKey(library.libraryId)),
+              subtitle: '',
+              // With a remote, Select on the row is the choice and its
+              // confirmation, on a row that was chosen before as well.
+              onPressed: usesDirectionalInput
+                  ? () {
+                      if (onConfirm == null) return;
+                      setState(() => _selectedLibraryId = library.libraryId);
+                      onConfirm();
+                    }
+                  : null,
+              onSelectionChange: (_) {
+                if (!choosable) return;
+                setState(() => _selectedLibraryId = library.libraryId);
+              },
+              actionsBuilder: (_) => Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  if (selected)
+                    Button(onPressed: onConfirm, child: Text(s.confirm)),
+                ],
+              ),
             ),
           );
         },
@@ -878,40 +1122,52 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   }
 
   Future<void> _loadDevice(ClientSummary device) async {
-    setState(() {
+    _advanceTo(3, () {
+      _abandonRequests();
       _device = device;
-      _step = 3;
       _loading = true;
       _libraries = null;
       _librariesFailure = null;
       _canControl = false;
     });
+    final generation = _generation;
     try {
       final response =
           await (widget.dependencies.loadLibraries ?? listPeerLibraries)(
             device.fingerprint,
           );
-      if (!mounted) return;
+      if (!mounted || _isStale(generation)) return;
       setState(() {
         _libraries = response;
         _canControl = response.canControl;
         _loading = false;
       });
+      // The step was entered with nothing but the buttons of the dialog to
+      // focus, and Select on those leaves it.
+      if (!_userMovedFocus) _focusStepStart();
     } on RequestFailure catch (failure) {
-      if (mounted) {
+      if (mounted && !_isStale(generation)) {
         setState(() {
           _librariesFailure = failure;
           _loading = false;
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && !_isStale(generation)) setState(() => _loading = false);
     }
   }
 
   Future<void> _sync(PeerLibrary library) async {
-    final device = _device!;
-    setState(() => _busy.add(library.libraryId));
+    final device = _device;
+    if (device == null || _busy.contains(library.libraryId)) return;
+    final generation = _generation;
+    final row = _step == 3
+        ? _libraryKey(library.libraryId)
+        : _choiceKey('device:sync');
+    setState(() {
+      _busy.add(library.libraryId);
+      _userMovedFocus = false;
+    });
     // Resolved before any await: opening the record closes the guide.
     final libraryManager = widget.dependencies.trackPeerInitialSync == null
         ? Provider.of<LibraryManagerProvider>(context, listen: false)
@@ -921,11 +1177,16 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         library,
         device.fingerprint,
       );
+      if (!mounted || _isStale(generation)) return;
       // A brand-new replica starts empty: its initial metadata sync is shown
       // full-screen, as a new local library's first scan is. A peer's
       // streaming service is browsed in place and has no initial sync.
       final replica = library.kind != PeerLibraryKind.remoteService;
-      if (await _openRecord(result.recordId, deferRootToScan: replica) &&
+      if (await _openRecord(
+            result.recordId,
+            generation,
+            deferRootToScan: replica,
+          ) &&
           replica) {
         await (widget.dependencies.trackPeerInitialSync ??
             (recordId, libraryId, ownerFingerprint) =>
@@ -936,7 +1197,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
                 ))(result.recordId, library.libraryId, device.fingerprint);
       }
     } catch (error) {
-      if (mounted) {
+      if (mounted && !_isStale(generation)) {
         await showErrorDialog(
           context: context,
           title: S.of(context).addLibrary,
@@ -944,15 +1205,24 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         );
       }
     } finally {
-      if (mounted) setState(() => _busy.remove(library.libraryId));
+      if (mounted && !_isStale(generation)) {
+        setState(() => _busy.remove(library.libraryId));
+        _focusRowUnlessMoved(row);
+      }
     }
   }
 
   Future<void> _control() async {
-    final device = _device!;
+    final device = _device;
     final libraryId = _selectedLibraryId;
-    if (libraryId == null) return;
-    setState(() => _busy.add(libraryId));
+    if (device == null || libraryId == null || _busy.contains(libraryId)) {
+      return;
+    }
+    final generation = _generation;
+    setState(() {
+      _busy.add(libraryId);
+      _userMovedFocus = false;
+    });
     try {
       final registry = Provider.of<LibraryRegistryProvider>(
         context,
@@ -961,9 +1231,11 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       final result =
           await (widget.dependencies.registerControl ??
               registry.registerRemoteControl)(device.fingerprint, device.alias);
-      if (result.record != null) await _openRecord(result.record!.recordId);
+      if (!mounted || _isStale(generation)) return;
+      final record = result.record;
+      if (record != null) await _openRecord(record.recordId, generation);
     } catch (error) {
-      if (mounted) {
+      if (mounted && !_isStale(generation)) {
         final s = S.of(context);
         await showErrorDialog(
           context: context,
@@ -973,14 +1245,22 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         );
       }
     } finally {
-      if (mounted) setState(() => _busy.remove(libraryId));
+      if (mounted && !_isStale(generation)) {
+        setState(() => _busy.remove(libraryId));
+        _focusRowUnlessMoved(_choiceKey('device:control'));
+      }
     }
   }
 
   /// Open the new record and leave the guide; false when opening failed and
-  /// the failure was shown.
+  /// the failure was shown, unless what was asked for at [generation] is
+  /// stale by then.
+  ///
+  /// A record that did open ends the guide whatever was chosen meanwhile:
+  /// the library is shown under it by then.
   Future<bool> _openRecord(
-    String recordId, {
+    String recordId,
+    int generation, {
     bool deferRootToScan = false,
   }) async {
     final registry = Provider.of<LibraryRegistryProvider>(
@@ -994,7 +1274,7 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
         await openLibraryWithSubsonicRelogin(context, registry, recordId);
       }
     } catch (error) {
-      if (!mounted) return false;
+      if (!mounted || _isStale(generation)) return false;
       final s = S.of(context);
       await showFailedToInitializeLibrary(
         context,
@@ -1019,6 +1299,28 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     }
   }
 
+  /// Goes on from the first step with [source].
+  void _confirmSource(AddLibrarySource source) {
+    if (source == AddLibrarySource.runeDevice) {
+      Provider.of<BroadcastProvider>(
+        context,
+        listen: false,
+      ).fetchPairedServers();
+    }
+    if (source == AddLibrarySource.runeDevice ||
+        source == AddLibrarySource.subsonic ||
+        source == AddLibrarySource.webDav ||
+        source == AddLibrarySource.s3) {
+      _advanceTo(2);
+    } else if (source == AddLibrarySource.localFolder) {
+      _chooseLocalFolder();
+    } else if (source == AddLibrarySource.appleMusic) {
+      _addAppleMusic();
+    } else {
+      widget.$close(source);
+    }
+  }
+
   Widget _sourceRow(
     AddLibrarySource source,
     IconData icon,
@@ -1026,48 +1328,34 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
     String subtitle,
   ) {
     final selected = _selected == source;
+    final onConfirm = source == AddLibrarySource.appleMusic && _addingAppleMusic
+        ? null
+        : () => _confirmSource(source);
     return ListTile.selectable(
+      focusNode: _focusOf(_sourceKey(source)),
       title: SettingsTileTitle(
         icon: icon,
         title: title,
         subtitle: subtitle,
-        showActions: selected,
+        showActions: selected && !usesDirectionalInput,
         actionsBuilder: (context) => Row(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
             if (selected)
-              Button(
-                onPressed:
-                    source == AddLibrarySource.appleMusic && _addingAppleMusic
-                    ? null
-                    : () {
-                        if (source == AddLibrarySource.runeDevice) {
-                          Provider.of<BroadcastProvider>(
-                            context,
-                            listen: false,
-                          ).fetchPairedServers();
-                        }
-                        if (source == AddLibrarySource.runeDevice ||
-                            source == AddLibrarySource.subsonic ||
-                            source == AddLibrarySource.webDav ||
-                            source == AddLibrarySource.s3) {
-                          setState(() => _step = 2);
-                        } else if (source == AddLibrarySource.localFolder) {
-                          _chooseLocalFolder();
-                        } else if (source == AddLibrarySource.appleMusic) {
-                          _addAppleMusic();
-                        } else {
-                          widget.$close(source);
-                        }
-                      },
-                child: Text(S.of(context).confirm),
-              ),
+              Button(onPressed: onConfirm, child: Text(S.of(context).confirm)),
           ],
         ),
       ),
       selected: selected,
-      onSelectionChange: (value) =>
-          setState(() => _selected = value ? source : null),
+      // With a remote, Select on the row is the choice and its confirmation,
+      // on a row that was chosen before as well.
+      onPressed: usesDirectionalInput
+          ? () {
+              _selectSource(source);
+              onConfirm?.call();
+            }
+          : null,
+      onSelectionChange: (value) => _selectSource(value ? source : null),
     );
   }
 }

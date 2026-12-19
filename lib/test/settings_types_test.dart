@@ -7,6 +7,29 @@ import 'package:rune/utils/settings_manager.dart';
 import 'package:rune/utils/storage_key_manager.dart';
 
 void main() {
+  group('settingsDirectoryFor', () {
+    test('uses application support on Linux and Windows', () {
+      expect(
+        settingsDirectoryFor('linux'),
+        SettingsDirectory.applicationSupport,
+      );
+      expect(
+        settingsDirectoryFor('windows'),
+        SettingsDirectory.applicationSupport,
+      );
+    });
+
+    test('uses caches on tvOS, which has no persistent directory', () {
+      expect(settingsDirectoryFor('tvos'), SettingsDirectory.caches);
+    });
+
+    test('keeps iOS, macOS and Android in Documents', () {
+      expect(settingsDirectoryFor('ios'), SettingsDirectory.documents);
+      expect(settingsDirectoryFor('macos'), SettingsDirectory.documents);
+      expect(settingsDirectoryFor('android'), SettingsDirectory.documents);
+    });
+  });
+
   group('castSetting', () {
     test('keeps a value of the expected type', () {
       expect(castSetting<int>('k', 3), 3);

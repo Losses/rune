@@ -34,10 +34,10 @@
 //! header). A command handler only calls the hub's handler, which is `Send` but not `Sync`, under a
 //! lock of its own, so it does not matter which thread the command center calls it on.
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub(crate) use ios::MediaControls;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod ios {
     use std::cell::RefCell;
     use std::fs;

@@ -2299,7 +2299,7 @@ impl PlayerInternal {
         // an interruption or a reset of the media services leaves it inactive. A session that
         // cannot be activated, as during a call, fails the open, and the track waits paused for
         // the next play.
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         if !crate::ios_session::activate(self.mix_with_others) {
             bail!("the audio session could not be activated");
         }
@@ -2813,7 +2813,7 @@ impl PlayerInternal {
         let Some(stream) = &self._stream else {
             return Ok(());
         };
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         if !crate::ios_session::activate(self.mix_with_others) {
             bail!("The audio session could not be made active");
         }
@@ -3847,7 +3847,7 @@ impl PlayerInternal {
         if running {
             self.suspend_output();
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             crate::ios_session::deactivate();
             crate::ios_session::configure(x);

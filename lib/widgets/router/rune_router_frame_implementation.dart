@@ -12,12 +12,15 @@ import '../../utils/filter_audio_files.dart';
 import '../../utils/is_cover_art_wall_layout.dart';
 import '../../utils/api/operate_playback_with_mix_query.dart';
 import '../../screens/bsod/bsod.dart';
+import '../../screens/cover_wall/widgets/cover_wall_auto_hide.dart';
 import '../../screens/lyrics/widgets/lyrics_layout.dart'
     show shouldUseOverlayBackButton;
 import '../../widgets/navigation_bar/flip_animation.dart';
 import '../../widgets/navigation_bar/navigation_bar.dart';
 import '../../widgets/navigation_bar/navigation_back_button.dart';
 import '../../widgets/banding_animation/branding_animation.dart';
+import '../../widgets/directional_input/directional_auto_hide.dart';
+import '../../widgets/directional_input/directional_focus.dart';
 import '../../widgets/playback_controller/cover_art_disk.dart';
 import '../../widgets/playback_controller/playback_controller.dart';
 import '../../widgets/status_bar_style.dart';
@@ -135,7 +138,10 @@ class _RuneRouterFrameImplementationState
 
     final mainContent = FocusTraversalOrder(
       order: const NumericFocusOrder(2),
-      child: widget.child,
+      child: DirectionalRegion(
+        region: ShellRegion.content,
+        child: widget.child,
+      ),
     );
 
     final path = Provider.of<RouterPathProvider>(context).path;
@@ -153,7 +159,10 @@ class _RuneRouterFrameImplementationState
         enabled: path == '/cover_wall',
         child: const FocusTraversalOrder(
           order: NumericFocusOrder(3),
-          child: PlaybackController(),
+          child: DirectionalRegion(
+            region: ShellRegion.playback,
+            child: DirectionalAutoHide(child: PlaybackController()),
+          ),
         ),
       ),
     );
@@ -193,6 +202,7 @@ class _RuneRouterFrameImplementationState
                   ? const Duration(milliseconds: 200)
                   : const Duration(milliseconds: 500),
               child: FlipAnimationContext(
+              child: CoverWallAutoHide(
               child: FocusTraversalGroup(
                 policy: OrderedTraversalPolicy(),
                 child: RuneStack(
@@ -257,7 +267,12 @@ class _RuneRouterFrameImplementationState
                                       child: child,
                                     ),
                                   ),
-                              child: NavigationBar(path: path),
+                              child: DirectionalRegion(
+                                region: ShellRegion.navigation,
+                                child: DirectionalAutoHide(
+                                  child: NavigationBar(path: path),
+                                ),
+                              ),
                             );
                           }
 
@@ -279,6 +294,7 @@ class _RuneRouterFrameImplementationState
                       ),
                   ],
                 ),
+              ),
               ),
             ),
           ),

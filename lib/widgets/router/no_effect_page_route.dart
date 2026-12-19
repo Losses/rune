@@ -1,5 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../utils/navigation/back_action.dart';
+
 import 'router_modal_barrier_fix.dart';
 
 class NoEffectPageRoute<T> extends PageRoute<T> with NoEffectRouteTransitionMixin<T> {
@@ -37,6 +39,21 @@ class RuneContentPageRoute<T> extends NoEffectPageRoute<T> {
   @override
   Widget buildModalBarrier() =>
       ExcludeSemantics(child: super.buildModalBarrier());
+}
+
+/// The page of an open library, with its header and player, in the app's
+/// navigator.
+///
+/// With a remote, Back at the top level of the library is not handled by the
+/// app. The route passes it on instead of taking it, so that the system gets
+/// it and leaves to the Home Screen.
+class RuneLibraryPageRoute<T> extends NoEffectPageRoute<T> {
+  RuneLibraryPageRoute({required super.builder, super.settings});
+
+  @override
+  RoutePopDisposition get popDisposition => backBelongsToSystem()
+      ? RoutePopDisposition.bubble
+      : super.popDisposition;
 }
 
 mixin NoEffectRouteTransitionMixin<T> on PageRoute<T> {

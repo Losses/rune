@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../utils/l10n.dart';
+import '../../utils/platform.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../widgets/settings/settings_group.dart';
 import '../../widgets/settings/settings_scroll_view.dart';
@@ -59,9 +60,10 @@ class SettingsLaboratory extends StatelessWidget {
             ),
             SettingsGroup(
               title: s.system,
-              children: const [
-                DatabaseMaintenanceSettings(),
-                FsSelfTestSettings(),
+              children: [
+                const DatabaseMaintenanceSettings(),
+                // Apple TV has no folder for the user to pick.
+                if (!isTvOS) const FsSelfTestSettings(),
               ],
             ),
           ],

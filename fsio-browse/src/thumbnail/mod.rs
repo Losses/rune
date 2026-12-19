@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use fsio::FsIo;
+#[cfg(not(target_os = "tvos"))]
 use image::DynamicImage;
 use tokio::sync::Semaphore;
 use tokio::task;
@@ -118,6 +119,12 @@ impl Thumbnailer {
             let _ = (path, size);
             Ok(None)
         }
+        // The tvOS SDK has no QuickLookThumbnailing framework.
+        #[cfg(target_os = "tvos")]
+        {
+            let _ = (path, size);
+            Ok(None)
+        }
     }
 }
 
@@ -134,6 +141,7 @@ fn document_thumbnail(uri: &str, size: ThumbnailSize) -> Result<Option<Thumbnail
 
 /// `image` scaled down to fit `size`, never up. Platforms may draw a larger
 /// thumbnail than asked when that is what they have at hand.
+#[cfg(not(target_os = "tvos"))]
 pub(crate) fn fit(image: DynamicImage, size: ThumbnailSize) -> Thumbnail {
     let ThumbnailSize(edge) = size;
     let image = if image.width() > edge || image.height() > edge {
@@ -150,7 +158,7 @@ pub(crate) fn fit(image: DynamicImage, size: ThumbnailSize) -> Thumbnail {
 }
 
 /// [`fit`] for pixels the platform handed over as straight RGBA rows.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "tvos")))]
 pub(crate) fn fit_pixels(
     width: u32,
     height: u32,
@@ -184,7 +192,7 @@ pub(crate) fn unpremultiply(pixels: &mut [u8], alpha: usize) {
     }
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, not(any(target_os = "linux", target_os = "tvos"))))]
 mod tests {
     use super::*;
 

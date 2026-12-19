@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../../../../providers/visualizer_lab.dart';
 import '../../../../providers/visualizer_scenes.dart';
+import '../../../../utils/platform.dart';
 import '../../../../utils/visualizer_supported.dart';
 import '../../../../widgets/settings/settings_box_combo_box.dart';
 
@@ -15,7 +16,10 @@ class VisualizerLabSettings extends StatelessWidget {
   Widget build(BuildContext context) {
     // Without a GPU for the scenes there is no visualizer to look into.
     final gpu = context.select<VisualizerScenesProvider, bool?>((p) => p.gpu);
-    if (!isVisualizerSupported || gpu != true) return const SizedBox.shrink();
+    // The lab is worked with a pointer, which a remote does not have.
+    if (!isVisualizerSupported || usesDirectionalInput || gpu != true) {
+      return const SizedBox.shrink();
+    }
 
     final provider = context.watch<VisualizerLabProvider>();
 

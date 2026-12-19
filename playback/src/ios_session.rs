@@ -80,10 +80,10 @@ fn media_services_reset_event() -> OutputEvent {
     OutputEvent::DeviceLost
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub(crate) use ios::{Observers, activate, configure, deactivate, observe};
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod ios {
     use objc2_avf_audio::AVAudioSessionInterruptionReason;
     use std::ptr::NonNull;
