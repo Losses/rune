@@ -8,6 +8,9 @@ mod mitm;
 #[path = "player_session_tests/mpris.rs"]
 mod mpris;
 
+#[path = "player_session_tests/visualizer_remote_feed_probe.rs"]
+mod visualizer_remote_feed_probe;
+
 #[path = "player_session_tests/visualizer_start_probe.rs"]
 mod visualizer_start_probe;
 

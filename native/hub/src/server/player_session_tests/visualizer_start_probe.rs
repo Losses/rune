@@ -14,20 +14,20 @@ use playback::player::PlaybackState as PlayerPlaybackState;
 /// The start, stop and log handlers share process-wide state (the start-or-stop turn, the
 /// database the visualizer log writes to, and the latest-snapshot slot of the texture view), so
 /// the probes run one at a time whatever `--test-threads` says.
-static PROBE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static PROBE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// How long a probe waits for the first frame of a running visualizer, and for the samples of a
 /// playing track.
-const OBSERVE_DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const OBSERVE_DEADLINE: Duration = Duration::from_secs(10);
 /// How long a probe waits for a feed message that may never come.
-const SPECTRUM_DEADLINE: Duration = Duration::from_secs(3);
+pub(super) const SPECTRUM_DEADLINE: Duration = Duration::from_secs(3);
 
 const NO_LIBRARY: &str = "no library is open on this device unavailable";
 const TAP_IN_USE: &str = "The PCM tap is in use";
 
 /// What a dispatch returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Outcome {
+pub(super) enum Outcome {
     /// `Ok(Some(()))`, which the start handler also returns after it reported a failure.
     Done,
     /// `Ok(None)`.
@@ -40,7 +40,7 @@ enum Outcome {
 }
 
 impl Outcome {
-    fn of(result: &Result<Option<()>>) -> Self {
+    pub(super) fn of(result: &Result<Option<()>>) -> Self {
         match result {
             Ok(Some(())) => Self::Done,
             Ok(None) => Self::NoResponse,
@@ -57,7 +57,7 @@ impl Outcome {
         }
     }
 
-    fn returned(&self) -> &'static str {
+    pub(super) fn returned(&self) -> &'static str {
         match self {
             Self::Done => "Ok(Some(()))",
             Self::NoResponse => "Ok(None)",
@@ -72,7 +72,7 @@ impl Outcome {
         }
     }
 
-    fn is_no_library(&self) -> bool {
+    pub(super) fn is_no_library(&self) -> bool {
         matches!(self, Self::Failed { kind, text }
             if kind.starts_with("ExpectedRequestError::Unavailable") && text == NO_LIBRARY)
     }
@@ -117,7 +117,7 @@ enum Frame {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConsumerState {
+pub(super) enum ConsumerState {
     /// In the tap, for whoever takes it.
     Free,
     HeldByProbe,
@@ -269,7 +269,7 @@ async fn precondition(ui: &GlobalParams) -> Result<String> {
 }
 
 /// Where the consumer is, found by taking it and giving it straight back.
-fn consumer_state(
+pub(super) fn consumer_state(
     tap: &playback::pcm_tap::PcmTap,
     held_by_probe: bool,
     running: bool,
@@ -343,6 +343,11 @@ async fn attempt(ui: &Arc<GlobalParams>, order: Order, hold_consumer: bool) -> R
         .current_ui()
         .await
         .is_ok_and(|current| Arc::ptr_eq(&current, ui));
+    // A dispatch on parameters the node has replaced would say nothing about its current UI.
+    assert!(
+        ui_current,
+        "the node no longer gives these parameters as its current UI"
+    );
     let error_before = visualizer.status().last_error;
     let held = if hold_consumer {
         Some(tap.take_consumer().context("the consumer to hold")?)
@@ -417,7 +422,7 @@ async fn attempt(ui: &Arc<GlobalParams>, order: Order, hold_consumer: bool) -> R
 }
 
 /// The status and the stop a UI sends, and what is left afterwards, as the cleanup column.
-async fn status_then_stop(ui: &GlobalParams, running_before: bool) -> Result<String> {
+pub(super) async fn status_then_stop(ui: &GlobalParams, running_before: bool) -> Result<String> {
     let status = dispatch_gui_request(ui, &VisualizerStatusRequest { call_id: None })
         .await?
         .context("the status response")?;
@@ -580,7 +585,7 @@ async fn refused_stages(case: &str, ui: &Arc<GlobalParams>) -> Result<()> {
 
 /// Marks `f`'s library as the one the node has open. A fixture attaches its UI without it, and
 /// the node then answers that no library is open.
-async fn open_local_catalog(f: &Fixture) -> Result<()> {
+pub(super) async fn open_local_catalog(f: &Fixture) -> Result<()> {
     let library_id = f.global_params.library_id.context("the local library id")?;
     let node = &f.global_params.node;
     node.set_open_local_catalog(None, library_id).await?;
@@ -589,7 +594,7 @@ async fn open_local_catalog(f: &Fixture) -> Result<()> {
 }
 
 /// Queues `name` enough times to outlast a probe and plays it on `f`'s own player.
-async fn play_local(f: &Fixture, ui: &GlobalParams, name: &str) -> Result<()> {
+pub(super) async fn play_local(f: &Fixture, ui: &GlobalParams, name: &str) -> Result<()> {
     let track = session_audio(f, name).await?;
     queue_session(f, &[track; 8]).await?;
     dispatch_gui_request(
@@ -607,7 +612,7 @@ async fn play_local(f: &Fixture, ui: &GlobalParams, name: &str) -> Result<()> {
 
 /// Whether the playing player writes samples into its tap: the consumer is taken, watched and
 /// given back, with the tap enabled only meanwhile.
-async fn samples_flow(ui: &GlobalParams) -> Result<bool> {
+pub(super) async fn samples_flow(ui: &GlobalParams) -> Result<bool> {
     let tap = ui.player.lock().await.pcm_tap();
     let consumer = tap.take_consumer().context("the consumer to watch")?;
     tap.set_enabled(true);
