@@ -32,7 +32,24 @@ class NoEffectPageRoute<T> extends PageRoute<T> with NoEffectRouteTransitionMixi
 /// the semantic nodes painted before the navigator in RuneStack. Root pages
 /// and popup routes keep Flutter's modal barrier and its accessibility scope.
 class RuneContentPageRoute<T> extends NoEffectPageRoute<T> {
-  RuneContentPageRoute({required super.builder, super.settings});
+  RuneContentPageRoute({
+    required super.builder,
+    super.settings,
+    Duration? transitionDuration,
+    Duration? reverseTransitionDuration,
+  }) : _transitionDuration = transitionDuration,
+       _reverseTransitionDuration = reverseTransitionDuration;
+
+  final Duration? _transitionDuration;
+  final Duration? _reverseTransitionDuration;
+
+  @override
+  Duration get transitionDuration =>
+      _transitionDuration ?? super.transitionDuration;
+
+  @override
+  Duration get reverseTransitionDuration =>
+      _reverseTransitionDuration ?? _transitionDuration ?? super.reverseTransitionDuration;
 
   @override
   Widget buildModalBarrier() =>

@@ -20,6 +20,7 @@ import '../../utils/query_list.dart';
 import '../../widgets/navigation_bar/page_chrome.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../widgets/no_shortcuts.dart';
+import '../../widgets/visualizer/visualizer_dark_theme.dart';
 import 'cosmos/cosmos_controller.dart';
 import 'cosmos/cosmos_controls.dart';
 import 'cosmos/cosmos_map.dart';
@@ -27,6 +28,8 @@ import 'cosmos/cosmos_panel.dart';
 import 'cosmos/cosmos_sky.dart';
 import 'history_entity_flyout.dart';
 import 'history_route_parameters.dart';
+import 'widgets/cosmos_preview.dart'
+    show kCosmosBackdropColor, kCosmosHeroTag, cosmosHeroFlightShuttle;
 import 'widgets/cosmos_sidebar.dart';
 import 'widgets/history_raw_widgets.dart';
 import 'widgets/history_scoped_loader.dart';
@@ -118,6 +121,17 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     );
     final access = _access(context);
     final s = S.of(context);
+    final appTheme = FluentTheme.of(context);
+    final darkTheme = appTheme.brightness.isDark
+        ? appTheme
+        : darkVariantOf(appTheme);
+    final reduced =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context);
+    const backdrop = ColoredBox(
+      color: kCosmosBackdropColor,
+      child: SizedBox.expand(),
+    );
     // On full layouts the pane reaches above the pivot. Rune's smaller
     // layouts keep their shared back button and cover disk clear as usual.
     final overPivot =
@@ -127,43 +141,65 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
           DeviceType.car,
           false,
         );
-    return PageContentFrame(
-      top: !overPivot,
-      builder: (context) => Padding(
-        padding: getScrollContainerPadding(
-          context,
-        ).copyWith(top: MediaQuery.paddingOf(context).top),
-        child: MediaQuery.removePadding(
-          context: context,
-          removeLeft: true,
-          removeTop: true,
-          removeRight: true,
-          removeBottom: true,
-          child: map == null || map.length == 0
-              ? SingleChildScrollView(
-                  primary: false,
-                  padding: const EdgeInsets.all(12),
-                  child: HistoryEntrance(
-                    child: HistoryRawStateBanner(
-                      isUnavailable: !isRequestAvailable,
-                      isLoading: isLoading,
-                      error: loadError,
-                      isEmpty: map != null,
-                      emptyMessage: s.historyCosmosNoTracks,
-                      onRetry: retryHistoryLoad,
-                    ),
-                  ),
-                )
-              : _Stage(
-                  key: ValueKey(map),
-                  header: overPivot ? pageChromeOf(context).header : 0,
-                  map: map,
-                  parameter: _parameter,
-                  library: widget.library,
-                  scope: activeScope!,
-                  today: today,
-                  access: access,
+    return FluentTheme(
+      data: darkTheme,
+      child: ColoredBox(
+        color: kCosmosBackdropColor,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned.fill(
+              child: IgnorePointer(
+                child: reduced
+                    ? backdrop
+                    : const Hero(
+                        tag: kCosmosHeroTag,
+                        flightShuttleBuilder: cosmosHeroFlightShuttle,
+                        child: RepaintBoundary(child: backdrop),
+                      ),
+              ),
+            ),
+            PageContentFrame(
+              top: !overPivot,
+              builder: (context) => Padding(
+                padding: getScrollContainerPadding(
+                  context,
+                ).copyWith(top: MediaQuery.paddingOf(context).top),
+                child: MediaQuery.removePadding(
+                  context: context,
+                  removeLeft: true,
+                  removeTop: true,
+                  removeRight: true,
+                  removeBottom: true,
+                  child: map == null || map.length == 0
+                      ? SingleChildScrollView(
+                          primary: false,
+                          padding: const EdgeInsets.all(12),
+                          child: HistoryEntrance(
+                            child: HistoryRawStateBanner(
+                              isUnavailable: !isRequestAvailable,
+                              isLoading: isLoading,
+                              error: loadError,
+                              isEmpty: map != null,
+                              emptyMessage: s.historyCosmosNoTracks,
+                              onRetry: retryHistoryLoad,
+                            ),
+                          ),
+                        )
+                      : _Stage(
+                          key: ValueKey(map),
+                          header: overPivot ? pageChromeOf(context).header : 0,
+                          map: map,
+                          parameter: _parameter,
+                          library: widget.library,
+                          scope: activeScope!,
+                          today: today,
+                          access: access,
+                        ),
                 ),
+              ),
+            ),
+          ],
         ),
       ),
     );

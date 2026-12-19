@@ -11,11 +11,69 @@ import '../../../providers/request_capabilities.dart';
 import '../../../utils/api/history/cosmos_library.dart';
 import '../../../utils/history/history_formatters.dart';
 import '../../../utils/l10n.dart';
+import '../../../widgets/visualizer/visualizer_dark_theme.dart';
 import '../cosmos/cosmos_map.dart';
 import 'history_charts.dart';
 import 'history_metro.dart';
 import 'history_raw_widgets.dart'
-    show HistoryStageLayoutScope, HistoryStageSection, HistoryEntrance;
+    show HistoryStageLayoutScope, HistoryEntrance;
+
+/// Deep-space charcoal backdrop shared by the Cosmos preview tile and page.
+const Color kCosmosBackdropColor = Color(0xFF0E1015);
+
+/// Shared [Hero] tag connecting the overview preview tile and the full page.
+const Object kCosmosHeroTag = 'history_cosmos_hero';
+
+/// GPU-accelerated Hero shuttle that smoothly expands the dark Cosmos backdrop
+/// and rotates the starfield into place at 60fps.
+Widget cosmosHeroFlightShuttle(
+  BuildContext flightContext,
+  Animation<double> animation,
+  HeroFlightDirection flightDirection,
+  BuildContext fromHeroContext,
+  BuildContext toHeroContext,
+) {
+  final curved = CurvedAnimation(
+    parent: animation,
+    curve: Curves.easeOutCubic,
+    reverseCurve: Curves.easeInCubic,
+  );
+  final angleTween = Tween<double>(
+    begin: flightDirection == HeroFlightDirection.push ? -0.14 : 0.14,
+    end: 0.0,
+  );
+  final scaleTween = Tween<double>(
+    begin: flightDirection == HeroFlightDirection.push ? 0.92 : 1.06,
+    end: 1.0,
+  );
+  final source = flightDirection == HeroFlightDirection.push
+      ? fromHeroContext.widget
+      : toHeroContext.widget;
+  final inner = source is Hero ? source.child : source;
+  return ClipRect(
+    child: ColoredBox(
+      color: kCosmosBackdropColor,
+      child: RepaintBoundary(
+        child: AnimatedBuilder(
+          animation: curved,
+          child: inner,
+          builder: (context, child) {
+            final t = curved.value;
+            final angle = angleTween.transform(t);
+            final scale = scaleTween.transform(t);
+            return Transform(
+              alignment: Alignment.center,
+              transform: Matrix4.identity()
+                ..rotateZ(angle)
+                ..scaleByDouble(scale, scale, 1.0, 1.0),
+              child: child,
+            );
+          },
+        ),
+      ),
+    ),
+  );
+}
 
 /// A non-interactive preview for the overview pane's accessible link. The
 /// bounded sample is requested only once the pane approaches the viewport.
@@ -164,6 +222,17 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
 
   @override
   Widget build(BuildContext context) {
+    final appTheme = FluentTheme.of(context);
+    final darkTheme = appTheme.brightness.isDark
+        ? appTheme
+        : darkVariantOf(appTheme);
+    return FluentTheme(
+      data: darkTheme,
+      child: Builder(builder: _buildThemed),
+    );
+  }
+
+  Widget _buildThemed(BuildContext context) {
     final m = HistoryMetro.of(context);
     final s = S.of(context);
     final map = _map;
@@ -185,8 +254,6 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
       if (top != null) '${s.historyTopTrack} ${top.title}, ${top.artist}',
       s.historyTrackMap,
     ].join('. ');
-    final layout = HistoryStageLayoutScope.maybeOf(context);
-    final horizontal = layout?.isHorizontal ?? _scroll?.axis == Axis.horizontal;
     final sky = map ?? _PreviewData.fromChart(widget.tracks);
     final labels = {
       for (final id in sky.worlds.keys)
@@ -214,68 +281,54 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
         child: LayoutBuilder(
           builder: (context, bounds) {
             final small = bounds.maxWidth < 245 || bounds.maxHeight < 175;
-            final bleed = horizontal ? 70.0 : 0.0;
-            final tight = layout?.compact ?? (_viewport.height < 844);
-            final topGap = horizontal
-                ? (tight ? 10.0 : 20.0) +
-                      HistoryStageSection.headingMetrics(context).slot
-                : 0.0;
-            final body = horizontal
-                ? bounds.maxHeight + topGap + (tight ? 20 : 30)
-                : bounds.maxHeight;
+            const bleed = 0.0;
             final pad = small ? 8.0 : 20.0;
             final maxWidth = (bounds.maxWidth - pad * 2).clamp(1.0, 360.0);
-            final compact = small || body < 660;
-            final fade = (60 / (bounds.maxWidth + 2 * bleed)).clamp(0.0, .35);
-            final white = Colors.white;
-            return Stack(
-              clipBehavior: Clip.none,
-              children: [
-                Positioned(
-                  top: -topGap,
-                  height: body,
-                  left: -bleed,
-                  right: -bleed,
-                  child: IgnorePointer(
-                    child: ClipRect(
-                      child: ShaderMask(
-                        blendMode: BlendMode.dstIn,
-                        shaderCallback: (r) => LinearGradient(
-                          colors: [
-                            white.withAlpha(0),
-                            white,
-                            white,
-                            white.withAlpha(0),
-                          ],
-                          stops: [0, fade, 1 - fade, 1],
-                        ).createShader(r),
-                        child: HistoryEntrance(
-                          key: ObjectKey(map),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            clipBehavior: Clip.none,
-                            children: [
-                              for (final layer in _Layer.values)
-                                _drifting(
-                                  layer.speed,
-                                  RepaintBoundary(
-                                    child: CustomPaint(
-                                      painter: _PreviewPainter(
-                                        sky,
-                                        layer,
-                                        labels,
-                                        bleed,
-                                        m.ink,
-                                        m.accent,
-                                        _hovered,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
+            final compact = small || bounds.maxHeight < 660;
+            final skyBackdrop = ColoredBox(
+              color: kCosmosBackdropColor,
+              child: RepaintBoundary(
+                child: HistoryEntrance(
+                  key: ObjectKey(map),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    clipBehavior: Clip.hardEdge,
+                    children: [
+                      for (final layer in _Layer.values)
+                        _drifting(
+                          layer.speed,
+                          RepaintBoundary(
+                            child: CustomPaint(
+                              painter: _PreviewPainter(
+                                sky,
+                                layer,
+                                labels,
+                                bleed,
+                                m.ink,
+                                m.accent,
+                                _hovered,
+                              ),
+                            ),
                           ),
                         ),
-                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+            return Stack(
+              clipBehavior: Clip.hardEdge,
+              children: [
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: ClipRect(
+                      child: _reduced
+                          ? skyBackdrop
+                          : Hero(
+                              tag: kCosmosHeroTag,
+                              flightShuttleBuilder: cosmosHeroFlightShuttle,
+                              child: skyBackdrop,
+                            ),
                     ),
                   ),
                 ),
@@ -296,7 +349,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
                           width: maxWidth,
                           child: ColoredBox(
                             color: m.highContrast
-                                ? m.plate
+                                ? kCosmosBackdropColor
                                 : Colors.transparent,
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
@@ -508,7 +561,7 @@ class _PreviewPainter extends CustomPainter {
       paint.color = dust;
       for (int i = 0; i < 320; i++) {
         canvas.drawCircle(
-          Offset(next() * size.width, next() * (size.height + 280) - 140),
+          Offset(next() * size.width, next() * size.height),
           .4 + next() * .7,
           paint,
         );

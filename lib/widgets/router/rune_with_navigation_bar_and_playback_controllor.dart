@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../config/route_paths.dart';
 import '../../config/routes.dart';
 import '../../providers/router_path.dart';
 import '../../utils/navigation/utils/navigation_backward.dart';
@@ -83,6 +84,10 @@ class RuneWithNavigationBarAndPlaybackControllorState
   Route<Widget> _onGenerateRoute(RouteSettings settings) {
     final routeName = settings.name;
     final builder = routes[routeName];
+    final isCosmos = routeName == historyCosmosRoute;
+    final disableAnimations =
+        mounted &&
+        (MediaQuery.maybeDisableAnimationsOf(context) ?? false);
 
     late final RuneContentPageRoute<Widget> route;
     route = RuneContentPageRoute(
@@ -93,6 +98,12 @@ class RuneWithNavigationBarAndPlaybackControllorState
         return RouterAnimation(builder(context), route: route);
       },
       settings: settings,
+      transitionDuration: isCosmos && !disableAnimations
+          ? const Duration(milliseconds: 420)
+          : Duration.zero,
+      reverseTransitionDuration: isCosmos && !disableAnimations
+          ? const Duration(milliseconds: 320)
+          : Duration.zero,
     );
     return route;
   }

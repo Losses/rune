@@ -1675,10 +1675,12 @@ void main() {
             edge: clearEdge * stride / bytes.lengthInBytes,
           );
         });
-        // The shell's native Mica, acrylic or solid brush must show through.
-        // Also catch accidental loss of the stars, controls and strip.
-        expect(transparent!.edge, greaterThan(.8));
-        expect(transparent.surface, inInclusiveRange(.60, .98));
+        // Cosmos renders a dedicated dark deep-space backdrop behind the sky.
+        final backdrop = find.byWidgetPredicate(
+          (w) => w is ColoredBox && w.color == kCosmosBackdropColor,
+        );
+        expect(backdrop, findsWidgets);
+        expect(transparent!.edge, lessThan(.2));
       }
 
       await checkAlpha();
@@ -1691,6 +1693,8 @@ void main() {
         accentColor: Colors.teal,
       );
       await tester.pumpAndSettle();
+      // Root overlay menus follow the outer app theme; Cosmos sky and sidebar
+      // keep the dark variant over the deep-space backdrop in Light Mode.
       expect(FluentTheme.of(tester.element(menu)).brightness, Brightness.light);
       expect(
         FluentTheme.of(
@@ -1705,7 +1709,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         FluentTheme.of(tester.element(find.text('All traits'))).brightness,
-        Brightness.light,
+        Brightness.dark,
       );
       themes.value = FluentThemeData(brightness: Brightness.dark);
       await tester.pumpAndSettle();

@@ -59,6 +59,12 @@ class _RouterAnimationState extends State<RouterAnimation>
 
   late RouteRelation relation;
 
+  RouterTransitionParameter? _readTransitionParameter(ModalRoute<void>? route) {
+    final routeArgs = route?.settings.arguments;
+    if (routeArgs is RouterTransitionParameter) return routeArgs;
+    return getRouterTransitionParameter();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -66,7 +72,7 @@ class _RouterAnimationState extends State<RouterAnimation>
       vsync: this,
       duration: const Duration(milliseconds: 300),
     );
-    final transition = getRouterTransitionParameter();
+    final transition = _readTransitionParameter(widget.route);
     if (transition != null) {
       from = transition.from;
       to = transition.to;
@@ -115,6 +121,12 @@ class _RouterAnimationState extends State<RouterAnimation>
 
     if (!_hasPlayedInitialAnimation) {
       _hasPlayedInitialAnimation = true;
+      final transition = _readTransitionParameter(route);
+      if (transition != null && !identical(transition, _animatedWith)) {
+        _animatedWith = transition;
+        from = transition.from;
+        to = transition.to;
+      }
       relation = $transition.compareRoute(from, to);
       _playEntranceAnimation();
     }

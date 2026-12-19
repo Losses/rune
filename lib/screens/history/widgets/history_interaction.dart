@@ -16,8 +16,9 @@ Color historyOnColor(Color color) =>
     color.computeLuminance() > .179 ? Colors.black : Colors.white;
 
 /// Rune's short stagger, applied to a pane or to content arriving after data
-/// loads. Layout, semantics and the expensive subtree stay still while painting.
-class HistoryEntrance extends StatelessWidget {
+/// loads. Uses a lightweight GPU fade that unwraps itself once completed so
+/// no permanent opacity layer remains, and never masks directional route slides.
+class HistoryEntrance extends StatefulWidget {
   const HistoryEntrance({
     super.key,
     required this.child,
@@ -30,34 +31,77 @@ class HistoryEntrance extends StatelessWidget {
   final bool horizontal;
 
   @override
-  Widget build(BuildContext context) {
-    if (MediaQuery.disableAnimationsOf(context) ||
-        MediaQuery.accessibleNavigationOf(context)) {
-      return child;
+  State<HistoryEntrance> createState() => _HistoryEntranceState();
+}
+
+class _HistoryEntranceState extends State<HistoryEntrance>
+    with SingleTickerProviderStateMixin {
+  static const _fadeDurationMs = 280;
+  static const _staggerStepMs = 24;
+
+  final GlobalKey _childKey = GlobalKey();
+  AnimationController? _controller;
+  Animation<double>? _opacity;
+  bool _finished = false;
+  bool _reduced = false;
+  bool _started = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final reduced =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context);
+    _reduced = reduced;
+    if (reduced) {
+      _controller?.stop();
+      return;
     }
-    final delay = index.clamp(0, 9) * 60;
-    final duration = delay + 600;
-    final rtl = Directionality.of(context) == TextDirection.rtl;
-    return TweenAnimationBuilder<double>(
-      duration: Duration(milliseconds: duration),
-      tween: Tween(begin: 0, end: 1),
-      curve: Interval(delay / duration, 1, curve: HistoryMetro.ease),
-      child: child,
-      builder: (context, t, child) {
-        return Transform.translate(
-          offset:
-              (horizontal ? Offset(rtl ? -40 : 40, 0) : const Offset(0, 24)) *
-              (1 - t),
-          child: IgnorePointer(
-            ignoring: t == 0,
-            child: Opacity(
-              opacity: t,
-              alwaysIncludeSemantics: true,
-              child: child,
-            ),
+    if (!_started && !_finished) {
+      _started = true;
+      final delayMs = widget.index.clamp(0, 6) * _staggerStepMs;
+      final totalMs = delayMs + _fadeDurationMs;
+      final controller = AnimationController(
+        vsync: this,
+        duration: Duration(milliseconds: totalMs),
+      )..addStatusListener(_handleStatus);
+      _controller = controller;
+      _opacity = controller.drive(
+        CurveTween(
+          curve: Interval(
+            delayMs / totalMs,
+            1.0,
+            curve: Curves.easeOutCubic,
           ),
-        );
-      },
+        ),
+      );
+      controller.forward();
+    }
+  }
+
+  void _handleStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && !_finished && mounted) {
+      setState(() => _finished = true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller?.removeStatusListener(_handleStatus);
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final content = KeyedSubtree(key: _childKey, child: widget.child);
+    if (_reduced || _finished || _opacity == null) {
+      return content;
+    }
+    return FadeTransition(
+      opacity: _opacity!,
+      alwaysIncludeSemantics: true,
+      child: content,
     );
   }
 }

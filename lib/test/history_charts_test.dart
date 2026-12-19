@@ -585,20 +585,20 @@ void main() {
     expect(
       find.descendant(
         of: find.byType(HistoryEntrance),
-        matching: find.byType(Opacity),
+        matching: find.byType(FadeTransition),
       ),
       findsNothing,
     );
     await tester.pumpWidget(
       _app(const HistoryEntrance(index: 5, child: Text('ready'))),
     );
-    final opacity = find.descendant(
+    final fade = find.descendant(
       of: find.byType(HistoryEntrance),
-      matching: find.byType(Opacity),
+      matching: find.byType(FadeTransition),
     );
-    expect(tester.widget<Opacity>(opacity).opacity, 0);
+    expect(tester.widget<FadeTransition>(fade).opacity.value, 0);
     await tester.pumpAndSettle();
-    expect(tester.widget<Opacity>(opacity).opacity, 1);
+    expect(fade, findsNothing);
   });
 
   testWidgets(

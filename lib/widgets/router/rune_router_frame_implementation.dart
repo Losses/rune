@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'app_drop_target.dart';
 import 'package:fast_file_picker/fast_file_picker.dart';
 
 import '../../main.dart';
+
+import '../../config/route_paths.dart';
 
 import '../../utils/kept_clear.dart';
 import '../../utils/query_list.dart';
@@ -49,6 +53,10 @@ class RuneRouterFrameImplementation extends StatefulWidget {
 class _RuneRouterFrameImplementationState
     extends State<RuneRouterFrameImplementation> {
   final _playbackControllerKey = GlobalKey();
+  final _mainContentKey = GlobalKey();
+  String? _lastPath;
+  bool _cosmosHeroPopPending = false;
+  Timer? _cosmosHeroPopTimer;
 
   /// Whether the one-shot startup branding animation is still shown.
   ///
@@ -66,6 +74,37 @@ class _RuneRouterFrameImplementationState
     _showBrandingAnimation = !disableBrandingAnimation;
     _mainContentMounted = disableBrandingAnimation;
     _mainContentRevealed = disableBrandingAnimation;
+  }
+
+  @override
+  void dispose() {
+    _cosmosHeroPopTimer?.cancel();
+    super.dispose();
+  }
+
+  void _syncCosmosChromeOrder(String? path) {
+    if (path == _lastPath) return;
+    final leavingCosmos =
+        _lastPath == historyCosmosRoute && path != historyCosmosRoute;
+    _lastPath = path;
+    _cosmosHeroPopTimer?.cancel();
+    if (path == historyCosmosRoute) {
+      _cosmosHeroPopPending = false;
+      return;
+    }
+    if (leavingCosmos) {
+      final disableAnimations =
+          MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+      if (disableAnimations) {
+        _cosmosHeroPopPending = false;
+        return;
+      }
+      _cosmosHeroPopPending = true;
+      _cosmosHeroPopTimer = Timer(const Duration(milliseconds: 340), () {
+        if (!mounted) return;
+        setState(() => _cosmosHeroPopPending = false);
+      });
+    }
   }
 
   void _handleBrandingMainMount() {
@@ -133,17 +172,26 @@ class _RuneRouterFrameImplementationState
           : Container();
     }
 
-    final mainContent = FocusTraversalOrder(
-      order: const NumericFocusOrder(2),
-      child: widget.child,
+    final mainContent = KeyedSubtree(
+      key: _mainContentKey,
+      child: FocusTraversalOrder(
+        order: const NumericFocusOrder(2),
+        child: widget.child,
+      ),
     );
 
     final path = Provider.of<RouterPathProvider>(context).path;
+    _syncCosmosChromeOrder(path);
     final isSpecialLayout = isCoverArtWallLayout(path);
+    final isCosmos = path == historyCosmosRoute;
+    final mainContentBehindChrome =
+        isSpecialLayout || isCosmos || _cosmosHeroPopPending;
     final hideOverlayNavigationBar =
         path == '/lyrics' && shouldUseOverlayBackButton(r);
     final labMode = watchVisualizerLabMode(context);
     final keptClear = context.keptClear;
+    final appTheme = FluentTheme.of(context);
+    final cosmosDarkChrome = isCosmos && !appTheme.brightness.isDark;
 
     // Create the PlaybackController with a key once
     final playbackController = KeyedSubtree(
@@ -151,9 +199,12 @@ class _RuneRouterFrameImplementationState
       // Over the visualizer the cover wall is dark, so is the controller.
       child: VisualizerDarkTheme(
         enabled: path == '/cover_wall',
-        child: const FocusTraversalOrder(
-          order: NumericFocusOrder(3),
-          child: PlaybackController(),
+        child: FluentTheme(
+          data: cosmosDarkChrome ? darkVariantOf(appTheme) : appTheme,
+          child: const FocusTraversalOrder(
+            order: NumericFocusOrder(3),
+            child: PlaybackController(),
+          ),
         ),
       ),
     );
@@ -200,7 +251,7 @@ class _RuneRouterFrameImplementationState
                       ? Alignment.centerRight
                       : Alignment.bottomCenter,
                   children: [
-                    if (isSpecialLayout && !showDisk) mainContent,
+                    if (mainContentBehindChrome && !showDisk) mainContent,
                     // Always keep the PlaybackController in the widget tree
                     // but make it visible only when needed
                     if (!showDisk)
@@ -257,19 +308,29 @@ class _RuneRouterFrameImplementationState
                                       child: child,
                                     ),
                                   ),
-                              child: NavigationBar(path: path),
+                              child: FluentTheme(
+                                data: cosmosDarkChrome
+                                    ? darkVariantOf(appTheme)
+                                    : appTheme,
+                                child: NavigationBar(path: path),
+                              ),
                             );
                           }
 
                           return Positioned(
                             top: -12 + keptClear.top,
                             left: -12 + keptClear.left,
-                            child: const NavigationBackButton(),
+                            child: FluentTheme(
+                              data: cosmosDarkChrome
+                                  ? darkVariantOf(appTheme)
+                                  : appTheme,
+                              child: const NavigationBackButton(),
+                            ),
                           );
                         },
                       ),
                     ),
-                    if (!(isSpecialLayout && !showDisk)) mainContent,
+                    if (!(mainContentBehindChrome && !showDisk)) mainContent,
                     if (showDisk)
                       const BlockHitTestStack(
                         child: FocusTraversalOrder(
