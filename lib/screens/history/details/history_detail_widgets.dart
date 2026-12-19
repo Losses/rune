@@ -90,10 +90,13 @@ extension HistoryDetailMetrics on HistoryStageLayoutScope {
   bool get compactDetail => isHorizontal ? compact : paneWidth < 420;
 
   double get detailHeight => isHorizontal
-      ? (viewportHeight.isFinite ? viewportHeight : availableHeight)
+      ? math.max(
+          0,
+          (availableHeight.isFinite ? availableHeight : viewportHeight) - 32,
+        )
       : 660;
 
-  double get chartHeight => (detailHeight - 360).clamp(90, 470);
+  double get chartHeight => (detailHeight - 340).clamp(90, 470);
 
   double get heroSize => compactDetail ? 56 : 72;
 }

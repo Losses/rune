@@ -677,8 +677,8 @@ void main() {
     expect(track.size, const Size(370, 180));
     expect(album.left - artist.right, 10);
     expect(track.top - artist.bottom, 10);
-    expect(artist.left - pane.left, 480);
-    expect(artist.top - pane.top, 48);
+    expect(artist.left - pane.left, 512);
+    expect(artist.top - pane.top, 32);
     expect(find.textContaining('led by Kaytranada.'), findsOneWidget);
     expect(find.textContaining('Bicep owns this hour'), findsOneWidget);
     expect(tester.takeException(), isNull);
@@ -1506,7 +1506,7 @@ void main() {
             visited.add(label);
           }
           expect(
-            find.byWidget(header!).hitTestable(),
+            find.byWidget(header!).hitTestable(at: Alignment.topCenter),
             findsOneWidget,
             reason: label,
           );

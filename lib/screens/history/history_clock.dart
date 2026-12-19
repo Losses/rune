@@ -277,8 +277,6 @@ class _HistoryClockPageState
             load: () => _loadHour(hour),
             builder: _profile,
           ),
-        if (HistoryStageLayoutScope.of(context).isHorizontal)
-          Wrap(children: [step(false), step(true)]),
       ],
     );
   }

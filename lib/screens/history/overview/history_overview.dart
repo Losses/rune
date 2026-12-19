@@ -277,7 +277,7 @@ class HistoryOverview extends StatelessWidget {
                 .length >
             12;
     final chartHeight = layout.isHorizontal
-        ? (layout.viewportHeight - 360).clamp(90.0, 470.0) - 40
+        ? layout.chartHeight
         : (layout.paneWidth * .62).clamp(110.0, 280.0);
 
     Widget metric(int count, String label, [double? delta]) => HistoryFigure(
@@ -804,7 +804,9 @@ class HistoryOverview extends StatelessWidget {
           constraints: const BoxConstraints(maxWidth: 440),
           child: HistoryHourDial(
             hourlyPlays: data.hourlyPlays,
-            height: (layout.chartHeight + 40).clamp(300, 480),
+            height: layout.isHorizontal
+                ? (layout.detailHeight - 200).clamp(160.0, 440.0)
+                : layout.chartHeight.clamp(240.0, 440.0),
             onSelected: (h) {
               context.read<HistoryScopeProvider>().setSelectedClockHour(h);
               $push(historyClockRoute);
@@ -862,7 +864,9 @@ class HistoryOverview extends StatelessWidget {
           constraints: const BoxConstraints(maxWidth: 420),
           child: HistoryShareMatrix(
             series: series,
-            height: (layout.chartHeight + 100).clamp(260, 560),
+            height: layout.isHorizontal
+                ? (layout.detailHeight - 170).clamp(160.0, 480.0)
+                : layout.chartHeight.clamp(220.0, 480.0),
           ),
         ),
       ],

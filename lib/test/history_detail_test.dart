@@ -773,16 +773,8 @@ void main() {
       }
 
       await show(const HistoryClockPage());
-      await _activate(
-        tester,
-        _action((a) => a.label == '下一小时 · 22:00'),
-        LogicalKeyboardKey.enter,
-      );
-      expect(find.text('Hour 22 track'), findsOneWidget);
-      changes.add('a');
-      await tester.pumpAndSettle();
-      expect(find.text('Hour 22 track'), findsOneWidget);
-      expect(_action((a) => a.label == '上一小时 · 21:00'), findsOneWidget);
+      expect(_action((a) => a.label == '下一小时 · 22:00'), findsNothing);
+      expect(_action((a) => a.label == '上一小时 · 20:00'), findsNothing);
       await show(const HistoryTastePage());
       await _activate(
         tester,

@@ -398,18 +398,22 @@ class HistoryStageSection extends StatelessWidget {
     final orientation = isHorizontal
         ? desktopOrientation
         : SectionTitleOrientation.horizontal;
-    final paneWidth = isHorizontal ? width : layout?.paneWidth ?? 360;
-    final slot = headingMetrics(
+    final paneWidth = isHorizontal
+        ? width + (orientation == SectionTitleOrientation.horizontal ? 16 : 0)
+        : layout?.paneWidth ?? 360;
+    final highContrast = HistoryMetro.of(context).highContrast;
+    final metrics = headingMetrics(
       context,
       orientation: desktopOrientation,
       actionable: onTitleTap != null,
-    ).slot;
+    );
+    final slot = metrics.slot;
 
     final Widget section = SectionContainer(
       title: title,
       onTitleTap: onTitleTap,
       orientation: orientation,
-      overlap: HistoryMetro.of(context).highContrast ? 0.0 : 12.0,
+      overlap: highContrast ? 0.0 : 12.0,
       maxTitleHeight: orientation == SectionTitleOrientation.vertical
           ? layout?.availableHeight
           : null,
@@ -417,9 +421,11 @@ class HistoryStageSection extends StatelessWidget {
           ? EdgeInsets.zero
           : const EdgeInsets.only(bottom: 24.0),
       childPadding: isHorizontal
-          ? EdgeInsets.only(
-              top: orientation == SectionTitleOrientation.horizontal ? slot : 0,
-            )
+          ? (orientation == SectionTitleOrientation.horizontal
+                ? (metrics.overlap
+                      ? null
+                      : EdgeInsets.only(left: 16, top: slot))
+                : EdgeInsets.zero)
           : EdgeInsets.only(top: onTitleTap != null ? 48.0 : 32.0),
       clipBehavior: isHorizontal ? Clip.none : Clip.hardEdge,
       child: child,
