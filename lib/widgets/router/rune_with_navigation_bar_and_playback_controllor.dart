@@ -43,10 +43,17 @@ class RuneWithNavigationBarAndPlaybackControllorState
     extends State<RuneWithNavigationBarAndPlaybackControllor> {
   /// Hands the menus shown on the library's pages their routes.
   final _flyoutRoutes = FlyoutRouteObserver();
+  final HeroController _heroController = HeroController();
 
   @override
   void initState() {
     super.initState();
+  }
+
+  @override
+  void dispose() {
+    _heroController.dispose();
+    super.dispose();
   }
 
   @override
@@ -74,7 +81,7 @@ class RuneWithNavigationBarAndPlaybackControllorState
             key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
             initialRoute: widget.routeName,
             onGenerateRoute: _onGenerateRoute,
-            observers: [routerAnimationObserver, _flyoutRoutes],
+            observers: [routerAnimationObserver, _flyoutRoutes, _heroController],
           ),
         ),
       ),

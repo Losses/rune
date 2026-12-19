@@ -173,6 +173,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
             data: _previewData ?? const CosmosPreviewData(0, []),
             ink: m.ink,
             accent: m.accent,
+            highContrast: m.highContrast,
             yaw: kCosmosStageYaw,
             pitch: kCosmosStagePitch,
             distance: kCosmosStageDistance,

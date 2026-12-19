@@ -570,10 +570,14 @@ class HistoryStageSection extends StatelessWidget {
       childPadding: isHorizontal
           ? (orientation == SectionTitleOrientation.horizontal
                 ? (metrics.overlap
-                      ? null
-                      : EdgeInsets.only(left: 16, top: slot))
+                      ? (titleInset > 0
+                            ? EdgeInsets.only(left: 16, top: 32 + titleInset)
+                            : null)
+                      : EdgeInsets.only(left: 16, top: slot + titleInset))
                 : EdgeInsets.zero)
-          : EdgeInsets.only(top: onTitleTap != null ? 48.0 : 32.0),
+          : EdgeInsets.only(
+              top: (onTitleTap != null ? 48.0 : 32.0) + titleInset,
+            ),
       clipBehavior: isHorizontal ? Clip.none : Clip.hardEdge,
       child: child,
     );

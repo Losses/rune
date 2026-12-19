@@ -15,6 +15,8 @@ import '../../../widgets/tile/tile.dart';
 import '../../../widgets/visualizer/visualizer_dark_theme.dart';
 import '../cosmos/cosmos_camera.dart';
 import '../cosmos/cosmos_map.dart';
+import '../cosmos/cosmos_sky.dart'
+    show cosmosStarFog, cosmosStarRadius, drawCosmosGuideRings;
 import 'history_metro.dart';
 import 'history_raw_widgets.dart' show HistoryStageLayoutScope;
 
@@ -35,7 +37,13 @@ const double kCosmosStagePitch = .54;
 const double kCosmosStageDistance = 2.35;
 
 /// Star record projected through [CosmosCamera] in both preview and Hero shuttle.
-typedef CosmosPreviewStar = ({double x, double y, double z, double ratio});
+typedef CosmosPreviewStar = ({
+  double x,
+  double y,
+  double z,
+  double ratio,
+  int plays,
+});
 
 /// Lightweight projected starfield shared between [HistoryCosmosPreview],
 /// [cosmosHeroFlightShuttle], and [HistoryCosmosPage]'s frame-0 Hero surface.
@@ -51,8 +59,9 @@ class CosmosPreviewData {
     final stars = <CosmosPreviewStar>[];
     for (final index in map.sample) {
       final p = map.position(index);
-      final ratio = (map.plays(index) / max).clamp(0.0, 1.0);
-      stars.add((x: p.x, y: p.y, z: p.z, ratio: ratio));
+      final plays = map.plays(index);
+      final ratio = (plays / max).clamp(0.0, 1.0);
+      stars.add((x: p.x, y: p.y, z: p.z, ratio: ratio, plays: plays));
     }
     return CosmosPreviewData(response.totalTracks, stars);
   }
@@ -67,6 +76,7 @@ class CosmosPreviewData {
           y: math.sin(i * 1.7) * .18,
           z: math.sin(i * 2.4) * .6,
           ratio: track.plays / peak,
+          plays: track.plays,
         ),
     ]);
   }
@@ -80,6 +90,7 @@ class CosmosHeroSurface extends StatelessWidget {
     required this.data,
     required this.ink,
     required this.accent,
+    this.highContrast = false,
     this.yaw = kCosmosStageYaw,
     this.pitch = kCosmosStagePitch,
     this.distance = kCosmosStageDistance,
@@ -90,6 +101,7 @@ class CosmosHeroSurface extends StatelessWidget {
   final CosmosPreviewData data;
   final Color ink;
   final Color accent;
+  final bool highContrast;
   final double yaw;
   final double pitch;
   final double distance;
@@ -114,6 +126,7 @@ class CosmosHeroSurface extends StatelessWidget {
             ink,
             accent,
             hover,
+            highContrast: highContrast,
             yaw: yaw,
             pitch: pitch,
             distance: distance,
@@ -191,6 +204,7 @@ Widget cosmosHeroFlightShuttle(
                   surface.ink,
                   surface.accent,
                   false,
+                  highContrast: surface.highContrast,
                   yaw: yaw,
                   pitch: pitch,
                   distance: distance,
@@ -431,6 +445,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
                               m.ink,
                               m.accent,
                               _hovered,
+                              highContrast: m.highContrast,
                             ),
                           ),
                         ),
@@ -454,6 +469,7 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
                                 data: sky,
                                 ink: m.ink,
                                 accent: m.accent,
+                                highContrast: m.highContrast,
                                 yaw: kCosmosPreviewYaw,
                                 pitch: kCosmosPreviewPitch,
                                 distance: kCosmosPreviewDistance,
@@ -597,6 +613,7 @@ class _PreviewPainter extends CustomPainter {
     this.ink,
     this.accent,
     this.hover, {
+    this.highContrast = false,
     this.yaw = kCosmosPreviewYaw,
     this.pitch = kCosmosPreviewPitch,
     this.distance = kCosmosPreviewDistance,
@@ -606,14 +623,14 @@ class _PreviewPainter extends CustomPainter {
   final _Layer? layer;
   final Color ink, accent;
   final bool hover;
+  final bool highContrast;
   final double yaw, pitch, distance;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final paint = Paint();
-    final dust = ink.withValues(alpha: .16);
-    final base = ink.withValues(alpha: .6);
+    final baseAlpha = highContrast ? .52 : .28;
 
     final camera = CosmosCamera()
       ..yaw = yaw
@@ -622,16 +639,12 @@ class _PreviewPainter extends CustomPainter {
     final projection = camera.project(CosmosViewport(size));
 
     if (layer == null || layer == _Layer.dust) {
-      int seed = 7;
-      double next() => (seed = seed * 16807 % 2147483647) / 2147483647;
-      paint.color = dust;
-      for (int i = 0; i < 320; i++) {
-        canvas.drawCircle(
-          Offset(next() * size.width, next() * size.height),
-          .4 + next() * .7,
-          paint,
-        );
-      }
+      drawCosmosGuideRings(
+        canvas,
+        projection,
+        ink,
+        highContrast: highContrast,
+      );
     }
 
     for (final star in data.stars) {
@@ -639,19 +652,12 @@ class _PreviewPainter extends CustomPainter {
       if (layer != null && lit != (layer == _Layer.stars)) continue;
       final projected = projection((x: star.x, y: star.y, z: star.z));
       if (projected == null) continue;
-      final color = !lit
-          ? dust
-          : star.ratio > .55
-          ? hover
-                ? ink
-                : accent
-          : base;
-      final depthScale = math.min(1.35, 2.2 / projected.depth);
-      canvas.drawCircle(
-        projected.point,
-        (lit ? 1 + star.ratio * 4.2 : .9) * depthScale,
-        paint..color = color,
-      );
+      final fog = cosmosStarFog(projected.depth);
+      final color = hover && star.ratio > .55
+          ? accent
+          : ink.withValues(alpha: baseAlpha * fog);
+      final r = cosmosStarRadius(star.plays, projected.depth);
+      canvas.drawCircle(projected.point, r, paint..color = color);
     }
   }
 
@@ -661,6 +667,7 @@ class _PreviewPainter extends CustomPainter {
       old.layer != layer ||
       old.ink != ink ||
       old.accent != accent ||
+      old.highContrast != highContrast ||
       old.yaw != yaw ||
       old.pitch != pitch ||
       old.distance != distance ||

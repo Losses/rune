@@ -126,6 +126,73 @@ class _LabelCache {
   }
 }
 
+/// Default orbital guide rings shared by the Cosmos preview, Hero flight
+/// shuttle, and full [CosmosSky].
+const List<(double, double)> kCosmosDefaultGuideRings = [
+  (.38, .12),
+  (.72, .095),
+  (1.06, .075),
+];
+
+final List<double> _cosmosBrightness = List<double>.generate(
+  66,
+  (n) => .95 + 1.35 * math.log(1 + n) / math.log(66),
+);
+
+final List<CosmosPosition> _cosmosOrbit = List<CosmosPosition>.generate(73, (
+  i,
+) {
+  final a = i * math.pi / 36;
+  return (x: math.cos(a), y: 0, z: math.sin(a));
+});
+
+/// Logarithmic star radius shared by preview, Hero shuttle, and [CosmosSky].
+double cosmosStarRadius(int plays, double depth) => math.max(
+  .85,
+  _cosmosBrightness[math.min(math.max(0, plays), 65)] *
+      math.min(1.35, 2.2 / depth),
+);
+
+/// Exponential depth fog factor shared by preview, Hero shuttle, and [CosmosSky].
+double cosmosStarFog(double depth) =>
+    math.max(.18, math.exp(-.42 * math.max(0.0, depth - 1.1)));
+
+/// Draws 3D orbital guide rings through [project] using the shared ring mesh.
+void drawCosmosGuideRings(
+  Canvas canvas,
+  CosmosProjection project,
+  Color ink, {
+  List<(double, double)> rings = kCosmosDefaultGuideRings,
+  bool highContrast = false,
+  Paint? stroke,
+}) {
+  final paint = (stroke ?? Paint())
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1;
+  for (final (r, opacity) in rings) {
+    final path = Path();
+    var started = false;
+    for (final p in _cosmosOrbit) {
+      final at = project(p * r)?.point;
+      if (at == null) {
+        started = false;
+      } else if (started) {
+        path.lineTo(at.dx, at.dy);
+      } else {
+        started = true;
+        path.moveTo(at.dx, at.dy);
+      }
+    }
+    canvas.drawPath(
+      path,
+      paint
+        // Guide rings must stay behind the route, even when the system
+        // maps all the secondary text brushes to the primary foreground.
+        ..color = ink.withValues(alpha: highContrast ? .24 : opacity),
+    );
+  }
+}
+
 class _SkyPainter extends CustomPainter {
   _SkyPainter(this.state, this.m, this.direction, this.scaler, this.months)
     : super(repaint: state._frame);
@@ -144,15 +211,6 @@ class _SkyPainter extends CustomPainter {
   CosmosSky get sky => state.widget;
   _SkyBuffers get buffers => state._buffers;
   Color get _routeAccent => sky.journey ? m.down : m.accent;
-
-  static final _brightness = List<double>.generate(
-    66,
-    (n) => .95 + 1.35 * math.log(1 + n) / math.log(66),
-  );
-  static final _orbit = List<CosmosPosition>.generate(73, (i) {
-    final a = i * math.pi / 36;
-    return (x: math.cos(a), y: 0, z: math.sin(a));
-  });
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -262,31 +320,16 @@ class _SkyPainter extends CustomPainter {
         (.96, .10),
       ],
       CosmosLens.instruments => const [(.48, .10), (.98, .06)],
-      _ => const [(.38, .12), (.72, .095), (1.06, .075)],
+      _ => kCosmosDefaultGuideRings,
     };
-    for (final (r, opacity) in rings) {
-      final path = Path();
-      var started = false;
-      for (final p in _orbit) {
-        final at = _project(p * r)?.point;
-        if (at == null) {
-          started = false;
-        } else if (started) {
-          path.lineTo(at.dx, at.dy);
-        } else {
-          started = true;
-          path.moveTo(at.dx, at.dy);
-        }
-      }
-      canvas.drawPath(
-        path,
-        _stroke
-          ..strokeWidth = 1
-          // Guide rings must stay behind the route, even when the system
-          // maps all the secondary text brushes to the primary foreground.
-          ..color = m.ink.withValues(alpha: m.highContrast ? .24 : opacity),
-      );
-    }
+    drawCosmosGuideRings(
+      canvas,
+      _project,
+      m.ink,
+      rings: rings,
+      highContrast: m.highContrast,
+      stroke: _stroke,
+    );
   }
 
   void _path(Canvas canvas, CosmosRoute route) {
@@ -372,11 +415,7 @@ class _SkyPainter extends CustomPainter {
       final p = _project(state._position(index));
       if (p == null || !bounds.contains(p.point)) return;
       buffers.record(index, p.point);
-      var r = math.max(
-        .85,
-        _brightness[math.min(map.plays(index), 65)] *
-            math.min(1.35, 2.2 / p.depth),
-      );
+      var r = cosmosStarRadius(map.plays(index), p.depth);
       if (highlight) {
         final seed = sky.selected == index;
         if (route == null) r = seed ? 4.2 : math.max(2.0, r + .5);
@@ -391,10 +430,7 @@ class _SkyPainter extends CustomPainter {
           _fill..color = m.ink.withValues(alpha: opacity),
         );
       } else {
-        final fog = math.max(
-          .18,
-          math.exp(-.42 * math.max(0.0, p.depth - 1.1)),
-        );
+        final fog = cosmosStarFog(p.depth);
         if (batch) {
           buffers.group(r, fog);
         } else {
