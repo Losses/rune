@@ -578,17 +578,33 @@ void main() {
 
         expect(find.byType(ParentLink), findsOneWidget);
         expect(find.byType(SlibingLink), findsNWidgets(3));
-        expect(find.widgetWithText(ParentLink, 'Rune'), findsOneWidget);
+        expect(find.widgetWithText(ParentLink, 'History'), findsOneWidget);
+        expect(find.widgetWithText(ParentLink, 'Rune'), findsNothing);
         for (final label in ['Overview', 'Cosmos', 'Timeline']) {
           expect(find.widgetWithText(SlibingLink, label), findsOneWidget);
         }
+
+        $history.push(_page(historyCosmosRoute));
+        $router.update(historyCosmosRoute, null);
+        await tester.pumpAndSettle();
+
+        expect(find.widgetWithText(ParentLink, 'History'), findsOneWidget);
+        expect(find.widgetWithText(ParentLink, 'Rune'), findsNothing);
+
+        $history.replace(_page(historyTimelineRoute));
+        $router.update(historyTimelineRoute, null);
+        await tester.pumpAndSettle();
+
+        expect(find.widgetWithText(ParentLink, 'History'), findsOneWidget);
+        expect(find.widgetWithText(ParentLink, 'Rune'), findsNothing);
 
         $history.push(_page(historyActivityRoute));
         $router.update(historyActivityRoute, null);
         await tester.pumpAndSettle();
 
         expect(find.byType(ParentLink), findsOneWidget);
-        expect(find.widgetWithText(ParentLink, 'Overview'), findsOneWidget);
+        expect(find.widgetWithText(ParentLink, 'History'), findsOneWidget);
+        expect(find.widgetWithText(ParentLink, 'Overview'), findsNothing);
         expect(find.byType(SlibingLink), findsNWidgets(6));
         for (final label in [
           'Activity',

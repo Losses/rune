@@ -116,21 +116,22 @@ RouteEntry? headerOpener(
       return (parent: previousItem, opener: previous);
     }
   }
-  if (_isTopLevelHistoryRoute(path)) {
-    return (
-      parent: navigationQuery.getParent(historyRoute, isZune),
-      opener: null,
-    );
-  }
-  if (_isDeepHistoryRoute(path)) {
-    return (
-      parent: NavigationItem(
-        (context) => S.of(context).historyOverview,
-        historyRoute,
-        hidden: true,
-      ),
-      opener: null,
-    );
+  if (_isTopLevelHistoryRoute(path) || _isDeepHistoryRoute(path)) {
+    final historyItem = navigationQuery.getItem(historyRoute, isZune);
+    if (historyItem != null) {
+      return (
+        parent: path == historyRoute
+            ? NavigationItem(
+                historyItem.titleBuilder,
+                historyRoute,
+                onTap: (_) {
+                  if (!$popTo('/library')) $replace('/library');
+                },
+              )
+            : historyItem,
+        opener: null,
+      );
+    }
   }
   return (parent: parent, opener: null);
 }
