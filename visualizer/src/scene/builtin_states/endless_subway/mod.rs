@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 #[cfg(not(test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{DeviceTier, UpdateContext};
 
 use self::atlas::Atlas;
@@ -38,6 +39,7 @@ const IN_LOW: usize = 1;
 const IN_MID: usize = 2;
 const IN_HIGH: usize = 3;
 const IN_IMPACT: usize = 4;
+const IN_BUILD: usize = 5;
 
 // `scene.toml` param indices
 const PM_SKIN: usize = 0;
@@ -318,7 +320,7 @@ impl EndlessSubwayState {
         let fired = rt.timeline.pump(
             eval_t,
             ctx.chart,
-            ctx.music.tempo,
+            ctx.music.beat_tempo,
             inp(ctx, IN_ENERGY),
             inp(ctx, IN_LOW),
             inp(ctx, IN_MID),
@@ -349,7 +351,8 @@ impl EndlessSubwayState {
             eval_t,
             rt.wall,
             walk_speed,
-            ctx.music.tempo,
+            ctx.music.beat_tempo,
+            has_chart,
             &rt.beats,
             &mut rt.world,
             &rt.atlas,
@@ -439,9 +442,13 @@ impl EndlessSubwayState {
         let hue = rt.fog.hue;
         let under = rt.flood.under;
 
+        // The step of the gait deepens as the next section is announced: in this frame's
+        // picture only. The walk, the flood, the fog and the rest read the eye as it was.
+        let lean = BUILD_LEAN * build_at(ctx.inputs, IN_BUILD) * rt.cam.bob();
+        let seen = [eye[0], eye[1] - lean, eye[2]];
         let frame_params = FrameParams {
-            eye,
-            target: [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]],
+            eye: seen,
+            target: [seen[0] + fwd[0], seen[1] + fwd[1], seen[2] + fwd[2]],
             time: eval_t,
             wtime: rt.wall,
             quality: budget.quality,
@@ -516,6 +523,7 @@ mod tests {
     ) -> (Vec<f32>, CpuSurface) {
         let music = MusicValues {
             tempo: 120.0,
+            beat_tempo: 120.0,
             ..Default::default()
         };
         let inputs = [0.65, 0.75, 0.5, 0.45, if index == 3 { 1.0 } else { 0.0 }];
@@ -889,6 +897,7 @@ mod tests {
             let mut pc = PixelCityState::default();
             let music = MusicValues {
                 tempo: 120.0,
+                beat_tempo: 120.0,
                 ..Default::default()
             };
             let inputs = [0.65, 0.75, 0.5, 0.45, 0.0];

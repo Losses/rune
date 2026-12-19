@@ -50,11 +50,15 @@ id = "local_time"
 label = "The time of day on the device's clock (hours)"
 range = [-1.0, 24.0]
 
+[[input]]
+id = "build"
+label = "How strongly the next section is announced"
+
 [[bind]]
 target = "energy"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85], smooth = 0.5 }
+when = { from = [0.2, 0.85], smooth = 0.5, contrast = "dynamics" }
 
 [[bind]]
 target = "low"
@@ -82,6 +86,13 @@ target = "local_time"
 source = "local_time"
 how = "follow"
 when = { clamp = false, to = [0.0, 1.0] }
+
+[[bind]]
+target = "build"
+source = "build"
+how = "follow"
+when = { smooth = 0.5 }
+fallback = "rest"
 
 # ---- Aquarium ----
 

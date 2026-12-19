@@ -19,6 +19,7 @@
 
 use std::f32::consts::{PI, TAU};
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{UpdateContext, rv_hash2, rv_unit};
 
 /// Seconds a tick of the original's clock lasts.
@@ -43,6 +44,12 @@ const IN_IMPACT: usize = 5;
 const IN_TREBLE: usize = 6;
 const IN_SNARE: usize = 7;
 const IN_LOCAL_TIME: usize = 8;
+const IN_BUILD: usize = 9;
+
+/// The stage row of the feet of a standing sheep, and the offset of its hips under its pose `y`.
+/// The crouch of the wind-up is a share (`BUILD_LEAN`) of the leg these two make.
+const STAND_FOOT_Y: f32 = 35.0;
+const HIP_OFFSET_Y: f32 = 15.0;
 
 // scene.toml declares the parameters in this order.
 const PM_BUSY_AT: usize = 0;
@@ -984,10 +991,10 @@ pub(crate) fn pack_sheep_into(
             foot_y = y + 35.0;
         } else {
             foot_x = STAND[leg];
-            foot_y = 35.0;
+            foot_y = STAND_FOOT_Y;
             knee_x = ((foot_x + top_x) * 0.5).floor() - (y * 0.5).floor();
         }
-        let top_y = y + 15.0;
+        let top_y = y + HIP_OFFSET_Y;
         let knee_y = ((foot_y + top_y) * 0.5).floor();
         set!(blocks::LEGS + leg, [top_x, knee_x, knee_y, foot_x], SLIDE);
         feet[leg] = foot_y;
@@ -1740,9 +1747,20 @@ impl BellamyState {
 
         let mut out = Out::new();
         let spin = self.ps.spin;
+        // The wind-up: a sheep that stands on the ground sinks as the next section is announced.
+        // This tick's drawing only (`ps` and the pose the other parts read stay as they were).
+        let crouch = if pose.y >= 0 {
+            ((STAND_FOOT_Y - HIP_OFFSET_Y) * BUILD_LEAN * build_at(ctx.inputs, IN_BUILD)).round()
+                as i32
+        } else {
+            0
+        };
         self.sheep(
             &mut out,
-            pose,
+            PoseArgs {
+                y: pose.y + crouch,
+                ..pose
+            },
             spin,
             prm(ctx, PM_SKIN).round().clamp(0.0, 7.0) as i32,
         );

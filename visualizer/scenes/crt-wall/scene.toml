@@ -198,6 +198,16 @@ id = "energy"
 label = "The energy of the moment, spread over the whole range and eased over a second (0 to 1)"
 rest = 0.5
 
+[[input]]
+id = "beat_pace"
+label = "How long a beat is, against a song of 90 bpm (`beat_tempo`, held to 0.25 to 3)"
+range = [0.25, 3.0]
+rest = 1.0
+
+[[input]]
+id = "build"
+label = "How strongly the next section is announced"
+
 [[bind]]
 target = "beat"
 source = "hits"
@@ -231,6 +241,14 @@ source = "tempo"
 how = "follow"
 when = { from = [22.5, 270.0], to = [0.25, 3.0] }
 
+# The same for the length of a beat: half a beat is the least between two steps of the wall, and a
+# beat is the grid's, not the motion's.
+[[bind]]
+target = "beat_pace"
+source = "beat_tempo"
+how = "follow"
+when = { from = [22.5, 270.0], to = [0.25, 3.0] }
+
 # How much is heard, eased over half a second so that what moves with it slows with a song's own
 # fade (the camera, the snow's bar); the step counter only counts while it is above 0.3.
 [[bind]]
@@ -253,7 +271,14 @@ how = "follow"
 target = "energy"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85], smooth = 1.0, per = "second" }
+when = { from = [0.2, 0.85], smooth = 1.0, per = "second", contrast = "dynamics" }
+
+[[bind]]
+target = "build"
+source = "build"
+how = "follow"
+when = { smooth = 0.5 }
+fallback = "rest"
 
 # ---- Screens ----
 

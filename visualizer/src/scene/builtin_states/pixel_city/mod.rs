@@ -50,6 +50,7 @@ use std::sync::OnceLock;
 #[cfg(not(test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{DeviceTier, UpdateContext};
 
 #[cfg(not(test))]
@@ -68,6 +69,7 @@ const IN_MID: usize = 2;
 const IN_HIGH: usize = 3;
 const IN_IMPACT: usize = 4;
 const IN_LOCAL_TIME: usize = 5;
+const IN_BUILD: usize = 6;
 
 // `scene.toml` param indices
 const PM_STYLE: usize = 0;
@@ -152,6 +154,12 @@ impl Default for PixelCityState {
 }
 
 impl PixelCityState {
+    /// The camera that carries over from one frame to the next, which `build` must never move.
+    #[cfg(test)]
+    pub(super) fn carried_over(&self) -> Vec<u32> {
+        vec![self.cam_x.to_bits(), self.cam_y.to_bits()]
+    }
+
     /// Choose tier-appropriate art resolution with an exact integer `px_scale`
     /// plus a 1-art-pixel scroll guard border (`W = ceil(screen / scale) + 1`),
     /// keeping T3 at 3/4 of 640x360 = 480x270
@@ -263,7 +271,7 @@ impl PixelCityState {
         self.timeline.pump(
             eval_t,
             ctx.chart,
-            ctx.music.tempo,
+            ctx.music.beat_tempo,
             inp(ctx, IN_ENERGY),
             inp(ctx, IN_LOW),
             inp(ctx, IN_MID),
@@ -272,7 +280,8 @@ impl PixelCityState {
         );
 
         // Camera smoothly tracks the advancing build front.
-        let q_s = self.timeline.q_smooth(eval_t + 0.6);
+        let ahead = 0.6;
+        let q_s = self.timeline.q_smooth(eval_t + ahead);
         let target_y = 8.0 * q_s;
         if !self.cam_init {
             self.cam_y = target_y;
@@ -309,7 +318,18 @@ impl PixelCityState {
             ctx.frame.resolution.1,
             ctx.frame.tier,
         );
-        let cam_y_shaken = self.cam_y + shake;
+        // As the next section is announced the picture looks further ahead along the build front:
+        // this frame's drawing only, `cam_y` and what gets built do not change.
+        let b = build_at(ctx.inputs, IN_BUILD);
+        let build_lead = if b > 0.0 {
+            8.0 * (self
+                .timeline
+                .q_smooth(eval_t + 0.6 * (1.0 + BUILD_LEAN * b))
+                - q_s)
+        } else {
+            0.0
+        };
+        let cam_y_shaken = self.cam_y + build_lead + shake;
         let left = self.cam_x - (art_w as f32 - 1.0) * 0.5;
         let bottom = cam_y_shaken - (art_h as f32 - 1.0) * 0.5;
         let cx = left.floor() as i32;
@@ -441,6 +461,7 @@ mod tests {
             Self {
                 music: MusicValues {
                     tempo: 122.0,
+                    beat_tempo: 122.0,
                     ..Default::default()
                 },
                 inputs: [0.6, 0.7, 0.5, 0.4, 0.0, hour],
@@ -1247,5 +1268,33 @@ mod tests {
                 assert_eq!(got.rgba, want.rgba, "hour {hour}: {label}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod build_lean {
+    use super::*;
+    use crate::scene::builtin_states::testkit::{Parts, run};
+
+    /// `build` moves where the camera looks, not the graded palette the city is drawn in.
+    #[test]
+    fn build_leaves_the_graded_palette_as_it_was() {
+        let parts = Parts::of("City Craft");
+        let at = |b: f32| {
+            let (state, _) = run(
+                &parts,
+                PixelCityState::default(),
+                |_| (b, 0),
+                12,
+                |s, c| s.update(c),
+            );
+            state
+                .palette
+                .iter()
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(0.0), at(1.0));
     }
 }

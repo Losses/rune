@@ -677,6 +677,7 @@ mod tests {
                     snare: h(2.0),
                     hat: h(3.0),
                     energy: 2.0 * h(4.0),
+                    audible: h(4.0),
                 },
                 Levels {
                     bass: (3.0 * h(5.0)) as f32,
