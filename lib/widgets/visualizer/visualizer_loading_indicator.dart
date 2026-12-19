@@ -6,7 +6,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../../l10n/app_localizations.dart';
 
 /// Restrained Fluent/Zune-minimalist loading indicator displayed on the
-/// visualizer surface while a CPU-surface scene prepares its first frame.
+/// visualizer surface while a scene prepares its first frame.
 ///
 /// Reuses Rune's bundled `assets/linux-tray-light.svg` gear mark with a calm
 /// linear rotation that automatically stops when reduced motion is enabled.

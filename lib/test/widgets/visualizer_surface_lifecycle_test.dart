@@ -27,10 +27,23 @@ import '../../widgets/visualizer/visualizer_controller.dart';
 import '../../widgets/visualizer/visualizer_surface.dart';
 
 class _OpenLibrary extends ChangeNotifier implements LibraryOpenStateProvider {
+  _OpenLibrary({bool remoteControl = false}) : _remoteControl = remoteControl;
+
   bool _open = true;
+  bool _remoteControl;
 
   @override
   bool get hasOpenLibrary => _open;
+
+  @override
+  bool get isRemoteControl => _open && _remoteControl;
+
+  /// A library of another kind takes the place of the open one: one that
+  /// controls another device, or one that plays on this device.
+  void switchTo({required bool remoteControl}) {
+    _remoteControl = remoteControl;
+    notifyListeners();
+  }
 
   @override
   bool get isOpeningAtStartup => false;
@@ -299,12 +312,15 @@ void main() {
     });
   });
 
-  group('the visualizer surface as a consumer of the spectrum', () {
+  group('the visualizer surface as a consumer of the spectrum, which it is '
+      'while the app controls another device', () {
     late VisualizerScenesProvider scenes;
     late VisualizerTierProvider tier;
     late VisualizerController controller;
+    late _OpenLibrary library;
 
     setUp(() {
+      library = _OpenLibrary(remoteControl: true);
       scenes = _scenes();
       tier = VisualizerTierProvider(autoLoad: false);
       controller = VisualizerController();
@@ -318,6 +334,9 @@ void main() {
       await tester.pumpWidget(
         MultiProvider(
           providers: [
+            ChangeNotifierProvider<LibraryOpenStateProvider>.value(
+              value: library,
+            ),
             ChangeNotifierProvider<VisualizerScenesProvider>.value(
               value: scenes,
             ),
@@ -339,7 +358,124 @@ void main() {
       controller.dispose();
       scenes.dispose();
       tier.dispose();
+      library.dispose();
     }
+
+    testWidgets('the visualizer of what plays on this device asks for no '
+        'spectrum, shown or gone', (tester) async {
+      library.switchTo(remoteControl: false);
+      final sent = <bool>[];
+      final registry = FFTVisualizerRegistry.forTesting(
+        onEnabledChanged: sent.add,
+      );
+      await pump(tester, registry, surface: true);
+      expect(find.byType(VisualizerSurface), findsOneWidget);
+      expect(sent, isEmpty);
+      expect(registry.shouldCalculateFFT, isFalse);
+
+      await pump(tester, registry, surface: false);
+      expect(sent, isEmpty);
+
+      await finish(tester);
+    });
+
+    testWidgets('the bars of what plays on this device switch the spectrum '
+        'off when they go away, whatever the visualizer shows', (tester) async {
+      library.switchTo(remoteControl: false);
+      final sent = <bool>[];
+      final registry = FFTVisualizerRegistry.forTesting(
+        onEnabledChanged: sent.add,
+      );
+      final bars = Object();
+      registry.register(bars);
+      await pump(tester, registry, surface: true);
+      expect(sent, [true]);
+
+      registry.unregister(bars);
+      expect(sent, [true, false]);
+
+      await finish(tester);
+    });
+
+    testWidgets('the visualizer follows the open library while it is shown: '
+        'it asks for the spectrum once the app controls another device, and '
+        'no longer once it does not', (tester) async {
+      library.switchTo(remoteControl: false);
+      final sent = <bool>[];
+      final registry = FFTVisualizerRegistry.forTesting(
+        onEnabledChanged: sent.add,
+      );
+      await pump(tester, registry, surface: true);
+      final shown = tester.state(find.byType(VisualizerSurface));
+      expect(sent, isEmpty);
+
+      library.switchTo(remoteControl: true);
+      expect(sent, [true]);
+      // The library tells of every change of its records.
+      library.switchTo(remoteControl: true);
+      expect(sent, [true]);
+
+      library.switchTo(remoteControl: false);
+      expect(sent, [true, false]);
+
+      library.switchTo(remoteControl: true);
+      expect(sent, [true, false, true]);
+      await tester.pump();
+      expect(tester.state(find.byType(VisualizerSurface)), same(shown));
+
+      await pump(tester, registry, surface: false);
+      expect(sent, [true, false, true, false]);
+      // Gone, it no longer follows.
+      library.switchTo(remoteControl: false);
+      library.switchTo(remoteControl: true);
+      expect(sent, [true, false, true, false]);
+
+      await finish(tester);
+    });
+
+    testWidgets('the visualizer that no longer needs the spectrum leaves it '
+        'on for the bars', (tester) async {
+      final sent = <bool>[];
+      final registry = FFTVisualizerRegistry.forTesting(
+        onEnabledChanged: sent.add,
+      );
+      final bars = Object();
+      registry.register(bars);
+      await pump(tester, registry, surface: true);
+
+      library.switchTo(remoteControl: false);
+      expect(sent, [true]);
+      registry.unregister(bars);
+      expect(sent, [true, false]);
+
+      await finish(tester);
+    });
+
+    testWidgets('the visualizer in a tree without an open library asks for '
+        'no spectrum', (tester) async {
+      final sent = <bool>[];
+      final registry = FFTVisualizerRegistry.forTesting(
+        onEnabledChanged: sent.add,
+      );
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<VisualizerScenesProvider>.value(
+              value: scenes,
+            ),
+            ChangeNotifierProvider<VisualizerTierProvider>.value(value: tier),
+          ],
+          child: FluentApp(
+            home: _Page(controller: controller, sent: [], fft: registry),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(VisualizerSurface), findsOneWidget);
+      expect(sent, isEmpty);
+
+      await finish(tester);
+    });
 
     testWidgets('the bars that go away while the visualizer is shown do not '
         'switch the spectrum off', (tester) async {

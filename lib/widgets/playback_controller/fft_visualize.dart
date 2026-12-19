@@ -46,7 +46,8 @@ class FFTVisualizerRegistry {
   /// Whether realtime FFT should be computed and broadcast: whenever either
   /// a main-window consumer of the spectrum is mounted while the main window
   /// is visible, or the desktop assistant is open and visible. The consumers
-  /// are the spectrum widgets and the visualizer surface.
+  /// are the spectrum widgets and, while the app controls another device, the
+  /// visualizer surface.
   bool get shouldCalculateFFT =>
       (_visualizers.isNotEmpty && _isWindowVisible) || _isAssistantVisible;
 

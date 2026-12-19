@@ -10,6 +10,7 @@ import 'package:rinf/rinf.dart';
 import 'package:rune_gl_texture/rune_gl_texture.dart';
 
 import '../../bindings/bindings.dart';
+import '../../providers/library_open_state.dart';
 import '../../providers/visualizer_scenes.dart';
 import '../../providers/visualizer_tier.dart';
 import '../../utils/api/request_failure.dart';
@@ -279,6 +280,15 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   Timer? _statusTimer;
   final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
   RuneGlWarmupProgress? _warmupProgress;
+  // Whether the native texture has the prepared scene, and whether a frame of
+  // it was presented since. A frame that was on its way when the scene
+  // changed is one of the scene before.
+  bool _nativeSceneReady = false;
+  final ValueNotifier<bool> _hasNativeFrame = ValueNotifier(false);
+  // The open library, which tells whether the app controls another device.
+  // None in a tree without one.
+  LibraryOpenStateProvider? _library;
+  bool _consumesSpectrum = false;
 
   VisualizerController get _controller => widget.controller;
   bool get _isUsingNativeGl =>
@@ -294,12 +304,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _visibility =
         widget.debugVisibilityCoordinator ?? VisualizerVisibilityCoordinator();
     _problems = VisualizerProblemCoordinator(_controller);
-    // The scenes draw from the spectrum the bars of the playback controller
-    // ask for. While the app controls another device that device computes it,
-    // and stops when told the last consumer is gone: the surface is one for
-    // as long as it is mounted, with or without the bars.
     _fft = widget.debugFftRegistry ?? FFTVisualizerRegistry();
-    _fft.register(this);
+    _library = Provider.of<LibraryOpenStateProvider?>(context, listen: false);
+    _library?.addListener(_syncSpectrumConsumer);
+    _syncSpectrumConsumer();
     _controller.attach(resumesScene: _scenes.resumesScene);
 
     _renderer = PixelSurfaceRenderer(
@@ -363,8 +371,12 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           }
           _renderer.clearVisualState();
           _hasFrame.value = false;
+          // The texture reports the scene ready again only when it is given
+          // another one.
+          if (prevNativeScene != nextNativeScene) _forgetNativeFrame();
         } else {
           _warmupProgress = null;
+          _forgetNativeFrame();
           if (!_controller.isDisposed) {
             _controller.nativeTextureId.value = null;
           }
@@ -423,6 +435,27 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     }
   }
 
+  /// While the app controls another device, the scenes draw from the
+  /// spectrum that device computes for the bars of the playback controller,
+  /// and it stops computing when told the last consumer is gone: the surface
+  /// is one then, with or without the bars. What plays on this device is
+  /// drawn from its PCM tap, and asks for no spectrum.
+  void _syncSpectrumConsumer() {
+    final consumes = _library?.isRemoteControl ?? false;
+    if (consumes == _consumesSpectrum) return;
+    _consumesSpectrum = consumes;
+    if (consumes) {
+      _fft.register(this);
+    } else {
+      _fft.unregister(this);
+    }
+  }
+
+  void _forgetNativeFrame() {
+    _nativeSceneReady = false;
+    _hasNativeFrame.value = false;
+  }
+
   void _clearToCoverWall() {
     final wasUsingNativeGl = _isUsingNativeGl;
     _latestFrame = null;
@@ -432,6 +465,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _stableFrameCount = 0;
     _sceneRendered = false;
     _warmupProgress = null;
+    _forgetNativeFrame();
     _sleep.cancel();
     if (_ticker.isActive) {
       _ticker.stop();
@@ -599,7 +633,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _disposed = true;
     VisualizerSurface.active -= 1;
     _visibility.unregisterSurface();
-    _fft.unregister(this);
+    _library?.removeListener(_syncSpectrumConsumer);
+    if (_consumesSpectrum) _fft.unregister(this);
     WidgetsBinding.instance.removeObserver(this);
     _sleep.cancel();
     _ticker.stop();
@@ -608,6 +643,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _frameSub?.cancel();
     _controller.detach();
     _hasFrame.dispose();
+    _hasNativeFrame.dispose();
 
     final controller = _controller;
     final renderer = _renderer;
@@ -715,6 +751,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
 
   void _handleNativeGlReady() {
     if (_disposed) return;
+    _nativeSceneReady = true;
     _problems.clearShaderError();
     _controller.stopWaiting();
   }
@@ -726,6 +763,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
 
   void _handleNativeGlFrameRendered() {
     if (_disposed || !_isUsingNativeGl) return;
+    if (_nativeSceneReady) _hasNativeFrame.value = true;
     _stableFrameCount += 1;
     if (!_sceneRendered && _stableFrameCount >= _stableNativeFrames) {
       _sceneRendered = true;
@@ -798,6 +836,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       // Scenes that render at 1:1 (`meadow`, `validation`) never defer Phase A
       // and must stay on 30 fps `TierFramePace.shared`.
       final usesAbTimeSlicing = profile.usesAbTimeSlicingForScene(nativeScene);
+      final warmup = _warmupProgress;
+      final isWarmingUp = warmup != null && warmup.active && !warmup.isComplete;
       return ColoredBox(
         key: const ValueKey('visualizer_native_gl'),
         color: Colors.black,
@@ -829,6 +869,20 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
               warmupOnFirstOpen: true,
               warmupTier: tier.number,
               onWarmupProgress: _handleNativeGlWarmupProgress,
+            ),
+            // Under the progress of the warm-up, which covers it: one of the
+            // two is shown at a time.
+            ListenableBuilder(
+              listenable: Listenable.merge([
+                _hasNativeFrame,
+                _controller.problem,
+              ]),
+              builder: (context, _) => VisualizerLoadingOverlay(
+                visible:
+                    !_hasNativeFrame.value &&
+                    !isWarmingUp &&
+                    _controller.problem.value == null,
+              ),
             ),
             VisualizerWarmupOverlay(progress: _warmupProgress),
           ],

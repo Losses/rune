@@ -132,9 +132,13 @@ class _MoreState extends State<_More> {
 /// The cover wall page as far as a remote is concerned: the visualizer, the
 /// keys of the page and its button for the scenes.
 class _CoverWall extends StatefulWidget {
-  const _CoverWall(this.log);
+  const _CoverWall(this.log, {required this.leave});
 
   final _Log log;
+
+  /// Whether the page has its button to leave it, as the app's has. Without
+  /// one, and without a visualizer, nothing on the page can be focused.
+  final bool leave;
 
   @override
   State<_CoverWall> createState() => _CoverWallState();
@@ -181,13 +185,14 @@ class _CoverWallState extends State<_CoverWall> {
               ),
             ),
           // The page's own way out, which a television shows as a phone does.
-          Positioned(
-            left: 16,
-            top: 16,
-            child: DirectionalAutoHide(
-              child: _button('Leave', showCoverArtWall),
+          if (widget.leave)
+            Positioned(
+              left: 16,
+              top: 16,
+              child: DirectionalAutoHide(
+                child: _button('Leave', showCoverArtWall),
+              ),
             ),
-          ),
           if (showVisualizer)
             Positioned(
               right: 16,
@@ -213,6 +218,7 @@ Widget _library({
   required VisualizerScenesProvider scenes,
   required VisualizerTierProvider tier,
   required _Lab lab,
+  bool leave = true,
 }) => MultiProvider(
   providers: [
     ChangeNotifierProvider<VisualizerLabProvider>.value(value: lab),
@@ -274,7 +280,7 @@ Widget _library({
                         reverseTransitionDuration: Duration.zero,
                         pageBuilder: (context, _, _) =>
                             settings.name == '/cover_wall'
-                            ? _CoverWall(log)
+                            ? _CoverWall(log, leave: leave)
                             : Center(
                                 child: _button(
                                   'Item of ${settings.name}',
@@ -331,6 +337,16 @@ FocusNode _node(WidgetTester tester, String label) =>
 bool _focused(WidgetTester tester, String label) =>
     _node(tester, label).hasPrimaryFocus;
 
+/// The focus node of the button that opens the menu of the scenes.
+FocusNode _scenesButton(WidgetTester tester) => Focus.of(
+  tester.element(
+    find.descendant(
+      of: find.byType(SceneMenuButton),
+      matching: find.byType(Icon),
+    ),
+  ),
+);
+
 /// Whether the focus is on nothing that can be seen.
 bool _focusIsParked() =>
     FocusManager.instance.primaryFocus?.debugLabel == 'DirectionalAutoHide';
@@ -386,6 +402,7 @@ void main() {
       WidgetTester tester, {
       bool visualizer = true,
       bool enter = true,
+      bool leave = true,
     }) async {
       debugIsTvOS = true;
       debugTvOSVisualizerDefine = true;
@@ -414,7 +431,7 @@ void main() {
         lab.dispose();
       });
       await tester.pumpWidget(
-        _library(log: log, scenes: scenes, tier: tier, lab: lab),
+        _library(log: log, scenes: scenes, tier: tier, lab: lab, leave: leave),
       );
       await tester.pumpAndSettle();
       if (!enter) return;
@@ -516,6 +533,92 @@ void main() {
       await _settle(tester);
       expect(_focused(tester, 'Play'), isTrue);
       expect(log.plays, 0);
+    });
+
+    testWidgets('the controls a held key showed hide again when the app '
+        'leaves the foreground before the key is let go', (tester) async {
+      await open(tester);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowDown);
+      await _settle(tester);
+      expect(_shown(tester, 'Play'), isTrue);
+      expect(_focusIsParked(), isTrue);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await _settle(tester);
+      expect(_shown(tester, 'Play'), isFalse);
+      expect(_shown(tester, 'Library'), isFalse);
+      expect(_focusIsParked(), isTrue);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await _settle(tester);
+      expect(_shown(tester, 'Play'), isFalse);
+      expect(_focusIsParked(), isTrue);
+
+      // The release that comes late, if it comes, shows nothing.
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowDown);
+      await _settle(tester);
+      expect(_shown(tester, 'Play'), isFalse);
+      expect(_focusIsParked(), isTrue);
+
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+      expect(_shown(tester, 'Play'), isTrue);
+      expect(_focused(tester, 'Play'), isTrue);
+    });
+
+    testWidgets('the app leaving the foreground leaves the shown controls '
+        'that have the focus as they are', (tester) async {
+      await open(tester);
+      await reveal(tester);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await _settle(tester);
+      expect(_shown(tester, 'Play'), isTrue);
+      expect(_focused(tester, 'Play'), isTrue);
+    });
+
+    testWidgets('a key pressed while the controls are shown with nothing '
+        'focused, the release of the key that showed them being lost, moves '
+        'the focus to them at once and activates nothing', (tester) async {
+      await open(tester);
+
+      // Its release never arrives.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowDown);
+      await _settle(tester);
+      expect(_shown(tester, 'Play'), isTrue);
+      expect(_focusIsParked(), isTrue);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+      await _settle(tester);
+      expect(_focused(tester, 'Play'), isTrue);
+      expect(log.plays, 0);
+
+      // The press is still held on the button that has the focus now.
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+      await _settle(tester);
+      expect(log.plays, 0);
+      expect(_focused(tester, 'Play'), isTrue);
+      expect(_shown(tester, 'Play'), isTrue);
+
+      // The next press is the button's.
+      await _press(tester, LogicalKeyboardKey.enter);
+      expect(log.plays, 1);
+
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowDown);
+      await _settle(tester);
+      expect(_focused(tester, 'Play'), isTrue);
     });
 
     testWidgets('Back on the hidden controls leaves the page, which stops '
@@ -745,6 +848,20 @@ void main() {
       expect(find.text('Meadow'), findsNothing);
       expect(log.nexts + log.previouses + log.randoms, 0);
       expect($router.path, '/cover_wall');
+      // The menu gives the focus back to its button.
+      expect(_scenesButton(tester).hasPrimaryFocus, isTrue);
+      expect(_shown(tester, 'Play'), isTrue);
+
+      // So does a menu that Back closes, which chooses nothing and hides
+      // nothing.
+      await _press(tester, LogicalKeyboardKey.enter);
+      expect(find.text('Meadow'), findsOneWidget);
+      await _back(tester);
+      expect(find.text('Meadow'), findsNothing);
+      expect(log.scenes, ['builtin:Meadow']);
+      expect(_scenesButton(tester).hasPrimaryFocus, isTrue);
+      expect(_shown(tester, 'Play'), isTrue);
+      expect($router.path, '/cover_wall');
     });
 
     testWidgets('Play/Pause plays and pauses whether the controls are hidden '
@@ -775,6 +892,22 @@ void main() {
         expect(_shown(tester, label), isTrue, reason: label);
       }
       expect(_focusIsParked(), isFalse);
+
+      await _back(tester);
+      expect($router.path, '/library');
+    });
+
+    testWidgets('a plain cover wall with nothing of its own to focus leaves '
+        'the focus on the controls around it', (tester) async {
+      await open(tester, visualizer: false, leave: false);
+
+      expect($router.path, '/cover_wall');
+      await tester.pump(_idle);
+      await _settle(tester);
+      expect(tester.takeException(), isNull);
+      expect(_shown(tester, 'Play'), isTrue);
+      expect(_focusIsParked(), isFalse);
+      expect(_focused(tester, 'Library'), isTrue);
 
       await _back(tester);
       expect($router.path, '/library');

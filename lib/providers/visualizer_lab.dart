@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import '../bindings/bindings.dart';
 import '../constants/configurations.dart';
 import '../constants/settings_manager.dart';
+import '../utils/platform.dart';
 import '../utils/visualizer_supported.dart';
 import '../utils/api/request_failure.dart';
 import '../utils/rune_log.dart';
@@ -168,7 +169,10 @@ class VisualizerLabProvider extends ChangeNotifier {
   VisualizerLabProvider() {
     _rows.addListener(notifyListeners);
     $router.addListener(_onRoute);
-    if (isVisualizerSupported) _load();
+    // The lab is worked with a pointer, so it is hidden with a remote. What
+    // was saved for it stays unread there, the setting that switches it on
+    // included.
+    if (isVisualizerSupported && !usesDirectionalInput) _load();
   }
 
   // Leaving the cover wall page closes the overlay.

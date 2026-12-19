@@ -400,8 +400,10 @@ FocusNode? _firstInReadingOrder(
   Iterable<FocusNode> nodes,
   FocusScopeNode scope,
 ) {
+  // Reading order is read from where the controls are, and a page that is
+  // kept under another one may never have been laid out.
   final controls = nodes
-      .where((node) => node is! FocusScopeNode && node.context != null)
+      .where((node) => node is! FocusScopeNode && _isLaidOut(node))
       .toList();
   if (controls.isEmpty) return null;
   return ReadingOrderTraversalPolicy()

@@ -33,6 +33,10 @@ final _directionKeys = <LogicalKeyboardKey>{
 ///   shows the controls, and moves the focus to the playback controls once
 ///   the key is let go, so that a key that is held activates nothing. Back is
 ///   left to the app, which leaves the view.
+/// * Shown before the key was let go: when the app leaves the foreground the
+///   controls hide again, and another key that is pressed moves the focus to
+///   them at once without doing anything else, so that a release that never
+///   arrives does not leave them shown with nothing focused.
 /// * Shown: the keys are those of the controls. [hide] hides them again, which
 ///   is what Back does first. They also hide after [idleDelay] without a key
 ///   press, unless a slider is being adjusted or a menu or dialog is open.
@@ -77,7 +81,8 @@ class DirectionalAutoHideScope extends StatefulWidget {
       _DirectionalAutoHideScopeState();
 }
 
-class _DirectionalAutoHideScopeState extends State<DirectionalAutoHideScope> {
+class _DirectionalAutoHideScopeState extends State<DirectionalAutoHideScope>
+    with WidgetsBindingObserver {
   /// Holds the focus while the controls are hidden, so that no control that
   /// cannot be seen has it. It shows nothing itself.
   final _holder = FocusNode(
@@ -98,6 +103,10 @@ class _DirectionalAutoHideScopeState extends State<DirectionalAutoHideScope> {
   /// The control the focus returns to when the view is left.
   FocusNode? _entry;
 
+  /// The key whose press moved the focus to the controls while it was still
+  /// held. The rest of that press is kept from the control that got the focus.
+  LogicalKeyboardKey? _spentKey;
+
   bool get _on => _attached && widget.active;
 
   bool get _shown => DirectionalAutoHideScope._isShown.value;
@@ -108,7 +117,9 @@ class _DirectionalAutoHideScopeState extends State<DirectionalAutoHideScope> {
     if (!usesDirectionalInput) return;
     _attached = true;
     DirectionalAutoHideScope._current = this;
+    WidgetsBinding.instance.addObserver(this);
     FocusManager.instance.addListener(_focusChanged);
+    FocusManager.instance.addEarlyKeyEventHandler(_spentKeyEvent);
     HardwareKeyboard.instance.addHandler(_noteKey);
     _noteOutside(FocusManager.instance.primaryFocus);
     if (widget.active) _enter();
@@ -129,7 +140,9 @@ class _DirectionalAutoHideScopeState extends State<DirectionalAutoHideScope> {
   void dispose() {
     _idle?.cancel();
     if (_attached) {
+      WidgetsBinding.instance.removeObserver(this);
       FocusManager.instance.removeListener(_focusChanged);
+      FocusManager.instance.removeEarlyKeyEventHandler(_spentKeyEvent);
       HardwareKeyboard.instance.removeHandler(_noteKey);
       if (identical(DirectionalAutoHideScope._current, this)) {
         DirectionalAutoHideScope._current = null;
@@ -141,6 +154,16 @@ class _DirectionalAutoHideScopeState extends State<DirectionalAutoHideScope> {
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) return;
+    // The release of a held key may never arrive.
+    _spentKey = null;
+    // The key that showed the controls was to give them the focus once it
+    // was let go. Without that they would be shown with nothing focused.
+    if (_on && _shown && _holder.hasPrimaryFocus) _hide();
+  }
+
   void _enter() {
     _entry = _lastOutside;
     DirectionalAutoHideScope._isActive.value = true;
@@ -149,6 +172,7 @@ class _DirectionalAutoHideScopeState extends State<DirectionalAutoHideScope> {
 
   void _leave() {
     _idle?.cancel();
+    _spentKey = null;
     final focus = FocusManager.instance.primaryFocus;
     // A control of the bars that is shown and focused is where the user is:
     // one of them was pressed to leave.
@@ -252,17 +276,36 @@ class _DirectionalAutoHideScopeState extends State<DirectionalAutoHideScope> {
   }
 
   /// Moves the focus from the holder to the playback controls, or to the
-  /// navigation bar when there are none, once the frame that shows them is
-  /// built.
+  /// navigation bar when there are none. Returns whether it moved.
+  bool _focusControls() {
+    if (!mounted || !_on || !_shown || !_holder.hasPrimaryFocus) return false;
+    if (!focusShellRegion(ShellRegion.playback) &&
+        !focusShellRegion(ShellRegion.navigation)) {
+      return false;
+    }
+    _holder.canRequestFocus = false;
+    return true;
+  }
+
+  /// Does what [_focusControls] does once the frame that shows the controls
+  /// is built.
   void _focusControlsAfterFrame() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_on || !_shown || !_holder.hasPrimaryFocus) return;
-      if (focusShellRegion(ShellRegion.playback) ||
-          focusShellRegion(ShellRegion.navigation)) {
-        _holder.canRequestFocus = false;
-      }
-    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _focusControls());
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  /// Takes the repeats and the release of [_spentKey] before the control
+  /// that has the focus by now gets them: a Select that is still held would
+  /// activate it.
+  KeyEventResult _spentKeyEvent(KeyEvent event) {
+    if (event.logicalKey != _spentKey) return KeyEventResult.ignored;
+    // A new press of the key, whose release was lost.
+    if (event is KeyDownEvent) {
+      _spentKey = null;
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyUpEvent) _spentKey = null;
+    return KeyEventResult.handled;
   }
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
@@ -272,6 +315,10 @@ class _DirectionalAutoHideScopeState extends State<DirectionalAutoHideScope> {
       return KeyEventResult.ignored;
     }
     if (event is KeyDownEvent) {
+      // The controls are already shown when the key that showed them was
+      // never let go, as far as the app was told. They are laid out, so this
+      // press gives them the focus now, and nothing more.
+      if (_shown && _focusControls()) _spentKey = key;
       _show();
     } else if (event is KeyUpEvent && _shown) {
       // A key that is still held would repeat on the control that gets the

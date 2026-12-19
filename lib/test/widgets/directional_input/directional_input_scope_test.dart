@@ -586,6 +586,48 @@ void main() {
     expect(_focused(tester, 'After'), isTrue);
   });
 
+  testWidgets('a page with nothing to focus leaves the controls of the page '
+      'under it alone, which was never laid out', (tester) async {
+    debugIsTvOS = true;
+    // Both routes are built in one frame, so the lower one is kept without
+    // ever being laid out.
+    await tester.pumpWidget(
+      FluentApp(
+        builder: (context, child) => DirectionalInputScope(child: child!),
+        initialRoute: '/loading',
+        onGenerateRoute: (settings) => PageRouteBuilder<void>(
+          settings: settings,
+          pageBuilder: (context, _, _) => settings.name == '/'
+              // Two controls are put in reading order, which reads where
+              // they are. One alone is not.
+              ? Column(
+                  children: [
+                    Button(
+                      focusNode: FocusNode(debugLabel: 'Under'),
+                      onPressed: () {},
+                      child: const Text('Under'),
+                    ),
+                    Button(onPressed: () {}, child: const Text('Beside it')),
+                  ],
+                )
+              : const Text('Loading'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Loading'), findsOneWidget);
+    final under = tester
+        .widget<Button>(
+          find.widgetWithText(Button, 'Under', skipOffstage: false),
+        )
+        .focusNode!;
+    expect(under.context, isNotNull);
+    expect(focusRectOf(under), isNull);
+    expect(under.hasFocus, isFalse);
+    expect(FocusManager.instance.primaryFocus, isA<FocusScopeNode>());
+  });
+
   group('a dialog', () {
     Widget opener(WidgetBuilder dialog) => _app(
       Builder(
