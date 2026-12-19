@@ -1664,11 +1664,13 @@ impl PlayerInternal {
                             // not answer a pause that follows.
                             self.last_pause_report = None;
                             let interrupted = self.interrupted_item();
-                            if let InterruptedItem::Item { index_hint, item, .. } = &interrupted
-                                && !tracks.is_empty()
-                                && self.playlist.get(*index_hint).is_some_and(|entry| &entry.item == item)
+                            // Stop can retain a local cursor for Next without a current item.
+                            // Track that occurrence through queue edits too.
+                            if !tracks.is_empty()
+                                && let Some(index) = self.resolved_current_position()
+                                && self.current_item.as_ref().is_none_or(|item| &self.playlist[index].item == item)
                             {
-                                self.interrupted_occurrences.insert(block, *index_hint);
+                                self.interrupted_occurrences.insert(block, index);
                             }
                             let current_index = self.current_queue_edit_index()
                                 .and_then(|_| self.current_playlist_index());
@@ -1699,11 +1701,12 @@ impl PlayerInternal {
                             }
                             let current_index = self.current_playlist_index();
                             let was_playing = self.plays_or_starts_playing();
-                            let was_inside = self.state != InternalPlaybackState::Stopped
-                                && self.current_item.is_some()
-                                && current_index
+                            let cursor_in_block = current_index
                                 .and_then(|index| self.playlist.get(index))
                                 .is_some_and(|item| item.block == Some(block));
+                            let was_inside = cursor_in_block
+                                && self.state != InternalPlaybackState::Stopped
+                                && self.current_item.is_some();
                             let block_items = self.playlist.iter()
                                 .filter(|item| item.block == Some(block))
                                 .map(queue_entry)
@@ -1762,7 +1765,13 @@ impl PlayerInternal {
                                     self.set_playback_mode(mode)?;
                                 }
                                 match interrupted_item {
-                                    None => self.stop()?,
+                                    None => {
+                                        self.stop()?;
+                                        self.current_track_index = None;
+                                        if resume && let Some(position) = interrupted_occurrence {
+                                            self.set_current_position(position, true);
+                                        }
+                                    }
                                     Some((index_hint, item, position)) => {
                                         if self.playlist.is_empty() {
                                             self.stop()?;
@@ -1790,6 +1799,8 @@ impl PlayerInternal {
                                 let current = self.current_track_request();
                                 self.current_track_index = current.map(|(index, _)| index);
                                 self.current_track_mapped = current.is_some_and(|(_, mapped)| mapped);
+                            } else if cursor_in_block {
+                                self.current_track_index = None;
                             }
                             let _ = response.send(Some(TakeBackBlockResult {
                                 items: block_items,
@@ -10580,6 +10591,93 @@ mod playback_state_tests {
     #[tokio::test]
     async fn a_rolled_back_handoff_restores_the_interrupted_paused_state() -> Result<()> {
         check_rolled_back_handoff(false).await
+    }
+
+    #[tokio::test]
+    async fn a_rolled_back_handoff_leaves_an_idle_target_without_a_cursor() -> Result<()> {
+        check_stopped_take_back(None, None, None).await
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_the_local_cursor_retained_by_stop() -> Result<()> {
+        check_stopped_take_back(Some(1), None, Some(1)).await
+    }
+
+    #[tokio::test]
+    async fn handback_keeps_a_stopped_cursor_only_outside_the_block() -> Result<()> {
+        check_stopped_take_back(None, Some(5), None).await?;
+        check_stopped_take_back(None, Some(1), Some(1)).await
+    }
+
+    // Roll back a failed handoff, or stop at a chosen track and hand back normally.
+    async fn check_stopped_take_back(
+        stopped_before: Option<usize>,
+        stop_before_handback: Option<usize>,
+        expected_cursor: Option<usize>,
+    ) -> Result<()> {
+        let library = Uuid::new_v4();
+        let ids = [(); 7].map(|_| Uuid::new_v4());
+        let (mut player, commands, mut events, wav_path) = long_track_engine(&ids);
+        commands.send(add_library_tracks(library, &ids[..3]))?;
+        commands.send(PlayerCommand::SetPlaybackMode(PlaybackMode::RepeatAll))?;
+        if let Some(index) = stopped_before {
+            commands.send(PlayerCommand::Switch(index))?;
+            run_until_track_state(&mut player, &mut events).await?;
+            commands.send(PlayerCommand::Stop)?;
+        }
+
+        let block = HandoffBlockId(Uuid::new_v4());
+        let (response, loaded) = oneshot::channel();
+        commands.send(PlayerCommand::HandoffLoad {
+            tracks: library_tracks(library, &ids[3..]),
+            block,
+            start_index: Some(2),
+            position: Duration::ZERO,
+            play: true,
+            playback_mode: Some(PlaybackMode::Sequential),
+            origin: None,
+            revision: None,
+            response,
+        })?;
+        let event = run_until_track_state(&mut player, &mut events).await?;
+        assert!(
+            matches!(event, PlayerEvent::Playing { index: 5, .. }),
+            "{event:?}"
+        );
+        if let Some(index) = stop_before_handback {
+            if index != 5 {
+                commands.send(PlayerCommand::Switch(index))?;
+                run_until_track_state(&mut player, &mut events).await?;
+            }
+            commands.send(PlayerCommand::Stop)?;
+        }
+
+        let (response, taken) = oneshot::channel();
+        commands.send(PlayerCommand::TakeBackBlock {
+            block,
+            interrupted: loaded.await?.interrupted,
+            revision: None,
+            resume: stop_before_handback.is_none(),
+            response,
+        })?;
+        let result = tokio::select! {
+            result = player.run() => bail!("the player stopped: {result:?}"),
+            result = tokio_time::timeout(TEST_DEADLINE, taken) => result??.context("missing block")?,
+        };
+        assert_eq!(result.remaining.len(), 3);
+        assert_eq!(result.index, stop_before_handback.is_none().then_some(2));
+        assert_eq!(player.state, InternalPlaybackState::Stopped);
+        assert_eq!(player.current_playlist_index(), expected_cursor);
+        player.next()?;
+        if let Some(index) = expected_cursor {
+            let event = run_until_track_state(&mut player, &mut events).await?;
+            assert!(matches!(event, PlayerEvent::Playing { index: next, .. } if next == index + 1));
+        } else {
+            // RepeatAll would wrap a stale cursor into the target's own queue.
+            assert_eq!(player.state, InternalPlaybackState::Stopped);
+        }
+        let _ = fs::remove_file(wav_path);
+        Ok(())
     }
 
     #[tokio::test]
