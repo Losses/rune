@@ -140,6 +140,18 @@ void main() {
     }
   });
 
+  test('on tvOS the bottom overscan margin is kept clear of', () {
+    const overscan = EdgeInsets.fromLTRB(80, 60, 80, 60);
+    expect(
+      keptClearOf(overscan, platform: TargetPlatform.iOS, tvOS: true),
+      overscan,
+    );
+    expect(
+      keptClearOf(overscan, platform: TargetPlatform.iOS, tvOS: false).bottom,
+      0,
+    );
+  });
+
   test('elsewhere the bottom is kept clear of, such as Android\'s buttons', () {
     for (final platform in TargetPlatform.values) {
       if (platform == TargetPlatform.iOS) continue;

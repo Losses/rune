@@ -10,12 +10,31 @@ import 'rune_log.dart';
 
 const storageName = 'rune';
 
-Future<String> getSettingsPath() async {
-  if (Platform.isLinux || Platform.isWindows) {
-    return (await getApplicationSupportDirectory()).path;
-  }
+/// The system directory Rune keeps its settings and other files in.
+enum SettingsDirectory { documents, applicationSupport, caches }
 
-  return (await getApplicationDocumentsDirectory()).path;
+/// The directory settings live in on [operatingSystem], a
+/// `Platform.operatingSystem` value.
+///
+/// tvOS has no persistent directory an app can write to: only its caches and
+/// temporary directories are writable, and the system may empty both. So
+/// everything Rune stores in files lives in caches there.
+SettingsDirectory settingsDirectoryFor(String operatingSystem) {
+  return switch (operatingSystem) {
+    'linux' || 'windows' => SettingsDirectory.applicationSupport,
+    'tvos' => SettingsDirectory.caches,
+    _ => SettingsDirectory.documents,
+  };
+}
+
+Future<String> getSettingsPath() async {
+  final directory = switch (settingsDirectoryFor(Platform.operatingSystem)) {
+    SettingsDirectory.applicationSupport =>
+      await getApplicationSupportDirectory(),
+    SettingsDirectory.caches => await getApplicationCacheDirectory(),
+    SettingsDirectory.documents => await getApplicationDocumentsDirectory(),
+  };
+  return directory.path;
 }
 
 /// Returns [value] if it is a [T], or null as if the setting was never saved,

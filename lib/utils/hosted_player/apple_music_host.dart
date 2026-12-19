@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../logger.dart';
+import '../platform.dart';
 import 'hosted_player.dart';
 
 /// Plays Apple Music through the macOS, iOS or Android runner's MusicKit host.
@@ -65,10 +66,11 @@ class AppleMusicHost
 
   /// Registers the host where the runner provides the channel: on macOS and
   /// iOS, and on Android in a build that includes Apple Music, whose runner
-  /// says so by answering `available`.
+  /// says so by answering `available`. The tvOS runner has no such channel.
   static Future<void> registerOnPlatform() async {
     final provided = switch (defaultTargetPlatform) {
-      TargetPlatform.macOS || TargetPlatform.iOS => true,
+      TargetPlatform.iOS => !isTvOS,
+      TargetPlatform.macOS => true,
       TargetPlatform.android => await _androidRunnerHasHost(),
       _ => false,
     };

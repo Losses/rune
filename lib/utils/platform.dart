@@ -15,6 +15,26 @@ bool get isDesktop {
   ].contains(defaultTargetPlatform);
 }
 
+bool? _isTvOSOverride;
+
+/// Whether this build runs on an Apple TV.
+///
+/// The flutter-tvos engine keeps `Platform.isIOS` true and
+/// `defaultTargetPlatform` at [TargetPlatform.iOS] on tvOS, so a check for iOS
+/// alone also holds there. Only the operating system's name tells them apart.
+bool get isTvOS =>
+    _isTvOSOverride ?? (!kIsWeb && Platform.operatingSystem == 'tvos');
+
+/// Stands in for [isTvOS] in a test, which sets it back to null when it is
+/// done.
+@visibleForTesting
+set debugIsTvOS(bool? value) => _isTvOSOverride = value;
+
+/// Whether the device is driven by a remote or D-pad: there is no pointer and
+/// no touch. Focus is then the only way to reach a control, so one control is
+/// focused at all times and a text field is edited only after it is selected.
+bool get usesDirectionalInput => isTvOS;
+
 /// The kind of device an iOS build runs on.
 enum IosDevice { iPhone, iPad, mac }
 

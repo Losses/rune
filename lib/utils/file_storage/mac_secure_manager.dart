@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:macos_secure_bookmarks/macos_secure_bookmarks.dart';
 
 import '../atomic_json_storage.dart';
+import '../platform.dart';
 import '../settings_manager.dart';
 
 import '../../utils/rune_log.dart';
@@ -37,8 +38,10 @@ class MacSecureManager {
     _initialized = true;
   }
 
+  /// Whether the platform has security-scoped bookmarks: macOS and iOS, but
+  /// not tvOS, which has no folders for the user to grant.
   static isApplePlatform() {
-    return Platform.isMacOS || Platform.isIOS;
+    return Platform.isMacOS || (Platform.isIOS && !isTvOS);
   }
 
   Future<void> saveBookmark(String dir) async {
