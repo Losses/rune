@@ -27,6 +27,7 @@ import 'lab_mode_builder.dart';
 import 'lab_pages.dart';
 import 'lab_pip.dart';
 import 'lab_pip_layout.dart';
+import 'lab_song_card.dart';
 import 'lab_splitter.dart';
 import 'lab_timeline.dart';
 
@@ -123,6 +124,9 @@ class _LabBodyState extends State<LabBody> with WidgetsBindingObserver {
   late final VisualizerLabProvider _lab;
   final _cardsKey = GlobalKey();
   final _sceneKey = GlobalKey();
+  // Which page of the Play card is on show; kept here so that it stays when
+  // the window changes between the layouts.
+  final _cardPage = ValueNotifier(LabCardPage.play);
 
   @override
   void initState() {
@@ -139,6 +143,7 @@ class _LabBodyState extends State<LabBody> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     HardwareKeyboard.instance.removeHandler(_onKey);
+    _cardPage.dispose();
     // Not while the tree is being torn down: listeners rebuild.
     final lab = _lab;
     scheduleMicrotask(() {
@@ -329,9 +334,10 @@ class _LabBodyState extends State<LabBody> with WidgetsBindingObserver {
     label: 'Play',
     hang: labTitleInset,
     fill: fill,
-    child: LabPlayBody(
+    child: LabPlayCardBody(
       lab: _lab,
-      header: _ScenePicker(controller: widget.controller),
+      page: _cardPage,
+      picker: _ScenePicker(controller: widget.controller),
     ),
   );
 

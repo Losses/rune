@@ -134,13 +134,22 @@ class VisualizerLabProvider extends ChangeNotifier {
   /// frame was drawn.
   final ValueNotifier<VisualizerLabNow?> now = ValueNotifier(null);
 
+  /// What the Song page shows of the song; none until the plan's answer
+  /// tells something. It changes only in [_publish] and [_publishEmpty], never
+  /// while the tree builds.
+  final ValueNotifier<LabSongInfo?> song = ValueNotifier(null);
+
   final LabSeriesStore _series = LabSeriesStore();
   // The length of the chart of the plan on hand, in seconds.
   double _planLength = 0;
   // The plan version the plan was fetched at; none asks again.
   int? _planVersion;
   List<LabSection> _sections = const [];
+  List<LabKickRollSpan> _kickRolls = const [];
   List<LabMark> _planMarks = const [];
+  // What [song] is to show; [_songDirty] says it is not shown yet.
+  LabSongInfo? _songInfo;
+  bool _songDirty = false;
   double? _songTime;
   final List<LabMark> _observed = [];
   final List<LabMark> _manual = [];
@@ -418,7 +427,18 @@ class VisualizerLabProvider extends ChangeNotifier {
     _planLength = 0;
     _planVersion = null;
     _sections = const [];
+    _kickRolls = const [];
     _planMarks = const [];
+    // [song] is cleared after this frame's build, not now: this may run while
+    // the tree builds. Without it the old song's tone and profile would show
+    // under the new title until the next poll answers.
+    _songInfo = null;
+    _songDirty = true;
+    scheduleMicrotask(() {
+      if (_disposed || !_songDirty) return;
+      _songDirty = false;
+      song.value = null;
+    });
     _songTime = null;
     _observed.clear();
     _manual.clear();
@@ -434,6 +454,9 @@ class VisualizerLabProvider extends ChangeNotifier {
     _publishedEmpty = null;
     _base = LabTimelineData.empty;
     now.value = null;
+    _songInfo = null;
+    _songDirty = false;
+    song.value = null;
     timeline.value = LabTimelineData.empty;
   }
 
@@ -467,6 +490,7 @@ class VisualizerLabProvider extends ChangeNotifier {
     _timer = null;
     if (!_enabled || _disposed || _polling) return;
     _polling = true;
+    final gen = _song;
     try {
       final response = (await awaitResponse(
         'VisualizerLabRequest',
@@ -479,10 +503,12 @@ class VisualizerLabProvider extends ChangeNotifier {
         ).sendSignalToRust(),
       )).message;
       if (!_enabled || _disposed) return;
+      // Another song began while the answer was on its way: it is of the old.
+      if (_song != gen) return;
       _take(response);
       if (_planVersion != response.planVersion.toInt()) {
-        await _fetchPlan();
-        if (!_enabled || _disposed) return;
+        await _fetchPlan(gen);
+        if (!_enabled || _disposed || _song != gen) return;
       }
       _publish();
     } on TimeoutException {
@@ -491,7 +517,9 @@ class VisualizerLabProvider extends ChangeNotifier {
       error$('Could not update the visualizer lab: ${failure.detail}');
     } finally {
       _polling = false;
-      if (_enabled && !_disposed && _timer == null) _schedule();
+      if (_enabled && !_disposed && _timer == null) {
+        _schedule(immediate: _song != gen);
+      }
     }
   }
 
@@ -582,7 +610,7 @@ class VisualizerLabProvider extends ChangeNotifier {
     _marksDirty = true;
   }
 
-  Future<void> _fetchPlan() async {
+  Future<void> _fetchPlan(int gen) async {
     try {
       final response = (await awaitResponse(
         'VisualizerPlanRequest',
@@ -592,18 +620,23 @@ class VisualizerLabProvider extends ChangeNotifier {
         send: (callId) =>
             VisualizerPlanRequest(callId: callId).sendSignalToRust(),
       )).message;
-      if (!_enabled || _disposed) return;
+      if (!_enabled || _disposed || _song != gen) return;
       // None is a plan too: the song has no chart yet, or its plan is being
       // made. The version changes when one comes.
       final plan = response.plan;
       _planLength = plan?.length ?? 0;
       _planVersion = response.version.toInt();
+      // The song's own record comes with or without a plan.
+      _songInfo = LabSongInfo.of(response);
+      _songDirty = true;
       if (plan == null) {
         _sections = const [];
+        _kickRolls = const [];
         _planMarks = const [];
         _series.clearPlan();
       } else {
         _sections = labSectionsOf(plan);
+        _kickRolls = labKickRollsOf(plan);
         _planMarks = labPlanMarksOf(plan);
         final series = labSeriesPlanFromHub(plan);
         if (series != null) {
@@ -626,6 +659,10 @@ class VisualizerLabProvider extends ChangeNotifier {
   // timeline is replaced only when what the slider's markers and the views
   // read changed.
   void _publish() {
+    if (_songDirty) {
+      _songDirty = false;
+      song.value = _songInfo;
+    }
     final status = _status?.playbackStatus;
     final length = _songLength;
     final rebuilt = _baseDirty || _base.length != length;
@@ -634,6 +671,7 @@ class VisualizerLabProvider extends ChangeNotifier {
       _base = LabTimelineData(
         length: length,
         sections: _sections,
+        kickRolls: _kickRolls,
         planMarks: _planMarks,
         columns: _series.columns,
         planSeries: _series.planSeries,
@@ -696,6 +734,7 @@ class VisualizerLabProvider extends ChangeNotifier {
     _disposed = true;
     _timer?.cancel();
     now.dispose();
+    song.dispose();
     timeline.dispose();
     _rows.dispose();
     $router.removeListener(_onRoute);
