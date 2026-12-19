@@ -1762,7 +1762,11 @@ impl PlayerInternal {
                                     self.set_playback_mode(mode)?;
                                 }
                                 match interrupted_item {
-                                    None => self.stop()?,
+                                    None => {
+                                        // Stop keeps a cursor for Next, but the idle target had none.
+                                        self.current_track_index = None;
+                                        self.stop()?;
+                                    }
                                     Some((index_hint, item, position)) => {
                                         if self.playlist.is_empty() {
                                             self.stop()?;
@@ -10580,6 +10584,55 @@ mod playback_state_tests {
     #[tokio::test]
     async fn a_rolled_back_handoff_restores_the_interrupted_paused_state() -> Result<()> {
         check_rolled_back_handoff(false).await
+    }
+
+    #[tokio::test]
+    async fn a_rolled_back_handoff_leaves_an_idle_target_without_a_cursor() -> Result<()> {
+        let library = Uuid::new_v4();
+        let ids = [(); 7].map(|_| Uuid::new_v4());
+        let (mut player, commands, mut events, wav_path) = long_track_engine(&ids);
+        commands.send(add_library_tracks(library, &ids[..3]))?;
+        commands.send(PlayerCommand::SetPlaybackMode(PlaybackMode::RepeatAll))?;
+
+        let block = HandoffBlockId(Uuid::new_v4());
+        let (response, loaded) = oneshot::channel();
+        commands.send(PlayerCommand::HandoffLoad {
+            tracks: library_tracks(library, &ids[3..]),
+            block,
+            start_index: Some(2),
+            position: Duration::ZERO,
+            play: true,
+            playback_mode: Some(PlaybackMode::Sequential),
+            origin: None,
+            revision: None,
+            response,
+        })?;
+        let event = run_until_track_state(&mut player, &mut events).await?;
+        assert!(
+            matches!(event, PlayerEvent::Playing { index: 5, .. }),
+            "{event:?}"
+        );
+
+        let (response, taken) = oneshot::channel();
+        commands.send(PlayerCommand::TakeBackBlock {
+            block,
+            interrupted: loaded.await?.interrupted,
+            revision: None,
+            resume: true,
+            response,
+        })?;
+        let result = tokio::select! {
+            result = player.run() => bail!("the player stopped: {result:?}"),
+            result = tokio_time::timeout(TEST_DEADLINE, taken) => result??.context("missing block")?,
+        };
+        let _ = fs::remove_file(wav_path);
+        assert_eq!(result.remaining.len(), 3);
+        assert_eq!(result.index, Some(2));
+        assert_eq!(player.current_playlist_index(), None);
+        // RepeatAll would wrap a stale cursor into the target's own queue.
+        player.next()?;
+        assert_eq!(player.state, InternalPlaybackState::Stopped);
+        Ok(())
     }
 
     #[tokio::test]
