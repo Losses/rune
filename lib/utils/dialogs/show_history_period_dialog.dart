@@ -10,7 +10,6 @@ import '../../providers/history_scope.dart';
 import '../../providers/request_capabilities.dart';
 import '../../screens/history/collection/history_picker.dart';
 import '../../screens/history/details/history_detail_widgets.dart';
-import '../../screens/history/widgets/history_interaction.dart';
 import '../history/history_formatters.dart';
 import '../l10n.dart';
 import '../router/history.dart';
@@ -173,18 +172,22 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
     );
     Widget arrow(int offset, String label, IconData icon) {
       final target = active + offset;
-      final child = SizedBox.square(
-        dimension: 50,
-        child: Center(child: Icon(icon, size: 20)),
+      final enabled = target >= 0 && target < years.length;
+      final button = IconButton(
+        icon: Icon(icon, size: 16),
+        onPressed: enabled
+            ? () => setState(() => _selectedYear = years[target].year)
+            : null,
       );
-      if (target < 0 || target >= years.length) {
-        return ExcludeSemantics(child: Opacity(opacity: .35, child: child));
-      }
-      return HistoryAction(
+      if (!enabled) return ExcludeSemantics(child: button);
+      return Semantics(
+        button: true,
         label: label,
-        tooltip: label,
-        onPressed: () => setState(() => _selectedYear = years[target].year),
-        child: child,
+        excludeSemantics: true,
+        child: Tooltip(
+          message: label,
+          child: button,
+        ),
       );
     }
 
@@ -203,6 +206,7 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
             ),
             if (years.length > 1)
               Wrap(
+                spacing: 2,
                 children: [
                   arrow(
                     1,
@@ -218,11 +222,12 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
               ),
           ],
         ),
+        const SizedBox(height: 6),
         DetailGrid(
           key: ValueKey(year.year),
-          maxColumns: 4,
-          spacing: 8,
-          minWidth: 86,
+          maxColumns: 3,
+          spacing: 6,
+          minWidth: 96,
           children: [
             for (int month = 1; month <= 12; month++)
               HistoryJumpTile(
@@ -249,7 +254,7 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
     return HistoryPicker(
       title: s.historyPeriodScope,
       onClose: () => widget.close(null),
-      maxWidth: 808,
+      maxWidth: 480,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -257,48 +262,39 @@ class _HistoryPeriodDialogState extends State<_HistoryPeriodDialog> {
           if (_isJumpListAvailable &&
               provider.isJumpListLoading &&
               list == null)
-            Semantics(liveRegion: true, child: Text(s.historyLoading))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Semantics(liveRegion: true, child: Text(s.historyLoading)),
+            )
           else if (_isJumpListAvailable && provider.jumpListError != null)
-            Wrap(
-              spacing: 10,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Semantics(liveRegion: true, child: Text(s.historyLoadFailed)),
-                Button(
-                  onPressed: () =>
-                      unawaited(provider.ensureJumpListLoaded(force: true)),
-                  child: Text(s.retry),
-                ),
-              ],
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Wrap(
+                spacing: 10,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Semantics(liveRegion: true, child: Text(s.historyLoadFailed)),
+                  Button(
+                    onPressed: () =>
+                        unawaited(provider.ensureJumpListLoaded(force: true)),
+                    child: Text(s.retry),
+                  ),
+                ],
+              ),
             )
           else if (!_isJumpListAvailable)
-            Text(s.historyFeatureUnavailable, style: theme.typography.caption),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-              if (constraints.maxWidth < 660 * scale) {
-                return Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    spans,
-                    const SizedBox(height: 16),
-                    if (list != null) months,
-                  ],
-                );
-              }
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(flex: 1, child: spans),
-                  if (list != null) ...[
-                    const SizedBox(width: 36),
-                    Expanded(flex: 2, child: months),
-                  ],
-                ],
-              );
-            },
-          ),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Text(
+                s.historyFeatureUnavailable,
+                style: theme.typography.caption,
+              ),
+            ),
+          spans,
+          if (list != null) ...[
+            const SizedBox(height: 16),
+            months,
+          ],
         ],
       ),
     );
@@ -310,19 +306,13 @@ class _Heading extends StatelessWidget {
   final String label;
 
   @override
-  Widget build(BuildContext context) => ConstrainedBox(
-    constraints: const BoxConstraints(minHeight: 44),
-    child: Align(
-      widthFactor: 1,
-      alignment: AlignmentDirectional.centerStart,
-      child: Semantics(
-        header: true,
-        child: Text(
-          label,
-          style: FluentTheme.of(
-            context,
-          ).typography.subtitle?.copyWith(fontWeight: FontWeight.w300),
-        ),
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 6),
+    child: Semantics(
+      header: true,
+      child: Text(
+        label,
+        style: FluentTheme.of(context).typography.bodyStrong,
       ),
     ),
   );

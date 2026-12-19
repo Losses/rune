@@ -1200,11 +1200,7 @@ void main() {
       await tester.pumpAndSettle();
       expect($history.hasModal, isTrue);
       expect(harness.scope.scope, const HistoryPeriodScopeYear(year: 2026));
-      await tester.tap(
-        find.byWidgetPredicate(
-          (w) => w is HistoryAction && w.label == 'Previous year',
-        ),
-      );
+      await tester.tap(find.bySemanticsLabel('Previous year'));
       await tester.pumpAndSettle();
       final january = find.byWidgetPredicate(
         (w) => w is HistoryJumpTile && w.fullLabel == 'January 2025',

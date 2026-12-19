@@ -1,13 +1,10 @@
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../utils/l10n.dart';
 import '../../../widgets/title_bar/title_bar_metrics.dart';
-import '../widgets/history_interaction.dart';
-import '../widgets/history_metro.dart';
 
-/// A History picker uses Rune's modal route with a single vertical reading
-/// order, even at band widths where the regular dialog has a wider minimum.
+/// A History picker uses Rune's canonical [ContentDialog] with a native title,
+/// scrollable body, single vertical reading order, and a Cancel action.
 class HistoryPicker extends StatelessWidget {
   const HistoryPicker({
     super.key,
@@ -25,82 +22,44 @@ class HistoryPicker extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
-    final m = HistoryMetro.of(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact =
             constraints.maxWidth < 260 || constraints.maxHeight < 220;
         return ContentDialog(
           constraints: BoxConstraints(maxWidth: maxWidth),
-          style: const ContentDialogThemeData(
-            padding: EdgeInsets.zero,
-            bodyPadding: EdgeInsets.zero,
+          style: compact
+              ? const ContentDialogThemeData(
+                  padding: EdgeInsets.all(8),
+                  bodyPadding: EdgeInsets.all(8),
+                )
+              : null,
+          title: Semantics(
+            header: true,
+            namesRoute: true,
+            child: Text(title),
           ),
           content: MetaData(
             metaData: ModalDragHitRegion.content,
             child: FocusTraversalGroup(
               policy: OrderedTraversalPolicy(),
-              child: SingleChildScrollView(
-                padding: EdgeInsets.all(compact ? 6 : 24),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    LayoutBuilder(
-                      builder: (context, header) {
-                        final scaler = MediaQuery.textScalerOf(context);
-                        // Short titles can share a row with Close even on a
-                        // band. Prefer the smaller heading for a phone-sized
-                        // date and let long translations wrap at full width.
-                        final smallTitle =
-                            compact ||
-                            header.maxWidth < scaler.scale(28) * 10 + 56;
-                        return OverflowBar(
-                          spacing: 6,
-                          alignment: MainAxisAlignment.spaceBetween,
-                          overflowAlignment: OverflowBarAlignment.end,
-                          children: [
-                            Semantics(
-                              header: true,
-                              namesRoute: true,
-                              child: Text(
-                                title,
-                                style: m.type(
-                                  smallTitle ? 20 : 28,
-                                  weight: FontWeight.w300,
-                                  height: 1.1,
-                                ),
-                              ),
-                            ),
-                            HistoryAction(
-                              label: s.close,
-                              tooltip: s.close,
-                              onPressed: onClose,
-                              child: const SizedBox.square(
-                                dimension: 50,
-                                child: Center(
-                                  child: Icon(Symbols.close, size: 22),
-                                ),
-                              ),
-                            ),
-                          ],
-                        );
-                      },
-                    ),
-                    SizedBox(height: compact ? 4 : 12),
-                    child,
-                  ],
-                ),
-              ),
+              child: SingleChildScrollView(child: child),
             ),
           ),
+          actions: [
+            Button(
+              onPressed: onClose,
+              child: Text(s.cancel),
+            ),
+          ],
         );
       },
     );
   }
 }
 
-/// Square-cornered jump tiles keep label and count on separate lines.
+/// Compact Fluent jump button displaying a label and optional play count on
+/// separate lines, using [FilledButton] when selected.
 class HistoryJumpTile extends StatelessWidget {
   const HistoryJumpTile({
     super.key,
@@ -122,80 +81,67 @@ class HistoryJumpTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
-    final m = HistoryMetro.of(context);
+    final theme = FluentTheme.of(context);
     final enabled = onPressed != null;
-    final background = selected
-        ? m.accentFill
-        : enabled
-        ? m.tile
-        : FluentTheme.of(context).resources.cardBackgroundFillColorSecondary;
-    final foreground = selected
-        ? historyOnColor(background)
-        : enabled
-        ? m.ink
-        : m.muted;
-    final label = [
+    final semanticsLabel = [
       fullLabel ?? title,
       if (plays case final count?) s.historyPlaysCount(count),
       if (!enabled && plays == null) s.historySilent,
     ].join(', ');
-    final tile = Container(
-      constraints: BoxConstraints(minHeight: plays == null ? 50 : 84),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: background,
-        border: Border.all(color: selected ? m.accent : m.hairline),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
+    final body = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          style: (theme.typography.bodyStrong ?? const TextStyle()).copyWith(
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        if (plays case final count?)
           Text(
-            title,
-            style: m.type(
-              20,
-              weight: FontWeight.w300,
-              height: 1.1,
-              color: foreground,
-              tabular: true,
+            count == 0 ? s.historySilent : s.historyPlaysCount(count),
+            style: (theme.typography.caption ?? const TextStyle()).copyWith(
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
-            maxLines: 2,
+            maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
-          if (plays case final count?)
-            Align(
-              alignment: AlignmentDirectional.bottomEnd,
-              child: Text(
-                count == 0 ? s.historySilent : s.historyPlaysCount(count),
-                style: m.type(
-                  11,
-                  color: selected || !enabled ? foreground : m.secondary,
-                  tabular: true,
-                ),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+      ],
+    );
+    final button = selected
+        ? FilledButton(
+            focusNode: focusNode,
+            onPressed: onPressed,
+            style: const ButtonStyle(
+              padding: WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               ),
             ),
-        ],
+            child: body,
+          )
+        : Button(
+            focusNode: focusNode,
+            onPressed: onPressed,
+            style: const ButtonStyle(
+              padding: WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              ),
+            ),
+            child: body,
+          );
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      selected: selected,
+      excludeSemantics: true,
+      label: semanticsLabel,
+      child: Tooltip(
+        message: semanticsLabel,
+        child: button,
       ),
     );
-    return enabled
-        ? HistoryAction(
-            onPressed: onPressed!,
-            label: label,
-            tooltip: label,
-            focusNode: focusNode,
-            selected: selected,
-            reveal: true,
-            child: tile,
-          )
-        : Semantics(
-            button: true,
-            enabled: false,
-            excludeSemantics: true,
-            label: label,
-            child: tile,
-          );
   }
 }
