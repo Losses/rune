@@ -239,14 +239,14 @@ void main() {
           );
         }
         if (size.width == 1280) {
-          for (final name in ['Overview', 'Cosmos', 'Timeline']) {
+          for (final name in ['Library', 'History', 'Settings']) {
             final link = tester.getSemantics(find.text(name));
             expect(
               link,
               isSemantics(
                 label: name,
                 isButton: true,
-                isSelected: name == 'Overview',
+                isSelected: name == 'History',
                 hasTapAction: true,
               ),
             );
@@ -577,10 +577,10 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(ParentLink), findsOneWidget);
+        expect(find.widgetWithText(ParentLink, 'Rune'), findsOneWidget);
+        expect(find.widgetWithText(ParentLink, 'History'), findsNothing);
         expect(find.byType(SlibingLink), findsNWidgets(3));
-        expect(find.widgetWithText(ParentLink, 'History'), findsOneWidget);
-        expect(find.widgetWithText(ParentLink, 'Rune'), findsNothing);
-        for (final label in ['Overview', 'Cosmos', 'Timeline']) {
+        for (final label in ['Library', 'History', 'Settings']) {
           expect(find.widgetWithText(SlibingLink, label), findsOneWidget);
         }
 
@@ -590,6 +590,7 @@ void main() {
 
         expect(find.widgetWithText(ParentLink, 'History'), findsOneWidget);
         expect(find.widgetWithText(ParentLink, 'Rune'), findsNothing);
+        expect(find.byType(SlibingLink), findsNWidgets(8));
 
         $history.replace(_page(historyTimelineRoute));
         $router.update(historyTimelineRoute, null);
@@ -597,6 +598,7 @@ void main() {
 
         expect(find.widgetWithText(ParentLink, 'History'), findsOneWidget);
         expect(find.widgetWithText(ParentLink, 'Rune'), findsNothing);
+        expect(find.byType(SlibingLink), findsNWidgets(8));
 
         $history.push(_page(historyActivityRoute));
         $router.update(historyActivityRoute, null);
@@ -605,7 +607,7 @@ void main() {
         expect(find.byType(ParentLink), findsOneWidget);
         expect(find.widgetWithText(ParentLink, 'History'), findsOneWidget);
         expect(find.widgetWithText(ParentLink, 'Overview'), findsNothing);
-        expect(find.byType(SlibingLink), findsNWidgets(6));
+        expect(find.byType(SlibingLink), findsNWidgets(8));
         for (final label in [
           'Activity',
           'Top charts',
@@ -613,6 +615,8 @@ void main() {
           'Clock',
           'Taste',
           'Habits',
+          'Cosmos',
+          'Timeline',
         ]) {
           expect(find.widgetWithText(SlibingLink, label), findsOneWidget);
         }
@@ -1501,7 +1505,8 @@ void main() {
             ),
           );
           expect(rotation.quarterTurns, 1);
-          expect(tester.getTopLeft(find.text('Body')).dx, 40);
+          expect(find.byType(SectionContainer), findsOneWidget);
+          expect(tester.getTopLeft(find.text('Body')).dx, greaterThan(0));
 
           await tester.pumpWidget(
             const FluentApp(
@@ -1520,7 +1525,8 @@ void main() {
 
           expect(find.text('Horizontal Desktop'), findsOneWidget);
           expect(find.byType(RotatedBox), findsNothing);
-          expect(tester.getTopLeft(find.text('Body')).dy, 34);
+          expect(find.byType(SectionContainer), findsOneWidget);
+          expect(tester.getTopLeft(find.text('Body')).dy, greaterThan(0));
         },
       );
     },

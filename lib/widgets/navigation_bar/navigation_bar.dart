@@ -237,32 +237,6 @@ class NavigationBarState extends State<NavigationBar> {
             'child:$currentPath',
           );
           return;
-        } else if (next.parent?.path == currentPath &&
-            previous.parent?.path != currentPath &&
-            previous.validSlibings.any((s) => s.path == currentPath)) {
-          // sibling promoted into self-parented section header (e.g. /history)
-          _lastParentTransition = _ParentTransitionDirection.push;
-          _incomingParentWillFly = true;
-          _incomingChildFlightPath = null;
-          playFlipAnimation(
-            context,
-            'child:$currentPath',
-            'title:$currentPath',
-          );
-          return;
-        } else if (previous.parent?.path == previousPath &&
-            next.parent?.path != previousPath &&
-            next.validSlibings.any((s) => s.path == previousPath)) {
-          // self-parented section header returning to sibling row
-          _lastParentTransition = _ParentTransitionDirection.pop;
-          _incomingParentWillFly = false;
-          _incomingChildFlightPath = previousPath;
-          playFlipAnimation(
-            context,
-            'title:$previousPath',
-            'child:$previousPath',
-          );
-          return;
         }
       }
     }

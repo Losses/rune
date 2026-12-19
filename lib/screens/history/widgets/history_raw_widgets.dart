@@ -1,7 +1,6 @@
 import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:flutter/services.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
@@ -328,32 +327,8 @@ class _HistoryScrollState extends State<_HistoryScroll> {
 }
 
 // Keep a pane's heading stationary while the user reads an overflowing body.
-// Listen on the heading alone so plots retain their own arrow-key controls.
 class _PaneScroll {
   final controller = ScrollController();
-
-  static KeyEventResult fromHeading(FocusNode node, KeyEvent event) {
-    if (!_isPlainKeyPress(event)) return KeyEventResult.ignored;
-    final direction = switch (event.logicalKey) {
-      LogicalKeyboardKey.arrowUp => -1,
-      LogicalKeyboardKey.arrowDown => 1,
-      _ => 0,
-    };
-    if (direction == 0) return KeyEventResult.ignored;
-    final context = node.context!;
-    final controller = context.read<_PaneScroll>().controller;
-    if (controller.positions.length != 1) return KeyEventResult.ignored;
-    final position = controller.position;
-    if (!position.hasContentDimensions ||
-        position.maxScrollExtent <= position.minScrollExtent) {
-      return KeyEventResult.ignored;
-    }
-    return _scrollHistoryTo(
-      context,
-      controller,
-      position.pixels + direction * position.viewportDimension * 0.75,
-    );
-  }
 }
 
 /// Shared pane heading. Tappable headings use the same tab order, focus ring
@@ -419,186 +394,45 @@ class HistoryStageSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final layout = HistoryStageLayoutScope.maybeOf(context);
-    final horizontal = layout?.isHorizontal ?? false;
-    final paneWidth = horizontal ? width : layout?.paneWidth ?? 360;
-    final vertical =
-        horizontal && desktopOrientation == SectionTitleOrientation.vertical;
-    final metro = HistoryMetro.of(context);
-    final (:size, :slot, :overlap) = headingMetrics(
+    final isHorizontal = layout?.isHorizontal ?? false;
+    final orientation = isHorizontal
+        ? desktopOrientation
+        : SectionTitleOrientation.horizontal;
+    final paneWidth = isHorizontal ? width : layout?.paneWidth ?? 360;
+    final slot = headingMetrics(
       context,
       orientation: desktopOrientation,
       actionable: onTitleTap != null,
-    );
-    final em = MediaQuery.textScalerOf(context).scale(size);
-    final gap = vertical ? (metro.highContrast ? em + 8 : 40.0) : 0.0;
-    // Borrow space from the gap between phone sections. The letters may
-    // overlap the artwork, but a tap or an accessibility activation on the
-    // heading should never resolve to the first tile underneath it.
-    final spacing = paneWidth < 180 ? 18.0 : 38.0;
-    final leading = !horizontal && overlap && onTitleTap != null
-        ? (historyActionExtent - slot).clamp(0.0, spacing)
-        : 0.0;
-    final compact = layout?.compact ?? false;
-    final visualSlot = em * (compact ? 28 / 60 : 34 / 72);
-    final headingLeading = horizontal && !vertical && overlap && onTitleTap != null
-        ? (slot - visualSlot).clamp(0.0, historyActionExtent)
-        : leading;
-    final heading = _StageHeading(
+    ).slot;
+
+    final Widget section = SectionContainer(
       title: title,
-      onPressed: onTitleTap,
-      leading: headingLeading,
-      vertical: vertical,
-      overlap: overlap,
-      fontSize: size,
-      maxLength: vertical ? (layout?.availableHeight ?? 600) : paneWidth,
-    );
-    // Paint the first row over the lower part of the heading.
-    final pane = Stack(
-      alignment: AlignmentDirectional.topStart,
-      clipBehavior: Clip.none,
-      children: [
-        PositionedDirectional(
-          start: vertical
-              ? (metro.highContrast ? 0 : gap - em / 2)
-              : titleInset - .06 * em,
-          top: 0,
-          child: horizontal
-              ? Focus(
-                  canRequestFocus: false,
-                  includeSemantics: false,
-                  onKeyEvent: _PaneScroll.fromHeading,
-                  child: heading,
-                )
-              : heading,
-        ),
-        Padding(
-          padding: EdgeInsetsDirectional.only(start: gap, top: slot + leading),
-          child: SizedBox(width: double.infinity, child: child),
-        ),
-      ],
-    );
-    return Padding(
-      padding: horizontal
+      onTitleTap: onTitleTap,
+      orientation: orientation,
+      maxTitleHeight: orientation == SectionTitleOrientation.vertical
+          ? layout?.availableHeight
+          : null,
+      padding: isHorizontal
           ? EdgeInsets.zero
-          : EdgeInsets.only(bottom: spacing - leading),
-      child: SizedBox(
-        width: paneWidth,
-        child: horizontal
-            ? Provider<_PaneScroll>(
-                create: (_) => _PaneScroll(),
-                dispose: (_, pane) => pane.controller.dispose(),
-                child: pane,
-              )
-            : pane,
-      ),
+          : const EdgeInsets.only(bottom: 24.0),
+      childPadding: isHorizontal
+          ? EdgeInsets.only(
+              top: orientation == SectionTitleOrientation.horizontal ? slot : 0,
+            )
+          : const EdgeInsets.only(top: 32.0),
+      clipBehavior: isHorizontal ? Clip.none : Clip.hardEdge,
+      child: child,
     );
-  }
-}
 
-class _StageHeading extends StatefulWidget {
-  const _StageHeading({
-    required this.title,
-    required this.onPressed,
-    required this.leading,
-    required this.vertical,
-    required this.overlap,
-    required this.fontSize,
-    required this.maxLength,
-  });
-
-  final String title;
-  final VoidCallback? onPressed;
-  final double leading;
-  final bool vertical;
-  final bool overlap;
-  final double fontSize;
-  final double maxLength;
-
-  @override
-  State<_StageHeading> createState() => _StageHeadingState();
-}
-
-class _StageHeadingState extends State<_StageHeading> {
-  bool _hovered = false;
-  bool _focused = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final m = HistoryMetro.of(context);
-    final vertical = widget.vertical;
-    final isCjk = const {
-      'zh',
-      'ja',
-      'ko',
-    }.contains(Localizations.localeOf(context).languageCode);
-    final color = _focused || m.highContrast
-        ? m.ink
-        : _hovered
-        ? m.secondary
-        : vertical
-        ? m.verticalTitle
-        : widget.overlap
-        ? m.title
-        : m.secondary;
-    final text = vertical ? widget.title.toUpperCase() : widget.title;
-    final upright = isCjk && vertical;
-    Widget heading = Text(
-      upright ? text.characters.join('\n') : text,
-      maxLines: upright ? null : 1,
-      softWrap: false,
-      style: m.type(
-        widget.fontSize,
-        height: vertical || !widget.overlap ? 1 : .8,
-        weight: vertical ? FontWeight.w800 : FontWeight.w600,
-        tracking: vertical ? .01 : -.035,
-        color: color,
-      ),
-    );
-    if (vertical && !upright) {
-      heading = RotatedBox(quarterTurns: 1, child: heading);
-    }
-    heading = ConstrainedBox(
-      constraints: vertical
-          ? BoxConstraints(maxHeight: widget.maxLength)
-          : BoxConstraints(maxWidth: widget.maxLength),
-      child: FittedBox(
-        alignment: AlignmentDirectional.topStart,
-        fit: BoxFit.scaleDown,
-        child: heading,
-      ),
-    );
-    final action = widget.onPressed;
-    if (action == null) {
-      return Semantics(
-        header: true,
-        label: widget.title,
-        excludeSemantics: true,
-        child: heading,
-      );
-    }
-    if (widget.leading > 0) {
-      heading = SizedBox(
-        height: historyActionExtent,
-        child: OverflowBox(
-          fit: OverflowBoxFit.deferToChild,
-          alignment: AlignmentDirectional.topStart,
-          minHeight: 0,
-          maxHeight: double.infinity,
-          child: Padding(
-            padding: EdgeInsets.only(top: widget.leading),
-            child: heading,
-          ),
-        ),
-      );
-    }
-    return HistoryAction(
-      label: widget.title,
-      header: true,
-      showHoverDecoration: false,
-      onFocusChange: (value) => setState(() => _focused = value),
-      onHover: (value) => setState(() => _hovered = value),
-      onPressed: action,
-      child: heading,
+    return SizedBox(
+      width: paneWidth,
+      child: isHorizontal
+          ? Provider<_PaneScroll>(
+              create: (_) => _PaneScroll(),
+              dispose: (_, pane) => pane.controller.dispose(),
+              child: section,
+            )
+          : section,
     );
   }
 }
