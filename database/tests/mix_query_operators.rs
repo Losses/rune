@@ -529,6 +529,7 @@ fn flat_semantic_operators_parse_and_reject_invalid_inputs() {
     }
 }
 
+#[allow(clippy::absolute_paths)]
 #[tokio::test]
 async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian() -> Result<()> {
     let db = Database::connect("sqlite::memory:").await?;

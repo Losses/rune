@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 
 use analysis::analysis::{
     NormalizedAnalysisResult, StreamingAnalyzer, analyze_audio, normalize_analysis_result,
 };
 use anyhow::{Context, Result, ensure};
-use chart_analyzer::{back, decode, front};
+use chart_analyzer::{PriorValue, SemanticPrior, compat_v1, decode, front};
 use chrono::Utc;
 use fsio::FsIo;
 use rayon::prelude::*;
@@ -76,7 +76,7 @@ fn preview_source_uuid(source_uuid: &str) -> String {
 
 static DEFAULT_MODEL_UNAVAILABLE_WARNED: Once = Once::new();
 
-fn resolve_default_model() -> Option<&'static SemanticToneStudentModel> {
+pub(crate) fn resolve_default_model() -> Option<&'static SemanticToneStudentModel> {
     match default_model() {
         Ok(model) => Some(model),
         Err(err) => {
@@ -95,6 +95,96 @@ fn sigmoid_f64(x: f32) -> f64 {
     1.0 / (1.0 + (-xc).exp())
 }
 
+/// Which feature extraction made a persisted Semantic Tone row. It is recorded, never guessed:
+/// a 5 s clip of the full extraction has a tempo of 0 as the 61-D fallback has, and a custom
+/// 187-D run has a tempo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExtractionMode {
+    /// The deployed 285-D features (`compat_v1` and the 61-D summary), decoded from the audio.
+    Full285d,
+    /// The 61-D `media_analysis` summary alone, no audio decoded.
+    Fallback61d,
+    /// A custom model that reads the first 187 features.
+    Custom187d,
+    /// A row written before the mode was recorded.
+    Unknown,
+}
+
+impl ExtractionMode {
+    pub const FULL_285D: &'static str = "full_285d";
+    pub const FALLBACK_61D: &'static str = "fallback_61d";
+    pub const CUSTOM_187D: &'static str = "custom_187d";
+    pub const UNKNOWN: &'static str = "unknown";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full285d => Self::FULL_285D,
+            Self::Fallback61d => Self::FALLBACK_61D,
+            Self::Custom187d => Self::CUSTOM_187D,
+            Self::Unknown => Self::UNKNOWN,
+        }
+    }
+
+    /// The mode a column holds; anything not known is `Unknown`.
+    pub fn parse(s: &str) -> Self {
+        match s {
+            Self::FULL_285D => Self::Full285d,
+            Self::FALLBACK_61D => Self::Fallback61d,
+            Self::CUSTOM_187D => Self::Custom187d,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The mode of a decode-based run of `model`.
+    pub fn of_model(model: &SemanticToneStudentModel) -> Self {
+        if model.input_dim == 187 {
+            Self::Custom187d
+        } else {
+            Self::Full285d
+        }
+    }
+}
+
+/// A fingerprint of a vocabulary: the hash of its tag names (channels, moods, genres, instruments
+/// in order) and of the tone axes, in order. It is what `vocab_version` records, so that a
+/// vocabulary that differs in one name or in order (a sidecar beside a custom model) is another
+/// version, and its rows are neither "current" for the default vocabulary nor read as its prior.
+pub fn vocab_fingerprint(vocab: &SemanticToneVocab) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let mut part = |label: &str, names: &mut dyn Iterator<Item = &str>| {
+        hasher.update(label.as_bytes());
+        hasher.update(&[0x1f]);
+        for name in names {
+            hasher.update(name.as_bytes());
+            hasher.update(&[0x1e]);
+        }
+        hasher.update(&[0x1d]);
+    };
+    part("channels", &mut vocab.channels.iter().map(String::as_str));
+    part("moods", &mut vocab.moods.iter().map(String::as_str));
+    part("genres", &mut vocab.genres.iter().map(String::as_str));
+    part(
+        "instruments",
+        &mut vocab.instruments.iter().map(String::as_str),
+    );
+    part("tones", &mut TONE_NAMES.iter().copied());
+    let hex = hasher.finalize().to_hex();
+    format!("v1-{}", &hex.as_str()[..16])
+}
+
+/// The fingerprint of the embedded default vocabulary, which the 61-D scan paths record.
+pub fn default_vocab_fingerprint() -> &'static str {
+    static FINGERPRINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FINGERPRINT.get_or_init(|| vocab_fingerprint(default_vocab()))
+}
+/// The model the calibration of `semantic_prior_from_probs` was fitted on: the SHA-256 of
+/// `semantic_tone_285d_fp16.bin`, the same as the embedded default in `semantic-tone`. A row made by
+/// another model with the same vocabulary does not carry the meaning the coefficients assume.
+pub const CALIBRATED_MODEL_SHA256: &str =
+    "fc1346aee9cd736ca2c15635873b49617c2cec250cf28e21a1cfdf6c04db10b2";
+/// The version of the calibration of `semantic_prior_from_probs` (in the prior key).
+pub const PRIOR_CALIBRATION_VERSION: &str = "v2-solo-1";
+
 /// Verified, Migration 38 content-identity-checked Semantic Tone record loaded from SQLite.
 #[derive(Debug, Clone)]
 pub struct LoadedSemanticToneRecord {
@@ -108,6 +198,12 @@ pub struct LoadedSemanticToneRecord {
     pub channels: HashMap<String, f64>,
     pub tags: HashMap<String, f64>,
     pub embedding: Vec<f32>,
+    /// How the row was extracted (`unknown` for a row written before it was recorded).
+    pub extraction_mode: ExtractionMode,
+    pub vocab_version: String,
+    /// Whether `tones_json` and `tags_json` both parsed. The maps above are empty when they did
+    /// not, which is not the same as a song with no tags: a prior is made of nothing then.
+    pub json_ok: bool,
 }
 
 impl LoadedSemanticToneRecord {
@@ -151,7 +247,8 @@ pub struct SemanticToneAnalyzeSummary {
     pub input_dim: usize,
 }
 
-fn to_rune_61(norm: &NormalizedAnalysisResult) -> [f32; 61] {
+/// The 61-D `rune_61` summary of a normalised analysis, in the column order of `media_analysis`.
+pub fn to_rune_61(norm: &NormalizedAnalysisResult) -> [f32; 61] {
     let mut v = [0.0f32; 61];
     v[0] = norm.raw.rms;
     v[1] = norm.zcr;
@@ -178,6 +275,153 @@ fn to_rune_61(norm: &NormalizedAnalysisResult) -> [f32; 61] {
 pub struct SinglePassAnalysisOutput {
     pub normalized: NormalizedAnalysisResult,
     pub semantic_tone: Option<(String, SemanticToneFilePrediction)>,
+}
+
+/// The coarse-spectrum sink of the 285-D feature bank: each row is reduced to its 7 contrast
+/// values as it comes ([`StreamingV2Accumulator`]), so the whole spectrum (about 10 MB a minute)
+/// is never held. The accumulator is shared with [`Semantic285Stream`], which feeds it the
+/// samples.
+#[derive(Debug, Clone, Default)]
+pub struct SemanticCoarseSink(Arc<Mutex<StreamingV2Accumulator>>);
+
+impl SemanticCoarseSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl compat_v1::CoarseRowSink for SemanticCoarseSink {
+    fn row(&mut self, row: &[f32]) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_coarse_frame(row);
+    }
+}
+
+/// What the 285-D vector takes of the samples and the coarse rows that streamed by: upstream's
+/// V4 accumulator (PCM peak and RMS, and the spectral contrast of the rows).
+#[derive(Debug, Clone)]
+pub struct StreamedInputs {
+    pub streaming: StreamingV2Accumulator,
+}
+
+/// One pass over the samples of a song for the 285-D vector: the `compat_v1` extractor (the
+/// front end and the tempo of `2527a29d3`, which the V4 features of `5390f6e64` equal bit for
+/// bit) with a [`SemanticCoarseSink`], and the PCM statistics folded in the same callback. It
+/// holds neither the PCM nor the coarse spectrum.
+///
+/// The live `front` and `back` are not used here: their defaults are the new analyzer's, not the ones the
+/// model's training features were made with.
+pub struct Semantic285Stream {
+    extractor: compat_v1::Extractor<SemanticCoarseSink>,
+    streaming: Arc<Mutex<StreamingV2Accumulator>>,
+}
+
+impl Default for Semantic285Stream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Semantic285Stream {
+    pub fn new() -> Self {
+        let sink = SemanticCoarseSink::new();
+        let streaming = Arc::clone(&sink.0);
+        Self {
+            extractor: compat_v1::Extractor::with_sink(sink),
+            streaming,
+        }
+    }
+
+    /// The next samples of the song: mono, 22,050 Hz, in chunks of any size.
+    pub fn push(&mut self, samples: &[f32]) {
+        self.streaming
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_pcm_22k(samples);
+        self.extractor.push(samples);
+    }
+
+    /// Mono 22,050 Hz samples taken so far.
+    pub fn sample_count(&self) -> u64 {
+        self.streaming
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sample_count()
+    }
+
+    /// The song is over.
+    pub fn finish(self) -> (compat_v1::SemanticToneExtract, StreamedInputs) {
+        let (extract, sink) = self.extractor.finish();
+        drop(sink);
+        let streaming = match Arc::try_unwrap(self.streaming) {
+            Ok(m) => m.into_inner().unwrap_or_else(PoisonError::into_inner),
+            Err(shared) => shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        };
+        (extract, StreamedInputs { streaming })
+    }
+}
+
+/// The inputs of the `187-D` Feature Bank (and the base of the `285-D` one) that `compat_v1` made.
+fn v1_inputs_of(extract: &compat_v1::SemanticToneExtract) -> ChartFeatureInputs<'_> {
+    let f = &extract.front;
+    ChartFeatureInputs {
+        bpm: extract.bpm,
+        bpm_confidence: extract.bpm_confidence,
+        feel_hz: extract.feel_hz,
+        energy_p: &f.energy_p,
+        energy_h: &f.energy_h,
+        share_low: &f.share_low,
+        share_mid: &f.share_mid,
+        share_high: &f.share_high,
+        loudness_db: &f.loud,
+        centroid_hz: &f.cent,
+        flux: &f.flux,
+        onset_strength: &extract.onset_strength,
+        raw_low: &f.raw_low,
+        raw_mid: &f.raw_mid,
+        raw_high: &f.raw_high,
+        raw_harmonic: &f.raw_harmonic,
+        chroma: &f.chroma,
+        timbre: &f.timbre,
+    }
+}
+
+/// The 285-D Semantic Tone feature vector of one song, from its `rune_61` summary, what streamed
+/// by (its 22,050 Hz samples' statistics and its coarse spectrum's folds) and what `compat_v1`
+/// made of them in one pass. The same assembly as upstream's V4 path
+/// (`assemble_semantic_tone_285_streaming`), whose harmonic sub-band sums are the sums of the
+/// front end's `h_low`, `h_mid` and `h_high` (the same HPSS energies upstream calls `harm_*`).
+pub fn assemble_285_from_extract(
+    rune_61: &[f32; 61],
+    streamed: &StreamedInputs,
+    extract: &compat_v1::SemanticToneExtract,
+) -> semantic_tone::SemanticToneV2Output {
+    let f = &extract.front;
+    let v1_inputs = v1_inputs_of(extract);
+    let perc_band_sums = [
+        f.share_low.iter().sum::<f64>(),
+        f.share_mid.iter().sum::<f64>(),
+        f.share_high.iter().sum::<f64>(),
+    ];
+    // True HPSS harmonic sub-band energy sums (low <160 Hz, mid 160..4000 Hz, high >=5000 Hz).
+    let harm_band_sums = [
+        f.h_low.iter().sum::<f64>(),
+        f.h_mid.iter().sum::<f64>(),
+        f.h_high.iter().sum::<f64>(),
+    ];
+
+    let v2_inputs = ChartFeatureInputsV2Streaming {
+        v1: v1_inputs,
+        streaming: &streamed.streaming,
+        perc_band_sums,
+        harm_band_sums,
+    };
+    assemble_semantic_tone_285_streaming(rune_61, &v2_inputs)
 }
 
 /// Prediction output for a single analyzed audio file.
@@ -271,8 +515,7 @@ pub fn extract_semantic_tone_v4_features_single_pass(
     let cancel_flag = AtomicBool::new(false);
     let mut streaming_analyzer =
         StreamingAnalyzer::new(window_size, overlap_size, cancel_token.clone())?;
-    let mut front_builder = front::FrontBuilder::new();
-    let mut streaming_v2 = StreamingV2Accumulator::new();
+    let mut stream_285 = Semantic285Stream::new();
     let mut raw_pos: u64 = 0;
     let mut resampled_pos: u64 = 0;
     let raw_done = AtomicBool::new(false);
@@ -332,10 +575,7 @@ pub fn extract_semantic_tone_v4_features_single_pass(
                 s
             };
             if !slice.is_empty() {
-                streaming_v2.push_pcm_22k(slice);
-                front_builder.push_with_coarse(slice, &mut |row| {
-                    streaming_v2.push_coarse_frame(row);
-                });
+                stream_285.push(slice);
             }
         },
     );
@@ -361,48 +601,8 @@ pub fn extract_semantic_tone_v4_features_single_pass(
     let norm_res = normalize_analysis_result(&raw_res);
     let rune_61 = to_rune_61(&norm_res);
 
-    let f = front_builder.finish_with_coarse(&mut |row| streaming_v2.push_coarse_frame(row));
-    let (tempo, odf) = back::tempo_and_onset(&f);
-
-    let v1_inputs = ChartFeatureInputs {
-        bpm: tempo.bpm,
-        bpm_confidence: tempo.confidence,
-        feel_hz: tempo.feel,
-        energy_p: &f.energy_p,
-        energy_h: &f.energy_h,
-        share_low: &f.share_low,
-        share_mid: &f.share_mid,
-        share_high: &f.share_high,
-        loudness_db: &f.loud,
-        centroid_hz: &f.cent,
-        flux: &f.flux,
-        onset_strength: &odf,
-        raw_low: &f.raw_low,
-        raw_mid: &f.raw_mid,
-        raw_high: &f.raw_high,
-        raw_harmonic: &f.raw_harmonic,
-        chroma: &f.chroma,
-        timbre: &f.timbre,
-    };
-
-    let perc_band_sums = [
-        f.share_low.iter().sum::<f64>(),
-        f.share_mid.iter().sum::<f64>(),
-        f.share_high.iter().sum::<f64>(),
-    ];
-    // True HPSS harmonic sub-band energy sums (low <160 Hz, mid 160..4000 Hz, high >=5000 Hz).
-    let harm_band_sums = [
-        f.harm_low.iter().sum::<f64>(),
-        f.harm_mid.iter().sum::<f64>(),
-        f.harm_high.iter().sum::<f64>(),
-    ];
-    let v2_inputs = ChartFeatureInputsV2Streaming {
-        v1: v1_inputs,
-        streaming: &streaming_v2,
-        perc_band_sums,
-        harm_band_sums,
-    };
-    let v2_out = assemble_semantic_tone_285_streaming(&rune_61, &v2_inputs);
+    let (extract, streamed) = stream_285.finish();
+    let v2_out = assemble_285_from_extract(&rune_61, &streamed, &extract);
     ensure!(is_finite_285(&v2_out.vector), "Non-finite 285-D vector");
     let key_id = (v2_out.estimated_key_index as i32)
         + if v2_out.estimated_mode == "minor" {
@@ -410,14 +610,14 @@ pub fn extract_semantic_tone_v4_features_single_pass(
         } else {
             0
         };
-    let duration_sec = streaming_v2.sample_count() as f64 / front::SR as f64;
+    let duration_sec = streamed.streaming.sample_count() as f64 / front::SR as f64;
 
     Ok(Some(ExtractedSemanticToneV4Features {
         normalized: norm_res,
         features_285: v2_out.vector,
-        bpm: tempo.bpm,
-        bpm_confidence: tempo.confidence,
-        feel_hz: tempo.feel,
+        bpm: extract.bpm,
+        bpm_confidence: extract.bpm_confidence,
+        feel_hz: extract.feel_hz,
         key_id,
         duration_sec,
     }))
@@ -491,7 +691,7 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
     let cancel_flag = AtomicBool::new(false);
     let mut streaming_analyzer =
         StreamingAnalyzer::new(window_size, overlap_size, cancel_token.clone())?;
-    let mut front_builder = front::FrontBuilder::new();
+    let mut extractor = compat_v1::Extractor::new();
 
     let decode_res = decode::decode_with_raw_and_resampled(
         fsio,
@@ -511,7 +711,7 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
             }
-            front_builder.push(samples_22k);
+            extractor.push(samples_22k);
         },
     );
     if let Err(err) = decode_res {
@@ -531,29 +731,9 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
     let norm_res = normalize_analysis_result(&raw_res);
     let rune_61 = to_rune_61(&norm_res);
 
-    let f = front_builder.finish();
-    let (tempo, odf) = back::tempo_and_onset(&f);
-
-    let v1_inputs = ChartFeatureInputs {
-        bpm: tempo.bpm,
-        bpm_confidence: tempo.confidence,
-        feel_hz: tempo.feel,
-        energy_p: &f.energy_p,
-        energy_h: &f.energy_h,
-        share_low: &f.share_low,
-        share_mid: &f.share_mid,
-        share_high: &f.share_high,
-        loudness_db: &f.loud,
-        centroid_hz: &f.cent,
-        flux: &f.flux,
-        onset_strength: &odf,
-        raw_low: &f.raw_low,
-        raw_mid: &f.raw_mid,
-        raw_high: &f.raw_high,
-        raw_harmonic: &f.raw_harmonic,
-        chroma: &f.chroma,
-        timbre: &f.timbre,
-    };
+    // The same `compat_v1` front end and tempo as the 285-D path (see `Semantic285Stream`).
+    let (extract, ()) = extractor.finish();
+    let v1_inputs = v1_inputs_of(&extract);
 
     let vec_187 = assemble_semantic_tone_187(&rune_61, &v1_inputs);
     ensure!(is_finite_187(&vec_187), "Non-finite 187-D vector");
@@ -565,8 +745,14 @@ pub fn analyze_audio_and_semantic_tone_single_pass(
     let (key_idx, mode) = estimate_key_from_chroma(&chroma);
     let key_id = (key_idx as i32) + if mode == "minor" { 12 } else { 0 };
 
-    let prediction =
-        prediction_from_student(pred, vocab, tempo.bpm, tempo.confidence, tempo.feel, key_id);
+    let prediction = prediction_from_student(
+        pred,
+        vocab,
+        extract.bpm,
+        extract.bpm_confidence,
+        extract.feel_hz,
+        key_id,
+    );
 
     Ok(Some(SinglePassAnalysisOutput {
         normalized: norm_res,
@@ -626,7 +812,228 @@ pub fn analyze_file_semantic_tone_with_vocab(
     Ok(prediction)
 }
 
-fn prediction_from_student(
+/// Decode `audio_path` once for the legacy front end, make the 285-D (or 187-D) vector with the
+/// 61-D `rune_61` summary and run `model`. Returns the prediction, the tempo (bpm, confidence,
+/// feel) and the key id.
+pub fn decode_and_predict_285(
+    fsio: &FsIo,
+    audio_path: &Path,
+    rune_61: &[f32; 61],
+    model: &SemanticToneStudentModel,
+) -> Result<(StudentPrediction, f64, f64, f64, i32)> {
+    let cancel = AtomicBool::new(false);
+    // `compat_v1` is the analysis the deployed model was trained on (`2527a29d3`), frozen: it
+    // makes the legacy front-end curves, the onset strength, the tempo and the coarse spectrum in
+    // one pass. The feature bank takes the PCM's statistics and the coarse rows' folds as they
+    // stream by: neither the 22,050 Hz samples nor the spectrum is held.
+    let mut stream = Semantic285Stream::new();
+
+    decode::decode_with(fsio, audio_path, &cancel, &mut |samples| {
+        stream.push(samples);
+    })?;
+
+    let (extract, streamed) = stream.finish();
+    let v2_out = assemble_285_from_extract(rune_61, &streamed, &extract);
+    let (bpm, bpm_confidence, feel_hz) = (extract.bpm, extract.bpm_confidence, extract.feel_hz);
+    ensure!(is_finite_285(&v2_out.vector), "Non-finite 285-D vector");
+
+    let input_slice: &[f32] = if model.input_dim == 187 {
+        &v2_out.vector[..187]
+    } else {
+        &v2_out.vector[..]
+    };
+    let pred = model
+        .predict(input_slice)
+        .map_err(|e| anyhow::anyhow!("semantic-tone predict failed: {e}"))?;
+
+    let key_id = (v2_out.estimated_key_index as i32)
+        + if v2_out.estimated_mode == "minor" {
+            12
+        } else {
+            0
+        };
+    Ok((pred, bpm, bpm_confidence, feel_hz, key_id))
+}
+
+/// The one step from a prediction's tag logits to the tag probabilities that are persisted in
+/// `tags_json` and read back by `from_record`: an `f64` sigmoid of each logit, the ones under
+/// `TAG_PERSIST_THRESHOLD` dropped. Tags are `mood:*`, `genre:*`, `instrument:*` and `vocal`. What
+/// is stored is already a probability: nothing reading it applies a sigmoid again.
+pub fn logits_to_thresholded_probs(
+    pred: &StudentPrediction,
+    vocab: &SemanticToneVocab,
+) -> HashMap<String, f64> {
+    let mut tags = HashMap::new();
+    let mut put = |name: String, logit: f32| {
+        let p = sigmoid_f64(logit);
+        if p >= TAG_PERSIST_THRESHOLD {
+            tags.insert(name, p);
+        }
+    };
+    for (term, &logit) in vocab.moods.iter().zip(&pred.mtg_tag_logits) {
+        put(format!("mood:{term}"), logit);
+    }
+    for (term, &logit) in vocab.genres.iter().zip(&pred.genre_logits) {
+        put(format!("genre:{term}"), logit);
+    }
+    for (term, &logit) in vocab.instruments.iter().zip(&pred.instrument_logits) {
+        put(format!("instrument:{term}"), logit);
+    }
+    // The vocal tag is the logit of the `vocals` instrument, found by its name in the vocabulary
+    // (the first instrument is not always it).
+    if let Some(vocals) = vocab.instrument_index("vocals")
+        && let Some(&logit) = pred.instrument_logits.get(vocals)
+    {
+        put("vocal".to_owned(), logit);
+    }
+    tags
+}
+
+/// The tone axes of a prediction by name (what `tones_json` holds).
+fn tones_of(pred: &StudentPrediction) -> HashMap<String, f64> {
+    TONE_NAMES
+        .iter()
+        .zip(&pred.tones)
+        .map(|(n, &v)| ((*n).to_owned(), f64::from(v)))
+        .collect()
+}
+
+// ---- The semantic prior of a track. The heads that are made, what they are made of and the
+// numbers come from an out-of-fold evaluation on the development tracks.
+/// The tags that say a song has a drum kit or a drum machine.
+const DRUM_TAGS: [&str; 4] = [
+    "instrument:drums",
+    "instrument:drum_machine",
+    "instrument:percussion",
+    "instrument:808",
+];
+/// The tags of a lone acoustic instrument.
+const SOLO_TAGS: [&str; 3] = [
+    "instrument:piano",
+    "instrument:acoustic_guitar",
+    "instrument:classical_guitar",
+];
+const CLASSICAL_TAG: &str = "genre:classical";
+/// A tag probability under `TAG_PERSIST_THRESHOLD` is not stored, so a missing tag means "under
+/// 0.05", not "0": the calibration reads it as this floor.
+const PRIOR_TAG_FLOOR: f64 = 0.02;
+/// The `acoustic_solo` head: the probability that the song has no drum kit (one acoustic
+/// instrument, or classical music), a logistic of four named signals, fitted on the labelled
+/// tracks of the development split (class-balanced, L2 `C = 1`), five-fold grouped out of fold in the
+/// report: the logit of the strongest solo-instrument tag, of the classical genre tag and of the
+/// strongest drum tag (each at least `PRIOR_TAG_FLOOR`), and the `acousticness` tone.
+const SOLO_INTERCEPT: f64 = -2.720_776;
+const SOLO_W_SOLO_TAG: f64 = 0.043_916;
+const SOLO_W_CLASSICAL: f64 = 1.000_315;
+const SOLO_W_ACOUSTICNESS: f64 = -0.532_418;
+const SOLO_W_DRUM_TAG: f64 = -1.616_196;
+
+fn max_prob(probs: &HashMap<String, f64>, names: &[&str]) -> Option<f64> {
+    names
+        .iter()
+        .filter_map(|n| probs.get(*n).copied())
+        // A probability out of range is rejected, not clamped into a confident 0 or 1.
+        .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+        .reduce(f64::max)
+}
+
+/// A tag probability read for the calibration: `None` when a named tag is there but out of
+/// range (the whole head is then rejected), the floor when none is there.
+fn floored_logit(probs: &HashMap<String, f64>, names: &[&str]) -> Option<f64> {
+    let in_range = |p: &f64| p.is_finite() && (0.0..=1.0).contains(p);
+    if names
+        .iter()
+        .filter_map(|n| probs.get(*n))
+        .any(|p| !in_range(p))
+    {
+        return None;
+    }
+    let p = max_prob(probs, names)
+        .unwrap_or(0.0)
+        .clamp(PRIOR_TAG_FLOOR, 1.0 - PRIOR_TAG_FLOOR);
+    Some((p / (1.0 - p)).ln())
+}
+
+/// The `acoustic_solo` head (see the constants above): its value is the probability of no drum
+/// kit, its confidence the probability of whichever side it is on (`max(p, 1 - p)`), so that a
+/// head near even odds is rejected by the analysis (`Params::prior_min_conf`). `None` when the
+/// `acousticness` tone is missing or out of range, or a tag probability is.
+fn acoustic_solo_head(
+    probs: &HashMap<String, f64>,
+    tones: &HashMap<String, f64>,
+) -> Option<PriorValue> {
+    let acousticness = tones
+        .get("acousticness")
+        .copied()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))?;
+    let z = SOLO_INTERCEPT
+        + SOLO_W_SOLO_TAG * floored_logit(probs, &SOLO_TAGS)?
+        + SOLO_W_CLASSICAL * floored_logit(probs, &[CLASSICAL_TAG])?
+        + SOLO_W_ACOUSTICNESS * acousticness
+        + SOLO_W_DRUM_TAG * floored_logit(probs, &DRUM_TAGS)?;
+    let value = 1.0 / (1.0 + (-z).exp());
+    Some(PriorValue {
+        value,
+        confidence: value.max(1.0 - value),
+    })
+}
+
+/// The prior from tag probabilities (`probs`, as persisted) and tone axes (`tones`). Both
+/// `from_prediction` and `from_record` end here, so that a fresh prediction and the row written
+/// from it give the same prior. Only the `acoustic_solo` head is made: the out-of-fold
+/// study found no gain in the drum-tag head (a drum tag that is missing is no sign of no drums),
+/// the instrumental head, the tempo hint or the beatless hint,
+/// and the odd-meter and key hints are not made at all (the tempo and key of a record are the
+/// analysis's own, so they must not come back as a prior). Nothing at all in `probs` and `tones`
+/// gives the empty prior.
+pub fn semantic_prior_from_probs(
+    probs: &HashMap<String, f64>,
+    tones: &HashMap<String, f64>,
+) -> SemanticPrior {
+    if probs.is_empty() && tones.is_empty() {
+        return SemanticPrior::default();
+    }
+    SemanticPrior {
+        acoustic_solo: acoustic_solo_head(probs, tones),
+        ..SemanticPrior::default()
+    }
+}
+
+/// The prior of a fresh prediction: its tag logits through `logits_to_thresholded_probs`.
+pub fn semantic_prior_from_prediction(
+    pred: &StudentPrediction,
+    vocab: &SemanticToneVocab,
+) -> SemanticPrior {
+    semantic_prior_from_probs(&logits_to_thresholded_probs(pred, vocab), &tones_of(pred))
+}
+
+/// The prior of a stored row: `tags_json` holds probabilities already (no second sigmoid). A
+/// row whose JSON did not parse gives the empty prior, not the prior of a song with no tags.
+/// Never reads the record's `bpm`, `bpm_confidence`, `feel_hz` or `key_id`: the analysis made
+/// them, so as a prior they would be circular.
+pub fn semantic_prior_from_record(record: &LoadedSemanticToneRecord) -> SemanticPrior {
+    if !record.json_ok {
+        return SemanticPrior::default();
+    }
+    semantic_prior_from_probs(&record.tags, &record.tones)
+}
+
+/// The prior of the JSON of a row, parsed strictly: any text that is not a JSON object of numbers
+/// gives the empty prior.
+pub fn semantic_prior_from_json(tags_json: &str, tones_json: &str) -> SemanticPrior {
+    let (Ok(tags), Ok(tones)) = (
+        serde_json::from_str::<HashMap<String, f64>>(tags_json),
+        serde_json::from_str::<HashMap<String, f64>>(tones_json),
+    ) else {
+        return SemanticPrior::default();
+    };
+    semantic_prior_from_probs(&tags, &tones)
+}
+
+/// The persisted form of a model's output: tones and channels by name, the tag logits through
+/// [`logits_to_thresholded_probs`], and the tempo and key (`0` for the 61-D fallback, which has
+/// none).
+pub fn prediction_from_student(
     pred: StudentPrediction,
     vocab: &SemanticToneVocab,
     bpm: f64,
@@ -644,33 +1051,7 @@ fn prediction_from_student(
         channels.insert(spec.slug.to_owned(), prob as f64);
     }
 
-    let mut tags = HashMap::new();
-    for (term, &logit) in vocab.moods.iter().zip(&pred.mtg_tag_logits) {
-        let p = sigmoid_f64(logit);
-        if p >= TAG_PERSIST_THRESHOLD {
-            tags.insert(format!("mood:{term}"), p);
-        }
-    }
-    for (term, &logit) in vocab.genres.iter().zip(&pred.genre_logits) {
-        let p = sigmoid_f64(logit);
-        if p >= TAG_PERSIST_THRESHOLD {
-            tags.insert(format!("genre:{term}"), p);
-        }
-    }
-    for (term, &logit) in vocab.instruments.iter().zip(&pred.instrument_logits) {
-        let p = sigmoid_f64(logit);
-        if p >= TAG_PERSIST_THRESHOLD {
-            tags.insert(format!("instrument:{term}"), p);
-        }
-    }
-    if let Some(vocals_idx) = vocab.instrument_index("vocals")
-        && let Some(&v_logit) = pred.instrument_logits.get(vocals_idx)
-    {
-        let p = sigmoid_f64(v_logit);
-        if p >= TAG_PERSIST_THRESHOLD {
-            tags.insert("vocal".to_owned(), p);
-        }
-    }
+    let tags = logits_to_thresholded_probs(&pred, vocab);
 
     SemanticToneFilePrediction {
         bpm,
@@ -741,6 +1122,8 @@ async fn upsert_semantic_tone_row_inner(
     content_size: i64,
     source_uuid: &str,
     model_sha256: &str,
+    vocab_version: &str,
+    extraction_mode: ExtractionMode,
     prediction: &SemanticToneFilePrediction,
     skip_if_full_exists: bool,
 ) -> Result<bool> {
@@ -773,6 +1156,8 @@ async fn upsert_semantic_tone_row_inner(
             Expr::val(content_size),
             Expr::val(source_uuid.to_owned()),
             Expr::val(model_sha256.to_owned()),
+            Expr::val(vocab_version.to_owned()),
+            Expr::val(extraction_mode.as_str()),
             Expr::val(prediction.bpm),
             Expr::val(prediction.bpm_confidence),
             Expr::val(prediction.feel_hz),
@@ -807,6 +1192,8 @@ async fn upsert_semantic_tone_row_inner(
             C::SourceSize,
             C::SourceUuid,
             C::ModelSha256,
+            C::VocabVersion,
+            C::ExtractionMode,
             C::Bpm,
             C::BpmConfidence,
             C::FeelHz,
@@ -827,6 +1214,8 @@ async fn upsert_semantic_tone_row_inner(
                     C::SourceSize,
                     C::SourceUuid,
                     C::ModelSha256,
+                    C::VocabVersion,
+                    C::ExtractionMode,
                     C::Bpm,
                     C::BpmConfidence,
                     C::FeelHz,
@@ -838,6 +1227,18 @@ async fn upsert_semantic_tone_row_inner(
                     C::EmbeddingBlob,
                     C::UpdatedAt,
                 ])
+                // Inside the `ON CONFLICT` itself (so that a scan and the CLI finishing in either
+                // order cannot race), a `fallback_61d` row never replaces a `full_285d` or
+                // `custom_187d` row of the same content, model and vocabulary. A row of another
+                // content or model is replaced as ever.
+                .action_and_where(Expr::cust(
+                    "NOT (\"media_analysis_semantic_tone\".\"extraction_mode\" IN ('full_285d', 'custom_187d') \
+                     AND \"excluded\".\"extraction_mode\" = 'fallback_61d' \
+                     AND \"media_analysis_semantic_tone\".\"source_hash\" = \"excluded\".\"source_hash\" \
+                     AND \"media_analysis_semantic_tone\".\"source_size\" = \"excluded\".\"source_size\" \
+                     AND \"media_analysis_semantic_tone\".\"model_sha256\" = \"excluded\".\"model_sha256\" \
+                     AND \"media_analysis_semantic_tone\".\"vocab_version\" = \"excluded\".\"vocab_version\")",
+                ))
                 .to_owned(),
         );
 
@@ -867,6 +1268,7 @@ async fn upsert_semantic_tone_row_inner(
     Ok(written)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upsert_semantic_tone_prediction_on(
     db: &impl ConnectionTrait,
     file_id: i32,
@@ -874,6 +1276,8 @@ async fn upsert_semantic_tone_prediction_on(
     content_size: i64,
     source_uuid: &str,
     model_sha256: &str,
+    vocab_version: &str,
+    extraction_mode: ExtractionMode,
     prediction: &SemanticToneFilePrediction,
 ) -> Result<bool> {
     let clean_uuid = non_preview_source_uuid(source_uuid);
@@ -884,6 +1288,8 @@ async fn upsert_semantic_tone_prediction_on(
         content_size,
         clean_uuid,
         model_sha256,
+        vocab_version,
+        extraction_mode,
         prediction,
         false,
     )
@@ -902,7 +1308,8 @@ async fn upsert_semantic_tone_prediction_on(
 
 /// Conditionally upsert a full Semantic Tone prediction honoring Migration 38 content-identity
 /// gating and atomically cleaning up stale `analysis_version < CURRENT_ANALYSIS_VERSION` rows
-/// for the same `file_id` inside the same transaction.
+/// for the same `file_id` inside the same transaction. The row is recorded with the embedded
+/// default vocabulary and the full `285-D` mode.
 pub async fn upsert_semantic_tone_prediction(
     db: &(impl ConnectionTrait + TransactionTrait),
     file_id: i32,
@@ -910,6 +1317,35 @@ pub async fn upsert_semantic_tone_prediction(
     content_size: i64,
     source_uuid: &str,
     model_sha256: &str,
+    prediction: &SemanticToneFilePrediction,
+) -> Result<bool> {
+    upsert_semantic_tone_prediction_with(
+        db,
+        file_id,
+        content_hash,
+        content_size,
+        source_uuid,
+        model_sha256,
+        default_vocab_fingerprint(),
+        ExtractionMode::Full285d,
+        prediction,
+    )
+    .await
+}
+
+/// [`upsert_semantic_tone_prediction`] for a row made with another vocabulary or extraction mode
+/// (the CLI's own model and vocabulary, or the `187-D` features): `vocab_version` is the
+/// [`vocab_fingerprint`] of the vocabulary the tags are named by.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_semantic_tone_prediction_with(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    file_id: i32,
+    content_hash: &str,
+    content_size: i64,
+    source_uuid: &str,
+    model_sha256: &str,
+    vocab_version: &str,
+    extraction_mode: ExtractionMode,
     prediction: &SemanticToneFilePrediction,
 ) -> Result<bool> {
     let txn = db.begin().await?;
@@ -920,6 +1356,8 @@ pub async fn upsert_semantic_tone_prediction(
         content_size,
         source_uuid,
         model_sha256,
+        vocab_version,
+        extraction_mode,
         prediction,
     )
     .await?;
@@ -946,6 +1384,8 @@ async fn upsert_semantic_tone_preview_on(
         content_size,
         &marked_uuid,
         model_sha256,
+        default_vocab_fingerprint(),
+        ExtractionMode::Fallback61d,
         prediction,
         true,
     )
@@ -1176,15 +1616,18 @@ where
     Ok(processed)
 }
 
-/// List local files that still need full Semantic Tone analysis with the model `model_sha256`:
-/// files with no full (non-preview) current-version `media_analysis_semantic_tone` row from
-/// that model whose `source_hash`/`source_size` match the file's current
-/// `content_hash`/`content_size`. Files with only a `61-D` preview row, files whose content
-/// changed since their row was written, or files whose row came from another model are included.
-/// Never inspects `bpm == 0.0` (beatless/short tracks with full `285-D` rows are complete).
+/// List local files that still need Semantic Tone analysis with the model `model_sha256`:
+/// files with no current-version `media_analysis_semantic_tone` row from that model that a decode
+/// made (`full_285d` or `custom_187d`; a `fallback_61d` or `unknown` row is upgraded) whose
+/// `source_hash`/`source_size` match the file's current `content_hash`/`content_size`. Files
+/// whose content changed since their row was written, or whose row came from another model,
+/// are included again, and so are those whose row was made with another vocabulary
+/// (`vocab_version`, see [`vocab_fingerprint`]). A `preview61:` row counts as unfinished: it is
+/// no full row, and a `61-D` preview never blocks the full analysis.
 pub async fn list_files_pending_semantic_tone(
     main_db: &MainDbConnection,
     model_sha256: &str,
+    vocab_version: &str,
 ) -> Result<Vec<media_files::Model>> {
     let current_for_model = media_analysis_semantic_tone::Entity::find()
         .join(
@@ -1193,6 +1636,11 @@ pub async fn list_files_pending_semantic_tone(
         )
         .filter(current_full_semantic_tone_condition())
         .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(model_sha256))
+        .filter(media_analysis_semantic_tone::Column::VocabVersion.eq(vocab_version))
+        .filter(
+            media_analysis_semantic_tone::Column::ExtractionMode
+                .is_in([ExtractionMode::FULL_285D, ExtractionMode::CUSTOM_187D]),
+        )
         .select_only()
         .column(media_analysis_semantic_tone::Column::FileId)
         .into_query();
@@ -1240,6 +1688,13 @@ where
         )
         .filter(current_full_semantic_tone_condition())
         .filter(media_analysis_semantic_tone::Column::ModelSha256.eq(model.sha256.as_str()))
+        // The same "done" as `list_files_pending_semantic_tone`: the vocabulary and the extraction
+        // that the default model is run with here.
+        .filter(media_analysis_semantic_tone::Column::VocabVersion.eq(default_vocab_fingerprint()))
+        .filter(
+            media_analysis_semantic_tone::Column::ExtractionMode
+                .is_in([ExtractionMode::FULL_285D, ExtractionMode::CUSTOM_187D]),
+        )
         .select_only()
         .column(media_analysis_semantic_tone::Column::FileId)
         .into_query();
@@ -1354,7 +1809,10 @@ pub async fn analyze_library_semantic_tone(
             .map_err(|e| anyhow::anyhow!("Failed to load Semantic Tone vocab: {e}"))?,
     );
 
-    let files = list_files_pending_semantic_tone(main_db, &model.sha256).await?;
+    let vocab_version = vocab_fingerprint(&vocab);
+    let files = list_files_pending_semantic_tone(main_db, &model.sha256, &vocab_version).await?;
+    let mode = ExtractionMode::of_model(&model);
+    let vocab_version = vocab_version.as_str();
     let mut analyzed = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
@@ -1444,6 +1902,8 @@ pub async fn analyze_library_semantic_tone(
                             size,
                             &source_uuid,
                             &model.sha256,
+                            vocab_version,
+                            mode,
                             &pred,
                         )
                         .await?
@@ -1471,6 +1931,8 @@ pub async fn analyze_library_semantic_tone(
                 size,
                 &source_uuid,
                 &model.sha256,
+                vocab_version,
+                mode,
                 &pred,
             )
             .await?
@@ -1507,6 +1969,8 @@ struct SemanticToneMetadataRow {
     tones_json: String,
     channels_json: String,
     tags_json: String,
+    extraction_mode: String,
+    vocab_version: String,
 }
 
 /// Load current Semantic Tone records honoring the Migration 38 `INNER JOIN media_files` gate,
@@ -1568,12 +2032,14 @@ pub async fn load_current_semantic_tone_records_scoped(
                 ) else {
                     continue;
                 };
-                let tones: HashMap<String, f64> =
-                    serde_json::from_str(&model.tones_json).unwrap_or_default();
+                let tones = serde_json::from_str::<HashMap<String, f64>>(&model.tones_json);
                 let channels: HashMap<String, f64> =
                     serde_json::from_str(&model.channels_json).unwrap_or_default();
-                let tags: HashMap<String, f64> =
-                    serde_json::from_str(&model.tags_json).unwrap_or_default();
+                let tags = serde_json::from_str::<HashMap<String, f64>>(&model.tags_json);
+                // A row whose tones or tags do not parse is no data: `json_ok` says so, and is
+                // not hidden by the empty maps below.
+                let json_ok = tones.is_ok() && tags.is_ok();
+                let (tones, tags) = (tones.unwrap_or_default(), tags.unwrap_or_default());
 
                 out.push(LoadedSemanticToneRecord {
                     file_id: model.file_id,
@@ -1586,6 +2052,9 @@ pub async fn load_current_semantic_tone_records_scoped(
                     channels,
                     tags,
                     embedding,
+                    extraction_mode: ExtractionMode::parse(&model.extraction_mode),
+                    vocab_version: model.vocab_version,
+                    json_ok,
                 });
             }
             out
@@ -1604,6 +2073,8 @@ pub async fn load_current_semantic_tone_records_scoped(
         media_analysis_semantic_tone::Column::TonesJson,
         media_analysis_semantic_tone::Column::ChannelsJson,
         media_analysis_semantic_tone::Column::TagsJson,
+        media_analysis_semantic_tone::Column::ExtractionMode,
+        media_analysis_semantic_tone::Column::VocabVersion,
     ];
 
     let mut rows = Vec::new();
@@ -1650,12 +2121,12 @@ pub async fn load_current_semantic_tone_records_scoped(
     tokio::task::spawn_blocking(move || {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let tones: HashMap<String, f64> =
-                serde_json::from_str(&row.tones_json).unwrap_or_default();
+            let tones = serde_json::from_str::<HashMap<String, f64>>(&row.tones_json);
             let channels: HashMap<String, f64> =
                 serde_json::from_str(&row.channels_json).unwrap_or_default();
-            let tags: HashMap<String, f64> =
-                serde_json::from_str(&row.tags_json).unwrap_or_default();
+            let tags = serde_json::from_str::<HashMap<String, f64>>(&row.tags_json);
+            let json_ok = tones.is_ok() && tags.is_ok();
+            let (tones, tags) = (tones.unwrap_or_default(), tags.unwrap_or_default());
 
             out.push(LoadedSemanticToneRecord {
                 file_id: row.file_id,
@@ -1668,6 +2139,9 @@ pub async fn load_current_semantic_tone_records_scoped(
                 channels,
                 tags,
                 embedding: Vec::new(),
+                extraction_mode: ExtractionMode::parse(&row.extraction_mode),
+                vocab_version: row.vocab_version,
+                json_ok,
             });
         }
         out
@@ -1836,9 +2310,209 @@ pub async fn list_semantic_tag_frequencies(
     .context("Semantic Tone tag frequency worker panicked")
 }
 
+/// What the lab shows of a song's Semantic Tone row: the 6 tone axes, the 13 channels with the
+/// name and threshold the mix stations use, and the stored tags. Only a current `full_285d` row
+/// of the default vocabulary is read (the tags of another vocabulary do not mean these names).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SongTone {
+    /// In the order of the tone axes, those the row has.
+    pub tones: Vec<(String, f64)>,
+    /// In the order of the channels, those the row has.
+    pub channels: Vec<SongToneChannel>,
+    /// As stored (`mood:…`, `genre:…`, `instrument:…`), the likeliest first, ties by name. The
+    /// `vocal` alias is left out: it is `instrument:vocals` again.
+    pub tags: Vec<(String, f64)>,
+    /// Whether the row is of the model the prior calibration was fitted on.
+    pub calibrated_model: bool,
+}
+
+/// One channel of a [`SongTone`]: its score, and the name and threshold the mix stations use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SongToneChannel {
+    pub slug: String,
+    pub name: String,
+    /// A mood channel (the others are times of day).
+    pub mood: bool,
+    pub score: f64,
+    pub threshold: f64,
+}
+
+/// The [`SongTone`] of a row's JSON and its mode, vocabulary and model, or none: another mode or
+/// vocabulary, or nothing in it that parses (a value that is not finite is left out).
+pub fn song_tone_of(
+    tones_json: &str,
+    channels_json: &str,
+    tags_json: &str,
+    extraction_mode: &str,
+    vocab_version: &str,
+    model_sha256: &str,
+) -> Option<SongTone> {
+    if ExtractionMode::parse(extraction_mode) != ExtractionMode::Full285d
+        || vocab_version != default_vocab_fingerprint()
+    {
+        return None;
+    }
+    // Item by item: one `null` or a string in the object must not take the others with it.
+    let parse = |json: &str| -> HashMap<String, f64> {
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json)
+        else {
+            return HashMap::new();
+        };
+        map.into_iter()
+            .filter_map(|(name, v)| Some((name, v.as_f64().filter(|v| v.is_finite())?)))
+            .collect()
+    };
+    let (tones, channels, tags) = (parse(tones_json), parse(channels_json), parse(tags_json));
+    let tones: Vec<(String, f64)> = TONE_NAMES
+        .iter()
+        .filter_map(|name| Some(((*name).to_owned(), *tones.get(*name)?)))
+        .collect();
+    let channels: Vec<SongToneChannel> = SEMANTIC_TONE_CHANNELS
+        .iter()
+        .filter_map(|spec| {
+            Some(SongToneChannel {
+                slug: spec.slug.to_owned(),
+                name: spec.display_name.to_owned(),
+                mood: matches!(spec.category, semantic_tone::ChannelCategory::Mood),
+                score: *channels.get(spec.slug)?,
+                threshold: spec.threshold,
+            })
+        })
+        .collect();
+    let mut tags: Vec<(String, f64)> = tags.into_iter().filter(|(k, _)| k != "vocal").collect();
+    tags.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if tones.is_empty() && channels.is_empty() && tags.is_empty() {
+        return None;
+    }
+    Some(SongTone {
+        tones,
+        channels,
+        tags,
+        calibrated_model: model_sha256 == CALIBRATED_MODEL_SHA256,
+    })
+}
+
+/// The [`SongTone`] of `file_id`, or none: no current full row, another vocabulary, or JSON that
+/// does not parse. One row, without the embedding.
+pub async fn load_song_tone(db: &impl ConnectionTrait, file_id: i32) -> Result<Option<SongTone>> {
+    use media_analysis_semantic_tone::Column;
+    let row = media_analysis_semantic_tone::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            media_analysis_semantic_tone::Relation::MediaFiles.def(),
+        )
+        .filter(current_full_semantic_tone_condition())
+        .filter(Column::FileId.eq(file_id))
+        .select_only()
+        .columns([
+            Column::TonesJson,
+            Column::ChannelsJson,
+            Column::TagsJson,
+            Column::ExtractionMode,
+            Column::VocabVersion,
+            Column::ModelSha256,
+        ])
+        .into_tuple::<(String, String, String, String, String, String)>()
+        .one(db)
+        .await?;
+    Ok(row.and_then(|(tones, channels, tags, mode, vocab, model)| {
+        song_tone_of(&tones, &channels, &tags, &mode, &vocab, &model)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn full_row(tags: &str) -> Option<SongTone> {
+        song_tone_of(
+            r#"{"valence":0.6,"arousal":0.4,"energy":0.5,"danceability":0.3,"acousticness":0.9,"instrumentalness":0.1}"#,
+            r#"{"relax":0.7,"night":0.2,"energetic":0.1}"#,
+            tags,
+            ExtractionMode::FULL_285D,
+            default_vocab_fingerprint(),
+            CALIBRATED_MODEL_SHA256,
+        )
+    }
+
+    #[test]
+    fn song_tone_of_a_full_row_lists_axes_channels_and_tags() {
+        let tone =
+            full_row(r#"{"genre:jazz":0.4,"instrument:piano":0.9,"mood:calm":0.4}"#).unwrap();
+        let axes: Vec<&str> = tone.tones.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(axes, TONE_NAMES);
+        // Only the channels the row has, in the order of the channel table.
+        let slugs: Vec<&str> = tone.channels.iter().map(|c| c.slug.as_str()).collect();
+        let want: Vec<&str> = SEMANTIC_TONE_CHANNELS
+            .iter()
+            .map(|c| c.slug)
+            .filter(|s| ["relax", "night", "energetic"].contains(s))
+            .collect();
+        assert_eq!(slugs, want);
+        let relax = tone.channels.iter().find(|c| c.slug == "relax").unwrap();
+        assert!(relax.mood && relax.score == 0.7 && relax.threshold > 0.0);
+        assert!(
+            !tone
+                .channels
+                .iter()
+                .find(|c| c.slug == "night")
+                .unwrap()
+                .mood
+        );
+        // The likeliest first, equals by name.
+        let tags: Vec<&str> = tone.tags.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(tags, ["instrument:piano", "genre:jazz", "mood:calm"]);
+        assert!(tone.calibrated_model);
+    }
+
+    #[test]
+    fn no_song_tone_for_another_mode_or_vocabulary() {
+        let json = r#"{"valence":0.6}"#;
+        let of = |mode: &str, vocab: &str| song_tone_of(json, "{}", "{}", mode, vocab, "m");
+        assert!(of(ExtractionMode::FULL_285D, default_vocab_fingerprint()).is_some());
+        assert!(of(ExtractionMode::FALLBACK_61D, default_vocab_fingerprint()).is_none());
+        assert!(of(ExtractionMode::UNKNOWN, default_vocab_fingerprint()).is_none());
+        assert!(of(ExtractionMode::FULL_285D, "another").is_none());
+        let other_model = of(ExtractionMode::FULL_285D, default_vocab_fingerprint()).unwrap();
+        assert!(!other_model.calibrated_model);
+    }
+
+    #[test]
+    fn no_song_tone_for_json_that_does_not_parse() {
+        let none = song_tone_of(
+            "nope",
+            "[1]",
+            "",
+            ExtractionMode::FULL_285D,
+            default_vocab_fingerprint(),
+            CALIBRATED_MODEL_SHA256,
+        );
+        assert_eq!(none, None);
+        let tone = full_row(r#"{"mood:calm":1e999}"#).unwrap();
+        assert!(
+            tone.tags.is_empty(),
+            "a value that is not finite is left out"
+        );
+        // A `null` or a string beside valid items leaves out only itself.
+        let tone =
+            full_row(r#"{"mood:calm":null,"mood:happy":0.4,"genre:rock":"x","genre:jazz":0.7}"#)
+                .unwrap();
+        let mut tags = tone.tags.clone();
+        tags.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            tags,
+            [
+                ("genre:jazz".to_owned(), 0.7),
+                ("mood:happy".to_owned(), 0.4)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_vocal_alias_is_left_out() {
+        let tone = full_row(r#"{"vocal":0.8,"instrument:vocals":0.8}"#).unwrap();
+        assert_eq!(tone.tags, [("instrument:vocals".to_owned(), 0.8)]);
+    }
 
     #[test]
     fn prediction_from_student_looks_up_vocals_by_name_not_index_zero() {
@@ -1872,5 +2546,83 @@ mod tests {
         );
         assert!(!out.tags.contains_key("instrument:piano"));
         assert!(out.tags.get("instrument:vocals").copied().unwrap_or(0.0) > 0.9);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use chart_analyzer::compat_v1::{CollectRows, Extractor};
+    use std::f32::consts::TAU;
+
+    fn song(seconds: f64) -> Vec<f32> {
+        let n = (seconds * 22_050.0) as usize;
+        let mut seed = 99u64;
+        (0..n)
+            .map(|i| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let noise = ((seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
+                let t = i as f32 / 22_050.0;
+                0.3 * (t * 440.0 * TAU).sin() + 0.2 * (t * 3500.0 * TAU).sin() + 0.1 * noise
+            })
+            .collect()
+    }
+
+    /// What the stream folds of the rows is what the accumulator folds of the same rows kept whole.
+    #[test]
+    fn the_stream_folds_the_coarse_rows_as_the_accumulator_does() {
+        let x = song(9.0);
+        let mut collect = Extractor::with_sink(CollectRows::default());
+        for c in x.chunks(4096) {
+            collect.push(c);
+        }
+        let (_, rows) = collect.finish();
+        assert!(rows.rows.len() > 100);
+        let mut want = StreamingV2Accumulator::new();
+        want.push_pcm_22k(&x);
+        for row in &rows.rows {
+            want.push_coarse_frame(row);
+        }
+        for chunk in [1000usize, 4096, 22_050 * 20] {
+            let mut s = Semantic285Stream::new();
+            for c in x.chunks(chunk) {
+                s.push(c);
+            }
+            assert_eq!(s.sample_count(), x.len() as u64);
+            let (_, streamed) = s.finish();
+            let bits = |v: [f32; 14]| v.map(f32::to_bits);
+            assert_eq!(
+                bits(streamed.streaming.spectral_contrast_14()),
+                bits(want.spectral_contrast_14()),
+                "chunk {chunk}"
+            );
+            assert_eq!(
+                streamed.streaming.pcm_peak_and_rms(),
+                want.pcm_peak_and_rms(),
+                "chunk {chunk}"
+            );
+        }
+        // No samples: nothing streamed.
+        let (_, streamed) = Semantic285Stream::new().finish();
+        assert_eq!(streamed.streaming.sample_count(), 0);
+    }
+
+    #[test]
+    fn the_stream_assembles_the_same_vector_whatever_the_chunking() {
+        let x = song(6.0);
+        let rune_61 = [0.1f32; 61];
+        let vector = |chunk: usize| {
+            let mut s = Semantic285Stream::new();
+            for c in x.chunks(chunk) {
+                s.push(c);
+            }
+            let (extract, streamed) = s.finish();
+            assemble_285_from_extract(&rune_61, &streamed, &extract).vector
+        };
+        let a = vector(333);
+        let b = vector(22_050 * 10);
+        assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()));
     }
 }

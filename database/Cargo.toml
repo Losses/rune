@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [features]
 sync-crash-probe = []
+count-construction = ["chart_analyzer/count-construction"]
 test-fixtures = ["dep:reqwest"]
 sql-debug = ["sea-orm/debug-print"]
 
