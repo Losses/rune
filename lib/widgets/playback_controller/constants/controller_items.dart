@@ -698,9 +698,11 @@ List<ControllerEntry> controllerItems = [
       toggleVisualizerLab(context);
     },
     // Only where the controller is a bar: the zune, car, band and dock layouts
-    // have none to move.
+    // have none to move. The lab is worked with a pointer, which a remote does
+    // not have.
     isAvailable: (context) =>
         isVisualizerSupported &&
+        !usesDirectionalInput &&
         context.select<VisualizerLabProvider, bool>((p) => p.enabled) &&
         context.select<VisualizerScenesProvider, bool>(
           (p) => p.showVisualizer,

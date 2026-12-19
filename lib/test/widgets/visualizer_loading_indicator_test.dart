@@ -12,6 +12,7 @@ import 'package:rune/bindings/bindings.dart';
 import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/visualizer_scenes.dart';
 import 'package:rune/providers/visualizer_tier.dart';
+import 'package:rune/widgets/playback_controller/fft_visualize.dart';
 import 'package:rune/widgets/visualizer/visualizer_controller.dart';
 import 'package:rune/widgets/visualizer/visualizer_loading_indicator.dart';
 import 'package:rune/widgets/visualizer/visualizer_surface.dart';
@@ -183,6 +184,9 @@ void main() {
                 debugFrameStream: frameStream.stream,
                 debugVisibilityCoordinator: visibility,
                 debugSendSignal: (_) {},
+                debugFftRegistry: FFTVisualizerRegistry.forTesting(
+                  onEnabledChanged: (_) {},
+                ),
               ),
             ),
           ),

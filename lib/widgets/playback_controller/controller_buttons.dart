@@ -7,6 +7,7 @@ import '../../bindings/bindings.dart';
 import '../../utils/is_cover_art_wall_layout.dart';
 import '../../utils/kept_clear.dart';
 import '../../utils/playing_item.dart';
+import '../../utils/platform.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../utils/unavailable_menu_entry.dart';
 import '../../widgets/ax_reveal/ax_reveal.dart';
@@ -18,6 +19,8 @@ import '../../providers/router_path.dart';
 import '../../providers/playback_controller.dart';
 import '../../providers/responsive_providers.dart';
 import '../capability_gate.dart';
+import '../directional_input/directional_auto_hide.dart';
+import '../directional_input/directional_focus.dart';
 import '../rune_clickable.dart';
 import 'next_button.dart';
 import 'play_pause_button.dart';
@@ -63,6 +66,19 @@ class _ControllerButtonsState extends State<ControllerButtons> {
   final _menuController = RouterAwareFlyoutController();
 
   Widget _buildEntryButton(ControllerEntry entry) {
+    final button = _buildEntryControl(entry);
+    if (entry.id != 'toggle' || !usesDirectionalInput) return button;
+    // Controls that were hidden over a view come back with the focus on
+    // this one.
+    return ValueListenableBuilder<bool>(
+      valueListenable: DirectionalAutoHideScope.isActive,
+      builder: (context, active, child) =>
+          DirectionalInitialFocus(enabled: active, child: child!),
+      child: button,
+    );
+  }
+
+  Widget _buildEntryControl(ControllerEntry entry) {
     final capability = entry.capability(context, false);
     if (capability case RequestCapabilityDisabled(:final reason)
         when entry.id == 'previous' ||

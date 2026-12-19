@@ -15,6 +15,7 @@ import '../../providers/visualizer_tier.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/color_brightness.dart';
 import '../../utils/rune_log.dart';
+import '../playback_controller/fft_visualize.dart';
 import 'engine/pixel_surface_renderer.dart';
 import 'engine/scene_spec.dart';
 import 'engine/scenes/scene_registry.dart';
@@ -219,6 +220,10 @@ class VisualizerSurface extends StatefulWidget {
   @visibleForTesting
   final void Function(Object request)? debugSendSignal;
 
+  /// Optional test hook overriding the registry of the spectrum's consumers.
+  @visibleForTesting
+  final FFTVisualizerRegistry? debugFftRegistry;
+
   /// The surfaces mounted right now. The visualizer engine has one PCM tap: a
   /// surface starts and stops it, and the desktop assistant's groove starts it
   /// only while none is mounted (see `AssistantGroove`).
@@ -231,6 +236,7 @@ class VisualizerSurface extends StatefulWidget {
     @visibleForTesting this.debugFrameStream,
     @visibleForTesting this.debugVisibilityCoordinator,
     @visibleForTesting this.debugSendSignal,
+    @visibleForTesting this.debugFftRegistry,
   });
 
   @override
@@ -242,6 +248,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   late final VisualizerScenesProvider _scenes;
   late final VisualizerTierProvider _tierProvider;
   late final VisualizerVisibilityCoordinator _visibility;
+  late final FFTVisualizerRegistry _fft;
   late final PixelSurfaceRenderer _renderer;
   late final Ticker _ticker;
   final _sleep = TierTickerSleep();
@@ -287,6 +294,12 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _visibility =
         widget.debugVisibilityCoordinator ?? VisualizerVisibilityCoordinator();
     _problems = VisualizerProblemCoordinator(_controller);
+    // The scenes draw from the spectrum the bars of the playback controller
+    // ask for. While the app controls another device that device computes it,
+    // and stops when told the last consumer is gone: the surface is one for
+    // as long as it is mounted, with or without the bars.
+    _fft = widget.debugFftRegistry ?? FFTVisualizerRegistry();
+    _fft.register(this);
     _controller.attach(resumesScene: _scenes.resumesScene);
 
     _renderer = PixelSurfaceRenderer(
@@ -586,6 +599,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _disposed = true;
     VisualizerSurface.active -= 1;
     _visibility.unregisterSurface();
+    _fft.unregister(this);
     WidgetsBinding.instance.removeObserver(this);
     _sleep.cancel();
     _ticker.stop();

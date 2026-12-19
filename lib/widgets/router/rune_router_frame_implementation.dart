@@ -12,12 +12,14 @@ import '../../utils/filter_audio_files.dart';
 import '../../utils/is_cover_art_wall_layout.dart';
 import '../../utils/api/operate_playback_with_mix_query.dart';
 import '../../screens/bsod/bsod.dart';
+import '../../screens/cover_wall/widgets/cover_wall_auto_hide.dart';
 import '../../screens/lyrics/widgets/lyrics_layout.dart'
     show shouldUseOverlayBackButton;
 import '../../widgets/navigation_bar/flip_animation.dart';
 import '../../widgets/navigation_bar/navigation_bar.dart';
 import '../../widgets/navigation_bar/navigation_back_button.dart';
 import '../../widgets/banding_animation/branding_animation.dart';
+import '../../widgets/directional_input/directional_auto_hide.dart';
 import '../../widgets/directional_input/directional_focus.dart';
 import '../../widgets/playback_controller/cover_art_disk.dart';
 import '../../widgets/playback_controller/playback_controller.dart';
@@ -159,7 +161,7 @@ class _RuneRouterFrameImplementationState
           order: NumericFocusOrder(3),
           child: DirectionalRegion(
             region: ShellRegion.playback,
-            child: PlaybackController(),
+            child: DirectionalAutoHide(child: PlaybackController()),
           ),
         ),
       ),
@@ -200,6 +202,7 @@ class _RuneRouterFrameImplementationState
                   ? const Duration(milliseconds: 200)
                   : const Duration(milliseconds: 500),
               child: FlipAnimationContext(
+              child: CoverWallAutoHide(
               child: FocusTraversalGroup(
                 policy: OrderedTraversalPolicy(),
                 child: RuneStack(
@@ -266,7 +269,9 @@ class _RuneRouterFrameImplementationState
                                   ),
                               child: DirectionalRegion(
                                 region: ShellRegion.navigation,
-                                child: NavigationBar(path: path),
+                                child: DirectionalAutoHide(
+                                  child: NavigationBar(path: path),
+                                ),
                               ),
                             );
                           }
@@ -289,6 +294,7 @@ class _RuneRouterFrameImplementationState
                       ),
                   ],
                 ),
+              ),
               ),
             ),
           ),

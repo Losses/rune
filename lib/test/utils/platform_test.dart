@@ -21,10 +21,25 @@ void main() {
     expect(isTvOS, isFalse);
   });
 
-  test('tvOS has no visualizer until its texture bridge is built', () {
-    addTearDown(() => debugIsTvOS = null);
+  test('tvOS has the visualizer only in a build made with its define', () {
+    addTearDown(() {
+      debugIsTvOS = null;
+      debugTvOSVisualizerDefine = null;
+    });
     expect(isVisualizerSupported, isTrue);
     debugIsTvOS = true;
     expect(isVisualizerSupported, isFalse);
+    debugTvOSVisualizerDefine = true;
+    expect(isVisualizerSupported, isTrue);
+    debugTvOSVisualizerDefine = false;
+    expect(isVisualizerSupported, isFalse);
+  });
+
+  test('the define for tvOS changes nothing on other platforms', () {
+    addTearDown(() => debugTvOSVisualizerDefine = null);
+    debugTvOSVisualizerDefine = false;
+    expect(isVisualizerSupported, isTrue);
+    debugTvOSVisualizerDefine = true;
+    expect(isVisualizerSupported, isTrue);
   });
 }

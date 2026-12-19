@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:rune/providers/playback_controller.dart';
 import 'package:rune/utils/platform.dart';
+import 'package:rune/utils/visualizer_supported.dart';
 import 'package:rune/widgets/playback_controller/constants/controller_items.dart';
 
 void main() {
@@ -19,6 +20,20 @@ void main() {
 
     debugIsTvOS = true;
     expect(fullScreen.isAvailable(context), isFalse);
+  });
+
+  testWidgets('the visualizer lab, which is worked with a pointer, is not on '
+      'offer with a remote', (tester) async {
+    addTearDown(() => debugTvOSVisualizerDefine = null);
+    await tester.pumpWidget(const SizedBox());
+    final context = tester.element(find.byType(SizedBox));
+    final lab = controllerItems.firstWhere(
+      (item) => item.id == 'visualizer_lab',
+    );
+
+    debugIsTvOS = true;
+    debugTvOSVisualizerDefine = true;
+    expect(lab.isAvailable(context), isFalse);
   });
 
   test('Play on is visible by default immediately after playlist', () {

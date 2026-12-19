@@ -90,6 +90,11 @@ class DirectionalSlider extends StatefulWidget {
   static void cancelAdjusting() =>
       _DirectionalSliderState._adjusting?._show(null);
 
+  /// Whether a slider is being adjusted. What would take the slider away
+  /// meanwhile, such as controls that hide when nothing is pressed, waits for
+  /// the value to be confirmed or given up.
+  static bool get isAdjusting => _DirectionalSliderState._adjusting != null;
+
   @override
   State<DirectionalSlider> createState() => _DirectionalSliderState();
 }
