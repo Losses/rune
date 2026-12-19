@@ -654,6 +654,128 @@ pub struct VisualizerPlanSection {
     pub end: f64,
     pub label: String,
     pub tier: VisualizerSectionTier,
+    /// What the chart says of the section (tempo, meter, loudness, drums, lift); none from a
+    /// plan of a chart that could not tell.
+    pub facts: Option<VisualizerSectionFacts>,
+}
+
+/// How steady the song's beat is.
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerTempoState {
+    /// No beat to tell a tempo by.
+    Free,
+    Steady,
+    Shifting,
+}
+
+/// What the chart says of one section of the song.
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq)]
+pub struct VisualizerSectionFacts {
+    /// Quarter notes a minute; none for a section with no beat.
+    pub bpm: Option<f32>,
+    pub bpm_start: Option<f32>,
+    pub bpm_end: Option<f32>,
+    /// "7/8"; none for a free section.
+    pub meter: Option<String>,
+    pub meter_changes: bool,
+    /// LU over the song's gate; none for a chart that did not measure it.
+    pub loudness_lu: Option<f32>,
+    pub energy: f32,
+    pub drums: f32,
+    pub lift: bool,
+    pub tempo_shift: bool,
+    pub meter_shift: bool,
+    /// The kick roll that covers most of the section; none when there is no such roll.
+    pub roll: Option<VisualizerKickRoll>,
+    /// The section's `feel` in Hz (the median of its heard frames); none where it is not known.
+    pub feel_hz: Option<f32>,
+    /// How many beats the scenes count as one in this section: 1, 2 or 3 (0 from a profile that
+    /// predates it, read as 1).
+    pub visual_pace_divisor: u32,
+}
+
+/// A run of kick hits at a multiple of the beat (a "kick roll").
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq)]
+pub struct VisualizerKickRoll {
+    pub start: f32,
+    pub end: f32,
+    /// The multiple of the beat, 2 to 4.
+    pub k: u32,
+    /// `k` times the grid's tempo, in hits a minute.
+    pub bpm: f32,
+    /// The rate measured over the roll, in hits a minute.
+    pub measured_bpm: f32,
+    pub strength: f32,
+}
+
+/// What the chart says of the whole song.
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq)]
+pub struct VisualizerSongProfile {
+    pub bpm: Option<f32>,
+    pub tempo_state: VisualizerTempoState,
+    pub tempo_confidence: Option<f32>,
+    pub meter: Option<String>,
+    pub meter_variable: bool,
+    pub feel_hz: Option<f32>,
+    pub dynamics: Option<f32>,
+    pub lra_lu: Option<f32>,
+    pub drum_weight: f32,
+    pub drumless: bool,
+    /// How many beats the visualizer counts as one: 2 where the grid's `bpm` is fast but the song
+    /// feels slow, so the scenes run its beat at half; 1 otherwise.
+    pub visual_pace_divisor: u32,
+    /// Share of the sound that is percussive, 0 to 1 (harmonic is the rest).
+    pub percussive: Option<f32>,
+    /// Every kick roll of the song, in time order.
+    pub kick_rolls: Vec<VisualizerKickRoll>,
+}
+
+/// What the lab shows of the song's semantic prior.
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq)]
+pub enum VisualizerPriorState {
+    DspOnly,
+    Given {
+        acoustic_solo: f32,
+        confidence: f32,
+        used: bool,
+    },
+}
+
+/// One channel of the song's Semantic Tone, with the name and threshold the mix stations use.
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq)]
+pub struct VisualizerToneChannel {
+    pub slug: String,
+    pub name: String,
+    pub mood: bool,
+    pub score: f32,
+    pub threshold: f32,
+}
+
+/// A named value of the song's Semantic Tone.
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq)]
+pub struct VisualizerToneValue {
+    pub name: String,
+    pub value: f32,
+}
+
+/// The song's Semantic Tone V2 row.
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq)]
+pub struct VisualizerSongTone {
+    pub tones: Vec<VisualizerToneValue>,
+    pub channels: Vec<VisualizerToneChannel>,
+    /// As stored: "mood:…", "genre:…", "instrument:…", each a probability.
+    pub tags: Vec<VisualizerToneValue>,
+    pub calibrated_model: bool,
+}
+
+/// What the lab shows of the song that is not in its plan.
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq)]
+pub struct VisualizerSongInfo {
+    /// None: no current Semantic Tone V2 row for the song (not in a library, not scanned, a
+    /// stream).
+    pub tone: Option<VisualizerSongTone>,
+    pub prior: VisualizerPriorState,
 }
 
 /// A planned cut of the camera.
@@ -702,6 +824,8 @@ pub struct VisualizerPlan {
     pub moments: Vec<VisualizerPlanMoment>,
     /// The columns of the lab's catalogue over the song.
     pub series: Option<VisualizerPlanSeries>,
+    /// What the chart says of the song.
+    pub profile: Option<VisualizerSongProfile>,
 }
 
 /// The columns of the lab's catalogue over the planned song, in buckets of song time.
@@ -717,12 +841,15 @@ pub struct VisualizerPlanSeries {
     pub values: Vec<f32>,
 }
 
-/// The plan in `version`, none while the lab is off, the song has no chart or the plan is still
+/// The plan in `version` (the plan's own version and the song info's together), none while the
+/// lab is off, the song has no chart or the plan is still
 /// being made.
 #[derive(Serialize, Deserialize, RustSignal)]
 pub struct VisualizerPlanResponse {
     pub version: u64,
     pub plan: Option<VisualizerPlan>,
+    /// The song's Semantic Tone and prior, also while it has no chart or plan.
+    pub song: Option<VisualizerSongInfo>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }

@@ -124,7 +124,7 @@ impl Signal for StartVisualizerRequest {
             // The callback (on_consumer_abandoned) is no longer used for restarting.
             tap.restore_consumer(input.consumer);
         }
-        let Some(consumer) = tap.take_consumer() else {
+        let Some((consumer, marks)) = tap.take_consumer_with_marks() else {
             return report(
                 "start",
                 Err(anyhow::anyhow!("The PCM tap is in use")),
@@ -134,12 +134,20 @@ impl Signal for StartVisualizerRequest {
         tap.set_enabled(true);
         let on_consumer_abandoned = {
             let tap = Arc::clone(&tap);
-            move || tap.take_consumer()
+            move || {
+                // The new ring has marks of its own.
+                tap.take_consumer_with_marks().map(|(consumer, marks)| {
+                    let starts: visualizer::TrackStarts =
+                        Box::new(move |count, starts| marks.consume(count, starts));
+                    (consumer, starts)
+                })
+            }
         };
         let input = PcmInput {
             consumer,
             channels: tap.channels(),
             sample_rate: tap.sample_rate(),
+            track_starts: Box::new(move |count, starts| marks.consume(count, starts)),
             on_consumer_abandoned: Box::new(on_consumer_abandoned),
         };
         visualizer.set_frame_listener(Some(Arc::new(|snapshot| {
@@ -756,11 +764,13 @@ fn message_plan(plan: &::visualizer::SongPlan) -> VisualizerPlan {
         sections: plan
             .sections
             .iter()
-            .map(|section| VisualizerPlanSection {
+            .zip(facts_of_sections(plan.sections.len(), &plan.profile))
+            .map(|(section, facts)| VisualizerPlanSection {
                 start: section.start,
                 end: section.end,
                 label: section.label.clone(),
                 tier: section.tier.into(),
+                facts,
             })
             .collect(),
         cuts: plan
@@ -799,6 +809,108 @@ fn message_plan(plan: &::visualizer::SongPlan) -> VisualizerPlan {
             buckets: series.buckets,
             values: series.values.clone(),
         }),
+        profile: Some(message_profile(&plan.profile)),
+    }
+}
+
+/// The facts of each of `count` sections of a plan, in order; none for a section that the
+/// profile has no entry for.
+fn facts_of_sections(
+    count: usize,
+    profile: &::visualizer::SongProfile,
+) -> Vec<Option<VisualizerSectionFacts>> {
+    (0..count)
+        .map(|index| profile.sections.get(index).map(message_section_facts))
+        .collect()
+}
+
+fn message_section_facts(facts: &::visualizer::SectionFacts) -> VisualizerSectionFacts {
+    VisualizerSectionFacts {
+        bpm: facts.bpm,
+        bpm_start: facts.bpm_start,
+        bpm_end: facts.bpm_end,
+        meter: facts.meter.map(|meter| meter.to_string()),
+        meter_changes: facts.meter_changes,
+        loudness_lu: facts.loudness_lu,
+        energy: facts.energy,
+        drums: facts.drums,
+        lift: facts.lift,
+        tempo_shift: facts.tempo_shift,
+        meter_shift: facts.meter_shift,
+        roll: facts.roll.as_ref().map(message_kick_roll),
+        feel_hz: facts.feel_hz,
+        visual_pace_divisor: facts.visual_pace_divisor,
+    }
+}
+
+fn message_kick_roll(roll: &::visualizer::KickRollFact) -> VisualizerKickRoll {
+    VisualizerKickRoll {
+        start: roll.start as f32,
+        end: roll.end as f32,
+        k: u32::from(roll.k),
+        bpm: roll.bpm as f32,
+        measured_bpm: roll.measured_bpm as f32,
+        strength: roll.strength as f32,
+    }
+}
+
+fn message_profile(profile: &::visualizer::SongProfile) -> VisualizerSongProfile {
+    use ::visualizer::TempoState;
+    VisualizerSongProfile {
+        bpm: profile.bpm,
+        tempo_state: match profile.tempo_state {
+            TempoState::Free => VisualizerTempoState::Free,
+            TempoState::Steady => VisualizerTempoState::Steady,
+            TempoState::Shifting => VisualizerTempoState::Shifting,
+        },
+        tempo_confidence: profile.tempo_confidence,
+        meter: profile.meter.map(|meter| meter.to_string()),
+        meter_variable: profile.meter_variable,
+        feel_hz: profile.feel_hz,
+        dynamics: profile.dynamics,
+        lra_lu: profile.lra_lu,
+        drum_weight: profile.drum_weight,
+        drumless: profile.drumless,
+        visual_pace_divisor: profile.visual_pace_divisor,
+        percussive: profile.percussive,
+        kick_rolls: profile.kick_rolls.iter().map(message_kick_roll).collect(),
+    }
+}
+
+fn message_song_info(info: &crate::visualizer::LabSongInfo) -> VisualizerSongInfo {
+    let value = |(name, value): &(String, f64)| VisualizerToneValue {
+        name: name.clone(),
+        value: *value as f32,
+    };
+    VisualizerSongInfo {
+        tone: info.tone.as_ref().map(|tone| VisualizerSongTone {
+            tones: tone.tones.iter().map(value).collect(),
+            channels: tone
+                .channels
+                .iter()
+                .map(|channel| VisualizerToneChannel {
+                    slug: channel.slug.clone(),
+                    name: channel.name.clone(),
+                    mood: channel.mood,
+                    score: channel.score as f32,
+                    threshold: channel.threshold as f32,
+                })
+                .collect(),
+            tags: tone.tags.iter().map(value).collect(),
+            calibrated_model: tone.calibrated_model,
+        }),
+        prior: match info.prior {
+            crate::visualizer::LabPriorState::DspOnly => VisualizerPriorState::DspOnly,
+            crate::visualizer::LabPriorState::Given {
+                acoustic_solo,
+                confidence,
+                used,
+            } => VisualizerPriorState::Given {
+                acoustic_solo,
+                confidence,
+                used,
+            },
+        },
     }
 }
 
@@ -855,7 +967,7 @@ impl Signal for VisualizerLabRequest {
             song_time: inspect
                 .as_ref()
                 .map_or(0.0, |inspect| f64::from(inspect.music.time)),
-            plan_version: visualizer.plan_version(),
+            plan_version: node.node_visualizer().lab_version(),
             events: visualizer
                 .drain_lab_events()
                 .into_iter()
@@ -895,12 +1007,18 @@ impl Signal for VisualizerPlanRequest {
     ) -> Result<Option<Self::Response>> {
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
         // The version first: a plan made in between is then fetched again for its own version.
-        let version = visualizer.plan_version();
+        // The version is the plan's and the song info's together (see `lab_version`).
+        let version = node.node_visualizer().lab_version();
         let plan = visualizer.plan().map(|plan| message_plan(&plan));
+        let song = node
+            .node_visualizer()
+            .song_info_for(visualizer.playing_song_name().as_deref())
+            .map(|info| message_song_info(&info));
         Ok(Some(VisualizerPlanResponse {
             call_id: None,
             version,
             plan,
+            song,
         }))
     }
 }
@@ -1172,6 +1290,67 @@ mod tests {
         assert_eq!(
             crate::visualizer::VISUALIZER.list_presets(),
             original_global_preset_dirs
+        );
+    }
+
+    fn profile_of(sections: usize) -> ::visualizer::SongProfile {
+        let mut profile = ::visualizer::SongProfile::default();
+        profile.sections = (0..sections)
+            .map(|i| {
+                let mut facts = ::visualizer::SectionFacts::default();
+                facts.energy = 0.25 * (i + 1) as f32;
+                facts.bpm = Some(100.0 + i as f32);
+                facts
+            })
+            .collect();
+        profile
+    }
+
+    #[test]
+    fn message_plan_carries_each_sections_facts_in_order() {
+        let facts = super::facts_of_sections(2, &profile_of(2));
+        let read: Vec<_> = facts
+            .iter()
+            .map(|f| f.as_ref().map(|f| (f.energy, f.bpm)))
+            .collect();
+        assert_eq!(read, [Some((0.25, Some(100.0))), Some((0.5, Some(101.0)))]);
+        let profile = super::message_profile(&profile_of(2));
+        assert_eq!(
+            profile.tempo_state,
+            crate::messages::VisualizerTempoState::Free
+        );
+    }
+
+    #[test]
+    fn kick_rolls_reach_the_message_of_the_song_and_of_its_section() {
+        let mut roll = ::visualizer::KickRollFact::default();
+        roll.start = 1.5;
+        roll.end = 9.0;
+        roll.k = 4;
+        roll.bpm = 667.0;
+        roll.measured_bpm = 661.0;
+        roll.strength = 0.75;
+        let mut profile = profile_of(2);
+        profile.kick_rolls = vec![roll.clone()];
+        profile.sections[1].roll = Some(roll);
+        let message = super::message_profile(&profile);
+        assert_eq!(message.kick_rolls.len(), 1);
+        assert_eq!(message.kick_rolls[0].k, 4);
+        assert_eq!(message.kick_rolls[0].measured_bpm, 661.0);
+        let facts = super::facts_of_sections(2, &profile);
+        assert_eq!(facts[0].as_ref().unwrap().roll, None);
+        let roll = facts[1].as_ref().unwrap().roll.as_ref().unwrap();
+        assert_eq!((roll.start, roll.end, roll.bpm), (1.5, 9.0, 667.0));
+    }
+
+    #[test]
+    fn a_plan_without_profile_sections_leaves_facts_out() {
+        let facts = super::facts_of_sections(2, &profile_of(1));
+        assert!(facts[0].is_some() && facts[1].is_none());
+        assert!(
+            super::facts_of_sections(2, &Default::default())
+                .iter()
+                .all(Option::is_none)
         );
     }
 }
