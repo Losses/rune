@@ -269,6 +269,12 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
   bool _reduced = false;
 
   @override
+  void initState() {
+    super.initState();
+    _seedFromCache(context.read<HistoryScopeProvider?>());
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     // A resize can reveal the preview without moving the scroll position.
@@ -281,9 +287,8 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
     _reduced =
         MediaQuery.disableAnimationsOf(context) ||
         MediaQuery.accessibleNavigationOf(context);
-    final generation = context
-        .watch<HistoryScopeProvider?>()
-        ?.libraryGeneration;
+    final scopeProvider = context.watch<HistoryScopeProvider?>();
+    final generation = scopeProvider?.libraryGeneration;
     final available = libraryRequestAvailable(
       context,
       (p) => p.cosmosInitRequest,
@@ -292,7 +297,9 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
     if (_generation != generation || _available != available) {
       _generation = generation;
       _available = available;
-      _reset();
+      _reset(scopeProvider);
+    } else if (_map == null) {
+      _seedFromCache(scopeProvider);
     }
     _scheduleFrame();
   }
@@ -303,17 +310,30 @@ class _HistoryCosmosPreviewState extends State<HistoryCosmosPreview> {
     if (widget.scope != oldWidget.scope ||
         widget.todayLocalDate != oldWidget.todayLocalDate ||
         widget.library != oldWidget.library) {
-      _reset();
+      _reset(context.read<HistoryScopeProvider?>());
       _scheduleFrame();
     }
   }
 
-  void _reset() {
+  void _seedFromCache(HistoryScopeProvider? scopeProvider) {
+    final today =
+        widget.todayLocalDate ??
+        scopeProvider?.todayLocalDate ??
+        formatLocalDate(DateTime.now());
+    final cached = scopeProvider?.cachedCosmosPreview(widget.scope, today);
+    if (cached == null) return;
+    _map = CosmosPreviewData.decode(cached);
+    _lit = cached.litTracks;
+    _brightest = cached.brightestTrackKey;
+  }
+
+  void _reset([HistoryScopeProvider? scopeProvider]) {
     _requested++;
     _loaded = false;
     _map = null;
     _brightest = null;
     _lit = 0;
+    _seedFromCache(scopeProvider);
   }
 
   void _scheduleFrame() {

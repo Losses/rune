@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../../../bindings/bindings.dart';
 import '../../../providers/history_scope.dart';
+import '../../../utils/gradient.dart';
 import '../../../utils/l10n.dart';
 import '../details/history_detail_widgets.dart';
 import '../history_entity_flyout.dart';
@@ -86,18 +87,20 @@ class RankedHistoryEntity {
   }
 }
 
-/// A responsive wall of square album art with rank numbers at the start edge.
+/// A responsive wall of square album art with rank badges and captions
+/// overlaid using Rune's canonical [NamedTileCover] gradient pattern.
 class HistoryAlbumWall extends StatelessWidget {
   const HistoryAlbumWall({super.key, required this.entries});
   final List<RankedHistoryEntity> entries;
 
   @override
   Widget build(BuildContext context) {
+    final theme = FluentTheme.of(context);
     final m = HistoryMetro.of(context);
     final s = S.of(context);
     return DetailGrid(
-      spacing: 10,
-      minWidth: 70,
+      spacing: 8,
+      minWidth: 116,
       children: [
         for (final entry in entries)
           HistoryAction(
@@ -105,25 +108,36 @@ class HistoryAlbumWall extends StatelessWidget {
             tooltip: entry.label(context),
             reveal: true,
             onPressed: () => entry.open(context),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Stack(
-                  children: [
-                    HistoryArtwork(
-                      title: entry.name,
-                      artist: entry.artist,
-                      entityKey: entry.key,
-                      kind: entry.kind,
-                      coverArtUuid: entry.coverArtUuid,
+            child: AspectRatio(
+              aspectRatio: 1,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  HistoryArtwork(
+                    title: entry.name,
+                    artist: entry.artist,
+                    entityKey: entry.key,
+                    kind: entry.kind,
+                    coverArtUuid: entry.coverArtUuid,
+                  ),
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Container(
+                      height: 80,
+                      decoration: BoxDecoration(
+                        gradient: fadeGradient(Colors.black.withAlpha(160)),
+                      ),
                     ),
-                    ColoredBox(
+                  ),
+                  PositionedDirectional(
+                    top: 0,
+                    start: 0,
+                    child: ColoredBox(
                       color: entry.rank == 1 ? m.accentFill : m.artworkCaption,
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 6,
-                          vertical: 4,
+                          vertical: 3,
                         ),
                         child: Text(
                           entry.rank.toString().padLeft(2, '0'),
@@ -140,32 +154,52 @@ class HistoryAlbumWall extends StatelessWidget {
                         ),
                       ),
                     ),
-                  ],
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  entry.name,
-                  style: m.type(12, weight: FontWeight.w600),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                LayoutBuilder(
-                  builder: (context, constraints) => Wrap(
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 4,
-                    children: [
-                      Text(
-                        constraints.maxWidth >= 100
-                            ? s.historyPlaysCount(entry.plays)
-                            : '${entry.plays}',
-                        style: m.type(12, color: m.muted, tabular: true),
-                      ),
-                      _Movement(entry),
-                    ],
                   ),
-                ),
-              ],
+                  PositionedDirectional(
+                    start: 0,
+                    end: 0,
+                    bottom: 0,
+                    child: Padding(
+                      padding: const EdgeInsets.all(6),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            entry.name,
+                            style: theme.typography.body?.apply(
+                              color: Colors.white,
+                            ),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 1),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  s.historyPlaysCount(entry.plays),
+                                  style: m.type(
+                                    11,
+                                    color: Colors.white.withValues(alpha: 0.78),
+                                    tabular: true,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              if (entry.movement(context).isNotEmpty) ...[
+                                const SizedBox(width: 4),
+                                _Movement(entry, onDark: true),
+                              ],
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
       ],
@@ -174,8 +208,9 @@ class HistoryAlbumWall extends StatelessWidget {
 }
 
 class _Movement extends StatelessWidget {
-  const _Movement(this.entry);
+  const _Movement(this.entry, {this.onDark = false});
   final RankedHistoryEntity entry;
+  final bool onDark;
 
   @override
   Widget build(BuildContext context) {
@@ -193,12 +228,12 @@ class _Movement extends StatelessWidget {
         tracking: entry.isNew ? .08 : 0,
         tabular: true,
         color: entry.isNew
-            ? m.ink
+            ? (onDark ? Colors.white : m.ink)
             : (delta < 0
                   ? m.down
                   : delta > 0
                   ? m.accent
-                  : m.muted),
+                  : (onDark ? Colors.white.withValues(alpha: 0.78) : m.muted)),
       ),
     );
   }

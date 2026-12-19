@@ -16,6 +16,29 @@ Color historyAccent(BuildContext context) => HistoryMetro.of(context).accent;
 Color historyOnColor(Color color) =>
     color.computeLuminance() > .179 ? Colors.black : Colors.white;
 
+/// Route-scoped guard that lets [HistoryEntrance] animate only once on initial
+/// stage mount and skip re-animating across window resizes or layout switches.
+class HistoryEntranceGuard extends InheritedWidget {
+  const HistoryEntranceGuard({
+    super.key,
+    required this.skipAnimation,
+    required super.child,
+  });
+
+  final bool skipAnimation;
+
+  static bool shouldSkip(BuildContext context) {
+    return context
+            .dependOnInheritedWidgetOfExactType<HistoryEntranceGuard>()
+            ?.skipAnimation ??
+        false;
+  }
+
+  @override
+  bool updateShouldNotify(HistoryEntranceGuard oldWidget) =>
+      skipAnimation != oldWidget.skipAnimation;
+}
+
 /// Rune's short stagger, applied to a pane or to content arriving after data
 /// loads. Uses a lightweight GPU fade that unwraps itself once completed so
 /// no permanent opacity layer remains, and never masks directional route slides.
@@ -59,6 +82,10 @@ class _HistoryEntranceState extends State<HistoryEntrance>
       return;
     }
     if (!_started && !_finished) {
+      if (HistoryEntranceGuard.shouldSkip(context)) {
+        _finished = true;
+        return;
+      }
       _started = true;
       final delayMs = widget.index.clamp(0, 6) * _staggerStepMs;
       final totalMs = delayMs + _fadeDurationMs;

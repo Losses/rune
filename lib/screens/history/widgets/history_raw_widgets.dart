@@ -272,10 +272,19 @@ class _HistoryStageFocusHost extends StatefulWidget {
 
 class _HistoryStageFocusHostState extends State<_HistoryStageFocusHost> {
   final Map<int, FocusNode> _columnNodes = {};
+  bool _hasEntered = false;
   late final _HistoryColumnTraversalPolicy _policy =
       _HistoryColumnTraversalPolicy(
         (i) => widget.horizontal ? _columnNodes[i] : null,
       );
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _hasEntered = true;
+    });
+  }
 
   FocusNode _columnNode(int index) {
     return _columnNodes.putIfAbsent(
@@ -337,44 +346,47 @@ class _HistoryStageFocusHostState extends State<_HistoryStageFocusHost> {
           ),
         ),
     ];
-    return FocusTraversalGroup(
-      policy: _policy,
-      child: widget.horizontal
-          ? SmoothHorizontalScroll(
-              controller: widget.controller,
-              builder: (context, scrollController) => _HistoryScroll(
-                horizontal: true,
-                padding: widget.padding,
-                controller: scrollController,
-                child: Row(
-                  spacing: 80,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: panes,
+    return HistoryEntranceGuard(
+      skipAnimation: _hasEntered,
+      child: FocusTraversalGroup(
+        policy: _policy,
+        child: widget.horizontal
+            ? SmoothHorizontalScroll(
+                controller: widget.controller,
+                builder: (context, scrollController) => _HistoryScroll(
+                  horizontal: true,
+                  padding: widget.padding,
+                  controller: scrollController,
+                  child: Row(
+                    spacing: 80,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: panes,
+                  ),
                 ),
-              ),
-            )
-          : _HistoryScroll(
-              horizontal: false,
-              padding: widget.padding,
-              child: Align(
-                alignment: AlignmentDirectional.topCenter,
-                child: SizedBox(
-                  width: widget.bodyWidth,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (widget.showCompactPeriodButton &&
-                          historyPeriodInPage(
-                            context.watch<ResponsiveProvider>(),
-                          ))
-                        const _CompactHistoryPeriodBar(),
-                      ...panes,
-                    ],
+              )
+            : _HistoryScroll(
+                horizontal: false,
+                padding: widget.padding,
+                child: Align(
+                  alignment: AlignmentDirectional.topCenter,
+                  child: SizedBox(
+                    width: widget.bodyWidth,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (widget.showCompactPeriodButton &&
+                            historyPeriodInPage(
+                              context.watch<ResponsiveProvider>(),
+                            ))
+                          const _CompactHistoryPeriodBar(),
+                        ...panes,
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
+      ),
     );
   }
 }

@@ -58,7 +58,7 @@ class _HistoryTopChartsPageState
     final compare = activeScope is! HistoryPeriodScopeAll;
     final m = HistoryMetro.of(context);
     final layout = HistoryStageLayoutScope.of(context);
-    final albumSize = ((layout.detailHeight - 260) ~/ 3 - 50).clamp(72, 112);
+    final albumSize = ((layout.detailHeight - 160) / 3).clamp(120.0, 136.0);
     final reference = Text(
       s.historyChartComparison,
       style: m.type(12, color: m.muted),
@@ -95,7 +95,7 @@ class _HistoryTopChartsPageState
       sections[HistoryEntityKindSignal.album] = DetailPane(
         key: const ValueKey('history-albums'),
         title: s.historyAlbums,
-        width: (albumSize * 3.0 + 120).clamp(400.0, 520.0),
+        width: (albumSize * 3.0 + 60).clamp(420.0, 480.0),
         children: [
           DetailClaim(
             lead.artist.isEmpty

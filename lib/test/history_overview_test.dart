@@ -1285,7 +1285,10 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(overviewHarness(overview()));
       await tester.pumpAndSettle();
-      final panorama = size.width >= 651 && size.height >= 534;
+      // At 340px height the car breakpoint uses compact chrome leaving >=180px
+      // usable height; at 341px full desktop chrome leaves <180px until 364px.
+      final panorama =
+          size.width >= 651 && (size.height == 340 || size.height >= 364);
       expect(
         find.byType(SmoothHorizontalScroll),
         panorama ? findsOneWidget : findsNothing,
