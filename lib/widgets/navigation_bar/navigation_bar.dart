@@ -34,7 +34,6 @@ import '../ax_reveal/ax_reveal.dart';
 import '../rune_clickable.dart';
 
 import 'constants/navigation_bar_height.dart';
-import 'history_navigation.dart';
 import 'page_chrome.dart';
 import 'parent_link.dart';
 import 'slibing_link.dart';
@@ -300,10 +299,6 @@ class NavigationBarState extends State<NavigationBar> {
     final snapshot = _snapshot!;
     final isZune = snapshot.isZune;
     final path = snapshot.path;
-    final item = snapshot.current;
-    final parent = snapshot.parent;
-    final opener = snapshot.opener;
-    final validSlibings = snapshot.validSlibings;
 
     final bool showTopRightSearchButton =
         !isZune &&
@@ -339,18 +334,49 @@ class NavigationBarState extends State<NavigationBar> {
         ? nativeWindowLogicalToLocal(context, 24)
         : 0.0;
 
-    if (isHistoryRoute(path) &&
-        path != historyEntityRoute &&
-        !context.watch<ResponsiveProvider>().smallerOrEqualTo(
-          DeviceType.car,
-          false,
-        )) {
-      return HistoryNavigation(
-        path: path!,
-        searchButton: searchButton,
-        controlsWidth: controlsWidth,
+    final cosmosPane = path == historyCosmosRoute
+        ? context.watch<HistoryScopeProvider?>()?.cosmosPane
+        : null;
+    if (cosmosPane != null) {
+      return ValueListenableBuilder(
+        valueListenable: cosmosPane,
+        builder: (context, value, _) {
+          if (value?.overlay == true) return const SizedBox.shrink();
+          return _buildBar(
+            context,
+            searchButton: searchButton,
+            showTopRightSearchButton: showTopRightSearchButton,
+            controlsWidth: controlsWidth,
+            rightInset: value?.right ?? 0,
+          );
+        },
       );
     }
+
+    return _buildBar(
+      context,
+      searchButton: searchButton,
+      showTopRightSearchButton: showTopRightSearchButton,
+      controlsWidth: controlsWidth,
+      rightInset: 0,
+    );
+  }
+
+  Widget _buildBar(
+    BuildContext context, {
+    required Widget? searchButton,
+    required bool showTopRightSearchButton,
+    required double controlsWidth,
+    required double rightInset,
+  }) {
+    final snapshot = _snapshot!;
+    final isZune = snapshot.isZune;
+    final path = snapshot.path;
+    final item = snapshot.current;
+    final parent = snapshot.parent;
+    final opener = snapshot.opener;
+    final validSlibings = snapshot.validSlibings;
+    final isSearch = path == '/search';
 
     final titleFlipKey = 'title:${parent?.path}';
     final disableAnimations =
@@ -620,7 +646,7 @@ class NavigationBarState extends State<NavigationBar> {
             child: Padding(
               padding: EdgeInsets.only(
                 left: keptClear.left + controlsWidth,
-                right: keptClear.right,
+                right: keptClear.right + rightInset,
               ),
               child: FocusTraversalGroup(
                 child: Column(
@@ -634,7 +660,7 @@ class NavigationBarState extends State<NavigationBar> {
         if (searchButton != null)
           Positioned(
             top: 12 + keptClear.top,
-            right: 12 + keptClear.right,
+            right: 12 + keptClear.right + rightInset,
             child: searchButton,
           ),
       ],

@@ -1,7 +1,9 @@
 import '../../config/navigation_query.dart';
 import '../../config/route_paths.dart';
+import '../../providers/router_path.dart';
 import '../../screens/history/history_route_parameters.dart'
     show HistoryEntityParameter;
+import '../l10n.dart';
 import '../router/artist_section_parameter.dart';
 import '../router/navigation.dart';
 import '../router/navigation_history.dart';
@@ -9,6 +11,29 @@ import '../router/query_tracks_parameter.dart';
 import '../router/route_entry.dart';
 import '../router/router_transition_parameter.dart';
 import 'navigation_item.dart';
+
+bool _isTopLevelHistoryRoute(String? path) =>
+    path == historyRoute ||
+    path == historyCosmosRoute ||
+    path == historyTimelineRoute;
+
+bool _isDeepHistoryRoute(String? path) =>
+    path != null &&
+    path != historyRoute &&
+    path != historyEntityRoute &&
+    isHistoryPeriodScopedRoute(path);
+
+void _onHistoryPivotTap(String targetRoute) {
+  final currentPath = $router.path;
+  if (targetRoute == currentPath) return;
+  if (targetRoute == historyRoute) {
+    if (!$popTo(historyRoute)) $replace(historyRoute);
+  } else if (currentPath == historyRoute) {
+    $push(targetRoute);
+  } else {
+    $replace(targetRoute);
+  }
+}
 
 /// The page the title above [path] names and goes to: search for a page opened
 /// from it, so that going back keeps what was found, and else the page's own
@@ -91,6 +116,22 @@ RouteEntry? headerOpener(
       return (parent: previousItem, opener: previous);
     }
   }
+  if (_isTopLevelHistoryRoute(path)) {
+    return (
+      parent: navigationQuery.getParent(historyRoute, isZune),
+      opener: null,
+    );
+  }
+  if (_isDeepHistoryRoute(path)) {
+    return (
+      parent: NavigationItem(
+        (context) => S.of(context).historyOverview,
+        historyRoute,
+        hidden: true,
+      ),
+      opener: null,
+    );
+  }
   return (parent: parent, opener: null);
 }
 
@@ -139,6 +180,78 @@ Object? _shown(String? path, NavigationHistory history) {
       links: const <NavigationItem>[],
       current: navigationQuery.getItem(path, isZune),
     );
+  }
+  if (_isTopLevelHistoryRoute(path)) {
+    final links = [
+      NavigationItem(
+        (context) => S.of(context).historyOverview,
+        historyRoute,
+        linkKey: 'history-top:$historyRoute',
+        onTap: (_) => _onHistoryPivotTap(historyRoute),
+      ),
+      NavigationItem(
+        (context) => S.of(context).historyCosmos,
+        historyCosmosRoute,
+        linkKey: 'history-top:$historyCosmosRoute',
+        onTap: (_) => _onHistoryPivotTap(historyCosmosRoute),
+      ),
+      NavigationItem(
+        (context) => S.of(context).historyTimeline,
+        historyTimelineRoute,
+        linkKey: 'history-top:$historyTimelineRoute',
+        onTap: (_) => _onHistoryPivotTap(historyTimelineRoute),
+      ),
+    ];
+    final current = links.firstWhere(
+      (item) => item.path == path,
+      orElse: () => links.first,
+    );
+    return (links: links, current: current);
+  }
+  if (_isDeepHistoryRoute(path)) {
+    final links = [
+      NavigationItem(
+        (context) => S.of(context).historyActivity,
+        historyActivityRoute,
+        linkKey: 'history-deep:$historyActivityRoute',
+        onTap: (_) => _onHistoryPivotTap(historyActivityRoute),
+      ),
+      NavigationItem(
+        (context) => S.of(context).historyTopCharts,
+        historyTopChartsRoute,
+        linkKey: 'history-deep:$historyTopChartsRoute',
+        onTap: (_) => _onHistoryPivotTap(historyTopChartsRoute),
+      ),
+      NavigationItem(
+        (context) => S.of(context).historyCalendar,
+        historyCalendarRoute,
+        linkKey: 'history-deep:$historyCalendarRoute',
+        onTap: (_) => _onHistoryPivotTap(historyCalendarRoute),
+      ),
+      NavigationItem(
+        (context) => S.of(context).historyClock,
+        historyClockRoute,
+        linkKey: 'history-deep:$historyClockRoute',
+        onTap: (_) => _onHistoryPivotTap(historyClockRoute),
+      ),
+      NavigationItem(
+        (context) => S.of(context).historyTaste,
+        historyTasteRoute,
+        linkKey: 'history-deep:$historyTasteRoute',
+        onTap: (_) => _onHistoryPivotTap(historyTasteRoute),
+      ),
+      NavigationItem(
+        (context) => S.of(context).historyHabits,
+        historyHabitsRoute,
+        linkKey: 'history-deep:$historyHabitsRoute',
+        onTap: (_) => _onHistoryPivotTap(historyHabitsRoute),
+      ),
+    ];
+    final current = links.firstWhere(
+      (item) => item.path == path,
+      orElse: () => links.first,
+    );
+    return (links: links, current: current);
   }
   return (
     links: navigationQuery.getSiblings(path, isZune),

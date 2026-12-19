@@ -45,6 +45,7 @@ import '../widgets/navigation_bar/flip_animation_manager.dart';
 import '../widgets/navigation_bar/navigation_back_button.dart';
 import '../widgets/navigation_bar/navigation_bar.dart';
 import '../widgets/navigation_bar/page_chrome.dart';
+import '../widgets/navigation_bar/parent_link.dart';
 import '../widgets/navigation_bar/slibing_link.dart';
 import '../widgets/no_shortcuts.dart';
 import '../widgets/playback_controller/constants/controller_items.dart';
@@ -228,7 +229,7 @@ void main() {
           expect(node.rect.shortestSide, greaterThanOrEqualTo(48));
           if (defaultTargetPlatform == TargetPlatform.macOS) {
             expect(
-              tester.getTopLeft(find.text('history')).dx,
+              tester.getTopLeft(find.byType(ParentLink)).dx,
               greaterThanOrEqualTo(24),
             );
           }
@@ -239,7 +240,7 @@ void main() {
         }
         if (size.width == 1280) {
           for (final name in ['Overview', 'Cosmos', 'Timeline']) {
-            final link = tester.getSemantics(find.text(name.toLowerCase()));
+            final link = tester.getSemantics(find.text(name));
             expect(
               link,
               isSemantics(
@@ -525,6 +526,82 @@ void main() {
       expect(row.links, isEmpty);
       expect(row.current?.path, historyEntityRoute);
     });
+
+    testWidgets(
+      'desktop History routes render native NavigationBar with 2-level pivot links',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1280, 720);
+        addTearDown(tester.view.reset);
+
+        $history.reset(historyRoute);
+        $router.update(historyRoute, null);
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider(
+                create: (_) => ScreenSizeProvider.withWriter(
+                  null,
+                  (_) async {},
+                  persistenceEnabled: false,
+                ),
+              ),
+              ChangeNotifierProvider(
+                create: (context) => ResponsiveProvider(
+                  context.read<ScreenSizeProvider>(),
+                  () async => null,
+                ),
+              ),
+              ChangeNotifierProvider<HistoryScopeProvider>(
+                create: (_) => _NoIpcHistoryScopeProvider(),
+              ),
+              ChangeNotifierProvider<RouterPathProvider>.value(value: $router),
+              ChangeNotifierProvider<LinuxCustomWindowControlsProvider>(
+                create: (_) => _WindowControls(),
+              ),
+            ],
+            child: FluentApp(
+              navigatorKey:
+                  runeWithNavigationBarAndPlaybackControllorNavigatorKey,
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              locale: const Locale('en'),
+              builder: (_, child) => RevealEffectContext(
+                child: FlipAnimationManager(child: child!),
+              ),
+              home: const NavigationBar(path: null),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ParentLink), findsOneWidget);
+        expect(find.byType(SlibingLink), findsNWidgets(3));
+        expect(find.widgetWithText(ParentLink, 'Rune'), findsOneWidget);
+        for (final label in ['Overview', 'Cosmos', 'Timeline']) {
+          expect(find.widgetWithText(SlibingLink, label), findsOneWidget);
+        }
+
+        $history.push(_page(historyActivityRoute));
+        $router.update(historyActivityRoute, null);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ParentLink), findsOneWidget);
+        expect(find.widgetWithText(ParentLink, 'Overview'), findsOneWidget);
+        expect(find.byType(SlibingLink), findsNWidgets(6));
+        for (final label in [
+          'Activity',
+          'Top charts',
+          'Calendar',
+          'Clock',
+          'Taste',
+          'Habits',
+        ]) {
+          expect(find.widgetWithText(SlibingLink, label), findsOneWidget);
+        }
+      },
+    );
   });
 
   group('Finding #5: CosmosSidebarController.stepBack() stack-top guard', () {

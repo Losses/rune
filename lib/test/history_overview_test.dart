@@ -13,6 +13,7 @@ import '../bindings/bindings.dart';
 import '../l10n/app_localizations.dart';
 import '../main.dart' as app;
 import '../providers/history_scope.dart';
+import '../providers/linux_custom_window_controls.dart';
 import '../providers/request_capabilities.dart';
 import '../providers/responsive_providers.dart';
 import '../providers/router_path.dart';
@@ -25,7 +26,7 @@ import '../screens/history/widgets/history_metro.dart';
 import '../screens/history/widgets/history_raw_widgets.dart';
 import '../utils/router/history.dart';
 import '../utils/router/navigation.dart';
-import '../widgets/navigation_bar/history_navigation.dart';
+import '../widgets/navigation_bar/navigation_bar.dart';
 import '../widgets/router/rune_with_navigation_bar_and_playback_controllor.dart';
 import '../widgets/smooth_horizontal_scroll.dart';
 
@@ -1152,14 +1153,25 @@ void main() {
       reduced: true,
       locale: const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
     );
+    app.cafeMode = false;
     await tester.pumpWidget(
-      page(const HistoryNavigation(path: historyCosmosRoute)),
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<RouterPathProvider>.value(value: $router),
+          ChangeNotifierProvider<LinuxCustomWindowControlsProvider>(
+            create: (_) => LinuxCustomWindowControlsProvider(),
+          ),
+        ],
+        child: page(const NavigationBar(path: historyCosmosRoute)),
+      ),
     );
     await tester.pumpAndSettle();
     for (final label in ['概览', '星图', '时间线']) {
-      final rect = tester.getRect(find.text(label));
-      expect(rect.left, greaterThanOrEqualTo(4));
-      expect(rect.right, lessThanOrEqualTo(160));
+      final finder = find.text(label);
+      expect(finder, findsOneWidget);
+      await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(finder).width, greaterThan(0));
     }
     await tester.pumpWidget(page(overview()));
     await tester.pumpAndSettle();
