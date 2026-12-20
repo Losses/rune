@@ -6,7 +6,6 @@ import 'package:intl/intl.dart' show DateFormat;
 
 import '../../../bindings/bindings.dart';
 import '../../../utils/l10n.dart';
-import '../../../widgets/tile/tile.dart';
 import '../collection/history_rankings.dart';
 import '../widgets/cosmos_sidebar.dart';
 import '../widgets/history_metro.dart';
@@ -266,6 +265,14 @@ class _CosmosPanelState extends State<CosmosPanel> {
         : DateFormat.yMMMd(verifiedHistoryDateLocale(context)).format(date);
   }
 
+  String _sessionDayTime(String localDate, String startedAt) {
+    final date = parseCalendarDateUtc(localDate);
+    final time = historyRecordedTime(startedAt);
+    if (date == null) return time;
+    final day = DateFormat.d(verifiedHistoryDateLocale(context)).format(date);
+    return '$day, $time';
+  }
+
   Widget _journeys(BuildContext context) {
     final s = S.of(context);
     final m = HistoryMetro.of(context);
@@ -440,35 +447,35 @@ class _CosmosPanelState extends State<CosmosPanel> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (stop != null && group.monthIndex != null)
-                        HistoryEntrance(
-                          index: groupIndex < 8 ? groupIndex : 0,
-                          key: ValueKey((
-                            'month',
-                            month?.yearMonth ?? stop.fileId,
-                          )),
-                          child: HistoryAction(
-                            label: label,
-                            tooltip: label,
-                            selected: monthSelected,
-                            reveal: true,
-                            onPressed: () {
-                              if (_scroll.hasClients) _scroll.jumpTo(0);
-                              _c.selectMonth(
-                                group.monthIndex!,
-                                openDetail: widget.drillDown,
-                              );
-                              if (widget.overlay && !widget.drillDown) {
-                                _c.sidebar.collapseAll();
-                              }
-                            },
-                            child: AspectRatio(
-                              aspectRatio: 1,
-                              child: TileFrame(
-                                focused: monthSelected,
+                        Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: SizedBox.square(
+                            dimension: 70,
+                            child: HistoryEntrance(
+                              index: groupIndex < 8 ? groupIndex : 0,
+                              key: ValueKey((
+                                'month',
+                                month?.yearMonth ?? stop.fileId,
+                              )),
+                              child: HistoryAction(
+                                label: label,
+                                tooltip: label,
+                                selected: monthSelected,
+                                reveal: true,
+                                onPressed: () {
+                                  if (_scroll.hasClients) _scroll.jumpTo(0);
+                                  _c.selectMonth(
+                                    group.monthIndex!,
+                                    openDetail: widget.drillDown,
+                                  );
+                                  if (widget.overlay && !widget.drillDown) {
+                                    _c.sidebar.collapseAll();
+                                  }
+                                },
                                 child: ColoredBox(
                                   color: tileColor,
                                   child: Padding(
-                                    padding: const EdgeInsets.all(8),
+                                    padding: const EdgeInsets.all(6),
                                     child: Align(
                                       alignment: AlignmentDirectional.bottomEnd,
                                       child: Column(
@@ -482,7 +489,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
                                               style: m.type(
-                                                11,
+                                                10,
                                                 color: monthSelected
                                                     ? m.accent
                                                     : m.muted,
@@ -495,7 +502,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: m.type(
-                                              15,
+                                              13,
                                               weight: monthSelected
                                                   ? FontWeight.w600
                                                   : FontWeight.w500,
@@ -537,8 +544,10 @@ class _CosmosPanelState extends State<CosmosPanel> {
                         for (final session in group.sessions)
                           _PanelRow(
                             key: ValueKey(('session', session.sessionId)),
-                            title:
-                                '${_date(session.localDate)}, ${historyRecordedTime(session.startedAt)}',
+                            title: _sessionDayTime(
+                              session.localDate,
+                              session.startedAt,
+                            ),
                             amber: true,
                             selected: _c.pathId == session.sessionId,
                             onPressed: () {

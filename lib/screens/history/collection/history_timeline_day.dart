@@ -10,13 +10,14 @@ import '../../../bindings/bindings.dart';
 import '../../../providers/history_scope.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/router/navigation.dart';
+import '../../../widgets/tile/tile.dart';
+import '../../../widgets/title_bar/title_bar_metrics.dart';
 import '../details/history_detail_widgets.dart';
 import '../history_entity_flyout.dart';
 import '../history_route_parameters.dart';
 import '../widgets/history_metro.dart';
 import '../widgets/history_raw_widgets.dart';
 import 'history_artwork.dart';
-import 'history_picker.dart';
 
 int? _peak(Map<int, HistoryTimelineDayEntry> entries) {
   int? best;
@@ -229,24 +230,26 @@ class _HistoryTimelineGridState extends State<HistoryTimelineGrid> {
           height: widget.cell,
           child: entry == null
               ? ExcludeSemantics(
-                  child: ColoredBox(
-                    color: m.tile,
-                    child: Align(
-                      alignment: AlignmentDirectional.bottomStart,
-                      child: Padding(
-                        padding: const EdgeInsetsDirectional.only(
-                          start: 7,
-                          bottom: 5,
-                        ),
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text(
-                            '$day',
-                            style: m.type(
-                              18,
-                              color: m.muted,
-                              weight: FontWeight.w300,
-                              height: 1,
+                  child: TileFrame(
+                    child: ColoredBox(
+                      color: m.tile,
+                      child: Align(
+                        alignment: AlignmentDirectional.bottomStart,
+                        child: Padding(
+                          padding: const EdgeInsetsDirectional.only(
+                            start: 7,
+                            bottom: 5,
+                          ),
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              '$day',
+                              style: m.type(
+                                18,
+                                color: m.muted,
+                                weight: FontWeight.w300,
+                                height: 1,
+                              ),
                             ),
                           ),
                         ),
@@ -521,44 +524,127 @@ class _DayAction extends StatelessWidget {
 
   Future<void> _options(BuildContext context) async {
     final s = S.of(context);
-    String summary(BuildContext context, {required bool spoken}) => [
-      s.historyPlaysCount(day.plays),
-      _duration(context, spoken: spoken),
-      if (peak) s.historyMonthPeak,
-    ].join(', ');
     final chosen = await $showModal<_Destination>(
       context,
-      (context, close) => HistoryPicker(
-        title: historyDetailDate(context, day.localDate),
-        onClose: () => close(null),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              summary(context, spoken: false),
-              semanticsLabel: summary(context, spoken: true),
-            ),
-            const SizedBox(height: 14),
-            if (_hasAlbum || day.topAlbumTitle?.isNotEmpty == true)
-              HistoryRawInteractiveRow(
-                title: day.topAlbumTitle ?? s.unknownAlbum,
-                subtitle: s.historyAlbumOfDay,
-                onTap: _hasAlbum ? () => close(_Destination.album) : null,
+      (context, close) {
+        final theme = FluentTheme.of(context);
+        final summary = [
+          s.historyPlaysCount(day.plays),
+          _duration(context, spoken: false),
+          if (peak) s.historyMonthPeak,
+        ].join(', ');
+        final spokenSummary = [
+          s.historyPlaysCount(day.plays),
+          _duration(context, spoken: true),
+          if (peak) s.historyMonthPeak,
+        ].join(', ');
+        final albumTitle = day.topAlbumTitle ?? s.unknownAlbum;
+        final trackTitle = day.topTrackTitle ?? s.unknownTrack;
+        final hasAlbumRow = _hasAlbum || day.topAlbumTitle?.isNotEmpty == true;
+        final hasTrackRow = _hasTrack || day.topTrackTitle?.isNotEmpty == true;
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final compact =
+                constraints.maxWidth < 260 || constraints.maxHeight < 220;
+            return ContentDialog(
+              constraints: const BoxConstraints(maxWidth: 420),
+              style: compact
+                  ? const ContentDialogThemeData(
+                      padding: EdgeInsets.all(8),
+                      bodyPadding: EdgeInsets.all(8),
+                    )
+                  : null,
+              title: Semantics(
+                header: true,
+                namesRoute: true,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      historyDetailDate(context, day.localDate),
+                      style: theme.typography.subtitle,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      summary,
+                      semanticsLabel: spokenSummary,
+                      style: (theme.typography.caption ?? const TextStyle())
+                          .copyWith(
+                            color: theme.resources.textFillColorSecondary,
+                          ),
+                    ),
+                  ],
+                ),
               ),
-            if (_hasTrack || day.topTrackTitle?.isNotEmpty == true)
-              HistoryRawInteractiveRow(
-                title: day.topTrackTitle ?? s.unknownTrack,
-                subtitle: [s.historyTopTrack, ?day.topTrackArtist].join(', '),
-                onTap: _hasTrack ? () => close(_Destination.track) : null,
+              content: MetaData(
+                metaData: ModalDragHitRegion.content,
+                child: FocusTraversalGroup(
+                  policy: OrderedTraversalPolicy(),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 8,
+                      children: [
+                        if (hasAlbumRow)
+                          _DayDialogRow(
+                            title: albumTitle,
+                            subtitle: s.historyAlbumOfDay,
+                            artwork: HistoryArtwork(
+                              size: 40,
+                              title: albumTitle,
+                              artist: day.topTrackArtist,
+                              coverArtUuid: _hasAlbum
+                                  ? null
+                                  : day.topAlbumCoverArtUuid,
+                              kind: HistoryEntityKindSignal.album,
+                              entityKey: _hasAlbum ? day.topAlbumUuid : null,
+                            ),
+                            onPressed: _hasAlbum
+                                ? () => close(_Destination.album)
+                                : null,
+                          ),
+                        if (hasTrackRow)
+                          _DayDialogRow(
+                            title: trackTitle,
+                            subtitle: [
+                              s.historyTopTrack,
+                              ?day.topTrackArtist,
+                            ].join(', '),
+                            artwork: HistoryArtwork(
+                              size: 40,
+                              title: trackTitle,
+                              artist: day.topTrackArtist,
+                              coverArtUuid: _hasAlbum
+                                  ? null
+                                  : day.topAlbumCoverArtUuid,
+                              kind: HistoryEntityKindSignal.track,
+                              entityKey: _hasTrack ? day.topTrackKey : null,
+                            ),
+                            onPressed: _hasTrack
+                                ? () => close(_Destination.track)
+                                : null,
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-            HistoryRawInteractiveRow(
-              title: s.historyOpenInCalendar,
-              onTap: () => close(_Destination.calendar),
-            ),
-          ],
-        ),
-      ),
+              actions: [
+                FilledButton(
+                  onPressed: () => close(_Destination.calendar),
+                  child: Text(s.historyOpenInCalendar),
+                ),
+                Button(
+                  onPressed: () => close(null),
+                  child: Text(s.close),
+                ),
+              ],
+            );
+          },
+        );
+      },
       name: 'history_timeline_day',
       dismissWithEsc: true,
       barrierDismissible: true,
@@ -645,14 +731,6 @@ class _DayAction extends StatelessWidget {
               ),
             ),
           ],
-          if (selected)
-            Positioned.fill(
-              left: -5,
-              top: -5,
-              right: -5,
-              bottom: -5,
-              child: IgnorePointer(child: _DayOutline(accent)),
-            ),
         ],
       ),
     );
@@ -719,7 +797,7 @@ class _DayAction extends StatelessWidget {
               ],
             );
     }
-    return GestureDetector(
+    final action = GestureDetector(
       excludeFromSemantics: true,
       onSecondaryTap: () => _options(context),
       child: HistoryAction(
@@ -728,9 +806,97 @@ class _DayAction extends StatelessWidget {
         label: label,
         hint: s.historyTimelineActions,
         tooltip: label,
+        reveal: stacked == null,
         onPressed: () => _options(context),
         child: body,
       ),
+    );
+    if (stacked == null && selected) {
+      return Stack(
+        clipBehavior: Clip.none,
+        fit: StackFit.expand,
+        children: [
+          action,
+          Positioned.fill(
+            left: -5,
+            top: -5,
+            right: -5,
+            bottom: -5,
+            child: IgnorePointer(child: _DayOutline(accent)),
+          ),
+        ],
+      );
+    }
+    return action;
+  }
+}
+
+class _DayDialogRow extends StatelessWidget {
+  const _DayDialogRow({
+    required this.title,
+    required this.subtitle,
+    required this.artwork,
+    required this.onPressed,
+  });
+
+  final String title;
+  final String subtitle;
+  final Widget artwork;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = FluentTheme.of(context);
+    final typography = theme.typography;
+    final row = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      child: Row(
+        spacing: 12,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(Tile.defaultRadius),
+            child: artwork,
+          ),
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: typography.bodyStrong ?? typography.body,
+                ),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: (typography.caption ?? const TextStyle()).copyWith(
+                    color: theme.resources.textFillColorSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (onPressed != null)
+            Icon(
+              Symbols.chevron_right,
+              size: 16,
+              color: theme.resources.textFillColorSecondary,
+            ),
+        ],
+      ),
+    );
+    if (onPressed == null) {
+      return Opacity(opacity: 0.65, child: row);
+    }
+    return HistoryAction(
+      label: '$title, $subtitle',
+      showHoverDecoration: true,
+      pressure: false,
+      onPressed: onPressed!,
+      child: row,
     );
   }
 }

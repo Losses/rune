@@ -611,20 +611,20 @@ void main() {
       final rect = tester.getRect(day);
       await tester.tapAt(rect.topRight + const Offset(-8, 8));
       await tester.pumpAndSettle();
-      expect(find.byType(HistoryPicker), findsOneWidget);
+      expect(find.byType(ContentDialog), findsOneWidget);
       expect(find.text('Album 2'), findsOneWidget);
       expect(find.text('Track 2'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
-      expect(find.byType(HistoryPicker), findsNothing);
+      expect(find.byType(ContentDialog), findsNothing);
       await tester.tapAt(rect.bottomLeft + const Offset(8, -8));
       await tester.pumpAndSettle();
-      expect(find.byType(HistoryPicker), findsOneWidget);
+      expect(find.byType(ContentDialog), findsOneWidget);
       expect(find.text('Album 2'), findsOneWidget);
       expect(find.text('Track 2'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
-      expect(find.byType(HistoryPicker), findsNothing);
+      expect(find.byType(ContentDialog), findsNothing);
     },
   );
 
@@ -674,7 +674,7 @@ void main() {
       expect(next.label, contains('1 hour 15 minutes'));
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
-      expect(find.byType(HistoryPicker), findsOneWidget);
+      expect(find.byType(ContentDialog), findsOneWidget);
       final summary = find.text('8 plays, 1h 15m');
       expect(summary, findsOneWidget);
       expect(
@@ -685,7 +685,7 @@ void main() {
       expect(find.text('Album 7'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
-      expect(find.byType(HistoryPicker), findsNothing);
+      expect(find.byType(ContentDialog), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -818,7 +818,7 @@ void main() {
         expect(harness.scope.scope, initial);
         await tester.tap(
           find.descendant(
-            of: find.byType(HistoryPicker),
+            of: find.byType(ContentDialog),
             matching: find.text(title),
           ),
         );
