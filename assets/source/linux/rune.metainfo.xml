@@ -57,6 +57,22 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.29" date="2026-12-20">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Upgraded visualizer music analysis and pacing to follow song sections, meter changes, dynamics, and kick rolls by @XMLHexagram in https://github.com/Losses/rune/pull/1088.</li>
+          <li>Added a Song profile page with section timeline tooltips to Visualizer Lab by @XMLHexagram in https://github.com/Losses/rune/pull/1088.</li>
+          <li>Redesigned the History and Cosmos views with a dark Cosmos backdrop, Hero transitions, horizontal panorama layout, Journeys sidebar, and two-column Cosmos Steer controls.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fixed frame-to-frame motion snaps in the Emoji Tunnel visualizer by @XMLHexagram in https://github.com/Losses/rune/pull/1091.</li>
+          <li>Fixed playback handoff rollback leaving an idle target cursor that could wrap into a local track when advancing in Repeat All mode by @FFDVDGD in https://github.com/Losses/rune/pull/1089.</li>
+          <li>Fixed camera jumps, timeline flicker, chart alignment, and keyboard focus navigation issues in History and Cosmos.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.28" date="2026-12-18">
       <description>
         <p>Features</p>
