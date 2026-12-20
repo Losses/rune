@@ -102,6 +102,10 @@ class RuneWithNavigationBarAndPlaybackControllorState
         if (builder == null) {
           return Container();
         }
+        // Cosmos uses its Hero flight as the sole spatial transition.
+        if (isCosmos) {
+          return builder(context);
+        }
         return RouterAnimation(builder(context), route: route);
       },
       settings: settings,

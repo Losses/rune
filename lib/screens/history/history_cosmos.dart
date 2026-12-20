@@ -300,6 +300,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                           scope: activeScope!,
                           today: today,
                           access: access,
+                          initialPose: targetPose,
                           poseNotifier: _livePose,
                         ),
                 ),
@@ -404,6 +405,7 @@ class _Stage extends StatefulWidget {
     required this.scope,
     required this.today,
     required this.access,
+    this.initialPose,
     required this.poseNotifier,
   });
 
@@ -415,6 +417,7 @@ class _Stage extends StatefulWidget {
   final HistoryPeriodScope scope;
   final String today;
   final CosmosAccess access;
+  final CosmosCameraPose? initialPose;
   final ValueNotifier<CosmosCameraPose?> poseNotifier;
 
   @override
@@ -721,6 +724,7 @@ class _StageState extends State<_Stage> {
             topInset: topInset,
             bottomInset: bottomInset,
             yaw: _yaw,
+            initialPose: widget.initialPose,
             poseNotifier: widget.poseNotifier,
             label: cosmosSelection(context, _c),
             title: _c.title(

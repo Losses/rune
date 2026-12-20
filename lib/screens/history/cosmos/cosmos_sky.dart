@@ -55,6 +55,7 @@ class CosmosSky extends StatefulWidget {
     this.topInset = 0,
     this.bottomInset = 0,
     this.yaw,
+    this.initialPose,
     this.poseNotifier,
   });
 
@@ -102,6 +103,10 @@ class CosmosSky extends StatefulWidget {
   final double topInset;
   final double bottomInset;
   final ValueNotifier<double>? yaw;
+
+  /// Exact pose the Hero transition landed on, applied immediately on first
+  /// layout when neighbor lookup defers automatic fitting.
+  final CosmosCameraPose? initialPose;
 
   /// Receives the live camera pose whenever it changes so a popping Hero
   /// transition can reverse smoothly from the user's current view.
@@ -485,11 +490,15 @@ class CosmosSkyState extends State<CosmosSky>
       }
     }
     if (resized) {
-      _fit(preserve: !initial);
-      if (initial) {
-        _camera.advance(0, immediate: true);
+      if (initial && widget.awaitingNeighbors && widget.initialPose != null) {
+        _camera.applyPose(widget.initialPose!);
       } else {
-        _camera.advanceFocus(0, immediate: true);
+        _fit(preserve: !initial);
+        if (initial) {
+          _camera.advance(0, immediate: true);
+        } else {
+          _camera.advanceFocus(0, immediate: true);
+        }
       }
       _publishPose();
     }
