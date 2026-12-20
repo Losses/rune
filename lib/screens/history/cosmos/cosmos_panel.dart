@@ -77,8 +77,6 @@ class _CosmosPanelState extends State<CosmosPanel> {
   }
 
   Widget _steerControls(BuildContext context) {
-    final s = S.of(context);
-    final m = HistoryMetro.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -90,20 +88,6 @@ class _CosmosPanelState extends State<CosmosPanel> {
               name: _traitName(trait),
               value: _c.weights[trait] ?? 0,
               onChanged: (direction) => _c.tune(trait, direction: direction),
-            ),
-          ),
-        if (_c.weights.isNotEmpty)
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: HyperlinkButton(
-                onPressed: () => _c.tune(null),
-                child: Text(
-                  s.historyCosmosReset,
-                  style: m.type(12, color: m.muted),
-                ),
-              ),
             ),
           ),
       ],
@@ -962,20 +946,19 @@ class _TraitRow extends StatelessWidget {
         padding: const WidgetStatePropertyAll(EdgeInsets.zero),
         shape: shape,
       );
-      final checkedStyle = v == -1
-          ? buttonStyle.copyWith(
-              backgroundColor: WidgetStateProperty.resolveWith((states) {
-                if (states.contains(WidgetState.pressed)) {
-                  return m.down.withValues(alpha: 0.8);
-                }
-                if (states.contains(WidgetState.hovered)) {
-                  return m.down.withValues(alpha: 0.9);
-                }
-                return m.down;
-              }),
-              foregroundColor: WidgetStatePropertyAll(historyOnColor(m.down)),
-            )
-          : buttonStyle;
+      final checkedColor = v == 1 ? m.accent : m.down;
+      final checkedStyle = buttonStyle.copyWith(
+        backgroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.pressed)) {
+            return checkedColor.withValues(alpha: 0.8);
+          }
+          if (states.contains(WidgetState.hovered)) {
+            return checkedColor.withValues(alpha: 0.9);
+          }
+          return checkedColor;
+        }),
+        foregroundColor: WidgetStatePropertyAll(historyOnColor(checkedColor)),
+      );
       return Semantics(
         label: actionLabel,
         hint: s.historyCosmosSteerHint,

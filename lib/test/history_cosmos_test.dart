@@ -1859,14 +1859,20 @@ void main() {
         final key = _traitButton(value == 1 ? 'Piano, More' : 'Piano, Less');
         await tester.tap(key);
         await tester.pumpAndSettle();
-        expect(tester.widget<ToggleButton>(key).checked, value != 0);
+        final button = tester.widget<ToggleButton>(key);
+        expect(button.checked, value != 0);
+        if (value == 1) {
+          final bg = button.style?.checkedButtonStyle?.backgroundColor?.resolve(
+            const <WidgetState>{},
+          );
+          expect(bg, isNotNull);
+        }
         if (value == 0) {
           expect(library.steering, hasLength(2));
-          expect(find.text('Clear all'), findsNothing);
         } else {
           expect(library.steering.last.single.weight, value);
-          expect(find.text('Clear all'), findsOneWidget);
         }
+        expect(find.text('Clear all'), findsNothing);
       }
       await tester.tap(_traitButton('Piano, More'));
       await tester.pumpAndSettle();
@@ -1881,7 +1887,10 @@ void main() {
         isTrue,
       );
       expect(find.text('More Piano, Less Ambient'), findsNothing);
-      await tester.tap(find.widgetWithText(HyperlinkButton, 'Clear all'));
+      expect(find.text('Clear all'), findsNothing);
+      await tester.tap(_traitButton('Piano, More'));
+      await tester.pumpAndSettle();
+      await tester.tap(_traitButton('Ambient, Less'));
       await tester.pumpAndSettle();
       expect(
         tester.widget<ToggleButton>(_traitButton('Piano, More')).checked,
@@ -2795,6 +2804,149 @@ void main() {
       expect(notified.focus.y, closeTo(fromPreview.focus.y, 1e-9));
       expect(notified.focus.z, closeTo(fromPreview.focus.z, 1e-9));
       expect(notified.shift, closeTo(fromPreview.shift, 1e-9));
+    },
+  );
+
+  testWidgets(
+    'Hero shuttle extracts real surfaces and matches live projected star #0 on push and pop',
+    (tester) async {
+      const size = Size(1280, 800);
+      final library = _Library();
+      final response = await library.map(
+        _scope,
+        '2026-04-12',
+        0,
+      );
+      final preview = CosmosPreviewData.decode(response);
+      final map = await CosmosMap.fromSignal(response);
+      final targetPose = CosmosCamera.computeInitialPose(
+        preview.initialHighlights,
+        size,
+      );
+
+      final focusNode = FocusNode();
+      final poseNotifier = ValueNotifier<CosmosCameraPose?>(null);
+      addTearDown(focusNode.dispose);
+      addTearDown(poseNotifier.dispose);
+
+      // Push: verify star #0 projected (x, y) through CosmosCamera(targetPose)
+      // matches live CosmosSky projection (< 0.01px) and pose matches (< 1e-6).
+      await _page(
+        tester,
+        library: library,
+        child: SizedBox(
+          width: size.width,
+          height: size.height,
+          child: CosmosSky(
+            map: map,
+            lens: CosmosLens.semantic,
+            selected: map.brightest,
+            nearby: map.nearby(map.brightest),
+            stops: const [],
+            stop: 0,
+            poseNotifier: poseNotifier,
+            label: 'Map',
+            title: 'Track',
+            hoverTitle: (_) async => null,
+            onSelect: (_) {},
+            onSelectStop: (_) {},
+            onMove: (_) {},
+            onActivate: null,
+            focusNode: focusNode,
+          ),
+        ),
+      );
+      final state = tester.state<CosmosSkyState>(find.byType(CosmosSky));
+      final skyPose = state.debugPose;
+      expect(skyPose.yaw, closeTo(targetPose.yaw, 1e-6));
+      expect(skyPose.pitch, closeTo(targetPose.pitch, 1e-6));
+      expect(skyPose.distance, closeTo(targetPose.distance, 1e-6));
+      expect(skyPose.focus.x, closeTo(targetPose.focus.x, 1e-6));
+      expect(skyPose.focus.y, closeTo(targetPose.focus.y, 1e-6));
+      expect(skyPose.focus.z, closeTo(targetPose.focus.z, 1e-6));
+
+      final shuttleCamera = CosmosCamera()..applyPose(targetPose);
+      final shuttleProj = shuttleCamera.project(
+        CosmosViewport(size, shift: targetPose.shift),
+      );
+      final star0 = map.position(0);
+      final expectedPt = shuttleProj(star0)!.point;
+      final actualPt = skyPose.project(0)!.point;
+      expect(actualPt.dx, closeTo(expectedPt.dx, 0.01));
+      expect(actualPt.dy, closeTo(expectedPt.dy, 0.01));
+
+      // Pop: after dragging CosmosSky to a custom camera pose, poseNotifier
+      // carries the exact mutated pose so reverse Hero starts at 0.00px diff.
+      await tester.drag(find.byType(CosmosSky), const Offset(90, -45));
+      await tester.pumpAndSettle();
+      final draggedPose = state.debugPose;
+      final popPose = poseNotifier.value!;
+      expect(popPose.yaw, closeTo(draggedPose.yaw, 1e-6));
+      expect(popPose.pitch, closeTo(draggedPose.pitch, 1e-6));
+      expect(popPose.distance, closeTo(draggedPose.distance, 1e-6));
+      expect(popPose.focus.x, closeTo(draggedPose.focus.x, 1e-6));
+      expect(popPose.focus.y, closeTo(draggedPose.focus.y, 1e-6));
+      expect(popPose.focus.z, closeTo(draggedPose.focus.z, 1e-6));
+      expect(popPose.shift, closeTo(draggedPose.shift, 1e-6));
+      expect((popPose.yaw - targetPose.yaw).abs(), greaterThan(0.1));
+
+      // Verify cosmosHeroFlightShuttle extracts real CosmosHeroSurface (not fallback).
+      final controller = AnimationController(
+        vsync: tester,
+        duration: const Duration(milliseconds: 300),
+      );
+      addTearDown(controller.dispose);
+      final fromKey = GlobalKey();
+      final toKey = GlobalKey();
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: [
+              Hero(
+                key: fromKey,
+                tag: kCosmosHeroTag,
+                child: CosmosHeroSurface(
+                  data: preview,
+                  ink: Colors.white,
+                  accent: Colors.blue,
+                  pose: kCosmosPreviewPose,
+                ),
+              ),
+              Hero(
+                key: toKey,
+                tag: kCosmosHeroTag,
+                child: CosmosHeroSurface(
+                  data: preview,
+                  ink: Colors.white,
+                  accent: Colors.blue,
+                  pose: popPose,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      final shuttleAt0 = cosmosHeroFlightShuttle(
+        fromKey.currentContext!,
+        controller,
+        HeroFlightDirection.push,
+        fromKey.currentContext!,
+        toKey.currentContext!,
+      );
+      expect(shuttleAt0, isA<AnimatedBuilder>());
+      final builtAt0 = (shuttleAt0 as AnimatedBuilder).builder(
+        fromKey.currentContext!,
+        null,
+      );
+      expect(
+        builtAt0,
+        isA<ClipRRect>(),
+      );
+      controller.value = 1.0;
+      final builtAt1 = shuttleAt0.builder(toKey.currentContext!, null);
+      expect(builtAt1, isA<ClipRRect>());
+      expect(tester.takeException(), isNull);
     },
   );
 }
