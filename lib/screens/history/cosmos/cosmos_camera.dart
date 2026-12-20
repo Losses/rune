@@ -181,9 +181,51 @@ class CosmosCamera {
     _zoomRatio = 1;
   }
 
-  // Use the smallest yaw correction showing at least 90% of the best line
-  // length within ±0.7 radians. The common world length cancels in the ratio.
-  void _revealLine(CosmosPosition line) {
+  // Find the dominant span across a pair or multi-stop trajectory and apply the
+  // smallest yaw correction showing at least 90% of the best projected length
+  // within ±0.7 radians. The common world length cancels in the ratio.
+  void _revealSpan(List<CosmosPosition> points) {
+    if (points.length < 2) return;
+    CosmosPosition a = points.first;
+    CosmosPosition b = points.last;
+    if (points.length == 2) {
+      // Exact pair.
+    } else if (points.length <= 64) {
+      var maxDistSq = -1.0;
+      for (var i = 0; i < points.length; i++) {
+        for (var j = i + 1; j < points.length; j++) {
+          final d = points[j] - points[i];
+          final sq = d.x * d.x + d.y * d.y + d.z * d.z;
+          if (sq > maxDistSq) {
+            maxDistSq = sq;
+            a = points[i];
+            b = points[j];
+          }
+        }
+      }
+    } else {
+      final center = points.reduce((p, q) => p + q) * (1 / points.length);
+      var farSq = -1.0;
+      for (final p in points) {
+        final d = p - center;
+        final sq = d.x * d.x + d.y * d.y + d.z * d.z;
+        if (sq > farSq) {
+          farSq = sq;
+          a = p;
+        }
+      }
+      farSq = -1.0;
+      for (final p in points) {
+        final d = p - a;
+        final sq = d.x * d.x + d.y * d.y + d.z * d.z;
+        if (sq > farSq) {
+          farSq = sq;
+          b = p;
+        }
+      }
+    }
+    final line = b - a;
+    if (line.length < 1e-6) return;
     final lengths = List<double>.filled(29, 0);
     var best = 0.0;
     for (var i = -14; i <= 14; i++) {
@@ -221,7 +263,7 @@ class CosmosCamera {
     }
     if (!preserveOffsets) {
       _resetOffsets();
-      if (!route && points.length == 2) _revealLine(points.last - points.first);
+      if (points.length >= 2) _revealSpan(points);
     }
     final basis = _Basis(_targetYaw, _targetPitch);
     final rotated = points.map(basis.rotate).toList(growable: false);
@@ -242,15 +284,23 @@ class CosmosCamera {
     // Rune can allocate a slot smaller than the prototype's canvas minimum.
     // Leave enough room for the beacon instead of clipping its two edges.
     final radius = _markerRadius(route);
+    final maxAvailableX = math.max(1.0, view.safeWidth * .5 - radius);
+    final maxAvailableY = math.max(1.0, view.safeHeight * .5 - radius);
     final availableX = view.safeWidth < 220
-        ? math.max(1.0, view.safeWidth * .5 - radius)
-        : math.max(90.0, view.safeWidth * (route ? .43 : .4));
+        ? maxAvailableX
+        : math.min(
+            maxAvailableX,
+            math.max(90.0, view.safeWidth * (route ? .64 : .4)),
+          );
     final availableY = view.safeHeight < 180
-        ? math.max(1.0, view.safeHeight * .5 - radius)
-        : math.max(70.0, view.safeHeight * (route ? .44 : .4));
+        ? maxAvailableY
+        : math.min(
+            maxAvailableY,
+            math.max(70.0, view.safeHeight * (route ? .64 : .4)),
+          );
     final sx = view.focal / availableX;
     final sy = view.focal / availableY;
-    final floor = math.max(route ? .85 : .3, maxZ - z + (route ? .52 : .24));
+    final floor = math.max(route ? .35 : .3, maxZ - z + (route ? .34 : .24));
 
     double solveDistance() {
       var d = floor;

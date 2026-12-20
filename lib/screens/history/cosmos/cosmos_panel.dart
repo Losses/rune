@@ -5,6 +5,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:intl/intl.dart' show DateFormat;
 
 import '../../../utils/l10n.dart';
+import '../../../widgets/tile/tile.dart';
 import '../widgets/cosmos_sidebar.dart';
 import '../widgets/history_metro.dart';
 import '../widgets/history_raw_widgets.dart';
@@ -340,13 +341,285 @@ class _CosmosPanelState extends State<CosmosPanel> {
           children: [
             if (pinned) header,
             Expanded(
-              child: _c.bySession
+              child: day
+                  ? _stops(context, header: inline)
+                  : _c.bySession
                   ? _paths(context, sessions: true, header: inline)
-                  : _stops(context, header: inline),
+                  : _monthlyJourneys(context, header: inline),
             ),
           ],
         );
       },
+    );
+  }
+
+  Widget _monthlyJourneys(BuildContext context, {Widget? header}) {
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    final theme = FluentTheme.of(context);
+    final locale = verifiedHistoryDateLocale(context);
+    final shortMonth = DateFormat.MMM(locale);
+    final fullMonth = DateFormat.yMMMM(locale);
+    if (_c.stops.isEmpty) {
+      return ListView(
+        primary: false,
+        padding: EdgeInsets.fromLTRB(4, 4, 4, 16 + widget.bottomInset),
+        children: [
+          ?header,
+          if (_c.loadingPanel || _c.panelError != null)
+            HistoryRawStateBanner(
+              isLoading: _c.loadingPanel,
+              error: _c.panelError,
+              onRetry: _c.pathId == null
+                  ? _c.loadPanel
+                  : () => _c.openPath(
+                      _c.pathId!,
+                      preserveStep: _c.preservingMonth,
+                      preview: !widget.drillDown || !_c.twoColumns,
+                    ),
+            )
+          else
+            _caption(s.historyCosmosNoStops),
+        ],
+      );
+    }
+    if (widget.drillDown && _c.sidebar.selectedItemId != null) {
+      return _monthDetail(context, fullMonth: fullMonth);
+    }
+    Widget buildGrid(double colWidth) {
+      final crossAxisCount = colWidth >= 132 ? 2 : 1;
+      return CustomScrollView(
+        primary: false,
+        slivers: [
+          if (header != null)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+              sliver: SliverToBoxAdapter(child: header),
+            ),
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+            sliver: SliverGrid(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: crossAxisCount,
+                childAspectRatio: 1,
+                crossAxisSpacing: 8,
+                mainAxisSpacing: 8,
+              ),
+              delegate: SliverChildBuilderDelegate((context, index) {
+                final stop = _c.stops[index];
+                final month = stop.month;
+                final date = month == null
+                    ? null
+                    : parseCalendarDateUtc('${month.yearMonth}-01');
+                final yearText = date != null
+                    ? '${date.year}'
+                    : month?.yearMonth.split('-').first ?? '';
+                final monthText = date != null
+                    ? shortMonth.format(date)
+                    : month?.yearMonth ?? _title(stop.fileId);
+                final selected = index == _c.stop;
+                final label = [
+                  if (date != null) fullMonth.format(date) else monthText,
+                  if (month != null) s.historyPlaysCount(month.plays),
+                ].join(', ');
+                final tileColor = selected
+                    ? m.accent.withValues(alpha: 0.22)
+                    : theme.resources.cardBackgroundFillColorDefault;
+                return HistoryEntrance(
+                  index: index < 8 ? index : 0,
+                  key: ValueKey(('month', month?.yearMonth ?? stop.fileId)),
+                  child: HistoryAction(
+                    label: label,
+                    tooltip: label,
+                    selected: selected,
+                    reveal: true,
+                    onPressed: () {
+                      _c.selectStop(index);
+                      if (widget.drillDown && month != null) {
+                        _c.sidebar.openDetail(month.yearMonth);
+                      } else if (widget.overlay) {
+                        _c.sidebar.collapseAll();
+                      }
+                    },
+                    child: AspectRatio(
+                      aspectRatio: 1,
+                      child: ColoredBox(
+                        color: tileColor,
+                        child: Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: Align(
+                            alignment: AlignmentDirectional.bottomEnd,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                if (yearText.isNotEmpty)
+                                  Text(
+                                    yearText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: m.type(
+                                      10,
+                                      color: selected ? m.accent : m.muted,
+                                      tabular: true,
+                                      height: 1.1,
+                                    ),
+                                  ),
+                                Text(
+                                  monthText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: m.type(
+                                    13,
+                                    weight: selected
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                    color: selected ? m.accent : m.ink,
+                                    height: 1.15,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }, childCount: _c.stops.length),
+            ),
+          ),
+          SliverToBoxAdapter(child: SizedBox(height: 28 + widget.bottomInset)),
+        ],
+      );
+    }
+
+    if (widget.drillDown) {
+      return LayoutBuilder(
+        builder: (context, limits) => buildGrid(limits.maxWidth),
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, limits) {
+        final split =
+            !widget.overlay &&
+            limits.maxWidth >= 330 &&
+            MediaQuery.textScalerOf(context).scale(15) <= 22;
+        final detail = _monthDetail(context, fullMonth: fullMonth);
+        if (split) {
+          final colWidth = math.min(156.0, limits.maxWidth * .35);
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(width: colWidth, child: buildGrid(colWidth)),
+              const SizedBox(width: 24),
+              Expanded(child: detail),
+            ],
+          );
+        }
+        final available = limits.maxHeight * .38;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: available),
+              child: buildGrid(limits.maxWidth),
+            ),
+            const SizedBox(height: 12),
+            Expanded(child: detail),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _monthDetail(BuildContext context, {required DateFormat fullMonth}) {
+    final s = S.of(context);
+    final m = HistoryMetro.of(context);
+    if (_c.stops.isEmpty) return const SizedBox.shrink();
+    final safeIndex = _c.stop.clamp(0, _c.stops.length - 1);
+    final activeStop = _c.stops[safeIndex];
+    final month = activeStop.month;
+    final date = month == null
+        ? null
+        : parseCalendarDateUtc('${month.yearMonth}-01');
+    final heading = date != null
+        ? fullMonth.format(date)
+        : month?.yearMonth ?? _title(activeStop.fileId);
+    final trackIds = <int>[
+      activeStop.fileId,
+      for (final nearbyIndex in _c.nearby)
+        if (_c.map.id(nearbyIndex) != activeStop.fileId)
+          _c.map.id(nearbyIndex),
+    ];
+    return CustomScrollView(
+      controller: _scroll,
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(8, 4, 8, 10),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  heading,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: m.type(18, weight: FontWeight.w400, height: 1.2),
+                ),
+                if (month != null)
+                  Text(
+                    s.historyPlaysCount(month.plays),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: m.type(12, color: m.muted, height: 1.3),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          sliver: SliverList.builder(
+            itemCount: trackIds.length,
+            itemBuilder: (context, i) {
+              final id = trackIds[i];
+              final isSelected = id == _c.map.id(_c.selected);
+              return _PanelRow(
+                number: i + 1,
+                title: _title(id),
+                subtitle: _c.artist(id),
+                selected: isSelected,
+                amber: true,
+                onPressed: () {
+                  final mapIndex = _c.map.indexOf(id);
+                  if (mapIndex != null) {
+                    _c.select(mapIndex);
+                    if (widget.overlay) _c.sidebar.collapseAll();
+                  }
+                },
+              );
+            },
+          ),
+        ),
+        if (_c.loadingPanel || _c.panelError != null)
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            sliver: SliverToBoxAdapter(
+              child: HistoryRawStateBanner(
+                isLoading: _c.loadingPanel,
+                error: _c.panelError,
+                onRetry: () => _c.openPath(
+                  'months',
+                  preserveStep: _c.stops.isNotEmpty || _c.preservingMonth,
+                  preview: !widget.drillDown || !_c.twoColumns,
+                ),
+              ),
+            ),
+          ),
+        SliverToBoxAdapter(child: SizedBox(height: 28 + widget.bottomInset)),
+      ],
     );
   }
 
@@ -522,8 +795,11 @@ class _CosmosPanelState extends State<CosmosPanel> {
     final s = S.of(context);
     final scale = MediaQuery.textScalerOf(context);
     final extent = math.max(
-      historyActionExtent,
-      (scale.scale(15) + scale.scale(12)) * 4 / 3 + 16,
+      52.0,
+      math.max(
+        historyActionExtent,
+        (scale.scale(14) + scale.scale(12)) * 4 / 3 + 16,
+      ),
     );
     final monthFormat = DateFormat.yMMMM(verifiedHistoryDateLocale(context));
     _revealStep(extent, hasHeader: header != null);
@@ -726,9 +1002,12 @@ class _PanelRowState extends State<_PanelRow> {
   @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
+    final theme = FluentTheme.of(context);
+    final typography = theme.typography;
     final selected = widget.selected == true;
+    final accent = widget.amber ? m.down : m.accent;
     final color = selected
-        ? (widget.amber ? m.down : m.accent)
+        ? accent
         : _hover || widget.number != null
         ? m.ink
         : m.secondary;
@@ -737,18 +1016,9 @@ class _PanelRowState extends State<_PanelRow> {
       widget.title,
       if (widget.subtitle?.isNotEmpty ?? false) widget.subtitle!,
     ].join(', ');
-    final title = Text(
-      widget.title,
-      maxLines: widget.number != null ? 1 : 2,
-      overflow: TextOverflow.ellipsis,
-      style: m
-          .type(15, color: color, height: 4 / 3)
-          .copyWith(
-            decoration: m.highContrast && selected
-                ? TextDecoration.underline
-                : null,
-          ),
-    );
+    final decoration = m.highContrast && selected
+        ? TextDecoration.underline
+        : null;
     return HistoryAction(
       label: label,
       tooltip: label,
@@ -763,63 +1033,82 @@ class _PanelRowState extends State<_PanelRow> {
               heightFactor: 1,
               child: Padding(
                 padding: EdgeInsets.symmetric(vertical: widget.inline ? 4 : 6),
-                child: title,
+                child: Text(
+                  widget.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: m
+                      .type(14, color: color, height: 4 / 3)
+                      .copyWith(decoration: decoration),
+                ),
               ),
             )
-          : LayoutBuilder(
-              builder: (context, limits) {
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (limits.maxWidth >= 140)
-                        SizedBox(
-                          width: limits.maxWidth < 210 ? 32 : 52,
-                          child: Align(
-                            alignment: AlignmentDirectional.topStart,
-                            heightFactor: 1,
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(
-                                '${widget.number}',
-                                style: m.type(
-                                  15,
-                                  color: selected ? color : m.muted,
-                                  weight: FontWeight.w300,
-                                  tabular: true,
-                                  height: 4 / 3,
-                                ),
-                              ),
-                            ),
+          : Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? accent.withValues(alpha: 0.18)
+                          : theme.resources.subtleFillColorSecondary,
+                      borderRadius: BorderRadius.circular(Tile.defaultRadius),
+                    ),
+                    alignment: Alignment.center,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: Text(
+                          '${widget.number}',
+                          style: m.type(
+                            13,
+                            color: selected ? accent : m.secondary,
+                            weight: selected
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            tabular: true,
+                            height: 1,
                           ),
                         ),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            title,
-                            if (widget.subtitle?.isNotEmpty ?? false)
-                              Text(
-                                widget.subtitle!,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: m.type(
-                                  12,
-                                  color: m.muted,
-                                  height: 4 / 3,
-                                ),
-                              ),
-                          ],
-                        ),
                       ),
-                    ],
+                    ),
                   ),
-                );
-              },
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: (typography.body ?? m.type(14)).copyWith(
+                            color: selected ? accent : typography.body?.color,
+                            decoration: decoration,
+                          ),
+                        ),
+                        if (widget.subtitle?.isNotEmpty ?? false)
+                          Text(
+                            widget.subtitle!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: typography.caption?.copyWith(
+                              color: m.highContrast
+                                  ? m.muted
+                                  : typography.caption?.color?.withAlpha(117),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
     );
   }

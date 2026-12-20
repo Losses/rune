@@ -443,21 +443,22 @@ void main() {
       expect(camera.project(view)((x: 0, y: 0, z: 3.5)), isNull);
       camera.fit(view, points, route: true);
       camera.advance(0, immediate: true);
-      expect(camera.distance, closeTo(1.7862084566090246, 1e-9));
+      expect(camera.distance, lessThan(1.7862084566090246));
+      expect(camera.distance, greaterThanOrEqualTo(.35));
       final project = camera.project(view);
-      const expected = [
-        Offset(633.799976100338, 483.1593730790372),
-        Offset(567.3627665314293, 455.3196890666388),
-        Offset(619.7241299005336, 278.0373129436344),
-        Offset(66.2, 655.9618650752351),
-      ];
-      for (final (i, p) in points.indexed) {
-        expect((project(p)!.point - expected[i]).distance, lessThan(1e-7));
+      final safe = Rect.fromCenter(
+        center: Offset(view.centerX, view.centerY),
+        width: view.safeWidth,
+        height: view.safeHeight,
+      );
+      for (final p in points) {
+        final pt = project(p)!.point;
+        expect(safe.contains(pt), isTrue, reason: '$pt outside $safe');
       }
     },
   );
 
-  test('only a new pair turns to reveal its accent line', () {
+  test('pairs and trajectories turn to reveal their dominant span', () {
     final view = CosmosViewport(const Size(1280, 800), shift: 84);
     const pair = <CosmosPosition>[
       (x: 0, y: 0, z: 0),
@@ -466,17 +467,19 @@ void main() {
     final camera = CosmosCamera();
     camera.fit(view, pair, route: true);
     camera.advance(0, immediate: true);
-    expect(camera.yaw, .48);
-    expect(camera.distance, greaterThanOrEqualTo(.85));
+    expect(camera.yaw, closeTo(.93, 1e-9));
+    expect(camera.distance, greaterThanOrEqualTo(.35));
+    final routeYaw = camera.yaw;
     camera.fit(view, pair, preserveOffsets: true);
     camera.advance(0, immediate: true);
-    expect(camera.yaw, .48);
-    camera.fit(view, pair);
-    camera.advance(0, immediate: true);
-    expect(camera.yaw, closeTo(.93, 1e-9));
-    expect(camera.distance, closeTo(.6618925338018998, 1e-9));
-    final first = camera.project(view)(pair.first)!.point;
-    final last = camera.project(view)(pair.last)!.point;
+    expect(camera.yaw, closeTo(routeYaw, 1e-9));
+    final pairCamera = CosmosCamera();
+    pairCamera.fit(view, pair);
+    pairCamera.advance(0, immediate: true);
+    expect(pairCamera.yaw, closeTo(.93, 1e-9));
+    expect(pairCamera.distance, closeTo(.6618925338018998, 1e-9));
+    final first = pairCamera.project(view)(pair.first)!.point;
+    final last = pairCamera.project(view)(pair.last)!.point;
     expect(first.dx, closeTo(782.8278349531611, 1e-7));
     expect(first.dy, closeTo(687, 1e-7));
     expect(last.dx, closeTo(413.17220762138584, 1e-7));
@@ -2233,7 +2236,7 @@ void main() {
       await tester.tap(_button('By month'));
       await tester.pumpAndSettle();
       expect(_sky(tester).pathId, 'months');
-      expect(_sky(tester).hudInset, 400);
+      expect(_sky(tester).hudInset, 580);
       expect(library.sessionCalls, 0);
       await tester.tap(_button('By session'));
       await tester.pumpAndSettle();

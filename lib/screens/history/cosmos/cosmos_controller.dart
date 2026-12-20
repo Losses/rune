@@ -111,11 +111,11 @@ class CosmosController extends ChangeNotifier {
   /// A calendar jump has its own heading and neither journey pivot selected.
   bool get bySession => pathId != 'date' && (_bySession || !access.months);
 
-  /// Only playlists and sessions have an additional list of options.
+  /// Playlists, monthly journeys, and sessions each have a secondary list of options.
   bool get twoColumns =>
       !sidebar.showingHome &&
       (_mode == CosmosSidebarMode.routes ||
-          (_mode == CosmosSidebarMode.journeys && bySession));
+          (_mode == CosmosSidebarMode.journeys && pathId != 'date'));
 
   bool get _canListSessions => access.resolve && access.history;
   bool _openingPath = false;
