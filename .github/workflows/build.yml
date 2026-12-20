@@ -695,19 +695,22 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-android-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-
 
       - name: Build APK (${{ matrix.abi }})
         # Cap cargo parallelism so the cold cross-compile leaves headroom for
         # the Gradle and Kotlin daemons on the 15 GiB runner. Stagger startup
-        # per ABI and retry transient Maven Central / network failures.
+        # per ABI and retry transient Maven Central 429 / network failures with
+        # backoff and per-ABI jitter.
         env:
           CARGO_BUILD_JOBS: "2"
         run: |
           case "${{ matrix.abi }}" in
-            armeabi-v7a) stagger=0 ;;
-            arm64-v8a) stagger=10 ;;
-            x86_64) stagger=20 ;;
-            *) stagger=0 ;;
+            armeabi-v7a) stagger=0; jitter=0 ;;
+            arm64-v8a) stagger=30; jitter=10 ;;
+            x86_64) stagger=60; jitter=20 ;;
+            *) stagger=0; jitter=0 ;;
           esac
           if [ "$stagger" -gt 0 ]; then
             echo "Staggering ${{ matrix.abi }} build start by ${stagger}s..."
@@ -715,7 +718,7 @@ jobs:
           fi
 
           attempt=1
-          max_attempts=3
+          max_attempts=5
           while true; do
             set +e
             bash ./android/build.sh --target-platform ${{ matrix.flutter_platform }}
@@ -728,20 +731,29 @@ jobs:
               echo "Android build (${{ matrix.abi }}) failed after ${max_attempts} attempts (exit $rc)."
               exit "$rc"
             fi
-            delay=$((attempt * 15))
+            case "$attempt" in
+              1) base_delay=30 ;;
+              2) base_delay=60 ;;
+              3) base_delay=120 ;;
+              *) base_delay=180 ;;
+            esac
+            delay=$((base_delay + jitter))
             echo "Android build (${{ matrix.abi }}) attempt ${attempt}/${max_attempts} failed (exit $rc); retrying in ${delay}s..."
             sleep "$delay"
             attempt=$((attempt + 1))
           done
 
       - name: Clean Gradle cache lock files
-        if: steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
+        if: steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master' && matrix.abi == 'arm64-v8a'
         run: |
           rm -f ~/.gradle/caches/modules-2/modules-2.lock || true
           rm -rf ~/.gradle/caches/*/plugin-resolution/ || true
 
       - name: Save Gradle cache
-        if: steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
+        # Save only from one ABI to avoid parallel matrix jobs racing to
+        # commit the same shared cache key.
+        if: steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master' && matrix.abi == 'arm64-v8a'
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
