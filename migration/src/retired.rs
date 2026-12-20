@@ -52,3 +52,10 @@ retired_migration!(
     media_cover_arts,
     "m20230728_000008_create_media_cover_arts_table"
 );
+// Added `media_analysis_semantic_tone.extraction_mode` and `.vocab_version` in a development build
+// of this fork, before upstream's `000045` to `000050`; the work is now
+// `m20261219_000051_add_semantic_tone_extraction_mode`, which skips columns that are there.
+retired_migration!(
+    semantic_tone_extraction_mode_fork,
+    "m20261213_000045_add_semantic_tone_extraction_mode"
+);

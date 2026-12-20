@@ -160,7 +160,7 @@ saturation = 1.05
 # runtime's docs/music.md); the shaders read the values as `input.<id>`, never `music.*`. The
 # events the scene only needs to know of arrive as one-frame pulses (release 0). What the scene
 # needs mapped (the pace, the bloom, the brightness) is mapped here; only what its shaders
-# need as it is comes through raw (an unclamped `follow`): `tempo` and `meter` for a bar's length
+# need as it is comes through raw (an unclamped `follow`): `beat_tempo` and `meter` for a bar's length
 # in the build-up, `drive` for the share of dark signs (a power the bind cannot say), `next_energy`
 # to compare with it, `label` and `section` (a kind and a number of section), `cue_in`.
 
@@ -197,7 +197,7 @@ range = [0.0, 1000000.0]
 
 [[input]]
 id = "tempo"
-label = "The tempo"
+label = "The length of a beat (`beat_tempo`)"
 range = [0.0, 1000.0]
 
 [[input]]
@@ -251,6 +251,16 @@ id = "bass_swell"
 label = "The bass's swell round the usual brightness (0 at an average bass)"
 range = [-1.0, 1.0]
 
+[[input]]
+id = "beat_pace"
+label = "How long a beat is against 90 bpm (`beat_tempo`, 0.4 to 2 times)"
+range = [0.4, 2.0]
+rest = 1.0
+
+[[input]]
+id = "build_signal"
+label = "How strongly the next section is announced (`build`; the param `build` is how far it pushes in)"
+
 [[bind]]
 target = "beat"
 source = "hits"
@@ -299,7 +309,7 @@ when = { clamp = false, to = [0.0, 1.0] }
 
 [[bind]]
 target = "tempo"
-source = "tempo"
+source = "beat_tempo"
 how = "follow"
 when = { clamp = false, to = [0.0, 1.0] }
 
@@ -329,6 +339,13 @@ source = "tempo"
 how = "follow"
 when = { from = [36.0, 180.0] }
 
+# The same for the length of a beat, for the sway's and the scroll's lockouts (durations).
+[[bind]]
+target = "beat_pace"
+source = "beat_tempo"
+how = "follow"
+when = { from = [36.0, 180.0] }
+
 # The bloom: `glow` at a quiet moment's 0.7 up to 1.3 times it at the loudest, by the slow energy
 # (the look's own dimmer grey is update's).
 [[bind]]
@@ -344,7 +361,7 @@ when = { to = [{ param = "glow", mul = 0.7 }, { param = "glow", mul = 1.3 }] }
 target = "energy"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85], smooth = 0.5 }
+when = { from = [0.2, 0.85], smooth = 0.5, contrast = "dynamics" }
 
 [[bind]]
 target = "audible"
@@ -368,7 +385,7 @@ fallback = { value = -1.0 }
 target = "bright"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85], smooth = 1.0, per = "second", to = [{ param = "energy_light", mul = -0.4, add = 1.0 }, { param = "energy_light", mul = 0.4, add = 1.0 }] }
+when = { from = [0.2, 0.85], smooth = 1.0, per = "second", to = [{ param = "energy_light", mul = -0.4, add = 1.0 }, { param = "energy_light", mul = 0.4, add = 1.0 }], contrast = "dynamics" }
 
 # The bass swells the brightness round what it is: 0 where the low band is at its average (1), up
 # to 0.3 times `bass_glow` above it at twice that and as far below at none, smoothed over 0.15 s.
@@ -377,6 +394,13 @@ target = "bass_swell"
 source = "band_low"
 how = "follow"
 when = { from = [0.0, 2.0], smooth = 0.15, per = "second", to = [{ param = "bass_glow", mul = -0.3 }, { param = "bass_glow", mul = 0.3 }] }
+
+[[bind]]
+target = "build_signal"
+source = "build"
+how = "follow"
+when = { smooth = 0.5 }
+fallback = "rest"
 
 # ---- Camera ----
 
@@ -442,7 +466,7 @@ step = 0.01
 [[param]]
 id = "build_bars"
 group = "Camera"
-label = "Build-up bars"
+label = "Build-up bars (unused: the push-in follows the build signal)"
 default = 2.0
 min = 0.25
 max = 8.0

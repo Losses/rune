@@ -284,7 +284,8 @@ pub struct Director {
     bars_in_section: u32,
     /// Seconds since the last cut.
     seconds_since_cut: f32,
-    /// Current action within the bar, zero on the downbeat and unknown without a bar.
+    /// Which beat of the bar the last beat was (0 on the downbeat); none before the first
+    /// downbeat.
     beat_in_bar: Option<u32>,
     /// The position of the last cut in a burst, 0 when the last cut was not in one.
     last_fill: u32,
@@ -617,7 +618,7 @@ impl Director {
     /// before a lift is: a cut on each of the next beats, one per shot, or without a followed
     /// beat one every [`FORCED_BURST_SECONDS`], the first at once. It is what a scene lab asks
     /// for, to see a burst without waiting for a lift; the cadence is quiet until it is over, and
-    /// a section start still cuts as it does. A scene that declares none does nothing. A held
+    /// a section start still cuts as it does and cancels it. A scene that declares none does nothing. A held
     /// shot defers it until the shot is let go of.
     pub fn start_burst(&mut self) {
         if self.bursts() > 0 {
@@ -647,6 +648,8 @@ impl Director {
         if self.held {
             self.held = false;
             self.seconds_since_cut = 0.0;
+            // A shot held on a burst's last shot is no longer a burst in progress.
+            self.last_fill = 0;
         }
     }
 
@@ -656,9 +659,7 @@ impl Director {
         self.state.age += dt;
         self.seconds_since_cut += dt;
         self.bars_in_section += music.bars;
-        if music.has_chart != 0 {
-            self.beat_in_bar = music.has_meter().then(|| music.beat_in_bar());
-        } else if music.bars > 0 {
+        if music.bars > 0 {
             self.beat_in_bar = Some(0);
         } else if music.beats > 0 {
             self.beat_in_bar = self.beat_in_bar.map(|beat| beat + music.beats);
@@ -681,6 +682,8 @@ impl Director {
         // and the start after it are one group, which the gap does not hold apart) or it is the
         // start of a high section: a climax is always entered on a cut, on a strong transition.
         if self.moments.section_start(music) {
+            // A burst a scene lab started is over with the section it led to.
+            self.forced_burst = None;
             self.begin_section(music.section_label);
             self.bars_in_section = 0;
             self.phrase_start = None;
@@ -704,8 +707,10 @@ impl Director {
         }
         // A burst a scene lab started.
         if let Some(burst) = &mut self.forced_burst {
-            let due = if followed && music.tempo > 0.0 {
-                music.beats > 0
+            let due = if followed && music.beat_tempo > 0.0 {
+                // A beat that does not come (a silence, a lost beat) does not hold the burst: past
+                // a beat and a half it goes on.
+                music.beats > 0 || self.seconds_since_cut >= overdue(music, followed)
             } else {
                 burst.wait -= dt;
                 burst.wait <= 0.0
@@ -733,22 +738,33 @@ impl Director {
             && (fill > 1 || self.gap_is_open())
         {
             if kind == Burst::Phrase {
-                self.phrase_start = Some(self.bars_in_section + 1);
+                // The phrase after the one the burst ends, not the next bar of a burst that
+                // began bars before it.
+                self.phrase_start = Some((self.bars_in_section / PHRASE_BARS + 1) * PHRASE_BARS);
             } else if fill == 1 {
                 self.burst_taken = true;
             }
-            let cut = self.burst_cut(fill, music, tier);
-            if kind == Burst::Lift && self.measured_burst(music) {
-                // Starts are stored last first. The last shot ends at the
-                // section boundary, which may fall between two actions.
-                let remaining = self.bursts() - fill;
-                self.state.length = if remaining == 0 {
-                    music.cue_in
-                } else {
-                    music.burst_in[remaining as usize - 1].unwrap_or(self.state.length)
-                };
+            return Some(self.burst_cut(fill, music, tier));
+        }
+        // A burst that is on its last shot, or whose section the chart has entered, is closed: the
+        // section start it leads to may have been dropped (the cue limited, as a flash is), and left
+        // alone the last shot would stay on until the cadence.
+        if self.last_fill > 0 && self.forced_burst.is_none() {
+            let entered = music.sections > 0;
+            // A section start about to come (within half a beat) closes the burst itself, with its
+            // own label: the beat before it does not cut a second time.
+            let imminent =
+                music.cue_in >= 0.0 && music.cue_in <= 0.5 * 60.0 / music.beat_tempo.max(1.0);
+            let spent = (self.last_fill >= self.bursts() && music.beats > 0 && !imminent)
+                || self.seconds_since_cut >= overdue(music, followed);
+            if entered || spent {
+                self.begin_section(music.section_label);
+                if entered {
+                    self.bars_in_section = 0;
+                }
+                self.phrase_start = None;
+                return Some(self.cut(Why::Opening, music, tier, 0));
             }
-            return Some(cut);
         }
         // The cadence of the section: its seconds since the last cut, landing on the event of
         // `director.cut`, and not close to a section start or the burst before it, which cut
@@ -850,25 +866,13 @@ impl Director {
         if self.bursts() == 0
             || !ahead.lifts
             || !followed
-            || music.tempo <= 0.0
+            || music.beat_tempo <= 0.0
             || !self.will_burst(music)
         {
             return false;
         }
-        if self.measured_burst(music) {
-            return music.burst_in[self.bursts() as usize - 1]
-                .is_some_and(|time| time < self.min_gap());
-        }
-        let duration = self.bursts() as f32 * 60.0 / music.tempo;
-        ahead.cue_in - duration < self.min_gap()
-    }
-
-    /// The chart knows the exact beats before a section start. Custom
-    /// sources can describe a different cue or pulse.
-    fn measured_burst(&self, music: &MusicValues) -> bool {
-        music.action_clock.is_some()
-            && self.binds.burst.source().name == "cue_in"
-            && self.binds.on.source().name == "beats"
+        let burst = self.bursts() as f32 * 60.0 / music.beat_tempo;
+        ahead.cue_in - burst < self.min_gap()
     }
 
     /// Whether the burst before the next section start, if that lifts the energy, will be taken.
@@ -910,26 +914,21 @@ impl Director {
                 .contains(&left)
                 .then(|| count - left as u32 + 1)
         };
-        if ahead.cue_in >= 0.0 && ahead.lifts && self.will_burst(music) {
-            let fill = if self.measured_burst(music) {
-                // The first elapsed action in reverse order is the current
-                // one, even if the next section starts between beats.
-                music.burst_in[..count as usize]
-                    .iter()
-                    .position(|t| t.is_some_and(|dt| dt <= 0.0))
-                    .map(|i| count - i as u32)
-            } else {
-                position(ahead.cue_in * music.tempo / 60.0)
-            };
-            if let Some(fill) = fill {
-                return Some((Burst::Lift, fill));
-            }
+        if ahead.cue_in >= 0.0
+            && ahead.lifts
+            && self.will_burst(music)
+            && let Some(fill) = position(ahead.cue_in * music.beat_tempo / 60.0)
+        {
+            return Some((Burst::Lift, fill));
         }
+        // The beats left in the phrase: the rest of this bar and the bars after it, so a bar of
+        // 1 or 2 beats (a song shown at half or a third of its beat) still has the burst's four.
+        let bars_after = PHRASE_BARS - 1 - self.bars_in_section % PHRASE_BARS;
         if self.phrase_bursts
             && tier == Tier::High
-            && self.bars_in_section % PHRASE_BARS == PHRASE_BARS - 1
             && let Some(beat) = self.beat_in_bar
-            && let Some(fill) = position(music.meter.round() - beat as f32)
+            && let Some(fill) =
+                position(bars_after as f32 * music.grid_meter() + music.grid_meter() - beat as f32)
         {
             return Some((Burst::Phrase, fill));
         }
@@ -1018,7 +1017,7 @@ impl Director {
             let side = if self.tilt_right { 1.0 } else { -1.0 };
             side * self.camera.dutch * (ROLL_LEAST + (1.0 - ROLL_LEAST) * seed)
         };
-        let beat = 60.0 / music.tempo.max(1.0);
+        let beat = 60.0 / music.beat_tempo.max(1.0);
         self.state = ShotState {
             index: index as u32,
             cuts: self.state.cuts,
@@ -1152,6 +1151,14 @@ impl Director {
     }
 }
 
+/// Seconds after which a beat that has not come is given up on: a beat and a half.
+fn overdue(music: &MusicValues, followed: bool) -> f32 {
+    if !followed || music.beat_tempo <= 0.0 {
+        return FORCED_BURST_SECONDS;
+    }
+    1.5 * 60.0 / music.beat_tempo.max(1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections;
@@ -1263,6 +1270,7 @@ mod tests {
         MusicValues {
             has_chart: 1,
             tempo: 120.0,
+            beat_tempo: 120.0,
             meter: 4.0,
             locked: 1.0,
             drive: energy,
@@ -1298,10 +1306,6 @@ mod tests {
         (from..from + count)
             .filter_map(|beat| {
                 let frame = MusicValues {
-                    bpm: base.tempo,
-                    beats_per_bar: base.meter,
-                    beat: beat as f32,
-                    bar: beat as f32 / base.meter,
                     beats: 1,
                     bars: u32::from(beat % 4 == 0),
                     ..*base
@@ -1528,7 +1532,11 @@ mod tests {
         let first_cut = |tempo: f32| {
             let beat = 60.0 / tempo;
             let mut director = Director::new(camera(0.0), &each_size());
-            let base = MusicValues { tempo, ..song(0.5) };
+            let base = MusicValues {
+                tempo,
+                beat_tempo: tempo,
+                ..song(0.5)
+            };
             let first = MusicValues {
                 beats: 1,
                 bars: 1,
@@ -2195,53 +2203,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lift_burst_uses_the_last_four_measured_groups() {
-        let mut director = bursting(camera(0.3));
-        director.tick(0.0, &start(0.0, song(0.2)));
-        // 7/8 grouped 2+2+3 with a lift between beats. Rounding seconds
-        // at the mean tempo gives 5,3,2,2,0 and skips the first cut.
-        let mut cuts = Vec::new();
-        let mut last = 0.0;
-        for t in [12.0, 12.6, 13.0, 13.4, 14.0] {
-            let music = MusicValues {
-                tempo: 180.0 / 1.4,
-                beats: 1,
-                cue_in: 14.15 - t,
-                action_clock: Some(0.0),
-                burst_in: [14.0, 13.4, 13.0, 12.6].map(|at| Some(at - t)),
-                next_energy: 0.9,
-                ..song(0.2)
-            };
-            if let Some(cut) = director.tick(t - last, &music) {
-                cuts.push((t, cut.fill));
-                let expected = [0.4, 0.4, 0.6, 0.15][cuts.len() - 1];
-                assert!((director.state().length - expected).abs() < 1e-5);
-            }
-            last = t;
-        }
-        assert_eq!(cuts, [(12.6, 1), (13.0, 2), (13.4, 3), (14.0, 4)]);
-    }
-
-    #[test]
-    fn a_cadence_cut_leaves_room_for_the_first_measured_burst_action() {
-        let mut director = bursting(camera(0.0));
-        director.tick(0.0, &start(0.0, song(0.5)));
-        // The first of the last four actions is inside the six-second gap,
-        // even though subtracting four mean beats puts it outside.
-        let music = MusicValues {
-            tempo: 180.0 / 1.645,
-            bars: 1,
-            beats: 1,
-            cue_in: 8.205,
-            action_clock: Some(30.0),
-            burst_in: [7.52, 7.05, 6.58, 5.875].map(Some),
-            next_energy: 0.9,
-            ..song(0.5)
-        };
-        assert!(director.tick(16.45, &music).is_none());
-    }
-
-    #[test]
     fn a_burst_is_only_its_declared_shots_in_order() {
         use ShotSize::*;
         // The scene has no shot of the burst's sizes in the order it goes through them, and a
@@ -2376,6 +2337,143 @@ mod tests {
                 .iter()
                 .all(|(_, c)| c.fill == 0)
         );
+    }
+
+    /// The lift run, but the section's cue is dropped: the chart crosses into the section
+    /// (`sections = 1`) with `cues = 0`.
+    fn dropped_cue(beat: u32, m: MusicValues) -> MusicValues {
+        if beat == 24 {
+            MusicValues {
+                sections: 1,
+                cues: 0,
+                cue: 0.0,
+                section_label: 1.0,
+                ..m
+            }
+        } else {
+            m
+        }
+    }
+
+    #[test]
+    fn a_lift_burst_closes_even_when_the_section_cue_is_dropped() {
+        let mut director = bursting(camera(0.3));
+        let base = song(0.2);
+        beats(&mut director, 0, 1, &base, |_, m| start(0.0, m));
+        let coming = MusicValues {
+            next_energy: 0.9,
+            ..base
+        };
+        beats(&mut director, 1, 23, &coming, |beat, m| MusicValues {
+            cue_in: (24 - beat) as f32 * 0.5,
+            ..m
+        });
+        let high = song(0.9);
+        let all = beats(&mut director, 24, 1, &high, dropped_cue);
+        assert_eq!(all.len(), 1, "{all:?}");
+        let (_, cut) = &all[0];
+        assert_eq!((cut.fill, cut.strong), (0, true));
+        assert_eq!(director.last_fill, 0);
+    }
+
+    #[test]
+    fn a_burst_on_its_last_shot_closes_on_the_next_beat_without_a_section_start() {
+        let mut director = bursting(camera(0.3));
+        let base = song(0.2);
+        beats(&mut director, 0, 1, &base, |_, m| start(0.0, m));
+        let coming = MusicValues {
+            next_energy: 0.9,
+            ..base
+        };
+        let all = beats(&mut director, 1, 24, &coming, |beat, m| MusicValues {
+            // No section start is coming after beat 23: the burst closes on its own.
+            cue_in: if beat == 24 {
+                -1.0
+            } else {
+                (24 - beat) as f32 * 0.5
+            },
+            ..m
+        });
+        let fills: Vec<(u32, u32)> = all.iter().map(|(b, c)| (*b, c.fill)).collect();
+        assert_eq!(
+            fills,
+            [(20, 1), (21, 2), (22, 3), (23, 4), (24, 0)],
+            "{all:?}"
+        );
+        assert_eq!(director.last_fill, 0);
+    }
+
+    #[test]
+    fn a_section_line_one_frame_after_the_downbeat_is_cut_once_with_the_new_label() {
+        let mut director = bursting(camera(0.3));
+        let base = song(0.2);
+        beats(&mut director, 0, 1, &base, |_, m| start(0.0, m));
+        let coming = MusicValues {
+            next_energy: 0.9,
+            ..base
+        };
+        let mut all = beats(&mut director, 1, 24, &coming, |beat, m| MusicValues {
+            cue_in: (24 - beat) as f32 * 0.5,
+            ..m
+        });
+        // The section line is a frame late: the downbeat frame (beat 24) has no section yet.
+        let high = song(0.9);
+        let late = start(
+            1.0,
+            MusicValues {
+                beats: 0,
+                bars: 0,
+                ..high
+            },
+        );
+        if let Some(cut) = director.tick(0.02, &late) {
+            all.push((25, cut));
+        }
+        assert_eq!(director.state().seed, label_hash(1.0, 8));
+        let after: Vec<&(u32, Cut)> = all.iter().filter(|(b, _)| *b >= 24).collect();
+        assert_eq!(after.len(), 1, "{all:?}");
+        assert_eq!(after[0].0, 25);
+        assert_eq!(after[0].1.fill, 0);
+        assert_eq!(director.last_fill, 0);
+    }
+
+    #[test]
+    fn a_section_start_cancels_a_forced_burst() {
+        let mut director = bursting(camera(0.3));
+        let base = song(0.2);
+        beats(&mut director, 0, 1, &base, |_, m| start(0.0, m));
+        director.start_burst();
+        let all = beats(&mut director, 1, 2, &base, plain);
+        assert_eq!(all.len(), 2, "{all:?}");
+        let all = beats(&mut director, 3, 1, &base, |_, m| start(1.0, m));
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(director.forced_burst, None);
+        // No burst cut comes after it.
+        assert!(
+            beats(&mut director, 4, 6, &base, plain)
+                .iter()
+                .all(|(_, c)| c.fill == 0)
+        );
+    }
+
+    #[test]
+    fn a_forced_burst_closes_when_beats_stop_before_lock_decays() {
+        let mut director = bursting(camera(0.3));
+        let base = song(0.2);
+        beats(&mut director, 0, 1, &base, |_, m| start(0.0, m));
+        director.start_burst();
+        // The beat is still followed, but none comes: a beat is 0.5 s, so a cut at least every
+        // 0.75 s.
+        let mut cuts = Vec::new();
+        for frame in 0..80 {
+            if let Some(cut) = director.tick(0.0625, &base) {
+                cuts.push((frame, cut.fill));
+            }
+        }
+        let fills: Vec<u32> = cuts.iter().map(|(_, f)| *f).collect();
+        assert_eq!(fills, [1, 2, 3, 4, 0], "{cuts:?}");
+        assert!(cuts.windows(2).all(|w| w[1].0 - w[0].0 <= 12), "{cuts:?}");
+        assert_eq!(director.forced_burst, None);
     }
 
     #[test]
@@ -2566,6 +2664,93 @@ mod tests {
         // The phrase starts on the downbeat of beat 32 with a wide shot.
         let at_32 = all.iter().find(|(b, _)| *b == 32).unwrap();
         assert_eq!((at_32.1.size, at_32.1.fill), (ShotSize::Wide, 0));
+    }
+
+    /// In 7/8 a bar has 7 beats of the grid (an eighth each; `meter` is 3.5 quarter notes), and
+    /// the burst that ends a phrase is the last 4 of them.
+    #[test]
+    fn a_phrase_burst_counts_the_beats_of_the_grid_in_seven_eight() {
+        let sections = Camera {
+            pace: Pace::Sections,
+            ..camera(0.3)
+        };
+        let mut director = bursting(sections);
+        director.phrase_bursts = true;
+        let base = MusicValues {
+            meter: 3.5,
+            beats_per_bar: 7.0,
+            ..song(0.9)
+        };
+        let play = |director: &mut Director, from: u32, count: u32, start_it: bool| {
+            (from..from + count)
+                .filter_map(|beat| {
+                    let frame = MusicValues {
+                        beats: 1,
+                        bars: u32::from(beat % 7 == 0),
+                        ..base
+                    };
+                    let frame = if start_it { start(0.0, frame) } else { frame };
+                    director.tick(0.25, &frame).map(|cut| (beat, cut))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut all = play(&mut director, 0, 1, true);
+        all.extend(play(&mut director, 1, 70, false));
+        let burst: Vec<&(u32, Cut)> = all.iter().filter(|(_, c)| c.fill > 0).collect();
+        // The phrase's last bar (the 8th) starts at beat 49; its beats 3 to 6 (from 0) are the burst.
+        assert_eq!(
+            burst.iter().map(|(b, _)| *b).collect::<Vec<_>>(),
+            [52, 53, 54, 55],
+            "{all:?}"
+        );
+        assert_eq!(
+            burst.iter().map(|(_, c)| c.fill).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+    }
+
+    /// A song shown at half its beat has 2 beats to the bar (`meter` 2, `beats_per_bar` 2), and
+    /// the burst that ends a phrase spreads over its last two bars.
+    #[test]
+    fn a_phrase_burst_counts_the_beats_of_a_bar_shown_at_half() {
+        let sections = Camera {
+            pace: Pace::Sections,
+            ..camera(0.3)
+        };
+        let mut director = bursting(sections);
+        director.phrase_bursts = true;
+        let base = MusicValues {
+            meter: 2.0,
+            beats_per_bar: 2.0,
+            ..song(0.9)
+        };
+        assert_eq!(base.grid_meter() * base.beat_quarters(), base.meter);
+        let play = |director: &mut Director, from: u32, count: u32, start_it: bool| {
+            (from..from + count)
+                .filter_map(|beat| {
+                    let frame = MusicValues {
+                        beats: 1,
+                        bars: u32::from(beat % 2 == 0),
+                        ..base
+                    };
+                    let frame = if start_it { start(0.0, frame) } else { frame };
+                    director.tick(0.7, &frame).map(|cut| (beat, cut))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut all = play(&mut director, 0, 1, true);
+        all.extend(play(&mut director, 1, 40, false));
+        let burst: Vec<&(u32, Cut)> = all.iter().filter(|(_, c)| c.fill > 0).collect();
+        // The burst's four are the last four beats of each phrase of 16: its last two bars.
+        assert_eq!(
+            burst.iter().map(|(b, _)| *b).collect::<Vec<_>>(),
+            [12, 13, 14, 15, 28, 29, 30, 31],
+            "{all:?}"
+        );
+        assert_eq!(
+            burst.iter().map(|(_, c)| c.fill).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 1, 2, 3, 4]
+        );
     }
 
     #[test]
@@ -3193,7 +3378,7 @@ mod tests {
         let embedded = RuntimeBindings::embedded();
         // The lift of the song is 0.7, and a burst of 4 cuts comes before it.
         assert!(run(&embedded) >= 5);
-        let custom = embedded_with("lift = 0.1,", "lift = 0.9,");
+        let custom = embedded_with("to = \"next_energy\",", "to = \"next_energy\", lift = 0.9,");
         assert_eq!(run(&custom), 2);
     }
 

@@ -1,5 +1,6 @@
 //! 1:1 CPU state simulation port of `HEAD:visualizer/scenes/crt-wall/{state.wgsl,update.wgsl,plan.wgsl}`.
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{
     UpdateContext, V2, V3, V4, fract, mix, rv_linear_to_oklab, rv_oklab_to_linear, rv_unit,
     smoothstep, v2, v3,
@@ -59,6 +60,8 @@ const IN_PACE: usize = 3;
 const IN_AUDIBLE: usize = 4;
 const IN_SECTION_LEVEL: usize = 5;
 const IN_ENERGY: usize = 6;
+const IN_BEAT_PACE: usize = 7;
+const IN_BUILD: usize = 8;
 
 // Params order from crt-wall/scene.toml (40 params -> 41 floats).
 const P_SHARE: usize = 0;
@@ -737,14 +740,12 @@ impl CrtWallState {
         let pace = i_at(ctx.inputs, IN_PACE);
         let audible = i_at(ctx.inputs, IN_AUDIBLE);
         let energy = i_at(ctx.inputs, IN_ENERGY);
-        let beat_len = 60.0 / (90.0 * pace.max(1e-3));
+        let beat_len = 60.0 / (90.0 * i_at(ctx.inputs, IN_BEAT_PACE).max(1e-3));
         self.step_age = (self.step_age + dt).min(1000.0);
         let heard = audible > 0.3;
-        let stepped = i_at(ctx.inputs, IN_BEAT) > 0.5
-            && heard
-            && (ctx.music.beats > 0 || self.step_age >= 0.5 * beat_len);
+        let stepped = i_at(ctx.inputs, IN_BEAT) > 0.5 && heard && self.step_age >= 0.5 * beat_len;
         if stepped {
-            self.count += ctx.music.beats.max(1) as f32;
+            self.count += 1.0;
             self.step_age = 0.0;
         }
 
@@ -761,12 +762,9 @@ impl CrtWallState {
             * (1.0 + p_at(ctx.params, P_ENERGY_SPEED) * (mix(0.6, 1.4, energy) - 1.0))
             * audible;
         let ease = p_at(ctx.params, P_EASE).max(0.05);
-        let push = if stepped {
-            ctx.music.beat_weight() * p_at(ctx.params, P_PUSH) * cruise
-        } else {
-            0.0
-        };
-        self.vtgt = cruise + (self.vtgt - cruise) * (-dt / ease).exp() + push;
+        self.vtgt = cruise
+            + (self.vtgt - cruise) * (-dt / ease).exp()
+            + if stepped { 1.0 } else { 0.0 } * p_at(ctx.params, P_PUSH) * cruise;
         if fresh {
             self.vel = self.vtgt;
         }
@@ -821,7 +819,10 @@ impl CrtWallState {
 
         // 0..48: Scene scalars & theme ramp
         out.extend_from_slice(&[self.cam.0, self.cam.1, self.cam.2, self.yaw]);
-        out.extend_from_slice(&[self.pitch, self.lens, self.view, self.roll]);
+        // The lean-in of an announced section is applied here, to the value written out: `self.lens`
+        // carries over between frames (a burst picks it, the next cut starts from it) and stays clean.
+        let lens = self.lens * (1.0 - BUILD_LEAN * build_at(ctx.inputs, IN_BUILD));
+        out.extend_from_slice(&[self.pitch, lens, self.view, self.roll]);
         out.extend_from_slice(&[self.count, self.step_age, self.bar, self.trig]);
         out.extend_from_slice(&[self.gain, self.dark, self.section, self.way]);
         out.extend_from_slice(&[self.hero_on, self.hero_id.0, self.hero_id.1, self.hero_kind]);
@@ -853,7 +854,7 @@ impl CrtWallState {
             cam_f.2 * right0.0 - cam_f.0 * right0.2,
             cam_f.0 * right0.1 - cam_f.1 * right0.0,
         );
-        let two_lens = 2.0 * self.lens;
+        let two_lens = 2.0 * lens;
         let cam_right2l = (right0 * cr + up0 * sr) * two_lens;
         let cam_up2l = (up0 * cr - right0 * sr) * two_lens;
 
@@ -1080,5 +1081,89 @@ mod tests {
             last_state[76..244].iter().all(|&v| v == 0.0),
             "floats 76..244 must be zero-padded"
         );
+    }
+}
+
+#[cfg(test)]
+mod build_lean {
+    use super::*;
+    use crate::scene::builtin_states::testkit::{Parts, run};
+
+    /// Where the state vector holds the lens.
+    const LENS_AT: usize = 5;
+
+    #[test]
+    fn a_full_build_leans_in_what_is_written_out_and_keeps_the_lens_clean() {
+        let parts = Parts::of("CRT Wall");
+        let at = |b: f32| {
+            let (state, outs) = run(
+                &parts,
+                CrtWallState::default(),
+                |_| (b, 0),
+                40,
+                |s, c| s.update(c),
+            );
+            (state.lens, outs.last().unwrap().state[LENS_AT])
+        };
+        let ((rest_lens, rest_out), (full_lens, full_out)) = (at(0.0), at(1.0));
+        assert_eq!(full_lens.to_bits(), rest_lens.to_bits(), "the kept lens");
+        assert!(full_out < rest_out, "{full_out} against {rest_out}");
+    }
+
+    #[test]
+    fn the_lean_leaves_nothing_behind_after_a_cut() {
+        let parts = Parts::of("CRT Wall");
+        let plan = |b: f32| move |i: u32| (if i < 30 { b } else { 0.0 }, u32::from(i >= 30));
+        let end = |b: f32| {
+            let (state, outs) = run(&parts, CrtWallState::default(), plan(b), 60, |s, c| {
+                s.update(c)
+            });
+            let last = outs.last().unwrap();
+            (
+                state.lens.to_bits(),
+                last.state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(end(1.0), end(0.0));
+    }
+
+    /// The camera basis the GL scene reads (floats 55..64) is made with the lens the frame writes
+    /// to slot 5, the leaned one, at any `build`.
+    #[test]
+    fn the_camera_basis_follows_the_leaned_lens_at_any_build() {
+        let parts = Parts::of("CRT Wall");
+        let mut leaned = Vec::new();
+        for b in [0.0f32, 0.3, 0.7, 1.0] {
+            let (_, outs) = run(
+                &parts,
+                CrtWallState::default(),
+                |_| (b, 0),
+                40,
+                |s, c| s.update(c),
+            );
+            let state = &outs.last().unwrap().state;
+            let lens = state[LENS_AT];
+            leaned.push(lens);
+            assert!((state[55] - 2.0 * lens).abs() < 1e-6, "build {b}: slot 55");
+            let (yaw, pitch, roll) = (state[3], state[4], state[7]);
+            let f = [
+                yaw.sin() * pitch.cos(),
+                pitch.sin(),
+                yaw.cos() * pitch.cos(),
+            ];
+            let r0 = [yaw.cos(), 0.0, -yaw.sin()];
+            let u0 = [
+                f[1] * r0[2] - f[2] * r0[1],
+                f[2] * r0[0] - f[0] * r0[2],
+                f[0] * r0[1] - f[1] * r0[0],
+            ];
+            for k in 0..3 {
+                let right = (roll.cos() * r0[k] + roll.sin() * u0[k]) * 2.0 * lens;
+                let up = (roll.cos() * u0[k] - roll.sin() * r0[k]) * 2.0 * lens;
+                assert!((state[56 + k] - right).abs() < 1e-6, "build {b}: right {k}");
+                assert!((state[60 + k] - up).abs() < 1e-6, "build {b}: up {k}");
+            }
+        }
+        assert!(leaned.windows(2).all(|w| w[1] < w[0]), "{leaned:?}");
     }
 }

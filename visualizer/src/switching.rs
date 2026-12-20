@@ -6,7 +6,7 @@
 use crate::scene::MusicValues;
 use crate::transition::{CUTIN_BAND_SECONDS, CUTIN_MIN_HOLD_SECONDS, Durations, Transition};
 
-/// `locked` above this means the beat is followed, so that the tempo can be used for durations.
+/// `locked` above this means the beat is followed, so that `beat_tempo` can be used for durations.
 pub const FOLLOWED: f32 = 0.5;
 /// Without a followed beat: how long a fade takes out, and in, in seconds.
 pub const UNFOLLOWED_FADE_SECONDS: f64 = 0.4;
@@ -43,7 +43,7 @@ pub const DRESSED_FLASH_RISE_BEATS: f64 = 0.25;
 
 /// How long a beat is, if the beat is followed.
 fn beat_seconds(music: &MusicValues) -> Option<f64> {
-    (music.locked > FOLLOWED && music.tempo > 0.0).then(|| 60.0 / f64::from(music.tempo))
+    (music.locked > FOLLOWED && music.beat_tempo > 0.0).then(|| 60.0 / f64::from(music.beat_tempo))
 }
 
 /// The option a section's label picks among `options`: the same label gets the same one, so a
@@ -167,12 +167,14 @@ pub fn cut_dressing(
 mod tests {
     use super::*;
     use crate::transition::CutInStyle;
+    use std::f64::consts::LN_2;
 
     /// An override replaces the choice of a switch or a cut, and none brings the choice back.
     #[test]
     fn a_lab_override_replaces_the_choice_and_none_restores_it() {
         let music = MusicValues {
             tempo: 120.0,
+            beat_tempo: 120.0,
             locked: 1.0,
             has_chart: 1,
             ..MusicValues::default()
@@ -273,6 +275,7 @@ mod tests {
     fn a_requested_strong_switch_is_that_transition_with_its_durations() {
         let music = MusicValues {
             tempo: 100.0,
+            beat_tempo: 100.0,
             ..song(1.0)
         };
         assert_eq!(
@@ -292,6 +295,7 @@ mod tests {
     fn a_dressed_cut_is_short() {
         let music = MusicValues {
             tempo: 120.0,
+            beat_tempo: 120.0,
             ..song(1.0)
         };
         // A beat is 0.5 s: the flash rises for a quarter of it and falls for twice as long.
@@ -349,6 +353,7 @@ mod tests {
         MusicValues {
             has_chart: 1,
             tempo: 120.0,
+            beat_tempo: 120.0,
             locked: 1.0,
             loudness: 0.5,
             section_label: label,
@@ -360,8 +365,39 @@ mod tests {
     fn no_chart() -> MusicValues {
         MusicValues {
             tempo: 120.0,
+            beat_tempo: 120.0,
             loudness: 0.5,
             ..MusicValues::default()
         }
+    }
+
+    /// `FOLLOWED` is a derivation, not a tuned threshold (`C (derivation: ...)`): `locked` is the
+    /// raw 0/1 lock through a one-pole low-pass (`scene/signals.rs`, `approach`), so on and off
+    /// are mirror images, and 0.5 is the level both cross at the same time (`tau * ln 2`).
+    /// `locked` above it, with a tempo, is a followed beat.
+    #[test]
+    fn followed_is_the_symmetric_crossing_of_the_low_passed_lock() {
+        assert_eq!(FOLLOWED, 0.5);
+        let tau = 0.3f64;
+        let up = |t: f64| 1.0 - (-t / tau).exp();
+        let down = |t: f64| (-t / tau).exp();
+        let t = tau * LN_2;
+        assert!((up(t) - f64::from(FOLLOWED)).abs() < 1e-12);
+        assert!((down(t) - f64::from(FOLLOWED)).abs() < 1e-12);
+        // Any other level is crossed at different times on the way up and on the way down.
+        for level in [0.3f64, 0.7] {
+            let time_up = -tau * (1.0 - level).ln();
+            let time_down = -tau * level.ln();
+            assert!((time_up - time_down).abs() > 1e-3);
+        }
+        let music = |locked: f32| MusicValues {
+            locked,
+            beat_tempo: 120.0,
+            ..MusicValues::default()
+        };
+        assert!(!crate::course::followed(&music(FOLLOWED)));
+        assert!(crate::course::followed(&music(f32::from_bits(
+            FOLLOWED.to_bits() + 1
+        ))));
     }
 }

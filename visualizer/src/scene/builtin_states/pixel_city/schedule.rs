@@ -11,6 +11,7 @@ use super::world::{
     A_ADOBE, A_CABIN, A_HOUSE, A_HUTS, A_SHOP, A_STILT, CAT_BUILD, CAT_FLORA, CAT_NONE, CAT_WONDER,
     CellData, WorldConfig,
 };
+use crate::scene::builtin_states::endless_subway::sim::NEAR_LOW;
 
 pub const EV_KICK: u8 = 0;
 pub const EV_SNARE: u8 = 1;
@@ -125,24 +126,42 @@ impl Timeline {
             // always finds its target accent well before entering the viewport.
             let to = now + 12.0;
             if to > from + 0.05 {
-                ch.motion_events_in(f64::from(from).next_up(), f64::from(to), &mut self.scratch);
-                // Chart events already arrive in order, including distinct low
-                // onsets and downbeats close together across a meter boundary.
-                let mut q = self.events.last().map_or(self.q0, |ev| ev.q);
+                // The low onsets either side of the slice decide a beat's kick as well, so a beat and its
+                // onset that fall in neighbouring slices are one kick, not two.
+                ch.events_in(
+                    f64::from(from) - f64::from(NEAR_LOW),
+                    f64::from(to) + f64::from(NEAR_LOW),
+                    &mut self.scratch,
+                );
+                let low_times: Vec<f32> = self
+                    .scratch
+                    .iter()
+                    .filter(|ev| ev.kind == ChartEventKind::Low)
+                    .map(|ev| ev.time)
+                    .collect();
+                ch.events_in(f64::from(from), f64::from(to), &mut self.scratch);
+                let mut added = Vec::with_capacity(self.scratch.len());
                 for ev in &self.scratch {
+                    if ev.time <= self.last_chart_t {
+                        continue;
+                    }
+                    // Avoid double-counting `Beat` + `Low` as two kicks (which ran Q at ~2x speed).
+                    if ev.kind == ChartEventKind::Beat
+                        && low_times.iter().any(|&lt| (lt - ev.time).abs() < NEAR_LOW)
+                    {
+                        continue;
+                    }
                     let kind = match ev.kind {
                         ChartEventKind::Beat | ChartEventKind::Low => EV_KICK,
                         ChartEventKind::Mid => EV_SNARE,
                         ChartEventKind::High => EV_HAT,
                         ChartEventKind::Accent => EV_ACCENT,
                     };
-                    q += Self::inc_for(self.rate, kind, ev.strength);
-                    self.events.push(Ev {
-                        t: ev.time,
-                        q,
-                        strength: ev.strength,
-                        kind,
-                    });
+                    // `events_in` no longer lifts a beat to 0.1; this scene keeps its old floor.
+                    added.push((ev.time, kind, ev.strength.max(0.1)));
+                }
+                for (t, kind, s) in added {
+                    self.push_ordered(t, kind, s);
                 }
                 self.last_chart_t = to;
             }
@@ -858,5 +877,52 @@ impl SkyState {
 
         self.objs.sort_by(|a, b| a.alt.total_cmp(&b.alt));
         self.objs.truncate(max_objs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chart with drums whose only beats are `beats`, and low onsets `lows`.
+    fn pairs_chart(beats: &[f64], lows: &[f64]) -> Chart {
+        let mut raw = chart_analyzer::Chart::empty(30.0);
+        raw.tempo.bpm = 120.0;
+        raw.tempo.confidence = 1.0;
+        raw.drum_weight = 1.0;
+        raw.beats = beats
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| chart_analyzer::chart::Beat {
+                t,
+                bar: (i / 4) as i64,
+                pos: (i % 4) as i64,
+                strength: 0.8,
+                confidence: 1.0,
+            })
+            .collect();
+        raw.streams.low.events = lows.iter().map(|&t| [t, 0.9]).collect();
+        Chart::from_analysis(raw)
+    }
+
+    #[test]
+    fn a_beat_and_its_low_onset_in_neighbouring_steady_slices_are_one_kick() {
+        // The first pump reads a wide window up to 12 s; the pairs lie past it, in 50 ms slices.
+        let chart = pairs_chart(&[15.025, 18.025], &[14.955, 18.095]);
+        let mut timeline = Timeline::new();
+        let mut now = 0.0f32;
+        while now <= 7.0 {
+            timeline.pump(now, Some(&chart), 120.0, 0.5, 0.2, 0.2, 0.2, false);
+            now += 0.05;
+        }
+        let kicks = |a: f32, b: f32| {
+            timeline
+                .events
+                .iter()
+                .filter(|e| e.kind == EV_KICK && e.t > a && e.t < b)
+                .count()
+        };
+        assert_eq!(kicks(14.9, 15.1), 1);
+        assert_eq!(kicks(17.9, 18.2), 1);
     }
 }

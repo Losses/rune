@@ -15,12 +15,66 @@ class LabSection {
     required this.end,
     required this.label,
     required this.tier,
+    this.hasFacts = false,
+    this.bpm,
+    this.bpmStart,
+    this.bpmEnd,
+    this.meter,
+    this.loudnessLu,
+    this.energy,
+    this.drums,
+    this.lift = false,
+    this.tempoShift = false,
+    this.meterShift = false,
+    this.meterChanges = false,
+    this.rollK,
+    this.rollMeasuredBpm,
+    this.feelHz,
+    this.visualPaceDivisor = 1,
   });
 
   final double start;
   final double end;
   final String label;
   final LabTier tier;
+
+  /// Whether the plan said anything of the section besides its label: the
+  /// fields below mean something only then.
+  final bool hasFacts;
+
+  /// Quarter notes a minute; null for a section with no beat.
+  final double? bpm;
+  final double? bpmStart;
+  final double? bpmEnd;
+
+  /// "7/8"; null (with [hasFacts]) for a free section.
+  final String? meter;
+
+  /// LU over the song's gate; null where the chart did not measure it.
+  final double? loudnessLu;
+  final double? energy;
+  final double? drums;
+
+  /// The section lifts over the one before it.
+  final bool lift;
+
+  /// The tempo or the meter leaves the song's.
+  final bool tempoShift;
+  final bool meterShift;
+
+  /// More than one meter in the section.
+  final bool meterChanges;
+
+  /// The kick rolls at k times the beat, with the rate measured in a minute;
+  /// null where the section has no roll.
+  final int? rollK;
+  final double? rollMeasuredBpm;
+
+  /// The pulse the section feels at, in Hz; null when the chart has none.
+  final double? feelHz;
+
+  /// The scenes count the beat at 1/this of [bpm]; 1 for the beat itself.
+  final int visualPaceDivisor;
 }
 
 enum LabMarkKind { cut, look, moment, manual, jump }
@@ -186,6 +240,21 @@ class LabColumn {
   final double? rest;
 }
 
+/// A run of kick hits at a multiple of the beat, from the chart.
+class LabKickRollSpan {
+  const LabKickRollSpan({
+    required this.start,
+    required this.end,
+    required this.k,
+    required this.measuredBpm,
+  });
+
+  final double start;
+  final double end;
+  final int k;
+  final double measuredBpm;
+}
+
 /// What the lab's timeline draws, which a poll replaces as a whole. The plan's
 /// series are owned by the data: nobody changes them after they are given. The
 /// actual series are the lab's live buffers, which it keeps writing into as
@@ -195,6 +264,7 @@ class LabTimelineData {
   LabTimelineData({
     required this.length,
     this.sections = const [],
+    this.kickRolls = const [],
     this.planMarks = const [],
     this.actualMarks = const [],
     this.columns = const [],
@@ -213,6 +283,11 @@ class LabTimelineData {
   /// The song's length in seconds.
   final double length;
   final List<LabSection> sections;
+
+  /// The kick rolls of the chart: what the Song card sums up and what a
+  /// section's hover tip says of the rolls inside it. Not drawn over the
+  /// sections band.
+  final List<LabKickRollSpan> kickRolls;
 
   /// Sorted by time.
   final List<LabMark> planMarks;
@@ -264,6 +339,7 @@ class LabTimelineData {
   }) => LabTimelineData(
     length: length,
     sections: sections,
+    kickRolls: kickRolls,
     planMarks: planMarks,
     actualMarks: actualMarks ?? this.actualMarks,
     columns: columns,

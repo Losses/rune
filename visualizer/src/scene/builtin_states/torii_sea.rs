@@ -3,6 +3,7 @@
 
 use std::f32::consts::{PI, TAU};
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{
     UpdateContext, V2, V3, V4, fract, mix, rv_approach, rv_linear_to_oklab, rv_rotate, rv_unit,
     smoothstep, v2, v3, v4,
@@ -48,6 +49,7 @@ const IN_WAVE: usize = 24;
 const IN_ENERGY: usize = 25;
 const IN_AUDIBLE: usize = 26;
 const IN_PATTERN: usize = 27;
+const IN_BUILD: usize = 28;
 
 // Param float offsets from torii-sea/scene.toml (76 params -> 78 floats).
 const P_HITS: usize = 0;
@@ -943,7 +945,7 @@ impl ToriiSeaState {
         let onset = i_at(ctx.inputs, IN_BEAT) > 0.5 && i_at(ctx.inputs, IN_TICK) < 0.5;
         let locked = i_at(ctx.inputs, IN_LOCKED);
 
-        let kin = (beat * ctx.music.beat_weight()).max(i_at(ctx.inputs, IN_KICK));
+        let kin = beat.max(i_at(ctx.inputs, IN_KICK));
         self.kick = (self.kick * (-dt / p_at(ctx.params, P_KICK_DECAY).max(1e-4)).exp()).max(kin);
         self.surge = i_at(ctx.inputs, IN_SURGE_ENV);
         if i_at(ctx.inputs, IN_SNARE_HIT) > 0.5 && self.flick < 0.3 {
@@ -969,18 +971,13 @@ impl ToriiSeaState {
         }
 
         let beat_no = i_at(ctx.inputs, IN_BEAT_NO).max(0.0) as u32;
-        let sea_beats = p_at(ctx.params, P_SEA_BEATS).round().max(1.0) as u32;
-        let turns = if i_at(ctx.inputs, IN_TICK) > 0.5 {
-            let beats = ctx.music.beats.max(1);
-            // Count full periods and a boundary crossed by the remaining beats.
-            beats / sea_beats + u32::from(beat_no % sea_beats < beats % sea_beats)
-        } else {
-            0
-        };
-        let refresh = ctx.frame.first || accent > 0.0 || (onset && t - self.sea_last > 1.2);
-        let turns = turns.max(u32::from(refresh));
-        if turns > 0 {
-            self.sea_gen = ((self.sea_gen as u32 + turns) % 4096) as f32;
+        let sea_beats = (p_at(ctx.params, P_SEA_BEATS).max(0.0) + 0.5) as u32;
+        let sea_turn = (i_at(ctx.inputs, IN_TICK) > 0.5
+            && beat_no.is_multiple_of(sea_beats.max(1)))
+            || accent > 0.0
+            || (onset && t - self.sea_last > 1.2);
+        if sea_turn || ctx.frame.first {
+            self.sea_gen = (((self.sea_gen.max(0.0) as u32) + 1) % 4096) as f32;
             self.sea_amp =
                 self.wave * (1.0 + p_at(ctx.params, P_WAVE_KICK) * kin) + 1.2 * self.swell;
             self.sea_last = t;
@@ -1064,42 +1061,7 @@ impl ToriiSeaState {
         let stepped = i_at(ctx.inputs, IN_BEAT_POS);
         let fb = i_at(ctx.inputs, IN_BEAT_NO);
         let snap = stepped - fb;
-        let every = p_at(ctx.params, P_POSE_BEATS).max(1.0);
-        let pb = (fb / every).floor();
-        let since_pose = fb - pb * every;
-        let pose_snap = 1.0 - (1.0 - (since_pose + snap).clamp(0.0, 1.0)).powf(3.0);
-        // Sample both ends of the blend at their own pose starts. A pose
-        // may last across several bar lines or a change of meter.
-        let pose_scale = |back: f32| {
-            let downbeat = match (ctx.chart, ctx.music.action_clock) {
-                (Some(chart), Some(clock)) if ctx.music.bpm > 0.0 => {
-                    let index = clock.floor() - f64::from(back);
-                    let i = index as usize;
-                    index >= 0.0
-                        && chart.action_at(i).is_some_and(|a| {
-                            a.bar >= 0
-                                && (i == 0
-                                    || chart.action_at(i - 1).is_some_and(|prev| prev.bar < a.bar))
-                        })
-                }
-                (Some(_), _) => {
-                    ctx.music.has_meter()
-                        && (ctx.music.beat_in_bar() as f32 - back)
-                            .rem_euclid(ctx.music.meter.max(1.0))
-                            < 0.5
-                }
-                (None, _) => {
-                    (fb - back).rem_euclid(i_at(ctx.inputs, IN_METER).floor().max(1.0)) < 0.5
-                }
-            };
-            if downbeat { 1.6 } else { 1.0 }
-        };
-        let pose_scale_now = pose_scale(since_pose);
-        let pose_scale_was = if ctx.chart.is_some() {
-            pose_scale(since_pose + every)
-        } else {
-            1.0
-        };
+        let per_bar = i_at(ctx.inputs, IN_METER).floor();
         let through = p_at(ctx.params, P_THROUGH);
         let spread = p_at(ctx.params, P_SPREAD);
         let orbit = p_at(ctx.params, P_ORBIT);
@@ -1186,20 +1148,24 @@ impl ToriiSeaState {
                 .clamp(0.4, 1.8);
             rad *= mix(1.0, swell_k, p_at(ctx.params, P_BREATHE));
 
+            let every = p_at(ctx.params, P_POSE_BEATS).max(1.0);
+            let pb = (fb / every).floor();
+            let into = (fb - pb * every + snap) / every;
+            let pose_snap = 1.0 - (1.0 - (into * every).clamp(0.0, 1.0)).powf(3.0);
+            let big = (pb * every) - per_bar * (pb * every / per_bar.max(1.0)).floor() < 0.5;
             let pose_now = (v3(
                 hash2(v2(fh, pb)),
                 hash2(v2(fh + 7.0, pb)),
                 hash2(v2(fh + 13.0, pb)),
             ) * 2.0
                 - V3::splat(1.0))
-                * pose_scale_now;
-            let pose_was = (v3(
+                * if big { 1.6 } else { 1.0 };
+            let pose_was = v3(
                 hash2(v2(fh, pb - 1.0)),
                 hash2(v2(fh + 7.0, pb - 1.0)),
                 hash2(v2(fh + 13.0, pb - 1.0)),
             ) * 2.0
-                - V3::splat(1.0))
-                * pose_scale_was;
+                - V3::splat(1.0);
             let wander = mix3(pose_was, pose_now, pose_snap)
                 * v3(1.0, 0.7, 1.5)
                 * (p_at(ctx.params, P_WANDER) * 1.2 * drive);
@@ -1328,7 +1294,7 @@ impl ToriiSeaState {
         self.cam_pos = cam;
         self.cam_fwd = (aim_at - cam).normalize();
         self.roll = ctx.shot.roll;
-        self.lens = lens;
+        self.lens = lens * (1.0 - BUILD_LEAN * build_at(ctx.inputs, IN_BUILD));
         let right = v3(0.0, 1.0, 0.0).cross(self.cam_fwd).normalize();
         self.cam_right = right;
         self.cam_up = self.cam_fwd.cross(right);
@@ -1830,5 +1796,29 @@ mod tests {
         assert!(last_state.iter().any(|&v| v != 0.0));
         assert!(last_post.len() >= 5);
         assert!((last_post[4] - 0.0022).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod build_lean {
+    use super::*;
+    use crate::scene::builtin_states::testkit::{Parts, run};
+
+    /// While the next section is announced, the camera leans in: `lens` shrinks.
+    #[test]
+    fn a_full_build_leans_the_camera_in() {
+        let parts = Parts::of("Torii Sea");
+        let at = |b: f32| {
+            let (state, _) = run(
+                &parts,
+                ToriiSeaState::default(),
+                |_| (b, 0),
+                4,
+                |s, c| s.update(c),
+            );
+            state.lens
+        };
+        let (rest, full) = (at(0.0), at(1.0));
+        assert!(full < rest, "{full} against {rest}");
     }
 }

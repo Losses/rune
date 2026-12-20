@@ -8,12 +8,13 @@ use crate::{
     utils::{Broadcaster, playback_implementation_for_item},
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use ::database::actions::semantic_tone::SongTone;
 use ::database::{
     actions::{cover_art::bake_cover_art_by_media_files, mixes::query_mix_media_files},
     connection::{MainDbConnection, RecommendationDbConnection},
@@ -54,6 +55,114 @@ pub(crate) struct NodeVisualizer {
     cover_source: Mutex<Option<Arc<CoverSource>>>,
     /// The cover file of the track playing, once its cover is baked.
     playing_cover: Mutex<Option<PathBuf>>,
+    /// The lab's view of the song the local player plays: its Semantic Tone and prior, by song
+    /// name.
+    song_info: Mutex<Option<LabSongInfo>>,
+    /// Bumped whenever `song_info` changes; added to the plan's version, so a reader that watches
+    /// one number fetches again when either changes.
+    song_info_version: AtomicU64,
+}
+
+/// What the lab shows of a song's semantic prior.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LabPriorState {
+    /// The analysis went by the signal alone.
+    DspOnly,
+    /// The prior has an `acoustic_solo` head; `used` is whether the analysis reads it.
+    Given {
+        acoustic_solo: f32,
+        confidence: f32,
+        used: bool,
+    },
+}
+
+impl LabPriorState {
+    pub(crate) fn of(prior: Option<&visualizer::SemanticPrior>) -> Self {
+        match prior.and_then(visualizer::prior_acoustic_solo) {
+            Some((acoustic_solo, confidence, used)) => Self::Given {
+                acoustic_solo,
+                confidence,
+                used,
+            },
+            None => Self::DspOnly,
+        }
+    }
+}
+
+/// The lab's view of one song of the local player.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LabSongInfo {
+    /// The song's name as the visualizer has it (its file's path).
+    pub song: String,
+    pub tone: Option<Arc<SongTone>>,
+    pub prior: LabPriorState,
+}
+
+/// Floats are the same when their bits order equal (`total_cmp`): unlike `==`, a NaN is the same
+/// as itself, so a view that holds one does not look changed on every report.
+fn same_f64(a: f64, b: f64) -> bool {
+    a.total_cmp(&b).is_eq()
+}
+
+fn same_f32(a: f32, b: f32) -> bool {
+    a.total_cmp(&b).is_eq()
+}
+
+fn same_pairs(a: &[(String, f64)], b: &[(String, f64)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((n, x), (m, y))| n == m && same_f64(*x, *y))
+}
+
+fn same_tone(a: &SongTone, b: &SongTone) -> bool {
+    same_pairs(&a.tones, &b.tones)
+        && same_pairs(&a.tags, &b.tags)
+        && a.calibrated_model == b.calibrated_model
+        && a.channels.len() == b.channels.len()
+        && a.channels.iter().zip(&b.channels).all(|(x, y)| {
+            x.slug == y.slug
+                && x.name == y.name
+                && x.mood == y.mood
+                && same_f64(x.score, y.score)
+                && same_f64(x.threshold, y.threshold)
+        })
+}
+
+impl LabPriorState {
+    /// Equal as `==` has it, but a NaN is the same as a NaN.
+    fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DspOnly, Self::DspOnly) => true,
+            (
+                Self::Given {
+                    acoustic_solo: a,
+                    confidence: c,
+                    used: u,
+                },
+                Self::Given {
+                    acoustic_solo: b,
+                    confidence: d,
+                    used: v,
+                },
+            ) => same_f32(*a, *b) && same_f32(*c, *d) && u == v,
+            _ => false,
+        }
+    }
+}
+
+impl LabSongInfo {
+    /// Equal as `==` has it, but a NaN (of the prior or of the tone) is the same as a NaN, so the
+    /// version of the view is not bumped by every status report of a view that holds one.
+    fn same_as(&self, other: &Self) -> bool {
+        self.song == other.song
+            && self.prior.same_as(&other.prior)
+            && match (&self.tone, &other.tone) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || same_tone(a, b),
+                _ => false,
+            }
+    }
 }
 
 impl NodeVisualizer {
@@ -63,11 +172,52 @@ impl NodeVisualizer {
             visualizer,
             cover_source: Mutex::new(None),
             playing_cover: Mutex::new(None),
+            song_info: Mutex::new(None),
+            song_info_version: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn visualizer(&self) -> &Arc<Visualizer> {
         &self.visualizer
+    }
+
+    /// Keep `info` as the lab's view of the song playing (none: no song, or one with no view).
+    /// The version moves only when the view differs.
+    pub(crate) fn set_song_info(&self, info: Option<LabSongInfo>) {
+        let mut kept = self.song_info.lock().unwrap_or_else(|e| e.into_inner());
+        let same = match (&*kept, &info) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_as(b),
+            _ => false,
+        };
+        if !same {
+            *kept = info;
+            self.song_info_version.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The view of the song called `song` (the name the visualizer gives the song it plays),
+    /// when it is the one kept; none for any other song or for none.
+    pub(crate) fn song_info_for(&self, song: Option<&str>) -> Option<LabSongInfo> {
+        let song = song?;
+        self.song_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|info| info.song == song)
+    }
+
+    /// How often the view changed.
+    pub(crate) fn song_info_version(&self) -> u64 {
+        self.song_info_version.load(Ordering::Acquire)
+    }
+
+    /// What the lab sees change: the plan's version and the song view's together. Both only grow,
+    /// so the sum changes when either does.
+    pub(crate) fn lab_version(&self) -> u64 {
+        self.visualizer
+            .plan_version()
+            .wrapping_add(self.song_info_version())
     }
 }
 
@@ -548,5 +698,94 @@ impl<W: FeedWaiter> StreamFeedChart<W> {
             Some((_, FeedChart::Pending { waiting, .. })) if chart.is_some() => waiting,
             _ => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod song_info_tests {
+    use super::*;
+
+    fn info(song: &str, acoustic_solo: f32) -> LabSongInfo {
+        LabSongInfo {
+            song: song.to_owned(),
+            tone: None,
+            prior: LabPriorState::Given {
+                acoustic_solo,
+                confidence: 0.9,
+                used: true,
+            },
+        }
+    }
+
+    #[test]
+    fn song_info_answers_only_for_the_playing_song() {
+        let node = NodeVisualizer::new(Arc::new(Visualizer::new()));
+        assert_eq!(node.song_info_for(Some("a.flac")), None);
+        node.set_song_info(Some(info("a.flac", 0.8)));
+        assert_eq!(
+            node.song_info_for(Some("a.flac")),
+            Some(info("a.flac", 0.8))
+        );
+        assert_eq!(node.song_info_for(Some("b.flac")), None);
+        assert_eq!(node.song_info_for(None), None);
+        node.set_song_info(None);
+        assert_eq!(node.song_info_for(Some("a.flac")), None);
+    }
+
+    #[test]
+    fn a_nan_in_the_song_info_does_not_bump_the_version_each_time() {
+        use ::database::actions::semantic_tone::SongToneChannel;
+        let nan_info = || LabSongInfo {
+            song: "a.flac".to_owned(),
+            tone: Some(Arc::new(SongTone {
+                tones: vec![("energy".to_owned(), f64::NAN)],
+                channels: vec![SongToneChannel {
+                    slug: "calm".to_owned(),
+                    name: "Calm".to_owned(),
+                    mood: true,
+                    score: f64::NAN,
+                    threshold: 0.5,
+                }],
+                tags: vec![("mood:happy".to_owned(), f64::NAN)],
+                calibrated_model: true,
+            })),
+            prior: LabPriorState::Given {
+                acoustic_solo: f32::NAN,
+                confidence: f32::NAN,
+                used: false,
+            },
+        };
+        let node = NodeVisualizer::new(Arc::new(Visualizer::new()));
+        node.set_song_info(Some(nan_info()));
+        let after_first = node.song_info_version();
+        // A new value with the same NaNs (as every report makes it): the same view.
+        node.set_song_info(Some(nan_info()));
+        node.set_song_info(Some(nan_info()));
+        assert_eq!(node.song_info_version(), after_first);
+        // A real change still counts.
+        let mut changed = nan_info();
+        changed.prior = LabPriorState::DspOnly;
+        node.set_song_info(Some(changed));
+        assert_eq!(node.song_info_version(), after_first + 1);
+    }
+
+    #[test]
+    fn setting_the_same_song_info_does_not_bump_the_version() {
+        let node = NodeVisualizer::new(Arc::new(Visualizer::new()));
+        let before = node.song_info_version();
+        node.set_song_info(None);
+        assert_eq!(node.song_info_version(), before);
+        node.set_song_info(Some(info("a.flac", 0.8)));
+        assert_eq!(node.song_info_version(), before + 1);
+        node.set_song_info(Some(info("a.flac", 0.8)));
+        assert_eq!(node.song_info_version(), before + 1);
+        node.set_song_info(Some(info("a.flac", 0.7)));
+        assert_eq!(node.song_info_version(), before + 2);
+        assert_eq!(
+            node.lab_version(),
+            node.visualizer().plan_version() + before + 2
+        );
+        node.set_song_info(None);
+        assert_eq!(node.song_info_version(), before + 3);
     }
 }

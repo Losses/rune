@@ -15,7 +15,6 @@ use anyhow::{Context, Result, bail, ensure};
 use super::declared;
 use super::level::Level;
 use super::sources::{self, Frame, Reading, Source};
-use crate::chart::Chart;
 use crate::course;
 use crate::scene::{Bind, FallbackDecl, InputDecl, MusicValues, Param, ParamKind};
 use crate::switching::pick_by_label;
@@ -169,7 +168,6 @@ pub struct Env<'a> {
     /// shot in it (what the event source `cut` counts; the runtime's own bindings have no scene
     /// and never see one), and the time of day (`local_time`).
     pub frame: Frame,
-    chart: Option<&'a Chart>,
     inputs: &'a [f32],
 }
 
@@ -271,6 +269,9 @@ enum Mode {
         ease: Ease,
         power: Option<Num>,
         clamp: bool,
+        /// A property of the song (a source with a `neutral`) that widens or narrows the swing of
+        /// the reading around the middle of `from`, by its ratio to the neutral value.
+        contrast: Option<&'static Source>,
     },
     Trigger {
         threshold: Num,
@@ -363,9 +364,9 @@ impl Default for Tick {
     }
 }
 
-/// What a frame's output comes from.
+/// What a frame's output comes from; the flag says whether the source counts events.
 enum Means {
-    Source,
+    Source(bool, Reading),
     Fallback(&'static Source, Reading),
     Value(f32),
     Hold,
@@ -575,6 +576,26 @@ impl<'a> When<'a> {
     }
 }
 
+/// The source a `contrast` names: a property of the song with a neutral value above 0, not an
+/// input.
+fn contrast_source(name: &str) -> Result<&'static Source> {
+    ensure!(
+        !name.starts_with("input:"),
+        "`when.contrast` takes a source of the registry, not `{name}`"
+    );
+    let source = sources::find(name).with_context(|| {
+        format!(
+            "no source `{name}` for `when.contrast` (the sources are: {})",
+            sources::names()
+        )
+    })?;
+    ensure!(
+        source.neutral.is_some_and(|n| n > 0.0),
+        "`when.contrast` takes a source that is a property of the song (one with a neutral value above 0), not `{name}`"
+    );
+    Ok(source)
+}
+
 fn non_negative(v: f32) -> bool {
     v >= 0.0
 }
@@ -680,6 +701,10 @@ impl Evaluator {
                 let per = per_of(&mut when)?;
                 let clamp = when.flag("clamp", true)?;
                 let power = power_of(&mut when, ease.unwrap_or(Ease::None))?;
+                let contrast = match when.word("contrast")? {
+                    None => None,
+                    Some(name) => Some(contrast_source(name)?),
+                };
                 Mode::Follow {
                     from,
                     to,
@@ -689,6 +714,7 @@ impl Evaluator {
                     ease: ease.unwrap_or(Ease::None),
                     power,
                     clamp,
+                    contrast,
                 }
             }
             "trigger" => {
@@ -736,6 +762,13 @@ impl Evaluator {
             }
             "pick" => {
                 let options = when.number("options", 0.0)?;
+                #[cfg(test)]
+                crate::probe::peak("MAX_OPTIONS", f64::from(options));
+                #[cfg(test)]
+                crate::probe::seen(
+                    "MAX_OPTIONS",
+                    !(options >= 1.0 && options <= MAX_OPTIONS as f32 && options.fract() == 0.0),
+                );
                 ensure!(
                     options >= 1.0 && options <= MAX_OPTIONS as f32 && options.fract() == 0.0,
                     "`when.options` must be a whole number from 1 to {MAX_OPTIONS}"
@@ -932,8 +965,8 @@ impl Evaluator {
     pub fn tick_in(&mut self, dt: f32, music: &MusicValues, level: Level, env: &Env) -> Tick {
         let own = self.modulated(self.source.read(music, env), music, env);
         let means = match self.fallback {
-            Fallback::None => Means::Source,
-            _ if self.source.meaningful_at(level) => Means::Source,
+            Fallback::None => Means::Source(self.source.event(), own),
+            _ if self.source.meaningful_at(level) => Means::Source(self.source.event(), own),
             Fallback::Source(other) => Means::Fallback(
                 other,
                 self.modulated(other.read_in(music, &env.frame), music, env),
@@ -943,10 +976,12 @@ impl Evaluator {
             Fallback::Rest => Means::Rest,
         };
         let (used, output) = match means {
-            Means::Source => (Used::Source, self.advance(dt, music, env, self.source, own)),
+            Means::Source(event, reading) => {
+                (Used::Source, self.advance(dt, music, env, event, reading))
+            }
             Means::Fallback(source, reading) => (
                 Used::Fallback(source.name),
-                self.advance(dt, music, env, Src::Source(source), reading),
+                self.advance(dt, music, env, source.event, reading),
             ),
             Means::Value(value) => (Used::Value, value),
             Means::Hold => (Used::Hold, self.last),
@@ -969,27 +1004,25 @@ impl Evaluator {
         self.tick
     }
 
-    fn multiplier(&self, music: &MusicValues, env: &Env) -> f32 {
-        match self.mul {
-            None => 1.0,
-            Some(Mul::Source(source)) => source.read(music, env).value,
-            Some(Mul::Num(num)) => env.num(num),
-        }
-    }
-
     /// A reading as `mul` and `add` make it.
     fn modulated(&self, mut reading: Reading, music: &MusicValues, env: &Env) -> Reading {
-        reading.value = reading.value * self.multiplier(music, env) + env.num(self.add);
+        match self.mul {
+            None => {}
+            Some(Mul::Source(source)) => reading.value *= source.read(music, env).value,
+            Some(Mul::Num(num)) => reading.value *= env.num(num),
+        }
+        reading.value += env.num(self.add);
         reading
     }
 
-    /// Move the state on a frame with what the active source said, and give the output.
+    /// Move the state on a frame with what a source said (`event`: it counts events), and give
+    /// the output.
     fn advance(
         &mut self,
         dt: f32,
         music: &MusicValues,
         env: &Env,
-        source: Src,
+        event: bool,
         reading: Reading,
     ) -> f32 {
         let beats = beats_in(dt, music);
@@ -1003,9 +1036,24 @@ impl Evaluator {
                 ease,
                 power,
                 clamp,
+                contrast,
             } => {
-                let x = ease.apply(reading.value, power.map(|p| env.num(p)));
+                let mut x = ease.apply(reading.value, power.map(|p| env.num(p)));
                 let (from, to) = (from.map(|n| env.num(n)), to.map(|n| env.num(n)));
+                // After `mul`, `add` and the ease, before the map: a song of a wider range
+                // swings further from the middle of `from`, a narrower one less. A song at the
+                // neutral value is left alone (not worked out as `(x - m) + m`, which could move
+                // the last bit).
+                if let Some(source) = contrast {
+                    let s = source.read_in(music, &env.frame).value;
+                    let n = source
+                        .neutral
+                        .expect("a contrast source has a neutral value");
+                    if s != n {
+                        let m = (from[0] + from[1]) * 0.5;
+                        x = m + (x - m) * (s / n);
+                    }
+                }
                 let span = from[1] - from[0];
                 let t = if span == 0.0 {
                     0.0
@@ -1089,36 +1137,19 @@ impl Evaluator {
                 power,
                 wrap,
             } => {
-                let offset = env.num(*offset);
-                let every = env.num(*every).max(1e-6);
-                let mut held = false;
-                let value = if !*bars {
-                    reading.value + offset
-                } else if matches!(source, Src::Source(s) if matches!(s.name, "clock" | "beat"))
-                    && (music.has_meter() || music.action_clock.is_some())
-                {
-                    let mul = self.multiplier(music, env);
-                    let delta = f64::from(env.num(self.add)) + f64::from(offset);
-                    if let Some((chart, beat)) = env.chart.zip(music.action_clock) {
-                        // During a rest the chart holds just below the next action.
-                        // Carry that open endpoint through the conversion: rounding
-                        // the action or the bar first can advance a fractional step.
-                        held = mul > 0.0 && beat == beat.ceil().next_down();
-                        if !held && mul == 1.0 && delta == 0.0 {
-                            music.bar_clock()
-                        } else {
-                            let action = if held { beat.ceil() } else { beat };
-                            let shifted = action * f64::from(mul) + delta;
-                            chart.bar_at_beat(shifted).unwrap_or_default() as f32
-                        }
-                    } else {
-                        music.bar_clock() * mul + delta as f32 / music.meter.max(1.0)
-                    }
+                let unit = if *bars { music.meter.max(1.0) } else { 1.0 };
+                let every = env.num(*every).max(1e-6) * unit;
+                // The bars of a clock are counted by the song's own bars: with a chart, `clock /
+                // meter` goes wrong after a change of meter (the clock counts quarter notes, and
+                // a bar is no longer as long as the one the count started in). The clock is
+                // moved to where the bar says it is, in the quarter notes of this meter; with no
+                // chart that is where it is.
+                let value = if *bars && self.source_name == "clock" {
+                    reading.value + (music.bar_position() - music.clock / unit) * unit
                 } else {
-                    (reading.value + offset) / music.meter.max(1.0)
+                    reading.value
                 };
-                let t = value.max(0.0) / every;
-                let t = if held && t > 0.0 { t.next_down() } else { t };
+                let t = (value + env.num(*offset)).max(0.0) / every;
                 let counted = match ease {
                     Ease::None => t.floor(),
                     _ => ease.apply(t, power.map(|p| env.num(p))),
@@ -1135,7 +1166,7 @@ impl Evaluator {
                 jump,
             } => {
                 let len = options.len().max(1) as u32;
-                if source.event() {
+                if event {
                     if !self.state.started {
                         self.state.started = true;
                         self.state.index = match start {
@@ -1276,7 +1307,7 @@ fn power_of(when: &mut When, ease: Ease) -> Result<Option<Num>> {
 /// all there is).
 fn beats_per_second(music: &MusicValues) -> f32 {
     if course::followed(music) {
-        music.tempo / 60.0
+        music.beat_tempo / 60.0
     } else {
         1.0
     }
@@ -1286,7 +1317,7 @@ fn beats_per_second(music: &MusicValues) -> f32 {
 /// is followed, else of [`course::UNFOLLOWED_BEAT_SECONDS`].
 fn beats_in(dt: f32, music: &MusicValues) -> f32 {
     if course::followed(music) {
-        dt * music.tempo / 60.0
+        dt * music.beat_tempo / 60.0
     } else {
         dt / course::UNFOLLOWED_BEAT_SECONDS
     }
@@ -1404,19 +1435,6 @@ impl Bindings {
         seed: u32,
         frame: Frame,
     ) -> &[f32] {
-        self.tick_with_chart(dt, music, params, seed, frame, None)
-    }
-
-    /// Evaluate with the song timeline for offsets that cross bar lines.
-    pub(crate) fn tick_with_chart(
-        &mut self,
-        dt: f32,
-        music: &MusicValues,
-        params: &[f32],
-        seed: u32,
-        frame: Frame,
-        chart: Option<&Chart>,
-    ) -> &[f32] {
         let level = Level::of(music);
         for &i in &self.order {
             let (slot, evaluator) = &mut self.evaluators[i];
@@ -1424,7 +1442,6 @@ impl Bindings {
                 params,
                 seed,
                 frame,
-                chart,
                 inputs: &self.values,
             };
             let output = evaluator.tick_in(dt, music, level, &env).output;
@@ -1467,6 +1484,7 @@ mod tests {
             has_chart: 1,
             locked: 1.0,
             tempo: 120.0,
+            beat_tempo: 120.0,
             ..MusicValues::default()
         }
     }
@@ -2020,7 +2038,6 @@ mod tests {
             params,
             seed,
             frame: Frame::default(),
-            chart: None,
             inputs: &[],
         }
     }
@@ -2364,110 +2381,55 @@ mod tests {
         );
     }
 
+    /// 4/4 for 8 bars (32 quarter notes), then 7/8: a bar is 3.5 quarter notes, so the bars of the
+    /// 7/8 start at 35.5, 39, ... and not where `clock / meter` (10.14 at 35.5) says.
     #[test]
-    fn bar_steps_follow_measured_downbeats_across_a_meter_change() {
-        let at = |beat, bar, meter| MusicValues {
-            clock: beat,
-            beat,
-            bar,
-            meter,
-            beats_per_bar: meter,
-            bpm: 120.0,
+    fn a_step_in_bars_follows_the_charts_bars_across_a_change_of_meter() {
+        let at = |clock: f32| {
+            if clock < 32.0 {
+                MusicValues {
+                    clock,
+                    bar: clock / 4.0,
+                    meter: 4.0,
+                    beats_per_bar: 4.0,
+                    has_chart: 1,
+                    ..a()
+                }
+            } else {
+                MusicValues {
+                    clock,
+                    bar: 8.0 + (clock - 32.0) / 3.5,
+                    meter: 3.5,
+                    beats_per_bar: 7.0,
+                    has_chart: 1,
+                    ..a()
+                }
+            }
+        };
+        let mut e = evaluator(
+            "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = { every = 1, unit = \"bar\" }",
+        );
+        let frames: Vec<MusicValues> = [31.9, 32.1, 35.4, 35.6, 38.9, 39.1, 42.4, 42.6]
+            .map(at)
+            .to_vec();
+        // The 9th bar of the song starts at 35.5, the 10th at 39 and the 11th at 42.5.
+        assert_eq!(
+            run(&mut e, &frames),
+            [7.0, 8.0, 8.0, 9.0, 9.0, 10.0, 10.0, 11.0]
+        );
+        // Without a chart it is the clock in bars of the meter, as it was.
+        let mut e = evaluator(
+            "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = { every = 1, unit = \"bar\" }",
+        );
+        let plain = |clock: f32| MusicValues {
+            clock,
+            meter: 3.5,
             ..a()
         };
-        // Three bars of four, then a 7/8 bar with three actions (2+2+3).
-        let frames = [
-            at(11.5, 2.875, 4.0),
-            at(12.0, 3.0, 3.0),
-            at(14.0, 3.0 + 2.0 / 3.0, 3.0),
-            at(15.0, 4.0, 3.0),
-        ];
-        let mut step = evaluator(
-            "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = { every = 4, unit = \"bar\", wrap = 2 }",
+        assert_eq!(
+            run(&mut e, &[plain(3.4), plain(3.6), plain(7.1)]),
+            [0.0, 1.0, 2.0]
         );
-        assert_eq!(run(&mut step, &frames), [0.0, 0.0, 0.0, 1.0]);
-        let mut early = evaluator(
-            "source = \"beat\"\nhow = \"step\"\nease = \"none\"\nwhen = { every = 4, unit = \"bar\", offset = 1 }",
-        );
-        assert_eq!(run(&mut early, &frames), [0.0, 0.0, 1.0, 1.0]);
-    }
-
-    #[test]
-    fn a_bar_offset_counts_actions_across_short_and_long_bars() {
-        use chart_analyzer::meter_tree::{MeterAction, MeterSpan, MeterState, MeterTimeline};
-
-        // Three bars of two, then two bars of four. Beat 6 starts bar 3.
-        let mut timeline = MeterTimeline::default();
-        for (bar, beats_per_bar) in [2, 2, 2, 4, 4].into_iter().enumerate() {
-            let t0 = timeline.actions.len() as f64;
-            for pos in 0..beats_per_bar {
-                let t = t0 + pos as f64;
-                timeline.actions.push(MeterAction {
-                    t,
-                    end: t + 1.0,
-                    bar: bar as i64,
-                    pos,
-                    beats_per_bar,
-                    strength: 1.0,
-                    confidence: 1.0,
-                    bpm: 60.0,
-                });
-            }
-            timeline.spans.push(MeterSpan {
-                t0,
-                t1: t0 + beats_per_bar as f64,
-                state: MeterState::Meter,
-                ..Default::default()
-            });
-        }
-        // Hold before beat 8 through a free passage, then resume mid-bar.
-        timeline.actions[7].end = 7.5;
-        timeline.spans[3].t1 = 7.5;
-        timeline.spans.splice(
-            4..4,
-            [
-                MeterSpan {
-                    t0: 7.5,
-                    t1: 8.0,
-                    ..Default::default()
-                },
-                MeterSpan {
-                    t0: 8.0,
-                    t1: 10.0,
-                    state: MeterState::Meter,
-                    ..Default::default()
-                },
-            ],
-        );
-        let mut analysis = chart_analyzer::Chart::empty(14.0);
-        analysis.meter_tree = Some(timeline);
-        let chart = Chart::from_analysis(analysis);
-        let steps = |every: f32, mul: f32, offset, times: [f64; 3]| {
-            let bind = bind(&format!(
-                "source = \"clock\"\nhow = \"step\"\nease = \"none\"\nwhen = {{ every = {every}, unit = \"bar\", mul = {mul}, offset = {offset} }}"
-            ));
-            let mut bindings = Bindings::new(&[input([0.0, 10.0], None)], &[bind]).unwrap();
-            times.map(|t| {
-                let state = chart.at(t);
-                let music = MusicValues {
-                    bpm: state.bpm as f32,
-                    clock: t as f32,
-                    bar: state.bar as f32,
-                    meter: state.beats_per_bar as f32,
-                    beats_per_bar: state.beats_per_bar as f32,
-                    action_clock: Some(state.beat),
-                    ..a()
-                };
-                bindings.tick_with_chart(0.1, &music, &[], 0, Frame::default(), Some(&chart))[0]
-            })
-        };
-        assert_eq!(steps(4.0, 1.0, 3, [5.99, 6.0, 7.0]), [0.0, 0.0, 1.0]);
-        assert_eq!(steps(1.0, 1.0, -3, [5.99, 6.0, 7.0]), [1.0, 1.0, 2.0]);
-        assert_eq!(steps(4.0, 1.0, 2, [7.49, 7.99, 8.0]), [0.0, 0.0, 1.0]);
-        assert_eq!(steps(1.0, 0.1, 2, [4.0, 5.5, 6.0]), [1.0, 1.0, 1.0]);
-        assert_eq!(steps(1.0, 2.0, 0, [7.0, 10.0, 12.0]), [5.0, 6.0, 7.0]);
-        assert_eq!(steps(1.0, 2.0, 2, [7.49, 7.99, 8.0]), [5.0, 5.0, 6.0]);
-        assert_eq!(steps(0.5, 1.0, 4, [7.49, 7.99, 8.0]), [8.0, 8.0, 9.0]);
     }
 
     #[test]
@@ -2847,5 +2809,181 @@ mod tests {
             error("source = \"section_label\"\nhow = \"pick\"\nwhen = { options = 3, start = 1 }")
                 .contains("`start` is for a pick of an event source")
         );
+    }
+
+    /// `MAX_OPTIONS`. Domain [5, 2^24]: no shipped
+    /// scene has a `pick` of more than 5 options (the peak of the dev replay of
+    /// the built-in scenes); an index is a `u32` read from an `f32` that is exact only below
+    /// 2^24. 64 lies inside it. Both ends, through
+    /// `Evaluator::new` on a bind: 64 is accepted, 65, 0, 1.5 refused.
+    #[test]
+    fn max_options_guard_bounds() {
+        assert_eq!(MAX_OPTIONS, 64);
+        let pick = |options: &str| {
+            Evaluator::new(
+                &bind(&format!(
+                    "source = \"bars\"\nhow = \"pick\"\nwhen = {{ options = {options} }}"
+                )),
+                &input([0.0, 1.0], None),
+            )
+            .map(|_| ())
+        };
+        assert!(pick("1").is_ok());
+        // The lower end of the note's domain [5, 2^24] (the largest built-in `pick`) is accepted.
+        assert!(pick("5").is_ok(), "domain end 5");
+        assert!(pick("64").is_ok(), "MAX_OPTIONS 64");
+        // The upper end 2^24 (the last index an `f32` holds exactly, "up to 2^24") and a value
+        // past it are outside the guard and refused; 2^24 + 1 is not an `f32` (it rounds to
+        // 2^24), so the point past the end is 2^24 + 2.
+        for refused in ["16777216", "16777218", "65", "0", "1.5", "-3"] {
+            let error = format!("{:#}", pick(refused).unwrap_err());
+            assert!(
+                error.contains("`when.options`"),
+                "MAX_OPTIONS {refused}: {error}"
+            );
+        }
+    }
+    /// A follow of `intensity` over `from = [0.2, 0.85]` (plus `extra` in its `when`), with
+    /// `contrast = "dynamics"` or without.
+    fn contrasted(extra: &str, contrast: bool) -> Evaluator {
+        let word = if contrast {
+            ", contrast = \"dynamics\""
+        } else {
+            ""
+        };
+        evaluator(&format!(
+            "source = \"intensity\"\nhow = \"follow\"\nwhen = {{ from = [0.2, 0.85]{extra}{word} }}"
+        ))
+    }
+
+    fn song(intensity: f32, dynamics: f32) -> MusicValues {
+        MusicValues {
+            intensity,
+            dynamics,
+            ..a()
+        }
+    }
+
+    fn once(e: &mut Evaluator, m: &MusicValues) -> f32 {
+        e.tick(0.1, m, Level::A).output
+    }
+
+    #[test]
+    fn contrast_at_the_neutral_value_is_bit_for_bit_the_bind_without_it() {
+        let neutral = crate::DYNAMICS_UNKNOWN as f32;
+        for i in [0.0, 0.1, 0.2, 0.37, 0.525, 0.7, 0.85, 1.0] {
+            let with = once(&mut contrasted("", true), &song(i, neutral));
+            let without = once(&mut contrasted("", false), &song(i, neutral));
+            assert_eq!(with.to_bits(), without.to_bits(), "intensity {i}");
+        }
+    }
+
+    #[test]
+    fn contrast_widens_for_a_wide_song_narrows_for_a_narrow_one_and_stays_monotone() {
+        let at = |i: f32, d: f32| once(&mut contrasted("", true), &song(i, d));
+        let plain = |i: f32| once(&mut contrasted("", false), &song(i, 0.5));
+        // 0.7 is above the middle (0.525): a wide song (0.75, a factor of 1.5) goes further up.
+        assert!(at(0.7, 0.75) > plain(0.7));
+        assert!(near(at(0.7, 0.75), (0.525 + 0.175 * 1.5 - 0.2) / 0.65));
+        // And 0.4, below it, further down; a narrow song (0.25, a factor of 0.5) goes less far.
+        assert!(at(0.4, 0.75) < plain(0.4));
+        assert!(at(0.7, 0.25) < plain(0.7) && at(0.4, 0.25) > plain(0.4));
+        for d in [0.1, 0.25, 0.5, 0.75, 0.9] {
+            let outs: Vec<f32> = (0..=20).map(|k| at(k as f32 / 20.0, d)).collect();
+            assert!(
+                outs.windows(2).all(|w| w[0] <= w[1]),
+                "dynamics {d}: {outs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_middle_of_from_is_the_fixed_point_of_contrast() {
+        for d in [0.1, 0.3, 0.7, 0.95] {
+            let with = once(&mut contrasted("", true), &song(0.525, d));
+            let without = once(&mut contrasted("", false), &song(0.525, 0.5));
+            assert!(near(with, without), "dynamics {d}: {with} vs {without}");
+        }
+    }
+
+    #[test]
+    fn contrast_is_refused_for_an_input_an_unknown_source_no_neutral_and_other_hows() {
+        let follow = |word: &str| {
+            format!("source = \"intensity\"\nhow = \"follow\"\nwhen = {{ contrast = {word} }}")
+        };
+        assert!(error(&follow("\"input:x\"")).contains("contrast"));
+        assert!(error(&follow("\"nope\"")).contains("no source `nope`"));
+        // `intensity` is a source but not a property of the song: it has no neutral value.
+        assert!(error(&follow("\"intensity\"")).contains("neutral value"));
+        assert!(error(&follow("3")).contains("contrast"));
+        for how in ["trigger", "step", "accumulate"] {
+            let text = format!(
+                "source = \"beats\"\nhow = \"{how}\"\nwhen = {{ contrast = \"dynamics\" }}"
+            );
+            let message = error(&text);
+            assert!(message.contains("contrast"), "{how}: {message}");
+        }
+    }
+
+    #[test]
+    fn contrast_comes_after_mul_and_add_and_the_ease_and_before_the_map() {
+        // mul, then contrast: 0.3 * 2 = 0.6, then 0.5 + 0.1 * 1.5.
+        let mut e = evaluator(
+            "source = \"drive\"\nhow = \"follow\"\nwhen = { mul = 2.0, contrast = \"dynamics\" }",
+        );
+        let m = MusicValues {
+            drive: 0.3,
+            dynamics: 0.75,
+            ..a()
+        };
+        assert!(near(once(&mut e, &m), 0.65));
+        let mut e = evaluator(
+            "source = \"drive\"\nhow = \"follow\"\nwhen = { add = 0.2, contrast = \"dynamics\" }",
+        );
+        assert!(near(once(&mut e, &m), 0.5 + 0.0 * 1.5));
+        // The ease first: `out` with a power of 2 turns 0.5 into 0.75, then 0.5 + 0.25 * 1.5.
+        let mut e = evaluator(
+            "source = \"clock\"\nhow = \"follow\"\nease = \"out\"\nwhen = { from = [0, 1], ease_power = 2, contrast = \"dynamics\" }",
+        );
+        let m = MusicValues {
+            clock: 0.5,
+            dynamics: 0.75,
+            ..a()
+        };
+        assert!(near(once(&mut e, &m), 0.875));
+    }
+
+    #[test]
+    fn contrast_goes_straight_on_past_the_ends_where_the_follow_is_not_clamped() {
+        let m = MusicValues {
+            drive: 1.0,
+            dynamics: 0.75,
+            ..a()
+        };
+        // from [0, 0.5], middle 0.25: 1.0 becomes 0.25 + 0.75 * 1.5 = 1.375, 2.75 of the span.
+        let text = |clamp: &str| {
+            format!(
+                "source = \"drive\"\nhow = \"follow\"\nwhen = {{ from = [0.0, 0.5], clamp = {clamp}, contrast = \"dynamics\" }}"
+            )
+        };
+        assert!(near(once(&mut evaluator(&text("false")), &m), 2.75));
+        assert!(near(once(&mut evaluator(&text("true")), &m), 1.0));
+    }
+
+    #[test]
+    fn the_middle_of_contrast_follows_the_params_of_from() {
+        let mut e = with_params(
+            "source = \"intensity\"\nhow = \"follow\"\nwhen = { from = [{ param = \"gain\" }, { param = \"count\" }], contrast = \"dynamics\" }",
+        )
+        .unwrap();
+        let music = song(0.75, 0.75);
+        let mut out = |gain: f32, count: f32| {
+            e.tick_in(0.1, &music, Level::A, &env(&[gain, count, 0.0], 0))
+                .output
+        };
+        // [0, 1]: the middle is 0.5, 0.75 becomes 0.875. [0, 3]: the middle is 1.5, 0.75 becomes
+        // 0.375, an eighth of the span.
+        assert!(near(out(0.0, 1.0), 0.875));
+        assert!(near(out(0.0, 3.0), 0.125));
     }
 }

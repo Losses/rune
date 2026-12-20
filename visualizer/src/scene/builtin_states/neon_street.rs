@@ -2,6 +2,7 @@
 
 use std::f32::consts::TAU;
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{
     DeviceTier, UpdateContext, V2, V3, V4, fract, mix, mix3, rv_float24, rv_linear_to_oklab,
     rv_luma, rv_oklab_to_linear, rv_unit, v2, v3, v4,
@@ -71,17 +72,24 @@ const IN_SIGNAL: usize = 3;
 const IN_REWRITES: usize = 4;
 const IN_LABEL: usize = 5;
 const IN_SECTION: usize = 6;
+#[allow(dead_code)]
 const IN_TEMPO: usize = 7;
+#[allow(dead_code)]
 const IN_METER: usize = 8;
 const IN_DRIVE: usize = 9;
+// Kept for the position of the input: the section ahead is no longer read here (`build` is).
+#[allow(dead_code)]
 const IN_NEXT_ENERGY: usize = 10;
 const IN_PACE: usize = 11;
 const IN_BLOOM: usize = 12;
 const IN_ENERGY: usize = 13;
 const IN_AUDIBLE: usize = 14;
+#[allow(dead_code)]
 const IN_CUE_IN: usize = 15;
 const IN_BRIGHT: usize = 16;
 const IN_BASS_SWELL: usize = 17;
+const IN_BEAT_PACE: usize = 18;
+const IN_BUILD: usize = 19;
 
 // Params order from neon-street/scene.toml (53 params -> 55 floats).
 const P_CRUISE: usize = 0;
@@ -90,6 +98,7 @@ const P_ENERGY_SPEED: usize = 2;
 const P_PUSH: usize = 3;
 const P_EASE: usize = 4;
 const P_ACCEL: usize = 5;
+#[allow(dead_code)]
 const P_BUILD_BARS: usize = 6;
 const P_BUILD: usize = 7;
 const P_SAME_VIEW: usize = 8;
@@ -1227,29 +1236,23 @@ impl NeonStreetState {
         }
 
         let beat = i_at(ctx.inputs, IN_BEAT);
-        let weight = ctx.music.beat_weight();
         let audible = i_at(ctx.inputs, IN_AUDIBLE);
         let pace = i_at(ctx.inputs, IN_PACE).max(1e-3);
         let heard = beat > 0.5 && audible > 0.3;
-        let beat_s = 0.667 / pace;
+        let beat_s = 0.667 / i_at(ctx.inputs, IN_BEAT_PACE).max(1e-3);
         if heard {
-            self.changes += audible * ctx.music.hits.max(1) as f32;
+            self.changes += audible;
             self.ring_gap = (t - self.ring_time).min(2.0);
             self.ring_time = t;
         }
 
         let followed = i_at(ctx.inputs, IN_TICK) > 0.5;
         if followed || (heard && t - self.sway_time > 2.0 * beat_s) {
-            // Push once, but preserve left/right parity across skipped frames.
-            self.sway_n += if followed {
-                ctx.music.beats.max(1) as f32
-            } else {
-                1.0
-            };
+            self.sway_n += 1.0;
             self.sway_time = t;
             self.sway_v += p_at(ctx.params, P_SWING)
                 * 6.0
-                * if followed { weight } else { 0.6 }
+                * if followed { 1.0 } else { 0.6 }
                 * if fract(self.sway_n * 0.5) < 0.25 {
                     1.0
                 } else {
@@ -1272,16 +1275,6 @@ impl NeonStreetState {
         self.signal = 1.0 - i_at(ctx.inputs, IN_SIGNAL);
         let drive = i_at(ctx.inputs, IN_DRIVE);
         self.dark = p_at(ctx.params, P_DARK_QUIET) * (1.0 - drive).max(0.0).powf(1.5);
-
-        let mut rising = 0.0f32;
-        let cue_in = i_at(ctx.inputs, IN_CUE_IN);
-        if cue_in >= 0.0 && i_at(ctx.inputs, IN_NEXT_ENERGY) > drive + 0.1 {
-            let bar_seconds =
-                60.0 * i_at(ctx.inputs, IN_METER) / i_at(ctx.inputs, IN_TEMPO).max(1.0);
-            let ramp = (1.0 - cue_in / (p_at(ctx.params, P_BUILD_BARS).max(0.25) * bar_seconds))
-                .clamp(0.0, 1.0);
-            rising = ramp * ramp;
-        }
 
         self.clear *= (-dt / 0.12).exp();
         if ctx.shot.cuts != self.cuts {
@@ -1306,7 +1299,7 @@ impl NeonStreetState {
         let push = p_at(ctx.params, P_PUSH) * mix(1.0, 1.0 / 3.0, up) * slow;
         self.vtarget = cruise
             + (self.vtarget - cruise) * (-dt / p_at(ctx.params, P_EASE).max(1e-3)).exp()
-            + beat * push * weight;
+            + beat * push;
         self.vel +=
             (self.vtarget - self.vel) * (1.0 - (-dt / p_at(ctx.params, P_ACCEL).max(1e-3)).exp());
         self.pos.2 += dt * self.vel * if self.hero.3 > 0.5 { 0.2 } else { 1.0 };
@@ -1319,7 +1312,8 @@ impl NeonStreetState {
         self.yaw = self.yaw_base + 0.01 * (ctx.frame.song * 0.17).sin();
         self.pitch = self.pitch_base + 0.008 * (ctx.frame.song * 0.13).sin();
         self.roll = ctx.shot.roll;
-        self.lens = 1.0 - 0.25 * p_at(ctx.params, P_BUILD) * rising;
+        // The lean-in of an announced section, from the `build` signal; `lens` is rebuilt every frame.
+        self.lens = 1.0 - BUILD_LEAN * p_at(ctx.params, P_BUILD) * build_at(ctx.inputs, IN_BUILD);
 
         self.set_theme(ctx);
         self.fill_rows(ctx);
@@ -1816,5 +1810,29 @@ mod tests {
                 "tier {tier:?} X-bucketing should prune off-bucket candidates ({total_bucket_entries} vs {total_bucket_slots})"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod build_lean {
+    use super::*;
+    use crate::scene::builtin_states::testkit::{Parts, run};
+
+    /// While the next section is announced, the camera leans in: `lens` shrinks.
+    #[test]
+    fn a_full_build_leans_the_camera_in() {
+        let parts = Parts::of("Neon Street");
+        let at = |b: f32| {
+            let (state, _) = run(
+                &parts,
+                NeonStreetState::default(),
+                |_| (b, 0),
+                4,
+                |s, c| s.update(c),
+            );
+            state.lens
+        };
+        let (rest, full) = (at(0.0), at(1.0));
+        assert!(full < rest, "{full} against {rest}");
     }
 }

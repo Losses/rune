@@ -1075,6 +1075,8 @@ pub struct Aquarium {
     pub h: usize,
     pub quality: f64,
     pub speed_mul: f64,
+    /// The share by which a school is drawn nearer its centre this frame (`0.0` leaves it as it is).
+    pub build_gather: f64,
     pub fixed_biome: i32,
     pub levels: AudioLevels,
     pub pending: Vec<(u8, f64)>,
@@ -1206,6 +1208,7 @@ impl Aquarium {
             h: 0,
             quality: 1.0,
             speed_mul: 1.0,
+            build_gather: 0.0,
             fixed_biome: -1,
             levels: AudioLevels::default(),
             pending: Vec::new(),
@@ -1405,6 +1408,7 @@ impl Aquarium {
         self.h = 0;
         self.quality = 1.0;
         self.speed_mul = 1.0;
+        self.build_gather = 0.0;
         self.fixed_biome = -1;
         self.levels = AudioLevels::default();
         self.pending.clear();

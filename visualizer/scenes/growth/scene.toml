@@ -174,6 +174,15 @@ rest = 0.65
 id = "rod"
 label = "How bright the rod is, by the energy"
 
+[[input]]
+id = "beat_tempo"
+label = "The length of a beat, in beats a minute (`beat_tempo`)"
+range = [0.0, 1000.0]
+
+[[input]]
+id = "build"
+label = "How strongly the next section is announced"
+
 [[bind]]
 target = "beat"
 source = "hits"
@@ -195,6 +204,13 @@ when = { scale = false, release = 0.0 }
 [[bind]]
 target = "tempo"
 source = "tempo"
+how = "follow"
+when = { clamp = false, to = [0.0, 1.0] }
+
+# The grid's tempo, for the lockout of a tick (a duration, not the growth's speed).
+[[bind]]
+target = "beat_tempo"
+source = "beat_tempo"
 how = "follow"
 when = { clamp = false, to = [0.0, 1.0] }
 
@@ -230,14 +246,21 @@ when = { smooth = 0.5 }
 target = "fill"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85] }
+when = { from = [0.2, 0.85], contrast = "dynamics" }
 
 # The rod up the core breathes with the energy, smoothed over a beat: no flashes.
 [[bind]]
 target = "rod"
 source = "intensity"
 how = "follow"
-when = { smooth = 1.0 }
+when = { smooth = 1.0, contrast = "dynamics" }
+
+[[bind]]
+target = "build"
+source = "build"
+how = "follow"
+when = { smooth = 0.5 }
+fallback = "rest"
 
 # ---- Beat ----
 

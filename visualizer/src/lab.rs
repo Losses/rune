@@ -12,7 +12,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::bind::{Bindings, Frame, Level, SOURCES, find};
-use crate::chart::Chart;
 use crate::inspect::Inspect;
 use crate::scene::{Bind, FallbackDecl, InputDecl, LabRow, MusicValues, Param, STEP, mix_seed};
 use std::iter;
@@ -145,8 +144,12 @@ pub const LOOK: usize = 6;
 pub const MIX: usize = 7;
 pub const LOOK_HELD: usize = 8;
 pub const LEVEL: usize = 9;
-/// Where the signals begin, one per source of the registry.
-pub const SIGNALS: usize = 10;
+/// Whether the song is inside a kick roll (see `Chart::in_roll`): a signal of the lab alone,
+/// worked out by the lab from the chart. It is no source of the registry, so no binding can read
+/// it and no scene is driven by it (a roll's hit rate is not safe to flash with).
+pub const ROLL: usize = 10;
+/// Where the signals of the registry begin, one per source.
+pub const SIGNALS: usize = 11;
 
 /// The names of a shot's size, in the order the director numbers them.
 const SIZES: [&str; 5] = ["wide", "medium", "close", "detail", "top"];
@@ -195,10 +198,10 @@ fn signal_kind(name: &str, event: bool) -> (ColumnKind, (f32, f32), &'static str
         return (ColumnKind::Event, (0.0, 4.0), "");
     }
     match name {
-        "clock" | "flow" | "bar" | "beat" => (ColumnKind::Phase, (0.0, 1.0), ""),
+        "clock" | "flow" | "bar" | "bar_clock" | "beat" => (ColumnKind::Phase, (0.0, 1.0), ""),
         "locked" => (ColumnKind::Bool, (0.0, 1.0), ""),
         "band_low" | "band_mid" | "band_high" => (ColumnKind::Number, (0.0, 2.0), ""),
-        "tempo" => (ColumnKind::Number, (60.0, 240.0), "bpm"),
+        "tempo" | "beat_tempo" => (ColumnKind::Number, (50.0, 240.0), "bpm"),
         "meter" => (ColumnKind::Number, (2.0, 7.0), ""),
         "cue_in" => (ColumnKind::Number, (0.0, 16.0), "s"),
         "section" | "section_label" => (ColumnKind::Number, (0.0, 16.0), ""),
@@ -285,8 +288,9 @@ impl LabColumns {
         let held = column("held", "Held", Director, Bool, (0.0, 1.0), Yes);
         let mix = column("mix", "Mix", Looks, Number, (0.0, 1.0), Yes);
         let look_held = column("look_held", "Look Held", Looks, Bool, (0.0, 1.0), Yes);
+        let roll = column("roll", "Roll", Signals, Bool, (0.0, 1.0), Yes);
         let mut columns = vec![
-            shot, size, tier, pace, age, held, look, mix, look_held, level,
+            shot, size, tier, pace, age, held, look, mix, look_held, level, roll,
         ];
         for source in SOURCES {
             let (kind, range, unit) = signal_kind(source.name, source.event);
@@ -470,8 +474,8 @@ impl LabState {
     }
 
     /// Fold the frame `inspect` says the render thread drew at song time `time`, with the music
-    /// at `level`.
-    pub fn record(&mut self, time: f64, inspect: &Inspect, level: Level) {
+    /// at `level`, and `in_roll` whether the song is inside a kick roll at `time`.
+    pub fn record(&mut self, time: f64, inspect: &Inspect, level: Level, in_roll: bool) {
         let (Some(columns), Some(folder)) = (&self.columns, &mut self.folder) else {
             return;
         };
@@ -491,6 +495,7 @@ impl LabState {
             frame[LOOK_HELD] = f32::from(u8::from(looks.held));
         }
         frame[LEVEL] = level.index() as f32;
+        frame[ROLL] = f32::from(u8::from(in_roll));
         for (at, signal) in inspect.signals.iter().enumerate().take(SOURCES.len()) {
             frame[SIGNALS + at] =
                 signal_value(SOURCES[at].name, signal.event, signal.value, signal.count);
@@ -619,6 +624,8 @@ pub struct SeriesRecorder {
     row: Vec<f32>,
     /// The finished buckets, one after the other.
     buckets: Vec<f32>,
+    /// Whether the step to come is inside a kick roll (see [`SeriesRecorder::roll`]).
+    in_roll: bool,
 }
 
 impl SeriesRecorder {
@@ -639,13 +646,20 @@ impl SeriesRecorder {
             params: scene.param_values.clone(),
             seed,
             buckets: Vec::new(),
+            in_roll: false,
             columns,
         }
     }
 
+    /// Say whether the next [`SeriesRecorder::step`] is inside a kick roll: the `roll` column of
+    /// its bucket is that of the bucket's last step, as any `bool` column's.
+    pub fn roll(&mut self, inside: bool) {
+        self.in_roll = inside;
+    }
+
     /// Take step `step` of the song, in which the music was `music`, the decider was in `row`
     /// and the director did (`cut`) or did not cut.
-    pub fn step(&mut self, step: u32, music: &MusicValues, row: &LabRow, cut: bool, chart: &Chart) {
+    pub fn step(&mut self, step: u32, music: &MusicValues, row: &LabRow, cut: bool) {
         // A plan is of the song: the time of day is not in it (`local_time` is live only).
         let not_music = Frame {
             cut,
@@ -666,6 +680,7 @@ impl SeriesRecorder {
             .look_held
             .map_or(f32::NAN, |held| f32::from(u8::from(held)));
         at[LEVEL] = Level::of(music).index() as f32;
+        at[ROLL] = f32::from(u8::from(self.in_roll));
         for (source, slot) in SOURCES.iter().zip(&mut at[SIGNALS..]) {
             if plannable(source.name) {
                 let reading = source.read_in(music, &not_music);
@@ -674,14 +689,7 @@ impl SeriesRecorder {
         }
         if let Some(bindings) = &mut self.bindings {
             let seed = mix_seed(self.seed, step);
-            let values = bindings.tick_with_chart(
-                STEP as f32,
-                music,
-                &self.params,
-                seed,
-                not_music,
-                Some(chart),
-            );
+            let values = bindings.tick_frame(STEP as f32, music, &self.params, seed, not_music);
             for (slot, value) in at[LabColumns::inputs_at()..].iter_mut().zip(values) {
                 *slot = *value;
             }
@@ -779,6 +787,7 @@ mod tests {
                 ("mix", "Mix", "Looks & Level", "number"),
                 ("look_held", "Look Held", "Looks & Level", "bool"),
                 ("level", "Level", "Looks & Level", "category"),
+                ("roll", "Roll", "Signals", "bool"),
             ]
         );
         let plans: Vec<_> = columns.columns[..SIGNALS]
@@ -788,7 +797,7 @@ mod tests {
         assert_eq!(
             plans,
             [
-                "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes"
+                "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes"
             ]
         );
         let signals = &columns.columns[SIGNALS..LabColumns::inputs_at()];
@@ -831,7 +840,8 @@ mod tests {
             let c = signals.iter().find(|c| c.id == name).unwrap();
             (c.lo, c.hi, c.unit.as_str())
         };
-        assert_eq!(range("tempo"), (60.0, 240.0, "bpm"));
+        assert_eq!(range("tempo"), (50.0, 240.0, "bpm"));
+        assert_eq!(range("beat_tempo"), (50.0, 240.0, "bpm"));
         assert_eq!(range("cue_in"), (0.0, 16.0, "s"));
         assert_eq!(range("band_mid"), (0.0, 2.0, ""));
         let inputs = &columns.columns[LabColumns::inputs_at()..];
@@ -985,6 +995,32 @@ how = "follow"
     }
 
     #[test]
+    fn roll_is_a_lab_column_that_no_binding_can_read() {
+        assert!(SOURCES.iter().all(|s| s.name != "roll"));
+        assert!(find("roll").is_none());
+        let columns = LabColumns::of(&fixtures::lab_scene(), 1);
+        let roll = &columns.columns[ROLL];
+        assert_eq!(
+            (roll.id.as_str(), roll.group),
+            ("roll", ColumnGroup::Signals)
+        );
+        assert_eq!((roll.kind, roll.plan), (ColumnKind::Bool, ColumnPlan::Yes));
+        // Live: a bucket is as its last frame is, as any `bool` column's.
+        let mut lab = LabState::default();
+        lab.follow((1, 1, 0, 0), fixtures::lab_scene);
+        for (time, rolling) in [(0.01, false), (0.02, false), (0.04, true), (0.06, false)] {
+            lab.record(time, &Inspect::default(), Level::A, rolling);
+        }
+        lab.record(0.2, &Inspect::default(), Level::A, false);
+        let samples = lab.drain();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(
+            (samples[0].values[ROLL], samples[1].values[ROLL]),
+            (1.0, 0.0)
+        );
+    }
+
+    #[test]
     fn live_frames_are_folded_into_buckets_and_a_changed_scene_starts_a_new_catalogue() {
         let mut lab = LabState::default();
         assert!(lab.columns().is_none());
@@ -994,10 +1030,10 @@ how = "follow"
         // Three frames of the bucket 0 and one of the bucket 1: nothing is finished until the
         // song moves on.
         for (time, count) in [(0.01, 1), (0.02, 0), (0.04, 2)] {
-            lab.record(time, &inspect_at(count), Level::A);
+            lab.record(time, &inspect_at(count), Level::A, false);
         }
         assert!(lab.drain().is_empty());
-        lab.record(0.06, &inspect_at(1), Level::A);
+        lab.record(0.06, &inspect_at(1), Level::A, false);
         let [sample] = &lab.drain()[..] else {
             panic!("a bucket")
         };
@@ -1006,7 +1042,7 @@ how = "follow"
         assert_eq!(sample.values[hits], 3.0);
         assert_eq!(sample.values[LEVEL], 0.0);
         // A seek starts a new bucket.
-        lab.record(30.0, &inspect_at(0), Level::B);
+        lab.record(30.0, &inspect_at(0), Level::B, false);
         let [sample] = &lab.drain()[..] else {
             panic!("a bucket")
         };
@@ -1036,6 +1072,7 @@ how = "follow"
                 f64::from(n) / f64::from(RATE),
                 &Inspect::default(),
                 Level::C,
+                false,
             );
         }
         let samples = lab.drain();

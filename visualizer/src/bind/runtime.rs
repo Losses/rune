@@ -20,7 +20,7 @@ use super::level::Level;
 use super::sources::{self, Reading, Source};
 use crate::inspect::InspectBinding;
 use crate::moments::{Strength, key};
-use crate::scene::{FallbackDecl, MusicValues};
+use crate::scene::{FallbackDecl, MusicValues, signals::CUE_LIFT};
 use crate::switching::FOLLOWED;
 use toml::Value;
 
@@ -32,7 +32,7 @@ pub const EMBEDDED: &str = include_str!("../../runtime.toml");
 /// everywhere in the runtime; any other does where it means something at the frame's level.
 pub fn counts_here(source: &Source, music: &MusicValues) -> bool {
     if source.levels == [true, false, false] {
-        music.locked > FOLLOWED && music.tempo > 0.0
+        music.locked > FOLLOWED && music.beat_tempo > 0.0
     } else {
         source.meaningful_at(Level::of(music))
     }
@@ -591,7 +591,7 @@ impl MomentBinds {
     pub fn gap_seconds(&self, music: &MusicValues) -> Option<f32> {
         match self.gap.said(music) {
             Said::Source(_) => {
-                let beat = 60.0 / music.tempo;
+                let beat = 60.0 / music.beat_tempo;
                 let unit = if self.gap.source.name == "beats" {
                     beat
                 } else {
@@ -690,7 +690,7 @@ impl DirectorBinds {
             on: Pick::plain(burst.source_in("on", "beats", true)?),
             from: burst.source_in("from", "section_energy", false)?,
             to: burst.source_in("to", "next_energy", false)?,
-            lift: burst.num("lift", 0.1)?,
+            lift: burst.num("lift", CUE_LIFT as f32)?,
             chance,
         })
     }
@@ -769,7 +769,7 @@ impl DirectorBinds {
     /// The burst before a lift, if this frame is a beat it can cut on: the source of
     /// `director.burst` says something, `on` has an event, and the tempo is known.
     pub fn burst(&self, music: &MusicValues) -> Option<Ahead> {
-        if music.tempo <= 0.0 || self.on.said(music).count() == 0 {
+        if music.beat_tempo <= 0.0 || self.on.said(music).count() == 0 {
             return None;
         }
         self.looking_ahead(music)
@@ -860,8 +860,8 @@ impl LookBinds {
     /// How long the fade to another look lasts in this frame's music, in seconds: `fade` beats
     /// while the beat is followed, else `fade_seconds`.
     pub fn fade_length(&self, music: &MusicValues) -> f32 {
-        if music.locked > FOLLOWED && music.tempo > 0.0 {
-            self.fade * 60.0 / music.tempo
+        if music.locked > FOLLOWED && music.beat_tempo > 0.0 {
+            self.fade * 60.0 / music.beat_tempo
         } else {
             self.fade_seconds
         }
@@ -1035,9 +1035,10 @@ impl RuntimeBindings {
                 .filter(|b| b.spec.target.starts_with(prefix))
                 .collect()
         };
+        let director = Arc::new(DirectorBinds::new(&area("director."))?);
         Ok(Self {
             moments: Arc::new(MomentBinds::new(&area("moments."))?),
-            director: Arc::new(DirectorBinds::new(&area("director."))?),
+            director,
             looks: Arc::new(LookBinds::new(&area("look."))?),
             course: CourseBinds::new(&area("course."))?,
             rows: bound
@@ -1151,6 +1152,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_burst_lift_is_the_cue_lift_and_runtime_toml_does_not_repeat_it() {
+        // The file leaves `lift` out, so the burst takes the cue's own number: one value, not two.
+        assert!(!EMBEDDED.contains("lift = 0.1"));
+        let embedded = RuntimeBindings::embedded();
+        assert_eq!(
+            embedded.director.lift.to_bits(),
+            (CUE_LIFT as f32).to_bits()
+        );
+        // A file that does say it still wins.
+        let custom = embedded_with(
+            "to = \"next_energy\",",
+            "to = \"next_energy\", lift = 0.25,",
+        );
+        assert_eq!(custom.director.lift, 0.25);
+    }
+
+    #[test]
     fn the_chance_of_a_burst_is_from_0_to_1() {
         assert!(error_of("chance = 0.5", "chance = 1.5").contains("`when.chance`"));
         assert!(error_of("chance = 0.5", "chance = -0.1").contains("`when.chance`"));
@@ -1234,6 +1252,7 @@ pub(crate) mod tests {
             has_chart: 1,
             locked: 1.0,
             tempo: 60.0,
+            beat_tempo: 60.0,
             ..MusicValues::default()
         };
         assert_eq!(binds.fade_length(&beat), 1.0);
@@ -1317,6 +1336,7 @@ pub(crate) mod tests {
                 has_chart: 1,
                 locked: 1.0,
                 tempo: 120.0,
+                beat_tempo: 120.0,
                 ..MusicValues::default()
             },
             Level::B => MusicValues {
@@ -1386,5 +1406,123 @@ pub(crate) mod tests {
             row("director.cadence").when,
             "{ above = 0.71, below = 0.35, gap = 6.0, lead = 4.0, seconds = [24.0, 16.0, 10.0] }"
         );
+    }
+
+    /// The discrete cue strengths the scene signals emit are the four constants of
+    /// `scene/signals.rs` (`section_cue_strengths`, `CUE_BAR_STRENGTH`,
+    /// `CUE_IDLE_STRENGTH`), read here so the test follows them. Each threshold of `runtime.toml` that reads them is a
+    /// routing: it picks a subset of that set, and any value in the stated interval picks the
+    /// same one (`C (routing: ...)`).
+    #[test]
+    fn the_cue_thresholds_route_the_discrete_cue_set() {
+        let binds = RuntimeBindings::embedded();
+        use crate::scene::signals::{CUE_BAR_STRENGTH, CUE_IDLE_STRENGTH, section_cue_strengths};
+        let set = [
+            section_cue_strengths()[0] as f32,
+            section_cue_strengths()[1] as f32,
+            CUE_BAR_STRENGTH as f32,
+            CUE_IDLE_STRENGTH as f32,
+        ];
+        let [top, sec, bar, idle] = set;
+        assert!(
+            top > sec && sec > bar && bar > idle && idle > 0.0,
+            "the cue set is ordered"
+        );
+        let above = |x: f32| f32::from_bits(x.to_bits() + 1);
+        let cue = |value: f32| MusicValues {
+            has_chart: 1,
+            cues: 1,
+            cue: value,
+            ..MusicValues::default()
+        };
+        let routed = |trigger: &Trigger, strength: f32| -> Vec<bool> {
+            let trigger = Trigger {
+                strength,
+                ..trigger.clone()
+            };
+            set.iter()
+                .map(|&v| trigger.fires(&cue(v)).is_some())
+                .collect()
+        };
+
+        // moments.strong.strength: 0.8 selects {1.0}; the interval is (0.5, 1.0].
+        let strong = &binds.moments.strong[0];
+        assert_eq!(strong.strength, 0.8, "moments.strong.strength");
+        let only_one = vec![true, false, false, false];
+        for s in [above(sec), 0.8, top] {
+            assert_eq!(routed(strong, s), only_one, "moments.strong.strength {s}");
+        }
+        assert_ne!(routed(strong, sec), only_one);
+        assert_ne!(routed(strong, above(top)), only_one);
+
+        // moments.medium@cues.strength: 0.5 selects {1.0, 0.5}; the interval is (0.3, 0.5].
+        let medium = &binds.moments.medium[0];
+        assert_eq!(medium.pick.source.name, "cues");
+        assert_eq!(medium.strength, 0.5, "moments.medium@cues.strength");
+        let two = vec![true, true, false, false];
+        for s in [above(bar), sec] {
+            assert_eq!(routed(medium, s), two, "moments.medium@cues.strength {s}");
+        }
+        assert_ne!(routed(medium, bar), two);
+        assert_ne!(routed(medium, above(sec)), two);
+
+        // look.change.strength (a chart): the same set and interval as the medium moment.
+        // look.change.strength_unlabelled (no chart): 0.0 selects every cue; the interval is
+        // [0.0, idle].
+        let looks = &binds.looks;
+        assert_eq!(looks.strength, 0.5, "look.change.strength");
+        assert_eq!(
+            looks.strength_unlabelled, 0.0,
+            "look.change.strength_unlabelled"
+        );
+        let section = |strength: f32| -> Vec<bool> {
+            let l = LookBinds {
+                strength,
+                ..(**looks).clone()
+            };
+            set.iter().map(|&v| l.cue(&cue(v)).is_some()).collect()
+        };
+        for s in [above(bar), sec] {
+            assert_eq!(section(s), two, "look.change.strength {s}");
+        }
+        assert_ne!(section(bar), two);
+        assert_ne!(section(above(sec)), two);
+        let unlabelled = |strength_unlabelled: f32| -> Vec<bool> {
+            let l = LookBinds {
+                strength_unlabelled,
+                ..(**looks).clone()
+            };
+            set.iter()
+                .map(|&v| {
+                    let music = MusicValues {
+                        cues: 1,
+                        cue: v,
+                        ..MusicValues::default()
+                    };
+                    l.cue(&music).is_some()
+                })
+                .collect()
+        };
+        let all = vec![true; 4];
+        for s in [0.0, idle] {
+            assert_eq!(unlabelled(s), all, "look.change.strength_unlabelled {s}");
+        }
+        assert_ne!(unlabelled(above(idle)), all);
+
+        // moments.medium@impacts.strength: 0.0 is the lower bound of an impact's non-negative
+        // strength, so the comparison is true for every impact that came; it does not read the
+        // cue set.
+        let impacts = &binds.moments.medium[1];
+        assert_eq!(impacts.pick.source.name, "impacts");
+        assert_eq!(impacts.strength, 0.0, "moments.medium@impacts.strength");
+        for impact in [0.0f32, 0.01, 0.5, 1.0] {
+            let music = MusicValues {
+                impacts: 1,
+                impact,
+                ..MusicValues::default()
+            };
+            assert!(impacts.fires(&music).is_some(), "an impact of {impact}");
+        }
+        assert!(impacts.fires(&MusicValues::default()).is_none());
     }
 }

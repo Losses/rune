@@ -114,7 +114,13 @@ impl MeterTimeline {
                     let mut start = desc.phase as isize - cycle as isize;
                     while start < points.len() as isize {
                         for offset in (0..cycle).step_by(desc.length) {
-                            grid.bar(start + offset as isize, desc.length, offset, &desc.groups);
+                            grid.bar(
+                                start + offset as isize,
+                                desc.length,
+                                offset,
+                                &desc.groups,
+                                desc.phrased,
+                            );
                         }
                         start += cycle as isize;
                     }
@@ -127,7 +133,13 @@ impl MeterTimeline {
                             let bar = &points[pair[0]..pair[1]];
                             let index = desc.groups.len();
                             super::form::append_local_groups(bar, pair[0], &mut desc.groups);
-                            grid.bar(pair[0] as isize, bar.len(), pair[0], &desc.groups[index..]);
+                            grid.bar(
+                                pair[0] as isize,
+                                bar.len(),
+                                pair[0],
+                                &desc.groups[index..],
+                                false,
+                            );
                         }
                         anchor = run.last().copied();
                     }
@@ -177,7 +189,14 @@ impl Grid<'_> {
         self.actions.last().map_or(-1, |a| a.bar)
     }
 
-    fn bar(&mut self, start: isize, length: usize, offset: usize, groups: &[MeterGroup]) {
+    fn bar(
+        &mut self,
+        start: isize,
+        length: usize,
+        offset: usize,
+        groups: &[MeterGroup],
+        phrased: bool,
+    ) {
         let stop = start + length as isize;
         if stop <= 0 || start >= self.points.len() as isize {
             return;
@@ -194,6 +213,13 @@ impl Grid<'_> {
             && heads[1].is_multiple_of(self.unit)
             && length == heads[1] * heads.len()
             && heads.windows(2).all(|pair| pair[1] - pair[0] == heads[1]);
+        // Phrase splits of a long bar are not motion starts: the beat grid keeps
+        // one action per beat and a phrase head only raises its beat's strength.
+        let phrase_heads = if phrased && length > super::form::BEAT_GROUP_MAX {
+            std::mem::take(&mut heads)
+        } else {
+            Vec::new()
+        };
         if equal || heads.len() < 2 {
             heads = (0..length).step_by(self.unit).collect();
             if length - heads[heads.len() - 1] == 1 {
@@ -212,10 +238,23 @@ impl Grid<'_> {
             if self.end <= p.t {
                 continue;
             }
-            let depth = groups
-                .iter()
-                .find(|g| g.offset == offset + slot)
-                .map(|g| g.depth);
+            let depth = if phrase_heads.is_empty() {
+                groups
+                    .iter()
+                    .find(|g| g.offset == offset + slot)
+                    .map(|g| g.depth)
+            } else if phrase_heads.iter().any(|&h| h.abs_diff(slot) < self.unit) {
+                groups
+                    .iter()
+                    .find(|g| {
+                        g.offset >= offset
+                            && phrase_heads.contains(&(g.offset - offset))
+                            && (g.offset - offset).abs_diff(slot) < self.unit
+                    })
+                    .map(|g| g.depth)
+            } else {
+                None
+            };
             let strength = if pos == 0 {
                 1.0
             } else {
@@ -345,6 +384,45 @@ mod tests {
                 .map(|a| a.t)
                 .collect();
             assert_eq!(first_bar, times);
+        }
+    }
+
+    #[test]
+    fn a_phrase_split_long_bar_keeps_one_action_per_beat() {
+        // The 19-slot bar is an odd 5+7+7 one: it is phrase-split like an even one.
+        for (length, cuts) in [(16, &[7][..]), (32, &[5]), (19, &[5, 12])] {
+            let mut accent = vec![0.0; length];
+            accent[0] = 1.0;
+            for &cut in cuts {
+                accent[cut] = 0.7;
+            }
+            let points = pattern(&accent, 0);
+            let desc = describe(&points, length, length, false);
+            assert!(desc.phrased, "{length} slots are phrase-split");
+            let mut timeline = MeterTimeline::default();
+            timeline.push(0.0, length as f64, &points, desc, length, MeterState::Meter);
+            let first_bar: Vec<_> = timeline.actions.iter().take_while(|a| a.bar == 0).collect();
+            assert_eq!(first_bar.len(), length / 2, "one action per beat");
+            for (pos, a) in first_bar.iter().enumerate() {
+                assert_eq!(a.t, pos as f64 * 0.5);
+                // The odd bar's last beat holds its tail slot.
+                let tail = length % 2 == 1 && pos + 1 == first_bar.len();
+                assert_eq!(
+                    a.end,
+                    if tail {
+                        length as f64 * 0.25
+                    } else {
+                        a.t + 0.5
+                    }
+                );
+                // The bar's tempo is its actions over its slots: an odd tail slot (the 19-slot
+                // bar's last) belongs to the last beat's span and lowers it a little.
+                let bpm = 60.0 * first_bar.len() as f64 / (length as f64 * 0.25);
+                assert_eq!(a.bpm, bpm);
+                if length % 2 == 0 {
+                    assert_eq!(a.bpm, 120.0);
+                }
+            }
         }
     }
 

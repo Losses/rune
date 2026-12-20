@@ -238,6 +238,9 @@ pub struct Lens {
     /// A glitch or a mosaic over the picture that starts with the next frame, for the transition
     /// layer to take (see [`Lens::take_overlay`]).
     overlay: Option<Overlay>,
+    /// Whether the moments may not start an effect now: the engine holds them while a switch of
+    /// scenes is under way (see [`Lens::set_held`]).
+    held: bool,
     /// What a section start is, and how a course reads the music (`runtime.toml`).
     moments: Arc<MomentBinds>,
     binds: CourseBinds,
@@ -266,6 +269,7 @@ impl Lens {
             },
             forced: LabLens::default(),
             overlay: None,
+            held: false,
             moments: Arc::default(),
             binds: CourseBinds::default(),
         }
@@ -307,6 +311,13 @@ impl Lens {
         self.leak_listed = self.own.leak || forced.leak;
         self.glitch_listed = self.own.glitch || forced.glitch;
         self.mosaic_listed = self.own.mosaic || forced.mosaic;
+    }
+
+    /// While `held`, a moment starts no effect (a flare, a leak, a glitch or a mosaic): the ones
+    /// under way play on, none is cut off, which would be a step in the light. A lab's own
+    /// command to start one is not a moment and is not held.
+    pub fn set_held(&mut self, held: bool) {
+        self.held = held;
     }
 
     /// Start a glitch (or a mosaic) over the picture now: the transition layer takes it with the
@@ -381,6 +392,9 @@ impl Lens {
     /// [`moments::lens_effect`]), at full strength for a strong moment; nothing if the scene
     /// lists none that suits the moment. It tells which one started.
     pub fn start_at(&mut self, played: Played) -> Option<moments::Lens> {
+        if self.held {
+            return None;
+        }
         let lens = moments::lens_effect(&self.listed(), played);
         self.start_lens(played, lens);
         lens
@@ -390,6 +404,9 @@ impl Lens {
     /// only (see [`moments::lens_over_glide`]), at the moment's strength. It tells which one
     /// started.
     pub fn start_over_glide(&mut self, played: Played) -> Option<moments::Lens> {
+        if self.held {
+            return None;
+        }
         let lens = moments::lens_over_glide(&self.listed(), played);
         self.start_lens(played, lens);
         lens
@@ -413,6 +430,9 @@ impl Lens {
     /// means in a lab: the forced ones play, whatever the scene lists or the cut does). Whether
     /// any started.
     pub fn start_forced(&mut self, played: Played) -> bool {
+        if self.held {
+            return false;
+        }
         let strength = match played.strength {
             Strength::Strong => 1.0,
             Strength::Medium => MEDIUM_STRENGTH,
@@ -509,6 +529,7 @@ mod tests {
     fn music(cue: f32, cues: u32) -> MusicValues {
         MusicValues {
             tempo: 120.0,
+            beat_tempo: 120.0,
             locked: 1.0,
             meter: 4.0,
             intensity: 1.0,
@@ -633,6 +654,36 @@ mod tests {
         assert_eq!(quiet.view(), LensView::default());
     }
 
+    /// While the engine holds the moments (a switch of scenes is under way) none starts an effect,
+    /// and one under way is not cut off.
+    #[test]
+    fn held_moments_start_no_effect_and_cut_none_off() {
+        let strong = Played {
+            strength: Strength::Strong,
+            label: 1.0,
+        };
+        let mut held = lens(&["flare", "leak"]);
+        held.set_forced(LabLens {
+            flare: true,
+            leak: true,
+            ..LabLens::default()
+        });
+        held.set_held(true);
+        assert_eq!(held.start_at(strong), None);
+        assert_eq!(held.start_over_glide(strong), None);
+        assert!(!held.start_forced(strong));
+        let view = held.view();
+        assert!(!view.flare_running && !view.leak_running);
+        held.set_held(false);
+        assert!(held.start_forced(strong));
+        held.set_held(true);
+        let before = held.view();
+        assert!(before.flare_running && before.leak_running);
+        run(&mut held, 0.1);
+        let after = held.view();
+        assert!(after.flare_running && after.leak_running);
+    }
+
     /// A moment starts one effect of those listed, as the scheduler picks it: a strong one at a
     /// strong moment, a light one at a medium moment, a weaker one there; none if none suits.
     #[test]
@@ -704,6 +755,7 @@ mod tests {
         let mut lens = lens(&[]);
         let fast = MusicValues {
             tempo: 240.0,
+            beat_tempo: 240.0,
             ..music(0.0, 0)
         };
         lens.listen(&fast);
@@ -715,6 +767,7 @@ mod tests {
         let free = MusicValues {
             locked: 0.0,
             tempo: 240.0,
+            beat_tempo: 240.0,
             ..music(0.0, 0)
         };
         lens.listen(&free);

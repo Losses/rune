@@ -288,7 +288,7 @@ Color? labColorFor(LabColumn column, double value) {
 
 /// A value as the tooltip and the label show it.
 String labFormatValue(LabColumn column, double value) {
-  if (value.isNaN) return '—';
+  if (!value.isFinite) return labDash;
   switch (column.kind) {
     case LabColumnKind.category:
       final i = value.toInt();
@@ -311,8 +311,32 @@ String labFormatValue(LabColumn column, double value) {
   }
 }
 
+/// What stands for a number that is missing or not finite.
+const labDash = '—';
+
+/// [v] with [digits] decimals, or [labDash] when it is null or not finite. A
+/// negative zero prints as zero.
+String labFmt(double? v, [int digits = 0]) {
+  if (v == null || !v.isFinite) return labDash;
+  final text = v.toStringAsFixed(digits);
+  return text.startsWith('-') && double.parse(text) == 0
+      ? text.substring(1)
+      : text;
+}
+
+/// [v] rounded to a whole number, or [labDash] when it is null or not finite.
+String labFmtRound(double? v) => labFmt(v?.roundToDouble());
+
+/// [bpm] as an estimate: "~168 BPM (est.)", or "~168 BPM" when [short]; "— BPM" when it is
+/// null or not finite.
+String labBpmEstimate(double? bpm, {bool short = false}) {
+  if (bpm == null || !bpm.isFinite) return '$labDash BPM';
+  return '~${labFmtRound(bpm)} BPM${short ? '' : ' (est.)'}';
+}
+
 /// A time as minutes and seconds, with tenths when asked.
 String labFormatTime(double t, {bool tenths = false}) {
+  if (!t.isFinite) return labDash;
   t = math.max(0, t);
   final m = t ~/ 60;
   final s = t - m * 60;
