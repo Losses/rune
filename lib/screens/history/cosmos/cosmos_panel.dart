@@ -4,8 +4,10 @@ import 'dart:math' as math;
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:intl/intl.dart' show DateFormat;
 
+import '../../../bindings/bindings.dart';
 import '../../../utils/l10n.dart';
 import '../../../widgets/tile/tile.dart';
+import '../collection/history_rankings.dart';
 import '../widgets/cosmos_sidebar.dart';
 import '../widgets/history_metro.dart';
 import '../widgets/history_raw_widgets.dart';
@@ -269,37 +271,6 @@ class _CosmosPanelState extends State<CosmosPanel> {
     final m = HistoryMetro.of(context);
     final enabled = _c.access.resolve && _c.access.history;
     final day = _c.pathId == 'date';
-    final detail =
-        widget.drillDown && _c.twoColumns && _c.sidebar.selectedItemId != null;
-    Widget pivot(String label, bool sessions) {
-      final active = !day && _c.bySession == sessions;
-      return HistoryAction(
-        label: label,
-        selected: active,
-        showHoverDecoration: false,
-        onPressed: () => _c.showJourneys(sessions: sessions),
-        child: Center(
-          widthFactor: 1,
-          heightFactor: 1,
-          child: Text(
-            label,
-            style: m
-                .type(
-                  20,
-                  weight: FontWeight.w300,
-                  height: 1.3,
-                  color: active ? m.ink : m.muted,
-                )
-                .copyWith(
-                  decoration: m.highContrast && active
-                      ? TextDecoration.underline
-                      : null,
-                ),
-          ),
-        ),
-      );
-    }
-
     if (!enabled && !_c.access.months) {
       return SingleChildScrollView(
         primary: false,
@@ -307,211 +278,316 @@ class _CosmosPanelState extends State<CosmosPanel> {
         child: _caption(s.historyJourneysUnavailable),
       );
     }
-    final header = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (_c.access.months && enabled && !detail)
-          Wrap(
-            spacing: 24,
+    if (day) {
+      final header = _c.date == null
+          ? null
+          : Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Semantics(
+                header: true,
+                child: Text(
+                  _date(_c.date!),
+                  style: m.type(20, weight: FontWeight.w300, height: 1.3),
+                ),
+              ),
+            );
+      return LayoutBuilder(
+        builder: (context, limits) {
+          final pinned =
+              header != null &&
+              limits.maxHeight > MediaQuery.textScalerOf(context).scale(185);
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              pivot(s.historyCosmosMonthly, false),
-              pivot(s.historyCosmosSessions, true),
+              if (pinned) header,
+              Expanded(child: _stops(context, header: pinned ? null : header)),
             ],
-          ),
-        if (day && _c.date != null)
-          Semantics(
-            header: true,
-            child: Text(
-              _date(_c.date!),
-              style: m.type(20, weight: FontWeight.w300, height: 1.3),
-            ),
-          ),
-        const SizedBox(height: 8),
-      ],
-    );
-    return LayoutBuilder(
-      builder: (context, limits) {
-        final pinned =
-            !detail &&
-            limits.maxHeight > MediaQuery.textScalerOf(context).scale(185);
-        final inline = pinned || detail ? null : header;
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (pinned) header,
-            Expanded(
-              child: day
-                  ? _stops(context, header: inline)
-                  : _c.bySession
-                  ? _paths(context, sessions: true, header: inline)
-                  : _monthlyJourneys(context, header: inline),
-            ),
-          ],
-        );
-      },
-    );
+          );
+        },
+      );
+    }
+    return _unifiedJourneys(context);
   }
 
-  Widget _monthlyJourneys(BuildContext context, {Widget? header}) {
+  Widget _unifiedJourneys(BuildContext context) {
     final s = S.of(context);
     final m = HistoryMetro.of(context);
     final theme = FluentTheme.of(context);
     final locale = verifiedHistoryDateLocale(context);
     final shortMonth = DateFormat.MMM(locale);
     final fullMonth = DateFormat.yMMMM(locale);
-    if (_c.stops.isEmpty) {
+    final sessionsList = _c.sessions ?? const <HistorySessionSummary>[];
+    final sessionsByMonth = <String, List<HistorySessionSummary>>{};
+    for (final session in sessionsList) {
+      final ym = session.localDate.length >= 7
+          ? session.localDate.substring(0, 7)
+          : session.localDate;
+      sessionsByMonth.putIfAbsent(ym, () => []).add(session);
+    }
+    final monthStops = _c.monthStops;
+    final seenMonths = <String>{};
+    final groups = <({
+      String yearMonth,
+      int? monthIndex,
+      CosmosStop? stop,
+      List<HistorySessionSummary> sessions,
+    })>[];
+    for (var i = 0; i < monthStops.length; i++) {
+      final stop = monthStops[i];
+      final ym = stop.month?.yearMonth ?? '';
+      if (ym.isNotEmpty) seenMonths.add(ym);
+      groups.add((
+        yearMonth: ym,
+        monthIndex: i,
+        stop: stop,
+        sessions: sessionsByMonth[ym] ?? const [],
+      ));
+    }
+    final extraMonths = sessionsByMonth.keys
+        .where((ym) => !seenMonths.contains(ym))
+        .toList()
+      ..sort();
+    for (final ym in extraMonths) {
+      groups.add((
+        yearMonth: ym,
+        monthIndex: null,
+        stop: null,
+        sessions: sessionsByMonth[ym] ?? const [],
+      ));
+    }
+
+    if (groups.isEmpty) {
       return ListView(
         primary: false,
         padding: EdgeInsets.fromLTRB(4, 4, 4, 16 + widget.bottomInset),
         children: [
-          ?header,
-          if (_c.loadingPanel || _c.panelError != null)
+          if (_c.loadingPanel ||
+              _c.loadingSessions ||
+              _c.panelError != null ||
+              _c.sessionsError != null)
             HistoryRawStateBanner(
-              isLoading: _c.loadingPanel,
-              error: _c.panelError,
-              onRetry: _c.pathId == null
-                  ? _c.loadPanel
-                  : () => _c.openPath(
-                      _c.pathId!,
-                      preserveStep: _c.preservingMonth,
-                      preview: !widget.drillDown || !_c.twoColumns,
-                    ),
+              isLoading: _c.loadingPanel || _c.loadingSessions,
+              error: _c.panelError ?? _c.sessionsError,
+              onRetry: () {
+                if (_c.access.months && _c.monthStops.isEmpty) {
+                  unawaited(_c.openPath(
+                    'months',
+                    preserveStep: _c.preservingMonth,
+                    preview: !widget.drillDown || !_c.twoColumns,
+                  ));
+                }
+                if (_c.access.resolve && _c.access.history) {
+                  unawaited(_c.loadSessions());
+                }
+              },
             )
           else
             _caption(s.historyCosmosNoStops),
         ],
       );
     }
+
+    Widget buildDetail() => _c.showingSession
+        ? _stops(context)
+        : _monthDetail(context, fullMonth: fullMonth);
+
     if (widget.drillDown && _c.sidebar.selectedItemId != null) {
-      return _monthDetail(context, fullMonth: fullMonth);
+      return buildDetail();
     }
-    Widget buildGrid(double colWidth) {
-      final crossAxisCount = colWidth >= 132 ? 2 : 1;
+
+    Widget buildSidebar() {
       return CustomScrollView(
         primary: false,
         slivers: [
-          if (header != null)
-            SliverPadding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-              sliver: SliverToBoxAdapter(child: header),
-            ),
           SliverPadding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-            sliver: SliverGrid(
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: crossAxisCount,
-                childAspectRatio: 1,
-                crossAxisSpacing: 8,
-                mainAxisSpacing: 8,
-              ),
-              delegate: SliverChildBuilderDelegate((context, index) {
-                final stop = _c.stops[index];
-                final month = stop.month;
-                final date = month == null
+            padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
+            sliver: SliverList.builder(
+              itemCount: groups.length,
+              itemBuilder: (context, groupIndex) {
+                final group = groups[groupIndex];
+                final stop = group.stop;
+                final month = stop?.month;
+                final date = group.yearMonth.isEmpty
                     ? null
-                    : parseCalendarDateUtc('${month.yearMonth}-01');
+                    : parseCalendarDateUtc('${group.yearMonth}-01');
                 final yearText = date != null
                     ? '${date.year}'
-                    : month?.yearMonth.split('-').first ?? '';
+                    : group.yearMonth.split('-').first;
                 final monthText = date != null
                     ? shortMonth.format(date)
-                    : month?.yearMonth ?? _title(stop.fileId);
-                final selected = index == _c.stop;
+                    : group.yearMonth.isNotEmpty
+                    ? group.yearMonth
+                    : stop != null
+                    ? _title(stop.fileId)
+                    : '';
+                final monthSelected =
+                    !_c.showingSession &&
+                    group.monthIndex != null &&
+                    group.monthIndex == _c.stop;
                 final label = [
                   if (date != null) fullMonth.format(date) else monthText,
                   if (month != null) s.historyPlaysCount(month.plays),
                 ].join(', ');
-                final tileColor = selected
+                final tileColor = monthSelected
                     ? m.accent.withValues(alpha: 0.22)
                     : theme.resources.cardBackgroundFillColorDefault;
-                return HistoryEntrance(
-                  index: index < 8 ? index : 0,
-                  key: ValueKey(('month', month?.yearMonth ?? stop.fileId)),
-                  child: HistoryAction(
-                    label: label,
-                    tooltip: label,
-                    selected: selected,
-                    reveal: true,
-                    onPressed: () {
-                      _c.selectStop(index);
-                      if (widget.drillDown && month != null) {
-                        _c.sidebar.openDetail(month.yearMonth);
-                      } else if (widget.overlay) {
-                        _c.sidebar.collapseAll();
-                      }
-                    },
-                    child: AspectRatio(
-                      aspectRatio: 1,
-                      child: ColoredBox(
-                        color: tileColor,
-                        child: Padding(
-                          padding: const EdgeInsets.all(6),
-                          child: Align(
-                            alignment: AlignmentDirectional.bottomEnd,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                if (yearText.isNotEmpty)
-                                  Text(
-                                    yearText,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: m.type(
-                                      10,
-                                      color: selected ? m.accent : m.muted,
-                                      tabular: true,
-                                      height: 1.1,
+                return Padding(
+                  padding: EdgeInsets.only(
+                    bottom: groupIndex + 1 < groups.length ? 16 : 0,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (stop != null && group.monthIndex != null)
+                        HistoryEntrance(
+                          index: groupIndex < 8 ? groupIndex : 0,
+                          key: ValueKey((
+                            'month',
+                            month?.yearMonth ?? stop.fileId,
+                          )),
+                          child: HistoryAction(
+                            label: label,
+                            tooltip: label,
+                            selected: monthSelected,
+                            reveal: true,
+                            onPressed: () {
+                              if (_scroll.hasClients) _scroll.jumpTo(0);
+                              _c.selectMonth(
+                                group.monthIndex!,
+                                openDetail: widget.drillDown,
+                              );
+                              if (widget.overlay && !widget.drillDown) {
+                                _c.sidebar.collapseAll();
+                              }
+                            },
+                            child: AspectRatio(
+                              aspectRatio: 1,
+                              child: TileFrame(
+                                focused: monthSelected,
+                                child: ColoredBox(
+                                  color: tileColor,
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(8),
+                                    child: Align(
+                                      alignment: AlignmentDirectional.bottomEnd,
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.end,
+                                        children: [
+                                          if (yearText.isNotEmpty)
+                                            Text(
+                                              yearText,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: m.type(
+                                                11,
+                                                color: monthSelected
+                                                    ? m.accent
+                                                    : m.muted,
+                                                tabular: true,
+                                                height: 1.1,
+                                              ),
+                                            ),
+                                          Text(
+                                            monthText,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: m.type(
+                                              15,
+                                              weight: monthSelected
+                                                  ? FontWeight.w600
+                                                  : FontWeight.w500,
+                                              color: monthSelected
+                                                  ? m.accent
+                                                  : m.ink,
+                                              height: 1.15,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
                                     ),
                                   ),
-                                Text(
-                                  monthText,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: m.type(
-                                    13,
-                                    weight: selected
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
-                                    color: selected ? m.accent : m.ink,
-                                    height: 1.15,
-                                  ),
                                 ),
-                              ],
+                              ),
+                            ),
+                          ),
+                        )
+                      else if (monthText.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 4,
+                          ),
+                          child: Text(
+                            date != null ? fullMonth.format(date) : monthText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: m.type(
+                              13,
+                              weight: FontWeight.w600,
+                              color: m.muted,
+                              height: 1.2,
                             ),
                           ),
                         ),
-                      ),
-                    ),
+                      if (group.sessions.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        for (final session in group.sessions)
+                          _PanelRow(
+                            key: ValueKey(('session', session.sessionId)),
+                            title:
+                                '${_date(session.localDate)}, ${historyRecordedTime(session.startedAt)}',
+                            amber: true,
+                            selected: _c.pathId == session.sessionId,
+                            onPressed: () {
+                              if (_scroll.hasClients) _scroll.jumpTo(0);
+                              unawaited(
+                                _c.openPath(
+                                  session.sessionId,
+                                  preview: !widget.drillDown,
+                                ),
+                              );
+                            },
+                          ),
+                      ],
+                    ],
                   ),
                 );
-              }, childCount: _c.stops.length),
+              },
             ),
           ),
+          if (_c.loadingSessions || _c.sessionsError != null)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              sliver: SliverToBoxAdapter(
+                child: HistoryRawStateBanner(
+                  isLoading: _c.loadingSessions,
+                  error: _c.sessionsError,
+                  onRetry: _c.loadSessions,
+                ),
+              ),
+            ),
           SliverToBoxAdapter(child: SizedBox(height: 28 + widget.bottomInset)),
         ],
       );
     }
 
-    if (widget.drillDown) {
-      return LayoutBuilder(
-        builder: (context, limits) => buildGrid(limits.maxWidth),
-      );
-    }
+    if (widget.drillDown) return buildSidebar();
     return LayoutBuilder(
       builder: (context, limits) {
         final split =
             !widget.overlay &&
             limits.maxWidth >= 330 &&
             MediaQuery.textScalerOf(context).scale(15) <= 22;
-        final detail = _monthDetail(context, fullMonth: fullMonth);
+        final detail = buildDetail();
         if (split) {
           final colWidth = math.min(156.0, limits.maxWidth * .35);
           return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              SizedBox(width: colWidth, child: buildGrid(colWidth)),
+              SizedBox(width: colWidth, child: buildSidebar()),
               const SizedBox(width: 24),
               Expanded(child: detail),
             ],
@@ -523,7 +599,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
           children: [
             ConstrainedBox(
               constraints: BoxConstraints(maxHeight: available),
-              child: buildGrid(limits.maxWidth),
+              child: buildSidebar(),
             ),
             const SizedBox(height: 12),
             Expanded(child: detail),
@@ -798,7 +874,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
       52.0,
       math.max(
         historyActionExtent,
-        (scale.scale(14) + scale.scale(12)) * 4 / 3 + 16,
+        scale.scale(18) * 1.25 + scale.scale(13) * 1.35 + 1 + 6 + 6,
       ),
     );
     final monthFormat = DateFormat.yMMMM(verifiedHistoryDateLocale(context));
@@ -977,6 +1053,7 @@ class _TraitRow extends StatelessWidget {
 
 class _PanelRow extends StatefulWidget {
   const _PanelRow({
+    super.key,
     required this.title,
     required this.onPressed,
     this.subtitle,
@@ -1002,13 +1079,11 @@ class _PanelRowState extends State<_PanelRow> {
   @override
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
-    final theme = FluentTheme.of(context);
-    final typography = theme.typography;
     final selected = widget.selected == true;
     final accent = widget.amber ? m.down : m.accent;
     final color = selected
         ? accent
-        : _hover || widget.number != null
+        : _hover
         ? m.ink
         : m.secondary;
     final label = [
@@ -1044,70 +1119,15 @@ class _PanelRowState extends State<_PanelRow> {
               ),
             )
           : Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: selected
-                          ? accent.withValues(alpha: 0.18)
-                          : theme.resources.subtleFillColorSecondary,
-                      borderRadius: BorderRadius.circular(Tile.defaultRadius),
-                    ),
-                    alignment: Alignment.center,
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Padding(
-                        padding: const EdgeInsets.all(4),
-                        child: Text(
-                          '${widget.number}',
-                          style: m.type(
-                            13,
-                            color: selected ? accent : m.secondary,
-                            weight: selected
-                                ? FontWeight.w600
-                                : FontWeight.w400,
-                            tabular: true,
-                            height: 1,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Text(
-                          widget.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: (typography.body ?? m.type(14)).copyWith(
-                            color: selected ? accent : typography.body?.color,
-                            decoration: decoration,
-                          ),
-                        ),
-                        if (widget.subtitle?.isNotEmpty ?? false)
-                          Text(
-                            widget.subtitle!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: typography.caption?.copyWith(
-                              color: m.highContrast
-                                  ? m.muted
-                                  : typography.caption?.color?.withAlpha(117),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
+              padding: const EdgeInsets.only(top: 2, bottom: 4),
+              child: HistoryTrackRow(
+                rank: widget.number!,
+                title: widget.title,
+                subtitle: widget.subtitle,
+                highlighted: selected,
+                highlightColor: accent,
+                highlightTitle: selected,
+                decoration: decoration,
               ),
             ),
     );

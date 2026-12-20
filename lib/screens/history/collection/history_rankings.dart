@@ -239,6 +239,132 @@ class _Movement extends StatelessWidget {
   }
 }
 
+/// A Metro-style ranked track row shared by Top Charts and Cosmos lists.
+class HistoryTrackRow extends StatelessWidget {
+  const HistoryTrackRow({
+    super.key,
+    required this.rank,
+    required this.title,
+    this.subtitle,
+    this.highlighted = false,
+    this.highlightColor,
+    this.highlightTitle = false,
+    this.decoration,
+    this.compact = false,
+    this.compactMeta,
+    this.trailing,
+    this.subtitleEndPadding = 0,
+  });
+
+  final int rank;
+  final String title;
+  final String? subtitle;
+  final bool highlighted;
+  final Color? highlightColor;
+  final bool highlightTitle;
+  final TextDecoration? decoration;
+  final bool compact;
+  final List<Widget>? compactMeta;
+  final Widget? trailing;
+  final double subtitleEndPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = HistoryMetro.of(context);
+    final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final accent = highlightColor ?? m.accent;
+    final position = Text(
+      '$rank',
+      style: m.type(
+        26,
+        weight: FontWeight.w200,
+        height: 1.0,
+        tracking: -.02,
+        tabular: true,
+        color: highlighted ? accent : m.muted,
+      ),
+    );
+    final titleText = Text(
+      title,
+      maxLines: compact ? 2 : 1,
+      overflow: TextOverflow.ellipsis,
+      style: m
+          .type(
+            18,
+            height: 1.25,
+            color: highlightTitle && highlighted ? accent : null,
+          )
+          .copyWith(decoration: decoration),
+    );
+    final hasSub = subtitle != null && subtitle!.isNotEmpty;
+    final subText = hasSub
+        ? Text(
+            subtitle!,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: m.type(13, color: m.muted, height: 1.35),
+          )
+        : null;
+    if (compact) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 6,
+            children: [
+              position,
+              if (compactMeta != null) ...compactMeta!,
+            ],
+          ),
+          titleText,
+          if (subText != null) subText,
+        ],
+      );
+    }
+    // Center-align the rank numeral with the two-line track content.
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      spacing: 10,
+      children: [
+        SizedBox(
+          width: 40 * scale,
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: position,
+          ),
+        ),
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                spacing: 10,
+                children: [
+                  Expanded(child: titleText),
+                  ?trailing,
+                ],
+              ),
+              if (subText != null)
+                Padding(
+                  padding: EdgeInsetsDirectional.only(
+                    top: 1,
+                    end: subtitleEndPadding,
+                  ),
+                  child: subText,
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// A ranked track list with a single focus target and full label per track.
 class HistoryTrackRanking extends StatelessWidget {
   const HistoryTrackRanking({super.key, required this.entries});
@@ -282,112 +408,50 @@ class HistoryTrackRanking extends StatelessWidget {
     double scale,
     bool compact,
   ) {
-    final position = Text(
-      '${entry.rank}',
-      style: m.type(
-        26,
-        weight: FontWeight.w200,
-        height: 1.0,
-        tracking: -.02,
-        tabular: true,
-        color: entry.rank == 1 ? m.accent : m.muted,
-      ),
-    );
-    final title = Text(
-      entry.name,
-      maxLines: compact ? 2 : 1,
-      overflow: TextOverflow.ellipsis,
-      style: m.type(18, height: 1.25),
-    );
     final subtitle = [
       ?entry.artist,
       ?entry.album,
       if (!entry.global) historyDuration(context, entry.listenedMs),
     ].where((s) => s.isNotEmpty).join(', ');
-    final sub = Text(
-      subtitle,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: m.type(13, color: m.muted, height: 1.35),
-    );
-    if (compact) {
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 6,
-            children: [
-              position,
-              Text(
-                S.of(context).historyPlaysCount(entry.plays),
-                style: m.type(12, tabular: true, color: m.secondary),
-              ),
-              _Movement(entry),
-            ],
-          ),
-          title,
-          if (subtitle.isNotEmpty) sub,
-        ],
-      );
-    }
-    // Center-align the rank numeral with the two-line track content.
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      spacing: 10,
-      children: [
-        SizedBox(
-          width: 40 * scale,
-          child: Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: position,
-          ),
+    return HistoryTrackRow(
+      rank: entry.rank,
+      title: entry.name,
+      subtitle: subtitle,
+      highlighted: entry.rank == 1,
+      compact: compact,
+      compactMeta: [
+        Text(
+          S.of(context).historyPlaysCount(entry.plays),
+          style: m.type(12, tabular: true, color: m.secondary),
         ),
-        Expanded(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.baseline,
-                textBaseline: TextBaseline.alphabetic,
-                spacing: 10,
-                children: [
-                  Expanded(child: title),
-                  SizedBox(
-                    width: 44 * scale,
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: AlignmentDirectional.centerEnd,
-                      child: Text(
-                        '${entry.plays}',
-                        style: m.type(16, color: m.secondary, tabular: true),
-                      ),
-                    ),
-                  ),
-                  if (entry.global)
-                    SizedBox(
-                      width: 40 * scale,
-                      child: Align(
-                        alignment: AlignmentDirectional.centerEnd,
-                        child: _Movement(entry),
-                      ),
-                    ),
-                ],
-              ),
-              if (subtitle.isNotEmpty)
-                Padding(
-                  padding: EdgeInsetsDirectional.only(
-                    top: 1,
-                    end: (entry.global ? 94 : 44) * scale,
-                  ),
-                  child: sub,
-                ),
-            ],
-          ),
-        ),
+        _Movement(entry),
       ],
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 10,
+        children: [
+          SizedBox(
+            width: 44 * scale,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: AlignmentDirectional.centerEnd,
+              child: Text(
+                '${entry.plays}',
+                style: m.type(16, color: m.secondary, tabular: true),
+              ),
+            ),
+          ),
+          if (entry.global)
+            SizedBox(
+              width: 40 * scale,
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: _Movement(entry),
+              ),
+            ),
+        ],
+      ),
+      subtitleEndPadding: (entry.global ? 94 : 44) * scale,
     );
   }
 }

@@ -66,6 +66,7 @@ class CosmosController extends ChangeNotifier {
   final _pathLabels = <int, ({String title, String artist})>{};
   List<Playlist>? playlists;
   List<HistorySessionSummary>? sessions;
+  List<CosmosStop> monthStops = [];
   List<CosmosStop> stops = [];
   int stop = 0;
   String? pathId;
@@ -73,6 +74,7 @@ class CosmosController extends ChangeNotifier {
   bool get hasMore => _more != null;
   bool missing = false;
   bool loadingPanel = false;
+  bool loadingSessions = false;
   bool loadingTracks = false;
 
   /// A new seed can be highlighted immediately, before its camera pair exists.
@@ -85,6 +87,7 @@ class CosmosController extends ChangeNotifier {
 
   Object? trackError;
   Object? panelError;
+  Object? sessionsError;
   Object? lensError;
 
   /// A failed lookup can be retried. A successful lookup with no matching
@@ -96,22 +99,32 @@ class CosmosController extends ChangeNotifier {
   int _metadataGeneration = 0;
   bool _resolving = false;
   int _route = 0;
+  int _sessionsGeneration = 0;
   int _projection = 0;
   bool _disposed = false;
   bool _openingDay = false;
-  bool _bySession = false;
   String? _playlistId;
   String? _sessionId;
   String? _preservedMonth;
   int? _preservedStep;
   String? get _selectedMonth =>
-      stop >= 0 && stop < stops.length ? stops[stop].month?.yearMonth : null;
+      pathId == 'months' && stop >= 0 && stop < stops.length
+      ? stops[stop].month?.yearMonth
+      : null;
   bool get preservingMonth => _preservedMonth != null;
 
-  /// A calendar jump has its own heading and neither journey pivot selected.
-  bool get bySession => pathId != 'date' && (_bySession || !access.months);
+  /// True when viewing a specific session trajectory inside Journeys.
+  bool get showingSession =>
+      _mode == CosmosSidebarMode.journeys &&
+      pathId != null &&
+      pathId != 'months' &&
+      pathId != 'date';
 
-  /// Playlists, monthly journeys, and sessions each have a secondary list of options.
+  /// True when viewing monthly journeys (or when months are unavailable).
+  bool get bySession => pathId != 'date' && (showingSession || !access.months);
+
+  /// Playlists and unified Journeys (months + nested sessions) each have a
+  /// secondary left column.
   bool get twoColumns =>
       !sidebar.showingHome &&
       (_mode == CosmosSidebarMode.routes ||
@@ -152,15 +165,14 @@ class CosmosController extends ChangeNotifier {
       _playlistId = null;
     }
     if (!_canListSessions) {
+      _sessionsGeneration++;
       sessions = null;
+      sessionsError = null;
+      loadingSessions = false;
       _sessionId = null;
-      _bySession = false;
-    } else if (_mode == CosmosSidebarMode.journeys &&
-        wasSession &&
-        pathId != 'date' &&
-        hadSessions) {
-      // Sessions may have been the only available pivot before this update.
-      _bySession = true;
+    }
+    if (!next.months) {
+      monthStops = [];
     }
     final lostPath = switch (_mode) {
       CosmosSidebarMode.nearby => false,
@@ -277,7 +289,13 @@ class CosmosController extends ChangeNotifier {
       today = day;
       lens = next;
       pendingLens = null;
-      if (changedDay) sessions = null;
+      if (changedDay) {
+        _sessionsGeneration++;
+        sessions = null;
+        sessionsError = null;
+        loadingSessions = false;
+        monthStops = [];
+      }
       if (pathId == 'months') {
         await openPath('months', preserveStep: true);
       } else if (changedDay &&
@@ -489,7 +507,32 @@ class CosmosController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Switch journey types without requesting session data for monthly views.
+  /// Select a month tile in the unified Journeys list. Switches back from any
+  /// active session trajectory immediately when monthly stops are cached.
+  void selectMonth(int monthIndex, {bool openDetail = false}) {
+    if (_disposed || monthIndex < 0 || monthIndex >= monthStops.length) return;
+    final month = monthStops[monthIndex].month;
+    if (pathId == 'months' && stops.length == monthStops.length) {
+      selectStop(monthIndex);
+    } else {
+      _route++;
+      pathId = 'months';
+      _openingPath = false;
+      _more = null;
+      _pathLabels.clear();
+      _preservedMonth = null;
+      _preservedStep = null;
+      panelError = null;
+      loadingPanel = false;
+      stops = List<CosmosStop>.of(monthStops);
+      _activateStop(monthIndex, clearPreserved: true);
+    }
+    if (openDetail && month != null) {
+      sidebar.openDetail(month.yearMonth);
+    }
+  }
+
+  /// Switch journey types without requesting session data when unavailable.
   void showJourneys({required bool sessions}) {
     if (_disposed ||
         _mode != CosmosSidebarMode.journeys ||
@@ -497,9 +540,46 @@ class CosmosController extends ChangeNotifier {
       return;
     }
     if (sidebar.selectedItemId != null) sidebar.stepBack();
-    _bySession = sessions;
     _clearPath();
-    _ensurePath();
+    if (sessions) {
+      if (this.sessions == null) {
+        unawaited(loadSessions().then((_) {
+          if (_disposed || _mode != CosmosSidebarMode.journeys) return;
+          final id = _sessionId ?? this.sessions?.firstOrNull?.sessionId;
+          if (id != null) unawaited(openPath(id, preview: true));
+        }));
+        return;
+      }
+      final id = _sessionId ?? this.sessions!.firstOrNull?.sessionId;
+      if (id != null) unawaited(openPath(id, preview: true));
+    } else {
+      unawaited(openPath('months', preview: true));
+    }
+    notifyListeners();
+  }
+
+  /// Load sessions concurrently for the unified Journeys sidebar without
+  /// replacing an active monthly trajectory.
+  Future<void> loadSessions() async {
+    if (_disposed || !_canListSessions) return;
+    final generation = ++_sessionsGeneration;
+    sessionsError = null;
+    loadingSessions = true;
+    notifyListeners();
+    try {
+      final rows = await library.sessions(scope, today);
+      if (_disposed || generation != _sessionsGeneration) return;
+      sessions = rows;
+      if (_sessionId != null &&
+          !rows.any((row) => row.sessionId == _sessionId)) {
+        _sessionId = null;
+      }
+    } catch (error) {
+      if (_disposed || generation != _sessionsGeneration) return;
+      sessionsError = error;
+    }
+    if (_disposed || generation != _sessionsGeneration) return;
+    loadingSessions = false;
     notifyListeners();
   }
 
@@ -513,7 +593,10 @@ class CosmosController extends ChangeNotifier {
       }
       id = _playlistId ?? playlists!.firstOrNull?.id.toString();
     } else if (_mode == CosmosSidebarMode.journeys) {
-      if (!bySession && access.months) {
+      if (_canListSessions && sessions == null && !loadingSessions) {
+        unawaited(loadSessions());
+      }
+      if (access.months) {
         id = 'months';
       } else if (_canListSessions) {
         if (sessions == null) {
@@ -555,14 +638,21 @@ class CosmosController extends ChangeNotifier {
       } else if (_mode == CosmosSidebarMode.journeys &&
           access.history &&
           access.resolve) {
+        final sessionsGen = ++_sessionsGeneration;
+        sessionsError = null;
+        loadingSessions = false;
         final rows = await library.sessions(scope, today);
-        if (_disposed || generation != _route) return;
+        if (_disposed ||
+            generation != _route ||
+            sessionsGen != _sessionsGeneration) {
+          return;
+        }
         sessions = rows;
         if (_sessionId != null &&
             !rows.any((row) => row.sessionId == _sessionId)) {
           _sessionId = null;
         }
-        if (bySession && pathId != null) {
+        if (showingSession && pathId != null) {
           final id = pathId!;
           if (rows.any((session) => session.sessionId == id)) {
             await openPath(id, preserveStep: true);
@@ -579,6 +669,7 @@ class CosmosController extends ChangeNotifier {
     } catch (error) {
       if (_disposed || generation != _route) return;
       panelError = error;
+      if (_mode == CosmosSidebarMode.journeys) sessionsError = error;
     }
     if (_disposed || generation != _route) return;
     loadingPanel = false;
@@ -720,6 +811,9 @@ class CosmosController extends ChangeNotifier {
         for (final row in mapped)
           if (map.indexOf(row.fileId) != null) row,
       ];
+      if (id == 'months') {
+        monthStops = List<CosmosStop>.of(valid);
+      }
       // An explicit selection while waiting clears the saved step. Resolve
       // that newer month against the incoming rows before replacing the list.
       final month = _preservedMonth ?? _selectedMonth;

@@ -1515,11 +1515,10 @@ void main() {
     library.failSessions = false;
     library.emptySessions = true;
     await c.loadPanel();
-    expect(c.stops, isEmpty);
-    expect(c.pathId, isNull);
+    expect(c.pathId, 'months');
     expect(c.sessions, isEmpty);
     expect(c.panelError, isNull);
-    expect(library.sessionCalls, 4);
+    expect(library.sessionCalls, 5);
   });
 
   test('the last user-selected month wins during a lens reload', () async {
@@ -2230,21 +2229,20 @@ void main() {
           .widget<CosmosSidebar>(find.byType(CosmosSidebar))
           .controller;
       sidebar.collapseAll();
-      sidebar.openPanel(CosmosSidebarMode.journeys);
+      sidebar.selectMode(CosmosSidebarMode.journeys);
       await tester.pumpAndSettle();
-      expect(library.sessionCalls, 0);
-      await tester.tap(_button('By month'));
-      await tester.pumpAndSettle();
+      expect(_button('By month'), findsNothing);
+      expect(_button('By session'), findsNothing);
       expect(_sky(tester).pathId, 'months');
-      expect(_sky(tester).hudInset, 580);
-      expect(library.sessionCalls, 0);
-      await tester.tap(_button('By session'));
-      await tester.pumpAndSettle();
       expect(_sky(tester).hudInset, 580);
       expect(library.sessionCalls, 1);
       await tester.tap(find.textContaining('23:52'));
       await tester.pumpAndSettle();
       expect(_sky(tester).stops.map((s) => s.fileId), [2, 3, 2]);
+      await tester.tap(_button('February 2026'));
+      await tester.pumpAndSettle();
+      expect(_sky(tester).pathId, 'months');
+      expect(_sky(tester).stop, 1);
       expect(_button('Map lens'), findsNothing);
       await tester.sendKeyEvent(LogicalKeyboardKey.digit3);
       await tester.pumpAndSettle();
