@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use database::actions::semantic_tone::SongTone;
 use uuid::Uuid;
@@ -24,26 +25,65 @@ pub(super) struct ResolvedPrior {
     pub tone: Option<Arc<SongTone>>,
 }
 
+/// How long a file that could not be resolved (a failed query, a file the catalog does not know
+/// yet) reads as the signal alone before it is looked up again: long enough that the progress
+/// reports of a second do not query each time, short enough that a scan that finishes meanwhile
+/// is found without waiting for an item change.
+pub(super) const MISS_RETRY_TTL: Duration = Duration::from_secs(5);
+
 /// The resolved prior of one file of one library.
 #[derive(Default)]
 pub(super) struct PriorCache {
-    entry: Option<(Uuid, PathBuf, ResolvedPrior)>,
+    entry: Option<Entry>,
+}
+
+struct Entry {
+    library: Uuid,
+    path: PathBuf,
+    resolved: ResolvedPrior,
+    /// Where the entry is a miss (not a settled answer): when it is looked up again.
+    retry_at: Option<Instant>,
 }
 
 impl PriorCache {
-    /// The kept prior of `path` in `library`, unless `refresh` asks for a new one.
-    pub fn get(&self, library: Uuid, path: &Path, refresh: bool) -> Option<&ResolvedPrior> {
+    /// The kept prior of `path` in `library`, unless `refresh` asks for a new one or the entry is
+    /// a miss whose retry time has come (`now`).
+    pub fn get(
+        &self,
+        library: Uuid,
+        path: &Path,
+        refresh: bool,
+        now: Instant,
+    ) -> Option<&ResolvedPrior> {
         if refresh {
             return None;
         }
         self.entry
             .as_ref()
-            .filter(|(l, p, _)| *l == library && p == path)
-            .map(|(_, _, resolved)| resolved)
+            .filter(|e| e.library == library && e.path == path)
+            .filter(|e| e.retry_at.is_none_or(|at| now < at))
+            .map(|e| &e.resolved)
     }
 
+    /// Keeps an answer the catalog gave for good (until the item or the controllers change).
     pub fn put(&mut self, library: Uuid, path: &Path, resolved: ResolvedPrior) {
-        self.entry = Some((library, path.to_path_buf(), resolved));
+        self.entry = Some(Entry {
+            library,
+            path: path.to_path_buf(),
+            resolved,
+            retry_at: None,
+        });
+    }
+
+    /// Keeps a miss (a failure, or a file not in the catalog yet) for [`MISS_RETRY_TTL`] from
+    /// `now`: the signal alone meanwhile, and a new lookup after.
+    pub fn put_miss(&mut self, library: Uuid, path: &Path, resolved: ResolvedPrior, now: Instant) {
+        self.entry = Some(Entry {
+            library,
+            path: path.to_path_buf(),
+            resolved,
+            retry_at: Some(now + MISS_RETRY_TTL),
+        });
     }
 }
 
@@ -70,6 +110,21 @@ impl ControllerSnapshot {
     }
 }
 
+/// Whether the catalog gave a final answer for a file it has: an empty key means the row has no
+/// content hash or size yet (the scan has not finished with it) and a failed read of the tone is
+/// no answer either; a file of known content with no prior row has the key of its content and
+/// is settled as the signal alone.
+pub(super) fn answer_settled(prior_key: &str, tone_settled: bool) -> bool {
+    tone_settled && !prior_key.is_empty()
+}
+
+/// Whether the prior now resolved for the file names another key than the one of the chart last
+/// sent to the controllers (`fed`, none before one was sent): a lookup that failed and came right
+/// later changes the key, which makes the chart sent before stale.
+pub(super) fn prior_key_changed(fed: Option<&str>, resolved: &ResolvedPrior) -> bool {
+    fed != Some(resolved.prior_key.as_str())
+}
+
 /// A counter shared with the analyses in flight: an analysis made for generation `g` may deliver
 /// its chart only while `g` is still the current one. The check and the delivery happen under one
 /// lock ([`FeedGeneration::with_current`]), and so does a new generation ([`FeedGeneration::next`]),
@@ -86,7 +141,7 @@ impl FeedGeneration {
     /// delivery in progress, so what it makes stale never lands after it.
     pub fn next(&self) -> u64 {
         let mut guard = self.lock();
-        *guard += 1;
+        *guard = guard.wrapping_add(1);
         *guard
     }
 
@@ -118,18 +173,19 @@ mod tests {
     #[test]
     fn a_prior_is_kept_for_its_file_and_not_for_another() {
         let lib = Uuid::from_u128(1);
+        let now = Instant::now();
         let mut cache = PriorCache::default();
-        assert!(cache.get(lib, Path::new("a.flac"), false).is_none());
+        assert!(cache.get(lib, Path::new("a.flac"), false, now).is_none());
         cache.put(lib, Path::new("a.flac"), resolved("t3|h|1"));
         assert_eq!(
-            cache.get(lib, Path::new("a.flac"), false),
+            cache.get(lib, Path::new("a.flac"), false, now),
             Some(&resolved("t3|h|1"))
         );
         // Another file, or the same path in another library: not the kept one.
-        assert!(cache.get(lib, Path::new("b.flac"), false).is_none());
+        assert!(cache.get(lib, Path::new("b.flac"), false, now).is_none());
         assert!(
             cache
-                .get(Uuid::from_u128(2), Path::new("a.flac"), false)
+                .get(Uuid::from_u128(2), Path::new("a.flac"), false, now)
                 .is_none()
         );
     }
@@ -137,15 +193,69 @@ mod tests {
     #[test]
     fn a_refresh_ignores_what_is_kept_and_a_new_put_replaces_it() {
         let lib = Uuid::from_u128(1);
+        let now = Instant::now();
         let mut cache = PriorCache::default();
         cache.put(lib, Path::new("a.flac"), resolved("t3|h|1"));
-        assert!(cache.get(lib, Path::new("a.flac"), true).is_none());
+        assert!(cache.get(lib, Path::new("a.flac"), true, now).is_none());
         // The semantic row came after the cold resolve: the controller attach resolves again.
         cache.put(lib, Path::new("a.flac"), resolved("t1|h|1|full_285d"));
         assert_eq!(
-            cache.get(lib, Path::new("a.flac"), false),
+            cache.get(lib, Path::new("a.flac"), false, now),
             Some(&resolved("t1|h|1|full_285d"))
         );
+    }
+
+    #[test]
+    fn a_settled_answer_is_kept_however_long_it_has_been() {
+        let lib = Uuid::from_u128(1);
+        let now = Instant::now();
+        let mut cache = PriorCache::default();
+        cache.put(lib, Path::new("a.flac"), resolved("t3|h|1"));
+        let later = now + MISS_RETRY_TTL * 100;
+        assert_eq!(
+            cache.get(lib, Path::new("a.flac"), false, later),
+            Some(&resolved("t3|h|1"))
+        );
+    }
+
+    #[test]
+    fn a_miss_is_kept_for_the_ttl_and_looked_up_again_after_it() {
+        let lib = Uuid::from_u128(1);
+        let now = Instant::now();
+        let mut cache = PriorCache::default();
+        cache.put_miss(lib, Path::new("a.flac"), resolved(""), now);
+        // Inside the TTL the reports read the miss and do not query.
+        assert!(cache.get(lib, Path::new("a.flac"), false, now).is_some());
+        let almost = now + MISS_RETRY_TTL - Duration::from_millis(1);
+        assert!(cache.get(lib, Path::new("a.flac"), false, almost).is_some());
+        // At the TTL the entry is stale: the caller resolves again.
+        let due = now + MISS_RETRY_TTL;
+        assert!(cache.get(lib, Path::new("a.flac"), false, due).is_none());
+        // And a settled answer put after replaces the miss for good.
+        cache.put(lib, Path::new("a.flac"), resolved("t1|h|1"));
+        assert!(
+            cache
+                .get(lib, Path::new("a.flac"), false, due + MISS_RETRY_TTL)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_refresh_ignores_a_miss_at_once() {
+        let lib = Uuid::from_u128(1);
+        let now = Instant::now();
+        let mut cache = PriorCache::default();
+        cache.put_miss(lib, Path::new("a.flac"), resolved(""), now);
+        assert!(cache.get(lib, Path::new("a.flac"), true, now).is_none());
+        // A miss of another file is not this file's.
+        assert!(cache.get(lib, Path::new("b.flac"), false, now).is_none());
+    }
+
+    #[test]
+    fn the_generation_counter_wraps_instead_of_overflowing() {
+        let generation = FeedGeneration::default();
+        *generation.lock() = u64::MAX;
+        assert_eq!(generation.next(), 0);
     }
 
     #[test]
@@ -270,5 +380,50 @@ mod tests {
         // Whatever got delivered was current when it ran, so it is strictly increasing.
         let delivered = delivered.lock().unwrap();
         assert!(delivered.windows(2).all(|w| w[0] < w[1]), "{delivered:?}");
+    }
+
+    /// A lookup that failed gave the signal alone to the controllers; the retry that comes right
+    /// has another key, so the chart goes out again and the analysis still running for the old
+    /// prior is dropped when it ends.
+    #[test]
+    fn a_prior_that_recovers_after_a_failed_lookup_sends_the_chart_again() {
+        let lib = Uuid::from_u128(1);
+        let path = Path::new("/m/a.flac");
+        let t0 = Instant::now();
+        let mut cache = PriorCache::default();
+        let generation = FeedGeneration::default();
+
+        // The first lookup failed: a miss with no key, sent to the controllers.
+        cache.put_miss(lib, path, resolved(""), t0);
+        let first = cache.get(lib, path, false, t0).unwrap().clone();
+        let mut fed = None;
+        assert!(prior_key_changed(fed.as_deref(), &first));
+        fed = Some(first.prior_key.clone());
+        let old = generation.next();
+        // The same miss on the next reports changes nothing.
+        let again = cache
+            .get(lib, path, false, t0 + Duration::from_secs(1))
+            .unwrap();
+        assert!(!prior_key_changed(fed.as_deref(), again));
+
+        // After the retry time the lookup is made again, and now it has a key.
+        assert!(cache.get(lib, path, false, t0 + MISS_RETRY_TTL).is_none());
+        cache.put(lib, path, resolved("t3|abc|10"));
+        let kept = cache.get(lib, path, false, t0 + MISS_RETRY_TTL).unwrap();
+        assert!(prior_key_changed(fed.as_deref(), kept));
+        fed = Some(kept.prior_key.clone());
+        let new = generation.next();
+        assert!(!prior_key_changed(fed.as_deref(), kept));
+
+        // The analysis of the old prior ends now and is not delivered; the new one is.
+        assert_eq!(generation.with_current(old, || "stale"), None);
+        assert_eq!(generation.with_current(new, || "fresh"), Some("fresh"));
+    }
+
+    #[test]
+    fn an_answer_without_a_key_or_with_a_failed_tone_read_is_not_settled() {
+        assert!(answer_settled("t3|abc|10", true));
+        assert!(!answer_settled("", true));
+        assert!(!answer_settled("t3|abc|10", false));
     }
 }

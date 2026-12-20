@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
@@ -148,11 +148,15 @@ type RealFftPlan = Arc<dyn RealToComplex<f64>>;
 fn cached_stft_plan(n: usize) -> RealFftPlan {
     static PLANS: OnceLock<RwLock<HashMap<usize, RealFftPlan>>> = OnceLock::new();
     let cache = PLANS.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(plan) = cache.read().unwrap().get(&n) {
+    if let Some(plan) = cache.read().unwrap_or_else(PoisonError::into_inner).get(&n) {
         return Arc::clone(plan);
     }
     let plan = RealFftPlanner::<f64>::new().plan_fft_forward(n);
-    let mut guard = cache.write().unwrap();
+    let mut guard = cache.write().unwrap_or_else(PoisonError::into_inner);
+    // A cache that is full takes no new size: the plan is made for this call alone.
+    if guard.len() >= crate::MAX_FFT_PLANS && !guard.contains_key(&n) {
+        return plan;
+    }
     Arc::clone(guard.entry(n).or_insert(plan))
 }
 
@@ -1709,5 +1713,21 @@ mod tests {
         push_spectral_flux(&mut out, &l, 0, 4, &mut change);
         // frame 2 against frame 0: (3-1).max(0) + (0-1).max(0) = 2; frame 3 against 1: 4 + 4.
         assert_eq!(out, vec![0.0, 0.0, 2.0, 8.0]);
+    }
+}
+
+#[cfg(test)]
+mod plan_cache_tests {
+    use super::*;
+
+    #[test]
+    fn the_plan_cache_keeps_giving_plans_when_it_is_full() {
+        // More sizes than the cache holds: the ones past it are planned for the call alone.
+        for n in 16..16 + crate::MAX_FFT_PLANS + 8 {
+            assert_eq!(cached_stft_plan(n).len(), n);
+        }
+        for n in 16..16 + crate::MAX_FFT_PLANS + 8 {
+            assert_eq!(cached_stft_plan(n).len(), n);
+        }
     }
 }

@@ -7,7 +7,7 @@
 //! the last bit (`compat_v1` has its own frozen copies and calls none of these).
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -94,12 +94,15 @@ type Plans = (Forward, Arc<dyn ComplexToReal<f64>>);
 fn cached_plans(n: usize) -> Plans {
     static PLANS: OnceLock<RwLock<HashMap<usize, Plans>>> = OnceLock::new();
     let cache = PLANS.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some((fwd, inv)) = cache.read().unwrap().get(&n) {
+    if let Some((fwd, inv)) = cache.read().unwrap_or_else(PoisonError::into_inner).get(&n) {
         return (Arc::clone(fwd), Arc::clone(inv));
     }
     let mut planner = RealFftPlanner::<f64>::new();
     let pair = (planner.plan_fft_forward(n), planner.plan_fft_inverse(n));
-    let mut guard = cache.write().unwrap();
+    let mut guard = cache.write().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= crate::MAX_FFT_PLANS && !guard.contains_key(&n) {
+        return pair;
+    }
     let entry = guard.entry(n).or_insert(pair);
     (Arc::clone(&entry.0), Arc::clone(&entry.1))
 }

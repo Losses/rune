@@ -301,12 +301,13 @@ impl Similarity {
 
     // Leave-one-out variance explained by phase in the most coherent six bars.
     fn local_r2(&self, x: &[Features], a: usize, b: usize, lag: usize) -> f64 {
-        if lag == 0 || b - a < 2 * lag {
+        // A lag of 1 has no phases to tell apart, and half of it is a step of 0.
+        if lag < 2 || b - a < 2 * lag {
             return 0.0;
         }
         let n = (b - a).min(6 * lag);
         let start = (a..=b - n)
-            .step_by(lag / 2)
+            .step_by((lag / 2).max(1))
             .max_by(|&i, &j| self.score(lag, i, i + n)[0].total_cmp(&self.score(lag, j, j + n)[0]))
             .unwrap();
         let sub = &x[start..start + n];
@@ -806,4 +807,18 @@ fn changing_bars_on_both_sides_of_a_steady_groove() {
         [at(9.0), at(27.0), at(45.0)],
         ["SHIFTING", "4/4", "SHIFTING"]
     );
+}
+
+#[test]
+fn local_r2_of_a_lag_of_one_is_0_and_does_not_step_by_zero() {
+    let n = 40;
+    let sim = Similarity {
+        sums: std::array::from_fn(|_| vec![[0.0; 2]; n + 1]),
+    };
+    let x: Vec<Features> = (0..n).map(|i| [(i % 3) as f64; 5]).collect();
+    assert_eq!(sim.local_r2(&x, 0, n, 1), 0.0);
+    assert_eq!(sim.local_r2(&x, 0, n, 0), 0.0);
+    // A lag of 2 is the shortest that has a step (1).
+    let r2 = sim.local_r2(&x, 0, n, 2);
+    assert!((0.0..=1.0).contains(&r2), "{r2}");
 }

@@ -1020,6 +1020,9 @@ pub fn semantic_prior_from_record(record: &LoadedSemanticToneRecord) -> Semantic
 
 /// The prior of the JSON of a row, parsed strictly: any text that is not a JSON object of numbers
 /// gives the empty prior.
+/// This is all or nothing on purpose: a prior steers the analysis, so a row that is half
+/// readable must not steer it with half of its tags (the tests pin it). What the Lab shows is
+/// the other way, item by item (see [`song_tone_of`]): a value it cannot read costs one line there.
 pub fn semantic_prior_from_json(tags_json: &str, tones_json: &str) -> SemanticPrior {
     let (Ok(tags), Ok(tones)) = (
         serde_json::from_str::<HashMap<String, f64>>(tags_json),
@@ -2339,6 +2342,8 @@ pub struct SongToneChannel {
 
 /// The [`SongTone`] of a row's JSON and its mode, vocabulary and model, or none: another mode or
 /// vocabulary, or nothing in it that parses (a value that is not finite is left out).
+/// It reads item by item, for display; the prior of the same row is all or nothing (see
+/// [`semantic_prior_from_json`]).
 pub fn song_tone_of(
     tones_json: &str,
     channels_json: &str,

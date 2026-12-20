@@ -6,7 +6,7 @@
 use realfft::{RealFftPlanner, RealToComplex};
 use std::collections::HashMap;
 use std::mem;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use crate::front::{EPS, FPS};
 use crate::np::{argmax, argmin, hanning, mean, round_half_even, std};
@@ -37,11 +37,15 @@ type RealFftForward = Arc<dyn RealToComplex<f64>>;
 fn cached_r2c_plan(n: usize) -> RealFftForward {
     static PLANS: OnceLock<RwLock<HashMap<usize, RealFftForward>>> = OnceLock::new();
     let cache = PLANS.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(plan) = cache.read().unwrap().get(&n) {
+    if let Some(plan) = cache.read().unwrap_or_else(PoisonError::into_inner).get(&n) {
         return Arc::clone(plan);
     }
     let plan = RealFftPlanner::<f64>::new().plan_fft_forward(n);
-    let mut guard = cache.write().unwrap();
+    let mut guard = cache.write().unwrap_or_else(PoisonError::into_inner);
+    // A cache that is full takes no new size: the plan is made for this call alone.
+    if guard.len() >= crate::MAX_FFT_PLANS && !guard.contains_key(&n) {
+        return plan;
+    }
     Arc::clone(guard.entry(n).or_insert(plan))
 }
 

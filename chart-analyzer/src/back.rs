@@ -622,7 +622,7 @@ pub fn rhythm_with_prior(
     }
     if params.enable_odd_meter
         && r.tempo.bpm > 0.0
-        && let Some(plan) = crate::meter::plan(f, nc, &r, params)
+        && let Some(plan) = crate::meter::plan(f, nc, &r, params, f.samples as f64 / SR as f64)
     {
         r.beats_t = plan.beats_t.clone();
         r.beats = plan.beats.clone();

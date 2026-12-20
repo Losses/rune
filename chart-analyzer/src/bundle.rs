@@ -252,7 +252,13 @@ pub fn anticipation_spans(spans: &[AnticipationSpan], nc: usize, params: &Params
         if b - ramp_start <= 0.0 || !b.is_finite() || !ramp_start.is_finite() {
             continue;
         }
-        for (i, v) in out.iter_mut().enumerate() {
+        // Only the frames of the ramp: one frame either side of the bounds covers the rounding of
+        // `i / CFPS`, and the test below keeps the exact `[ramp_start, b)`.
+        let first = ((ramp_start * CFPS).ceil().max(0.0) as usize).saturating_sub(1);
+        let last = ((b * CFPS).ceil().max(0.0) as usize)
+            .saturating_add(1)
+            .min(out.len());
+        for (i, v) in out.iter_mut().enumerate().take(last).skip(first) {
             let t = i as f64 / CFPS;
             if t >= ramp_start && t < b {
                 let ramp = round_to(peak * (t - ramp_start) / (b - ramp_start), 3);
@@ -1390,6 +1396,70 @@ mod tests {
                 a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
                 "the two curves differ"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod anticipation_window_tests {
+    use super::*;
+
+    /// The curve as it was made before the loop was cut down to the ramp: every frame asked.
+    fn reference(spans: &[AnticipationSpan], nc: usize, params: &Params) -> Vec<f64> {
+        let mut out = vec![0.0_f64; nc];
+        for pair in spans.windows(2) {
+            let (cur, next) = (&pair[0], &pair[1]);
+            let hard = next.energy - cur.energy >= params.anticipation_min_rise
+                || (next.repeat >= 1 && next.energy >= params.anticipation_high_energy);
+            if !hard {
+                continue;
+            }
+            let b = next.start;
+            let ramp_start = (b - params.anticipation_window_s).max(cur.start);
+            let peak = next.confidence.clamp(0.0, 1.0);
+            if b - ramp_start <= 0.0 || !b.is_finite() || !ramp_start.is_finite() {
+                continue;
+            }
+            for (i, v) in out.iter_mut().enumerate() {
+                let t = i as f64 / CFPS;
+                if t >= ramp_start && t < b {
+                    let ramp = round_to(peak * (t - ramp_start) / (b - ramp_start), 3);
+                    *v = v.max(ramp);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_narrowed_loop_gives_the_same_curve_to_the_bit() {
+        let params = Params::default();
+        let span = |start: f64, energy: f64, repeat: u32, confidence: f64| AnticipationSpan {
+            start,
+            energy,
+            repeat,
+            confidence,
+        };
+        let sets = [
+            vec![
+                span(0.0, 0.2, 0, 0.9),
+                span(20.0, 0.9, 1, 0.8),
+                span(41.37, 0.3, 0, 0.5),
+            ],
+            vec![span(0.0, 0.1, 0, 0.9), span(0.3, 0.9, 0, 0.7)],
+            vec![span(0.0, 0.1, 0, 0.9), span(500.0, 0.9, 0, 0.7)],
+            vec![span(0.0, 0.1, 0, 0.9), span(f64::NAN, 0.9, 0, 0.7)],
+            vec![span(-5.0, 0.1, 0, 0.9), span(-1.0, 0.9, 0, 0.7)],
+        ];
+        for spans in &sets {
+            for nc in [0, 1, 100, 2000, 5000] {
+                let got = anticipation_spans(spans, nc, &params);
+                let want = reference(spans, nc, &params);
+                assert_eq!(got.len(), want.len());
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "frame {i} of {nc}");
+                }
+            }
         }
     }
 }

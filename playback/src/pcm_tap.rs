@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -68,7 +68,7 @@ impl PcmMarks {
     /// Audio thread: note a batch of `len` samples of `source` that is about to go into the ring.
     /// Returns false (the batch must be dropped) when the log is busy or full.
     fn note(&self, source: u64, len: usize) -> bool {
-        let Ok(mut log) = self.log.try_lock() else {
+        let Some(mut log) = try_lock_recovering(&self.log) else {
             return false;
         };
         if source != log.last_source {
@@ -90,6 +90,11 @@ impl PcmMarks {
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         let start = log.read;
         let end = start + count as u64;
+        debug_assert!(
+            end <= log.written,
+            "the consumer took {end} samples of {} written",
+            log.written
+        );
         while let Some(&(at, source)) = log.marks.front() {
             if at >= end {
                 break;
@@ -98,6 +103,18 @@ impl PcmMarks {
             out.push((at.saturating_sub(start) as usize, source));
         }
         log.read = end;
+    }
+}
+
+/// Audio thread: the guard of `mutex` unless another thread holds it now (`None`: skip this
+/// batch, never wait). A lock a panicking thread poisoned is used all the same, as the consumer
+/// side does: the data under it is plain counters and a ring, and a tap that stopped for good
+/// would silence the visualizer until restart.
+fn try_lock_recovering<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
     }
 }
 
@@ -189,17 +206,9 @@ impl PcmTap {
     /// Allocates the ring buffer lazily on first checkout when unallocated.
     /// Returns `None` if a consumer is already checked out.
     pub fn take_consumer(&self) -> Option<Consumer<f32>> {
-        let mut consumer_guard = self.consumer.lock().ok()?;
-        if let Some(consumer) = consumer_guard.take() {
-            return Some(consumer);
-        }
-        let mut producer_guard = self.producer.lock().ok()?;
-        if producer_guard.is_some() {
-            return None;
-        }
-        let (new_producer, new_consumer) = RingBuffer::new(self.capacity);
-        *producer_guard = Some(new_producer);
-        Some(new_consumer)
+        // One path for both: a ring allocated here starts its marks, as the one with marks does.
+        self.take_consumer_with_marks()
+            .map(|(consumer, _)| consumer)
     }
 
     pub fn restore_consumer(&self, consumer: Consumer<f32>) {
@@ -306,7 +315,7 @@ impl PcmTap {
     /// Move staged samples to the ring, dropping all of them if the producer is busy or the ring
     /// cannot take them all (a partial batch would split a frame and shift the channels).
     fn push(&self, samples: &[f32], source_generation: u64, source_id: u64) {
-        if let Ok(mut producer_guard) = self.producer.try_lock()
+        if let Some(mut producer_guard) = try_lock_recovering(&self.producer)
             && let Some(producer) = producer_guard.as_mut()
             && let Ok(mut chunk) = producer.write_chunk_uninit(samples.len())
         {
@@ -319,7 +328,7 @@ impl PcmTap {
             }
             // The mark goes in before the samples, so a consumer never pops samples whose
             // source it cannot find.
-            let Ok(marks) = self.marks.try_lock() else {
+            let Some(marks) = try_lock_recovering(&self.marks) else {
                 return;
             };
             if !marks.note(source_id, samples.len()) {
@@ -557,8 +566,9 @@ mod tests {
     fn each_source_starts_a_mark_at_its_first_sample() {
         let tap = PcmTap::new();
         tap.set_enabled(true);
-        let marks = tap.marks();
+        // The lazy checkout starts the marks of its ring: they are read after it.
         let mut consumer = tap.take_consumer().unwrap();
+        let marks = tap.marks();
         let _: Vec<f32> = tap.wrap(source(vec![1; 3000])).collect();
         let _: Vec<f32> = tap.wrap(source(vec![2; 1000])).collect();
         let mut taken = 0;
@@ -602,7 +612,8 @@ mod tests {
         let (_consumer, fresh) = tap
             .take_consumer_with_marks()
             .expect("a reclaimed ring is allocated again");
-        fresh.consume(1_000_000, &mut starts);
+        // Nothing is written to it yet: no source starts in what is taken (none is).
+        fresh.consume(0, &mut starts);
         assert!(starts.is_empty());
         assert!(!Arc::ptr_eq(&marks, &fresh));
     }
@@ -1330,5 +1341,71 @@ mod tests {
         assert_eq!(played, 24);
         assert_eq!(tap.channels().load(Ordering::Acquire), 4);
         assert_eq!(tap.sample_rate().load(Ordering::Acquire), 96_000);
+    }
+
+    #[test]
+    fn a_poisoned_mark_log_still_notes_and_a_busy_one_is_skipped() {
+        let marks = PcmMarks::new();
+        assert!(marks.note(1, 4));
+        // Busy: the audio thread skips the batch and does not wait.
+        {
+            let _held = marks.log.lock().unwrap();
+            assert!(!marks.note(1, 4));
+        }
+        // Poisoned: the log is used all the same.
+        let shared = Arc::new(PcmMarks::new());
+        {
+            let held = Arc::clone(&shared);
+            let _ = std::thread::spawn(move || {
+                let _guard = held.log.lock().unwrap();
+                panic!("poison the lock");
+            })
+            .join();
+        }
+        assert!(shared.log.is_poisoned());
+        assert!(shared.note(7, 8));
+        let mut out = vec![];
+        shared.consume(8, &mut out);
+        assert_eq!(out, vec![(0, 7)]);
+    }
+
+    #[test]
+    fn a_poisoned_producer_lock_does_not_stop_the_tap() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let mut consumer = tap.take_consumer().unwrap();
+        // Poison the tap's own locks the way a panicking audio thread would.
+        for _ in 0..2 {
+            let tap = Arc::clone(&tap);
+            let _ = std::thread::spawn(move || {
+                let _producer = tap.producer.lock().unwrap();
+                let _marks = tap.marks.lock().unwrap();
+                panic!("poison the locks");
+            })
+            .join();
+        }
+        assert!(tap.producer.is_poisoned() && tap.marks.is_poisoned());
+        let played: Vec<f32> = tap.wrap(buffer(2, 48_000, &[1000_i16; 16])).collect();
+        assert_eq!(played.len(), 16);
+        let mut taken = 0;
+        while consumer.pop().is_ok() {
+            taken += 1;
+        }
+        assert_eq!(taken, 16, "a poisoned lock must not drop the batch");
+    }
+
+    #[test]
+    fn take_consumer_starts_fresh_marks_like_take_consumer_with_marks() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let before = tap.marks();
+        let consumer = tap.take_consumer().unwrap();
+        // The ring made by the lazy checkout has marks of its own.
+        let after = tap.marks();
+        assert!(!Arc::ptr_eq(&before, &after));
+        // And the checkout of the same ring again (after restoring it) shares them.
+        tap.restore_consumer(consumer);
+        let (_consumer, again) = tap.take_consumer_with_marks().unwrap();
+        assert!(Arc::ptr_eq(&after, &again));
     }
 }

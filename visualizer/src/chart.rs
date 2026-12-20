@@ -33,6 +33,16 @@ use crate::rhythm::Rhythm;
 use bincode::config;
 use bincode::serde as bincode_serde;
 
+/// The most bytes a decoded chart (or its meter tree) may claim: a chart of a long song is well
+/// under 1 MiB, and a length prefix read from the feed must not make the decoder allocate more.
+const MAX_CHART_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bincode configuration of the feed layout, bounded by [`MAX_CHART_BYTES`].
+fn feed_config()
+-> config::Configuration<config::LittleEndian, config::Varint, config::Limit<MAX_CHART_BYTES>> {
+    config::standard().with_limit::<MAX_CHART_BYTES>()
+}
+
 /// The streams, in the order of [`ChartState::events`]; a lead of `i + 1` is stream `i`.
 const STREAMS: [&str; 5] = ["low", "mid", "high", "harmonic", "phrase"];
 /// How fast an onset fades in [`ChartState::events`], per stream (seconds).
@@ -626,9 +636,16 @@ struct CurvesV1 {
 }
 
 impl From<ChartV1> for Chart {
-    /// A version 1 chart reads as one with no tempo confidence, no motion octave and the full
-    /// drum weight, which is what the song was drawn with then.
     fn from(v1: ChartV1) -> Self {
+        Chart::unfinished_v1(v1).finish()
+    }
+}
+
+impl Chart {
+    /// A version 1 chart reads as one with no tempo confidence, no motion octave and the full
+    /// drum weight, which is what the song was drawn with then. Not [`Chart::finish`]ed, so that
+    /// a decoder can check the numbers first.
+    fn unfinished_v1(v1: ChartV1) -> Self {
         Self {
             beats: v1
                 .beats
@@ -679,14 +696,20 @@ impl From<ChartV1> for Chart {
             beat_slow: vec![],
         }
         .with_frozen_loudness()
-        .finish()
     }
 }
 
 impl From<ChartV2> for Chart {
-    /// A version 2 chart reads as one meter all through, of quarter-note beats and as many beats
-    /// to the bar as it said: what the song was drawn with then.
     fn from(v2: ChartV2) -> Self {
+        Chart::unfinished_v2(v2).finish()
+    }
+}
+
+impl Chart {
+    /// A version 2 chart reads as one meter all through, of quarter-note beats and as many beats
+    /// to the bar as it said: what the song was drawn with then. Not [`Chart::finish`]ed, as
+    /// [`Chart::unfinished_v1`].
+    fn unfinished_v2(v2: ChartV2) -> Self {
         Self {
             beats: v2.beats,
             beats_per_bar: v2.beats_per_bar,
@@ -716,7 +739,6 @@ impl From<ChartV2> for Chart {
             beat_slow: vec![],
         }
         .with_frozen_loudness()
-        .finish()
     }
 }
 
@@ -892,14 +914,19 @@ impl Chart {
     /// (without the prefix), which read with the defaults of what they lack. A prefix with another version is an error, and so is a chart whose meter
     /// segments cannot be used: the scenes divide by them.
     pub fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
-        let (chart, legacy) = if let Some(payload) = bytes.strip_prefix(&METER_FEED) {
+        anyhow::ensure!(
+            bytes.len() <= MAX_CHART_BYTES,
+            "chart has {} bytes, more than the {MAX_CHART_BYTES} allowed",
+            bytes.len()
+        );
+        let (mut chart, legacy) = if let Some(payload) = bytes.strip_prefix(&METER_FEED) {
             // The version 1 chart with a meter tree after it; the tree is of no use here.
             let ((chart, _tree), consumed) = bincode_serde::decode_from_slice::<
                 (ChartV1, chart_analyzer::meter_tree::MeterTimeline),
                 _,
-            >(payload, config::standard())?;
+            >(payload, feed_config())?;
             anyhow::ensure!(consumed == payload.len(), "chart has trailing bytes");
-            (Self::from(chart), true)
+            (Self::unfinished_v1(chart), true)
         } else if bytes.first() == Some(&MAGIC[0]) {
             let body = bytes
                 .strip_prefix(&MAGIC)
@@ -921,11 +948,11 @@ impl Chart {
                     Self::try_from(decode_whole::<ChartV3>(body)?).map_err(anyhow::Error::msg)?,
                     false,
                 ),
-                2 => (decode_whole::<ChartV2>(body)?.into(), true),
+                2 => (Self::unfinished_v2(decode_whole::<ChartV2>(body)?), true),
                 _ => anyhow::bail!("chart has unknown version {version}"),
             }
         } else {
-            (decode_whole::<ChartV1>(bytes)?.into(), true)
+            (Self::unfinished_v1(decode_whole::<ChartV1>(bytes)?), true)
         };
         // A chart of version 1 or 2 has one meter, the beats to the bar it says; it must be a
         // whole number of 2 to 7 (what the analyzer writes), and the one segment it reads as must
@@ -936,6 +963,10 @@ impl Chart {
                 "chart has {} beats to the bar",
                 chart.beats_per_bar
             );
+            // The numbers and the order of what the chart is made from are checked before it is
+            // (the work of making it depends on them), the segments it is made with after.
+            chart.check_numbers().map_err(anyhow::Error::msg)?;
+            chart = chart.finish();
             chart.check_meter().map_err(anyhow::Error::msg)?;
         }
         anyhow::ensure!(
@@ -1462,12 +1493,96 @@ impl Chart {
         self
     }
 
+    /// Whether every number the lookups read is finite, and the lists they search by time are in
+    /// order (`partition_point` needs that): the curves and their hop, the beats' strength and
+    /// confidence, the sections, the streams and the lead. The first thing wrong is the error.
+    fn check_numbers(&self) -> Result<(), String> {
+        let c = &self.curves;
+        let curves = [
+            &c.loudness,
+            &c.brightness,
+            &c.percussive,
+            &c.beat_conf,
+            &c.feel,
+            &c.harmonic_change,
+            &c.note_density,
+            &c.swell,
+            &c.drum_weight,
+        ];
+        if !curves.iter().all(|v| v.iter().all(|x| x.is_finite())) {
+            return Err("chart has a curve value that is not a number".into());
+        }
+        let any_curve = curves.iter().any(|v| !v.is_empty());
+        if !c.hop.is_finite() || (any_curve && c.hop <= 0.0) {
+            return Err("chart has a curve hop that is not a positive number".into());
+        }
+        if !(self.meter_confidence.is_finite() && self.song_feel.is_finite()) {
+            return Err("chart has a value that is not a number".into());
+        }
+        if !self
+            .beats
+            .iter()
+            .all(|b| b.strength.is_finite() && b.confidence.is_finite())
+        {
+            return Err("chart has a beat with a strength that is not a number".into());
+        }
+        // The sections are in order and do not overlap, which the work of making a chart from them
+        // counts on: each reads its own part of the curves and the beats.
+        let mut section_end = f64::NEG_INFINITY;
+        for (i, s) in self.sections.iter().enumerate() {
+            let all = [
+                s.start,
+                s.end,
+                s.label,
+                s.energy,
+                s.repeat,
+                s.confidence,
+                s.rank,
+            ];
+            if !all.iter().all(|v| v.is_finite()) {
+                return Err(format!("section {i} has a value that is not a number"));
+            }
+            if s.start < section_end {
+                return Err(format!("section {i} is not in order"));
+            }
+            section_end = s.end.max(s.start);
+        }
+        for (i, s) in self.song.iter().enumerate() {
+            if !(s.start.is_finite()
+                && s.end.is_finite()
+                && s.level.is_finite()
+                && 0.0 <= s.start
+                && s.start <= s.end)
+            {
+                return Err(format!("song section {i} is not usable"));
+            }
+        }
+        for (k, stream) in self.streams.iter().enumerate() {
+            let mut before = f64::NEG_INFINITY;
+            for &(t, strength) in stream {
+                if !(t.is_finite() && strength.is_finite() && t >= before) {
+                    return Err(format!("stream {k} is not in order or not a number"));
+                }
+                before = t;
+            }
+        }
+        let mut before = f64::NEG_INFINITY;
+        for l in &self.lead {
+            if !(l.start.is_finite() && l.end.is_finite() && l.start >= before) {
+                return Err("chart has a lead that is not in order or not a number".into());
+            }
+            before = l.start;
+        }
+        Ok(())
+    }
+
     /// Whether the meter segments fit the chart, so that every lookup is defined: some, from 0, in
     /// order with no gap and each with a length (but for the segment of a song with nothing in
     /// it), of 2 to 7 beats to the bar and a beat of a length in quarter notes; the beats finite,
     /// in order, inside the song and each at a position in the bar of its segment; a new meter
     /// starting on a downbeat; the sections inside the song. The first thing wrong is the error.
     fn check_meter(&self) -> Result<(), String> {
+        self.check_numbers()?;
         let segs = &self.meter_segments;
         let (Some(first), Some(last)) = (segs.first(), segs.last()) else {
             return Err("no meter segments".into());
@@ -1836,7 +1951,7 @@ fn ranked(mut sections: Vec<Section>) -> Vec<Section> {
 
 /// Decodes `T` from the whole of `bytes`.
 fn decode_whole<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
-    let (value, consumed) = bincode_serde::decode_from_slice::<T, _>(bytes, config::standard())?;
+    let (value, consumed) = bincode_serde::decode_from_slice::<T, _>(bytes, feed_config())?;
     anyhow::ensure!(consumed == bytes.len(), "chart has trailing bytes");
     Ok(value)
 }
@@ -1908,7 +2023,7 @@ fn envelope(events: &[(f64, f64)], t: f64, decay: f64) -> f64 {
 
 /// A curve sampled every `hop` seconds, linearly between samples.
 fn curve(values: &[f64], hop: f64, t: f64) -> f64 {
-    if values.is_empty() || hop <= 0.0 {
+    if values.is_empty() || !(hop > 0.0 && hop.is_finite()) || !t.is_finite() {
         return 0.0;
     }
     let x = (t / hop).max(0.0);
@@ -3907,6 +4022,138 @@ mod tests {
         one.meter_segments.clear();
         let one = one.finish();
         assert!(Chart::decode(&one.encode().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn sections_out_of_order_or_overlapping_and_a_bad_song_section_are_refused() {
+        assert!(decoded_with(|_| {}).is_ok());
+        let section = |c: &Chart, start: f64, end: f64| Section {
+            start,
+            end,
+            ..c.sections[0].clone()
+        };
+        let cases: Vec<(&str, Box<dyn FnOnce(&mut Chart)>)> = vec![
+            (
+                "before the one before",
+                Box::new(|c| {
+                    let (a, b) = (section(c, 4.0, 5.0), section(c, 1.0, 2.0));
+                    c.sections = vec![a, b];
+                    c.section_loudness_lu = vec![0.0; 2];
+                }),
+            ),
+            (
+                "overlapping",
+                Box::new(|c| {
+                    let (a, b) = (section(c, 0.0, 5.0), section(c, 4.0, 6.0));
+                    c.sections = vec![a, b];
+                    c.section_loudness_lu = vec![0.0; 2];
+                }),
+            ),
+            (
+                "song start after end",
+                Box::new(|c| {
+                    c.song = Arc::from(vec![SongSection {
+                        start: 3.0,
+                        end: 1.0,
+                        level: 0.5,
+                    }])
+                }),
+            ),
+            (
+                "song before 0",
+                Box::new(|c| {
+                    c.song = Arc::from(vec![SongSection {
+                        start: -1.0,
+                        end: 1.0,
+                        level: 0.5,
+                    }])
+                }),
+            ),
+            (
+                "song level",
+                Box::new(|c| {
+                    c.song = Arc::from(vec![SongSection {
+                        start: 0.0,
+                        end: 1.0,
+                        level: f32::NAN,
+                    }])
+                }),
+            ),
+            (
+                "song end",
+                Box::new(|c| {
+                    c.song = Arc::from(vec![SongSection {
+                        start: 0.0,
+                        end: f32::INFINITY,
+                        level: 0.5,
+                    }])
+                }),
+            ),
+        ];
+        for (name, change) in cases {
+            assert!(decoded_with(change).is_err(), "{name}");
+        }
+    }
+
+    /// Many sections over a long curve: a chart that is in order decodes at once (each section
+    /// reads its own frames), and one whose sections all cover the whole song is refused before
+    /// any work is made from them, in every layout that has sections.
+    #[test]
+    fn many_sections_over_many_frames_decode_at_once_or_are_refused_at_once() {
+        const SECTIONS: usize = 20_000;
+        const FRAMES: usize = 400_000;
+        let mut big = chart();
+        let end = big.meter_segments.last().unwrap().end;
+        big.curves.hop = end / FRAMES as f64;
+        big.curves.feel = vec![1.0; FRAMES];
+        big.curves.drum_weight = vec![0.5; FRAMES];
+        let template = big.sections[0].clone();
+        let width = end / SECTIONS as f64;
+        let sections = |overlap: bool| -> Vec<Section> {
+            (0..SECTIONS)
+                .map(|i| Section {
+                    start: if overlap { 0.0 } else { i as f64 * width },
+                    end: if overlap { end } else { (i + 1) as f64 * width },
+                    ..template.clone()
+                })
+                .collect()
+        };
+        big.sections = sections(false);
+        big.section_loudness_lu = vec![0.0; SECTIONS];
+        big.anticipation.clear();
+        let started = std::time::Instant::now();
+        let decoded = Chart::decode(&big.encode().unwrap()).unwrap();
+        assert_eq!(decoded.sections.len(), SECTIONS);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        big.sections = sections(true);
+        let started = std::time::Instant::now();
+        assert!(Chart::decode(&big.encode().unwrap()).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // The layouts that make their meter segments after reading are refused before that.
+        let mut v2: ChartV2 = decode_whole(&from_hex(V2_CHART)[MAGIC.len() + 1..]).unwrap();
+        v2.curves.hop = end / FRAMES as f64;
+        v2.curves.feel = vec![1.0; FRAMES];
+        v2.sections = sections(true);
+        let mut bytes = MAGIC.to_vec();
+        bytes.push(2);
+        bytes.extend(bincode_serde::encode_to_vec(&v2, config::standard()).unwrap());
+        let started = std::time::Instant::now();
+        assert!(Chart::decode(&bytes).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -6089,5 +6336,136 @@ mod tests {
         assert!(2f64.powi(-126).is_normal() && 2f64.powi(-127).is_normal());
         assert!((220.0 * 2f64.powi(120)) as f32 <= f32::MAX);
         assert!((220.0 * 2f64.powi(121)) as f32 == f32::INFINITY);
+    }
+
+    /// A length prefix of `1 << 40` where the first list of the chart starts.
+    fn bomb_prefix() -> Vec<u8> {
+        let mut bytes = vec![253];
+        bytes.extend((1u64 << 40).to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_chart_that_claims_more_than_it_may_is_refused_without_allocating() {
+        // Version 6: the magic, the version, then a list that says it has 2^40 beats.
+        let mut v6 = MAGIC.to_vec();
+        v6.push(VERSION);
+        v6.extend(bomb_prefix());
+        assert!(Chart::decode(&v6).is_err());
+        // The feed of an earlier hub: its chart opens with the same list.
+        let mut feed = METER_FEED.to_vec();
+        feed.extend(bomb_prefix());
+        assert!(Chart::decode(&feed).is_err());
+        // The layouts before the prefix, and the older versions behind it.
+        assert!(Chart::decode(&bomb_prefix()).is_err());
+        for version in [2u8, 3, 4, 5] {
+            let mut old = MAGIC.to_vec();
+            old.push(version);
+            old.extend(bomb_prefix());
+            assert!(Chart::decode(&old).is_err(), "version {version}");
+        }
+        // And bytes past the most a chart may have are refused before they are read.
+        let big = vec![0u8; MAX_CHART_BYTES + 1];
+        let error = Chart::decode(&big).unwrap_err().to_string();
+        assert!(error.contains("more than"), "{error}");
+        // A chart under the limit still decodes.
+        assert!(Chart::decode(&chart().encode().unwrap()).is_ok());
+    }
+
+    /// The chart of the tests with `change` made to it, as the feed carries it.
+    fn decoded_with(change: impl FnOnce(&mut Chart)) -> anyhow::Result<Chart> {
+        let mut chart = chart();
+        change(&mut chart);
+        Chart::decode(&chart.encode()?)
+    }
+
+    #[test]
+    fn a_chart_with_a_number_that_is_not_one_is_refused() {
+        assert!(decoded_with(|_| {}).is_ok());
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        for v in bad {
+            let cases: Vec<(&str, Box<dyn FnOnce(&mut Chart)>)> = vec![
+                ("hop", Box::new(move |c| c.curves.hop = v)),
+                ("loudness", Box::new(move |c| c.curves.loudness[0] = v)),
+                ("brightness", Box::new(move |c| c.curves.brightness[0] = v)),
+                ("percussive", Box::new(move |c| c.curves.percussive[0] = v)),
+                ("beat_conf", Box::new(move |c| c.curves.beat_conf[0] = v)),
+                ("feel", Box::new(move |c| c.curves.feel[0] = v)),
+                ("beat strength", Box::new(move |c| c.beats[0].strength = v)),
+                (
+                    "beat confidence",
+                    Box::new(move |c| c.beats[0].confidence = v),
+                ),
+                (
+                    "section energy",
+                    Box::new(move |c| c.sections[0].energy = v),
+                ),
+                ("section rank", Box::new(move |c| c.sections[0].rank = v)),
+                ("section label", Box::new(move |c| c.sections[0].label = v)),
+                ("stream strength", Box::new(move |c| c.streams[0][0].1 = v)),
+                ("stream time", Box::new(move |c| c.streams[0][0].0 = v)),
+                ("lead start", Box::new(move |c| c.lead[0].start = v)),
+                (
+                    "meter confidence",
+                    Box::new(move |c| c.meter_confidence = v),
+                ),
+            ];
+            for (what, change) in cases {
+                assert!(decoded_with(change).is_err(), "{what} {v}");
+            }
+        }
+        // A hop of 0 or under with curves in the chart.
+        for hop in [0.0, -0.5] {
+            assert!(decoded_with(|c| c.curves.hop = hop).is_err(), "hop {hop}");
+        }
+        // Streams and the lead that are out of order break the searches by time.
+        assert!(
+            decoded_with(|c| {
+                c.streams[0] = vec![(2.0, 0.5), (1.0, 0.5)];
+            })
+            .is_err()
+        );
+        assert!(
+            decoded_with(|c| {
+                c.lead = vec![
+                    Lead {
+                        start: 8.0,
+                        end: 9.0,
+                        stream: 0.0,
+                    },
+                    Lead {
+                        start: 1.0,
+                        end: 2.0,
+                        stream: 0.0,
+                    },
+                ];
+            })
+            .is_err()
+        );
+        // Every beat of a chart that is not usable is refused at the same time as its curve.
+        assert!(
+            decoded_with(|c| c.kick_rolls = vec![KickRoll {
+                start: f64::NAN,
+                end: 1.0,
+                k: 2,
+                bpm: 100.0,
+                measured_bpm: 100.0,
+                strength: 0.5,
+            }])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_curve_with_no_usable_hop_or_time_reads_as_0() {
+        let values = [0.0, 1.0, 0.5];
+        assert_eq!(curve(&values, 0.5, 0.25), 0.5);
+        for hop in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            assert_eq!(curve(&values, hop, 0.25), 0.0, "hop {hop}");
+        }
+        for t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(curve(&values, 0.5, t), 0.0, "t {t}");
+        }
+        assert_eq!(curve(&[], 0.5, 0.25), 0.0);
     }
 }

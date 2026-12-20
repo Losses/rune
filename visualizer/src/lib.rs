@@ -794,13 +794,14 @@ impl Visualizer {
         playing: bool,
         fsio: Option<Arc<FsIo>>,
     ) {
-        self.set_playback_with_prior(path, position, playing, fsio, None, String::new());
+        let _ = self.set_playback_with_prior(path, position, playing, fsio, None, String::new());
     }
 
     /// [`Self::set_playback`] with the semantic prior the file's chart is made with, and the key
     /// that names it (see [`ChartSource::LocalFile`]): a chart kept under another key is not the
     /// one of this playback, so a track whose semantic record changed is analysed again. An empty
-    /// key and no prior are the signal alone.
+    /// key and no prior are the signal alone. Returns whether the playback was taken: `false`
+    /// where a remote source owns the visualizer and nothing changed.
     pub fn set_playback_with_prior(
         &self,
         path: Option<&Path>,
@@ -809,12 +810,12 @@ impl Visualizer {
         fsio: Option<Arc<FsIo>>,
         prior: Option<SemanticPrior>,
         prior_key: String,
-    ) {
+    ) -> bool {
         // The ownership check and the write share one lock acquisition, so a feed report
         // cannot install a remote source between them.
         let playback = lock(&self.shared.playback);
         if playback.source.is_remote() {
-            return;
+            return false;
         }
         let source = match path {
             Some(path) => ChartSource::LocalFile {
@@ -826,22 +827,24 @@ impl Visualizer {
             None => ChartSource::None,
         };
         self.take_local_playback(playback, source, position, playing);
+        true
     }
 
     /// [`Self::set_playback`] for a track this device's player streams, which has no file here:
     /// `id` names the track, the same for every download of it, and `audio` is the player's
     /// download of it, once it has one. Its chart is analysed from the download once all of it is
-    /// there.
+    /// there. Returns whether this device's player took the playback: `false` while a remote
+    /// source owns it, as [`Self::set_playback_with_prior`] does.
     pub fn set_stream_playback(
         &self,
         id: String,
         audio: Option<Arc<dyn WholeAudio>>,
         position: Duration,
         playing: bool,
-    ) {
+    ) -> bool {
         let playback = lock(&self.shared.playback);
         if playback.source.is_remote() {
-            return;
+            return false;
         }
         self.take_local_playback(
             playback,
@@ -849,6 +852,7 @@ impl Visualizer {
             position,
             playing,
         );
+        true
     }
 
     /// End the remote feed's ownership of the playback, as when this device's player becomes
@@ -2534,22 +2538,61 @@ mod tests {
         let song = || lock(&visualizer.shared.playback).generation;
         visualizer.set_feed_playback(Some(feed_item("remote")), Duration::ZERO, true);
         let remote = song();
-        visualizer.set_stream_playback(
+        assert!(!visualizer.set_stream_playback(
             "library/a".into(),
             Some(Arc::new(PendingAudio(1))),
             Duration::ZERO,
             true,
-        );
+        ));
         assert_eq!(song(), remote);
         assert!(visualizer.is_feed_playback());
         // Once the feed lets go, this device's stream is a new song.
         visualizer.release_feed();
         let released = song();
-        visualizer.set_stream_playback("library/a".into(), None, Duration::ZERO, true);
+        assert!(visualizer.set_stream_playback("library/a".into(), None, Duration::ZERO, true));
         assert_ne!(song(), released);
         assert!(matches!(
             lock(&visualizer.shared.playback).source,
             ChartSource::Stream { .. }
+        ));
+    }
+
+    #[test]
+    fn a_local_playback_says_whether_it_was_taken() {
+        let visualizer = Visualizer::new();
+        let path = Path::new("/music/a.flac");
+        let taken = visualizer.set_playback_with_prior(
+            Some(path),
+            Duration::ZERO,
+            true,
+            None,
+            None,
+            String::new(),
+        );
+        assert!(taken);
+        // A remote renderer owns the visualizer: nothing changes, and the caller is told.
+        visualizer.set_feed_playback(Some(feed_item("remote")), Duration::ZERO, true);
+        let generation = lock(&visualizer.shared.playback).generation;
+        let taken = visualizer.set_playback_with_prior(
+            Some(path),
+            Duration::ZERO,
+            true,
+            None,
+            None,
+            String::new(),
+        );
+        assert!(!taken);
+        assert_eq!(lock(&visualizer.shared.playback).generation, generation);
+        assert!(visualizer.is_feed_playback());
+        // Once the feed lets go, the local playback is taken again.
+        visualizer.release_feed();
+        assert!(visualizer.set_playback_with_prior(
+            Some(path),
+            Duration::ZERO,
+            true,
+            None,
+            None,
+            String::new()
         ));
     }
 

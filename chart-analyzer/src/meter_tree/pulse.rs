@@ -45,13 +45,13 @@ fn autocorrelation(width: usize) -> impl FnMut(&[f64]) -> ([f64; LAGS], f64) {
         data[width..].fill(0.0);
         forward
             .process_with_scratch(&mut data, &mut spectrum, &mut scratch)
-            .unwrap();
+            .unwrap_or_default();
         for bin in &mut spectrum {
             *bin = bin.norm_sqr().into();
         }
         inverse
             .process_with_scratch(&mut spectrum, &mut data, &mut scratch)
-            .unwrap();
+            .unwrap_or_default();
 
         // The inverse transform is unscaled. Only the first half is nonnegative lags.
         let energy = data[0] / n as f64;

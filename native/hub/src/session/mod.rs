@@ -1646,6 +1646,9 @@ struct ItemEventState {
     /// What the UI was last told `request` supports.
     capabilities: item_capabilities::Declared,
     feed_item: Option<PlayingItemRef>,
+    /// The prior key of the chart last sent to the controllers for `feed_item`: a prior that
+    /// resolves to another key later (a failed lookup that came right) sends it again.
+    feed_prior_key: Option<String>,
     feed_controller_count: usize,
     /// The semantic prior of the playing file, resolved once (see `prior_cache`).
     prior_cache: prior_cache::PriorCache,
@@ -1871,22 +1874,35 @@ async fn resolve_file_prior(
     if library.fsio.is_none() || path.as_os_str().is_empty() {
         return prior_cache::ResolvedPrior::default();
     }
-    if let Some(kept) = cache.get(library.library_id, path, refresh) {
+    if let Some(kept) = cache.get(library.library_id, path, refresh, std::time::Instant::now()) {
         return kept.clone();
     }
-    let resolved = resolve_file_prior_uncached(node, library, path).await;
-    cache.put(library.library_id, path, resolved.clone());
+    let (resolved, settled) = resolve_file_prior_uncached(node, library, path).await;
+    // A failed query or a file the catalog does not know yet is a miss: the signal alone for a few
+    // seconds, then looked up again, so a scan that ends meanwhile is found without an item change.
+    if settled {
+        cache.put(library.library_id, path, resolved.clone());
+    } else {
+        cache.put_miss(
+            library.library_id,
+            path,
+            resolved.clone(),
+            std::time::Instant::now(),
+        );
+    }
     resolved
 }
 
+/// The prior of the file and whether the catalog settled it: `false` for a failed query or a file
+/// it does not have yet, which the cache keeps only for a short time.
 async fn resolve_file_prior_uncached(
     node: &Arc<NodeContext>,
     library: &ResolvedLibrary,
     path: &Path,
-) -> prior_cache::ResolvedPrior {
+) -> (prior_cache::ResolvedPrior, bool) {
     let none = prior_cache::ResolvedPrior::default;
     let Some(fsio) = &library.fsio else {
-        return none();
+        return (none(), true);
     };
     use database::actions::file::get_file_by_path;
     use database::actions::semantic_prior::resolve_semantic_prior;
@@ -1901,29 +1917,37 @@ async fn resolve_file_prior_uncached(
         // The prior read the row of the lab's tone already; only where it read none (no content
         // hash, the prior off) is there one more read, which a failure of leaves the prior as it
         // is.
-        let tone = if resolved.tone_read {
-            resolved.song_tone.clone()
+        let (tone, tone_settled) = if resolved.tone_read {
+            (resolved.song_tone.clone(), true)
         } else {
-            load_song_tone(&*pooled.main_db, file.id)
-                .await
-                .unwrap_or_else(|error| {
+            match load_song_tone(&*pooled.main_db, file.id).await {
+                Ok(tone) => (tone, true),
+                // A failed read is no answer: the lookup comes again after the retry time.
+                Err(error) => {
                     log::debug!("No Semantic Tone for {}: {error:#}", path.display());
-                    None
-                })
+                    (None, false)
+                }
+            }
         };
-        Ok(Some((resolved, tone)))
+        Ok(Some((resolved, tone, tone_settled)))
     }
     .await;
     match resolved {
-        Ok(Some((resolved, tone))) => prior_cache::ResolvedPrior {
-            prior: resolved.prior,
-            prior_key: resolved.prior_key,
-            tone: tone.map(Arc::new),
-        },
-        Ok(None) => none(),
+        Ok(Some((resolved, tone, tone_settled))) => {
+            let settled = prior_cache::answer_settled(&resolved.prior_key, tone_settled);
+            (
+                prior_cache::ResolvedPrior {
+                    prior: resolved.prior,
+                    prior_key: resolved.prior_key,
+                    tone: tone.map(Arc::new),
+                },
+                settled,
+            )
+        }
+        Ok(None) => (none(), false),
         Err(error) => {
             log::debug!("No semantic prior for {}: {error:#}", path.display());
-            none()
+            (none(), false)
         }
     }
 }
@@ -2170,6 +2194,7 @@ async fn handle_status_event(
     }
     let item_changed = value.item != item_state.last_item;
     if item_changed {
+        item_state.feed_prior_key = None;
         item_state.cached_fields = None;
         item_state.stream_audio = None;
         item_state.metadata = PlayingItemMetadataSummary::default();
@@ -2287,16 +2312,22 @@ async fn handle_status_event(
     let stream = playing_stream(item_state, &value, file_path);
     // This device is the source: its player gives the spectrum and the chart is analysed here,
     // whether or not an item is loaded.
+    // The prior this report resolved for the file, which the controller feed below reuses.
+    let mut file_resolved: Option<prior_cache::ResolvedPrior> = None;
     match &stream {
         Some((id, _)) => {
-            node.visualizer().set_stream_playback(
+            let taken = node.visualizer().set_stream_playback(
                 id.clone(),
                 item_state.stream_audio.clone(),
                 value.position,
                 playing,
             );
-            // A stream has no Semantic Tone row here; what a local song left must not stay.
-            node.node_visualizer().set_song_info(None);
+            item_state.feed_prior_key = None;
+            // A stream has no Semantic Tone row here; what a local song left must not stay. A
+            // remote source owns the visualizer: the song it names is not cleared by this one.
+            if taken {
+                node.node_visualizer().set_song_info(None);
+            }
         }
         None => {
             // Resolved once for the file; again for a new item or when the controllers change,
@@ -2321,7 +2352,7 @@ async fn handle_status_event(
                 tone: resolved.tone.clone(),
                 prior: crate::visualizer::LabPriorState::of(resolved.prior.as_ref()),
             });
-            node.visualizer().set_playback_with_prior(
+            let taken = node.visualizer().set_playback_with_prior(
                 file_path,
                 value.position,
                 playing,
@@ -2329,10 +2360,14 @@ async fn handle_status_event(
                     .library
                     .as_ref()
                     .and_then(|library| library.fsio.clone()),
-                resolved.prior,
-                resolved.prior_key,
+                resolved.prior.clone(),
+                resolved.prior_key.clone(),
             );
-            node.node_visualizer().set_song_info(song_info);
+            file_resolved = Some(resolved);
+            // A remote source owns the visualizer: the song it names is not this one.
+            if taken {
+                node.node_visualizer().set_song_info(song_info);
+            }
         }
     }
     let ui_library_id = current_ui_library_id(node).await;
@@ -2384,6 +2419,7 @@ async fn handle_status_event(
 
     if attached_controllers == 0 {
         item_state.feed_item = None;
+        item_state.feed_prior_key = None;
     }
     // Only the chart of the download playing goes to controllers, and only while there are any:
     // the analysis of another stops, and so does its own when they go, though a chart analysed
@@ -2408,6 +2444,12 @@ async fn handle_status_event(
     let feed_item_changed = feed_item
         .as_ref()
         .is_some_and(|item| item_state.feed_item.as_ref() != Some(item));
+    // A prior that resolved to another key since the chart went out (a lookup that failed and
+    // came right) makes that chart stale: it goes out again, and the analyses in flight for the
+    // old prior stop.
+    let prior_key_changed = file_resolved.as_ref().is_some_and(|resolved| {
+        prior_cache::prior_key_changed(item_state.feed_prior_key.as_deref(), resolved)
+    });
     // The chart of a streamed track goes to the controllers once the player's download of it is
     // whole, and again for another download of it (the track loaded again) or other controllers.
     if attached_controllers > 0
@@ -2434,26 +2476,34 @@ async fn handle_status_event(
         );
     }
     if attached_controllers > 0
-        && (item_changed || controller_set_changed || feed_item_changed)
+        && (item_changed || controller_set_changed || feed_item_changed || prior_key_changed)
         && let Some(item) = feed_item
         && let Some(path) = file_path
         && let Some(library) = &item_state.library
         && let Some(library_fsio) = &library.fsio
     {
         item_state.feed_item = Some(item.clone());
+        if let Some(resolved) = &file_resolved {
+            item_state.feed_prior_key = Some(resolved.prior_key.clone());
+        }
         // A streamed track's path is empty: its chart goes to the controllers from the
         // player's download (above).
         if !path.as_os_str().is_empty() {
-            // The playback above resolved it for this report; a changed set of controllers or item
-            // already made it fresh, so this reads what is kept.
-            let resolved = resolve_file_prior(
-                node,
-                item_state.library.as_ref(),
-                &mut item_state.prior_cache,
-                Some(path),
-                false,
-            )
-            .await;
+            // The playback above resolved it for this report: the same answer goes to the
+            // controllers.
+            let resolved = match file_resolved {
+                Some(resolved) => resolved,
+                None => {
+                    resolve_file_prior(
+                        node,
+                        item_state.library.as_ref(),
+                        &mut item_state.prior_cache,
+                        Some(path),
+                        false,
+                    )
+                    .await
+                }
+            };
             let prior = resolved.prior.clone();
             let source = visualizer::ChartSource::LocalFile {
                 path: path.to_path_buf(),

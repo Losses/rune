@@ -324,6 +324,16 @@ pub const IMPACT_GAP: f64 = 6.0;
 /// The time constant (seconds) of `impact` fading.
 const IMPACT_DECAY: f64 = 0.35;
 
+/// The wall seconds of a frame as the signals count them: 0 for a time that is not finite or goes
+/// back.
+fn frame_seconds(wall_dt: f64) -> f64 {
+    if wall_dt.is_finite() {
+        wall_dt.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// What [`Signals::tick`] looks at in one frame, besides the raw [`MusicValues`].
 pub struct SignalInput<'a> {
     /// Whether the beat is to be trusted ([`super::inputs::beat_trusted`]).
@@ -510,6 +520,13 @@ impl TempoGlide {
         dt: f64,
         elapsed: f64,
     ) {
+        // A target that is not a number would stay in `value` for good (every later frame
+        // approaches or compares to it), and a frame time that is not finite would do the same.
+        if !target.is_finite() {
+            return;
+        }
+        let finite = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let (dt, elapsed) = (finite(dt), finite(elapsed));
         if first {
             (self.value, self.glide) = (target, 0.0);
         } else {
@@ -552,6 +569,9 @@ pub struct Signals {
     clock: f64,
     clock_target: f64,
     clock_trusted: bool,
+    /// The divisor the clock counted its beats by on the last trusted frame (1 unless the song is
+    /// shown slow): a change of it (a section of another pace) aligns the clock to the new bar.
+    clock_div: f64,
     /// The ease to `clock_target`: where it started, how fast the clock moved then (beats per
     /// second) and how long ago.
     clock_from: f64,
@@ -601,6 +621,7 @@ impl Default for Signals {
             clock: 0.0,
             clock_target: 0.0,
             clock_trusted: false,
+            clock_div: 1.0,
             clock_from: 0.0,
             clock_speed: 0.0,
             clock_age: 2.0 * CLOCK_STEP,
@@ -644,12 +665,15 @@ impl Signals {
             Some(before) if steady => input.song_time - before,
             _ => 0.0,
         };
-        self.time = Some(input.song_time);
+        // A song time that is not a number is no time: the next frame has none before it.
+        self.time = input.song_time.is_finite().then_some(input.song_time);
         self.chart = has_chart;
         // Two clocks of the wall time: the fades take at most [`MAX_WALL_DT`] of a frame (past it
         // they are over), and what counts time (the cooldowns, the glide, the beats since the last
         // beat, the phases of `clock` and `flow`) takes all of it.
-        let elapsed = input.wall_dt.max(0.0);
+        // A frame time that is not finite counts nothing: an infinite one would put `now` out of
+        // reach of every cooldown for good.
+        let elapsed = frame_seconds(input.wall_dt);
         let dt = elapsed.min(MAX_WALL_DT);
         self.now += elapsed;
         if !steady {
@@ -675,13 +699,9 @@ impl Signals {
         };
         self.follow_tempo(input, m, first, dt, elapsed);
         // A seek or the chart arriving or leaving changes what the beat counts from.
-        // The clock aligns to the whole bar, not the shown one: a bar shown in halves (`meter`)
-        // divides it, so the downbeat stays one at every gear.
-        let align_bar = match input.chart {
-            Some(c) if c.bar_quarters > 0.0 && c.bar_quarters.fract() == 0.0 => c.bar_quarters,
-            _ => meter,
-        };
-        self.run_clock(input, align_bar, m.hits, !steady, elapsed);
+        // The clock counts the shown beats, so it aligns to the shown bar (`meter`); a change of
+        // gear (see `clock_div`) aligns it again, to the bar of the new gear.
+        self.run_clock(input, meter, div, m.hits, !steady, elapsed);
         self.follow_lock(input, m, dt, elapsed);
         self.follow_energy(input, m, meter, first, dt);
         let cues = self.cues(input, m, steady, dt);
@@ -775,11 +795,29 @@ impl Signals {
 
     /// `clock`: with a beat to trust it runs at the beat's tempo with the beat's phase, and when it
     /// gets one, or the beat counts from elsewhere after a seek or a chart (`realign`), it also
-    /// takes its place in the bar (`meter`, the bar to align to: the whole bar, which every gear's bar divides). Without one it does not make up a tempo: each hit moves it on to
+    /// takes its place in the bar (`meter`, the bar to align to: the shown bar, in the shown beats
+    /// the clock counts, whose speed is `beat_tempo`, already told over `div` by `inputs::music`). Without one it does not make up a tempo: each hit moves it on to
     /// the next whole beat and it rests between hits, so that what steps on it steps on what is
     /// heard. It never goes back.
-    fn run_clock(&mut self, input: &SignalInput, meter: f64, hits: u32, realign: bool, dt: f64) {
+    fn run_clock(
+        &mut self,
+        input: &SignalInput,
+        meter: f64,
+        div: f64,
+        hits: u32,
+        realign: bool,
+        dt: f64,
+    ) {
+        let div = if input.chart.is_some_and(|c| c.visual_pace_slow) {
+            div.max(1.0)
+        } else {
+            1.0
+        };
+        let regeared = (div - self.clock_div).abs() > f64::EPSILON;
+        self.clock_div = div;
         if input.trusted {
+            // `beat_tempo` is already the shown tempo: `inputs::music` told the signals `bpm`
+            // divided by `div`, so the clock must not divide it again.
             let mut clock = self.clock + dt * self.beat_tempo.value / 60.0;
             let beat = match input.chart {
                 Some(c) if c.visual_pace_slow => c.visual_beat,
@@ -788,7 +826,7 @@ impl Signals {
             let phase = beat - beat.floor();
             // The whole beat nearest the clock that keeps the phase of `beat`.
             let mut whole = (clock - phase).round();
-            if !self.clock_trusted || realign {
+            if !self.clock_trusted || realign || regeared {
                 if meter.fract() == 0.0 {
                     let bar = meter as i64;
                     let ahead = (beat.floor() as i64 - whole as i64).rem_euclid(bar);
@@ -825,7 +863,13 @@ impl Signals {
     /// `flow`: moves on at the tempo, as much as the bands are loud against their average, so
     /// it slows in quiet passages and stops in silence.
     fn follow_flow(&mut self, dt: f64) {
+        if !(self.tempo.value.is_finite() && dt.is_finite()) {
+            return;
+        }
         let activity = (self.bands.iter().sum::<f64>() / 3.0).clamp(0.0, FLOW_MAX);
+        if !activity.is_finite() {
+            return;
+        }
         self.flow += dt * self.tempo.value / 60.0 * activity;
     }
 
@@ -916,7 +960,7 @@ impl Signals {
             self.bars_since_cue = 0;
             section
         } else if self.locked > CUE_LOCKED {
-            self.bars_since_cue += m.bars;
+            self.bars_since_cue = self.bars_since_cue.saturating_add(m.bars);
             (self.bars_since_cue >= CUE_BARS).then_some(CUE_BAR_STRENGTH)
         } else {
             self.bars_since_cue = 0;
@@ -986,7 +1030,14 @@ impl Signals {
     fn follow_bands(&mut self, m: &MusicValues, dt: f64) {
         let levels = [m.bass, m.mids, m.treble];
         for (band, level) in self.bands.iter_mut().zip(levels) {
+            if !band.is_finite() {
+                *band = 0.0;
+            }
             let level = f64::from(level);
+            // A level that is not a number says nothing: the band stays where it was.
+            if !level.is_finite() {
+                continue;
+            }
             let tau = if level > *band {
                 BAND_ATTACK
             } else {
@@ -1052,12 +1103,18 @@ impl Default for FlashLimiter {
 
 impl FlashLimiter {
     /// Whether an event at wall time `now` may fire; when it may, it is counted.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn take(&mut self, now: f64) -> bool {
+        // A time that is not finite is no time to count: it would stay in `times` and either
+        // never leave the window or never enter it.
+        if !now.is_finite() {
+            return false;
+        }
         // The oldest of the last three: when it is still inside the window, so are all three.
         let oldest = (0..FLASH_COUNT)
             .min_by(|&a, &b| self.times[a].total_cmp(&self.times[b]))
             .unwrap_or(0);
-        if now - self.times[oldest] <= FLASH_WINDOW {
+        if !(now - self.times[oldest] > FLASH_WINDOW) {
             return false;
         }
         self.times[oldest] = now;
@@ -1072,6 +1129,125 @@ mod tests {
 
     /// The wall time of one frame in these tests.
     const DT: f64 = 0.05;
+
+    #[test]
+    fn a_time_that_is_not_finite_never_opens_the_flash_window() {
+        for bad in [f64::INFINITY, f64::NAN, f64::NEG_INFINITY] {
+            let mut limiter = FlashLimiter::default();
+            assert!(!limiter.take(bad), "{bad}");
+            // It left nothing behind: the limit holds as if it had not been asked.
+            assert!(limiter.take(0.0) && limiter.take(0.1) && limiter.take(0.2));
+            assert!(!limiter.take(bad));
+            assert!(!limiter.take(0.5), "{bad}");
+            assert!(limiter.take(1.3));
+        }
+    }
+
+    #[test]
+    fn a_frame_time_that_is_not_finite_counts_nothing() {
+        let rhythm = Rhythm::default();
+        for bad in [f64::INFINITY, f64::NAN, f64::NEG_INFINITY] {
+            let mut signals = Signals::default();
+            let mut m = MusicValues::default();
+            let mut at = 0.0;
+            for wall_dt in [DT, bad, DT, DT] {
+                at += DT;
+                signals.tick(
+                    &SignalInput {
+                        trusted: false,
+                        chart: None,
+                        rhythm: &rhythm,
+                        song_time: at,
+                        wall_dt,
+                    },
+                    &mut m,
+                );
+            }
+            assert!(signals.now.is_finite(), "{bad}");
+            assert!(signals.flow.is_finite() && signals.tempo.value.is_finite());
+            assert!((signals.now - 3.0 * DT).abs() < 1e-9, "{}", signals.now);
+        }
+    }
+
+    #[test]
+    fn a_song_time_that_is_not_finite_is_kept_out_of_the_signals() {
+        let rhythm = Rhythm::default();
+        let mut signals = Signals::default();
+        let mut m = MusicValues::default();
+        for song_time in [1.0, f64::NAN, f64::INFINITY, 1.1] {
+            signals.tick(
+                &SignalInput {
+                    trusted: false,
+                    chart: None,
+                    rhythm: &rhythm,
+                    song_time,
+                    wall_dt: DT,
+                },
+                &mut m,
+            );
+            assert!(signals.time.is_none_or(f64::is_finite));
+            assert!(signals.now.is_finite());
+        }
+    }
+
+    #[test]
+    fn a_band_level_that_is_not_a_number_does_not_reach_the_flow() {
+        let mut signals = Signals::default();
+        signals.tempo.value = 120.0;
+        let loud = MusicValues {
+            bass: 0.5,
+            mids: 0.5,
+            treble: 0.5,
+            ..Default::default()
+        };
+        signals.follow_bands(&loud, DT);
+        signals.follow_flow(DT);
+        let flow = signals.flow;
+        assert!(flow > 0.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let broken = MusicValues {
+                bass: bad,
+                mids: bad,
+                treble: bad,
+                ..loud
+            };
+            signals.follow_bands(&broken, DT);
+            assert!(signals.bands.iter().all(|b| b.is_finite()), "{bad}");
+            signals.follow_flow(DT);
+            assert!(signals.flow.is_finite() && signals.flow >= flow, "{bad}");
+        }
+        // A band that already is not a number is let go, so the flow does not stay stuck.
+        signals.bands = [f64::NAN; 3];
+        signals.follow_bands(&loud, DT);
+        assert!(signals.bands.iter().all(|b| b.is_finite()));
+        let before = signals.flow;
+        signals.follow_flow(DT);
+        assert!(signals.flow.is_finite() && signals.flow > before);
+    }
+
+    #[test]
+    fn a_tempo_target_that_is_not_a_number_is_not_followed() {
+        let mut glide = TempoGlide::default();
+        glide.follow(120.0, (true, true), true, true, DT, DT);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            glide.follow(bad, (true, true), true, false, DT, DT);
+            assert_eq!(glide.value, 120.0);
+            assert_eq!(glide.target, 120.0);
+        }
+        // A frame time that is not finite does not carry the value away either.
+        for bad in [f64::NAN, f64::INFINITY] {
+            glide.follow(90.0, (false, true), false, false, bad, bad);
+            assert!(glide.value.is_finite() && glide.glide.is_finite(), "{bad}");
+        }
+        // Nor does it make the flow of the music jump or stop being a number.
+        let mut signals = Signals::default();
+        signals.tempo.value = f64::NAN;
+        signals.follow_flow(DT);
+        assert_eq!(signals.flow, 0.0);
+        signals.tempo.value = 100.0;
+        signals.follow_flow(f64::NAN);
+        assert_eq!(signals.flow, 0.0);
+    }
 
     /// The window is closed: events at 0, 0.1 and 0.2 s leave none for 1.0 s, so a closed window
     /// `[t, t + 1.0]` never holds more than three; one at 1.0 s waits until after it.

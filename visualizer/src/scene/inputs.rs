@@ -1344,6 +1344,118 @@ mod tests {
         );
     }
 
+    /// A song shown at `div` times its beat, as the player tells it: the live rhythm has the
+    /// grid's tempo (`120 * div`), the chart state has the shown beat.
+    fn slow_frame(
+        events: &mut EventCounter,
+        div: u32,
+        visual_beat: f64,
+        song_time: f64,
+        dt: f64,
+    ) -> MusicValues {
+        let state = ChartState {
+            visual_pace_slow: div > 1,
+            visual_pace_divisor: div,
+            visual_beat,
+            visual_grid_beat: visual_beat,
+            grid_beat: visual_beat * f64::from(div),
+            bar_quarters: 4.0,
+            beats_per_bar: 4.0,
+            ..Default::default()
+        };
+        let rhythm = Rhythm {
+            bpm: 120.0 * f64::from(div),
+            beat: visual_beat * f64::from(div),
+            confidence: 0.9,
+            ..Default::default()
+        };
+        music(
+            &rhythm,
+            Some(&state),
+            Levels::default(),
+            (song_time, true),
+            events,
+            dt,
+        )
+    }
+
+    /// The tempo goes from the rhythm to the clock divided once: at 120 shown beats a minute the
+    /// clock moves 2 a second whatever the divisor, through frames and through a stall (a stall
+    /// does not lose a whole beat).
+    #[test]
+    fn a_slow_song_clock_runs_at_the_shown_tempo_through_frames_and_a_stall() {
+        for div in [2, 3] {
+            let mut events = EventCounter::default();
+            let (mut t, mut beat) = (0.0, 0.0);
+            let mut m = slow_frame(&mut events, div, beat, t, 0.0);
+            for _ in 0..120 {
+                (t, beat) = (t + 1.0 / 60.0, beat + 2.0 / 60.0);
+                m = slow_frame(&mut events, div, beat, t, 1.0 / 60.0);
+            }
+            assert!((f64::from(m.beat_tempo) - 120.0).abs() < 0.5, "{div}");
+            assert!(
+                (f64::from(m.clock) - beat).abs() < 0.02,
+                "{div}: {}",
+                m.clock
+            );
+            // A stall of 0.9 s moves the song 1.8 shown beats; the clock goes with it.
+            (t, beat) = (t + 0.9, beat + 1.8);
+            let m = slow_frame(&mut events, div, beat, t, 0.9);
+            assert!(
+                (f64::from(m.clock) - beat).abs() < 0.02,
+                "div {div}: the stall left the clock at {} for beat {beat}",
+                m.clock
+            );
+        }
+    }
+
+    /// A seek puts the clock in its place in the shown bar: 2 shown beats for 4/4 at half, and
+    /// the beat's own whole number where the shown bar is not a whole number of beats (4/4 at a
+    /// third). It never goes back.
+    #[test]
+    fn a_slow_song_clock_realigns_to_the_shown_bar_after_a_seek() {
+        for (div, seek_beat) in [(2, 5.0), (3, 7.25)] {
+            let mut events = EventCounter::default();
+            let (mut t, mut beat) = (0.0, 0.0);
+            slow_frame(&mut events, div, beat, t, 0.0);
+            let mut last = 0.0;
+            for _ in 0..30 {
+                (t, beat) = (t + 1.0 / 60.0, beat + 2.0 / 60.0);
+                last = f64::from(slow_frame(&mut events, div, beat, t, 1.0 / 60.0).clock);
+            }
+            let m = slow_frame(&mut events, div, seek_beat, t + 30.0, 1.0 / 60.0);
+            let clock = f64::from(m.clock);
+            assert!(clock >= last, "div {div}: the clock went back");
+            if div == 2 {
+                assert_eq!(m.meter, 2.0);
+                assert_eq!((clock - seek_beat).rem_euclid(2.0), 0.0, "{clock}");
+                assert!(clock - last < 2.0 + 1.0, "{clock} jumped ahead of {last}");
+            } else {
+                assert_eq!(clock, seek_beat);
+            }
+        }
+    }
+
+    /// A change of gear (a slow intro into a fast chorus) aligns the clock to the bar of the new
+    /// gear at once.
+    #[test]
+    fn a_change_of_gear_aligns_the_clock_to_the_new_bar_end_to_end() {
+        let mut events = EventCounter::default();
+        let (mut t, mut beat) = (0.0, 0.0);
+        slow_frame(&mut events, 2, beat, t, 0.0);
+        let mut last = 0.0;
+        for _ in 0..30 {
+            (t, beat) = (t + 1.0 / 60.0, beat + 2.0 / 60.0);
+            last = f64::from(slow_frame(&mut events, 2, beat, t, 1.0 / 60.0).clock);
+        }
+        // The chorus counts whole beats, and its shown beat 9 is position 1 of a bar of 4.
+        let m = slow_frame(&mut events, 1, 9.0, t + 1.0 / 60.0, 1.0 / 60.0);
+        let clock = f64::from(m.clock);
+        assert!(clock >= last);
+        assert_eq!(m.meter, 4.0);
+        assert_eq!((clock - 9.0).rem_euclid(4.0), 0.0, "{clock}");
+    }
+
     #[test]
     fn a_slow_frame_still_counts_every_beat() {
         let mut events = EventCounter::default();

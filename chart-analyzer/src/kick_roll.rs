@@ -240,15 +240,21 @@ fn spans(
             .filter(|w| w[0] >= s.start && w[1] <= s.end)
             .map(|w| w[1] - w[0])
             .collect();
-        if inside.is_empty() {
+        if inside.is_empty() || s.strengths.is_empty() {
+            continue;
+        }
+        // Beats on the same time (a duplicate) or a median of lags that is 0 would make a tempo
+        // of inf or NaN.
+        let (med_inside, med_lag) = (median(&inside), median(&s.lags));
+        if !(med_inside > 0.0 && med_inside.is_finite() && med_lag > 0.0 && med_lag.is_finite()) {
             continue;
         }
         out.push(KickRoll {
             start: s.start,
             end: s.end,
             k: s.k,
-            bpm: f64::from(s.k) * 60.0 / median(&inside),
-            measured_bpm: 60.0 * FPS / median(&s.lags),
+            bpm: f64::from(s.k) * 60.0 / med_inside,
+            measured_bpm: 60.0 * FPS / med_lag,
             strength: s.strengths.iter().sum::<f64>() / s.strengths.len() as f64,
         });
     }
@@ -400,5 +406,19 @@ mod tests {
         let rolls = spans(&hits, &beats_t, &flat(0.3), 0.0232, &Params::default());
         let ks: Vec<u8> = rolls.iter().map(|r| r.k).collect();
         assert_eq!(ks, [4, 3, 4], "{rolls:?}");
+    }
+
+    #[test]
+    fn beats_on_the_same_time_make_no_roll_of_infinite_tempo() {
+        let (low, beats) = song(true);
+        // Every beat three times: the intervals inside a roll have a median of 0.
+        let repeated: Vec<f64> = beats.iter().flat_map(|&t| [t, t, t]).collect();
+        let rolls = detect(&low, &repeated, &flat(0.3), 0.0232, &Params::default());
+        assert!(
+            rolls
+                .iter()
+                .all(|r| r.bpm.is_finite() && r.bpm > 0.0 && r.measured_bpm.is_finite()),
+            "{rolls:?}"
+        );
     }
 }

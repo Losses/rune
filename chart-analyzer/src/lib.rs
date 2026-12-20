@@ -4,6 +4,10 @@
 //! tempo and beat pieces in `tempo`, the sections and phrases in `sections` and the event
 //! streams and lead in `streams`, `decode` is `load()`.
 
+/// How many FFT plan sizes each plan cache keeps; a size asked for after that is planned for the
+/// call alone, so the caches cannot grow with whatever sizes a caller asks for.
+pub(crate) const MAX_FFT_PLANS: usize = 64;
+
 pub mod back;
 pub mod bundle;
 pub mod chart;

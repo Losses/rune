@@ -1,4 +1,5 @@
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 
 import '../../../bindings/bindings.dart';
 import '../../../providers/visualizer_lab.dart';
@@ -113,8 +114,9 @@ class LabPlayCardBody extends StatelessWidget {
 
 /// The body of the Song page: what the chart and the song's Semantic Tone say
 /// of the song, in sections that flow into columns as the Play page's do. It
-/// listens to [VisualizerLabProvider.song] alone, which changes with a song or
-/// a plan, never with a frame.
+/// listens to [VisualizerLabProvider.song], which changes with a song or a plan,
+/// never with a frame, and to whether the plan is paused by a forced level (see
+/// [_PausedBuilder]), which changes with a click, not with a frame either.
 class LabSongBody extends StatelessWidget {
   const LabSongBody({
     super.key,
@@ -136,17 +138,17 @@ class LabSongBody extends StatelessWidget {
         primary: false,
         child: ValueListenableBuilder<LabSongInfo?>(
           valueListenable: lab.song,
-          builder: (context, info, _) {
-            // Read as the page is built, not listened to: it changes with a
-            // click on the Play page, and then the song changes too.
-            final paused = lab.now.value?.forcedLevel != null;
-            return _SongSections(
+          builder: (context, info, _) => _PausedBuilder(
+            now: lab.now,
+            // A click on the Play page forces a level, and the song does not
+            // change with it: the page that says "not ready" must follow.
+            builder: (context, paused) => _SongSections(
               info: info,
               paused: paused,
               flowHeight: constraints.maxHeight,
               analysisExtras: analysisExtras,
-            );
-          },
+            ),
+          ),
         ),
       ),
     );
@@ -167,6 +169,53 @@ class LabSongBody extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Builds with whether a level is forced (the plan is paused), from the frame
+/// readout `now`: it listens to it but rebuilds only when that answer changes,
+/// not with each frame's readout.
+class _PausedBuilder extends StatefulWidget {
+  const _PausedBuilder({required this.now, required this.builder});
+
+  final ValueListenable<VisualizerLabNow?> now;
+  final Widget Function(BuildContext context, bool paused) builder;
+
+  @override
+  State<_PausedBuilder> createState() => _PausedBuilderState();
+}
+
+class _PausedBuilderState extends State<_PausedBuilder> {
+  late bool _paused = widget.now.value?.forcedLevel != null;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.now.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(_PausedBuilder old) {
+    super.didUpdateWidget(old);
+    if (old.now != widget.now) {
+      old.now.removeListener(_changed);
+      widget.now.addListener(_changed);
+      _paused = widget.now.value?.forcedLevel != null;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.now.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _changed() {
+    final paused = widget.now.value?.forcedLevel != null;
+    if (paused != _paused) setState(() => _paused = paused);
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _paused);
 }
 
 class _SongSections extends StatelessWidget {

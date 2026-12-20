@@ -189,18 +189,37 @@ fn median_of_refs(intervals: &[&Interval]) -> Option<f64> {
 
 /// The mean of the finite values of `curve` at the frames that `keep` allows, or none where there
 /// is none, the curve is empty or its hop is not a step.
-fn mean_over(curve: &[f64], hop: f64, keep: impl Fn(f64) -> bool) -> Option<f64> {
+fn mean_over(
+    curve: &[f64],
+    hop: f64,
+    (start, end): (f64, f64),
+    keep: impl Fn(f64) -> bool,
+) -> Option<f64> {
     if !(hop > 0.0 && hop.is_finite()) {
         return None;
     }
     let (mut sum, mut n) = (0.0, 0usize);
-    for (i, &v) in curve.iter().enumerate() {
-        if v.is_finite() && keep(i as f64 * hop) {
+    let frames = frames_between(curve.len(), hop, start, end);
+    let first = frames.start;
+    for (i, &v) in curve[frames].iter().enumerate() {
+        if v.is_finite() && keep((first + i) as f64 * hop) {
             sum += v.clamp(0.0, 1.0);
             n += 1;
         }
     }
     (n > 0).then(|| sum / n as f64)
+}
+
+/// The frames of a curve of `len` frames a `hop` apart that can lie in `[start, end]`, a little
+/// wider than that so that rounding cannot drop one (the caller still tests each by its time): a
+/// section reads its own frames, not the whole curve. Empty where either end is not a number.
+fn frames_between(len: usize, hop: f64, start: f64, end: f64) -> std::ops::Range<usize> {
+    if start.is_nan() || end.is_nan() {
+        return 0..0;
+    }
+    let hi = (((end / hop).ceil() + 2.0).max(0.0) as usize).min(len);
+    let lo = (((start / hop).floor() - 1.0).max(0.0) as usize).min(hi);
+    lo..hi
 }
 
 impl Chart {
@@ -243,9 +262,12 @@ impl Chart {
             drum_weight: self.drum_weight.clamp(0.0, 1.0) as f32,
             drumless: self.drumless(),
             visual_pace_divisor: self.visual_pace_divisor(),
-            percussive: mean_over(&self.curves.percussive, self.curves.hop, |t| {
-                !silent(&self.silent_spans, t)
-            })
+            percussive: mean_over(
+                &self.curves.percussive,
+                self.curves.hop,
+                (f64::NEG_INFINITY, f64::INFINITY),
+                |t| !silent(&self.silent_spans, t),
+            )
             .map(|p| p as f32),
             kick_rolls: self.kick_rolls.iter().map(KickRollFact::from).collect(),
             sections,
@@ -390,10 +412,13 @@ impl Chart {
     pub(super) fn section_bpm(&self, i: usize, intervals: &[Interval]) -> Option<f64> {
         let s = self.sections.get(i)?;
         let last = i + 1 == self.sections.len();
-        let inside: Vec<&Interval> = intervals
-            .iter()
-            .filter(|iv| iv.t >= s.start && (iv.t < s.end || (last && iv.t <= s.end)))
-            .collect();
+        if s.start.is_nan() || s.end.is_nan() {
+            return None;
+        }
+        // The intervals are in the order of the beats: the section's are one run of them.
+        let lo = intervals.partition_point(|iv| iv.t < s.start);
+        let hi = lo + intervals[lo..].partition_point(|iv| iv.t < s.end || (last && iv.t <= s.end));
+        let inside: Vec<&Interval> = intervals[lo..hi].iter().collect();
         median_of_refs(&inside)
     }
 
@@ -407,12 +432,13 @@ impl Chart {
         if !(c.hop > 0.0 && c.hop.is_finite()) {
             return None;
         }
-        let mut pairs: Vec<(f64, f64)> = c
-            .feel
+        let frames = frames_between(c.feel.len(), c.hop, s.start, s.end);
+        let first = frames.start;
+        let mut pairs: Vec<(f64, f64)> = c.feel[frames]
             .iter()
             .enumerate()
             .filter_map(|(k, &v)| {
-                let t = k as f64 * c.hop;
+                let t = (first + k) as f64 * c.hop;
                 let inside = t >= s.start && (t < s.end || (last && t <= s.end));
                 (inside && v.is_finite() && v > 0.0 && !silent(&self.silent_spans, t))
                     .then_some((v, 1.0))
@@ -429,7 +455,13 @@ impl Chart {
         let beats = &self.beats;
         let (mut total, mut slow) = (0.0, 0.0);
         let mut by = [0.0f64; 2];
-        for k in 0..beats.len().saturating_sub(1) {
+        if start.is_nan() || end.is_nan() {
+            return 1;
+        }
+        // The beats are in order: those between `start` and `end` are one run of them.
+        let lo = beats.partition_point(|b| b.t < start);
+        let hi = lo + beats[lo..].partition_point(|b| b.t < end || (last && b.t <= end));
+        for k in lo..hi.min(beats.len().saturating_sub(1)) {
             let t = beats[k].t;
             if !(t >= start && (t < end || (last && t <= end))) {
                 continue;
@@ -498,7 +530,7 @@ impl Chart {
     /// section), or the song's weight where the curve cannot tell.
     pub(super) fn section_drums(&self, start: f64, end: f64, last: bool) -> f32 {
         let c = &self.curves;
-        mean_over(&c.drum_weight, c.hop, |t| {
+        mean_over(&c.drum_weight, c.hop, (start, end), |t| {
             t >= start && (t < end || (last && t <= end))
         })
         .unwrap_or_else(|| self.drum_weight.clamp(0.0, 1.0)) as f32

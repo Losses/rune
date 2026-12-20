@@ -284,7 +284,9 @@ class LabTimelineData {
   final double length;
   final List<LabSection> sections;
 
-  /// The kick rolls of the chart, over the sections band.
+  /// The kick rolls of the chart: what the Song card sums up and what a
+  /// section's hover tip says of the rolls inside it. Not drawn over the
+  /// sections band.
   final List<LabKickRollSpan> kickRolls;
 
   /// Sorted by time.

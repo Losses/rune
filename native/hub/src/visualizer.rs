@@ -98,6 +98,73 @@ pub(crate) struct LabSongInfo {
     pub prior: LabPriorState,
 }
 
+/// Floats are the same when their bits order equal (`total_cmp`): unlike `==`, a NaN is the same
+/// as itself, so a view that holds one does not look changed on every report.
+fn same_f64(a: f64, b: f64) -> bool {
+    a.total_cmp(&b).is_eq()
+}
+
+fn same_f32(a: f32, b: f32) -> bool {
+    a.total_cmp(&b).is_eq()
+}
+
+fn same_pairs(a: &[(String, f64)], b: &[(String, f64)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((n, x), (m, y))| n == m && same_f64(*x, *y))
+}
+
+fn same_tone(a: &SongTone, b: &SongTone) -> bool {
+    same_pairs(&a.tones, &b.tones)
+        && same_pairs(&a.tags, &b.tags)
+        && a.calibrated_model == b.calibrated_model
+        && a.channels.len() == b.channels.len()
+        && a.channels.iter().zip(&b.channels).all(|(x, y)| {
+            x.slug == y.slug
+                && x.name == y.name
+                && x.mood == y.mood
+                && same_f64(x.score, y.score)
+                && same_f64(x.threshold, y.threshold)
+        })
+}
+
+impl LabPriorState {
+    /// Equal as `==` has it, but a NaN is the same as a NaN.
+    fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DspOnly, Self::DspOnly) => true,
+            (
+                Self::Given {
+                    acoustic_solo: a,
+                    confidence: c,
+                    used: u,
+                },
+                Self::Given {
+                    acoustic_solo: b,
+                    confidence: d,
+                    used: v,
+                },
+            ) => same_f32(*a, *b) && same_f32(*c, *d) && u == v,
+            _ => false,
+        }
+    }
+}
+
+impl LabSongInfo {
+    /// Equal as `==` has it, but a NaN (of the prior or of the tone) is the same as a NaN, so the
+    /// version of the view is not bumped by every status report of a view that holds one.
+    fn same_as(&self, other: &Self) -> bool {
+        self.song == other.song
+            && self.prior.same_as(&other.prior)
+            && match (&self.tone, &other.tone) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || same_tone(a, b),
+                _ => false,
+            }
+    }
+}
+
 impl NodeVisualizer {
     pub(crate) fn new(visualizer: Arc<Visualizer>) -> Self {
         visualizer.set_local_time(device_local_time);
@@ -118,7 +185,12 @@ impl NodeVisualizer {
     /// The version moves only when the view differs.
     pub(crate) fn set_song_info(&self, info: Option<LabSongInfo>) {
         let mut kept = self.song_info.lock().unwrap_or_else(|e| e.into_inner());
-        if *kept != info {
+        let same = match (&*kept, &info) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_as(b),
+            _ => false,
+        };
+        if !same {
             *kept = info;
             self.song_info_version.fetch_add(1, Ordering::AcqRel);
         }
@@ -658,6 +730,43 @@ mod song_info_tests {
         assert_eq!(node.song_info_for(None), None);
         node.set_song_info(None);
         assert_eq!(node.song_info_for(Some("a.flac")), None);
+    }
+
+    #[test]
+    fn a_nan_in_the_song_info_does_not_bump_the_version_each_time() {
+        use ::database::actions::semantic_tone::SongToneChannel;
+        let nan_info = || LabSongInfo {
+            song: "a.flac".to_owned(),
+            tone: Some(Arc::new(SongTone {
+                tones: vec![("energy".to_owned(), f64::NAN)],
+                channels: vec![SongToneChannel {
+                    slug: "calm".to_owned(),
+                    name: "Calm".to_owned(),
+                    mood: true,
+                    score: f64::NAN,
+                    threshold: 0.5,
+                }],
+                tags: vec![("mood:happy".to_owned(), f64::NAN)],
+                calibrated_model: true,
+            })),
+            prior: LabPriorState::Given {
+                acoustic_solo: f32::NAN,
+                confidence: f32::NAN,
+                used: false,
+            },
+        };
+        let node = NodeVisualizer::new(Arc::new(Visualizer::new()));
+        node.set_song_info(Some(nan_info()));
+        let after_first = node.song_info_version();
+        // A new value with the same NaNs (as every report makes it): the same view.
+        node.set_song_info(Some(nan_info()));
+        node.set_song_info(Some(nan_info()));
+        assert_eq!(node.song_info_version(), after_first);
+        // A real change still counts.
+        let mut changed = nan_info();
+        changed.prior = LabPriorState::DspOnly;
+        node.set_song_info(Some(changed));
+        assert_eq!(node.song_info_version(), after_first + 1);
     }
 
     #[test]

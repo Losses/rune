@@ -172,15 +172,21 @@ fn fine(t: f64) -> usize {
 /// weighted by `downbeat_weights`.
 fn accents(f: &Front, nc: usize, r: &Rhythm, grid: &[f64], params: &Params) -> Vec<f64> {
     let ctimes = &r.ctimes;
+    if ctimes.is_empty() || nc == 0 || f.chroma.is_empty() || r.loud01.is_empty() || grid.is_empty()
+    {
+        return vec![0.0; grid.len()];
+    }
+    // The frames there are chroma for: `nc` and the times may each be short of the other.
+    let limit = nc.min(f.chroma.len()).min(ctimes.len()).min(r.loud01.len());
     let bi: Vec<usize> = grid
         .iter()
-        .map(|&t| searchsorted(ctimes, t).min(ctimes.len() - 1))
+        .map(|&t| searchsorted(ctimes, t).min(limit - 1))
         .collect();
-    let chroma = &f.chroma[..nc];
+    let chroma = &f.chroma[..limit];
     let mut bchroma: Vec<[f64; 12]> = Vec::with_capacity(bi.len());
     for (i, &a) in bi.iter().enumerate() {
-        let c = bi.get(i + 1).copied().unwrap_or(ctimes.len());
-        let frames = &chroma[a..c.max(a + 1)];
+        let c = bi.get(i + 1).copied().unwrap_or(limit);
+        let frames = &chroma[a..c.max(a + 1).min(limit)];
         let mut v = [0.0; 12];
         for fr in frames {
             v.iter_mut().zip(fr).for_each(|(x, y)| *x += y);
@@ -458,6 +464,11 @@ fn search(f: &Front, nc: usize, r: &Rhythm, params: &Params, scale: f64) -> Opti
             )
     };
     let priors: Vec<f64> = CATALOG.iter().map(prior).collect();
+    // Scores are divided by the priors: a prior that is not a positive number (custom `Params`)
+    // would make every score `inf` or NaN, so there is no search.
+    if !priors.iter().all(|&p| p > 0.0 && p.is_finite()) {
+        return None;
+    }
     // Per window and meter, the best phase and its score.
     let nm = CATALOG.len();
     let mut score = vec![vec![f64::NEG_INFINITY; nm]; windows.len()];
@@ -581,8 +592,14 @@ fn search(f: &Front, nc: usize, r: &Rhythm, params: &Params, scale: f64) -> Opti
 
 /// The meter search: see the module's text. `None` when the song keeps `back::rhythm`'s beats,
 /// meter and tempo (it has too few beats, is too short, or stays in 3/4 or 4/4 all through).
-pub fn plan(f: &Front, nc: usize, r: &Rhythm, params: &Params) -> Option<Plan> {
+/// `duration` (s) is the song's length: the last segment ends there.
+pub fn plan(f: &Front, nc: usize, r: &Rhythm, params: &Params, duration: f64) -> Option<Plan> {
     if r.beats_t.len() < ACCENT_WINDOW_BEATS || r.tempo.bpm <= 0.0 {
+        return None;
+    }
+    // The margin divides the contrast of each window: one that is not a positive number makes
+    // every confidence NaN.
+    if !(params.meter_margin > 0.0 && params.meter_margin.is_finite()) {
         return None;
     }
     let beat = search(f, nc, r, params, 1.0)?;
@@ -608,13 +625,13 @@ pub fn plan(f: &Front, nc: usize, r: &Rhythm, params: &Params) -> Option<Plan> {
     if !scaled && constant {
         return None;
     }
-    let mut plan = build(&s, r, params, scaled)?;
+    let mut plan = build(&s, r, params, scaled, duration)?;
     // The flag says the quarter note's tempo was moved by 3/2, not that a meter counts in threes.
     plan.scaled_3_over_2 = scaled && (plan.bpm / r.tempo.bpm - 1.5).abs() < 0.1;
     Some(plan)
 }
 
-fn build(s: &Search, r: &Rhythm, params: &Params, scaled: bool) -> Option<Plan> {
+fn build(s: &Search, r: &Rhythm, params: &Params, scaled: bool, duration: f64) -> Option<Plan> {
     let Search {
         grid,
         d,
@@ -784,8 +801,11 @@ fn build(s: &Search, r: &Rhythm, params: &Params, scaled: bool) -> Option<Plan> 
             .collect();
         segments.push(MeterSegment {
             start: seg_start[k],
-            // The last stretch runs to the end of the song, which `bundle::from_chart` knows.
-            end: seg_start.get(k + 1).copied().unwrap_or(f64::NAN),
+            // The last stretch runs to the end of the song.
+            end: seg_start
+                .get(k + 1)
+                .copied()
+                .unwrap_or_else(|| round_to(duration, 3)),
             numerator: m.numerator,
             denominator: m.denominator,
             beats_per_bar: m.beats,
@@ -816,4 +836,56 @@ fn build(s: &Search, r: &Rhythm, params: &Params, scaled: bool) -> Option<Plan> 
         bpm,
         scaled_3_over_2: scaled,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::back::rhythm;
+    use crate::front::{SR, front_with};
+    use std::f64::consts::TAU;
+
+    /// 8 s of a kick every half second, analysed: the front end, its frame counts and the rhythm.
+    fn rig() -> (Front, usize, Rhythm, Params) {
+        let params = Params::default();
+        let mut x = vec![0.0f32; SR * 8];
+        for k in 0..16 {
+            let start = k * SR / 2;
+            for i in 0..SR / 10 {
+                let t = i as f64 / SR as f64;
+                x[start + i] = ((TAU * 70.0 * t).sin() * (-t / 0.05).exp() * 0.5) as f32;
+            }
+        }
+        let f = front_with(&x, &params);
+        let (nf, nc) = (f.flux.len(), f.loud.len());
+        let r = rhythm(&f, nf, nc, &params);
+        (f, nc, r, params)
+    }
+
+    #[test]
+    fn accents_of_nothing_to_read_are_zeros_of_the_grid() {
+        let (f, nc, mut r, params) = rig();
+        let grid: Vec<f64> = (0..16).map(|i| i as f64 * 0.25).collect();
+        let full = accents(&f, nc, &r, &grid, &params);
+        assert_eq!(full.len(), grid.len());
+        // No coarse frame times, no coarse frames, no grid.
+        let times = std::mem::take(&mut r.ctimes);
+        assert_eq!(accents(&f, nc, &r, &grid, &params), vec![0.0; grid.len()]);
+        r.ctimes = times;
+        assert_eq!(accents(&f, 0, &r, &grid, &params), vec![0.0; grid.len()]);
+        assert!(accents(&f, nc, &r, &[], &params).is_empty());
+        // Fewer frames than times, and more frames than there are: no slice past the end.
+        for short in [1, 2, nc / 2] {
+            assert_eq!(accents(&f, short, &r, &grid, &params).len(), grid.len());
+        }
+        assert_eq!(accents(&f, nc + 50, &r, &grid, &params).len(), grid.len());
+        r.ctimes.truncate(3);
+        assert_eq!(accents(&f, nc, &r, &grid, &params).len(), grid.len());
+        // A loudness shorter than the times and the chroma: no index past its end.
+        let loud = std::mem::take(&mut r.loud01);
+        assert_eq!(accents(&f, nc, &r, &grid, &params), vec![0.0; grid.len()]);
+        r.loud01 = loud;
+        r.loud01.truncate(2);
+        assert_eq!(accents(&f, nc, &r, &grid, &params).len(), grid.len());
+    }
 }

@@ -8,6 +8,10 @@ use sea_orm_migration::prelude::*;
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
+/// The lookup of the rows a scan still has to make (by model, vocabulary and extraction mode of
+/// the current analysis), which the columns of this migration are part of.
+const PENDING_INDEX: &str = "idx_media_analysis_semantic_tone_pending_lookup";
+
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
@@ -47,10 +51,34 @@ impl MigrationTrait for Migration {
                 )
                 .await?;
         }
+        manager
+            .create_index(
+                Index::create()
+                    .name(PENDING_INDEX)
+                    .table(MediaAnalysisSemanticTone::Table)
+                    .col(Alias::new("analysis_version"))
+                    .col(Alias::new("model_sha256"))
+                    .col(MediaAnalysisSemanticTone::VocabVersion)
+                    .col(MediaAnalysisSemanticTone::ExtractionMode)
+                    .col(Alias::new("file_id"))
+                    .if_not_exists()
+                    .to_owned(),
+            )
+            .await?;
         Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // SQLite cannot drop a column an index holds: the index goes first.
+        manager
+            .drop_index(
+                Index::drop()
+                    .if_exists()
+                    .name(PENDING_INDEX)
+                    .table(MediaAnalysisSemanticTone::Table)
+                    .to_owned(),
+            )
+            .await?;
         for (name, column) in [
             ("vocab_version", MediaAnalysisSemanticTone::VocabVersion),
             ("extraction_mode", MediaAnalysisSemanticTone::ExtractionMode),
@@ -85,6 +113,46 @@ mod tests {
     use super::*;
     use sea_orm_migration::MigratorTrait;
     use sea_orm_migration::sea_orm::Database;
+
+    async fn pending_index_count(db: &sea_orm_migration::sea_orm::DatabaseConnection) -> i64 {
+        use sea_orm_migration::sea_orm::{ConnectionTrait, Statement};
+        db.query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            format!(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = '{PENDING_INDEX}'"
+            ),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_pending_lookup_index_is_made_once_and_dropped_with_the_columns() {
+        let _ = crate::initialize_node_id("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        crate::Migrator::up(&db, None).await.unwrap();
+        let manager = SchemaManager::new(&db);
+        assert_eq!(pending_index_count(&db).await, 1);
+        // Again: no second index and no error.
+        Migration.up(&manager).await.unwrap();
+        assert_eq!(pending_index_count(&db).await, 1);
+        // The way back drops the index and then the columns it holds, which SQLite refuses
+        // otherwise.
+        Migration.down(&manager).await.unwrap();
+        assert_eq!(pending_index_count(&db).await, 0);
+        assert!(
+            !manager
+                .has_column("media_analysis_semantic_tone", "vocab_version")
+                .await
+                .unwrap()
+        );
+        Migration.down(&manager).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+        assert_eq!(pending_index_count(&db).await, 1);
+    }
 
     #[tokio::test]
     async fn the_columns_are_added_once_and_dropped_cleanly() {

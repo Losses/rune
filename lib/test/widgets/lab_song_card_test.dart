@@ -399,6 +399,28 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a level forced while a song shows with no profile pauses the '
+      'page at once, and freeing it says Not ready again', (tester) async {
+    await pump(tester, _desktop);
+    await openSong(tester);
+    await show(tester, LabSongInfo(song: _song(tone: false)));
+    expect(find.text('Not ready'), findsOneWidget);
+    // No new song: only the readout changes.
+    lab.now.value = const VisualizerLabNow(
+      effects: VisualizerLabEffects(cut: [], lens: []),
+      forcedLevel: VisualizerLabLevel.b,
+    );
+    await tester.pump();
+    expect(find.text('Plan paused while the level is forced'), findsOneWidget);
+    expect(find.text('Not ready'), findsNothing);
+    lab.now.value = const VisualizerLabNow(
+      effects: VisualizerLabEffects(cut: [], lens: []),
+    );
+    await tester.pump();
+    expect(find.text('Not ready'), findsOneWidget);
+    expect(find.text('Plan paused while the level is forced'), findsNothing);
+  });
+
   testWidgets('no Semantic Tone: one Tone line, prior says DSP '
       'only', (tester) async {
     await pump(tester, _desktop);
