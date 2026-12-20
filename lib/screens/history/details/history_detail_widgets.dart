@@ -438,35 +438,83 @@ class DetailDelta extends StatelessWidget {
   }
 }
 
-/// A flexible row of tiles whose text can grow vertically. The width belongs
-/// to the containing section, not the full application or display.
-class DetailGrid extends StatelessWidget {
+/// A flexible row of tiles whose text can grow vertically. On horizontal
+/// panoramas with bounded height, tiles wrap into additional columns to the
+/// right (Settings-style) instead of scrolling vertically.
+class DetailGrid extends StatelessWidget implements HistoryHorizontalExpandable {
   const DetailGrid({
     super.key,
     required this.children,
     this.minWidth = 110,
     this.maxColumns = 3,
     this.spacing = 12,
+    this.squareTiles = false,
   });
 
   final List<Widget> children;
   final int maxColumns;
   final double minWidth;
   final double spacing;
+  final bool squareTiles;
 
   @override
   Widget build(BuildContext context) {
     if (children.isEmpty) return const SizedBox.shrink();
-    final min = MediaQuery.textScalerOf(context).scale(14) / 14 * minWidth;
+    final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final min = scale * minWidth;
+    final layout = HistoryStageLayoutScope.maybeOf(context);
+    final paneScope = HistoryPaneScope.maybeOf(context);
+    final isHorizontal = (layout?.isHorizontal ?? false) && paneScope != null;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final available = constraints.maxWidth;
+        final available = constraints.hasBoundedWidth
+            ? constraints.maxWidth
+            : (paneScope?.columnWidth ?? 340);
         final columns = ((available + spacing) / (min + spacing)).floor().clamp(
           1,
           math.min(maxColumns, children.length),
         );
         final width = (available - (columns - 1) * spacing) / columns;
-        return Wrap(
+        final maxHeight = constraints.hasBoundedHeight
+            ? constraints.maxHeight
+            : (paneScope?.availableHeight ?? double.infinity);
+
+        if (isHorizontal && maxHeight.isFinite && children.length > columns) {
+          final rowHeight = squareTiles ? width : 96.0 * scale;
+          final rows = math.max(
+            1,
+            ((maxHeight + spacing) / (rowHeight + spacing)).floor(),
+          );
+          final neededColumns = (children.length / rows).ceil();
+          if (neededColumns > columns) {
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              spacing: spacing,
+              children: [
+                for (var col = 0; col < neededColumns; col++)
+                  SizedBox(
+                    width: width,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: spacing,
+                      children: [
+                        for (var r = 0; r < rows; r++)
+                          if (col * rows + r < children.length)
+                            HistoryEntrance(
+                              index: col * rows + r,
+                              child: children[col * rows + r],
+                            ),
+                      ],
+                    ),
+                  ),
+              ],
+            );
+          }
+        }
+
+        final wrap = Wrap(
           spacing: spacing,
           runSpacing: spacing,
           children: [
@@ -477,6 +525,9 @@ class DetailGrid extends StatelessWidget {
               ),
           ],
         );
+        return constraints.hasBoundedWidth
+            ? wrap
+            : SizedBox(width: available, child: wrap);
       },
     );
   }
@@ -851,7 +902,10 @@ class DetailDisclosure extends StatelessWidget {
 
 /// Bounded, keyboard-operable pages keep long logs out of a nested scrolling
 /// region and prevent a thousand offscreen artwork requests on first paint.
-class DetailPager extends StatefulWidget {
+/// On horizontal panoramas with bounded height, visible items wrap into
+/// side-by-side columns when they exceed the available height.
+class DetailPager extends StatefulWidget
+    implements HistoryHorizontalExpandable {
   const DetailPager({
     super.key,
     required this.itemCount,
@@ -892,7 +946,13 @@ class _DetailPagerState extends State<DetailPager> {
     final page = _page.clamp(0, count - 1);
     final from = page * widget.pageSize;
     final to = math.min(widget.itemCount, from + widget.pageSize);
+    final visibleCount = to - from;
     final s = S.of(context);
+    final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final layout = HistoryStageLayoutScope.maybeOf(context);
+    final paneScope = HistoryPaneScope.maybeOf(context);
+    final isHorizontal = (layout?.isHorizontal ?? false) && paneScope != null;
+
     Widget step(bool next) {
       final target = (page + (next ? 1 : -1)) % count;
       final label =
@@ -904,12 +964,8 @@ class _DetailPagerState extends State<DetailPager> {
       );
     }
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (count > 1)
-          Wrap(
+    final header = count > 1
+        ? Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               step(false),
@@ -919,14 +975,80 @@ class _DetailPagerState extends State<DetailPager> {
               ),
               step(true),
             ],
-          ),
-        for (var i = from; i < to; i++)
-          HistoryEntrance(
-            key: ValueKey(i),
-            index: i - from,
-            child: widget.builder(context, i),
-          ),
-      ],
+          )
+        : null;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final columnWidth = constraints.hasBoundedWidth
+            ? constraints.maxWidth
+            : (paneScope?.columnWidth ?? 340);
+        final maxHeight = constraints.hasBoundedHeight
+            ? constraints.maxHeight
+            : (paneScope?.availableHeight ?? double.infinity);
+
+        if (isHorizontal && maxHeight.isFinite) {
+          final headerAllowance = header != null ? 48.0 * scale : 0.0;
+          final itemsPerCol = math.max(
+            1,
+            ((maxHeight - headerAllowance) / (60.0 * scale)).floor(),
+          );
+          if (visibleCount > itemsPerCol) {
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (header != null)
+                  SizedBox(width: columnWidth, child: header),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 24,
+                  children: [
+                    for (var col = 0; col < visibleCount; col += itemsPerCol)
+                      SizedBox(
+                        width: columnWidth,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (
+                              var offset = col;
+                              offset < math.min(col + itemsPerCol, visibleCount);
+                              offset++
+                            )
+                              HistoryEntrance(
+                                key: ValueKey(from + offset),
+                                index: offset,
+                                child: widget.builder(context, from + offset),
+                              ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            );
+          }
+        }
+
+        final column = Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ?header,
+            for (var i = from; i < to; i++)
+              HistoryEntrance(
+                key: ValueKey(i),
+                index: i - from,
+                child: widget.builder(context, i),
+              ),
+          ],
+        );
+        return constraints.hasBoundedWidth
+            ? column
+            : SizedBox(width: columnWidth, child: column);
+      },
     );
   }
 }

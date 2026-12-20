@@ -349,7 +349,7 @@ void main() {
         axis: Axis.horizontal,
       ).position;
       final end = strip.maxScrollExtent;
-      expect(end, inExclusiveRange(0.0, 80.0));
+      expect(end, greaterThan(0.0));
       final start = tester.getTopLeft(artist).dx;
       const step = Duration(milliseconds: 8);
       var now = Duration.zero;

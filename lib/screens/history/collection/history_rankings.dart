@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -88,7 +90,8 @@ class RankedHistoryEntity {
 
 /// A responsive wall of square album art with rank badges and captions
 /// overlaid using Rune's canonical [NamedTileCover] gradient pattern.
-class HistoryAlbumWall extends StatelessWidget {
+class HistoryAlbumWall extends StatelessWidget
+    implements HistoryHorizontalExpandable {
   const HistoryAlbumWall({super.key, required this.entries});
   final List<RankedHistoryEntity> entries;
 
@@ -100,6 +103,7 @@ class HistoryAlbumWall extends StatelessWidget {
     return DetailGrid(
       spacing: 8,
       minWidth: 116,
+      squareTiles: true,
       children: [
         for (final entry in entries)
           HistoryMediaTile(
@@ -338,7 +342,10 @@ class HistoryTrackRow extends StatelessWidget {
 }
 
 /// A ranked track list with a single focus target and full label per track.
-class HistoryTrackRanking extends StatelessWidget {
+/// On horizontal panoramas with bounded height, rows split into side-by-side
+/// columns instead of scrolling vertically.
+class HistoryTrackRanking extends StatelessWidget
+    implements HistoryHorizontalExpandable {
   const HistoryTrackRanking({super.key, required this.entries});
   final List<RankedHistoryEntity> entries;
 
@@ -346,29 +353,74 @@ class HistoryTrackRanking extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = HistoryMetro.of(context);
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final layout = HistoryStageLayoutScope.maybeOf(context);
+    final paneScope = HistoryPaneScope.maybeOf(context);
+    final isHorizontal = (layout?.isHorizontal ?? false) && paneScope != null;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = constraints.maxWidth < 270 * scale;
-        return Column(
+        final columnWidth = constraints.hasBoundedWidth
+            ? constraints.maxWidth
+            : (paneScope?.columnWidth ?? 340);
+        final compact = columnWidth < 270 * scale;
+        final maxHeight = constraints.hasBoundedHeight
+            ? constraints.maxHeight
+            : (paneScope?.availableHeight ?? double.infinity);
+
+        Widget buildEntry(int i, RankedHistoryEntity entry) => HistoryEntrance(
+          index: i,
+          child: HistoryAction(
+            label: entry.label(context),
+            tooltip: entry.label(context),
+            onPressed: () => entry.open(context),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 2, bottom: 4),
+              child: _track(context, entry, m, scale, compact),
+            ),
+          ),
+        );
+
+        if (isHorizontal && maxHeight.isFinite && entries.isNotEmpty) {
+          final rowPitch = (compact ? 98.0 : 56.0) * scale;
+          final rows = math.max(1, ((maxHeight + 4) / rowPitch).floor());
+          if (entries.length > rows) {
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              spacing: 24,
+              children: [
+                for (var col = 0; col < entries.length; col += rows)
+                  SizedBox(
+                    width: columnWidth,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 4,
+                      children: [
+                        for (
+                          var i = col;
+                          i < math.min(col + rows, entries.length);
+                          i++
+                        )
+                          buildEntry(i, entries[i]),
+                      ],
+                    ),
+                  ),
+              ],
+            );
+          }
+        }
+
+        final column = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           spacing: 4,
           children: [
-            for (final (i, entry) in entries.indexed)
-              HistoryEntrance(
-                index: i,
-                child: HistoryAction(
-                  label: entry.label(context),
-                  tooltip: entry.label(context),
-                  onPressed: () => entry.open(context),
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 2, bottom: 4),
-                    child: _track(context, entry, m, scale, compact),
-                  ),
-                ),
-              ),
+            for (final (i, entry) in entries.indexed) buildEntry(i, entry),
           ],
         );
+        return constraints.hasBoundedWidth
+            ? column
+            : SizedBox(width: columnWidth, child: column);
       },
     );
   }

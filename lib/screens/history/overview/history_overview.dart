@@ -144,7 +144,7 @@ class HistoryOverview extends StatelessWidget {
             HistoryEntrance(
               horizontal: horizontal,
               child: SizedBox(
-                width: double.infinity,
+                width: horizontal ? 560 : double.infinity,
                 height: coverHeight,
                 child: MergeSemantics(
                   child: HistoryAction(

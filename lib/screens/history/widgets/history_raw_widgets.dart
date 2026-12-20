@@ -482,9 +482,31 @@ class _HistoryScrollState extends State<_HistoryScroll> {
   }
 }
 
-// Keep a pane's heading stationary while the user reads an overflowing body.
-class _PaneScroll {
-  final controller = ScrollController();
+/// Marker interface for widgets inside [HistoryRawPane] that manage their own
+/// multi-column horizontal expansion when vertical height is bounded.
+abstract interface class HistoryHorizontalExpandable {}
+
+/// Metrics of the enclosing horizontal panorama pane.
+class HistoryPaneScope extends InheritedWidget {
+  const HistoryPaneScope({
+    super.key,
+    required this.columnWidth,
+    required this.availableHeight,
+    required super.child,
+  });
+
+  final double columnWidth;
+  final double availableHeight;
+
+  static HistoryPaneScope? maybeOf(BuildContext context) {
+    return context.dependOnInheritedWidgetOfExactType<HistoryPaneScope>();
+  }
+
+  @override
+  bool updateShouldNotify(HistoryPaneScope oldWidget) {
+    return columnWidth != oldWidget.columnWidth ||
+        availableHeight != oldWidget.availableHeight;
+  }
 }
 
 /// Shared pane heading. Tappable headings use the same tab order, focus ring
@@ -594,16 +616,16 @@ class HistoryStageSection extends StatelessWidget {
       child: child,
     );
 
-    return SizedBox(
-      width: paneWidth,
-      child: isHorizontal
-          ? Provider<_PaneScroll>(
-              create: (_) => _PaneScroll(),
-              dispose: (_, pane) => pane.controller.dispose(),
+    return isHorizontal
+        ? ConstrainedBox(
+            constraints: BoxConstraints(minWidth: paneWidth),
+            child: HistoryPaneScope(
+              columnWidth: width,
+              availableHeight: layout?.availableHeight ?? double.infinity,
               child: section,
-            )
-          : section,
-    );
+            ),
+          )
+        : SizedBox(width: paneWidth, child: section);
   }
 }
 
@@ -647,9 +669,9 @@ class _CompactHistoryPeriodBar extends StatelessWidget {
 /// Constrained-width column for raw History metrics and lists inside a section
 /// container.
 ///
-/// Uses `width: 340` by default on horizontal desktop stages (with internal
-/// vertical scrolling when bounded by viewport height) and `double.infinity`
-/// on narrow vertical layouts.
+/// Uses `width: 340` by default on horizontal desktop stages (wrapping into
+/// additional columns to the right when bounded by viewport height) and
+/// `double.infinity` on narrow vertical layouts.
 class HistoryRawPane extends StatelessWidget {
   const HistoryRawPane({
     super.key,
@@ -669,53 +691,97 @@ class HistoryRawPane extends StatelessWidget {
     final layout = HistoryStageLayoutScope.maybeOf(context);
     final isHorizontal = layout?.isHorizontal ?? false;
 
-    final spacedChildren = <Widget>[];
-    for (int i = 0; i < children.length; i++) {
-      if (i > 0 && spacing > 0) {
-        spacedChildren.add(SizedBox(height: spacing));
-      }
-      spacedChildren.add(children[i]);
-    }
-
-    Widget content = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: spacedChildren,
-    );
-
-    if (padding != null) {
-      content = Padding(padding: padding!, child: content);
-    }
-
     if (!isHorizontal) {
+      final spacedChildren = <Widget>[];
+      for (int i = 0; i < children.length; i++) {
+        if (i > 0 && spacing > 0) {
+          spacedChildren.add(SizedBox(height: spacing));
+        }
+        spacedChildren.add(children[i]);
+      }
+
+      Widget content = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: spacedChildren,
+      );
+
+      if (padding != null) {
+        content = Padding(padding: padding!, child: content);
+      }
+
       return SizedBox(width: double.infinity, child: content);
     }
 
+    final paneScope = HistoryPaneScope.maybeOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         final maxHeight = constraints.hasBoundedHeight
             ? constraints.maxHeight
-            : layout!.availableHeight;
-        return SizedBox(
-          width:
-              width ??
-              (constraints.hasBoundedWidth ? constraints.maxWidth : 340),
-          child: maxHeight.isFinite
-              ? ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxHeight: math.max(0, maxHeight),
+            : (paneScope?.availableHeight ?? layout!.availableHeight);
+        final columnWidth =
+            width ??
+            (constraints.hasBoundedWidth
+                ? constraints.maxWidth
+                : (paneScope?.columnWidth ?? 340));
+        final resolvedPadding = padding?.resolve(Directionality.of(context));
+        final innerMaxHeight = maxHeight.isFinite
+            ? math.max(0.0, maxHeight - (resolvedPadding?.vertical ?? 0.0))
+            : double.infinity;
+
+        if (!innerMaxHeight.isFinite) {
+          final spacedChildren = <Widget>[];
+          for (int i = 0; i < children.length; i++) {
+            if (i > 0 && spacing > 0) {
+              spacedChildren.add(SizedBox(height: spacing));
+            }
+            spacedChildren.add(children[i]);
+          }
+          Widget content = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: spacedChildren,
+          );
+          if (padding != null) {
+            content = Padding(padding: padding!, child: content);
+          }
+          return ConstrainedBox(
+            constraints: BoxConstraints(minWidth: columnWidth),
+            child: content,
+          );
+        }
+
+        Widget content = Semantics(
+          explicitChildNodes: true,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minWidth: columnWidth,
+              maxHeight: innerMaxHeight,
+            ),
+            child: Wrap(
+              direction: Axis.vertical,
+              spacing: spacing,
+              runSpacing: 28,
+              clipBehavior: Clip.none,
+              children: [
+                for (final child in children)
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: AlignmentDirectional.topStart,
+                    child: child is HistoryHorizontalExpandable
+                        ? child
+                        : SizedBox(width: columnWidth, child: child),
                   ),
-                  child: SingleChildScrollView(
-                    primary: false,
-                    controller: context.watch<_PaneScroll?>()?.controller,
-                    padding: EdgeInsetsDirectional.only(
-                      end: desktopScrollbarGutterFor(),
-                    ),
-                    child: content,
-                  ),
-                )
-              : content,
+              ],
+            ),
+          ),
         );
+
+        if (padding != null) {
+          content = Padding(padding: padding!, child: content);
+        }
+
+        return content;
       },
     );
   }
