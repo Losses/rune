@@ -206,24 +206,31 @@ class _CosmosPanelState extends State<CosmosPanel> {
         else if (_c.nearby.isEmpty)
           _caption(s.historyCosmosNoMatch)
         else
-          for (final (number, index) in _c.nearby.indexed)
-            Builder(
-              key: ValueKey(_c.map.id(index)),
-              builder: (context) {
-                final row = _PanelTrackRow(
-                  number: number + 1,
-                  title: _title(_c.map.id(index)),
-                  subtitle: _c.artist(_c.map.id(index)),
-                  onPressed: () {
-                    _c.select(index);
-                    if (widget.overlay) _c.sidebar.collapseAll();
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            spacing: 4,
+            children: [
+              for (final (number, index) in _c.nearby.indexed)
+                Builder(
+                  key: ValueKey(_c.map.id(index)),
+                  builder: (context) {
+                    final row = _PanelTrackRow(
+                      number: number + 1,
+                      title: _title(_c.map.id(index)),
+                      subtitle: _c.artist(_c.map.id(index)),
+                      onPressed: () {
+                        _c.select(index);
+                        if (widget.overlay) _c.sidebar.collapseAll();
+                      },
+                    );
+                    return number < 8
+                        ? HistoryEntrance(index: number, child: row)
+                        : row;
                   },
-                );
-                return number < 8
-                    ? HistoryEntrance(index: number, child: row)
-                    : row;
-              },
-            ),
+                ),
+            ],
+          ),
       ],
     ];
     return LayoutBuilder(
@@ -679,9 +686,12 @@ class _CosmosPanelState extends State<CosmosPanel> {
                 },
               );
               final key = ValueKey(('month_track', id));
-              return i < 8
+              final child = i < 8
                   ? HistoryEntrance(index: i, key: key, child: row)
                   : KeyedSubtree(key: key, child: row);
+              return i + 1 < trackIds.length
+                  ? Padding(padding: const EdgeInsets.only(bottom: 4), child: child)
+                  : child;
             },
           ),
         ),
@@ -875,13 +885,12 @@ class _CosmosPanelState extends State<CosmosPanel> {
   Widget _stops(BuildContext context, {Widget? header}) {
     final s = S.of(context);
     final scale = MediaQuery.textScalerOf(context);
-    final extent = math.max(
-      52.0,
-      math.max(
-        historyActionExtent,
-        scale.scale(18) * 1.25 + scale.scale(13) * 1.35 + 1 + 6 + 6,
-      ),
+    const rowGap = 4.0;
+    final rowHeight = math.max(
+      historyActionExtent,
+      scale.scale(18) * 1.25 + scale.scale(13) * 1.35 + 1 + 2 + 4,
     );
+    final extent = rowHeight + rowGap;
     final monthFormat = DateFormat.yMMMM(verifiedHistoryDateLocale(context));
     _revealStep(extent, hasHeader: header != null);
     final path = _c.pathId;
@@ -922,9 +931,13 @@ class _CosmosPanelState extends State<CosmosPanel> {
               );
               // Never fade in every new row while scrolling a long playlist.
               final key = ValueKey((path, index));
-              return index < 8
+              final child = index < 8
                   ? HistoryEntrance(index: index, key: key, child: row)
                   : KeyedSubtree(key: key, child: row);
+              return Padding(
+                padding: const EdgeInsets.only(bottom: rowGap),
+                child: child,
+              );
             },
           ),
         ),
