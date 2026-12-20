@@ -24,6 +24,8 @@ const LIGHT: f32 = 4.0;
 const LIGHT_LEAST: f32 = 10.0;
 const CRESTS: f32 = 12.0;
 const MOMENTS: usize = 128;
+/// Ring cells of the slot stamps: `slot_cell` wraps at this.
+const CELLS: usize = 128;
 
 const FLAKE_HALF_EXTENTS: V3 = V3(1.0, 1.0, 0.08);
 
@@ -43,6 +45,11 @@ const WAVE_SIGMA: f32 = 2.65;
 const WAVE_DECAY: f32 = 0.9;
 /// A wave's strength ramps in over this long, so that nothing jumps by more than 0.35 in a frame.
 const WAVE_ATTACK: f32 = 0.1;
+/// Time constant of the beat kick following its target. The target jumps by 0.865 on a beat,
+/// which turns every emoji by about 0.30 rad (17 degrees) in one frame, all together. A 35 ms lag
+/// takes up about 38% of the step in the first frame at 60 fps (about 0.11 rad): no hard throw
+/// of the whole screen, and the beat still lands crisp.
+const KICK_SMOOTH: f32 = 0.035;
 const POP_BREATHE: f32 = 0.35;
 const POP_TILT: f32 = 0.38;
 const POP_SCALE: f32 = 0.32;
@@ -252,6 +259,10 @@ pub struct EmojiTunnelState {
     scr: Vec<V4>,
     moments: Vec<V4>,
     moment_count: f32,
+    /// Per emoji cell and lane, the move it runs or last ran.
+    moves: Vec<ActiveMove>,
+    /// The same for the close-up.
+    hero_move: ActiveMove,
     bar_age: f32,
     note_rate: f32,
     last_slot: f32,
@@ -318,6 +329,8 @@ impl Default for EmojiTunnelState {
             scr: vec![V4::default(); ITEMS],
             moments: vec![V4::default(); MOMENTS],
             moment_count: 0.0,
+            moves: vec![ActiveMove::REST; CELLS * PER],
+            hero_move: ActiveMove::REST,
             bar_age: 1000.0,
             note_rate: 0.0,
             last_slot: 0.0,
@@ -367,6 +380,23 @@ const PM_ROCK: usize = 5;
 const PM_DANCE: usize = 6;
 const PM_MELODY: usize = 7;
 const PM_MOVE_TIME: usize = 8;
+
+/// One move of an emoji card: when it began, how strong it is, and how long it runs (the move
+/// time at its start).
+#[derive(Clone, Copy)]
+struct ActiveMove {
+    start: f32,
+    strength: f32,
+    len: f32,
+}
+
+impl ActiveMove {
+    const REST: Self = Self {
+        start: -1e9,
+        strength: 0.0,
+        len: 0.0,
+    };
+}
 const PM_BADGES: usize = 9;
 const PM_CROWD: usize = 10;
 const PM_BADGE_SIZE: usize = 11;
@@ -490,7 +520,15 @@ fn colour_made(k: usize) -> V3 {
 }
 
 fn slot_cell(n: f32) -> usize {
-    ((n as i32).rem_euclid(128)) as usize
+    ((n as i32).rem_euclid(CELLS as i32)) as usize
+}
+
+/// First slot of the sliding window of `SLOTS` slots, for travel `s` and camera forward `fwd_z`:
+/// it sits just behind the camera, and slides back as the camera turns around.
+fn window_base(s: f32, fwd_z: f32) -> f32 {
+    let here = (s / SLOT_LEN).floor();
+    let away = fwd_z.clamp(-1.0, 1.0).acos();
+    here - 4.0 - ((SLOTS - 8) as f32 * smoothstep(1.1, 2.04, away)).floor()
 }
 
 fn screen_uv(p: V2, aspect: f32) -> V2 {
@@ -610,27 +648,71 @@ impl EmojiTunnelState {
         self.colour = lp + lt;
     }
 
-    fn moment_for(&self, ctx: &UpdateContext, id: V2) -> V2 {
+    /// The newest moment that reaches `id` and is still running: `(start time, strength, length)`.
+    /// A moment expires after its own length, which `update` only ever shortens (to the move
+    /// time), so a longer move time later on does not bring an expired moment back.
+    fn moment_for(&self, ctx: &UpdateContext, id: V2) -> Option<(f32, f32, f32)> {
         let count = self.moment_count as usize;
-        let move_time = prm(ctx, PM_MOVE_TIME);
         for k in 0..count.min(MOMENTS) {
             let n = count - k;
             let e = self.moments[n % MOMENTS];
             let age = ctx.frame.time - e.0;
-            if age > move_time {
-                break;
+            if age < 0.0 {
+                continue;
+            }
+            if e.3 <= 0.0 || age > e.3 {
+                continue;
             }
             if hash2(id + v2(n as f32 * 1.618, 3.1)) < e.2 {
-                return v2(age, e.1);
+                return Some((e.0, e.1, e.3));
             }
         }
-        v2(1e3, 0.0)
+        None
     }
 
-    fn push_moment(&mut self, t: f32, strength: f32, share: f32) {
+    /// The move `id` runs now, `(progress 0 to 1, strength)`; `(1, 0)` when it is at rest. A move
+    /// runs to its end: a moment that arrives half way does not restart it (that would snap the
+    /// flip, turn, scale or jump back to its start in one frame), and one that came in
+    /// the meantime is not made up for afterwards. A move keeps the length it started with, so
+    /// changing the move time neither snaps a running move nor revives a finished one.
+    fn move_for(&mut self, ctx: &UpdateContext, id: V2, hero: bool) -> V2 {
+        let t = ctx.frame.time;
+        let slot = if hero {
+            None
+        } else {
+            Some(
+                slot_cell(id.0) * PER + (id.1 / 17.0).round().clamp(0.0, (PER - 1) as f32) as usize,
+            )
+        };
+        let mut cur = match slot {
+            None => self.hero_move,
+            Some(k) => self.moves[k],
+        };
+        if let Some((start, strength, len)) = self.moment_for(ctx, id)
+            && start >= cur.start + cur.len
+        {
+            cur = ActiveMove {
+                start,
+                strength,
+                len,
+            };
+            match slot {
+                None => self.hero_move = cur,
+                Some(k) => self.moves[k] = cur,
+            }
+        }
+        let age = t - cur.start;
+        if cur.len > 0.0 && (0.0..=cur.len).contains(&age) {
+            v2(age / cur.len, cur.strength)
+        } else {
+            v2(1.0, 0.0)
+        }
+    }
+
+    fn push_moment(&mut self, t: f32, strength: f32, share: f32, len: f32) {
         self.moment_count += 1.0;
         let idx = (self.moment_count as usize) % MOMENTS;
-        self.moments[idx] = v4(t, strength, share.clamp(0.0, 1.0), 0.0);
+        self.moments[idx] = v4(t, strength, share.clamp(0.0, 1.0), len);
     }
 
     fn mood_of_slot(&self, slot: f32) -> Mood {
@@ -834,8 +916,8 @@ impl EmojiTunnelState {
                 c += way * POP_TILT * pop;
             }
             let act = (hash2(id + V2::splat(14.2)) * 6.0).floor();
-            let heard = self.moment_for(ctx, id);
-            let p = heard.0 / prm(ctx, PM_MOVE_TIME).max(0.05);
+            let heard = self.move_for(ctx, id, hero);
+            let p = heard.0;
             let done = p.clamp(0.0, 1.0);
             let eased = done * done * (3.0 - 2.0 * done);
             let mut flip = V2::ZERO;
@@ -1066,6 +1148,7 @@ impl EmojiTunnelState {
         };
         self.hero_used[(fill - 1).min(3)] = picture_of(id, main, self.hero_mood);
         self.hero_push = 0.0;
+        self.hero_move = ActiveMove::REST;
     }
 
     fn pose_now(&self, t: f32) -> Pose {
@@ -1102,22 +1185,37 @@ impl EmojiTunnelState {
             self.s = flight * ctx.frame.song;
             self.phase = ctx.frame.song;
             self.speed = flight;
-            self.step_age = 1000.0;
-            self.bar_age = 1000.0;
             self.mood = Mood::Quiet;
         }
         if reset {
+            // The beat clocks belong to the old time line as well: a stale `step_age` would
+            // jump the kick or block the first hit after the seek.
+            self.step_age = 1000.0;
+            self.bar_age = 1000.0;
             // A seek: forget the waves and the wall pulse of the old time line.
             self.waves = [Wave::default(); WAVES];
             self.ring = Ring::default();
             self.ring_pending = 0.0;
             self.ring_pending_outward = true;
+            // The moments and the moves belong to the old time line too: left in, they would
+            // start a move half way in the first frame.
+            self.moment_count = 0.0;
+            self.moves.fill(ActiveMove::REST);
+            self.hero_move = ActiveMove::REST;
             self.was_climax = ctx.look.to == 1;
             self.look_changes = ctx.look.changes;
         }
 
         self.phase += dt * audible;
         let heard = audible > 0.3;
+        // A lower move time shortens the moments still running for good: raising it again
+        // must not bring one back to life.
+        let move_time = prm(ctx, PM_MOVE_TIME).max(0.05);
+        let live = self.moment_count as usize;
+        for k in 0..live.min(MOMENTS) {
+            let m = &mut self.moments[(live - k) % MOMENTS];
+            m.3 = m.3.min(move_time);
+        }
 
         self.note_rate *= (-dt / 2.0).exp();
         let note = inp(ctx, IN_NOTE);
@@ -1126,6 +1224,7 @@ impl EmojiTunnelState {
                 t,
                 note.max(0.3),
                 prm(ctx, PM_MELODY) * (self.note_rate / 4.0).clamp(0.0, 1.0),
+                move_time,
             );
             self.note_rate += 0.5;
         }
@@ -1164,6 +1263,7 @@ impl EmojiTunnelState {
                 t,
                 mix(0.6, 1.1, inp(ctx, IN_ENERGY)),
                 prm(ctx, PM_DANCE) * mix(0.35, 1.0, inp(ctx, IN_ENERGY)) * bar,
+                move_time,
             );
             if t - self.waves[0].t >= WAVE_MIN_GAP {
                 pending_wave_amp = Some(
@@ -1173,7 +1273,15 @@ impl EmojiTunnelState {
                 );
             }
         }
-        self.kick = (-self.step_age / 0.25).exp();
+        let kick_to = (-self.step_age / 0.25).exp();
+        self.kick = if reset {
+            kick_to
+        } else {
+            self.kick + (kick_to - self.kick) * (1.0 - (-dt / KICK_SMOOTH).exp())
+        };
+        if self.kick < 1e-6 {
+            self.kick = 0.0;
+        }
         self.surge = (-self.step_age / 0.3).exp();
         let arrived = (self.step_age / 0.15).clamp(0.0, 1.0);
         self.turn_val =
@@ -1202,6 +1310,9 @@ impl EmojiTunnelState {
         let mut go = -1.0;
         let mut glide = 1.0;
         if ctx.shot.cuts != self.cuts {
+            // Take the pose as it is now, before `side` and `roll_to` change: `pose_now` aims at
+            // them, so taking it after would jump the camera in this one frame.
+            self.set_off = self.pose_now(t);
             go = ctx.shot.index as f32;
             if go == 0.0 && ctx.shot.seed < 0.5 {
                 self.side = -self.side;
@@ -1218,7 +1329,6 @@ impl EmojiTunnelState {
         }
         self.cuts = ctx.shot.cuts;
         if go >= 0.0 {
-            self.set_off = self.pose_now(t);
             self.view = go;
             self.last_view = t;
             self.glide = glide;
@@ -1294,15 +1404,17 @@ impl EmojiTunnelState {
         self.update_wall_wave(ctx, heard, audible, reset);
 
         let here = (self.s / SLOT_LEN).floor();
-        let away = fwd.2.clamp(-1.0, 1.0).acos();
-        let base = here - 4.0 - ((SLOTS - 8) as f32 * smoothstep(1.1, 2.04, away)).floor();
+        let base = window_base(self.s, fwd.2);
         let farthest = here + SLOTS as f32 - 5.0;
         if ctx.frame.first {
             self.last_slot = here - SLOTS as f32 - 1.0;
         }
         let mut n = (self.last_slot + 1.0).max(here - SLOTS as f32);
         while n <= farthest {
-            self.slot_set[slot_cell(n)] = v3(share, crowd_by_energy, self.mood as u8 as f32);
+            let cell = slot_cell(n);
+            self.slot_set[cell] = v3(share, crowd_by_energy, self.mood as u8 as f32);
+            // The cell is reused by a slot 128 on: its lanes start at rest.
+            self.moves[cell * PER..(cell + 1) * PER].fill(ActiveMove::REST);
             n += 1.0;
         }
         self.last_slot = self.last_slot.max(farthest);
@@ -1559,6 +1671,11 @@ mod tests {
         i: u32,
         out: Vec<f32>,
         reseek: bool,
+        fps: f32,
+        /// Song time of the frame; the song stays at 0 unless a test moves it.
+        song: f32,
+        /// Parameter overrides, `(index, value)`.
+        set: Vec<(usize, f32)>,
     }
 
     impl Rig {
@@ -1576,6 +1693,9 @@ mod tests {
                 i: 0,
                 out: Vec::new(),
                 reseek: false,
+                fps: 60.0,
+                song: 0.0,
+                set: Vec::new(),
             }
         }
 
@@ -1587,11 +1707,14 @@ mod tests {
             script(self.i, &mut self.fr);
             let mut params = PARAMS;
             params[PM_CONTENT] = self.fr.content;
+            for &(k, v) in &self.set {
+                params[k] = v;
+            }
             let mut post = Vec::new();
             let mut ctx = UpdateContext {
                 frame: FrameInfo {
-                    time: self.i as f32 / 60.0,
-                    dt: 1.0 / 60.0,
+                    time: self.i as f32 / self.fps,
+                    dt: 1.0 / self.fps,
                     index: self.i + 1,
                     first: self.i == 0 || self.reseek,
                     resolution: v2(1280.0, 720.0),
@@ -1601,7 +1724,7 @@ mod tests {
                     covers: 0,
                     quality: self.fr.quality,
                     tier: DeviceTier::T3,
-                    song: 0.0,
+                    song: self.song,
                     song_seed: 42,
                 },
                 music: &self.fr.music,
@@ -2900,6 +3023,582 @@ mod tests {
         let dragged = scene_frame(&mut scene, &song, wall, song_time + 0.1, false);
         assert_eq!(dragged.state[15], 0.0);
         assert_eq!(dragged.state[7], 0.0);
+    }
+
+    // ---- Motion continuity: no emoji, and not the camera, may snap between two frames. ----
+
+    type Basis = [[f32; 3]; 3];
+
+    fn basis_of(s: &[f32], i: usize) -> Basis {
+        let row = |base: usize| {
+            [
+                lane(s, base, i, 0),
+                lane(s, base, i, 1),
+                lane(s, base, i, 2),
+            ]
+        };
+        [row(RX), row(RY), row(RZ)]
+    }
+
+    /// Angle of the 3D turn that takes frame `a` to frame `b`.
+    fn turn_angle(a: &Basis, b: &Basis) -> f32 {
+        let tr: f32 = (0..3)
+            .map(|k| (0..3).map(|c| a[k][c] * b[k][c]).sum::<f32>())
+            .sum();
+        ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos()
+    }
+
+    fn vec_angle(a: V3, b: V3) -> f32 {
+        a.dot(b).clamp(-1.0, 1.0).acos()
+    }
+
+    type WorldId = (i64, usize);
+
+    /// The emoji cards of the last frame by stable world id `(slot, lane)`.
+    fn emoji_bases(rig: &Rig) -> std::collections::HashMap<WorldId, Basis> {
+        let base = window_base(rig.st.s, rig.st.cam_fwd.2) as i64;
+        let mut m = std::collections::HashMap::new();
+        for i in 0..HERO {
+            if (lane(&rig.out, RX, i, 3) / 10.0).floor() == EMOJI && lane(&rig.out, POS, i, 3) > 0.0
+            {
+                m.insert((base + (i / PER) as i64, i % PER), basis_of(&rig.out, i));
+            }
+        }
+        m
+    }
+
+    /// Shot script: every `every` seconds cut to the next `(view, hard)` of `views`.
+    /// The seed alternates, also across the visits of view 0; views 1 to 4 roll to alternate sides.
+    fn shot_cuts(
+        fps: f32,
+        every: f32,
+        length: f32,
+        views: Vec<(u32, u32)>,
+    ) -> impl FnMut(u32, &mut Fr) {
+        let gap = (every * fps).round() as u32;
+        move |i, fr| {
+            if i > 0 && i % gap == 0 {
+                let n = (i / gap - 1) as usize;
+                let (index, hard) = views[n % views.len()];
+                fr.shot = ShotInfo {
+                    index,
+                    cuts: fr.shot.cuts + 1,
+                    hard,
+                    length,
+                    seed: if (n + n / 6).is_multiple_of(2) {
+                        0.2
+                    } else {
+                        0.7
+                    },
+                    roll: if (1..=4).contains(&index) {
+                        if n.is_multiple_of(2) { 0.3 } else { -0.3 }
+                    } else {
+                        0.0
+                    },
+                    ..ShotInfo::default()
+                };
+            }
+        }
+    }
+
+    /// Music script: beats at `bpm`, and with `notes` a melody note every 7/60 s.
+    fn music_script(fps: f32, bpm: f32, notes: bool) -> impl FnMut(u32, &mut Fr) {
+        move |i, fr| {
+            fr.inputs[IN_TEMPO] = bpm;
+            let t = i as f32 / fps;
+            let beat = |t: f32| (t * bpm / 60.0).floor();
+            if i > 0 && beat(t) > beat((i - 1) as f32 / fps) {
+                fr.hit();
+            }
+            let every = 7.0 / 60.0;
+            if notes && i > 0 && (t / every).floor() > ((i - 1) as f32 / fps / every).floor() {
+                fr.inputs[IN_NOTE] = 0.8;
+            }
+        }
+    }
+
+    #[test]
+    fn soft_cuts_never_jump_the_camera() {
+        let mut rig = Rig::new();
+        rig.fr.inputs[IN_TEMPO] = 128.0;
+        // A long shot length leaves the glide at its four bars.
+        let views: Vec<(u32, u32)> = (0..6).map(|n| ((n + 1) % 6, 0)).collect();
+        let mut cuts = shot_cuts(60.0, 4.0, -1.0, views);
+        let mut music = music_script(60.0, 128.0, false);
+        let mut worst = 0.0f32;
+        let mut prev: Option<(V3, V3)> = None;
+        let mut visited = std::collections::BTreeSet::new();
+        let mut first_fwd: Option<V3> = None;
+        let mut max_spread = 0.0f32;
+        for _ in 0..(60 * 4 * 14) {
+            rig.step(&mut |i, fr| {
+                music(i, fr);
+                cuts(i, fr);
+            });
+            let now = (rig.st.cam_fwd, rig.st.cam_right);
+            visited.insert(rig.st.view.round() as u32);
+            let f0 = *first_fwd.get_or_insert(now.0);
+            max_spread = max_spread.max(vec_angle(f0, now.0));
+            if let Some(p) = prev {
+                worst = worst.max(vec_angle(p.0, now.0)).max(vec_angle(p.1, now.1));
+            }
+            prev = Some(now);
+        }
+        eprintln!("soft cuts: worst camera turn {worst:.4} rad in a frame");
+        assert!(worst <= 0.03, "the camera jumped {worst} rad in one frame");
+        assert_eq!(
+            visited.len(),
+            6,
+            "every scripted view should take effect: {visited:?}"
+        );
+        assert!(
+            max_spread > 0.5,
+            "the camera barely moved: {max_spread} rad"
+        );
+    }
+
+    #[test]
+    fn a_move_runs_to_its_end() {
+        let mt = PARAMS[PM_MOVE_TIME];
+        let dt = 1.0 / 60.0;
+        let bound = 2.0 * 1.5 * TAU / mt * dt + 0.15;
+        let mut rig = Rig::new();
+        // A close-up view, so the hero card runs its own moves too.
+        rig.fr.shot.index = 6;
+        let mut script = music_script(60.0, 150.0, true);
+        let mut last_start = vec![-1e9f32; CELLS * PER];
+        let mut last_hero = -1e9f32;
+        let mut prev = std::collections::HashMap::new();
+        let mut worst = 0.0f32;
+        let mut moves_seen = 0;
+        let mut hero_moves_seen = 0;
+        for f in 0..1800 {
+            rig.step(&mut script);
+            for (k, m) in rig.st.moves.iter().enumerate() {
+                if m.start > -1e8 && last_start[k] > -1e8 && m.start != last_start[k] {
+                    moves_seen += 1;
+                    assert!(
+                        m.start >= last_start[k] + mt - 1e-4,
+                        "frame {f}: cell {k} began a move at {} inside the one from {}",
+                        m.start,
+                        last_start[k]
+                    );
+                }
+                last_start[k] = m.start;
+            }
+            let hs = rig.st.hero_move.start;
+            if hs > -1e8 && last_hero > -1e8 && hs != last_hero {
+                hero_moves_seen += 1;
+                assert!(
+                    hs >= last_hero + mt - 1e-4,
+                    "frame {f}: the hero began a move at {hs} inside the one from {last_hero}"
+                );
+            }
+            last_hero = hs;
+            let now = emoji_bases(&rig);
+            if f > 0 {
+                for (id, b) in &now {
+                    if let Some(a) = prev.get(id) {
+                        let ang = turn_angle(a, b);
+                        if ang > worst {
+                            worst = ang;
+                        }
+                        assert!(ang <= bound, "frame {f} {id:?}: {ang} rad > {bound}");
+                    }
+                }
+            }
+            prev = now;
+        }
+        eprintln!(
+            "moves: worst card turn {worst:.4} rad (bound {bound:.4}), {moves_seen} restarts"
+        );
+        assert!(rig.st.hero_on > 0.5, "the close-up should stay on");
+        assert!(moves_seen > 20, "the scene should run many moves");
+        assert!(
+            hero_moves_seen > 5,
+            "the hero should run moves: {hero_moves_seen}"
+        );
+    }
+
+    #[test]
+    fn emoji_never_snap_per_world_id() {
+        let mt = PARAMS[PM_MOVE_TIME];
+        // Direct view, soft cuts, a look back (5), and bursts (6 to 9, which cut hard).
+        let views: Vec<(u32, u32)> = vec![
+            (1, 0),
+            (2, 0),
+            (0, 0),
+            (5, 0),
+            (3, 0),
+            (6, 1),
+            (0, 0),
+            (4, 0),
+            (7, 1),
+            (0, 0),
+            (8, 1),
+            (2, 0),
+            (9, 1),
+            (0, 0),
+            (5, 0),
+            (1, 0),
+        ];
+        let mut violations = Vec::new();
+        for bpm in [120.0f32, 150.0] {
+            for fps in [60.0f32, 30.0, 120.0] {
+                for notes in [false, true] {
+                    let dt = 1.0 / fps;
+                    let bound = 2.0 * 1.5 * TAU / mt * dt
+                        + 0.15
+                        + PARAMS[PM_ROCK] * (1.0 - (-dt / 0.035f32).exp());
+                    let mut rig = Rig::new();
+                    rig.fps = fps;
+                    let mut music = music_script(fps, bpm, notes);
+                    let mut cuts = shot_cuts(fps, 3.0, 4.0, views.clone());
+                    let mut skip_until = 0u32;
+                    let mut prev = std::collections::HashMap::new();
+                    let (mut worst, mut checked) = (0.0f32, 0u64);
+                    for f in 0..(24.0 * fps) as u32 {
+                        let (old_cuts, old_view) = (rig.fr.shot.cuts, rig.fr.shot.index);
+                        rig.step(&mut |i, fr| {
+                            music(i, fr);
+                            cuts(i, fr);
+                        });
+                        let shot = rig.fr.shot;
+                        if shot.cuts != old_cuts
+                            && (shot.hard == 1 || shot.index > 5 || old_view > 5)
+                        {
+                            skip_until = f + 1;
+                        }
+                        let now = emoji_bases(&rig);
+                        if f > 0 && f > skip_until {
+                            for (id, b) in &now {
+                                if let Some(a) = prev.get(id) {
+                                    checked += 1;
+                                    let ang = turn_angle(a, b);
+                                    worst = worst.max(ang);
+                                    if ang > bound {
+                                        violations.push(format!(
+                                            "{bpm} bpm {fps} fps notes {notes} frame {f} {id:?}: {ang:.3} rad > {bound:.3}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        prev = now;
+                    }
+                    eprintln!(
+                        "{bpm} bpm {fps} fps notes {notes}: worst {worst:.4} (bound {bound:.4}), {checked} checks"
+                    );
+                    assert!(checked > 10_000);
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "{} snaps, first: {:?}",
+            violations.len(),
+            &violations[..violations.len().min(5)]
+        );
+    }
+
+    #[test]
+    fn the_beat_kick_turns_the_crowd_gradually() {
+        for (fps, limit) in [(60.0f32, 0.16f32), (30.0, 0.26)] {
+            let mut rig = Rig::new();
+            rig.fps = fps;
+            rig.set = vec![(PM_SPIN, 0.0), (PM_DANCE, 0.0), (PM_MELODY, 0.0)];
+            let mut music = music_script(fps, 120.0, false);
+            let mut prev = std::collections::HashMap::new();
+            let mut worst = 0.0f32;
+            let mut peak_kick = 0.0f32;
+            for f in 0..(10.0 * fps) as u32 {
+                rig.step(&mut music);
+                let now = emoji_bases(&rig);
+                if f as f32 / fps > 1.0 {
+                    peak_kick = peak_kick.max(rig.st.kick);
+                }
+                if f > 0 && f as f32 / fps > 1.0 {
+                    for (id, b) in &now {
+                        if let Some(a) = prev.get(id) {
+                            worst = worst.max(turn_angle(a, b));
+                        }
+                    }
+                }
+                prev = now;
+            }
+            eprintln!(
+                "kick at {fps} fps: worst crowd turn {worst:.4} rad, peak kick {peak_kick:.3}"
+            );
+            assert!(
+                peak_kick > 0.3,
+                "{fps} fps: the beat kick never ran ({peak_kick})"
+            );
+            assert!(
+                worst > 0.05,
+                "{fps} fps: the crowd never turned ({worst} rad)"
+            );
+            assert!(worst <= limit, "{fps} fps: {worst} rad > {limit}");
+        }
+        // The first frame and a seek start from the beat itself, not from a ramp.
+        let mut rig = Rig::new();
+        rig.run(30, |_, _| {});
+        rig.reseek = true;
+        rig.step(&mut |_, fr| fr.hit());
+        assert_eq!(rig.st.kick, (-rig.st.step_age / 0.25).exp());
+        assert_eq!(rig.st.kick, 1.0);
+        rig.reseek = false;
+    }
+
+    #[test]
+    fn an_in_place_seek_resets_the_beat_clocks() {
+        // Right after a beat the kick is high and `step_age` small; seek in place, no hit.
+        let mut rig = Rig::new();
+        rig.song = 100.0;
+        rig.run(30, |_, _| {});
+        rig.step(&mut |_, fr| {
+            fr.hit();
+            fr.inputs[IN_BAR_LINE] = 1.0;
+        });
+        rig.step(&mut |_, _| {});
+        assert!(rig.st.kick > 0.3 && rig.st.step_age < 0.1);
+        assert!(rig.st.bar_age < 0.12, "bar_age {}", rig.st.bar_age);
+        rig.song = 10.0;
+        assert!(!rig.reseek);
+        rig.step(&mut |_, _| {});
+        assert!(rig.st.step_age >= 1000.0, "step_age {}", rig.st.step_age);
+        assert_eq!(rig.st.kick, 0.0);
+        assert!(rig.st.bar_age >= 1000.0);
+
+        // The same seek with a hit: the hit is not blocked by the old clock.
+        let mut rig = Rig::new();
+        rig.song = 100.0;
+        rig.run(30, |_, _| {});
+        rig.step(&mut |_, fr| fr.hit());
+        rig.song = 10.0;
+        rig.step(&mut |_, fr| {
+            fr.inputs[IN_TEMPO] = 60.0;
+            fr.hit();
+            fr.music.beats = 0;
+        });
+        assert_eq!(rig.st.step_age, 0.0);
+        assert_eq!(rig.st.kick, 1.0);
+    }
+
+    /// Moves of the crowd with no beat and no note: the largest turn of one card in a frame.
+    fn quiet_worst_turn(rig: &mut Rig, frames: u32) -> f32 {
+        let mut prev = emoji_bases(rig);
+        let mut worst = 0.0f32;
+        for _ in 0..frames {
+            rig.step(&mut |_, _| {});
+            let now = emoji_bases(rig);
+            for (id, b) in &now {
+                if let Some(a) = prev.get(id) {
+                    worst = worst.max(turn_angle(a, b));
+                }
+            }
+            prev = now;
+        }
+        worst
+    }
+
+    #[test]
+    fn completed_moves_do_not_resume_when_move_time_grows() {
+        let quiet = [(PM_SPIN, 0.0), (PM_ROCK, 0.0)];
+        let mut rig = Rig::new();
+        rig.set = [&quiet[..], &[(PM_MOVE_TIME, 0.25)]].concat();
+        let mut music = music_script(60.0, 150.0, true);
+        rig.run(180, &mut music);
+        assert!(
+            rig.st.moves.iter().any(|m| m.start > 0.0),
+            "moves should have run"
+        );
+        // Beats and notes stop; the moves finish and the crowd stands still.
+        quiet_worst_turn(&mut rig, 90);
+        // A longer move time must not bring a finished move back.
+        rig.set = [&quiet[..], &[(PM_MOVE_TIME, 2.0)]].concat();
+        let worst = quiet_worst_turn(&mut rig, 240);
+        assert!(
+            worst < 0.05,
+            "a finished move resumed: {worst} rad in a frame"
+        );
+    }
+
+    #[test]
+    fn changing_move_time_mid_move_does_not_snap() {
+        let quiet = [(PM_SPIN, 0.0), (PM_ROCK, 0.0)];
+        let mut rig = Rig::new();
+        rig.set = [&quiet[..], &[(PM_MOVE_TIME, 0.4)]].concat();
+        let mut music = music_script(60.0, 150.0, true);
+        rig.run(180, &mut music);
+        let last = rig.st.moments[(rig.st.moment_count as usize) % MOMENTS].0;
+        // Run silent until the newest moment is 0.2 s old, then change the move time.
+        while (rig.i as f32) / 60.0 < last + 0.2 {
+            rig.step(&mut |_, _| {});
+        }
+        let now = rig.i as f32 / 60.0;
+        let active: Vec<(usize, f32, f32)> = rig
+            .st
+            .moves
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.len > 0.0 && (0.0..m.len).contains(&(now - m.start)))
+            .map(|(k, m)| (k, m.start, m.len))
+            .collect();
+        assert!(!active.is_empty(), "a move should be running");
+        rig.set = [&quiet[..], &[(PM_MOVE_TIME, 1.6)]].concat();
+        let mut prev = emoji_bases(&rig);
+        let mut worst = 0.0f32;
+        for f in 0..240 {
+            rig.step(&mut |_, _| {});
+            if f == 0 {
+                for &(k, start, len) in &active {
+                    let m = rig.st.moves[k];
+                    assert_eq!((m.start, m.len), (start, len), "cell {k} changed its move");
+                }
+            }
+            let cur = emoji_bases(&rig);
+            for (id, b) in &cur {
+                if let Some(a) = prev.get(id) {
+                    worst = worst.max(turn_angle(a, b));
+                }
+            }
+            prev = cur;
+        }
+        let bound = 1.5 * TAU / 0.4 / 60.0 + 0.1;
+        assert!(worst <= bound, "the move snapped: {worst} rad > {bound}");
+    }
+
+    #[test]
+    fn a_shortened_moment_stays_shortened_when_move_time_grows_again() {
+        let mut rig = Rig::new();
+        rig.set = vec![
+            (PM_SPIN, 0.0),
+            (PM_ROCK, 0.0),
+            (PM_DANCE, 4.0),
+            (PM_BADGES, 1.0),
+            (PM_MOVE_TIME, 2.0),
+        ];
+        rig.fr.content = 1.0;
+        rig.run(30, |_, _| {});
+        rig.step(&mut |_, fr| fr.hit());
+        let hit_at = rig.st.moments[(rig.st.moment_count as usize) % MOMENTS].0;
+        // Half a second of badges, then emoji and a short move time: the moment is too old.
+        rig.run(30, |_, _| {});
+        rig.fr.content = 0.0;
+        rig.set = vec![
+            (PM_SPIN, 0.0),
+            (PM_ROCK, 0.0),
+            (PM_BADGES, 1.0),
+            (PM_MOVE_TIME, 0.25),
+        ];
+        rig.run(6, |_, _| {});
+        assert!(!emoji_bases(&rig).is_empty(), "emoji should show");
+        assert!(
+            rig.st.moves.iter().all(|m| m.start != hit_at),
+            "a card took the moment while it was shortened"
+        );
+        // The move time grows again with no hit: the old moment must not come back.
+        rig.set = vec![
+            (PM_SPIN, 0.0),
+            (PM_ROCK, 0.0),
+            (PM_BADGES, 1.0),
+            (PM_MOVE_TIME, 2.0),
+        ];
+        let worst = quiet_worst_turn(&mut rig, 1);
+        assert!(worst < 0.05, "an idle card jumped: {worst} rad in a frame");
+        // Cut to a close-up so the hero path is live too.
+        rig.fr.shot.index = 6;
+        rig.fr.shot.cuts += 1;
+        rig.fr.shot.hard = 1;
+        rig.step(&mut |_, _| {});
+        assert!(rig.st.hero_on > 0.5, "the close-up should be on");
+        assert!(rig.st.hero_move.start != hit_at);
+        // The cut itself turns the cards; let the camera settle before measuring.
+        rig.run(60, |_, _| {});
+        let worst = quiet_worst_turn(&mut rig, 120);
+        assert!(worst < 0.05, "an idle card jumped: {worst} rad in a frame");
+        assert!(
+            rig.st.moves.iter().all(|m| m.start != hit_at),
+            "a card began a move from the old moment"
+        );
+        assert!(rig.st.hero_move.start != hit_at);
+    }
+
+    #[test]
+    fn sparks_keep_their_place_bit_exactly() {
+        let mut rig = Rig::new();
+        let views = vec![(1, 0), (5, 0), (0, 0), (5, 0), (2, 0)];
+        let mut music = music_script(60.0, 128.0, true);
+        let mut cuts = shot_cuts(60.0, 1.2, 4.0, views);
+        let mut prev: std::collections::HashMap<WorldId, [u32; 4]> = Default::default();
+        let mut compared = 0;
+        for f in 0..300 {
+            rig.step(&mut |i, fr| {
+                music(i, fr);
+                cuts(i, fr);
+            });
+            let base = window_base(rig.st.s, rig.st.cam_fwd.2) as i64;
+            let mut now = std::collections::HashMap::new();
+            for i in 0..HERO {
+                if (lane(&rig.out, RX, i, 3) / 10.0).floor() == SPARK
+                    && lane(&rig.out, POS, i, 3) > 0.0
+                {
+                    let bits = [0, 1, 2, 3].map(|k| lane(&rig.out, POS, i, k).to_bits());
+                    now.insert((base + (i / PER) as i64, i % PER), bits);
+                }
+            }
+            for (id, bits) in &now {
+                if let Some(old) = prev.get(id) {
+                    compared += 1;
+                    assert_eq!(old, bits, "frame {f}: spark {id:?} moved");
+                }
+            }
+            prev = now;
+        }
+        assert!(compared > 1000, "{compared}");
+    }
+
+    #[test]
+    fn seek_and_silence_reset_moves() {
+        let mut rig = Rig::new();
+        rig.song = 100.0;
+        let mut music = music_script(60.0, 150.0, true);
+        rig.run(240, |i, fr| {
+            music(i, fr);
+            fr.inputs[IN_NOTE] = 0.8;
+        });
+        assert!(rig.st.moment_count > 5.0);
+        let had_moves = rig.st.moves.iter().any(|m| m.start > 1.0);
+        // Seek back in place: not a first frame, no new beat or note on this frame.
+        rig.song = 10.0;
+        rig.step(&mut |_, _| {});
+        assert_eq!(
+            rig.st.moment_count, 0.0,
+            "the old time line's moments are gone"
+        );
+        assert!(had_moves, "a move should be running before the seek");
+        assert!(
+            rig.st.moves.iter().all(|m| m.start < -1e8),
+            "moves forgotten"
+        );
+        assert!(rig.st.hero_move.start < -1e8);
+        rig.run(3, |_, _| {});
+        assert!(
+            rig.st.moves.iter().all(|m| m.start < -1e8),
+            "nothing restarts from the old moments"
+        );
+
+        // Silence after music: the moves finish, then everything stands still bit for bit.
+        let mut rig = Rig::new();
+        let mut music = music_script(60.0, 150.0, true);
+        rig.run(180, &mut music);
+        rig.fr.inputs[IN_AUDIBLE] = 0.0;
+        rig.fr.inputs[IN_FLIGHT] = 0.0;
+        // The beat kick dies away on its own (under 1e-6 after about four seconds).
+        rig.run(60 * 8, |_, _| {});
+        let before = rig.out.clone();
+        rig.run(1, |_, _| {});
+        assert_eq!(&rig.out[POS..4280], &before[POS..4280]);
     }
 }
 
