@@ -320,6 +320,14 @@ Finder _button(String text) => find.byWidgetPredicate(
   (widget) => widget is HistoryAction && widget.label.startsWith(text),
 );
 
+Finder _traitButton(String text) => find.descendant(
+  of: find.byWidgetPredicate(
+    (widget) =>
+        widget is Tooltip && (widget.message?.startsWith(text) ?? false),
+  ),
+  matching: find.byType(ToggleButton),
+);
+
 Future<void> _page(
   WidgetTester tester, {
   required _Library library,
@@ -1617,17 +1625,21 @@ void main() {
       expect(find.text('Explore'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
-      expect(find.text('STEER'), findsOneWidget);
+      expect(find.text('STEER'), findsNothing);
       expect(find.text('All traits'), findsNothing);
       expect(find.byIcon(Symbols.add), findsNWidgets(CosmosTrait.values.length));
       expect(
         find.byIcon(Symbols.remove),
         findsNWidgets(CosmosTrait.values.length),
       );
-      expect(_button('Piano, More'), findsOneWidget);
+      expect(
+        find.byType(ToggleButton),
+        findsNWidgets(CosmosTrait.values.length * 2),
+      );
+      expect(_traitButton('Piano, More'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
       await tester.pumpAndSettle();
-      expect(find.text('STEER'), findsNothing);
+      expect(find.byIcon(Symbols.add), findsNothing);
       expect(_sky(tester).focusNode.hasPrimaryFocus, isTrue);
       final calls = library.metadata.length;
       await tester.drag(find.byType(CosmosSky), const Offset(75, -20));
@@ -1716,13 +1728,13 @@ void main() {
       await tester.tap(_button('Nearby'));
       await tester.pumpAndSettle();
       expect(
-        FluentTheme.of(tester.element(find.text('STEER'))).brightness,
+        FluentTheme.of(tester.element(find.text('Piano'))).brightness,
         Brightness.dark,
       );
       themes.value = FluentThemeData(brightness: Brightness.dark);
       await tester.pumpAndSettle();
       expect(
-        FluentTheme.of(tester.element(find.text('STEER'))).brightness,
+        FluentTheme.of(tester.element(find.text('Piano'))).brightness,
         Brightness.dark,
       );
       expect(tester.state<CosmosSkyState>(find.byType(CosmosSky)), same(sky));
@@ -1841,13 +1853,13 @@ void main() {
       await _page(tester, library: library);
       await tester.tap(_button('Nearby'));
       await tester.pumpAndSettle();
-      expect(find.text('STEER'), findsOneWidget);
+      expect(find.text('STEER'), findsNothing);
       expect(_sky(tester).hudInset, 580);
       for (final value in [1, -1, 0]) {
-        final key = _button(value == 1 ? 'Piano, More' : 'Piano, Less');
+        final key = _traitButton(value == 1 ? 'Piano, More' : 'Piano, Less');
         await tester.tap(key);
         await tester.pumpAndSettle();
-        expect(tester.widget<HistoryAction>(key).selected, value != 0);
+        expect(tester.widget<ToggleButton>(key).checked, value != 0);
         if (value == 0) {
           expect(library.steering, hasLength(2));
           expect(find.text('Clear all'), findsNothing);
@@ -1856,27 +1868,27 @@ void main() {
           expect(find.text('Clear all'), findsOneWidget);
         }
       }
-      await tester.tap(_button('Piano, More'));
+      await tester.tap(_traitButton('Piano, More'));
       await tester.pumpAndSettle();
-      await tester.tap(_button('Ambient, Less'));
+      await tester.tap(_traitButton('Ambient, Less'));
       await tester.pumpAndSettle();
       expect(
-        tester.widget<HistoryAction>(_button('Piano, More')).selected,
+        tester.widget<ToggleButton>(_traitButton('Piano, More')).checked,
         isTrue,
       );
       expect(
-        tester.widget<HistoryAction>(_button('Ambient, Less')).selected,
+        tester.widget<ToggleButton>(_traitButton('Ambient, Less')).checked,
         isTrue,
       );
       expect(find.text('More Piano, Less Ambient'), findsNothing);
-      await tester.tap(_button('Clear all'));
+      await tester.tap(find.widgetWithText(HyperlinkButton, 'Clear all'));
       await tester.pumpAndSettle();
       expect(
-        tester.widget<HistoryAction>(_button('Piano, More')).selected,
+        tester.widget<ToggleButton>(_traitButton('Piano, More')).checked,
         isFalse,
       );
       expect(
-        tester.widget<HistoryAction>(_button('Ambient, Less')).selected,
+        tester.widget<ToggleButton>(_traitButton('Ambient, Less')).checked,
         isFalse,
       );
       expect(find.text('All traits'), findsNothing);
@@ -1941,12 +1953,12 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();
     expect(backNode.hasPrimaryFocus, isTrue);
-    await tester.ensureVisible(_button('Epic, Less'));
+    await tester.ensureVisible(_traitButton('Epic, Less'));
     await tester.pumpAndSettle();
-    await tester.tap(_button('Epic, Less'));
+    await tester.tap(_traitButton('Epic, Less'));
     await tester.pumpAndSettle();
     expect(
-      tester.widget<HistoryAction>(_button('Epic, Less')).selected,
+      tester.widget<ToggleButton>(_traitButton('Epic, Less')).checked,
       isTrue,
     );
     final sidebar = tester

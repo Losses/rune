@@ -83,13 +83,6 @@ class _CosmosPanelState extends State<CosmosPanel> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
-          child: Text(
-            s.historyCosmosSteerLabel.toUpperCase(),
-            style: m.type(11, tracking: .08, color: m.muted),
-          ),
-        ),
         for (final trait in CosmosTrait.values)
           HistoryEntrance(
             index: trait.index,
@@ -102,12 +95,10 @@ class _CosmosPanelState extends State<CosmosPanel> {
         if (_c.weights.isNotEmpty)
           Align(
             alignment: AlignmentDirectional.centerStart,
-            child: HistoryAction(
-              label: s.historyCosmosReset,
-              onPressed: () => _c.tune(null),
-              child: Center(
-                widthFactor: 1,
-                heightFactor: 1,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: HyperlinkButton(
+                onPressed: () => _c.tune(null),
                 child: Text(
                   s.historyCosmosReset,
                   style: m.type(12, color: m.muted),
@@ -174,7 +165,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
             limits.maxWidth >= 330 &&
             MediaQuery.textScalerOf(context).scale(15) <= 22;
         if (split) {
-          final colWidth = math.min(208.0, limits.maxWidth * .42);
+          final colWidth = math.min(172.0, limits.maxWidth * .38);
           return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -951,40 +942,95 @@ class _TraitRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = S.of(context);
     final m = HistoryMetro.of(context);
-    Widget option(int v, String label, IconData icon) {
+    final theme = FluentTheme.of(context);
+    final strokeColor = theme.resources.controlStrokeColorDefault;
+    Widget option(
+      int v,
+      String label,
+      IconData icon, {
+      required BorderRadiusGeometry borderRadius,
+    }) {
       final active = v == value;
-      final bg = active
-          ? v == 1
-                ? m.accent
-                : m.down
-          : m.tile;
       final actionLabel = '$name, $label';
-      return HistoryAction(
+      final shape = WidgetStatePropertyAll<OutlinedBorder>(
+        RoundedRectangleBorder(
+          borderRadius: borderRadius,
+          side: BorderSide.none,
+        ),
+      );
+      final buttonStyle = ButtonStyle(
+        padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+        shape: shape,
+      );
+      final checkedStyle = v == -1
+          ? buttonStyle.copyWith(
+              backgroundColor: WidgetStateProperty.resolveWith((states) {
+                if (states.contains(WidgetState.pressed)) {
+                  return m.down.withValues(alpha: 0.8);
+                }
+                if (states.contains(WidgetState.hovered)) {
+                  return m.down.withValues(alpha: 0.9);
+                }
+                return m.down;
+              }),
+              foregroundColor: WidgetStatePropertyAll(historyOnColor(m.down)),
+            )
+          : buttonStyle;
+      return Semantics(
         label: actionLabel,
-        tooltip: actionLabel,
         hint: s.historyCosmosSteerHint,
         selected: active,
-        onPressed: () => onChanged(v),
-        child: Center(
-          heightFactor: 1,
-          widthFactor: 1,
-          child: Container(
-            width: 28,
-            height: 28,
-            alignment: Alignment.center,
-            color: bg,
-            child: Icon(
-              icon,
-              size: 16,
-              color: active ? historyOnColor(bg) : m.muted,
+        button: true,
+        child: Tooltip(
+          message: actionLabel,
+          child: SizedBox(
+            width: 26,
+            height: 24,
+            child: ToggleButton(
+              checked: active,
+              onChanged: (_) => onChanged(v),
+              style: ToggleButtonThemeData(
+                checkedButtonStyle: checkedStyle,
+                uncheckedButtonStyle: buttonStyle,
+              ),
+              child: Icon(icon, size: 13),
             ),
           ),
         ),
       );
     }
 
-    final plusButton = option(1, s.historyCosmosFavor, Symbols.add);
-    final minusButton = option(-1, s.historyCosmosAvoid, Symbols.remove);
+    final plusButton = option(
+      1,
+      s.historyCosmosFavor,
+      Symbols.add,
+      borderRadius: const BorderRadiusDirectional.horizontal(
+        start: Radius.circular(4),
+      ),
+    );
+    final minusButton = option(
+      -1,
+      s.historyCosmosAvoid,
+      Symbols.remove,
+      borderRadius: const BorderRadiusDirectional.horizontal(
+        end: Radius.circular(4),
+      ),
+    );
+    final pair = Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: strokeColor, width: 1),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          plusButton,
+          Container(width: 1, height: 24, color: strokeColor),
+          minusButton,
+        ],
+      ),
+    );
     // Each option already speaks its trait and direction together.
     final title = ExcludeSemantics(
       child: Text(
@@ -994,29 +1040,28 @@ class _TraitRow extends StatelessWidget {
         style: m.type(15),
       ),
     );
-    return LayoutBuilder(
-      builder: (context, limits) {
-        if (limits.maxWidth < historyActionExtent * 2 + 40) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: LayoutBuilder(
+        builder: (context, limits) {
+          if (limits.maxWidth < 55 + 40) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              spacing: 4,
+              children: [title, pair],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              title,
-              Wrap(spacing: 4, children: [plusButton, minusButton]),
+              Expanded(child: title),
+              const SizedBox(width: 8),
+              pair,
             ],
           );
-        }
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Expanded(child: title),
-            const SizedBox(width: 6),
-            plusButton,
-            const SizedBox(width: 4),
-            minusButton,
-          ],
-        );
-      },
+        },
+      ),
     );
   }
 }
