@@ -23,19 +23,26 @@ extension CosmosVector on CosmosPosition {
 /// The drawer is always on the physical right. Only the optical center and
 /// available framing area move, so opening it never stretches the star field.
 class CosmosViewport {
-  factory CosmosViewport(Size size, {double shift = 0}) {
-    final topBand = math.min(240.0, size.height * .24);
-    final bottomBand = math.min(58.0, size.height * .08);
+  factory CosmosViewport(
+    Size size, {
+    double shift = 0,
+    double topInset = 0,
+    double bottomInset = 0,
+  }) {
+    final usableHeight = math.max(0.0, size.height - topInset - bottomInset);
+    final topBand = math.min(240.0, usableHeight * .24);
+    final bottomBand = math.min(58.0, usableHeight * .08);
     final safeHeight = math.max(
-      math.min(180.0, size.height),
-      size.height - topBand - bottomBand,
+      math.min(180.0, usableHeight),
+      usableHeight - topBand - bottomBand,
     );
-    final top = size.height < 220
-        ? (size.height - math.min(size.height, 180.0)) * .5
-        : math.min(
-            topBand,
-            math.max(0.0, size.height - safeHeight - bottomBand),
-          );
+    final top = usableHeight < 220
+        ? topInset + (usableHeight - math.min(usableHeight, 180.0)) * .5
+        : topInset +
+              math.min(
+                topBand,
+                math.max(0.0, usableHeight - safeHeight - bottomBand),
+              );
     return CosmosViewport._(
       focal: size.shortestSide * .88,
       safeWidth: math.max(

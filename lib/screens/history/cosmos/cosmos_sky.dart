@@ -52,6 +52,8 @@ class CosmosSky extends StatefulWidget {
     this.categoryRevision = 0,
     this.hudInset = 0,
     this.railWidth = 0,
+    this.topInset = 0,
+    this.bottomInset = 0,
     this.yaw,
   });
 
@@ -93,6 +95,11 @@ class CosmosSky extends StatefulWidget {
   /// The transparent rail reserves paint space only. Keep the full viewport
   /// for projecting stars and the moving optical center.
   final double railWidth;
+
+  /// Vertical HUD clearance reserved for the navigation bar and playback bar.
+  /// Used for camera framing and label placement without shrinking the sky box.
+  final double topInset;
+  final double bottomInset;
   final ValueNotifier<double>? yaw;
 
   int get _index => stops.isEmpty ? selected : stop;
@@ -144,8 +151,14 @@ class CosmosSkyState extends State<CosmosSky>
 
   // A phone's rail can reappear before a neighbor lookup finishes. Frame
   // against its final position while the painted optical center glides.
-  CosmosViewport get _framingView =>
-      _railReturning ? CosmosViewport(_size, shift: widget.hudInset) : _view;
+  // Keep _view free of vertical insets so frame 0 matches CosmosHeroSurface
+  // pixel-for-pixel; only camera framing reserves header/controller space.
+  CosmosViewport get _framingView => CosmosViewport(
+    _size,
+    shift: _railReturning ? widget.hudInset : _shift,
+    topInset: widget.topInset,
+    bottomInset: widget.bottomInset,
+  );
 
   /// Read the live pose without exposing the mutable camera to input tests.
   @visibleForTesting
@@ -468,8 +481,11 @@ class CosmosSkyState extends State<CosmosSky>
     }
     if (resized) {
       _fit(preserve: !initial);
-      _camera.advanceFocus(0, immediate: true);
-      if (initial) _wake();
+      if (initial) {
+        _wake();
+      } else {
+        _camera.advanceFocus(0, immediate: true);
+      }
     }
   }
 

@@ -1911,6 +1911,15 @@ void main() {
     await _page(tester, library: _Library(), size: const Size(320, 370));
     await tester.tap(_button('Nearby'));
     await tester.pumpAndSettle();
+    // Pointer open keeps focus on the non-visual panel scope instead of
+    // forcing a focus ring onto the back button.
+    final backNode = tester
+        .widget<HistoryAction>(_button('Back to Explore'))
+        .focusNode!;
+    expect(backNode.hasPrimaryFocus, isFalse);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(backNode.hasPrimaryFocus, isTrue);
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();
     final control = tester

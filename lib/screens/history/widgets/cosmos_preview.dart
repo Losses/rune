@@ -98,6 +98,7 @@ class CosmosHeroSurface extends StatelessWidget {
     this.distance = kCosmosStageDistance,
     this.hover = false,
     this.showStars = true,
+    this.starOpacity = 1.0,
     this.parallaxShift,
   });
 
@@ -110,35 +111,39 @@ class CosmosHeroSurface extends StatelessWidget {
   final double distance;
   final bool hover;
   final bool showStars;
+  final double starOpacity;
   final ValueListenable<double>? parallaxShift;
 
   @override
   Widget build(BuildContext context) {
-    if (!showStars) {
+    if (!showStars || starOpacity <= 0) {
       return const ColoredBox(
         color: kCosmosBackdropColor,
         child: SizedBox.expand(),
       );
     }
+    final paint = RepaintBoundary(
+      child: CustomPaint(
+        painter: _PreviewPainter(
+          data,
+          null,
+          ink,
+          accent,
+          hover,
+          highContrast: highContrast,
+          yaw: yaw,
+          pitch: pitch,
+          distance: distance,
+          parallaxShift: parallaxShift,
+        ),
+        size: Size.infinite,
+      ),
+    );
     return ColoredBox(
       color: kCosmosBackdropColor,
-      child: RepaintBoundary(
-        child: CustomPaint(
-          painter: _PreviewPainter(
-            data,
-            null,
-            ink,
-            accent,
-            hover,
-            highContrast: highContrast,
-            yaw: yaw,
-            pitch: pitch,
-            distance: distance,
-            parallaxShift: parallaxShift,
-          ),
-          size: Size.infinite,
-        ),
-      ),
+      child: starOpacity < 1.0
+          ? Opacity(opacity: starOpacity.clamp(0.0, 1.0), child: paint)
+          : paint,
     );
   }
 }

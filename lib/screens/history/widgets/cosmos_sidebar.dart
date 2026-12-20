@@ -279,14 +279,18 @@ class CosmosSidebar extends StatelessWidget {
     required this.maxAvailableWidth,
     this.bodyBuilder,
     this.backFocus,
+    this.panelScope,
     this.twoColumns = false,
+    this.bottomInset = 0,
   });
 
   final CosmosSidebarController controller;
   final double maxAvailableWidth;
   final WidgetBuilder? bodyBuilder;
   final FocusNode? backFocus;
+  final FocusScopeNode? panelScope;
   final bool twoColumns;
+  final double bottomInset;
 
   /// Localized captions shared by the strip, Explore and the compact flyout.
   static String modeTitle(BuildContext context, CosmosSidebarMode mode) {
@@ -377,11 +381,14 @@ class CosmosSidebar extends StatelessWidget {
           },
           child: layout.width == 0
               ? null
-              : FocusTraversalGroup(
-                  policy: OrderedTraversalPolicy(),
-                  child: layout.open
-                      ? _panel(context, layout, height)
-                      : _categories(context, layout, height),
+              : FocusScope(
+                  node: panelScope,
+                  child: FocusTraversalGroup(
+                    policy: OrderedTraversalPolicy(),
+                    child: layout.open
+                        ? _panel(context, layout, height)
+                        : _categories(context, layout, height),
+                  ),
                 ),
         );
       },
@@ -402,13 +409,15 @@ class CosmosSidebar extends StatelessWidget {
       child: SingleChildScrollView(
         primary: false,
         padding: EdgeInsets.only(
+          left: 4,
+          right: 4,
           top: strip
               ? offset.clamp(
                   0.0,
                   math.max(0.0, height - 3 * historyActionExtent),
                 )
-              : 0,
-          bottom: strip ? 0 : 16,
+              : 4,
+          bottom: (strip ? 4 : 16) + bottomInset,
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -523,44 +532,47 @@ class CosmosSidebar extends StatelessWidget {
         SizedBox(height: top),
         SizedBox(
           height: heading,
-          child: Row(
-            children: [
-              if (!home)
-                Padding(
-                  padding: EdgeInsetsDirectional.only(
-                    start: hasTitle ? math.max(0, side - 12) : 0,
-                  ),
-                  child: HistoryAction(
-                    label: back,
-                    focusNode: backFocus,
-                    tooltip: back,
-                    onPressed: drill
-                        ? controller.stepBack
-                        : controller.showHome,
-                    child: SizedBox(
-                      width: actionWidth,
-                      child: Center(
-                        child: Icon(
-                          Symbols.chevron_left,
-                          size: 24,
-                          color: m.secondary,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Row(
+              children: [
+                if (!home)
+                  Padding(
+                    padding: EdgeInsetsDirectional.only(
+                      start: hasTitle ? math.max(0, side - 12) : 0,
+                    ),
+                    child: HistoryAction(
+                      label: back,
+                      focusNode: backFocus,
+                      tooltip: back,
+                      onPressed: drill
+                          ? controller.stepBack
+                          : controller.showHome,
+                      child: SizedBox(
+                        width: actionWidth,
+                        child: Center(
+                          child: Icon(
+                            Symbols.chevron_left,
+                            size: 24,
+                            color: m.secondary,
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              if (stackTitle) const Spacer() else Expanded(child: headingText),
-              if (showClose)
-                HistoryAction(
-                  label: s.historyClosePanel,
-                  tooltip: s.historyClosePanel,
-                  onPressed: controller.collapseAll,
-                  child: SizedBox(
-                    width: actionWidth,
-                    child: const Center(child: Icon(Symbols.close, size: 18)),
+                if (stackTitle) const Spacer() else Expanded(child: headingText),
+                if (showClose)
+                  HistoryAction(
+                    label: s.historyClosePanel,
+                    tooltip: s.historyClosePanel,
+                    onPressed: controller.collapseAll,
+                    child: SizedBox(
+                      width: actionWidth,
+                      child: const Center(child: Icon(Symbols.close, size: 18)),
+                    ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
         if (stackTitle) SizedBox(height: 42, child: headingText),
@@ -577,6 +589,7 @@ class CosmosSidebar extends StatelessWidget {
                   ? Builder(builder: bodyBuilder!)
                   : SingleChildScrollView(
                       primary: false,
+                      padding: EdgeInsets.fromLTRB(4, 4, 4, 16 + bottomInset),
                       child: HistoryRawStateBanner(
                         isEmpty: true,
                         emptyMessage: switch (mode) {

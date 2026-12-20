@@ -169,59 +169,72 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
         builder: (context) {
           final m = HistoryMetro.of(context);
           final routeAnimation = ModalRoute.of(context)?.animation;
-          Widget buildBackdrop(bool showStars) => CosmosHeroSurface(
-            data: _previewData ?? const CosmosPreviewData(0, []),
-            ink: m.ink,
-            accent: m.accent,
-            highContrast: m.highContrast,
-            yaw: kCosmosStageYaw,
-            pitch: kCosmosStagePitch,
-            distance: kCosmosStageDistance,
-            showStars: showStars,
-          );
+          Widget buildBackdrop(bool showStars, {double starOpacity = 1.0}) =>
+              CosmosHeroSurface(
+                data: _previewData ?? const CosmosPreviewData(0, []),
+                ink: m.ink,
+                accent: m.accent,
+                highContrast: m.highContrast,
+                yaw: kCosmosStageYaw,
+                pitch: kCosmosStagePitch,
+                distance: kCosmosStageDistance,
+                showStars: showStars,
+                starOpacity: starOpacity,
+              );
           final pageContent = PageContentFrame(
             top: !overPivot,
-            builder: (context) => Padding(
-              padding: getScrollContainerPadding(
-                context,
-              ).copyWith(top: MediaQuery.paddingOf(context).top),
-              child: MediaQuery.removePadding(
-                context: context,
-                removeLeft: true,
-                removeTop: true,
-                removeRight: true,
-                removeBottom: true,
-                child: !hasMap
-                    ? (isLoading && hasPreview
-                          ? const SizedBox.expand()
-                          : SingleChildScrollView(
-                              primary: false,
-                              padding: const EdgeInsets.all(12),
-                              child: HistoryEntrance(
-                                child: HistoryRawStateBanner(
-                                  isUnavailable: !isRequestAvailable,
-                                  isLoading: isLoading,
-                                  error: loadError,
-                                  isEmpty: map != null,
-                                  emptyMessage: s.historyCosmosNoTracks,
-                                  onRetry: retryHistoryLoad,
+            bottom: false,
+            builder: (context) {
+              final chrome = pageChromeOf(context);
+              final bottomInset =
+                  chrome.controller + MediaQuery.paddingOf(context).bottom;
+              return Padding(
+                padding: getScrollContainerPadding(
+                  context,
+                  bottom: false,
+                ).copyWith(top: MediaQuery.paddingOf(context).top),
+                child: MediaQuery.removePadding(
+                  context: context,
+                  removeLeft: true,
+                  removeTop: true,
+                  removeRight: true,
+                  removeBottom: true,
+                  child: !hasMap
+                      ? (isLoading && hasPreview
+                            ? const SizedBox.expand()
+                            : SingleChildScrollView(
+                                primary: false,
+                                padding: EdgeInsets.fromLTRB(
+                                  12,
+                                  12,
+                                  12,
+                                  12 + bottomInset,
                                 ),
-                              ),
-                            ))
-                    : _Stage(
-                        key: ValueKey(map),
-                        header: overPivot
-                            ? pageChromeOf(context).header
-                            : 0,
-                        map: map,
-                        parameter: _parameter,
-                        library: widget.library,
-                        scope: activeScope!,
-                        today: today,
-                        access: access,
-                      ),
-              ),
-            ),
+                                child: HistoryEntrance(
+                                  child: HistoryRawStateBanner(
+                                    isUnavailable: !isRequestAvailable,
+                                    isLoading: isLoading,
+                                    error: loadError,
+                                    isEmpty: map != null,
+                                    emptyMessage: s.historyCosmosNoTracks,
+                                    onRetry: retryHistoryLoad,
+                                  ),
+                                ),
+                              ))
+                      : _Stage(
+                          key: ValueKey(map),
+                          header: overPivot ? chrome.header : 0,
+                          bottomInset: bottomInset,
+                          map: map,
+                          parameter: _parameter,
+                          library: widget.library,
+                          scope: activeScope!,
+                          today: today,
+                          access: access,
+                        ),
+                ),
+              );
+            },
           );
           if (reduced || routeAnimation == null) {
             final backdrop = buildBackdrop(!hasMap && hasPreview);
@@ -264,8 +277,19 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                       1.0,
                       curve: Curves.easeOut,
                     ).transform(t);
+              final clampedStageOpacity = hasMap
+                  ? stageOpacity.clamp(0.0, 1.0)
+                  : 1.0;
+              final heroStarOpacity = !hasPreview
+                  ? 0.0
+                  : hasMap
+                  ? (transitioning
+                        ? (1.0 - clampedStageOpacity).clamp(0.0, 1.0)
+                        : 0.0)
+                  : 1.0;
               final backdrop = buildBackdrop(
-                hasPreview && (!hasMap || transitioning),
+                heroStarOpacity > 0,
+                starOpacity: heroStarOpacity,
               );
               return Stack(
                 fit: StackFit.expand,
@@ -281,10 +305,7 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
                       ),
                     ),
                   ),
-                  Opacity(
-                    opacity: hasMap ? stageOpacity.clamp(0.0, 1.0) : 1.0,
-                    child: child,
-                  ),
+                  Opacity(opacity: clampedStageOpacity, child: child),
                 ],
               );
             },
@@ -299,6 +320,7 @@ class _Stage extends StatefulWidget {
   const _Stage({
     super.key,
     required this.header,
+    required this.bottomInset,
     required this.map,
     required this.parameter,
     required this.library,
@@ -308,6 +330,7 @@ class _Stage extends StatefulWidget {
   });
 
   final double header;
+  final double bottomInset;
   final CosmosMap map;
   final HistoryCosmosParameter? parameter;
   final CosmosLibrary library;
@@ -328,6 +351,7 @@ class _StageState extends State<_Stage> {
   final _yaw = ValueNotifier(.48);
   final _mapFocus = FocusNode(debugLabel: 'Cosmos map');
   final _panelFocus = FocusNode(debugLabel: 'Cosmos panel back');
+  final _panelScope = FocusScopeNode(debugLabel: 'Cosmos panel scope');
   final _sidebar = CosmosSidebarController();
   late final CosmosController _c;
   bool _playing = false;
@@ -383,8 +407,22 @@ class _StageState extends State<_Stage> {
     _lastFocus = target;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
-      final focus = _sidebar.isPanelOpen ? _panelFocus : _mapFocus;
-      if (focus.canRequestFocus && focus.context != null) focus.requestFocus();
+      if (!_sidebar.isPanelOpen) {
+        if (_mapFocus.canRequestFocus && _mapFocus.context != null) {
+          _mapFocus.requestFocus();
+        }
+        return;
+      }
+      final isKeyboard =
+          FocusManager.instance.highlightMode ==
+          FocusHighlightMode.traditional;
+      if (isKeyboard &&
+          _panelFocus.canRequestFocus &&
+          _panelFocus.context != null) {
+        _panelFocus.requestFocus();
+      } else if (_panelScope.canRequestFocus && _panelScope.context != null) {
+        _panelScope.requestFocus();
+      }
     });
   }
 
@@ -420,6 +458,7 @@ class _StageState extends State<_Stage> {
     _yaw.dispose();
     _c.dispose();
     _sidebar.dispose();
+    _panelScope.dispose();
     _panelFocus.dispose();
     _mapFocus.dispose();
     super.dispose();
@@ -445,7 +484,7 @@ class _StageState extends State<_Stage> {
       _sidebar.togglePanel();
     } else if (key == LogicalKeyboardKey.keyR) {
       _sky.currentState?.center();
-    } else if (_panelFocus.hasPrimaryFocus &&
+    } else if ((_panelFocus.hasPrimaryFocus || _panelScope.hasPrimaryFocus) &&
         _c.stops.isNotEmpty &&
         (key == LogicalKeyboardKey.arrowLeft ||
             key == LogicalKeyboardKey.arrowRight)) {
@@ -546,21 +585,27 @@ class _StageState extends State<_Stage> {
     BuildContext context,
     BoxConstraints constraints,
     CosmosPaneLayout layout,
-    bool drillDown,
-  ) {
+    bool drillDown, {
+    bool rotated = false,
+  }) {
     final showViews = layout.grip == 0;
     final inset = layout.inset;
     final width = math.max(0.0, constraints.maxWidth - inset);
     final height = constraints.maxHeight;
-    final gutter = width >= 200 && height >= 300 ? 24.0 : 4.0;
+    final topInset = rotated ? 0.0 : math.min(widget.header, height);
+    final bottomInset = rotated
+        ? 0.0
+        : math.min(widget.bottomInset, math.max(0.0, height - topInset));
+    final usableHeight = math.max(0.0, height - topInset - bottomInset);
+    final gutter = width >= 200 && usableHeight >= 300 ? 24.0 : 4.0;
     final identityLeft = gutter == 24 ? 32.0 : gutter;
     final textHeight = MediaQuery.textScalerOf(context).scale(18);
-    final short = height < textHeight * 11 || width < 200;
-    final band = height < math.max(160, 4 * textHeight);
+    final short = usableHeight < textHeight * 11 || width < 200;
+    final band = usableHeight < math.max(160, 4 * textHeight);
     // The sky and compact menu already announce the full selection. Avoid
     // covering the focused star with a title in a single-row Band viewport.
     final showIdentity =
-        height >= math.max(144, textHeight * 2.5) &&
+        usableHeight >= math.max(144, textHeight * 2.5) &&
         width >= (band ? 170 : 100);
     // With a one-line heading and very little height, the title can cover
     // the first route marker. Keep the full map below that line instead.
@@ -576,7 +621,7 @@ class _StageState extends State<_Stage> {
       fit: StackFit.expand,
       children: [
         Positioned.fill(
-          top: titleSpace,
+          top: titleSpace > 0 ? topInset + titleSpace : 0,
           child: CosmosSky(
             key: _sky,
             map: _c.map,
@@ -594,6 +639,8 @@ class _StageState extends State<_Stage> {
             journey: _sidebar.mode == CosmosSidebarMode.journeys,
             hudInset: inset,
             railWidth: layout.rail,
+            topInset: topInset,
+            bottomInset: bottomInset,
             yaw: _yaw,
             label: cosmosSelection(context, _c),
             title: _c.title(
@@ -622,7 +669,7 @@ class _StageState extends State<_Stage> {
         if (showIdentity && !layout.overlay)
           Positioned(
             left: identityLeft + (band ? 52 : 0),
-            top: gutter,
+            top: topInset + gutter,
             child: ConstrainedBox(
               constraints: BoxConstraints(
                 maxWidth: math.min(
@@ -643,7 +690,7 @@ class _StageState extends State<_Stage> {
           ),
         if (_c.pendingLens != null && !layout.overlay)
           PositionedDirectional(
-            top: 0,
+            top: topInset,
             start: 0,
             end: 0,
             child: Semantics(
@@ -656,19 +703,19 @@ class _StageState extends State<_Stage> {
           Positioned(
             left: gutter + (band ? historyActionExtent : 0),
             right: inset + gutter,
-            bottom: gutter + (band ? 0 : historyActionExtent),
+            bottom: bottomInset + gutter + (band ? 0 : historyActionExtent),
             child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: height * .33),
+              constraints: BoxConstraints(maxHeight: usableHeight * .33),
               child: _status(context),
             ),
           ),
         if (!layout.overlay)
           Positioned(
             left: gutter,
-            bottom: gutter == 24 ? 18 : gutter,
+            bottom: bottomInset + (gutter == 24 ? 18 : gutter),
             child: ConstrainedBox(
               constraints: BoxConstraints(
-                maxHeight: math.max(0, height - 2 * gutter),
+                maxHeight: math.max(0, usableHeight - 2 * gutter),
                 maxWidth: math.max(0, width - 2 * gutter),
               ),
               child: HistoryEntrance(
@@ -718,7 +765,6 @@ class _StageState extends State<_Stage> {
           return Stack(
             children: [
               Positioned.fill(
-                top: math.min(widget.header, height),
                 child: ExcludeFocus(
                   excluding: layout.overlay,
                   child: ExcludeSemantics(
@@ -728,8 +774,13 @@ class _StageState extends State<_Stage> {
                       child: RotatedBox(
                         quarterTurns: rotated ? 3 : 0,
                         child: LayoutBuilder(
-                          builder: (context, c) =>
-                              _map(context, c, layout, drillDown),
+                          builder: (context, c) => _map(
+                            context,
+                            c,
+                            layout,
+                            drillDown,
+                            rotated: rotated,
+                          ),
                         ),
                       ),
                     ),
@@ -744,11 +795,14 @@ class _StageState extends State<_Stage> {
                   controller: _sidebar,
                   maxAvailableWidth: width,
                   backFocus: _panelFocus,
+                  panelScope: _panelScope,
                   twoColumns: _c.twoColumns,
+                  bottomInset: widget.bottomInset,
                   bodyBuilder: (context) => CosmosPanel(
                     controller: _c,
                     overlay: layout.overlay,
                     drillDown: drillDown,
+                    bottomInset: widget.bottomInset,
                   ),
                 ),
               ),

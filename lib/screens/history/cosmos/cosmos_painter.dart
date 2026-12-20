@@ -577,7 +577,10 @@ class _SkyPainter extends CustomPainter {
   void _reserveHud(Size size) {
     final w = size.width, h = size.height;
     final inset = sky.hudInset;
-    final short = h < scaler.scale(18) * 11 || w - inset < 200;
+    final top = sky.topInset;
+    final bottom = sky.bottomInset;
+    final usableH = math.max(0.0, h - top - bottom);
+    final short = usableH < scaler.scale(18) * 11 || w - inset < 200;
     final idWidth = math.min(
       462.0,
       short
@@ -603,19 +606,21 @@ class _SkyPainter extends CustomPainter {
           : 416.0,
     );
     if (inset > 0) _boxes.add(Rect.fromLTWH(w - inset, 0, inset, h));
-    if (w >= 170 && h >= scaler.scale(18) * 2.5) {
+    if (top > 0) _boxes.add(Rect.fromLTWH(0, 0, w, top));
+    if (bottom > 0) _boxes.add(Rect.fromLTWH(0, h - bottom, w, bottom));
+    if (w >= 170 && usableH >= scaler.scale(18) * 2.5) {
       _boxes.add(
         Rect.fromLTWH(
           0,
-          0,
+          top,
           idWidth,
           short
               ? math.max(60.0, scaler.scale(18) * 1.3 + 18)
-              : math.min(175, h * .35),
+              : math.min(175, usableH * .35),
         ),
       );
     }
-    _boxes.add(Rect.fromLTWH(0, h - (short ? 64 : 84), barWidth, 84));
+    _boxes.add(Rect.fromLTWH(0, h - bottom - (short ? 64 : 84), barWidth, 84));
   }
 
   void _label(

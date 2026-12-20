@@ -19,10 +19,12 @@ class CosmosPanel extends StatefulWidget {
     required this.controller,
     required this.overlay,
     required this.drillDown,
+    this.bottomInset = 0,
   });
 
   final CosmosController controller;
   final bool overlay, drillDown;
+  final double bottomInset;
 
   @override
   State<CosmosPanel> createState() => _CosmosPanelState();
@@ -231,7 +233,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
               // even when a short viewport scrolls past the editor's first row.
               child: SingleChildScrollView(
                 primary: false,
-                padding: const EdgeInsets.only(top: 8, bottom: 28),
+                padding: EdgeInsets.fromLTRB(4, 8, 4, 28 + widget.bottomInset),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -300,6 +302,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
     if (!enabled && !_c.access.months) {
       return SingleChildScrollView(
         primary: false,
+        padding: EdgeInsets.fromLTRB(4, 4, 4, 16 + widget.bottomInset),
         child: _caption(s.historyJourneysUnavailable),
       );
     }
@@ -357,6 +360,7 @@ class _CosmosPanelState extends State<CosmosPanel> {
     if (count == null || count == 0) {
       return ListView(
         primary: false,
+        padding: EdgeInsets.fromLTRB(4, 4, 4, 16 + widget.bottomInset),
         children: [
           ?header,
           if (!sessions && !_c.access.playlists)
@@ -399,12 +403,19 @@ class _CosmosPanelState extends State<CosmosPanel> {
     final options = CustomScrollView(
       primary: false,
       slivers: [
-        if (header != null) SliverToBoxAdapter(child: header),
-        SliverList.builder(
-          itemCount: count,
-          itemBuilder: (context, i) => option(i),
+        if (header != null)
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+            sliver: SliverToBoxAdapter(child: header),
+          ),
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+          sliver: SliverList.builder(
+            itemCount: count,
+            itemBuilder: (context, i) => option(i),
+          ),
         ),
-        const SliverToBoxAdapter(child: SizedBox(height: 28)),
+        SliverToBoxAdapter(child: SizedBox(height: 28 + widget.bottomInset)),
       ],
     );
     if (widget.drillDown) return options;
@@ -521,76 +532,85 @@ class _CosmosPanelState extends State<CosmosPanel> {
       controller: _scroll,
       slivers: [
         if (header != null)
-          SliverToBoxAdapter(
-            child: KeyedSubtree(key: _headerKey, child: header),
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+            sliver: SliverToBoxAdapter(
+              child: KeyedSubtree(key: _headerKey, child: header),
+            ),
           ),
-        SliverFixedExtentList.builder(
-          itemExtent: extent,
-          itemCount: _c.stops.length,
-          itemBuilder: (context, index) {
-            final stop = _c.stops[index];
-            final month = stop.month;
-            final date = month == null
-                ? null
-                : parseCalendarDateUtc('${month.yearMonth}-01');
-            final row = _PanelRow(
-              number: index + 1,
-              title: date == null
-                  ? _title(stop.fileId)
-                  : monthFormat.format(date),
-              subtitle: month == null
-                  ? _c.artist(stop.fileId)
-                  : s.historyPlaysCount(month.plays),
-              selected: index == _c.stop,
-              amber: _c.sidebar.mode == CosmosSidebarMode.journeys,
-              onPressed: () {
-                _c.selectStop(index);
-                if (widget.overlay) _c.sidebar.collapseAll();
-              },
-            );
-            // Never fade in every new row while scrolling a long playlist.
-            final key = ValueKey((path, index));
-            return index < 8
-                ? HistoryEntrance(index: index, key: key, child: row)
-                : KeyedSubtree(key: key, child: row);
-          },
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+          sliver: SliverFixedExtentList.builder(
+            itemExtent: extent,
+            itemCount: _c.stops.length,
+            itemBuilder: (context, index) {
+              final stop = _c.stops[index];
+              final month = stop.month;
+              final date = month == null
+                  ? null
+                  : parseCalendarDateUtc('${month.yearMonth}-01');
+              final row = _PanelRow(
+                number: index + 1,
+                title: date == null
+                    ? _title(stop.fileId)
+                    : monthFormat.format(date),
+                subtitle: month == null
+                    ? _c.artist(stop.fileId)
+                    : s.historyPlaysCount(month.plays),
+                selected: index == _c.stop,
+                amber: _c.sidebar.mode == CosmosSidebarMode.journeys,
+                onPressed: () {
+                  _c.selectStop(index);
+                  if (widget.overlay) _c.sidebar.collapseAll();
+                },
+              );
+              // Never fade in every new row while scrolling a long playlist.
+              final key = ValueKey((path, index));
+              return index < 8
+                  ? HistoryEntrance(index: index, key: key, child: row)
+                  : KeyedSubtree(key: key, child: row);
+            },
+          ),
         ),
-        SliverToBoxAdapter(
-          child: _c.loadingPanel || _c.panelError != null
-              ? HistoryRawStateBanner(
-                  isLoading: _c.loadingPanel,
-                  error: _c.panelError,
-                  onRetry:
-                      path == null ||
-                          (_c.sidebar.mode == CosmosSidebarMode.journeys &&
-                              _c.bySession &&
-                              _c.sessions == null)
-                      ? _c.loadPanel
-                      : () => _c.openPath(
-                          path,
-                          // Only a failed playlist page has a continuation.
-                          // A lens refresh leaves old month markers visible.
-                          append: _c.hasMore,
-                          preserveStep:
-                              path == 'months' &&
-                              (_c.stops.isNotEmpty || _c.preservingMonth),
-                          preview: !widget.drillDown || !_c.twoColumns,
-                        ),
-                )
-              : _c.hasMore && path != null
-              ? _PanelRow(
-                  title: s.historyCosmosLoadMore,
-                  onPressed: () => _c.openPath(
-                    path,
-                    append: true,
-                    preview: !widget.drillDown,
-                  ),
-                )
-              : _c.stops.isEmpty
-              ? _caption(s.historyCosmosNoStops)
-              : const SizedBox.shrink(),
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          sliver: SliverToBoxAdapter(
+            child: _c.loadingPanel || _c.panelError != null
+                ? HistoryRawStateBanner(
+                    isLoading: _c.loadingPanel,
+                    error: _c.panelError,
+                    onRetry:
+                        path == null ||
+                            (_c.sidebar.mode == CosmosSidebarMode.journeys &&
+                                _c.bySession &&
+                                _c.sessions == null)
+                        ? _c.loadPanel
+                        : () => _c.openPath(
+                            path,
+                            // Only a failed playlist page has a continuation.
+                            // A lens refresh leaves old month markers visible.
+                            append: _c.hasMore,
+                            preserveStep:
+                                path == 'months' &&
+                                (_c.stops.isNotEmpty || _c.preservingMonth),
+                            preview: !widget.drillDown || !_c.twoColumns,
+                          ),
+                  )
+                : _c.hasMore && path != null
+                ? _PanelRow(
+                    title: s.historyCosmosLoadMore,
+                    onPressed: () => _c.openPath(
+                      path,
+                      append: true,
+                      preview: !widget.drillDown,
+                    ),
+                  )
+                : _c.stops.isEmpty
+                ? _caption(s.historyCosmosNoStops)
+                : const SizedBox.shrink(),
+          ),
         ),
-        const SliverToBoxAdapter(child: SizedBox(height: 28)),
+        SliverToBoxAdapter(child: SizedBox(height: 28 + widget.bottomInset)),
       ],
     );
   }
