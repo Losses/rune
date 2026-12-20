@@ -34,6 +34,7 @@ import 'widgets/cosmos_preview.dart'
         CosmosHeroSurface,
         CosmosPreviewData,
         cosmosHeroFlightShuttle,
+        kCosmosBackdropColor,
         kCosmosHeroTag;
 import 'widgets/cosmos_sidebar.dart';
 import 'widgets/history_metro.dart';
@@ -64,6 +65,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
   CosmosInitResponse? _cachedResponse;
   CosmosPreviewData? _previewData;
   CosmosMap? _cachedMap;
+  CosmosMap? _mapPreviewSource;
+  CosmosPreviewData? _mapPreviewData;
   final _livePose = ValueNotifier<CosmosCameraPose?>(null);
 
   @override
@@ -97,6 +100,8 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
       _cachedResponse = null;
       _previewData = null;
       _cachedMap = null;
+      _mapPreviewSource = null;
+      _mapPreviewData = null;
       _livePose.value = null;
     }
     _source = generation;
@@ -165,6 +170,17 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
     );
   }
 
+  CosmosPreviewData _resolvePreviewData(CosmosMap? effectiveMap) {
+    if (effectiveMap != null && effectiveMap.length > 0) {
+      if (!identical(effectiveMap, _mapPreviewSource)) {
+        _mapPreviewSource = effectiveMap;
+        _mapPreviewData = CosmosPreviewData.fromMap(effectiveMap);
+      }
+      return _mapPreviewData!;
+    }
+    return _previewData ?? const CosmosPreviewData(0, []);
+  }
+
   @override
   Widget build(BuildContext context) {
     final map = data;
@@ -181,7 +197,9 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
         MediaQuery.disableAnimationsOf(context) ||
         MediaQuery.accessibleNavigationOf(context);
     final hasMap = map != null && map.length > 0;
-    final hasPreview = _previewData != null && _previewData!.stars.isNotEmpty;
+    final effectiveMap = map ?? _cachedMap;
+    final heroData = _resolvePreviewData(effectiveMap);
+    final hasPreview = heroData.stars.isNotEmpty;
     // On full layouts the pane reaches above the pivot. Rune's smaller
     // layouts keep their shared back button and cover disk clear as usual.
     final overPivot =
@@ -196,53 +214,12 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
         builder: (context) {
           final m = HistoryMetro.of(context);
           final routeAnimation = ModalRoute.of(context)?.animation;
-          final mediaSize = MediaQuery.sizeOf(context);
-          final mediaPadding = MediaQuery.paddingOf(context);
-          final chrome = pageChromeOf(context);
-          final belt = context.read<ResponsiveProvider>().smallerOrEqualTo(
-            DeviceType.belt,
-            false,
-          )
-              ? 16.0
-              : 0.0;
-          final horizontalPad = mediaPadding.left + belt + mediaPadding.right;
-          final frameTop = overPivot ? 0.0 : chrome.header;
-          final stageWidth = math.max(0.0, mediaSize.width - horizontalPad);
-          final stageHeight = math.max(
-            0.0,
-            mediaSize.height - frameTop - mediaPadding.top,
-          );
-          final stageSize = Size(stageWidth, stageHeight);
-          final stageLayout = CosmosPaneLayout.forSize(
-            stageWidth,
-            stageHeight,
-            open: false,
-            twoColumns: false,
-          );
-          final rotated = stageWidth < 150 && stageHeight >= 260;
-          final targetTopInset = rotated
-              ? 0.0
-              : math.min(overPivot ? chrome.header : 0.0, stageHeight);
-          final rawBottomInset = chrome.controller + mediaPadding.bottom;
-          final targetBottomInset = rotated
-              ? 0.0
-              : math.min(
-                  rawBottomInset,
-                  math.max(0.0, stageHeight - targetTopInset),
-                );
-          final targetPose = CosmosCamera.computeInitialPose(
-            _initialHighlights(map ?? _cachedMap),
-            stageSize,
-            hudInset: stageLayout.inset,
-            topInset: targetTopInset,
-            bottomInset: targetBottomInset,
-          );
           Widget buildBackdrop(
             bool showStars, {
             double starOpacity = 1.0,
             required CosmosCameraPose pose,
           }) => CosmosHeroSurface(
-            data: _previewData ?? const CosmosPreviewData(0, []),
+            data: heroData,
             ink: m.ink,
             accent: m.accent,
             highContrast: m.highContrast,
@@ -250,149 +227,256 @@ class _HistoryCosmosPageState extends State<HistoryCosmosPage>
             showStars: showStars,
             starOpacity: starOpacity,
           );
-          Widget buildPageContent({
-            bool skyVisible = true,
-            double hudOpacity = 1.0,
-          }) => PageContentFrame(
-            top: !overPivot,
-            bottom: false,
-            builder: (context) {
-              final chrome = pageChromeOf(context);
-              final bottomInset =
-                  chrome.controller + MediaQuery.paddingOf(context).bottom;
-              return Padding(
-                padding: getScrollContainerPadding(
-                  context,
-                  bottom: false,
-                ).copyWith(top: MediaQuery.paddingOf(context).top),
-                child: MediaQuery.removePadding(
-                  context: context,
-                  removeLeft: true,
-                  removeTop: true,
-                  removeRight: true,
-                  removeBottom: true,
-                  child: !hasMap
-                      ? (isLoading && hasPreview
-                            ? const SizedBox.expand()
-                            : Opacity(
-                                opacity: hudOpacity,
-                                child: SingleChildScrollView(
-                                  primary: false,
-                                  padding: EdgeInsets.fromLTRB(
-                                    12,
-                                    12,
-                                    12,
-                                    12 + bottomInset,
-                                  ),
-                                  child: HistoryEntrance(
-                                    child: HistoryRawStateBanner(
-                                      isUnavailable: !isRequestAvailable,
-                                      isLoading: isLoading,
-                                      error: loadError,
-                                      isEmpty: map != null,
-                                      emptyMessage: s.historyCosmosNoTracks,
-                                      onRetry: retryHistoryLoad,
+          return ColoredBox(
+            color: kCosmosBackdropColor,
+            child: PageContentFrame(
+              top: !overPivot,
+              bottom: false,
+              builder: (context) {
+                final chrome = pageChromeOf(context);
+                final mediaPadding = MediaQuery.paddingOf(context);
+                final bottomInset = chrome.controller + mediaPadding.bottom;
+                return Padding(
+                  padding: getScrollContainerPadding(
+                    context,
+                    bottom: false,
+                  ).copyWith(top: mediaPadding.top),
+                  child: MediaQuery.removePadding(
+                    context: context,
+                    removeLeft: true,
+                    removeTop: true,
+                    removeRight: true,
+                    removeBottom: true,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final stageSize = constraints.biggest;
+                        final stageLayout = CosmosPaneLayout.forSize(
+                          stageSize.width,
+                          stageSize.height,
+                          open: false,
+                          twoColumns: false,
+                        );
+                        final rotated =
+                            stageSize.width < 150 && stageSize.height >= 260;
+                        final targetTopInset = rotated
+                            ? 0.0
+                            : math.min(
+                                overPivot ? chrome.header : 0.0,
+                                stageSize.height,
+                              );
+                        final targetBottomInset = rotated
+                            ? 0.0
+                            : math.min(
+                                bottomInset,
+                                math.max(0.0, stageSize.height - targetTopInset),
+                              );
+                        final targetPose = CosmosCamera.computeInitialPose(
+                          _initialHighlights(effectiveMap),
+                          stageSize,
+                          hudInset: stageLayout.inset,
+                          topInset: targetTopInset,
+                          bottomInset: targetBottomInset,
+                        );
+                        Widget buildContent({
+                          double skyOpacity = 1.0,
+                          double hudOpacity = 1.0,
+                          double sidebarProgress = 1.0,
+                          double sidebarOpacity = 1.0,
+                          double identityProgress = 1.0,
+                          double identityOpacity = 1.0,
+                          double controlsProgress = 1.0,
+                          double controlsOpacity = 1.0,
+                        }) => !hasMap
+                            ? (isLoading && hasPreview
+                                  ? const SizedBox.expand()
+                                  : Opacity(
+                                      opacity: hudOpacity,
+                                      child: SingleChildScrollView(
+                                        primary: false,
+                                        padding: EdgeInsets.fromLTRB(
+                                          12,
+                                          12,
+                                          12,
+                                          12 + bottomInset,
+                                        ),
+                                        child: HistoryEntrance(
+                                          child: HistoryRawStateBanner(
+                                            isUnavailable: !isRequestAvailable,
+                                            isLoading: isLoading,
+                                            error: loadError,
+                                            isEmpty: map != null,
+                                            emptyMessage:
+                                                s.historyCosmosNoTracks,
+                                            onRetry: retryHistoryLoad,
+                                          ),
+                                        ),
+                                      ),
+                                    ))
+                            : _Stage(
+                                key: ValueKey(map),
+                                header: overPivot ? chrome.header : 0,
+                                bottomInset: bottomInset,
+                                map: map,
+                                parameter: _parameter,
+                                library: widget.library,
+                                scope: activeScope!,
+                                today: today,
+                                access: access,
+                                initialPose: targetPose,
+                                poseNotifier: _livePose,
+                                skyOpacity: skyOpacity,
+                                hudOpacity: hudOpacity,
+                                sidebarProgress: sidebarProgress,
+                                sidebarOpacity: sidebarOpacity,
+                                identityProgress: identityProgress,
+                                identityOpacity: identityOpacity,
+                                controlsProgress: controlsProgress,
+                                controlsOpacity: controlsOpacity,
+                              );
+                        if (reduced || routeAnimation == null) {
+                          return Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              Positioned.fill(
+                                child: IgnorePointer(
+                                  child: reduced
+                                      ? buildBackdrop(
+                                          !hasMap && hasPreview,
+                                          pose: targetPose,
+                                        )
+                                      : ValueListenableBuilder<
+                                          CosmosCameraPose?
+                                        >(
+                                          valueListenable: _livePose,
+                                          builder: (context, livePose, _) =>
+                                              Hero(
+                                                tag: kCosmosHeroTag,
+                                                flightShuttleBuilder:
+                                                    cosmosHeroFlightShuttle,
+                                                placeholderBuilder:
+                                                    (_, size, _) =>
+                                                        SizedBox.fromSize(
+                                                          size: size,
+                                                        ),
+                                                child: buildBackdrop(
+                                                  !hasMap && hasPreview,
+                                                  pose: livePose ?? targetPose,
+                                                ),
+                                              ),
+                                        ),
+                                ),
+                              ),
+                              buildContent(),
+                            ],
+                          );
+                        }
+                        return AnimatedBuilder(
+                          animation: routeAnimation,
+                          builder: (context, _) {
+                            final t = routeAnimation.value;
+                            final reversing =
+                                routeAnimation.status ==
+                                AnimationStatus.reverse;
+                            final skyOpacity = hasMap
+                                ? (reversing
+                                          ? const Interval(
+                                              0.70,
+                                              1.0,
+                                              curve: Curves.easeIn,
+                                            ).transform(t)
+                                          : const Interval(
+                                              0.70,
+                                              1.0,
+                                              curve: Curves.easeOut,
+                                            ).transform(t))
+                                      .clamp(0.0, 1.0)
+                                : 0.0;
+                            final sidebarProgress = (reversing
+                                    ? const Interval(
+                                        0.45,
+                                        1.0,
+                                        curve: Curves.easeInCubic,
+                                      ).transform(t)
+                                    : const Interval(
+                                        0.25,
+                                        1.0,
+                                        curve: Curves.easeOutCubic,
+                                      ).transform(t))
+                                .clamp(0.0, 1.0);
+                            final sidebarOpacity = (reversing
+                                    ? const Interval(
+                                        0.45,
+                                        1.0,
+                                        curve: Curves.easeInCubic,
+                                      ).transform(t)
+                                    : const Interval(
+                                        0.25,
+                                        0.85,
+                                        curve: Curves.easeOut,
+                                      ).transform(t))
+                                .clamp(0.0, 1.0);
+                            final hudProgress = (reversing
+                                    ? const Interval(
+                                        0.45,
+                                        1.0,
+                                        curve: Curves.easeInCubic,
+                                      ).transform(t)
+                                    : const Interval(
+                                        0.30,
+                                        1.0,
+                                        curve: Curves.easeOutCubic,
+                                      ).transform(t))
+                                .clamp(0.0, 1.0);
+                            final clampedHudOpacity = hasMap
+                                ? hudProgress
+                                : 1.0;
+                            final showHeroStars =
+                                hasPreview && (!hasMap || skyOpacity < 1.0);
+                            return Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                Positioned.fill(
+                                  child: IgnorePointer(
+                                    child: ValueListenableBuilder<
+                                      CosmosCameraPose?
+                                    >(
+                                      valueListenable: _livePose,
+                                      builder: (context, livePose, _) => Hero(
+                                        tag: kCosmosHeroTag,
+                                        flightShuttleBuilder:
+                                            cosmosHeroFlightShuttle,
+                                        placeholderBuilder: (_, size, _) =>
+                                            SizedBox.fromSize(size: size),
+                                        child: buildBackdrop(
+                                          showHeroStars,
+                                          starOpacity:
+                                              showHeroStars ? 1.0 : 0.0,
+                                          pose: livePose ?? targetPose,
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ))
-                      : _Stage(
-                          key: ValueKey(map),
-                          header: overPivot ? chrome.header : 0,
-                          bottomInset: bottomInset,
-                          map: map,
-                          parameter: _parameter,
-                          library: widget.library,
-                          scope: activeScope!,
-                          today: today,
-                          access: access,
-                          initialPose: targetPose,
-                          poseNotifier: _livePose,
-                          skyVisible: skyVisible,
-                          hudOpacity: hudOpacity,
-                        ),
-                ),
-              );
-            },
-          );
-          if (reduced || routeAnimation == null) {
-            return Stack(
-              fit: StackFit.expand,
-              children: [
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: reduced
-                        ? buildBackdrop(!hasMap && hasPreview, pose: targetPose)
-                        : ValueListenableBuilder<CosmosCameraPose?>(
-                            valueListenable: _livePose,
-                            builder: (context, livePose, _) => Hero(
-                              tag: kCosmosHeroTag,
-                              flightShuttleBuilder: cosmosHeroFlightShuttle,
-                              placeholderBuilder: (_, size, _) =>
-                                  SizedBox.fromSize(size: size),
-                              child: buildBackdrop(
-                                !hasMap && hasPreview,
-                                pose: livePose ?? targetPose,
-                              ),
-                            ),
-                          ),
-                  ),
-                ),
-                buildPageContent(),
-              ],
-            );
-          }
-          return AnimatedBuilder(
-            animation: routeAnimation,
-            builder: (context, _) {
-              final t = routeAnimation.value;
-              final reversing =
-                  routeAnimation.status == AnimationStatus.reverse;
-              final transitioning = t < 1.0 || reversing;
-              final hudOpacity = reversing
-                  ? const Interval(0.80, 1.0, curve: Curves.easeIn).transform(t)
-                  : const Interval(
-                      0.75,
-                      1.0,
-                      curve: Curves.easeOut,
-                    ).transform(t);
-              final clampedHudOpacity = hasMap
-                  ? hudOpacity.clamp(0.0, 1.0)
-                  : 1.0;
-              final skyVisible = hasMap && !transitioning;
-              final heroStarOpacity = !hasPreview
-                  ? 0.0
-                  : hasMap
-                  ? (transitioning ? 1.0 : 0.0)
-                  : 1.0;
-              return Stack(
-                fit: StackFit.expand,
-                children: [
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      child: ValueListenableBuilder<CosmosCameraPose?>(
-                        valueListenable: _livePose,
-                        builder: (context, livePose, _) => Hero(
-                          tag: kCosmosHeroTag,
-                          flightShuttleBuilder: cosmosHeroFlightShuttle,
-                          placeholderBuilder: (_, size, _) =>
-                              SizedBox.fromSize(size: size),
-                          child: buildBackdrop(
-                            heroStarOpacity > 0,
-                            starOpacity: heroStarOpacity,
-                            pose: livePose ?? targetPose,
-                          ),
-                        ),
-                      ),
+                                buildContent(
+                                  skyOpacity: skyOpacity,
+                                  hudOpacity: clampedHudOpacity,
+                                  sidebarProgress: sidebarProgress,
+                                  sidebarOpacity: sidebarOpacity,
+                                  identityProgress: hudProgress,
+                                  identityOpacity: hudProgress,
+                                  controlsProgress: hudProgress,
+                                  controlsOpacity: hudProgress,
+                                ),
+                              ],
+                            );
+                          },
+                        );
+                      },
                     ),
                   ),
-                  buildPageContent(
-                    skyVisible: skyVisible,
-                    hudOpacity: clampedHudOpacity,
-                  ),
-                ],
-              );
-            },
+                );
+              },
+            ),
           );
         },
       ),
@@ -413,8 +497,14 @@ class _Stage extends StatefulWidget {
     required this.access,
     this.initialPose,
     required this.poseNotifier,
-    this.skyVisible = true,
+    this.skyOpacity = 1.0,
     this.hudOpacity = 1.0,
+    this.sidebarProgress = 1.0,
+    this.sidebarOpacity = 1.0,
+    this.identityProgress = 1.0,
+    this.identityOpacity = 1.0,
+    this.controlsProgress = 1.0,
+    this.controlsOpacity = 1.0,
   });
 
   final double header;
@@ -427,8 +517,14 @@ class _Stage extends StatefulWidget {
   final CosmosAccess access;
   final CosmosCameraPose? initialPose;
   final ValueNotifier<CosmosCameraPose?> poseNotifier;
-  final bool skyVisible;
+  final double skyOpacity;
   final double hudOpacity;
+  final double sidebarProgress;
+  final double sidebarOpacity;
+  final double identityProgress;
+  final double identityOpacity;
+  final double controlsProgress;
+  final double controlsOpacity;
 
   @override
   State<_Stage> createState() => _StageState();
@@ -715,7 +811,7 @@ class _StageState extends State<_Stage> {
         : null;
     final error = _c.missing || _c.canRetryMap;
     final sky = Opacity(
-      opacity: widget.skyVisible ? 1.0 : 0.0,
+      opacity: widget.skyOpacity,
       child: CosmosSky(
         key: _sky,
         map: _c.map,
@@ -773,17 +869,19 @@ class _StageState extends State<_Stage> {
           Positioned(
             left: identityLeft + (band ? 52 : 0),
             top: topInset + gutter,
-            child: Opacity(
-              opacity: widget.hudOpacity,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: math.min(
-                    420.0,
-                    width - identityLeft - gutter - (band ? 52 : 0),
+            child: SlideTransition(
+              position: AlwaysStoppedAnimation(
+                Offset(0, -0.15 * (1.0 - widget.identityProgress)),
+              ),
+              child: FadeTransition(
+                opacity: AlwaysStoppedAnimation(widget.identityOpacity),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: math.min(
+                      420.0,
+                      width - identityLeft - gutter - (band ? 52 : 0),
+                    ),
                   ),
-                ),
-                child: HistoryEntrance(
-                  index: 1,
                   child: CosmosIdentity(
                     controller: _c,
                     short: short,
@@ -825,15 +923,17 @@ class _StageState extends State<_Stage> {
           Positioned(
             left: gutter,
             bottom: bottomInset + (gutter == 24 ? 18 : gutter),
-            child: Opacity(
-              opacity: widget.hudOpacity,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: math.max(0, usableHeight - 2 * gutter),
-                  maxWidth: math.max(0, width - 2 * gutter),
-                ),
-                child: HistoryEntrance(
-                  index: 2,
+            child: SlideTransition(
+              position: AlwaysStoppedAnimation(
+                Offset(0, 0.15 * (1.0 - widget.controlsProgress)),
+              ),
+              child: FadeTransition(
+                opacity: AlwaysStoppedAnimation(widget.controlsOpacity),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: math.max(0, usableHeight - 2 * gutter),
+                    maxWidth: math.max(0, width - 2 * gutter),
+                  ),
                   child: CosmosControls(
                     controller: _c,
                     yaw: _yaw,
@@ -906,20 +1006,25 @@ class _StageState extends State<_Stage> {
                 right: 0,
                 top: 0,
                 bottom: 0,
-                child: Opacity(
-                  opacity: widget.hudOpacity,
-                  child: CosmosSidebar(
-                    controller: _sidebar,
-                    maxAvailableWidth: width,
-                    backFocus: _panelFocus,
-                    panelScope: _panelScope,
-                    twoColumns: _c.twoColumns,
-                    bottomInset: widget.bottomInset,
-                    bodyBuilder: (context) => CosmosPanel(
-                      controller: _c,
-                      overlay: layout.overlay,
-                      drillDown: drillDown,
+                child: SlideTransition(
+                  position: AlwaysStoppedAnimation(
+                    Offset(1.0 - widget.sidebarProgress, 0.0),
+                  ),
+                  child: FadeTransition(
+                    opacity: AlwaysStoppedAnimation(widget.sidebarOpacity),
+                    child: CosmosSidebar(
+                      controller: _sidebar,
+                      maxAvailableWidth: width,
+                      backFocus: _panelFocus,
+                      panelScope: _panelScope,
+                      twoColumns: _c.twoColumns,
                       bottomInset: widget.bottomInset,
+                      bodyBuilder: (context) => CosmosPanel(
+                        controller: _c,
+                        overlay: layout.overlay,
+                        drillDown: drillDown,
+                        bottomInset: widget.bottomInset,
+                      ),
                     ),
                   ),
                 ),

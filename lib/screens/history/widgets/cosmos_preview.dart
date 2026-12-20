@@ -3,7 +3,8 @@ import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, visibleForTesting;
 import 'package:intl/intl.dart' show NumberFormat;
 import 'package:provider/provider.dart';
 
@@ -75,7 +76,28 @@ class CosmosPreviewData {
 
   static CosmosPreviewData decode(CosmosInitResponse response) {
     final map = CosmosMap.decode(response, interactive: false);
-    final max = math.max(1, response.maxPlays);
+    return CosmosPreviewData.fromMap(
+      map,
+      maxPlays: response.maxPlays,
+      totalLength: response.totalTracks,
+    );
+  }
+
+  /// Builds preview starfield data directly from a loaded [CosmosMap] so
+  /// Hero surfaces match [CosmosSky] star positions 1:1.
+  factory CosmosPreviewData.fromMap(
+    CosmosMap map, {
+    int? maxPlays,
+    int? totalLength,
+  }) {
+    var peak = maxPlays ?? 1;
+    if (maxPlays == null) {
+      for (final index in map.sample) {
+        final plays = map.plays(index);
+        if (plays > peak) peak = plays;
+      }
+    }
+    final max = math.max(1, peak);
     final stars = <CosmosPreviewStar>[];
     for (final index in map.sample) {
       final p = map.position(index);
@@ -93,7 +115,7 @@ class CosmosPreviewData {
       }
     }
     return CosmosPreviewData(
-      response.totalTracks,
+      totalLength ?? map.length,
       stars,
       initialHighlights: highlights,
     );
@@ -185,9 +207,34 @@ CosmosHeroSurface? _extractHeroSurface(BuildContext context) {
   return null;
 }
 
+/// Extracts the interpolated [CosmosCameraPose] from a widget built by
+/// [cosmosHeroFlightShuttle] for frame-by-frame transition verification.
+@visibleForTesting
+CosmosCameraPose? debugCosmosShuttlePose(Widget widget) {
+  if (widget is ClipRRect && widget.child is ColoredBox) {
+    final colored = widget.child! as ColoredBox;
+    if (colored.child is RepaintBoundary) {
+      final boundary = colored.child! as RepaintBoundary;
+      if (boundary.child is CustomPaint) {
+        final painter = (boundary.child! as CustomPaint).painter;
+        if (painter is _PreviewPainter) return painter.pose;
+      }
+    }
+  }
+  return null;
+}
+
 /// GPU-accelerated Hero shuttle that smoothly interpolates the rounded tile
 /// into the full-bleed dark backdrop while cutting the shared 3D starfield
 /// between the preview and destination [CosmosCameraPose] at 60fps.
+///
+/// On [HeroFlightDirection.push], [fromHeroContext] is the overview tile and
+/// [toHeroContext] is the Cosmos stage (`animation`: 0.0 -> 1.0).
+/// On [HeroFlightDirection.pop], Flutter swaps the heroes: [fromHeroContext] is
+/// the Cosmos stage and [toHeroContext] is the overview tile (`animation`:
+/// 1.0 -> 0.0). Mapping `tileSurface` / `stageSurface` by [flightDirection]
+/// guarantees `t = 0.0` always equals the tile pose and `t = 1.0` always equals
+/// the live stage pose in both directions.
 Widget cosmosHeroFlightShuttle(
   BuildContext flightContext,
   Animation<double> animation,
@@ -195,26 +242,28 @@ Widget cosmosHeroFlightShuttle(
   BuildContext fromHeroContext,
   BuildContext toHeroContext,
 ) {
+  final isPush = flightDirection == HeroFlightDirection.push;
   final curved = CurvedAnimation(
     parent: animation,
     curve: Curves.easeOutCubic,
-    reverseCurve: Curves.easeOutCubic,
+    reverseCurve: Curves.easeInCubic,
   );
   final fromSurface = _extractHeroSurface(fromHeroContext);
   final toSurface = _extractHeroSurface(toHeroContext);
-  final surface = (fromSurface != null && fromSurface.data.stars.isNotEmpty)
-      ? fromSurface
-      : toSurface;
-  final fromPose = fromSurface?.pose ?? kCosmosPreviewPose;
-  final toPose = toSurface?.pose ?? kCosmosStagePose;
-  final tileShift =
-      fromSurface?.parallaxShift?.value ??
-      toSurface?.parallaxShift?.value ??
-      0.0;
+  final tileSurface = isPush ? fromSurface : toSurface;
+  final stageSurface = isPush ? toSurface : fromSurface;
+  final surface = (stageSurface != null && stageSurface.data.stars.isNotEmpty)
+      ? stageSurface
+      : tileSurface;
+  final tilePose = tileSurface?.pose ?? kCosmosPreviewPose;
+  final stagePose = stageSurface?.pose ?? kCosmosStagePose;
+  final tileShift = tileSurface?.parallaxShift?.value ?? 0.0;
   final fromHero = fromHeroContext.widget;
   final toHero = toHeroContext.widget;
   final fromChild = fromHero is Hero ? fromHero.child : fromHero;
   final toChild = toHero is Hero ? toHero.child : toHero;
+  final tileChild = isPush ? fromChild : toChild;
+  final stageChild = isPush ? toChild : fromChild;
 
   return AnimatedBuilder(
     animation: curved,
@@ -226,7 +275,7 @@ Widget cosmosHeroFlightShuttle(
         t,
       )!;
       if (surface != null) {
-        final pose = CosmosCameraPose.lerp(fromPose, toPose, t);
+        final pose = CosmosCameraPose.lerp(tilePose, stagePose, t);
         final currentShift = lerpDouble(tileShift, 0.0, t)!;
         return ClipRRect(
           borderRadius: radius,
@@ -258,8 +307,8 @@ Widget cosmosHeroFlightShuttle(
             child: Stack(
               fit: StackFit.expand,
               children: [
-                Opacity(opacity: (1 - t).clamp(0.0, 1.0), child: fromChild),
-                Opacity(opacity: t.clamp(0.0, 1.0), child: toChild),
+                Opacity(opacity: (1 - t).clamp(0.0, 1.0), child: tileChild),
+                Opacity(opacity: t.clamp(0.0, 1.0), child: stageChild),
               ],
             ),
           ),

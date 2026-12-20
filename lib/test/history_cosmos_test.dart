@@ -2890,21 +2890,22 @@ void main() {
       expect(popPose.shift, closeTo(draggedPose.shift, 1e-6));
       expect((popPose.yaw - targetPose.yaw).abs(), greaterThan(0.1));
 
-      // Verify cosmosHeroFlightShuttle extracts real CosmosHeroSurface (not fallback).
+      // Verify cosmosHeroFlightShuttle extracts real CosmosHeroSurface (not fallback)
+      // and maps t=0.0 -> tile pose, t=1.0 -> stage pose in BOTH push and pop!
       final controller = AnimationController(
         vsync: tester,
         duration: const Duration(milliseconds: 300),
       );
       addTearDown(controller.dispose);
-      final fromKey = GlobalKey();
-      final toKey = GlobalKey();
+      final tileKey = GlobalKey();
+      final stageKey = GlobalKey();
       await tester.pumpWidget(
         Directionality(
           textDirection: TextDirection.ltr,
           child: Stack(
             children: [
               Hero(
-                key: fromKey,
+                key: tileKey,
                 tag: kCosmosHeroTag,
                 child: CosmosHeroSurface(
                   data: preview,
@@ -2914,7 +2915,7 @@ void main() {
                 ),
               ),
               Hero(
-                key: toKey,
+                key: stageKey,
                 tag: kCosmosHeroTag,
                 child: CosmosHeroSurface(
                   data: preview,
@@ -2927,25 +2928,59 @@ void main() {
           ),
         ),
       );
-      final shuttleAt0 = cosmosHeroFlightShuttle(
-        fromKey.currentContext!,
+
+      void expectPoseClose(CosmosCameraPose actual, CosmosCameraPose expected) {
+        expect(actual.yaw, closeTo(expected.yaw, 1e-6));
+        expect(actual.pitch, closeTo(expected.pitch, 1e-6));
+        expect(actual.distance, closeTo(expected.distance, 1e-6));
+        expect(actual.focus.x, closeTo(expected.focus.x, 1e-6));
+        expect(actual.focus.y, closeTo(expected.focus.y, 1e-6));
+        expect(actual.focus.z, closeTo(expected.focus.z, 1e-6));
+        expect(actual.shift, closeTo(expected.shift, 1e-6));
+      }
+
+      // Push: fromHero = tile, toHero = stage (0.0 -> 1.0).
+      final pushShuttle = cosmosHeroFlightShuttle(
+        tileKey.currentContext!,
         controller,
         HeroFlightDirection.push,
-        fromKey.currentContext!,
-        toKey.currentContext!,
+        tileKey.currentContext!,
+        stageKey.currentContext!,
       );
-      expect(shuttleAt0, isA<AnimatedBuilder>());
-      final builtAt0 = (shuttleAt0 as AnimatedBuilder).builder(
-        fromKey.currentContext!,
+      expect(pushShuttle, isA<AnimatedBuilder>());
+      controller.value = 0.0;
+      final pushAt0 = (pushShuttle as AnimatedBuilder).builder(
+        tileKey.currentContext!,
         null,
       );
-      expect(
-        builtAt0,
-        isA<ClipRRect>(),
-      );
+      expect(pushAt0, isA<ClipRRect>());
+      expectPoseClose(debugCosmosShuttlePose(pushAt0)!, kCosmosPreviewPose);
       controller.value = 1.0;
-      final builtAt1 = shuttleAt0.builder(toKey.currentContext!, null);
-      expect(builtAt1, isA<ClipRRect>());
+      final pushAt1 = pushShuttle.builder(stageKey.currentContext!, null);
+      expect(pushAt1, isA<ClipRRect>());
+      expectPoseClose(debugCosmosShuttlePose(pushAt1)!, popPose);
+
+      // Pop: Flutter swaps heroes (fromHero = stage, toHero = tile, 1.0 -> 0.0).
+      // t = 1.0 MUST be the live Cosmos stage pose (NOT backwards tile pose!).
+      final popShuttle = cosmosHeroFlightShuttle(
+        stageKey.currentContext!,
+        controller,
+        HeroFlightDirection.pop,
+        stageKey.currentContext!,
+        tileKey.currentContext!,
+      );
+      expect(popShuttle, isA<AnimatedBuilder>());
+      controller.value = 1.0;
+      final popAt1 = (popShuttle as AnimatedBuilder).builder(
+        stageKey.currentContext!,
+        null,
+      );
+      expect(popAt1, isA<ClipRRect>());
+      expectPoseClose(debugCosmosShuttlePose(popAt1)!, popPose);
+      controller.value = 0.0;
+      final popAt0 = popShuttle.builder(tileKey.currentContext!, null);
+      expect(popAt0, isA<ClipRRect>());
+      expectPoseClose(debugCosmosShuttlePose(popAt0)!, kCosmosPreviewPose);
       expect(tester.takeException(), isNull);
     },
   );
