@@ -390,9 +390,10 @@ impl InstanceLists {
                     let area = (sc_r / 0.15).max(0.0).powf(0.3).clamp(0.3, 1.3);
                     (1.0_f32, bright * area * fade)
                 } else {
-                    let idx_f = i as f32;
-                    let h1 = et_hash(idx_f, 1.0);
-                    let h2 = et_hash(idx_f, 2.0);
+                    // Keyed by world place, not by array index: the window slides.
+                    let seed = spark_seed(state[p_off], state[p_off + 1]);
+                    let h1 = et_hash(seed[0], seed[1] + 1.0);
+                    let h2 = et_hash(seed[0], seed[1] + 2.0);
                     let twinkle = 0.55 + 0.45 * (phase * (6.0 + 8.0 * h1) + h2 * 6.283_185_5).sin();
                     (0.0_f32, twinkle * fade * SPARK_GAIN)
                 };
@@ -401,7 +402,7 @@ impl InstanceLists {
                 }
                 self.fx_items.push(FxInstance {
                     scr: [sc_x, sc_y, sc_r, sc_w],
-                    style: fx_style(i, is_light, scale),
+                    style: fx_style(spark_seed(state[p_off], state[p_off + 1]), is_light, scale),
                 });
                 continue;
             }
@@ -512,12 +513,20 @@ fn emoji_visible(i: usize, sc_w: f32) -> bool {
     i == HERO || sc_w > EMOJI_NEAR_FADE
 }
 
-/// `(isLight, scale, cos(tilt), sin(tilt))`: sparks carry a per-item tilt, lights none.
-fn fx_style(i: usize, is_light: f32, scale: f32) -> [f32; 4] {
+/// Hash seed of a SPARK from its world position `(x, y)`. The CPU places a spark from its
+/// `(slot, q)` alone, so `pos.xy` (bounded, within about 13) never changes while the slot
+/// window slides; the array index does. The two mixes use different weights so the hashes
+/// taken from them do not follow each other.
+fn spark_seed(px: f32, py: f32) -> [f32; 2] {
+    [px * 43.7 + py * 17.3 + 100.0, py * 29.1 - px * 11.9 + 200.0]
+}
+
+/// `(isLight, scale, cos(tilt), sin(tilt))`: sparks carry a tilt from their seed, lights none.
+fn fx_style(seed: [f32; 2], is_light: f32, scale: f32) -> [f32; 4] {
     if is_light > 0.5 {
         [1.0, scale, 1.0, 0.0]
     } else {
-        let tilt = (et_hash(i as f32, 5.5) - 0.5) * 0.4;
+        let tilt = (et_hash(seed[0], seed[1] + 5.5) - 0.5) * 0.4;
         [0.0, scale, tilt.cos(), tilt.sin()]
     }
 }
@@ -1036,11 +1045,82 @@ mod tests {
 
     #[test]
     fn spark_style_carries_its_tilt() {
-        for i in [0_usize, 7, 100, 191] {
-            let tilt = (et_hash(i as f32, 5.5) - 0.5) * 0.4;
-            let st = fx_style(i, 0.0, 0.8);
+        for (px, py) in [(0.0_f32, 0.0_f32), (1.5, -2.25), (-7.0, 3.0), (12.9, 12.1)] {
+            let seed = spark_seed(px, py);
+            let tilt = (et_hash(seed[0], seed[1] + 5.5) - 0.5) * 0.4;
+            let st = fx_style(seed, 0.0, 0.8);
             assert_eq!(st, [0.0, 0.8, tilt.cos(), tilt.sin()]);
+            assert!(tilt.abs() <= 0.2);
         }
-        assert_eq!(fx_style(3, 1.0, 0.6), [1.0, 0.6, 1.0, 0.0]);
+        assert_eq!(
+            fx_style(spark_seed(1.0, 2.0), 1.0, 0.6),
+            [1.0, 0.6, 1.0, 0.0]
+        );
+    }
+
+    /// The three hashes of a spark (twinkle rate, twinkle phase, tilt) spread over `[0, 1)` and
+    /// do not follow each other.
+    #[test]
+    fn spark_hashes_are_uniform_and_independent() {
+        let mut cols: [Vec<f32>; 3] = Default::default();
+        for ix in 0..40 {
+            for iy in 0..40 {
+                let seed = spark_seed(-13.0 + ix as f32 * 0.65, -13.0 + iy as f32 * 0.65);
+                cols[0].push(et_hash(seed[0], seed[1] + 1.0));
+                cols[1].push(et_hash(seed[0], seed[1] + 2.0));
+                cols[2].push(et_hash(seed[0], seed[1] + 5.5));
+            }
+        }
+        let n = cols[0].len() as f32;
+        let mean = |c: &[f32]| c.iter().sum::<f32>() / n;
+        for c in &cols {
+            assert!(c.iter().all(|h| (0.0..1.0).contains(h)));
+            assert!((mean(c) - 0.5).abs() < 0.05, "mean {}", mean(c));
+            let mut bins = [0u32; 10];
+            for h in c {
+                bins[(h * 10.0) as usize] += 1;
+            }
+            assert!(bins.iter().all(|&b| b as f32 > 0.5 * n / 10.0), "{bins:?}");
+        }
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            let (ma, mb) = (mean(&cols[a]), mean(&cols[b]));
+            let cov: f32 = cols[a]
+                .iter()
+                .zip(&cols[b])
+                .map(|(x, y)| (x - ma) * (y - mb))
+                .sum::<f32>()
+                / n;
+            let corr = cov / ((1.0 / 12.0) as f32);
+            assert!(corr.abs() < 0.1, "hashes {a} and {b} correlate: {corr}");
+        }
+    }
+
+    /// A SPARK drawn from array slot `i`, at world position `pos`, as extracted.
+    fn spark_style_at(i: usize, pos: [f32; 3], phase: f32) -> [f32; 4] {
+        let mut state = test_state();
+        state[0] = phase;
+        put_item(&mut state, i, 2, 10.0, 0.0);
+        state[POS_OFFSET + i * 4..POS_OFFSET + i * 4 + 3].copy_from_slice(&pos);
+        let mut lists = InstanceLists::new();
+        lists.extract_instances(&state, 1.0);
+        assert_eq!(lists.fx_items.len(), 1);
+        lists.fx_items[0].style
+    }
+
+    /// The window of slots slides several times a second, so a spark moves to another array
+    /// index; its tilt and twinkle must follow its place in the world, not its index.
+    #[test]
+    fn spark_style_is_stable_when_the_window_slides() {
+        for (n, pos) in [[1.5, -2.25, 40.5], [-7.0, 3.0, 12.25], [12.9, 12.1, 77.0]]
+            .into_iter()
+            .enumerate()
+        {
+            for phase in [0.0_f32, 3.7, 91.25] {
+                let a = spark_style_at(20 + n, pos, phase);
+                let b = spark_style_at(17 + n, pos, phase);
+                let bits = |s: [f32; 4]| s.map(f32::to_bits);
+                assert_eq!(bits(a), bits(b), "pos {pos:?} phase {phase}");
+            }
+        }
     }
 }

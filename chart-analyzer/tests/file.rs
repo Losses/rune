@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chart_analyzer::decode::{Cancelled, decode};
-use chart_analyzer::{Chart, analyze_file};
+use chart_analyzer::{Chart, analyze_file, analyze_source, analyze_source_bundle};
 use fsio::FsIo;
 use std::env;
 use std::fs;
@@ -244,4 +244,35 @@ fn an_unsupported_stream_change_is_an_error_not_a_partial_chart() {
         error.to_string().contains("sample rate"),
         "unexpected error: {error:#}"
     );
+}
+
+#[test]
+fn analyze_source_bundle_to_chart_equals_analyze_source() {
+    let path = write_wav("source", 1, clicks(30).into_iter().map(i16::to_le_bytes));
+    let bytes = fs::read(&path).unwrap();
+    remove(&path);
+    let flag = AtomicBool::new(false);
+    let source = || -> Box<dyn chart_analyzer::MediaSource> {
+        Box::new(std::io::Cursor::new(bytes.clone()))
+    };
+    let mut chart = analyze_source(source(), Some("wav"), "a clip", &flag).unwrap();
+    let bundle = analyze_source_bundle(source(), Some("wav"), "a clip", &flag).unwrap();
+    assert_eq!(
+        (bundle.title.as_str(), bundle.audio.as_str()),
+        ("a clip", "a clip")
+    );
+    bundle.validate().unwrap();
+    let mut from_bundle = bundle.to_chart();
+    // The two runs took different times; nothing else may differ, to the byte.
+    chart.analysis_seconds = 0.0;
+    from_bundle.analysis_seconds = 0.0;
+    assert_eq!(
+        serde_json::to_vec(&chart).unwrap(),
+        serde_json::to_vec(&from_bundle).unwrap()
+    );
+    assert!(chart.beats.len() > 20);
+    // A cancelled one stops as `analyze_source` does.
+    let cancelled = AtomicBool::new(true);
+    let error = analyze_source_bundle(source(), Some("wav"), "a clip", &cancelled).unwrap_err();
+    assert!(error.downcast_ref::<Cancelled>().is_some(), "{error:#}");
 }

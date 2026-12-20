@@ -17,6 +17,18 @@ mod torii_sea;
 
 use crate::scene::rv::UpdateContext;
 
+/// How far the camera leans in while the next section is announced, as a share of the distance:
+/// the lens (or the focal length) moves by this much at full `build`. A scene applies it to the
+/// value it writes out in the frame only, never to a camera state that carries over to the next
+/// frame, so the lean can neither add up nor be taken as the start of the next move.
+pub const BUILD_LEAN: f32 = 0.25;
+
+/// The `build` input of a scene (its last one), in `[0, 1]`; 0 when the scene has no such input.
+#[inline]
+pub(crate) fn build_at(inputs: &[f32], idx: usize) -> f32 {
+    inputs.get(idx).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+}
+
 pub enum BuiltinSceneState {
     Paperclip(Box<paperclip::PaperclipState>),
     Armillary(Box<armillary::ArmillaryState>),
@@ -70,3 +82,8 @@ impl BuiltinSceneState {
         }
     }
 }
+
+#[cfg(test)]
+mod build_tests;
+#[cfg(test)]
+mod testkit;

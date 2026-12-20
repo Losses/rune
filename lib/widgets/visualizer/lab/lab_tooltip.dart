@@ -89,6 +89,88 @@ List<LabMark> labNearestMarks(List<LabMark> list, double time, double reach) {
   return near.take(4).toList();
 }
 
+/// The lines that describe [s]: its label, tier and times, then (when the
+/// plan told something of it) its tempo, meter, level and drums.
+List<LabTipLine> labSectionTipLines(LabSection s, {LabKickRollSpan? roll}) {
+  final lines = [
+    LabTipLine(
+      '${s.label}  ${s.tier.name}  ${_clock(s.start)}–${_clock(s.end)}',
+      bold: true,
+    ),
+  ];
+  if (!s.hasFacts) {
+    if (roll != null) {
+      lines.add(
+        LabTipLine(
+          '×${roll.k} · ${labFmtRound(roll.measuredBpm)}/min',
+          key: 'Roll',
+        ),
+      );
+    }
+    return lines;
+  }
+  final bpm = s.bpm;
+  if (bpm == null) {
+    lines.add(const LabTipLine('free', key: 'Tempo'));
+  } else {
+    final from = s.bpmStart;
+    final to = s.bpmEnd;
+    // A drift that rounds to no change is not told.
+    final drift =
+        from == null ||
+            to == null ||
+            !from.isFinite ||
+            !to.isFinite ||
+            from.round() == to.round()
+        ? ''
+        : '  (${labFmtRound(from)} → ${labFmtRound(to)})';
+    final pace = s.visualPaceDivisor > 1
+        ? ' · 1/${s.visualPaceDivisor}× visual'
+        : '';
+    lines.add(LabTipLine('${labBpmEstimate(bpm)}$drift$pace', key: 'Tempo'));
+  }
+  final meter = s.meter;
+  lines.add(
+    LabTipLine(
+      meter == null ? 'free' : (s.meterChanges ? '$meter, changes' : meter),
+      key: 'Meter',
+    ),
+  );
+  final feel = s.feelHz;
+  if (feel != null && feel.isFinite) {
+    lines.add(LabTipLine('${labFmt(feel, 1)} Hz', key: 'Feel'));
+  }
+  final lu = s.loudnessLu;
+  final energy = s.energy;
+  final level = [
+    if (lu != null)
+      '${lu.isFinite && lu >= 0 && !lu.isNegative ? '+' : ''}${labFmt(lu, 1)} LU',
+    if (energy != null) 'energy ${labFmt(energy, 2)}',
+  ];
+  if (level.isNotEmpty) {
+    lines.add(LabTipLine(level.join('  '), key: 'Level'));
+  }
+  final drums = s.drums;
+  if (drums != null) {
+    lines.add(LabTipLine(labFmt(drums, 2), key: 'Drums'));
+  }
+  final rollK = roll?.k ?? s.rollK;
+  final rollBpm = roll?.measuredBpm ?? s.rollMeasuredBpm;
+  if (rollK != null && rollBpm != null) {
+    lines.add(LabTipLine('×$rollK · ${labFmtRound(rollBpm)}/min', key: 'Roll'));
+  }
+  if (s.lift) {
+    lines.add(const LabTipLine('lifts over the section before', key: 'Lift'));
+  }
+  if (s.tempoShift) {
+    lines.add(const LabTipLine("off the song's tempo", dim: true));
+  }
+  if (s.meterShift) {
+    lines.add(const LabTipLine("off the song's meter", dim: true));
+  }
+  return lines;
+}
+
 /// The label for the point ([x], [y]) of the timeline's canvas, or null when
 /// the pointer is not over the plot.
 LabTip? labTipAt({
@@ -98,7 +180,9 @@ LabTip? labTipAt({
   required double x,
   required double y,
 }) {
+  if (!x.isFinite || !y.isFinite) return null;
   if (x < geometry.label || y < LabGeometry.ruler) return null;
+  if (!geometry.timeOf(x).isFinite) return null;
   final time = math.min(math.max(geometry.timeOf(x), 0.0), geometry.length);
   final lines = <LabTipLine>[];
   final viewY = y - LabGeometry.ruler;
@@ -109,12 +193,14 @@ LabTip? labTipAt({
       case LabRowType.sections:
         final s = data.sectionAt(time);
         if (s != null) {
-          lines.add(
-            LabTipLine(
-              '${s.label}  ${s.tier.name}  '
-              '${_clock(s.start)}–${_clock(s.end)}',
-            ),
-          );
+          LabKickRollSpan? roll;
+          for (final r in data.kickRolls) {
+            if (r.end > r.start && time >= r.start && time <= r.end) {
+              roll = r;
+              break;
+            }
+          }
+          lines.addAll(labSectionTipLines(s, roll: roll));
         }
       case LabRowType.marks:
         final cy =
@@ -230,9 +316,12 @@ class LabTipLabel extends StatelessWidget {
                           width: 48,
                           child: Text(line.key!, style: TextStyle(color: dim)),
                         ),
-                        Text(
-                          line.text,
-                          style: TextStyle(color: line.dim ? faint : null),
+                        Flexible(
+                          child: Text(
+                            line.text,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: line.dim ? faint : null),
+                          ),
                         ),
                       ],
                     ),

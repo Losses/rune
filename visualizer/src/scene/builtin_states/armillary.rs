@@ -2,6 +2,7 @@
 
 use std::f32::consts::TAU;
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{UpdateContext, V2, V3, V4, fract, rv_linear_to_oklab, rv_unit, v2, v3, v4};
 
 const CENTRE: V3 = V3(0.0, 0.0, 0.0);
@@ -19,10 +20,12 @@ const DRIVE: f32 = 0.25;
 const TURN: f32 = 6.4;
 
 pub struct ArmillaryState {
+    count: f32,
     beat_age: f32,
     phase: f32,
     colour: f32,
-    bars: usize,
+    bars: f32,
+    phrases: f32,
     sections: f32,
     beat_in_bar: f32,
     lits: f32,
@@ -75,10 +78,12 @@ pub struct ArmillaryState {
 impl Default for ArmillaryState {
     fn default() -> Self {
         Self {
+            count: 0.0,
             beat_age: 1000.0,
             phase: 0.0,
             colour: 0.0,
-            bars: 0,
+            bars: 0.0,
+            phrases: 0.0,
             sections: 0.0,
             beat_in_bar: 0.0,
             lits: 0.0,
@@ -139,7 +144,8 @@ const IN_FOLLOWED: usize = 4;
 const IN_KICK: usize = 5;
 const IN_SECTION: usize = 6;
 const IN_CORE_BASS: usize = 7;
-const IN_PACE_TEMPO: usize = 8;
+const IN_BEAT_TEMPO: usize = 16;
+const IN_BUILD: usize = 17;
 const IN_SPIN: usize = 12;
 const IN_CAM_DRIFT: usize = 13;
 
@@ -738,7 +744,7 @@ impl ArmillaryState {
             self.beat_age = 1000.0;
         }
 
-        let beat_time = 60.0 / inp(ctx, IN_PACE_TEMPO).max(40.0);
+        let beat_time = 60.0 / inp(ctx, IN_BEAT_TEMPO).max(40.0);
         let lp = if ctx.look.prev == 1 {
             1.0 - ctx.look.mix
         } else {
@@ -752,27 +758,26 @@ impl ArmillaryState {
         let heard = audible > 0.3;
 
         self.beat_age = (self.beat_age + dt).min(1000.0);
-        let beat = inp(ctx, IN_HIT) > 0.5
-            && heard
-            && (ctx.music.beats > 0 || self.beat_age >= 0.5 * beat_time);
+        let beat = inp(ctx, IN_HIT) > 0.5 && heard && self.beat_age >= 0.5 * beat_time;
         if beat {
+            self.count += 1.0;
             self.beat_age = 0.0;
-            self.core_vel += prm(ctx, PM_CORE_KICK) * ctx.music.beat_weight();
+            self.core_vel += prm(ctx, PM_CORE_KICK);
         }
 
         let followed = inp(ctx, IN_FOLLOWED) > 0.5;
-        let barred = if ctx.chart.is_some() || followed {
+        let barred = if followed {
             inp(ctx, IN_BAR_LINE) > 0.5 && heard
         } else {
             beat && self.beat_in_bar + 1.0 >= 4.0
         };
 
         let section = inp(ctx, IN_SECTION) > 0.5 && !ctx.frame.first && heard;
-        let before = self.bars;
         if barred {
-            self.bars += ctx.music.bars.max(1) as usize;
-            let bar = self.bars;
-            if bar / 4 != before / 4 {
+            self.bars += 1.0;
+            let bar = self.bars as usize;
+            if bar.is_multiple_of(4) {
+                self.phrases += 1.0;
                 const OTHERS: [usize; 4] = [0, 1, 3, 4];
                 let mut pick = OTHERS[(Self::random(ctx, 60) * 4.0) as usize % 4];
                 if pick as f32 == self.spec_ring {
@@ -782,7 +787,7 @@ impl ArmillaryState {
                 self.spec_ring = pick as f32;
                 if !section {
                     const ORDER: [usize; 5] = [4, 2, 0, 3, 1];
-                    let phr = bar / 4;
+                    let phr = self.phrases as usize;
                     let way = if phr.is_multiple_of(2) { 1.0 } else { -1.0 };
                     self.whirl_one(ctx, ORDER[phr % 5], way, Self::random(ctx, 4) * TAU);
                 }
@@ -815,16 +820,14 @@ impl ArmillaryState {
             }
         }
 
-        if ctx.music.has_meter() {
-            self.beat_in_bar = ctx.music.beat_in_bar() as f32;
-        } else if barred {
+        if barred {
             self.beat_in_bar = 0.0;
         } else if beat {
-            self.beat_in_bar += ctx.music.beats.max(1) as f32;
+            self.beat_in_bar += 1.0;
         }
 
         let layer_bars = prm(ctx, PM_LAYER_BARS).max(1.0) as usize;
-        if (self.bars / layer_bars) % 2 != (before / layer_bars) % 2 {
+        if barred && (self.bars as usize).is_multiple_of(layer_bars) {
             self.layer = 1.0 - self.layer;
         }
         self.layer_mix += (self.layer - self.layer_mix) * (1.0 - (-dt / 0.4).exp());
@@ -846,11 +849,10 @@ impl ArmillaryState {
         let view = self.view;
 
         if beat {
-            let weight = if ctx.music.beats > 0 {
-                ctx.music.beat_weight()
-            } else if self.beat_in_bar == 0.0 {
+            let at = (self.beat_in_bar as usize) % 4;
+            let weight = if at == 0 {
                 1.0
-            } else if self.beat_in_bar == 2.0 {
+            } else if at == 2 {
                 0.75
             } else {
                 0.5
@@ -907,14 +909,12 @@ impl ArmillaryState {
         let round = s * held;
         let up = v3(0.0, 1.0, 0.0);
         let mut upward = up;
-        // A lift may cut the final group short at the section boundary.
-        let length =
-            if ctx.music.action_clock.is_some() && ctx.shot.fill > 0 && ctx.shot.length > 0.0 {
-                ctx.shot.length
-            } else {
-                ctx.shot.length.max(0.25)
-            };
-        let push = 0.04 * smoothstep(0.0, 1.0, (ctx.shot.age / length).clamp(0.0, 1.0)) * audible;
+        let push =
+            0.04 * smoothstep(
+                0.0,
+                1.0,
+                (ctx.shot.age / ctx.shot.length.max(0.25)).clamp(0.0, 1.0),
+            ) * audible;
 
         let (mut cam, aim, mut focal) = if view < 0.5 {
             let aim = c + v3(0.0, 0.3, 0.0);
@@ -986,7 +986,8 @@ impl ArmillaryState {
         self.cam_fwd = fwd;
         self.cam_right = level_right * roll.cos() + level_up * roll.sin();
         self.cam_up = level_up * roll.cos() - level_right * roll.sin();
-        self.focal = focal;
+        // The lean-in of an announced section: this frame's value only, `focal` is rebuilt every frame.
+        self.focal = focal / (1.0 - BUILD_LEAN * build_at(ctx.inputs, IN_BUILD));
 
         if ctx.post.len() > 4 {
             ctx.post[4] = 0.003;
@@ -1168,6 +1169,8 @@ mod tests {
 
         const WRAP: f32 = super::TAU;
         const IN_PLANET_TURN: usize = 15;
+        // The scene's own input table: `beat_tempo` is input 16, the planet turn 15.
+        assert_eq!(super::IN_BEAT_TEMPO, 16);
 
         let b = builtin::find("Armillary").expect("Armillary scene");
         let files = Files::read(&b.source).unwrap();
@@ -1181,6 +1184,7 @@ mod tests {
             bpm: 120.0,
             tempo: 120.0,
             loudness: 0.7,
+            audible: 1.0,
             energy: 0.7,
             intensity: 0.6,
             ..MusicValues::default()
@@ -1235,5 +1239,29 @@ mod tests {
             prev_spin = spin;
             prev_planet = planet_turn;
         }
+    }
+}
+
+#[cfg(test)]
+mod build_lean {
+    use super::*;
+    use crate::scene::builtin_states::testkit::{Parts, run};
+
+    /// While the next section is announced, the camera leans in: `focal` grows.
+    #[test]
+    fn a_full_build_leans_the_camera_in() {
+        let parts = Parts::of("Armillary");
+        let at = |b: f32| {
+            let (state, _) = run(
+                &parts,
+                ArmillaryState::default(),
+                |_| (b, 0),
+                4,
+                |s, c| s.update(c),
+            );
+            state.focal
+        };
+        let (rest, full) = (at(0.0), at(1.0));
+        assert!(full > rest, "{full} against {rest}");
     }
 }

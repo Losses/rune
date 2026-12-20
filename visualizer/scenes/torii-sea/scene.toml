@@ -185,7 +185,7 @@ range = [0.0, 1000000.0]
 
 [[input]]
 id = "tempo"
-label = "The tempo"
+label = "The length of a beat (`beat_tempo`)"
 range = [0.0, 1000.0]
 
 [[input]]
@@ -254,6 +254,10 @@ id = "pattern"
 label = "The spirits' pattern, by section (-1: none)"
 range = [-1.0, 4.0]
 rest = -1.0
+
+[[input]]
+id = "build"
+label = "How strongly the next section is announced"
 
 [[bind]]
 target = "beat"
@@ -336,7 +340,7 @@ when = { clamp = false, to = [0.0, 1.0] }
 
 [[bind]]
 target = "tempo"
-source = "tempo"
+source = "beat_tempo"
 how = "follow"
 when = { clamp = false, to = [0.0, 1.0] }
 
@@ -423,7 +427,7 @@ when = { smooth = 1.0 }
 target = "energy"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85], smooth = 0.5 }
+when = { from = [0.2, 0.85], smooth = 0.5, contrast = "dynamics" }
 
 # How much is heard, smoothed over half a beat: a fade slows the flight and calms the spirits,
 # and silence nearly stills them.
@@ -438,6 +442,13 @@ target = "pattern"
 source = "section_label"
 how = "pick"
 when = { options = 5 }
+fallback = "rest"
+
+[[bind]]
+target = "build"
+source = "build"
+how = "follow"
+when = { smooth = 0.5 }
 fallback = "rest"
 
 # ---- Beat ----

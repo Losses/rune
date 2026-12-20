@@ -22,6 +22,7 @@ pub mod recommendation;
 pub mod resolved_metadata;
 pub mod roaming;
 pub mod search;
+pub mod semantic_prior;
 pub mod semantic_tone;
 pub mod stats;
 pub mod utils;

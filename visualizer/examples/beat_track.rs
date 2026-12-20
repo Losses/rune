@@ -1,6 +1,6 @@
-//! Runs the beat tracker over interleaved `f32` samples from stdin, as a player would feed it,
-//! and prints what it found: `tick <seconds>` for every beat of its clock and, twice a second,
-//! `state <seconds> <bpm> <confidence> <kick> <snare> <hat> <energy>`.
+//! Runs the live onset tracker over interleaved `f32` samples from stdin, as a player would feed
+//! it, and prints what it found, twice a second: `state <seconds> <kick> <snare> <hat> <energy>`.
+//! (The tracker has no tempo or beat clock any more: the beat of a scene is the chart's.)
 //!
 //! ```sh
 //! ffmpeg -loglevel error -i song.flac -f f32le -ac 2 -ar 44100 - |
@@ -63,26 +63,18 @@ fn run(args: &[String], mut input: impl Read, mut output: impl Write) -> Result<
 
     let mut tracker = BeatTracker::new(rate);
     let mut frames = 0usize;
-    let mut last_beat = 0.0f64;
     let mut next_state = 0.5;
     for part in samples.chunks(chunk) {
         tracker.push(part, channels);
         frames += part.len() / channels;
         let t = frames as f64 / f64::from(rate);
         let r = tracker.rhythm();
-        if r.beat.floor() > last_beat.floor() {
-            let cross = t
-                - (r.beat - r.beat.floor()) / (r.beat - last_beat) * (part.len() / channels) as f64
-                    / f64::from(rate);
-            writeln!(output, "tick {cross:.4}")?;
-        }
-        last_beat = r.beat;
         if t >= next_state {
             next_state += 0.5;
             writeln!(
                 output,
-                "state {t:.2} {:.2} {:.3} {:.2} {:.2} {:.2} {:.2}",
-                r.bpm, r.confidence, r.kick, r.snare, r.hat, r.energy
+                "state {t:.2} {:.2} {:.2} {:.2} {:.2}",
+                r.kick, r.snare, r.hat, r.energy
             )?;
         }
     }
@@ -144,7 +136,7 @@ mod tests {
             .collect();
         assert_eq!(states.len(), 4, "{output}");
         assert!(
-            states.iter().all(|line| line.split(' ').count() == 8),
+            states.iter().all(|line| line.split(' ').count() == 6),
             "{output}"
         );
     }

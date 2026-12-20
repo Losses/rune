@@ -131,11 +131,11 @@ id = "clock"
 label = "The beat clock"
 range = [0.0, 1000000.0]
 
-# Seconds a beat lasts (60 / tempo) and beats to the bar: the length of a bar, which the camera's
+# Seconds a beat lasts (60 / beat_tempo) and beats to the bar: the length of a bar, which the camera's
 # slow moves and glides are counted in, and the bar a big move is on. Both are read raw.
 [[input]]
 id = "tempo"
-label = "The tempo"
+label = "The length of a beat (`beat_tempo`)"
 range = [0.0, 1000.0]
 
 [[input]]
@@ -211,6 +211,17 @@ label = "The brows' lift on an impact, fading"
 id = "lift_env"
 label = "A section that lifts the energy: brows and wide eyes, fading"
 
+# The bars the song has run (the bar of the chart, which holds across a change of meter), read raw
+# like the clock: its phase is where in the bar the dancers are, and `floor` which bar.
+[[input]]
+id = "bar_clock"
+label = "The bars run, with the phase in the bar"
+range = [-1000.0, 1000000.0]
+
+[[input]]
+id = "build"
+label = "How strongly the next section is announced"
+
 [[bind]]
 target = "clock"
 source = "clock"
@@ -218,8 +229,14 @@ how = "follow"
 when = { clamp = false, to = [0.0, 1.0] }
 
 [[bind]]
+target = "bar_clock"
+source = "bar_clock"
+how = "follow"
+when = { clamp = false, to = [0.0, 1.0] }
+
+[[bind]]
 target = "tempo"
-source = "tempo"
+source = "beat_tempo"
 how = "follow"
 when = { clamp = false, to = [0.0, 1.0] }
 
@@ -262,7 +279,7 @@ when = { from = [0.28, 0.32], smooth = 0.5 }
 target = "energy"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85], smooth = 0.5 }
+when = { from = [0.2, 0.85], smooth = 0.5, contrast = "dynamics" }
 
 [[bind]]
 target = "hit"
@@ -305,6 +322,13 @@ target = "lift_env"
 source = "cues"
 how = "trigger"
 when = { strength = 0.9, scale = false, decay = "exp", release = 0.6, per = "second", decay_from = "event" }
+
+[[bind]]
+target = "build"
+source = "build"
+how = "follow"
+when = { smooth = 0.5 }
+fallback = "rest"
 
 # ---- Dance ----
 

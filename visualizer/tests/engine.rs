@@ -51,12 +51,18 @@ fn start() -> (Visualizer, Feeder, Arc<Mutex<Vec<FrameSnapshot>>>) {
     tap.channels().store(2, Ordering::Relaxed);
     let on_consumer_abandoned = {
         let tap = Arc::clone(&tap);
-        move || tap.take_consumer()
+        move || {
+            tap.take_consumer().map(|consumer| {
+                let starts: visualizer::TrackStarts = Box::new(|_, starts| starts.clear());
+                (consumer, starts)
+            })
+        }
     };
     let input = PcmInput {
         consumer: tap.take_consumer().expect("PCM consumer"),
         channels: tap.channels(),
         sample_rate: tap.sample_rate(),
+        track_starts: Box::new(|_, starts| starts.clear()),
         on_consumer_abandoned: Box::new(on_consumer_abandoned),
     };
     let snapshots = Arc::new(Mutex::new(Vec::new()));
@@ -263,6 +269,7 @@ fn every_builtin_scene_steps_cleanly() {
         "Emoji Tunnel",
         "Endless Subway",
         "Growth",
+        "Meadow",
         "Neon Street",
         "Paperclip",
         "Torii Sea",

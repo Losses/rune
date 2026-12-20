@@ -39,7 +39,8 @@ use symphonia::default as symphonia_default;
 /// How many packets in a row may fail to decode before the file is given up on. One bad frame
 /// in the middle of a file is skipped, as the player does.
 const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 16;
-/// The resampler's filter length (taps) and the number of oversampled filters.
+/// The resampler's filter length (taps) and the number of oversampled filters. Fixed by the
+/// `compat_v1` contract; the sinc resampler settings of the rubato 0.16 example.
 const SINC_LEN: usize = 256;
 const OVERSAMPLING: usize = 256;
 /// Frames the resampler takes at a time.
@@ -127,6 +128,8 @@ pub fn decode_source_with_raw_and_resampled(
     raw_sink: &mut dyn FnMut(u32, &[f32]),
     sink: &mut dyn FnMut(&[f32]),
 ) -> Result<()> {
+    #[cfg(feature = "count-construction")]
+    crate::construction::decode();
     let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = extension {
@@ -193,6 +196,11 @@ pub fn decode_source_with_raw_and_resampled(
             Ok(d) => d,
             Err(Error::DecodeError(e)) => {
                 errors += 1;
+                #[cfg(test)]
+                crate::probe::seen(
+                    "MAX_CONSECUTIVE_DECODE_ERRORS",
+                    errors > MAX_CONSECUTIVE_DECODE_ERRORS,
+                );
                 if errors > MAX_CONSECUTIVE_DECODE_ERRORS {
                     bail!("too many undecodable packets: {e}");
                 }
@@ -219,6 +227,20 @@ pub fn decode_source_with_raw_and_resampled(
             slot => slot.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
         };
         buf.copy_interleaved_ref(decoded);
+        #[cfg(test)]
+        crate::probe::peak(
+            "MAX_SAMPLE_MAGNITUDE",
+            buf.samples()
+                .iter()
+                .fold(0.0f64, |m, s| m.max(f64::from(s.abs()))),
+        );
+        #[cfg(test)]
+        crate::probe::seen(
+            "MAX_SAMPLE_MAGNITUDE",
+            buf.samples()
+                .iter()
+                .any(|sample| !(-MAX_SAMPLE_MAGNITUDE..=MAX_SAMPLE_MAGNITUDE).contains(sample)),
+        );
         if buf
             .samples()
             .iter()
@@ -279,6 +301,9 @@ struct Resampler {
     /// How many samples came in, and how many were handed on.
     taken: usize,
     given: usize,
+    /// How much output is held back until more has come (`HELD` in production).
+    #[cfg(test)]
+    hold: usize,
 }
 
 /// How much output is held back until more has come, so that the end can be trimmed.
@@ -294,8 +319,32 @@ fn release(held: &mut Vec<f32>, given: &mut usize, keep: usize, sink: &mut dyn F
     }
 }
 
+// The sizes a test build gives the next `Resampler::new` (`CHUNK` and `HELD` in production). Only
+// a test build has it: the production `new` reads the two constants.
+#[cfg(test)]
+thread_local! {
+    static SIZES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((CHUNK, HELD)) };
+}
+
 impl Resampler {
+    /// A resampler that takes `chunk` input frames at a time and holds back `hold` output
+    /// samples. `HELD` changes buffering only (`held_alone_changes_no_sample_bit_for_bit`);
+    /// `CHUNK` does not, for a rate that is not a whole ratio.
+    #[cfg(test)]
+    fn with_sizes(from: u32, to: u32, chunk: usize, hold: usize) -> Result<Resampler> {
+        let before = SIZES.replace((chunk, hold));
+        let made = Resampler::new(from, to);
+        SIZES.set(before);
+        made
+    }
+
     fn new(from: u32, to: u32) -> Result<Resampler> {
+        #[cfg(test)]
+        let (chunk, hold) = SIZES.get();
+        #[cfg(not(test))]
+        let chunk = CHUNK;
+        #[cfg(test)]
+        crate::probe::seen("MIN_SAMPLE_RATE", from < MIN_SAMPLE_RATE);
         if from < MIN_SAMPLE_RATE {
             bail!("the sample rate of {from} Hz is too low");
         }
@@ -312,7 +361,7 @@ impl Resampler {
                 window,
             };
             Some(
-                SincFixedIn::<f32>::new(ratio, 1.0, parameters, CHUNK, 1)
+                SincFixedIn::<f32>::new(ratio, 1.0, parameters, chunk, 1)
                     .map_err(|e| anyhow!("cannot resample {from} Hz to {to} Hz: {e}"))?,
             )
         };
@@ -327,11 +376,17 @@ impl Resampler {
             held: Vec::new(),
             taken: 0,
             given: 0,
+            #[cfg(test)]
+            hold,
         })
     }
 
     fn push(&mut self, x: &[f32], sink: &mut dyn FnMut(&[f32])) -> Result<()> {
         self.taken += x.len();
+        #[cfg(test)]
+        let hold = self.hold;
+        #[cfg(not(test))]
+        let hold = HELD;
         let Some(sinc) = &mut self.sinc else {
             sink(x);
             self.given += x.len();
@@ -345,7 +400,7 @@ impl Resampler {
                 .map_err(|e| anyhow!("resampling failed: {e}"))?;
             self.held.extend_from_slice(&self.out[0][..written]);
             self.pending.drain(..used);
-            release(&mut self.held, &mut self.given, HELD, sink);
+            release(&mut self.held, &mut self.given, hold, sink);
         }
         Ok(())
     }
@@ -429,6 +484,83 @@ mod tests {
             .max_by(|&a, &b| out[a].total_cmp(&out[b]))
             .unwrap();
         assert!((4999..=5000).contains(&peak), "{peak}");
+    }
+
+    fn tone_for_test(rate: u32, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let t = i as f64 / f64::from(rate);
+                (0.6 * (2.0 * PI * 440.0 * t).sin() + 0.3 * (2.0 * PI * 3333.0 * t).sin()) as f32
+            })
+            .collect()
+    }
+
+    /// The resampler's whole output for `x` fed in slices of `slice` samples, with the given sizes.
+    fn resampled(
+        x: &[f32],
+        from: u32,
+        to: u32,
+        chunk: usize,
+        hold: usize,
+        slice: usize,
+    ) -> Vec<u32> {
+        let mut r = Resampler::with_sizes(from, to, chunk, hold).unwrap();
+        let mut out: Vec<f32> = vec![];
+        for part in x.chunks(slice.max(1)) {
+            r.push(part, &mut |c| out.extend_from_slice(c)).unwrap();
+        }
+        r.finish(&mut |c| out.extend_from_slice(c)).unwrap();
+        out.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// `HELD` only has to hold back as much as the end of the song can cut off (it is `finish`
+    /// that trims the total to `round(taken * ratio)`): the PCM that comes out, sample by sample
+    /// and bit for bit, is the same for a bigger one, up to all of the output. The row still is
+    /// `C (contract: compat_v1)`, because `CHUNK` (below) is not structural and both feed the
+    /// scan's `pcm_22k`.
+    #[test]
+    fn held_alone_changes_no_sample_bit_for_bit() {
+        for (from, to) in [
+            (44_100u32, 22_050u32),
+            (48_000, 22_050),
+            (22_050, 22_050),
+            (1_000, 22_050),
+        ] {
+            for len in [0usize, 1, 4097, 9_000] {
+                let x = tone_for_test(from, len);
+                let want = resampled(&x, from, to, CHUNK, HELD, x.len().max(1));
+                for hold in [3 * CHUNK, usize::MAX] {
+                    for slice in [513usize, 1_000_000] {
+                        assert_eq!(
+                            resampled(&x, from, to, CHUNK, hold, slice),
+                            want,
+                            "{from} -> {to} Hz, {len} samples: HELD {hold}, packets of {slice}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `CHUNK` is not structural: for a rate that is not a whole ratio the resampler's output
+    /// positions come from a running sum that restarts every chunk, so another chunk size moves
+    /// some samples by their last bits (an input of 4095 samples at 48 kHz, with a chunk of 1024
+    /// frames, is the first case that differs). `CHUNK` therefore stays part of the `compat_v1`
+    /// contract: `decode` feeds the scan's `pcm_22k` and the Semantic Tone model.
+    #[test]
+    fn chunk_is_not_structural_it_moves_the_bits_of_a_rate_that_is_not_a_whole_ratio() {
+        let x = tone_for_test(48_000, 4095);
+        let production = resampled(&x, 48_000, 22_050, CHUNK, HELD, x.len());
+        let other = resampled(&x, 48_000, 22_050, 1024, HELD, x.len());
+        assert_eq!(production.len(), other.len());
+        assert_ne!(production, other, "CHUNK 1024 gave the same bits");
+        // The differences are the last bits of a few samples, not a different signal.
+        let worst = production
+            .iter()
+            .zip(&other)
+            .map(|(a, b)| (f32::from_bits(*a) - f32::from_bits(*b)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "{worst}");
     }
 
     #[test]
@@ -522,5 +654,165 @@ mod tests {
         assert!(decode(&FsIo::new(), &path).is_err());
         assert!(decode(&FsIo::new(), &dir.join("missing.flac")).is_err());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The resampler's filter (`C (contract: compat_v1)`): `decode` feeds the Semantic Tone
+    /// features, so these numbers are pinned as they are.
+    #[test]
+    fn the_resampler_filter_is_the_one_of_the_frozen_features() {
+        assert_eq!(SINC_LEN, 256);
+        assert_eq!(OVERSAMPLING, 256);
+    }
+
+    /// A 32-bit float mono WAV of `samples` at `rate`.
+    fn wav_f32(samples: &[f32], rate: u32) -> Vec<u8> {
+        let data = samples.len() as u32 * 4;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&(36 + data).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&[3, 0, 1, 0]);
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 4).to_le_bytes());
+        bytes.extend_from_slice(&[4, 0, 32, 0]);
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// What `decode_source_with` gives for `bytes`, a WAV.
+    fn decoded_wav(bytes: Vec<u8>) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        decode_source_with(
+            Box::new(io::Cursor::new(bytes)),
+            Some("wav"),
+            &AtomicBool::new(false),
+            &mut |chunk| out.extend_from_slice(chunk),
+        )?;
+        Ok(out)
+    }
+
+    /// `MIN_SAMPLE_RATE`. Domain: no music file
+    /// has a rate under 8 kHz (telephone speech), and a rate under 1 kHz would put the sinc filter
+    /// (256 taps) at a ratio of more than 22 to 1; 1000 Hz lies strictly between. The unit end:
+    /// the resampler refuses 999 Hz and takes 1000 Hz.
+    #[test]
+    fn min_sample_rate_is_pinned_at_both_ends() {
+        assert!(Resampler::new(MIN_SAMPLE_RATE - 1, 22050).is_err());
+        assert!(Resampler::new(MIN_SAMPLE_RATE, 22050).is_ok());
+        assert_eq!(MIN_SAMPLE_RATE, 1000);
+    }
+
+    /// The consumer: `decode_source_with` on a 999 Hz and a 1000 Hz file (the resampler is made
+    /// from the first packet's rate).
+    #[test]
+    fn min_sample_rate_guard_bounds() {
+        let tone = |rate: u32| sine(100.0, rate, 0.5);
+        let refused = decoded_wav(wav(&tone(MIN_SAMPLE_RATE - 1), MIN_SAMPLE_RATE - 1));
+        assert!(
+            format!("{:#}", refused.unwrap_err()).contains("too low"),
+            "MIN_SAMPLE_RATE 999 Hz"
+        );
+        let taken = decoded_wav(wav(&tone(MIN_SAMPLE_RATE), MIN_SAMPLE_RATE)).unwrap();
+        assert!(!taken.is_empty(), "MIN_SAMPLE_RATE 1000 Hz");
+    }
+
+    /// `MAX_SAMPLE_MAGNITUDE`. Domain: a
+    /// float file's samples are within a few times full scale (a 32-bit float master may peak at
+    /// 10 or so); a sample of 1e12 can only come from a corrupt or hostile file and would turn the
+    /// analysis to infinities. 1e12 is strictly between. Both ends, through `decode_source_with`
+    /// on a float WAV: 1e11 is decoded, 1.1e12 and -1.1e12 are refused.
+    #[test]
+    fn max_sample_magnitude_guard_bounds() {
+        assert_eq!(MAX_SAMPLE_MAGNITUDE, 1.0e12);
+        let with = |peak: f32| {
+            let mut x = sine(440.0, 22050, 0.2);
+            x[100] = peak;
+            decoded_wav(wav_f32(&x, 22050))
+        };
+        assert!(with(10.0).is_ok(), "MAX_SAMPLE_MAGNITUDE 10");
+        assert!(with(1.0e11).is_ok(), "MAX_SAMPLE_MAGNITUDE 1e11");
+        for peak in [1.1e12f32, -1.1e12] {
+            let error = with(peak).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("invalid sample amplitude"),
+                "MAX_SAMPLE_MAGNITUDE {peak}: {error:#}"
+            );
+        }
+    }
+
+    /// A 1.6 s Layer III stream (22.05 kHz mono, 16 kbps, 3 kB) whose frames of each run
+    /// `(first, count)` have their side information and data overwritten (their headers stay, so
+    /// the stream still syncs and each such frame is an undecodable packet).
+    fn mp3_with_corrupt_frames(runs: &[(usize, usize)]) -> Vec<u8> {
+        let mut bytes = include_bytes!("../tests/data/guard_base.mp3").to_vec();
+        let (mut at, mut frame) = (0, 0);
+        while at + 4 <= bytes.len() {
+            let h = &bytes[at..at + 4];
+            assert!(h[0] == 0xFF && h[1] & 0xE0 == 0xE0, "frame {frame} at {at}");
+            let mpeg1 = (h[1] >> 3) & 3 == 3;
+            let bitrate = [
+                0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+            ][usize::from(h[2] >> 4)] as usize;
+            let rate = [22_050, 24_000, 16_000][usize::from((h[2] >> 2) & 3)];
+            let len =
+                if mpeg1 { 144 } else { 72 } * bitrate * 1000 / rate + usize::from((h[2] >> 1) & 1);
+            if runs
+                .iter()
+                .any(|&(first, count)| (first..first + count).contains(&frame))
+            {
+                bytes[at + 4..at + len].fill(0xFF);
+            }
+            at += len;
+            frame += 1;
+        }
+        assert!(
+            runs.iter().all(|&(first, count)| frame > first + count + 2),
+            "the stream has {frame} frames"
+        );
+        bytes
+    }
+
+    fn decoded_mp3(bytes: Vec<u8>) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        decode_source_with(
+            Box::new(io::Cursor::new(bytes)),
+            Some("mp3"),
+            &AtomicBool::new(false),
+            &mut |chunk| out.extend_from_slice(chunk),
+        )?;
+        Ok(out)
+    }
+
+    /// `MAX_CONSECUTIVE_DECODE_ERRORS` Domain: a stream that is cut or joined badly loses one to three packets (the bit
+    /// reservoir of Layer III needs the frame before), and a damaged file with a few clicks loses
+    /// single ones; a file that has lost 17 packets in a row has no music in that part. 16 lies
+    /// strictly between. Both ends, through `decode_source_with` on a real stream with 16 and 17
+    /// corrupt frames in a row (the 17th is the first over the limit), and with 16 and 16 apart
+    /// (a good packet resets the count).
+    #[test]
+    fn max_consecutive_decode_errors_guard_bounds() {
+        assert_eq!(MAX_CONSECUTIVE_DECODE_ERRORS, 16);
+        let limit = MAX_CONSECUTIVE_DECODE_ERRORS;
+        assert!(decoded_mp3(include_bytes!("../tests/data/guard_base.mp3").to_vec()).is_ok());
+        for run in [1, limit] {
+            assert!(
+                decoded_mp3(mp3_with_corrupt_frames(&[(10, run)])).is_ok(),
+                "MAX_CONSECUTIVE_DECODE_ERRORS {run}"
+            );
+        }
+        let error = decoded_mp3(mp3_with_corrupt_frames(&[(10, limit + 1)])).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("too many undecodable packets"),
+            "MAX_CONSECUTIVE_DECODE_ERRORS 17: {error:#}"
+        );
+        // 16 and 16 with good frames between: the count starts again.
+        assert!(
+            decoded_mp3(mp3_with_corrupt_frames(&[(4, limit), (limit + 8, limit)])).is_ok(),
+            "MAX_CONSECUTIVE_DECODE_ERRORS 16 and 16"
+        );
     }
 }

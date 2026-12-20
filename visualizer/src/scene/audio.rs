@@ -23,9 +23,9 @@ const RANGE_DB: f32 = 70.0;
 const PEAK_FALL_DB: f32 = 3.0;
 /// Bands of the live levels, in Hz.
 const BANDS: [(f32, f32); 3] = [(20.0, 250.0), (250.0, 4_000.0), (4_000.0, 16_000.0)];
-/// Time constants of the levels: rising, falling, and the long average they are measured against.
+/// Time constants of the levels: rising, falling (`LEVEL_RELEASE` is the IEC 61672-1 F time weighting, 125 ms), and the long average they are measured against.
 const LEVEL_ATTACK: f32 = 0.03;
-const LEVEL_RELEASE: f32 = 0.15;
+const LEVEL_RELEASE: f32 = 0.125;
 const LEVEL_AVERAGE: f32 = 5.0;
 /// The perceived speed: the spectrum's change over this many seconds, measured this often, up to
 /// this frequency (the chart analyzer's 22.05 kHz audio ends there).
@@ -33,7 +33,7 @@ const FEEL_WINDOW: f32 = 8.0;
 const FEEL_EVERY: f32 = 0.5;
 const FEEL_TOP_HZ: f32 = 11_025.0;
 /// The change is resampled at this rate for its modulation spectrum.
-const FEEL_RATE: f32 = 100.0;
+const FEEL_RATE: f32 = chart_analyzer::front::FPS as f32;
 const FEEL_FFT: usize = 1024;
 
 /// How fast the music sounds, as the chart analyzer measures it (`feel` in the prototype): the
@@ -367,6 +367,17 @@ mod tests {
     use super::*;
     use std::f32::consts::TAU;
 
+    /// `FEEL_FFT` is a derivation (`C (derivation: ...)`): the smallest power of two that holds
+    /// the `FEEL_WINDOW` seconds at `FEEL_RATE` samples a second without truncating them
+    /// (`measure` caps the span at it).
+    #[test]
+    fn feel_fft_is_the_smallest_power_of_two_that_holds_the_window() {
+        let samples = (FEEL_WINDOW * FEEL_RATE) as usize;
+        assert_eq!(samples, 801);
+        assert_eq!(FEEL_FFT, samples.next_power_of_two());
+        assert!(FEEL_FFT >= samples && FEEL_FFT / 2 < samples);
+    }
+
     /// The spectrum column `hz` lands on (see `Analyzer::update`'s edges).
     fn column_of(hz: f32) -> f32 {
         SPECTRUM_WIDTH as f32 * (hz / LOW_HZ).ln() / (HIGH_HZ / LOW_HZ).ln()
@@ -618,5 +629,23 @@ mod tests {
             "steady bass is about 1: {}",
             levels.bass
         );
+    }
+
+    /// `FEEL_RATE` is the analyzer's frame rate (`C (mirror: chart_analyzer::front::FPS)`).
+    #[test]
+    fn the_feel_rate_mirrors_the_analyzer() {
+        assert_eq!(
+            f64::from(FEEL_RATE),
+            chart_analyzer::front::FPS as f32 as f64
+        );
+    }
+
+    /// `LEVEL_RELEASE` is the time constant of the IEC 61672-1 F (fast) time weighting, 125 ms.
+    /// `LEVEL_ATTACK` is not the standard's I (35 ms): on its own that was worse than 0.03 s on
+    /// real recordings.
+    #[test]
+    fn the_level_release_is_the_iec_fast_fall() {
+        assert_eq!(LEVEL_RELEASE, 0.125);
+        assert_eq!(LEVEL_ATTACK, 0.03);
     }
 }

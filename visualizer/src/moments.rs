@@ -301,6 +301,7 @@ mod tests {
         MusicValues {
             has_chart: 1,
             tempo: 120.0,
+            beat_tempo: 120.0,
             meter: 4.0,
             locked: 1.0,
             section,
@@ -473,6 +474,29 @@ mod tests {
                 .map(|p| p.strength),
             Some(Strength::Medium)
         );
+    }
+
+    /// A bar is `meter` quarter notes long, so in 7/8 at 120 quarter notes a minute it is 1.75 s,
+    /// not the 3.5 s of seven beats of a quarter note.
+    #[test]
+    fn the_gap_between_effects_counts_bars_of_seven_eight_in_quarter_notes() {
+        let seven = |time| MusicValues {
+            meter: 3.5,
+            beats_per_bar: 7.0,
+            ..music(1.0, 0.0, 1, time)
+        };
+        let second = |runtime: &RuntimeBindings| {
+            let mut scheduler = Scheduler::default();
+            scheduler.set_binds(runtime.moments.clone());
+            assert!(scheduler.tick(&seven(0.0), Chances::every(1.0)).is_some());
+            scheduler.tick(&seven(10.0), Chances::every(1.0)).is_some()
+        };
+        // 4 bars are 7 s: 10 s is past them. (Counted as 7 quarter notes a bar they would be 14 s.)
+        let custom = embedded_with("when = { every = 8 }", "when = { every = 4 }");
+        assert!(second(&custom));
+        // 8 bars are 14 s: not yet.
+        let custom = embedded_with("when = { every = 8 }", "when = { every = 8 }");
+        assert!(!second(&custom));
     }
 
     #[test]

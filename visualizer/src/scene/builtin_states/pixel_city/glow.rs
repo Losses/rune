@@ -730,7 +730,9 @@ mod tests {
         let mut sigma = vec![0u8; w * h];
         for (i, s) in sigma.iter_mut().enumerate() {
             if noise(i, salt) > 0.95 {
-                p.set(i, [0, 1, 2].map(|k| noise(i, salt + 1 + k)));
+                for k in 0..3 {
+                    p.c[k][i] = noise(i, salt + 1 + k as u32);
+                }
                 *s = (noise(i, salt + 9) * 11.0) as u8;
             }
         }
@@ -917,14 +919,14 @@ mod tests {
         let mut field = Planes::default();
         field.resize(w, h);
         for i in 0..w * h {
-            if !i.is_multiple_of(7) && !i.is_multiple_of(11) {
-                field.set(
-                    i,
-                    [0, 1, 2].map(|k| {
-                        let f = noise(i, k * 3 + 1);
-                        f * f * 0.5
-                    }),
-                );
+            for k in 0..3 {
+                let f = noise(i, k as u32 * 3 + 1);
+                field.c[k][i] = if i % 7 == 0 { 0.0 } else { f * f * 0.5 };
+            }
+        }
+        for i in (0..w * h).step_by(11) {
+            for k in 0..3 {
+                field.c[k][i] = 0.0;
             }
         }
         for level in [Level::baseline(), Level::new()] {

@@ -122,9 +122,9 @@ saturation = 1.1
 # are their rates, the angles' constants are folded in), times how much is heard, so that they
 # stop in silence. The raw numbers the scene keeps, because its shaders need the number itself:
 # `energy` (the accent's strength, the planet's size, a bar's nudge, the light of the rings and the
-# shapes), `audible` (the phase and the gate of every discrete move), `pace_tempo` (the length of a
-# beat in seconds, for the fades and the counted beats), `core_bass` (the planet's swell with the
-# bass) and `followed`.
+# shapes), `audible` (the phase and the gate of every discrete move), `beat_tempo` (the grid's
+# tempo: the length of a beat in seconds, for the fades and the counted beats), `core_bass` (the
+# planet's swell with the bass) and `followed`.
 
 # How much is heard, eased over half a second so that whatever goes by it slows with a song's own
 # fade, so everything that moves stills in silence. The paces below, the scene's
@@ -143,20 +143,25 @@ id = "energy"
 label = "The energy of the moment, spread over the whole range and eased over a second (0 to 1)"
 rest = 0.5
 
-# Every followed beat counts. Onsets without a followed beat are limited to one per half beat.
+# A heard hit (at level A each beat followed): the scene counts them itself, at most one in half a
+# beat and only while something is heard (see update.wgsl), since at levels B and C a hit is every
+# onset (the kick, snare and hat) and can be dense.
 [[input]]
 id = "hit"
 label = "A hit, or a beat where one is followed"
 
-# A chart supplies its own bar lines. Without a chart every fourth counted hit starts a bar.
+# A bar line, where the beat is followed (level A). At levels B and C there is none: the scene
+# makes every fourth counted beat one (`followed` says which).
 [[input]]
 id = "bar_line"
 label = "A bar line, where the beat is followed"
 
-# When the beat is followed the kick can also light the rings between beats.
+# Whether the music's bar lines are used (1) or the scene counts them itself (0). `bars` exist only
+# at level A and no bind fallback can make every fourth counted beat of them (a fallback to `hits`
+# would be a bar line on every hit), so the scene reads this and decides.
 [[input]]
 id = "followed"
-label = "The beat is followed"
+label = "The beat is followed (1: the music's own bar lines; 0: every fourth counted beat is a bar line)"
 
 # The kick: the percussive low band's onset envelope (it jumps to an onset's strength and
 # decays), times `followed`, so only where the beat is followed (level A) and 0 at B and C: there
@@ -216,6 +221,16 @@ id = "planet_turn"
 label = "The planet's turn, summed (radians: a turn in 24 beats)"
 range = [0, 6.2831853]
 
+# Appended, so that the shaders' indices (`rvReadInput(15.0)` is `planet_turn`) stay.
+[[input]]
+id = "beat_tempo"
+label = "The length of a beat (`beat_tempo`), held at 40 or more"
+range = [40, 1000]
+
+[[input]]
+id = "build"
+label = "How strongly the next section is announced"
+
 # How much is heard.
 [[bind]]
 target = "audible"
@@ -227,7 +242,7 @@ when = { smooth = 0.5, per = "second" }
 target = "energy"
 source = "intensity"
 how = "follow"
-when = { from = [0.2, 0.85], smooth = 1.0, per = "second" }
+when = { from = [0.2, 0.85], smooth = 1.0, per = "second", contrast = "dynamics" }
 
 [[bind]]
 target = "hit"
@@ -270,6 +285,13 @@ when = { from = [1.0, 2.5], to = [0.0, 1.5] }
 [[bind]]
 target = "pace_tempo"
 source = "tempo"
+how = "follow"
+when = { from = [40.0, 1000.0], to = [40.0, 1000.0] }
+
+# The grid's tempo, which a beat's length is read from (the motion's `tempo` is a speed).
+[[bind]]
+target = "beat_tempo"
+source = "beat_tempo"
 how = "follow"
 when = { from = [40.0, 1000.0], to = [40.0, 1000.0] }
 
@@ -317,6 +339,13 @@ target = "planet_turn"
 source = "input:planet_pace"
 how = "accumulate"
 when = { per = "second", mul = "input:heard_tempo", rate = { param = "flow", mul = 0.0043633231 }, wrap = 6.2831853 }
+
+[[bind]]
+target = "build"
+source = "build"
+how = "follow"
+when = { smooth = 0.5 }
+fallback = "rest"
 
 # ---- Beat ----
 
@@ -398,7 +427,7 @@ step = 1.0
 [[param]]
 id = "accent"
 group = "Sphere"
-label = "How strong a beat must be to light the rings (bar starts are strongest)"
+label = "How strong a beat must be to light (the first beat 0.55 to 1, the third 0.41 to 0.75, the others 0.28 to 0.5, stronger with the energy; at the default, only the first and third beats light in a quiet passage)"
 default = 0.35
 min = 0.0
 max = 1.0

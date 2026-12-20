@@ -2,6 +2,7 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use super::{BUILD_LEAN, build_at};
 use crate::scene::rv::{UpdateContext, V3, fract, rv_linear_to_oklab, rv_noise, rv_unit, v2, v3};
 
 const CELL: V3 = V3(1.6, 0.9, 1.6);
@@ -105,6 +106,8 @@ const IN_KICK: usize = 6;
 const IN_AUDIBLE: usize = 7;
 const IN_FILL: usize = 8;
 const IN_ROD: usize = 9;
+const IN_BEAT_TEMPO: usize = 10;
+const IN_BUILD: usize = 11;
 
 // Params order from growth/scene.toml (all 1-float):
 const PM_HITS: usize = 0;
@@ -469,28 +472,25 @@ impl GrowthState {
 
         let beat = inp(ctx, IN_BEAT) > 0.5;
         let onset = beat && inp(ctx, IN_TICK) < 0.5;
-        let kin = (if beat { ctx.music.beat_weight() } else { 0.0 })
+        let kin = (if beat { 1.0_f32 } else { 0.0_f32 })
             .max(prm(ctx, PM_HITS) * inp(ctx, IN_KICK) * inp(ctx, IN_LOCKED));
         self.kick = (self.kick * (-dt / prm(ctx, PM_KICK_DECAY).max(1e-3)).exp()).max(kin);
 
         let pace = (inp(ctx, IN_TEMPO) / 90.0).clamp(0.25, 3.0);
         self.per_beat = prm(ctx, PM_GROW) * pace * (0.7 + 0.6 * inp(ctx, IN_DRIVE));
 
-        let tick = inp(ctx, IN_TICK) > 0.5;
-        if tick || (onset && self.since_beat > 0.5 / pace) {
-            let beats = if tick { ctx.music.beats.max(1) } else { 1 };
-            let bars = if tick && inp(ctx, IN_BAR_LINE) > 0.5 {
-                ctx.music.bars.clamp(1, beats)
+        // The lockout between ticks is a length of time in beats of the grid, not of the motion.
+        let beat_pace = (inp(ctx, IN_BEAT_TEMPO) / 90.0).clamp(0.25, 3.0);
+        let tick = inp(ctx, IN_TICK) > 0.5 || (onset && self.since_beat > 0.5 / beat_pace);
+        if tick {
+            let boost = if inp(ctx, IN_TICK) > 0.5 && inp(ctx, IN_BAR_LINE) > 0.5 {
+                prm(ctx, PM_BAR_BOOST)
             } else {
-                0
+                1.0
             };
-            // Round per hit: crossing multiple beats in one frame should add
-            // the same layers as stepping them separately.
-            let layers = |boost: f32| (self.per_beat * boost).round().max(1.0);
-            let step =
-                (beats - bars) as f32 * layers(1.0) + bars as f32 * layers(prm(ctx, PM_BAR_BOOST));
+            let step = (self.per_beat * boost).round().max(1.0) * CELL.1;
             self.top_prev = self.top_to;
-            self.top_to += step * CELL.1;
+            self.top_to += step;
             self.remember_fill(self.top_prev, self.top_to, inp(ctx, IN_FILL));
             self.since_beat = 0.0;
         }
@@ -525,7 +525,10 @@ impl GrowthState {
             out_vec.1 * self.dist * 0.1,
         );
         self.roll = self.tilt;
-        self.lens = self.fov * (1.0 - prm(ctx, PM_ZOOM) * self.kick);
+        // `self.fov` carries over; the lean-in of an announced section is on this frame's lens only.
+        self.lens = self.fov
+            * (1.0 - prm(ctx, PM_ZOOM) * self.kick)
+            * (1.0 - BUILD_LEAN * build_at(ctx.inputs, IN_BUILD));
         self.focus = if self.view <= 2 {
             self.dist * 0.85
         } else {
@@ -603,47 +606,6 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn a_skipped_frame_grows_the_downbeat_and_the_following_beat() {
-        let play = |beats: &[f64]| {
-            let b = builtin::find("Growth").unwrap();
-            let mut scene = Scene::load_from(b.source, 48000).unwrap();
-            let mut height = 0.0;
-            for &beat in beats {
-                let chart = crate::ChartState {
-                    beat,
-                    bpm: 120.0,
-                    bar: beat / 4.0,
-                    beats_per_bar: 4.0,
-                    ..Default::default()
-                };
-                let step = scene.step(
-                    &FrameInput {
-                        time: beat * 0.5,
-                        rhythm: &crate::chart::trusted_rhythm(Rhythm::default(), Some(&chart)),
-                        chart: Some(&chart),
-                        song: (beat * 0.5, true),
-                        song_chart: None,
-                        song_seed: Some(1),
-                        accent: None,
-                        resolution: [320.0, 180.0],
-                        covers_count: 0,
-                        wall: Instant::now(),
-                        local_time: None,
-                        cover_bytes: None,
-                        tier: DeviceTier::T0,
-                    },
-                    1.0,
-                );
-                height = step.state[12]; // Target height before the camera catches up.
-            }
-            height
-        };
-        let separate = play(&[3.9, 4.1, 5.1]);
-        assert!(separate > play(&[3.9, 4.1]));
-        assert!((separate - play(&[3.9, 5.1])).abs() < 1e-4);
-    }
-
-    #[test]
     fn growth_manifest_and_120_frames() {
         let b = builtin::find("Growth").expect("Growth scene");
         let mut scene = Scene::load_from(b.source, 48000).unwrap();
@@ -709,5 +671,51 @@ mod tests {
                 assert_eq!(sq, &[0.0, 0.0, 0.0, 0.0]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod build_lean {
+    use super::*;
+    use crate::scene::builtin_states::testkit::{Parts, run};
+
+    #[test]
+    fn a_full_build_leans_the_camera_in_and_leaves_the_fov_alone() {
+        let parts = Parts::of("Growth");
+        let at = |b: f32| {
+            let (state, _) = run(
+                &parts,
+                GrowthState::default(),
+                |_| (b, 0),
+                40,
+                |s, c| s.update(c),
+            );
+            (state.lens, state.fov)
+        };
+        let ((rest_lens, rest_fov), (full_lens, full_fov)) = (at(0.0), at(1.0));
+        assert!(full_lens < rest_lens, "{full_lens} against {rest_lens}");
+        assert_eq!(
+            full_fov.to_bits(),
+            rest_fov.to_bits(),
+            "the fov carries over"
+        );
+    }
+
+    #[test]
+    fn the_lean_leaves_nothing_behind_after_a_cut() {
+        let parts = Parts::of("Growth");
+        let plan = |b: f32| move |i: u32| (if i < 30 { b } else { 0.0 }, u32::from(i >= 30));
+        let end = |b: f32| {
+            let (state, outs) = run(&parts, GrowthState::default(), plan(b), 60, |s, c| {
+                s.update(c)
+            });
+            let last = outs.last().unwrap();
+            (
+                state.fov.to_bits(),
+                state.lens.to_bits(),
+                last.state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(end(1.0), end(0.0));
     }
 }

@@ -16,6 +16,8 @@ use std::sync::{LazyLock, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::chart::{Chart, ChartEvent, ChartEventKind};
+use crate::scene::builtin_states::endless_subway::sim::{NEAR_LOW, beat_is_no_kick};
+use crate::scene::builtin_states::{BUILD_LEAN, build_at};
 use crate::scene::rv::{DeviceTier, UpdateContext};
 
 use self::world::{
@@ -31,6 +33,7 @@ const IN_MID: usize = 2;
 const IN_HIGH: usize = 3;
 const IN_IMPACT: usize = 4;
 const IN_LOCAL_TIME: usize = 5;
+const IN_BUILD: usize = 6;
 
 // `scene.toml` param indices
 const PM_WORLD: usize = 0;
@@ -38,6 +41,9 @@ const PM_TOD: usize = 1;
 const PM_WEATHER: usize = 2;
 const PM_WALK_SPEED: usize = 3;
 const PM_PX_SCALE: usize = 4;
+
+/// The eye height above the ground, in metres (the upstream Meadow's own).
+const EYE: f32 = 1.45;
 
 const EV_KICK: u8 = 0;
 const EV_SNARE: u8 = 1;
@@ -400,7 +406,7 @@ impl CamState {
             self.look_yaw -= self.look_yaw * k;
             self.look_pitch -= self.look_pitch * k;
         }
-        self.y = self.gy + 1.45 + self.bob.sin() * 0.025 * v.min(1.0);
+        self.y = self.gy + EYE + self.bob.sin() * 0.025 * v.min(1.0);
         let yaw = self.yaw + self.look_yaw;
         let pitch = (self.pitch + self.look_pitch + self.bob.cos().abs() * 0.004).clamp(-1.2, 1.2);
         let _ = mt;
@@ -997,14 +1003,36 @@ impl MeadowTimeline {
             let from = self.last_chart_t.max(now - 0.25);
             let to = now + 4.0;
             if to > from + 0.04 {
-                ch.motion_events_in(f64::from(from).next_up(), f64::from(to), &mut self.scratch);
+                // The low onsets either side of the slice decide a beat's kick as well, so a beat and its
+                // onset that fall in neighbouring slices are one kick, not two.
+                ch.events_in(
+                    f64::from(from) - f64::from(NEAR_LOW),
+                    f64::from(to) + f64::from(NEAR_LOW),
+                    &mut self.scratch,
+                );
+                let low_times: Vec<f32> = self
+                    .scratch
+                    .iter()
+                    .filter(|ev| ev.kind == ChartEventKind::Low)
+                    .map(|ev| ev.time)
+                    .collect();
+                ch.events_in(f64::from(from), f64::from(to), &mut self.scratch);
                 let eff_bpm = if (45.0..=220.0).contains(&bpm) {
                     bpm
                 } else {
                     110.0
                 };
                 let snare_min_gap = (60.0 / eff_bpm).clamp(0.45, 0.75);
+                let mut added = Vec::with_capacity(self.scratch.len());
                 for ev in &self.scratch {
+                    if ev.time <= self.last_chart_t {
+                        continue;
+                    }
+                    // The grid under a song with no drums is no kick; a beat with a low onset near
+                    // it is that onset's kick.
+                    if beat_is_no_kick(ev, ch.drumless(), &low_times) {
+                        continue;
+                    }
                     if ev.kind == ChartEventKind::Mid {
                         if ev.strength < 0.25 || (ev.time - self.last_chart_snare_t) < snare_min_gap
                         {
@@ -1018,7 +1046,16 @@ impl MeadowTimeline {
                         ChartEventKind::High => EV_HAT,
                         ChartEventKind::Accent => EV_ACCENT,
                     };
-                    self.events.push((ev.time, kind, ev.strength));
+                    // A beat keeps the strength the chart gives it; an onset is at least 0.1.
+                    let strength = if ev.kind == ChartEventKind::Beat {
+                        ev.strength
+                    } else {
+                        ev.strength.max(0.1)
+                    };
+                    added.push((ev.time, kind, strength));
+                }
+                for (t, kind, s) in added {
+                    self.push_ordered(t, kind, s);
                 }
                 self.last_chart_t = to;
             }
@@ -2176,8 +2213,10 @@ impl MeadowState {
         out.push(((rt.seed >> 16) & 0xFFFF) as f32);
         // [2]: px_scale
         out.push(px_scale);
-        // [3..6]: cam.{x, y, z}
-        out.extend_from_slice(&[rt.cam.x, rt.cam.y, rt.cam.z]);
+        // [3..6]: cam.{x, y, z}. The eye dips with `build` in this frame's output only; `rt.cam`
+        // is not changed, so the dip cannot add up over frames.
+        let dip = BUILD_LEAN * build_at(ctx.inputs, IN_BUILD) * EYE;
+        out.extend_from_slice(&[rt.cam.x, rt.cam.y - dip, rt.cam.z]);
         // [6..8]: cam.{yaw, pitch}
         out.extend_from_slice(&[cam_yaw, cam_pitch]);
         // [8..11]: cam_f
@@ -2512,5 +2551,85 @@ mod tests {
             s1.terrain_rel_height(out1[3], out1[4], out1[5], 0.0, 0.0)
                 .is_some()
         );
+    }
+
+    /// `build` dips the eye in the frame's output only: of the whole state only the camera height
+    /// (slot 4) differs, by `BUILD_LEAN * EYE` at full build, and the camera `rt.cam` keeps its
+    /// value bit for bit, so the dip cannot add up over frames.
+    #[test]
+    fn build_dips_the_eye_in_slot_4_and_leaves_the_camera_alone() {
+        let params = [0.0, 0.0, 0.0, 1.0, 3.0];
+        let music = MusicValues {
+            tempo: 120.0,
+            ..Default::default()
+        };
+        let mut rest = MeadowState::default();
+        let mut full = MeadowState::default();
+        let (mut post_a, mut post_b) = (vec![0.0f32; 32], vec![0.0f32; 32]);
+        for i in 0..20u32 {
+            let b = if i < 10 { 0.0 } else { 1.0 };
+            let inputs_a = [0.5, 0.4, 0.3, 0.2, 0.0, 12.0, 0.0];
+            let inputs_b = [0.5, 0.4, 0.3, 0.2, 0.0, 12.0, b];
+            let mut ctx_a = make_ctx(i, 1.0 / 60.0, &params, &inputs_a, &music, &mut post_a);
+            let mut ctx_b = make_ctx(i, 1.0 / 60.0, &params, &inputs_b, &music, &mut post_b);
+            let (a, c) = (rest.update(&mut ctx_a), full.update(&mut ctx_b));
+            assert_eq!(a.len(), c.len());
+            for (at, (x, y)) in a.iter().zip(&c).enumerate() {
+                if at != 4 {
+                    assert_eq!(x.to_bits(), y.to_bits(), "frame {i}, slot {at}");
+                }
+            }
+            let (cam_a, cam_b) = (
+                &rest.rt.as_ref().unwrap().cam,
+                &full.rt.as_ref().unwrap().cam,
+            );
+            for (x, y) in [(cam_a.x, cam_b.x), (cam_a.y, cam_b.y), (cam_a.z, cam_b.z)] {
+                assert_eq!(x.to_bits(), y.to_bits(), "frame {i}: rt.cam moved");
+            }
+            let dip = a[4] - c[4];
+            assert!(
+                (dip - BUILD_LEAN * b * EYE).abs() < 1e-5,
+                "frame {i}: dip {dip}"
+            );
+        }
+    }
+    /// A chart with drums whose only beats are `beats`, and low onsets `lows`.
+    fn pairs_chart(beats: &[f64], lows: &[f64]) -> Chart {
+        let mut raw = chart_analyzer::Chart::empty(30.0);
+        raw.tempo.bpm = 120.0;
+        raw.tempo.confidence = 1.0;
+        raw.drum_weight = 1.0;
+        raw.beats = beats
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| chart_analyzer::chart::Beat {
+                t,
+                bar: (i / 4) as i64,
+                pos: (i % 4) as i64,
+                strength: 0.8,
+                confidence: 1.0,
+            })
+            .collect();
+        raw.streams.low.events = lows.iter().map(|&t| [t, 0.9]).collect();
+        Chart::from_analysis(raw)
+    }
+
+    #[test]
+    fn a_beat_and_its_low_onset_in_neighbouring_steady_slices_are_one_kick() {
+        let chart = pairs_chart(&[5.025, 8.025], &[4.955, 8.095]);
+        let mut timeline = MeadowTimeline::new();
+        let mut kicks = vec![];
+        let mut now = 0.0f32;
+        while now <= 10.0 {
+            for (t, kind, _) in timeline.pump(now, Some(&chart), 120.0, 0.5, 0.2, 0.2, 0.2, false) {
+                if kind == EV_KICK {
+                    kicks.push(t);
+                }
+            }
+            now += 0.05;
+        }
+        let near = |a: f32, b: f32| kicks.iter().filter(|&&t| t > a && t < b).count();
+        assert_eq!(near(4.9, 5.1), 1, "{kicks:?}");
+        assert_eq!(near(7.9, 8.2), 1, "{kicks:?}");
     }
 }

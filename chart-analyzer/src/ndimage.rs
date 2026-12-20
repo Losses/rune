@@ -87,6 +87,12 @@ fn median17(padded: &[f32], out: &mut [f32]) {
 /// `scipy.ndimage.median_filter(x, size)` along one line into `out` (same length as `x`): the
 /// middle value of the sorted window, which a sorted copy of it keeps up to date as the window
 /// slides. `buf` and `sorted` are scratch.
+///
+/// A step swaps the sample that leaves the window for the one that enters it with one shift of
+/// the values between their two places in the sorted copy, not a `remove` and an `insert` (each
+/// of which moves everything after its place). Values that `total_cmp` calls equal have the same
+/// bits, so the sorted copy, and so every output, is the same bit for bit as the one the
+/// `remove` and `insert` make (see `tests::median_filter1d_remove_insert`, which the tests keep).
 pub fn median_filter1d(
     x: &[f32],
     size: usize,
@@ -107,11 +113,25 @@ pub fn median_filter1d(
     out[0] = sorted[size / 2];
     for i in 1..x.len() {
         let old = buf[i - 1];
-        let at = sorted.partition_point(|v| v.total_cmp(&old).is_lt());
-        sorted.remove(at);
         let new = buf[i + size - 1];
-        let at = sorted.partition_point(|v| v.total_cmp(&new).is_lt());
-        sorted.insert(at, new);
+        // The same bits leave and enter: the window, and so its sorted copy, is unchanged.
+        if old.to_bits() != new.to_bits() {
+            // Both places are looked up with the leaving value still in the window.
+            let from = sorted.partition_point(|v| v.total_cmp(&old).is_lt());
+            let to = sorted.partition_point(|v| v.total_cmp(&new).is_lt());
+            if from < to {
+                // The new value is above the old one: what lies between moves down by one.
+                sorted.copy_within(from + 1..to, from);
+                sorted[to - 1] = new;
+            } else if to < from {
+                // It is below: what lies between moves up by one.
+                sorted.copy_within(to..from, to + 1);
+                sorted[to] = new;
+            } else {
+                // Nothing lies between them: it takes the place of the old one.
+                sorted[from] = new;
+            }
+        }
         out[i] = sorted[size / 2];
     }
 }
@@ -134,7 +154,8 @@ pub fn uniform_filter1d(x: &[f64], size: usize) -> Vec<f64> {
     out
 }
 
-/// scipy's `truncate` argument of `gaussian_filter1d`: the kernel reaches this many sigmas.
+/// scipy's `truncate` argument of `gaussian_filter1d`: the kernel reaches this many sigmas. The
+/// default of scipy, `truncate=4.0`.
 const GAUSSIAN_TRUNCATE: f64 = 4.0;
 
 /// The kernel of `scipy.ndimage.gaussian_filter1d(x, sigma)`: weights for offsets `-r..=r`,
@@ -166,6 +187,34 @@ pub fn gaussian_filter1d(x: &[f64], sigma: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `remove` and `insert` version of [`median_filter1d`] that the in-place shift replaced: the
+    /// oracle the tests hold it to, bit for bit.
+    fn median_filter1d_remove_insert(
+        x: &[f32],
+        size: usize,
+        buf: &mut Vec<f32>,
+        sorted: &mut Vec<f32>,
+        out: &mut [f32],
+    ) {
+        if x.is_empty() {
+            return;
+        }
+        pad_reflect(x, size / 2, size - size / 2 - 1, buf);
+        sorted.clear();
+        sorted.extend_from_slice(&buf[..size]);
+        sorted.sort_by(f32::total_cmp);
+        out[0] = sorted[size / 2];
+        for i in 1..x.len() {
+            let old = buf[i - 1];
+            let at = sorted.partition_point(|v| v.total_cmp(&old).is_lt());
+            sorted.remove(at);
+            let new = buf[i + size - 1];
+            let at = sorted.partition_point(|v| v.total_cmp(&new).is_lt());
+            sorted.insert(at, new);
+            out[i] = sorted[size / 2];
+        }
+    }
 
     fn close(got: &[f64], want: &[f64]) {
         assert_eq!(got.len(), want.len());
@@ -210,6 +259,102 @@ mod tests {
         let mut short = [0.0f32; 3];
         median_filter1d(&[1.0, 2.0, 3.0], 7, &mut buf, &mut sorted, &mut short);
         assert_eq!(short, [2.0, 2.0, 2.0]);
+    }
+
+    /// A small linear congruential generator: the same stream every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    /// A sample drawn from the awkward values a spectrogram row could hold: NaNs of several
+    /// payloads and signs, both zeros, both infinities, the smallest numbers and a few values that
+    /// repeat, as well as plain random ones.
+    fn awkward_sample(rng: &mut Lcg) -> f32 {
+        const POOL: [u32; 16] = [
+            0x7fc0_0000, // quiet NaN
+            0x7fc0_0001, // another payload
+            0xffc0_0000, // negative quiet NaN
+            0x7fa0_0000, // signalling NaN
+            0xffa0_0001, // negative signalling NaN
+            0x0000_0000, // +0
+            0x8000_0000, // -0
+            0x7f80_0000, // +inf
+            0xff80_0000, // -inf
+            0x0000_0001, // smallest subnormal
+            0x8000_0001,
+            0x3f80_0000, // 1
+            0xbf80_0000, // -1
+            0x3f80_0000, // 1 again: repeats are likelier
+            0x4000_0000, // 2
+            0x4000_0000,
+        ];
+        match rng.next() % 4 {
+            0 => f32::from_bits(POOL[(rng.next() % 16) as usize]),
+            1 => (rng.next() % 5) as f32 - 2.0, // few distinct values: many ties
+            _ => (rng.next() % 2_000_001) as f32 / 1000.0 - 1000.0,
+        }
+    }
+
+    #[test]
+    fn median_filter1d_matches_the_remove_insert_oracle_bit_for_bit() {
+        let mut rng = Lcg(0x5EED);
+        let (mut buf, mut sorted) = (Vec::new(), Vec::new());
+        let (mut buf2, mut sorted2) = (Vec::new(), Vec::new());
+        let mut compared = 0usize;
+        // Every window from 1 to 41 over lengths 0 to 300 (a stride of 7 and the ends, so that
+        // lengths below, at and above the window are all met), several streams each.
+        let lengths: Vec<usize> = (0..=300)
+            .filter(|n| n % 7 == 0 || *n < 45 || *n > 295)
+            .collect();
+        for size in 1..=41usize {
+            for &len in &lengths {
+                for _ in 0..3 {
+                    let x: Vec<f32> = (0..len).map(|_| awkward_sample(&mut rng)).collect();
+                    let mut got = vec![0.0f32; len];
+                    let mut want = vec![0.0f32; len];
+                    median_filter1d(&x, size, &mut buf, &mut sorted, &mut got);
+                    median_filter1d_remove_insert(&x, size, &mut buf2, &mut sorted2, &mut want);
+                    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+                    assert_eq!(bits(&got), bits(&want), "size {size}, length {len}");
+                    // The scratch copy ends the same too.
+                    // A size of 17 runs `median17`, which does not touch this scratch, and an empty
+                    // line touches it in neither (so the stale copy of size 17 is compared next).
+                    if size != 17 && len > 0 {
+                        assert_eq!(bits(&sorted), bits(&sorted2), "size {size}, length {len}");
+                    }
+                    compared += len;
+                }
+            }
+        }
+        assert!(compared > 100_000);
+        // A signal of one value, of two alternating ones and a sorted ramp (every step moves the
+        // whole window or none of it).
+        for x in [
+            vec![1.5f32; 90],
+            (0..90).map(|i| (i % 2) as f32).collect(),
+            (0..90).map(|i| i as f32).collect(),
+            (0..90).rev().map(|i| i as f32).collect(),
+        ] {
+            for size in [1usize, 2, 3, 8, 41, 89, 90, 91] {
+                let mut got = vec![0.0f32; x.len()];
+                let mut want = vec![0.0f32; x.len()];
+                median_filter1d(&x, size, &mut buf, &mut sorted, &mut got);
+                median_filter1d_remove_insert(&x, size, &mut buf2, &mut sorted2, &mut want);
+                assert_eq!(
+                    got.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
+                    "size {size}"
+                );
+            }
+        }
     }
 
     #[test]
